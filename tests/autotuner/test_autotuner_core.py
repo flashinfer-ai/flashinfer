@@ -1,14 +1,19 @@
 import gc
 import json
+import os
 import random
+import subprocess
+import sys
 import tracemalloc
 import weakref
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+import flashinfer.autotuner.autotuner as autotuner_module
 import flashinfer.fused_moe.core as core_mod
 from flashinfer import autotune
 from flashinfer.autotuner.initializers import autotuner_initializer_randn
@@ -48,7 +53,7 @@ from flashinfer.autotuner import (
 )
 from flashinfer.fused_moe.shared.tuning import make_repeating_tensor_initializer
 
-from flashinfer.utils import last_positive_power_of_2
+from flashinfer.utils import last_positive_power_of_2, next_positive_power_of_2
 
 from .utils import reset_autotuner
 
@@ -128,6 +133,66 @@ def test_repeating_tensor_initializer_resamples_expanded_route_profiles():
     assert torch.unique(expanded_ids).numel() == 128
     assert torch.all((expanded_ids >= 0) & (expanded_ids < 128))
     assert torch.all(torch.sort(expanded_ids, dim=1).values.diff(dim=1) != 0)
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_repeating_tensor_initializer_resamples_concentrated_route_sources(packed):
+    # A warm-up batch of identical dummy tokens routes every row to the same
+    # experts; profiles must not inherit that load, even when no larger.
+    expert_ids = torch.tensor([[3, 9, 17, 40, 41, 77, 100, 127]] * 640)
+    expert_ids = expert_ids.to(torch.int32)
+    if packed:
+        weight_bits = torch.ones((640, 8), dtype=torch.bfloat16).view(torch.int16)
+        source = (expert_ids << 16) | weight_bits.to(torch.int32)
+    else:
+        source = expert_ids
+    initializer = make_repeating_tensor_initializer(
+        source, num_experts=128, packed=packed
+    )
+    sampler = moe_topk_ids_init(128, packed=packed)
+
+    for rows in (4, 64, 512, 640):
+        actual = initializer((rows, 8), torch.int32, torch.device("cpu"))
+        expected = sampler((rows, 8), torch.int32, torch.device("cpu"))
+        assert torch.equal(actual, expected)
+        actual_ids = actual >> 16 if packed else actual
+        assert torch.unique(actual_ids).numel() > 8
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_repeating_tensor_initializer_preserves_skewed_route_sources(packed):
+    # Real traffic is skewed toward hot experts but still reaches most of them.
+    expert_ids = torch.arange(640 * 8, dtype=torch.int32).reshape(640, 8) % 128
+    expert_ids[:, 0] = 0
+    if packed:
+        weight_bits = torch.full((640, 8), 0.5, dtype=torch.bfloat16).view(torch.int16)
+        source = (expert_ids << 16) | weight_bits.to(torch.int32)
+    else:
+        source = expert_ids
+    initializer = make_repeating_tensor_initializer(
+        source, num_experts=128, packed=packed
+    )
+
+    for rows in (2, 64, 512, 640):
+        actual = initializer((rows, 8), torch.int32, torch.device("cpu"))
+        assert torch.equal(actual, source[:rows])
+
+
+def test_repeating_tensor_initializer_checks_the_profiled_rows():
+    # Identical rows followed by spread ones: profiles of the identical block get
+    # the sampler; a profile that also reaches the spread rows keeps the source.
+    source = torch.arange(640 * 8, dtype=torch.int32).reshape(640, 8) % 128
+    source[:64] = torch.tensor([3, 9, 17, 40, 41, 77, 100, 127], dtype=torch.int32)
+    initializer = make_repeating_tensor_initializer(
+        source, num_experts=128, packed=False
+    )
+    sampler = moe_topk_ids_init(128, packed=False)
+    cpu = torch.device("cpu")
+
+    for rows in (4, 64):
+        actual = initializer((rows, 8), torch.int32, cpu)
+        assert torch.equal(actual, sampler((rows, 8), torch.int32, cpu))
+    assert torch.equal(initializer((640, 8), torch.int32, cpu), source)
 
 
 def test_find_nearest_profile_passthrough_without_specs():
@@ -476,6 +541,171 @@ def test_choose_one_tuning_selects_best_tactic_and_populates_cache(monkeypatch):
     assert tuner.stats.tuned_op_successful_configs["dummy_tune"] >= 1
 
 
+@pytest.mark.parametrize("explicit_cuda_graph", [False, True])
+def test_choose_one_retunes_when_runner_candidates_expand(
+    monkeypatch, explicit_cuda_graph
+):
+    class OtherRunner(DummyRunner):
+        def __init__(self, tactic, layout):
+            super().__init__((tactic,))
+            self.layout = layout
+
+        def __hash__(self):
+            return 0
+
+        def get_cache_key_extras(self, inputs):
+            return (self.layout,)
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    first = DummyRunner((0,))
+    second, third = OtherRunner(1, "a"), OtherRunner(2, "b")
+    inputs = [torch.empty(4, 8)]
+    config = TuningConfig()
+    calls = []
+
+    def profile(runner, inputs, tactic, config, **kwargs):
+        calls.append(runner)
+        return {0: 3.0, 1: 1.0, 2: 2.0}[tactic]
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+
+    with autotune():
+        assert tuner.choose_one("expand", [first], config, inputs) == (first, 0)
+    assert calls == [first]
+    calls.clear()
+
+    # The single-runner winner can still serve inference before the mixed tune.
+    assert tuner.choose_one("expand", [first, second], config, inputs) == (first, 0)
+    assert calls == []
+
+    with autotune():
+        winner = tuner.choose_one("expand", [first, second], config, inputs)
+        assert calls == [first, second]
+        assert winner == (second, 1)
+        calls.clear()
+        assert tuner.choose_one("expand", [second, first], config, inputs) == (
+            second,
+            1,
+        )
+        assert tuner.choose_one("expand", [second], config, inputs) == (second, 1)
+        assert calls == []
+
+    # The mixed tune replaced the earlier winner for this backend.
+    assert tuner.choose_one("expand", [first], config, inputs) == (first, -1)
+    assert calls == []
+
+    with autotune():
+        explicit_config = replace(config, use_cuda_graph=explicit_cuda_graph)
+        assert tuner.choose_one("expand", [first], explicit_config, inputs) == (
+            first,
+            0,
+        )
+        assert tuner.choose_one("expand", [first, second], config, inputs) == (
+            second,
+            1,
+        )
+    assert tuner.choose_one("expand", [first, second], config, inputs) == (second, 1)
+    calls.clear()
+
+    with autotune():
+        # Only cache-key extras distinguish the two OtherRunner candidates.
+        assert tuner.choose_one("expand", [first, second, third], config, inputs) == (
+            second,
+            1,
+        )
+        assert calls == [first, second, third]
+        calls.clear()
+        assert tuner.choose_one("expand", [third, second], config, inputs) == (
+            second,
+            1,
+        )
+        assert calls == []
+        assert tuner.choose_one("expand", [first, third], config, inputs) == (third, 2)
+        assert calls == [first, third]
+
+
+@pytest.mark.parametrize("buckets", [(4,), (4, 8)])
+def test_choose_one_reuses_coverage_after_runner_preparation(monkeypatch, buckets):
+    class PreparingRunner(DummyRunner):
+        def precompile_tactics(self, inputs, tactics, profile, **kwargs):
+            self.prepared = True
+            return True
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    first, second = DummyRunner((0,)), PreparingRunner((1,))
+    runners = [first, second]
+    inputs = [torch.empty(buckets[-1], 8)]
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=buckets,
+                map_to_tuning_buckets=last_positive_power_of_2,
+            ),
+        )
+    )
+    calls = []
+
+    def profile(runner, inputs, tactic, config, **kwargs):
+        calls.append(tactic)
+        return 1.0 + tactic
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    with autotune():
+        assert tuner.choose_one("prepare", runners, config, inputs) == (first, 0)
+        assert calls == [0, 1] * len(buckets)
+        calls.clear()
+        assert tuner.choose_one("prepare", runners, config, inputs) == (first, 0)
+        assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["empty", "profiling"])
+def test_choose_one_retries_incomplete_runner_comparison(monkeypatch, failure):
+    class OtherRunner(DummyRunner):
+        _retry_empty_tactics = True
+
+        def get_valid_tactics(self, inputs, profile):
+            return [] if phase == "expand" and failure == "empty" else [1]
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    first, second = DummyRunner((0, 2)), OtherRunner()
+    inputs = [torch.empty(4, 8)]
+    config = TuningConfig()
+    profiled = []
+    phase = "initial"
+
+    def profile(runner, inputs, tactic, config, **kwargs):
+        profiled.append(tactic)
+        if tactic == 1:
+            return float("inf") if phase == "expand" else 0.5
+        return 1.0 if tactic == (0 if phase == "initial" else 2) else 2.0
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    with autotune():
+        assert tuner.choose_one("retry", [first], config, inputs) == (first, 0)
+        phase = "expand"
+        assert tuner.choose_one("retry", [first, second], config, inputs) == (first, 2)
+
+    # Inference still uses the earlier winner after a partial tune.
+    assert tuner.choose_one("retry", [first, second], config, inputs) == (first, 0)
+
+    phase = "recovered"
+    profiled.clear()
+    with autotune():
+        assert tuner.choose_one("retry", [first, second], config, inputs) == (second, 1)
+        assert profiled == [0, 2, 1]
+        profiled.clear()
+        assert tuner.choose_one("retry", [first, second], config, inputs) == (second, 1)
+        assert profiled == []
+
+
 @pytest.mark.parametrize("phase", ("forward", "precompile"))
 def test_choose_one_recovers_from_memory_error_during_preparation(monkeypatch, phase):
     class PreparationMemoryErrorRunner(DummyRunner):
@@ -509,6 +739,144 @@ def test_choose_one_recovers_from_memory_error_during_preparation(monkeypatch, p
     assert tactic == -1
     profile.assert_not_called()
     empty_cache.assert_called_once_with()
+
+
+@pytest.mark.parametrize("grouped", (False, True))
+@pytest.mark.parametrize("entry", ("choose_one", "rank_tactics", "nested"))
+def test_tuning_stops_after_a_tactic_loses_the_cuda_context(
+    monkeypatch, entry, grouped
+):
+    """A failed tactic after which the CUDA context is unusable stops tuning with
+    an error naming it, before another runner fails on the dead context. A
+    tuning-group member cannot rejoin the per-tactic reduces, so it stops too,
+    also when the ranking runs inside a runner's get_valid_tactics (MoE)."""
+    module = "flashinfer.autotuner.autotuner"
+    failure = RuntimeError("tactic failed")
+    lost = RuntimeError(
+        "CUDA error: an illegal memory access was encountered\n"
+        "CUDA kernel errors might be asynchronously reported"
+    )
+    profiled = []
+
+    class PoisoningRunner(DummyRunner):
+        pass
+
+    class RankingRunner(DummyRunner):
+        def get_valid_tactics(self, inputs, profile):
+            return tuner.rank_tactics(
+                "lost_context", [PoisoningRunner((0, 1))], TuningConfig(), inputs, k=2
+            )
+
+    def profile(self, runner, inputs, tactic, *args, **kwargs):
+        profiled.append((type(runner).__name__, tactic))
+        if isinstance(runner, PoisoningRunner):
+            raise failure
+        return 1.0
+
+    tuner = reset_autotuner()
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(f"{module}._sticky_cuda_error", lambda: lost)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    if grouped:
+        monkeypatch.setattr(f"{module}._tune_process_group", object())
+        monkeypatch.setattr(f"{module}._check_tuning_group_phase", lambda *a, **k: None)
+        monkeypatch.setattr(f"{module}._all_ranks_hit_cache", lambda hit, *a, **kw: hit)
+        monkeypatch.setattr(
+            f"{module}._sync_oom_across_tune_group", lambda oom, **k: oom
+        )
+    runners = [PoisoningRunner(valid_tactics=(0, 1)), DummyRunner(valid_tactics=(0,))]
+    inputs = [torch.empty((16, 32))]
+
+    with (
+        autotune(True),
+        pytest.raises(
+            RuntimeError,
+            match="PoisoningRunner tactic 0 failed while tuning lost_context",
+        ) as exc,
+    ):
+        if entry == "choose_one":
+            tuner.choose_one("lost_context", runners, TuningConfig(), inputs)
+        elif entry == "rank_tactics":
+            tuner.rank_tactics("lost_context", runners[:1], TuningConfig(), inputs, k=2)
+        else:
+            tuner.choose_one("moe", [RankingRunner()], TuningConfig(), inputs)
+    assert exc.value.__cause__ is failure
+    assert "(CUDA error: an illegal memory access was encountered)" in str(exc.value)
+    assert "asynchronously" not in str(exc.value)
+    assert profiled == [("PoisoningRunner", 0)]
+    if entry == "choose_one":
+        failed = tuner.stats.failed_tactics["lost_context::PoisoningRunner"]
+        assert failed == {0}
+
+
+def _lost_cuda_context_worker():
+    """Subprocess body of test_choose_one_stops_on_a_device_side_assert."""
+    prepared = []
+
+    class Runner(DummyRunner):
+        def __init__(self, name, failure=None):
+            super().__init__(valid_tactics=(0, 1))
+            self.name, self.failure = name, failure
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            x = inputs[0]
+            if do_preparation:
+                prepared.append(self.name)
+            elif tactic == 1 and self.failure == "error":
+                raise ValueError("unsupported tactic")
+            elif tactic == 1 and self.failure == "device_assert":
+                # An out-of-range index trips a device-side assert, a sticky error.
+                torch.index_select(x, 0, torch.full((1,), 1 << 20, device=x.device))
+            return x
+
+    tuner = reset_autotuner()
+    tuner.stream_delay_micro_secs = 0
+    inputs = [torch.zeros(64, device="cuda")]
+    result = {}
+    with autotune(True):
+        _, result["ordinary_tactic"] = tuner.choose_one(
+            "ordinary_failure", [Runner("skips", "error")], TuningConfig(), inputs
+        )
+        try:
+            tuner.choose_one(
+                "lost_context",
+                [Runner("poisons", "device_assert"), Runner("next")],
+                TuningConfig(),
+                inputs,
+            )
+        except RuntimeError as error:
+            result["error"] = str(error)
+    result["prepared"] = prepared
+    print(json.dumps(result), flush=True)
+    os._exit(0)  # the CUDA context is unusable, so skip its teardown
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_choose_one_stops_on_a_device_side_assert():
+    """A real sticky error (a device-side assert) stops tuning at the tactic that
+    raised it, while an ordinary tactic failure is still skipped. The assert
+    leaves the CUDA context unusable, so this runs in a subprocess."""
+    script = (
+        "from tests.autotuner.test_autotuner_core import _lost_cuda_context_worker; "
+        "_lost_cuda_context_worker()"
+    )
+    env = {**os.environ, "FLASHINFER_AUTOTUNER_LOAD_FROM_FILE": "0"}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=300,
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    worker = json.loads(result.stdout.splitlines()[-1])
+    assert worker["ordinary_tactic"] == 0, log
+    error = worker.get("error", "")
+    assert "Runner tactic 1 failed while tuning lost_context" in error, log
+    assert "CUDA context is unusable (CUDA error: device-side assert" in error, log
+    assert worker["prepared"] == ["skips", "poisons"], log
 
 
 @pytest.mark.parametrize("failure_phase", ("input_batches", "runner"))
@@ -638,13 +1006,18 @@ def test_rank_tactics_preparation_oom_error_and_input_lifetime(
             fail_preparation()
         return tensors
 
+    oom_reports = []
+
     def sync_oom(local_oom, **kwargs):
+        # Record only OOM flags so the mock does not retain the input tensors.
+        oom_reports.append(local_oom)
         if local_oom:
             gc.collect()
             assert synthetic_ref() is None
         return local_oom
 
     monkeypatch.setattr(AutoTuner, "_prepare_input_tensors", prepare_inputs)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         "flashinfer.autotuner.autotuner._tune_process_group",
         object() if distributed else None,
@@ -656,11 +1029,11 @@ def test_rank_tactics_preparation_oom_error_and_input_lifetime(
     # The sentinel group models OOM handling; real collectives are covered
     # by test_autotuner_distributed.py.
     monkeypatch.setattr(
-        "flashinfer.autotuner.autotuner._all_ranks_hit_cache", lambda hit, *args: hit
+        "flashinfer.autotuner.autotuner._all_ranks_hit_cache",
+        lambda hit, *args, **kwargs: hit,
     )
-    sync = MagicMock(side_effect=sync_oom)
     monkeypatch.setattr(
-        "flashinfer.autotuner.autotuner._sync_oom_across_tune_group", sync
+        "flashinfer.autotuner.autotuner._sync_oom_across_tune_group", sync_oom
     )
     profile = MagicMock()
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
@@ -678,7 +1051,7 @@ def test_rank_tactics_preparation_oom_error_and_input_lifetime(
         )
 
     if distributed:
-        assert any(call.args == (True,) for call in sync.call_args_list)
+        assert any(oom_reports)
     else:
         assert exc.value is local_errors[0]
     profile.assert_not_called()
@@ -1514,17 +1887,15 @@ def test_cold_l2_profile_uses_full_flush_buffer(monkeypatch):
         use_cold_l2_cache=True,
         cuda_graph_profile_replays=2,
     )
-    allocations = []
-    original_empty = torch.empty
+    flushes = []
+    original_make_l2_flush = autotuner_module.make_l2_flush
 
-    def tracked_empty(*args, **kwargs):
-        result = original_empty(*args, **kwargs)
-        if kwargs.get("dtype") == torch.int8:
-            allocations.append((result.numel(), result.device))
-        return result
+    def tracked_make_l2_flush(num_bytes, device):
+        flushes.append((num_bytes, device))
+        return original_make_l2_flush(num_bytes, device)
 
     monkeypatch.setattr(tuner, "_get_l2_cache_size_in_bytes", lambda device_id: 4096)
-    monkeypatch.setattr(torch, "empty", tracked_empty)
+    monkeypatch.setattr(autotuner_module, "make_l2_flush", tracked_make_l2_flush)
     monkeypatch.setattr(
         "flashinfer.autotuner.autotuner.delay_kernel", lambda delay_us: None
     )
@@ -1532,7 +1903,7 @@ def test_cold_l2_profile_uses_full_flush_buffer(monkeypatch):
     latency = tuner._profile_single_kernel(runner, inputs, 0, config)
 
     assert latency >= 0
-    assert allocations == [(8192, inputs[0].device)]
+    assert flushes == [(8192, inputs[0].device)]
 
 
 class _CudaAddRunner(DummyRunner):
@@ -1646,7 +2017,7 @@ def test_cold_chain_profiling_policy_labels():
     assert l2_policy(replace(chain, profile_arena_input_indices=())) == "cold"
     assert l2_policy(replace(chain, use_cold_l2_cache=False)) == "hot"
     assert l2_policy(gemm_base._BF16_GEMM_SM100_TUNING_CONFIG) == "cold-chain:8"
-    assert l2_policy(gemm_base._MM_MXFP8_CUTE_DSL_TUNING_CONFIG) == "cold"
+    assert l2_policy(gemm_base._MM_MXFP8_CUTE_DSL_TUNING_CONFIG) == "cold-chain:16"
 
 
 def test_tuning_overrides_keep_cold_chain():
@@ -1915,6 +2286,283 @@ def test_choose_one_with_custom_buckets_selects_best_tactic(monkeypatch):
         assert tactic == expected_tactic, (
             f"n={actual_n}: expected tactic {expected_tactic}, got {tactic}"
         )
+
+
+def test_custom_buckets_off_grid_lookup_requires_matching_context(monkeypatch):
+    """A winner tuned at an off-grid custom bucket is found only under the same
+    tuning_buckets/round_up; outside the context the op's own mapper is used."""
+    tuner = reset_autotuner()
+    runner = DummyRunner(valid_tactics=(0, 1))
+    op = "off_grid_lookup_test"
+    custom_buckets = (8, 16, 24)
+
+    config = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(8, 16, 32),
+                map_to_tuning_buckets=next_positive_power_of_2,
+            ),
+        ),
+    )
+
+    profiled: list[tuple[int, int]] = []
+
+    def fake_profile(self, runner_obj, prof_inputs, tactic, tuning_config=None, **kw):
+        m = prof_inputs[0].shape[0]
+        profiled.append((m, tactic))
+        if m == 24:
+            return {0: 5.0, 1: 1.0}[tactic]  # tactic 1 wins at 24
+        return {0: 1.0, 1: 5.0}[tactic]  # tactic 0 wins elsewhere
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+
+    inputs = [torch.empty((24, 16), dtype=torch.float32)]
+    with autotune(True, tuning_buckets=custom_buckets, round_up=True):
+        tuner.choose_one(op, [runner], config, inputs)
+
+    assert {m for m, _ in profiled} == {8, 16, 24}
+    stored = {
+        key.nearest_profile[0][0]
+        for key in tuner._winner_cache()
+        if key.custom_op == op
+    }
+    assert stored == {8, 16, 24}
+    num_profiled = len(profiled)
+
+    # Outside the context the op's own mapper sends 24 to 32: no entry.
+    _, tactic = tuner.choose_one(op, [runner], config, inputs)
+    assert tactic == -1
+
+    with autotune(False, tuning_buckets=custom_buckets, round_up=True):
+        _, tactic = tuner.choose_one(op, [runner], config, inputs)
+    assert tactic == 1
+
+    assert len(profiled) == num_profiled
+
+
+# ---------------------------------------------------------------------------
+# Tests for group-rejected cache winners
+# ---------------------------------------------------------------------------
+
+
+def _pow2_bucket_config():
+    return TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(128, 512),
+                map_to_tuning_buckets=next_positive_power_of_2,
+            ),
+        ),
+    )
+
+
+def test_group_rejection_retires_runner_hash_aliases(monkeypatch):
+    """Group rejection retires every runner_hash alias of the rejected file_key
+    in the active identity without touching other buckets or identities."""
+    from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"test": "alias"},
+    )
+
+    r_old, r_new = DummyRunner([0]), DummyRunner([0])
+    config = _pow2_bucket_config()
+    key_512_old = AutoTuner._get_cache_key("alias_op", r_old, ((512, 16),), config, ())
+    key_128_old = AutoTuner._get_cache_key("alias_op", r_old, ((128, 16),), config, ())
+    tuner._winner_cache()[key_512_old] = (0, None)
+    tuner._winner_cache()[key_128_old] = (0, None)
+    tuner._ranked_cache()[key_512_old] = (tuner._profiling_policy(config), (0,))
+    for bucket in (128, 512):
+        key = AutoTuner._get_cache_key("alias_op", r_new, ((bucket, 16),), config, ())
+        tuner._winner_cache()[key] = (0, None)
+
+    other_policy = MeasurementPolicy(execution_mode="cuda_graph")
+    with autotune_v2(
+        mode="replay", persistent_cache=False, measurement_policy=other_policy
+    ):
+        tuner._winner_cache()[key_512_old] = (0, None)
+
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", object())
+    monkeypatch.setattr(
+        autotuner_module,
+        "_check_tuning_group_phase",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_sync_oom_across_tune_group",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_all_ranks_hit_cache",
+        lambda local_hit, selection=None, *, phase="cache", **kwargs: (
+            local_hit and phase == "cache"
+        ),
+    )
+    with autotune(True):
+        assert tuner.choose_one(
+            "alias_op", [r_new], config, [torch.empty((512, 16))]
+        ) == (r_new, -1)
+
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", None)
+    assert key_512_old not in tuner._winner_cache()
+    assert key_512_old not in tuner._ranked_cache()
+    assert key_128_old in tuner._winner_cache()
+    assert tuner.search_cache(
+        "alias_op", [r_old], ((512, 16),), config, inputs=[torch.empty((512, 16))]
+    ) == (False, 0, -1, None)
+    with autotune_v2(
+        mode="replay", persistent_cache=False, measurement_policy=other_policy
+    ):
+        assert key_512_old in tuner._winner_cache()
+
+
+def test_managed_publish_keeps_legacy_exclusion(tmp_path, monkeypatch):
+    """Publishing to a managed store must keep loaded legacy entries excluded
+    for other runner instances during bare process-scope serving."""
+    from flashinfer.autotune_cache import autotune_v2
+
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"test": "legacy_excl"},
+    )
+
+    legacy_path = tmp_path / "legacy.json"
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    config = TuningConfig()
+    inputs = [torch.empty((8, 16))]
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: 1.0 if tac == 0 else 5.0,
+    )
+    with autotune(True):
+        assert (
+            tuner.choose_one("legacy_excl_op", [DummyRunner([0, 1])], config, inputs)[1]
+            == 0
+        )
+    tuner.save_configs(str(legacy_path))
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    tuner.load_configs(str(legacy_path))
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: 1.0 if tac == 1 else 5.0,
+    )
+    old_runner = DummyRunner([0, 1])
+    managed_config = TuningConfig(use_cold_l2_cache=True)
+    with autotune_v2(cache_root=tmp_path):
+        assert (
+            tuner.choose_one("legacy_excl_op", [old_runner], managed_config, inputs)[1]
+            == 1
+        )
+
+    fresh_runner = DummyRunner([0, 1])
+    assert hash(fresh_runner) != hash(old_runner)
+    assert tuner.choose_one(
+        "legacy_excl_op", [fresh_runner], managed_config, inputs
+    ) == (
+        fresh_runner,
+        1,
+    )
+
+
+def test_group_agreement_does_not_clear_other_bucket_rejection(monkeypatch):
+    """Agreement for the requested bucket cannot un-reject a losing runner in another bucket."""
+
+    class OtherRunner(DummyRunner):
+        pass
+
+    class UnseenRunner(DummyRunner):
+        pass
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        "flashinfer.autotuner.autotuner._collect_metadata",
+        lambda: {"test": "multibucket"},
+    )
+    runner_a, runner_b, runner_c = (
+        DummyRunner([0]),
+        OtherRunner([1]),
+        UnseenRunner([2]),
+    )
+    config = _pow2_bucket_config()
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: (
+            1.0 if isinstance(runner, OtherRunner) else 2.0
+        ),
+    )
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", object())
+    monkeypatch.setattr(
+        autotuner_module,
+        "_check_tuning_group_phase",
+        lambda *a, **k: None,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_sync_oom_across_tune_group",
+        lambda *a, **k: False,
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_all_ranks_hit_cache",
+        lambda local_hit, selection=None, *, phase="cache", **kwargs: (
+            local_hit and phase == "cache"
+        ),
+    )
+    with autotune(True):
+        assert tuner.choose_one(
+            "mb_retune", [runner_a, runner_b], config, [torch.empty((512, 16))]
+        ) == (runner_a, -1)
+
+    # Re-tune with inputs in bucket 128 while profiles cover both 128 and 512,
+    # and the group agrees at final_selection. runner_a wins 512 this time.
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inp, tac, cfg, **kw: (
+            1.0
+            if (isinstance(runner, OtherRunner) and inp[0].shape[0] <= 128)
+            or (type(runner) is DummyRunner and inp[0].shape[0] > 128)
+            else 2.0
+        ),
+    )
+    monkeypatch.setattr(
+        autotuner_module,
+        "_all_ranks_hit_cache",
+        lambda local_hit, selection=None, **kwargs: local_hit,
+    )
+    with autotune(True):
+        assert tuner.choose_one(
+            "mb_retune", [runner_a, runner_b], config, [torch.empty((128, 16))]
+        ) == (runner_b, 1)
+
+    monkeypatch.setattr(autotuner_module, "_tune_process_group", None)
+    assert tuner.choose_one(
+        "mb_retune", [runner_a, runner_b], config, [torch.empty((512, 16))]
+    ) == (runner_a, 0)
+    assert tuner.choose_one(
+        "mb_retune", [runner_b, runner_c], config, [torch.empty((512, 16))]
+    ) == (runner_b, -1)
 
 
 # ---------------------------------------------------------------------------
@@ -2285,6 +2933,24 @@ def test_skip_ops_prevents_profiling(monkeypatch):
     assert chosen_runner is runner
     assert tactic == -1
     assert len(profile_calls) == 0
+
+
+def test_sticky_cuda_error_does_not_synchronize_during_capture(monkeypatch):
+    """A device synchronize during capture invalidates the graph rather than
+    just failing, and the first one here is exception-suppressed, so the check
+    has to come before it. rank_tactics reaches this helper with no capture
+    pre-check of its own."""
+    from flashinfer.autotuner.autotuner import _sticky_cuda_error
+
+    synchronized = []
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda *a, **k: synchronized.append(True)
+    )
+
+    assert _sticky_cuda_error() is None
+    assert synchronized == []
 
 
 def test_active_capture_allows_warm_tuning_cache_hits(monkeypatch):

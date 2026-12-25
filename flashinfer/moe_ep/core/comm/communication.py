@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, Sequence
 
 if TYPE_CHECKING:
     import torch
@@ -140,6 +140,8 @@ class MoEEpDispatchResult:
     All tensors have ``ep_size * tokens_per_rank`` rows (see the module
     docstring for the row contract). They may be views into backend-owned
     buffers that stay valid until the matching :meth:`combine`.
+    ``extra_payloads`` holds the received rows of the dispatch's
+    ``extra_payloads``, in their order.
     """
 
     hidden_states: "torch.Tensor"
@@ -148,6 +150,7 @@ class MoEEpDispatchResult:
     tokens_per_rank: int
     hidden_states_scale: "torch.Tensor | None" = None
     eplb_gathered_stats: "torch.Tensor | None" = None
+    extra_payloads: "tuple[torch.Tensor, ...]" = ()
 
 
 class MoEEpCommunication(ABC):
@@ -165,6 +168,10 @@ class MoEEpCommunication(ABC):
     # Whether a dispatch/combine pair may be recorded into a CUDA graph (after
     # an eager warmup with the same shapes).
     supports_cuda_graph: ClassVar[bool] = True
+    # Whether combine reads only the expert-output rows whose received token
+    # has an expert on this rank, so the expert computation may leave the
+    # other rows unwritten.
+    combine_reads_only_local_expert_rows: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -218,6 +225,7 @@ class MoEEpCommunication(ABC):
         hidden_states_scale: "torch.Tensor | None" = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
         eplb_local_stats: "torch.Tensor | None" = None,
+        extra_payloads: "Sequence[torch.Tensor]" = (),
     ) -> MoEEpDispatchResult:
         """Send each token to the ranks that own its selected experts.
 
@@ -235,13 +243,19 @@ class MoEEpCommunication(ABC):
             ``hidden_states``, forwarded row-aligned with them.
         runtime_max_tokens_per_rank : int, optional
             Largest ``local_num_tokens`` over all ranks for this step, at most
-            ``MoEEpCommParams.max_tokens_per_rank``; it sets
+            ``MoEEpCommParams.max_tokens_per_rank`` and greater than zero; it sets
             ``tokens_per_rank`` of the result. Every rank must pass the same
             value. ``None`` uses ``MoEEpCommParams.max_tokens_per_rank``, which
             keeps shapes static (e.g. for CUDA graphs).
         eplb_local_stats : torch.Tensor, optional
             This rank's expert-load statistics, all-gathered alongside the
             dispatch by backends that support it.
+        extra_payloads : Sequence[torch.Tensor]
+            Further contiguous 2-D ``[local_num_tokens, cols]`` per-token
+            tensors of any dtype on the same device as ``hidden_states``,
+            forwarded row-aligned with ``hidden_states``, bytes unchanged.
+            Every rank passes the same number of them, with the same row
+            widths and dtypes, in a step.
         """
 
     @abstractmethod

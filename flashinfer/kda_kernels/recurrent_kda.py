@@ -22,7 +22,7 @@ S = S @ diag(g_exp) + beta * outer(v - S @ k, k)
 Output: o = S @ q
 
 Inputs:  q,k [B,T,H,K]  v,g [B,T,HV,K]  beta [B,T,HV]
-State:   [N,HV,V,K] bf16, updated in-place with optional separate initial source
+State:   [N,HV,V,K] bf16 or fp32, updated in-place with optional separate initial source
 Output:  o [B,T,HV,V]
 
 Supports GQA (H != HV), cu_seqlens for variable-length batches, and
@@ -62,7 +62,12 @@ from ..jit.flash_kda_decode import (
     get_flash_kda_decode_module,
 )
 from ..jit.cpp_ext import is_cuda_version_at_least
+from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from .packed_kda_decode_cute import launch_unpacked_kda_decode_cute
+from ..gdn_kernels.cute_dsl_cache_naming import (
+    make_kernel_name,
+    persist_cute_dsl_compile,
+)
 from ..utils import get_compute_capability
 
 FlashKDADecodeDeviceArch = Literal["sm100a", "sm103a"]
@@ -415,7 +420,7 @@ def recurrent_kda_decode_kernel(
     vec8_layout = cute.make_layout((8,), stride=(1,))
     src_layout = cute.make_layout((VALUES_PER_THREAD,), stride=(1,))
     h_reg = cute.make_rmem_tensor(h_layout, cutlass.Float32)
-    h_bf16 = cute.make_rmem_tensor(vec8_layout, cutlass.BFloat16)
+    h_bf16 = cute.make_rmem_tensor(vec8_layout, gH.element_type)
     q_src = cute.make_rmem_tensor(src_layout, cutlass.Float32)
     k_src = cute.make_rmem_tensor(src_layout, cutlass.Float32)
     gate_src = cute.make_rmem_tensor(src_layout, cutlass.Float32)
@@ -598,7 +603,7 @@ def recurrent_kda_decode_kernel(
             for j in cutlass.range_constexpr(TILE_ROWS // V_LANES):
                 v_idx = v_offset + v_lane + V_LANES * j
                 for i in cutlass.range_constexpr(8):
-                    h_bf16[i] = h_reg[j, i].to(cutlass.BFloat16)
+                    h_bf16[i] = h_reg[j, i].to(gH.element_type)
                 h_tile = cute.local_tile(h_out, (1, 8), (v_idx, k_lane))
                 cute.autovec_copy(h_bf16, h_tile)
 
@@ -625,6 +630,7 @@ def _grouped_kda_kernel(
     cu: cute.Tensor,
     ssm_idx: cute.Tensor,
     nat: cute.Tensor,
+    parents: cute.Tensor,
     state: cute.Tensor,
     src: cute.Tensor,
     src_idx: cute.Tensor,
@@ -642,6 +648,7 @@ def _grouped_kda_kernel(
     USE_L2: cutlass.Constexpr[int],
     USE_SRC: cutlass.Constexpr[int],
     VSPLIT: cutlass.Constexpr[int],
+    HAS_PARENTS: cutlass.Constexpr[int],
 ):
     tid, _, _ = cute.arch.thread_idx()
     hv, n, vz = cute.arch.block_idx()
@@ -701,7 +708,7 @@ def _grouped_kda_kernel(
         row0.iterator, cute.make_layout((8, G, KS), stride=(1, KS * 8, 8))
     )
     gv0 = grow0[None, None, part]
-    sb0 = cute.make_rmem_tensor((8, G), cutlass.BFloat16)
+    sb0 = cute.make_rmem_tensor((8, G), state.element_type)
     cute.autovec_copy(
         gv0, sb0, l1c_evict_priority=cute.nvgpu.common.CacheEvictionPriority.NO_ALLOCATE
     )
@@ -781,6 +788,24 @@ def _grouped_kda_kernel(
         slot = slots[t]
         in_row = t < seq_len
         active = in_row & (slot >= 0)
+        if cutlass.const_expr(HAS_PARENTS == 1 and t > 0):
+            if active:
+                par = parents[n, t]
+                if par < 0:
+                    par = cutlass.Int32(t - 1)
+                if par >= t:
+                    par = cutlass.Int32(t - 1)
+                if par != t - 1:
+                    pslot = ssm_idx[n, par]
+                    if pslot >= 0:
+                        row_p = state[pslot, hv, v_idx, None]
+                        grow_p = cute.make_tensor(
+                            row_p.iterator,
+                            cute.make_layout((8, G, KS), stride=(1, KS * 8, 8)),
+                        )
+                        sbp = cute.make_rmem_tensor((8, G), state.element_type)
+                        cute.autovec_copy(grow_p[None, None, part], sbp)
+                        s.store(sbp.load().to(cutlass.Float32))
         if active:
             pidx = token_base + t
             ve = ves[t]
@@ -832,14 +857,13 @@ def _grouped_kda_kernel(
             if part == 0:
                 out[pidx, hv, v_idx] = (rq * o).to(cutlass.BFloat16)
 
-            # bf16 checkpoint write
             row_w = state[slot, hv, v_idx, None]
             grow_w = cute.make_tensor(
                 row_w.iterator, cute.make_layout((8, G, KS), stride=(1, KS * 8, 8))
             )
             gw = grow_w[None, None, part]
-            sb1 = cute.make_rmem_tensor((8, G), cutlass.BFloat16)
-            sb1.store(s.load().to(cutlass.BFloat16))
+            sb1 = cute.make_rmem_tensor((8, G), state.element_type)
+            sb1.store(s.load().to(state.element_type))
             cute.autovec_copy(
                 sb1,
                 gw,
@@ -871,6 +895,7 @@ def _grouped_kda_host(
     cu: cute.Tensor,
     ssm_idx: cute.Tensor,
     nat: cute.Tensor,
+    parents: cute.Tensor,
     state: cute.Tensor,
     src: cute.Tensor,
     src_idx: cute.Tensor,
@@ -895,6 +920,7 @@ def _grouped_kda_host(
     USE_L2: cutlass.Constexpr[int],
     USE_SRC: cutlass.Constexpr[int],
     VSPLIT: cutlass.Constexpr[int],
+    HAS_PARENTS: cutlass.Constexpr[int],
 ):
     qt = q_total
     st0 = cute.assume(state_stride0, divby=8)
@@ -929,6 +955,9 @@ def _grouped_kda_host(
     sx1 = cute.make_tensor(
         src_idx.iterator, cute.make_layout((n_seq,), stride=(src_idx_stride,))
     )
+    vp2 = cute.make_tensor(
+        parents.iterator, cute.make_layout((n_seq, T), stride=(T, 1))
+    )
 
     kern = _grouped_kda_kernel(
         q3,
@@ -941,6 +970,7 @@ def _grouped_kda_host(
         cu,
         si2,
         nat,
+        vp2,
         st4,
         sr4,
         sx1,
@@ -958,6 +988,7 @@ def _grouped_kda_host(
         USE_L2,
         USE_SRC,
         VSPLIT,
+        HAS_PARENTS,
     )
     kern.launch(
         grid=(HV, n_seq, VSPLIT),
@@ -967,7 +998,10 @@ def _grouped_kda_host(
     )
 
 
-_grouped_compiled_cache: dict[tuple[int, ...], Callable[..., None]] = {}
+_CUTE_DSL_MODULE = "recurrent_kda"
+_SOURCE_FILES = (os.path.realpath(__file__),)
+
+_grouped_compiled_cache: dict[tuple, Callable[..., None]] = {}
 
 
 def _get_grouped_compiled(
@@ -982,6 +1016,7 @@ def _get_grouped_compiled(
     cu_seqlens,
     ssm_state_indices,
     num_accepted_tokens,
+    verify_parents,
     initial_state,
     initial_state_source,
     initial_state_indices,
@@ -989,7 +1024,7 @@ def _get_grouped_compiled(
 ):
     fn = _grouped_compiled_cache.get(key)
     if fn is None:
-        D, T, H, HV, gm, hdb, bl, ul2, us = key
+        D, T, H, HV, gm, hdb, bl, ul2, us, _state_dtype, hp = key
         KS = 4 if T == 1 else 2
         VSPLIT = 4
 
@@ -998,45 +1033,78 @@ def _get_grouped_compiled(
                 t, assumed_align=16, enable_tvm_ffi=True
             ).mark_layout_dynamic(leading_dim=ld)
 
-        fn = cute.compile(
-            _grouped_kda_host,
-            dyn(q, 3),
-            dyn(k, 3),
-            dyn(v, 3),
-            dyn(g, 3),
-            dyn(beta, 2),
-            dyn(A_log, 0),
-            dyn(dt_bias, 0),
-            dyn(cu_seqlens, 0),
-            dyn(ssm_state_indices, 1),
-            dyn(num_accepted_tokens, 0),
-            dyn(initial_state, 3),
-            dyn(initial_state_source, 3),
-            from_dlpack(
-                initial_state_indices, assumed_align=4, enable_tvm_ffi=True
-            ).mark_layout_dynamic(),
-            dyn(output, 3),
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1.0,
-            1.0,
-            make_fake_stream(),
-            D,
-            T,
-            KS,
-            H,
-            HV,
-            gm,
-            hdb,
-            bl,
-            ul2,
-            us,
-            VSPLIT,
-            options="--enable-tvm-ffi",
+        def compile_fn():
+            return cute.compile(
+                _grouped_kda_host,
+                dyn(q, 3),
+                dyn(k, 3),
+                dyn(v, 3),
+                dyn(g, 3),
+                dyn(beta, 2),
+                dyn(A_log, 0),
+                dyn(dt_bias, 0),
+                dyn(cu_seqlens, 0),
+                dyn(ssm_state_indices, 1),
+                dyn(num_accepted_tokens, 0),
+                dyn(verify_parents, 0),
+                dyn(initial_state, 3),
+                dyn(initial_state_source, 3),
+                from_dlpack(
+                    initial_state_indices, assumed_align=4, enable_tvm_ffi=True
+                ).mark_layout_dynamic(),
+                dyn(output, 3),
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1.0,
+                1.0,
+                make_fake_stream(),
+                D,
+                T,
+                KS,
+                H,
+                HV,
+                gm,
+                hdb,
+                bl,
+                ul2,
+                us,
+                VSPLIT,
+                hp,
+                options="--enable-tvm-ffi",
+            )
+
+        fn = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE,
+            make_kernel_name(
+                "grouped",
+                *key,
+                *(
+                    t.dtype
+                    for t in (
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        A_log,
+                        dt_bias,
+                        cu_seqlens,
+                        ssm_state_indices,
+                        num_accepted_tokens,
+                        verify_parents,
+                        initial_state,
+                        initial_state_source,
+                        initial_state_indices,
+                        output,
+                    )
+                ),
+            ),
+            compile_fn,
+            extra_key_files=_SOURCE_FILES,
         )
         _grouped_compiled_cache[key] = fn
     return fn
@@ -1130,7 +1198,7 @@ def recurrent_kda_launch(
 _dummy_cache = {}  # device -> dict of pre-allocated dummy tensors
 
 
-def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS):
+def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS, state_dtype=cute.BFloat16):
     """Build the shared symbolic runtime argument list for CuTe compilation."""
     B, H, HV, N, N0 = (
         cute.sym_int(),
@@ -1154,13 +1222,13 @@ def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS):
     # blocks. This supports block-based caches without constraining their prefix.
     HV_state = cute.sym_int()
     state_fake = cute.runtime.make_fake_tensor(
-        cute.BFloat16,
+        state_dtype,
         shape=(N, HV_state, V, K),
         stride=(cute.sym_int64(divisibility=16), V * K, K, 1),
         assumed_align=32,
     )
     source_fake = cute.runtime.make_fake_tensor(
-        cute.BFloat16,
+        state_dtype,
         shape=(N0, HV_state, V, K),
         stride=(cute.sym_int64(divisibility=16), V * K, K, 1),
         assumed_align=32,
@@ -1203,6 +1271,7 @@ def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS):
 
 
 @functools.cache
+@persist_cute_dsl_compile(_CUTE_DSL_MODULE, _SOURCE_FILES)
 def _get_compiled_kernel(
     HEAD_DIM,
     USE_QK_L2NORM,
@@ -1217,11 +1286,16 @@ def _get_compiled_kernel(
     DOT_REDUCTION_SCHEDULE,
     ZERO_PADDED_OUTPUT,
     HAS_NUM_ACCEPTED_TOKENS,
+    STATE_FP32=0,
 ):
     """Compile a register-tile specialization."""
     return cute.compile(
         recurrent_kda_launch,
-        *_make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS),
+        *_make_compile_inputs(
+            HEAD_DIM,
+            USE_CU_SEQLENS,
+            cute.Float32 if STATE_FP32 else cute.BFloat16,
+        ),
         HEAD_DIM,
         USE_QK_L2NORM,
         USE_GATE_IN_KERNEL,
@@ -1879,6 +1953,23 @@ def _run_flash_kda_decode(
     module.run(*common_args, int(beta_is_logit), _current_raw_stream(q.device))
 
 
+_VALIDATE_VERIFY_PARENTS = (
+    os.environ.get("FLASHINFER_VALIDATE_VERIFY_PARENTS", "0") == "1"
+)
+
+
+def _assert_verify_parents(parents: torch.Tensor) -> None:
+    """Device-side ``parent[i] < i`` check; FLASHINFER_VALIDATE_VERIFY_PARENTS=1 only."""
+    if not _VALIDATE_VERIFY_PARENTS:
+        return
+    steps = torch.arange(parents.shape[1], device=parents.device, dtype=parents.dtype)
+    lower = torch.where(steps == 0, -1, 0)
+    torch._assert_async(
+        ((parents >= lower) & (parents < steps.clamp_min(1))).all(),
+        "verify_parents[:, i] must be in [0, i) for i >= 1 (the root may be -1 or 0)",
+    )
+
+
 def run_recurrent_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1902,6 +1993,7 @@ def run_recurrent_kda(
     initial_state_indices: Optional[torch.Tensor] = None,
     beta_is_logit: bool = False,
     *,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cake", "auto"] = "cute-dsl",
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Recurrent KDA (Kimi Delta Attention) decode kernel.
@@ -1915,18 +2007,21 @@ def run_recurrent_kda(
 
     Args:
         q (torch.Tensor):
-            Current query of shape ``[B, 1, H, K]``, or ``[1, total_tokens, H, K]``
-            when using ``cu_seqlens``. Must be bfloat16.
+            Current query of shape ``[B, T, H, K]``, where ``T=1`` for standard
+            decode and ``T=1+S`` for speculative decode with ``num_spec_tokens=S``.
+            With ``cu_seqlens``, use packed shape ``[1, total_tokens, H, K]``;
+            k, v, g, beta, and output use the same packed leading dimensions.
+            Must be bfloat16.
         k (torch.Tensor):
-            Current key of shape ``[B, 1, H, K]``. Must be bfloat16.
+            Current key of shape ``[B, T, H, K]``. Must be bfloat16.
         v (torch.Tensor):
-            Current value of shape ``[B, 1, HV, V]``. Must be bfloat16.
+            Current value of shape ``[B, T, HV, V]``. Must be bfloat16.
             GQA is applied when ``HV != H``.
         g (torch.Tensor):
-            Per-K-dimension gate of shape ``[B, 1, HV, K]``. Must be bfloat16.
+            Per-K-dimension gate of shape ``[B, T, HV, K]``. Must be bfloat16.
             Log-space if pre-computed, raw input if ``use_gate_in_kernel=True``.
         beta (torch.Tensor):
-            Delta-rule learning rate of shape ``[B, 1, HV]``. Must be bfloat16.
+            Delta-rule learning rate of shape ``[B, T, HV]``. Must be bfloat16.
             Pre-sigmoided unless ``beta_is_logit=True``.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
@@ -1936,7 +2031,8 @@ def run_recurrent_kda(
         scale (Optional[float]):
             Scale factor for queries. If None, defaults to ``1 / sqrt(K)``.
         initial_state (Optional[torch.Tensor]):
-            Initial state of shape ``[N, HV, V, K]``. Must be bfloat16.
+            Initial state of shape ``[N, HV, V, K]``. bfloat16 or float32; the
+            state is read and written back in its own dtype.
             If None, zero-initialized. Updated in-place. For batched spec decode
             without ``cu_seqlens``, ``N`` is the packed checkpoint-slot count
             ``B * (1 + num_spec_tokens)`` when ``ssm_state_indices`` is omitted.
@@ -1994,6 +2090,20 @@ def run_recurrent_kda(
         beta_is_logit (bool):
             If True, apply sigmoid to ``beta`` inside the recurrent kernel.
             Default False preserves the pre-sigmoided input contract.
+        verify_parents (Optional[torch.Tensor]):
+            Int32 ``[N, 1+S]`` parent index of each draft token for
+            tree-structured drafts (spec mode only). Token ``i`` continues from
+            the state token ``verify_parents[n, i]`` left in its checkpoint
+            slot instead of from token ``i - 1``, so a fork reloads that slot.
+            Requires ``0 <= parent[i] < i`` for ``i >= 1`` (``-1`` is valid only
+            at index 0, it is not a second root); the root entry may be -1 or 0.
+            The slots of one row of ``ssm_state_indices`` must be distinct, since
+            a fork reloads a slot an earlier token wrote. Committing an accepted leaf needs no extra call: pass
+            ``num_accepted_tokens = leaf_index + 1`` on the next round. With
+            ``None`` the draft is a chain. Checked on device only when
+            ``FLASHINFER_VALIDATE_VERIFY_PARENTS=1``; with the check off, an
+            out-of-range parent or one whose slot is ``-1`` continues from
+            token ``i - 1``. Not supported with ``backend="cake"``.
         backend (Literal["cute-dsl", "cake", "auto"]):
             ``"cute-dsl"`` preserves the existing implementation.
             ``"cake"`` strictly selects one exported Cake specialization and
@@ -2020,7 +2130,7 @@ def run_recurrent_kda(
 
     Note:
         - Requires SM100 (Blackwell) architecture
-        - State is bfloat16 ``[N, HV, V, K]`` and updated in-place
+        - State is bfloat16 or float32 ``[N, HV, V, K]`` and updated in-place
         - HEAD_DIM (K=V) must be 64 or 128
         - When using ``cu_seqlens``, batch size ``B`` must be 1
         - Spec mode (``num_spec_tokens=S``): ``cu_seqlens`` must step by
@@ -2032,6 +2142,11 @@ def run_recurrent_kda(
         raise ValueError(
             f"backend must be 'cute-dsl', 'cake', or 'auto', got {backend!r}"
         )
+    if verify_parents is not None:
+        if backend == "cake":
+            raise ValueError("verify_parents is not supported by backend='cake'")
+        if num_spec_tokens is None:
+            raise ValueError("verify_parents requires num_spec_tokens (spec decode)")
 
     B, T, H, K = q.shape
     _, _, HV, V = v.shape
@@ -2043,11 +2158,13 @@ def run_recurrent_kda(
     for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
         if tensor.dtype != torch.bfloat16:
             raise TypeError(f"{name} must be bfloat16, got {tensor.dtype}")
-    if initial_state is not None and initial_state.dtype != torch.bfloat16:
+    if initial_state is not None and initial_state.dtype not in (
+        torch.bfloat16,
+        torch.float32,
+    ):
         raise TypeError(
-            "the CuTe DSL recurrent decode kernels require a bfloat16 state, got "
-            f"{initial_state.dtype}; float32 state pools are supported only by plain "
-            "multi-token prefill (more tokens than sequences)"
+            "the CuTe DSL recurrent decode kernels require a bfloat16 or float32 "
+            f"state, got {initial_state.dtype}"
         )
     if HV < H or HV % H != 0:
         raise ValueError(f"HV must be a positive multiple of H, got H={H}, HV={HV}")
@@ -2127,9 +2244,12 @@ def run_recurrent_kda(
                 "initial_state_indices must be 1D, "
                 f"got shape {list(initial_state_indices.shape)}"
             )
-        if initial_state_source.dtype != torch.bfloat16:
+        source_dtype = (
+            initial_state.dtype if initial_state is not None else torch.bfloat16
+        )
+        if initial_state_source.dtype != source_dtype:
             raise ValueError(
-                "initial_state_source must be bfloat16, "
+                f"initial_state_source must be {source_dtype}, "
                 f"got {initial_state_source.dtype}"
             )
         if initial_state_source.shape[1:] != (HV, V, K):
@@ -2234,6 +2354,21 @@ def run_recurrent_kda(
         grid_seqs = N
         sequence_heads = grid_seqs * HV
         use_one_warp = NUM_TOKENS == 1 and sequence_heads >= ONE_WARP_MIN_SEQUENCE_HEADS
+        if verify_parents is not None:
+            if not isinstance(verify_parents, torch.Tensor):
+                raise TypeError("verify_parents must be a torch.Tensor")
+            if verify_parents.dtype != torch.int32:
+                raise TypeError(
+                    f"verify_parents must be int32, got {verify_parents.dtype}"
+                )
+            if verify_parents.device != device:
+                raise ValueError("verify_parents must be on the query device")
+            if tuple(verify_parents.shape) != (N, NUM_TOKENS):
+                raise ValueError(
+                    f"verify_parents must have shape [{N}, {NUM_TOKENS}], "
+                    f"got {list(verify_parents.shape)}"
+                )
+            _assert_verify_parents(verify_parents)
         if initial_state_indices is not None and initial_state_indices.shape[0] < N:
             raise ValueError(
                 "initial_state_indices must contain one entry per sequence, "
@@ -2606,6 +2741,7 @@ def run_recurrent_kda(
             reduction_schedule,
             ZERO_PADDED_OUTPUT,
             HAS_NAT,
+            1 if state.dtype == torch.float32 else 0,
         )
         compiled(
             q,
@@ -2694,6 +2830,13 @@ def run_recurrent_kda(
             BETA_LOGIT,
             USE_QK_NORM,
             HAS_SOURCE,
+            state.dtype,
+            1 if verify_parents is not None else 0,
+        )
+        parents_grouped = (
+            verify_parents.contiguous().view(-1)
+            if verify_parents is not None
+            else dc["i32_1"]
         )
         compiled_grouped = _get_grouped_compiled(
             grouped_key,
@@ -2707,6 +2850,7 @@ def run_recurrent_kda(
             cu_grouped,
             state_indices_grouped,
             num_accepted_tokens_i32,
+            parents_grouped,
             state,
             source_grouped,
             source_indices_grouped,
@@ -2723,6 +2867,7 @@ def run_recurrent_kda(
             cu_grouped,
             state_indices_grouped,
             num_accepted_tokens_i32,
+            parents_grouped,
             state,
             source_grouped,
             source_indices_grouped,

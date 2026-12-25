@@ -12,6 +12,8 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.jit.cake_moe_finalize_comm import SMALL_TOKEN_MAX
+from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
 
 HIDDEN_SIZE = 7168
@@ -27,25 +29,40 @@ PROCESS_CLEANUP_TIMEOUT_S = 30.0
 # from TWO_SHOT_MIN_TOKENS[4] tokens and at world size 8 from TWO_SHOT_MIN_TOKENS[8]
 # tokens, in its deferred form from TWO_SHOT_DEFER_MIN_TOKENS tokens except at world
 # size 8 for top_k 4 without a shared expert and without the NVFP4 epilogue (output
-# profile 110). Other batches of up to SMALL_TOKEN_MAX tokens run the small-token
-# program, which still runs up to SMALL_TOKEN_EXTENDED_MAX tokens at world size 4, and
-# at world size 2 except for top_k 4 without a shared expert (while the device holds
-# that many small-token clusters). Above that, the two-shot program runs at world
-# size 8, the large-token program at world size 2 for top_k 4 above
-# LARGE_TOKEN_MIN_TOKENS tokens (LARGE_TOKEN_MIN_TOKENS_SHARED with a shared expert)
-# and the persistent program otherwise.
+# profile 110), and otherwise in its early form up to TWO_SHOT_EARLY_MAX_TOKENS
+# tokens. A rank with a shared expert runs the deferred form that also prefetches the
+# shared-expert row to L2 at world size 4, and at world size 8 for top_k 8 except in
+# float16 with output profile 110; below the deferred range, a rank with a shared expert
+# at top_k 4 runs the two-shot form (and, at world size 4, the two-shot early form) that
+# also prefetches the shared-expert row. Other batches of up to SMALL_TOKEN_MAX
+# tokens run the small-token program, which still runs up to SMALL_TOKEN_EXTENDED_MAX
+# tokens at world size 4, and at world size 2 except for top_k 4 without a shared
+# expert (while the device holds that many small-token clusters). Above that, the
+# two-shot program runs at world size 8, the large-token program at world size 2 for
+# top_k 4 above LARGE_TOKEN_MIN_TOKENS tokens (LARGE_TOKEN_MIN_TOKENS_SHARED with a
+# shared expert, then in its form that also prefetches the shared-expert row), the quad
+# program at world size 2 up to W2_QUAD_MAX_TOKENS tokens and the persistent program
+# otherwise.
 SMALL_TOKEN_EXTENDED_MAX = 71
 TWO_SHOT_MIN_TOKENS = {4: 72, 8: 56}
 TWO_SHOT_DEFER_MIN_TOKENS = {4: 1536, 8: 768}
+TWO_SHOT_EARLY_MAX_TOKENS = {4: 128, 8: 128}
 LARGE_TOKEN_MIN_TOKENS = 512
-LARGE_TOKEN_MIN_TOKENS_SHARED = 1280
+LARGE_TOKEN_MIN_TOKENS_SHARED = 895
+W2_QUAD_MAX_TOKENS = 142
 # SM count at which the small-token program holds SMALL_TOKEN_EXTENDED_MAX clusters (B200, B300).
 SMALL_TOKEN_EXTENDED_MIN_SMS = 148
 _PROGRAM_SUFFIX = {
     "small": "_small",
     "two_shot": "_ts",
     "two_shot_defer": "_tsd",
+    "two_shot_defer_shared": "_tsds",
+    "two_shot_early": "_tse",
+    "two_shot_shared": "_tss",
+    "two_shot_early_shared": "_tses",
     "large_token": "_lt",
+    "large_token_shared": "_lts",
+    "quad": "_quad",
     "persistent": "",
 }
 
@@ -155,13 +172,9 @@ def _reference(
         local = (local.float() + shared_expert_output.float()).to(local.dtype)
     reduced = _rank_order_sum(local, group)
     residual = (reduced.float() + residual_in.float()).to(local.dtype)
-    residual_f32 = residual.float()
-    norm = (
-        residual_f32
-        * torch.rsqrt(residual_f32.square().mean(dim=-1, keepdim=True) + eps)
-        * (norm_weight.float() + weight_bias)
-    ).to(local.dtype)
-    return residual, norm
+    return residual, rms_norm_reference(
+        residual, norm_weight, eps=eps, weight_bias=weight_bias
+    )
 
 
 def _token_counts(world_size: int) -> tuple[int, ...]:
@@ -180,6 +193,8 @@ def _token_counts(world_size: int) -> tuple[int, ...]:
             TWO_SHOT_MIN_TOKENS[world_size],
             TWO_SHOT_DEFER_MIN_TOKENS[world_size] - 1,
             TWO_SHOT_DEFER_MIN_TOKENS[world_size],
+            TWO_SHOT_EARLY_MAX_TOKENS[world_size],
+            TWO_SHOT_EARLY_MAX_TOKENS[world_size] + 1,
         }
     if world_size == 2:
         tokens |= {
@@ -187,6 +202,8 @@ def _token_counts(world_size: int) -> tuple[int, ...]:
             LARGE_TOKEN_MIN_TOKENS + 1,
             LARGE_TOKEN_MIN_TOKENS_SHARED,
             LARGE_TOKEN_MIN_TOKENS_SHARED + 1,
+            W2_QUAD_MAX_TOKENS,
+            W2_QUAD_MAX_TOKENS + 1,
         }
     return tuple(sorted(tokens))
 
@@ -205,10 +222,39 @@ def _cases(world_size: int) -> list[tuple[int, int, bool, str, float]]:
 
 
 def _expected_program(
-    world_size: int, tokens: int, top_k: int, use_shared: bool, output_profile: str
+    world_size: int,
+    tokens: int,
+    top_k: int,
+    use_shared: bool,
+    output_profile: str,
+    dtype_name: str,
 ) -> str:
+    # The deferred form of a rank with a shared expert is _tsds at world size 4, and at
+    # world size 8 for top_k 8 but in float16 o110.
+    deferred = (
+        "two_shot_defer_shared"
+        if use_shared
+        and (
+            world_size == 4
+            or (
+                world_size == 8
+                and top_k == 8
+                and (dtype_name == "bfloat16" or output_profile == "111")
+            )
+        )
+        else "two_shot_defer"
+    )
+    # Not deferred: a rank with a shared expert at top_k 4 runs the shared form.
+    now = (
+        "two_shot_early"
+        if world_size in TWO_SHOT_EARLY_MAX_TOKENS
+        and tokens <= TWO_SHOT_EARLY_MAX_TOKENS[world_size]
+        else "two_shot"
+    )
+    if use_shared and top_k == 4 and not (world_size == 8 and now == "two_shot_early"):
+        now += "_shared"
     two_shot = (
-        "two_shot_defer"
+        deferred
         if world_size in TWO_SHOT_DEFER_MIN_TOKENS
         and tokens >= TWO_SHOT_DEFER_MIN_TOKENS[world_size]
         and not (
@@ -217,7 +263,7 @@ def _expected_program(
             and not use_shared
             and output_profile == "110"
         )
-        else "two_shot"
+        else now
     )
     if world_size in TWO_SHOT_MIN_TOKENS and tokens >= TWO_SHOT_MIN_TOKENS[world_size]:
         return two_shot
@@ -233,7 +279,9 @@ def _expected_program(
         LARGE_TOKEN_MIN_TOKENS_SHARED if use_shared else LARGE_TOKEN_MIN_TOKENS
     )
     if world_size == 2 and top_k == 4 and tokens > large_token_min:
-        return "large_token"
+        return "large_token_shared" if use_shared else "large_token"
+    if world_size == 2 and tokens <= W2_QUAD_MAX_TOKENS:
+        return "quad"
     return "persistent"
 
 
@@ -246,7 +294,9 @@ def _expected_kernel(
     output_profile: str,
 ) -> str:
     dtype_name = "float16" if dtype == torch.float16 else "bfloat16"
-    program = _expected_program(world_size, tokens, top_k, use_shared, output_profile)
+    program = _expected_program(
+        world_size, tokens, top_k, use_shared, output_profile, dtype_name
+    )
     return (
         f"kernel_cake_trtllm_moe_finalize_{dtype_name}_ws{world_size}"
         f"_o{output_profile}{_PROGRAM_SUFFIX[program]}"
@@ -344,11 +394,26 @@ def _run_backend(
 def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) -> None:
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
+    # CUDA activity may be unavailable in a worker even though kernels run.
+    # Probe it independently so a missing Cake launch still fails when tracing works.
+    can_trace_kernels = False
+    if torch.profiler.ProfilerActivity.CUDA in torch.profiler.supported_activities():
+        probe = torch.zeros(1, device=device)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profiler:
+            probe.add_(1)
+            torch.cuda.synchronize()
+        can_trace_kernels = any(
+            event.device_type == torch.autograd.DeviceType.CUDA
+            for event in profiler.events()
+        )
     dist.init_process_group(
         backend="nccl",
         init_method=init_method,
         rank=rank,
         world_size=world_size,
+        device_id=device,
     )
     group = dist.group.WORLD
     cases = _cases(world_size)
@@ -436,7 +501,8 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                     world_size, tokens, top_k, use_shared, dtype, output_profile
                 )
                 if (
-                    not launch_with_pdl
+                    can_trace_kernels
+                    and not launch_with_pdl
                     and weight_bias == 0.0
                     and (
                         small_token_extended
@@ -484,9 +550,17 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                             f"{backend} residual {label}: {text}"
                         ),
                     )
+                    # BF16 baseline rounds partial sums differently; use its own residual.
+                    norm_expected = (
+                        rms_norm_reference(
+                            result[0], norm_weight, eps=1e-5, weight_bias=weight_bias
+                        )
+                        if backend == "trtllm" and dtype == torch.bfloat16
+                        else norm_ref
+                    )
                     torch.testing.assert_close(
                         result[1].float(),
-                        norm_ref.float(),
+                        norm_expected.float(),
                         atol=ATOL,
                         rtol=RTOL,
                         msg=lambda text, backend=backend, label=label: (
@@ -520,7 +594,7 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
         dist.destroy_process_group(group=group)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cake_moe_finalize_allreduce(
     world_size: int, dtype: torch.dtype, tmp_path: Path

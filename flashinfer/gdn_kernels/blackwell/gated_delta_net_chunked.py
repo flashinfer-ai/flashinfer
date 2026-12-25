@@ -205,8 +205,6 @@ class GatedDeltaNetChunkedKernel:
         mma_tiler_qs: Tuple[int, int, int],
         mma_tiler_qkv: Tuple[int, int, int],
         mma_tiler_kv: Tuple[int, int, int],
-        max_active_clusters: int,
-        num_sm: int,
         is_GQA: bool,
         use_initial_state: bool,
         inverse_dtype: Type[cutlass.Numeric] = cutlass.Float16,
@@ -238,8 +236,6 @@ class GatedDeltaNetChunkedKernel:
         self.mma_tiler_qs = mma_tiler_qs
         self.mma_tiler_qkv = mma_tiler_qkv
         self.mma_tiler_kv = mma_tiler_kv
-        self.max_active_clusters = max_active_clusters
-        self.num_sm = num_sm
         self.is_GQA = is_GQA
         self.inverse_dtype = inverse_dtype
         self.use_initial_state = use_initial_state
@@ -330,6 +326,12 @@ class GatedDeltaNetChunkedKernel:
         self.inverse_barrier = pipeline.NamedBarrier(
             barrier_id=2,
             num_threads=self.threads_per_warp * len(self.compute_group_0_warp_ids),
+        )
+        # All CG1 warps must have drained their tcgen05.ld before warp 4
+        # deallocates TMEM.
+        self.tmem_dealloc_barrier = pipeline.NamedBarrier(
+            barrier_id=3,
+            num_threads=self.threads_per_warp * len(self.compute_group_1_warp_ids),
         )
         self.init_state_store_barrier = pipeline.NamedBarrier(
             barrier_id=4,
@@ -461,6 +463,7 @@ class GatedDeltaNetChunkedKernel:
         prefix_lens: Optional[cute.Tensor],
         checkpoint_every_n_tokens: cutlass.Int32,
         scale: cutlass.Float32,
+        max_active_clusters: cutlass.Int32,
         tensormap_workspace: cute.Tensor,
         stream: cuda.CUstream,
     ):
@@ -882,7 +885,7 @@ class GatedDeltaNetChunkedKernel:
             is_persistent=self.is_persistent,
         )
         grid_shape = GDNTileScheduler.get_grid_shape(
-            scheduler_params, self.max_active_clusters
+            scheduler_params, max_active_clusters
         )
 
         self.kernel(
@@ -1517,6 +1520,10 @@ class GatedDeltaNetChunkedKernel:
                 scheduler.advance_to_next_work()
                 work = scheduler.get_current_work()
 
+            # Drain this warp's TMEM loads, then wait for all CG1 warps before
+            # warp 4 deallocates the TMEM they were reading from.
+            cute.arch.fence_view_async_tmem_load()
+            self.tmem_dealloc_barrier.arrive_and_wait()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
 

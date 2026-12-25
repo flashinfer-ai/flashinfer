@@ -19,8 +19,9 @@
 // flashinfer.moe_ep.NVLinkOneSidedAlltoAll. Collective steps (workspace
 // barriers and the CFT logical-endpoint exchange) are driven from Python over
 // the EP group's communicator; these ops only touch local state. Dispatch and
-// combine run one of three transports: the fence kernels, CFT counted writes
-// or, for small steps, the Lamport kernels (flashinfer/comm/moe_alltoall_lamport.cuh).
+// combine run the fence kernels or the sentinel kernels
+// (flashinfer/comm/moe_alltoall_sentinel.cuh). The moe_a2a_cft_* ops bind CFT
+// logical endpoints to the workspace.
 
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/tuple.h>
@@ -33,7 +34,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "flashinfer/comm/moe_alltoall_lamport.cuh"
+#include "flashinfer/comm/moe_alltoall_sentinel.cuh"
 #include "tensorrt_llm/common/tllmDataType.h"
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllCftManager.h"
 #include "tensorrt_llm/kernels/moe/communication/moeAlltoAllKernels.h"
@@ -51,7 +52,7 @@ namespace {
 
 namespace tl = tensorrt_llm::kernels::moe_comm;
 namespace meta = tensorrt_llm::torch_ext::moe_comm;
-namespace lamport = flashinfer::moe_alltoall_lamport;
+namespace sentinel = flashinfer::moe_alltoall_sentinel;
 
 constexpr size_t kCachelineAlignment = 128;
 constexpr int64_t kMaxTimeoutSec = 24 * 60 * 60;
@@ -120,13 +121,74 @@ void resolveRankMask(bool enableRankMask, Optional<TensorView> const& activeRank
   }
 }
 
-// All offsets and capacities are per rank. Payload capacities are padded so
-// the following phase's control buffers remain aligned.
-meta::MoeA2AWorkspaceLayout calculateWorkspaceLayout(int64_t epSize, int64_t maxNumTokens,
-                                                     int64_t topK, int64_t dispatchBytes,
-                                                     int64_t combineInputBytes,
-                                                     int64_t combineRecvBytes,
-                                                     int64_t eplbStatsNumExperts, bool canUseCft) {
+// ============================================================================
+// Workspace layout
+// ============================================================================
+
+// Bytes of one row of a sentinel payload format: the payload (landing and receive rows), its
+// scales as received, and its scales on the wire (MXFP8 scale bytes travel as 16-bit lanes).
+struct SentinelRowBytes {
+  int64_t payload;
+  int64_t scale;
+  int64_t wireScale;
+};
+
+SentinelRowBytes sentinelRowBytes(int64_t payloadFormat, int64_t hiddenSize) {
+  // Row bytes are kernel ints: hidden sizes beyond this bound are rejected, not wrapped.
+  TVM_FFI_ICHECK(hiddenSize > 0 && hiddenSize <= (1 << 24))
+      << "Invalid sentinel hidden size " << hiddenSize;
+  switch (payloadFormat) {
+    case sentinel::kBf16:
+      TVM_FFI_ICHECK(hiddenSize % 8 == 0)
+          << "Sentinel BF16 rows need hidden_size % 8 == 0, got " << hiddenSize;
+      return {2 * hiddenSize, 0, 0};
+    case sentinel::kMxfp8:
+      TVM_FFI_ICHECK(hiddenSize % 256 == 0)
+          << "Sentinel MXFP8 rows need hidden_size % 256 == 0, got " << hiddenSize;
+      return {hiddenSize, hiddenSize / 32, hiddenSize / 16};
+    case sentinel::kFp8Block128:
+      TVM_FFI_ICHECK(hiddenSize % 512 == 0)
+          << "Sentinel FP8 block-128 rows need hidden_size % 512 == 0, got " << hiddenSize;
+      return {hiddenSize, hiddenSize / 32, hiddenSize / 32};
+    case sentinel::kNvfp4:
+      TVM_FFI_ICHECK(hiddenSize % 256 == 0)
+          << "Sentinel NVFP4 rows need hidden_size % 256 == 0, got " << hiddenSize;
+      return {hiddenSize / 2, hiddenSize / 16, hiddenSize / 16};
+    default:
+      TVM_FFI_LOG_AND_THROW(ValueError) << "Unknown sentinel payload format " << payloadFormat;
+  }
+  return {};
+}
+
+// Dispatch blocks per token slot: one per kNumThreads 16-byte vectors of the wire row.
+int64_t sentinelDispatchBlocksPerToken(SentinelRowBytes const& row) {
+  int64_t const vectors = (row.payload + row.wireScale) / 16;
+  return (vectors + sentinel::kNumThreads - 1) / sentinel::kNumThreads;
+}
+
+// Sentinel workspace bytes per (source rank, token) row, alignment padding aside: what the
+// sentinel token capacity multiplies. Landing rows of the payload, the wire scales, the weights
+// and two expert-id sets, a combine landing row, and the payload, scale, expert-id and weight
+// receive rows.
+int64_t sentinelBytesPerRow(int64_t topK, SentinelRowBytes const& row, int64_t hiddenSize) {
+  int64_t const topkRowBytes = 16 * sentinel::topk_row_vectors(topK);
+  int64_t const landing = row.payload + row.wireScale + 3 * topkRowBytes;
+  int64_t const recv = row.payload + row.scale + 2 * topK * static_cast<int64_t>(sizeof(int32_t));
+  return landing + 2 * hiddenSize + recv;
+}
+
+// The sentinel round state: int32 words (RoundStateWord) on their own cache line, then the uint64
+// receive-source mask of every token slot.
+constexpr int64_t kSentinelSourceMaskOffset = kCachelineAlignment;
+
+// The layout of one rank's workspace slice. Fence regions come first, in the order of the
+// metainfo indices; the sentinel regions follow when sentinelMaxNumTokens > 0, each on a
+// kWorkspaceAlignment boundary. Payload capacities are padded so the following regions stay
+// aligned.
+meta::MoeA2AWorkspaceLayout calculateWorkspaceLayout(
+    int64_t epSize, int64_t maxNumTokens, int64_t topK, int64_t dispatchBytes,
+    int64_t combineInputBytes, int64_t eplbStatsNumExperts, int64_t sentinelMaxNumTokens,
+    int64_t sentinelPayloadFormat, int64_t sentinelHiddenSize) {
   using namespace meta;
   TVM_FFI_ICHECK(epSize > 0 && epSize <= tl::kMaxRanks) << "Invalid EP size: " << epSize;
   TVM_FFI_ICHECK(maxNumTokens > 0 && maxNumTokens <= std::numeric_limits<int32_t>::max())
@@ -135,18 +197,16 @@ meta::MoeA2AWorkspaceLayout calculateWorkspaceLayout(int64_t epSize, int64_t max
   TVM_FFI_ICHECK(eplbStatsNumExperts >= 0 &&
                  eplbStatsNumExperts <= std::numeric_limits<int32_t>::max())
       << "Invalid EPLB expert capacity: " << eplbStatsNumExperts;
-  TVM_FFI_ICHECK(canUseCft || combineRecvBytes == 0)
-      << "A combine receive payload requires CFT support";
+  TVM_FFI_ICHECK(dispatchBytes > 0 && combineInputBytes > 0)
+      << "Dispatch and combine input payload capacities must be positive";
+  TVM_FFI_ICHECK(sentinelMaxNumTokens >= 0 && sentinelMaxNumTokens <= maxNumTokens)
+      << "Sentinel token capacity must be in [0, max_num_tokens], got " << sentinelMaxNumTokens;
 
-  auto alignedBytes = [](int64_t bytes) {
+  auto aligned = [](int64_t bytes) {
     TVM_FFI_ICHECK(bytes >= 0 && bytes <= std::numeric_limits<int64_t>::max() - kWorkspaceAlignment)
-        << "Invalid workspace payload capacity: " << bytes;
+        << "Invalid workspace region capacity: " << bytes;
     return static_cast<int64_t>(alignOffset(bytes, kWorkspaceAlignment));
   };
-  dispatchBytes = alignedBytes(dispatchBytes);
-  combineInputBytes = alignedBytes(combineInputBytes);
-  combineRecvBytes = alignedBytes(combineRecvBytes);
-
   MoeA2AWorkspaceLayout layout{};
   int64_t offset = 0;
   auto reserve = [&](MoeA2AMetaInfoIndex index, int64_t bytes,
@@ -160,291 +220,162 @@ meta::MoeA2AWorkspaceLayout calculateWorkspaceLayout(int64_t epSize, int64_t max
     offset += bytes;
   };
   int64_t const rankCountsBytes = epSize * sizeof(int32_t);
-  int64_t const combineSlots = epSize * maxNumTokens;
 
+  // Fence protocol. Dispatch writes the counters and routes; combine reuses the completed routes
+  // and pulls from the peers' combine input.
   reserve(FLAG_VAL_OFFSET_INDEX, sizeof(uint32_t));
-
-  // Dispatch writes these counters and routes; combine reuses the completed routes.
   reserve(LOCAL_TOKEN_COUNTER_OFFSET_INDEX, sizeof(int32_t));
   reserve(SEND_COUNTERS_OFFSET_INDEX, rankCountsBytes);
   reserve(RECV_COUNTERS_OFFSET_INDEX, 2 * rankCountsBytes);
   reserve(DISPATCH_COMPLETION_FLAGS_OFFSET_INDEX, rankCountsBytes, kCachelineAlignment);
-  if (canUseCft) {
-    reserve(DISPATCH_COUNTED_WRITE_COUNTERS_OFFSET_INDEX, epSize * tl::kCftCounterStride,
-            tl::kCftCounterStride);
-    reserve(DISPATCH_COUNTER_BASELINE_OFFSET_INDEX, epSize * sizeof(uint64_t), kCachelineAlignment);
-  }
   reserve(TOPK_TARGET_RANKS_OFFSET_INDEX, maxNumTokens * topK * sizeof(int32_t),
           kCachelineAlignment);
   reserve(TOPK_TARGET_INDICES_OFFSET_INDEX, maxNumTokens * topK * sizeof(int32_t),
           kCachelineAlignment);
   reserve(EPLB_GATHERED_STATS_OFFSET_INDEX, epSize * eplbStatsNumExperts * sizeof(int32_t),
           kCachelineAlignment);
-  reserve(DISPATCH_PAYLOAD_OFFSET_INDEX, dispatchBytes, kWorkspaceAlignment);
-  layout[DISPATCH_PAYLOAD_SIZE_INDEX] = dispatchBytes;
-
-  // Fence pulls from combine input; CFT pushes into the separate receive inbox.
+  layout[DISPATCH_PAYLOAD_SIZE_INDEX] = aligned(dispatchBytes);
+  reserve(DISPATCH_PAYLOAD_OFFSET_INDEX, layout[DISPATCH_PAYLOAD_SIZE_INDEX], kWorkspaceAlignment);
   reserve(COMBINE_COMPLETION_FLAGS_OFFSET_INDEX, rankCountsBytes, kCachelineAlignment);
-  if (canUseCft) {
-    reserve(COMBINE_COUNTED_WRITE_COUNTERS_OFFSET_INDEX, combineSlots * tl::kCftCounterStride,
-            tl::kCftCounterStride);
-    reserve(COMBINE_COUNTER_BASELINE_OFFSET_INDEX, combineSlots * sizeof(uint64_t),
+  layout[COMBINE_INPUT_SIZE_INDEX] = aligned(combineInputBytes);
+  reserve(COMBINE_INPUT_OFFSET_INDEX, layout[COMBINE_INPUT_SIZE_INDEX], kWorkspaceAlignment);
+
+  // Sentinel protocol: every row group holds sentinelMaxNumTokens * epSize rows (source rank,
+  // token). The landing row groups follow one another from the payload rows to the combine rows;
+  // initSentinelRegions fills the ranges between their offsets.
+  if (sentinelMaxNumTokens > 0) {
+    TVM_FFI_ICHECK(epSize <= sentinel::kMaxRanks)
+        << "The sentinel protocol supports at most " << sentinel::kMaxRanks << " EP ranks";
+    TVM_FFI_ICHECK(topK <= sentinel::kMaxTopK)
+        << "The sentinel protocol supports top_k <= " << sentinel::kMaxTopK;
+    auto const row = sentinelRowBytes(sentinelPayloadFormat, sentinelHiddenSize);
+    int64_t const rows = epSize * sentinelMaxNumTokens;
+    int64_t const topkRowBytes = 16 * sentinel::topk_row_vectors(topK);
+    reserve(SENTINEL_STATE_OFFSET_INDEX,
+            kSentinelSourceMaskOffset + sentinelMaxNumTokens * sizeof(uint64_t),
+            kWorkspaceAlignment);
+    reserve(SENTINEL_PAYLOAD_ROWS_OFFSET_INDEX, aligned(rows * row.payload), kWorkspaceAlignment);
+    reserve(SENTINEL_SCALE_ROWS_OFFSET_INDEX, aligned(rows * row.wireScale), kWorkspaceAlignment);
+    reserve(SENTINEL_WEIGHT_ROWS_OFFSET_INDEX, aligned(rows * topkRowBytes), kWorkspaceAlignment);
+    layout[SENTINEL_ID_ROW_SET_SIZE_INDEX] = aligned(rows * topkRowBytes);
+    reserve(SENTINEL_ID_ROWS_OFFSET_INDEX, 2 * layout[SENTINEL_ID_ROW_SET_SIZE_INDEX],
+            kWorkspaceAlignment);
+    reserve(SENTINEL_COMBINE_ROWS_OFFSET_INDEX, aligned(rows * 2 * sentinelHiddenSize),
+            kWorkspaceAlignment);
+    reserve(SENTINEL_RECV_PAYLOAD_OFFSET_INDEX, rows * row.payload, kWorkspaceAlignment);
+    reserve(SENTINEL_RECV_SCALE_OFFSET_INDEX, rows * row.scale, kCachelineAlignment);
+    reserve(SENTINEL_RECV_IDS_OFFSET_INDEX, rows * topK * sizeof(int32_t), kCachelineAlignment);
+    reserve(SENTINEL_RECV_WEIGHTS_OFFSET_INDEX, rows * topK * sizeof(uint32_t),
             kCachelineAlignment);
-  }
-  reserve(COMBINE_INPUT_OFFSET_INDEX, combineInputBytes, kWorkspaceAlignment);
-  layout[COMBINE_INPUT_SIZE_INDEX] = combineInputBytes;
-  if (canUseCft) {
-    reserve(COMBINE_RECV_OFFSET_INDEX, combineRecvBytes, kWorkspaceAlignment);
-    layout[COMBINE_RECV_SIZE_INDEX] = combineRecvBytes;
+    layout[SENTINEL_MAX_NUM_TOKENS_INDEX] = sentinelMaxNumTokens;
+    layout[SENTINEL_PAYLOAD_FORMAT_INDEX] = sentinelPayloadFormat;
+    layout[SENTINEL_HIDDEN_SIZE_INDEX] = sentinelHiddenSize;
   }
 
+  layout[EP_SIZE_INDEX] = epSize;
   layout[MAX_NUM_TOKENS_INDEX] = maxNumTokens;
   layout[TOP_K_INDEX] = topK;
-  layout[EP_SIZE_INDEX] = epSize;
   layout[EPLB_STATS_NUM_EXPERTS_INDEX] = eplbStatsNumExperts;
-  layout[CFT_ENABLED_INDEX] = canUseCft;
-  layout[WORKSPACE_SIZE_INDEX] = offset;
+  layout[WORKSPACE_SIZE_INDEX] = static_cast<int64_t>(alignOffset(offset, kWorkspaceAlignment));
   return layout;
 }
 
-// Write the workspace layout into metainfo, a CPU int64 tensor of NUM_METAINFO_FIELDS.
+// The layout `layout`'s configuration fields give: a metainfo tensor is valid only if it equals it.
+meta::MoeA2AWorkspaceLayout recalculateWorkspaceLayout(meta::MoeA2AWorkspaceLayout const& layout) {
+  using namespace meta;
+  return calculateWorkspaceLayout(
+      layout[EP_SIZE_INDEX], layout[MAX_NUM_TOKENS_INDEX], layout[TOP_K_INDEX],
+      layout[DISPATCH_PAYLOAD_SIZE_INDEX], layout[COMBINE_INPUT_SIZE_INDEX],
+      layout[EPLB_STATS_NUM_EXPERTS_INDEX], layout[SENTINEL_MAX_NUM_TOKENS_INDEX],
+      layout[SENTINEL_PAYLOAD_FORMAT_INDEX], layout[SENTINEL_HIDDEN_SIZE_INDEX]);
+}
+
+// Write the workspace layout into metainfo, a CPU int64 tensor of NUM_METAINFO_FIELDS: sentinel
+// regions for steps of at most sentinelMaxNumTokens tokens per rank (none when 0) in
+// sentinelPayloadFormat (moe_alltoall_sentinel::PayloadFormat) at sentinelHiddenSize.
 void moeA2AGetWorkspaceLayoutOp(int64_t epSize, int64_t maxNumTokens, int64_t topK,
                                 int64_t dispatchBytes, int64_t combineInputBytes,
-                                int64_t combineRecvBytes, int64_t eplbStatsNumExperts,
-                                bool canUseCft, TensorView metainfo) {
+                                int64_t eplbStatsNumExperts, int64_t sentinelMaxNumTokens,
+                                int64_t sentinelPayloadFormat, int64_t sentinelHiddenSize,
+                                TensorView metainfo) {
   CHECK_CPU(metainfo);
   CHECK_CONTIGUOUS(metainfo);
   CHECK_INPUT_TYPE(metainfo, dl_int64);
   TVM_FFI_ICHECK(metainfo.ndim() == 1 && metainfo.size(0) == meta::NUM_METAINFO_FIELDS)
       << "metainfo must have NUM_METAINFO_FIELDS elements";
-  auto const layout =
-      calculateWorkspaceLayout(epSize, maxNumTokens, topK, dispatchBytes, combineInputBytes,
-                               combineRecvBytes, eplbStatsNumExperts, canUseCft);
+  auto const layout = calculateWorkspaceLayout(
+      epSize, maxNumTokens, topK, dispatchBytes, combineInputBytes, eplbStatsNumExperts,
+      sentinelMaxNumTokens, sentinelPayloadFormat, sentinelHiddenSize);
   std::copy(layout.begin(), layout.end(), static_cast<int64_t*>(metainfo.data_ptr()));
 }
 
-// ============================================================================
-// Lamport transport: workspace regions
-// ============================================================================
-
-// Bytes of one row of a Lamport payload format: the payload (landing and receive rows), its
-// scales as received, and its scales on the wire (MXFP8 scale bytes travel as 16-bit lanes).
-struct LamportRowBytes {
-  int64_t payload;
-  int64_t scale;
-  int64_t wireScale;
-};
-
-LamportRowBytes lamportRowBytes(int64_t payloadFormat, int64_t hiddenSize) {
-  // Row bytes are kernel ints: hidden sizes beyond this bound are rejected, not wrapped.
-  TVM_FFI_ICHECK(hiddenSize > 0 && hiddenSize <= (1 << 24))
-      << "Invalid Lamport hidden size " << hiddenSize;
-  switch (payloadFormat) {
-    case lamport::kBf16:
-      TVM_FFI_ICHECK(hiddenSize % 8 == 0)
-          << "Lamport BF16 rows need hidden_size % 8 == 0, got " << hiddenSize;
-      return {2 * hiddenSize, 0, 0};
-    case lamport::kMxfp8:
-      TVM_FFI_ICHECK(hiddenSize % 256 == 0)
-          << "Lamport MXFP8 rows need hidden_size % 256 == 0, got " << hiddenSize;
-      return {hiddenSize, hiddenSize / 32, hiddenSize / 16};
-    case lamport::kFp8Block128:
-      TVM_FFI_ICHECK(hiddenSize % 512 == 0)
-          << "Lamport FP8 block-128 rows need hidden_size % 512 == 0, got " << hiddenSize;
-      return {hiddenSize, hiddenSize / 32, hiddenSize / 32};
-    case lamport::kNvfp4:
-      TVM_FFI_ICHECK(hiddenSize % 256 == 0)
-          << "Lamport NVFP4 rows need hidden_size % 256 == 0, got " << hiddenSize;
-      return {hiddenSize / 2, hiddenSize / 16, hiddenSize / 16};
-    default:
-      TVM_FFI_LOG_AND_THROW(ValueError) << "Unknown Lamport payload format " << payloadFormat;
-  }
-  return {};
-}
-
-// Dispatch blocks per token slot: one per kNumThreads 16-byte vectors of the wire row.
-int64_t lamportDispatchBlocksPerToken(LamportRowBytes const& row) {
-  int64_t const vectors = (row.payload + row.wireScale) / 16;
-  return (vectors + lamport::kNumThreads - 1) / lamport::kNumThreads;
-}
-
-// Round state at LAMPORT_STATE_OFFSET_INDEX: int32 words (RoundStateWord) on their own cache line,
-// then the uint64 receive-source mask of every token slot.
-constexpr int64_t kLamportSourceMaskOffset = kCachelineAlignment;
-
-// Bytes of the Lamport regions of one rank for maxNumTokens tokens per source rank: the round
-// state, the landing rows (one set of payload, scale and weight rows, two sets of expert-id
-// rows), the combine landing rows and the receive buffers. Each region and each landing row
-// group starts on a kWorkspaceAlignment boundary.
-struct LamportRegionBytes {
-  int64_t state;
-  int64_t payload, scale, weights, idsSet;  // landing row groups
-  int64_t landing;                          // all of them
-  int64_t combine;
-  int64_t recv;
-};
-
-LamportRegionBytes lamportRegionBytes(int64_t epSize, int64_t maxNumTokens, int64_t topK,
-                                      LamportRowBytes const& row, int64_t hiddenSize) {
-  auto aligned = [](int64_t bytes) {
-    return static_cast<int64_t>(alignOffset(bytes, meta::kWorkspaceAlignment));
-  };
-  int64_t const rows = epSize * maxNumTokens;  // (source rank, token)
-  int64_t const topkRowBytes = 16 * lamport::topk_row_vectors(topK);
-  LamportRegionBytes bytes{};
-  bytes.state = kLamportSourceMaskOffset + maxNumTokens * sizeof(uint64_t);
-  bytes.payload = aligned(rows * row.payload);
-  bytes.scale = aligned(rows * row.wireScale);
-  bytes.weights = aligned(rows * topkRowBytes);
-  bytes.idsSet = aligned(rows * topkRowBytes);
-  bytes.landing = bytes.payload + bytes.scale + bytes.weights + 2 * bytes.idsSet;
-  bytes.combine = aligned(rows * 2 * hiddenSize);
-  // Payload, scale, expert-id and weight rows, each starting on its own cache line.
-  bytes.recv = rows * (row.payload + row.scale + 2 * topK * sizeof(int32_t)) +
-               tl::kMaxPayloads * kCachelineAlignment;
-  return bytes;
-}
-
-// Lamport workspace bytes per (source rank, token) row, alignment padding aside: what the token
-// limit multiplies.
-int64_t lamportBytesPerRow(int64_t topK, LamportRowBytes const& row, int64_t hiddenSize) {
-  int64_t const topkRowBytes = 16 * lamport::topk_row_vectors(topK);
-  int64_t const landing = row.payload + row.wireScale + 3 * topkRowBytes;
-  int64_t const recv = row.payload + row.scale + 2 * topK * sizeof(int32_t);
-  return landing + 2 * hiddenSize + recv;
-}
-
-// Append the Lamport regions for steps of at most maxNumTokens tokens per rank to `layout`, after
-// every other region (whose offsets do not change).
-void appendLamportRegions(meta::MoeA2AWorkspaceLayout& layout, int64_t maxNumTokens,
-                          int64_t payloadFormat, int64_t hiddenSize) {
+// Landing rows of a layout with sentinel regions, as the kernels address them.
+sentinel::LandingLayout sentinelLandingLayout(meta::MoeA2AWorkspaceLayout const& layout) {
   using namespace meta;
-  int64_t const epSize = layout[EP_SIZE_INDEX];
-  int64_t const topK = layout[TOP_K_INDEX];
-  TVM_FFI_ICHECK_EQ(layout[LAMPORT_MAX_NUM_TOKENS_INDEX], 0)
-      << "The workspace layout already has Lamport regions";
-  TVM_FFI_ICHECK(epSize <= lamport::kMaxRanks)
-      << "The Lamport transport supports at most " << lamport::kMaxRanks << " EP ranks";
-  TVM_FFI_ICHECK(topK <= lamport::kMaxTopK)
-      << "The Lamport transport supports top_k <= " << lamport::kMaxTopK;
-  TVM_FFI_ICHECK(maxNumTokens > 0 && maxNumTokens <= lamport::kMaxTokensPerRank &&
-                 maxNumTokens <= layout[MAX_NUM_TOKENS_INDEX])
-      << "Lamport token capacity must be in [1, min(" << lamport::kMaxTokensPerRank
-      << ", max_num_tokens)], got " << maxNumTokens;
-  auto const bytes = lamportRegionBytes(epSize, maxNumTokens, topK,
-                                        lamportRowBytes(payloadFormat, hiddenSize), hiddenSize);
-
-  int64_t offset = layout[WORKSPACE_SIZE_INDEX];
-  auto reserve = [&](MoeA2AMetaInfoIndex index, int64_t size) {
-    TVM_FFI_ICHECK(offset >= 0 &&
-                   offset <= std::numeric_limits<int64_t>::max() - kWorkspaceAlignment)
-        << "Workspace layout alignment overflows int64";
-    offset = static_cast<int64_t>(alignOffset(offset, kWorkspaceAlignment));
-    TVM_FFI_ICHECK(size >= 0 && size <= std::numeric_limits<int64_t>::max() - offset)
-        << "Workspace layout size overflows int64";
-    layout[index] = offset;
-    offset += size;
-  };
-  reserve(LAMPORT_STATE_OFFSET_INDEX, bytes.state);
-  reserve(LAMPORT_LANDING_OFFSET_INDEX, bytes.landing);
-  reserve(LAMPORT_COMBINE_LANDING_OFFSET_INDEX, bytes.combine);
-  reserve(LAMPORT_RECV_OFFSET_INDEX, bytes.recv);
-  layout[LAMPORT_RECV_SIZE_INDEX] = bytes.recv;
-
-  layout[LAMPORT_MAX_NUM_TOKENS_INDEX] = maxNumTokens;
-  layout[LAMPORT_PAYLOAD_FORMAT_INDEX] = payloadFormat;
-  layout[LAMPORT_HIDDEN_SIZE_INDEX] = hiddenSize;
-  layout[WORKSPACE_SIZE_INDEX] = offset;
-}
-
-// Landing regions of a layout with Lamport regions, as the kernels address them.
-lamport::LandingLayout lamportLandingLayout(meta::MoeA2AWorkspaceLayout const& layout) {
-  using namespace meta;
-  int64_t const hiddenSize = layout[LAMPORT_HIDDEN_SIZE_INDEX];
-  auto const bytes = lamportRegionBytes(
-      layout[EP_SIZE_INDEX], layout[LAMPORT_MAX_NUM_TOKENS_INDEX], layout[TOP_K_INDEX],
-      lamportRowBytes(layout[LAMPORT_PAYLOAD_FORMAT_INDEX], hiddenSize), hiddenSize);
-  lamport::LandingLayout landing{};
-  landing.payload_offset = layout[LAMPORT_LANDING_OFFSET_INDEX];
-  landing.scale_offset = landing.payload_offset + bytes.payload;
-  landing.weights_offset = landing.scale_offset + bytes.scale;
-  landing.ids_offset = landing.weights_offset + bytes.weights;
-  landing.ids_set_bytes = bytes.idsSet;
-  landing.combine_offset = layout[LAMPORT_COMBINE_LANDING_OFFSET_INDEX];
+  sentinel::LandingLayout landing{};
+  landing.payload_offset = layout[SENTINEL_PAYLOAD_ROWS_OFFSET_INDEX];
+  landing.scale_offset = layout[SENTINEL_SCALE_ROWS_OFFSET_INDEX];
+  landing.weights_offset = layout[SENTINEL_WEIGHT_ROWS_OFFSET_INDEX];
+  landing.ids_offset = layout[SENTINEL_ID_ROWS_OFFSET_INDEX];
+  landing.ids_set_bytes = layout[SENTINEL_ID_ROW_SET_SIZE_INDEX];
+  landing.combine_offset = layout[SENTINEL_COMBINE_ROWS_OFFSET_INDEX];
   return landing;
 }
 
-// Arm this rank's landing rows: expert-id rows with kIdsSentinel bytes, the others with
-// kDataSentinel bytes. The round state is zero.
-void armLamportRegions(uint8_t* rankWorkspace, meta::MoeA2AWorkspaceLayout const& layout,
-                       cudaStream_t stream) {
+// Init sentinel: fill this rank's landing rows with their sentinels, the expert-id rows with
+// kIdsSentinel bytes, the others with kDataSentinel bytes. The round state is zero.
+void initSentinelRegions(uint8_t* rankWorkspace, meta::MoeA2AWorkspaceLayout const& layout,
+                         cudaStream_t stream) {
   using namespace meta;
-  auto const landing = lamportLandingLayout(layout);
-  auto memset = [&](int64_t begin, int value, int64_t end) {
-    TVM_FFI_ICHECK(cudaMemsetAsync(rankWorkspace + begin, value, end - begin, stream) ==
-                   cudaSuccess)
+  auto memset = [&](MoeA2AMetaInfoIndex begin, int value, MoeA2AMetaInfoIndex end) {
+    TVM_FFI_ICHECK(cudaMemsetAsync(rankWorkspace + layout[begin], value,
+                                   layout[end] - layout[begin], stream) == cudaSuccess)
         << "cudaMemsetAsync failed";
   };
-  memset(landing.payload_offset, 0xFF, landing.ids_offset);  // payload, scale and weight rows
-  memset(landing.ids_offset, 0x88, landing.ids_offset + 2 * landing.ids_set_bytes);
-  memset(landing.combine_offset, 0xFF, layout[LAMPORT_RECV_OFFSET_INDEX]);
+  // Payload, scale and weight rows.
+  memset(SENTINEL_PAYLOAD_ROWS_OFFSET_INDEX, 0xFF, SENTINEL_ID_ROWS_OFFSET_INDEX);
+  memset(SENTINEL_ID_ROWS_OFFSET_INDEX, 0x88, SENTINEL_COMBINE_ROWS_OFFSET_INDEX);
+  memset(SENTINEL_COMBINE_ROWS_OFFSET_INDEX, 0xFF, SENTINEL_RECV_PAYLOAD_OFFSET_INDEX);
 }
 
-// Workspace slices with a Lamport dispatch not combined yet. A Lamport combine reads routing state
-// only a Lamport dispatch writes, and a Lamport round must end before the next dispatch. The ops
-// run on the host in stream order, also while a CUDA graph is captured.
-std::mutex g_open_lamport_rounds_mutex;
-std::unordered_set<uint8_t const*> g_open_lamport_rounds;
+// Workspace slices with a sentinel dispatch not combined yet. A sentinel combine reads routing
+// state only a sentinel dispatch writes, and a sentinel round must end before the next dispatch.
+// The ops run on the host in stream order, also while a CUDA graph is captured.
+std::mutex g_open_sentinel_rounds_mutex;
+std::unordered_set<uint8_t const*> g_open_sentinel_rounds;
 
-void setLamportRoundOpen(uint8_t const* rankWorkspace, bool open) {
-  std::lock_guard<std::mutex> lock(g_open_lamport_rounds_mutex);
+void setSentinelRoundOpen(uint8_t const* rankWorkspace, bool open) {
+  std::lock_guard<std::mutex> lock(g_open_sentinel_rounds_mutex);
   if (open) {
-    g_open_lamport_rounds.insert(rankWorkspace);
+    g_open_sentinel_rounds.insert(rankWorkspace);
   } else {
-    g_open_lamport_rounds.erase(rankWorkspace);
+    g_open_sentinel_rounds.erase(rankWorkspace);
   }
 }
 
-bool isLamportRoundOpen(uint8_t const* rankWorkspace) {
-  std::lock_guard<std::mutex> lock(g_open_lamport_rounds_mutex);
-  return g_open_lamport_rounds.count(rankWorkspace) != 0;
+bool isSentinelRoundOpen(uint8_t const* rankWorkspace) {
+  std::lock_guard<std::mutex> lock(g_open_sentinel_rounds_mutex);
+  return g_open_sentinel_rounds.count(rankWorkspace) != 0;
 }
 
-// Append the Lamport regions to metainfo, a layout from moe_a2a_get_workspace_layout:
-// landing rows for steps of at most maxNumTokens tokens per rank in payloadFormat
-// (moe_alltoall_lamport::PayloadFormat) at hiddenSize.
-void moeA2ALamportExtendWorkspaceLayoutOp(TensorView metainfo, int64_t maxNumTokens,
-                                          int64_t payloadFormat, int64_t hiddenSize) {
-  using namespace meta;
-  auto layout = readWorkspaceLayout(metainfo);
-  auto const base =
-      calculateWorkspaceLayout(layout[EP_SIZE_INDEX], layout[MAX_NUM_TOKENS_INDEX],
-                               layout[TOP_K_INDEX], layout[DISPATCH_PAYLOAD_SIZE_INDEX],
-                               layout[COMBINE_INPUT_SIZE_INDEX], layout[COMBINE_RECV_SIZE_INDEX],
-                               layout[EPLB_STATS_NUM_EXPERTS_INDEX], layout[CFT_ENABLED_INDEX]);
-  TVM_FFI_ICHECK(layout == base) << "metainfo must be a layout from moe_a2a_get_workspace_layout";
-  appendLamportRegions(layout, maxNumTokens, payloadFormat, hiddenSize);
-  std::copy(layout.begin(), layout.end(), static_cast<int64_t*>(metainfo.data_ptr()));
-}
-
-// Row geometry of a Lamport payload format at hiddenSize, for the per-step choice and the default
-// token limit: (hidden-state row bytes, scale row bytes, dispatch blocks per token slot,
-// workspace bytes per (source rank, token) row). Raises for an unsupported hidden size.
-Array<int64_t> moeA2ALamportRowBytesOp(int64_t payloadFormat, int64_t hiddenSize, int64_t topK) {
-  auto const row = lamportRowBytes(payloadFormat, hiddenSize);
+// Row geometry of a sentinel payload format at hiddenSize: (hidden-state row bytes, scale row
+// bytes, dispatch blocks per token slot, workspace bytes per (source rank, token) row). Raises for
+// an unsupported hidden size.
+Array<int64_t> moeA2ASentinelRowBytesOp(int64_t payloadFormat, int64_t hiddenSize, int64_t topK) {
+  auto const row = sentinelRowBytes(payloadFormat, hiddenSize);
   Array<int64_t> geometry;
-  for (int64_t value : {row.payload, row.scale, lamportDispatchBlocksPerToken(row),
-                        lamportBytesPerRow(topK, row, hiddenSize)}) {
+  for (int64_t value : {row.payload, row.scale, sentinelDispatchBlocksPerToken(row),
+                        sentinelBytesPerRow(topK, row, hiddenSize)}) {
     geometry.push_back(value);
   }
   return geometry;
 }
 
-// Whether this module carries the Lamport kernels for the current device.
-bool moeA2ALamportAvailableOp() { return lamport::moe_a2a_lamport_kernels_available(); }
+// Whether this module carries the sentinel kernels for the current device.
+bool moeA2ASentinelAvailableOp() { return sentinel::moe_a2a_sentinel_kernels_available(); }
 
-// Reset this rank's control state after allocation. The caller must barrier the EP
-// group before any peer launches against the workspace.
+// Reset this rank's control state after allocation and fill its sentinel regions with their
+// sentinels. The caller must barrier the EP group before any peer launches against the workspace.
 void moeA2AInitializeOp(TensorView workspace, TensorView metainfo, int64_t epRank, int64_t epSize) {
   using namespace meta;
   CHECK_CUDA(workspace);
@@ -454,21 +385,8 @@ void moeA2AInitializeOp(TensorView workspace, TensorView metainfo, int64_t epRan
   TVM_FFI_ICHECK(epRank >= 0 && epRank < epSize) << "Invalid EP rank";
   auto const layout = readWorkspaceLayout(metainfo);
   TVM_FFI_ICHECK_EQ(layout[EP_SIZE_INDEX], epSize) << "Workspace layout EP size mismatch";
-  auto expected =
-      calculateWorkspaceLayout(epSize, layout[MAX_NUM_TOKENS_INDEX], layout[TOP_K_INDEX],
-                               layout[DISPATCH_PAYLOAD_SIZE_INDEX],
-                               layout[COMBINE_INPUT_SIZE_INDEX], layout[COMBINE_RECV_SIZE_INDEX],
-                               layout[EPLB_STATS_NUM_EXPERTS_INDEX], layout[CFT_ENABLED_INDEX]);
-  bool const hasLamport = layout[LAMPORT_MAX_NUM_TOKENS_INDEX] > 0;
-  if (hasLamport) {
-    appendLamportRegions(expected, layout[LAMPORT_MAX_NUM_TOKENS_INDEX],
-                         layout[LAMPORT_PAYLOAD_FORMAT_INDEX], layout[LAMPORT_HIDDEN_SIZE_INDEX]);
-  }
-  TVM_FFI_ICHECK(layout == expected) << "Workspace layout metadata is inconsistent";
-  TVM_FFI_ICHECK(layout[DISPATCH_PAYLOAD_SIZE_INDEX] > 0 && layout[COMBINE_INPUT_SIZE_INDEX] > 0)
-      << "Dispatch and combine input payload capacities must be positive";
-  TVM_FFI_ICHECK(!layout[CFT_ENABLED_INDEX] || layout[COMBINE_RECV_SIZE_INDEX] > 0)
-      << "CFT requires a combine receive payload capacity";
+  TVM_FFI_ICHECK(layout == recalculateWorkspaceLayout(layout))
+      << "metainfo must be a layout from moe_a2a_get_workspace_layout";
   TVM_FFI_ICHECK(workspace.size(1) >= layout[WORKSPACE_SIZE_INDEX])
       << "Workspace needs " << layout[WORKSPACE_SIZE_INDEX] << " bytes per rank, got "
       << workspace.size(1);
@@ -482,16 +400,16 @@ void moeA2AInitializeOp(TensorView workspace, TensorView metainfo, int64_t epRan
                                  2 * static_cast<size_t>(epSize) * sizeof(int32_t),
                                  stream) == cudaSuccess)
       << "cudaMemsetAsync failed";
-  if (hasLamport) {
-    armLamportRegions(rankWorkspace, layout, stream);
+  if (layout[SENTINEL_MAX_NUM_TOKENS_INDEX] > 0) {
+    initSentinelRegions(rankWorkspace, layout, stream);
   }
-  setLamportRoundOpen(rankWorkspace, false);
+  setSentinelRoundOpen(rankWorkspace, false);
   auto err = cudaStreamSynchronize(stream);
   TVM_FFI_ICHECK(err == cudaSuccess) << "cudaStreamSynchronize failed: " << cudaGetErrorString(err);
 }
 
 // ============================================================================
-// CFT Handle-Based Counted Writes Initialization
+// CFT logical endpoints
 // ============================================================================
 
 // One CFT binding per process, released before its backing workspace is freed.
@@ -530,7 +448,7 @@ bool moeA2ACftCreateEndpointOp(TensorView workspace, int64_t workspaceMemHandle,
   if (g_cft_manager) {
     TVM_FFI_ICHECK(g_cft_manager->getLocalBackingPtr() == 0)
         << "CFT logical endpoints are already bound to a workspace. Only one workspace per "
-           "process may use CFT counted writes.";
+           "process may bind them.";
     manager = std::move(g_cft_manager);
   } else {
     manager = std::make_unique<tl::CftLeManager>();
@@ -606,9 +524,9 @@ void moeA2ACftReleaseEndpointsOp(TensorView workspace, int64_t epRank) {
   g_cft_manager->releaseEndpoints();
 }
 
-// Write the logical-endpoint ID that dispatch and combine use for each peer rank into
-// idsOut (CPU int64 [epSize]). Launches bake these IDs into their kernel parameters, so a
-// captured CUDA graph stays valid only while the IDs are unchanged.
+// Write the logical-endpoint ID of each rank's workspace slice into idsOut (CPU int64
+// [epSize]). Kernels that take these IDs as parameters bake them into captured CUDA graphs,
+// which stay valid only while the IDs are unchanged.
 void moeA2ACftEndpointIdsOp(TensorView workspace, int64_t epRank, TensorView idsOut) {
   CHECK_CPU(idsOut);
   CHECK_CONTIGUOUS(idsOut);
@@ -628,30 +546,30 @@ void moeA2ACftEndpointIdsOp(TensorView workspace, int64_t epRank, TensorView ids
 }
 
 // ============================================================================
-// Lamport transport: dispatch and combine
+// Sentinel protocol: dispatch and combine
 // ============================================================================
 
-// Fills every rank's workspace slice and the round state of a Lamport step's kernels; returns
+// Fills every rank's workspace slice and the round state of a sentinel step's kernels; returns
 // this rank's slice.
 template <typename Params>
-uint8_t* setLamportWorkspace(Params& params, TensorView workspace,
-                             meta::MoeA2AWorkspaceLayout const& layout, int64_t epRank,
-                             int64_t epSize) {
+uint8_t* setSentinelWorkspace(Params& params, TensorView workspace,
+                              meta::MoeA2AWorkspaceLayout const& layout, int64_t epRank,
+                              int64_t epSize) {
   using namespace meta;
-  TVM_FFI_ICHECK(layout[LAMPORT_MAX_NUM_TOKENS_INDEX] > 0)
-      << "Workspace was allocated without Lamport regions";
+  TVM_FFI_ICHECK(layout[SENTINEL_MAX_NUM_TOKENS_INDEX] > 0)
+      << "Workspace was allocated without sentinel regions";
   uint8_t* rankWorkspace = rankWorkspacePtr(workspace, epRank);
   TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(rankWorkspace) % kCachelineAlignment == 0)
       << "rankWorkSpacePtr must be " << kCachelineAlignment << "-byte aligned";
   for (int rank = 0; rank < epSize; ++rank) {
     params.rank_workspaces[rank] = rankWorkspacePtr(workspace, rank);
   }
-  params.landing = lamportLandingLayout(layout);
-  int64_t const state = layout[LAMPORT_STATE_OFFSET_INDEX];
+  params.landing = sentinelLandingLayout(layout);
+  int64_t const state = layout[SENTINEL_STATE_OFFSET_INDEX];
   params.round_state = reinterpret_cast<int32_t*>(rankWorkspace + state);
   params.recv_source_mask =
-      reinterpret_cast<uint64_t*>(rankWorkspace + state + kLamportSourceMaskOffset);
-  // The fence path's routing table: a Lamport round fills and reads it like a fence round.
+      reinterpret_cast<uint64_t*>(rankWorkspace + state + kSentinelSourceMaskOffset);
+  // The fence path's routing table: a sentinel round fills and reads it like a fence round.
   params.topk_target_ranks =
       reinterpret_cast<int32_t*>(rankWorkspace + layout[TOPK_TARGET_RANKS_OFFSET_INDEX]);
   params.ep_size = static_cast<int>(epSize);
@@ -659,45 +577,45 @@ uint8_t* setLamportWorkspace(Params& params, TensorView workspace,
   return rankWorkspace;
 }
 
-// The active-rank mask of a Lamport step: one word, since it has at most 64 ranks.
-uint64_t lamportActiveRankMask(bool enableRankMask, Optional<TensorView> const& activeRankMask,
-                               int64_t epRank) {
+// The active-rank mask of a sentinel step: one word, since it has at most 64 ranks.
+uint64_t sentinelActiveRankMask(bool enableRankMask, Optional<TensorView> const& activeRankMask,
+                                int64_t epRank) {
   bool enabled = false;
   uint64_t mask[tl::kRankMaskWords] = {~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}};
   resolveRankMask(enableRankMask, activeRankMask, epRank, enabled, mask);
   return mask[0];
 }
 
-// A Lamport dispatch. inputPayloads = hidden states, [scales,] expert ids, [weights] (the expert
-// ids at expertIdPayloadIndex); recvOffsets = their receive buffers in the Lamport receive region.
-void lamportDispatch(TensorView tokenSelectedExperts, Array<Tensor> const& inputPayloads,
-                     int64_t expertIdPayloadIndex, TensorView workspace,
-                     meta::MoeA2AWorkspaceLayout const& layout,
-                     std::vector<size_t> const& recvOffsets, int64_t runtimeMaxTokensPerRank,
-                     int64_t epRank, int64_t epSize, int64_t topK, int64_t numExperts,
-                     int64_t invalidExpertId, bool enableRankMask,
-                     Optional<TensorView> const& activeRankMask, int64_t timeoutSec,
-                     bool enablePdl) {
+// A sentinel dispatch. inputPayloads = hidden states, [scales,] expert ids, [weights] (the expert
+// ids at expertIdPayloadIndex). Returns their receive buffers, the sentinel receive buffers of the
+// layout, as offsets from this rank's workspace slice.
+Array<int64_t> sentinelDispatch(TensorView tokenSelectedExperts, Array<Tensor> const& inputPayloads,
+                                int64_t expertIdPayloadIndex, TensorView workspace,
+                                meta::MoeA2AWorkspaceLayout const& layout,
+                                int64_t runtimeMaxTokensPerRank, int64_t epRank, int64_t epSize,
+                                int64_t topK, int64_t numExperts, int64_t invalidExpertId,
+                                bool enableRankMask, Optional<TensorView> const& activeRankMask,
+                                int64_t timeoutSec, bool enablePdl) {
   using namespace meta;
-  lamport::DispatchParams params{};
-  uint8_t* rankWorkspace = setLamportWorkspace(params, workspace, layout, epRank, epSize);
-  TVM_FFI_ICHECK(runtimeMaxTokensPerRank <= layout[LAMPORT_MAX_NUM_TOKENS_INDEX])
-      << "A Lamport step takes at most " << layout[LAMPORT_MAX_NUM_TOKENS_INDEX]
+  sentinel::DispatchParams params{};
+  uint8_t* rankWorkspace = setSentinelWorkspace(params, workspace, layout, epRank, epSize);
+  TVM_FFI_ICHECK(runtimeMaxTokensPerRank <= layout[SENTINEL_MAX_NUM_TOKENS_INDEX])
+      << "A sentinel step takes at most " << layout[SENTINEL_MAX_NUM_TOKENS_INDEX]
       << " tokens per rank, got " << runtimeMaxTokensPerRank;
-  int64_t const payloadFormat = layout[LAMPORT_PAYLOAD_FORMAT_INDEX];
-  auto const row = lamportRowBytes(payloadFormat, layout[LAMPORT_HIDDEN_SIZE_INDEX]);
+  int64_t const payloadFormat = layout[SENTINEL_PAYLOAD_FORMAT_INDEX];
+  auto const row = sentinelRowBytes(payloadFormat, layout[SENTINEL_HIDDEN_SIZE_INDEX]);
   int const numPayloads = static_cast<int>(inputPayloads.size());
-  bool const hasScale = payloadFormat != lamport::kBf16;
+  bool const hasScale = payloadFormat != sentinel::kBf16;
   TVM_FFI_ICHECK(expertIdPayloadIndex == (hasScale ? 2 : 1) &&
                  numPayloads >= expertIdPayloadIndex + 1 && numPayloads <= expertIdPayloadIndex + 2)
-      << "A Lamport dispatch carries hidden states, " << (hasScale ? "their scales, " : "")
+      << "A sentinel dispatch carries hidden states, " << (hasScale ? "their scales, " : "")
       << "expert ids and optional weights, in this order";
   auto rowBytes = [](Tensor const& t) { return t.size(1) * get_element_size(t); };
   TVM_FFI_ICHECK_EQ(rowBytes(inputPayloads[0]), row.payload)
-      << "Hidden states do not match the workspace's Lamport payload format";
+      << "Hidden states do not match the workspace's sentinel payload format";
   if (hasScale) {
     TVM_FFI_ICHECK_EQ(rowBytes(inputPayloads[1]), row.scale)
-        << "Hidden-state scales do not match the workspace's Lamport payload format";
+        << "Hidden-state scales do not match the workspace's sentinel payload format";
   }
   Tensor const& expertIds = inputPayloads[expertIdPayloadIndex];
   TVM_FFI_ICHECK(expertIds.data_ptr() == tokenSelectedExperts.data_ptr())
@@ -706,12 +624,12 @@ void lamportDispatch(TensorView tokenSelectedExperts, Array<Tensor> const& input
   if (hasWeights) {
     Tensor const& weights = inputPayloads[expertIdPayloadIndex + 1];
     TVM_FFI_ICHECK(get_element_size(weights) == 4 && weights.size(1) == topK)
-        << "Lamport routing weights must be 4-byte [local_num_tokens, top_k]";
+        << "Sentinel routing weights must be 4-byte [local_num_tokens, top_k]";
   }
   TVM_FFI_ICHECK(numExperts % epSize == 0)
-      << "The Lamport transport needs num_experts divisible by ep_size";
-  TVM_FFI_ICHECK(static_cast<uint32_t>(invalidExpertId) != lamport::kIdsSentinel)
-      << "invalid_expert_id must differ from the Lamport expert-id sentinel";
+      << "The sentinel protocol needs num_experts divisible by ep_size";
+  TVM_FFI_ICHECK(static_cast<uint32_t>(invalidExpertId) != sentinel::kIdsSentinel)
+      << "invalid_expert_id must differ from the expert-id sentinel";
 
   params.hidden_states = static_cast<uint8_t const*>(inputPayloads[0].data_ptr());
   params.hidden_states_scale =
@@ -720,13 +638,19 @@ void lamportDispatch(TensorView tokenSelectedExperts, Array<Tensor> const& input
   params.topk_weights =
       hasWeights ? static_cast<uint32_t const*>(inputPayloads[expertIdPayloadIndex + 1].data_ptr())
                  : nullptr;
-  params.recv_hidden_states = rankWorkspace + recvOffsets[0];
-  params.recv_hidden_states_scale = hasScale ? rankWorkspace + recvOffsets[1] : nullptr;
+  Array<int64_t> recvOffsets;
+  recvOffsets.push_back(layout[SENTINEL_RECV_PAYLOAD_OFFSET_INDEX]);
+  if (hasScale) recvOffsets.push_back(layout[SENTINEL_RECV_SCALE_OFFSET_INDEX]);
+  recvOffsets.push_back(layout[SENTINEL_RECV_IDS_OFFSET_INDEX]);
+  if (hasWeights) recvOffsets.push_back(layout[SENTINEL_RECV_WEIGHTS_OFFSET_INDEX]);
+  params.recv_hidden_states = rankWorkspace + layout[SENTINEL_RECV_PAYLOAD_OFFSET_INDEX];
+  params.recv_hidden_states_scale =
+      hasScale ? rankWorkspace + layout[SENTINEL_RECV_SCALE_OFFSET_INDEX] : nullptr;
   params.recv_topk_ids =
-      reinterpret_cast<int32_t*>(rankWorkspace + recvOffsets[expertIdPayloadIndex]);
+      reinterpret_cast<int32_t*>(rankWorkspace + layout[SENTINEL_RECV_IDS_OFFSET_INDEX]);
   params.recv_topk_weights =
       hasWeights
-          ? reinterpret_cast<uint32_t*>(rankWorkspace + recvOffsets[expertIdPayloadIndex + 1])
+          ? reinterpret_cast<uint32_t*>(rankWorkspace + layout[SENTINEL_RECV_WEIGHTS_OFFSET_INDEX])
           : nullptr;
   params.num_experts = static_cast<int>(numExperts);
   params.experts_per_rank = static_cast<int>(numExperts / epSize);
@@ -734,40 +658,41 @@ void lamportDispatch(TensorView tokenSelectedExperts, Array<Tensor> const& input
   params.local_num_tokens = static_cast<int>(tokenSelectedExperts.size(0));
   params.max_tokens_per_rank = static_cast<int>(runtimeMaxTokensPerRank);
   params.has_topk_weights = hasWeights;
-  params.mx_scales = payloadFormat == lamport::kMxfp8;
+  params.mx_scales = payloadFormat == sentinel::kMxfp8;
   params.payload_row_bytes = static_cast<int>(row.payload);
   params.scale_row_bytes = static_cast<int>(row.scale);
   params.wire_scale_row_bytes = static_cast<int>(row.wireScale);
   params.payload_vectors = static_cast<int>(row.payload / 16);
   params.wire_scale_vectors = static_cast<int>(row.wireScale / 16);
-  params.blocks_per_token = static_cast<int>(lamportDispatchBlocksPerToken(row));
+  params.blocks_per_token = static_cast<int>(sentinelDispatchBlocksPerToken(row));
   params.invalid_expert_id = static_cast<int32_t>(invalidExpertId);
-  params.active_rank_mask = lamportActiveRankMask(enableRankMask, activeRankMask, epRank);
+  params.active_rank_mask = sentinelActiveRankMask(enableRankMask, activeRankMask, epRank);
   params.timeout_cycles = timeoutCycles(timeoutSec);
 
-  int const payloadKind = payloadFormat == lamport::kBf16    ? lamport::kKindBf16
-                          : payloadFormat == lamport::kNvfp4 ? lamport::kKindNvfp4
-                                                             : lamport::kKindFp8;
-  lamport::moe_a2a_lamport_dispatch_launch(payloadKind, params, enableRankMask, enablePdl,
-                                           get_current_stream());
+  int const payloadKind = payloadFormat == sentinel::kBf16    ? sentinel::kKindBf16
+                          : payloadFormat == sentinel::kNvfp4 ? sentinel::kKindNvfp4
+                                                              : sentinel::kKindFp8;
+  sentinel::moe_a2a_sentinel_dispatch_launch(payloadKind, params, enableRankMask, enablePdl,
+                                             get_current_stream());
+  return recvOffsets;
 }
 
-// A Lamport combine of payload [ep_size, runtimeMaxTokensPerRank, hidden_size] bf16 into output.
-void lamportCombine(TensorView payload, int64_t localNumTokens, TensorView workspace,
-                    meta::MoeA2AWorkspaceLayout const& layout, int64_t runtimeMaxTokensPerRank,
-                    int64_t epRank, int64_t epSize, int64_t topK, bool enableRankMask,
-                    Optional<TensorView> const& activeRankMask, TensorView output,
-                    int64_t timeoutSec, bool enablePdl) {
+// A sentinel combine of payload [ep_size, runtimeMaxTokensPerRank, hidden_size] bf16 into output.
+void sentinelCombine(TensorView payload, int64_t localNumTokens, TensorView workspace,
+                     meta::MoeA2AWorkspaceLayout const& layout, int64_t runtimeMaxTokensPerRank,
+                     int64_t epRank, int64_t epSize, int64_t topK, bool enableRankMask,
+                     Optional<TensorView> const& activeRankMask, TensorView output,
+                     int64_t timeoutSec, bool enablePdl) {
   using namespace meta;
-  lamport::CombineParams params{};
-  setLamportWorkspace(params, workspace, layout, epRank, epSize);
-  int64_t const hiddenSize = layout[LAMPORT_HIDDEN_SIZE_INDEX];
-  TVM_FFI_ICHECK(runtimeMaxTokensPerRank <= layout[LAMPORT_MAX_NUM_TOKENS_INDEX])
-      << "A Lamport step takes at most " << layout[LAMPORT_MAX_NUM_TOKENS_INDEX]
+  sentinel::CombineParams params{};
+  setSentinelWorkspace(params, workspace, layout, epRank, epSize);
+  int64_t const hiddenSize = layout[SENTINEL_HIDDEN_SIZE_INDEX];
+  TVM_FFI_ICHECK(runtimeMaxTokensPerRank <= layout[SENTINEL_MAX_NUM_TOKENS_INDEX])
+      << "A sentinel step takes at most " << layout[SENTINEL_MAX_NUM_TOKENS_INDEX]
       << " tokens per rank";
-  TVM_FFI_ICHECK(payload.dtype() == dl_bfloat16) << "A Lamport combine takes bf16 expert outputs";
+  TVM_FFI_ICHECK(payload.dtype() == dl_bfloat16) << "A sentinel combine takes bf16 expert outputs";
   TVM_FFI_ICHECK_EQ(payload.size(2), hiddenSize)
-      << "A Lamport combine takes rows of the workspace's hidden size";
+      << "A sentinel combine takes rows of the workspace's hidden size";
 
   params.expert_output = static_cast<uint8_t const*>(payload.data_ptr());
   params.output = static_cast<uint8_t*>(output.data_ptr());
@@ -776,11 +701,13 @@ void lamportCombine(TensorView payload, int64_t localNumTokens, TensorView works
   params.max_tokens_per_rank = static_cast<int>(runtimeMaxTokensPerRank);
   params.hidden_size = static_cast<int>(hiddenSize);
   params.row_vectors = static_cast<int>(hiddenSize / 8);
-  params.blocks_per_token = (params.row_vectors + lamport::kNumThreads - 1) / lamport::kNumThreads;
-  params.active_rank_mask = lamportActiveRankMask(enableRankMask, activeRankMask, epRank);
+  params.blocks_per_token =
+      (params.row_vectors + sentinel::kNumThreads - 1) / sentinel::kNumThreads;
+  params.active_rank_mask = sentinelActiveRankMask(enableRankMask, activeRankMask, epRank);
   params.timeout_cycles = timeoutCycles(timeoutSec);
 
-  lamport::moe_a2a_lamport_combine_launch(params, enableRankMask, enablePdl, get_current_stream());
+  sentinel::moe_a2a_sentinel_combine_launch(params, enableRankMask, enablePdl,
+                                            get_current_stream());
 }
 
 // MoE All-to-All Dispatch Operation
@@ -792,11 +719,13 @@ void lamportCombine(TensorView payload, int64_t localNumTokens, TensorView works
 //   - workspace: [ep_size, size_per_rank] uint8 symmetric workspace
 //   - metainfo: CPU int64 workspace layout from moe_a2a_get_workspace_layout
 //   - runtimeMaxTokensPerRank: maximum local batch over the EP group for this round
-//   - expertIdPayloadIndex: index of the int32 expert-id payload whose padding rows the CFT
-//     and Lamport paths fill with invalidTokenExpertId, or -1 to leave sanitization to the caller
-//   - useLamport: run the Lamport transport; the payloads must be the hidden states, their
+//   - expertIdPayloadIndex: index of the int32 expert-id payload whose padding rows the sentinel
+//     path fills with invalidTokenExpertId, or -1; the fence path leaves sanitization to the
+//     caller (moe_a2a_sanitize_expert_ids)
+//   - useSentinel: run the sentinel protocol; the payloads must be the hidden states, their
 //     scales (quantized formats), the expert ids and optionally the weights, in the workspace's
-//     Lamport payload format. Received rows are then (source rank, token), not compacted.
+//     sentinel payload format. Received rows are then (source rank, token), not compacted, in
+//     the layout's sentinel receive buffers.
 //
 // Returns (recv_offsets, combine_payload_offset, eplb_gathered_stats_offset), all byte
 // offsets from this rank's workspace base. recv_offsets[i] addresses payload i's
@@ -808,8 +737,8 @@ void lamportCombine(TensorView payload, int64_t localNumTokens, TensorView works
 Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
     TensorView tokenSelectedExperts, Array<Tensor> inputPayloads, TensorView workspace,
     TensorView metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank, int64_t epSize,
-    int64_t topK, int64_t numExperts, Optional<TensorView> eplbLocalStats, bool useCftCountedWrites,
-    int64_t expertIdPayloadIndex, int64_t invalidTokenExpertId, bool useLamport,
+    int64_t topK, int64_t numExperts, Optional<TensorView> eplbLocalStats,
+    int64_t expertIdPayloadIndex, int64_t invalidTokenExpertId, bool useSentinel,
     bool enableRankMask, Optional<TensorView> activeRankMask, int64_t timeoutSec, bool enablePdl) {
   using namespace meta;
 
@@ -821,10 +750,10 @@ Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
       << "tokenSelectedExperts must have topK columns";
 
   auto const offsets = readWorkspaceLayout(metainfo);
-  TVM_FFI_ICHECK(!useLamport || offsets[LAMPORT_MAX_NUM_TOKENS_INDEX] > 0)
-      << "Workspace was allocated without Lamport regions";
-  TVM_FFI_ICHECK(!isLamportRoundOpen(rankWorkspacePtr(workspace, epRank)))
-      << "A Lamport dispatch must be followed by its Lamport combine before the next dispatch";
+  TVM_FFI_ICHECK(!useSentinel || offsets[SENTINEL_MAX_NUM_TOKENS_INDEX] > 0)
+      << "Workspace was allocated without sentinel regions";
+  TVM_FFI_ICHECK(!isSentinelRoundOpen(rankWorkspacePtr(workspace, epRank)))
+      << "A sentinel dispatch must be followed by its sentinel combine before the next dispatch";
 
   int64_t const localNumTokens = tokenSelectedExperts.size(0);
   int const numPayloads = static_cast<int>(inputPayloads.size());
@@ -861,14 +790,12 @@ Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
   // 3. We align the currentOffset during update.
   // In this way, it is guaranteed that the recv buffer is (over-)aligned, sufficient for 128bit
   // vectorized ld/st.
-  // A Lamport step receives into its own region (see moe_alltoall_lamport.cuh).
+  // A sentinel step receives into the sentinel receive buffers instead (see sentinelDispatch).
   std::vector<int> payloadElementSizes;
   std::vector<int> payloadElementsPerToken;
   std::vector<size_t> payloadRecvBufferOffsets;
-  int64_t const recvRegionOffset =
-      offsets[useLamport ? LAMPORT_RECV_OFFSET_INDEX : DISPATCH_PAYLOAD_OFFSET_INDEX];
-  int64_t const recvRegionSize =
-      offsets[useLamport ? LAMPORT_RECV_SIZE_INDEX : DISPATCH_PAYLOAD_SIZE_INDEX];
+  int64_t const recvRegionOffset = offsets[DISPATCH_PAYLOAD_OFFSET_INDEX];
+  int64_t const recvRegionSize = offsets[DISPATCH_PAYLOAD_SIZE_INDEX];
   size_t currentOffset = static_cast<size_t>(recvRegionOffset);
   for (Tensor const& payload : inputPayloads) {
     CHECK_INPUT(payload);
@@ -917,29 +844,23 @@ Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
       << "Local token count exceeds the runtime capacity";
   TVM_FFI_ICHECK(eplbStatsNumExperts <= offsets[EPLB_STATS_NUM_EXPERTS_INDEX])
       << "EPLB statistics exceed their workspace capacity";
-  TVM_FFI_ICHECK(!useCftCountedWrites || offsets[CFT_ENABLED_INDEX])
-      << "Workspace was allocated without CFT support";
   TVM_FFI_ICHECK(workspace.size(1) >= offsets[WORKSPACE_SIZE_INDEX])
       << "Workspace is smaller than its layout";
-  TVM_FFI_ICHECK(currentOffset <= static_cast<size_t>(recvRegionOffset + recvRegionSize))
-      << "Dispatch payload exceeds its workspace capacity: need "
-      << currentOffset - recvRegionOffset << " bytes, capacity " << recvRegionSize;
 
-  if (useLamport) {
-    TVM_FFI_ICHECK(!useCftCountedWrites && !enableEplb)
-        << "A Lamport dispatch uses neither CFT counted writes nor EPLB statistics";
-    lamportDispatch(tokenSelectedExperts, inputPayloads, expertIdPayloadIndex, workspace, offsets,
-                    payloadRecvBufferOffsets, runtimeMaxTokensPerRank, epRank, epSize, topK,
-                    numExperts, invalidTokenExpertId, enableRankMask, activeRankMask, timeoutSec,
-                    enablePdl);
-    setLamportRoundOpen(rankWorkspacePtr(workspace, epRank), true);
-    Array<int64_t> recvOffsets;
-    for (size_t offset : payloadRecvBufferOffsets) {
-      recvOffsets.push_back(static_cast<int64_t>(offset));
-    }
+  if (useSentinel) {
+    TVM_FFI_ICHECK(!enableEplb) << "A sentinel dispatch takes no EPLB statistics";
+    Array<int64_t> recvOffsets = sentinelDispatch(
+        tokenSelectedExperts, inputPayloads, expertIdPayloadIndex, workspace, offsets,
+        runtimeMaxTokensPerRank, epRank, epSize, topK, numExperts, invalidTokenExpertId,
+        enableRankMask, activeRankMask, timeoutSec, enablePdl);
+    setSentinelRoundOpen(rankWorkspacePtr(workspace, epRank), true);
     return Tuple(recvOffsets, static_cast<int64_t>(offsets[COMBINE_INPUT_OFFSET_INDEX]),
                  static_cast<int64_t>(-1));
   }
+
+  TVM_FFI_ICHECK(currentOffset <= static_cast<size_t>(recvRegionOffset + recvRegionSize))
+      << "Dispatch payload exceeds its workspace capacity: need "
+      << currentOffset - recvRegionOffset << " bytes, capacity " << recvRegionSize;
 
   // Get base workspace pointer
   uint8_t* workspacePtr = static_cast<uint8_t*>(workspace.data_ptr());
@@ -984,8 +905,6 @@ Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
         reinterpret_cast<int*>(targetWorkSpacePtr + offsets[RECV_COUNTERS_OFFSET_INDEX]);
     params.completion_flags[targetRank] = reinterpret_cast<uint32_t*>(
         targetWorkSpacePtr + offsets[DISPATCH_COMPLETION_FLAGS_OFFSET_INDEX]);
-    params.le_dispatch_counters[targetRank] = reinterpret_cast<uint64_t*>(
-        targetWorkSpacePtr + offsets[DISPATCH_COUNTED_WRITE_COUNTERS_OFFSET_INDEX]);
     params.eplb_gathered_stats[targetRank] =
         enableEplb
             ? reinterpret_cast<int*>(targetWorkSpacePtr + offsets[EPLB_GATHERED_STATS_OFFSET_INDEX])
@@ -1000,51 +919,6 @@ Tuple<Array<int64_t>, int64_t, int64_t> moeA2ADispatchOp(
 
   params.eplb_local_stats =
       enableEplb ? static_cast<int32_t const*>(eplbLocalStats.value().data_ptr()) : nullptr;
-
-  // CFT requires all payloads to be 16B-aligned (fabric.try_put.counted operates on 16B chunks).
-  if (useCftCountedWrites) {
-    for (int i = 0; i < numPayloads; i++) {
-      int const bytesPerToken = payloadElementSizes[i] * payloadElementsPerToken[i];
-      TVM_FFI_ICHECK(bytesPerToken % 16 == 0)
-          << "CFT dispatch payload " << i << " has " << bytesPerToken
-          << " bytes per token; CFT counted writes require 16-byte alignment";
-    }
-  }
-  params.use_cft_counted_writes = useCftCountedWrites;
-  // Fused sanitization is a CFT dispatch optimisation; the fence path uses the standalone
-  // moe_a2a_sanitize_expert_ids op instead, so these options are ignored without CFT.
-  params.sanitize_expert_ids = useCftCountedWrites && sanitizeExpertIds;
-  params.expert_id_payload_index = static_cast<int>(expertIdPayloadIndex);
-  params.invalid_expert_id = static_cast<int32_t>(invalidTokenExpertId);
-
-  // CFT handle-based counted writes
-  if (useCftCountedWrites) {
-    TVM_FFI_ICHECK(g_cft_manager && g_cft_manager->isInitialized())
-        << "CFT counted writes requested but the CFT endpoints are not initialized";
-    TVM_FFI_ICHECK(g_cft_manager->getLocalBackingPtr() ==
-                   reinterpret_cast<CUdeviceptr>(rankWorkSpacePtr))
-        << "CFT endpoints are bound to a different workspace";
-
-    // Fill peer LE IDs
-    auto const* leIds = g_cft_manager->getAllLeIds();
-    for (int i = 0; i < static_cast<int>(epSize); i++) {
-      params.cft_peer_le_ids[i] = leIds[i];
-    }
-
-    // LE payload offsets = workspace payload offsets (LE IS the workspace).
-    // No separate LE layout — fabric.try_put.counted writes directly into workspace
-    // recv_buffers.
-    for (int i = 0; i < numPayloads; i++) {
-      params.cft_le_payload_offsets[i] = payloadRecvBufferOffsets[i];
-    }
-    params.cft_le_counter_base = offsets[DISPATCH_COUNTED_WRITE_COUNTERS_OFFSET_INDEX];
-
-    // recv_buffers and le_dispatch_counters already point to the workspace (set above).
-    // No override needed — workspace IS the LE backing store.
-
-    params.cft_dispatch_counter_baseline = reinterpret_cast<uint64_t*>(
-        rankWorkSpacePtr + offsets[DISPATCH_COUNTER_BASELINE_OFFSET_INDEX]);
-  }
 
   // Resolve the optional active-rank mask. Default (no mask) = all bits set, which
   // exactly reproduces the pre-fault-tolerance kernel behavior.
@@ -1095,16 +969,15 @@ tensorrt_llm::DataType toTllmDataType(DLDataType dtype) {
 // The payload may be external or a view of the combine input region. Recognize the input
 // region by its address; payloadInWorkspace=true additionally requires that zero-copy path.
 // Other sources, including dispatch payload views, are staged when needed.
-// Fence combine reads from 'combinePayloadOffset'. CFT combine stages the local slice and
-// receives peer slices in a dedicated counted-write region before reduction. A Lamport combine
-// (useLamport, after a Lamport dispatch) reads the payload where it is and pushes it.
+// Fence combine reads from 'combinePayloadOffset'. A sentinel combine (useSentinel, after a
+// sentinel dispatch) reads the payload where it is and pushes it.
 // output: [local_num_tokens, elements_per_token] in the payload dtype.
 void moeA2ACombineOp(TensorView payload, int64_t localNumTokens, TensorView workspace,
                      TensorView metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
                      int64_t epSize, int64_t topK, int64_t combinePayloadOffset,
-                     bool payloadInWorkspace, bool useLowPrecision, bool useCftCountedWrites,
-                     bool enableRankMask, Optional<TensorView> activeRankMask, TensorView output,
-                     int64_t timeoutSec, bool enablePdl, bool useLamport) {
+                     bool payloadInWorkspace, bool useLowPrecision, bool enableRankMask,
+                     Optional<TensorView> activeRankMask, TensorView output, int64_t timeoutSec,
+                     bool enablePdl, bool useSentinel) {
   using namespace meta;
 
   // Validate inputs
@@ -1152,19 +1025,16 @@ void moeA2ACombineOp(TensorView payload, int64_t localNumTokens, TensorView work
       << "Combine EP size/top_k differs from its workspace layout";
   TVM_FFI_ICHECK(sizePerRank >= offsets[WORKSPACE_SIZE_INDEX])
       << "Workspace is smaller than its layout";
-  TVM_FFI_ICHECK(!useCftCountedWrites || offsets[CFT_ENABLED_INDEX])
-      << "Workspace was allocated without CFT support";
   TVM_FFI_ICHECK(runtimeMaxTokensPerRank <= offsets[MAX_NUM_TOKENS_INDEX])
       << "runtimeMaxTokensPerRank exceeds the allocation-time token capacity";
-  TVM_FFI_ICHECK(useLamport == isLamportRoundOpen(rankWorkSpacePtr))
-      << (useLamport ? "A Lamport combine needs a Lamport dispatch before it"
-                     : "A Lamport dispatch must be followed by a Lamport combine");
-  if (useLamport) {
-    TVM_FFI_ICHECK(!useLowPrecision && !useCftCountedWrites)
-        << "A Lamport combine uses neither the FP8 wire format nor CFT counted writes";
-    lamportCombine(payload, localNumTokens, workspace, offsets, runtimeMaxTokensPerRank, epRank,
-                   epSize, topK, enableRankMask, activeRankMask, output, timeoutSec, enablePdl);
-    setLamportRoundOpen(rankWorkSpacePtr, false);
+  TVM_FFI_ICHECK(useSentinel == isSentinelRoundOpen(rankWorkSpacePtr))
+      << (useSentinel ? "A sentinel combine needs a sentinel dispatch before it"
+                      : "A sentinel dispatch must be followed by a sentinel combine");
+  if (useSentinel) {
+    TVM_FFI_ICHECK(!useLowPrecision) << "A sentinel combine does not use the FP8 wire format";
+    sentinelCombine(payload, localNumTokens, workspace, offsets, runtimeMaxTokensPerRank, epRank,
+                    epSize, topK, enableRankMask, activeRankMask, output, timeoutSec, enablePdl);
+    setSentinelRoundOpen(rankWorkSpacePtr, false);
     return;
   }
   int64_t const regionSize = offsets[COMBINE_INPUT_SIZE_INDEX];
@@ -1215,44 +1085,6 @@ void moeA2ACombineOp(TensorView payload, int64_t localNumTokens, TensorView work
     params.combine_input_buffers[targetRank] = targetWorkspacePtr + combinePayloadOffset;
   }
 
-  // CFT requires the payload to be 16B-aligned (fabric.try_put.counted operates on 16B chunks).
-  if (useCftCountedWrites) {
-    TVM_FFI_ICHECK(params.wire_bytes_per_token % 16 == 0)
-        << "CFT combine payload has " << params.wire_bytes_per_token
-        << " bytes per token; CFT counted writes require 16-byte alignment";
-  }
-
-  // CFT receives peer pushes and the local contribution into a dedicated local inbox.
-  // Fence combine instead reads the peer combine input buffers directly.
-  params.use_cft_for_combine = useCftCountedWrites;
-  if (useCftCountedWrites) {
-    TVM_FFI_ICHECK(g_cft_manager && g_cft_manager->isInitialized())
-        << "CFT counted writes requested but the CFT endpoints are not initialized";
-    TVM_FFI_ICHECK(g_cft_manager->getLocalBackingPtr() ==
-                   reinterpret_cast<CUdeviceptr>(rankWorkSpacePtr))
-        << "CFT endpoints are bound to a different workspace";
-    auto const* leIds = g_cft_manager->getAllLeIds();
-    for (int i = 0; i < static_cast<int>(epSize); i++) {
-      params.cft_peer_le_ids[i] = leIds[i];
-    }
-
-    // Dedicated combine receive region: prepare writes the local slice and fabric pushes write
-    // peer slices.
-    int64_t const combineRecvRegionOffset = offsets[COMBINE_RECV_OFFSET_INDEX];
-    int64_t const receiveBytes = epSize * runtimeMaxTokensPerRank * params.wire_bytes_per_token;
-    TVM_FFI_ICHECK(receiveBytes <= offsets[COMBINE_RECV_SIZE_INDEX])
-        << "CFT combine receive payload exceeds its workspace capacity: need " << receiveBytes
-        << " bytes, capacity " << offsets[COMBINE_RECV_SIZE_INDEX];
-    params.cft_combine_recv_offset = static_cast<uint64_t>(combineRecvRegionOffset);
-    params.cft_le_combine_counter_base = offsets[COMBINE_COUNTED_WRITE_COUNTERS_OFFSET_INDEX];
-    params.cft_le_combine_counters = reinterpret_cast<uint64_t*>(
-        rankWorkSpacePtr + offsets[COMBINE_COUNTED_WRITE_COUNTERS_OFFSET_INDEX]);
-    params.cft_combine_recv_payload = rankWorkSpacePtr + combineRecvRegionOffset;
-    params.combine_counter_ep_stride = static_cast<int>(offsets[MAX_NUM_TOKENS_INDEX]);
-    params.cft_combine_counter_baseline = reinterpret_cast<uint64_t*>(
-        rankWorkSpacePtr + offsets[COMBINE_COUNTER_BASELINE_OFFSET_INDEX]);
-  }
-
   // Resolve the optional active-rank mask. Default (no mask) = all bits set.
   resolveRankMask(enableRankMask, activeRankMask, epRank, params.enable_rank_mask,
                   params.active_rank_mask);
@@ -1262,29 +1094,16 @@ void moeA2ACombineOp(TensorView payload, int64_t localNumTokens, TensorView work
   params.prepare_first_token = 0;
   if (params.use_low_precision) {
     params.prepare_num_tokens = params.ep_size * params.max_tokens_per_rank;
-  } else if (params.use_cft_for_combine) {
-    params.prepare_first_token = params.ep_rank * params.max_tokens_per_rank;
-    params.prepare_num_tokens = params.max_tokens_per_rank;
   } else {
     params.prepare_num_tokens = inputIsWorkspace ? 0 : params.ep_size * params.max_tokens_per_rank;
   }
-
-  params.cft_push_payload = params.use_low_precision ? combinePayloadPtr : params.source_payload;
-  params.cft_push_stride_per_token =
-      params.use_low_precision ? params.workspace_stride_per_token : params.source_stride_per_token;
-  params.reduce_stride_per_token =
-      params.use_cft_for_combine ? params.wire_bytes_per_token : params.workspace_stride_per_token;
+  params.reduce_stride_per_token = params.workspace_stride_per_token;
 
   params.stream = get_current_stream();
   params.timeout_cycles = timeoutCycles(timeoutSec);
   params.enable_pdl = enablePdl;
 
   tl::moe_a2a_prepare_combine_launch(params);
-
-  // CFT combine push: processing rank pushes results back to originating rank's LE.
-  if (params.use_cft_for_combine) {
-    tl::moe_a2a_cft_combine_push_launch(params);
-  }
 
   // Launch the combine kernel.
   tl::moe_a2a_combine_launch(params);
@@ -1332,19 +1151,17 @@ Tuple<Array<String>, Array<int64_t>> getMoeA2AMetaInfoIndexPairsOp() {
     names.push_back(pair.first);
     values.push_back(pair.second);
   }
-  // Limits of the Lamport transport and its payload formats.
-  std::pair<char const*, int64_t> const lamportConstants[] = {
-      {"MOE_A2A_LAMPORT_MAX_RANKS", lamport::kMaxRanks},
-      {"MOE_A2A_LAMPORT_MAX_TOP_K", lamport::kMaxTopK},
-      {"MOE_A2A_LAMPORT_MAX_TOKENS_PER_RANK", lamport::kMaxTokensPerRank},
-      {"MOE_A2A_LAMPORT_DISPATCH_BLOCKS_PER_SM", lamport::kDispatchBlocksPerSM},
-      {"MOE_A2A_LAMPORT_IDS_SENTINEL", static_cast<int32_t>(lamport::kIdsSentinel)},
-      {"MOE_A2A_LAMPORT_FORMAT_BF16", lamport::kBf16},
-      {"MOE_A2A_LAMPORT_FORMAT_MXFP8", lamport::kMxfp8},
-      {"MOE_A2A_LAMPORT_FORMAT_FP8_BLOCK128", lamport::kFp8Block128},
-      {"MOE_A2A_LAMPORT_FORMAT_NVFP4", lamport::kNvfp4},
+  // Limits of the sentinel protocol and its payload formats.
+  std::pair<char const*, int64_t> const sentinelConstants[] = {
+      {"MOE_A2A_SENTINEL_MAX_RANKS", sentinel::kMaxRanks},
+      {"MOE_A2A_SENTINEL_MAX_TOP_K", sentinel::kMaxTopK},
+      {"MOE_A2A_SENTINEL_ID_ROW_SENTINEL", static_cast<int32_t>(sentinel::kIdsSentinel)},
+      {"MOE_A2A_SENTINEL_FORMAT_BF16", sentinel::kBf16},
+      {"MOE_A2A_SENTINEL_FORMAT_MXFP8", sentinel::kMxfp8},
+      {"MOE_A2A_SENTINEL_FORMAT_FP8_BLOCK128", sentinel::kFp8Block128},
+      {"MOE_A2A_SENTINEL_FORMAT_NVFP4", sentinel::kNvfp4},
   };
-  for (auto const& pair : lamportConstants) {
+  for (auto const& pair : sentinelConstants) {
     names.push_back(pair.first);
     values.push_back(pair.second);
   }
@@ -1354,10 +1171,8 @@ Tuple<Array<String>, Array<int64_t>> getMoeA2AMetaInfoIndexPairsOp() {
 }  // namespace
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_get_workspace_layout, moeA2AGetWorkspaceLayoutOp);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_lamport_extend_workspace_layout,
-                              moeA2ALamportExtendWorkspaceLayoutOp);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_lamport_row_bytes, moeA2ALamportRowBytesOp);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_lamport_available, moeA2ALamportAvailableOp);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sentinel_row_bytes, moeA2ASentinelRowBytesOp);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sentinel_available, moeA2ASentinelAvailableOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_initialize, moeA2AInitializeOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_cft_handle_bytes, moeA2ACftHandleBytesOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_cft_create_endpoint, moeA2ACftCreateEndpointOp);

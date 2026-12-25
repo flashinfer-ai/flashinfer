@@ -101,7 +101,7 @@ def launch(
 
 
 def execute(inputs, config, tactic):
-    from ..runtime import _COMPILED, _COMPILE_LOCK
+    from ..runtime import _COMPILED, _COMPILE_LOCK, _load_cross_compiled
     from ....api import QuantFormat
 
     integer_weights = config.quant.weight is QuantFormat.MXINT4
@@ -190,8 +190,9 @@ def execute(inputs, config, tactic):
                         second_values,
                         route_group,
                         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-                        options=f"--gpu-arch sm_{major}{minor}a --enable-tvm-ffi",
+                        options=f"--gpu-arch sm_{major}{minor}{'' if major == 8 else 'a'} --enable-tvm-ffi",
                     )
+                    compiled = _load_cross_compiled(compiled)
                     _COMPILED[key] = compiled
         compiled(*tensors)
         if finalize:

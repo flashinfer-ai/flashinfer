@@ -15,26 +15,26 @@ limitations under the License.
 """
 
 import math
+from functools import partial
 
 import pytest
 import torch
-from tests.test_helpers.jit_utils import (
+
+from tests.jit.test_helpers.jit_utils import (
     gen_decode_attention_modules,
     gen_prefill_attention_modules,
 )
-from tests.test_helpers.utils_fp4 import create_nvfp4_kv, nvfp4_to_float
-from tests.test_helpers.parametrize import (
+from tests.quantization.test_helpers.utils_fp4 import create_nvfp4_kv, nvfp4_to_float
+from tests.infra.test_helpers.parametrize import (
     parametrize_product,
     pairwise_product_cases,
 )
-from functools import partial
 import flashinfer
 import flashinfer.cudnn.decode as cudnn_decode
 from flashinfer.cudnn.utils import cudnn_frontend_serves_frost_decode
 from flashinfer.cutile.cutile_common import is_cuda_tile_available
 from flashinfer.decode import _DECODE_AUTO_CUDNN_ENV
 from flashinfer.utils import get_compute_capability, has_flashinfer_jit_cache
-
 
 # H100 CI peak GPU memory: 62.6 GiB.
 pytestmark = pytest.mark.gpu_exclusive

@@ -18,7 +18,7 @@ typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
 typedef unsigned int       uint32_t;
-#if defined(__CUDACC_RTC__)
+#if defined(__CUDACC_RTC__) || defined(_MSC_VER)
 typedef unsigned long long uint64_t;
 #else
 typedef unsigned long      uint64_t;
@@ -47,12 +47,6 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
     return result;
 }
 
-#define CAKE_INF CUDART_INF_F
-#define SMEM_SHARED_STATE_OFF 0
-#define SMEM_SHARED_STATE_STAGE_BYTES 2048
-#define SMEM_SHARED_STATE_STRIDE 2048
-#define SMEM_TOTAL 2048
-#define THREADS 128
 #define LAUNCH_MIN_BLOCKS 3
 
 #include <math_constants.h>

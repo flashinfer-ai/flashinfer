@@ -1,6 +1,7 @@
 """NVLink one-sided dispatch/combine: model-shaped round trips, round sequences
-with changing token counts and rank skew, and the workspace layout. A subset of
-the cases also runs on the Cake backend, which implements the same protocol.
+with changing token counts and rank skew, the workspace layout and the CFT
+logical endpoints over the workspace. A subset of the cases also runs on the
+Cake backend, which implements the same protocol.
 
 Each multi-rank case spawns one process per EP rank from this pytest process,
 so a single ``pytest`` run covers every EP size the machine has GPUs for:
@@ -25,10 +26,6 @@ import torch
 
 FP8_E4M3_MAX = 448.0
 FP4_E2M1_MAX = 6.0
-# Bytes one fabric.try_put moves; payload rows that are not a multiple of it
-# take the fence path even when CFT is requested.
-CFT_ALIGNMENT_BYTES = 16
-CFT_MAX_TOKENS = 128
 
 
 @dataclass(frozen=True)
@@ -125,19 +122,21 @@ class Case:
     """A workload sharing one communicator across ``rounds``, with no host
     synchronization between rounds.
 
-    ``backend`` names the moe_ep communication backend. ``mode`` maps to
-    ``NVLinkOneSidedConfig.cft``: auto (None), fence (False) or cft (True),
-    each with ``lamport=False``; ``lamport`` is ``lamport=True, cft=False``
-    (Lamport steps up to its default token limit, fence steps above it).
-    Cake has no CFT transport and only runs ``auto``. ``payload_in_workspace`` writes the expert output into the
-    combine input region before combine. ``fp8_combine`` sends combine payloads
-    as FP8. ``graph`` captures the whole round sequence in one CUDA graph and
-    replays it.
+    ``backend`` names the moe_ep communication backend. ``mode`` is
+    ``NVLinkOneSidedConfig.sync_protocol``: auto and sentinel take the
+    sentinel protocol for the steps it carries (auto up to its token limit)
+    and the fence protocol for the others, fence the fence protocol only. A
+    sentinel case skips where the sentinel protocol is unavailable; an auto
+    case then runs every step on the fence protocol. Cake has no protocol to
+    select and only runs ``auto``. ``payload_in_workspace`` writes
+    the expert output into the combine input region before combine.
+    ``fp8_combine`` sends combine payloads as FP8. ``graph`` captures the whole
+    round sequence in one CUDA graph and replays it.
     """
 
     model: ModelShape
     rounds: tuple[Round, ...]
-    mode: Literal["auto", "fence", "cft", "lamport"] = "auto"
+    mode: Literal["auto", "fence", "sentinel"] = "auto"
     payload_in_workspace: bool = False
     fp8_combine: bool = False
     graph: bool = False
@@ -288,12 +287,12 @@ def _cpu(tensor: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
 # ----------------------------------------------------------------------------
 
 
-def _transport(cft, lamport) -> str:
-    return "lamport" if lamport else "cft" if cft else "fence"
+def _protocol(sentinel) -> str:
+    return "sentinel" if sentinel else "fence"
 
 
 class _RecordingModule:
-    """Forwards to the kernel module and records each launch's transport."""
+    """Forwards to the kernel module and records each launch's protocol."""
 
     def __init__(self, module, launches: list) -> None:
         self._module = module
@@ -303,11 +302,11 @@ class _RecordingModule:
         return getattr(self._module, name)
 
     def moe_a2a_dispatch(self, *args):
-        self._launches.append(("dispatch", _transport(args[10], args[13])))
+        self._launches.append(("dispatch", _protocol(args[12])))
         return self._module.moe_a2a_dispatch(*args)
 
     def moe_a2a_combine(self, *args):
-        self._launches.append(("combine", _transport(args[11], args[17])))
+        self._launches.append(("combine", _protocol(args[16])))
         return self._module.moe_a2a_combine(*args)
 
 
@@ -355,26 +354,19 @@ def _run_case(case: Case, rank: int) -> dict:
     )
     if one_sided:
         config = NVLinkOneSidedConfig(
-            cft={"auto": None, "fence": False, "cft": True, "lamport": False}[
-                case.mode
-            ],
-            # Lamport against the fence transport: test_nvlink_one_sided_lamport.py.
-            lamport=case.mode == "lamport",
+            sync_protocol=case.mode,
             timeout_sec=30,
             **options,
         )
     else:
-        assert case.mode == "auto", "Cake has no CFT transport to select"
+        assert case.mode == "auto", "Cake has no protocol to select"
         config = CakeAlltoAllConfig(**options)
     comm = create_communication(
         BootstrapConfig(world_size=case.ep_size, rank=rank), params, config
     )
     try:
-        cft_enabled = one_sided and comm._cft_enabled
-        if case.mode == "cft" and not cft_enabled:
-            return {"skip": "CFT counted writes are unavailable on this platform"}
-        if case.mode == "lamport" and not comm.lamport_enabled:
-            return {"skip": "the Lamport transport is unavailable here"}
+        if case.mode == "sentinel" and not comm.sentinel_enabled:
+            return {"skip": "the sentinel protocol is unavailable here"}
         launches: list = []
         combine_offsets: list = []
         if one_sided:
@@ -444,7 +436,7 @@ def _run_case(case: Case, rank: int) -> dict:
             outputs = sequence()
         torch.cuda.synchronize()
 
-        # Region boundaries stay fixed across token counts and transports.
+        # Region boundaries stay fixed across token counts and protocols.
         assert len(set(combine_offsets)) == 1, combine_offsets
         result = {
             "rank": rank,
@@ -460,8 +452,7 @@ def _run_case(case: Case, rank: int) -> dict:
                 for o in outputs
             ],
             "launches": launches,
-            "cft_enabled": cft_enabled,
-            "lamport_max_tokens": comm.lamport_max_tokens if one_sided else 0,
+            "sentinel_max_tokens": comm.sentinel_max_tokens if one_sided else 0,
         }
         dist.barrier()
         return result
@@ -516,10 +507,10 @@ def _run(case: Case) -> list[dict]:
 
 
 def _verify_dispatch(
-    case: Case, results: list[dict], receiver: int, index: int, lamport: bool
+    case: Case, results: list[dict], receiver: int, index: int, sentinel: bool
 ) -> None:
     """Received rows, payload bytes, routing and padding against the inputs;
-    a Lamport step's row of token ``t`` from a source is its row ``t``."""
+    a sentinel step's row of token ``t`` from a source is its row ``t``."""
     payload, sf, slots, weights = results[receiver]["outputs"][index]["dispatch"]
     maximum = max(case.rounds[index].tokens)
     payload = payload.view(case.ep_size, maximum, -1)
@@ -542,7 +533,7 @@ def _verify_dispatch(
         order = observed_ids.argsort()
         exact = dict(rtol=0, atol=0)
         torch.testing.assert_close(observed_ids[order], expected_ids, **exact)
-        if lamport:
+        if sentinel:
             torch.testing.assert_close(torch.where(valid)[0], observed_ids, **exact)
         torch.testing.assert_close(
             slots[source, ~valid], torch.full_like(slots[source, ~valid], -1)
@@ -602,39 +593,17 @@ def _assert_results(case: Case, results: list[dict]) -> None:
         assert len(result["outputs"]) == len(case.rounds)
         expected_launches = []
         for i, spec in enumerate(case.rounds):
-            payload, sf, slots, weights = result["inputs"][i]
-            lamport = (
-                case.mode == "lamport"
+            sentinel = (
+                case.mode in ("auto", "sentinel")
                 and not case.eplb
-                and max(spec.tokens) <= result["lamport_max_tokens"]
+                and max(spec.tokens) <= result["sentinel_max_tokens"]
             )
             _verify_combine(case, results, rank, i)
             if result["outputs"][i]["dispatch"] is not None:
-                _verify_dispatch(case, results, rank, i, lamport)
-            requested = (
-                result["cft_enabled"]
-                and case.mode != "fence"
-                and (case.mode == "cft" or max(spec.tokens) <= CFT_MAX_TOKENS)
-            )
-            # Wire eligibility, computed independently of the backend.
-            rows = (
-                (payload, slots, weights)
-                if sf is None
-                else (payload, sf, slots, weights)
-            )
-            dispatch_cft = requested and all(
-                t.shape[1] * t.element_size() % CFT_ALIGNMENT_BYTES == 0 for t in rows
-            )
-            combine_cft = (
-                requested
-                and case.model.hidden_size
-                * (1 if case.fp8_combine else 2)
-                % CFT_ALIGNMENT_BYTES
-                == 0
-            )
+                _verify_dispatch(case, results, rank, i, sentinel)
             expected_launches += [
-                ("dispatch", _transport(dispatch_cft, lamport)),
-                ("combine", _transport(combine_cft, lamport)),
+                ("dispatch", _protocol(sentinel)),
+                ("combine", _protocol(sentinel)),
             ]
             if case.eplb:
                 expected = torch.stack(
@@ -656,8 +625,7 @@ def _assert_results(case: Case, results: list[dict]) -> None:
 # ----------------------------------------------------------------------------
 
 # A four-rank communicator reused across changing token counts and peer
-# dependencies, including zero-token and delayed ranks. 128/129 tokens straddle
-# the automatic CFT threshold.
+# dependencies, including zero-token and delayed ranks.
 _ROUND_SEQUENCE = (
     Round((3, 0, 2, 1), Routing.LOCAL, 0),
     Round((1, 129, 0, 5), Routing.SPREAD, 1),
@@ -696,23 +664,23 @@ CASES = [
         for model, ep_size in _MODEL_EP_SIZES
         for num_tokens in (1, 128, 1024)
     ],
-    # The Lamport transport at the model shapes it carries (hidden_size a
-    # multiple of 256), in steps within its default token limit.
+    # The sentinel protocol at the model shapes it carries (hidden_size a
+    # multiple of 256).
     *[
         pytest.param(
             Case(
                 model=model,
                 rounds=(Round((num_tokens,) * ep_size, Routing.SPREAD, -1),),
-                mode="lamport",
+                mode="sentinel",
             ),
-            id=f"model-{model.name}-ep{ep_size}-tokens{num_tokens}-lamport",
+            id=f"model-{model.name}-ep{ep_size}-tokens{num_tokens}-sentinel",
         )
         for model, ep_size in _MODEL_EP_SIZES
         if model.hidden_size % 256 == 0
         for num_tokens in (1, 128)
     ],
     # BF16/FP8 combine with external or workspace-resident expert output (the
-    # Lamport transport combines BF16 only).
+    # sentinel protocol combines BF16 only).
     *[
         pytest.param(
             Case(
@@ -724,9 +692,13 @@ CASES = [
             ),
             id=f"combine-{'fp8' if fp8_combine else 'bf16'}-"
             f"{'workspace' if payload_in_workspace else 'external'}"
-            f"{'-lamport' if mode == 'lamport' else ''}",
+            f"{'-sentinel' if mode == 'sentinel' else ''}",
         )
-        for mode, fp8_combine in (("auto", False), ("auto", True), ("lamport", False))
+        for mode, fp8_combine in (
+            ("auto", False),
+            ("auto", True),
+            ("sentinel", False),
+        )
         for payload_in_workspace in (False, True)
     ],
     *[
@@ -746,11 +718,10 @@ CASES = [
             ("auto", False, True),
             ("auto", False, False),
             ("auto", True, True),
-            ("cft", True, True),
             ("fence", True, True),
-            ("lamport", False, True),
-            ("lamport", False, False),
-            ("lamport", True, True),
+            ("sentinel", False, True),
+            ("sentinel", False, False),
+            ("sentinel", True, True),
         )
     ],
     # Rank-distinct EPLB statistics, including a rank with no input tokens.
@@ -817,7 +788,67 @@ CASES += [
 ]
 
 
-@pytest.mark.parametrize("case", CASES)
+# Cake's kernels are built for sm_100/sm_103 only, and the sentinel kernels
+# (moe_alltoall_sentinel.cuh) for sm_100/sm_103/sm_107 only. Marking those cases
+# at collection skips them before any rank is spawned.
+_SENTINEL_SKIP = pytest.mark.skipif(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3), (10, 7)),
+    reason="the sentinel protocol has kernels for sm_100, sm_103 and sm_107 only",
+)
+
+
+def _arch_marks(case: Case) -> list:
+    if case.backend == "cake":
+        return [pytest.mark.arch_blackwell]
+    return [_SENTINEL_SKIP] if case.mode == "sentinel" else []
+
+
+# Each case spawns one process per rank. The regular lane runs every model
+# shape at one token count (the three EP4 shapes together cover 1, 128 and
+# 1024 tokens; the EP8 shapes cost nothing on smaller runners), and drops
+# round sequences and combines that repeat another case's protocol path.
+# --full runs every case.
+_FULL_ONLY_CASES = frozenset(
+    (
+        "model-gpt_oss-ep4-tokens1",
+        "model-gpt_oss-ep4-tokens128",
+        "model-deepseek_v4_flash-ep4-tokens128",
+        "model-deepseek_v4_flash-ep4-tokens1024",
+        "model-deepseek_v41_flash_dspark-ep4-tokens1",
+        "model-deepseek_v41_flash_dspark-ep4-tokens1024",
+        # auto takes the sentinel protocol for every round on sm_10x and the
+        # fence protocol elsewhere: the sentinel and fence graph cases.
+        "round-sequence-ep4-auto-graph",
+        # The round sequences combine BF16 from the workspace.
+        "combine-bf16-workspace",
+    )
+)
+assert _FULL_ONLY_CASES.issubset(case.id for case in CASES)
+
+
+def pytest_generate_tests(metafunc):
+    if metafunc.definition.name != "test_nvlink_one_sided":
+        return
+    full = metafunc.config.getoption("--full")
+    metafunc.parametrize(
+        "case",
+        [
+            pytest.param(
+                *case.values,
+                marks=[
+                    *case.marks,
+                    *_arch_marks(case.values[0]),
+                    pytest.mark.gpu_resources(count=case.values[0].ep_size),
+                ],
+                id=case.id,
+            )
+            for case in CASES
+            if full or case.id not in _FULL_ONLY_CASES
+        ],
+    )
+
+
 def test_nvlink_one_sided(case: Case) -> None:
     _assert_results(case, _run(case))
 
@@ -827,34 +858,39 @@ def test_nvlink_one_sided(case: Case) -> None:
 # ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("cft", [False, True])
-def test_workspace_layout(cft: bool) -> None:
-    """Regions are disjoint, aligned and fixed by the allocation-time capacities."""
+def test_workspace_layout() -> None:
+    """Regions are disjoint, aligned and fixed by the allocation-time capacities;
+    the sentinel regions follow the fence regions."""
     from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided.kernels import (
         get_nvlink_one_sided_alltoall_module,
         layout_constants,
     )
 
     index = layout_constants()
-    ep_size, top_k, capacity, hidden = 8, 6, 128, 7168
+    ep_size, top_k, capacity, hidden, sentinel_tokens = 8, 6, 128, 7168, 32
     dispatch_bytes = ep_size * capacity * (hidden + 2 * top_k * 4)
     combine_input_bytes = ep_size * capacity * hidden * 2
-    combine_recv_bytes = ep_size * capacity * hidden if cft else 0
-    layout = torch.empty(index.NUM_METAINFO_FIELDS, dtype=torch.int64)
-    get_nvlink_one_sided_alltoall_module().moe_a2a_get_workspace_layout(
-        ep_size,
-        capacity,
-        top_k,
-        dispatch_bytes,
-        combine_input_bytes,
-        combine_recv_bytes,
-        0,
-        cft,
-        layout,
-    )
 
-    def field(name: str) -> int:
-        return int(layout[getattr(index, name)])
+    def layout(sentinel_max_tokens: int, fmt: str = "BF16") -> torch.Tensor:
+        metainfo = torch.empty(index.NUM_METAINFO_FIELDS, dtype=torch.int64)
+        get_nvlink_one_sided_alltoall_module().moe_a2a_get_workspace_layout(
+            ep_size,
+            capacity,
+            top_k,
+            dispatch_bytes,
+            combine_input_bytes,
+            0,
+            sentinel_max_tokens,
+            getattr(index, f"SENTINEL_FORMAT_{fmt}"),
+            hidden,
+            metainfo,
+        )
+        return metainfo
+
+    fence_only, both = layout(0), layout(sentinel_tokens)
+
+    def field(name: str, metainfo: torch.Tensor = both) -> int:
+        return int(metainfo[getattr(index, name)])
 
     alignment = index.WORKSPACE_ALIGNMENT
     dispatch_start = field("DISPATCH_PAYLOAD_OFFSET_INDEX")
@@ -874,17 +910,173 @@ def test_workspace_layout(cft: bool) -> None:
         "TOPK_TARGET_RANKS_OFFSET_INDEX"
     )
     assert capacity * top_k * 4 <= routes < capacity * (top_k + 1) * 4 + alignment
-    if cft:
-        recv_start = field("COMBINE_RECV_OFFSET_INDEX")
-        recv_bytes = field("COMBINE_RECV_SIZE_INDEX")
-        assert combine_end <= recv_start and recv_start % alignment == 0
-        assert recv_bytes == combine_recv_bytes
-        assert recv_start + recv_bytes <= total
-        assert (
-            dispatch_end
-            <= field("COMBINE_COUNTED_WRITE_COUNTERS_OFFSET_INDEX")
-            < combine_start
+    fence_end = combine_end
+
+    # Without sentinel regions their fields are zero and the fence regions end
+    # the slice; with them the fence offsets stay and the sentinel regions
+    # follow in order, each sized by sentinel_max_tokens * ep_size rows.
+    sentinel_fields = [
+        name
+        for name in vars(index)
+        if name.startswith("SENTINEL_") and name.endswith("_INDEX")
+    ]
+    assert all(field(name, fence_only) == 0 for name in sentinel_fields)
+    assert fence_end <= field("WORKSPACE_SIZE_INDEX", fence_only)
+    fence_fields = [
+        name
+        for name in vars(index)
+        if name.endswith("_OFFSET_INDEX") and not name.startswith("SENTINEL_")
+    ]
+    assert all(field(name, fence_only) == field(name) for name in fence_fields)
+    rows = ep_size * sentinel_tokens
+    topk_row = 16 * -(-top_k * 4 // 16)
+    regions = [
+        ("SENTINEL_STATE_OFFSET_INDEX", 128 + sentinel_tokens * 8),
+        ("SENTINEL_PAYLOAD_ROWS_OFFSET_INDEX", rows * 2 * hidden),
+        ("SENTINEL_SCALE_ROWS_OFFSET_INDEX", 0),
+        ("SENTINEL_WEIGHT_ROWS_OFFSET_INDEX", rows * topk_row),
+        ("SENTINEL_ID_ROWS_OFFSET_INDEX", 2 * field("SENTINEL_ID_ROW_SET_SIZE_INDEX")),
+        ("SENTINEL_COMBINE_ROWS_OFFSET_INDEX", rows * 2 * hidden),
+        ("SENTINEL_RECV_PAYLOAD_OFFSET_INDEX", rows * 2 * hidden),
+        ("SENTINEL_RECV_SCALE_OFFSET_INDEX", 0),
+        ("SENTINEL_RECV_IDS_OFFSET_INDEX", rows * top_k * 4),
+        ("SENTINEL_RECV_WEIGHTS_OFFSET_INDEX", rows * top_k * 4),
+    ]
+    assert field("SENTINEL_ID_ROW_SET_SIZE_INDEX") >= rows * topk_row
+    end = fence_end
+    for name, size in regions:
+        assert field(name) >= end and field(name) % 128 == 0, name
+        end = field(name) + size
+    assert end <= total and total % alignment == 0
+    assert field("SENTINEL_MAX_NUM_TOKENS_INDEX") == sentinel_tokens
+    assert field("SENTINEL_HIDDEN_SIZE_INDEX") == hidden
+
+    # MXFP8 scales travel as 16-bit lanes: their landing rows are twice as wide
+    # as their receive rows.
+    mxfp8 = layout(sentinel_tokens, "MXFP8")
+    landing_scales = field("SENTINEL_WEIGHT_ROWS_OFFSET_INDEX", mxfp8) - field(
+        "SENTINEL_SCALE_ROWS_OFFSET_INDEX", mxfp8
+    )
+    recv_scales = field("SENTINEL_RECV_IDS_OFFSET_INDEX", mxfp8) - field(
+        "SENTINEL_RECV_SCALE_OFFSET_INDEX", mxfp8
+    )
+    assert rows * hidden // 16 <= landing_scales < rows * hidden // 16 + alignment
+    assert rows * hidden // 32 <= recv_scales < rows * hidden // 32 + 128
+
+
+def _cft_endpoints_worker(rank: int, world: int, out_dir: str) -> None:
+    """Bind, query, release, rebind and destroy the CFT logical endpoints of a
+    workspace; writes the result of this rank."""
+    import torch.distributed as dist
+
+    from flashinfer.comm.comm_backend import TorchDistBackend
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        MoEEpCommParams,
+        NVLinkOneSidedAlltoAll,
+        NVLinkOneSidedConfig,
+        create_communication,
+    )
+    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided.cft import (
+        CftEndpoints,
+    )
+
+    def alltoall():
+        return create_communication(
+            BootstrapConfig(world_size=world, rank=rank),
+            MoEEpCommParams(
+                num_experts=8 * world,
+                top_k=8,
+                max_tokens_per_rank=16,
+                hidden_size=1024,
+                dtype=torch.bfloat16,
+            ),
+            NVLinkOneSidedConfig(sync_protocol="fence"),
         )
-    else:
-        assert field("COMBINE_RECV_SIZE_INDEX") == 0
-        assert combine_end <= total
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        backend="cpu:gloo,cuda:nccl",
+        init_method=f"file://{os.path.join(out_dir, 'rendezvous')}",
+        rank=rank,
+        world_size=world,
+        device_id=torch.device("cuda", rank),
+    )
+    try:
+        if NVLinkOneSidedAlltoAll.is_platform_supported():
+            local = None
+        else:
+            local = "nvlink_one_sided is not supported on this GPU"
+        reasons = [None] * world
+        dist.all_gather_object(reasons, local)
+        if any(reasons):
+            torch.save(
+                {"skip": next(r for r in reasons if r)},
+                os.path.join(out_dir, f"rank{rank}.pt"),
+            )
+            return
+        comm_backend = TorchDistBackend()
+        a2a = alltoall()
+        try:
+            endpoints = CftEndpoints.bind(a2a, comm_backend)
+            if endpoints is None:
+                result = {"skip": "CFT logical endpoints are not available"}
+            else:
+                ids = endpoints.ids()
+                gathered = [None] * world
+                dist.all_gather_object(gathered, ids.tolist())
+                second_bind = CftEndpoints.bind(a2a, comm_backend)
+                endpoints.release()
+                endpoints.rebind(comm_backend, ids)
+                # The endpoints keep the workspace after the all-to-all is gone.
+                a2a.destroy()
+                ids_without_alltoall = endpoints.ids().tolist()
+                endpoints.destroy()
+                workspaces_left = len(NVLinkOneSidedAlltoAll._WORKSPACES)
+                a2a = alltoall()
+                endpoints = CftEndpoints.bind(a2a, comm_backend)
+                rebound = endpoints is not None
+                if rebound:
+                    endpoints.destroy()
+                result = {
+                    "ids": ids.tolist(),
+                    "gathered": gathered,
+                    "second_bind": second_bind,
+                    "ids_without_alltoall": ids_without_alltoall,
+                    "workspaces_left": workspaces_left,
+                    "rebound": rebound,
+                }
+        finally:
+            a2a.destroy()
+        torch.save(result, os.path.join(out_dir, f"rank{rank}.pt"))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu_resources(count=2)
+def test_cft_endpoints() -> None:
+    """Every rank sees the same logical-endpoint ID per rank, a rebind after a
+    release keeps the IDs, a process holds one binding, and the endpoints keep
+    the workspace until they are destroyed."""
+    import torch.multiprocessing as mp
+
+    world = 2
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"requires {world} GPUs")
+    with tempfile.TemporaryDirectory() as out_dir:
+        mp.spawn(_cft_endpoints_worker, args=(world, out_dir), nprocs=world, join=True)
+        results = [
+            torch.load(os.path.join(out_dir, f"rank{r}.pt"), weights_only=False)
+            for r in range(world)
+        ]
+    if "skip" in results[0]:
+        assert all("skip" in r for r in results), "inconsistent support across ranks"
+        pytest.skip(results[0]["skip"])
+    assert all(r["gathered"] == results[0]["gathered"] for r in results)
+    assert all(r["ids"] == results[0]["ids"] for r in results)
+    for r in results:
+        assert r["second_bind"] is None
+        assert r["ids_without_alltoall"] == r["ids"]
+        assert r["workspaces_left"] == 0
+        assert r["rebound"]
+    assert len(set(results[0]["ids"])) == world

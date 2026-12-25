@@ -4,6 +4,7 @@ import traceback
 from typing import Optional, Tuple
 
 import pytest
+
 import torch
 from mpi4py import MPI
 
@@ -23,10 +24,16 @@ from flashinfer.norm import rmsnorm
 from flashinfer.utils import is_confidential_compute
 
 # Test helpers
-from tests.test_helpers.comm import (
+from tests.comm.test_helpers.comm import (
     init_torch_distributed_from_mpi,
     cleanup_torch_distributed,
 )
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
+
+pytestmark = pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4)
 
 
 @torch.inference_mode()
@@ -291,14 +298,25 @@ def run_allreduce_test(
     trtllm_mnnvl_ar.mpi_barrier()
 
 
-@pytest.mark.parametrize(
-    "seq_lens",
-    [[1], [4], [15], [27, 11, 24, 256], [127], [998, 2048]],
+# (fusion, dtype) is one axis so that pairwise runs every backend x pattern x
+# dtype kernel; seq_lens x backend pairs keep each one-shot/two-shot switch.
+@parametrize_product(
+    {
+        "seq_lens": [[1], [4], [15], [27, 11, 24, 256], [127], [998, 2048]],
+        "fusion,dtype": [
+            (fusion, dtype)
+            for fusion in (False, True)
+            for dtype in (torch.float16, torch.bfloat16)
+        ],
+        "hidden_size": [2880, 7168],
+        "backend": ["auto", "trtllm", "mnnvl"],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"s{'_'.join(map(str, case[0]))}-{'fused' if case[1][0] else 'ar'}"
+        f"-{str(case[1][1]).removeprefix('torch.')}-h{case[2]}-{case[3]}"
+    ),
 )
-@pytest.mark.parametrize("fusion", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("hidden_size", [2880, 7168])
-@pytest.mark.parametrize("backend", ["auto", "trtllm", "mnnvl"])
 def test_allreduce_unified(
     monkeypatch,
     seq_lens: list[int],
@@ -314,10 +332,19 @@ def test_allreduce_unified(
     run_allreduce_test(monkeypatch, seq_lens, fusion, dtype, hidden_size, backend)
 
 
-@pytest.mark.parametrize("seq_len", [64, 256])
-@pytest.mark.parametrize("use_oneshot", [True, False])
-@pytest.mark.parametrize("fusion", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@parametrize_product(
+    {
+        "seq_len": [64, 256],
+        "use_oneshot": [True, False],
+        "fusion": [False, True],
+        "dtype": [torch.float16, torch.bfloat16],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"s{case[0]}-{'oneshot' if case[1] else 'twoshot'}"
+        f"-{'fused' if case[2] else 'ar'}-{str(case[3]).removeprefix('torch.')}"
+    ),
+)
 def test_allreduce_trtllm_multicast_free(
     monkeypatch,
     seq_len: int,
@@ -351,6 +378,25 @@ def test_allreduce_trtllm_multicast_free(
             backend="trtllm",
             use_oneshot=use_oneshot,
         )
+    finally:
+        is_confidential_compute.cache_clear()
+
+
+def test_allreduce_trtllm_multicast_free_recreated_world(monkeypatch):
+    """Changing workspace sizes after WORLD teardown must use fresh handles."""
+    monkeypatch.setenv("FLASHINFER_CONFIDENTIAL_COMPUTE", "1")
+    is_confidential_compute.cache_clear()
+    try:
+        for seq_len in (64, 256, 64):
+            run_allreduce_test(
+                monkeypatch,
+                [seq_len],
+                fusion=False,
+                dtype=torch.float16,
+                hidden_size=4096,
+                backend="trtllm",
+                use_oneshot=True,
+            )
     finally:
         is_confidential_compute.cache_clear()
 

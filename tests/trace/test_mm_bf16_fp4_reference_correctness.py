@@ -51,6 +51,8 @@ def test_mm_bf16_fp4_reference_correctness(backend, shape_kwargs):
         )
     except Exception as exc:
         pytest.skip(f"mm_bf16_fp4 ({backend}) unavailable: {exc}")
+    if torch.cuda.get_device_capability()[0] == 8:
+        pytest.skip("SM8x W4A16 packed weights have no trace template")
     # The prepared layouts are what the dispatch keys off, so a real prepared
     # call must resolve back to the template that describes it.
     assert mm_bf16_fp4_trace_dispatch(**inputs) is tpl
@@ -73,7 +75,7 @@ def test_mm_bf16_fp4_reference_correctness(backend, shape_kwargs):
     if backend == "cute-dsl" and _cute_dsl_uses_sm100_layout(
         *torch.cuda.get_device_capability()
     ):
-        from tests.test_helpers.w4a16_reference import (
+        from tests.moe_ep.test_helpers.w4a16_reference import (
             assert_w4a16_bits,
             dense_w4a16_reference,
         )

@@ -14,13 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import itertools
 import math
-import pytest
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Dict, Optional, Union
+
+import pytest
 import torch
 from cuda.bindings import runtime
+from _pytest.mark.structures import ParameterSet
 from torch.nn import functional as F
 
 from flashinfer import (
@@ -61,8 +64,8 @@ from flashinfer.fused_moe.core import (
     _maybe_get_cached_w3_w1_permute_indices,
     Fp8QuantizationType,
 )
-from .utils import is_gated_activation, skip_checks, QuantMode
-
+from tests.infra.test_helpers.parametrize import parametrize_product
+from .utils import is_gated_activation, skip_checks, static_skip_reason, QuantMode
 
 # Max num tokens to tune for trtllm-gen fused moe
 TUNE_MAX_NUM_TOKENS = 4096
@@ -1209,13 +1212,21 @@ class MxInt4BlockScaleMoe(Moe):
 
 
 class FP8BlockScaleMoe(Moe):
-    """FP8 MoE implementation with block scaling (DeepSeek style or MxFp8 x MxFp8)."""
+    """FP8 MoE implementation with block scaling (DeepSeek style or MxFp8 x MxFp8).
+
+    ``block_size`` is the side of the square DeepSeek FP32 scale block: 128
+    (the checkpoint layout) or 32 (vLLM's re-blocked TP shards, Prims-TS
+    only). MXFP8 ignores it.
+    """
 
     def __init__(
-        self, fp8_quantization_type: QuantMode = QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+        self,
+        fp8_quantization_type: QuantMode = QuantMode.FP8_BLOCK_SCALE_DEEPSEEK,
+        block_size: int = 128,
     ):
         super().__init__()
         self.fp8_quantization_type = fp8_quantization_type
+        self.block_size = block_size
 
     @property
     def quant_mode(self) -> QuantMode:
@@ -1233,20 +1244,21 @@ class FP8BlockScaleMoe(Moe):
         ]  # [num_experts, 2*intermediate_size, hidden_size]
 
         if self.fp8_quantization_type == QuantMode.FP8_BLOCK_SCALE_DEEPSEEK:
+            block = self.block_size
             # Quantize weights to FP8
             gemm1_weights_fp8 = gemm1_weights.to(torch.float8_e4m3fn)
             gemm1_scales = 2 * torch.rand(
                 (
                     num_experts,
-                    intermediate_size_factor * intermediate_size // 128,
-                    hidden_size // 128,
+                    intermediate_size_factor * intermediate_size // block,
+                    hidden_size // block,
                 ),
                 device="cuda",
             ).to(torch.float)
 
             gemm2_weights_fp8 = gemm2_weights.to(torch.float8_e4m3fn)
             gemm2_scales = 2 * torch.rand(
-                (num_experts, hidden_size // 128, intermediate_size // 128),
+                (num_experts, hidden_size // block, intermediate_size // block),
                 device="cuda",
             ).to(torch.float)
         elif self.fp8_quantization_type == QuantMode.FP8_BLOCK_SCALE_MXFP8:
@@ -1337,7 +1349,7 @@ class FP8BlockScaleMoe(Moe):
         # todo(Yingyi):quantize bf16 to fp8
         if self.fp8_quantization_type == QuantMode.FP8_BLOCK_SCALE_DEEPSEEK:
             hidden_states_quant, hidden_states_scale = to_float8_blockwise(
-                hidden_states
+                hidden_states, block_size_n=self.block_size
             )
         elif self.fp8_quantization_type == QuantMode.FP8_BLOCK_SCALE_MXFP8:
             hidden_states_quant, hidden_states_scale = mxfp8_quantize(
@@ -1705,11 +1717,12 @@ class FP8BlockScaleMoe(Moe):
         n_rows, intermediate_size = ref_routed.shape
 
         if self.fp8_quantization_type == QuantMode.FP8_BLOCK_SCALE_DEEPSEEK:
-            # Per-(1, 128) linear block scale derived from the reference.
+            # Per-(1, block) linear block scale derived from the reference.
+            block = self.block_size
             finfo = torch.finfo(torch.float8_e4m3fn)
-            n_blocks = intermediate_size // 128
+            n_blocks = intermediate_size // block
             scale = (
-                ref_routed.view(n_rows, n_blocks, 128)
+                ref_routed.view(n_rows, n_blocks, block)
                 .abs()
                 .amax(dim=-1, keepdim=True)
                 .clamp(min=1e-12)
@@ -1718,7 +1731,7 @@ class FP8BlockScaleMoe(Moe):
             kernel_dequant = (
                 kernel_routed.view(torch.float8_e4m3fn)
                 .to(torch.float32)
-                .view(n_rows, n_blocks, 128)
+                .view(n_rows, n_blocks, block)
                 * scale
             ).view(n_rows, intermediate_size)
         else:  # FP8_BLOCK_SCALE_MXFP8
@@ -2767,6 +2780,37 @@ def routing_reference_minimax2(
     return permute_info, scores
 
 
+def routing_reference_logit_bias_sigmoid(
+    expert_logits,
+    routing_bias,
+    top_k,
+    num_experts,
+    padding,
+    routed_scaling_factor,
+    renormalize,
+):
+    """TopK(logits + bias) -> Sigmoid(logits) [-> Renormalize] -> Scale reference
+    (LogitBiasSigmoidRenorm / LogitBiasSigmoid).
+    The bias is added to the logits for expert selection only; the weights are the
+    un-biased sigmoid(logits), optionally divided by (their sum + 1e-20), times
+    routed_scaling_factor.
+    """
+    logits = expert_logits.float()
+    _, topk_idx = torch.topk(logits + routing_bias.float(), k=top_k, dim=-1)
+
+    raw_weights = torch.sigmoid(logits).gather(-1, topk_idx)
+    if renormalize:
+        raw_weights = raw_weights / (raw_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    if routed_scaling_factor is not None:
+        raw_weights = raw_weights * routed_scaling_factor
+    raw_weights = raw_weights.to(expert_logits.dtype)
+
+    scores = torch.zeros_like(logits, dtype=expert_logits.dtype)
+    scores.scatter_(1, topk_idx, raw_weights)
+    permute_info = routing_reference(scores, top_k, padding)
+    return permute_info, scores
+
+
 def check_accuracy(a, b, atol, rtol, percent):
     """Unified accuracy checking function with detailed error reporting."""
     if not torch.isfinite(a).all():
@@ -3402,15 +3446,18 @@ def run_moe_reference_dsfp8(args):
     # Generate block scales at runtime for FP8 block scaling
 
     def dequant_reference_dsfp8(input, scale, transpose_scale, block_m, block_n):
-        """Reference FP8 block-scale dequantization."""
+        """Reference FP8 block-scale dequantization.
+
+        The block size (128 or 32) is implied by the scale shape.
+        """
         input = input.to(torch.float)
         scale = scale.to(torch.float)
         if transpose_scale:
             scale = scale.t()
 
         m, n = input.shape
-        m_tile = 128 if block_m else 1
-        n_tile = 128 if block_n else 1
+        m_tile = m // scale.shape[0] if block_m else 1
+        n_tile = n // scale.shape[1] if block_n else 1
 
         assert m % m_tile == 0
         assert n % n_tile == 0
@@ -3709,6 +3756,135 @@ def cache_permute_indices():
     return _cache_permute_indices
 
 
+_STATIC_SKIP_ARGS = (
+    "moe_impl",
+    "routing_config",
+    "weight_processing",
+    "activation_type",
+    "num_tokens",
+    "hidden_size",
+    "intermediate_size",
+)
+
+
+def _runs_on_sm10x(kwargs):
+    if not all(name in kwargs for name in _STATIC_SKIP_ARGS):
+        return True
+    return (
+        static_skip_reason(
+            *(kwargs[name] for name in _STATIC_SKIP_ARGS),
+            kwargs.get("routing_logits_dtype", torch.bfloat16),
+            zero_hidden_states=kwargs.get("zero_hidden_states", False),
+            moe_gemm_backend=kwargs.get("moe_gemm_backend"),
+        )
+        is None
+    )
+
+
+def _pairwise_cover(rows):
+    """Greedy subset of ``rows`` (tuples of axis indices) covering every value pair
+    that some row covers."""
+
+    def pairs(row):
+        return {
+            (i, row[i], j, row[j])
+            for i in range(len(row))
+            for j in range(i + 1, len(row))
+        }
+
+    if rows and len(rows[0]) < 2:
+        return list(rows)
+    candidates = [(row, pairs(row)) for row in rows]
+    required = set().union(*(p for _, p in candidates))
+    selected = []
+    while required:
+        best = max(
+            range(len(candidates)), key=lambda k: len(candidates[k][1] & required)
+        )
+        row, row_pairs = candidates.pop(best)
+        selected.append(row)
+        required -= row_pairs
+    return selected
+
+
+def moe_parametrize(params, *, fixed=None, regular=None, pairwise=False, valid=None):
+    """``parametrize_product`` over the combinations of ``params`` that run on SM10x.
+
+    ``params`` maps argnames (or ``"a,b"`` groups) to values or ``pytest.param``
+    entries. Combinations that ``static_skip_reason`` (reading ``fixed`` for
+    run_moe_test arguments the test hard-codes) or ``valid`` rejects are never
+    generated. ``--full`` runs every remaining combination; the regular lane keeps
+    those ``regular`` accepts, reduced to a pairwise cover when ``pairwise`` is
+    True or a tuple of keys to cover jointly.
+    """
+    fixed = fixed or {}
+    groups = [tuple(name.strip() for name in key.split(",")) for key in params]
+    names = [name for group in groups for name in group]
+    axes = []
+    for group, entries in zip(groups, params.values(), strict=True):
+        axis = []
+        for entry in entries:
+            if isinstance(entry, ParameterSet):
+                # Rows are re-registered as plain values, so marks would be lost.
+                if entry.marks:
+                    raise ValueError(f"moe_parametrize does not support marks: {entry}")
+                values, entry_id = tuple(entry.values), entry.id
+            else:
+                values, entry_id = (entry,), None
+            assert len(values) == len(group), (group, entry)
+            axis.append((values, entry_id or "-".join(map(str, values))))
+        axes.append(axis)
+
+    cases, case_ids, rows, regular_rows = [], [], [], []
+    for row in itertools.product(*(range(len(axis)) for axis in axes)):
+        flat = tuple(v for axis, k in zip(axes, row, strict=True) for v in axis[k][0])
+        kwargs = dict(zip(names, flat, strict=True))
+        if not _runs_on_sm10x({**fixed, **kwargs}) or (valid and not valid(kwargs)):
+            continue
+        rows.append(row)
+        cases.append(flat if len(names) > 1 else flat[0])
+        case_ids.append("-".join(axis[k][1] for axis, k in zip(axes, row, strict=True)))
+        if regular is None or regular(kwargs):
+            regular_rows.append(row)
+    if pairwise:
+        # Keys named in ``pairwise`` count as one axis: all their combinations
+        # stay, each paired with every value of the other axes.
+        keys = list(params)
+        fused = [keys.index(key) for key in pairwise] if pairwise is not True else []
+        rest = [i for i in range(len(keys)) if i not in fused]
+        by_projection = {
+            (tuple(row[i] for i in fused), *(row[i] for i in rest)): row
+            for row in regular_rows
+        }
+        regular_rows = [by_projection[p] for p in _pairwise_cover(list(by_projection))]
+    regular_set = set(regular_rows)
+    regular_cases = [
+        (case,) for row, case in zip(rows, cases, strict=True) if row in regular_set
+    ]
+
+    if not cases:
+        return pytest.mark.parametrize(",".join(names), [])
+
+    def case_id(case):
+        return case_ids[cases.index(case[0])]
+
+    return parametrize_product(
+        {",".join(names): cases}, regular=regular_cases, ids=case_id
+    )
+
+
+def one_intermediate_size(preferred):
+    """Regular-lane filter: one intermediate size per routing config (``preferred``
+    when the config lists it, else its first compatible size)."""
+
+    def keep(kwargs):
+        compatible = kwargs["routing_config"]["compatible_intermediate_size"]
+        target = preferred if preferred in compatible else compatible[0]
+        return kwargs["intermediate_size"] == target
+
+    return keep
+
+
 RENORMALIZE_ZERO_HIDDEN_STATES = [
     pytest.param(True, id="ZeroHiddenStates"),
     pytest.param(False, id="RandomHiddenStates"),
@@ -3721,6 +3897,11 @@ RENORMALIZE_ZERO_HIDDEN_STATES = [
 RENORMALIZE_NUM_TOKENS = [8, 3072]
 RENORMALIZE_HIDDEN_SIZES = [1024]
 RENORMALIZE_INTERMEDIATE_SIZES = [1024, 768, 512, 384]
+# Regular lane: one size per routing config (768 = Qwen3-30B-A3B MoE), pairwise
+# over the other axes; --full runs every runnable combination.
+RENORMALIZE_REGULAR = one_intermediate_size(768)
+# Pairwise cover that keeps every (quant, layout, activation) kernel combination.
+RENORMALIZE_PAIRWISE = ("moe_impl", "weight_processing", "activation_type")
 
 RENORMALIZE_ROUTING_CONFIGS = [
     pytest.param(
@@ -4003,6 +4184,19 @@ def run_moe_test(
     elif routing_method_type == RoutingMethodType.Sigmoid:
         permute_info, scores = routing_reference_sigmoid_renorm(
             expert_logits, top_k, num_experts, padding, norm_topk_prob=False
+        )
+    elif routing_method_type in (
+        RoutingMethodType.LogitBiasSigmoidRenorm,
+        RoutingMethodType.LogitBiasSigmoid,
+    ):
+        permute_info, scores = routing_reference_logit_bias_sigmoid(
+            expert_logits,
+            routing_bias,
+            top_k,
+            num_experts,
+            padding,
+            routed_scaling,
+            renormalize=routing_method_type == RoutingMethodType.LogitBiasSigmoidRenorm,
         )
     elif routing_method_type == RoutingMethodType.TopKSigmoid:
         permute_info, scores = routing_reference_topk_sigmoid(

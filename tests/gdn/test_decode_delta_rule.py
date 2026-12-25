@@ -45,7 +45,7 @@ from flashinfer.gdn_decode import (
     gated_delta_rule_mtp,
 )
 from flashinfer.utils import get_compute_capability
-from tests.test_helpers.parametrize import (
+from tests.infra.test_helpers.parametrize import (
     parametrize_product,
     pairwise_product_cases,
 )
@@ -1332,6 +1332,24 @@ def test_verify_kernel_mtp_reuses_compile_across_cache_modes(monkeypatch, batch_
     finally:
         gdn_decode_mtp._get_compiled_mtp_kernel.cache_clear()
         gdn_decode_mtp._get_compiled_mtp_kernel_inline.cache_clear()
+
+
+@pytest.mark.parametrize("batch_size", [2, 5], ids=["inline", "warp_specialized"])
+def test_verify_kernel_mtp_accepts_numpy_scale(batch_size):
+    import numpy as np
+
+    _test_verify_kernel_mtp(
+        dtype="bfloat16",
+        batch_size=batch_size,
+        num_q_heads=16,
+        num_k_heads=16,
+        num_v_heads=32,
+        head_size=128,
+        seq_len=2,
+        scale=np.float32(0.0625),
+        alpha=True,
+        beta=True,
+    )
 
 
 def _saturating_softplus_inputs(batch, seq_len=4, heads=2, value_heads=8):

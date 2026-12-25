@@ -13,16 +13,59 @@ from flashinfer.autotuner import AutoTuner
 from flashinfer.moe_ep import BootstrapConfig, FleetParams, MoEEpTensors
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 from flashinfer.moe_ep.core.tuning import KNOB_CACHE_VERSION
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
     autotune as native,
     block_scaled,
+    correctness,
     knob_cache,
     tuning_protocol,
 )
 from tests.moe_ep.test_sm107_block_scaled_config import _BACKENDS
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_state import (
-    AutoTuningState,
-)
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_state import AutoTuningState
+
+
+def test_reference_rows_under_bfloat16_default(monkeypatch):
+    rows = 1536
+    linspace = torch.linspace
+
+    def cpu_linspace(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return linspace(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "linspace", cpu_linspace)
+    monkeypatch.setattr(
+        correctness,
+        "compute_megamoe_reference_sm107_block_scaled",
+        lambda x, *args, **kwargs: x.float(),
+    )
+    config = block_scaled.Sm107BlockScaledMoeConfig(
+        num_total_experts=4,
+        max_tokens_per_rank=rows,
+        num_topk=2,
+        hidden=128,
+        intermediate=64,
+        rank=0,
+        world_size=1,
+    )
+    workspace = SimpleNamespace(
+        config=config,
+        x=torch.ones((rows, 128), dtype=torch.uint8),
+        x_sf=torch.ones((rows, 4), dtype=torch.uint8),
+        topk_idx=torch.zeros((rows, 2), dtype=torch.int32),
+        topk_weights=torch.ones((rows, 2), dtype=torch.float32),
+    )
+    weights = (torch.empty((1, 1, 1)), torch.empty((1, 1, 1)))
+    reference = linspace(0, rows - 1, 64, dtype=torch.float32).long()
+    original = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        indices, expected = correctness.sampled_reference(
+            workspace, weights, weights, rows
+        )
+    finally:
+        torch.set_default_dtype(original)
+    torch.testing.assert_close(indices, reference)
+    torch.testing.assert_close(expected, workspace.x[reference].bfloat16())
 
 
 def _stage_for_auto(workspace, num_tokens=4):
@@ -33,6 +76,88 @@ def _stage_for_auto(workspace, num_tokens=4):
     )
     workspace._tuning_inputs = (tensors, True)
     return tensors
+
+
+@pytest.mark.parametrize(
+    "requested,caller_output,direct",
+    [
+        (47, False, False),
+        (47, True, False),
+        (0, False, False),
+        (129, True, True),
+        (132, True, True),
+    ],
+)
+def test_shared_decode_consumes_staged_rows(
+    requested, caller_output, direct, monkeypatch
+):
+    monkeypatch.setattr(block_scaled, "_expected_weight_shapes", lambda _: (None,) * 4)
+    monkeypatch.setattr(block_scaled, "_validate_weight_leg", lambda *args: None)
+    staged = 129
+    allocated = torch.full((256, 128), -1, dtype=torch.bfloat16)
+    y = torch.full_like(allocated, -1) if caller_output else None
+
+    def launch(*weights, output, num_tokens):
+        assert num_tokens == staged
+        assert (output is not None) == direct
+        if direct:
+            assert output.data_ptr() == y.data_ptr()
+        (allocated if output is None else output)[:num_tokens].fill_(1)
+
+    workspace = SimpleNamespace(
+        config=SimpleNamespace(
+            hidden=128,
+            max_tokens_per_rank=256,
+            reduce_topk_in_kernel=False,
+            shared_expert=True,
+        ),
+        device=allocated.device,
+        output_activation=allocated,
+        launch=launch,
+        staged_tokens=lambda: staged,
+        output_alignment=16,
+        _bounds_shared_rows=True,
+    )
+    output = block_scaled.sm107_block_scaled_mega_moe(
+        y, None, None, workspace, num_tokens=requested
+    )
+    if caller_output:
+        assert output is None
+        assert y[requested:].eq(-1).all()
+        output = y[:requested]
+    assert output.shape == (requested, 128)
+    assert output[:staged].eq(1).all()
+    assert output[staged:].eq(0).all()
+
+
+def test_tuned_shared_staging_extends_without_overwriting_live_rows():
+    workspace = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
+    workspace.shared_x = torch.full((512, 4), 7, dtype=torch.uint8)
+    workspace.shared_x_sf_linear = torch.full((512, 4), 7, dtype=torch.uint8)
+    workspace.shared_x_sf = torch.full((512 * 4,), 7, dtype=torch.uint8)
+    workspace._shared_staged_rows = 64
+    workspace.kernel = SimpleNamespace(
+        supports_shared_execution_rows=True, cta_tile_n=256
+    )
+
+    workspace._extend_shared_staging(47)
+    assert workspace._shared_staged_rows == 256
+    for data in (workspace.shared_x, workspace.shared_x_sf_linear):
+        assert data[:64].eq(7).all() and data[64:256].eq(0).all()
+        assert data[256:].eq(7).all()
+    blocked = workspace.shared_x_sf
+    assert blocked[: 128 * 4].eq(7).all()
+    assert blocked[128 * 4 : 256 * 4].eq(0).all()
+    assert blocked[256 * 4 :].eq(7).all()
+
+    workspace.kernel.supports_shared_execution_rows = False
+    workspace._extend_shared_staging(47)
+    assert workspace._shared_staged_rows == 512
+    assert all(
+        data[64:].eq(0).all()
+        for data in (workspace.shared_x, workspace.shared_x_sf_linear)
+    )
+    assert blocked[128 * 4 :].eq(0).all()
 
 
 @pytest.mark.parametrize("config_cls,backend_cls,name", _BACKENDS)
@@ -53,6 +178,24 @@ def test_auto_initial_config_does_not_depend_on_rank_local_cache(
     assert knob_cache.lookup_knobs(**backend._tuning_key(fleet)) == knobs
     assert backend._resolved_config(fleet) == initial
     assert backend._workspace_pool_key(fleet) is None
+
+
+@pytest.mark.parametrize("config_cls", [config_cls for config_cls, _, _ in _BACKENDS])
+def test_batch_invariant_selected_config_round_trips(config_cls):
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.automatic import (
+        ep_selected_config,
+    )
+
+    backend = create_mega_kernel(config_cls(256, 3, batch_invariant=True))
+    bootstrap = BootstrapConfig(rank=0, world_size=2)
+    backend.bind_ep_bootstrap(bootstrap)
+    fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=384)
+    config = backend._resolved_config(fleet)
+    selected = ep_selected_config(backend, SimpleNamespace(config=config))
+
+    restored = create_mega_kernel(selected)
+    restored.bind_ep_bootstrap(bootstrap)
+    assert restored._resolved_config(fleet) == config
 
 
 @pytest.fixture
@@ -300,6 +443,19 @@ def test_pending_capture_freezes_workspace(state, monkeypatch):
     state.sweep.assert_not_called()
 
 
+@pytest.mark.parametrize("replays", [None, 3])
+def test_native_timing_replays_captured_candidates(state, replays):
+    with autotune(True, cuda_graph_profile_replays=replays):
+        state.run()
+    assert state.sweep.call_args.kwargs["measurement"] == {
+        "cuda_graph_profile_replays": replays or 1,
+        "calls_per_sample": 8,
+        "warmup_iters": 8,
+        "cold_l2": False,
+        "timer": "native_events",
+    }
+
+
 def test_explicit_search_preserves_attached_measurement_policy(state):
     from flashinfer.autotune_cache import MeasurementPolicy
 
@@ -338,15 +494,26 @@ def test_foreign_records_are_filtered_before_kernel_validation(state, monkeypatc
     build.assert_called_once()
 
 
-def test_execution_storage_allocation_preserves_staged_state(state, monkeypatch):
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import comm
+@pytest.mark.parametrize("variant", ["inference", "genphase"])
+def test_execution_storage_allocation_preserves_staged_state(
+    state, monkeypatch, variant
+):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 
     workspace = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
     workspace.config = dataclasses.replace(
-        state.workspace.config, reduce_topk_in_kernel=True
+        state.workspace.config,
+        reduce_topk_in_kernel=True,
+        kernel_variant=variant,
+        cluster_shape_mn=(4, 1),
+        fallback_cluster_shape_mn=None,
+        fc2_use_bulk=True,
     )
+    workspace.device = torch.device("cpu")
     workspace.kernel = SimpleNamespace(
-        _device_workspace=SimpleNamespace(total_bytes=lambda kind: 128)
+        _device_workspace=SimpleNamespace(total_bytes=lambda kind: 128),
+        separate_tmp_buffer=variant == "inference",
+        get_tmp_buffer_bytes=Mock(return_value=512),
     )
     workspace._routing_checks = {"routing": object()}
     workspace.note_staged_tokens(4)
@@ -354,19 +521,52 @@ def test_execution_storage_allocation_preserves_staged_state(state, monkeypatch)
     workspace.bind_scalars({"fc1_alpha": scalar})
     storage = Mock()
     storage.data_ptr.return_value = 128
+    storage.device = workspace.device
+    scratch = Mock()
+    scratch.data_ptr.return_value = 256
+    allocate_scratch = Mock(return_value=scratch)
+    monkeypatch.setattr(torch, "empty", allocate_scratch)
     monkeypatch.setattr(torch, "zeros", lambda *a, **k: storage)
-    monkeypatch.setattr(comm, "sym_zeros", lambda *a, **k: storage)
+    monkeypatch.setattr(comm, "sym_empty_bytes", lambda *_: storage)
+    monkeypatch.setattr(comm, "zero_sym_view", lambda root, *_: root)
     monkeypatch.setattr(comm, "compute_peer_offsets", lambda *a: (0, [0]))
     workspace._allocate_execution_state()
     assert workspace._scalar_tensor("fc1_alpha") is scalar
     assert workspace._routing_checks
     assert workspace.staged_tokens() == 4
+    assert workspace.tmp_workspace is (scratch if variant == "inference" else None)
+    if variant == "inference":
+        allocate_scratch.assert_called_once_with(
+            (512,), dtype=torch.uint8, device=workspace.device
+        )
+    else:
+        allocate_scratch.assert_not_called()
+        workspace.kernel.get_tmp_buffer_bytes.assert_not_called()
+
+    monkeypatch.setattr(block_scaled, "_to_cute", lambda value, **kwargs: value)
+    monkeypatch.setattr(block_scaled, "_to_cute_ptr", lambda value: value)
+    monkeypatch.setattr(block_scaled, "_cu_stream", lambda value: value)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    workspace._peer_mapper = lambda: None
+    for name in ("x", "x_sf", "topk_idx", "topk_weights"):
+        setattr(workspace, name, storage)
+    weights = (storage, storage)
+    first = workspace._runtime_kwargs(weights, weights)
+    second = workspace._runtime_kwargs(weights, weights)
+    if variant == "inference":
+        assert first["tmp_buffer"] is second["tmp_buffer"] is scratch
+    else:
+        assert "tmp_buffer" not in first
+        assert "tmp_buffer" not in second
+    monkeypatch.setattr(comm, "free_sym_tensor", Mock())
+    workspace._release_execution_state()
+    assert workspace.tmp_workspace is None
 
 
 def test_cli_persists_managed_cache_by_default(state, monkeypatch, tmp_path):
     from flashinfer.moe_ep import tune
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import tuning
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     monkeypatch.setattr(package, "require_sm107_dsl", lambda: None)
@@ -439,6 +639,19 @@ def test_replay_import_requires_provenance_before_tuning_reuse(state):
     state.sweep.assert_called_once()
 
 
+def test_shared_fallback_does_not_hide_exact_file_result_when_tuning(state):
+    with autotune_v2():
+        assert state.run(num_tokens=1) == {"fc2_use_bulk": False}
+    record = next(
+        iter(state.tuner.get_protocol_records(tuning_protocol.NAMESPACE).values())
+    )
+    exact = {**record, "live_tokens": 4, "knobs": {"fc2_use_bulk": True}}
+    knob_cache.write_record(exact)
+    with autotune_v2():
+        assert state.run() == {"fc2_use_bulk": True}
+    state.sweep.assert_called_once()
+
+
 def test_compatibility_file_failure_does_not_break_selection(state, monkeypatch):
     def unavailable(*args):
         raise OSError("cache storage is unavailable")
@@ -458,7 +671,7 @@ def test_automatic_workspace_returns_to_initial_knobs(
     state, monkeypatch, tmp_path, fallback
 ):
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     monkeypatch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
@@ -512,7 +725,7 @@ def test_automatic_workspace_returns_to_initial_knobs(
 
 def test_capture_cannot_accept_a_cache_change_without_selection(state, monkeypatch):
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
     backend = SimpleNamespace(
@@ -567,6 +780,7 @@ def test_fixed_prepared_eager_execution_skips_collective_lookup(
     with monkeypatch.context() as patch:
         patch.setattr(torch.distributed, "all_gather_object", unexpected)
         patch.setattr(automatic, "needs_selection", unexpected)
+        patch.setattr(native, "_unique_candidates", unexpected)
         state.tuner.clear_cache()
         with unrelated_autotune_contexts():
             for _ in range(3):
@@ -590,7 +804,7 @@ def test_prepared_execution_respects_scoped_and_empty_contexts(
     state, monkeypatch, tmp_path, other_thread
 ):
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     monkeypatch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
@@ -638,7 +852,7 @@ def test_replay_winner_invalidates_previous_tuning_identity(
 ):
     from flashinfer.autotune_cache import MeasurementPolicy
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     monkeypatch.setattr(
@@ -729,8 +943,14 @@ def test_measurement_policy_reuse_is_isolated(state, mode, cold):
         settings = state.sweep.call_args.kwargs["measurement"]
         assert settings["cold_l2"] is cold
         assert settings["cuda_graph_profile_replays"] == (
-            1 if mode == "cuda_graph" else None
+            None if mode == "eager" else 1
         )
+        # Only native timing batches launches in one graph; a flush precedes
+        # every launch, so cold L2 keeps one launch per graph.
+        assert settings.get("calls_per_sample") == (
+            (1 if cold else 8) if mode == "auto" else None
+        )
+        assert settings.get("warmup_iters") == (8 if mode == "auto" else None)
         assert (
             settings["timer"]
             == {
@@ -825,6 +1045,35 @@ def _subgroup_worker(rank, rendezvous):
                         tuning_protocol.NAMESPACE, protocol
                     ) == {"fc2_use_bulk": False}
                 assert workspace.install_tuned_knobs.call_count == 2
+                with autotune_v2(persistent_cache=False):
+                    tuner.clear_cache()
+                    context = tuner.protocol_context(tuning_protocol.NAMESPACE)
+                    if rank == 1:
+                        fallback = knob_cache.make_record(
+                            {"fc2_use_bulk": True}, **protocol._query(1)
+                        )
+                        fallback["profiling_policy"] = (
+                            tuning_protocol.measurement_settings(context)
+                        )
+                        context.publish("fallback", fallback)
+                    sweep = Mock(return_value=({"fc2_use_bulk": False}, 1.0, 1))
+                    patch.setattr(native, "_sweep_sm107_block_scaled_mega_moe", sweep)
+                    assert tuner.choose_with_protocol(
+                        tuning_protocol.NAMESPACE, protocol
+                    ) == {"fc2_use_bulk": False}
+                    sweep.assert_called_once()
+                    exact = [
+                        r for r in context.records().values() if r["live_tokens"] == 8
+                    ]
+                    if rank == 1:
+                        assert len(exact) == 1
+                    else:
+                        assert not exact
+                    # The writer's EP-wide result satisfies every rank's next call.
+                    assert tuner.choose_with_protocol(
+                        tuning_protocol.NAMESPACE, protocol
+                    ) == {"fc2_use_bulk": False}
+                    sweep.assert_called_once()
                 with autotune(rank == 1), pytest.raises(ValueError, match="controls"):
                     tuner.choose_with_protocol(tuning_protocol.NAMESPACE, protocol)
 
@@ -835,6 +1084,72 @@ def _subgroup_worker(rank, rendezvous):
                 with pytest.raises(RuntimeError, match="candidate compilation failed"):
                     native._prepare_collectively(prepare, 2, group)
 
+                from flashinfer.moe_ep import tune
+                from flashinfer.moe_ep.backends.mega.kernel.sm107.tuning import (
+                    _collective_candidates,
+                )
+
+                with pytest.MonkeyPatch.context() as local:
+                    local.setenv(
+                        "FLASHINFER_MOE_EP_KNOB_CACHE",
+                        f"{rendezvous.removeprefix('file://')}.rank-{rank}.json",
+                    )
+                    args = tune._parse_args(
+                        [
+                            "--arch",
+                            "sm107",
+                            "--dtype",
+                            cfg.quant_kind,
+                            "--hidden",
+                            "128",
+                            "--intermediate",
+                            "64",
+                            "--num-experts",
+                            "4",
+                            "--topk",
+                            "2",
+                            "--max-tokens",
+                            "128",
+                            "--sweep",
+                            "schedule",
+                        ]
+                    )
+                    for variant in ("inference", "genphase"):
+                        base = {
+                            **native.sm107_candidates(
+                                cfg.quant_kind, kernel_variant=variant
+                            )[0],
+                            "epi_flag_batches": (rank, 4),
+                        }
+                        query = {**protocol._query(128), "kernel_variant": variant}
+                        knob_cache.record_knobs(base, **query)
+                        choices = _collective_candidates(
+                            args,
+                            rank - 1,
+                            2,
+                            128,
+                            cfg.quant_kind,
+                            variant,
+                            process_group=group,
+                        )
+                        assert choices
+                        assert all(k["epi_flag_batches"] == (1, 4) for k in choices)
+                        assert knob_cache.lookup_knobs(**query)["epi_flag_batches"] == (
+                            rank,
+                            4,
+                        )
+                    args.base_knobs = "{"
+                    with pytest.raises(ValueError, match="JSONDecodeError"):
+                        _collective_candidates(
+                            args,
+                            rank - 1,
+                            2,
+                            128,
+                            cfg.quant_kind,
+                            "inference",
+                            process_group=group,
+                        )
+
                 from flashinfer.moe_ep.backends.mega.kernel.sm107 import automatic
 
                 backend = SimpleNamespace(
@@ -844,9 +1159,7 @@ def _subgroup_worker(rank, rendezvous):
                     ep_world_size=2,
                     ep_comm_group=group,
                 )
-                from flashinfer.moe_ep.kernel_src.sm107 import (
-                    next_cutedsl_megamoe as package,
-                )
+                from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
                 patch.setattr(package, "sm107_candidates", lambda *a, **k: [{}])
                 from flashinfer.moe_ep.backends.mega.kernel.sm107.forward_tuning import (
@@ -981,6 +1294,69 @@ def test_forward_cache_contract_uses_effective_route_check_default(state, monkey
     assert execution.contract() == default
     monkeypatch.setenv(name, "1")
     assert execution.contract() != default
+
+
+@pytest.mark.parametrize(
+    "arch,config_attr", [("sm100", "_config"), ("sm107", "_kernel_config")]
+)
+def test_forward_cache_contract_shares_runtime_input_norm(state, arch, config_attr):
+    from importlib import import_module
+
+    module = import_module(
+        f"flashinfer.moe_ep.backends.mega.kernel.{arch}.forward_tuning"
+    )
+    cfg = SimpleNamespace(batch_invariant=False, input_norm_const=1.0)
+    execution = module.ForwardExecution(
+        SimpleNamespace(**{config_attr: cfg}),
+        _stage_for_auto(state.workspace),
+        quantize_input=True,
+        output=None,
+    )
+    unit = execution.contract()
+    assert unit["input_norm_const"] == 1.0
+    cfg.input_norm_const = 1.5
+    assert execution.contract() == unit
+
+    cfg.batch_invariant = True
+    assert execution.contract()["input_norm_const"] == 1.5
+    cfg.input_norm_const = 1.0
+    assert execution.contract()["input_norm_const"] == 1.0
+
+
+def test_full_forward_reuses_tuning_across_input_norms(state):
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.forward_tuning import (
+        ForwardExecution,
+    )
+
+    cfg = dataclasses.replace(state.workspace.config, quant_kind="nvfp4")
+    state.workspace.config = cfg
+    execution = ForwardExecution(
+        SimpleNamespace(_kernel_config=cfg),
+        _stage_for_auto(state.workspace),
+        quantize_input=True,
+        output=None,
+    )
+
+    def run():
+        return execution.tune(
+            None,
+            None,
+            state.workspace,
+            candidates=[{"fc2_use_bulk": False}],
+        )
+
+    with autotune_v2():
+        assert run() == {"fc2_use_bulk": False}
+
+    state.workspace.config = dataclasses.replace(cfg, input_norm_const=1.5)
+    state.workspace._tuning_state = AutoTuningState()
+    execution.backend._kernel_config = state.workspace.config
+    with autotune_v2(mode="replay"):
+        assert run() == {"fc2_use_bulk": False}
+    state.sweep.assert_called_once()
+
+    kernel = tuning_protocol.RubinTuningProtocol(None, None, None, state.workspace)
+    assert kernel._contract()["config"]["input_norm_const"] == 1.5
 
 
 def test_forward_cache_contract_preserves_capacity_fallback(state):

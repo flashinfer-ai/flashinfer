@@ -1,6 +1,11 @@
+import os
+from unittest import mock
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 
 from flashinfer import (
     autotune,
@@ -9,14 +14,107 @@ from flashinfer import (
     shuffle_matrix_a,
     shuffle_matrix_sf_a,
 )
-from flashinfer.autotuner import AutoTuner
+from flashinfer import sm_budget, utils
+from flashinfer.autotuner import AutoTuner, TunableRunner
 from flashinfer.fp8_quantization import mxfp8_quantize
-from flashinfer.gemm import gemm_base
+from flashinfer.gemm import gemm_base, gemm_mm_fp4_cute_dsl, gemm_mm_mxfp8_cute_dsl
 from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _b12x_mxfp8_dsl_supported
 from flashinfer.utils import get_compute_capability
 
 
 _MIN_COS_SIM = 0.98
+
+
+def test_mm_mxfp8_auto_retunes_when_cudnn_becomes_eligible(monkeypatch):
+    # Exercise the real SM120 backend filters with CPU tensors and fake runners.
+    # Operand residency is tested separately; this test isolates autotuner caching.
+    monkeypatch.setattr(gemm_base, "_check_mm_mxfp8_tensor_devices", lambda *args: None)
+
+    def capability(device):
+        return 12, 0
+
+    monkeypatch.setattr(utils, "get_compute_capability", capability)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", capability)
+    monkeypatch.setattr(torch.version, "cuda", "13.4")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_arch", lambda device: None)
+    monkeypatch.setattr(
+        gemm_mm_mxfp8_cute_dsl, "get_cuda_version", lambda: Version("13.4")
+    )
+    monkeypatch.setattr(
+        gemm_mm_mxfp8_cute_dsl, "_b12x_mxfp8_dsl_supported", lambda: True
+    )
+    monkeypatch.setattr(
+        gemm_base, "_get_stream_cache_buf", lambda *args: torch.empty(0)
+    )
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+
+    profiled, dispatched = [], []
+
+    class Runner(TunableRunner):
+        def __init__(self, backend):
+            self.backend = backend
+
+        def get_cache_key_extras(self, inputs):
+            return (self.backend,)
+
+        def get_valid_tactics(self, inputs, profile):
+            return [0]
+
+        def forward(self, inputs, tactic=-1):
+            dispatched.append(self.backend)
+
+    def profile(runner, inputs, tactic, config, **kwargs):
+        profiled.append(runner.backend)
+        return {"cutlass": 3.0, "b12x": 2.0, "cudnn": 1.0}[runner.backend]
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(
+        gemm_base,
+        "get_cutlass_mxfp8_gemm_module",
+        lambda major: SimpleNamespace(
+            cutlass_mxfp8_gemm_runner=lambda: Runner("cutlass")
+        ),
+    )
+    monkeypatch.setattr(
+        gemm_base, "_b12x_gemm_mxfp8_runner", lambda *args: Runner("b12x")
+    )
+    monkeypatch.setattr(gemm_base, "_cudnn_mm_mxfp8_runner", lambda: Runner("cudnn"))
+
+    a = torch.zeros(128, 128, dtype=torch.float8_e4m3fn)
+    scale = torch.zeros(512, dtype=torch.uint8)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
+    with autotune(tuning_buckets=(128,)):
+        mm_mxfp8(a, a.t(), scale, scale, backend="cutlass", use_8x4_sf_layout=False)
+        assert profiled == ["cutlass"]
+        profiled.clear()
+        mm_mxfp8(a, a.t(), scale, scale, use_8x4_sf_layout=False)
+        assert profiled == ["b12x", "cutlass"]
+        assert dispatched[-1] == "b12x"
+        profiled.clear()
+
+        monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+        mm_mxfp8(a, a.t(), scale, scale, use_8x4_sf_layout=False)
+        assert profiled == ["b12x", "cutlass", "cudnn"]
+        assert dispatched[-1] == "cudnn"
+
+    profiled.clear()
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
+    mm_mxfp8(a, a.t(), scale, scale, use_8x4_sf_layout=False)
+    assert dispatched[-1] == "b12x"
+    assert profiled == []
+
+
+def test_mm_mxfp8_cute_dsl_low_m_runner_has_distinct_cache_extras():
+    pytest.importorskip("cutlass")
+    dtype = torch.bfloat16
+    regular = gemm_base._cute_dsl_gemm_mxfp8_runner(10, 7, True, dtype)
+    low_m = gemm_base._cute_dsl_gemm_mxfp8_runner(10, 7, True, dtype, low_m_only=True)
+    inputs = [None, None, None, None, dtype, torch.empty(0, dtype=dtype), None]
+
+    assert regular.get_cache_key_extras(inputs) == (str(dtype), True)
+    assert low_m.get_cache_key_extras(inputs) != regular.get_cache_key_extras(inputs)
 
 
 def _assert_cosine_similarity(
@@ -164,7 +262,11 @@ def _mxfp8_cute_dsl_tactics(m, n, k=128):
     out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
     major, minor = get_compute_capability(device)
     runner = gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
-    return runner.get_valid_tactics([a, b, a_sf, b_sf, torch.bfloat16, out, None], None)
+    # The full pool, not the default autotune shortlist.
+    with mock.patch.dict(os.environ, {"FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS": "0"}):
+        return runner.get_valid_tactics(
+            [a, b, a_sf, b_sf, torch.bfloat16, out, None], None
+        )
 
 
 def test_mm_mxfp8_cute_dsl_narrow_tiles_only_within_32_tokens():
@@ -261,6 +363,24 @@ def test_mm_mxfp8_small_m(m, n, k, backend):
     )
 
 
+def test_mm_mxfp8_sm8x_8x4_a_takes_128x4_b():
+    # On SM8x the 8x4 layout is A's only: B's swizzled scales stay 128x4,
+    # whose length differs from an 8x4 one once N is not a multiple of 128.
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("SM8x reads B's scales as 128x4 under an 8x4 A")
+    _run_mm_mxfp8(
+        4,
+        136,
+        256,
+        torch.bfloat16,
+        torch.bfloat16,
+        "cute-dsl",
+        auto_tuning=False,
+        provide_out=True,
+        use_8x4_sf_layout_for_a=True,
+    )
+
+
 @pytest.mark.parametrize(
     "m,k",
     [
@@ -300,6 +420,55 @@ def test_mm_mxfp8_b12x_short_k_multi_wave(m, n, k):
             auto_tuning=False,
             provide_out=True,
         )
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_mxfp8_in_cuda_graph_with_empty_alpha_cache(backend, monkeypatch):
+    # These runners always pass alpha=None to _prepare_alpha_for_launch in
+    # gemm_mm_fp4_cute_dsl.
+    # Captured before the cached 1.0 exists, both graphs must match the eager reference when replayed in
+    # reverse order.
+    _skip_if_unsupported(backend)
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    # Both backends compile CuTe DSL kernels.
+    if not is_cute_dsl_available():
+        pytest.skip(f"the {backend} backend requires nvidia-cutlass-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
+    m, n, k = 128, 256, 256
+    a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+    a_q, b_q, a_s, b_s = _prepare_mxfp8_tensors(
+        a, b, SfLayout.layout_128x4, SfLayout.layout_128x4, backend
+    )
+
+    def run(out):
+        mm_mxfp8(
+            a_q, b_q.T, a_s, b_s, out=out, out_dtype=torch.bfloat16, backend=backend
+        )
+
+    # Running the reference eagerly also compiles the kernel, which cannot
+    # happen during capture.
+    ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+    run(ref)
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    outs, graphs = [], []
+    for _ in range(2):
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(out)
+        outs.append(out)
+        graphs.append(graph)
+    graphs[1].replay()
+    graphs[0].replay()
+    torch.cuda.synchronize()
+    assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
 
 
 @pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 64])
@@ -433,9 +602,11 @@ def test_mm_mxfp8_cute_dsl_waits_for_pdl_producer(m, n, k, auto_tuning):
     """The cute-dsl GEMM launches with PDL; it must not read the weight or its
     scales before the kernel that writes them has finished."""
     _skip_if_unsupported("cute-dsl")
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     from torch.utils.cpp_extension import load_inline
 
-    major, minor = get_compute_capability(torch.device("cuda"))
     producer = load_inline(
         name="test_mm_mxfp8_pdl_producer",
         cpp_sources=[
@@ -583,7 +754,9 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
         workspace,
     ]
     runner = make_sm107_runner(torch.bfloat16)
-    tactics = runner.get_valid_tactics(inputs, None)
+    # Every tactic, not the default autotune shortlist.
+    with mock.patch.dict(os.environ, {"FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS": "0"}):
+        tactics = runner.get_valid_tactics(inputs, None)
     assert tactics
     for tactic in tactics:
         out.zero_()
@@ -592,7 +765,8 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "m,n,k", [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096)]
+    "m,n,k",
+    [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096), (8192, 4096, 1024)],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
@@ -677,6 +851,8 @@ def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
 def test_mm_mxfp8_cute_dsl_stale_split_k_tactic_falls_back():
     """A low-M cached tactic must not fail when reused for a larger M."""
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
 
     m, n, k = 64, 256, 2048
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -721,6 +897,8 @@ def test_mm_mxfp8_cute_dsl_stale_narrow_tile_tactic_falls_back(m, tile_n):
     a larger runtime M used to fault with cudaErrorMisalignedAddress.
     """
     _skip_if_unsupported("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
 
     n, k = 256, 2048
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -1100,3 +1278,253 @@ def test_trtllm_raises_for_linear_b_descale():
             a_descale,
             b_descale,
         )
+
+
+@pytest.mark.parametrize(
+    "cc, suitable, expected",
+    [
+        ((10, 7), ["cudnn", "cute-dsl", "cutlass"], ["cutlass", "cute-dsl", "cudnn"]),
+        ((10, 7), ["cutlass", "cute-dsl"], ["cutlass", "cute-dsl"]),
+        ((10, 7), ["cutlass", "cudnn"], ["cutlass", "cudnn"]),
+        ((10, 0), ["cutlass", "cute-dsl", "cudnn"], ["cutlass"]),
+        ((10, 3), ["cutlass", "cute-dsl", "cudnn"], ["cutlass"]),
+    ],
+)
+def test_mm_mxfp8_auto_ranks_cute_dsl_and_cudnn_after_cutlass_on_sm107(
+    monkeypatch, cc, suitable, expected
+):
+    """Untuned ``backend="auto"`` calls keep CUTLASS first; on SM107 the autotuner also ranks the suitable CuTe-DSL and cuDNN backends."""
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
+    a = torch.zeros(4, 128).to(torch.float8_e4m3fn)
+    b = torch.zeros(128, 128).to(torch.float8_e4m3fn).t()
+    sf = torch.zeros(512, dtype=torch.uint8)
+    assert gemm_base._heuristic_func_mm_mxfp8(suitable, a, b, sf, sf) == expected
+
+
+@pytest.mark.parametrize("override_shape", [True, False])
+def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
+    monkeypatch, override_shape
+):
+    """A cuDNN graph the backend declines yields no tactics, so ``auto`` tuning keeps the other candidates."""
+    cudnn = pytest.importorskip("cudnn")
+    runner = gemm_base._cudnn_mm_mxfp8_runner()
+    monkeypatch.setattr(runner, "_use_override_shape", override_shape)
+
+    def decline(*args, **kwargs):
+        raise cudnn.cudnnGraphNotSupportedError("declined")
+
+    monkeypatch.setattr(runner, "_get_override_graph", decline)
+    monkeypatch.setattr(gemm_base, "build_cudnn_gemm_mxfp8_graph", decline)
+    a = torch.zeros(128, 128).to(torch.float8_e4m3fn)
+    b = torch.zeros(128, 128).to(torch.float8_e4m3fn).t()
+    out = torch.empty(128, 128, dtype=torch.bfloat16)
+    inputs = [a, b, None, None, torch.bfloat16, out, None]
+    assert runner.get_valid_tactics(inputs, None) == []
+
+
+def test_mm_mxfp8_cute_dsl_clc_scheduler_from_ten_waves():
+    pytest.importorskip("cutlass")
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_use_clc_scheduler
+
+    def use_clc(tile, cluster, kernel_m, kernel_n, split_k=1):
+        max_active_clusters = 148 // (cluster[0] * cluster[1])
+        return _mm_mxfp8_use_clc_scheduler(
+            tile, cluster, kernel_m, kernel_n, split_k, max_active_clusters
+        )
+
+    assert not use_clc((128, 128), (1, 1), 128, 3072)
+    assert not use_clc((128, 128), (1, 1), 4096, 3072)
+    assert use_clc((128, 128), (1, 1), 16384, 1536)
+    assert not use_clc((128, 128), (1, 1), 16384, 1536, split_k=2)
+    assert not use_clc((256, 128), (2, 1), 128, 128 * 739)
+    assert use_clc((256, 128), (2, 1), 128, 128 * 740)
+    assert use_clc((128, 128), (1, 1), 128, 128 * 65535)
+    assert not use_clc((128, 128), (1, 1), 128, 128 * 65536)
+    # CLC's grid cannot be capped, so a budget always selects static scheduling.
+    with sm_budget(148):
+        assert not use_clc((128, 128), (1, 1), 16384, 1536)
+
+
+@pytest.mark.parametrize("m", [8192, 8, 32])
+def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m):
+    """Compare both schedulers for every valid persistent tactic: all tile and
+    cluster shapes on a multi-wave GEMM, and the narrow swap-AB tiles at small M."""
+    _skip_if_unsupported("cute-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    # 0 = full tactic search; unset means the default shortlist.
+    monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", "0")
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    n, k = 3072, 1024
+    input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+    input_mxfp8, mat2_mxfp8, input_descale, mat2_descale = _prepare_mxfp8_tensors(
+        input,
+        mat2,
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    reference = torch.mm(input, mat2.T)
+    static = torch.empty_like(reference)
+    clc = torch.empty_like(reference)
+    inputs = [input_mxfp8, mat2_mxfp8.T, input_descale, mat2_descale, torch.bfloat16]
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(
+        *cc, enable_pdl=False, out_dtype=torch.bfloat16
+    )
+    tactics = [
+        t for t in runner.get_valid_tactics([*inputs, static, None], None) if t[-1] == 1
+    ]
+    if m > 32:
+        assert any(t[1] != (1, 1) for t in tactics)
+        assert any(t[0][0] == 256 for t in tactics)
+    else:
+        # The warp split-K runner's untuned fallback: persistent, N tile = M.
+        tactics.append(((128, m), (1, 1), True, False, 1))
+    for tactic in tactics:
+        for out, use_clc in ((static, False), (clc, True)):
+            out.fill_(float("nan"))
+            monkeypatch.setattr(
+                gemm_base,
+                "_mm_mxfp8_use_clc_scheduler",
+                lambda *args, use_clc=use_clc: use_clc,
+            )
+            runner([*inputs, out, None], tactic=tactic)
+        _assert_cosine_similarity(reference, static, context=str(tactic))
+        assert torch.equal(static.view(torch.int16), clc.view(torch.int16)), tactic
+    assert len(gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE) == 2 * len(set(tactics))
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_mxfp8_sm_budget_shrinks_grid(backend):
+    _skip_if_unsupported(backend)
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
+    m, n, k, budget = 4096, 3072, 3072, 8
+    a, b, a_scale, b_scale = _prepare_mxfp8_tensors(
+        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
+        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        backend,
+    )
+    # Each cache with the number of blocks (CTAs) in one cluster of a key.
+    caches = (
+        (
+            gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE,
+            lambda key: key[2][0] * key[2][1] * key[7],  # x split-K slices
+        ),
+        (
+            gemm_base._CUTE_DSL_MM_MXFP8_SM107_KERNEL_CACHE,
+            lambda key: key[1][0] * key[1][1],
+        ),
+        (
+            gemm_mm_mxfp8_cute_dsl._B12X_MM_MXFP8_KERNEL_CACHE,
+            lambda key: key[2][0] * key[2][1],
+        ),
+    )
+
+    def run():
+        AutoTuner.get().clear_cache()
+        return mm_mxfp8(a, b.T, a_scale, b_scale, backend=backend)
+
+    full = run()
+    with sm_budget(budget):
+        budgeted = run()
+    _check_budgeted_kernels(caches, budget)
+    torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
+
+
+def test_mm_mxfp8_sm_budget_keeps_static_scheduler(monkeypatch):
+    """A GEMM past ten waves runs CLC, whose grid ignores the budget, so under
+    a budget the same tactic must compile and run the static scheduler."""
+    _skip_if_unsupported("cute-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    m, n, k, budget = 16384, 1536, 256, 8
+    a, b, a_scale, b_scale = _prepare_mxfp8_tensors(
+        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
+        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    inputs = [a, b.T, a_scale, b_scale, torch.bfloat16]
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(
+        *cc, enable_pdl=False, out_dtype=torch.bfloat16
+    )
+    tactic = ((128, 128), (1, 1), False, False, 1)
+    full = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    budgeted = torch.empty_like(full)
+    runner([*inputs, full, None], tactic=tactic)
+    with sm_budget(budget):
+        runner([*inputs, budgeted, None], tactic=tactic)
+    # Kernel cache keys: (device, key) unbudgeted, (device, key, budget) under
+    # it; the last key field is the CLC choice.
+    clc_by_budget = {
+        key[2] if len(key) == 3 else None: key[1][-1]
+        for key in gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
+    }
+    assert clc_by_budget == {None: True, budget: False}
+    assert torch.equal(budgeted.view(torch.int16), full.view(torch.int16))
+
+
+def _check_budgeted_kernels(caches, budget):
+    # Kernels compiled under the budget carry it as a third key element and
+    # launch at most `budget` SMs' worth of blocks (clusters x cluster size);
+    # the unbudgeted ones launch more.
+    budget_entries = [
+        mac * ctas(key[1])
+        for cache, ctas in caches
+        for key, (_, mac) in cache.items()
+        if len(key) == 3 and key[2] == budget
+    ]
+    assert budget_entries and all(sms <= budget for sms in budget_entries)
+    assert (
+        max(
+            mac * ctas(key[1])
+            for cache, ctas in caches
+            for key, (_, mac) in cache.items()
+        )
+        > budget
+    )
+
+
+def test_mm_mxfp8_sm_budget_drops_oversized_split_k():
+    """Split-K launches one cluster per output tile, so its grid cannot shrink:
+    under a budget the runner offers only split-K tactics that fit, and the
+    warp split-K runner (one block per output tile) is left out."""
+    _skip_if_unsupported("cute-dsl")
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major != 10 or minor == 7:
+        pytest.skip("SM100/SM103 split-K tactics only.")
+    m, n, k, budget = 1, 8192, 8192, 100
+
+    def split_k_blocks(tactics):
+        # swapped: kernel M = n, kernel N = m; 128-row tiles
+        return [-(-n // t[0][0]) * -(-m // t[0][1]) * t[4] for t in tactics if t[4] > 1]
+
+    full = split_k_blocks(_mxfp8_cute_dsl_tactics(m, n, k))
+    assert any(blocks > budget for blocks in full)
+    with sm_budget(budget):
+        assert all(
+            blocks <= budget
+            for blocks in split_k_blocks(_mxfp8_cute_dsl_tactics(m, n, k))
+        )
+        device = torch.device("cuda")
+        inputs = [
+            torch.empty((m, k), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device).T,
+            None,
+            None,
+            torch.bfloat16,
+            torch.empty((m, n), dtype=torch.bfloat16, device=device),
+            None,
+        ]
+        runners = gemm_base._cute_dsl_mxfp8_runners(
+            major, minor, True, torch.bfloat16, inputs
+        )
+        assert len(runners) == 1

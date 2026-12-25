@@ -116,10 +116,32 @@ accumulating more numerical error.
 ================================================================================
 """
 
+from itertools import product
+
 import pytest
 import torch
 
 from flashinfer.dsv3_ops import fused_topk_deepseek
+from tests.infra.test_helpers.parametrize import parametrize_product
+
+
+def _supported_routing(num_experts, n_group, topk_group, topk):
+    """The configurations the routing tests below run instead of skipping."""
+    if topk_group * n_group < topk or topk_group > n_group or topk > 8:
+        return False
+    if n_group > 1:
+        return num_experts / n_group <= 32 and num_experts / n_group * topk_group <= 128
+    return num_experts <= 384
+
+
+def _supported_replay_cases(axes):
+    """Every case of the replay tests' product that runs: the regular lane drops only skips."""
+    return [
+        case
+        for case in product(*axes)
+        if _supported_routing(case[1], case[3], case[4], case[2])
+    ]
+
 
 # from flashinfer.utils import get_compute_capability
 
@@ -447,6 +469,39 @@ def validate_values(ground_truth, topk_values_kernel, tokens_to_skip, data_type)
 
 
 @pytest.mark.parametrize("backend", ["default", "cake"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+def test_dsv3_fused_routing_normalizes_negative_logits(backend, dtype, use_cuda_graph):
+    if backend == "cake" and torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ):
+        pytest.skip("Cake fused routing requires SM100, SM103 or SM107")
+    scores = torch.full((128, 256), -20.0, device="cuda", dtype=dtype)
+    bias = -torch.arange(256, device="cuda", dtype=torch.float32) / 8
+    weights = torch.empty((128, 8), device="cuda", dtype=dtype)
+    ids = torch.empty((128, 8), device="cuda", dtype=torch.int32)
+
+    def run():
+        fused_topk_deepseek(scores, bias, 8, 4, 8, 2.5, weights, ids, backend=backend)
+
+    run()
+    if use_cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        graph.replay()
+    expected_ids = torch.arange(8, device="cuda").expand(128, 8)
+    torch.testing.assert_close(ids.long().sort(dim=1).values, expected_ids)
+    # The Cake kernels normalise with an FP32 reciprocal: within one ulp of 0.3125.
+    atol = 2.0**-25 if backend == "cake" else 0.0
+    torch.testing.assert_close(
+        weights, torch.full_like(weights, 0.3125), rtol=0, atol=atol
+    )
+
+
+@pytest.mark.parametrize("backend", ["default", "cake"])
 @pytest.mark.parametrize(
     "num_experts,n_group,topk_group,topk",
     [
@@ -640,13 +695,78 @@ def test_dsv3_fused_routing_rejects_strided_views(backend, strided):
         )
 
 
-@pytest.mark.parametrize("num_tokens", [1, 8, 16, 64])
-@pytest.mark.parametrize("num_experts", [256, 384])
-@pytest.mark.parametrize("topk", [1, 2, 4, 8])
-@pytest.mark.parametrize("n_group", [1, 2, 4, 8])
-@pytest.mark.parametrize("topk_group", [1, 2, 4, 8])
-@pytest.mark.parametrize("data_type", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("bias_type", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "num_experts,n_group,topk_group,topk",
+    [
+        pytest.param(256, 8, 4, 8, id="grouped"),
+        pytest.param(256, 1, 1, 1, id="single256"),
+        pytest.param(128, 1, 1, 1, id="single128"),
+    ],
+)
+@pytest.mark.parametrize("with_replay", [False, True])
+def test_zero_tokens_launch_nothing(
+    num_experts, n_group, topk_group, topk, with_replay
+):
+    """Zero tokens used to launch a zero-sized grid: the launch error was never checked and surfaced
+    on the next unrelated CUDA call (TensorRT-LLM #19727, #19988)."""
+    scores = torch.empty(0, num_experts, device="cuda", dtype=torch.bfloat16)
+    bias = torch.zeros(num_experts, device="cuda", dtype=torch.bfloat16)
+    values = torch.empty(0, topk, device="cuda", dtype=torch.bfloat16)
+    indices = torch.empty(0, topk, device="cuda", dtype=torch.int32)
+    replay = (
+        torch.empty(0, topk, device="cuda", dtype=torch.int16) if with_replay else None
+    )
+    fused_topk_deepseek(
+        scores, bias, n_group, topk_group, topk, 1.0, values, indices, True, replay
+    )
+    torch.cuda.synchronize()
+    assert values.shape == (0, topk) and indices.shape == (0, topk)
+    # the next CUDA call must not inherit a launch error
+    assert int(torch.ones(4, device="cuda").sum().item()) == 4
+
+
+_ROUTING_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
+def _routing_op_regular_cases(axes):
+    # Each score x bias dtype pair is its own kernel instantiation: all nine run on
+    # the DeepSeek-V3 config (256, 8 groups, 4, top-8) and the > 128-expert
+    # single-group kernel (the <= 128 one runs in the backend-correctness test).
+    # The other group/top-k values are runtime arguments of the grouped kernel:
+    # fp32 (what SGLang passes) and bf16.
+    tokens = axes[0]
+    cases = []
+    for num_experts, n_group, topk_group, topk in (
+        (256, 8, 4, 8),
+        (256, 1, 1, 1),
+        (384, 1, 1, 1),
+    ):
+        for data_type, bias_type in product(_ROUTING_DTYPES, repeat=2):
+            token = tokens[len(cases) % len(tokens)]
+            cases.append(
+                (token, num_experts, topk, n_group, topk_group, data_type, bias_type)
+            )
+    for topk_group, topk in product((1, 2, 4), (1, 2, 4, 8)):
+        if (topk_group, topk) == (4, 8):
+            continue
+        for dtype in (torch.float32, torch.bfloat16):
+            token = tokens[len(cases) % len(tokens)]
+            cases.append((token, 256, topk, 8, topk_group, dtype, dtype))
+    return cases
+
+
+@parametrize_product(
+    {
+        "num_tokens": [1, 8, 16, 64],
+        "num_experts": [256, 384],
+        "topk": [1, 2, 4, 8],
+        "n_group": [1, 2, 4, 8],
+        "topk_group": [1, 2, 4, 8],
+        "data_type": _ROUTING_DTYPES,
+        "bias_type": _ROUTING_DTYPES,
+    },
+    regular=_routing_op_regular_cases,
+)
 def test_dsv3_fused_routing_op(
     num_tokens, num_experts, topk, n_group, topk_group, data_type, bias_type
 ):
@@ -723,12 +843,52 @@ def test_dsv3_fused_routing_op(
     validate_values(ground_truth, sorted_vals, tokens_with_different_experts, data_type)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 8, 64])
-@pytest.mark.parametrize("num_experts", [256])
-@pytest.mark.parametrize("topk", [1, 4, 8])
-@pytest.mark.parametrize("n_group", [1, 8])
-@pytest.mark.parametrize("topk_group", [1, 4])
-@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_experts", [256, 384])
+@pytest.mark.parametrize("data_type", [torch.float32, torch.bfloat16])
+def test_single_group_topk_ignores_stale_intermediate_slots(num_experts, data_type):
+    """Single group with more than 128 experts: each expert warp writes `topk` of its 8 intermediate
+    shared slots and warp 0 reduces all of them. The other slots must not come from whatever the
+    previous kernel left in shared memory (TensorRT-LLM #9792).
+
+    Stale content is not under the test's control (expert 0 and garbage ids were both observed
+    before the fix); the token's true best score + bias is negative and never expert 0, so any
+    stale slot that is read changes the answer."""
+    num_tokens = 2048
+    scores = torch.full(
+        (num_tokens, num_experts), -10.0, device="cuda", dtype=data_type
+    )
+    best = torch.arange(num_tokens, device="cuda") % num_experts
+    best = torch.where(
+        best == 0, torch.full_like(best, 5), best
+    )  # never expert 0, the stale id
+    scores[torch.arange(num_tokens, device="cuda"), best] = 10.0
+    bias = torch.full((num_experts,), -2.0, device="cuda", dtype=data_type)
+    values = torch.empty(num_tokens, 1, device="cuda", dtype=data_type)
+    indices = torch.zeros(num_tokens, 1, device="cuda", dtype=torch.int32)
+    fused_topk_deepseek(
+        scores, bias, 1, 1, 1, 1.0, values, indices, launch_with_pdl=False
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(indices[:, 0], best.to(torch.int32)), (
+        f"{int((indices[:, 0] != best).sum())} of {num_tokens} tokens took a stale slot; "
+        f"ids seen {sorted(set(indices[:, 0].tolist()))[:8]}"
+    )
+    # topk=1 normalises the weight to routed_scaling_factor regardless of the score
+    assert torch.allclose(values.float(), torch.ones(num_tokens, 1, device="cuda"))
+
+
+@parametrize_product(
+    {
+        "num_tokens": [1, 8, 64],
+        "num_experts": [256],
+        "topk": [1, 4, 8],
+        "n_group": [1, 8],
+        "topk_group": [1, 4],
+        "data_type": [torch.bfloat16, torch.float16],
+    },
+    regular=_supported_replay_cases,
+)
 def test_routing_replay_out_extended(
     num_tokens, num_experts, topk, n_group, topk_group, data_type
 ):
@@ -809,12 +969,17 @@ def test_routing_replay_out_extended(
     torch.testing.assert_close(topk_indices, topk_indices_no_replay)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 7, 32])
-@pytest.mark.parametrize("num_experts", [256])
-@pytest.mark.parametrize("topk", [1, 4, 8])
-@pytest.mark.parametrize("n_group", [1, 8])
-@pytest.mark.parametrize("topk_group", [1, 4])
-@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.float16])
+@parametrize_product(
+    {
+        "num_tokens": [1, 7, 32],
+        "num_experts": [256],
+        "topk": [1, 4, 8],
+        "n_group": [1, 8],
+        "topk_group": [1, 4],
+        "data_type": [torch.bfloat16, torch.float16],
+    },
+    regular=_supported_replay_cases,
+)
 def test_routing_replay_out(
     num_tokens, num_experts, topk, n_group, topk_group, data_type
 ):
@@ -955,33 +1120,67 @@ def _routing_inputs(profile, num_tokens, num_experts, score_dtype, bias_dtype, s
     return scores.to(score_dtype).contiguous(), bias.to(bias_dtype).contiguous()
 
 
-_ROUTING_CONFIGS = [
-    pytest.param(256, 8, 4, 8, id="grouped-k8g4"),
-    pytest.param(128, 4, 2, 4, id="grouped-general"),
-    pytest.param(96, 3, 2, 5, id="grouped-odd"),
-    pytest.param(128, 1, 1, 1, id="single128"),
-    # No single-group config with num_experts > 128: the default backend's 384/256-expert
-    # instances reduce NumExpertWarps * 8 intermediate shared slots of which only `topk`
-    # per warp are written, so with the only admissible topk (1) their output depends on
-    # stale shared memory and is not a usable reference.
-]
+_ROUTING_CONFIGS = {
+    (256, 8, 4, 8): "grouped-k8g4",
+    (128, 4, 2, 4): "grouped-general",
+    (96, 3, 2, 5): "grouped-odd",
+    (128, 1, 1, 1): "single128",
+    (256, 1, 1, 1): "single256",
+    (384, 1, 1, 1): "single384",
+}
+_DTYPE_NAMES = {torch.float32: "f32", torch.bfloat16: "bf16", torch.float16: "f16"}
 _ROUTING_DTYPE_PAIRS = [
-    pytest.param(torch.float32, torch.float32, id="f32-f32"),
-    pytest.param(torch.float32, torch.bfloat16, id="f32-bf16"),
-    pytest.param(torch.bfloat16, torch.bfloat16, id="bf16-bf16"),
-    pytest.param(torch.bfloat16, torch.float32, id="bf16-f32"),
-    pytest.param(torch.float16, torch.float16, id="f16-f16"),
-    pytest.param(torch.float16, torch.bfloat16, id="f16-bf16"),
-    pytest.param(torch.bfloat16, torch.float16, id="bf16-f16"),
-    pytest.param(torch.float32, torch.float16, id="f32-f16"),
-    pytest.param(torch.float16, torch.float32, id="f16-f32"),
+    (torch.float32, torch.float32),
+    (torch.float32, torch.bfloat16),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.bfloat16, torch.float32),
+    (torch.float16, torch.float16),
+    (torch.float16, torch.bfloat16),
+    (torch.bfloat16, torch.float16),
+    (torch.float32, torch.float16),
+    (torch.float16, torch.float32),
 ]
+_LARGE_T_DTYPE_PAIRS = [
+    (torch.float32, torch.float32),
+    (torch.bfloat16, torch.bfloat16),
+    (torch.float16, torch.float32),
+]
+_ROUTING_PROFILES = ["randn", "reallike", "tie", "extreme"]
 
 
-@pytest.mark.parametrize("profile", ["randn", "reallike", "tie", "extreme"])
-@pytest.mark.parametrize("num_tokens", [1, 64, 4096, 65536])
-@pytest.mark.parametrize("score_dtype,bias_dtype", _ROUTING_DTYPE_PAIRS)
-@pytest.mark.parametrize("num_experts,n_group,topk_group,topk", _ROUTING_CONFIGS)
+def _cake_vs_default_regular_cases(axes):
+    # Every (config, profile) at T=64 with the dtype pairs rotated (all nine run),
+    # T=1 (the non-PDL launch) per config, and each config once at 4096 and 65536.
+    configs, pairs, _, profiles = axes
+    cases = [
+        (config, pairs[i % len(pairs)], 64, profile)
+        for i, (config, profile) in enumerate(product(configs, profiles))
+    ]
+    for i, config in enumerate(configs):
+        cases.append((config, pairs[(i + 3) % len(pairs)], 1, profiles[i % 4]))
+        large = _LARGE_T_DTYPE_PAIRS
+        cases.append((config, large[i % 3], 65536, profiles[i % 4]))
+        cases.append((config, large[(i + 1) % 3], 4096, profiles[(i + 2) % 4]))
+    return cases
+
+
+@parametrize_product(
+    {
+        "num_experts,n_group,topk_group,topk": list(_ROUTING_CONFIGS),
+        "score_dtype,bias_dtype": _ROUTING_DTYPE_PAIRS,
+        "num_tokens": [1, 64, 4096, 65536],
+        "profile": _ROUTING_PROFILES,
+    },
+    regular=_cake_vs_default_regular_cases,
+    ids=lambda case: "-".join(
+        (
+            _ROUTING_CONFIGS[case[0]],
+            *(_DTYPE_NAMES[dtype] for dtype in case[1]),
+            str(case[2]),
+            case[3],
+        )
+    ),
+)
 def test_cake_backend_matches_default(
     num_experts, n_group, topk_group, topk, score_dtype, bias_dtype, num_tokens, profile
 ):
@@ -1111,3 +1310,122 @@ def test_dsv3_fused_routing_cake_many_tokens(num_tokens, data_type, bias_type):
     sorted_default, _ = torch.sort(default_values.float(), dim=-1, descending=True)
     # Ties between candidate experts may be broken differently; the selected values must agree.
     torch.testing.assert_close(sorted_cake, sorted_default, atol=2e-3, rtol=2e-3)
+
+
+# Every logit in (-25, -18]: the selected sigmoids are 1e-11 to 2e-8, so the weights are their
+# ratios; a sigmoid that rounds to zero would make every weight zero. The bias alone orders the
+# experts. The token counts cover the multi-token CTA bands on compute capability 10.7, each with
+# a partial last window.
+@pytest.mark.parametrize("num_tokens", [37, 849, 3393, 4241])
+@pytest.mark.parametrize("data_type", [torch.float32, torch.bfloat16])
+def test_dsv3_fused_routing_cake_many_tokens_negative_logits(num_tokens, data_type):
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("Cake fused routing requires SM100, SM103 or SM107")
+
+    num_experts, n_group, topk_group, topk = 256, 8, 4, 8
+    gen = torch.Generator(device="cuda").manual_seed(7928 + num_tokens)
+    scores = (
+        -18.0 - 7.0 * torch.rand(num_tokens, num_experts, device="cuda", generator=gen)
+    ).to(data_type)
+    bias = torch.randperm(num_experts, device="cuda", generator=gen).float() / 64
+    routed_scaling_factor = 2.5
+
+    def run(backend):
+        topk_values = torch.empty(num_tokens, topk, device="cuda", dtype=data_type)
+        topk_indices = torch.empty(num_tokens, topk, device="cuda", dtype=torch.int32)
+        fused_topk_deepseek(
+            scores,
+            bias,
+            n_group,
+            topk_group,
+            topk,
+            routed_scaling_factor,
+            topk_values,
+            topk_indices,
+            backend=backend,
+        )
+        return topk_values, topk_indices
+
+    cake_values, cake_indices = run("cake")
+    default_values, default_indices = run("default")
+    # Distinct biases: both backends select the same experts.
+    torch.testing.assert_close(
+        cake_indices.sort(dim=-1).values, default_indices.sort(dim=-1).values
+    )
+    torch.testing.assert_close(
+        cake_values.float().sum(dim=-1),
+        torch.full((num_tokens,), routed_scaling_factor, device="cuda"),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    selected = torch.gather(scores.float(), 1, cake_indices.long()).sigmoid().double()
+    reference = selected / selected.sum(dim=-1, keepdim=True) * routed_scaling_factor
+    torch.testing.assert_close(cake_values.double(), reference, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(default_values.double(), reference, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "num_experts,n_group,topk_group,topk",
+    [(256, 8, 4, 8), (384, 1, 1, 1), (128, 1, 1, 1)],
+)
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "routed_scaling_factor,negative_logits",
+    [
+        (2.5, False),
+        (2.5000001192092896, False),
+        (2.5, True),
+    ],
+)
+def test_dsv3_fused_routing_fp32_weight_matches_fp64_exact(
+    monkeypatch,
+    num_experts,
+    n_group,
+    topk_group,
+    topk,
+    bias_dtype,
+    routed_scaling_factor,
+    negative_logits,
+):
+    """Float32 routing weights match the FP64 reference bit-for-bit across kill-switch states."""
+    num_tokens = 257
+    gen = torch.Generator(device="cuda").manual_seed(9001 + num_experts)
+    if negative_logits:
+        scores = -18.0 - 7.0 * torch.rand(
+            num_tokens, num_experts, device="cuda", generator=gen, dtype=torch.float32
+        )
+    else:
+        scores = torch.randn(
+            num_tokens, num_experts, device="cuda", generator=gen, dtype=torch.float32
+        )
+    bias = (torch.randperm(num_experts, device="cuda", generator=gen).float() / 64).to(
+        bias_dtype
+    )
+
+    def run(disable_fp32_weight: bool):
+        monkeypatch.setenv(
+            "FLASHINFER_DISABLE_NOAUX_TC_FP32_WEIGHT",
+            "1" if disable_fp32_weight else "0",
+        )
+        vals = torch.empty(num_tokens, topk, device="cuda", dtype=torch.float32)
+        idxs = torch.empty(num_tokens, topk, device="cuda", dtype=torch.int32)
+        replay = torch.empty(num_tokens, topk, device="cuda", dtype=torch.int16)
+        fused_topk_deepseek(
+            scores,
+            bias,
+            n_group,
+            topk_group,
+            topk,
+            routed_scaling_factor,
+            vals,
+            idxs,
+            routing_replay_out=replay,
+            backend="default",
+        )
+        return vals, idxs, replay
+
+    vals_fast, idxs_fast, replay_fast = run(False)
+    vals_fp64, idxs_fp64, replay_fp64 = run(True)
+    assert torch.equal(idxs_fast, idxs_fp64)
+    assert torch.equal(vals_fast, vals_fp64)
+    assert torch.equal(replay_fast, replay_fp64)

@@ -1,6 +1,6 @@
 """Tests for tinygemm2_wgmma — the generated sm_90a wgmma tinygemm2 programs.
 
-``flashinfer.jit.cake_tinygemm2_wgmma`` holds seven tiles, each in the input
+``flashinfer.jit.cake_tinygemm2_wgmma`` holds nine tiles, each in the input
 views and cluster sizes the host selects, with and without the bias and with
 and without programmatic dependent launch.  Their contract is the output of
 ``csrc/tinygemm2.cu`` bit for bit, so every parity test below compares the
@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer.utils import get_compute_capability
+from tests.infra.test_helpers.parametrize import parametrize_product
 
 # (tile, its input views and cluster sizes) as program identifier stems.
 STEMS = (
@@ -21,6 +22,10 @@ STEMS = (
     "PACKED_U4_BOX3D",
     "PACKED_S8",
     "PACKED_S8_BOX3D",
+    "PACKED_U4_IL",
+    "PACKED_U4_IL_BOX3D",
+    "PACKED_S8_IL",
+    "PACKED_S8_IL_BOX3D",
     "ACCUMULATORS_CN16",
     "ACCUMULATORS_CN32",
     "ACCUMULATORS_CN32_BOX3D",
@@ -74,6 +79,115 @@ CASES = [
     for k in _inputs(program)
 ]
 
+# (batch, output features, input features, bias) -> the program the windows
+# select on SM90, or None for the reference kernel.
+ROUTES = [
+    (1, 128, 720, False, "CLUSTER_S2U4_2D_C3_NOBIAS"),
+    (1, 128, 14336, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (2, 16, 256, False, "CLUSTER_S2U4_C1_NOBIAS"),
+    (4, 2880, 2880, False, "PACKED_S8_NOBIAS"),
+    (7, 128, 4096, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (8, 128, 7168, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (8, 1024, 1024, False, "PACKED_U4_BOX3D_NOBIAS"),
+    (13, 1024, 2048, False, "PACKED_U4_IL_BOX3D_NOBIAS"),
+    (16, 2880, 2880, False, "ACCUMULATORS_CN16_NOBIAS"),
+    (64, 4096, 3072, False, "ACCUMULATORS_CN32_BOX3D_NOBIAS"),
+    (16, 1024, 1024, False, "PACKED_U4_IL_BOX3D_NOBIAS"),
+    (8, 2048, 2048, False, "PACKED_S8_IL_BOX3D_NOBIAS"),
+    (8, 4096, 4096, False, "PACKED_S8_IL_BOX3D_NOBIAS"),
+    (16, 4096, 3072, False, "ACCUMULATORS_CN16_NOBIAS"),
+    (64, 4096, 4096, False, "ACCUMULATORS_CN32_BOX3D_NOBIAS"),
+    (4, 128, 256, False, "CLUSTER_S2U4_C1_NOBIAS"),
+    (10, 768, 2000, False, None),
+    (13, 1024, 1032, False, None),
+    (13, 1024, 1088, False, "PACKED_S8_IL_NOBIAS"),
+    (5, 64, 4000, False, None),
+    (5, 64, 4032, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (3, 64, 1000, False, "CLUSTER_S2U4_2D_C4_NOBIAS"),
+    (20, 3072, 5120, False, "ACCUMULATORS_CN16_NOBIAS"),
+    (48, 2880, 2880, False, "ACCUMULATORS_CN32_NOBIAS"),
+    (20, 2048, 2048, False, "ACCUMULATORS_CN16_NOBIAS"),
+    (40, 4096, 7168, False, "ACCUMULATORS_CN32_BOX3D_NOBIAS"),
+    (4, 384, 7168, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (16, 128, 3072, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (7, 144, 4032, False, "CLUSTER_S8U8_C4_NOBIAS"),
+    (65, 4096, 4096, False, None),
+    (64, 4097, 4096, False, None),
+    (64, 4096, 14344, False, "ACCUMULATORS_CN16_NOBIAS"),
+    (1, 128, 720, True, "CLUSTER_S2U4_2D_C3"),
+    (1, 128, 14336, True, "CLUSTER_S8U8_C4"),
+    (2, 16, 256, True, "CLUSTER_S2U4_C1"),
+    (4, 2880, 2880, True, "PACKED_S8"),
+    (7, 128, 4096, True, "CLUSTER_S8U8_C4"),
+    (8, 128, 7168, True, "CLUSTER_S8U8_C4"),
+    (8, 1024, 1024, True, "PACKED_U4_BOX3D"),
+    (13, 1024, 2048, True, "PACKED_U4_BOX3D"),
+    (16, 2880, 2880, True, "ACCUMULATORS_CN16"),
+    (64, 4096, 3072, True, "ACCUMULATORS_CN32_BOX3D"),
+    (16, 1024, 1024, True, "PACKED_U4_BOX3D"),
+    (8, 2048, 2048, True, "PACKED_U4_IL_BOX3D"),
+    (8, 4096, 4096, True, "PACKED_S8_IL_BOX3D"),
+    (16, 4096, 3072, True, "ACCUMULATORS_CN16"),
+    (64, 4096, 4096, True, "ACCUMULATORS_CN32_BOX3D"),
+    (4, 128, 256, True, "CLUSTER_S2U4_C1"),
+    (10, 768, 2000, True, None),
+    (13, 1024, 1032, True, None),
+    (13, 1024, 1088, True, "PACKED_U4"),
+    (5, 64, 4000, True, None),
+    (5, 64, 4032, True, "CLUSTER_S8U8_C4"),
+    (3, 64, 1000, True, None),
+    (20, 3072, 5120, True, "ACCUMULATORS_CN16"),
+    (48, 2880, 2880, True, "ACCUMULATORS_CN32"),
+    (20, 2048, 2048, True, "ACCUMULATORS_CN16"),
+    (40, 4096, 7168, True, "ACCUMULATORS_CN32_BOX3D"),
+    (4, 384, 7168, True, "CLUSTER_S8U8_C4"),
+    (16, 128, 3072, True, "PACKED_U4_IL_BOX3D"),
+    (7, 144, 4032, True, "PACKED_U4_IL"),
+    (65, 4096, 4096, True, None),
+    (64, 4097, 4096, True, None),
+    (64, 4096, 14344, True, "ACCUMULATORS_CN16"),
+]
+
+
+# Shapes test_tinygemm_bf16_dispatch_matches_reference routes on SM90.
+DISPATCH_SHAPES = [
+    (1, 128, 720),
+    (2, 16, 256),
+    (4, 2880, 2880),
+    (8, 128, 7168),
+    (8, 1024, 1024),
+    (13, 1024, 2048),
+    (13, 1024, 1088),
+    (16, 1024, 1024),
+    (8, 2048, 2048),
+    (8, 4096, 4096),
+    (16, 2880, 2880),
+    (64, 4096, 3072),
+]
+SUBNORMAL_STEMS = ("CLUSTER_S2U4_C1", "CLUSTER_S2U4_C3")
+
+
+def _parity_regular_cases(axes):
+    # Each program is a separate nvcc build, which is nearly all of this test's
+    # time. The regular lane runs every stem with bias and PDL (the variant SGLang's
+    # GPT-OSS router calls on SM90) plus the programs the dispatch and subnormal
+    # tests build anyway; --full runs all bias/PDL variants of every stem.
+    routed = {route[:4]: route[4] for route in ROUTES}
+    programs = {stem + "_PDL" for stem in STEMS}
+    programs |= {
+        routed[(*shape, has_bias)]
+        for shape in DISPATCH_SHAPES
+        for has_bias in (False, True)
+    }
+    programs |= {
+        stem + bias + pdl
+        for stem in SUBNORMAL_STEMS
+        for bias in ("", "_NOBIAS")
+        for pdl in ("", "_PDL")
+    }
+    cases, wides = axes
+    return [(case, wide) for case in cases if case[0] in programs for wide in wides]
+
 
 def _require_sm90():
     if not torch.cuda.is_available():
@@ -119,8 +233,14 @@ def _reference(input, weight, bias, use_pdl):
     return out
 
 
-@pytest.mark.parametrize("program,batch_size,output_features,input_features", CASES)
-@pytest.mark.parametrize("wide", [False, True])
+@parametrize_product(
+    {
+        "program,batch_size,output_features,input_features": CASES,
+        "wide": [False, True],
+    },
+    regular=_parity_regular_cases,
+    ids=lambda case: "-".join(map(str, (case[1], *case[0]))),
+)
 def test_tinygemm2_wgmma_bitwise_parity(
     program, batch_size, output_features, input_features, wide
 ):
@@ -182,64 +302,6 @@ def test_tinygemm2_wgmma_subnormal_sums(has_bias, use_pdl):
         assert torch.equal(out.view(torch.int16), out_ref.view(torch.int16)), program
 
 
-# (batch, output features, input features, bias) -> the program the windows
-# select on SM90, or None for the reference kernel.
-ROUTES = [
-    (1, 128, 720, False, "CLUSTER_S2U4_2D_C3_NOBIAS"),
-    (1, 128, 14336, False, "CLUSTER_S8U8_C4_NOBIAS"),
-    (2, 16, 256, False, "CLUSTER_S2U4_C1_NOBIAS"),
-    (4, 2880, 2880, False, "PACKED_S8_NOBIAS"),
-    (7, 128, 4096, False, "CLUSTER_S8U8_C4_NOBIAS"),
-    (8, 128, 7168, False, "CLUSTER_S8U8_C4_NOBIAS"),
-    (8, 1024, 1024, False, None),
-    (13, 1024, 2048, False, "PACKED_U4_BOX3D_NOBIAS"),
-    (16, 2880, 2880, False, "ACCUMULATORS_CN16_NOBIAS"),
-    (64, 4096, 3072, False, "ACCUMULATORS_CN32_BOX3D_NOBIAS"),
-    (16, 1024, 1024, False, "PACKED_U4_BOX3D_NOBIAS"),
-    (8, 2048, 2048, False, "PACKED_U4_BOX3D_NOBIAS"),
-    (8, 4096, 4096, False, "PACKED_S8_BOX3D_NOBIAS"),
-    (16, 4096, 3072, False, "ACCUMULATORS_CN16_NOBIAS"),
-    (64, 4096, 4096, False, "ACCUMULATORS_CN32_BOX3D_NOBIAS"),
-    (4, 128, 256, False, "CLUSTER_S2U4_C1_NOBIAS"),
-    (10, 768, 2000, False, None),
-    (13, 1024, 1032, False, None),
-    (13, 1024, 1088, False, "PACKED_U4_NOBIAS"),
-    (5, 64, 4000, False, None),
-    (5, 64, 4032, False, "CLUSTER_S8U8_C4_NOBIAS"),
-    (3, 64, 1000, False, None),
-    (20, 3072, 5120, False, "ACCUMULATORS_CN16_NOBIAS"),
-    (65, 4096, 4096, False, None),
-    (64, 4097, 4096, False, None),
-    (64, 4096, 14344, False, None),
-    (1, 128, 720, True, "CLUSTER_S2U4_2D_C3"),
-    (1, 128, 14336, True, "CLUSTER_S8U8_C4"),
-    (2, 16, 256, True, "CLUSTER_S2U4_C1"),
-    (4, 2880, 2880, True, "PACKED_S8"),
-    (7, 128, 4096, True, "CLUSTER_S8U8_C4"),
-    (8, 128, 7168, True, "CLUSTER_S8U8_C4"),
-    (8, 1024, 1024, True, "PACKED_U4_BOX3D"),
-    (13, 1024, 2048, True, "PACKED_U4_BOX3D"),
-    (16, 2880, 2880, True, "ACCUMULATORS_CN16"),
-    (64, 4096, 3072, True, "ACCUMULATORS_CN32_BOX3D"),
-    (16, 1024, 1024, True, "PACKED_U4_BOX3D"),
-    (8, 2048, 2048, True, "PACKED_U4_BOX3D"),
-    (8, 4096, 4096, True, "ACCUMULATORS_CN16"),
-    (16, 4096, 3072, True, "ACCUMULATORS_CN16"),
-    (64, 4096, 4096, True, "ACCUMULATORS_CN32_BOX3D"),
-    (4, 128, 256, True, "CLUSTER_S2U4_C1"),
-    (10, 768, 2000, True, None),
-    (13, 1024, 1032, True, None),
-    (13, 1024, 1088, True, "PACKED_U4"),
-    (5, 64, 4000, True, None),
-    (5, 64, 4032, True, "CLUSTER_S8U8_C4"),
-    (3, 64, 1000, True, None),
-    (20, 3072, 5120, True, "ACCUMULATORS_CN16"),
-    (65, 4096, 4096, True, None),
-    (64, 4097, 4096, True, None),
-    (64, 4096, 14344, True, None),
-]
-
-
 @pytest.mark.parametrize("use_pdl", [False, True])
 @pytest.mark.parametrize("batch,out_features,in_features,bias,program", ROUTES)
 def test_tinygemm2_wgmma_routes(
@@ -255,23 +317,7 @@ def test_tinygemm2_wgmma_routes(
     )
 
 
-@pytest.mark.parametrize(
-    "batch_size,output_features,input_features",
-    [
-        (1, 128, 720),
-        (2, 16, 256),
-        (4, 2880, 2880),
-        (8, 128, 7168),
-        (8, 1024, 1024),
-        (13, 1024, 2048),
-        (13, 1024, 1088),
-        (16, 1024, 1024),
-        (8, 2048, 2048),
-        (8, 4096, 4096),
-        (16, 2880, 2880),
-        (64, 4096, 3072),
-    ],
-)
+@pytest.mark.parametrize("batch_size,output_features,input_features", DISPATCH_SHAPES)
 @pytest.mark.parametrize("has_bias", [False, True])
 def test_tinygemm_bf16_dispatch_matches_reference(
     batch_size, output_features, input_features, has_bias

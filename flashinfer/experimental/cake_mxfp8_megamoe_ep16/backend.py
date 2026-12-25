@@ -30,6 +30,7 @@ import tvm_ffi
 from ...comm.torch_symmetric_memory import _enable_symm_mem_for_group
 from ...moe_ep.cake_mxfp8_megamoe_ep16 import CakeMxfp8MegaMoeEp16Weights
 from .jit import (
+    device_arch,
     fused_grid_ctas,
     load_cake_mxfp8_megamoe_ep16_module,
     require_cute_dsl_capability,
@@ -48,7 +49,6 @@ _EXPERT_ROW_SEGMENTS = (32, 16, 16)
 _EXPERT_ROWS = sum(_EXPERT_ROW_SEGMENTS)
 _SUPPORTED_TOKENS = (16, 32, _MAX_TOKENS_PER_RANK)
 _CUTE_DSL_PEER_CAPACITY = 32
-_CUTE_DSL_FLAG_WORDS = 2 + 2 * 2 * _WORLD_SIZE
 
 
 def _require_tensor(
@@ -327,9 +327,13 @@ class _Workspace:
         backend: str = "cuda",
     ) -> None:
         _validate_backend(backend)
+        # The CuTe-DSL programs read their peer tables by value on the host;
+        # both backends share every other part of the layout below.
         host_peer_table = backend == "cute_dsl"
+        # One sense-reversing word per cross-rank barrier: word 0 publishes the
+        # mailboxes, word 1 completes the return of the route terms.
         self.flags = _allocate_symmetric(
-            (_CUTE_DSL_FLAG_WORDS if host_peer_table else 2,),
+            (2,),
             torch.uint32,
             device=device,
             group_name=group_name,
@@ -337,11 +341,11 @@ class _Workspace:
             host_peer_table=host_peer_table,
         )
         self.flags.tensor.zero_()
-        # CUDA backend: row and route mailboxes with one slot per source rank. Every
-        # rank stores its routes into its slot on every rank and each BF16 row into
-        # its slot on the ranks that own the row's experts, so dispatch reads both
-        # from local memory.
-        route_slots = () if host_peer_table else (_WORLD_SIZE,)
+        # Row and route mailboxes with one slot per source rank. Every rank stores
+        # its routes into its slot on every rank and each BF16 row into its slot
+        # on the ranks that own the row's experts, so dispatch reads both from
+        # local memory.
+        route_slots = (_WORLD_SIZE,)
         self.published_hidden = _allocate_symmetric(
             (*route_slots, tokens, _HIDDEN),
             torch.bfloat16,
@@ -466,17 +470,18 @@ class CakeMxfp8MegaMoeEp16:
         self._backend = backend
         if backend == "cute_dsl":
             require_cute_dsl_capability(capability)
-            from .cute_dsl import FUSED_GRID_CTAS as grid_ctas
-            from .cute_dsl import create_runner
+            from .cute_dsl import FUSED_GRID_CTAS, create_runner
+
+            grid_ctas = FUSED_GRID_CTAS[device_arch(capability)]
         else:
-            # The fused kernel's grid barriers need every CTA of its cooperative grid resident at once, one per SM.
             grid_ctas = fused_grid_ctas(capability)
-            sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-            if grid_ctas > sm_count:
-                raise RuntimeError(
-                    f"Cake MXFP8 MegaMoE needs {grid_ctas} co-resident CTAs (one per SM) on compute capability "
-                    f"{capability[0]}.{capability[1]}, but the device has {sm_count} SMs"
-                )
+        # The fused kernel's grid barriers need every CTA of its cooperative grid resident at once, one per SM.
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        if grid_ctas > sm_count:
+            raise RuntimeError(
+                f"Cake MXFP8 MegaMoE needs {grid_ctas} co-resident CTAs (one per SM) on compute capability "
+                f"{capability[0]}.{capability[1]}, but the device has {sm_count} SMs"
+            )
         self._fused_grid_ctas = grid_ctas
 
         self._validate_weights(weights, device=device)

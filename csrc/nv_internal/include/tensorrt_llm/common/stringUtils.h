@@ -28,7 +28,11 @@
 #include <unordered_set>
 #include <vector>
 
-namespace tensorrt_llm::common {
+#include "flashinfer/trtllm/common/config.h"
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace common {
 #if ENABLE_BF16
 static inline std::basic_ostream<char>& operator<<(std::basic_ostream<char>& stream,
                                                    __nv_bfloat16 const& val) {
@@ -69,6 +73,20 @@ void printElement(std::ostream& os, std::tuple<Args...> const& t) {
   printTupleImpl(os, t, std::index_sequence_for<Args...>{});
 }
 
+// Ends the va_list on every path out of fmtstr, including a throwing fmtstr_.
+class va_list_guard {
+ public:
+  explicit va_list_guard(va_list& args) : mArgs(args) {}
+  ~va_list_guard() { va_end(mArgs); }
+  va_list_guard(va_list_guard const&) = delete;
+  va_list_guard& operator=(va_list_guard const&) = delete;
+  va_list_guard(va_list_guard&&) = delete;
+  va_list_guard& operator=(va_list_guard&&) = delete;
+
+ private:
+  va_list& mArgs;
+};
+
 }  // namespace
 
 // Override operator<< for any tuple
@@ -103,6 +121,7 @@ inline std::string fmtstr(char const* format, ...) {
 
   va_list args;
   va_start(args, format);
+  va_list_guard args_guard(args);
   fmtstr_(
       format,
       [](void* target, size_t count) -> char* {
@@ -115,7 +134,6 @@ inline std::string fmtstr(char const* format, ...) {
         return str->data();
       },
       &result, args);
-  va_end(args);
 
   return result;
 }
@@ -165,7 +183,9 @@ inline bool strStartsWith(std::string const& str, std::string const& prefix) {
 /// @brief Split a string into a set of strings using a delimiter
 std::unordered_set<std::string> str2set(std::string const& input, char delimiter);
 
-}  // namespace tensorrt_llm::common
+}  // namespace common
+
+TRTLLM_NAMESPACE_END
 
 inline void toLower(std::string& s) {
   for (char& c : s) {

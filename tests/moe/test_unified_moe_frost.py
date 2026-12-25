@@ -502,8 +502,11 @@ def frost_case(request):
     return _make_frost_case(request.param)
 
 
-def _make_frost_case(dtype, geometry=(64, 2048, 1408, 6)):
+def _make_frost_case(dtype, geometry=(64, 2048, 1408, 6), frost_kernels=False):
     supported = ((10, 7), (12, 0))
+    if dtype in ("bf16", "mxfp8", "mxfp8_mxfp4", "nvfp4") and not frost_kernels:
+        # SM8x runs these forwards on the CUTLASS runners.
+        supported += ((8, 0), (8, 6), (8, 7), (8, 9))
     if (
         not torch.cuda.is_available()
         or torch.cuda.get_device_capability() not in supported
@@ -517,7 +520,8 @@ def _make_frost_case(dtype, geometry=(64, 2048, 1408, 6)):
     try:
         if torch.cuda.get_device_capability() == (10, 7):
             require_moe_assembler()
-        require_graph_resource_retention()
+        if torch.cuda.get_device_capability()[0] != 8:
+            require_graph_resource_retention()
     except NotImplementedError as exc:
         pytest.skip(str(exc))
     cls, canonical, weight, activation = FORMATS[dtype]
@@ -641,7 +645,11 @@ def test_quantized_selection_cache(dtype, monkeypatch, frost_metadata_only):
     moe.runtime.clear_artifact_cache()
     try:
         first, second = moe._selected_kernels(**args)
-        assert sum(not k.quantizes_output for k in first) == len(second) == 4
+        grouped = [k for k in first if not k.quantizes_output and not k.gathers_input]
+        gathered = [k for k in first if not k.quantizes_output and k.gathers_input]
+        assert len(grouped) == 2
+        assert len(gathered) == heuristics.STAGE_BUDGET
+        assert len(second) == heuristics.STAGE_BUDGET
         for _ in range(25):
             assert moe._selected_kernels(**args) == (first, second)
         assert selection.call_count == 1
@@ -717,7 +725,9 @@ def test_factorized_tuning_and_graph_replay(dtype, monkeypatch):
         return snapshot._replace(select_kernels=select)
 
     monkeypatch.setattr(moe, "_capture_selection", capture)
-    _, cls, _, config, layer, view = _make_frost_case(dtype, (e, h, i, k))
+    _, cls, _, config, layer, view = _make_frost_case(
+        dtype, (e, h, i, k), frost_kernels=True
+    )
     stage_calls = set()
     original_forward = tuning._StageRunner.forward
 
@@ -754,6 +764,45 @@ def test_factorized_tuning_and_graph_replay(dtype, monkeypatch):
         ref = reference()
         check(out, ref)
         check(layer(act, weights), ref)
+        forced_graphs = []
+        if dtype == "nvfp4" and torch.cuda.get_device_capability(x.device) == (10, 7):
+            runner = layer.runners[0]
+            packed = runner.pack_inputs(act, weights)
+            state = packed.launch_state
+            gathered = tuple(
+                a for a in state.first if a.gathers_input and not a.quantizes_output
+            )
+            assert gathered
+            for combined in (False, True):
+                layouts = {
+                    tuple(state.plans[key]["gather_layout"](tokens))
+                    for key in state.plans
+                    if len(key) == 3
+                    and key[1] in {a.tactic for a in gathered}
+                    and key[2]
+                    in {b.tactic for b in state.second if b.combines_output == combined}
+                }
+                assert len(layouts) == 1
+            orientations = set()
+            for b in state.second:
+                if not b.combines_output:
+                    continue
+                tactic = next(
+                    key
+                    for key in state.plans
+                    if len(key) == 3
+                    and key[1] == gathered[0].tactic
+                    and key[2] == b.tactic
+                )
+                check(runner.forward(packed, tactic).clone(), ref)
+                forced_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(forced_graph):
+                    forced_out = runner.forward(packed, tactic)
+                forced_graph.replay()
+                check(forced_out, ref)
+                forced_graphs.append((forced_graph, forced_out))
+                orientations.add(b.swap_ab)
+            assert orientations == {False, True}
         assert selection.call_count == 1  # Packing reuses this bucket's frozen pool.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -772,6 +821,10 @@ def test_factorized_tuning_and_graph_replay(dtype, monkeypatch):
         graph.replay()
         torch.cuda.synchronize()
         check(graph_out, changed_ref)
+        for forced_graph, forced_out in forced_graphs:
+            forced_out.fill_(float("nan"))
+            forced_graph.replay()
+            check(forced_out, changed_ref)
         assert selection.call_count == 1
     finally:
         tuner.clear_cache()

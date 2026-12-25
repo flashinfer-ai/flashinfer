@@ -126,18 +126,20 @@ class FrostLowLatencyRunner(MoERunner):
 
         arch = get_compute_capability(self.device)
         self._supports_tc = arch in ((10, 0), (10, 3), (10, 7))
-        if not self._supports_tc and arch not in ((8, 0), (9, 0), (12, 0)):
+        sm8x = arch in ((8, 0), (8, 6), (8, 7), (8, 9))
+        if not (self._supports_tc or sm8x or arch in ((9, 0), (12, 0))):
             raise NotImplementedError(
-                "frost_low_latency requires SM80, SM90, SM100, SM103, SM107 or SM120"
+                "frost_low_latency requires SM80, SM86, SM87, SM89, SM90, SM100, "
+                "SM103, SM107 or SM120"
             )
-        if arch == (8, 0) and self.config.quant.weight not in (
-            QuantFormat.BF16,
-            QuantFormat.FP16,
-        ):
-            raise NotImplementedError(
-                "Frost SM80 currently supports BF16/FP16 inputs and weights only"
-            )
-        if not self._supports_tc and self.config.routing.top_k > 32:
+        # SM8x takes the SM100-family MX top_k <= E range: FMA routes beyond
+        # 32 per token run in chunks reduced by the Tensor Core combine.
+        wide_mx = (
+            sm8x
+            and self.config.quant.activation is QuantFormat.MXFP8
+            and self.config.routing.top_k <= self.config.routing.num_experts
+        )
+        if not self._supports_tc and self.config.routing.top_k > 32 and not wide_mx:
             raise NotImplementedError("Frost FMA requires top_k <= 32")
         if (
             self.config.quant.activation is QuantFormat.MXFP8
@@ -242,7 +244,12 @@ class FrostLowLatencyRunner(MoERunner):
         )
 
     def _cache_key_extras(self):
-        return super()._cache_key_extras() + (
+        extras = super()._cache_key_extras()
+        if self._fp4_weight_only and self.config.quant.weight is QuantFormat.NVFP4:
+            from .tc.nvfp4_config import compiler_cuda_major
+
+            extras += ("nvfp4-compiler-cuda", compiler_cuda_major())
+        return extras + (
             # Do not reuse winners selected with the deferred individual-call timer.
             "fp8-grouped-tc-w8-weight-first-v6"
             if self.config.quant.weight is QuantFormat.FP8PerTensor
@@ -252,7 +259,10 @@ class FrostLowLatencyRunner(MoERunner):
             else "mxint4-load-width-v1"
             if self.config.quant.weight is QuantFormat.MXINT4
             else (
-                "fp4-route-reuse-load-width-lut-fp16-v8"
+                "nvfp4-grouped-tc-compiler-v6"
+                if self._fp4_weight_only
+                and self.config.quant.weight is QuantFormat.NVFP4
+                else "fp4-route-reuse-load-width-lut-fp16-v8"
                 if self._fp4_weight_only
                 else (
                     "w8a16-grouped-tc-hopper-k256-v22"
@@ -321,6 +331,11 @@ class FrostLowLatencyRunner(MoERunner):
                     for a in (1, 2, 4)
                     for b in columns
                 ]
+            from .tc.nvfp4_config import grouped_nvfp4_tactics
+
+            # Reused routes amortize packed fragment conversion. Retain all
+            # FFMA choices for sparse overlap; untuned dispatch is unchanged.
+            tactics += grouped_nvfp4_tactics(self.config, capability, inputs[0].shape)
             return tactics
         if (
             self.config.quant.weight is QuantFormat.FP8PerTensor
@@ -621,7 +636,7 @@ class FrostLowLatencyRunner(MoERunner):
             if self._supports_mx_tc
             else []
         )
-        if self.config.routing.top_k <= 32:
+        if self.config.routing.top_k <= 32 or not self._supports_tc:
             tactics.append(("ffma", 1))
         return tactics
 

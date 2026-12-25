@@ -618,9 +618,17 @@ def test_prefill_max_window_len_validation():
         for bad in (0, -1, "8", 2.5, True):
             with pytest.raises(ValueError, match="max_window_len"):
                 flashinfer.top_k_varlen(lg, le, k, row_starts=rs, max_window_len=bad)
-    # refused without row_starts (decode mode), any backend
-    with pytest.raises(ValueError, match="max_window_len requires row_starts"):
-        flashinfer.top_k_varlen(lg, le, k, max_window_len=5)
+    # decode mode takes the bound too (on seq_lens, in tokens) and refuses a
+    # bad value the same way, any backend
+    for bad in (0, -1, "8", 2.5, True):
+        with pytest.raises(ValueError, match="max_window_len"):
+            flashinfer.top_k_varlen(lg, le, k, max_window_len=bad)
+    # ... while a positive bound is accepted: rows within it rank in full
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    flashinfer.top_k_varlen(lg, le, k, max_window_len=n, out_indices=out)
+    assert bool((out >= 0).all()) and bool((out < n).all())
+    got = lg.gather(1, out.long()).sort(dim=1).values
+    assert torch.equal(got, torch.topk(lg, k, dim=1).values.sort(dim=1).values)
 
 
 def test_prefill_api_validation_and_admission():
@@ -1201,6 +1209,7 @@ def test_prefill_warmup_custom_rows_cover_slabs_and_rungs():
         assert _host.prefill_ready(r, top_k, n // 2 + 1, width=n)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_prefill_absolute_indices_on_non_current_device():
     """logits on a device that is not the current one: the host re-enters

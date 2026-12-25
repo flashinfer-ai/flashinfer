@@ -18,7 +18,7 @@ typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
 typedef unsigned int       uint32_t;
-#if defined(__CUDACC_RTC__)
+#if defined(__CUDACC_RTC__) || defined(_MSC_VER)
 typedef unsigned long long uint64_t;
 #else
 typedef unsigned long      uint64_t;
@@ -131,7 +131,7 @@ __device__ __forceinline__ uint32_t make_warp_uniform(uint32_t val) {
 extern "C" {
 
 __global__ __launch_bounds__(160, LAUNCH_MIN_BLOCKS) void
-kernel_cake_tinygemm2_wgmma_04148d587a09906e3c39(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap X, __nv_bfloat16* __restrict__ out, __nv_bfloat16* __restrict__ bias, int M, int N, int K)
+kernel_cake_tinygemm2_wgmma_04148d587a09906e3c39(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap X, __nv_bfloat16* out, __nv_bfloat16* bias, int M, int N, int K)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -197,6 +197,7 @@ kernel_cake_tinygemm2_wgmma_04148d587a09906e3c39(const __grid_constant__ CUtenso
             int g = lane / 4;
             int t = lane % 4;
             int _min_0 = ((m0 + warp * 16 + g) < (M - 1) ? (m0 + warp * 16 + g) : (M - 1));
+            asm volatile("griddepcontrol.wait;" ::: "memory");
             float bvr_0 = bias[_min_0];
             int _min_1 = ((m0 + warp * 16 + g + 8) < (M - 1) ? (m0 + warp * 16 + g + 8) : (M - 1));
             float bvr_1 = bias[_min_1];
@@ -725,6 +726,10 @@ kernel_cake_tinygemm2_wgmma_04148d587a09906e3c39(const __grid_constant__ CUtenso
     // ---- Role: load ----
     if (warp == 4) {
         { // load_main
+            asm volatile("griddepcontrol.wait;" ::: "memory");
+            if (lane == 0) {
+                asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+            }
             int pre = ((4) < (nstages) ? (4) : (nstages));
             if (elect_sync()) {
                 #pragma unroll 1
@@ -737,35 +742,26 @@ kernel_cake_tinygemm2_wgmma_04148d587a09906e3c39(const __grid_constant__ CUtenso
                         " [%0], [%1, {%2, %3, %4}], [%5], %6;"
                         :: "r"(dst), "l"((&W)), "r"(kb), "r"(m0), "r"(0),
                            "r"(full_addr + ((int)((unsigned int)st_1 % 4)) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                }
-            }
-            asm volatile("griddepcontrol.wait;" ::: "memory");
-            if (lane == 0) {
-                asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-            }
-            if (elect_sync()) {
-                #pragma unroll 1
-                for (int st_2 = 0; st_2 < pre; st_2++) {
-                    int kbx = (st_2 / 4 * 16 + st_2 % 4) * 64;
-                    unsigned int dstx = sx_addr + (unsigned int)(st_2 % 4 * 49152);
-                    tma_3d_gmem2smem(dstx, (&X), kbx, n0, 0, full_addr + ((int)((unsigned int)st_2 % 4)) * 8);
+                    int kbx = (st_1 / 4 * 16 + st_1 % 4) * 64;
+                    unsigned int dstx = sx_addr + (unsigned int)(st_1 % 4 * 49152);
+                    tma_3d_gmem2smem(dstx, (&X), kbx, n0, 0, full_addr + ((int)((unsigned int)st_1 % 4)) * 8);
                 }
                 #pragma unroll 1
-                for (int st_3 = pre; st_3 < nstages; st_3++) {
-                    int _stage_empty = (int)((unsigned int)st_3 % 4);
-                    int _parity_empty = (int)((unsigned int)st_3 / 4 % 2) ^ 1;
+                for (int st_2 = pre; st_2 < nstages; st_2++) {
+                    int _stage_empty = (int)((unsigned int)st_2 % 4);
+                    int _parity_empty = (int)((unsigned int)st_2 / 4 % 2) ^ 1;
                     mbarrier_wait(empty_addr + (_stage_empty) * 8, _parity_empty);
-                    mbarrier_arrive_expect_tx(full_addr + ((int)((unsigned int)st_3 % 4)) * 8, 49152);
-                    int kb_1 = (st_3 / 4 * 16 + st_3 % 4) * 64;
-                    unsigned int dst_1 = sw_addr + (unsigned int)(st_3 % 4 * 49152);
+                    mbarrier_arrive_expect_tx(full_addr + ((int)((unsigned int)st_2 % 4)) * 8, 49152);
+                    int kb_1 = (st_2 / 4 * 16 + st_2 % 4) * 64;
+                    unsigned int dst_1 = sw_addr + (unsigned int)(st_2 % 4 * 49152);
                     asm volatile(
                         "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
                         " [%0], [%1, {%2, %3, %4}], [%5], %6;"
                         :: "r"(dst_1), "l"((&W)), "r"(kb_1), "r"(m0), "r"(0),
-                           "r"(full_addr + ((int)((unsigned int)st_3 % 4)) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    int kbx_1 = (st_3 / 4 * 16 + st_3 % 4) * 64;
-                    unsigned int dstx_1 = sx_addr + (unsigned int)(st_3 % 4 * 49152);
-                    tma_3d_gmem2smem(dstx_1, (&X), kbx_1, n0, 0, full_addr + ((int)((unsigned int)st_3 % 4)) * 8);
+                           "r"(full_addr + ((int)((unsigned int)st_2 % 4)) * 8), "l"(0x12F0000000000000ULL) : "memory");
+                    int kbx_1 = (st_2 / 4 * 16 + st_2 % 4) * 64;
+                    unsigned int dstx_1 = sx_addr + (unsigned int)(st_2 % 4 * 49152);
+                    tma_3d_gmem2smem(dstx_1, (&X), kbx_1, n0, 0, full_addr + ((int)((unsigned int)st_2 % 4)) * 8);
                 }
             }
         }
