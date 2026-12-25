@@ -419,6 +419,7 @@ _GPU_FREE_COMPILE = textwrap.dedent(
     for fn in (
         d._make_compile_fn(dt, 5120, d.DirectTactic(128, 2, 4), True),
         w._make_compile_fn(dt, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, True),
+        w._make_compile_fn(dt, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, False, torch.float32),
         s._make_compile_fn(dt, s.SplitKTactic(64, 8, 2, 12), True, True, (2, 1, 1), "sm_100"),
     ):
         assert fn().dump_to_object("k")

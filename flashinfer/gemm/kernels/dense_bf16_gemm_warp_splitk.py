@@ -329,8 +329,12 @@ def validate_inputs(
         raise ValueError("a, b, and out must be 2D tensors")
     if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
         raise ValueError("a, b, out, and bias must be CUDA tensors on the same device")
-    if any(tensor.dtype != _torch.bfloat16 for tensor in tensors):
-        raise ValueError("a, b, out, and bias must have bfloat16 dtype")
+    if any(
+        tensor.dtype != _torch.bfloat16 for tensor in (a, b, bias) if tensor is not None
+    ):
+        raise ValueError("a, b, and bias must have bfloat16 dtype")
+    if out.dtype not in (_torch.bfloat16, _torch.float32):
+        raise ValueError("out must have bfloat16 or float32 dtype")
 
     m, k = a.shape
     if b.shape[0] != k:
@@ -1249,17 +1253,31 @@ _DISK_MODULE = "bf16_gemm_warp_splitk"
 
 
 def _disk_kernel_name(
-    dtype, k: int, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool
+    dtype,
+    k: int,
+    tactic: WarpSplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    out_dtype=_torch.bfloat16,
 ) -> str:
     """On-disk name covering every compile parameter; M and N are dynamic."""
+    out_suffix = (
+        ""
+        if out_dtype == _torch.bfloat16
+        else f"_out{str(out_dtype).removeprefix('torch.')}"
+    )
     return (
         f"{str(dtype).removeprefix('torch.')}_k{k}_ot{tactic.output_tile}"
         f"_tt{tactic.token_tile}_kt{tactic.k_tile}_st{tactic.stages}"
-        f"_bl{tactic.b_loader_warps}_pdl{int(use_pdl)}_bias{int(has_bias)}"
+        f"_bl{tactic.b_loader_warps}_pdl{int(use_pdl)}_bias{int(has_bias)}{out_suffix}"
     )
 
 
-_CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Float16}
+_CUTLASS_DTYPES = {
+    _torch.bfloat16: cutlass.BFloat16,
+    _torch.float16: cutlass.Float16,
+    _torch.float32: cutlass.Float32,
+}
 
 
 def _make_compile_fn(
@@ -1268,13 +1286,14 @@ def _make_compile_fn(
     tactic: WarpSplitKTactic,
     use_pdl: bool,
     has_bias: bool,
+    out_dtype=_torch.bfloat16,
 ):
     def compile_fn():
         # Fake operands with the layouts ``_from_dlpack`` gives the runtime
         # tensors (row-major, 32-byte aligned, M and N dynamic): no device memory.
-        def fake(shape):
+        def fake(shape, tensor_dtype=dtype):
             return make_fake_compact_tensor(
-                _CUTLASS_DTYPES[dtype],
+                _CUTLASS_DTYPES[tensor_dtype],
                 shape,
                 stride_order=tuple(reversed(range(len(shape)))),
                 assumed_align=32,
@@ -1288,8 +1307,8 @@ def _make_compile_fn(
             CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
             fake((sym(), k)),
             fake((sym(), k)),
-            fake((sym(),)),
-            fake((sym(), sym())),
+            fake((sym(),), dtype if has_bias else out_dtype),
+            fake((sym(), sym()), out_dtype),
             make_fake_stream(),
         )
 
@@ -1312,6 +1331,7 @@ def _compile(
     tactic: WarpSplitKTactic,
     use_pdl: bool,
     has_bias: bool,
+    out_dtype=_torch.bfloat16,
 ):
     from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
@@ -1319,8 +1339,8 @@ def _compile(
     with _torch.cuda.device(device_index):
         return build_and_load_cute_dsl_kernel(
             _DISK_MODULE,
-            _disk_kernel_name(dtype, k, tactic, use_pdl, has_bias),
-            _make_compile_fn(dtype, k, tactic, use_pdl, has_bias),
+            _disk_kernel_name(dtype, k, tactic, use_pdl, has_bias, out_dtype),
+            _make_compile_fn(dtype, k, tactic, use_pdl, has_bias, out_dtype),
             extra_key_files=_cache_key_files(),
             enable_tvm_ffi=False,
         )
@@ -1333,7 +1353,9 @@ def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=N
     with _torch.cuda.device(a.device):
         # The SMEM bound is the device's.
         validate_tactic(tactic, m, n, k)
-        compiled = _compile(device_index, a.dtype, k, tactic, pdl, bias is not None)
+        compiled = _compile(
+            device_index, a.dtype, k, tactic, pdl, bias is not None, out.dtype
+        )
         # Without bias the kernel never reads its bias argument; pass a row of
         # ``out`` so the launch signature stays fixed.
         compiled(
@@ -1363,6 +1385,10 @@ def run_warp_splitk_dense_peer_store(
 ) -> None:
     """``run_warp_splitk_dense`` (no bias) storing into peer buffers (``LamportPeerStoreConfig``); ``out`` is not written."""
     m, n, k = validate_inputs(a, b, out)
+    if out.dtype != _torch.bfloat16:
+        raise ValueError(
+            "the peer-store epilogue writes bfloat16; out must be bfloat16"
+        )
     with _torch.cuda.device(a.device):
         validate_tactic(tactic, m, n, k)
     peer_store = make_lamport_peer_store_config(
