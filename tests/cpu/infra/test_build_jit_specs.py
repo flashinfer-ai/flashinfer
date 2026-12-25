@@ -226,6 +226,12 @@ def test_build_jit_specs_submit_failure_cleans_up_active_builds(
         assert started.wait(timeout=10)
         assert submit_failed.wait(timeout=10)
         assert shutdown_entered.wait(timeout=10)
+        assert executors[0].pending_future is not None
+        pending_cancelled = threading.Event()
+        executors[0].pending_future.add_done_callback(
+            lambda _future: pending_cancelled.set()
+        )
+        assert pending_cancelled.wait(timeout=10)
 
         with pytest.raises(Timeout):
             lock.acquire(timeout=0)
