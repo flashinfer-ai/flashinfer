@@ -229,28 +229,27 @@ def run_up_sm90(
     limit=7.0,
     *,
     h_vec=None,
-    skip_upper=False,
     gather_a=True,
     cluster_m=1,
     stages=0,
+    wg_sched=None,
     num_ctas=None,
     out=None,
 ):
     """K1 -> h bf16 [m_max, I]. ``gather_a``: ``a_rows`` are the x rows [T*H, D] gathered through ``src`` inside the kernel;
     otherwise ``a_rows`` is a permuted A buffer [m_max, D] (row r = sorted row r) loaded by TMA."""
-    if skip_upper and (cluster_m not in (1, 2) or not gather_a):
-        raise ValueError("Skipping padded halves requires a gathered input")
+    from ._sm90_kernels import MathWgSchedule
+
     groups, n2, dim = w13.shape
     inter = n2 // 2
     h_vec = default_h_vec(dim, inter) if h_vec is None else h_vec
-    if a_rows.data_ptr() % 16:
-        raise ValueError("a_rows must be 16-byte aligned")
+    wg_sched = MathWgSchedule.PINGPONG if wg_sched is None else wg_sched
     _check_rows(a_rows.shape[0], m_max)
-    h = (
-        torch.empty((m_max, inter), dtype=torch.bfloat16, device=a_rows.device)
-        if out is None
-        else out
-    )
+    h = _slot_rows(m_max, inter, a_rows.device, out)
+    if m_max == 0:
+        return h
+    if a_rows.numel() > 0 and a_rows.data_ptr() % 16:
+        raise ValueError("a_rows must be 16-byte aligned")
     num_ctas = num_ctas or _max_ctas(cluster_m, _device_index(a_rows))
     stream = torch._C._cuda_getCurrentRawStream(_device_index(a_rows))
     ptrs = (
@@ -274,9 +273,9 @@ def run_up_sm90(
         alpha=float(alpha),
         limit=float(limit),
         b_stages=stages,
-        skip_upper=skip_upper,
         gather_a=gather_a,
         h_vec=h_vec,
+        wg_sched=wg_sched,
     )
     fn(*ptrs, *dims, stream)
     return h
@@ -289,26 +288,29 @@ def run_down_sm90(
     w2,
     m_max,
     *,
-    src=None,
     cluster_m=1,
-    stages=3,
+    stages=0,
+    src=None,
     num_ctas=None,
     out=None,
 ):
     """K2: y [m_max, D] bf16 = h @ W_down per 128-row expert block, fp32 accumulation."""
     groups, dim, inter = w2.shape
-    if src is not None and cluster_m not in (1, 2):
-        raise ValueError("Skipping padded halves supports one or two CTAs per cluster")
+    _check_rows(m_max, m_max)
     y = _slot_rows(m_max, dim, h.device, out)
+    if m_max == 0:
+        return y
     num_ctas = num_ctas or _max_ctas(cluster_m, _device_index(h))
     stream = torch._C._cuda_getCurrentRawStream(_device_index(h))
+    skip_pad = src is not None
+    src_ref = src if skip_pad else nvb
     ptrs = (
         h.data_ptr(),
         w2.data_ptr(),
         y.data_ptr(),
         blk_e.data_ptr(),
         nvb.data_ptr(),
-        (blk_e if src is None else src).data_ptr(),
+        src_ref.data_ptr(),
     )
     fn = _compiled(
         "down",
@@ -320,7 +322,7 @@ def run_down_sm90(
         stream,
         cluster_m=cluster_m,
         stages=stages,
-        skip_upper=src is not None,
+        skip_pad=skip_pad,
     )
     fn(*ptrs, m_max, groups, stream)
     return y
@@ -408,6 +410,20 @@ def gather_rows(x_rows: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     return x_rows.index_select(0, src.clamp(min=0))
 
 
+def _select_2gemm_tactic(num_x_rows: int, dim: int, inter: int):
+    from ._sm90_kernels import MathWgSchedule
+
+    small_batch = num_x_rows <= 1536
+    fc1_cm = 1 if small_batch else 2
+    fc2_cm = 1 if (small_batch or dim <= 64) else 2
+    wg_sched = (
+        MathWgSchedule.PINGPONG
+        if (not small_batch and inter % 128 == 0)
+        else MathWgSchedule.COOP
+    )
+    return wg_sched, fc1_cm, fc2_cm
+
+
 def run_experts_sm90(
     x_rows,
     src,
@@ -423,8 +439,8 @@ def run_experts_sm90(
     work_cnt=None,
     fused=None,
     h_vec=None,
-    cluster_up=1,
-    cluster_down=1,
+    cluster_up=0,
+    cluster_down=0,
     gather_a=True,
 ):
     """Expert MLPs over the planned rows: x_rows [T*H, D] bf16, plan outputs, prepared weights (same ``h_vec``) -> y
@@ -454,17 +470,12 @@ def run_experts_sm90(
         )
     if bm != SM90_BLOCK_M or m_max % SM90_BLOCK_M:
         raise ValueError(f"plan must use {SM90_BLOCK_M}-row blocks")
-    a_rows = x_rows if gather_a else gather_rows(x_rows, src)
-    # Keep the same 64-row validity boundary in both kernels. FC2 may
-    # consume a partially padded half, so FC1 always initializes that half.
-    skip_upper = (
-        gather_a
-        and cluster_up == 2
-        and cluster_down in (1, 2)
-        and dim == 512
-        and inter == 2048
-        and h_vec == 4
+    wg_sched, auto_up_cm, auto_down_cm = _select_2gemm_tactic(
+        x_rows.shape[0], dim, inter
     )
+    up_cm = auto_up_cm if cluster_up == 0 else cluster_up
+    down_cm = auto_down_cm if cluster_down == 0 else cluster_down
+    a_rows = x_rows if gather_a else gather_rows(x_rows, src)
     h = run_up_sm90(
         a_rows,
         src,
@@ -476,16 +487,7 @@ def run_experts_sm90(
         limit,
         h_vec=h_vec,
         gather_a=gather_a,
-        cluster_m=cluster_up,
-        skip_upper=skip_upper,
+        cluster_m=up_cm,
+        wg_sched=wg_sched,
     )
-    return run_down_sm90(
-        h,
-        blk_e,
-        nvb,
-        w2,
-        m_max,
-        src=src if skip_upper else None,
-        cluster_m=cluster_down,
-        stages=4 if skip_upper else 3,
-    )
+    return run_down_sm90(h, blk_e, nvb, w2, m_max, cluster_m=down_cm, src=src)
