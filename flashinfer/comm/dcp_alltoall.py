@@ -54,7 +54,7 @@ from ..api_logging import flashinfer_api
 from ..jit.comm import gen_dcp_alltoall_module
 from ..trace.templates.comm import decode_cp_a2a_alltoall_trace
 from ..utils import device_support_pdl, register_custom_op
-from .comm_backend import MpiComm, _release_subgroup
+from .comm_backend import MpiComm, _release_owned_split
 from .mapping import Mapping
 from .mnnvl import MnnvlConfig, MnnvlMemory
 
@@ -226,8 +226,10 @@ def decode_cp_a2a_allocate_mnnvl_workspace(
         MnnvlMemory.comm, MnnvlMemory.config = prev_comm, prev_config
         # The DCP kernel and buffer teardown use the mapping, not collectives.
         # Release here on all ranks rather than in a tensor finalizer.
-        if cp_comm is not backend:
-            _release_subgroup(cp_comm)
+        if backend is None:
+            cp_comm.Free()
+        else:
+            _release_owned_split(backend, cp_comm)
     _workspace_keepalive[workspace.data_ptr()] = mnnvl_mem
     logger.info(
         "Rank %d: DCP MNNVL workspace allocated — shape=%s, stride=%s",

@@ -192,16 +192,15 @@ class TorchDistBackend:
         return TorchDistBackend(group=cur_group)  # pyright: ignore
 
 
-def _release_subgroup(comm: Any) -> None:
-    """Release an owned subgroup, never the caller's parent communicator."""
-    if isinstance(comm, MPIBackend):
-        comm._mpicomm.Free()
-    elif isinstance(comm, TorchDistBackend):
-        # Passing None to destroy_process_group would destroy the default group.
-        if comm._group is not None:
-            comm._dist.destroy_process_group(comm._group)
-    else:
-        # Raw mpi4py communicators and optional cleanup on custom backends.
-        free = getattr(comm, "Free", None)
-        if free is not None:
-            free()
+def _release_owned_split(parent: Any, child: Any) -> None:
+    """Only the built-in Split implementations guarantee a fresh subgroup.
+
+    Custom backends (including subclasses) can return cached communicators,
+    even when the result is itself a built-in adapter.
+    """
+    if child is parent:
+        return
+    if type(parent) is MPIBackend:
+        child._mpicomm.Free()
+    elif type(parent) is TorchDistBackend and child._group is not None:
+        child._dist.destroy_process_group(child._group)
