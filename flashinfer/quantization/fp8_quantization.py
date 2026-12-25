@@ -211,6 +211,38 @@ def _ptgq_sm90_device(device_index: int) -> bool:
 
 
 @functools.lru_cache(maxsize=None)
+def _ptgq_sm120_device(device_index: int) -> bool:
+    """Cached per-device-index sm120 gate, see :func:`_ptgq_sm90_device`."""
+    return torch.cuda.get_device_capability(device_index) == (12, 0)
+
+
+def _ptgq_auto_uses_cuda(
+    x: torch.Tensor,
+    group_size: int,
+    dst_dtype: torch.dtype,
+    column_major_scales: bool,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+) -> bool:
+    """Whether ``backend="auto"`` picks ``"cuda"`` over ``"cutile"``.
+
+    Only sm120, where the native kernel matched or beat cuTile at every measured
+    shape. Calls it does not support, and invalid calls, stay on ``"cutile"``.
+    """
+    return (
+        x.is_cuda
+        and _ptgq_sm120_device(x.device.index)
+        and group_size == 128
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and dst_dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8)
+        and x.is_contiguous()
+        and x.dim() > 0
+        and x.shape[-1] % group_size == 0
+        and (column_major_scales or not (scale_tma_aligned or scale_ue8m0))
+    )
+
+
+@functools.lru_cache(maxsize=None)
 def _ptgq_cute_dsl_runtime() -> bool:
     """Cached probe for the optional ``nvidia-cutlass-dsl`` runtime (the
     importability of a package does not change within a process)."""
@@ -1403,7 +1435,9 @@ def per_token_group_quant_8bit(
     scale_ue8m0 : bool
         If ``True``, encode scales in the UE8M0 format (Blackwell / sm100+).
     backend : str
-        Implementation backend, keyword ``"auto"`` by default. ``"auto"``
+        Implementation backend, keyword ``"auto"`` by default. On sm120,
+        ``"auto"`` uses ``"cuda"`` for the inputs it supports
+        (``group_size=128``, contiguous FP16/BF16). Otherwise ``"auto"``
         behaves exactly like the stock ``"cutile"`` route except that, on
         sm90 with the optional ``nvidia-cutlass-dsl`` runtime installed and
         the call in the default form (2D contiguous bf16 input,
@@ -1533,7 +1567,15 @@ def per_token_group_quant_8bit(
                     scale_ue8m0,
                     backend="cutile",
                 )
-        backend = "cutile"
+        use_cuda = _ptgq_auto_uses_cuda(
+            x,
+            group_size,
+            dst_dtype,
+            column_major_scales,
+            scale_tma_aligned,
+            scale_ue8m0,
+        )
+        backend = "cuda" if use_cuda else "cutile"
 
     _ptgq_stats["backend_dispatches"]["stock"] += 1
     if backend == "cutile":

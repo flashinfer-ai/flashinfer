@@ -5,7 +5,9 @@
 import pytest
 import torch
 
-from flashinfer.quantization import per_token_group_quant_8bit
+from flashinfer.cutile import is_cuda_tile_available
+from flashinfer.quantization import fp8_quantization, per_token_group_quant_8bit
+from flashinfer.utils import get_compute_capability
 
 
 def _reference(x: torch.Tensor, dst_dtype: torch.dtype, ue8m0: bool = False):
@@ -138,3 +140,61 @@ def test_cuda_empty_input(column_major):
 
     assert actual_q.shape == x.shape
     assert actual_s.shape == (0, 1)
+
+
+sm120_only = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or get_compute_capability(torch.device("cuda")) != (12, 0),
+    reason="auto selects the CUDA backend on SM120 only",
+)
+
+
+@pytest.fixture
+def cuda_calls(monkeypatch):
+    """Records the calls that reach the CUDA backend."""
+    calls = []
+    cuda_backend = fp8_quantization._per_token_group_quant_8bit_cuda
+    monkeypatch.setattr(
+        fp8_quantization,
+        "_per_token_group_quant_8bit_cuda",
+        lambda *args: calls.append(args) or cuda_backend(*args),
+    )
+    return calls
+
+
+@sm120_only
+@pytest.mark.parametrize("column_major", [False, True])
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dst_dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.int8]
+)
+def test_auto_uses_cuda_on_sm120(cuda_calls, input_dtype, dst_dtype, column_major):
+    torch.manual_seed(42)
+    x = torch.randn((128, 2048), device="cuda", dtype=input_dtype)
+
+    actual_q, actual_s = per_token_group_quant_8bit(
+        x, 128, dst_dtype=dst_dtype, column_major_scales=column_major
+    )
+    expected_q, expected_s = _reference(x, dst_dtype)
+
+    assert len(cuda_calls) == 1
+    torch.testing.assert_close(actual_s, expected_s, rtol=0, atol=0)
+    torch.testing.assert_close(actual_q.float(), expected_q.float(), rtol=0, atol=0)
+
+
+@sm120_only
+def test_auto_keeps_cutile_for_other_calls_on_sm120(cuda_calls):
+    if not is_cuda_tile_available():
+        pytest.skip("cuda.tile not available")
+    x = torch.randn((8, 1024), device="cuda", dtype=torch.bfloat16)
+
+    per_token_group_quant_8bit(x, 64)
+    per_token_group_quant_8bit(x.float(), 128)
+    # Invalid calls raise the same errors as before.
+    with pytest.raises(AssertionError, match="contiguous"):
+        per_token_group_quant_8bit(x[::2], 128)
+    with pytest.raises(AssertionError, match="divisible"):
+        per_token_group_quant_8bit(x[:, :1000].contiguous(), 128)
+    with pytest.raises(AssertionError, match="column_major_scales"):
+        per_token_group_quant_8bit(x, 128, scale_ue8m0=True)
+    assert len(cuda_calls) == 0
