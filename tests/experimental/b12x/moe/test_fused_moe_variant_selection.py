@@ -988,3 +988,100 @@ def test_micro_policy_excludes_prq_a4_formats_it_cannot_read(scale_format):
         controls={"dynamic_down_scale": True},
     )
     assert not _policy_micro_supported(query)
+
+
+@pytest.mark.parametrize(
+    ("capability", "sm_count", "product", "num_tokens", "top_k", "expected"),
+    [
+        # Large-die SM120 (>=128 SMs) crosses over at 16 routed pairs (#5561):
+        # M=1 stays on micro; M>=2 (top-10) and M>=3 (top-6) switch to dynamic.
+        ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 1, 6, "micro"),
+        ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 2, 6, "micro"),
+        ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 3, 6, "dynamic"),
+        ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 6, 6, "dynamic"),
+        ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 1, 10, "micro"),
+        ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 2, 10, "dynamic"),
+        ((12, 0), 170, "NVIDIA GeForce RTX 5090", 2, 10, "dynamic"),
+        ((12, 0), 156, "NVIDIA RTX 6000D", 3, 6, "dynamic"),
+        ((12, 0), 128, "Synthetic SM120 128-SM", 2, 8, "dynamic"),
+        # Small-SM SM120 and SM121 GB10 keep the 64-pair cutover to avoid multi-wave spill.
+        ((12, 0), 127, "Synthetic SM120 127-SM", 2, 8, "micro"),
+        ((12, 0), 36, "NVIDIA GeForce RTX 5060 Ti", 4, 10, "micro"),
+        ((12, 0), 36, "NVIDIA GeForce RTX 5060 Ti", 7, 10, "dynamic"),
+        ((12, 1), 48, "NVIDIA GB10", 4, 10, "micro"),
+        ((12, 1), 48, "NVIDIA GB10", 6, 6, "micro"),
+    ],
+)
+def test_nvfp4_micro_dynamic_cutover_scales_with_sm120_sm_count(
+    monkeypatch,
+    capability,
+    sm_count,
+    product,
+    num_tokens,
+    top_k,
+    expected,
+):
+    from b12x.moe.fused_moe._impl import (
+        _heuristic_moe_decode_config,
+        clear_tp_moe_caches,
+        select_tp_moe_backend,
+    )
+    from b12x.preparation.types import DeviceIdentity
+
+    monkeypatch.delenv("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS", raising=False)
+    clear_tp_moe_caches()
+    device = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=capability,
+        sm_count=sm_count,
+        product_name=product,
+    )
+    assert (
+        select_tp_moe_backend(
+            num_tokens=num_tokens,
+            num_topk=top_k,
+            quant_mode="nvfp4",
+            device=device,
+        )
+        == expected
+    )
+    query = _prq_a4_query(
+        None,
+        activation="silu",
+        quant_mode="nvfp4",
+        quant_modes=("nvfp4",),
+        source_format="modelopt_nvfp4",
+        num_tokens=num_tokens,
+        top_k=top_k,
+        routed_rows=num_tokens * top_k,
+        num_experts=384,
+        hidden_size=5120,
+        intermediate_size=576,
+    )
+    assert _heuristic_moe_decode_config(query, device).backend == expected
+
+
+def test_nvfp4_micro_dynamic_cutover_respects_env_override(monkeypatch):
+    from b12x.moe.fused_moe._impl import (
+        clear_tp_moe_caches,
+        select_tp_moe_backend,
+    )
+    from b12x.preparation.types import DeviceIdentity
+
+    pro6000 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=188,
+        product_name="NVIDIA RTX PRO 6000 Blackwell",
+    )
+    monkeypatch.setenv("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS", "64")
+    clear_tp_moe_caches()
+    assert (
+        select_tp_moe_backend(
+            num_tokens=4,
+            num_topk=6,
+            quant_mode="nvfp4",
+            device=pro6000,
+        )
+        == "micro"
+    )
