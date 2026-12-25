@@ -480,6 +480,7 @@ def workspace(monkeypatch):
     monkeypatch.setattr(memory, "allocated_map", {})
     monkeypatch.setattr(memory, "address_refcnt", {})
     monkeypatch.setattr(memory, "_pending_unmaps", {}, raising=False)
+    monkeypatch.setattr(memory, "_orphaned_reservations", {}, raising=False)
     monkeypatch.setattr(memory, "dev_id", None)
     monkeypatch.setattr(memory, "current_mem_offset", 0)
     monkeypatch.setattr(memory, "current_rank_stride", 0)
@@ -507,6 +508,7 @@ def workspace(monkeypatch):
     assert sorted(freed) == sorted(reserved.items())
     assert not memory.allocated_map and not memory.address_refcnt
     assert not memory._pending_unmaps
+    assert not memory._orphaned_reservations
     assert memory.current_start_address == memory.current_rank_stride == 0
     assert memory.current_mem_offset == memory.current_comm_size == 0
 
@@ -632,33 +634,64 @@ def test_rollback_keeps_mapping_error(monkeypatch, workspace, caplog, op):
     assert f"{op} failed" in caplog.text
     assert released == ([1] if op == "cuMemRelease" else [0, 1])
     assert len(attempted) == (1 if op == "cuMemAddressFree" else 2)
-    # Simulate driver recovery to check that only the failed operation remains.
-    if op == "cuMemUnmap":
+    first = list(reserved.items())
+    assert freed == (first if op == "cuMemRelease" else [])
+    # A later open reclaims the original extent, even for a different group.
+    b = allocate(4)
+    assert freed == first
+    del b
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("peer", [(4096, "no VA"), (8192, None)])
+def test_rejected_reservation_retries_free(monkeypatch, workspace, peer):
+    allocate, reserved, freed, _ = workspace
+
+    def fail_free(*args):
+        raise RuntimeError("free failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemAddressFree", fail_free)
+        error = RuntimeError if peer[1] else ValueError
+        with pytest.raises(error, match="rank 1: no VA|sizes must match"):
+            allocate(2, lambda x: [x, peer])
+        first = list(reserved.items())
+        b = allocate(4)
         assert not freed
-        original(*attempted[0])
-    if op == "cuMemRelease":
-        assert freed == list(reserved.items())
-    else:
-        mnnvl.cuda.cuMemAddressFree(*next(iter(reserved.items())))
+    c = allocate(4)
+    assert freed == first
+    del c, b
 
 
 @pytest.mark.cpu_only
 def test_incomplete_rollback_retires_arena(monkeypatch, workspace):
-    allocate, reserved, _, _ = workspace
+    allocate, reserved, freed, _ = workspace
     a = allocate(2)
-    bad_address = a.ptr + 4096
+    first = list(reserved.items())
+    bad = [a.ptr + 4096, a.ptr + a.rank_stride + 4096]
+    attempted = []
     unmap = mnnvl.cuda.cuMemUnmap
 
     def fail_unmap(ptr, size):
-        if ptr == bad_address:
-            raise RuntimeError("failed unmap")
+        if ptr in bad:
+            attempted.append(ptr)
+            if ptr == bad[0] or len(attempted) <= 2:
+                raise RuntimeError("failed unmap")
         unmap(ptr, size)
 
     with monkeypatch.context() as patch:
         patch.setattr(mnnvl.cuda, "cuMemUnmap", fail_unmap)
         with pytest.raises(RuntimeError, match="rank 1: map failed"):
             allocate(2, lambda x: [x, x if isinstance(x, tuple) else "map failed"])
-    assert a.as_torch_strided_tensor(torch.int64) == 2
-    b = allocate(2)
-    assert len(reserved) == 2
-    del b, a
+        assert a.as_torch_strided_tensor(torch.int64) == 2
+        b = allocate(2)
+        assert len(reserved) == 2
+        assert attempted == bad  # Still live: do not retry or reuse it.
+        del a
+        assert attempted == bad * 2  # Last close tries both pending segments.
+        c = allocate(2)
+        assert attempted == bad * 2 + [bad[0]]
+        assert not freed
+    d = allocate(2)
+    assert freed == first
+    del d, c, b
