@@ -1,6 +1,7 @@
 """Unit tests for build_jit_specs() per-spec workdirs, locking, budgets, and overlays."""
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,69 @@ def test_build_jit_specs_cancels_queued_specs_on_failure(monkeypatch, isolated_j
     with pytest.raises(RuntimeError, match="boom"):
         build_jit_specs(specs)
     assert ran == ["s0"]
+
+
+@pytest.mark.cpu_only
+def test_build_jit_specs_submit_failure_cleans_up_active_builds(
+    monkeypatch, isolated_jit
+):
+    monkeypatch.setenv("FLASHINFER_JIT_PREBUILD_MAX_JOBS", "1")
+    specs = [_spec("active"), _spec("submit_fails"), _spec("queued")]
+    started = threading.Event()
+    submit_failed = threading.Event()
+    release = threading.Event()
+    ran = []
+
+    def fake_run_ninja(workdir, ninja_file, verbose, max_jobs=None):
+        name = Path(workdir).name
+        ran.append(name)
+        if name == "active":
+            started.set()
+            assert release.wait(timeout=10)
+
+    class FailingOnSecondSubmitExecutor(ThreadPoolExecutor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._submit_count = 0
+
+        def submit(self, fn, /, *args, **kwargs):
+            self._submit_count += 1
+            if self._submit_count == 2:
+                submit_failed.set()
+                raise RuntimeError("cannot start thread")
+            future = super().submit(fn, *args, **kwargs)
+            assert started.wait(timeout=10)
+            return future
+
+    monkeypatch.setattr(jit_core, "ThreadPoolExecutor", FailingOnSecondSubmitExecutor)
+    monkeypatch.setattr(jit_core, "run_ninja", fake_run_ninja)
+
+    result = {}
+
+    def run_build():
+        try:
+            build_jit_specs(specs)
+        except BaseException as exc:
+            result["exc"] = exc
+
+    worker = threading.Thread(target=run_build)
+    worker.start()
+    assert started.wait(timeout=10)
+    assert submit_failed.wait(timeout=10)
+
+    lock = FileLock(isolated_jit / "tmp" / "flashinfer_jit.lock", thread_local=False)
+    with pytest.raises(Timeout):
+        lock.acquire(timeout=0)
+
+    release.set()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert isinstance(result.get("exc"), RuntimeError)
+    assert "cannot start thread" in str(result["exc"])
+    assert ran == ["active"]
+
+    lock.acquire(timeout=0)
+    lock.release()
 
 
 @pytest.mark.cpu_only

@@ -1000,8 +1000,8 @@ def build_jit_specs(
     with FileLock(tmpdir / "flashinfer_jit.lock", thread_local=False):
         started = time.perf_counter()
         pool = ThreadPoolExecutor(max_workers=workers)
-        futures = [pool.submit(_build_spec, spec) for spec in specs_to_build]
         try:
+            futures = [pool.submit(_build_spec, spec) for spec in specs_to_build]
             for future in as_completed(futures):
                 future.result()
         except BaseException:
