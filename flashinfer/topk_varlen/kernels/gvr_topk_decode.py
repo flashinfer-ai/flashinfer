@@ -3168,6 +3168,10 @@ class GvrTopKKernel:
         v_lo = s_thr[1]
         v_hi = s_thr[2]
         if v_hi <= cutlass.Float32(self.NEG_FLT_MAX) or v_lo >= v_hi:
+            # Every thread must have read the bracket before tid 0 resets
+            # it; otherwise a late thread can read the reset (-1, 1), skip
+            # this branch and its barrier, and fall out of step.
+            cute.arch.barrier()
             if tidx == 0:
                 s_thr[0] = cutlass.Float32(0.0)
                 s_thr[1] = cutlass.Float32(-1.0)
