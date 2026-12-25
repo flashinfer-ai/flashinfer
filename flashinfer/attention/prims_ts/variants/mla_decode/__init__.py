@@ -562,6 +562,12 @@ class BatchSparseMLADecodePagedTSWrapper:
                 kernel.extra_kv_cache_format, qk_rope_head_dim
             ),
             cache_dtype=torch.uint8 if kernel.has_nvfp4_kv else q_dtype,
+            # Bit 30 of staged FP8 rows flags masked entries (2CTA schedules).
+            masked_rows_in_bounds=getattr(
+                getattr(kernel, "sparse_schedule", None),
+                "masked_rows_in_bounds",
+                False,
+            ),
             kv_cache_format=kernel.kv_cache_format,
             extra_kv_cache_format=kernel.extra_kv_cache_format,
             max_topk=max_topk,
@@ -704,6 +710,9 @@ class BatchSparseMLADecodePagedTSWrapper:
         rows = (cache.shape[0] - 1) * row_stride + page_size
         if validate and rows >= 0x7FFFFFFF:
             raise ValueError(f"{name} exceeds signed gather coordinate range")
+        if state["masked_rows_in_bounds"] and rows >= 1 << 30:
+            # Staged FP8 rows keep bit 30 for the masked-entry flag.
+            raise ValueError(f"{name} must have fewer than 2**30 rows on this plan")
         if binding is None:
             normalized = cache.as_strided((rows, 1, dim), (dim, dim, 1))
             binding = (
@@ -743,7 +752,8 @@ class BatchSparseMLADecodePagedTSWrapper:
         T equal to the query token count and K equal to the corresponding
         planned max_topk/max_extra_topk. The last dimension is contiguous;
         row strides may include padding. Each index addresses its own pool's
-        flattened storage, including physical page strides. The caller performs
+        flattened storage, including physical page strides. On SM107, FP8 (E4M3)
+        native pools must have fewer than 2**30 flattened rows. The caller performs
         logical-token/page-table conversion and applies causality upstream.
         ``lengths`` and ``extra_lengths`` are contiguous CUDA INT32 [T]. Only
         entries before each length are considered; -1 entries are masked holes.

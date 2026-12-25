@@ -2912,6 +2912,162 @@ def test_sparse_d576_graph(rows, heads, topk, holes, threshold, layout):
     assert torch.count_nonzero(out[-1]) == 0 and torch.isneginf(lse[-1]).all()
 
 
+# Forced 2CTA profiles with in-bounds masked rows (default on SM107 only).
+_FUSED = dict(scheduler="static", gather_issue_warps=1, masked_rows_in_bounds=True)
+_SPLIT2 = dict(
+    tile_size_q=128,
+    split_kv=2,
+    gather_issue_warps=1,
+    balanced_registers=True,
+    masked_rows_in_bounds=True,
+)
+
+
+def _poisoned_source(pool_rows, rows, topk, lengths, seed, prefix):
+    """Native FP8 rows and lists whose masked entries name poisoned rows.
+
+    Holes (-1, including token 0 of row 3 and tokens 0..3 of row 6) are only
+    used without ``prefix``. Every pool row that no live entry selects holds
+    FP8 NaN, including the zero-length row's first index.
+    """
+    _, kv, indices, _ = _d576_inputs(
+        rows, 1, topk, holes=0.0 if prefix else 0.2, pool=pool_rows, seed=seed
+    )
+    lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    if not prefix:
+        indices[3, 0] = -1
+        indices[6, :4] = -1
+    tokens = torch.arange(topk, device="cuda")[None, :]
+    live = (tokens < lengths[:, None]) & (indices >= 0)
+    poison = torch.ones(kv.shape[0], device="cuda", dtype=torch.bool)
+    poison[indices[live].long()] = False
+    kv.view(torch.uint8)[poison] = 0x7F
+    indices[lengths == 0, 0] = int(poison.nonzero()[0])
+    return kv, indices, lengths
+
+
+@pytest.mark.parametrize(
+    "profile,mode",
+    [
+        pytest.param(_FUSED, "one-pool", id="fused"),
+        pytest.param(_SPLIT2, "one-pool", id="split2"),
+        pytest.param(_FUSED, "two-pool", id="fused-two-pool"),
+        pytest.param(_FUSED, "prefix", id="fused-valid-prefix"),
+    ],
+)
+def test_sparse_d576_masked_entries_poisoned_pool(monkeypatch, profile, mode):
+    """Masked entries must stay masked and may only load rows the query attends.
+
+    The native FP8 2CTA schedule stages masked entries in its offset ring;
+    with ``masked_rows_in_bounds`` they name a live row of the same source.
+    Pool rows that no live entry selects hold FP8 NaN, so a masked entry that
+    loads one turns its zero probability times V into NaN. Rows mix short and
+    ragged live lengths, a zero length, -1 holes (including token 0) and
+    live-looking indices past the length. The two-pool case gives the second
+    source its own lengths and holes; the valid-prefix case has no holes, so
+    only tokens past the length are masked.
+    """
+    _patch_mla(
+        monkeypatch,
+        "select_sparse_mla_profile",
+        lambda **_: sparse_policy.SparseMlaProfile(family="2cta", **profile),
+    )
+    heads, topk = 128, 513
+    lengths = [1, 2, 3, 4, 5, 127, 128, 129, 255, 0, topk - 1, topk]
+    rows, prefix = len(lengths), mode == "prefix"
+    q, _, _, _ = _d576_inputs(rows, heads, topk, seed=7)
+    kv, indices, lengths = _poisoned_source(1 << 15, rows, topk, lengths, 7, prefix)
+    extra = {}
+    extra_kv = extra_indices = extra_lengths = None
+    if mode == "two-pool":
+        extra_lengths = [0, 129, 1, 128, 513, 7, 0, 255, 3, 40, 127, 2]
+        extra_kv, extra_indices, extra_lengths = _poisoned_source(
+            1 << 14, rows, topk, extra_lengths, 11, False
+        )
+        extra = dict(
+            extra_kv_cache=extra_kv,
+            extra_indices=extra_indices,
+            extra_lengths=extra_lengths,
+        )
+    w = _d576_plan(
+        rows,
+        heads,
+        topk,
+        max_extra_topk=topk if extra else 0,
+        assume_valid_prefix=prefix,
+    )
+    out = torch.empty(rows, 1, heads, 512, device="cuda", dtype=torch.bfloat16)
+    lse = torch.empty(rows, 1, heads, device="cuda")
+    w.run(
+        q,
+        kv,
+        indices,
+        lengths,
+        softmax_scale=_D576_SCALE,
+        out=out,
+        lse=lse,
+        validate=True,
+        **extra,
+    )
+    torch.cuda.synchronize()
+    assert not out.isnan().any()
+    ref, ref_lse, bound = _reference(
+        q,
+        kv.reshape(-1, 1, 576),
+        None if extra_kv is None else extra_kv.reshape(-1, 1, 576),
+        indices,
+        extra_indices,
+        lengths=lengths,
+        extra_lengths=extra_lengths,
+        softmax_scale=_D576_SCALE,
+    )
+    assert ((out.double() - ref).abs() <= bound).all()
+    torch.testing.assert_close(lse.double(), ref_lse, atol=2e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "capability,sm107_target,q_dtype,expected",
+    [
+        pytest.param((10, 7), True, torch.float8_e4m3fn, True, id="sm107"),
+        pytest.param((10, 0), False, torch.float8_e4m3fn, False, id="sm100"),
+        pytest.param((10, 3), False, torch.float8_e4m3fn, False, id="sm103"),
+        pytest.param((10, 7), False, torch.float8_e4m3fn, False, id="sm100f-build"),
+        pytest.param((10, 7), True, torch.bfloat16, False, id="sm107-bf16"),
+    ],
+)
+def test_sparse_masked_rows_in_bounds_plan_gate(
+    monkeypatch, capability, sm107_target, q_dtype, expected
+):
+    """Plans enable in-bounds masked rows only for SM107 native FP8 2CTA.
+
+    Planning only (no compilation or launch); the device capability and the
+    SM107 compile target are patched.
+    """
+    from flashinfer.attention.prims_ts.variants.mla_decode.kernel.device import (
+        nvfp4_kv,
+    )
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda *args, **kwargs: capability
+    )
+    monkeypatch.setattr(nvfp4_kv, "is_sm107_target", lambda: sm107_target)
+    monkeypatch.setattr(mla_sparse, "is_sm107a_compile_target", lambda: False)
+    _, profile, spec, *_ = mla_sparse.resolve_sparse_mla_plan(
+        torch.device("cuda"),
+        148,
+        128,
+        max_topk=2048,
+        q_dtype=q_dtype,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        return_lse=True,
+    )
+    if q_dtype == torch.float8_e4m3fn:
+        assert profile.family == "2cta"
+    schedule = getattr(spec.kernel, "sparse_schedule", None)
+    assert getattr(schedule, "masked_rows_in_bounds", False) is expected
+
+
 def test_sparse_d576_packed_query():
     """Packed MTP queries match the fixed [B, 2, H, 576] layout bitwise."""
     # Four tokens plan the same split (8, 4) as the one-token graph case.
