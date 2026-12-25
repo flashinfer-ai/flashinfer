@@ -553,6 +553,7 @@ def _launcher_key(
         page_shift,
         _host._arch_token(),
         _host._sm_count(),
+        torch.cuda.current_device(),
     )
 
 
@@ -1654,7 +1655,9 @@ def _run_columns(starts, run, n):
 def _hint_free_launcher(rows, width, top_k):
     """The cached launcher of an unpaged hint-free decode launch (after a call)."""
     key = (rows, width, top_k, width, 1, 1, True, None)
-    return _host._VARLEN_CACHE[key + (_host._arch_token(), _host._sm_count())]
+    return _host._VARLEN_CACHE[
+        key + (_host._arch_token(), _host._sm_count(), torch.cuda.current_device())
+    ]
 
 
 _MISS_CASES = [

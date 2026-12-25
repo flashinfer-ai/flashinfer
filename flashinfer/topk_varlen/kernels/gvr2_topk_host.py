@@ -1102,7 +1102,11 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    # the device closes the key: a SPLIT launch's cluster plan rests on that
+    # device's cluster occupancy (_max_clusters), which another GPU of the same
+    # arch and SM count need not share
+    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms,
+           torch.cuda.current_device())
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2762,7 +2766,8 @@ def run_varlen(
                 vals.copy_(lg.gather(1, idx64.clamp_min(0).clamp_max(npad - 1)))
                 vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
             return
-        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count())
+        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count(),
+               torch.cuda.current_device())
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
             if _is_capturing():
