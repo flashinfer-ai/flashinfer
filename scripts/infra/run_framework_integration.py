@@ -243,22 +243,40 @@ def _process_group_alive(pgid: int) -> bool:
     return True
 
 
-def _kill_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-    """Terminate a child's entire POSIX process group and drain pipes."""
+def _kill_process_group(
+    proc: subprocess.Popen[str], *, force: bool = False
+) -> tuple[str, str]:
+    """Terminate a child's entire POSIX process group with bounded draining."""
+    deadline = time.monotonic() + _TERM_GRACE_SEC
+    if not force:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SEC)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = "", ""
+        else:
+            while _process_group_alive(proc.pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not _process_group_alive(proc.pid):
+                return stdout, stderr
+    else:
+        stdout, stderr = "", ""
+
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(proc.pid, signal.SIGKILL)
     try:
-        stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SEC)
+        extra_out, extra_err = proc.communicate(timeout=_TERM_GRACE_SEC)
+        return (stdout or extra_out), (stderr or extra_err)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        stdout, stderr = proc.communicate()
+        # A descendant may have called setsid() and kept inherited pipes open.
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
         return stdout, stderr
-    if _process_group_alive(proc.pid):
-        # Descendants can ignore SIGTERM and close/redirect inherited pipes.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-    return stdout, stderr
 
 
 def _run_target(
@@ -335,30 +353,32 @@ def _run_target(
         return base
 
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_sec)
-        elapsed = round(time.monotonic() - started, 3)
-        rc = proc.returncode
-        base["elapsed_s"] = elapsed
-        base["exit_code"] = rc
-        base["stdout_tail"] = _tail(stdout)
-        base["stderr_tail"] = _tail(stderr)
-        base["status"] = "pass" if rc == 0 else "fail"
-        if rc != 0:
-            base["reason"] = f"pytest_exit_{rc}"
-        return base
-    except subprocess.TimeoutExpired:
-        stdout, stderr = _kill_process_group(proc)
-        base["elapsed_s"] = round(time.monotonic() - started, 3)
-        base["exit_code"] = 1
-        base["status"] = "timeout"
-        base["reason"] = f"timeout_after_{timeout_sec}s"
-        base["stdout_tail"] = _tail(stdout)
-        base["stderr_tail"] = _tail(stderr)
-        return base
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = _kill_process_group(proc)
+            base["elapsed_s"] = round(time.monotonic() - started, 3)
+            base["exit_code"] = 1
+            base["status"] = "timeout"
+            base["reason"] = f"timeout_after_{timeout_sec}s"
+            base["stdout_tail"] = _tail(stdout)
+            base["stderr_tail"] = _tail(stderr)
+            return base
     except BaseException:
-        # Ensure Ctrl-C / SystemExit tears down the isolated child session.
-        _kill_process_group(proc)
+        # Covers interrupts during both initial wait and timeout cleanup.
+        _kill_process_group(proc, force=True)
         raise
+
+    elapsed = round(time.monotonic() - started, 3)
+    rc = proc.returncode
+    base["elapsed_s"] = elapsed
+    base["exit_code"] = rc
+    base["stdout_tail"] = _tail(stdout)
+    base["stderr_tail"] = _tail(stderr)
+    base["status"] = "pass" if rc == 0 else "fail"
+    if rc != 0:
+        base["reason"] = f"pytest_exit_{rc}"
+    return base
 
 
 def _validate_dir(raw: str | None, flag: str) -> Path | None:

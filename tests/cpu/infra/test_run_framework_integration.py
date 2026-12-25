@@ -344,18 +344,19 @@ def test_timeout_sigkills_sigterm_ignoring_detached_grandchild(tmp_path: Path) -
         tmp_path / "detached_python.py",
         f"""
 import subprocess, sys, time
-from pathlib import Path
-child = subprocess.Popen(
-    [
-        sys.executable,
-        "-c",
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
-    ],
+child_code = (
+    "import os, signal, time; "
+    "from pathlib import Path; "
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+    "time.sleep(60)"
+)
+subprocess.Popen(
+    [sys.executable, "-c", child_code],
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
 )
-Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
 time.sleep(60)
 """,
     )
