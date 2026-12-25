@@ -186,7 +186,35 @@ def _run_pair(lg, lens, top_k, pt, page_size, next_n=1, cr=1):
     torch.cuda.synchronize()
     assert int((loc == -7).sum()) == 0, "unwritten slots in the local output"
     assert int((pg == -7).sum()) == 0, "unwritten slots in the paged output"
+    _assert_exact_local(loc, lg, lens, next_n, cr)
     return loc, pg
+
+
+def _assert_exact_local(loc, lg, lens, next_n=1, cr=1):
+    """The window-local output against torch.topk on each row's valid columns
+    (_live_cols): min(n, K) distinct columns inside the row, -1 after them, and
+    for rows of more than K columns the scores of torch.topk (ties at the K-th
+    score in any choice). The paged checks compare against this output, so it
+    must be right on its own."""
+    rows, top_k = loc.shape
+    live = torch.tensor(_live_cols(lens, rows, next_n, cr), device=lg.device)
+    idx = loc.to(torch.int64)
+    valid = idx >= 0
+    assert bool((loc >= -1).all()), "local output holds a negative value other than -1"
+    assert torch.equal(valid.sum(1), live.clamp(max=top_k)), "valid count != min(n, K)"
+    assert bool((idx < live.unsqueeze(1)).all()), "a column outside the row"
+    srt = idx.sort(dim=1).values
+    dup = (srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)
+    assert not bool(dup.any()), "a column repeated within a row"
+    full = live > top_k
+    if bool(full.any()):
+        cols = torch.arange(lg.shape[1], device=lg.device)
+        masked = lg[full].masked_fill(
+            cols.unsqueeze(0) >= live[full].unsqueeze(1), float("-inf")
+        )
+        ref = torch.topk(masked, top_k, dim=1).values.sort(dim=1).values
+        got = lg[full].gather(1, idx[full]).sort(dim=1).values
+        assert torch.equal(got, ref), "local output is not the top-K of its row"
 
 
 def _launcher_key(rows, ncols, top_k, page_shift, next_n=1):
