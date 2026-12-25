@@ -456,7 +456,7 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
             seed=0,
         )
 
-    def make_reference_output(self, inputs):
+    def make_reference_output(self, inputs, disable_state_update=True):
         """Compute reference output using triton implementation with intermediate states."""
         state_ref = clone_preserving_strides(inputs["state_cache"])
         intermediate_states_ref = inputs["intermediate_states_buffer"].clone()
@@ -474,14 +474,16 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
             dt_softplus=True,
             state_batch_indices=inputs["slot_idx"],
             pad_slot_id=-1,
-            disable_state_update=True,
+            disable_state_update=disable_state_update,
             intermediate_states_buffer=intermediate_states_ref,
             cache_steps=inputs["cache_steps"],
             intermediate_state_indices=inputs["intermediate_slot_idx"],
         )
         return y_ref, state_ref, intermediate_states_ref
 
-    def run_kernel_with_intermediate_states(self, inputs, out=None):
+    def run_kernel_with_intermediate_states(
+        self, inputs, out=None, disable_state_update=True
+    ):
         """Run the flashinfer kernel with intermediate states buffer."""
         return flashinfer.mamba.selective_state_update(
             inputs["state_cache"],
@@ -497,7 +499,7 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
             state_batch_indices=inputs["slot_idx"],
             pad_slot_id=-1,
             out=out,
-            disable_state_update=True,
+            disable_state_update=disable_state_update,
             intermediate_states_buffer=inputs["intermediate_states_buffer"],
             intermediate_state_indices=inputs["intermediate_slot_idx"],
             cache_steps=inputs["cache_steps"],
@@ -577,6 +579,59 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+    @pytest.mark.parametrize(
+        "state_dtype",
+        [torch.bfloat16, torch.float16, torch.float32],
+    )
+    def test_updates_state_when_disable_state_update_false(self, state_dtype):
+        """Passing intermediate_states_buffer with disable_state_update=False must update both."""
+        batch, nheads, dim, dstate, cache_steps = 4, 64, 64, 128, 4
+        inputs = self.make_inputs(
+            batch, nheads, dim, dstate, cache_steps, state_dtype, torch.float32
+        )
+        # Mark row 0 as padded to confirm padded rows do not write state or intermediate cache.
+        pad_state_slot = inputs["slot_idx"][0].item()
+        inputs["slot_idx"][0] = -1
+        initial_state = inputs["state_cache"].clone()
+
+        y_ref, state_ref, intermediate_states_ref = self.make_reference_output(
+            inputs, disable_state_update=False
+        )
+        y_test = self.run_kernel_with_intermediate_states(
+            inputs, disable_state_update=False
+        )
+
+        valid_rows = slice(1, batch)
+        valid_slots = inputs["slot_idx"][valid_rows]
+        valid_islots = inputs["intermediate_slot_idx"][valid_rows]
+
+        self.assert_outputs_match(
+            y_ref[valid_rows], y_test[valid_rows], msg_prefix="[intermediate+state] "
+        )
+        self.assert_states_match(
+            state_ref,
+            inputs["state_cache"],
+            valid_slots,
+            msg_prefix="[intermediate+state] ",
+        )
+        assert not torch.equal(
+            inputs["state_cache"][valid_slots], initial_state[valid_slots]
+        ), "state_cache was not updated when disable_state_update=False"
+        assert torch.equal(
+            inputs["state_cache"][pad_state_slot], initial_state[pad_state_slot]
+        ), "padded row unexpectedly modified state_cache"
+        assert torch.equal(
+            inputs["state_cache"][valid_slots],
+            inputs["intermediate_states_buffer"][valid_islots, -1],
+        ), "final state_cache does not match last cached intermediate step"
+        for t in range(cache_steps):
+            assert torch.allclose(
+                intermediate_states_ref[valid_islots, t],
+                inputs["intermediate_states_buffer"][valid_islots, t],
+                atol=self.ATOL,
+                rtol=self.RTOL,
+            ), f"Intermediate state at step {t} mismatch"
 
 
 class TestSelectiveStateUpdateMTPNonContiguous(TestSelectiveStateUpdateMTP):
@@ -1003,7 +1058,7 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
             seed=0,
         )
 
-    def make_reference_output(self, inputs):
+    def make_reference_output(self, inputs, disable_state_update=True):
         """Compute reference output using Triton with state_scale and intermediate states."""
         state_ref = clone_preserving_strides(inputs["state_cache"])
         state_scale_ref = inputs["state_scale"].clone()
@@ -1023,16 +1078,24 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
             dt_softplus=True,
             state_batch_indices=inputs["slot_idx"],
             pad_slot_id=-1,
-            disable_state_update=True,
+            disable_state_update=disable_state_update,
             intermediate_states_buffer=intermediate_states_ref,
             cache_steps=inputs["cache_steps"],
             intermediate_state_indices=inputs["intermediate_slot_idx"],
             state_scale=state_scale_ref,
             intermediate_state_scales=intermediate_state_scales_ref,
         )
-        return y_ref, state_ref, intermediate_states_ref, intermediate_state_scales_ref
+        return (
+            y_ref,
+            state_ref,
+            state_scale_ref,
+            intermediate_states_ref,
+            intermediate_state_scales_ref,
+        )
 
-    def run_kernel_with_intermediate_states(self, inputs, out=None):
+    def run_kernel_with_intermediate_states(
+        self, inputs, out=None, disable_state_update=True
+    ):
         """Run the flashinfer kernel with int16 state and intermediate states."""
         return flashinfer.mamba.selective_state_update(
             inputs["state_cache"],
@@ -1048,7 +1111,7 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
             state_batch_indices=inputs["slot_idx"],
             pad_slot_id=-1,
             out=out,
-            disable_state_update=True,
+            disable_state_update=disable_state_update,
             intermediate_states_buffer=inputs["intermediate_states_buffer"],
             intermediate_state_indices=inputs["intermediate_slot_idx"],
             cache_steps=inputs["cache_steps"],
@@ -1092,7 +1155,7 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
                 self.run_kernel_with_intermediate_states(inputs)
             return
 
-        y_ref, _state_ref, intermediate_states_ref, iscales_ref = (
+        y_ref, _state_ref, _state_scale_ref, intermediate_states_ref, iscales_ref = (
             self.make_reference_output(inputs)
         )
 
@@ -1144,6 +1207,73 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+    @pytest.mark.parametrize("state_dtype", [torch.int16])
+    def test_updates_state_when_disable_state_update_false(self, state_dtype):
+        """Passing intermediate_states_buffer with disable_state_update=False updates int16 state and scale."""
+        batch, nheads, dim, dstate, cache_steps = 4, 64, 64, 128, 4
+        inputs = self.make_inputs(
+            batch, nheads, dim, dstate, cache_steps, state_dtype, torch.float32
+        )
+
+        if self._algo in ("vertical", "horizontal"):
+            with pytest.raises(RuntimeError, match="does not support scaled"):
+                self.run_kernel_with_intermediate_states(
+                    inputs, disable_state_update=False
+                )
+            return
+
+        initial_state = inputs["state_cache"].clone()
+        initial_scale = inputs["state_scale"].clone()
+
+        (
+            y_ref,
+            state_ref,
+            state_scale_ref,
+            intermediate_states_ref,
+            iscales_ref,
+        ) = self.make_reference_output(inputs, disable_state_update=False)
+        y_test = self.run_kernel_with_intermediate_states(
+            inputs, disable_state_update=False
+        )
+
+        self.assert_outputs_match(
+            y_ref, y_test, msg_prefix="[int16_intermediate+state] "
+        )
+        slot_idx = inputs["slot_idx"]
+        islot_idx = inputs["intermediate_slot_idx"]
+        assert not torch.equal(inputs["state_cache"][slot_idx], initial_state[slot_idx])
+        assert not torch.equal(inputs["state_scale"][slot_idx], initial_scale[slot_idx])
+        assert torch.equal(
+            inputs["state_cache"][slot_idx],
+            inputs["intermediate_states_buffer"][islot_idx, -1],
+        )
+        state_scale_3d = inputs["state_scale"][slot_idx].squeeze(-1)
+        assert torch.equal(
+            state_scale_3d,
+            inputs["intermediate_state_scales"][islot_idx, -1],
+        )
+
+        ref_scale = state_scale_ref[slot_idx]
+        if ref_scale.dim() == 3:
+            ref_scale = ref_scale.unsqueeze(-1)
+        test_scale = inputs["state_scale"][slot_idx]
+        if test_scale.dim() == 3:
+            test_scale = test_scale.unsqueeze(-1)
+        ref_final_deq = state_ref[slot_idx].float() * ref_scale
+        test_final_deq = inputs["state_cache"][slot_idx].float() * test_scale
+        assert torch.allclose(
+            ref_final_deq, test_final_deq, atol=self.ATOL, rtol=self.RTOL
+        )
+        for t in range(cache_steps):
+            ref_deq = (
+                intermediate_states_ref[:, t].float() * iscales_ref[:, t, :, :, None]
+            )
+            test_deq = (
+                inputs["intermediate_states_buffer"][:, t].float()
+                * inputs["intermediate_state_scales"][:, t, :, :, None]
+            )
+            assert torch.allclose(ref_deq, test_deq, atol=self.ATOL, rtol=self.RTOL)
 
 
 class TestSelectiveStateUpdateMTPIndicesDtypeMismatch:
@@ -1373,7 +1503,7 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
             seed=0,
         )
 
-    def make_reference_output(self, inputs):
+    def make_reference_output(self, inputs, disable_state_update=True):
         """Compute reference output using Triton with SR and intermediate states."""
         state_ref = clone_preserving_strides(inputs["state_cache"])
         intermediate_states_ref = inputs["intermediate_states_buffer"].clone()
@@ -1396,7 +1526,7 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
             dt_softplus=True,
             state_batch_indices=inputs["slot_idx"],
             pad_slot_id=-1,
-            disable_state_update=True,
+            disable_state_update=disable_state_update,
             intermediate_states_buffer=intermediate_states_ref,
             cache_steps=inputs["cache_steps"],
             intermediate_state_indices=inputs["intermediate_slot_idx"],
@@ -1404,7 +1534,9 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
         )
         return y_ref, state_ref, intermediate_states_ref
 
-    def run_kernel_with_intermediate_states(self, inputs, out=None):
+    def run_kernel_with_intermediate_states(
+        self, inputs, out=None, disable_state_update=True
+    ):
         """Run the flashinfer kernel with SR and intermediate states."""
         return flashinfer.mamba.selective_state_update(
             inputs["state_cache"],
@@ -1420,7 +1552,7 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
             state_batch_indices=inputs["slot_idx"],
             pad_slot_id=-1,
             out=out,
-            disable_state_update=True,
+            disable_state_update=disable_state_update,
             intermediate_states_buffer=inputs["intermediate_states_buffer"],
             intermediate_state_indices=inputs["intermediate_slot_idx"],
             cache_steps=inputs["cache_steps"],
@@ -1500,3 +1632,8 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+    @pytest.mark.parametrize("state_dtype", [torch.float16])
+    def test_updates_state_when_disable_state_update_false(self, state_dtype):
+        """Passing intermediate_states_buffer with SR and disable_state_update=False updates both identically."""
+        super().test_updates_state_when_disable_state_update_false(state_dtype)

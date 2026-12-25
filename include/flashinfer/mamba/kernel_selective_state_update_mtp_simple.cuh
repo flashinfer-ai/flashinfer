@@ -229,10 +229,10 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
     }
   }
 
-  // Precompute per-step destination slot indices for state writes.
-  // Three mutually exclusive modes:
+  // Precompute per-step destination slot indices for the primary state write path:
   //   1. dst_state_batch_indices → varlen: prefetch per-step indices (or -1 for pad_slot_id)
   //   2. intermediate_states    → MTP cache: consecutive slots within icache entry
+  //                               (final state is also updated when update_state is true)
   //   3. neither                → only write final state at last step
   if (flat_tid < NTOKENS) {
     int const step = flat_tid;
@@ -436,9 +436,15 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
       dt_step += 1;
       out_step += DIM_PER_CTA;
 
-      // Unified state write: use precomputed slot index from sram
+      // Unified state write: use precomputed slot index from sram.
+      // When intermediate_states is provided with update_state enabled, also write
+      // the final step back to state (matching horizontal, vertical, and Triton).
       {
-        if (dst_slot != simple_horiz::SKIP_WRITE_STATE) {
+        bool const write_dst = (dst_slot != simple_horiz::SKIP_WRITE_STATE);
+        bool const write_final_state = !IS_PAD && params.intermediate_states &&
+                                       !params.dst_state_batch_indices && params.update_state &&
+                                       (step == seq_len - 1);
+        if (write_dst || write_final_state) {
           [[maybe_unused]] float encode_scale = 1.f;
           if constexpr (scaleState) {
             encode_scale =
@@ -448,6 +454,7 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
           }
           auto const dst_base =
               dst_slot * write_state_stride + (int64_t)head * DIM * DSTATE + (int64_t)dd * DSTATE;
+          auto const final_base = state_ptr_offset + (int64_t)dd * DSTATE;
 #pragma unroll
           for (int t = 0; t < numTiles; t++) {
             int const col0 = baseCol(t, 0);
@@ -465,12 +472,25 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
                   rOut.val[e], rOut.val[e + 1], s2.x, s2.y, rand_seed, state_ptr_offset, dd, col0,
                   e, rand_ints);
             }
-            *reinterpret_cast<packed_tile_t*>(&write_state_ptr[dst_base + col0]) = rOut;
+            if (write_dst) {
+              *reinterpret_cast<packed_tile_t*>(&write_state_ptr[dst_base + col0]) = rOut;
+            }
+            if (write_final_state) {
+              *reinterpret_cast<packed_tile_t*>(&state_ptr[final_base + col0]) = rOut;
+            }
           }
           // Write decode scale
           if constexpr (scaleState) {
             if (member == 0) {
-              write_scale_ptr[dst_slot * write_scale_stride + head * DIM + dd] = 1.f / encode_scale;
+              float const decode_scale = 1.f / encode_scale;
+              if (write_dst) {
+                write_scale_ptr[dst_slot * write_scale_stride + head * DIM + dd] = decode_scale;
+              }
+              if (write_final_state) {
+                reinterpret_cast<float*>(
+                    params.state_scale)[state_batch * params.state_scale_stride_batch + head * DIM +
+                                        dd] = decode_scale;
+              }
             }
           }
         }
