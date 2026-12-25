@@ -3071,7 +3071,7 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
 
 
 def test_gvr2_sm120_routing_respects_smem_and_cluster_caps():
-    """On 99 KiB SMEM / cluster=1 GPUs (SM120/SM121), pure host dispatch never
+    """On SM120/SM121 (99 KiB SMEM, cluster kernels off), pure host dispatch never
     emits cluster > 1 or unsplit big-slab SMEM > 101,376 B, and keeps route_split
     identical to route. The windowed (prefill) slabs fit without a rule of their
     own."""

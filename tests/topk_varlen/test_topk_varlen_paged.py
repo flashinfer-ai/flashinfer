@@ -148,7 +148,7 @@ def test_paged_engine_families_covered():
         lc = _host._varlen_launcher(rows, ncols, 512, ncols, 1, 1, True, 6)
         fams.add(lc[0])
     # Datacenter Blackwell exposes 4 families (reg_clus, reg, clus, main);
-    # SM120/121 disables >1x1x1 clusters, leaving the 2 non-cluster families.
+    # the 2 cluster families are off on SM120/SM121.
     min_fams = 3 if _host._supports_cluster() else 2
     assert len(fams) >= min_fams, fams
 

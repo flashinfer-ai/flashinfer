@@ -98,9 +98,9 @@ _BIG_R1_MIN_OPTIN_SMEM = 170000
 
 
 def _device_caps() -> tuple[int, int, bool]:
-    """SM count, opt-in shared memory per block in bytes, and whether clusters of
-    more than one CTA can launch, for the CURRENT device. One cached tuple per
-    device, so that a launcher cache key costs one lookup."""
+    """SM count, opt-in shared memory per block in bytes, and whether the cluster
+    kernels are used, for the CURRENT device. One cached tuple per device, so that
+    a launcher cache key costs one lookup."""
     d = torch.cuda.current_device()
     caps = _DEVICE_CAPS.get(d)
     if caps is None:
@@ -111,7 +111,7 @@ def _device_caps() -> tuple[int, int, bool]:
             smem = get_shared_bytes_per_block_optin(torch.device("cuda", d))
         except ImportError:  # standalone dir fallback
             smem = props.shared_memory_per_block_optin
-        # SM120/SM121 have a 1x1x1 cluster shape: no reg_clus, no clus
+        # reg_clus and clus are not tested on SM120/SM121, so they are off there
         clusters = torch.cuda.get_device_capability(d)[0] in (9, 10)
         caps = _DEVICE_CAPS[d] = (int(props.multi_processor_count), int(smem), clusters)
     return caps
@@ -130,7 +130,7 @@ def _smem_optin() -> int:
 
 
 def _supports_cluster() -> bool:
-    """Whether the CURRENT device can launch clusters of more than one CTA."""
+    """Whether the cluster kernels are used on the CURRENT device."""
     return _device_caps()[2]
 
 
