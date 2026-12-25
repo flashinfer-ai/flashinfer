@@ -24,44 +24,83 @@ from flashinfer.comm.comm_backend import MPIBackend, TorchDistBackend
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("stage", ["allocate", "view", "success"])
-@pytest.mark.parametrize("backend", ["default", "mpi", "torch", "borrowed"])
+@pytest.mark.parametrize(
+    "backend",
+    ["default", "mpi", "torch", "borrowed", "cached", "cached_mpi", "cached_torch"],
+)
 def test_dcp_comm_lifetime(monkeypatch, backend, stage):
     parent, child = Mock(), Mock()
     config = None
+    expected = child
     if backend == "default":
         monkeypatch.setattr(dcp, "MpiComm", lambda: parent)
         parent.Create_group.return_value = child
-    elif backend == "mpi":
-        adapter = MPIBackend()
+    elif backend in ("mpi", "cached_mpi"):
+
+        class CustomMPI(MPIBackend):
+            def Split(self, color, key):
+                return expected
+
+        adapter = MPIBackend() if backend == "mpi" else CustomMPI()
         adapter._mpicomm = parent
         parent.Split.return_value = child
+        if backend == "cached_mpi":
+            expected = MPIBackend()
+            expected._mpicomm = child
         config = dcp.MnnvlConfig(comm_backend=adapter)
-    elif backend == "torch":
+    elif backend in ("torch", "cached_torch"):
         import torch.distributed as dist
 
+        class CustomTorch(TorchDistBackend):
+            def Split(self, color, key):
+                return expected
+
         monkeypatch.setattr(dist, "is_initialized", lambda: True)
-        adapter = TorchDistBackend(group=parent)
-        monkeypatch.setattr(adapter, "Split", lambda *_: TorchDistBackend(child))
+        expected = TorchDistBackend(child)
+        if backend == "torch":
+            adapter = TorchDistBackend(group=parent)
+            monkeypatch.setattr(adapter, "Split", lambda *_: expected)
+        else:
+            adapter = CustomTorch(group=parent)
         destroy = Mock()
         monkeypatch.setattr(dist, "destroy_process_group", destroy)
         config = dcp.MnnvlConfig(comm_backend=adapter)
     else:
-        parent.Split.return_value = parent
+        expected = parent if backend == "borrowed" else child
+        parent.Split.return_value = expected
         config = dcp.MnnvlConfig(comm_backend=parent)
 
     memory = Mock()
     prev_comm, prev_config = memory.comm, memory.config
     view = memory.return_value.as_torch_strided_tensor
+
+    def check_state(phase):
+        assert memory.config is config
+        if backend == "mpi":
+            assert memory.comm._mpicomm is child
+        else:
+            assert memory.comm is expected
+        if phase == stage:
+            raise RuntimeError(stage)
+
+    def allocate(*args):
+        check_state("allocate")
+        return memory.return_value
+
+    def make_view(dtype):
+        check_state("view")
+        return torch.empty(2, 8, dtype=dtype)
+
+    memory.side_effect = allocate
+    view.side_effect = make_view
     monkeypatch.setattr(dcp, "MnnvlMemory", memory)
     monkeypatch.setattr(dcp, "_workspace_keepalive", {})
     monkeypatch.setattr(dcp, "decode_cp_a2a_workspace_size", lambda _: 64)
     mapping = dcp.Mapping(world_size=2, rank=0, cp_size=2, tp_size=1)
     if stage == "success":
-        view.return_value = torch.empty(2, 8, dtype=torch.int64)
         ws = dcp.decode_cp_a2a_allocate_mnnvl_workspace(mapping, mnnvl_config=config)
         assert dcp._workspace_keepalive[ws.data_ptr()] is memory.return_value
     else:
-        (memory if stage == "allocate" else view).side_effect = RuntimeError(stage)
         with pytest.raises(RuntimeError, match=stage):
             dcp.decode_cp_a2a_allocate_mnnvl_workspace(mapping, mnnvl_config=config)
 
@@ -69,5 +108,9 @@ def test_dcp_comm_lifetime(monkeypatch, backend, stage):
     parent.Free.assert_not_called()
     if backend == "torch":
         destroy.assert_called_once_with(child)
-    elif backend != "borrowed":
+    elif backend == "cached_torch":
+        destroy.assert_not_called()
+    elif backend in ("default", "mpi"):
         child.Free.assert_called_once_with()
+    else:
+        child.Free.assert_not_called()
