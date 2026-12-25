@@ -232,18 +232,33 @@ def _build_env(target: Target, flashinfer_path: Path | None) -> dict[str, str]:
     return env
 
 
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any process in POSIX process group ``pgid`` still exists."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _kill_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
     """Terminate a child's entire POSIX process group and drain pipes."""
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
     try:
         stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SEC)
-        return stdout, stderr
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         stdout, stderr = proc.communicate()
         return stdout, stderr
+    if _process_group_alive(proc.pid):
+        # Descendants can ignore SIGTERM and close/redirect inherited pipes.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    return stdout, stderr
 
 
 def _run_target(
@@ -340,6 +355,10 @@ def _run_target(
         base["stdout_tail"] = _tail(stdout)
         base["stderr_tail"] = _tail(stderr)
         return base
+    except BaseException:
+        # Ensure Ctrl-C / SystemExit tears down the isolated child session.
+        _kill_process_group(proc)
+        raise
 
 
 def _validate_dir(raw: str | None, flag: str) -> Path | None:

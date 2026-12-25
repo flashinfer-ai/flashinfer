@@ -335,3 +335,53 @@ time.sleep(60)
     assert not _pid_alive(grandchild_pid), (
         f"grandchild {grandchild_pid} still alive after timeout"
     )
+
+
+def test_timeout_sigkills_sigterm_ignoring_detached_grandchild(tmp_path: Path) -> None:
+    vllm, sglang = _populate_frameworks(tmp_path)
+    pid_file = tmp_path / "detached.pid"
+    fake_py = _write_fake_python(
+        tmp_path / "detached_python.py",
+        f"""
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+    ],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(60)
+""",
+    )
+    out = tmp_path / "detached_timeout.json"
+    proc = _run(
+        "--arch",
+        "sm86",
+        "--target",
+        "vllm-flashinfer-sampler",
+        "--vllm-path",
+        str(vllm),
+        "--sglang-path",
+        str(sglang),
+        "--python",
+        str(fake_py),
+        "--timeout-sec",
+        "0.5",
+        "--json-out",
+        str(out),
+    )
+    assert proc.returncode == 1
+    assert json.loads(out.read_text(encoding="utf-8"))["summary"]["timeout"] == 1
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _pid_alive(grandchild_pid):
+        time.sleep(0.05)
+    assert not _pid_alive(grandchild_pid), (
+        f"detached SIGTERM-ignoring grandchild {grandchild_pid} still alive"
+    )
