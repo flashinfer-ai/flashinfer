@@ -25,7 +25,7 @@ from typing import Callable, Literal, NamedTuple, Optional, Tuple, Union, cast
 import torch
 
 from .api_logging import flashinfer_api
-from .cute_dsl.availability import is_cute_dsl_arch_supported
+from .cute_dsl.availability import is_cute_dsl_arch_supported, is_cute_dsl_available
 from .trace.templates.gdn import gdn_prefill_trace
 
 try:
@@ -51,13 +51,17 @@ from .gdn_kernels import (
     cp_delta_rule_dsl_sm100,
     cp_delta_rule_dsl_sm120,
 )
-from .gdn_kernels.delta_rule_dsl.varlen_helper import (
-    is_integer_dtype,
-    should_use_cp_host,
-    should_use_cp_sm80_host,
-    should_use_cp_sm110_host,
-    should_use_v32_sm80_host,
-)
+
+# Backend discovery also works on hosts without CuTe DSL.
+_HAS_GDN_DSL = is_cute_dsl_available()
+if _HAS_GDN_DSL:
+    from .gdn_kernels.delta_rule_dsl.varlen_helper import (
+        is_integer_dtype,
+        should_use_cp_host,
+        should_use_cp_sm80_host,
+        should_use_cp_sm110_host,
+        should_use_v32_sm80_host,
+    )
 
 
 _STATE_DTYPES: tuple[torch.dtype, ...] = (
@@ -1585,12 +1589,16 @@ def _parse_cuda_version(
     cuda_version: Optional[tuple[int, int]] = None,
 ) -> tuple[int, int]:
     if cuda_version is not None:
-        if len(cuda_version) != 2 or any(isinstance(x, bool) for x in cuda_version):
+        if (
+            not isinstance(cuda_version, tuple)
+            or len(cuda_version) != 2
+            or any(type(x) is not int for x in cuda_version)
+        ):
             raise ValueError(
                 "cuda_version must be a (major, minor) tuple of ints, "
                 f"got {cuda_version!r}"
             )
-        return (int(cuda_version[0]), int(cuda_version[1]))
+        return cuda_version
     parts = torch.version.cuda.split(".") if torch.version.cuda else []
     return (int(parts[0]), int(parts[1])) if len(parts) >= 2 else (0, 0)
 
@@ -1598,10 +1606,16 @@ def _parse_cuda_version(
 @functools.cache
 def _cudnn_gdn_frontend_available() -> bool:
     try:
-        from .cudnn.linear_attention import CUDNN_AVAILABLE
-    except (ImportError, RuntimeError):
+        from packaging.version import Version
+        from .cudnn.linear_attention import cudnn
+
+        return (
+            cudnn is not None
+            and Version(cudnn.__version__) >= Version("1.31")
+            and callable(getattr(cudnn.pygraph, "gdn", None))
+        )
+    except (AttributeError, ImportError, RuntimeError, ValueError):
         return False
-    return bool(CUDNN_AVAILABLE)
 
 
 @flashinfer_api
@@ -1697,6 +1711,9 @@ def gdn_prefill_supported_backends(
         capability = (int(device_capability[0]), int(device_capability[1]))
     arch_major = capability[0]
     parsed_cuda = _parse_cuda_version(cuda_version)
+    # All stable routes use the DSL varlen helpers before dispatch.
+    if check_runtime_availability and not _HAS_GDN_DSL:
+        return ()
     cuda_major = parsed_cuda[0]
     checkpointing = checkpoint_every_n_tokens > 0
     allow_non_cp = use_cp in ("auto", False)
@@ -2539,6 +2556,8 @@ def chunk_gated_delta_rule(
             raise ValueError(
                 f"use_affine_split=True does not support {', '.join(unsupported)}"
             )
+    if not _HAS_GDN_DSL:
+        raise ImportError("GDN prefill requires nvidia-cutlass-dsl")
     slot_args = _validate_slot_args(
         q=q,
         cu_seqlens=cu_seqlens,

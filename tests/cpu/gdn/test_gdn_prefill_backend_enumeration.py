@@ -14,16 +14,59 @@
 
 """Host-only backend enumeration tests for ``chunk_gated_delta_rule``."""
 
+import subprocess
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from flashinfer import gdn_prefill
-from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host
 from flashinfer.gdn_prefill import (
     GDNPrefillBackend,
     chunk_gated_delta_rule,
     gdn_prefill_supported_backends,
 )
+
+
+@pytest.mark.cpu_only
+def test_top_level_exports_without_cute_dsl() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["cutlass"] = None
+import flashinfer as fi
+assert fi.chunk_gated_delta_rule is fi.gdn_prefill.chunk_gated_delta_rule
+routes = fi.gdn_prefill_supported_backends(
+    device_capability=(9, 0), cuda_version=(12, 8), check_runtime_availability=False
+)
+assert all(isinstance(r, fi.GDNPrefillBackend) for r in routes)
+assert tuple(r.name for r in routes) == ("flashinfer_non_cp", "flashinfer_cp")
+assert fi.gdn_prefill_supported_backends(device_capability=(10, 0)) == ()
+""",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "version, has_gdn, expected",
+    [("1.30", True, False), ("1.31", False, False), ("1.31", True, True)],
+)
+def test_cudnn_frontend_requires_gdn(monkeypatch, version, has_gdn, expected) -> None:
+    from flashinfer.cudnn import linear_attention
+
+    graph = SimpleNamespace()
+    if has_gdn:
+        graph.gdn = lambda: None
+    monkeypatch.setattr(
+        linear_attention, "cudnn", SimpleNamespace(__version__=version, pygraph=graph)
+    )
+    assert gdn_prefill._cudnn_gdn_frontend_available.__wrapped__() is expected
 
 
 @pytest.mark.cpu_only
@@ -73,6 +116,7 @@ def test_sm90_use_cp_filter(use_cp, expected_names: tuple[str, ...]) -> None:
 
 @pytest.mark.cpu_only
 def test_sm90_runtime_availability_filtering(monkeypatch) -> None:
+    monkeypatch.setattr(gdn_prefill, "_HAS_GDN_DSL", True)
     monkeypatch.setattr(gdn_prefill, "is_cute_dsl_arch_supported", lambda *a, **k: True)
     monkeypatch.setattr(gdn_prefill, "chunk_gated_delta_rule_sm90", object())
     monkeypatch.setattr(gdn_prefill, "cp_delta_rule_dsl_sm90", object())
@@ -107,6 +151,7 @@ def test_sm90_runtime_availability_filtering(monkeypatch) -> None:
 
 @pytest.mark.cpu_only
 def test_runtime_unavailable_branches_for_cake_cudnn_and_cute_dsl(monkeypatch) -> None:
+    monkeypatch.setattr(gdn_prefill, "_HAS_GDN_DSL", True)
     monkeypatch.setattr(gdn_prefill, "is_cute_dsl_arch_supported", lambda *a, **k: True)
     monkeypatch.setattr(gdn_prefill, "chunk_gated_delta_rule_sm100", object())
     monkeypatch.setattr(gdn_prefill, "cp_delta_rule_dsl_sm100", object())
@@ -316,6 +361,9 @@ def test_sm12x_enumerates_only_stable_flashinfer_routes(
 def test_sm90_should_use_cp_host_boundaries(
     device_name: str, num_sms: int, work: int, expected: bool
 ) -> None:
+    pytest.importorskip("cutlass.cute")
+    from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host
+
     assert should_use_cp_host(work, num_sms, device_name, (9, 0)) is expected
 
 
@@ -351,7 +399,9 @@ def test_invalid_device_capability_rejected(bad_capability) -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("bad_cuda_version", [(12,), (12, 8, 1), (12, False)])
+@pytest.mark.parametrize(
+    "bad_cuda_version", [(12,), (12, 8, 1), (12, False), (12.5, 8), (12, "8"), "12", 12]
+)
 def test_invalid_cuda_version_rejected(bad_cuda_version) -> None:
     with pytest.raises(ValueError, match="cuda_version"):
         gdn_prefill_supported_backends(
