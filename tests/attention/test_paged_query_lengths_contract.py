@@ -22,11 +22,22 @@ from flashinfer.cudnn.prefill import _cudnn_supports_paged_auto
 from flashinfer.utils import get_compute_capability
 
 
-@pytest.mark.parametrize("backend", ["fa2", "auto"])
+@pytest.mark.parametrize(
+    "backend,replan_q",
+    [
+        ("fa2", 1),
+        # Same length as the admitted baseline, so only the soft cap declines it
+        # before FA2 rejects the independent mask.
+        ("auto", 64),
+        # A different admitted length; copying it into the wrapper's query
+        # length buffer before rejection would show up in the buffer comparison.
+        ("auto", 65),
+    ],
+)
 @pytest.mark.parametrize("captured", [False, True])
 @pytest.mark.parametrize("metadata_device", ["cpu", "cuda"])
 def test_rejected_query_mask_preserves_accepted_plan(
-    backend, captured, metadata_device
+    backend, replan_q, captured, metadata_device
 ):
     cc = get_compute_capability(torch.device("cuda"))
     if cc[0] < 8:
@@ -108,9 +119,6 @@ def test_rejected_query_mask_preserves_accepted_plan(
         for key, value in state.items()
         if torch.is_tensor(value) and key != "_float_workspace_buffer"
     }
-    # On the auto lane the replan keeps the admitted query length, so only the
-    # soft cap makes cuDNN decline it before FA2 rejects the independent mask.
-    replan_q = valid_q if backend == "auto" else 1
     lengths = torch.tensor([replan_q], dtype=torch.int32, device=metadata_device)
     torch.cuda.synchronize()
     prior_debug = torch.cuda.get_sync_debug_mode()
