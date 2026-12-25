@@ -775,6 +775,18 @@ def _route_launch(
         float(norm_eps),
     )
     major, sms = _device_info(device)
+    if not paired and major == 9 and not _KNOBS.get("portable") and top_k <= 16:
+        from ._route_cute_sm90 import compiled_sm90, select_router_sm90_tactic
+        from ._sm90 import _max_ctas
+
+        bm, cm = select_router_sm90_tactic(tokens, heads, sms)
+        num_t_tiles = (tokens + bm - 1) // bm
+        total_groups = heads * ((num_t_tiles + cm - 1) // cm)
+        num_ctas = min(total_groups * cm, _max_ctas(cm, device))
+        compiled_sm90(dim, experts, top_k, bool(normalize), rank, bm, cm)(
+            *args, num_ctas
+        )
+        return idx.view(-1, top_k), probs.view(-1, top_k)
     if major == 10 and not _KNOBS.get("portable"):
         from ._route_cute_sm100 import compiled_sm100
 
@@ -824,11 +836,12 @@ def route_plan(
     bm,
     norm_eps=1e-12,
     units=False,
+    work_cnt=False,
     paired=False,
 ):
     """:func:`route` with the slot ranks taken by the router (atomics on the per-(head, expert) counts), then the CuTe DSL plan
     from those counts and ranks, all in one :class:`._plan_cute.Workspace` allocation. Returns idx, probs, pos, blk_e, m_max,
-    nvb, src (and the SM100 pair units ``(units, n_units)`` when ``units``)."""
+    nvb, src, plus optional ``(units, n_units)`` when ``units`` and pre-zeroed ``work_cnt`` when ``work_cnt``."""
     from . import _plan_cute
 
     tokens, heads, _ = x.shape
@@ -837,7 +850,9 @@ def route_plan(
     if groups > 65536:
         raise ValueError("the plan supports up to 65536 (head, expert) groups")
     m_max = _plan_cute.max_sorted_rows(n, groups, bm)  # refuse before any launch
-    ws = _plan_cute.Workspace(n, groups, bm, m_max, x.device, units)
+    ws = _plan_cute.Workspace(
+        n, groups, bm, m_max, x.device, units=units, work_cnt=work_cnt
+    )
     idx, probs = _route_launch(
         x,
         router3,
@@ -854,4 +869,8 @@ def route_plan(
     )
     _plan_cute.plan_into(ws, top_k, heads, experts, bm)
     out = (idx, probs, ws.pos, ws.blk_e, m_max, ws.nvb, ws.src)
-    return out + (ws.units,) if units else out
+    if units:
+        out = out + (ws.units,)
+    if work_cnt:
+        out = out + (ws.work_cnt,)
+    return out

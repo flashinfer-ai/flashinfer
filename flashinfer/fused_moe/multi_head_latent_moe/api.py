@@ -464,13 +464,19 @@ def multi_head_latent_moe(
         return out
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
+    need_work_cnt = getattr(backend, "needs_work_cnt", None)
+    need_work_cnt = need_work_cnt is not None and need_work_cnt(dim, weights.inter)
+    select_bm = getattr(backend, "select_block_m", None)
     if hasattr(backend, "block_size"):
         block_m = backend.block_size(tokens, top_k, experts)
         expert_kwargs = {"block_m": block_m}
+    elif select_bm is not None:
+        block_m = select_bm(tokens, top_k, experts, dim, weights.inter)
+        expert_kwargs = {"bm": block_m}
     else:
         block_m = backend.BLOCK_M
         expert_kwargs = {}
-    idx, probs, pos, blk_e, m_max, nvb, src, *pair = _route_cute.route_plan(
+    idx, probs, pos, blk_e, m_max, nvb, src, *plan_extra = _route_cute.route_plan(
         x,
         weights.router3,
         expert_bias,
@@ -479,6 +485,7 @@ def multi_head_latent_moe(
         block_m,
         norm_eps,
         units,
+        work_cnt=need_work_cnt,
         paired=weights.paired,
     )
     x_rows = x.view(tokens * heads, dim)
@@ -487,8 +494,12 @@ def multi_head_latent_moe(
             raise ValueError("paired requires SM90 D512/I2048")
         expert_kwargs["cluster_up"] = 2
         expert_kwargs["cluster_down"] = 2
+    ei = 0
     if units:
-        expert_kwargs["units"] = pair[0]
+        expert_kwargs["units"] = plan_extra[ei]
+        ei += 1
+    if need_work_cnt:
+        expert_kwargs["work_cnt"] = plan_extra[ei]
     if weights.quantization != "bf16":
         with torch.cuda.device(device):
             y = backend.run_experts(
