@@ -38,6 +38,7 @@ from .mla import (
     trtllm_batch_decode_with_kv_cache_mla as trtllm_batch_decode_with_kv_cache_mla,
     xqa_batch_decode_with_kv_cache_mla as xqa_batch_decode_with_kv_cache_mla,
 )
+from .trtllm_fmha import is_trtllm_fmha_supported as is_trtllm_fmha_supported
 from .xqa import xqa, xqa_mla as xqa_mla
 from .cudnn import cudnn_batch_decode_with_kv_cache as cudnn_batch_decode_with_kv_cache
 from .cudnn.decode import CUDNN_AVAILABLE as _CUDNN_GRAPH_AVAILABLE
@@ -5003,6 +5004,21 @@ def trtllm_batch_decode_with_kv_cache(
     ----------
     query : torch.Tensor
         query tensor with shape [num_tokens, num_heads, head_dim], num_tokens = total query tokens in the batch.
+
+        **Supported head dimensions (``trtllm-gen`` backend on SM100/SM103/SM107):**
+
+        - Standard paged GQA/MHA decode ships kernels for ``head_dim`` in
+          ``{64, 128, 256, 512}`` (``{64, 128, 256}`` for NVFP4 KV cache).
+        - Non-shipped head dimensions such as ``32``, ``80``, or ``96`` do not
+          have ``trtllm-gen`` decode cubins; MLA head dimensions ``(320, 256)``
+          and ``(576, 512)`` are served by
+          :func:`trtllm_batch_decode_with_kv_cache_mla`.
+        - Call :func:`flashinfer.is_trtllm_fmha_supported` (passing your
+          model's ``num_qo_heads``, ``num_kv_heads``, and ``q_len_per_req``)
+          before selecting the ``trtllm-gen`` backend or capturing CUDA graphs
+          to check initial kernel availability for a given
+          ``(dtypes, head_dim, page_size, ...)`` configuration without
+          launching a kernel or downloading cubins.
 
     kv_cache : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
         If kv_cache is a single tensor, it should be a tensor with shape [num_pages, 1 or 2, num_kv_heads, page_size, head_dim] if :attr:`kv_layout` is ``HND``,
