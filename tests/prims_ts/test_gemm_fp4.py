@@ -15,6 +15,7 @@ from flashinfer.prims_ts.gemm import (
 )
 from flashinfer.prims_ts.gemm.api import PreparedFp4Linear, _launch, _load_kernel
 from flashinfer.prims_ts.gemm.config import PrimsTsGemmConfig
+from flashinfer.prims_ts.utils import is_prims_ts_arch_available
 from flashinfer.utils import get_compute_capability
 from tests.prims_ts.gemm_fp4_reference import (
     dequantize_nvfp4,
@@ -26,13 +27,18 @@ from tests.prims_ts.gemm_fp4_reference import (
 def _require_gemm_gpu():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+    capability = get_compute_capability(torch.device("cuda"))
+    if capability not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip("requires SM100, SM103, or SM107")
+    if not is_prims_ts_arch_available(*capability):
+        pytest.skip("the installed CuTe DSL cannot target this GPU")
 
 
 def _require_sm103(reason):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
         pytest.skip(reason)
+    if not is_prims_ts_arch_available(10, 3):
+        pytest.skip("the installed CuTe DSL cannot target this GPU")
 
 
 def _fp4_problem(m=8192, n=8192, k=8192):
@@ -540,3 +546,185 @@ def test_nvfp4_overlap_epilogue_warp_config_isolation():
     assert base != wide
     assert _load_kernel(base).num_epilogue_warps == 4
     assert _load_kernel(wide).num_epilogue_warps == 8
+
+
+def test_scalar_constant_in_cuda_graph_capture(monkeypatch):
+    # A kernel constant first requested during capture: the capture must not
+    # fail or leave its tensor in the cache, and a replay fills the tensor.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.zeros(1, device=device)  # initialize CUDA before the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scalar(device, 2.5)
+    assert not api._SCALAR_CACHE
+    assert api._scalar(device, 2.5).item() == 2.5
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 2.5
+
+
+def test_scalar_device_without_index_is_current_device(monkeypatch):
+    # torch.device("cuda") and the current device's index share one cache
+    # entry and one tensor.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    plain = api._scalar(torch.device("cuda"), 2.5)
+    indexed = api._scalar(torch.device("cuda", torch.cuda.current_device()), 2.5)
+    assert plain is indexed
+    assert len(api._SCALAR_CACHE) == 1
+
+
+def test_scaled_output_factor_in_cuda_graph_capture(monkeypatch):
+    # The output factor for a caller's scale, first requested during capture,
+    # must not be cached: a later eager call would use the graph's memory as
+    # its output.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    scale = torch.full((1,), 0.5, device="cuda", dtype=torch.float32)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scaled_output_factor(scale, 4.0)
+    eager = api._scaled_output_factor(scale, 4.0)
+    assert eager.data_ptr() != captured.data_ptr()
+    assert eager.item() == 2.0
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 2.0
+
+
+def test_nvfp4_swiglu_default_output_scale_in_cuda_graph():
+    # NVFP4 output (SwiGLU, its only entry point) without output_quant_scale,
+    # captured after one eager call: the replayed payload and scales match
+    # the eager call bit for bit.
+    _require_gemm_gpu()
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    linear = prepare_fp4_linear_swiglu(b, sfb, 1.0, 1.0, out_dtype=torch.uint8)
+    expected = linear(a, sfa)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = linear(a, sfa)
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(captured[0], expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(captured[1], expected[1], rtol=0, atol=0)
+
+
+# The refused capture records no work, so torch warns that the graph is empty.
+@pytest.mark.filterwarnings("ignore:The CUDA Graph is empty")
+def test_nvfp4_output_projection_prepared_in_capture_raises():
+    # Preparing computes the output scales once; inside a capture they would
+    # be filled only on replay, so preparing there is refused.
+    _require_gemm_gpu()
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(RuntimeError, match="outside CUDA graph capture"),
+        torch.cuda.graph(graph),
+    ):
+        prepare_fp4_linear_swiglu(b, sfb, 1.0, 1.0, out_dtype=torch.uint8)
+
+
+def test_scaled_output_factor_cached_entry_not_used_in_capture(monkeypatch):
+    # A factor cached by an eager call must not be returned during capture:
+    # every replay would then write that eager tensor.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    scale = torch.full((1,), 0.5, device="cuda", dtype=torch.float32)
+    eager = api._scaled_output_factor(scale, 4.0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scaled_output_factor(scale, 4.0)
+    assert captured.data_ptr() != eager.data_ptr()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 2.0 and eager.item() == 2.0
+
+
+def test_scaled_output_factor_not_reused_for_new_tensor_at_same_address(monkeypatch):
+    # A factor cached for a freed scale must not be returned for a new scale
+    # at the same address: during capture it would hold the old scale's
+    # product until the graph replays.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    # A DLPack alias is a second storage at the same address; deleting it frees
+    # that storage while the memory stays with the new scale.
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    old = torch.from_dlpack(scale)
+    assert old.untyped_storage() is not scale.untyped_storage()
+    stale = api._scaled_output_factor(old, 5.0)
+    del old
+    scale.fill_(1.0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scaled_output_factor(scale, 5.0, reuse_in_capture=True)
+    assert captured is not stale
+    graph.replay()
+    torch.cuda.synchronize()
+    assert captured.item() == 5.0 and stale.item() == 15.0
+
+
+def test_scaled_output_factor_shared_by_views_of_scale(monkeypatch):
+    # Views of a live scale are the same memory, so the factor cached through a
+    # temporary view is found for the scale during capture.
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from flashinfer.prims_ts.gemm import api
+
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    eager = api._scaled_output_factor(scale.view(1), 5.0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = api._scaled_output_factor(scale, 5.0, reuse_in_capture=True)
+    assert captured is eager
+    assert captured.item() == 15.0
+    # A live DLPack alias is a second storage over the same memory.
+    api._SCALED_OUTPUT_FACTOR_CACHE.clear()
+    alias = torch.from_dlpack(scale)
+    primed = api._scaled_output_factor(alias, 5.0)
+    assert api._scaled_output_factor(scale, 5.0) is primed
+
+
+def test_nvfp4_output_projection_prepared_in_capture_with_cached_scales(monkeypatch):
+    # With the caller's output scale and a global scale product that an eager
+    # call has cached, preparing inside a capture works, and the output factor
+    # holds its value before the graph replays.
+    _require_gemm_gpu()
+    from flashinfer.prims_ts.gemm import api
+
+    # Empty caches, so only the eager call below can have filled them.
+    monkeypatch.setattr(api, "_SCALAR_CACHE", {})
+    monkeypatch.setattr(api, "_SCALED_OUTPUT_FACTOR_CACHE", {})
+    a, asf, b, bsf = _fp4_problem(256, 512, 1024)
+    sfa, sfb = _swizzled(asf, bsf)
+    scale = torch.full((1,), 3.0, device="cuda", dtype=torch.float32)
+    kwargs = {"out_dtype": torch.uint8, "output_quant_scale": scale}
+    expected = fp4_linear_swiglu(a, sfa, 5.0, b, sfb, 1.0, **kwargs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear = prepare_fp4_linear_swiglu(b, sfb, 5.0, 1.0, **kwargs)
+        captured = linear(a, sfa)
+    assert linear._scale_c_tensor.item() == 15.0
+    graph.replay()
+    torch.cuda.synchronize()
+    for got, want in zip(captured, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)

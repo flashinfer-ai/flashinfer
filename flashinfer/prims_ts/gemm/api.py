@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
+import weakref
 from pathlib import Path
 from types import ModuleType
 from typing import Optional
@@ -41,7 +42,13 @@ _COMPILED: dict[tuple[PrimsTsGemmConfig, int, int, bool, bool], object] = {}
 _KERNEL_MODULES: dict[tuple[PrimsTsGemmConfig, bool], ModuleType] = {}
 _COMPILE_LOCK = threading.Lock()
 _SCALAR_CACHE: dict[tuple[str, int | None, float], torch.Tensor] = {}
-_SCALED_OUTPUT_FACTOR_CACHE: dict[tuple[str, int | None, int, float], torch.Tensor] = {}
+# Each entry also holds a weak reference to its scale's storage. The key has
+# the scale's address, which a later tensor can reuse once that storage is
+# freed.
+_SCALED_OUTPUT_FACTOR_CACHE: dict[
+    tuple[str, int | None, int, float],
+    tuple[weakref.ReferenceType[torch.UntypedStorage], torch.Tensor],
+] = {}
 _MAX_ACTIVE_CLUSTERS: dict[tuple[str, int | None, int], int] = {}
 # Warmup copy of the unit scale returned during CUDA graph capture. Kernel
 # launches keep using _SCALAR_CACHE, so a caller cannot retarget those reads.
@@ -101,11 +108,31 @@ def _output_format(out_dtype: torch.dtype) -> str:
     )
 
 
+def _indexed(device: torch.device) -> torch.device:
+    """A CUDA device without an index means the current device."""
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
 def _scalar(device: torch.device, value: float) -> torch.Tensor:
-    """Return a cached kernel constant. Callers must not receive this tensor."""
+    """Return a kernel constant, cached outside CUDA graph capture.
+
+    Callers must not receive this tensor.
+    """
+    device = _indexed(device)
     key = (device.type, device.index, float(value))
     result = _SCALAR_CACHE.get(key)
     if result is None:
+        capturing = False
+        if device.type == "cuda":
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
+            # Fill on the GPU: torch.tensor would copy host data during
+            # capture. Do not cache it. It holds its value only after the
+            # graph replays, and a later eager call could read it before that.
+            return torch.full((1,), value, device=device, dtype=torch.float32)
         result = torch.tensor([value], device=device, dtype=torch.float32)
         _SCALAR_CACHE[key] = result
     return result
@@ -114,11 +141,17 @@ def _scalar(device: torch.device, value: float) -> torch.Tensor:
 def _caller_unit_scale(device: torch.device) -> torch.Tensor:
     """Return a unit encode scale that does not alias a kernel constant.
 
-    Eager calls each get a new tensor. Graph capture cannot allocate, so it
-    returns a tensor created by an earlier eager call on the same device.
+    Eager calls each get a new tensor. A tensor made during capture holds its
+    value only after a replay. So capture returns a tensor from an earlier
+    eager call on the same device.
     """
+    device = _indexed(device)
     key = (device.type, device.index)
-    if torch.cuda.is_current_stream_capturing():
+    capturing = False
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
         cached = _CAPTURE_UNIT_SCALE.get(key)
         if cached is None:
             raise RuntimeError(
@@ -134,13 +167,56 @@ def _caller_unit_scale(device: torch.device) -> torch.Tensor:
     return torch.tensor([1.0], device=device, dtype=torch.float32)
 
 
-def _scaled_output_factor(scale: torch.Tensor, factor: float) -> torch.Tensor:
-    """Return the kernel-local input-dequant times output-encode factor."""
-    key = (scale.device.type, scale.device.index, scale.data_ptr(), float(factor))
-    result = _SCALED_OUTPUT_FACTOR_CACHE.get(key)
+def _output_factor_key(
+    scale: torch.Tensor, factor: float
+) -> tuple[str, int | None, int, float]:
+    return (scale.device.type, scale.device.index, scale.data_ptr(), float(factor))
+
+
+def _cached_output_factor(scale: torch.Tensor, factor: float) -> Optional[torch.Tensor]:
+    """Return the factor cached for this scale's address, or None.
+
+    An entry is returned only while the storage it was cached for is alive
+    and still holds this address, so the scale reads the same memory.
+    """
+    entry = _SCALED_OUTPUT_FACTOR_CACHE.get(_output_factor_key(scale, factor))
+    owner = entry[0]() if entry is not None else None
+    if owner is None:
+        return None
+    start = owner.data_ptr()
+    if not start <= scale.data_ptr() < start + owner.nbytes():
+        return None
+    return entry[1]
+
+
+def _scaled_output_factor(
+    scale: torch.Tensor, factor: float, *, reuse_in_capture: bool = False
+) -> torch.Tensor:
+    """Return the kernel-local input-dequant times output-encode factor.
+
+    With ``reuse_in_capture``, a cached tensor is also used during CUDA graph
+    capture. A prepared projection needs this because it keeps the tensor.
+    Before a replay, it holds the value from the last eager call or graph
+    replay that wrote it.
+    """
+    capturing = False
+    if scale.device.type == "cuda":
+        with torch.cuda.device(scale.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+    # By default the cache is neither read nor filled during capture. A new
+    # tensor lives in the graph's memory pool. A later eager call must not use
+    # it as its output. Reading the cache would let every replay write a tensor
+    # that eager calls share. With reuse_in_capture the cache is read, so each
+    # replay rewrites the cached tensor from the scale's current value.
+    read_cache = reuse_in_capture or not capturing
+    result = _cached_output_factor(scale, factor) if read_cache else None
     if result is None:
         result = torch.empty_like(scale)
-        _SCALED_OUTPUT_FACTOR_CACHE[key] = result
+        if not capturing:
+            _SCALED_OUTPUT_FACTOR_CACHE[_output_factor_key(scale, factor)] = (
+                weakref.ref(scale.untyped_storage()),
+                result,
+            )
     torch.mul(scale, factor, out=result)
     return result
 
@@ -748,6 +824,29 @@ class PreparedFp4Linear:
         self.output_format = output_format
         self.alpha = float(input_global_scale) * float(weight_global_scale)
         self._out_dtype = out_dtype
+        if output_format == "nvfp4_e2m1":
+            # The output scales are computed once, below. Inside a CUDA graph
+            # capture, new ones would hold their values only after a replay.
+            # Preparing there needs the caller's output scale. An eager call
+            # with that tensor and the same global scales must have cached its
+            # output factor and gate constant. The scale must not have changed
+            # since. The check comes before the kernel load, which may compile
+            # and run a query kernel.
+            allowed = output_quant_scale is not None
+            if allowed:
+                gate_key = (device.type, device.index, self.alpha)
+                allowed = (
+                    _cached_output_factor(output_quant_scale, self.alpha) is not None
+                    and gate_key in _SCALAR_CACHE
+                )
+            with torch.cuda.device(device):
+                if not allowed and torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "prepare an NVFP4-output projection outside CUDA graph "
+                        "capture, or first run one eager call with the same "
+                        "output_quant_scale tensor and global scales, and do "
+                        "not change the scale before the replay."
+                    )
         # Defaults stay unpinned so a later autotune pass can replace them.
         # __init__ still loads this config: callers inspect the module, and
         # an untuned launch uses the same kernel via tactic -1.
@@ -791,7 +890,7 @@ class PreparedFp4Linear:
             # This work happens once when the projection is prepared, rather
             # than launching a scale multiply before every MLP-up GEMM.
             self._scale_c_tensor = _scaled_output_factor(
-                self.output_quant_scale, self.alpha
+                self.output_quant_scale, self.alpha, reuse_in_capture=True
             )
             self._scale_gate_tensor = _scalar(device, self.alpha)
 
