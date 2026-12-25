@@ -1347,12 +1347,11 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
     // Stage 1: Load the chunk into shared memory, then radix-select the pivot.
     uint32_t cta_local_gt_count = 0;
     uint32_t cta_local_eq_count = 0;
-    OrderedType ordered_pivot =
-        RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, (DETERMINISTIC || !SINGLE_CTA),
-                              DType>(row_input, shared_ordered, local_histogram, suffix_sum,
-                                     shared_scalars, state, chunk_start, actual_chunk_size, k,
-                                     barrier_phase, ctas_per_group, cta_in_group, tx, iter,
-                                     cta_local_gt_count, cta_local_eq_count);
+    OrderedType ordered_pivot = RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA,
+                                                     (DETERMINISTIC || !SINGLE_CTA), DType>(
+        row_input, shared_ordered, local_histogram, suffix_sum, shared_scalars, state, chunk_start,
+        actual_chunk_size, k, barrier_phase, ctas_per_group, cta_in_group, tx, iter,
+        cta_local_gt_count, cta_local_eq_count);
 
     auto collect_indices = [&](auto&& output_func) {
       if constexpr (DETERMINISTIC) {
