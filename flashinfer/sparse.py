@@ -33,7 +33,11 @@ from .trace.templates.attention import (
 )
 from .trace.templates.qsa import qsa_sparse_paged_attention_trace
 from .decode import get_batch_decode_module
-from .prefill import _compute_page_mask_indptr, get_batch_prefill_module
+from .prefill import (
+    _bit_mask_indptr_to_byte_mask_indptr,
+    _compute_page_mask_indptr,
+    get_batch_prefill_module,
+)
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .quantization import segment_packbits
 from .utils import (
@@ -1192,6 +1196,8 @@ class BlockSparseAttentionWrapper:
             packed_mask, mask_indptr = segment_packbits(
                 mask.contiguous().view(-1), mask_indptr, bitorder="little"
             )
+        elif packed_mask is not None:
+            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(mask_indptr)
 
         self._qo_indptr = qo_indptr.to(self.device, non_blocking=non_blocking)
         self._paged_kv_indptr_buf = indptr.to(self.device, non_blocking=non_blocking)

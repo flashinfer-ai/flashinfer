@@ -362,3 +362,235 @@ def test_sizing_and_failed_plan_do_not_pin_cuda_graph_backend():
         wrapper.plan(**plan_inputs)
     wrapper.plan(**_small_plan_inputs((65, 63)))
     assert wrapper._backend == "fa3"
+
+
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("indptr_device", ["cuda", "cpu"])
+def test_paged_prefill_packed_custom_mask_uses_byte_indptr(
+    use_cuda_graph: bool, indptr_device: str
+):
+    from flashinfer import segment_packbits
+
+    torch.manual_seed(0)
+    q_lens = [8, 5, 9]
+    kv_lens = [8, 7, 11]
+    page_size = 8
+    num_qo_heads, num_kv_heads, head_dim = 4, 4, 64
+    dtype = torch.float16
+
+    qo_indptr = torch.tensor([0, 8, 13, 22], dtype=torch.int32, device=indptr_device)
+    paged_kv_indptr = torch.tensor(
+        [0, 1, 2, 4], dtype=torch.int32, device=indptr_device
+    )
+    paged_kv_indices = torch.arange(4, dtype=torch.int32, device=indptr_device)
+    paged_kv_last_page_len = torch.tensor(
+        [8, 7, 3], dtype=torch.int32, device=indptr_device
+    )
+
+    masks = []
+    bit_offsets = [0]
+    for ql, kl in zip(q_lens, kv_lens, strict=True):
+        m = torch.randint(0, 2, (ql, kl), device="cuda", dtype=torch.bool)
+        m[:, 0] = True
+        masks.append(m.reshape(-1))
+        bit_offsets.append(bit_offsets[-1] + ql * kl)
+    flat_mask = torch.cat(masks)
+    bit_indptr = torch.tensor(bit_offsets, dtype=torch.int32, device="cuda")
+    packed_mask, expected_byte_indptr = segment_packbits(
+        flat_mask, bit_indptr, bitorder="little"
+    )
+
+    q = torch.randn(sum(q_lens), num_qo_heads, head_dim, dtype=dtype, device="cuda")
+    k_cache = torch.randn(
+        4, page_size, num_kv_heads, head_dim, dtype=dtype, device="cuda"
+    )
+    v_cache = torch.randn_like(k_cache)
+
+    def _make_wrapper():
+        ws = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+        if not use_cuda_graph:
+            return BatchPrefillWithPagedKVCacheWrapper(ws, "NHD", backend="fa2")
+        return BatchPrefillWithPagedKVCacheWrapper(
+            ws,
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=qo_indptr.to("cuda").clone(),
+            paged_kv_indptr_buf=paged_kv_indptr.to("cuda").clone(),
+            paged_kv_indices_buf=paged_kv_indices.to("cuda").clone(),
+            paged_kv_last_page_len_buf=paged_kv_last_page_len.to("cuda").clone(),
+            custom_mask_buf=torch.zeros_like(packed_mask),
+            mask_indptr_buf=torch.zeros_like(expected_byte_indptr),
+            backend="fa2",
+        )
+
+    w_ref = _make_wrapper()
+    w_ref.plan(
+        qo_indptr,
+        paged_kv_indptr,
+        paged_kv_indices,
+        paged_kv_last_page_len,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        custom_mask=flat_mask,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+    out_ref = w_ref.run(q, (k_cache, v_cache))
+
+    w_packed = _make_wrapper()
+    w_packed.plan(
+        qo_indptr,
+        paged_kv_indptr,
+        paged_kv_indices,
+        paged_kv_last_page_len,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        packed_custom_mask=packed_mask,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+    assert torch.equal(w_packed._mask_indptr_buf, expected_byte_indptr)
+    out_packed = w_packed.run(q, (k_cache, v_cache))
+    torch.testing.assert_close(out_packed, out_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+@pytest.mark.parametrize("indptr_device", ["cuda", "cpu"])
+def test_ragged_prefill_packed_custom_mask_uses_byte_indptr(
+    use_cuda_graph: bool, indptr_device: str
+):
+    from flashinfer import BatchPrefillWithRaggedKVCacheWrapper, segment_packbits
+
+    torch.manual_seed(1)
+    q_lens = [8, 5, 9]
+    kv_lens = [8, 7, 11]
+    num_qo_heads, num_kv_heads, head_dim = 4, 4, 64
+    dtype = torch.float16
+
+    qo_indptr = torch.tensor([0, 8, 13, 22], dtype=torch.int32, device=indptr_device)
+    kv_indptr = torch.tensor([0, 8, 15, 26], dtype=torch.int32, device=indptr_device)
+
+    masks = []
+    bit_offsets = [0]
+    for ql, kl in zip(q_lens, kv_lens, strict=True):
+        m = torch.randint(0, 2, (ql, kl), device="cuda", dtype=torch.bool)
+        m[:, 0] = True
+        masks.append(m.reshape(-1))
+        bit_offsets.append(bit_offsets[-1] + ql * kl)
+    flat_mask = torch.cat(masks)
+    bit_indptr = torch.tensor(bit_offsets, dtype=torch.int32, device="cuda")
+    packed_mask, expected_byte_indptr = segment_packbits(
+        flat_mask, bit_indptr, bitorder="little"
+    )
+
+    q = torch.randn(sum(q_lens), num_qo_heads, head_dim, dtype=dtype, device="cuda")
+    k = torch.randn(sum(kv_lens), num_kv_heads, head_dim, dtype=dtype, device="cuda")
+    v = torch.randn_like(k)
+
+    def _make_wrapper():
+        ws = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+        if not use_cuda_graph:
+            return BatchPrefillWithRaggedKVCacheWrapper(ws, "NHD", backend="fa2")
+        return BatchPrefillWithRaggedKVCacheWrapper(
+            ws,
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=qo_indptr.to("cuda").clone(),
+            kv_indptr_buf=kv_indptr.to("cuda").clone(),
+            custom_mask_buf=torch.zeros_like(packed_mask),
+            mask_indptr_buf=torch.zeros_like(expected_byte_indptr),
+            backend="fa2",
+        )
+
+    w_ref = _make_wrapper()
+    w_ref.plan(
+        qo_indptr,
+        kv_indptr,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        custom_mask=flat_mask,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+    out_ref = w_ref.run(q, k, v)
+
+    w_packed = _make_wrapper()
+    w_packed.plan(
+        qo_indptr,
+        kv_indptr,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        packed_custom_mask=packed_mask,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+    assert torch.equal(w_packed._mask_indptr_buf, expected_byte_indptr)
+    out_packed = w_packed.run(q, k, v)
+    torch.testing.assert_close(out_packed, out_ref, rtol=1e-3, atol=1e-3)
+
+
+def test_block_sparse_packed_mask_uses_byte_indptr():
+    from flashinfer.quantization import segment_packbits
+    from flashinfer.sparse import BlockSparseAttentionWrapper, convert_bsr_mask_layout
+
+    torch.manual_seed(2)
+    M, N, R, C = 6, 10, 3, 5
+    indptr = torch.tensor([0, 1, 3], dtype=torch.int32, device="cuda")
+    indices = torch.tensor([0, 0, 1], dtype=torch.int32, device="cuda")
+    bsr_mask = torch.randint(0, 2, (3, R, C), device="cuda", dtype=torch.bool)
+    bsr_mask[:, :, 0] = True
+
+    converted = convert_bsr_mask_layout(bsr_mask, indptr)
+    bit_indptr = torch.tensor(
+        [0, R * C, R * C + R * 2 * C], dtype=torch.int32, device="cuda"
+    )
+    packed_mask, expected_byte_indptr = segment_packbits(
+        converted.contiguous().view(-1), bit_indptr, bitorder="little"
+    )
+
+    q = torch.randn(M, 4, 64, dtype=torch.float16, device="cuda")
+    k = torch.randn(N, 4, 64, dtype=torch.float16, device="cuda")
+    v = torch.randn_like(k)
+
+    w_ref = BlockSparseAttentionWrapper(
+        torch.empty(16 << 20, dtype=torch.uint8, device="cuda"), backend="fa2"
+    )
+    w_ref.plan(
+        indptr,
+        indices,
+        M,
+        N,
+        R,
+        C,
+        num_qo_heads=4,
+        num_kv_heads=4,
+        head_dim=64,
+        mask=bsr_mask,
+    )
+    out_ref = w_ref.run(q, k, v)
+
+    wrapper = BlockSparseAttentionWrapper(
+        torch.empty(16 << 20, dtype=torch.uint8, device="cuda"), backend="fa2"
+    )
+    wrapper.plan(
+        indptr,
+        indices,
+        M,
+        N,
+        R,
+        C,
+        num_qo_heads=4,
+        num_kv_heads=4,
+        head_dim=64,
+        packed_mask=packed_mask,
+    )
+    assert torch.equal(wrapper._mask_indptr_buf, expected_byte_indptr)
+    assert torch.equal(wrapper._mask_indptr_buf, w_ref._mask_indptr_buf)
+    out_packed = wrapper.run(q, k, v)
+    torch.testing.assert_close(out_packed, out_ref, rtol=1e-3, atol=1e-3)

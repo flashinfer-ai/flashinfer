@@ -1834,6 +1834,20 @@ def _compute_page_mask_indptr(
     return mask_indptr
 
 
+def _bit_mask_indptr_to_byte_mask_indptr(
+    bit_mask_indptr: torch.Tensor,
+) -> torch.Tensor:
+    seglen = bit_mask_indptr[1:] - bit_mask_indptr[:-1]
+    packed_len = torch.div(seglen + 7, 8, rounding_mode="floor")
+    byte_mask_indptr = torch.zeros(
+        len(bit_mask_indptr),
+        dtype=torch.int32,
+        device=bit_mask_indptr.device,
+    )
+    byte_mask_indptr[1:] = torch.cumsum(packed_len, 0).to(torch.int32)
+    return byte_mask_indptr
+
+
 # Architectures on which the NVFP4 split-KV corruption was actually observed. Keep this as narrow
 # as the evidence: every target added here pays the gate on low-batch decode. Measured on SM90 at
 # batch 1, qo_len 1, head_dim 128, page_size 16, bf16: 3.98x at kv_len 8192, 8.14x at kv_len 32768.
@@ -6228,6 +6242,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 mask_indptr.to(custom_mask.device),
                 bitorder="little",
             )
+        elif packed_custom_mask is not None:
+            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(mask_indptr)
 
         if prefix_len_ptr is not None and self._variant_owns_mask:
             raise ValueError(
@@ -9151,6 +9167,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 mask_indptr.to(custom_mask.device),
                 bitorder="little",
             )
+        elif packed_custom_mask is not None:
+            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(mask_indptr)
 
         if (
             self.is_cuda_graph_enabled
