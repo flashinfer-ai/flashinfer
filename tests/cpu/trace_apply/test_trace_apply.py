@@ -1743,3 +1743,30 @@ def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     getattr(core, attr)(**call_kwargs, num_active_tokens=count)
     assert calls == ["solution", "original"]
     assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1
+
+
+@pytest.mark.cpu_only
+def test_single_prefill_custom_mask_keeps_legacy_signature():
+    def legacy(q, k, v):
+        return torch.ones_like(q)
+
+    def masked(q, k, v, custom_mask=None, packed_custom_mask=None):
+        assert custom_mask is not None or packed_custom_mask is not None
+        return torch.zeros_like(q)
+
+    ta.enable_apply(
+        {
+            "single_prefill_h2_kv1_d64": legacy,
+            "single_prefill_custom_mask_h2_kv1_d64": masked,
+        }
+    )
+    q = torch.zeros(2, 2, 64)
+    k = v = torch.zeros(5, 1, 64)
+    prefill = flashinfer.single_prefill_with_kv_cache
+    torch.testing.assert_close(prefill(q, k, v), torch.ones_like(q))
+    torch.testing.assert_close(
+        prefill(q, k, v, custom_mask=torch.ones(2, 5, dtype=torch.bool)), q
+    )
+    torch.testing.assert_close(
+        prefill(q, k, v, packed_custom_mask=torch.tensor([1, 2], dtype=torch.uint8)), q
+    )

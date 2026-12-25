@@ -844,6 +844,13 @@ sa_k_pf = torch.randn(sa_KV, sa_Hk, sa_D, dtype=torch.bfloat16, device=device)
 sa_v_pf = torch.randn(sa_KV, sa_Hk, sa_D, dtype=torch.bfloat16, device=device)
 with contextlib.suppress(Exception):
     flashinfer.single_prefill_with_kv_cache(sa_q_pf, sa_k_pf, sa_v_pf, causal=True)
+with contextlib.suppress(Exception):
+    sa_mask = torch.ones(sa_Q, sa_KV, dtype=torch.bool, device=device).tril(
+        sa_KV - sa_Q
+    )
+    flashinfer.single_prefill_with_kv_cache(
+        sa_q_pf, sa_k_pf, sa_v_pf, custom_mask=sa_mask
+    )
 
 # ── GEMM bf16 ─────────────────────────────────────────────────────────────────
 # Llama-3.1-8B o_proj (4096×4096) and DeepSeek-V3 moe.gate (256×7168)

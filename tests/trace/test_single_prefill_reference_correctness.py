@@ -39,7 +39,7 @@ def test_single_prefill_reference_correctness(shape_kwargs):
         torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("mode", ["dense", "causal", "custom", "packed"])
+@pytest.mark.parametrize("mode", ["dense", "causal", "custom", "packed", "empty_row"])
 def test_single_prefill_trace_mask(mode):
     import flashinfer
 
@@ -52,6 +52,9 @@ def test_single_prefill_trace_mask(mode):
     kwargs = {"causal": mode != "dense"}
     if mode == "custom":
         kwargs["custom_mask"] = mask
+    elif mode == "empty_row":
+        mask[0] = False
+        kwargs["custom_mask"] = mask
     elif mode == "packed":
         kwargs["custom_mask"] = ~mask
         # Set bits 4, 6 and 9 in little-endian order, plus ignored padding.
@@ -63,8 +66,13 @@ def test_single_prefill_trace_mask(mode):
     namespace = {}
     exec(definition["reference"], namespace)
     result = namespace["_single_prefill_reference"](q, k, v, **kwargs)
-    expected = {"dense": [2.0, 2.0], "causal": [1.5, 2.0]}.get(mode, [4.0, 2.5])
+    expected = {"dense": [2.0, 2.0], "causal": [1.5, 2.0], "empty_row": [0.0, 2.5]}.get(
+        mode, [4.0, 2.5]
+    )
     torch.testing.assert_close(
         result, torch.tensor(expected)[:, None, None].expand_as(q)
     )
-    assert kwargs.keys() <= definition["inputs"].keys()
+    if mode in ("dense", "causal"):
+        assert list(definition["inputs"]) == ["q", "k", "v"]
+    else:
+        assert {"packed_custom_mask", "custom_mask"} <= definition["inputs"].keys()

@@ -4665,7 +4665,6 @@ def _single_prefill_init(
     *,
     qo_len: int,
     kv_len: int = 256,
-    packed_mask_len: int = 0,
     num_qo_heads: int = 32,
     num_kv_heads: int = 8,
     head_dim: int = 128,
@@ -4673,8 +4672,6 @@ def _single_prefill_init(
     seed: int = 0,
 ):
     """Build inputs for ``flashinfer.single_prefill_with_kv_cache``."""
-    # The default causal example does not need an optional packed mask.
-    del packed_mask_len
     torch.manual_seed(seed)
     q = torch.randn(qo_len, num_qo_heads, head_dim, dtype=torch.bfloat16, device=device)
     k = torch.randn(kv_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
@@ -4687,8 +4684,7 @@ single_prefill_with_kv_cache_trace = TraceTemplate(
     name_prefix="single_prefill",
     description=(
         "Single-request prefill. Q is [qo_len, H, D]; K, V are contiguous "
-        "[kv_len, Hkv, D]. No paging, no plan(). Optional causal mask and "
-        "custom_mask. A packed mask takes precedence over both."
+        "[kv_len, Hkv, D]. No paging, no plan(). Optional causal mask."
     ),
     axes={
         "num_qo_heads": Const(abbrev="h"),
@@ -4696,15 +4692,11 @@ single_prefill_with_kv_cache_trace = TraceTemplate(
         "head_dim": Const(abbrev="d"),
         "qo_len": Var(description="Length of the query sequence."),
         "kv_len": Var(description="Length of the K/V sequence."),
-        "packed_mask_len": Var(description="Byte length of the optional packed mask."),
     },
     inputs={
         "q": Tensor(["qo_len", "num_qo_heads", "head_dim"]),
         "k": Tensor(["kv_len", "num_kv_heads", "head_dim"]),
         "v": Tensor(["kv_len", "num_kv_heads", "head_dim"]),
-        "causal": Scalar("bool", optional=True),
-        "custom_mask": Tensor(["qo_len", "kv_len"], dtype="bool", optional=True),
-        "packed_custom_mask": Tensor(["packed_mask_len"], dtype="uint8", optional=True),
     },
     outputs={
         "output": Tensor(["qo_len", "num_qo_heads", "head_dim"], dtype_from="q"),
@@ -4714,6 +4706,67 @@ single_prefill_with_kv_cache_trace = TraceTemplate(
     check=_attention_check,
     init=_single_prefill_init,
 )
+
+
+def _single_prefill_custom_mask_init(
+    *, qo_len: int, kv_len: int = 256, packed_mask_len: int = 0, **kwargs
+):
+    """Build a masked example with one visible key out of every two."""
+    inputs = _single_prefill_init(qo_len=qo_len, kv_len=kv_len, **kwargs)
+    del inputs["causal"]
+    device = inputs["q"].device
+    if packed_mask_len and packed_mask_len == (qo_len * kv_len + 7) // 8:
+        inputs["packed_custom_mask"] = torch.full(
+            (packed_mask_len,), 0x55, dtype=torch.uint8, device=device
+        )
+    else:
+        mask = torch.ones(qo_len, kv_len, dtype=torch.bool, device=device)
+        mask.view(-1)[1::2] = False
+        inputs["custom_mask"] = mask
+    return inputs
+
+
+_single_prefill_custom_mask_init._trace_init_dependencies = (_single_prefill_init,)  # type: ignore[attr-defined]
+
+# Trace Apply calls existing single_prefill solutions with exactly Q, K and V.
+single_prefill_custom_mask_trace = TraceTemplate(
+    op_type="single_prefill",
+    name_prefix="single_prefill_custom_mask",
+    description=(
+        "Single-request prefill with a boolean mask. A flattened little-endian "
+        "packed mask overrides the boolean mask. Either overrides causal mode."
+    ),
+    axes={
+        **single_prefill_with_kv_cache_trace.axes,
+        "packed_mask_len": Var(description="Byte length of the optional packed mask."),
+    },
+    inputs={
+        **single_prefill_with_kv_cache_trace.inputs,
+        "custom_mask": Tensor(["qo_len", "kv_len"], dtype="bool", optional=True),
+        "packed_custom_mask": Tensor(["packed_mask_len"], dtype="uint8", optional=True),
+    },
+    outputs=single_prefill_with_kv_cache_trace.outputs,
+    tags=single_prefill_with_kv_cache_trace.tags,
+    reference=_single_prefill_reference,
+    check=_attention_check,
+    init=_single_prefill_custom_mask_init,
+)
+
+
+def single_prefill_trace_dispatch(**kwargs):
+    if (
+        kwargs.get("custom_mask") is not None
+        or kwargs.get("packed_custom_mask") is not None
+    ):
+        return single_prefill_custom_mask_trace
+    return single_prefill_with_kv_cache_trace
+
+
+single_prefill_trace_dispatch.templates = [  # type: ignore[attr-defined]
+    single_prefill_with_kv_cache_trace,
+    single_prefill_custom_mask_trace,
+]
+
 
 # ── TRTLLM paged attention ────────────────────────────────────────────────────
 # kv_cache shape is [num_pages, 1 or 2, num_kv_heads, page_size, head_dim] in HND

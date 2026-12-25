@@ -90,7 +90,7 @@ from .quantization import packbits, segment_packbits
 from .trace.templates.attention import (
     gqa_paged_prefill_trace,
     gqa_ragged_prefill_trace,
-    single_prefill_with_kv_cache_trace,
+    single_prefill_trace_dispatch,
     trtllm_batch_context_trace,
 )
 from .trace.templates.gemm import (
@@ -1414,7 +1414,7 @@ def single_prefill_with_kv_cache(
 ) -> Tuple[torch.Tensor, torch.Tensor]: ...
 
 
-@flashinfer_api(trace=single_prefill_with_kv_cache_trace)
+@flashinfer_api(trace=single_prefill_trace_dispatch)
 def single_prefill_with_kv_cache(
     q: torch.Tensor,
     k: torch.Tensor,
