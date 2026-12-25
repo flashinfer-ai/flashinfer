@@ -1635,6 +1635,14 @@ def _make_bind_with_defaults(sig: inspect.Signature) -> Callable:
     return bind
 
 
+class _AutoSelectionFrame:
+    __slots__ = ("backends", "active")
+
+    def __init__(self, backends: Tuple[str, ...]) -> None:
+        self.backends = backends
+        self.active = True
+
+
 def backend_requirement(
     backend_checks: Dict[str, Callable],
     common_check: Optional[Callable] = None,
@@ -1795,7 +1803,7 @@ def backend_requirement(
             ),
             None,
         )
-        auto_backends_cv: contextvars.ContextVar[Optional[Tuple[str, ...]]] = (
+        auto_backends_cv: contextvars.ContextVar[Optional[_AutoSelectionFrame]] = (
             contextvars.ContextVar(
                 f"flashinfer_auto_backends_{func.__qualname__}", default=None
             )
@@ -2047,10 +2055,12 @@ def backend_requirement(
                 return func(*args, **kwargs)
 
             wrapper.suitable_auto_backends = list(selected_auto_backends)  # type: ignore[attr-defined]
-            token = auto_backends_cv.set(selected_auto_backends)
+            frame = _AutoSelectionFrame(selected_auto_backends)
+            token = auto_backends_cv.set(frame)
             try:
                 return func(*args, **kwargs)
             finally:
+                frame.active = False
                 auto_backends_cv.reset(token)
 
         wrapper.is_backend_supported = is_backend_supported  # type: ignore[attr-defined]
@@ -2058,7 +2068,14 @@ def backend_requirement(
         wrapper.has_backend = has_backend  # type: ignore[attr-defined]
         wrapper.has_backend_choices = has_backend_choices  # type: ignore[attr-defined]
         wrapper.experimental_backends = experimental_backends  # type: ignore[attr-defined]
-        wrapper.get_suitable_auto_backends = lambda: list(auto_backends_cv.get() or ())  # type: ignore[attr-defined]
+
+        def get_suitable_auto_backends() -> List[str]:
+            frame = auto_backends_cv.get()
+            if frame is None or not frame.active:
+                return []
+            return list(frame.backends)
+
+        wrapper.get_suitable_auto_backends = get_suitable_auto_backends  # type: ignore[attr-defined]
         wrapper.suitable_auto_backends = []  # type: ignore[attr-defined]
         wrapper.dropped_experimental_backends = []  # type: ignore[attr-defined]
         return wrapper

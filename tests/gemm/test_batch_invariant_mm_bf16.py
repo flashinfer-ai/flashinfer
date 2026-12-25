@@ -356,16 +356,17 @@ def test_weight_layouts_agree():
 @needs_device
 def test_public_api_skips_backend_selection(monkeypatch):
     """batch_invariant=True uses the cuDNN plan directly, so the @backend_requirement wrapper must not run the auto selection
-    for it (host cost only): a selecting call rewrites `mm_bf16.dropped_experimental_backends`, a bypassed one leaves it."""
+    for it (host cost only): a selecting call rewrites `mm_bf16.suitable_auto_backends`, a bypassed one leaves it."""
     a, b = rnd_bf16(16, 4096, 121), rnd_bf16(4096, 4096, 122)
     sentinel = ["sentinel"]
+    # the wrapper creates the attribute at its first auto selection, so it may not exist yet
     monkeypatch.setattr(
-        flashinfer.mm_bf16, "dropped_experimental_backends", sentinel, raising=False
+        flashinfer.mm_bf16, "suitable_auto_backends", sentinel, raising=False
     )
     bi_mm(a, b)
-    assert flashinfer.mm_bf16.dropped_experimental_backends is sentinel
+    assert flashinfer.mm_bf16.suitable_auto_backends is sentinel
     flashinfer.mm_bf16(a, b, backend="auto")  # the regular path still selects
-    assert flashinfer.mm_bf16.dropped_experimental_backends is not sentinel
+    assert flashinfer.mm_bf16.suitable_auto_backends is not sentinel
 
 
 @needs_device

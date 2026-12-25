@@ -115,7 +115,8 @@ def sm121_fp4(request, monkeypatch):
     monkeypatch.setattr(
         gemm_base, "_cudnn_override_all_plans", weakref.WeakValueDictionary()
     )
-    monkeypatch.setattr(mm_fp4, "dropped_experimental_backends", [], raising=False)
+    for attr in ("suitable_auto_backends", "dropped_experimental_backends"):
+        monkeypatch.setattr(mm_fp4, attr, [], raising=False)
 
     attempts = []
     builds = []

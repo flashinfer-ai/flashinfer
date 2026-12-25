@@ -584,15 +584,16 @@ def test_public_rows_keep_their_bits_inside_autotune(N, K, nv):
 @needs_device
 def test_public_api_skips_backend_selection(monkeypatch):
     """batch_invariant=True uses the cuDNN plan directly, so the @backend_requirement wrapper must not run the auto selection
-    for it (host cost only): a selecting call rewrites `mm_fp4.dropped_experimental_backends`, a bypassed one leaves it."""
+    for it (host cost only): a selecting call rewrites `mm_fp4.suitable_auto_backends`, a bypassed one leaves it."""
     a, sfa, _ = adv_fp4(16, 4096, 131, True)
     b, sfb, _ = weight(4096, 4096, 132, True)
     sentinel = ["sentinel"]
+    # the wrapper creates the attribute at its first auto selection, so it may not exist yet
     monkeypatch.setattr(
-        flashinfer.mm_fp4, "dropped_experimental_backends", sentinel, raising=False
+        flashinfer.mm_fp4, "suitable_auto_backends", sentinel, raising=False
     )
     bi_mm(a, b, sfa, sfb, alpha_of(0.5), True)
-    assert flashinfer.mm_fp4.dropped_experimental_backends is sentinel
+    assert flashinfer.mm_fp4.suitable_auto_backends is sentinel
 
 
 @needs_device

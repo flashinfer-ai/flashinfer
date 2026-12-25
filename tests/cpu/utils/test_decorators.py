@@ -477,7 +477,9 @@ def test_auto_backends_child_task_and_copied_context():
 
     async def _child(kernel):
         await parent_done.wait()
+        observed["child_before"] = kernel.get_suitable_auto_backends()
         observed["child_call"] = kernel(-1, backend="auto")
+        observed["child_after"] = kernel.get_suitable_auto_backends()
         observed["child_alias"] = kernel.suitable_auto_backends
 
     def _body(kernel, x, backend):
@@ -498,7 +500,9 @@ def test_auto_backends_child_task_and_copied_context():
     asyncio.run(_run())
     assert observed == {
         "parent_call": ["a"],
+        "child_before": [],
         "child_call": ["b"],
+        "child_after": [],
         "child_alias": ["b"],
     }
 
@@ -536,6 +540,9 @@ def test_auto_backends_child_task_and_copied_context():
             worker_out["worker"] = captured_ctx["ctx"].run(
                 ctx_kernel, -1, backend="auto"
             )
+            worker_out["worker_after"] = captured_ctx["ctx"].run(
+                ctx_kernel.get_suitable_auto_backends
+            )
         except BaseException as exc:
             worker_errors.append(exc)
 
@@ -545,7 +552,7 @@ def test_auto_backends_child_task_and_copied_context():
     worker_thread.join(timeout=5)
 
     assert not worker_errors
-    assert worker_out == {"parent": ["a"], "worker": ["b"]}
+    assert worker_out == {"parent": ["a"], "worker": ["b"], "worker_after": []}
     assert ctx_kernel.get_suitable_auto_backends() == []
     assert ctx_kernel.suitable_auto_backends == ["b"]
 

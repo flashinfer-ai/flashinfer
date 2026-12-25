@@ -386,15 +386,16 @@ def test_trace_apply_does_not_replace_the_class():
 @needs_device
 def test_public_api_skips_backend_selection(monkeypatch):
     """batch_invariant=True uses the cuDNN plan directly, so the @backend_requirement wrapper must not run the auto selection
-    for it (host cost only): a selecting call rewrites `bmm_fp8.dropped_experimental_backends`, a bypassed one leaves it."""
+    for it (host cost only): a selecting call rewrites `bmm_fp8.suitable_auto_backends`, a bypassed one leaves it."""
     A, B = adv_fp8(2, 16, 4096, seed=131), weights(2, 4096, 4096, 132)
     sa, sb = scales()
     sentinel = ["sentinel"]
+    # the wrapper creates the attribute at its first auto selection, so it may not exist yet
     monkeypatch.setattr(
-        flashinfer.bmm_fp8, "dropped_experimental_backends", sentinel, raising=False
+        flashinfer.bmm_fp8, "suitable_auto_backends", sentinel, raising=False
     )
     bi_bmm(A, B, sa, sb)
-    assert flashinfer.bmm_fp8.dropped_experimental_backends is sentinel
+    assert flashinfer.bmm_fp8.suitable_auto_backends is sentinel
 
 
 @needs_device
