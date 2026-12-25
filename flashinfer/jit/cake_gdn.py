@@ -114,13 +114,30 @@ def _nvcc_identity() -> tuple[Path, str]:
 
 
 @functools.cache
-def nvcc_available() -> bool:
-    # The loader needs the compiler identity even for cached cubins.
+def nvcc_available(arch: CakeGDNArch, compiler: str | None = None) -> bool:
+    # The toolkit can differ from torch.version.cuda. Validate the exact
+    # accelerated target without compiling a kernel or touching the GPU.
     try:
-        _nvcc_identity()
+        if compiler is None:
+            nvcc, _ = _nvcc_identity()
+            compiler = str(nvcc)
+        result = subprocess.run(
+            [
+                compiler,
+                "--dryrun",
+                f"--gpu-architecture={arch}",
+                "-x",
+                "cu",
+                "-c",
+                os.devnull,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
     except (OSError, RuntimeError):
         return False
-    return True
+    return result.returncode == 0
 
 
 def _compile_cache_digest(

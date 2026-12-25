@@ -1618,6 +1618,20 @@ def _cudnn_gdn_frontend_available() -> bool:
         return False
 
 
+def _cake_gdn_cp_available(
+    arch: "_cake_gdn.CakeGDNArch", checkpoint_every_n_tokens: int
+) -> bool:
+    if _chunk_gated_delta_rule_gdn_cp_sm100 is None:
+        return False
+    from .jit.cake_gdn_cp_backend import has_cached_gdn_cp_route
+
+    if not os.environ.get("FLASHINFER_DISABLE_JIT") and _cake_gdn is not None:
+        compiler = os.environ.get("FLASHINFER_NVCC")
+        if _cake_gdn.nvcc_available(arch, compiler=compiler):
+            return True
+    return has_cached_gdn_cp_route(arch, checkpoint_every_n_tokens)
+
+
 @flashinfer_api
 def gdn_prefill_supported_backends(
     device: Optional[Union[torch.device, int, str]] = None,
@@ -1668,7 +1682,9 @@ def gdn_prefill_supported_backends(
         When ``True`` (default), filter out routes whose optional runtime
         module, CuTe-DSL architecture target, compiler, or compiled backend is
         unavailable in the current environment. Set ``False`` to inspect the
-        pure architectural/contract matrix.
+        pure architectural/contract matrix. Cake checks the installed compiler
+        against the target architecture. CP can also reuse loaded or AOT
+        kernels for its required stages. Specific shapes may need other variants.
 
     Returns
     -------
@@ -1774,12 +1790,13 @@ def gdn_prefill_supported_backends(
             )
 
     if capability in _CAKE_GDN_CP_CAPABILITIES:
+        arch = cast("_cake_gdn.CakeGDNArch", f"sm_{capability[0]}{capability[1]}a")
         if allow_non_cp and (
             not check_runtime_availability
             or (
                 _CAKE_GDN_AVAILABLE
                 and _cake_gdn is not None
-                and _cake_gdn.nvcc_available()
+                and _cake_gdn.nvcc_available(arch, compiler=None)
             )
         ):
             routes.append(
@@ -1795,7 +1812,7 @@ def gdn_prefill_supported_backends(
             and parsed_cuda >= (12, 8)
             and (
                 not check_runtime_availability
-                or _chunk_gated_delta_rule_gdn_cp_sm100 is not None
+                or _cake_gdn_cp_available(arch, checkpoint_every_n_tokens)
             )
         ):
             routes.append(

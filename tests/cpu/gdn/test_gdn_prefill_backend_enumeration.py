@@ -164,21 +164,83 @@ def test_cake_nvcc_probe_failure_is_cached(monkeypatch, error) -> None:
     monkeypatch.setattr(cake_gdn, "_nvcc_identity", missing_nvcc)
     cake_gdn.nvcc_available.cache_clear()
     try:
-        assert not cake_gdn.nvcc_available()
-        assert not cake_gdn.nvcc_available()
+        assert not cake_gdn.nvcc_available("sm_100a")
+        assert not cake_gdn.nvcc_available("sm_100a")
         assert calls == 1
     finally:
         cake_gdn.nvcc_available.cache_clear()
 
 
 @pytest.mark.cpu_only
+def test_cake_nvcc_probe_is_target_specific(monkeypatch) -> None:
+    from flashinfer.jit import cake_gdn
+
+    def dry_run(args, **kwargs):
+        assert "--dryrun" in args
+        return SimpleNamespace(
+            returncode=0 if "--gpu-architecture=sm_100a" in args else 1
+        )
+
+    monkeypatch.setattr(cake_gdn, "_nvcc_identity", lambda: ("nvcc", "12.8"))
+    monkeypatch.setattr(cake_gdn.subprocess, "run", dry_run)
+    cake_gdn.nvcc_available.cache_clear()
+    try:
+        assert cake_gdn.nvcc_available("sm_100a")
+        assert not cake_gdn.nvcc_available("sm_103a")
+        assert not cake_gdn.nvcc_available("sm_107a")
+    finally:
+        cake_gdn.nvcc_available.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_cake_cp_cached_stages(monkeypatch) -> None:
+    from flashinfer.jit import cake_gdn_cp_backend as cp
+
+    arch = "sm_103a"
+    kernels = cp.KERNELS[arch]
+    loaded = {
+        (kernels[name], arch)
+        for name in (
+            "t_precompute",
+            "mn_precompute",
+            "state_fixup_simt_row4",
+            "cp_prefill_bf16",
+        )
+    }
+    monkeypatch.setattr(cp, "_loaded_programs", loaded)
+    monkeypatch.setattr(cp.jit_env, "get_aot_artifacts", lambda name: ())
+    assert not cp.has_cached_gdn_cp_route(arch, 0)
+    loaded.add((kernels["cp_prefill_generic"], arch))
+    assert cp.has_cached_gdn_cp_route(arch, 0)
+    assert not cp.has_cached_gdn_cp_route("sm_100a", 0)
+    assert not cp.has_cached_gdn_cp_route(arch, 64)
+    gather = kernels["state_gather_fp32_int64"]
+    monkeypatch.setattr(
+        cp.jit_env,
+        "get_aot_artifacts",
+        lambda name: (object(),) if name == f"cake_gdn_cp_{gather}_{arch}" else (),
+    )
+    assert cp.has_cached_gdn_cp_route(arch, 64)
+    loaded.remove((kernels["cp_prefill_generic"], arch))
+    loaded.add((kernels["cp_prefill"], arch))
+    assert not cp.has_cached_gdn_cp_route(arch, 64)
+    assert cp.has_cached_gdn_cp_route(arch, 128)
+
+
+@pytest.mark.cpu_only
 def test_runtime_unavailable_branches_for_cake_cudnn_and_cute_dsl(monkeypatch) -> None:
+    from flashinfer.jit import cake_gdn_cp_backend as cp
+
     monkeypatch.setattr(gdn_prefill, "_HAS_GDN_DSL", True)
     monkeypatch.setattr(gdn_prefill, "is_cute_dsl_arch_supported", lambda *a, **k: True)
     monkeypatch.setattr(gdn_prefill, "chunk_gated_delta_rule_sm100", object())
     monkeypatch.setattr(gdn_prefill, "cp_delta_rule_dsl_sm100", object())
     monkeypatch.setattr(gdn_prefill, "_CAKE_GDN_AVAILABLE", True)
-    cake = SimpleNamespace(nvcc_available=lambda: True)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    monkeypatch.setattr(
+        cp, "has_cached_gdn_cp_route", lambda arch, checkpointing: False
+    )
+    cake = SimpleNamespace(nvcc_available=lambda arch, compiler: True)
     monkeypatch.setattr(gdn_prefill, "_cake_gdn", cake)
     monkeypatch.setattr(gdn_prefill, "_chunk_gated_delta_rule_gdn_cp_sm100", object())
     monkeypatch.setattr(gdn_prefill, "_cudnn_gdn_frontend_available", lambda: True)
@@ -197,12 +259,28 @@ def test_runtime_unavailable_branches_for_cake_cudnn_and_cute_dsl(monkeypatch) -
         "cudnn",
     )
 
-    cake.nvcc_available = lambda: False
+    cake.nvcc_available = lambda arch, compiler: pytest.fail(
+        "unexpected compiler probe"
+    )
+    assert (
+        gdn_prefill_supported_backends(
+            device_capability=(10, 0),
+            cuda_version=(13, 0),
+            check_runtime_availability=False,
+        )
+        == all_ready
+    )
+    cake.nvcc_available = lambda arch, compiler: False
     no_nvcc = gdn_prefill_supported_backends(
         device_capability=(10, 0), cuda_version=(13, 0)
     )
-    assert no_nvcc == tuple(r for r in all_ready if r.name != "cake_gdn_non_cp")
-    cake.nvcc_available = lambda: True
+    assert no_nvcc == tuple(r for r in all_ready if r.backend != "cake_gdn")
+    monkeypatch.setattr(cp, "has_cached_gdn_cp_route", lambda arch, checkpointing: True)
+    warm = gdn_prefill_supported_backends(
+        device_capability=(10, 0), cuda_version=(13, 0)
+    )
+    assert warm == tuple(r for r in all_ready if r.name != "cake_gdn_non_cp")
+    cake.nvcc_available = lambda arch, compiler: True
 
     monkeypatch.setattr(gdn_prefill, "_CAKE_GDN_AVAILABLE", False)
     no_cake = gdn_prefill_supported_backends(
