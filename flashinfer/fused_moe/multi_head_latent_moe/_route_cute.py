@@ -110,7 +110,9 @@ class _RouterCute:
     """Portable mma.sync router. ``unit_d``: d width of a weight unit (64 or 32); ``stages``: weight ring depth; ``x_bufs``: x chunk
     buffers (1 is enough since the x fragments of a chunk are loaded once, at its first term); ``passes``: the keys go through
     shared memory in this many expert slices (top-k lists carried across slices) so the key tile fits in the operand buffers;
-    ``min_blocks``: occupancy hint (2 caps registers at 128 for two CTAs per SM); ``row_unroll``: rows per warp in flight."""
+    ``min_blocks``: occupancy hint (2 caps registers at 128 for two CTAs per SM); ``row_unroll``: rows per warp in flight;
+    ``topk_batch``: rows processed together during top-k selection; ``reuse_frg``: reuse a single k16 MMA fragment slot per
+    operand and defer the next chunk's x copy until the last sub-step (requires ``stages == 2``)."""
 
     def __init__(
         self,
@@ -126,6 +128,8 @@ class _RouterCute:
         passes=1,
         min_blocks=1,
         agg_rank=True,
+        topk_batch=8,
+        reuse_frg=False,
     ):
         self.row_unroll, self.agg_rank = row_unroll, agg_rank
         self.D, self.E, self.K = dim, experts, top_k
@@ -152,6 +156,9 @@ class _RouterCute:
             self.EPH + 8
         )  # key row stride (int32): conflict-free fragment stores
         assert row_unroll == BLOCK_T // (THREADS // 32)
+        assert row_unroll % topk_batch == 0
+        self.topk_batch = topk_batch
+        self.reuse_frg = reuse_frg and stages == 2
 
     @staticmethod
     def _smem_layout(rows, width, stages):
@@ -354,54 +361,102 @@ class _RouterCute:
                     cute.arch.cp_async_wait_group(S - 2)
                     cute.arch.sync_threads()
                     nu = u + S - 1
+                    defer_x = cutlass.const_expr(
+                        self.reuse_frg and term == 2 and sub == SUBS - 1
+                    )
                     if nu < n_units:
-                        self.load_unit(
-                            nu,
-                            mW,
-                            h,
-                            heads,
-                            t0,
-                            tokens,
-                            tiled_g2s,
-                            tiled_g2s_w,
-                            thr_g2s_w,
-                            tXgX,
-                            tXsX,
-                            tXcX,
-                            tWsW,
-                            tWcW,
-                        )
-                    cute.arch.cp_async_commit_group()
+                        if cutlass.const_expr(defer_x):
+                            self._load_w_only(
+                                nu,
+                                mW,
+                                h,
+                                heads,
+                                tiled_g2s_w,
+                                thr_g2s_w,
+                                tWsW,
+                                tWcW,
+                            )
+                        else:
+                            self.load_unit(
+                                nu,
+                                mW,
+                                h,
+                                heads,
+                                t0,
+                                tokens,
+                                tiled_g2s,
+                                tiled_g2s_w,
+                                thr_g2s_w,
+                                tXgX,
+                                tXsX,
+                                tXcX,
+                                tWsW,
+                                tWcW,
+                            )
+                    if cutlass.const_expr(not defer_x):
+                        cute.arch.cp_async_commit_group()
                     st = u % S
                     for kb in cutlass.range_constexpr(KB):
                         ka = sub * KB + kb
-                        if cutlass.const_expr(
-                            term == 0
-                        ):  # x fragments of the chunk serve its three terms
+                        if cutlass.const_expr(self.reuse_frg):
                             cute.copy(
                                 s2r_a,
                                 tAsX[None, None, ka, c % self.x_bufs],
-                                tArX[None, None, ka],
+                                tArX[None, None, 0],
                             )
-                        cute.copy(s2r_b, tBsW[None, None, kb, st], tBrW[None, None, kb])
-                        cute.gemm(
-                            tiled_mma,
-                            acc,
-                            tCrX[None, None, ka],
-                            tCrW[None, None, kb],
-                            acc,
-                        )
+                            cute.copy(
+                                s2r_b, tBsW[None, None, kb, st], tBrW[None, None, 0]
+                            )
+                            cute.gemm(
+                                tiled_mma,
+                                acc,
+                                tCrX[None, None, 0],
+                                tCrW[None, None, 0],
+                                acc,
+                            )
+                        else:
+                            if cutlass.const_expr(
+                                term == 0
+                            ):  # x fragments of the chunk serve its three terms
+                                cute.copy(
+                                    s2r_a,
+                                    tAsX[None, None, ka, c % self.x_bufs],
+                                    tArX[None, None, ka],
+                                )
+                            cute.copy(
+                                s2r_b, tBsW[None, None, kb, st], tBrW[None, None, kb]
+                            )
+                            cute.gemm(
+                                tiled_mma,
+                                acc,
+                                tCrX[None, None, ka],
+                                tCrW[None, None, kb],
+                                acc,
+                            )
+                    if cutlass.const_expr(defer_x):
+                        if nu < n_units:
+                            cute.arch.sync_threads()
+                            nc = c + 1
+                            for m in cutlass.range_constexpr(cute.size(tXsX, mode=[1])):
+                                if t0 + tXcX[0, m, 0][0] < tokens:
+                                    cute.copy(
+                                        tiled_g2s,
+                                        tXgX[None, m, None, nc],
+                                        tXsX[None, m, None, nc % self.x_bufs],
+                                    )
+                        cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
         tCcC = thr_mma.partition_C(cute.make_identity_tensor((BLOCK_T, EP)))
         for i in cutlass.range_constexpr(cute.size(acc)):
             acc[i] = _div_full(1.0, 1.0 + _ex2(acc[i] * -1.4426950408889634))
 
-        # ---- top-k: one warp per 8 rows (all in flight); per pass the keys of an expert slice go through shared memory ----
+        # ---- top-k: one warp per 8 rows in sub-batches of topk_batch; keys of an expert slice go through shared memory ----
         NJ = self.EPH // 32
         RI = self.row_unroll
+        TB = self.topk_batch
         r0 = warp_idx * RI
-        keys = cute.make_rmem_tensor((RI, NJ + 1), cutlass.Int32)
+        keys = cute.make_rmem_tensor((TB, NJ), cutlass.Int32)
         my_rank = cute.make_rmem_tensor((RI,), cutlass.Int32)
         my_key = [cutlass.Int32(0)] * RI
         my_e = [cutlass.Int32(0)] * RI
@@ -418,48 +473,53 @@ class _RouterCute:
                         key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
                     sK[r, col - lo] = key
             cute.arch.sync_threads()
-            car_k = [cutlass.Int32(0)] * RI
-            car_e = [cutlass.Int32(0)] * RI
-            for i in cutlass.range_constexpr(RI):
-                for j in cutlass.range_constexpr(NJ):
-                    keys[i, j] = sK[r0 + i, lane + 32 * j]
-                if cutlass.const_expr(
-                    p > 0
-                ):  # the picks so far (lane k: pick k) compete with the new slice
-                    car_k[i] = cutlass.select_(
-                        lane < K, my_key[i], cutlass.Int32(_I32_MIN)
-                    )
-                    car_e[i] = cutlass.select_(
-                        lane < K, my_e[i], cutlass.Int32(1 << 30)
-                    )
-            for k in cutlass.range_constexpr(K):
-                for i in cutlass.range_constexpr(RI):
-                    lm = keys[i, 0]
-                    for j in cutlass.range_constexpr(1, NJ):
-                        lm = cutlass.max(lm, keys[i, j])
-                    if cutlass.const_expr(p > 0):
-                        lm = cutlass.max(lm, car_k[i])
-                    m = cute.arch.warp_redux_sync(lm, "max")
-                    cand = cutlass.Int32(1 << 30)
-                    for j in cutlass.range_constexpr(NJ - 1, -1, -1):
-                        cand = cutlass.select_(
-                            keys[i, j] == m, lo + lane + 32 * j, cand
-                        )
+            for bi in cutlass.range_constexpr(0, RI, TB):
+                car_k = [cutlass.Int32(0)] * TB
+                car_e = [cutlass.Int32(0)] * TB
+                for ib in cutlass.range_constexpr(TB):
+                    i = bi + ib
+                    for j in cutlass.range_constexpr(NJ):
+                        keys[ib, j] = sK[r0 + i, lane + 32 * j]
                     if cutlass.const_expr(
                         p > 0
-                    ):  # carried experts precede this slice's
-                        cand = cutlass.select_(car_k[i] == m, car_e[i], cand)
-                    e = cute.arch.warp_redux_sync(cand, "min")
-                    for j in cutlass.range_constexpr(NJ):
-                        keys[i, j] = cutlass.select_(
-                            lo + lane + 32 * j == e, cutlass.Int32(_I32_MIN), keys[i, j]
+                    ):  # the picks so far (lane k: pick k) compete with the new slice
+                        car_k[ib] = cutlass.select_(
+                            lane < K, my_key[i], cutlass.Int32(_I32_MIN)
                         )
-                    if cutlass.const_expr(p > 0):
-                        car_k[i] = cutlass.select_(
-                            car_e[i] == e, cutlass.Int32(_I32_MIN), car_k[i]
+                        car_e[ib] = cutlass.select_(
+                            lane < K, my_e[i], cutlass.Int32(1 << 30)
                         )
-                    my_key[i] = cutlass.select_(lane == k, m, my_key[i])
-                    my_e[i] = cutlass.select_(lane == k, e, my_e[i])
+                for k in cutlass.range_constexpr(K):
+                    for ib in cutlass.range_constexpr(TB):
+                        i = bi + ib
+                        lm = keys[ib, 0]
+                        for j in cutlass.range_constexpr(1, NJ):
+                            lm = cutlass.max(lm, keys[ib, j])
+                        if cutlass.const_expr(p > 0):
+                            lm = cutlass.max(lm, car_k[ib])
+                        m = cute.arch.warp_redux_sync(lm, "max")
+                        cand = cutlass.Int32(1 << 30)
+                        for j in cutlass.range_constexpr(NJ - 1, -1, -1):
+                            cand = cutlass.select_(
+                                keys[ib, j] == m, lo + lane + 32 * j, cand
+                            )
+                        if cutlass.const_expr(
+                            p > 0
+                        ):  # carried experts precede this slice's
+                            cand = cutlass.select_(car_k[ib] == m, car_e[ib], cand)
+                        e = cute.arch.warp_redux_sync(cand, "min")
+                        for j in cutlass.range_constexpr(NJ):
+                            keys[ib, j] = cutlass.select_(
+                                lo + lane + 32 * j == e,
+                                cutlass.Int32(_I32_MIN),
+                                keys[ib, j],
+                            )
+                        if cutlass.const_expr(p > 0):
+                            car_k[ib] = cutlass.select_(
+                                car_e[ib] == e, cutlass.Int32(_I32_MIN), car_k[ib]
+                            )
+                        my_key[i] = cutlass.select_(lane == k, m, my_key[i])
+                        my_e[i] = cutlass.select_(lane == k, e, my_e[i])
         # Reuse the key tile to gather the original sigmoid scores of the
         # selected experts. Bias affects selection only.
         my_score = cute.make_rmem_tensor((RI,), f32)
@@ -586,6 +646,48 @@ class _RouterCute:
                         tWsW[None, m, None, u % self.stages],
                     )
 
+    @cute.jit
+    def _load_w_only(
+        self,
+        u,
+        mW: cute.Tensor,
+        h,
+        heads,
+        tiled_g2s_w,
+        thr_g2s_w,
+        tWsW,
+        tWcW,
+    ):
+        """cp.async of weight unit ``u`` without touching ``sX``."""
+        SUBS = self.subs
+        c = u // (3 * SUBS)
+        rem = u - 3 * SUBS * c
+        term = rem // SUBS
+        sub = rem - term * SUBS
+        wt = cute.make_tensor(
+            mW.iterator
+            + cute.assume(
+                cutlass.Int64((term * heads + h) * self.E) * self.D, divby=CHUNK_D
+            ),
+            cute.make_layout((self.E, self.D), stride=(self.D, 1)),
+        )
+        gW = cute.local_tile(wt, (self.EP, self.unit_d), (0, c * SUBS + sub))
+        tWgW = thr_g2s_w.partition_S(gW)
+        for m in cutlass.range_constexpr(cute.size(tWsW, mode=[1])):
+            if cutlass.const_expr(self.EP == self.E):
+                cute.copy(
+                    tiled_g2s_w,
+                    tWgW[None, m, None],
+                    tWsW[None, m, None, u % self.stages],
+                )
+            else:
+                if tWcW[0, m, 0][0] < self.E:
+                    cute.copy(
+                        tiled_g2s_w,
+                        tWgW[None, m, None],
+                        tWsW[None, m, None, u % self.stages],
+                    )
+
 
 def _fake_rows(dtype, cols, align=16):
     return cute.runtime.make_fake_tensor(
@@ -608,7 +710,7 @@ _KNOBS: dict[str, object] = {}
 # H100 (64-wide units) 0.584 / 0.595 ms vs 0.643 / 0.658 ms with 32-wide units.
 _PORTABLE_CFG = {
     9: dict(unit_d=64, passes=2, min_blocks=2),
-    12: dict(unit_d=32, passes=2, min_blocks=2),
+    12: dict(unit_d=32, passes=2, min_blocks=2, topk_batch=4, reuse_frg=True),
 }
 
 
@@ -702,6 +804,18 @@ def _route_launch(
         float(norm_eps),
     )
     major, sms = _device_info(device)
+    if major == 9 and not _KNOBS.get("portable") and top_k <= 16:
+        from ._route_cute_sm90 import compiled_sm90, select_router_sm90_tactic
+        from ._sm90 import _max_ctas
+
+        bm, cm = select_router_sm90_tactic(tokens, heads, sms)
+        num_t_tiles = (tokens + bm - 1) // bm
+        total_groups = heads * ((num_t_tiles + cm - 1) // cm)
+        num_ctas = min(total_groups * cm, _max_ctas(cm, device))
+        compiled_sm90(dim, experts, top_k, bool(normalize), rank, bm, cm)(
+            *args, num_ctas
+        )
+        return idx.view(-1, top_k), probs.view(-1, top_k)
     if major == 10 and not _KNOBS.get("portable"):
         from ._route_cute_sm100 import compiled_sm100
 
@@ -737,11 +851,19 @@ def route(x, router3, expert_bias, top_k, route_scale, norm_eps=1e-12, normalize
 
 
 def route_plan(
-    x, router3, expert_bias, top_k, route_scale, bm, norm_eps=1e-12, units=False
+    x,
+    router3,
+    expert_bias,
+    top_k,
+    route_scale,
+    bm,
+    norm_eps=1e-12,
+    units=False,
+    work_cnt=False,
 ):
     """:func:`route` with the slot ranks taken by the router (atomics on the per-(head, expert) counts), then the CuTe DSL plan
     from those counts and ranks, all in one :class:`._plan_cute.Workspace` allocation. Returns idx, probs, pos, blk_e, m_max,
-    nvb, src (and the SM100 pair units ``(units, n_units)`` when ``units``)."""
+    nvb, src, plus optional ``(units, n_units)`` when ``units`` and pre-zeroed ``work_cnt`` when ``work_cnt``."""
     from . import _plan_cute
 
     tokens, heads, _ = x.shape
@@ -750,7 +872,9 @@ def route_plan(
     if groups > 65536:
         raise ValueError("the plan supports up to 65536 (head, expert) groups")
     m_max = _plan_cute.max_sorted_rows(n, groups, bm)  # refuse before any launch
-    ws = _plan_cute.Workspace(n, groups, bm, m_max, x.device, units)
+    ws = _plan_cute.Workspace(
+        n, groups, bm, m_max, x.device, units=units, work_cnt=work_cnt
+    )
     idx, probs = _route_launch(
         x,
         router3,
@@ -766,4 +890,8 @@ def route_plan(
     )
     _plan_cute.plan_into(ws, top_k, heads, experts, bm)
     out = (idx, probs, ws.pos, ws.blk_e, m_max, ws.nvb, ws.src)
-    return out + (ws.units,) if units else out
+    if units:
+        out = out + (ws.units,)
+    if work_cnt:
+        out = out + (ws.work_cnt,)
+    return out

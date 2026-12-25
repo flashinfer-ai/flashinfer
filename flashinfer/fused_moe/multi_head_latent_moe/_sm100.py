@@ -168,11 +168,16 @@ def _launch_2cta(
     ctas=None,
 ):
     fn = _compiled_2cta(k_dim, n_dim, swiglu, gather)
-    clusters = (
-        max(1, ctas // 2)
-        if ctas
-        else max(1, min(_sm_count(c.device.index or 0) // 2, blk_e.numel()))
-    )
+    if not swiglu and not gather:
+        clusters = (
+            max(1, max(ctas // 2, blk_e.numel())) if ctas else max(1, blk_e.numel())
+        )
+    else:
+        clusters = (
+            max(1, ctas // 2)
+            if ctas
+            else max(1, min(_sm_count(c.device.index or 0) // 2, blk_e.numel()))
+        )
     fn(
         a,
         b.permute(1, 2, 0),
@@ -325,11 +330,7 @@ def fused_sm100(
     if y.dtype != torch.bfloat16:
         raise ValueError("y must be bf16")
     fn = _compiled_fused(dim, inter, **opts)
-    clusters = (
-        max(1, ctas // 2)
-        if ctas
-        else max(1, min(_sm_count(y.device.index or 0) // 2, blk_e.numel()))
-    )
+    clusters = max(1, max(ctas // 2, blk_e.numel())) if ctas else max(1, blk_e.numel())
     fn(
         x_rows,
         w13t.permute(1, 2, 0),

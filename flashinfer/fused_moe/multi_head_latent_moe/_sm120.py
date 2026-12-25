@@ -54,6 +54,9 @@ _STAGE_ELEMS = _W1_ELEMS + _W2_ELEMS  # 12288 bf16 = 24 KB per chunk
 _HS = (
     CHUNK + 8
 )  # padded h row stride (elements): ldmatrix phases hit 8 distinct 16-byte bank groups
+_STAGE_MASK = STAGES_128 - 1
+_STAGE_SHIFT = 2
+assert (1 << _STAGE_SHIFT) == STAGES_128
 
 
 @dsl_user_op
@@ -444,7 +447,8 @@ class _FusedMlpSm120:
 class _FusedMlpSm120Bm128:
     """128-row blocks: 8 warps, each owns 16 rows x all 256 output columns; h stays in registers (the FC1 accumulators of a
     16 x 16 h tile are exactly the mma A fragment of FC2), so there is no h exchange and no named barrier. The weight stream
-    is issued by thread 0 from inside the consumer loop (no producer warp: 8 warps get 255 registers each), 4-stage ring."""
+    is issued by thread 0 from inside the consumer loop (no producer warp: 8 warps get 255 registers each), 4-stage ring,
+    with dynamic atomic tile scheduling across persistent CTAs."""
 
     def __init__(self, inter: int):
         if inter % CHUNK:
@@ -461,6 +465,7 @@ class _FusedMlpSm120Bm128:
         mNvb: cute.Tensor,
         mW: cute.Tensor,
         mY: cute.Tensor,
+        mWorkCnt: cute.Tensor,
         half_alpha: cutlass.Float32,
         limit: cutlass.Float32,
         num_ctas: cutlass.Int32,
@@ -474,9 +479,10 @@ class _FusedMlpSm120Bm128:
             bars: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int64, 2 * STAGES_128], 8
             ]
+            tile_handoff: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
 
         self.shared_storage = SharedStorage
-        self.kernel(mX, mSrc, mBlk, mNvb, mW, mY, half_alpha, limit).launch(
+        self.kernel(mX, mSrc, mBlk, mNvb, mW, mY, mWorkCnt, half_alpha, limit).launch(
             grid=(num_ctas, 1, 1),
             block=(32 * NUM_CONSUMER_WARPS, 1, 1),
             smem=SharedStorage.size_in_bytes(),  # type: ignore[attr-defined]
@@ -493,32 +499,31 @@ class _FusedMlpSm120Bm128:
         mNvb: cute.Tensor,
         mW: cute.Tensor,
         mY: cute.Tensor,
+        mWorkCnt: cute.Tensor,
         half_alpha: cutlass.Float32,
         limit: cutlass.Float32,
     ):
-        D, C, BM, ST = HEAD_DIM, self.chunks, BLOCK_M_128, STAGES_128
+        D, BM = HEAD_DIM, BLOCK_M_128
         bf16, f32 = cutlass.BFloat16, cutlass.Float32
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
-        gdim, _, _ = cute.arch.grid_dim()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
 
         storage = cutlass.utils.SmemAllocator().allocate(self.shared_storage)
         full = storage.bars.data_ptr()
-        empty = full + ST
+        empty = full + STAGES_128
+        sTile = storage.tile_handoff.get_tensor(cute.make_layout(4))
         if tidx == 0:
-            for s in cutlass.range_constexpr(ST):
+            for s in cutlass.range_constexpr(STAGES_128):
                 cute.arch.mbarrier_init(full + s, 1)
                 cute.arch.mbarrier_init(empty + s, 32 * NUM_CONSUMER_WARPS)
             cute.arch.mbarrier_init_fence()
+            sTile[0] = cute.arch.atomic_add(
+                mWorkCnt.iterator, cutlass.Int32(1), sem="relaxed", scope="gpu"
+            )
         cute.arch.sync_threads()
-        nvb = mNvb[0]
-        feed = (
-            mBlk,
-            nvb,
-            bidx,
-            gdim,
+
+        ring = (
             _gmem_i64(mW.iterator),
             _smem_u32(storage.w.data_ptr()),
             _smem_u32(full),
@@ -529,13 +534,13 @@ class _FusedMlpSm120Bm128:
         sW1 = cute.make_tensor(
             storage.w.data_ptr(),
             cute.make_layout(
-                ((8, 4), (8, 32), ST), stride=((1, 64), (8, 256), _STAGE_ELEMS)
+                ((8, 4), (8, 32), STAGES_128), stride=((1, 64), (8, 256), _STAGE_ELEMS)
             ),
         )
         sW2 = cute.make_tensor(
             storage.w.data_ptr() + _W1_ELEMS,
             cute.make_layout(
-                ((8, 32), (8, 2), ST), stride=((1, 128), (8, 64), _STAGE_ELEMS)
+                ((8, 32), (8, 2), STAGES_128), stride=((1, 128), (8, 64), _STAGE_ELEMS)
             ),
         )
         # one warp per 16 rows; every warp covers all N columns (FC1: 4 n8 atoms = gate 0-7, gate 8-15, up 0-7, up 8-15)
@@ -575,146 +580,239 @@ class _FusedMlpSm120Bm128:
             thr_mma.partition_shape_C((BM, D)), f32
         )  # ((2,2), 1, 32)
 
-        xrow = 16 * warp_idx + lane // 4
-        xcol = cutlass.Int64((lane % 4) * (D // 4))
-        ops = (
-            tiled_mma,
-            copy_b,
-            tCrX,
-            tW1s,
-            tW1r,
-            tCrW1,
-            acc1,
-            hval,
-            tCrH,
-            tW2s,
-            tW2r,
-            tCrW2,
-        )
+        fc1_ops = (tiled_mma, copy_b, tCrX, tW1s, tW1r, tCrW1, acc1)
+        fc2_ops = (tiled_mma, copy_b, acc1, hval, tCrH, tW2s, tW2r, tCrW2, acc2)
+        xrow = 16 * warp_idx + (lane >> 2)
+        xcol = cutlass.Int64((lane & 3) * (D // 4))
+        coord = (tidx, warp_idx, lane, xrow, xcol)
 
-        # prologue: the first ST - 1 chunks of this CTA
-        if tidx == 0:
-            for g in cutlass.range_constexpr(ST - 1):
-                self.issue(cutlass.Int32(g), *feed)
+        if cutlass.const_expr(self.chunks >= STAGES_128):
+            self._run_pipelined(
+                mX,
+                mSrc,
+                mBlk,
+                mNvb[0],
+                mY,
+                mWorkCnt,
+                sTile,
+                xa,
+                tCrX,
+                acc2,
+                ring,
+                fc1_ops,
+                fc2_ops,
+                coord,
+                half_alpha,
+                limit,
+            )
+        else:
+            self._run_short(
+                mX,
+                mSrc,
+                mBlk,
+                mNvb[0],
+                mY,
+                mWorkCnt,
+                sTile,
+                xa,
+                tCrX,
+                acc2,
+                ring,
+                fc1_ops,
+                fc2_ops,
+                coord,
+                half_alpha,
+                limit,
+            )
+
+    @cute.jit
+    def _run_pipelined(
+        self,
+        mX,
+        mSrc,
+        mBlk,
+        nvb,
+        mY,
+        mWorkCnt,
+        sTile,
+        xa,
+        tCrX,
+        acc2,
+        ring,
+        fc1_ops,
+        fc2_ops,
+        coord,
+        half_alpha,
+        limit,
+    ):
+        num_chunks = self.chunks
+        tidx, warp_idx, lane, xrow, xcol = coord
+        full, empty = ring[3], ring[4]
+
+        tile = sTile[0]
+        if tile < nvb and tidx == 0:
+            expert_0 = mBlk[tile]
+            for g in cutlass.range_constexpr(STAGES_128 - 1):
+                self._issue_chunk(cutlass.Int32(g), expert_0, cutlass.Int32(g), ring)
 
         ntile = cutlass.Int32(0)
-        for tile in cutlass.range(bidx, nvb, gdim, unroll=1):
-            self.load_x(mX, mSrc, xa, tile, xrow, xcol)
-            for ks in cutlass.range_constexpr(D // 16):
-                for half in cutlass.range_constexpr(2):
-                    for j in cutlass.range_constexpr(4):
-                        tCrX[(j & 1) + 2 * half + 4 * (j >> 1), 0, ks] = xa[
-                            4 * ks + j, half
-                        ]
-            # a warp whose 16 rows are all padding (the tail of an expert's last block) skips its MMAs but keeps the
-            # barrier protocol; its y rows stay unwritten (padding rows are unspecified)
-            active = cute.arch.vote_any_sync(
-                mSrc[tile * BM + 16 * warp_idx + lane % 16] >= 0
+        while tile < nvb:
+            active = self._prepare_tile(
+                mX, mSrc, xa, tCrX, acc2, tile, xrow, xcol, warp_idx, lane
             )
-            acc2.fill(0.0)
-            for c in cutlass.range(C, unroll=1):
-                self.chunk(
-                    ntile * C + c,
-                    c > 0,
-                    tidx,
-                    active,
-                    *ops,
-                    acc2,
-                    full,
-                    empty,
-                    feed,
-                    half_alpha,
-                    limit,
+            expert_cur = cutlass.Int32(0)
+            if tidx == 0:
+                expert_cur = mBlk[tile]
+
+            # mainloop: chunks 0 .. num_chunks - STAGES_128 - 1 of the current tile
+            for c in cutlass.range(num_chunks - STAGES_128, unroll=1):
+                it = ntile * num_chunks + c
+                stage = it & _STAGE_MASK
+                self._fc1(it, stage, c > 0, active, full, empty, fc1_ops)
+                if tidx == 0:
+                    self._issue_chunk(
+                        it + STAGES_128 - 1, expert_cur, c + (STAGES_128 - 1), ring
+                    )
+                self._swiglu_fc2(stage, active, half_alpha, limit, fc2_ops)
+
+            # handoff: chunk num_chunks - STAGES_128 claims next_tile and writes sTile before
+            # the last chunk's mbarrier.arrive.expect_tx release-syncs sTile to all warps
+            c_handoff = cutlass.Int32(num_chunks - STAGES_128)
+            it_handoff = ntile * num_chunks + c_handoff
+            stage_handoff = it_handoff & _STAGE_MASK
+            self._fc1(
+                it_handoff,
+                stage_handoff,
+                c_handoff > 0,
+                active,
+                full,
+                empty,
+                fc1_ops,
+            )
+            next_tile = nvb
+            if tidx == 0:
+                next_tile = cute.arch.atomic_add(
+                    mWorkCnt.iterator, cutlass.Int32(1), sem="relaxed", scope="gpu"
                 )
+                sTile[(ntile + 1) & 1] = next_tile
+                self._issue_chunk(
+                    it_handoff + STAGES_128 - 1, expert_cur, num_chunks - 1, ring
+                )
+            self._swiglu_fc2(stage_handoff, active, half_alpha, limit, fc2_ops)
+
+            expert_next = cutlass.Int32(0)
+            if tidx == 0 and next_tile < nvb:
+                expert_next = mBlk[next_tile]
+
+            # tail: last STAGES_128 - 1 chunks prefetch the first STAGES_128 - 1 chunks of next_tile
+            for next_c in cutlass.range(STAGES_128 - 1, unroll=1):
+                c = num_chunks - (STAGES_128 - 1) + next_c
+                it = ntile * num_chunks + c
+                stage = it & _STAGE_MASK
+                self._fc1(it, stage, True, active, full, empty, fc1_ops)
+                if tidx == 0 and next_tile < nvb:
+                    self._issue_chunk(it + STAGES_128 - 1, expert_next, next_c, ring)
+                self._swiglu_fc2(stage, active, half_alpha, limit, fc2_ops)
+
             if active:
-                self.store_y(mY, acc2, tile, xrow, lane)
-            cute.arch.mbarrier_arrive(empty + (ntile * C + C - 1) % ST)
+                self._store_y(mY, acc2, tile, xrow, lane)
+            # sTile[(ntile + 1) & 1] is acquired by the last chunk's mbarrier_wait;
+            # read it before releasing the last stage so slot reuse on ntile + 2 is ordered
+            tile = sTile[(ntile + 1) & 1]
+            cute.arch.mbarrier_arrive(
+                empty + ((ntile * num_chunks + num_chunks - 1) & _STAGE_MASK)
+            )
             ntile += 1
 
     @cute.jit
-    def store_y(self, mY: cute.Tensor, acc2: cute.Tensor, tile, xrow, lane):
-        """This warp's 16 y rows with streaming (evict-first) stores: y is never re-read here, and keeping it out of L2 leaves
-        L2 to the expert weights the CTAs on the expert's other blocks re-read. Addresses are 64-bit (m_max * 256 may exceed
-        2**31): one 64-bit row base per thread, constant offsets inside the warp's 16 rows."""
-        D, BM = HEAD_DIM, BLOCK_M_128
-        # thread: rows 16 w + lane // 4 (+ 8), columns 8 n + 2 (lane % 4) (+ 1) of every n8 atom; bf16 = 2 bytes
-        y0 = (
-            _gmem_i64(mY.iterator)
-            + (cutlass.Int64(tile * BM + xrow) * D + 2 * (lane % 4)) * 2
-        )
-        for v1 in cutlass.range_constexpr(2):
-            for n in cutlass.range_constexpr(D // 8):
-                _st_cs_bf16x2(
-                    y0 + (8 * v1 * D + 8 * n) * 2,
-                    acc2[2 * v1, 0, n],
-                    acc2[2 * v1 + 1, 0, n],
-                )
-
-    @cute.jit
-    def issue(
+    def _run_short(
         self,
-        g,
-        mBlk: cute.Tensor,
+        mX,
+        mSrc,
+        mBlk,
         nvb,
-        bidx,
-        gdim,
-        w_base,
-        stage_base,
-        full_base,
-        full,
-        empty,
+        mY,
+        mWorkCnt,
+        sTile,
+        xa,
+        tCrX,
+        acc2,
+        ring,
+        fc1_ops,
+        fc2_ops,
+        coord,
+        half_alpha,
+        limit,
     ):
-        """Thread 0: bulk copy of this CTA's global chunk ``g`` (tile ``g // C`` of the CTA's tiles) once its stage is free."""
-        C, ST = self.chunks, STAGES_128
-        tile = bidx + (g // C) * gdim
-        if tile < nvb:
-            stage = g % ST
-            src = w_base + (cutlass.Int64(mBlk[tile]) * C + cutlass.Int64(g % C)) * (
-                _STAGE_ELEMS * 2
+        """Fallback path when num_chunks < STAGES_128 (I in {16, 32, 48}): prefetch depth num_chunks."""
+        num_chunks = self.chunks
+        tidx, warp_idx, lane, xrow, xcol = coord
+        full, empty = ring[3], ring[4]
+
+        tile = sTile[0]
+        if tile < nvb and tidx == 0:
+            expert_0 = mBlk[tile]
+            for g in cutlass.range_constexpr(num_chunks):
+                self._issue_chunk(cutlass.Int32(g), expert_0, cutlass.Int32(g), ring)
+
+        ntile = cutlass.Int32(0)
+        while tile < nvb:
+            active = self._prepare_tile(
+                mX, mSrc, xa, tCrX, acc2, tile, xrow, xcol, warp_idx, lane
             )
-            cute.arch.mbarrier_wait(empty + stage, ((g // ST) % 2) ^ 1)
-            cute.arch.mbarrier_arrive_and_expect_tx(full + stage, _STAGE_ELEMS * 2)
-            _bulk_g2s(
-                stage_base + stage * (_STAGE_ELEMS * 2),
-                src,
-                _STAGE_ELEMS * 2,
-                full_base + stage * 8,
+            next_tile = nvb
+            expert_next = cutlass.Int32(0)
+            for c in cutlass.range(num_chunks, unroll=1):
+                it = ntile * num_chunks + c
+                stage = it & _STAGE_MASK
+                self._fc1(it, stage, c > 0, active, full, empty, fc1_ops)
+                if tidx == 0:
+                    if c == 0:
+                        next_tile = cute.arch.atomic_add(
+                            mWorkCnt.iterator,
+                            cutlass.Int32(1),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                        sTile[(ntile + 1) & 1] = next_tile
+                        if next_tile < nvb:
+                            expert_next = mBlk[next_tile]
+                    if next_tile < nvb:
+                        self._issue_chunk(it + num_chunks, expert_next, c, ring)
+                self._swiglu_fc2(stage, active, half_alpha, limit, fc2_ops)
+            if active:
+                self._store_y(mY, acc2, tile, xrow, lane)
+            cute.arch.sync_threads()
+            tile = sTile[(ntile + 1) & 1]
+            cute.arch.mbarrier_arrive(
+                empty + ((ntile * num_chunks + num_chunks - 1) & _STAGE_MASK)
             )
+            ntile += 1
 
     @cute.jit
-    def chunk(
-        self,
-        it,
-        release_prev,
-        tidx,
-        active,
-        tiled_mma: cute.TiledMma,
-        copy_b: cute.TiledCopy,
-        tCrX: cute.Tensor,
-        tW1s: cute.Tensor,
-        tW1r: cute.Tensor,
-        tCrW1: cute.Tensor,
-        acc1: cute.Tensor,
-        hval: cute.Tensor,
-        tCrH: cute.Tensor,
-        tW2s: cute.Tensor,
-        tW2r: cute.Tensor,
-        tCrW2: cute.Tensor,
-        acc2: cute.Tensor,
-        full,
-        empty,
-        feed,
-        half_alpha: cutlass.Float32,
-        limit: cutlass.Float32,
-    ):
-        """One chunk: FC1 [16 x 256] x [256 x 32] -> SwiGLU in registers -> FC2 [16 x 16] x [16 x 256] per warp. The stage of
-        chunk ``it - 1`` is released after this chunk's full wait (in another basic block than its ldmatrix, see the BM=64
-        kernel); thread 0 then refills it with chunk ``it + ST - 1`` after FC1."""
-        ST = STAGES_128
-        stage = it % ST
-        cute.arch.mbarrier_wait(full + stage, (it // ST) % 2)
+    def _prepare_tile(self, mX, mSrc, xa, tCrX, acc2, tile, xrow, xcol, warp_idx, lane):
+        D, BM = HEAD_DIM, BLOCK_M_128
+        self._load_x(mX, mSrc, xa, tile, xrow, xcol)
+        for ks in cutlass.range_constexpr(D // 16):
+            for half in cutlass.range_constexpr(2):
+                for j in cutlass.range_constexpr(4):
+                    tCrX[(j & 1) + 2 * half + 4 * (j >> 1), 0, ks] = xa[
+                        4 * ks + j, half
+                    ]
+        # a warp whose 16 rows are all padding (the tail of an expert's last block) skips its MMAs but keeps the
+        # barrier protocol; its y rows stay unwritten (padding rows are unspecified)
+        active = cute.arch.vote_any_sync(
+            mSrc[tile * BM + 16 * warp_idx + (lane & 15)] >= 0
+        )
+        acc2.fill(0.0)
+        return active
+
+    @cute.jit
+    def _fc1(self, it, stage, release_prev, active, full, empty, fc1_ops):
+        tiled_mma, copy_b, tCrX, tW1s, tW1r, tCrW1, acc1 = fc1_ops
+        cute.arch.mbarrier_wait(full + stage, (it >> _STAGE_SHIFT) & 1)
         if release_prev:
-            cute.arch.mbarrier_arrive(empty + (it - 1) % ST)
+            cute.arch.mbarrier_arrive(empty + ((it - 1) & _STAGE_MASK))
         if active:
             acc1.fill(0.0)
             for k in cutlass.range_constexpr(HEAD_DIM // 16):
@@ -722,9 +820,10 @@ class _FusedMlpSm120Bm128:
                 cute.gemm(
                     tiled_mma, acc1, tCrX[None, None, k], tCrW1[None, None, k], acc1
                 )
-        # refill after FC1 (measured: as fast as or faster than at the top of the chunk or after FC2)
-        if tidx == 0:
-            self.issue(it + ST - 1, *feed)
+
+    @cute.jit
+    def _swiglu_fc2(self, stage, active, half_alpha, limit, fc2_ops):
+        tiled_mma, copy_b, acc1, hval, tCrH, tW2s, tW2r, tCrW2, acc2 = fc2_ops
         if active:
             # gate units 8a + .. in atom a, the matching up units in atom a + 2; the C fragment of atoms (0, 1) is the A
             # fragment of a 16 x 16 tile (k = 8 a + ..)
@@ -739,7 +838,25 @@ class _FusedMlpSm120Bm128:
             cute.gemm(tiled_mma, acc2, tCrH, tCrW2, acc2)
 
     @cute.jit
-    def load_x(
+    def _issue_chunk(self, g, expert, chunk_idx, ring):
+        """Thread 0: bulk copy of ``(expert, chunk_idx)`` into ring stage ``g & _STAGE_MASK`` once empty."""
+        w_base, stage_base, full_base, full, empty = ring
+        num_chunks = self.chunks
+        stage = g & _STAGE_MASK
+        src = w_base + (
+            cutlass.Int64(expert) * num_chunks + cutlass.Int64(chunk_idx)
+        ) * (_STAGE_ELEMS * 2)
+        cute.arch.mbarrier_wait(empty + stage, ((g >> _STAGE_SHIFT) & 1) ^ 1)
+        cute.arch.mbarrier_arrive_and_expect_tx(full + stage, _STAGE_ELEMS * 2)
+        _bulk_g2s(
+            stage_base + stage * (_STAGE_ELEMS * 2),
+            src,
+            _STAGE_ELEMS * 2,
+            full_base + stage * 8,
+        )
+
+    @cute.jit
+    def _load_x(
         self, mX: cute.Tensor, mSrc: cute.Tensor, xa: cute.Tensor, tile, xrow, xcol
     ):
         for half in cutlass.range_constexpr(2):
@@ -755,6 +872,25 @@ class _FusedMlpSm120Bm128:
                 cute.autovec_copy(gx, xa[None, half])
             else:
                 xa[None, half].fill(0.0)
+
+    @cute.jit
+    def _store_y(self, mY: cute.Tensor, acc2: cute.Tensor, tile, xrow, lane):
+        """This warp's 16 y rows with streaming (evict-first) stores: y is never re-read here, and keeping it out of L2 leaves
+        L2 to the expert weights the CTAs on the expert's other blocks re-read. Addresses are 64-bit (m_max * 256 may exceed
+        2**31): one 64-bit row base per thread, constant offsets inside the warp's 16 rows."""
+        D, BM = HEAD_DIM, BLOCK_M_128
+        # thread: rows 16 w + lane // 4 (+ 8), columns 8 n + 2 (lane % 4) (+ 1) of every n8 atom; bf16 = 2 bytes
+        y0 = (
+            _gmem_i64(mY.iterator)
+            + (cutlass.Int64(tile * BM + xrow) * D + 2 * (lane & 3)) * 2
+        )
+        for v1 in cutlass.range_constexpr(2):
+            for n in cutlass.range_constexpr(D // 8):
+                _st_cs_bf16x2(
+                    y0 + (8 * v1 * D + 8 * n) * 2,
+                    acc2[2 * v1, 0, n],
+                    acc2[2 * v1 + 1, 0, n],
+                )
 
 
 def _fake_vec(dtype, align, wide=False):
@@ -772,8 +908,7 @@ def _compiled(inter: int, device_index: int, block_m: int = BLOCK_M):
     x = cute.runtime.make_fake_tensor(
         cutlass.BFloat16, (cute.sym_int(), HEAD_DIM), (HEAD_DIM, 1), assumed_align=16
     )
-    return cute.compile(
-        _KERNELS[block_m](inter),
+    args = [
         x,
         _fake_vec(cutlass.Int32, 4),
         _fake_vec(cutlass.Int32, 4),
@@ -782,10 +917,20 @@ def _compiled(inter: int, device_index: int, block_m: int = BLOCK_M):
         _fake_vec(
             cutlass.BFloat16, 16, wide=True
         ),  # y [m_max * 256] flat: only its base pointer is used, offsets are 64-bit
-        cutlass.Float32(0.851),
-        cutlass.Float32(7.0),
-        cutlass.Int32(1),
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+    ]
+    if block_m == BLOCK_M_128:
+        args.append(_fake_vec(cutlass.Int32, 4))  # mWorkCnt
+    args.extend(
+        [
+            cutlass.Float32(0.851),
+            cutlass.Float32(7.0),
+            cutlass.Int32(1),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        ]
+    )
+    return cute.compile(
+        _KERNELS[block_m](inter),
+        *args,
         options=f"--enable-tvm-ffi --gpu-arch={arch}",
     )
 
@@ -838,8 +983,23 @@ def prepare_sm120_weights(
     return torch.cat((w1, w2), dim=-1).contiguous()
 
 
+def needs_work_cnt(dim: int, inter: int) -> bool:
+    """True when SM120 uses the BM=128 dynamic-queue kernel and can consume a pre-zeroed work counter."""
+    return dim == HEAD_DIM and inter % CHUNK == 0
+
+
 def run_experts_sm120(
-    x_rows, src, blk_e, nvb, w, m_max, alpha, limit, num_ctas=None, block_m=BLOCK_M
+    x_rows,
+    src,
+    blk_e,
+    nvb,
+    w,
+    m_max,
+    alpha,
+    limit,
+    num_ctas=None,
+    block_m=BLOCK_M,
+    work_cnt=None,
 ):
     """Fused expert MLP. ``x_rows`` [T*H, 256] bf16; ``src``/``blk_e``/``nvb``/``m_max`` from ``plan(..., bm=block_m)`` (128 or 64,
     default :data:`BLOCK_M`); ``w`` from :func:`prepare_sm120_weights`. Returns bf16 slot rows y [m_max, 256] (the fp32
@@ -875,15 +1035,34 @@ def run_experts_sm120(
     if num_ctas is None:
         num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
     fn = _compiled(chunks * CHUNK, device, block_m)
-    fn(
-        x_rows,
-        src,
-        blk_e,
-        nvb,
-        w.view(-1),
-        y.view(-1),
-        0.5 * float(alpha),
-        float(limit),
-        int(num_ctas),
-    )
+    if block_m == BLOCK_M_128:
+        if work_cnt is None:
+            from . import _plan_cute
+
+            work_cnt = torch.empty(1, dtype=torch.int32, device=x_rows.device)
+            _plan_cute._memset0(work_cnt)
+        fn(
+            x_rows,
+            src,
+            blk_e,
+            nvb,
+            w.view(-1),
+            y.view(-1),
+            work_cnt,
+            0.5 * float(alpha),
+            float(limit),
+            int(num_ctas),
+        )
+    else:
+        fn(
+            x_rows,
+            src,
+            blk_e,
+            nvb,
+            w.view(-1),
+            y.view(-1),
+            0.5 * float(alpha),
+            float(limit),
+            int(num_ctas),
+        )
     return y

@@ -480,12 +480,14 @@ def _memset0(t: torch.Tensor) -> None:
 
 class Workspace:
     """All per-call int32 / fp32 buffers of :func:`route_plan`-style launches in ONE allocation (one ``torch.empty`` and one
-    memset of ``counts`` instead of a dozen allocator calls). Segments, in order: counts [G] (zeroed), ranks [n], idx [n],
-    probs [n] (fp32 bits), offs [G], ends [G], nvb [1], blk_e [m_max / bm], pos [n], src [m_max], then (``units``) the SM100
-    pair units [m_max / bm] and their count [1]. Every segment starts 128-byte aligned."""
+    memset of ``counts`` [+ optional ``work_cnt``] instead of a dozen allocator calls). Segments, in order: counts [G]
+    (zeroed), optional work_cnt [1] (zeroed in the same pre-router memset), ranks [n], idx [n], probs [n] (fp32 bits),
+    offs [G], ends [G], nvb [1], blk_e [m_max / bm], pos [n], src [m_max], then (``units``) the SM100 pair units
+    [m_max / bm] and their count [1]. Every segment starts 128-byte aligned."""
 
     __slots__ = (
         "counts",
+        "work_cnt",
         "ranks",
         "idx",
         "probs",
@@ -499,21 +501,39 @@ class Workspace:
         "m_max",
     )
 
-    def __init__(self, n: int, groups: int, bm: int, m_max: int, device, units=False):
+    def __init__(
+        self,
+        n: int,
+        groups: int,
+        bm: int,
+        m_max: int,
+        device,
+        units=False,
+        work_cnt=False,
+    ):
         mb = m_max // bm
-        sizes = [groups, n, n, n, groups, groups, 1, mb, n, m_max]
+        sizes = [groups]
+        if work_cnt:
+            sizes.append(1)
+        sizes += [n, n, n, groups, groups, 1, mb, n, m_max]
         if units:
             sizes += [mb, 1]
         parts: list[int] = []
         for k in sizes:
             parts += (k, _seg(k) - k)
-        segs = torch.empty(sum(parts), dtype=torch.int32, device=device).split(parts)[
-            ::2
-        ]
-        if groups:
-            _memset0(segs[0])
+        buf = torch.empty(sum(parts), dtype=torch.int32, device=device)
+        segs = buf.split(parts)[::2]
+        zero_len = (_seg(groups) + 1) if work_cnt else groups
+        if zero_len:
+            _memset0(buf[:zero_len])
+        self.counts = segs[0]
+        off = 1
+        if work_cnt:
+            self.work_cnt = segs[1]
+            off = 2
+        else:
+            self.work_cnt = None
         (
-            self.counts,
             self.ranks,
             self.idx,
             probs,
@@ -523,9 +543,9 @@ class Workspace:
             self.blk_e,
             self.pos,
             self.src,
-        ) = segs[:10]
+        ) = segs[off : off + 9]
         self.probs = probs.view(torch.float32)
-        self.units = (segs[10], segs[11]) if units else None
+        self.units = (segs[off + 9], segs[off + 10]) if units else None
         self.m_max = m_max
 
 

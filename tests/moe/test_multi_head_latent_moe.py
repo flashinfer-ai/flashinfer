@@ -122,6 +122,9 @@ def _check(
         pytest.param((256, 128, 65, 6), 3, 129, (9, 10, 12), id="odd-experts"),
         pytest.param((128, 256, 8, 2), 1, 1, (9, 10), id="narrow-head"),
         pytest.param((512, 3072, 128, 8), 1, 65, (9, 10), id="large-head"),
+        pytest.param((256, 16, 32, 4), 2, 65, (12,), id="sm120-inter-16"),
+        pytest.param((256, 48, 32, 4), 2, 65, (12,), id="sm120-inter-48"),
+        pytest.param((256, 64, 32, 4), 2, 65, (12,), id="sm120-inter-64"),
         pytest.param((256, 80, 32, 4), 2, 65, (12,), id="sm120-intermediate"),
     ],
 )
@@ -235,3 +238,28 @@ def test_cuda_graph_replay():
         eager = run(static_x.clone(), static_b.clone())
         for a, b in zip(static_out, eager, strict=True):
             assert torch.equal(a, b), seed
+
+
+@pytest.mark.skipif(ARCH != 9, reason="SM90-only tactic threshold invariance")
+def test_sm90_tactic_thresholds_batch_invariant():
+    """Bitwise batch invariance across both SM90 tactic switches: MLP BM=64<->128 and router bm=64<->128."""
+    # MLP switch: tokens * top_k <= 48 * experts -> BM=64 vs BM=128 (E=32, K=6 => T=256 vs T=257)
+    problem, weights = _prepared(256, 256, 32, 2, 257, seed=21)
+    x, _, bias = problem[:3]
+    out_hi, idx_hi, probs_hi = _op(x, weights, bias, 6)
+    out_lo, idx_lo, probs_lo = _op(x[1:], weights, bias, 6)
+    assert torch.equal(out_lo, out_hi[1:])
+    assert torch.equal(idx_lo, idx_hi[1:])
+    assert torch.equal(probs_lo, probs_hi[1:])
+
+    # Router 1-wave switch: H * ceil(T / 64) <= sms -> bm=64,cm=1 vs bm=128,cm=2
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    heads = 3
+    t_switch = (sms // heads) * 64
+    problem_r, weights_r = _prepared(256, 128, 64, heads, t_switch + 1, seed=22)
+    xr, _, br = problem_r[:3]
+    out_r_hi, idx_r_hi, probs_r_hi = _op(xr, weights_r, br, 6)
+    out_r_lo, idx_r_lo, probs_r_lo = _op(xr[1:], weights_r, br, 6)
+    assert torch.equal(out_r_lo, out_r_hi[1:])
+    assert torch.equal(idx_r_lo, idx_r_hi[1:])
+    assert torch.equal(probs_r_lo, probs_r_hi[1:])
