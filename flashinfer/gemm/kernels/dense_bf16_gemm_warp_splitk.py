@@ -1261,7 +1261,6 @@ def _disk_kernel_name(
     out_dtype=_torch.bfloat16,
 ) -> str:
     """On-disk name covering every compile parameter; M and N are dynamic."""
-    # BF16 output keeps the suffix-free name that precompiled artifacts use.
     out_suffix = (
         ""
         if out_dtype == _torch.bfloat16
@@ -1308,7 +1307,6 @@ def _make_compile_fn(
             CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
             fake((sym(), k)),
             fake((sym(), k)),
-            # Without bias the launch passes a row of ``out`` in the bias slot.
             fake((sym(),), dtype if has_bias else out_dtype),
             fake((sym(), sym()), out_dtype),
             make_fake_stream(),
