@@ -132,6 +132,9 @@ def _check(
         pytest.param((512, 2048, 8, 4), 2, 65, (12,), id="sm120-short-boundary"),
         pytest.param((512, 2048, 8, 4), 2, 384, (12,), id="sm120-tile-boundary"),
         pytest.param((512, 2048, 8, 4), 1, 0, (12,), id="sm120-d512-empty"),
+        pytest.param((256, 16, 32, 4), 2, 65, (12,), id="sm120-inter-16"),
+        pytest.param((256, 48, 32, 4), 2, 65, (12,), id="sm120-inter-48"),
+        pytest.param((256, 64, 32, 4), 2, 65, (12,), id="sm120-inter-64"),
         pytest.param((256, 80, 32, 4), 2, 65, (12,), id="sm120-intermediate"),
     ],
 )
