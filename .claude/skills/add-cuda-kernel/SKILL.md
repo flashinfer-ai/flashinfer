@@ -581,8 +581,8 @@ def _heuristic_func(suitable_backends, q, k, v, backend):
 )
 def attention(q, k, v, backend="auto"):
     if backend == "auto":
-        # Use the first backend from suitable_auto_backends
-        backend = attention.suitable_auto_backends[0]
+        # Use the first backend from get_suitable_auto_backends()
+        backend = attention.get_suitable_auto_backends()[0]
     # ... rest of implementation
 ```
 
