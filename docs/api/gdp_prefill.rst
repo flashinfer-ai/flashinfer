@@ -104,7 +104,7 @@ The scan uses the unwritten part of the checkpoint buffer
 as temporary storage. A buffer starting at an address that is not
 128-byte aligned uses the regular split kernel.
 
-Decode and MTP verification (Cake, SM80 / SM90 / SM100 / SM103 / SM107)
+Decode and MTP verification (Cake, SM8x / SM90 / SM100 / SM103 / SM107)
 -----------------------------------------------------------------------
 
 Gated DeltaProduct decode and multi-token (MTP) verification:
@@ -117,7 +117,7 @@ integer arithmetic on SM90).
 An optional ``lower_bound`` clamps the per-token log decay from below,
 ``alpha_t = exp(max(-exp(A_log) * softplus(a_t + dt_bias), lower_bound))``.
 One fused kernel per call; the docstring states the input contracts.
-SM80 runs one FlashInfer kernel for an FP32 pool and ``T <= 16``.
+SM8x runs one FlashInfer kernel for an FP32 pool and ``T <= 16``.
 
 .. currentmodule:: flashinfer.cake_gdp
 

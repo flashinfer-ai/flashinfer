@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-// Gated DeltaProduct decode / MTP verification for compute capability 8.0.
+// Gated DeltaProduct decode / MTP verification for compute capability 8.x
+// (SM80 / SM86 / SM89).
 //
 // One launch runs the gates, the Householder sub-steps, the readout and the
 // state writeback of up to T tokens, so a layer's decode step reads and writes
@@ -135,7 +136,7 @@ __device__ __forceinline__ void store_state(float* rows, int64_t row_stride,
 }
 
 template <int kHouseholder, bool kL2Norm>
-__global__ void __launch_bounds__(32 * kWarpsPerBlock) gdp_decode_sm80_kernel(const Params p) {
+__global__ void __launch_bounds__(32 * kWarpsPerBlock) gdp_decode_sm8x_kernel(const Params p) {
   const int lane = threadIdx.x & 31;
   const int row0 = blockIdx.x * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp;
   const int h = blockIdx.y;
@@ -293,16 +294,16 @@ void launch(const Params& p, int householder, dim3 grid, cudaStream_t stream) {
   const size_t shared = shared_floats(p.num_tokens, householder) * sizeof(float);
   switch (householder) {
     case 1:
-      gdp_decode_sm80_kernel<1, kL2Norm><<<grid, threads, shared, stream>>>(p);
+      gdp_decode_sm8x_kernel<1, kL2Norm><<<grid, threads, shared, stream>>>(p);
       break;
     case 2:
-      gdp_decode_sm80_kernel<2, kL2Norm><<<grid, threads, shared, stream>>>(p);
+      gdp_decode_sm8x_kernel<2, kL2Norm><<<grid, threads, shared, stream>>>(p);
       break;
     case 3:
-      gdp_decode_sm80_kernel<3, kL2Norm><<<grid, threads, shared, stream>>>(p);
+      gdp_decode_sm8x_kernel<3, kL2Norm><<<grid, threads, shared, stream>>>(p);
       break;
     case 4:
-      gdp_decode_sm80_kernel<4, kL2Norm><<<grid, threads, shared, stream>>>(p);
+      gdp_decode_sm8x_kernel<4, kL2Norm><<<grid, threads, shared, stream>>>(p);
       break;
     default:
       TVM_FFI_ICHECK(false) << "num_householder must be 1 to 4, got " << householder;
@@ -319,7 +320,7 @@ void copy_strides(const TensorView& x, int64_t (&strides)[N]) {
 // The caller (flashinfer.cake_gdp_backend) validates dtypes, shapes, devices,
 // inner strides and alignment; the checks here cover only the sizes the
 // kernel's indexing assumes.
-void gdp_decode_sm80(TensorView q, TensorView k, TensorView v, TensorView state, TensorView A_log,
+void gdp_decode_sm8x(TensorView q, TensorView k, TensorView v, TensorView state, TensorView A_log,
                      TensorView a, TensorView dt_bias, TensorView b, TensorView out,
                      TensorView read_slots, TensorView write_slots, TensorView ssm_slots,
                      double scale, double lower_bound, int64_t disable_state_update,
@@ -402,7 +403,7 @@ void gdp_decode_sm80(TensorView q, TensorView k, TensorView v, TensorView state,
   }
   const cudaError_t status = cudaGetLastError();
   TVM_FFI_ICHECK(status == cudaSuccess)
-      << "gdp_decode_sm80 launch failed: " << cudaGetErrorString(status);
+      << "gdp_decode_sm8x launch failed: " << cudaGetErrorString(status);
 }
 
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(gdp_decode_sm80, gdp_decode_sm80);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(gdp_decode_sm8x, gdp_decode_sm8x);

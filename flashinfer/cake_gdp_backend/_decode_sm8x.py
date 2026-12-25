@@ -13,10 +13,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Gated DeltaProduct decode / MTP verification on compute capability 8.0.
+Gated DeltaProduct decode / MTP verification on compute capability 8.x.
 
-The exported Cake programs cover SM90 and newer; this module serves SM80 with
-one FlashInfer kernel, ``gdp_decode_sm80.cu``, behind the same public function.
+The exported Cake programs cover SM90 and newer; this module serves SM8x
+(SM80 / SM86 / SM89) with one FlashInfer kernel, ``gdp_decode_sm8x.cu``, behind
+the same public function.
 The kernel takes a float32 state pool, 128-element key heads, 64-element value
 heads and one to four Householder sub-steps.  Argument validation is the
 caller's (:func:`flashinfer.cake_gdp_backend.cake_gated_delta_product_mtp`).
@@ -35,23 +36,27 @@ import tvm_ffi
 if TYPE_CHECKING:
     from flashinfer.jit.core import JitSpec
 
-CAPABILITY = (8, 0)
+CAPABILITY_MAJOR = 8
 NUM_HOUSEHOLDER = (1, 2, 3, 4)
 MAX_NUM_TOKENS = 16
 
 
-def gen_gdp_decode_sm80_module() -> JitSpec:
+def is_supported_capability(capability: tuple[int, int]) -> bool:
+    return capability[0] == CAPABILITY_MAJOR
+
+
+def gen_gdp_decode_sm8x_module() -> JitSpec:
     # Imported here: the package also imports without flashinfer.
     from flashinfer.jit.core import gen_jit_spec
 
-    source = Path(__file__).resolve().parent / "gdp_decode_sm80.cu"
+    source = Path(__file__).resolve().parent / "gdp_decode_sm8x.cu"
     digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    return gen_jit_spec(f"gdp_decode_sm80_{digest}", [source], use_fast_math=False)
+    return gen_jit_spec(f"gdp_decode_sm8x_{digest}", [source], use_fast_math=False)
 
 
 @functools.cache
 def _module() -> Any:
-    return gen_gdp_decode_sm80_module().build_and_load()
+    return gen_gdp_decode_sm8x_module().build_and_load()
 
 
 def launch(
@@ -80,7 +85,7 @@ def launch(
     # The current torch stream of the tensors' device: the call keeps the order of
     # the stream its inputs were produced on, inside a CUDA graph capture too.
     with torch.cuda.device(q.device), tvm_ffi.use_torch_stream():
-        module.gdp_decode_sm80(
+        module.gdp_decode_sm8x(
             q,
             k,
             v,

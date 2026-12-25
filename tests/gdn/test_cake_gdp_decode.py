@@ -111,10 +111,15 @@ cake_gated_delta_product_mtp = pkg.cake_gated_delta_product_mtp
 is_cake_gdp_supported = pkg.is_cake_gdp_supported
 
 SUPPORTED_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (10, 7))  # exported programs
-# SM80 runs one FlashInfer kernel behind the same function: no exported program,
+# SM8x runs one FlashInfer kernel behind the same function: no exported program,
 # route table or float16 pool.
-SM80 = (8, 0)
-SM80_MAX_NUM_TOKENS = 16
+SM8X_MAX_NUM_TOKENS = 16
+
+
+def _is_sm8x(cap: tuple[int, int]) -> bool:
+    return cap[0] == 8
+
+
 K = 128
 V = 64
 ATOL = 1e-2
@@ -160,14 +165,14 @@ def _capability() -> tuple[int, int]:
 def _supported() -> bool:
     return (
         torch.cuda.is_available()
-        and _capability() in (SM80, *SUPPORTED_CAPABILITIES)
+        and (_is_sm8x(_capability()) or _capability() in SUPPORTED_CAPABILITIES)
         and is_cake_gdp_supported(_device())
     )
 
 
 pytestmark = pytest.mark.skipif(
     not _supported(),
-    reason="cake_gdp needs an SM90 / SM100 / SM103 / SM107 device with exported routes",
+    reason="cake_gdp needs an SM8x or SM90 / SM100 / SM103 / SM107 device with exported routes",
 )
 
 
@@ -191,12 +196,12 @@ def warmup_jit(request):
     yield
 
 
-def _sm80() -> bool:
-    return _capability() == SM80
+def _sm8x() -> bool:
+    return _is_sm8x(_capability())
 
 
-def _skip_on_sm80() -> None:
-    if _sm80():
+def _skip_on_sm8x() -> None:
+    if _sm8x():
         pytest.skip("checks the exported Cake programs and their routes")
 
 
@@ -217,9 +222,9 @@ def _skip_unless_route(
     use_qk_l2norm: bool = True,
     state_dtype: torch.dtype = torch.float32,
 ) -> None:
-    if _sm80():  # one kernel, no route table
+    if _sm8x():  # one kernel, no route table
         if not is_cake_gdp_supported(_device(), n, T, state_dtype=state_dtype):
-            pytest.skip("the SM80 kernel takes a float32 state pool")
+            pytest.skip("the SM8x kernel takes a float32 state pool")
         return
     if not loader.route_applies(
         device_capability=_capability(),
@@ -1309,7 +1314,7 @@ def test_single_launch_with_float32_parameters(lower_bound: Optional[float]) -> 
         pytest.skip("torch.profiler captured no device events")
     names = [e.name for e in device_events]
     assert len(device_events) == 1, names
-    kernel = "gdp_decode_sm80" if _sm80() else "cake_gdp"
+    kernel = "gdp_decode_sm8x" if _sm8x() else "cake_gdp"
     assert kernel in names[0], names
 
 
@@ -1317,7 +1322,7 @@ def test_single_launch_with_float32_parameters(lower_bound: Optional[float]) -> 
 def test_use_qk_l2norm_off(T: int) -> None:
     """Without the in-kernel normalization the raw q / k enter the recurrence; a device without an exported
     ``_raw`` route rejects the call with ValueError."""
-    if not _sm80() and not loader.supported_num_householder(_arch(), False):
+    if not _sm8x() and not loader.supported_num_householder(_arch(), False):
         c = _make(2, T, 6, 3, generator=_generator(19, T), use_qk_l2norm=False)
         with pytest.raises(ValueError):
             _run(c)
@@ -2981,7 +2986,7 @@ def test_fp16_row_split_band_edges(
     launching the program ``selected_module`` names for its round count).  ``B x HV`` state heads run as ``B`` rows
     of one head.  The placeholder case of an architecture without row-split programs checks that none of its routes
     holds one."""
-    _skip_on_sm80()
+    _skip_on_sm8x()
     arch = _arch()
     if name is None:
         assert not any(
@@ -3115,7 +3120,7 @@ def test_rejects_invalid_arguments() -> None:
     with pytest.raises(ValueError):  # output dtype
         call(output=torch.empty(3, 2, 6, V, device=device, dtype=torch.float32))
     with pytest.raises(ValueError):  # T beyond the exported maximum
-        T = (SM80_MAX_NUM_TOKENS if _sm80() else loader.max_num_tokens(_arch(), 3)) + 1
+        T = (SM8X_MAX_NUM_TOKENS if _sm8x() else loader.max_num_tokens(_arch(), 3)) + 1
         big = _make(1, T, 6, 3, generator=_generator(24))
         _run(big)
     with pytest.raises(ValueError):  # CPU tensors
@@ -3129,7 +3134,7 @@ def test_rejects_invalid_arguments() -> None:
 
 
 def test_is_supported_reports_the_routes() -> None:
-    _skip_on_sm80()
+    _skip_on_sm8x()
     arch = _arch()
     assert is_cake_gdp_supported(_device())
     assert not is_cake_gdp_supported(torch.device("cpu"))
@@ -3703,10 +3708,8 @@ def test_runs_on_a_non_current_device_and_its_current_stream() -> None:
     kernel."""
     _skip_unless_route(3, 2)
     other = torch.device("cuda:1")
-    if tuple(torch.cuda.get_device_capability(other)) not in (
-        SM80,
-        *SUPPORTED_CAPABILITIES,
-    ):
+    other_cap = tuple(torch.cuda.get_device_capability(other))
+    if not (_is_sm8x(other_cap) or other_cap in SUPPORTED_CAPABILITIES):
         pytest.skip("cuda:1 is not a supported GPU")
     source = _make(5, 2, 6, 3, generator=_generator(33), pool_size=16)
     c = Case(
@@ -3873,20 +3876,20 @@ def test_t1_static_programs_partition_every_sm_count() -> None:
 
 
 # ---------------------------------------------------------------------------
-# SM80 kernel
+# SM8x kernel
 # ---------------------------------------------------------------------------
 
 
-def test_sm80_support_and_rejections() -> None:
-    if not _sm80():
-        pytest.skip("SM80 kernel")
+def test_sm8x_support_and_rejections() -> None:
+    if not _sm8x():
+        pytest.skip("SM8x kernel")
     device = _device()
     assert is_cake_gdp_supported(device)
     for n in (1, 2, 3, 4):
         assert is_cake_gdp_supported(device, n, 1)
-        assert is_cake_gdp_supported(device, n, SM80_MAX_NUM_TOKENS)
+        assert is_cake_gdp_supported(device, n, SM8X_MAX_NUM_TOKENS)
         assert not is_cake_gdp_supported(device, n, 0)
-        assert not is_cake_gdp_supported(device, n, SM80_MAX_NUM_TOKENS + 1)
+        assert not is_cake_gdp_supported(device, n, SM8X_MAX_NUM_TOKENS + 1)
     assert not is_cake_gdp_supported(device, 0)
     assert not is_cake_gdp_supported(device, 5)
     assert not is_cake_gdp_supported(device, 3, 1, state_dtype=torch.float16)
@@ -3896,10 +3899,10 @@ def test_sm80_support_and_rejections() -> None:
         _run(c)
 
 
-def test_sm80_nan_decay_input_propagates() -> None:
+def test_sm8x_nan_decay_input_propagates() -> None:
     """A NaN decay input stays NaN past the ``lower_bound`` clamp."""
-    if not _sm80():
-        pytest.skip("SM80 kernel")
+    if not _sm8x():
+        pytest.skip("SM8x kernel")
     c = _make(2, 1, 6, 3, generator=_generator(93))
     c.a[0, 0, 0] = float("nan")
     out, _ = _run(c)
@@ -3907,10 +3910,10 @@ def test_sm80_nan_decay_input_propagates() -> None:
     assert not torch.isnan(out[1]).any()
 
 
-def test_sm80_graph_replay_follows_the_device_inputs() -> None:
+def test_sm8x_graph_replay_follows_the_device_inputs() -> None:
     """A captured call reads its slots and inputs on the device at every replay."""
-    if not _sm80():
-        pytest.skip("SM80 kernel")
+    if not _sm8x():
+        pytest.skip("SM8x kernel")
     c = _make(5, 4, 24, 3, generator=_generator(92), scatter_tokens=True)
     c.output = torch.empty((5, 4, 24, V), device=_device(), dtype=torch.bfloat16)
     pool_before = c.pool_before
