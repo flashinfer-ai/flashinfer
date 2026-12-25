@@ -754,3 +754,96 @@ struct FlashCustomMaskInt64 : AttentionVariantBase {
     assert torch.equal(w_paged_jit._mask_indptr_buf, expected_byte_indptr_i64)
     out_paged_jit = w_paged_jit.run(q, kv_cache)
     torch.testing.assert_close(out_paged_jit, out_ref, rtol=1e-3, atol=1e-3)
+
+    # Resolver accepts const-qualified declarations and platform-width long aliases
+    from flashinfer.prefill import _C_LONG_TORCH_DTYPE, _resolve_jit_mask_indptr_dtype
+
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["const int32_t"])
+        == torch.int32
+    )
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["const std::int64_t*"])
+        == torch.int64
+    )
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["long"])
+        == _C_LONG_TORCH_DTYPE
+    )
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["unsigned long"])
+        == _C_LONG_TORCH_DTYPE
+    )
+
+    # CUDA-graph wrappers reject mismatched mask_indptr_buf dtype before modifying plan state
+    w_ragged_cg_bad = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        kv_layout="NHD",
+        backend="fa2",
+        use_cuda_graph=True,
+        qo_indptr_buf=qo_indptr_i64.clone(),
+        kv_indptr_buf=kv_indptr_i64.clone(),
+        custom_mask_buf=torch.zeros_like(packed_mask),
+        mask_indptr_buf=torch.zeros(3, dtype=torch.int32, device="cuda"),
+        jit_args=jit_args,
+    )
+    with pytest.raises(ValueError, match="mask_indptr_buf dtype"):
+        w_ragged_cg_bad.plan(
+            qo_indptr_i64,
+            kv_indptr_i64,
+            num_heads,
+            num_heads,
+            head_dim,
+            packed_custom_mask=packed_mask,
+            q_data_type=torch.float16,
+        )
+    with pytest.raises(ValueError, match="mask_indptr_buf dtype"):
+        w_ragged_cg_bad.plan(
+            qo_indptr_i64,
+            kv_indptr_i64,
+            num_heads,
+            num_heads,
+            head_dim,
+            custom_mask=flat_mask,
+            q_data_type=torch.float16,
+        )
+
+    w_paged_cg_bad = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        kv_layout="NHD",
+        backend="fa2",
+        use_cuda_graph=True,
+        qo_indptr_buf=qo_indptr_i64.clone(),
+        paged_kv_indptr_buf=paged_kv_indptr_i64.clone(),
+        paged_kv_indices_buf=paged_kv_indices_i64.clone(),
+        paged_kv_last_page_len_buf=paged_kv_last_page_len_i64.clone(),
+        custom_mask_buf=torch.zeros_like(packed_mask),
+        mask_indptr_buf=torch.zeros(3, dtype=torch.int32, device="cuda"),
+        jit_args=jit_args,
+    )
+    with pytest.raises(ValueError, match="mask_indptr_buf dtype"):
+        w_paged_cg_bad.plan(
+            qo_indptr_i64,
+            paged_kv_indptr_i64,
+            paged_kv_indices_i64,
+            paged_kv_last_page_len_i64,
+            num_heads,
+            num_heads,
+            head_dim,
+            page_size,
+            packed_custom_mask=packed_mask,
+            q_data_type=torch.float16,
+        )
+    with pytest.raises(ValueError, match="mask_indptr_buf dtype"):
+        w_paged_cg_bad.plan(
+            qo_indptr_i64,
+            paged_kv_indptr_i64,
+            paged_kv_indices_i64,
+            paged_kv_last_page_len_i64,
+            num_heads,
+            num_heads,
+            head_dim,
+            page_size,
+            custom_mask=flat_mask,
+            q_data_type=torch.float16,
+        )

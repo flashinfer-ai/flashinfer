@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import copy
+import ctypes
 import functools
 import json
 import logging
@@ -1834,16 +1835,21 @@ def _compute_page_mask_indptr(
     return mask_indptr
 
 
+_C_LONG_TORCH_DTYPE = torch.int32 if ctypes.sizeof(ctypes.c_long) == 4 else torch.int64
+
 _JIT_MASK_INDPTR_C_DTYPES: dict[str, torch.dtype] = {
     "int32_t": torch.int32,
     "uint32_t": torch.int32,
     "int": torch.int32,
+    "signed int": torch.int32,
     "unsigned int": torch.int32,
     "int64_t": torch.int64,
     "uint64_t": torch.int64,
-    "long": torch.int64,
-    "unsigned long": torch.int64,
+    "long": _C_LONG_TORCH_DTYPE,
+    "signed long": _C_LONG_TORCH_DTYPE,
+    "unsigned long": _C_LONG_TORCH_DTYPE,
     "long long": torch.int64,
+    "signed long long": torch.int64,
     "unsigned long long": torch.int64,
     "size_t": torch.int64,
     "ptrdiff_t": torch.int64,
@@ -1860,7 +1866,12 @@ def _resolve_jit_mask_indptr_dtype(
         if name == "maybe_mask_indptr":
             if isinstance(c_dtype, torch.dtype):
                 return c_dtype
-            normalized = " ".join(str(c_dtype).strip().split())
+            tokens = [
+                tok.removeprefix("std::").removeprefix("::")
+                for tok in str(c_dtype).replace("*", " ").strip().split()
+                if tok not in ("const", "volatile")
+            ]
+            normalized = " ".join(tokens)
             if normalized in _JIT_MASK_INDPTR_C_DTYPES:
                 return _JIT_MASK_INDPTR_C_DTYPES[normalized]
             raise ValueError(
@@ -5992,6 +6003,24 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._cached_o_data_type = o_data_type
             return
         check_has_sinks_undeclared(has_sinks)
+        if (
+            self._backend != "cute-dsl-rubin"
+            and self.is_cuda_graph_enabled
+            and (custom_mask is not None or packed_custom_mask is not None)
+        ):
+            if not torch.is_tensor(self._custom_mask_buf):
+                raise ValueError(
+                    "custom_mask_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in attention computation."
+                )
+            if not torch.is_tensor(self._mask_indptr_buf):
+                raise ValueError(
+                    "mask_indptr_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in the attention computation."
+                )
+            if self._mask_indptr_buf.dtype != self._mask_indptr_dtype:
+                raise ValueError(
+                    f"mask_indptr_buf dtype ({self._mask_indptr_buf.dtype}) must match "
+                    f"the mask indptr dtype expected by the kernel ({self._mask_indptr_dtype})."
+                )
 
         # Reject this during planning so an unsupported request cannot reach the
         # lower-level trtllm-gen launcher if wrapper setup changes later.
@@ -6188,6 +6217,22 @@ class BatchPrefillWithPagedKVCacheWrapper:
             raise ValueError(
                 "CUDA graph backend: captured fp8 dequantization requires a verify plan"
             )
+        if self.is_cuda_graph_enabled and (
+            custom_mask is not None or packed_custom_mask is not None
+        ):
+            if not torch.is_tensor(self._custom_mask_buf):
+                raise ValueError(
+                    "custom_mask_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in attention computation."
+                )
+            if not torch.is_tensor(self._mask_indptr_buf):
+                raise ValueError(
+                    "mask_indptr_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in attention computation."
+                )
+            if self._mask_indptr_buf.dtype != self._mask_indptr_dtype:
+                raise ValueError(
+                    f"mask_indptr_buf dtype ({self._mask_indptr_buf.dtype}) must match "
+                    f"the mask indptr dtype expected by the kernel ({self._mask_indptr_dtype})."
+                )
 
         accepted = None
         copies = []
@@ -9057,6 +9102,24 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._cached_o_data_type = o_data_type
             return
         check_has_sinks_undeclared(has_sinks)
+        if (
+            self._backend != "cute-dsl-rubin"
+            and self.is_cuda_graph_enabled
+            and (custom_mask is not None or packed_custom_mask is not None)
+        ):
+            if not torch.is_tensor(self._custom_mask_buf):
+                raise ValueError(
+                    "custom_mask_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in attention computation."
+                )
+            if not torch.is_tensor(self._mask_indptr_buf):
+                raise ValueError(
+                    "mask_indptr_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in the attention computation."
+                )
+            if self._mask_indptr_buf.dtype != self._mask_indptr_dtype:
+                raise ValueError(
+                    f"mask_indptr_buf dtype ({self._mask_indptr_buf.dtype}) must match "
+                    f"the mask indptr dtype expected by the kernel ({self._mask_indptr_dtype})."
+                )
         if head_dim_vo is None:
             head_dim_vo = head_dim_qk
         if fixed_split_size is None:
