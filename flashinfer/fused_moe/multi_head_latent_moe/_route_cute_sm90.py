@@ -36,7 +36,7 @@ from ._route_cute import (
     _fake_rows,
     _fake_vec,
 )
-from ._sm90_kernels import _K_MAJOR, _k_major_smem_layout
+from ._sm90_kernels import _K_MAJOR
 
 BK = 64
 SQ_ROWS = 16
@@ -177,8 +177,18 @@ class _RouterSm90:
             (1, 1, 1),
             tiler_mn=(64, EP),
         )
-        a_smem_layout = _k_major_smem_layout(bm, BK, self.a_stages)
-        b_smem_layout = _k_major_smem_layout(EP, BK, self.b_stages)
+        a_smem_layout = sm90_utils.make_smem_layout_a(
+            utils.LayoutEnum.ROW_MAJOR,
+            (bm, EP, BK),
+            cutlass.BFloat16,
+            self.a_stages,
+        )
+        b_smem_layout = sm90_utils.make_smem_layout_b(
+            utils.LayoutEnum.ROW_MAJOR,
+            (bm, EP, BK),
+            cutlass.BFloat16,
+            self.b_stages,
+        )
         a_tile = cute.slice_(a_smem_layout, (None, None, 0))
         b_tile = cute.slice_(b_smem_layout, (None, None, 0))
         tma_atom_a, tma_a = cpasync.make_tiled_tma_atom(
