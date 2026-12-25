@@ -755,8 +755,11 @@ struct FlashCustomMaskInt64 : AttentionVariantBase {
     out_paged_jit = w_paged_jit.run(q, kv_cache)
     torch.testing.assert_close(out_paged_jit, out_ref, rtol=1e-3, atol=1e-3)
 
-    # Resolver accepts const-qualified declarations and platform-width long aliases
-    from flashinfer.prefill import _C_LONG_TORCH_DTYPE, _resolve_jit_mask_indptr_dtype
+    # Resolver accepts const/global-qualified declarations and platform-width long aliases
+    import sys
+    from flashinfer.prefill import _resolve_jit_mask_indptr_dtype
+
+    expected_c_long_dtype = torch.int32 if sys.platform == "win32" else torch.int64
 
     assert (
         _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["const int32_t"])
@@ -767,12 +770,28 @@ struct FlashCustomMaskInt64 : AttentionVariantBase {
         == torch.int64
     )
     assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["::std::int64_t"])
+        == torch.int64
+    )
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["long long int"])
+        == torch.int64
+    )
+    assert (
         _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["long"])
-        == _C_LONG_TORCH_DTYPE
+        == expected_c_long_dtype
+    )
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["long int"])
+        == expected_c_long_dtype
     )
     assert (
         _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["unsigned long"])
-        == _C_LONG_TORCH_DTYPE
+        == expected_c_long_dtype
+    )
+    assert (
+        _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["unsigned long int"])
+        == expected_c_long_dtype
     )
 
     # CUDA-graph wrappers reject mismatched mask_indptr_buf dtype before modifying plan state

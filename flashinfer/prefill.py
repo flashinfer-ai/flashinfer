@@ -1846,11 +1846,17 @@ _JIT_MASK_INDPTR_C_DTYPES: dict[str, torch.dtype] = {
     "int64_t": torch.int64,
     "uint64_t": torch.int64,
     "long": _C_LONG_TORCH_DTYPE,
+    "long int": _C_LONG_TORCH_DTYPE,
     "signed long": _C_LONG_TORCH_DTYPE,
+    "signed long int": _C_LONG_TORCH_DTYPE,
     "unsigned long": _C_LONG_TORCH_DTYPE,
+    "unsigned long int": _C_LONG_TORCH_DTYPE,
     "long long": torch.int64,
+    "long long int": torch.int64,
     "signed long long": torch.int64,
+    "signed long long int": torch.int64,
     "unsigned long long": torch.int64,
+    "unsigned long long int": torch.int64,
     "size_t": torch.int64,
     "ptrdiff_t": torch.int64,
 }
@@ -1867,7 +1873,7 @@ def _resolve_jit_mask_indptr_dtype(
             if isinstance(c_dtype, torch.dtype):
                 return c_dtype
             tokens = [
-                tok.removeprefix("std::").removeprefix("::")
+                tok.removeprefix("::").removeprefix("std::")
                 for tok in str(c_dtype).replace("*", " ").strip().split()
                 if tok not in ("const", "volatile")
             ]
