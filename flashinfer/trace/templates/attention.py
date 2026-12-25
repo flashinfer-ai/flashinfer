@@ -4573,7 +4573,7 @@ def _single_decode_reference(q, k, v, **kwargs):
 
 @torch.no_grad()
 def _single_prefill_reference(q, k, v, **kwargs):
-    """Single-request prefill: standard SDPA with optional causal mask."""
+    """Single-request prefill: SDPA with packed, boolean or causal masking."""
     qo_len, num_qo_heads, head_dim = q.shape
     kv_len, num_kv_heads, _ = k.shape
     gqa_ratio = num_qo_heads // num_kv_heads
@@ -4582,19 +4582,29 @@ def _single_prefill_reference(q, k, v, **kwargs):
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(head_dim)
     output = torch.zeros_like(q, dtype=torch.float32)
-    delta = kv_len - qo_len
+    mask = kwargs.get("custom_mask")
+    packed = kwargs.get("packed_custom_mask")
+    if packed is not None:
+        # The API packs the entire row-major mask, without padding individual rows.
+        shifts = torch.arange(8, device=packed.device, dtype=torch.uint8)
+        bits = (packed[:, None] >> shifts) & 1
+        mask = bits.flatten()[: qo_len * kv_len].view(qo_len, kv_len).bool()
+    elif mask is None and causal:
+        mask = torch.ones(qo_len, kv_len, dtype=torch.bool, device=q.device).tril(
+            diagonal=kv_len - qo_len
+        )
     for h in range(num_qo_heads):
         kv_h = h // gqa_ratio
         logits = (
             torch.matmul(q[:, h].to(torch.float32), k[:, kv_h].to(torch.float32).T)
             * sm_scale
         )
-        if causal:
-            mask = torch.full_like(logits, float("-inf"))
-            for qi in range(qo_len):
-                mask[qi, : qi + 1 + max(0, delta)] = 0.0
-            logits = logits + mask
+        if mask is not None:
+            logits.masked_fill_(~mask, float("-inf"))
         attn = torch.softmax(logits, dim=-1)
+        if mask is not None:
+            # A fully masked row has no probability mass.
+            attn.masked_fill_(~mask, 0.0)
         output[:, h] = torch.matmul(attn, v[:, kv_h].to(torch.float32))
     return output.to(q.dtype)
 
@@ -4655,6 +4665,7 @@ def _single_prefill_init(
     *,
     qo_len: int,
     kv_len: int = 256,
+    packed_mask_len: int = 0,
     num_qo_heads: int = 32,
     num_kv_heads: int = 8,
     head_dim: int = 128,
@@ -4662,6 +4673,8 @@ def _single_prefill_init(
     seed: int = 0,
 ):
     """Build inputs for ``flashinfer.single_prefill_with_kv_cache``."""
+    # The default causal example does not need an optional packed mask.
+    del packed_mask_len
     torch.manual_seed(seed)
     q = torch.randn(qo_len, num_qo_heads, head_dim, dtype=torch.bfloat16, device=device)
     k = torch.randn(kv_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
@@ -4675,7 +4688,7 @@ single_prefill_with_kv_cache_trace = TraceTemplate(
     description=(
         "Single-request prefill. Q is [qo_len, H, D]; K, V are contiguous "
         "[kv_len, Hkv, D]. No paging, no plan(). Optional causal mask and "
-        "custom_mask."
+        "custom_mask. A packed mask takes precedence over both."
     ),
     axes={
         "num_qo_heads": Const(abbrev="h"),
@@ -4683,11 +4696,15 @@ single_prefill_with_kv_cache_trace = TraceTemplate(
         "head_dim": Const(abbrev="d"),
         "qo_len": Var(description="Length of the query sequence."),
         "kv_len": Var(description="Length of the K/V sequence."),
+        "packed_mask_len": Var(description="Byte length of the optional packed mask."),
     },
     inputs={
         "q": Tensor(["qo_len", "num_qo_heads", "head_dim"]),
         "k": Tensor(["kv_len", "num_kv_heads", "head_dim"]),
         "v": Tensor(["kv_len", "num_kv_heads", "head_dim"]),
+        "causal": Scalar("bool", optional=True),
+        "custom_mask": Tensor(["qo_len", "kv_len"], dtype="bool", optional=True),
+        "packed_custom_mask": Tensor(["packed_mask_len"], dtype="uint8", optional=True),
     },
     outputs={
         "output": Tensor(["qo_len", "num_qo_heads", "head_dim"], dtype_from="q"),
