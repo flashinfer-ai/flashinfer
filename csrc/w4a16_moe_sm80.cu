@@ -140,6 +140,18 @@ constexpr bool kF16Acc = false;
 #define W4A16_SM80_FMA_X2 "fma.rn.bf16x2"
 #define W4A16_SM80_X(bf16, f16) bf16
 #endif
+// W4A16_SM80_WIDE_SCALE (a BF16 module): a U5 scale byte is the BF16 exponent u of the block scale
+// 2^(u - 127), u in [128, 254] (127 binades; the 5-bit f of the narrow encoding spans 30), and each
+// expert's weights end in kWidePad bytes, so the weights' per-expert size tells the encodings
+// apart.
+#ifdef W4A16_SM80_WIDE_SCALE
+static_assert(!kF16, "W4A16_SM80_WIDE_SCALE is a BF16 module's: FP16 has 5 exponent bits");
+constexpr bool kWide = true;
+constexpr int kWidePad = 128;  // keeps each expert's weights on 128 B lines
+#else
+constexpr bool kWide = false;
+constexpr int kWidePad = 0;
+#endif
 using XT = W4A16_SM80_X(__nv_bfloat16, __half);
 using XT2 = W4A16_SM80_X(__nv_bfloat162, __half2);
 constexpr DLDataType kXdl = kF16 ? dl_float16 : dl_bfloat16;
@@ -270,13 +282,13 @@ __device__ __forceinline__ void cvt31(uint32_t w, uint32_t* d) {
   d[3] = (x & 0x01C001C0u) | ((w & 0x40004000u) << 1);
 }
 // Two U5 scale pairs of one word: even j (bytes 0, 2) and odd j (bytes 1, 3),
-// as s x 2^119 (kF16: the FP16 bits u << 7, s x 2^7).
+// as s x 2^119 (kF16: the FP16 bits u << 7, s x 2^7; kWide: the BF16 bits u << 7, s = 2^(u - 127)).
 __device__ __forceinline__ uint32_t u5_even(uint32_t q) {
-  if constexpr (kF16) return (q << 7) & 0x7F807F80u;
+  if constexpr (kF16 || kWide) return (q << 7) & 0x7F807F80u;
   return ((q << 4) & 0x0FF00FF0u) | 0x70007000u;
 }
 __device__ __forceinline__ uint32_t u5_odd(uint32_t q) {
-  if constexpr (kF16) return (q >> 1) & 0x7F807F80u;
+  if constexpr (kF16 || kWide) return (q >> 1) & 0x7F807F80u;
   return ((q >> 4) & 0x0FF00FF0u) | 0x70007000u;
 }
 // The MMA A fragment of one 3+1 word w times the scale pair s2.
@@ -1007,9 +1019,11 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
           }
         }
       } else if constexpr (KT) {
-        gws[rec] = p.w + (e * weight_chunks + c) * cbytes + tid * 16;
+        gws[rec] =
+            p.w + static_cast<long>(e) * kWidePad + (e * weight_chunks + c) * cbytes + tid * 16;
       } else {
-        gws[rec] = p.w + (e * upb + iw + rec * S) * kRec + tid * 16;
+        gws[rec] =
+            p.w + static_cast<long>(e) * kWidePad + (e * upb + iw + rec * S) * kRec + tid * 16;
       }
     }
     if constexpr (MX) {  // row tid's E8M0 word of k-step iks (a padding row: the last real row's)

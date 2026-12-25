@@ -272,18 +272,21 @@ def recurrent_kda(
 
     Args:
         q (torch.Tensor):
-            Current query of shape ``[B, 1, H, K]``, or ``[1, total_tokens, H, K]``
-            when using ``cu_seqlens``. Must be bfloat16.
+            Current query of shape ``[B, T, H, K]``, where ``T=1`` for standard
+            decode and ``T=1+S`` for speculative decode with ``num_spec_tokens=S``.
+            With ``cu_seqlens``, use packed shape ``[1, total_tokens, H, K]``;
+            k, v, g, beta, and output use the same packed leading dimensions.
+            Must be bfloat16.
         k (torch.Tensor):
-            Current key of shape ``[B, 1, H, K]``. Must be bfloat16.
+            Current key of shape ``[B, T, H, K]``. Must be bfloat16.
         v (torch.Tensor):
-            Current value of shape ``[B, 1, HV, V]``. Must be bfloat16.
+            Current value of shape ``[B, T, HV, V]``. Must be bfloat16.
             GQA is applied when ``HV != H``.
         g (torch.Tensor):
-            Per-K-dimension gate of shape ``[B, 1, HV, K]``. Must be bfloat16.
+            Per-K-dimension gate of shape ``[B, T, HV, K]``. Must be bfloat16.
             Log-space if pre-computed, raw input if ``use_gate_in_kernel=True``.
         beta (torch.Tensor):
-            Delta-rule learning rate of shape ``[B, 1, HV]``. Must be bfloat16.
+            Delta-rule learning rate of shape ``[B, T, HV]``. Must be bfloat16.
             Pre-sigmoided unless ``beta_is_logit=True``.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
@@ -325,9 +328,10 @@ def recurrent_kda(
             from ``ssm_state_indices[n, 0]``. Values above ``1+S`` are clamped
             to the final checkpoint slot.
         output (Optional[torch.Tensor]):
-            Pre-allocated output tensor. Shape ``[B, 1, HV, V]`` for standard
-            decode, ``[1, N*(1+S), HV, V]`` for spec decode with
-            ``cu_seqlens``. If ``None``, a new tensor is allocated.
+            Pre-allocated output tensor. Shape ``[B, T, HV, V]`` without
+            ``cu_seqlens``, or ``[1, total_tokens, HV, V]`` with ``cu_seqlens``.
+            For packed speculative decode, ``total_tokens=N*(1+S)``.
+            If ``None``, a new tensor is allocated.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded from this pool instead of

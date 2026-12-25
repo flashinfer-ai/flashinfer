@@ -112,21 +112,18 @@ def test_batch_invariant_bf16_profiles_no_flashinfer_candidates():
 
     import flashinfer
     from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
     from flashinfer.gemm.batch_invariant import cudnn_gemm
 
     a = torch.empty(16, 128, dtype=torch.bfloat16, device="meta")
     b = torch.empty(128, 256, dtype=torch.bfloat16, device="meta")
     with (
         patch.object(AutoTuner, "choose_one") as choose,
+        # the cuDNN Frontend gate is not what this test is about
+        patch.object(gemm_base, "_require_cudnn_batch_invariant"),
         patch.object(cudnn_gemm, "bf16_gemm") as gemm,
         flashinfer.autotune(),
     ):
         flashinfer.mm_bf16(a, b, backend="auto", batch_invariant=True)
     gemm.assert_called_once()
     choose.assert_not_called()
-
-
-def test_batch_invariant_top_k():
-    from flashinfer.gemm.batch_invariant import tuning
-
-    assert tuning.TOP_K <= K

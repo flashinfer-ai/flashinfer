@@ -3525,7 +3525,8 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   const i64 m = share_last ? 3 : K / H;
   i64 D = K - H * m;
   // Match _zx_table_mi. Both singles can own chain roles on the H40 grid.
-  if (D == 0 || (m <= ns && !(H == 40 && sm == 152 && m == 2 && ns == 2))) return false;
+  if (D == 0 || (m <= ns && !(H == 40 && (sm == 148 || sm == 152) && m == 2 && ns == 2)))
+    return false;
   const double B1 = rt[0] / 1000.0, C1 = rt[1] / 1000.0, C0 = rt[3] / 1000.0;
   const double B0 = (rt[2] / 1000.0) * (cls[6] / 1000.0);
   const double sg = cls[7] / 1000.0;

@@ -38,9 +38,10 @@ Both APIs take BF16 Q/K/V. `flashinfer.qsa_forward` selects blocks with a packed
 causal token IDs arranged in non-overlapping four-slot groups (a complete block,
 four `-1` padding slots, or a partial causal tail followed by `-1`). These
 device-value rules are a caller contract and are not checked on the host; see
-the docstrings in `flashinfer/qsa.py`. Both call
-`cudnn.ops`, return BF16 output and FP32 natural-log LSE, and do not
-register autograd. Keep imports lazy and preserve these input/output contracts.
+the docstrings in `flashinfer/qsa.py`. Both call `cudnn.ops` and return
+`(out, out_fp32, lse)`. Keep `out_fp32` as `None` when cuDNN omits it so the
+FP32 natural-log LSE stays at index 2. Neither API registers autograd. Keep
+imports lazy and preserve these input/output contracts.
 
 Validate dispatch changes during CUDA graph replay. Indexed forward is not
 bitwise repeatable because index compaction can change accumulation order.

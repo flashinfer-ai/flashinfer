@@ -1,8 +1,12 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The receipts of the batch-invariant GEMMs that cuDNN's plan serves (``mm_bf16``, ``bmm_fp8``, ``mm_mxfp8``,
-``mm_fp4``, ``mm_mxfp8_mxfp4``): ``gemm-cudnn-<tag>-sm<cc>-<digest>``, the rule of the cuDNN attention class. The bits
-come from the plan cuDNN selects, so the cuDNN-FE version and the architecture enter the receipt; M does not."""
+"""The receipts of the batch-invariant GEMMs that cuDNN's plan serves (``mm_bf16``, ``mm_tf32``, ``bmm_fp8``,
+``gemm_fp8_nt_groupwise``, ``mm_mxfp8``, ``mm_fp4``, ``mm_mxfp8_mxfp4``): ``gemm-cudnn-<tag>-sm<cc>-<digest>``, the rule
+of the cuDNN attention class. The bits come from the plan cuDNN selects, so the cuDNN-FE version and the architecture
+enter the receipt; M does not."""
+
+import sys
+import types
 
 import pytest
 import torch
@@ -19,15 +23,20 @@ CASES = {
     "mm_mxfp8": ({"out_dtype": BF16}, "mxfp8-bf16", "gemm.mxfp8"),
     "mm_fp4": ({"out_dtype": BF16}, "nvfp4-bf16", "gemm.fp4"),
     "mm_mxfp8_mxfp4": ({"out_dtype": BF16}, "mxfp4w8a-bf16", "gemm.mxfp4w8a"),
+    "mm_tf32": ({}, "tf32-f32", "gemm.tf32"),
 }
 
 
 @pytest.fixture
-def cudnn_fe():
-    cudnn = pytest.importorskip("cudnn")
-    if not hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"):
-        pytest.skip(f"cuDNN Frontend {cudnn.__version__} lacks BATCH_INVARIANT")
-    return cudnn
+def cudnn_fe(monkeypatch):
+    """A cuDNN Frontend that meets the receipt's requirement. The receipt reads only the version and the BATCH_INVARIANT
+    note, so a stand-in keeps these tests free of the installed release."""
+    fe = types.SimpleNamespace(
+        __version__="1.36.0",
+        numerical_note=types.SimpleNamespace(BATCH_INVARIANT=object()),
+    )
+    monkeypatch.setitem(sys.modules, "cudnn", fe)
+    return fe
 
 
 @pytest.mark.parametrize("op", CASES)
@@ -57,13 +66,53 @@ def test_receipt_names_the_cudnn_plan(op, cudnn_fe, monkeypatch):
         with pytest.raises(TypeError):
             bi.fingerprint(op, N=4096, K=4096, arch="sm_100")
     with pytest.raises(ValueError):
-        fp(arch="sm_90")
+        fp(arch="sm_80")
+    # SM90 runs only the per-tensor fp8 class, with bits of its own
+    if op == "bmm_fp8":
+        sm90 = fp(arch="sm_90")
+        assert sm90.startswith(f"gemm-cudnn-{tag}-sm90-") and sm90 == fp(arch=(9, 0))
+        assert sm90 not in shapes
+    else:
+        with pytest.raises(ValueError):
+            fp(arch="sm_90")
+        with pytest.raises(ValueError):
+            fp(arch=(9, 0))
     # another cuDNN-FE build, or another CuTe DSL compiler under it, may give other bits: its receipt differs
     with monkeypatch.context() as m:
         m.setattr(bi, "_dist_version", lambda name: "0.0.0+receipt-test")
         assert fp() != f
-    monkeypatch.setattr(cudnn_fe, "__version__", "0.0.0+receipt-test")
+    monkeypatch.setattr(cudnn_fe, "__version__", "1.36.0+receipt-test")
     assert fp() != f
+
+
+#: the ops whose operators need nvidia-cudnn-frontend >= 1.36; the other cuDNN GEMMs need only the BATCH_INVARIANT note
+NEEDS_FE_1_36 = ("mm_tf32", "bmm_fp8", "gemm_fp8_nt_groupwise")
+
+
+@pytest.mark.parametrize("op", [*CASES, "gemm_fp8_nt_groupwise"])
+def test_receipt_requires_what_the_operator_requires(op, cudnn_fe, monkeypatch):
+    from flashinfer.batch_invariant.support import CUDNN_FRONTEND_MIN_VERSION_CLASSES
+
+    if op in CASES:
+        dims = {"N": 4096, "K": 4096, **CASES[op][0]}
+    else:
+        dims = {"K": 7168, "out_dtype": BF16}
+    versioned = op in NEEDS_FE_1_36
+    assert (bi.class_name(op) in CUDNN_FRONTEND_MIN_VERSION_CLASSES) == versioned
+    f = bi.fingerprint(op, **dims, arch="sm_100")
+    # a 1.35 release that carries the note: a receipt (of its own version) unless the operator needs 1.36
+    monkeypatch.setattr(cudnn_fe, "__version__", "1.35.1")
+    if versioned:
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match=r">= 1\.36"):
+            bi.fingerprint(op, **dims, arch="sm_100")
+    else:
+        assert bi.fingerprint(op, **dims, arch="sm_100") not in ("", f)
+    monkeypatch.setitem(sys.modules, "cudnn", None)  # no cuDNN Frontend installed
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError,
+        match=r">= 1\.36" if versioned else r">= 1\.34",
+    ):
+        bi.fingerprint(op, **dims, arch="sm_100")
 
 
 def test_formats_and_bias_are_dimensions(cudnn_fe):
@@ -96,10 +145,36 @@ def test_formats_and_bias_are_dimensions(cudnn_fe):
         fp("mm_mxfp8_mxfp4", N=4096, K=4096 + 32, out_dtype=BF16, arch="sm_100")
     with pytest.raises(ValueError):
         fp("mm_mxfp8_mxfp4", N=4100, K=4096, out_dtype=BF16, arch="sm_100")
-    # the fp8 block-scale class stays FlashInfer's kernel and keeps its specification's receipt
-    assert fp("gemm_fp8_nt_groupwise", K=7168, out_dtype=BF16).startswith(
-        "gemm-e4m3-kblock128-"
+    # the fp8 block-scale class: K and the output dtype are its dimensions, N is not (no split variant)
+    g = fp("gemm_fp8_nt_groupwise", K=7168, out_dtype=BF16, arch="sm_100")
+    assert g.startswith("gemm-cudnn-e4m3-kblock128-bf16-sm100-")
+    assert bi.class_name("gemm_fp8_nt_groupwise") == "gemm.e4m3.kblock128"
+    assert g != fp("gemm_fp8_nt_groupwise", K=7168, out_dtype=F16, arch="sm_100")
+    assert g != fp("gemm_fp8_nt_groupwise", K=7168 + 128, out_dtype=BF16, arch="sm_100")
+    assert g != fp("gemm_fp8_nt_groupwise", K=7168, out_dtype=BF16, arch="sm_103")
+    with pytest.raises(TypeError):
+        fp("gemm_fp8_nt_groupwise", N=4096, K=7168, out_dtype=BF16, arch="sm_100")
+    for bad in ({"K": 7168 + 64}, {"out_dtype": torch.float32}, {"arch": "sm_90"}):
+        with pytest.raises(ValueError):
+            fp(
+                "gemm_fp8_nt_groupwise",
+                **{"K": 7168, "out_dtype": BF16, "arch": "sm_100", **bad},
+            )
+    # the fp32-weight class: the output dtype is a dimension (fp32 by default), the activation dtype is not
+    tf32 = {
+        fp("mm_tf32", N=4096, K=4096, out_dtype=od, arch="sm_100")
+        for od in (torch.float32, BF16, "f32", "bf16")
+    }
+    assert len(tf32) == 2
+    assert fp("mm_tf32", N=4096, K=4096, arch="sm_100") == fp(
+        "mm_tf32", N=4096, K=4096, out_dtype=torch.float32, arch="sm_100"
     )
+    assert fp("mm_tf32", N=4096, K=4096, out_dtype=BF16, arch="sm_100").startswith(
+        "gemm-cudnn-tf32-bf16-sm100-"
+    )
+    for bad in ({"out_dtype": F16}, {"N": 4100}, {"K": 4100}, {"arch": "sm_90"}):
+        with pytest.raises(ValueError):
+            fp("mm_tf32", **{"N": 4096, "K": 4096, "arch": "sm_100", **bad})
 
 
 @pytest.mark.parametrize("op", CASES)
@@ -135,6 +210,15 @@ def test_default_architecture_is_the_current_device(cudnn_fe):
             assert bi.fingerprint(op, N=4096, K=4096, **dims) == bi.fingerprint(
                 op, N=4096, K=4096, **dims, arch=torch.device("cuda")
             )
+    elif torch.cuda.get_device_capability() == (9, 0):
+        dims = CASES["bmm_fp8"][0]
+        assert bi.fingerprint("bmm_fp8", N=4096, K=4096, **dims) == bi.fingerprint(
+            "bmm_fp8", N=4096, K=4096, **dims, arch="sm_90"
+        )
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match="not a part of the mode"
+        ):
+            bi.fingerprint("mm_bf16", N=4096, K=4096)
     else:
         with pytest.raises(
             bi.BatchInvariantUnsupportedError, match="not a part of the mode"

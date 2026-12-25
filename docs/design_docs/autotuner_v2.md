@@ -136,9 +136,11 @@ responsible for honoring disabled tuning and validating their records.
 
 For single-rank preflight, `strict_replay=True` additionally requires a compatible
 cached winner for every non-skipped lookup, including known matching profiling
-policy for ordinary winners. It requires an identified `cache_scope="context"`
-and raises on a miss without profiling or publishing a replacement. It creates
-and yields a report when none is supplied:
+policy for ordinary winners. A valid declarative tactic override also satisfies
+strict replay (`source="override"`) without a stored measurement or measured
+winner, so an override hit does not establish measured cache coverage. It requires
+an identified `cache_scope="context"` and raises on a miss without profiling or
+publishing a replacement. It creates and yields a report when none is supplied:
 
 ```python
 with autotune_v2(

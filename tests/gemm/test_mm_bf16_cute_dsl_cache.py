@@ -160,6 +160,31 @@ def test_families_reuse_disk_cache_across_processes(tmp_path):
     assert second["builds"] == []
 
 
+_ANY_N = _SCRIPT_PRELUDE + textwrap.dedent(
+    """
+    direct, warp = d.default_tactic(M, N, K), w.default_tactic(M, N, K)
+    for n in (N, 1056, 256, 32):
+        b = (torch.randn(n, K, device="cuda", dtype=torch.bfloat16) * 0.05).t()
+        bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        for name, run in (
+            ("direct", lambda out: d.run_direct_dense(a, b, out, True, direct)),
+            ("warp_bias", lambda out: w.run_warp_splitk_dense(a, b, out, True, warp, bias)),
+        ):
+            out = torch.full((M, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+            run(out)
+            torch.cuda.synchronize()
+            check(name, out)
+    print("RESULT " + json.dumps({"builds": builds}))
+    """
+)
+
+
+def test_one_kernel_serves_every_n(tmp_path):
+    """Direct and warp split-K take N at run time: one kernel per K and tactic."""
+    result = _run(_ANY_N, _env(tmp_path))
+    assert len(result["builds"]) == 2
+
+
 def test_disabled_cache_compiles_in_process_without_artifacts(tmp_path):
     """FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 keeps working and writes nothing."""
     env = _env(tmp_path, FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
@@ -296,7 +321,6 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
             "warp_splitk",
             dict(
                 dtype="torch.bfloat16",
-                n=N,
                 k=K,
                 tactic=dataclasses.astuple(t),
                 use_pdl=True,
@@ -314,9 +338,8 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
     [
         (
             "direct",
-            dict(n=N, k=K, tactic=(128, 2, 4), use_pdl=True),
+            dict(k=K, tactic=(128, 2, 4), use_pdl=True),
             [
-                dict(n=N + 8),
                 dict(k=K + 64),
                 dict(tactic=(64, 2, 4)),
                 dict(use_pdl=False),
@@ -324,9 +347,8 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
         ),
         (
             "warp_splitk",
-            dict(n=N, k=K, tactic=(32, 8, 256, 11, 2), use_pdl=True, has_bias=False),
+            dict(k=K, tactic=(32, 8, 256, 11, 2), use_pdl=True, has_bias=False),
             [
-                dict(n=N + 32),
                 dict(k=K + 256),
                 dict(tactic=(32, 8, 256, 10, 2)),
                 dict(use_pdl=False),
@@ -395,8 +417,8 @@ _GPU_FREE_COMPILE = textwrap.dedent(
     from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as w
     dt = torch.bfloat16
     for fn in (
-        d._make_compile_fn(dt, 4096, 5120, d.DirectTactic(128, 2, 4), True),
-        w._make_compile_fn(dt, 4096, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, True),
+        d._make_compile_fn(dt, 5120, d.DirectTactic(128, 2, 4), True),
+        w._make_compile_fn(dt, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, True),
         s._make_compile_fn(dt, s.SplitKTactic(64, 8, 2, 12), True, True, (2, 1, 1), "sm_100"),
     ):
         assert fn().dump_to_object("k")
