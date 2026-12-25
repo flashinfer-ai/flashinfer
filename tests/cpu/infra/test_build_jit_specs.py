@@ -168,11 +168,14 @@ def test_build_jit_specs_submit_failure_cleans_up_active_builds(
     monkeypatch, isolated_jit
 ):
     monkeypatch.setenv("FLASHINFER_JIT_PREBUILD_MAX_JOBS", "1")
-    specs = [_spec("active"), _spec("submit_fails"), _spec("queued")]
+    specs = [_spec("active"), _spec("queued"), _spec("submit_fails")]
     started = threading.Event()
     submit_failed = threading.Event()
+    shutdown_entered = threading.Event()
     release = threading.Event()
     ran = []
+    executors = []
+    shutdown_calls = []
 
     def fake_run_ninja(workdir, ninja_file, verbose, max_jobs=None):
         name = Path(workdir).name
@@ -181,21 +184,31 @@ def test_build_jit_specs_submit_failure_cleans_up_active_builds(
             started.set()
             assert release.wait(timeout=10)
 
-    class FailingOnSecondSubmitExecutor(ThreadPoolExecutor):
+    class FailingOnThirdSubmitExecutor(ThreadPoolExecutor):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self._submit_count = 0
+            self.pending_future = None
+            executors.append(self)
 
         def submit(self, fn, /, *args, **kwargs):
             self._submit_count += 1
-            if self._submit_count == 2:
+            if self._submit_count == 3:
                 submit_failed.set()
                 raise RuntimeError("cannot start thread")
             future = super().submit(fn, *args, **kwargs)
-            assert started.wait(timeout=10)
+            if self._submit_count == 1:
+                assert started.wait(timeout=10)
+            else:
+                self.pending_future = future
             return future
 
-    monkeypatch.setattr(jit_core, "ThreadPoolExecutor", FailingOnSecondSubmitExecutor)
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            shutdown_calls.append((wait, cancel_futures))
+            shutdown_entered.set()
+            super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(jit_core, "ThreadPoolExecutor", FailingOnThirdSubmitExecutor)
     monkeypatch.setattr(jit_core, "run_ninja", fake_run_ninja)
 
     result = {}
@@ -206,21 +219,27 @@ def test_build_jit_specs_submit_failure_cleans_up_active_builds(
         except BaseException as exc:
             result["exc"] = exc
 
+    lock = FileLock(isolated_jit / "tmp" / "flashinfer_jit.lock", thread_local=False)
     worker = threading.Thread(target=run_build)
     worker.start()
-    assert started.wait(timeout=10)
-    assert submit_failed.wait(timeout=10)
+    try:
+        assert started.wait(timeout=10)
+        assert submit_failed.wait(timeout=10)
+        assert shutdown_entered.wait(timeout=10)
 
-    lock = FileLock(isolated_jit / "tmp" / "flashinfer_jit.lock", thread_local=False)
-    with pytest.raises(Timeout):
-        lock.acquire(timeout=0)
+        with pytest.raises(Timeout):
+            lock.acquire(timeout=0)
+    finally:
+        release.set()
+        worker.join(timeout=10)
 
-    release.set()
-    worker.join(timeout=10)
     assert not worker.is_alive()
     assert isinstance(result.get("exc"), RuntimeError)
     assert "cannot start thread" in str(result["exc"])
     assert ran == ["active"]
+    assert executors[0].pending_future is not None
+    assert executors[0].pending_future.cancelled()
+    assert shutdown_calls[0] == (True, True)
 
     lock.acquire(timeout=0)
     lock.release()
