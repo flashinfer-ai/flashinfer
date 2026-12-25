@@ -1,9 +1,15 @@
 """Host-only contracts for backend and capability decorators."""
 
+import gc
+import weakref
+
 import pytest
+import torch
 
 import flashinfer.api_logging as api_logging
+import flashinfer.utils as utils
 from flashinfer.utils import (
+    BackendSupportedError,
     supported_compute_capability,
     backend_requirement,
     experimental_backend,
@@ -248,3 +254,223 @@ def test_bypass_skips_backend_selection_and_checks():
 
     assert my_kernel(1) == "a"
     assert calls == ["common", "check_a", "heuristic"]
+
+
+@pytest.mark.cpu_only
+def test_auto_backend_rejection_reasons_all_kinds(monkeypatch):
+    """When backend='auto' finds no backend, BackendSupportedError lists each backend's rejection reason."""
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+    monkeypatch.setattr(utils, "get_compute_capability", lambda _device: (10, 0))
+
+    @supported_compute_capability([100])
+    def _check_val_err(x, backend="auto"):
+        raise ValueError("M must be a multiple of 64, got 3")
+
+    @supported_compute_capability([100])
+    def _check_empty_err(x, backend="auto"):
+        raise ValueError()
+
+    @supported_compute_capability([100])
+    def _check_false(x, backend="auto"):
+        return False
+
+    @supported_compute_capability([80, 90])
+    def _check_bad_cc(x, backend="auto"):
+        return True
+
+    @experimental_backend
+    @supported_compute_capability([100])
+    def _check_exp(x, backend="auto"):
+        return True
+
+    @supported_compute_capability([100])
+    def _check_heur_drop(x, backend="auto"):
+        return True
+
+    def _drop_all_heuristic(suitable_backends, x, backend="auto"):
+        assert suitable_backends == ["heur_drop"]
+        return []
+
+    @backend_requirement(
+        {
+            "val_err": _check_val_err,
+            "empty_err": _check_empty_err,
+            "false_ret": _check_false,
+            "bad_cc": _check_bad_cc,
+            "exp_gated": _check_exp,
+            "heur_drop": _check_heur_drop,
+        },
+        heuristic_func=_drop_all_heuristic,
+    )
+    def mm_demo(x, backend="auto"):
+        return mm_demo.suitable_auto_backends[0]
+
+    x = torch.empty(3, dtype=torch.float32)
+    with pytest.raises(
+        BackendSupportedError, match="No suitable auto backends found for mm_demo"
+    ) as excinfo:
+        mm_demo(x)
+
+    lines = str(excinfo.value).splitlines()
+    assert lines[0].startswith(
+        "No suitable auto backends found for mm_demo (compute capability 100)"
+    )
+    assert "FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1" in lines[0]
+    assert lines[1:] == [
+        "  val_err: M must be a multiple of 64, got 3",
+        "  empty_err: raised ValueError",
+        "  false_ret: returned False",
+        "  bad_cc: unsupported compute capability 100 (supported: [80, 90])",
+        "  exp_gated: excluded experimental backend (set FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to include)",
+        "  heur_drop: excluded by heuristic",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_auto_backend_rejection_reasons_do_not_leak_across_calls(monkeypatch):
+    """Rejection reasons are call-local: one failed call's reasons never appear in later calls."""
+    monkeypatch.setattr(utils, "get_compute_capability", lambda _device: (9, 0))
+    state = {"common": True, "mode": "first_fail"}
+
+    def _common(x, backend="auto"):
+        return state["common"]
+
+    @supported_compute_capability([90])
+    def _check_a(x, backend="auto"):
+        if state["mode"] == "first_fail":
+            raise ValueError("first-call alpha reason")
+        return True
+
+    @supported_compute_capability([90])
+    def _check_b(x, backend="auto"):
+        if state["mode"] == "first_fail":
+            return False
+        if state["mode"] == "second_fail":
+            raise ValueError("second-call beta reason")
+        return True
+
+    def _heuristic(suitable_backends, x, backend="auto"):
+        if state["mode"] == "second_fail":
+            return []
+        return list(suitable_backends)
+
+    @backend_requirement(
+        {"a": _check_a, "b": _check_b},
+        common_check=_common,
+        heuristic_func=_heuristic,
+    )
+    def my_kernel(x, backend="auto"):
+        return my_kernel.suitable_auto_backends[0]
+
+    x = torch.empty(1)
+
+    with pytest.raises(BackendSupportedError) as exc1:
+        my_kernel(x)
+    msg1 = str(exc1.value)
+    assert "a: first-call alpha reason" in msg1
+    assert "b: returned False" in msg1
+
+    state["mode"] = "succeed"
+    assert my_kernel(x) == "a"
+
+    state["mode"] = "second_fail"
+    with pytest.raises(BackendSupportedError) as exc2:
+        my_kernel(x)
+    msg2 = str(exc2.value)
+    assert "first-call alpha reason" not in msg2
+    assert "returned False" not in msg2
+    assert msg2.splitlines() == [
+        "No suitable auto backends found for my_kernel (compute capability 90):",
+        "  a: excluded by heuristic",
+        "  b: second-call beta reason",
+    ]
+
+    state["common"] = False
+    with pytest.raises(BackendSupportedError) as exc3:
+        my_kernel(x)
+    msg3 = str(exc3.value)
+    assert "first-call alpha reason" not in msg3
+    assert "second-call beta reason" not in msg3
+    assert "excluded by heuristic" not in msg3
+    assert msg3.splitlines() == [
+        "No suitable auto backends found for my_kernel (compute capability 90):",
+        "  common_check: returned False",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_auto_backend_rejection_without_tensor_and_multiline_message():
+    """Calls without tensor arguments omit the compute-capability header suffix and indent multiline messages."""
+
+    def _check_multi(x, backend="auto"):
+        raise ValueError("invalid tile shape\nmust divide 128")
+
+    def _check_cc_lambda(x, backend="auto"):
+        return True
+
+    _check_multi.is_compute_capability_supported = lambda cc: True
+    _check_cc_lambda.is_compute_capability_supported = lambda cc: False
+
+    @backend_requirement(
+        {"multi": _check_multi, "cc_only": _check_cc_lambda},
+        heuristic_func=lambda backends, *args, **kwargs: list(backends),
+    )
+    def host_op(x, backend="auto"):
+        return host_op.suitable_auto_backends[0]
+
+    with pytest.raises(BackendSupportedError) as excinfo:
+        host_op(42)
+
+    assert str(excinfo.value).splitlines() == [
+        "No suitable auto backends found for host_op:",
+        "  multi: invalid tile shape",
+        "    must divide 128",
+        "  cc_only: unsupported compute capability None",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_auto_backend_rejected_value_error_does_not_retain_inputs(monkeypatch):
+    """Caught checker ValueErrors must not keep input tensors alive via traceback cycles."""
+    monkeypatch.setattr(utils, "get_compute_capability", lambda _device: (9, 0))
+    allow_fallback = {"ok": True}
+
+    @supported_compute_capability([90])
+    def _check_reject(x, backend="auto"):
+        raise ValueError("bias is not supported")
+
+    @supported_compute_capability([90])
+    def _check_fallback(x, backend="auto"):
+        if not allow_fallback["ok"]:
+            raise ValueError("fallback also rejected")
+        return True
+
+    @backend_requirement(
+        {"reject": _check_reject, "fallback": _check_fallback},
+        heuristic_func=lambda backends, *args, **kwargs: list(backends),
+    )
+    def op(x, backend="auto"):
+        return op.suitable_auto_backends[0]
+
+    def _invoke_success():
+        t = torch.empty(16, dtype=torch.float32)
+        ref = weakref.ref(t)
+        assert op(t) == "fallback"
+        return ref
+
+    def _invoke_failure():
+        t = torch.empty(16, dtype=torch.float32)
+        ref = weakref.ref(t)
+        with pytest.raises(BackendSupportedError):
+            op(t)
+        return ref
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert _invoke_success()() is None
+        allow_fallback["ok"] = False
+        assert _invoke_failure()() is None
+    finally:
+        if was_enabled:
+            gc.enable()

@@ -1635,6 +1635,12 @@ def _make_bind_with_defaults(sig: inspect.Signature) -> Callable:
     return bind
 
 
+_REJECTED_CC = object()
+_REJECTED_FALSE = object()
+_REJECTED_EXPERIMENTAL = object()
+_REJECTED_HEURISTIC = object()
+
+
 def backend_requirement(
     backend_checks: Dict[str, Callable],
     common_check: Optional[Callable] = None,
@@ -1714,7 +1720,9 @@ def backend_requirement(
     Raises
     ------
     BackendSupportedError
-        If the function is called with an unsupported backend or compute capability.
+        If the function is called with an unsupported backend or compute capability, or
+        if ``backend="auto"`` finds no suitable backend (listing each candidate backend's
+        rejection reason).
     ValueError
         If the problem size is not supported for the given backend.
 
@@ -1850,47 +1858,120 @@ def backend_requirement(
             # Whether the given backend exists in the API
             return backend in backend_checks
 
+        def _format_rejection_reason(
+            backend: str, reason: object, cc: Optional[int]
+        ) -> str:
+            if reason is _REJECTED_CC:
+                ccs = getattr(backend_checks[backend], "_supported_ccs", None)
+                if ccs and cc not in ccs:
+                    return (
+                        f"unsupported compute capability {cc} "
+                        f"(supported: {sorted(ccs)})"
+                    )
+                return f"unsupported compute capability {cc}"
+            if reason is _REJECTED_FALSE:
+                return "returned False"
+            if reason is _REJECTED_EXPERIMENTAL:
+                return (
+                    "excluded experimental backend "
+                    "(set FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to include)"
+                )
+            if reason is _REJECTED_HEURISTIC:
+                return "excluded by heuristic"
+            if isinstance(reason, ValueError):
+                msg = str(reason).strip()
+                if not msg:
+                    return "raised ValueError"
+                return "\n    ".join(msg.splitlines())
+            return str(reason)
+
+        def _no_suitable_auto_backends_message(
+            cc: Optional[int],
+            dropped: Sequence[str],
+            rejected: Dict[str, object],
+            common_failed: bool = False,
+        ) -> str:
+            cc_info = f" (compute capability {cc})" if cc is not None else ""
+            hint = (
+                f" (experimental backend(s) {sorted(dropped)} were "
+                f"excluded from automatic selection; set "
+                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
+                f"include them, or pass backend= explicitly)"
+                if dropped
+                else ""
+            )
+            header = (
+                f"No suitable auto backends found for {func.__name__}{cc_info}{hint}"
+            )
+            if common_failed:
+                lines = ["  common_check: returned False"]
+            else:
+                lines = [
+                    f"  {b}: {_format_rejection_reason(b, rejected[b], cc)}"
+                    for b in backend_checks
+                    if b in rejected
+                ]
+            if not lines:
+                return header
+            return f"{header}:\n" + "\n".join(lines)
+
         def suitable_auto_backends(cc, *args, **kwargs):
             # Cleared up front rather than only on the path that computes it: the
-            # "no suitable auto backends" hint reads this attribute after a failed
-            # call, and the common_check early return below would otherwise leave
-            # the previous call's value in place -- reporting a problem-size
-            # failure as an experimental-backend exclusion.
+            # last-call attribute must reflect common_check early returns too.
             wrapper.dropped_experimental_backends = []
             if common_check is not None and not common_check(*args, **kwargs):
-                return False
+                return _no_suitable_auto_backends_message(
+                    cc, (), {}, common_failed=True
+                )
             suitable_backends = []
-            # Check for each backend support
-            for backend in backend_checks:
-                req_checker = backend_checks[backend]
-                try:
-                    if req_checker(
-                        *args, **kwargs
-                    ) and req_checker.is_compute_capability_supported(cc):
-                        suitable_backends.append(backend)
-                except ValueError:
-                    continue
-            # Experimental backends enter automatic selection only with the
-            # explicit opt-in. Autotuning tunes over this same list, so the
-            # filter covers it too. Remember what was dropped for the error hint.
-            dropped = [b for b in suitable_backends if b in experimental_backends]
-            if dropped and not experimental_auto_backends_allowed():
-                suitable_backends = [
-                    b for b in suitable_backends if b not in experimental_backends
-                ]
-            else:
-                dropped = []
-            wrapper.dropped_experimental_backends = dropped
-            # If a heuristic function is provided, filter the suitable backends based on the heuristic function
-            assert heuristic_func is not None, "Heuristic function must be provided"
-            suitable_backends = heuristic_func(suitable_backends, *args, **kwargs)
-            if not suitable_backends:
-                return False
-            for b in suitable_backends:
-                if b in experimental_backends:
-                    warn_experimental_backend_once(func.__name__, b, automatic=True)
-            wrapper.suitable_auto_backends = suitable_backends
-            return True
+            # Record lightweight rejection tokens only; strings are formatted solely
+            # on the cold error path when no backend remains suitable. Drop tracebacks
+            # and clear ``rejected`` on exit so caught exceptions cannot pin this frame
+            # (and its tensor arguments) in a reference cycle until cyclic GC.
+            rejected: Dict[str, object] = {}
+            try:
+                for backend, req_checker in backend_checks.items():
+                    try:
+                        ok = req_checker(*args, **kwargs)
+                    except ValueError as exc:
+                        exc.__traceback__ = None
+                        rejected[backend] = exc
+                        continue
+                    if not ok:
+                        rejected[backend] = _REJECTED_FALSE
+                        continue
+                    if not req_checker.is_compute_capability_supported(cc):
+                        rejected[backend] = _REJECTED_CC
+                        continue
+                    suitable_backends.append(backend)
+                # Experimental backends enter automatic selection only with the
+                # explicit opt-in. Autotuning tunes over this same list, so the
+                # filter covers it too. Remember what was dropped for the error hint.
+                dropped = [b for b in suitable_backends if b in experimental_backends]
+                if dropped and not experimental_auto_backends_allowed():
+                    for b in dropped:
+                        rejected[b] = _REJECTED_EXPERIMENTAL
+                    suitable_backends = [
+                        b for b in suitable_backends if b not in experimental_backends
+                    ]
+                else:
+                    dropped = []
+                wrapper.dropped_experimental_backends = dropped
+                # If a heuristic function is provided, filter the suitable backends based on the heuristic function
+                assert heuristic_func is not None, "Heuristic function must be provided"
+                suitable_backends = heuristic_func(suitable_backends, *args, **kwargs)
+                if not suitable_backends:
+                    for backend in backend_checks:
+                        if backend not in rejected:
+                            rejected[backend] = _REJECTED_HEURISTIC
+                    return _no_suitable_auto_backends_message(cc, dropped, rejected)
+                for b in suitable_backends:
+                    if b in experimental_backends:
+                        warn_experimental_backend_once(func.__name__, b, automatic=True)
+                wrapper.suitable_auto_backends = suitable_backends
+                return None
+            finally:
+                rejected.clear()
 
         def _get_capability(*args, **kwargs):
             capability = None
@@ -1937,21 +2018,11 @@ def backend_requirement(
 
                 if has_backend_choices():
                     if backend == "auto":
-                        if not suitable_auto_backends(
+                        auto_err_msg = suitable_auto_backends(
                             capability, **kwargs_with_defaults
-                        ):
-                            dropped = wrapper.dropped_experimental_backends
-                            hint = (
-                                f" (experimental backend(s) {sorted(dropped)} were "
-                                f"excluded from automatic selection; set "
-                                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
-                                f"include them, or pass backend= explicitly)"
-                                if dropped
-                                else ""
-                            )
-                            raise BackendSupportedError(
-                                f"No suitable auto backends found for {func.__name__}{hint}"
-                            )
+                        )
+                        if auto_err_msg is not None:
+                            raise BackendSupportedError(auto_err_msg)
                     else:
                         if not is_backend_supported(backend, capability):
                             extra = (
