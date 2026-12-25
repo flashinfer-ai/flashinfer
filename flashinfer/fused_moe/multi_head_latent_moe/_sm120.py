@@ -983,8 +983,23 @@ def prepare_sm120_weights(
     return torch.cat((w1, w2), dim=-1).contiguous()
 
 
+def needs_work_cnt(dim: int, inter: int) -> bool:
+    """True when SM120 uses the BM=128 dynamic-queue kernel and can consume a pre-zeroed work counter."""
+    return dim == HEAD_DIM and inter % CHUNK == 0
+
+
 def run_experts_sm120(
-    x_rows, src, blk_e, nvb, w, m_max, alpha, limit, num_ctas=None, block_m=BLOCK_M
+    x_rows,
+    src,
+    blk_e,
+    nvb,
+    w,
+    m_max,
+    alpha,
+    limit,
+    num_ctas=None,
+    block_m=BLOCK_M,
+    work_cnt=None,
 ):
     """Fused expert MLP. ``x_rows`` [T*H, 256] bf16; ``src``/``blk_e``/``nvb``/``m_max`` from ``plan(..., bm=block_m)`` (128 or 64,
     default :data:`BLOCK_M`); ``w`` from :func:`prepare_sm120_weights`. Returns bf16 slot rows y [m_max, 256] (the fp32
@@ -1021,7 +1036,11 @@ def run_experts_sm120(
         num_ctas = torch.cuda.get_device_properties(device).multi_processor_count
     fn = _compiled(chunks * CHUNK, device, block_m)
     if block_m == BLOCK_M_128:
-        work_cnt = torch.zeros(1, dtype=torch.int32, device=x_rows.device)
+        if work_cnt is None:
+            from . import _plan_cute
+
+            work_cnt = torch.empty(1, dtype=torch.int32, device=x_rows.device)
+            _plan_cute._memset0(work_cnt)
         fn(
             x_rows,
             src,
