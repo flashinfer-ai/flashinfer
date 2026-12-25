@@ -10322,6 +10322,7 @@ def _cake_mm_mxfp8_requirement(
 
 
 _MM_MXFP8_SM12X_B12X_MAX_M = 1024
+_MM_MXFP8_SM12X_CUDNN_N_ALIGNMENT = 8
 
 
 def _heuristic_func_mm_mxfp8(
@@ -10358,6 +10359,7 @@ def _heuristic_func_mm_mxfp8(
             CUDNN_AVAILABLE
             and "cudnn" in suitable_backends
             and a.shape[0] > _MM_MXFP8_SM12X_B12X_MAX_M
+            and b.shape[1] % _MM_MXFP8_SM12X_CUDNN_N_ALIGNMENT == 0
         ):
             order = ["cudnn", "b12x", "cutlass"]
         else:
@@ -10509,9 +10511,10 @@ def mm_mxfp8(
         autotuner also ranks the CuTe-DSL and cuDNN backends where they are
         suitable; untuned calls run CUTLASS. On SM120/SM121, when the b12x
         backend's requirements are met, ``"auto"`` prefers b12x for ``M <= 1024``
-        and prefers cuDNN over b12x when ``M > 1024`` and cuDNN is available and
-        suitable. Eligible ``"cutedsl_low_latency"``
-        problems include it as the last heuristic candidate.
+        or when ``N % 8 != 0``, and prefers cuDNN over b12x when ``M > 1024``,
+        ``N % 8 == 0``, and cuDNN is available and suitable. Eligible
+        ``"cutedsl_low_latency"`` problems include it as the last heuristic
+        candidate.
         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
