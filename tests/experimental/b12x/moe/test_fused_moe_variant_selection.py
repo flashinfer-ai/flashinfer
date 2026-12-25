@@ -1003,7 +1003,9 @@ def test_micro_policy_excludes_prq_a4_formats_it_cannot_read(scale_format):
         ((12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell", 2, 10, "dynamic"),
         ((12, 0), 170, "NVIDIA GeForce RTX 5090", 2, 10, "dynamic"),
         ((12, 0), 156, "NVIDIA RTX 6000D", 3, 6, "dynamic"),
+        ((12, 0), 128, "Synthetic SM120 128-SM", 2, 8, "dynamic"),
         # Small-SM SM120 and SM121 GB10 keep the 64-pair cutover to avoid multi-wave spill.
+        ((12, 0), 127, "Synthetic SM120 127-SM", 2, 8, "micro"),
         ((12, 0), 36, "NVIDIA GeForce RTX 5060 Ti", 4, 10, "micro"),
         ((12, 0), 36, "NVIDIA GeForce RTX 5060 Ti", 7, 10, "dynamic"),
         ((12, 1), 48, "NVIDIA GB10", 4, 10, "micro"),
