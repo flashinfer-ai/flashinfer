@@ -1865,7 +1865,7 @@ _JIT_MASK_INDPTR_C_DTYPES: dict[str, torch.dtype] = {
 def _resolve_jit_mask_indptr_dtype(
     additional_tensor_names: List[str],
     additional_tensor_dtypes: List[str],
-) -> torch.dtype:
+) -> Optional[torch.dtype]:
     for name, c_dtype in zip(
         additional_tensor_names, additional_tensor_dtypes, strict=True
     ):
@@ -1884,7 +1884,7 @@ def _resolve_jit_mask_indptr_dtype(
                 f"Unsupported C dtype {c_dtype!r} for 'maybe_mask_indptr'; "
                 f"expected one of {sorted(_JIT_MASK_INDPTR_C_DTYPES)}."
             )
-    return torch.int32
+    return None
 
 
 def _bit_mask_indptr_to_byte_mask_indptr(
@@ -6022,7 +6022,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 raise ValueError(
                     "mask_indptr_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in the attention computation."
                 )
-            if self._mask_indptr_buf.dtype != self._mask_indptr_dtype:
+            if (
+                self._mask_indptr_dtype is not None
+                and self._mask_indptr_buf.dtype != self._mask_indptr_dtype
+            ):
                 raise ValueError(
                     f"mask_indptr_buf dtype ({self._mask_indptr_buf.dtype}) must match "
                     f"the mask indptr dtype expected by the kernel ({self._mask_indptr_dtype})."
@@ -6234,7 +6237,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 raise ValueError(
                     "mask_indptr_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in attention computation."
                 )
-            if self._mask_indptr_buf.dtype != self._mask_indptr_dtype:
+            if (
+                self._mask_indptr_dtype is not None
+                and self._mask_indptr_buf.dtype != self._mask_indptr_dtype
+            ):
                 raise ValueError(
                     f"mask_indptr_buf dtype ({self._mask_indptr_buf.dtype}) must match "
                     f"the mask indptr dtype expected by the kernel ({self._mask_indptr_dtype})."
@@ -6323,6 +6329,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 paged_kv_last_page_len,
                 page_size,
             )
+        target_mask_indptr_dtype = self._mask_indptr_dtype or (
+            self._mask_indptr_buf.dtype
+            if torch.is_tensor(self._mask_indptr_buf)
+            else torch.int32
+        )
         if packed_custom_mask is None and custom_mask is not None:
             # create packed custom mask from custom mask
             # The segment_packbits kernel requires the indptr on the mask's
@@ -6334,11 +6345,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 mask_indptr.to(custom_mask.device),
                 bitorder="little",
             )
-            if mask_indptr.dtype != self._mask_indptr_dtype:
-                mask_indptr = mask_indptr.to(self._mask_indptr_dtype)
+            if mask_indptr.dtype != target_mask_indptr_dtype:
+                mask_indptr = mask_indptr.to(target_mask_indptr_dtype)
         elif packed_custom_mask is not None:
             mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(
-                mask_indptr, dtype=self._mask_indptr_dtype
+                mask_indptr, dtype=target_mask_indptr_dtype
             )
 
         if prefix_len_ptr is not None and self._variant_owns_mask:
@@ -9121,7 +9132,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 raise ValueError(
                     "mask_indptr_buf must be initialized with a torch.Tensor in cuda graph mode if we use custom mask in the attention computation."
                 )
-            if self._mask_indptr_buf.dtype != self._mask_indptr_dtype:
+            if (
+                self._mask_indptr_dtype is not None
+                and self._mask_indptr_buf.dtype != self._mask_indptr_dtype
+            ):
                 raise ValueError(
                     f"mask_indptr_buf dtype ({self._mask_indptr_buf.dtype}) must match "
                     f"the mask indptr dtype expected by the kernel ({self._mask_indptr_dtype})."
@@ -9274,6 +9288,11 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
         if custom_mask is not None or packed_custom_mask is not None:
             mask_indptr = _compute_mask_indptr(qo_indptr, kv_indptr)
+        target_mask_indptr_dtype = self._mask_indptr_dtype or (
+            self._mask_indptr_buf.dtype
+            if torch.is_tensor(self._mask_indptr_buf)
+            else torch.int32
+        )
         if packed_custom_mask is None and custom_mask is not None:
             # create packed custom mask from custom mask
             # segment_packbits requires mask_indptr on the same device as
@@ -9285,11 +9304,11 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 mask_indptr.to(custom_mask.device),
                 bitorder="little",
             )
-            if mask_indptr.dtype != self._mask_indptr_dtype:
-                mask_indptr = mask_indptr.to(self._mask_indptr_dtype)
+            if mask_indptr.dtype != target_mask_indptr_dtype:
+                mask_indptr = mask_indptr.to(target_mask_indptr_dtype)
         elif packed_custom_mask is not None:
             mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(
-                mask_indptr, dtype=self._mask_indptr_dtype
+                mask_indptr, dtype=target_mask_indptr_dtype
             )
 
         if (

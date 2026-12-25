@@ -793,6 +793,7 @@ struct FlashCustomMaskInt64 : AttentionVariantBase {
         _resolve_jit_mask_indptr_dtype(["maybe_mask_indptr"], ["unsigned long int"])
         == expected_c_long_dtype
     )
+    assert _resolve_jit_mask_indptr_dtype(["maybe_custom_mask"], ["uint8_t"]) is None
 
     # CUDA-graph wrappers reject mismatched mask_indptr_buf dtype before modifying plan state
     w_ragged_cg_bad = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
