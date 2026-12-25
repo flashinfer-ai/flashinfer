@@ -1857,7 +1857,8 @@ def top_k_varlen(
                               ``-FLT_MAX`` converted to ``dtype``. Decode mode
                               only.
         ``"gvr_2"``         — Self-sampling GVR V2 kernel.
-                              SM100, SM103 or SM107 with an installed CuTe DSL.
+                              SM100, SM103, SM107, SM120 or SM121 with an
+                              installed CuTe DSL.
                               fp32 only; unit inner stride, row stride a
                               multiple of 4 elements (for a single row, the
                               width), 16-byte-aligned base, non-overlapping
@@ -1867,7 +1868,9 @@ def top_k_varlen(
                               affecting only the speed; ``load_balance``
                               ignored; padded value slots hold
                               ``finfo(float32).min``; NaN ordering is
-                              implementation-specific. Decode mode, and the
+                              implementation-specific (the engines used on
+                              SM120 and SM121 skip NaN logits, which
+                              ``"radix"`` selects). Decode mode, and the
                               only backend of windowed (prefill) mode. CUDA
                               graphs: a geometry must be compiled before it is
                               captured. Warm up each decode geometry (row

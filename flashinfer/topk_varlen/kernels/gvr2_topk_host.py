@@ -88,9 +88,7 @@ def _device():
     return _dev_mod
 
 
-_SM_COUNT = {}
-_SMEM_OPTIN = {}
-_SUPPORTS_CLUSTER = {}
+_DEVICE_CAPS = {}
 
 # Dynamic SMEM required by the unsplit (R == 1) big-regime main slab exceeds
 # the 99 KiB (101,376 B) opt-in shared-memory cap of SM120/SM121 GPUs:
@@ -99,44 +97,41 @@ _SUPPORTS_CLUSTER = {}
 _BIG_R1_MIN_OPTIN_SMEM = 170000
 
 
-def _sm_count() -> int:
-    """SM count of the CURRENT device (per-device cache). FlashInfer-local
-    knob of ``route()``'s register-resident band (``wide`` / one-wave tests);
-    the streaming-path constants stay at upstream's 148 — see route()."""
+def _device_caps() -> tuple[int, int, bool]:
+    """SM count, opt-in shared memory per block in bytes, and whether clusters of
+    more than one CTA can launch, for the CURRENT device. One cached tuple per
+    device, so that a launcher cache key costs one lookup."""
     d = torch.cuda.current_device()
-    v = _SM_COUNT.get(d)
-    if v is None:
-        v = _SM_COUNT[d] = int(torch.cuda.get_device_properties(d).multi_processor_count)
-    return v
-
-
-def _smem_optin() -> int:
-    """Opt-in shared memory per block (bytes) of the CURRENT device (cached)."""
-    d = torch.cuda.current_device()
-    v = _SMEM_OPTIN.get(d)
-    if v is None:
+    caps = _DEVICE_CAPS.get(d)
+    if caps is None:
+        props = torch.cuda.get_device_properties(d)
         try:
             from ...utils import get_shared_bytes_per_block_optin
 
-            v = int(get_shared_bytes_per_block_optin(torch.device("cuda", d)))
+            smem = get_shared_bytes_per_block_optin(torch.device("cuda", d))
         except ImportError:  # standalone dir fallback
-            v = int(torch.cuda.get_device_properties(d).shared_memory_per_block_optin)
-        _SMEM_OPTIN[d] = v
-    return v
+            smem = props.shared_memory_per_block_optin
+        # SM120/SM121 have a 1x1x1 cluster shape: no reg_clus, no clus
+        clusters = torch.cuda.get_device_capability(d)[0] in (9, 10)
+        caps = _DEVICE_CAPS[d] = (int(props.multi_processor_count), int(smem), clusters)
+    return caps
+
+
+def _sm_count() -> int:
+    """SM count of the CURRENT device. FlashInfer-local knob of ``route()``'s
+    register-resident band (``wide`` / one-wave tests); the streaming-path
+    constants stay at upstream's 148 — see route()."""
+    return _device_caps()[0]
+
+
+def _smem_optin() -> int:
+    """Opt-in shared memory per block (bytes) of the CURRENT device."""
+    return _device_caps()[1]
 
 
 def _supports_cluster() -> bool:
-    """Whether the CURRENT device supports CTA cluster sizes > 1 (cached).
-
-    Consumer/workstation Blackwell (SM120/SM121) has a 1x1x1 cluster shape and
-    cannot launch multi-CTA cluster kernels (``reg_clus``, ``clus``).
-    """
-    d = torch.cuda.current_device()
-    v = _SUPPORTS_CLUSTER.get(d)
-    if v is None:
-        major, _ = torch.cuda.get_device_capability(d)
-        v = _SUPPORTS_CLUSTER[d] = major in (9, 10)
-    return v
+    """Whether the CURRENT device can launch clusters of more than one CTA."""
+    return _device_caps()[2]
 
 
 def _arch_token() -> str:
@@ -934,21 +929,8 @@ def route_streaming(
 _VARLEN_CACHE = {}
 
 
-def _varlen_cache_key(
-    num_rows,
-    npad,
-    k,
-    n_env,
-    next_n,
-    cr,
-    hint_free,
-    page_shift,
-    *,
-    arch_token=None,
-    sms=None,
-    max_smem=None,
-    allow_cluster=None,
-):
+def _varlen_cache_key(num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift):
+    """Launcher cache key of a decode launch on the CURRENT device."""
     return (
         num_rows,
         npad,
@@ -958,10 +940,8 @@ def _varlen_cache_key(
         cr,
         hint_free,
         page_shift,
-        _arch_token() if arch_token is None else arch_token,
-        _sm_count() if sms is None else sms,
-        _smem_optin() if max_smem is None else max_smem,
-        _supports_cluster() if allow_cluster is None else allow_cluster,
+        _arch_token(),
+        *_device_caps(),
     )
 
 
@@ -1085,9 +1065,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     ``page_shift`` (log2 page size, hint-free only) selects the PAGED engines: the
     page table rides in the dead pre_idx slot and every emitted index leaves the
     kernel as a physical KV slot (see ``_pt_xf`` in the device module)."""
-    sms = _sm_count()
-    max_smem = _smem_optin()
-    allow_cluster = _supports_cluster()
+    sms, max_smem, allow_cluster = _device_caps()
     hint_free = bool(hint_free)
     paged = page_shift is not None
     if paged and not hint_free:
@@ -1100,19 +1078,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = _varlen_cache_key(
-        num_rows,
-        npad,
-        k,
-        n_env,
-        next_n,
-        cr,
-        hint_free,
-        page_shift,
-        sms=sms,
-        max_smem=max_smem,
-        allow_cluster=allow_cluster,
-    )
+    key = _varlen_cache_key(num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1363,14 +1329,14 @@ def _prefill_env_error() -> str | None:
 _PREFILL_CACHE: dict = {}
 _PREFILL_ROW_SLAB = 32768  # gridDim.y <= 65535; slab so keys stay bounded
 _PREFILL_TIER_ROWS = (75, 149, 297)  # (rows<=148, 149..296, >296) band reps
-# The tier-0 plan is the BLK=1024 non-split slab, whose compile-time pair-sample
-# gate is n > 16384, so under an envelope <= 16384 every row runs the unsampled
-# path. The tier-1 BLK=512 plan samples above its own gate (4096 for k <= 1024,
-# 8192 for k > 1024); <= 148-row launches take it when the envelope is above
-# that gate by a margin (just above the gate the freshly sampling BLK=512 plan
-# is slower than the unsampled BLK=1024 plan for b >= 32) and at most 16384
-# (above that the BLK=1024 plan samples too and is the better slab). Upstream
-# TRT-LLM refinement of #18702.
+# Tiers 0 and 1 run the same BLK=512 engine: the envelope bucket is at most 32768,
+# where _big_regime keeps the 75-row representative off the BLK=1024 slab. They
+# differ in the tuning scalars of _prefill_launcher: tier 0 keeps those of the big
+# regime (it aims at more survivors and never samples a row below the sample gate:
+# 4096 columns for k <= 1024, 8192 for k > 1024). <= 148-row launches take tier 1
+# when the envelope is above that gate by a margin and at most 16384. Upstream
+# TRT-LLM refinement of #18702, which set these bounds when tier 0 was the
+# BLK=1024 slab.
 _PREFILL_T1_MARGIN = 256
 _PREFILL_T1_MAX = 16384
 
@@ -1528,6 +1494,7 @@ def _prefill_cache_key(fam: str, tier_or_tpl, k: int, n_bucket: int, abs_out: bo
     # main: tiers 1/2 fix U, so the bucket does not change their engine —
     # collapse it to one key so warmup covers them with a single launch.
     # reg: the compile tuple + envelope constants identify the launcher.
+    sms, max_smem, _ = _device_caps()
     if fam == "main":
         tier = tier_or_tpl
         return (
@@ -1537,10 +1504,10 @@ def _prefill_cache_key(fam: str, tier_or_tpl, k: int, n_bucket: int, abs_out: bo
             n_bucket if tier == 0 else 0,
             bool(abs_out),
             _arch_token(),
-            _sm_count(),
-            _smem_optin(),
+            sms,
+            max_smem,
         )
-    return ("reg", tier_or_tpl, k, bool(abs_out), _arch_token(), _sm_count())
+    return ("reg", tier_or_tpl, k, bool(abs_out), _arch_token(), sms)
 
 
 def _prefill_reg_launcher(plan: dict, k: int, abs_out: bool = False) -> tuple:
@@ -1628,7 +1595,7 @@ def _prefill_launcher(tier: int, k: int, n_bucket: int, abs_out: bool = False) -
             tpl[:6] + (False,) + (1, 0, 1), hint_free=True, prefill=True, prefill_abs=abs_out
         )
     )
-    big = tpl[0] == 1024
+    big = tier == 0
     # r_const==1 branch of the _varlen_launcher tuning scalars
     aim_base = (
         (4 * k if k >= 1024 else 2 * k) if big else ((11 * k) // 8 if k >= 1024 else (3 * k) // 2)
@@ -2210,15 +2177,8 @@ _GVR_MAX_DEV = GVR_MAX_DEV
 # per-family launcher builders (cold path: once per distinct shape key)
 # ---------------------------------------------------------------------------
 def _build_launcher(b, n, npad, k):
-    rd = route(
-        b,
-        n,
-        npad,
-        k,
-        sms=_sm_count(),
-        max_smem=_smem_optin(),
-        allow_cluster=_supports_cluster(),
-    )
+    sms, max_smem, allow_cluster = _device_caps()
+    rd = route(b, n, npad, k, sms=sms, max_smem=max_smem, allow_cluster=allow_cluster)
     fam = rd["kernel"]
     tpl = tuple(rd["tpl"])
     rt = rd["rt"]
@@ -2399,7 +2359,7 @@ def _run_impl(logits, pre_idx, n_valid, indices, ws, values=None):
                 values[:, n:] = torch.finfo(_F32).min  # -FLT_MAX pad
         return
 
-    key = (b, n, npad, k, _arch_token(), _sm_count(), _smem_optin(), _supports_cluster())
+    key = (b, n, npad, k, _arch_token(), *_device_caps())
     lc = _LAUNCH_CACHE.get(key)
     if lc is None:
         lc = _build_launcher(b, n, npad, k)
@@ -3025,9 +2985,7 @@ def warmup_varlen(
     rows_list = []
     r = nn
     r_max = req_rows[-1]
-    sms = _sm_count()
-    max_smem = _smem_optin()
-    allow_cluster = _supports_cluster()
+    sms, max_smem, allow_cluster = _device_caps()
     while r <= r_max:
         plan_free = route(
             r,

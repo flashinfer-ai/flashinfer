@@ -25,6 +25,7 @@ CUDA-graph replay after warm-up, and the API/backends' admission rules.
 
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -549,6 +550,22 @@ def test_prefill_route_table_pure():
         assert r(8192, 512, 8192) is None
     finally:
         mp.undo()
+
+
+@pytest.mark.parametrize("top_k,aim", [(512, 1024), (1024, 4096), (2048, 8192)])
+def test_prefill_tier0_tuning_scalars(monkeypatch, top_k, aim):
+    """Tier 0 (at most 148 rows) launches the BLK=512 engine with the scalars of
+    the big regime: it aims at 4k survivors (2k at k = 512) and never samples a
+    row below the sample gate. Host logic only, with a stub device module."""
+    stub = types.SimpleNamespace(get_compiled=lambda tpl, **kw: object())
+    monkeypatch.setattr(_host, "_device", lambda: stub)
+    monkeypatch.setattr(_host, "_gate_first_call", lambda fn: fn)
+    monkeypatch.setattr(_host, "_arch_token", lambda: "sm100")
+    monkeypatch.setattr(_host, "_device_caps", lambda: (148, 232448, True))
+    monkeypatch.setattr(_host, "_PREFILL_CACHE", {})
+    for bucket in (4096, 16384, 32768):
+        aim_base, _, _, sd_en, _ = _host._prefill_launcher(0, top_k, bucket)[3]
+        assert (aim_base, sd_en) == (aim, 0)
 
 
 @requires_gvr2

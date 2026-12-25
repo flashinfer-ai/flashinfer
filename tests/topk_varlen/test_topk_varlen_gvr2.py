@@ -29,6 +29,7 @@ The route-dispatch fuzz tests are CPU-only (pure-Python host dispatch).
 """
 
 import math
+import types
 
 import pytest
 import torch
@@ -3121,13 +3122,31 @@ def test_gvr2_sm120_routing_respects_smem_and_cluster_caps():
                 assert _host._prefill_tier(rows, 1048576, k, max_smem=sm120_smem) == 1
             assert _host._prefill_tier(128, 1048576, k, max_smem=232448) == 0
 
-        # Verify paged main kernel drops pt_smem to 0 when plan["smem"] + 2048 + 4*pt_smem > max_smem
-        plan_split_k2048 = _host.route(
-            4, 262144, 262144, 2048, sms=sms, max_smem=sm120_smem, allow_cluster=False
-        )
-        assert plan_split_k2048["kernel"] == "main"
-        assert plan_split_k2048["smem"] == 98344
-        assert plan_split_k2048["smem"] + 2048 + 4 * 512 > sm120_smem
+
+@pytest.mark.parametrize(
+    "arch,caps,want",
+    [("sm120", (188, 101376, False), 0), ("sm100", (148, 232448, True), 512)],
+)
+def test_gvr2_paged_main_page_table_smem_fits_the_device(monkeypatch, arch, caps, want):
+    """The 1024-thread split slab needs 98,344 B of dynamic smem at K = 2048. A
+    paged launch also stages its 512-entry page table there if that fits the
+    device's limit; under the 99 KiB of SM120/SM121 it does not, and the engine
+    is compiled without the staging. Host logic only, with a stub device module."""
+    staged = []
+
+    def get_compiled(tpl, **kw):
+        staged.append(kw["pt_smem"])
+        return object()
+
+    stub = types.SimpleNamespace(get_compiled=get_compiled)
+    monkeypatch.setattr(_host, "_device", lambda: stub)
+    monkeypatch.setattr(_host, "_gate_first_call", lambda fn: fn)
+    monkeypatch.setattr(_host, "_arch_token", lambda: arch)
+    monkeypatch.setattr(_host, "_device_caps", lambda: caps)
+    monkeypatch.setattr(_host, "_VARLEN_CACHE", {})
+    lc = _host._varlen_launcher(4, 262144, 2048, 262144, 1, 1, True, 9)
+    assert lc[0] == "main"
+    assert staged == [want]
 
 
 @requires_gvr2
