@@ -223,6 +223,43 @@ def test_mega_layer_forward_rejects_topk_weights_shape_mismatch():
         layer.forward(t)
 
 
+@pytest.mark.parametrize(
+    "id_rows, weight_rows, match",
+    [(1, 1, "topk_ids"), (1, 4, "topk_ids"), (4, 1, "topk_weights")],
+)
+def test_mega_layer_rechecks_routing_rows_after_warmup(id_rows, weight_rows, match):
+    import dataclasses
+    import torch
+
+    from flashinfer.moe_ep import MoEEpConfigError, MoEEpTensors
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("needs torch.float8_e4m3fn")
+    layer = _mega_layer(quantize_input=False)
+    layer._workspace = _fake_symm_buffer()
+    t = MoEEpTensors(
+        hidden_states=torch.zeros(4, 128, dtype=torch.float8_e4m3fn),
+        topk_ids=torch.zeros(4, 2, dtype=torch.int64),
+        topk_weights=torch.zeros(4, 2),
+        scales=torch.zeros(4, 4),
+    )
+    # One row is valid for a one-token step, but would broadcast on a later copy.
+    one = dataclasses.replace(
+        t,
+        hidden_states=t.hidden_states[:1],
+        topk_ids=t.topk_ids[:1],
+        topk_weights=t.topk_weights[:1],
+        scales=t.scales[:1],
+    )
+    layer.stage_inputs(one)
+    layer.stage_inputs(t)
+    mismatched = dataclasses.replace(
+        t, topk_ids=t.topk_ids[:id_rows], topk_weights=t.topk_weights[:weight_rows]
+    )
+    with pytest.raises(MoEEpConfigError, match=match):
+        layer.stage_inputs(mismatched)
+
+
 def test_mega_layer_forward_requires_scales_when_copy_mode():
     import torch
 

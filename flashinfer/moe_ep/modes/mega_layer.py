@@ -846,19 +846,29 @@ class MoEEpMegaLayer(nn.Module):
 
     @staticmethod
     def _input_signature(t: "MoEEpTensors") -> tuple[Any, ...]:
+        # The signature omits the live token count so batches can resize.
+        # Check row agreement on every call, before a one-row route can broadcast.
+        hidden_shape = t.hidden_states.shape
+        ids_shape = t.topk_ids.shape
+        weights_shape = t.topk_weights.shape
+        if ids_shape[:1] != hidden_shape[:1]:
+            raise MoEEpConfigError("topk_ids batch dim must match hidden_states")
+        if weights_shape != ids_shape:
+            raise MoEEpConfigError("topk_weights and topk_ids must have the same shape")
+
         signature = (
             t.hidden_states.device,
             t.hidden_states.dtype,
             t.hidden_states.ndim,
-            t.hidden_states.shape[1] if t.hidden_states.ndim > 1 else None,
+            hidden_shape[1] if t.hidden_states.ndim > 1 else None,
             t.topk_ids.device,
             t.topk_ids.dtype,
             t.topk_ids.ndim,
-            t.topk_ids.shape[1] if t.topk_ids.ndim > 1 else None,
+            ids_shape[1] if t.topk_ids.ndim > 1 else None,
             t.topk_weights.device,
             t.topk_weights.dtype,
             t.topk_weights.ndim,
-            t.topk_weights.shape[1] if t.topk_weights.ndim > 1 else None,
+            weights_shape[1] if t.topk_weights.ndim > 1 else None,
         )
 
         if (
