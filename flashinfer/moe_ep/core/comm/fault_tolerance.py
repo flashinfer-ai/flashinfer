@@ -132,6 +132,11 @@ def reconcile_masks_via_store(
         The agreed mask, ``1 = active``, length ``world_size``. Identical on
         every rank that returns.
 
+    Raises:
+        MoEEpRankEvictedError: the committed mask excludes this rank.
+        RuntimeError: the epoch aborted without a coordinator. Stop the
+            whole EP group and rebuild it with a fresh store namespace.
+
     The protocol, and why each step is there:
 
     1. Publish our local view at ``ft/gen{E}/local/{rank}``.
@@ -216,16 +221,11 @@ def reconcile_masks_via_store(
         # and re-elect. Bounded by world_size iterations.
         agreed[coord] = MASKED
 
-    # Only a rank masked by a peer can exhaust the candidates. Another rank
-    # may already have decided on a different set of reports.
-    if store.check([decision]):
-        return _adopt(store.get(decision), world_size, rank, epoch)
-    from ...errors import MoEEpRankEvictedError
-
-    raise MoEEpRankEvictedError(
-        f"rank {rank} was masked out by a peer and no coordinator "
-        f"published a decision for epoch {epoch}"
-    )
+    # A local exit alone would let a late coordinator keep us active. Race
+    # its publication on the same key. No coordinator can propose all zeros
+    # (it must include itself), so this unambiguously aborts the epoch.
+    winner = store.compare_set(decision, b"", bytes(world_size))
+    return _adopt(winner, world_size, rank, epoch)
 
 
 def _adopt(raw, world_size: int, rank: int, epoch: int) -> list[int]:
@@ -243,6 +243,11 @@ def _adopt(raw, world_size: int, rank: int, epoch: int) -> list[int]:
         raise RuntimeError(
             f"active-mask decision for epoch {epoch} has {len(out)} entries, "
             f"expected {world_size}"
+        )
+    if not any(out):
+        raise RuntimeError(
+            f"no coordinator published an active mask for epoch {epoch}; "
+            "stop the EP group and rebuild it with a fresh store namespace"
         )
     decided = [ACTIVE if v == ACTIVE else MASKED for v in out]
     if decided[rank] != ACTIVE:
