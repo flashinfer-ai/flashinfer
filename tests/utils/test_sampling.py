@@ -2037,7 +2037,7 @@ def test_top_k_top_p_joint_sampling_from_probs(batch_size, vocab_size, p):
     "batch_size,vocab_size",
     [(1, 8192), (20, 32000), (3, 50257), (7, 151936), (2, 262144)],
 )
-@pytest.mark.parametrize("mode", ["top_p", "top_k", "joint"])
+@pytest.mark.parametrize("mode", ["top_p", "top_k", "joint", "min_p"])
 def test_split_row_rejection_sampling(batch_size, vocab_size, mode):
     # Small batches with vocabularies of 8192 or more take the split-row (thread block
     # cluster) kernels on SM90; these shapes cover cluster sizes 2, 4 and 8, an odd vocabulary
@@ -2050,6 +2050,8 @@ def test_split_row_rejection_sampling(batch_size, vocab_size, mode):
     top_k = torch.randint(1, 1000, (batch_size,), dtype=torch.int32, device="cuda:0")
     top_k[-1] = 1
     top_p = torch.rand(batch_size, device="cuda:0") * 0.9 + 0.05
+    min_p = torch.rand(batch_size, device="cuda:0") * 0.2
+    min_p[-1] = 1.0  # keeps the row maximum only
 
     sorted_prob, order = torch.sort(probs, descending=False)
     cdf = torch.cumsum(sorted_prob, dim=-1)
@@ -2061,10 +2063,20 @@ def test_split_row_rejection_sampling(batch_size, vocab_size, mode):
         "top_p": mask_top_p,
         "top_k": mask_top_k,
         "joint": torch.minimum(mask_top_p, mask_top_k),
+        "min_p": (probs >= sorted_prob[:, -1:] * min_p.unsqueeze(-1)).int(),
     }[mode]
 
     def sample(offset, indices=None, per_row=True):
         k, p = (top_k, top_p) if per_row else (int(top_k[0]), float(top_p[0]))
+        if mode == "min_p":
+            return flashinfer.sampling.min_p_sampling_from_probs(
+                probs,
+                min_p if per_row else float(min_p[0]),
+                indices,
+                seed=1234,
+                offset=offset,
+                return_valid=True,
+            )
         if mode == "top_p":
             return flashinfer.sampling.top_p_sampling_from_probs(
                 probs, p, indices, seed=1234, offset=offset, return_valid=True
@@ -2094,12 +2106,7 @@ def test_split_row_rejection_sampling(batch_size, vocab_size, mode):
 
     # Outputs mapped to rows through indices, with scalar thresholds (the row-0 mask).
     indices = torch.tensor([0, batch_size - 1, 0], dtype=torch.int32, device="cuda:0")
-    if mode == "top_p":
-        mask_row0 = mask_top_p[0]
-    elif mode == "top_k":
-        mask_row0 = mask_top_k[0]
-    else:
-        mask_row0 = torch.minimum(mask_top_p[0], mask_top_k[0])
+    mask_row0 = mask[0]
     for offset in range(0, 40, 4):
         samples, valid = sample(offset, indices, per_row=False)
         assert torch.all(valid)
@@ -2110,7 +2117,7 @@ def test_split_row_rejection_sampling(batch_size, vocab_size, mode):
 @pytest.mark.parametrize(
     "batch_size,vocab_size", [(256, 8192), (32, 32000), (256, 151936)]
 )
-@pytest.mark.parametrize("mode", ["top_p", "top_k", "joint"])
+@pytest.mark.parametrize("mode", ["top_p", "top_k", "joint", "min_p"])
 def test_split_row_rejection_sampling_freq(batch_size, vocab_size, mode):
     # The split-row kernels (cluster sizes 2, 4 and 8 for these shapes on SM90) partition each
     # row into per-CTA chunks and per-warp segments. Put the probability mass on a sparse set
@@ -2141,6 +2148,7 @@ def test_split_row_rejection_sampling_freq(batch_size, vocab_size, mode):
         "top_p": mask_top_p,
         "top_k": mask_top_k,
         "joint": mask_top_p & mask_top_k,
+        "min_p": probs_row >= probs_row.max() * 0.25,
     }[mode]
     expected = torch.where(mask, probs_row, 0.0)
     expected /= expected.sum()
@@ -2157,6 +2165,10 @@ def test_split_row_rejection_sampling_freq(batch_size, vocab_size, mode):
             samples = flashinfer.sampling.top_k_sampling_from_probs(
                 probs, k, generator=generator
             )
+        elif mode == "min_p":
+            samples = flashinfer.sampling.min_p_sampling_from_probs(
+                probs, 0.25, generator=generator
+            )
         else:
             samples = flashinfer.sampling.top_k_top_p_sampling_from_probs(
                 probs, k, p, filter_apply_order="joint", generator=generator
@@ -2167,6 +2179,31 @@ def test_split_row_rejection_sampling_freq(batch_size, vocab_size, mode):
     assert torch.all(counter[~mask] == 0)
     tol = 6 * torch.sqrt(expected * (1 - expected) / num_draws) + 1e-6
     assert torch.all((freq - expected).abs() <= tol), (freq - expected).abs().max()
+
+
+@pytest.mark.parametrize("vocab_size", [32000, 50257, 151936])
+def test_split_row_min_p_threshold_is_inclusive(vocab_size):
+    # Min-p keeps v >= min_p * max. All probabilities and the threshold are powers of two, so
+    # the token on the threshold is an exact tie, and the one just below it is one ulp away.
+    probs = torch.zeros(1, vocab_size, device="cuda:0")
+    on_threshold, below = vocab_size // 2, vocab_size - 1
+    probs[0, 0] = 0.5
+    probs[0, on_threshold] = 0.125
+    probs[0, below] = torch.nextafter(torch.tensor(0.125), torch.tensor(0.0))
+    # 64 outputs per call: larger batches of the smaller vocabularies use the single-CTA kernel.
+    indices = torch.zeros(64, dtype=torch.int32, device="cuda:0")
+    draws = [
+        flashinfer.sampling.min_p_sampling_from_probs(
+            probs, 0.25, indices, seed=7, offset=4 * i, return_valid=True
+        )
+        for i in range(64)
+    ]
+    samples, valid = (torch.cat(x) for x in zip(*draws, strict=True))
+    assert bool(valid.all())
+    counts = torch.bincount(samples.long(), minlength=vocab_size)
+    assert counts[0] + counts[on_threshold] == len(samples)
+    # Expected share 0.2, standard deviation 0.00625.
+    assert abs(counts[on_threshold].item() / len(samples) - 0.2) < 0.04
 
 
 @parametrize_product(
@@ -4740,7 +4777,7 @@ def test_per_request_top_k_with_indices_dtype(api, indices_dtype, threshold_dtyp
 
 
 @pytest.mark.parametrize(
-    "api,vocab_size", [("top_k", 4), ("min_p", 4), ("top_k", 8192)]
+    "api,vocab_size", [("top_k", 4), ("min_p", 4), ("top_k", 8192), ("min_p", 32000)]
 )
 @pytest.mark.parametrize("remap", ["keep_all", "argmax", "mixed"])
 @pytest.mark.parametrize("expanded", [False, True], ids=["equal_rows", "more_outputs"])
@@ -4758,7 +4795,7 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
     crash. ``more_outputs`` is the shape the fix enables -- fewer probs rows than
     outputs -- where the output-indexed read would run off the threshold array.
 
-    At vocab 8192, top-k takes the SM90 split-row kernel.
+    At vocab 8192 (top-k) and 32000 (min-p) they take the SM90 split-row kernel.
     """
     num_classes = 4
     stride = vocab_size // num_classes
