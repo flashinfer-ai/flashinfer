@@ -10321,6 +10321,9 @@ def _cake_mm_mxfp8_requirement(
     return backend == "cake"
 
 
+_MM_MXFP8_SM12X_B12X_MAX_M = 1024
+
+
 def _heuristic_func_mm_mxfp8(
     suitable_backends: List[str],
     a: torch.Tensor,
@@ -10350,9 +10353,15 @@ def _heuristic_func_mm_mxfp8(
         is None
     ):
         specialized_first = ["specialized"]
-    # Prefer b12x where eligible.
     if "b12x" in suitable_backends:
-        order = ["b12x", "cutlass"] + (["cudnn"] if CUDNN_AVAILABLE else [])
+        if (
+            CUDNN_AVAILABLE
+            and "cudnn" in suitable_backends
+            and a.shape[0] > _MM_MXFP8_SM12X_B12X_MAX_M
+        ):
+            order = ["cudnn", "b12x", "cutlass"]
+        else:
+            order = ["b12x", "cutlass"] + (["cudnn"] if CUDNN_AVAILABLE else [])
         return specialized_first + [c for c in order if c in suitable_backends]
     # don't select trtllm since it requires weight shuffling
     if "cutlass" in suitable_backends:
