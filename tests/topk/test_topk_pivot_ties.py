@@ -32,6 +32,17 @@ def _make_boundary_tie_input(k: int, dtype: torch.dtype) -> torch.Tensor:
     return x.to(dtype)
 
 
+def _make_distributed_boundary_tie_input(k: int, dtype: torch.dtype) -> torch.Tensor:
+    """Distribute >pivot winners and 16 pivot ties across the full row so multiple CTAs emit ties."""
+    torch.manual_seed(11278)
+    x = torch.randn(1, VOCAB_SIZE, device="cuda", dtype=torch.float32).clamp_(max=4.0)
+    gt_idx = torch.arange(k - 4, device="cuda") * (VOCAB_SIZE // k)
+    eq_idx = (torch.arange(16, device="cuda") * (VOCAB_SIZE // 16) + 137) % VOCAB_SIZE
+    x[0, gt_idx] = 10 + torch.linspace(0.5, 0.01, k - 4, device="cuda")
+    x[0, eq_idx] = 5.0
+    return x.to(dtype)
+
+
 def _assert_valid_boundary_set(indices: torch.Tensor, x: torch.Tensor, k: int) -> None:
     row = x[0].float()
     pivot = torch.kthvalue(row, VOCAB_SIZE - k + 1).values
@@ -77,3 +88,25 @@ def test_multicta_radix_topk_boundary_tie_sets(monkeypatch, dtype, k):
         det_indices.append(indices[0])
     for candidate in det_indices[1:]:
         assert torch.equal(candidate, det_indices[0])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("k", [64, 512])
+def test_multicta_radix_topk_distributed_boundary_ties(monkeypatch, dtype, k):
+    """Ensure nonzero eq_prefix tie emission stays set-stable across launches."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    monkeypatch.setenv("FLASHINFER_TOPK_ALGO", "multi_cta")
+    x = _make_distributed_boundary_tie_input(k, dtype)
+
+    flashinfer.top_k(x, k, deterministic=False)
+    torch.cuda.synchronize()
+
+    nondet_sorted_sets = []
+    for _ in range(NUM_LAUNCHES):
+        _, indices = flashinfer.top_k(x, k, deterministic=False)
+        sorted_indices = torch.sort(indices[0]).values
+        _assert_valid_boundary_set(sorted_indices, x, k)
+        nondet_sorted_sets.append(sorted_indices)
+    for candidate in nondet_sorted_sets[1:]:
+        assert torch.equal(candidate, nondet_sorted_sets[0])
