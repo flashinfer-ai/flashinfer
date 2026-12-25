@@ -230,6 +230,7 @@ def _launcher_key(rows, ncols, top_k, page_shift, next_n=1):
         page_shift,
         _host._arch_token(),
         _host._sm_count(),
+        torch.cuda.current_device(),
     )
 
 
@@ -734,6 +735,45 @@ def test_paged_on_non_current_device():
     ) | (l64 & (page_size - 1))
     expected = torch.where(loc >= 0, phys.to(torch.int32), loc)
     assert _same_rows_up_to_ties(pg, expected, lg, lens, pt, page_size)
+
+
+@requires_gvr2
+@pytest.mark.gpu_resources(count=2)
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_split_cluster_plan_is_per_device(monkeypatch):
+    """A SPLIT launch's cluster plan rests on the launch device's cluster
+    occupancy (_max_clusters), so the launcher one device cached must not serve
+    another. Device 1 is given no cluster occupancy: the same launch shape must
+    build its own launcher there, without clusters, and both devices' outputs
+    must be exact."""
+    rows, ncols, top_k, page_size = 32, 131136, 2048, 128
+    torch.cuda.set_device(0)
+    if not _host._main_engine(rows, ncols, ncols, top_k, True)[2]:
+        pytest.skip("this shape plans no SPLIT clusters on cuda:0")
+    for cs in (2, 4, 8):
+        monkeypatch.setitem(_host._MAX_CLUSTERS, (1, cs), 0)
+    key_args = (rows, ncols, top_k, page_size.bit_length() - 1)
+    for d in (0, 1):  # both devices' launchers, dropped before either launch
+        with torch.cuda.device(d):
+            _host._VARLEN_CACHE.pop(_launcher_key(*key_args), None)
+    launchers = []
+    for d in (0, 1):
+        with torch.cuda.device(d):
+            gen = torch.Generator(device=_DEV).manual_seed(17)
+            lg = torch.randn((rows, ncols), generator=gen, device=_DEV)
+            lens = torch.randint(16385, 65537, (rows,), generator=gen, device=_DEV)
+            lens = lens.to(torch.int32)
+            pt = _page_table(rows, ncols, page_size, seed=29)
+            loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
+            assert _same_rows_up_to_ties(
+                pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+            )
+            lc = _host._VARLEN_CACHE.get(_launcher_key(*key_args))
+            assert lc is not None and lc[0] == "main", lc
+            launchers.append(lc)
+    with torch.cuda.device(1):
+        assert not _host._main_engine(rows, ncols, ncols, top_k, True)[2]
+    assert launchers[1][1] is not launchers[0][1], "cuda:1 reused cuda:0's cluster plan"
 
 
 def test_same_rows_up_to_ties_planted_outputs():
