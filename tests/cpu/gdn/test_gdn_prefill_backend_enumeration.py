@@ -150,13 +150,36 @@ def test_sm90_runtime_availability_filtering(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("error", [RuntimeError, FileNotFoundError])
+def test_cake_nvcc_probe_failure_is_cached(monkeypatch, error) -> None:
+    from flashinfer.jit import cake_gdn
+
+    calls = 0
+
+    def missing_nvcc():
+        nonlocal calls
+        calls += 1
+        raise error("missing CUDA toolchain")
+
+    monkeypatch.setattr(cake_gdn, "_nvcc_identity", missing_nvcc)
+    cake_gdn.nvcc_available.cache_clear()
+    try:
+        assert not cake_gdn.nvcc_available()
+        assert not cake_gdn.nvcc_available()
+        assert calls == 1
+    finally:
+        cake_gdn.nvcc_available.cache_clear()
+
+
+@pytest.mark.cpu_only
 def test_runtime_unavailable_branches_for_cake_cudnn_and_cute_dsl(monkeypatch) -> None:
     monkeypatch.setattr(gdn_prefill, "_HAS_GDN_DSL", True)
     monkeypatch.setattr(gdn_prefill, "is_cute_dsl_arch_supported", lambda *a, **k: True)
     monkeypatch.setattr(gdn_prefill, "chunk_gated_delta_rule_sm100", object())
     monkeypatch.setattr(gdn_prefill, "cp_delta_rule_dsl_sm100", object())
     monkeypatch.setattr(gdn_prefill, "_CAKE_GDN_AVAILABLE", True)
-    monkeypatch.setattr(gdn_prefill, "_cake_gdn", object())
+    cake = SimpleNamespace(nvcc_available=lambda: True)
+    monkeypatch.setattr(gdn_prefill, "_cake_gdn", cake)
     monkeypatch.setattr(gdn_prefill, "_chunk_gated_delta_rule_gdn_cp_sm100", object())
     monkeypatch.setattr(gdn_prefill, "_cudnn_gdn_frontend_available", lambda: True)
 
@@ -173,6 +196,13 @@ def test_runtime_unavailable_branches_for_cake_cudnn_and_cute_dsl(monkeypatch) -
         "cake_gdn_cp",
         "cudnn",
     )
+
+    cake.nvcc_available = lambda: False
+    no_nvcc = gdn_prefill_supported_backends(
+        device_capability=(10, 0), cuda_version=(13, 0)
+    )
+    assert no_nvcc == tuple(r for r in all_ready if r.name != "cake_gdn_non_cp")
+    cake.nvcc_available = lambda: True
 
     monkeypatch.setattr(gdn_prefill, "_CAKE_GDN_AVAILABLE", False)
     no_cake = gdn_prefill_supported_backends(
@@ -389,7 +419,9 @@ def test_invalid_use_cp_rejected() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("bad_capability", [(9,), (9, 0, 0), (True, 0)])
+@pytest.mark.parametrize(
+    "bad_capability", [(9,), (9, 0, 0), (True, 0), (9.5, 0), (9, "0"), [9, 0], 90]
+)
 def test_invalid_device_capability_rejected(bad_capability) -> None:
     with pytest.raises(ValueError, match="device_capability"):
         gdn_prefill_supported_backends(

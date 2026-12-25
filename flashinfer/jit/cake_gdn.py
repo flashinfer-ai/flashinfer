@@ -113,6 +113,16 @@ def _nvcc_identity() -> tuple[Path, str]:
     return nvcc, result.stdout
 
 
+@functools.cache
+def nvcc_available() -> bool:
+    # The loader needs the compiler identity even for cached cubins.
+    try:
+        _nvcc_identity()
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
 def _compile_cache_digest(
     *,
     arch: CakeGDNArch,

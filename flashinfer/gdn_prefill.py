@@ -1666,7 +1666,7 @@ def gdn_prefill_supported_backends(
         routes only.
     check_runtime_availability : bool
         When ``True`` (default), filter out routes whose optional runtime
-        module, CuTe-DSL architecture target, or compiled backend is
+        module, CuTe-DSL architecture target, compiler, or compiled backend is
         unavailable in the current environment. Set ``False`` to inspect the
         pure architectural/contract matrix.
 
@@ -1701,14 +1701,16 @@ def gdn_prefill_supported_backends(
         major, minor = get_compute_capability(target_device)
         capability = (int(major), int(minor))
     else:
-        if len(device_capability) != 2 or any(
-            isinstance(x, bool) for x in device_capability
+        if (
+            not isinstance(device_capability, tuple)
+            or len(device_capability) != 2
+            or any(type(x) is not int for x in device_capability)
         ):
             raise ValueError(
                 "device_capability must be a (major, minor) tuple of ints, "
                 f"got {device_capability!r}"
             )
-        capability = (int(device_capability[0]), int(device_capability[1]))
+        capability = device_capability
     arch_major = capability[0]
     parsed_cuda = _parse_cuda_version(cuda_version)
     # All stable routes use the DSL varlen helpers before dispatch.
@@ -1774,7 +1776,11 @@ def gdn_prefill_supported_backends(
     if capability in _CAKE_GDN_CP_CAPABILITIES:
         if allow_non_cp and (
             not check_runtime_availability
-            or (_CAKE_GDN_AVAILABLE and _cake_gdn is not None)
+            or (
+                _CAKE_GDN_AVAILABLE
+                and _cake_gdn is not None
+                and _cake_gdn.nvcc_available()
+            )
         ):
             routes.append(
                 GDNPrefillBackend(
