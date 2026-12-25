@@ -219,8 +219,7 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
     }
 
     // Load dt[step] via LDG (needs softplus computation, can't use cp.async)
-    if (flat_tid < seq_len) {
-      int const step = flat_tid;
+    for (int step = flat_tid; step < seq_len; step += num_threads) {
       float dt_bias_val = dt_bias_ptr ? toFloat(dt_bias_ptr[head]) : 0.f;
       float dt_val = toFloat(dt_ptr[dt_base + step * dt_tstride + head]);
       dt_val += dt_bias_val;
@@ -234,8 +233,7 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
   //   1. dst_state_batch_indices → varlen: prefetch per-step indices (or -1 for pad_slot_id)
   //   2. intermediate_states    → MTP cache: consecutive slots within icache entry
   //   3. neither                → only write final state at last step
-  if (flat_tid < NTOKENS) {
-    int const step = flat_tid;
+  for (int step = flat_tid; step < NTOKENS; step += num_threads) {
     constexpr int64_t SKIP = simple_horiz::SKIP_WRITE_STATE;
     auto const* __restrict__ dst_state_batch_indices =
         reinterpret_cast<stateIndex_t const*>(params.dst_state_batch_indices);
