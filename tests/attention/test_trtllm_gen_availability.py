@@ -58,9 +58,13 @@ def test_unshipped_head_dims_issue_9900(dtype, page_size):
     assert ok_dec_80 is False
     assert "headDimQk=80" in info_dec_80
 
-    assert flashinfer.is_trtllm_fmha_supported(
-        "context", dtype, dtype, head_dim_qk=80, page_size=page_size
-    )
+    # head_dim=80 ships paged context kernels on SM100/SM103 (SM107 context
+    # requires oversized SMEM enabled on CUDA >= 13.4), and no paged decode
+    # kernels on any SM10x arch.
+    if get_compute_capability(torch.device("cuda")) in ((10, 0), (10, 3)):
+        assert flashinfer.is_trtllm_fmha_supported(
+            "context", dtype, dtype, head_dim_qk=80, page_size=page_size
+        )
 
     # head_dim=96 and head_dim=32 have neither paged decode nor paged context cubins.
     for head_dim in (32, 96):
@@ -125,6 +129,21 @@ def test_edge_cases_do_not_throw_or_alias():
         page_size=64,
         num_qo_heads=96,
         num_kv_heads=1,
+    )
+    # Oversized aggregate dimensions (batch_size * q_len_per_req * ceil(hq/16) > INT_MAX)
+    # must not overflow selection arithmetic or divide by zero.
+    assert flashinfer.is_trtllm_fmha_supported(
+        "decode",
+        torch.bfloat16,
+        torch.bfloat16,
+        head_dim_qk=576,
+        head_dim_v=512,
+        page_size=64,
+        num_qo_heads=128,
+        num_kv_heads=1,
+        batch_size=65536,
+        q_len_per_req=8192,
+        max_kv_len=1024,
     )
 
 

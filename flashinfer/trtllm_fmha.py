@@ -142,9 +142,13 @@ def is_trtllm_fmha_supported(
     non-SM100/SM103/SM107 devices (or when CUDA is unavailable), returns
     ``False`` immediately without building or loading the ``fmha_gen`` module.
 
-    This lets serving frameworks (such as SGLang or vLLM) probe head-dimension,
-    dtype, layout, and page-size availability at startup before selecting a
-    backend or capturing CUDA graphs.
+    This checks the launcher's initial kernel selection for the supplied
+    parameters (runtime reselections inside ``run()`` are not simulated).
+    Because GQA/MLA tile selection and head-divisibility checks depend on the
+    head ratio, query length, batch size, and KV length, serving frameworks
+    should pass their deployment's actual ``num_qo_heads``, ``num_kv_heads``,
+    ``q_len_per_req``, and representative ``batch_size`` / ``max_kv_len``
+    values rather than relying on the defaults.
 
     Parameters
     ----------
@@ -236,7 +240,13 @@ def is_trtllm_fmha_supported(
     >>> import torch
     >>> import flashinfer
     >>> flashinfer.is_trtllm_fmha_supported(
-    ...     "decode", torch.bfloat16, torch.bfloat16, head_dim_qk=96, page_size=16
+    ...     "decode",
+    ...     torch.bfloat16,
+    ...     torch.bfloat16,
+    ...     head_dim_qk=96,
+    ...     page_size=16,
+    ...     num_qo_heads=32,
+    ...     num_kv_heads=8,
     ... )
     False
     """
@@ -437,11 +447,11 @@ def is_trtllm_fmha_supported(
                     "sparse_top_k MQA requires uses_shared_paged_kv_idx=False, "
                     "page_size=1, and num_kv_heads=1",
                 )
-            if sparse_top_k % 4 != 0 or num_qo_heads > 128:
+            if sparse_top_k % 4 != 0 or num_qo_heads > 128 or batch_size > 65535:
                 return _result(
                     False,
-                    "sparse_top_k MQA requires sparse_top_k divisible by 4 and "
-                    "num_qo_heads <= 128",
+                    "sparse_top_k MQA requires sparse_top_k divisible by 4, "
+                    "num_qo_heads <= 128, and batch_size <= 65535",
                 )
         sparse_mla_type = 2 if dynamic_sparse_top_k else 1
     else:

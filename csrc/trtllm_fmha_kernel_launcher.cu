@@ -154,7 +154,7 @@ inline bool fixedWindowBinds(bool is_causal, int64_t max_kv_len, int64_t window_
 
 class TllmGenFmhaRunnerCache {
  public:
-  using Key = std::tuple<Data_type, Data_type, Data_type, Data_type, int, int, int, int>;
+  using Key = std::tuple<int, Data_type, Data_type, Data_type, Data_type, int, int, int, int>;
 
   static std::shared_ptr<TllmGenFmhaRunner> get(Data_type q_data_type, Data_type k_data_type,
                                                 Data_type v_data_type, Data_type o_data_type,
@@ -162,8 +162,10 @@ class TllmGenFmhaRunnerCache {
                                                 int num_elts_sage_p = 0, int num_elts_sage_v = 0) {
     static std::unordered_map<Key, std::shared_ptr<TllmGenFmhaRunner>, KeyHash> cache;
     static std::mutex cache_mutex;
-    Key key = std::make_tuple(q_data_type, k_data_type, v_data_type, o_data_type, num_elts_sage_q,
-                              num_elts_sage_k, num_elts_sage_p, num_elts_sage_v);
+    int device_id = 0;
+    FLASHINFER_CUDA_CHECK(cudaGetDevice(&device_id));
+    Key key = std::make_tuple(device_id, q_data_type, k_data_type, v_data_type, o_data_type,
+                              num_elts_sage_q, num_elts_sage_k, num_elts_sage_p, num_elts_sage_v);
 
     std::lock_guard<std::mutex> lock(cache_mutex);
     auto it = cache.find(key);
@@ -181,12 +183,13 @@ class TllmGenFmhaRunnerCache {
  private:
   struct KeyHash {
     std::size_t operator()(const Key& k) const {
-      return std::hash<int>()(static_cast<int>(std::get<0>(k))) ^
+      return std::hash<int>()(std::get<0>(k)) ^
              (std::hash<int>()(static_cast<int>(std::get<1>(k))) << 1) ^
              (std::hash<int>()(static_cast<int>(std::get<2>(k))) << 2) ^
              (std::hash<int>()(static_cast<int>(std::get<3>(k))) << 3) ^
-             (std::hash<int>()(std::get<4>(k)) << 4) ^ (std::hash<int>()(std::get<5>(k)) << 5) ^
-             (std::hash<int>()(std::get<6>(k)) << 6) ^ (std::hash<int>()(std::get<7>(k)) << 7);
+             (std::hash<int>()(static_cast<int>(std::get<4>(k))) << 4) ^
+             (std::hash<int>()(std::get<5>(k)) << 5) ^ (std::hash<int>()(std::get<6>(k)) << 6) ^
+             (std::hash<int>()(std::get<7>(k)) << 7) ^ (std::hash<int>()(std::get<8>(k)) << 8);
     }
   };
 };
@@ -669,11 +672,11 @@ ffi::Array<ffi::Any> trtllm_fmha_is_supported(
   bool const is_sparse_mqa =
       runner_params.isSparseMqa() &&
       runner_params.mSparseMlaType == TrtllmGenSparseMlaType::StaticTokenSparse && page_size == 1 &&
-      num_kv_heads == 1 && num_qo_heads <= 128;
+      num_kv_heads == 1 && num_qo_heads <= 128 && batch_size <= 65535;
   if (sparse_mla_top_k > 0 && !is_mla && !is_sparse_mqa) {
     return unsupported(
         "Token-sparse attention supports MLA decode, or MQA decode with one KV head, "
-        "page size 1, and at most 128 query heads");
+        "page size 1, at most 128 query heads, and batch_size <= 65535");
   }
 
   if (phase == 0) {

@@ -5013,10 +5013,12 @@ def trtllm_batch_decode_with_kv_cache(
           have ``trtllm-gen`` decode cubins; MLA head dimensions ``(320, 256)``
           and ``(576, 512)`` are served by
           :func:`trtllm_batch_decode_with_kv_cache_mla`.
-        - Call :func:`flashinfer.is_trtllm_fmha_supported` before selecting the
-          ``trtllm-gen`` backend or capturing CUDA graphs to verify exact
-          kernel availability for a given ``(dtypes, head_dim, page_size, ...)``
-          combination without launching a kernel or downloading cubins.
+        - Call :func:`flashinfer.is_trtllm_fmha_supported` (passing your
+          model's ``num_qo_heads``, ``num_kv_heads``, and ``q_len_per_req``)
+          before selecting the ``trtllm-gen`` backend or capturing CUDA graphs
+          to check initial kernel availability for a given
+          ``(dtypes, head_dim, page_size, ...)`` configuration without
+          launching a kernel or downloading cubins.
 
     kv_cache : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
         If kv_cache is a single tensor, it should be a tensor with shape [num_pages, 1 or 2, num_kv_heads, page_size, head_dim] if :attr:`kv_layout` is ``HND``,

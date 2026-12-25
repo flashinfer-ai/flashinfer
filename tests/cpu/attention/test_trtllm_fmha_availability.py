@@ -161,6 +161,18 @@ def test_python_prechecks_reject_unsupported_combinations_before_ffi(monkeypatch
         page_size=16,
         uses_shared_paged_kv_idx=False,
     )
+    assert not trtllm_fmha.is_trtllm_fmha_supported(
+        "decode",
+        torch.bfloat16,
+        torch.bfloat16,
+        128,
+        sparse_top_k=64,
+        page_size=1,
+        num_qo_heads=16,
+        num_kv_heads=1,
+        batch_size=65536,
+        uses_shared_paged_kv_idx=False,
+    )
 
 
 def test_sm107_only_features_gated_on_sm100_and_sm103(monkeypatch):
