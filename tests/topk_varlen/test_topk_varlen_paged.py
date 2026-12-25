@@ -18,7 +18,8 @@ kernels' index emit (the SGLang DSA decode contract; same mapping as
 ``top_k_page_table_transform``).
 
 Contract under test: paged output == page-table transform of the window-local
-output, row by row as a set (the engines' emit order is not fixed), on every
+output, row by row as a set (the engines' emit order is not fixed, and two
+launches may keep different columns among those tied at the K-th score), on every
 engine family (register, clustered-register, cluster, streaming slab), with
 mixed / short / empty rows, ``next_n > 1`` (one table row per request),
 ``compress_ratio = 4`` (compressed column units), page sizes 1 / 64 / 4096,
@@ -86,6 +87,79 @@ def _same_rows(a, b):
     return torch.equal(torch.sort(a, dim=1).values, torch.sort(b, dim=1).values)
 
 
+def _columns(out, pt, page_size, next_n):
+    """Paged slots -> window-local columns through each request's page-table row
+    (injective, see _page_table); -1 pads stay -1, a slot on no page of the
+    request's row becomes -2."""
+    dev = out.device
+    shift = page_size.bit_length() - 1
+    s = out.to(torch.int64)
+    pages = pt.to(torch.int64)
+    inv = torch.full(
+        (pages.shape[0], int(pages.max()) + 1), -1, dtype=torch.int64, device=dev
+    )
+    inv.scatter_(
+        1,
+        pages,
+        torch.arange(pages.shape[1], device=dev).expand_as(pages).contiguous(),
+    )
+    req = (torch.arange(out.shape[0], device=dev) // next_n).unsqueeze(1)
+    page = inv[req, (s >> shift).clamp(0, inv.shape[1] - 1)]
+    page = torch.where((s >> shift) < inv.shape[1], page, -1)
+    col = (page << shift) | (s & (page_size - 1))
+    return torch.where(s < 0, -1, torch.where(page < 0, -2, col))
+
+
+def _live_cols(lens, rows, next_n=1, cr=1):
+    """Each row's valid column count, per top_k_varlen's compress_ratio
+    docstring: max(0, (seq_lens[q] - next_n + t + 1) // compress_ratio) for row
+    t of request q."""
+    ln = lens.tolist()
+    return [
+        max(0, (ln[r // next_n] - next_n + r % next_n + 1) // cr) for r in range(rows)
+    ]
+
+
+def _same_rows_up_to_ties(a, b, lg, lens, pt=None, page_size=1, next_n=1, cr=1):
+    """_same_rows for two launches' outputs in one frame (paged slots when pt is
+    given, else window-local columns): each row the same set, except that the
+    two may keep different columns among those tied at the row's K-th score
+    (the API contract: which tied column is kept may differ between launches).
+    A row whose sets differ passes only if both hold K distinct columns, the
+    columns in one and not the other are as many on each side, lie inside the
+    row's valid columns (from lens, next_n and cr), and every one of them
+    scores exactly the lowest score either row keeps, which both rows share.
+    Rows with -1 padding (fewer valid columns than K) have no tie choice and
+    must match exactly, and no output may hold a negative value other than -1."""
+    if bool((a < -1).any()) or bool((b < -1).any()):
+        return False
+    if _same_rows(a, b):
+        return True
+    live = _live_cols(lens, a.shape[0], next_n, cr)
+    ca = _columns(a, pt, page_size, next_n) if pt is not None else a.to(torch.int64)
+    cb = _columns(b, pt, page_size, next_n) if pt is not None else b.to(torch.int64)
+    for r in range(a.shape[0]):
+        if torch.equal(ca[r].sort().values, cb[r].sort().values):
+            continue
+        x, y = ca[r], cb[r]
+        k = x.numel()
+        if bool((x < 0).any()) or bool((y < 0).any()):
+            return False  # padding or a slot outside the request's pages
+        if x.unique().numel() != k or y.unique().numel() != k:
+            return False
+        sx, sy = set(x.tolist()), set(y.tolist())
+        only_x, only_y = sorted(sx - sy), sorted(sy - sx)
+        if len(only_x) != len(only_y) or max(only_x + only_y) >= live[r]:
+            return False
+        kth = lg[r, x].min()
+        if not torch.equal(kth, lg[r, y].min()):
+            return False
+        diff = torch.tensor(only_x + only_y, dtype=torch.int64, device=lg.device)
+        if not bool((lg[r, diff] == kth).all()):
+            return False
+    return True
+
+
 def _mixed_lens(batch, ncols, top_k, next_n, seed):
     gen = torch.Generator(device=_DEV).manual_seed(seed)
     lens = torch.randint(top_k + 1, ncols + 1, (batch,), generator=gen, device=_DEV)
@@ -112,7 +186,35 @@ def _run_pair(lg, lens, top_k, pt, page_size, next_n=1, cr=1):
     torch.cuda.synchronize()
     assert int((loc == -7).sum()) == 0, "unwritten slots in the local output"
     assert int((pg == -7).sum()) == 0, "unwritten slots in the paged output"
+    _assert_exact_local(loc, lg, lens, next_n, cr)
     return loc, pg
+
+
+def _assert_exact_local(loc, lg, lens, next_n=1, cr=1):
+    """The window-local output against torch.topk on each row's valid columns
+    (_live_cols): min(n, K) distinct columns inside the row, -1 after them, and
+    for rows of more than K columns the scores of torch.topk (ties at the K-th
+    score in any choice). The paged checks compare against this output, so it
+    must be right on its own."""
+    rows, top_k = loc.shape
+    live = torch.tensor(_live_cols(lens, rows, next_n, cr), device=lg.device)
+    idx = loc.to(torch.int64)
+    valid = idx >= 0
+    assert bool((loc >= -1).all()), "local output holds a negative value other than -1"
+    assert torch.equal(valid.sum(1), live.clamp(max=top_k)), "valid count != min(n, K)"
+    assert bool((idx < live.unsqueeze(1)).all()), "a column outside the row"
+    srt = idx.sort(dim=1).values
+    dup = (srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)
+    assert not bool(dup.any()), "a column repeated within a row"
+    full = live > top_k
+    if bool(full.any()):
+        cols = torch.arange(lg.shape[1], device=lg.device)
+        masked = lg[full].masked_fill(
+            cols.unsqueeze(0) >= live[full].unsqueeze(1), float("-inf")
+        )
+        ref = torch.topk(masked, top_k, dim=1).values.sort(dim=1).values
+        got = lg[full].gather(1, idx[full]).sort(dim=1).values
+        assert torch.equal(got, ref), "local output is not the top-K of its row"
 
 
 def _launcher_key(rows, ncols, top_k, page_shift, next_n=1):
@@ -128,6 +230,7 @@ def _launcher_key(rows, ncols, top_k, page_shift, next_n=1):
         page_shift,
         _host._arch_token(),
         _host._sm_count(),
+        torch.cuda.current_device(),
     )
 
 
@@ -146,7 +249,9 @@ def test_paged_matches_transformed_local(top_k, shape):
     pt = _page_table(rows, ncols, page_size, seed=7)
     loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
     assert torch.equal(pg < 0, loc < 0) or _same_rows(pg < 0, loc < 0)
-    assert _same_rows(pg, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
 
 
 @requires_gvr2
@@ -167,7 +272,9 @@ def test_paged_page_sizes(page_size):
     lens = _mixed_lens(rows, ncols, top_k, 1, seed=3)
     pt = _page_table(rows, ncols, page_size, seed=11)
     loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
-    assert _same_rows(pg, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
 
 
 @requires_gvr2
@@ -245,7 +352,95 @@ def test_paged_main_register_rows(rows, ncols, top_k, next_n, page_size):
             )
             ref = torch.topk(lg[r, :n], top_k).values.sort().values
             assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
-    assert _same_rows(pg, _expected(loc, pt, next_n, page_size))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, next_n, page_size), lg, lens, pt, page_size, next_n
+    )
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "rows,ncols,top_k",
+    [(4, 262208, 512), (16, 262208, 1024), (8, 1048640, 2048), (32, 1048640, 2048)],
+    ids=["split4-k512", "split16-k1024", "split8-k2048", "split32-k2048"],
+)
+@pytest.mark.parametrize("page_size", [1, 64, 128], ids=lambda p: f"ps{p}")
+def test_paged_main_cluster_rows(rows, ncols, top_k, page_size):
+    """Clustered SPLIT launches (capacity-wide logits) whose rows sit between the
+    register path and the cluster's registers: the clustered register body maps
+    its winners through the request's row like the other paths, from rank 0's
+    staged epilogue or (K = 2048 below 16 rows) every rank's own emit."""
+    tpl, _, clus, _ = _host._main_engine(rows, ncols, ncols, top_k, True)
+    reg_cap, cap = tpl[0] * 16, clus["clus_cs"] * tpl[0] * 16
+    lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
+    gen = torch.Generator(device=_DEV).manual_seed(rows + page_size)
+    lens = torch.randint(reg_cap + 1, cap + 1, (rows,), generator=gen, device=_DEV)
+    # band edges, a register row and a short one
+    lens[0], lens[1], lens[2], lens[3] = cap, cap + 1, reg_cap + 1, top_k
+    lens = lens.to(torch.int32)
+    pt = _page_table(rows, ncols, page_size, seed=43)
+    loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
+    page_shift = page_size.bit_length() - 1
+    assert (
+        _host._varlen_launcher(rows, ncols, top_k, ncols, 1, 1, True, page_shift)[0]
+        == "main"
+    )
+    for r in range(rows):  # the local output itself is the exact top-k
+        n = int(lens[r])
+        if n > top_k:
+            idx = loc[r].to(torch.int64)
+            assert (
+                int(idx.min()) >= 0
+                and int(idx.max()) < n
+                and idx.unique().numel() == top_k
+            )
+            ref = torch.topk(lg[r, :n], top_k).values.sort().values
+            assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "rows,ncols,top_k",
+    [(1, 262208, 1024), (4, 1048832, 512), (12, 262208, 512), (32, 1048640, 2048)],
+    ids=["split1-k1024", "split4-k512", "split12-k512", "split32-k2048"],
+)
+@pytest.mark.parametrize("page_size", [1, 64, 128], ids=lambda p: f"ps{p}")
+def test_paged_main_slab_rows(rows, ncols, top_k, page_size):
+    """Clustered SPLIT launches whose rows are longer than the cluster band: the
+    slab's last arrival maps its winners and its crossing-bin refinement through
+    the request's page-table row like the other paths."""
+    tpl, _, clus, _ = _host._main_engine(rows, ncols, ncols, top_k, True)
+    cap = clus["clus_cs"] * tpl[0] * 16
+    lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
+    gen = torch.Generator(device=_DEV).manual_seed(rows + page_size + 5)
+    lens = torch.randint(cap + 1, ncols + 1, (rows,), generator=gen, device=_DEV)
+    lens[0] = cap + 1
+    if rows >= 4:  # the envelope, a band row and a short one
+        lens[1], lens[2], lens[3] = ncols, cap, top_k
+    lens = lens.to(torch.int32)
+    pt = _page_table(rows, ncols, page_size, seed=47)
+    loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
+    page_shift = page_size.bit_length() - 1
+    assert (
+        _host._varlen_launcher(rows, ncols, top_k, ncols, 1, 1, True, page_shift)[0]
+        == "main"
+    )
+    for r in range(rows):  # the local output itself is the exact top-k
+        n = int(lens[r])
+        if n > top_k:
+            idx = loc[r].to(torch.int64)
+            assert (
+                int(idx.min()) >= 0
+                and int(idx.max()) < n
+                and idx.unique().numel() == top_k
+            )
+            ref = torch.topk(lg[r, :n], top_k).values.sort().values
+            assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
 
 
 @requires_gvr2
@@ -257,7 +452,9 @@ def test_paged_next_n_shares_the_request_table():
     lens = _mixed_lens(batch, ncols, top_k, next_n, seed=5)
     pt = _page_table(batch, ncols, 64, seed=13)
     loc, pg = _run_pair(lg, lens, top_k, pt, 64, next_n=next_n)
-    assert _same_rows(pg, _expected(loc, pt, next_n, 64))
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, next_n, 64), lg, lens, pt, 64, next_n
+    )
 
 
 @requires_gvr2
@@ -271,7 +468,7 @@ def test_paged_compressed_columns():
     ).to(torch.int32)
     pt = _page_table(rows, ncols, 64, seed=17)
     loc, pg = _run_pair(lg, lens, top_k, pt, 64, cr=cr)
-    assert _same_rows(pg, _expected(loc, pt, 1, 64))
+    assert _same_rows_up_to_ties(pg, _expected(loc, pt, 1, 64), lg, lens, pt, 64, cr=cr)
 
 
 @requires_gvr2
@@ -297,8 +494,10 @@ def test_paged_reference_engine_parity():
         page_size=64,
     )
     torch.cuda.synchronize()
-    # both are exact top-k of the same rows through the same injective table
-    assert _same_rows(o1, o2)
+    # each is the exact top-k of its rows through the same injective table
+    _assert_exact_local(_columns(o1, pt, 64, 1), lg, lens)
+    _assert_exact_local(_columns(o2, pt, 64, 1), lg, lens)
+    assert _same_rows_up_to_ties(o1, o2, lg, lens, pt, 64)
 
 
 @requires_gvr2
@@ -342,7 +541,108 @@ def test_paged_warmup_and_cuda_graph_replay():
     torch.cuda.synchronize()
     loc, _ = flashinfer.top_k_varlen(lg, lens, top_k, backend="gvr_2")
     torch.cuda.synchronize()
-    assert _same_rows(out, _expected(loc, pt, 1, page_size))
+    assert _same_rows_up_to_ties(
+        out, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
+
+
+@requires_gvr2
+@pytest.mark.parametrize("rows", [32, 64], ids=lambda r: f"r{r}")
+def test_paged_cluster_rows_far_below_envelope(rows):
+    """Cluster family (CS = 4 / 2) at a large envelope with every row far
+    below it (solo rows), through capture and a replay with longer lengths
+    (cluster rows), against the transformed local output, which is itself
+    checked against torch.topk."""
+    ncols, top_k, page_size = 131072, 512, 64
+    fam = _host._varlen_launcher(rows, ncols, top_k, ncols, 1, 1, True, 6)[0]
+    assert _host._sm_count() != 148 or fam == "clus", fam  # the B200 plan
+    lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
+    gen = torch.Generator(device=_DEV).manual_seed(rows)
+    lens = torch.randint(top_k - 8, 9000, (rows,), generator=gen, device=_DEV)
+    lens = lens.to(torch.int32)
+    pt = _page_table(rows, ncols, page_size, seed=41)
+
+    def exact_pair():
+        loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
+        for r in range(rows):
+            n = int(lens[r])
+            if n <= top_k:  # the whole row, then -1 padding
+                want = torch.arange(n, dtype=torch.int32, device=_DEV)
+                assert torch.equal(loc[r, :n].sort().values, want), f"row {r}"
+                assert bool((loc[r, n:] == -1).all()), f"row {r} padding"
+                continue
+            idx = loc[r].to(torch.int64)
+            assert int(idx.min()) >= 0 and int(idx.max()) < n
+            assert idx.unique().numel() == top_k, f"row {r} duplicates"
+            ref = torch.topk(lg[r, :n], top_k).values.sort().values
+            assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
+        return loc, pg
+
+    loc, pg = exact_pair()
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
+    out = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
+    kw = dict(out_indices=out, backend="gvr_2", page_table=pt, page_size=page_size)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        flashinfer.top_k_varlen(lg, lens, top_k, **kw)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+        flashinfer.top_k_varlen(lg, lens, top_k, **kw)
+    torch.cuda.current_stream().wait_stream(s)
+    lens.copy_(torch.randint(20000, ncols + 1, (rows,), generator=gen, device=_DEV))
+    out.fill_(-7)
+    g.replay()
+    torch.cuda.synchronize()
+    loc, _ = exact_pair()
+    assert _same_rows_up_to_ties(
+        out, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
+
+
+@requires_gvr2
+@pytest.mark.parametrize("rows", [32, 64], ids=lambda r: f"r{r}")
+@pytest.mark.parametrize("page_size", [1, 64, 128], ids=lambda p: f"ps{p}")
+def test_paged_cluster_register_rows(rows, page_size):
+    """Cluster-family launches whose rows mostly fit the in-kernel register path
+    (rank 0 ranks them with the register family's body): that body stages its
+    own page-table slice, sized from its capacity (none at page size 1), and must
+    map through the request's row like the streaming path."""
+    ncols, top_k = 131072, 512
+    cap = 1024 * 4 * _host._CLUS_REG_VPT
+    assert (
+        _host._varlen_launcher(
+            rows, ncols, top_k, ncols, 1, 1, True, page_size.bit_length() - 1
+        )[0]
+        == "clus"
+    )
+    lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
+    gen = torch.Generator(device=_DEV).manual_seed(rows + page_size)
+    lens = torch.randint(top_k + 1, cap + 1, (rows,), generator=gen, device=_DEV)
+    # k + 1, the capacity's edges, a short row, a streaming row
+    edges = [top_k + 1, cap, cap + 1, top_k, ncols]
+    lens[: len(edges)] = torch.tensor(edges, device=_DEV)
+    lens = lens.to(torch.int32)
+    pt = _page_table(rows, ncols, page_size, seed=41)
+    loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
+    for r in range(rows):  # the local output itself is the exact top-k
+        n = int(lens[r])
+        if n > top_k:
+            idx = loc[r].to(torch.int64)
+            assert (
+                int(idx.min()) >= 0
+                and int(idx.max()) < n
+                and idx.unique().numel() == top_k
+            )
+            ref = torch.topk(lg[r, :n], top_k).values.sort().values
+            assert torch.equal(lg[r, idx].sort().values, ref), f"row {r} inexact"
+    assert _same_rows_up_to_ties(
+        pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+    )
 
 
 def test_paged_api_validation():
@@ -378,7 +678,7 @@ def test_paged_api_validation():
     out_none, _ = flashinfer.top_k_varlen(lg, lens, k, page_table=pt1)
     out_one, _ = flashinfer.top_k_varlen(lg, lens, k, page_table=pt1, page_size=1)
     torch.cuda.synchronize()
-    assert _same_rows(out_none, out_one)
+    assert _same_rows_up_to_ties(out_none, out_one, lg, lens, pt1, 1)
     # mode conflicts are refused by the API body with a ValueError, under auto
     # and an explicit gvr_2 alike (the checker admits the call for that)
     for kw in (
@@ -436,7 +736,85 @@ def test_paged_on_non_current_device():
         << shift
     ) | (l64 & (page_size - 1))
     expected = torch.where(loc >= 0, phys.to(torch.int32), loc)
-    assert torch.equal(torch.sort(pg, dim=1).values, torch.sort(expected, dim=1).values)
+    assert _same_rows_up_to_ties(pg, expected, lg, lens, pt, page_size)
+
+
+@requires_gvr2
+@pytest.mark.gpu_resources(count=2)
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
+def test_split_cluster_plan_is_per_device(monkeypatch):
+    """A SPLIT launch's cluster plan rests on the launch device's cluster
+    occupancy (_max_clusters), so the launcher one device cached must not serve
+    another. Device 1 is given no cluster occupancy: the same launch shape must
+    build its own launcher there, without clusters, and both devices' outputs
+    must be exact."""
+    rows, ncols, top_k, page_size = 32, 131136, 2048, 128
+    for d in (0, 1):
+        cc = get_compute_capability(torch.device(f"cuda:{d}"))
+        if not flashinfer.top_k_varlen.is_backend_supported(
+            "gvr_2", cc[0] * 10 + cc[1]
+        ):
+            pytest.skip(f"gvr_2 unsupported on cuda:{d}")
+    torch.cuda.set_device(0)
+    if not _host._main_engine(rows, ncols, ncols, top_k, True)[2]:
+        pytest.skip("this shape plans no SPLIT clusters on cuda:0")
+    for cs in (2, 4, 8):
+        monkeypatch.setitem(_host._MAX_CLUSTERS, (1, cs), 0)
+    key_args = (rows, ncols, top_k, page_size.bit_length() - 1)
+    for d in (0, 1):  # both devices' launchers, dropped before either launch
+        with torch.cuda.device(d):
+            _host._VARLEN_CACHE.pop(_launcher_key(*key_args), None)
+    launchers = []
+    for d in (0, 1):
+        with torch.cuda.device(d):
+            gen = torch.Generator(device=_DEV).manual_seed(17)
+            lg = torch.randn((rows, ncols), generator=gen, device=_DEV)
+            lens = torch.randint(16385, 65537, (rows,), generator=gen, device=_DEV)
+            lens = lens.to(torch.int32)
+            pt = _page_table(rows, ncols, page_size, seed=29)
+            loc, pg = _run_pair(lg, lens, top_k, pt, page_size)
+            assert _same_rows_up_to_ties(
+                pg, _expected(loc, pt, 1, page_size), lg, lens, pt, page_size
+            )
+            lc = _host._VARLEN_CACHE.get(_launcher_key(*key_args))
+            assert lc is not None and lc[0] == "main", lc
+            launchers.append(lc)
+    with torch.cuda.device(1):
+        assert not _host._main_engine(rows, ncols, ncols, top_k, True)[2]
+    assert launchers[1][1] is not launchers[0][1], "cuda:1 reused cuda:0's cluster plan"
+
+
+def test_same_rows_up_to_ties_planted_outputs():
+    """The two-launch check itself, on hand-built outputs (no kernel launch).
+    Row 0 has 6 valid columns of 8 and its K-th score (2.0) at columns 3 and 4,
+    plus a 2.0 at column 6, outside the row; row 1 has 2 valid columns, so its
+    K = 4 output ends in -1 padding."""
+    lg = torch.tensor(
+        [[5.0, 4.0, 3.0, 2.0, 2.0, 0.0, 2.0, -1.0], [1.0, 0.5, 9.0, 9.0, 0, 0, 0, 0]],
+        device=_DEV,
+    )
+    lens = torch.tensor([6, 2], dtype=torch.int32)
+    ref = torch.tensor([[0, 1, 2, 3], [0, 1, -1, -1]], dtype=torch.int32, device=_DEV)
+
+    def variant(row0, row1):
+        return torch.tensor([row0, row1], dtype=torch.int32, device=_DEV)
+
+    # the other tied column of the row: a valid choice
+    assert _same_rows_up_to_ties(ref, variant([0, 1, 2, 4], [0, 1, -1, -1]), lg, lens)
+    # a tied score outside the row's valid columns is not a valid choice
+    assert not _same_rows_up_to_ties(
+        ref, variant([0, 1, 2, 6], [0, 1, -1, -1]), lg, lens
+    )
+    # padding other than -1, in either frame
+    assert not _same_rows_up_to_ties(
+        ref, variant([0, 1, 2, 3], [0, 1, -2, -2]), lg, lens
+    )
+    pt = torch.arange(16, dtype=torch.int32, device=_DEV).view(2, 8)
+    paged = _expected(ref, pt, 1, 1)
+    assert _same_rows_up_to_ties(paged, paged.clone(), lg, lens, pt, 1)
+    bad = paged.clone()
+    bad[1, 2:] = -2
+    assert not _same_rows_up_to_ties(paged, bad, lg, lens, pt, 1)
 
 
 def test_paged_boundary_ties_tie_aware_check():

@@ -1731,6 +1731,10 @@ def top_k_varlen(
         the buffer holds; nothing is read beyond it. In windowed (prefill)
         mode there is one entry per row and ``seq_lens[r]`` is the window
         length of row ``r`` in columns, after compression (see ``row_starts``).
+        ``seq_lens`` must not change while the call runs: under ``"gvr_2"`` the
+        parts of a row that saw different lengths could leave the workspace's
+        arrival counters set, and every later call on that workspace would
+        return wrong rows.
     top_k : int
         Number of top elements per row; the accepted values are
         backend-specific (see ``backend``).
@@ -1759,8 +1763,11 @@ def top_k_varlen(
         batch grows. Only ``gvr_2`` uses it; the other backends rank every row
         in full. A request whose ``seq_lens`` entry exceeds the bound breaks
         this contract: ``gvr_2`` still returns distinct indices of its rows'
-        own columns (or ``-1``) and never reads past the bound or the buffer,
-        but which indices is unspecified. A positive ``int``.
+        own columns (or ``-1``) and never reads past the logits buffer, but
+        which indices is unspecified. In decode mode its reads also stay
+        within the bound; in windowed mode the bound only selects the engine,
+        and a row's reads follow its own window, which can extend past the
+        bound. A positive ``int``.
     absolute_indices : bool, optional
         Windowed (prefill) mode only: write each hit as its column of
         ``logits`` (``window-local index + row_starts[r]``) instead of the
