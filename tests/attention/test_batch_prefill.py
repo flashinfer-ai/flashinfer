@@ -594,3 +594,163 @@ def test_block_sparse_packed_mask_uses_byte_indptr():
     assert torch.equal(wrapper._mask_indptr_buf, w_ref._mask_indptr_buf)
     out_packed = wrapper.run(q, k, v)
     torch.testing.assert_close(out_packed, out_ref, rtol=1e-3, atol=1e-3)
+
+
+def test_batch_prefill_packed_custom_mask_preserves_jit_int64_mask_indptr_dtype():
+    import flashinfer
+    from flashinfer.quantization import segment_packbits
+
+    torch.manual_seed(3)
+    variant_decl = r"""
+struct FlashCustomMaskInt64 : AttentionVariantBase {
+  static constexpr bool use_softmax = true;
+  uint8_t* custom_mask_ptr;
+  uint32_t qo_len, kv_len;
+  float sm_scale_log2;
+  uint32_t window_left;
+
+  template <typename Params>
+  __device__ __host__ FlashCustomMaskInt64(const Params& params, uint32_t batch_idx,
+                                           uint8_t* smem_ptr) {
+    qo_len = params.get_qo_len(batch_idx);
+    kv_len = params.get_kv_len(batch_idx);
+    window_left = kv_len;
+    custom_mask_ptr = params.maybe_custom_mask + params.maybe_mask_indptr[batch_idx];
+    sm_scale_log2 = params.sm_scale * math::log2e;
+  }
+
+  REGISTER_LOGITS_MASK(params, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx, {
+    if (qo_idx >= qo_len || kv_idx >= kv_len) {
+      return false;
+    }
+    const uint64_t offset = static_cast<uint64_t>(qo_idx) * kv_len + kv_idx;
+    return ((custom_mask_ptr[offset / 8] >> (offset % 8)) & 1) != 0;
+  })
+};
+"""
+    head_dim = 128
+    num_heads = 4
+    jit_args = (
+        "batch_prefill_packed_custom_mask_int64_indptr_v2",
+        torch.float16,
+        torch.float16,
+        torch.float16,
+        torch.int64,
+        head_dim,
+        head_dim,
+        ["maybe_custom_mask", "maybe_mask_indptr"],
+        ["uint8_t", "int64_t"],
+        ["sm_scale"],
+        ["double"],
+        "FlashCustomMaskInt64",
+        variant_decl,
+    )
+
+    qo_lens = [5, 11]
+    kv_lens = [7, 9]
+    qo_indptr_i64 = torch.tensor([0, 5, 16], dtype=torch.int64, device="cuda")
+    kv_indptr_i64 = torch.tensor([0, 7, 16], dtype=torch.int64, device="cuda")
+    qo_indptr_i32 = qo_indptr_i64.to(torch.int32)
+    kv_indptr_i32 = kv_indptr_i64.to(torch.int32)
+
+    masks = []
+    for ql, kl in zip(qo_lens, kv_lens, strict=True):
+        m = torch.randint(0, 2, (ql, kl), device="cuda", dtype=torch.bool)
+        m[:, 0] = True
+        masks.append(m.reshape(-1))
+    flat_mask = torch.cat(masks)
+    bit_indptr = torch.tensor(
+        [
+            0,
+            qo_lens[0] * kv_lens[0],
+            sum(ql * kl for ql, kl in zip(qo_lens, kv_lens, strict=True)),
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    packed_mask, expected_byte_indptr_i32 = segment_packbits(
+        flat_mask, bit_indptr, bitorder="little"
+    )
+    expected_byte_indptr_i64 = expected_byte_indptr_i32.to(torch.int64)
+
+    q = torch.randn(
+        sum(qo_lens), num_heads, head_dim, dtype=torch.float16, device="cuda"
+    )
+    k = torch.randn(
+        sum(kv_lens), num_heads, head_dim, dtype=torch.float16, device="cuda"
+    )
+    v = torch.randn_like(k)
+
+    # Reference standard FA2 ragged wrapper with unpacked custom_mask
+    w_ref = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        kv_layout="NHD",
+        backend="fa2",
+    )
+    w_ref.plan(
+        qo_indptr_i32,
+        kv_indptr_i32,
+        num_heads,
+        num_heads,
+        head_dim,
+        custom_mask=flat_mask,
+        q_data_type=torch.float16,
+    )
+    out_ref = w_ref.run(q, k, v)
+
+    # Ragged JIT wrapper declaring int64_t* maybe_mask_indptr with int64 indptrs
+    w_ragged_jit = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        kv_layout="NHD",
+        backend="fa2",
+        jit_args=jit_args,
+    )
+    w_ragged_jit.plan(
+        qo_indptr_i64,
+        kv_indptr_i64,
+        num_heads,
+        num_heads,
+        head_dim,
+        packed_custom_mask=packed_mask,
+        q_data_type=torch.float16,
+    )
+    assert w_ragged_jit._mask_indptr_buf.dtype == torch.int64
+    assert torch.equal(w_ragged_jit._mask_indptr_buf, expected_byte_indptr_i64)
+    out_ragged_jit = w_ragged_jit.run(q, k, v, head_dim**-0.5)
+    torch.testing.assert_close(out_ragged_jit, out_ref, rtol=1e-3, atol=1e-3)
+
+    # Paged JIT wrapper declaring int64_t* maybe_mask_indptr with int64 indptrs
+    page_size = 16
+    paged_kv_indptr_i64 = torch.tensor([0, 1, 2], dtype=torch.int64, device="cuda")
+    paged_kv_indices_i64 = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    paged_kv_last_page_len_i64 = torch.tensor(kv_lens, dtype=torch.int64, device="cuda")
+    kv_cache = torch.zeros(
+        2, 2, page_size, num_heads, head_dim, dtype=torch.float16, device="cuda"
+    )
+    kv_cache[0, 0, : kv_lens[0]] = k[: kv_lens[0]]
+    kv_cache[0, 1, : kv_lens[0]] = v[: kv_lens[0]]
+    kv_cache[1, 0, : kv_lens[1]] = k[kv_lens[0] :]
+    kv_cache[1, 1, : kv_lens[1]] = v[kv_lens[0] :]
+
+    w_paged_jit = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        kv_layout="NHD",
+        backend="fa2",
+        jit_args=jit_args,
+    )
+    w_paged_jit.plan(
+        qo_indptr_i64,
+        paged_kv_indptr_i64,
+        paged_kv_indices_i64,
+        paged_kv_last_page_len_i64,
+        num_heads,
+        num_heads,
+        head_dim,
+        page_size,
+        packed_custom_mask=packed_mask,
+        q_data_type=torch.float16,
+    )
+    assert w_paged_jit._mask_indptr_buf.dtype == torch.int64
+    assert torch.equal(w_paged_jit._mask_indptr_buf, expected_byte_indptr_i64)
+    out_paged_jit = w_paged_jit.run(q, kv_cache)
+    torch.testing.assert_close(out_paged_jit, out_ref, rtol=1e-3, atol=1e-3)

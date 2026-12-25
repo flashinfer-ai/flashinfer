@@ -1834,17 +1834,54 @@ def _compute_page_mask_indptr(
     return mask_indptr
 
 
+_JIT_MASK_INDPTR_C_DTYPES: dict[str, torch.dtype] = {
+    "int32_t": torch.int32,
+    "uint32_t": torch.int32,
+    "int": torch.int32,
+    "unsigned int": torch.int32,
+    "int64_t": torch.int64,
+    "uint64_t": torch.int64,
+    "long": torch.int64,
+    "unsigned long": torch.int64,
+    "long long": torch.int64,
+    "unsigned long long": torch.int64,
+    "size_t": torch.int64,
+    "ptrdiff_t": torch.int64,
+}
+
+
+def _resolve_jit_mask_indptr_dtype(
+    additional_tensor_names: List[str],
+    additional_tensor_dtypes: List[str],
+) -> torch.dtype:
+    for name, c_dtype in zip(
+        additional_tensor_names, additional_tensor_dtypes, strict=True
+    ):
+        if name == "maybe_mask_indptr":
+            if isinstance(c_dtype, torch.dtype):
+                return c_dtype
+            normalized = " ".join(str(c_dtype).strip().split())
+            if normalized in _JIT_MASK_INDPTR_C_DTYPES:
+                return _JIT_MASK_INDPTR_C_DTYPES[normalized]
+            raise ValueError(
+                f"Unsupported C dtype {c_dtype!r} for 'maybe_mask_indptr'; "
+                f"expected one of {sorted(_JIT_MASK_INDPTR_C_DTYPES)}."
+            )
+    return torch.int32
+
+
 def _bit_mask_indptr_to_byte_mask_indptr(
     bit_mask_indptr: torch.Tensor,
+    dtype: torch.dtype = torch.int32,
 ) -> torch.Tensor:
     seglen = bit_mask_indptr[1:] - bit_mask_indptr[:-1]
     packed_len = torch.div(seglen + 7, 8, rounding_mode="floor")
     byte_mask_indptr = torch.zeros(
         len(bit_mask_indptr),
-        dtype=torch.int32,
+        dtype=dtype,
         device=bit_mask_indptr.device,
     )
-    byte_mask_indptr[1:] = torch.cumsum(packed_len, 0).to(torch.int32)
+    byte_mask_indptr[1:] = torch.cumsum(packed_len, 0).to(dtype)
     return byte_mask_indptr
 
 
@@ -4717,6 +4754,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
             )
             # jit_args[7] is additional_tensor_names from gen_customize_batch_prefill_module
             self._jit_additional_tensor_names = list(jit_args[7])
+            self._mask_indptr_dtype = _resolve_jit_mask_indptr_dtype(
+                self._jit_additional_tensor_names, list(jit_args[8])
+            )
             self._jit_additional_scalar_names = list(jit_args[9])
             self._jit_use_token_head_sf = bool(
                 jit_kwargs.get("use_token_head_sf", False)
@@ -4724,6 +4764,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         else:
             self._jit_module = None
             self._jit_additional_tensor_names = []
+            self._mask_indptr_dtype = torch.int32
             self._jit_additional_scalar_names = []
             self._jit_use_token_head_sf = False
 
@@ -6242,8 +6283,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 mask_indptr.to(custom_mask.device),
                 bitorder="little",
             )
+            if mask_indptr.dtype != self._mask_indptr_dtype:
+                mask_indptr = mask_indptr.to(self._mask_indptr_dtype)
         elif packed_custom_mask is not None:
-            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(mask_indptr)
+            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(
+                mask_indptr, dtype=self._mask_indptr_dtype
+            )
 
         if prefix_len_ptr is not None and self._variant_owns_mask:
             raise ValueError(
@@ -8468,12 +8513,16 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
             # jit_args[7] is additional_tensor_names from gen_customize_batch_prefill_module
             self._jit_additional_tensor_names = list(jit_args[7])
+            self._mask_indptr_dtype = _resolve_jit_mask_indptr_dtype(
+                self._jit_additional_tensor_names, list(jit_args[8])
+            )
             self._jit_use_token_head_sf = bool(
                 jit_kwargs.get("use_token_head_sf", False)
             )
         else:
             self._jit_module = None
             self._jit_additional_tensor_names = []
+            self._mask_indptr_dtype = torch.int32
             self._jit_use_token_head_sf = False
 
         if variant_owns_mask and self._jit_module is None:
@@ -9167,8 +9216,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 mask_indptr.to(custom_mask.device),
                 bitorder="little",
             )
+            if mask_indptr.dtype != self._mask_indptr_dtype:
+                mask_indptr = mask_indptr.to(self._mask_indptr_dtype)
         elif packed_custom_mask is not None:
-            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(mask_indptr)
+            mask_indptr = _bit_mask_indptr_to_byte_mask_indptr(
+                mask_indptr, dtype=self._mask_indptr_dtype
+            )
 
         if (
             self.is_cuda_graph_enabled
