@@ -18,7 +18,8 @@ Backend of the Cake Gated DeltaProduct (GDP) kernels (``K = 128``,
 self-contained package (the host API bodies, the ``cake_jit`` registry and
 loader glue and the generated CUDA sources under ``csrc/``): the decode /
 MTP-verification kernels behind :mod:`flashinfer.cake_gdp`
-(:func:`cake_gated_delta_product_mtp`; SM90 / SM100 / SM103 / SM107) and the chunked varlen
+(:func:`cake_gated_delta_product_mtp`; SM90 / SM100 / SM103 / SM107, and an SM8x
+kernel of FlashInfer's own, ``gdp_decode_sm8x.cu``) and the chunked varlen
 prefill kernels behind
 ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``
 (:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103 / SM107).  The stable,
@@ -39,7 +40,7 @@ from typing import Any, NamedTuple, Optional, Union
 
 import torch
 
-from . import _qk_l2norm
+from . import _decode_sm8x, _qk_l2norm
 from . import _zx_probe
 from . import cake_jit as _loader
 from .cake_jit import (
@@ -61,6 +62,8 @@ from .cake_jit import (
     supported_num_householder,
 )
 
+# Capabilities of the exported programs.  SM8x decode / MTP has its own kernel and
+# is not listed: ask is_cake_gdp_supported.
 SUPPORTED_COMPUTE_CAPABILITIES: tuple[tuple[int, int], ...] = tuple(
     sorted(ARCH_BY_CAPABILITY)
 )
@@ -100,7 +103,7 @@ def _device_arch(device: torch.device) -> str:
     if arch is None:
         raise ValueError(
             "Cake GDP supports compute capability "
-            f"{sorted(ARCH_BY_CAPABILITY)} only, got {capability}"
+            f"{sorted(ARCH_BY_CAPABILITY)} (decode / MTP also SM8x) only, got {capability}"
         )
     return arch
 
@@ -119,7 +122,20 @@ def is_cake_gdp_supported(
     device = torch.device(device)
     if device.type != "cuda" or state_dtype not in _STATE_DTYPES:
         return False
-    arch = arch_for_capability(tuple(torch.cuda.get_device_capability(device)))
+    capability = tuple(torch.cuda.get_device_capability(device))
+    if _decode_sm8x.is_supported_capability(capability):
+        return (
+            state_dtype == torch.float32
+            and (
+                num_householder is None
+                or int(num_householder) in _decode_sm8x.NUM_HOUSEHOLDER
+            )
+            and (
+                num_tokens is None
+                or 1 <= int(num_tokens) <= _decode_sm8x.MAX_NUM_TOKENS
+            )
+        )
+    arch = arch_for_capability(capability)
     if arch is None:
         return False
     supported = supported_num_householder(arch, use_qk_l2norm, state_dtype=state_dtype)
@@ -379,7 +395,10 @@ def cake_gated_delta_product_mtp(
     if not isinstance(q, torch.Tensor) or q.ndim != 4:
         raise ValueError("q must be a [B, T, H, 128] tensor")
     device = q.device
-    arch = _device_arch(device)
+    sm8x = device.type == "cuda" and _decode_sm8x.is_supported_capability(
+        tuple(torch.cuda.get_device_capability(device))
+    )
+    arch = None if sm8x else _device_arch(device)
     B, T, H, K = (int(x) for x in q.shape)
     if K != HEAD_SIZE_K:
         raise ValueError(f"q must have head size {HEAD_SIZE_K}, got {K}")
@@ -431,6 +450,15 @@ def cake_gated_delta_product_mtp(
     _state_pool(initial_state, heads=HV, device=device)
     state_dtype = initial_state.dtype
     rounds = 0  # the launch class of an FP32 pool: its stores do not round
+    if sm8x:
+        if state_dtype != torch.float32:
+            raise ValueError(
+                f"the SM8x GDP decode kernel takes a float32 state pool, got {state_dtype}"
+            )
+        if not 0 <= T <= _decode_sm8x.MAX_NUM_TOKENS:
+            raise ValueError(
+                f"the SM8x GDP decode kernel admits T up to {_decode_sm8x.MAX_NUM_TOKENS}, got {T}"
+            )
     if state_dtype == torch.float16:
         seed, rounds = _rounding(initial_state, rand_seed, philox_rounds)
     elif rand_seed is not None:
@@ -482,12 +510,16 @@ def cake_gated_delta_product_mtp(
         # launch, no device synchronization.
         scatter_slots = torch.empty((B, T), dtype=torch.int32, device=device)
         use_scatter = 0
-    if T >= 1 and not route_applies(
-        device_capability=tuple(torch.cuda.get_device_capability(device)),
-        num_householder=n,
-        num_tokens=T,
-        use_qk_l2norm=use_qk_l2norm,
-        state_dtype=state_dtype,
+    if (
+        not sm8x
+        and T >= 1
+        and not route_applies(
+            device_capability=tuple(torch.cuda.get_device_capability(device)),
+            num_householder=n,
+            num_tokens=T,
+            use_qk_l2norm=use_qk_l2norm,
+            state_dtype=state_dtype,
+        )
     ):
         raise ValueError(
             f"no exported Cake GDP decode program for num_householder={n}, T={T}, "
@@ -521,6 +553,33 @@ def cake_gated_delta_product_mtp(
     if B == 0 or T == 0:
         result = output if output is not None else out.to(target_dtype)
         return result, initial_state
+
+    if sm8x:
+        _decode_sm8x.launch(
+            q=q,
+            k=k,
+            v=v,
+            state=initial_state,
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            b=b,
+            out=out,
+            read_slots=read_slots,
+            write_slots=write_slots,
+            ssm_slots=scatter_slots,
+            scale=scale,
+            lower_bound=lower_bound,
+            disable_state_update=disable_state_update,
+            use_ssm=bool(use_scatter),
+            use_qk_l2norm=use_qk_l2norm,
+        )
+        if user_out is not None:
+            user_out.copy_(out)
+            return user_out, initial_state
+        if output is None and target_dtype != _KERNEL_DTYPE:
+            out = out.to(target_dtype)
+        return out, initial_state
 
     name = selected_module(
         arch,
