@@ -1825,10 +1825,7 @@ def _compute_page_mask_indptr(
     mask_indptr[0] = 0
     mask_indptr[1:] = torch.cumsum(
         (qo_indptr[1:] - qo_indptr[:-1])
-        * (
-            (paged_kv_indptr[1:] - paged_kv_indptr[:-1] - 1) * page_size
-            + paged_kv_last_page_len
-        ),
+        * get_seq_lens(paged_kv_indptr, paged_kv_last_page_len, page_size),
         0,
     )
     return mask_indptr
