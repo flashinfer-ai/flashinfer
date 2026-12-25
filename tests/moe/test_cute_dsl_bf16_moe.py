@@ -1556,3 +1556,65 @@ def test_sm90_moe_non_gated_tactic_legality():
     assert is_valid_tactic(wide, intermediate_size=128, **common)
     assert is_valid_tactic(wide, intermediate_size=128, gated=False, **common)
     assert is_valid_tactic(wide, intermediate_size=256, gated=False, **common)
+
+
+@cute_dsl_available
+@sm90_required
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_small_expanded_unpermute(tokens):
+    pytest.importorskip("triton")
+    from flashinfer.fused_moe.cute_dsl._sm90_unpermute import launch
+    from flashinfer.fused_moe.cute_dsl.sm90_fused_moe import (
+        _can_tile_unpermute,
+        moe_unpermute,
+    )
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.randn(tokens * 8, 4096, dtype=torch.bfloat16, device="cuda")
+        scales = torch.randn(tokens, 8, device="cuda", dtype=torch.float32)
+        indices = torch.arange(tokens * 8, device="cuda", dtype=torch.int32)
+        ref = torch.empty_like(x[:tokens])
+        out = torch.empty_like(ref)
+        assert _can_tile_unpermute(x, scales, indices, out, tokens, 8)
+        assert not _can_tile_unpermute(x, scales, indices.long(), out, tokens, 8)
+        assert not _can_tile_unpermute(x, scales, indices, out, tokens, 4)
+        assert not _can_tile_unpermute(x, scales, indices[:-1], out, tokens, 8)
+
+        def run():
+            moe_unpermute(
+                x,
+                ref,
+                indices,
+                scales,
+                tokens,
+                8,
+                enable_pdl=True,
+                input_is_expanded=True,
+            )
+            launch(x, scales, indices, out)
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        for stride in (0, 3, 1):
+            x.normal_()
+            scales.normal_()
+            indices.copy_(torch.randperm(tokens * 8, device="cuda").int())
+            if stride:
+                indices[::stride] = -1
+                masked = indices < 0
+                x[masked] = float("nan")
+                scales.view(-1)[masked] = float("nan")
+            graph.replay()
+            assert torch.isfinite(ref).all()
+            assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
+
+        # The first FMA rounds -2**-150 to -0. Trailing masked slots must
+        # preserve the sign bit, just like the CUDA kernel's continue.
+        indices.fill_(-1)
+        indices[::8] = 0
+        x.fill_(-(2.0**-126))
+        scales.fill_(2.0**-24)
+        graph.replay()
+        assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
