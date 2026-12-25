@@ -30,7 +30,9 @@ def _reduce8(x, weights, indices, dst, BLOCK: tl.constexpr):
         # validity; masked rows can contain uninitialized data.
         valid = tl.load(indices + row) >= 0
         value = tl.load(x + row * 4096 + cols, valid, 0.0).to(tl.float32)
-        weight = tl.load(weights + row, valid, 0.0)
+        # A skipped slot must preserve either sign of zero in acc. Use
+        # (+0) * (-1) so the FMA adds -0 (a -0 literal can fold to +0).
+        weight = tl.load(weights + row, valid, -1.0)
         acc = tl.fma(value, weight, acc)
     tl.store(dst + token * 4096 + cols, acc)
 

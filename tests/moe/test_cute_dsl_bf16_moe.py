@@ -1599,9 +1599,22 @@ def test_small_expanded_unpermute(tokens):
             run()
         for stride in (0, 3, 1):
             x.normal_()
+            scales.normal_()
             indices.copy_(torch.randperm(tokens * 8, device="cuda").int())
             if stride:
                 indices[::stride] = -1
-                x[indices < 0] = float("nan")
+                masked = indices < 0
+                x[masked] = float("nan")
+                scales.view(-1)[masked] = float("nan")
             graph.replay()
+            assert torch.isfinite(ref).all()
             assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
+
+        # The first FMA rounds -2**-150 to -0. Trailing masked slots must
+        # preserve the sign bit, just like the CUDA kernel's continue.
+        indices.fill_(-1)
+        indices[::8] = 0
+        x.fill_(-(2.0**-126))
+        scales.fill_(2.0**-24)
+        graph.replay()
+        assert torch.equal(ref.view(torch.int16), out.view(torch.int16))
