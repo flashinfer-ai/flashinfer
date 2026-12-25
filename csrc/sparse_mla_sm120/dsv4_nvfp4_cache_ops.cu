@@ -53,7 +53,7 @@ static_assert(kDataBytesPerToken == 352);
 static_assert(kBytesPerToken == 384);
 static_assert(kOwnerByteOffset + sizeof(uint32_t) == kScaleBytesPerToken);
 
-template <typename T>
+template <bool kClearOwner = true, typename T>
 __device__ __forceinline__ void quantize_token(const T* input, uint8_t* data_output,
                                                uint8_t* scale_output) {
   const int tid = threadIdx.x;
@@ -72,8 +72,10 @@ __device__ __forceinline__ void quantize_token(const T* input, uint8_t* data_out
   rope_output[0] = rope_input[0];
   rope_output[1] = rope_input[1];
 
-  if (tid == kNumScaleGroups) {
-    *reinterpret_cast<uint32_t*>(scale_output + kNumScaleGroups) = 0;
+  if constexpr (kClearOwner) {
+    if (tid == kNumScaleGroups) {
+      *reinterpret_cast<uint32_t*>(scale_output + kNumScaleGroups) = 0;
+    }
   }
 }
 
@@ -137,14 +139,15 @@ __global__ void QuantizeAppendFirstKernel(const T* input, const IdType* slot_map
 
 template <typename IdType>
 __global__ void ResetAppendOwnersKernel(const IdType* slot_mapping, int num_tokens, uint8_t* cache,
-                                        int num_pages, int page_size, size_t page_stride_bytes) {
+                                        int num_pages, int page_size, size_t page_stride_bytes,
+                                        unsigned int value) {
   const int token_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (token_idx >= num_tokens) return;
   const IdType slot = slot_mapping[token_idx];
   if (slot < 0 || static_cast<size_t>(slot) >= static_cast<size_t>(num_pages) * page_size) return;
   uint8_t* scale_output =
       append_scale_output(cache, static_cast<size_t>(slot), page_size, page_stride_bytes);
-  atomicExch(reinterpret_cast<unsigned int*>(scale_output + kOwnerByteOffset), 0xffffffffu);
+  atomicExch(reinterpret_cast<unsigned int*>(scale_output + kOwnerByteOffset), value);
 }
 
 template <typename IdType>
@@ -178,9 +181,7 @@ __global__ void QuantizeAppendWinnerKernel(const T* input, const IdType* slot_ma
   const T* token_input = input + static_cast<size_t>(token_idx) * kDLatent;
   uint8_t* data_output =
       append_data_output(cache, static_cast<size_t>(slot), page_size, page_stride_bytes);
-  // quantize_token restores the four-byte owner scratch to the cache ABI's
-  // required zero padding after the winning row has been selected.
-  quantize_token(token_input, data_output, scale_output);
+  quantize_token<false>(token_input, data_output, scale_output);
 }
 
 template <typename T, typename IdType>
@@ -202,11 +203,13 @@ void launch_quantize_append(const T* input, const IdType* slot_mapping, int num_
   const dim3 owner_grid((num_tokens + kOwnerThreads - 1) / kOwnerThreads);
   const dim3 owner_block(kOwnerThreads);
   ResetAppendOwnersKernel<IdType><<<owner_grid, owner_block, 0, stream>>>(
-      slot_mapping, num_tokens, cache, num_pages, page_size, page_stride_bytes);
+      slot_mapping, num_tokens, cache, num_pages, page_size, page_stride_bytes, 0xffffffffu);
   ClaimAppendOwnersKernel<IdType><<<owner_grid, owner_block, 0, stream>>>(
       slot_mapping, num_tokens, cache, num_pages, page_size, page_stride_bytes);
   QuantizeAppendWinnerKernel<T, IdType><<<token_grid, token_block, 0, stream>>>(
       input, slot_mapping, num_tokens, cache, num_pages, page_size, page_stride_bytes);
+  ResetAppendOwnersKernel<IdType><<<owner_grid, owner_block, 0, stream>>>(
+      slot_mapping, num_tokens, cache, num_pages, page_size, page_stride_bytes, 0u);
 }
 
 namespace {
