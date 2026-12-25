@@ -29,3 +29,16 @@ def test_page_mask_indptr(qo, pages, last, expected):
     ]
     actual = _compute_page_mask_indptr(qo, pages, last, 16)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("page_size", [1, 7, 16])
+@pytest.mark.parametrize("full_last", [False, True], ids=["paged", "bsr"])
+def test_consecutive_empty_rows(page_size, full_last):
+    qo = torch.tensor([0, 3, 6, 9, 12], dtype=torch.int32)
+    pages = torch.tensor([0, 1, 1, 1, 3], dtype=torch.int32)
+    empty = page_size if full_last else 0
+    last = torch.tensor([page_size, empty, empty, page_size], dtype=torch.int32)
+    expected = torch.tensor([0, 3, 3, 3, 9], dtype=torch.int32) * page_size
+    torch.testing.assert_close(
+        _compute_page_mask_indptr(qo, pages, last, page_size), expected
+    )

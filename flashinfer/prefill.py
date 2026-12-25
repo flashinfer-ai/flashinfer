@@ -1823,11 +1823,13 @@ def _compute_page_mask_indptr(
         )
     mask_indptr = torch.empty_like(qo_indptr)
     mask_indptr[0] = 0
-    mask_indptr[1:] = torch.cumsum(
-        (qo_indptr[1:] - qo_indptr[:-1])
-        * get_seq_lens(paged_kv_indptr, paged_kv_last_page_len, page_size),
-        0,
+    # Empty rows have last_page_len=0 for paged KV and page_size for BSR.
+    kv_lens = torch.clamp(
+        (paged_kv_indptr[1:] - paged_kv_indptr[:-1] - 1) * page_size
+        + paged_kv_last_page_len,
+        min=0,
     )
+    mask_indptr[1:] = torch.cumsum((qo_indptr[1:] - qo_indptr[:-1]) * kv_lens, 0)
     return mask_indptr
 
 
