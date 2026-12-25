@@ -479,6 +479,7 @@ def workspace(monkeypatch):
     )
     monkeypatch.setattr(memory, "allocated_map", {})
     monkeypatch.setattr(memory, "address_refcnt", {})
+    monkeypatch.setattr(memory, "_pending_unmaps", {}, raising=False)
     monkeypatch.setattr(memory, "dev_id", None)
     monkeypatch.setattr(memory, "current_mem_offset", 0)
     monkeypatch.setattr(memory, "current_rank_stride", 0)
@@ -505,6 +506,7 @@ def workspace(monkeypatch):
     assert not mapped
     assert sorted(freed) == sorted(reserved.items())
     assert not memory.allocated_map and not memory.address_refcnt
+    assert not memory._pending_unmaps
     assert memory.current_start_address == memory.current_rank_stride == 0
     assert memory.current_mem_offset == memory.current_comm_size == 0
 
@@ -599,3 +601,64 @@ def test_peer_mapping_failure_unwinds_local_maps(workspace):
     with pytest.raises(RuntimeError, match="rank 1: map failed"):
         allocate(2, peers)
     assert released == [0, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("op", ["cuMemUnmap", "cuMemRelease", "cuMemAddressFree"])
+def test_rollback_keeps_mapping_error(monkeypatch, workspace, caplog, op):
+    allocate, reserved, freed, released = workspace
+    original = getattr(mnnvl.cuda, op)
+    attempted = []
+
+    def fail_first(*args):
+        attempted.append(args)
+        if len(attempted) == 1:
+            raise RuntimeError(f"{op} failed")
+        return original(*args)
+
+    def peers(value):
+        return [value, value if isinstance(value, tuple) else "map failed"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, op, fail_first)
+        if op == "cuMemUnmap":
+            patch.setattr(
+                mnnvl.cuda,
+                "cuMemAddressFree",
+                lambda *args: pytest.fail("freed VA with live mappings"),
+            )
+        with pytest.raises(RuntimeError, match="rank 1: map failed"):
+            allocate(2, peers)
+    assert f"{op} failed" in caplog.text
+    assert released == ([1] if op == "cuMemRelease" else [0, 1])
+    assert len(attempted) == (1 if op == "cuMemAddressFree" else 2)
+    # Simulate driver recovery to check that only the failed operation remains.
+    if op == "cuMemUnmap":
+        assert not freed
+        original(*attempted[0])
+    if op == "cuMemRelease":
+        assert freed == list(reserved.items())
+    else:
+        mnnvl.cuda.cuMemAddressFree(*next(iter(reserved.items())))
+
+
+@pytest.mark.cpu_only
+def test_incomplete_rollback_retires_arena(monkeypatch, workspace):
+    allocate, reserved, _, _ = workspace
+    a = allocate(2)
+    bad_address = a.ptr + 4096
+    unmap = mnnvl.cuda.cuMemUnmap
+
+    def fail_unmap(ptr, size):
+        if ptr == bad_address:
+            raise RuntimeError("failed unmap")
+        unmap(ptr, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemUnmap", fail_unmap)
+        with pytest.raises(RuntimeError, match="rank 1: map failed"):
+            allocate(2, lambda x: [x, x if isinstance(x, tuple) else "map failed"])
+    assert a.as_torch_strided_tensor(torch.int64) == 2
+    b = allocate(2)
+    assert len(reserved) == 2
+    del b, a
