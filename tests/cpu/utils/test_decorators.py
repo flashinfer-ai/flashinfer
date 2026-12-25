@@ -1,5 +1,9 @@
 """Host-only contracts for backend and capability decorators."""
 
+import contextlib
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -424,3 +428,50 @@ def test_auto_backend_rejection_without_tensor_and_multiline_message():
         "    must divide 128",
         "  cc_only: unsupported compute capability None",
     ]
+
+
+@pytest.mark.cpu_only
+def test_auto_backend_rejected_value_error_does_not_retain_inputs(monkeypatch):
+    """Caught checker ValueErrors must not keep input tensors alive via traceback cycles."""
+    monkeypatch.setattr(utils, "get_compute_capability", lambda _device: (9, 0))
+    allow_fallback = {"ok": True}
+
+    @supported_compute_capability([90])
+    def _check_reject(x, backend="auto"):
+        raise ValueError("bias is not supported")
+
+    @supported_compute_capability([90])
+    def _check_fallback(x, backend="auto"):
+        if not allow_fallback["ok"]:
+            raise ValueError("fallback also rejected")
+        return True
+
+    @backend_requirement(
+        {"reject": _check_reject, "fallback": _check_fallback},
+        heuristic_func=lambda backends, *args, **kwargs: list(backends),
+    )
+    def op(x, backend="auto"):
+        return op.suitable_auto_backends[0]
+
+    def _invoke_success():
+        t = torch.empty(16, dtype=torch.float32)
+        ref = weakref.ref(t)
+        assert op(t) == "fallback"
+        return ref
+
+    def _invoke_failure():
+        t = torch.empty(16, dtype=torch.float32)
+        ref = weakref.ref(t)
+        with contextlib.suppress(BackendSupportedError):
+            op(t)
+        return ref
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert _invoke_success()() is None
+        allow_fallback["ok"] = False
+        assert _invoke_failure()() is None
+    finally:
+        if was_enabled:
+            gc.enable()
