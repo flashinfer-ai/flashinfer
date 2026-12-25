@@ -243,7 +243,10 @@ from .jit.quantization import gen_quantization_module
 from .jit.q_token_kv_block_sparse_metadata import (
     gen_prims_ts_q_token_kv_block_sparse_metadata_module,
 )
-from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
+from .jit.qsa_sparse_paged import (
+    gen_qsa_sparse_paged_module,
+    gen_qsa_sparse_paged_sm90_nvfp4_module,
+)
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
 from .jit.sampling import gen_sampling_module
@@ -860,9 +863,11 @@ def gen_all_modules(
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
     # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
-    # targets.
+    # targets, plus the SM90a NVFP4 prefill fast path.
     if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
+    if has_sm90:
+        jit_specs.append(gen_qsa_sparse_paged_sm90_nvfp4_module())
     # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
     if has_sm100 or has_sm103 or has_sm107:
         jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())
