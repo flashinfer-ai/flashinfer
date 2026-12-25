@@ -2326,7 +2326,7 @@ def _qsa_sm90_nvfp4_prefill_eligible(
     block_table: torch.Tensor,
     output_gate: torch.Tensor,
     out: torch.Tensor,
-    k_scale: float,
+    score_scale: float,
     v_scale: float,
 ) -> bool:
     """Lightweight metadata pre-check to avoid JIT-building the SM90 fast path on
@@ -2335,9 +2335,9 @@ def _qsa_sm90_nvfp4_prefill_eligible(
     num_blocks, page_size, num_kv_heads, _ = k_cache.shape
     if num_rows < 128 or num_qo_heads != 8 * num_kv_heads:
         return False
-    if not (math.isfinite(k_scale) and math.isfinite(v_scale)):
+    if not (math.isfinite(score_scale) and math.isfinite(v_scale)):
         return False
-    if k_scale <= 0.0 or v_scale <= 0.0:
+    if score_scale <= 0.0 or v_scale <= 0.0:
         return False
     if not (
         q.is_contiguous()
@@ -2632,6 +2632,8 @@ def _qsa_sparse_paged_attention_default(
     if (
         use_prefill_config
         and nvfp4
+        and output_gate is not None
+        and kv_row_scales is None
         and is_sm90a_supported(device)
         and os.environ.get(_QSA_SM90_NVFP4_PREFILL_DISABLE) != "1"
         and _qsa_sm90_nvfp4_prefill_eligible(
@@ -2641,7 +2643,7 @@ def _qsa_sparse_paged_attention_default(
             block_table,
             output_gate,
             out,
-            float(k_scale),
+            score_scale,
             float(v_scale),
         )
     ):
@@ -2663,7 +2665,7 @@ def _qsa_sparse_paged_attention_default(
             token_to_req,
             output_gate,
             out,
-            float(k_scale),
+            score_scale,
             float(v_scale),
         ):
             return out

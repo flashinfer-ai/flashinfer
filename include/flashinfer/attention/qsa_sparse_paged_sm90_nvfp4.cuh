@@ -412,8 +412,9 @@ D void add_compact_pv(float* acc, u32 sm, int lane, uint2 p) {
 }
 
 D uint2 update(const Args& a, float* out, float& mx, float& sum, float* s, u32 mask, int c) {
-// Four lanes per head. Invalid scores always exponentiate to zero
-// because mx starts finite, even in an all-masked row.
+// Four lanes per head. Masked entries use -inf so valid logits below any
+// finite threshold keep their exact softmax; when mx is still -inf (no valid
+// token seen yet), sub=0 avoids (-inf) - (-inf) = NaN.
 #pragma unroll
   for (int j = 0; j < 4; ++j)
     s[j] = (mask & (1u << (8 * (j / 2) + j % 2))) ? s[j] * a.score_scale : -CUDART_INF_F;
@@ -425,11 +426,11 @@ D uint2 update(const Args& a, float* out, float& mx, float& sum, float* s, u32 m
   // Keep the original update cadence for tiny vscale so the larger
   // denominator cannot cause additional underflow in vscale / sum.
   float lag = a.vscale >= 0x1p-80f ? 8.f : 0.f;
-  if (__any_sync(FULL, m - mx > lag)) {
+  if (__any_sync(FULL, m > mx + lag)) {
     m = fmaxf(m, mx);
     m = fmaxf(m, __shfl_xor_sync(FULL, m, 1));
     m = fmaxf(m, __shfl_xor_sync(FULL, m, 2));
-    rescale = exp2f(mx - m);
+    rescale = mx > -CUDART_INF_F ? exp2f(mx - m) : 0.f;
     mx = m;
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -439,8 +440,9 @@ D uint2 update(const Args& a, float* out, float& mx, float& sum, float* s, u32 m
     }
   }
   float p[4];
+  float sub = mx > -CUDART_INF_F ? mx : 0.f;
 #pragma unroll
-  for (int j = 0; j < 4; ++j) p[j] = exp2f(s[j] - mx);
+  for (int j = 0; j < 4; ++j) p[j] = exp2f(s[j] - sub);
   sum = sum * rescale + ((p[0] + p[1]) + (p[2] + p[3]));
   // Probabilities are already in the B operand layout for V^T @ P.
   return make_uint2(pack(p[0], p[1]), pack(p[2], p[3]));
@@ -595,7 +597,7 @@ D void attend_row(const Args& a, int row, int h, int lane, uint4* stage,
   constexpr bool PackV = packs_v(Layout);
   constexpr bool PackK = packs_k(Layout);
   auto base = (const uint4*)a.workspace + (long long)h * pitch * row_vectors(PackK, PackV);
-  float out[64] = {}, mx = -1.e20f, sum = 0.f;
+  float out[64] = {}, mx = -CUDART_INF_F, sum = 0.f;
   // With packed K, broadcast uint4 offsets rather than token numbers.
   // Both operands can use the result and zero remains the padding marker.
   constexpr int step = PackK ? row_vectors(PackK, PackV) : 1;
@@ -740,7 +742,7 @@ D void prefix_pair(const Args& a, uint4* ring, const uint4* base, int row, int e
   }
   __syncthreads();
   float out0[64] = {}, out1[64] = {};
-  float mx0 = -1.e20f, mx1 = -1.e20f, sum0 = 0.f, sum1 = 0.f;
+  float mx0 = -CUDART_INF_F, mx1 = -CUDART_INF_F, sum0 = 0.f, sum1 = 0.f;
   copy_prefix<Group>(ring, base, 32, end);
 #pragma unroll 1
   for (int pos = 0; pos < end; pos += 16) {

@@ -18,6 +18,6 @@
 bool QsaSparsePagedSm90Nvfp4TryRun(TensorView q, TensorView k_data, TensorView v_data,
                                    TensorView k_sf, TensorView v_sf, TensorView indices,
                                    TensorView block_table, TensorView token_to_req, TensorView gate,
-                                   TensorView out, double k_scale, double v_scale);
+                                   TensorView out, double score_scale, double v_scale);
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(try_run, QsaSparsePagedSm90Nvfp4TryRun);

@@ -38,22 +38,22 @@ inline bool is_aligned_16(const TensorView& t) {
 bool QsaSparsePagedSm90Nvfp4TryRun(TensorView q, TensorView k_data, TensorView v_data,
                                    TensorView k_sf, TensorView v_sf, TensorView indices,
                                    TensorView block_table, TensorView token_to_req, TensorView gate,
-                                   TensorView out, double k_scale, double v_scale) {
+                                   TensorView out, double score_scale, double v_scale) {
   if (q.ndim() != 3 || k_data.ndim() != 4 || v_data.ndim() != 4 || k_sf.ndim() != 4 ||
       v_sf.ndim() != 4 || indices.ndim() != 2 || block_table.ndim() != 2 ||
       token_to_req.ndim() != 1) {
     return false;
   }
-  if (!std::isfinite(k_scale) || !std::isfinite(v_scale) || k_scale <= 0.0 || v_scale <= 0.0) {
+  if (!std::isfinite(score_scale) || !std::isfinite(v_scale) || score_scale <= 0.0 ||
+      v_scale <= 0.0) {
     return false;
   }
-  // Apply the softmax scale factor (log2(e) / sqrt(256)) in FP64 before narrowing
-  // to FP32 so large finite k_scale matches the generic path, and decline scales
-  // that overflow or underflow outside finite positive FP32.
-  constexpr double kLog2eOverSqrtHeadDim = 1.44269504088896340736 / 16.0;
-  const float score_scale = static_cast<float>(k_scale * kLog2eOverSqrtHeadDim);
+  // Caller supplies pre-scaled score_scale = k_scale * log2(e) * sm_scale in FP64
+  // (matching csrc/qsa_sparse_paged.cu). Decline scales that overflow or underflow
+  // outside finite positive FP32.
+  const float score_scale_f = static_cast<float>(score_scale);
   const float output_scale = static_cast<float>(v_scale);
-  if (!std::isfinite(score_scale) || !std::isfinite(output_scale) || score_scale <= 0.0f ||
+  if (!std::isfinite(score_scale_f) || !std::isfinite(output_scale) || score_scale_f <= 0.0f ||
       output_scale <= 0.0f) {
     return false;
   }
@@ -132,7 +132,7 @@ bool QsaSparsePagedSm90Nvfp4TryRun(TensorView q, TensorView k_data, TensorView v
       static_cast<int>(indices.size(1) - 1),
       static_cast<int>(num_requests),
       static_cast<int>(table_width),
-      score_scale,
+      score_scale_f,
       output_scale,
       0,
       0,

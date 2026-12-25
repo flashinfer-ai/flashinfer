@@ -154,6 +154,7 @@ def _run_pair(
     *,
     use_prefill_config=True,
     out=None,
+    sm_scale=None,
 ):
     monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
     got = qsa_sparse_paged_attention(
@@ -170,6 +171,7 @@ def _run_pair(
         output_gate=gate,
         k_sf=k_sf,
         v_sf=v_sf,
+        sm_scale=sm_scale,
         backend="default",
     )
     monkeypatch.setenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", "1")
@@ -187,6 +189,7 @@ def _run_pair(
         output_gate=gate,
         k_sf=k_sf,
         v_sf=v_sf,
+        sm_scale=sm_scale,
         backend="default",
     )
     monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
@@ -239,7 +242,9 @@ def test_12bit_intermediate_exhaustive_4064_finite_combinations():
     - E4M3 NaN encodings (0x7f, 0xff) are outside the finite-scale contract (matching
       e4m3x4_to_bf16x4_x2m120 in qsa_sparse_paged.cuh).
     """
-    include_dir = str(Path(flashinfer.__file__).resolve().parent.parent / "include")
+    from flashinfer.jit import env as jit_env
+
+    include_dir = str(jit_env.FLASHINFER_INCLUDE_DIR)
     cuda_src = r"""
     #include <torch/extension.h>
     #include <flashinfer/attention/qsa_sparse_paged_sm90_nvfp4.cuh>
@@ -814,29 +819,228 @@ def test_packed_k_q_rebias_guard(monkeypatch, expected_packing):
     _assert_close_to_generic(got, ref)
 
 
-def test_scale_conversion_order_extreme_scales(monkeypatch):
-    """Verify k_scale=1e39 applies log2(e)/sqrt(256) in FP64 before narrowing to
-    FP32 (matching generic finite single-token softmax), and out-of-FP32 scales
-    cleanly decline to generic."""
+def test_sm_scale_and_scale_bounds(monkeypatch):
+    """Verify explicit sm_scale, score_scale bounds under _QSA_MAX_SCORE_SCALE,
+    large v_scale, and clean fallback for k_scale=0.0 or out-of-FP32 v_scale."""
     rows, ps, width, nb, nh = 256, 64, 512, 16, 2
-    q = torch.zeros(rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    q[:, :, 0] = 1.0
+    k_c, v_c, k_sf, v_sf, ks, vs = _make_nvfp4_cache(
+        nb, ps, nh, "NHD_INTERLEAVED", 5150
+    )
+    g = torch.Generator(device="cuda").manual_seed(5151)
+    q = torch.randn(
+        rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    gate = torch.randn_like(q)
+    table = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
+    t2r = torch.randint(0, 2, (rows,), dtype=torch.int32, device="cuda", generator=g)
+    indices = torch.randint(
+        0, 4 * ps, (rows, width + 1), dtype=torch.int32, device="cuda", generator=g
+    )
+    indices[:, -1] = width
+
+    # 1. Explicit sm_scale values (below, equal to, and above 1/sqrt(256)).
+    monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+    for sm_scale in (0.03, 1.0 / math.sqrt(HEAD_DIM), 0.1):
+        assert _used_sm90_fast_path(
+            lambda sc=sm_scale: qsa_sparse_paged_attention(
+                q,
+                k_c,
+                v_c,
+                indices,
+                table,
+                t2r,
+                True,
+                None,
+                ks,
+                vs,
+                output_gate=gate,
+                k_sf=k_sf,
+                v_sf=v_sf,
+                sm_scale=sc,
+                backend="default",
+            )
+        )
+        got, ref = _run_pair(
+            monkeypatch,
+            q,
+            k_c,
+            v_c,
+            k_sf,
+            v_sf,
+            indices,
+            table,
+            t2r,
+            gate,
+            ks,
+            vs,
+            sm_scale=sm_scale,
+        )
+        _assert_close_to_generic(got, ref)
+
+    # Explicit sm_scale = 1/sqrt(256) must match sm_scale=None bitwise on SM90.
+    out_none = qsa_sparse_paged_attention(
+        q,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        None,
+        ks,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        sm_scale=None,
+        backend="default",
+    )
+    out_default = qsa_sparse_paged_attention(
+        q,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        None,
+        ks,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        sm_scale=1.0 / math.sqrt(HEAD_DIM),
+        backend="default",
+    )
+    assert torch.equal(out_none.view(torch.int16), out_default.view(torch.int16))
+
+    # 2. Boundary score_scale values ([2^-126, 2^16]) and large v_scale (2^118).
+    q_unit = torch.zeros(rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    q_unit[:, :, 0] = 1.0
+    gate_zero = torch.zeros_like(q_unit)
+    buf = torch.zeros(nb, 2, ps, nh, 144, dtype=torch.uint8, device="cuda")
+    k_u, v_u = buf[:, 0, ..., :128], buf[:, 1, ..., :128]
+    ksf_u = buf[:, 0, ..., 128:].view(torch.float8_e4m3fn)
+    vsf_u = buf[:, 1, ..., 128:].view(torch.float8_e4m3fn)
+    k_u[..., 0] = 0x02  # dim 0 = 1.0, dim 1 = 0.0 -> Q.K = 1.0
+    v_u[..., :] = 0x44  # all dims = 2.0
+    ksf_u.fill_(1.0)
+    vsf_u.fill_(1.0)
+    idx_one = torch.full((rows, width + 1), -1, dtype=torch.int32, device="cuda")
+    idx_one[:, 0] = 0
+    idx_one[:, -1] = 1
+
+    ks_max = math.nextafter((2.0**16) * math.sqrt(HEAD_DIM) / math.log2(math.e), 0.0)
+    ks_min = math.nextafter(
+        torch.finfo(torch.float32).tiny * math.sqrt(HEAD_DIM) / math.log2(math.e),
+        math.inf,
+    )
+    for ks_edge, vs_edge in ((ks_max, 1.0), (ks_min, 1.0), (1.0, 2.0**118)):
+        assert _used_sm90_fast_path(
+            lambda kse=ks_edge, vse=vs_edge: qsa_sparse_paged_attention(
+                q_unit,
+                k_u,
+                v_u,
+                idx_one,
+                table,
+                t2r,
+                True,
+                None,
+                kse,
+                vse,
+                output_gate=gate_zero,
+                k_sf=ksf_u,
+                v_sf=vsf_u,
+                backend="default",
+            )
+        )
+        got_e, ref_e = _run_pair(
+            monkeypatch,
+            q_unit,
+            k_u,
+            v_u,
+            ksf_u,
+            vsf_u,
+            idx_one,
+            table,
+            t2r,
+            gate_zero,
+            ks_edge,
+            vs_edge,
+        )
+        assert torch.isfinite(got_e).all() and torch.isfinite(ref_e).all()
+        torch.testing.assert_close(got_e, ref_e, rtol=2e-2, atol=2e-2)
+
+    # 3. k_scale=0.0 and out-of-FP32 v_scale=1e39 decline cleanly to generic.
+    for ks_fb, vs_fb in ((0.0, 1.0), (1.0, 1e39)):
+        assert not _used_sm90_fast_path(
+            lambda ksf=ks_fb, vsf=vs_fb: qsa_sparse_paged_attention(
+                q_unit,
+                k_u,
+                v_u,
+                idx_one,
+                table,
+                t2r,
+                True,
+                None,
+                ksf,
+                vsf,
+                output_gate=gate_zero,
+                k_sf=ksf_u,
+                v_sf=vsf_u,
+                backend="default",
+            )
+        )
+        got_fb, ref_fb = _run_pair(
+            monkeypatch,
+            q_unit,
+            k_u,
+            v_u,
+            ksf_u,
+            vsf_u,
+            idx_one,
+            table,
+            t2r,
+            gate_zero,
+            ks_fb,
+            vs_fb,
+        )
+        torch.testing.assert_close(got_fb, ref_fb, rtol=0, atol=0)
+
+
+def test_low_logits_below_neg_1e20_and_all_masked_tiles(monkeypatch):
+    """Verify -inf sentinel keeps exact softmax when all valid scaled logits are
+    far below -1e20, and avoids NaN on leading all-masked tiles or all-masked rows
+    across both attend_row and paired-prefix paths."""
+    # (a) attend_row path: all valid logits << -1e20, leading masked tiles, and all-masked rows.
+    rows, ps, width, nb, nh = 256, 64, 512, 16, 2
+    q = torch.full(
+        (rows, 8 * nh, HEAD_DIM), -(2.0**60), dtype=torch.bfloat16, device="cuda"
+    )
     gate = torch.zeros_like(q)
     buf = torch.zeros(nb, 2, ps, nh, 144, dtype=torch.uint8, device="cuda")
     k_c, v_c = buf[:, 0, ..., :128], buf[:, 1, ..., :128]
     k_sf = buf[:, 0, ..., 128:].view(torch.float8_e4m3fn)
     v_sf = buf[:, 1, ..., 128:].view(torch.float8_e4m3fn)
-    k_c[..., 0] = 0x02  # dim 0 = 1.0, dim 1 = 0.0 -> Q.K = 1.0
-    v_c[..., :] = 0x44  # all dims = 2.0
+    k_c.fill_(0x22)  # +1.0 everywhere -> Q.K = -256 * 2^60 = -2^68
+    v_c.fill_(0x44)  # +2.0 everywhere
     k_sf.fill_(1.0)
     v_sf.fill_(1.0)
     table = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
     t2r = torch.zeros(rows, dtype=torch.int32, device="cuda")
-    indices = torch.full((rows, width + 1), -1, dtype=torch.int32, device="cuda")
-    indices[:, 0] = 0
-    indices[:, -1] = 1
 
-    # k_scale=1e39 overflows FP32 directly, but 1e39 * log2(e)/16 ~= 9.016844e37 is finite.
+    indices = torch.full((rows, width + 1), -1, dtype=torch.int32, device="cuda")
+    # Row 0: count > 0, but every entry is -1 (all-masked row -> exact 0, no NaN).
+    indices[0, -1] = 64
+    # Row 1: first two 16-token tiles are completely masked (-1), valid low-logit tokens in tile 2.
+    indices[1, 32:48] = torch.arange(16, dtype=torch.int32, device="cuda")
+    indices[1, -1] = 48
+    # Remaining rows: valid low-logit tokens from tile 0.
+    indices[2:, :32] = torch.arange(32, dtype=torch.int32, device="cuda")
+    indices[2:, -1] = 32
+
+    # score_scale = 2^8 * log2(e) * 2^4 -> scaled logits ~= -1.6e24 << -1e20.
+    ks_low, sm_low = 2.0**8, 2.0**4
     monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
     assert _used_sm90_fast_path(
         lambda: qsa_sparse_paged_attention(
@@ -848,42 +1052,102 @@ def test_scale_conversion_order_extreme_scales(monkeypatch):
             t2r,
             True,
             None,
-            1e39,
+            ks_low,
             1.0,
             output_gate=gate,
             k_sf=k_sf,
             v_sf=v_sf,
+            sm_scale=sm_low,
             backend="default",
         )
     )
     got, ref = _run_pair(
-        monkeypatch, q, k_c, v_c, k_sf, v_sf, indices, table, t2r, gate, 1e39, 1.0
+        monkeypatch,
+        q,
+        k_c,
+        v_c,
+        k_sf,
+        v_sf,
+        indices,
+        table,
+        t2r,
+        gate,
+        ks_low,
+        1.0,
+        sm_scale=sm_low,
     )
-    assert torch.isfinite(ref).all()
+    assert torch.isfinite(got).all()
+    assert not got[0].any()
+    # V=2.0, sigmoid(0)=0.5 -> valid rows must equal 1.0 (not 0.0 from a -1e20 sentinel).
+    torch.testing.assert_close(got[1:], torch.ones_like(got[1:]), rtol=1e-2, atol=1e-2)
     _assert_close_to_generic(got, ref)
-    # V=2.0, sigmoid(0)=0.5 -> output should be 1.0 everywhere.
-    torch.testing.assert_close(got, torch.ones_like(got), rtol=1e-2, atol=1e-2)
 
-    # Scales that still overflow FP32 after conversion must decline cleanly.
-    for ks_bad, vs_bad in ((1e40, 1.0), (1.0, 1e39)):
-        assert not _used_sm90_fast_path(
-            lambda ks_b=ks_bad, vs_b=vs_bad: qsa_sparse_paged_attention(
-                q,
-                k_c,
-                v_c,
-                indices,
-                table,
-                t2r,
-                True,
-                None,
-                ks_b,
-                vs_b,
-                output_gate=gate,
-                k_sf=k_sf,
-                v_sf=v_sf,
-                backend="default",
-            )
+    # (b) Paired-prefix path (prefix_pair): all valid logits << -1e20.
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    nh_p = 4
+    ps_p = 2112
+    width_p = 2051
+    rows_p = max(128, ((2 * sms + nh_p - 1) // nh_p) * 8)
+    buf_p = torch.zeros(2, 2, ps_p, nh_p, 144, dtype=torch.uint8, device="cuda")
+    kp, vp = buf_p[:, 0, ..., :128], buf_p[:, 1, ..., :128]
+    ksfp = buf_p[:, 0, ..., 128:].view(torch.float8_e4m3fn)
+    vsfp = buf_p[:, 1, ..., 128:].view(torch.float8_e4m3fn)
+    kp.fill_(0x22)
+    vp.fill_(0x44)
+    ksfp.fill_(1.0)
+    vsfp.fill_(1.0)
+    qp = torch.full(
+        (rows_p, 8 * nh_p, HEAD_DIM), -(2.0**60), dtype=torch.bfloat16, device="cuda"
+    )
+    gp = torch.zeros_like(qp)
+    table_p = torch.tensor([[0]], dtype=torch.int32, device="cuda")
+    t2r_p = torch.zeros(rows_p, dtype=torch.int32, device="cuda")
+    idx_p = torch.full((rows_p, width_p + 1), -1, dtype=torch.int32, device="cuda")
+    cols_p = torch.arange(width_p, dtype=torch.int32, device="cuda")[None, :]
+    counts_p = torch.arange(1, rows_p + 1, dtype=torch.int32, device="cuda")
+    idx_p[:, :width_p] = torch.where(cols_p < counts_p[:, None], cols_p, -1)
+    idx_p[:, -1] = counts_p
+
+    knames = _sm90_kernel_names(
+        lambda: qsa_sparse_paged_attention(
+            qp,
+            kp,
+            vp,
+            idx_p,
+            table_p,
+            t2r_p,
+            True,
+            None,
+            ks_low,
+            1.0,
+            output_gate=gp,
+            k_sf=ksfp,
+            v_sf=vsfp,
+            sm_scale=sm_low,
+            backend="default",
         )
+    )
+    assert any("attend<2, 4," in k and "true, true>" in k for k in knames), (
+        f"Expected paired-prefix attend<2, 4, ..., true, true>, got: {knames}"
+    )
+    got_p, ref_p = _run_pair(
+        monkeypatch,
+        qp,
+        kp,
+        vp,
+        ksfp,
+        vsfp,
+        idx_p,
+        table_p,
+        t2r_p,
+        gp,
+        ks_low,
+        1.0,
+        sm_scale=sm_low,
+    )
+    assert torch.isfinite(got_p).all()
+    torch.testing.assert_close(got_p, torch.ones_like(got_p), rtol=1e-2, atol=1e-2)
+    _assert_close_to_generic(got_p, ref_p)
 
 
 def test_aot_registration_and_no_jit_fallback(monkeypatch, tmp_path):
@@ -946,7 +1210,7 @@ def test_aot_registration_and_no_jit_fallback(monkeypatch, tmp_path):
     generic_lib = spec_generic.get_library_path()
     assert generic_lib.exists()
     aot_dir = tmp_path / "aot"
-    generic_dir = aot_dir / "qsa_sparse_paged_attention"
+    generic_dir = aot_dir / spec_generic.name
     generic_dir.mkdir(parents=True)
     shutil.copy2(generic_lib, generic_dir / generic_lib.name)
 
@@ -1033,7 +1297,7 @@ def test_aot_registration_and_no_jit_fallback(monkeypatch, tmp_path):
 def test_benchmark_cupti_fallback_reporting(monkeypatch):
     """Verify the benchmark does not label fallback CUDA-event timings as CUPTI."""
     bench_path = (
-        Path(flashinfer.__file__).resolve().parent.parent
+        Path(__file__).resolve().parents[2]
         / "benchmarks"
         / "bench_qsa_sparse_paged_attention.py"
     )
@@ -1404,7 +1668,26 @@ def test_ineligible_configs_do_not_initialize_sm90_jit_module(monkeypatch):
     )
     assert torch.isfinite(out).all()
 
-    # 7. Opt-out environment variable
+    # 7. Zero k_scale (score_scale == 0.0)
+    out = qsa_sparse_paged_attention(
+        q,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        None,
+        0.0,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()
+
+    # 8. Opt-out environment variable
     monkeypatch.setenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", "1")
     out = qsa_sparse_paged_attention(
         q,
