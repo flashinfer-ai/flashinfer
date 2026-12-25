@@ -494,7 +494,9 @@ def test_paged_reference_engine_parity():
         page_size=64,
     )
     torch.cuda.synchronize()
-    # both are exact top-k of the same rows through the same injective table
+    # each is the exact top-k of its rows through the same injective table
+    _assert_exact_local(_columns(o1, pt, 64, 1), lg, lens)
+    _assert_exact_local(_columns(o2, pt, 64, 1), lg, lens)
     assert _same_rows_up_to_ties(o1, o2, lg, lens, pt, 64)
 
 
@@ -747,6 +749,12 @@ def test_split_cluster_plan_is_per_device(monkeypatch):
     build its own launcher there, without clusters, and both devices' outputs
     must be exact."""
     rows, ncols, top_k, page_size = 32, 131136, 2048, 128
+    for d in (0, 1):
+        cc = get_compute_capability(torch.device(f"cuda:{d}"))
+        if not flashinfer.top_k_varlen.is_backend_supported(
+            "gvr_2", cc[0] * 10 + cc[1]
+        ):
+            pytest.skip(f"gvr_2 unsupported on cuda:{d}")
     torch.cuda.set_device(0)
     if not _host._main_engine(rows, ncols, ncols, top_k, True)[2]:
         pytest.skip("this shape plans no SPLIT clusters on cuda:0")
