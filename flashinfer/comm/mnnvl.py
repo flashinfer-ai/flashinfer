@@ -220,8 +220,10 @@ class MnnvlMemory:  # type: ignore[no-redef]
 
     allocated_map: Dict[int, Any] = {}
     address_refcnt: Dict[int, Any] = {}
-    # Failed rollback in a live arena: do not reuse the offset before last close.
+    # Failed unmaps block reuse. Only reservations with no live users may be
+    # retried on the next open; remember their original byte extent.
     _pending_unmaps: Dict[int, List[Tuple[int, int]]] = {}
+    _orphaned_reservations: Dict[int, int] = {}
 
     config: Optional[MnnvlConfig] = None
 
@@ -435,6 +437,35 @@ class MnnvlMemory:  # type: ignore[no-redef]
         MnnvlMemory.current_mem_offset = 0
 
     @staticmethod
+    def _release_reservation(start: int, extent: int, *, retry: bool = True):
+        """Reclaim an unused VA, retaining only failed work for the next open."""
+        pending = MnnvlMemory._pending_unmaps
+        orphans = MnnvlMemory._orphaned_reservations
+        if retry and start in pending:
+            remaining = []
+            for ptr, size in pending[start]:
+                try:
+                    checkCudaErrors(cuda.cuMemUnmap(ptr, size))
+                except Exception as exc:
+                    remaining.append((ptr, size))
+                    logger.warning("MNNVL cleanup: cannot unmap %#x: %s", ptr, str(exc))
+            if remaining:
+                pending[start] = remaining
+            else:
+                del pending[start]
+        # CUDA forbids freeing a VA range with any remaining mappings.
+        if start in pending:
+            orphans[start] = extent
+            return
+        try:
+            checkCudaErrors(cuda.cuMemAddressFree(cuda.CUdeviceptr(start), extent))
+        except Exception as exc:
+            orphans[start] = extent
+            logger.warning("MNNVL cleanup: cannot free %#x: %s", start, str(exc))
+        else:
+            orphans.pop(start, None)
+
+    @staticmethod
     def open_mnnvl_memory(mapping: Mapping, size: int):
         dev = checkCudaErrors(cuda.cuCtxGetDevice())
         dev_id = int(dev)
@@ -443,6 +474,8 @@ class MnnvlMemory:  # type: ignore[no-redef]
         assert dev_id == MnnvlMemory.dev_id, (
             f"Different dev_id found dev_id={dev_id} but MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
         )
+        for start, extent in list(MnnvlMemory._orphaned_reservations.items()):
+            MnnvlMemory._release_reservation(start, extent)
         comm = MnnvlMemory.get_comm(mapping)
         comm_rank = comm.Get_rank()
         comm_size = comm.Get_size()
@@ -480,16 +513,8 @@ class MnnvlMemory:  # type: ignore[no-redef]
                 comm, aligned_size, start, stride, offset
             )
         except Exception:
-            # CUDA forbids freeing a VA range with any remaining mappings.
-            if reserved and not MnnvlMemory._pending_unmaps.pop(start, None):
-                try:
-                    checkCudaErrors(
-                        cuda.cuMemAddressFree(
-                            cuda.CUdeviceptr(start), comm_size * stride
-                        )
-                    )
-                except Exception as exc:
-                    logger.warning("MNNVL rollback: cannot free %#x: %s", start, exc)
+            if reserved:
+                MnnvlMemory._release_reservation(start, comm_size * stride, retry=False)
             raise
 
         ptr = start + offset
@@ -534,11 +559,8 @@ class MnnvlMemory:  # type: ignore[no-redef]
                 MnnvlMemory.current_rank_stride = 0
                 MnnvlMemory.current_comm_size = 0
                 MnnvlMemory.current_mem_offset = 0
-            for ptr, size in MnnvlMemory._pending_unmaps.pop(record.start_address, ()):
-                checkCudaErrors(cuda.cuMemUnmap(ptr, size))
-            device_ptr = cuda.CUdeviceptr(record.start_address)
-            checkCudaErrors(
-                cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
+            MnnvlMemory._release_reservation(
+                record.start_address, record.comm_size * record.rank_stride
             )
 
     @staticmethod
