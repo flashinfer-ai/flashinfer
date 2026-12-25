@@ -592,8 +592,10 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
         )
         # Mark row 0 as padded to confirm padded rows do not write state or intermediate cache.
         pad_state_slot = inputs["slot_idx"][0].item()
+        pad_islot = inputs["intermediate_slot_idx"][0].item()
         inputs["slot_idx"][0] = -1
         initial_state = inputs["state_cache"].clone()
+        initial_intermediate = inputs["intermediate_states_buffer"].clone()
 
         y_ref, state_ref, intermediate_states_ref = self.make_reference_output(
             inputs, disable_state_update=False
@@ -621,6 +623,10 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
         assert torch.equal(
             inputs["state_cache"][pad_state_slot], initial_state[pad_state_slot]
         ), "padded row unexpectedly modified state_cache"
+        assert torch.equal(
+            inputs["intermediate_states_buffer"][pad_islot],
+            initial_intermediate[pad_islot],
+        ), "padded row unexpectedly modified intermediate_states_buffer"
         assert torch.equal(
             inputs["state_cache"][valid_slots],
             inputs["intermediate_states_buffer"][valid_islots, -1],
