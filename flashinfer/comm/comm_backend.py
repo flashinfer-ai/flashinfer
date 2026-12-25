@@ -190,3 +190,18 @@ class TorchDistBackend:
         # once at setup, so the cost is irrelevant.
         self.barrier()
         return TorchDistBackend(group=cur_group)  # pyright: ignore
+
+
+def _release_subgroup(comm: Any) -> None:
+    """Release an owned subgroup, never the caller's parent communicator."""
+    if isinstance(comm, MPIBackend):
+        comm._mpicomm.Free()
+    elif isinstance(comm, TorchDistBackend):
+        # Passing None to destroy_process_group would destroy the default group.
+        if comm._group is not None:
+            comm._dist.destroy_process_group(comm._group)
+    else:
+        # Raw mpi4py communicators and optional cleanup on custom backends.
+        free = getattr(comm, "Free", None)
+        if free is not None:
+            free()
