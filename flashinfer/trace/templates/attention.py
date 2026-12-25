@@ -4709,10 +4709,26 @@ single_prefill_with_kv_cache_trace = TraceTemplate(
 
 
 def _single_prefill_custom_mask_init(
-    *, qo_len: int, kv_len: int = 256, packed_mask_len: int = 0, **kwargs
+    *,
+    qo_len: int,
+    kv_len: int = 256,
+    packed_mask_len: int = 0,
+    num_qo_heads: int = 32,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    device: str = "cuda",
+    seed: int = 0,
 ):
     """Build a masked example with one visible key out of every two."""
-    inputs = _single_prefill_init(qo_len=qo_len, kv_len=kv_len, **kwargs)
+    inputs = _single_prefill_init(
+        qo_len=qo_len,
+        kv_len=kv_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        device=device,
+        seed=seed,
+    )
     del inputs["causal"]
     device = inputs["q"].device
     if packed_mask_len and packed_mask_len == (qo_len * kv_len + 7) // 8:
@@ -4726,6 +4742,11 @@ def _single_prefill_custom_mask_init(
     return inputs
 
 
+_single_prefill_custom_mask_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "num_qo_heads",
+    "num_kv_heads",
+    "head_dim",
+)
 _single_prefill_custom_mask_init._trace_init_dependencies = (_single_prefill_init,)  # type: ignore[attr-defined]
 
 # Trace Apply calls existing single_prefill solutions with exactly Q, K and V.
@@ -4753,11 +4774,80 @@ single_prefill_custom_mask_trace = TraceTemplate(
 )
 
 
+def _single_prefill_custom_mask_hnd_init(
+    *,
+    qo_len: int,
+    kv_len: int = 256,
+    packed_mask_len: int = 0,
+    num_qo_heads: int = 32,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build the same example with contiguous head-major K and V."""
+    inputs = _single_prefill_custom_mask_init(
+        qo_len=qo_len,
+        kv_len=kv_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        device=device,
+        seed=seed,
+        packed_mask_len=packed_mask_len,
+    )
+    for key in ("k", "v"):
+        inputs[key] = inputs[key].transpose(0, 1).contiguous()
+    inputs["kv_layout"] = "HND"
+    return inputs
+
+
+_single_prefill_custom_mask_hnd_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "num_qo_heads",
+    "num_kv_heads",
+    "head_dim",
+)
+_single_prefill_custom_mask_hnd_init._trace_init_dependencies = (  # type: ignore[attr-defined]
+    _single_prefill_init,
+    _single_prefill_custom_mask_init,
+)
+
+
+def _single_prefill_hnd_reference(q, k, v, **kwargs):
+    return _single_prefill_reference(q, k.transpose(0, 1), v.transpose(0, 1), **kwargs)
+
+
+_single_prefill_hnd_reference._trace_reference_dependencies = (  # type: ignore[attr-defined]
+    _single_prefill_reference,
+)
+
+
+single_prefill_custom_mask_hnd_trace = TraceTemplate(
+    op_type=single_prefill_custom_mask_trace.op_type,
+    name_prefix="single_prefill_custom_mask_hnd",
+    description=single_prefill_custom_mask_trace.description
+    + " K and V use HND layout.",
+    axes=single_prefill_custom_mask_trace.axes,
+    inputs={
+        **single_prefill_custom_mask_trace.inputs,
+        "k": Tensor(["num_kv_heads", "kv_len", "head_dim"]),
+        "v": Tensor(["num_kv_heads", "kv_len", "head_dim"]),
+    },
+    outputs=single_prefill_custom_mask_trace.outputs,
+    tags=single_prefill_custom_mask_trace.tags,
+    reference=_single_prefill_hnd_reference,
+    check=_attention_check,
+    init=_single_prefill_custom_mask_hnd_init,
+)
+
+
 def single_prefill_trace_dispatch(**kwargs):
     if (
         kwargs.get("custom_mask") is not None
         or kwargs.get("packed_custom_mask") is not None
     ):
+        if kwargs.get("kv_layout") == "HND":
+            return single_prefill_custom_mask_hnd_trace
         return single_prefill_custom_mask_trace
     return single_prefill_with_kv_cache_trace
 
@@ -4765,6 +4855,7 @@ def single_prefill_trace_dispatch(**kwargs):
 single_prefill_trace_dispatch.templates = [  # type: ignore[attr-defined]
     single_prefill_with_kv_cache_trace,
     single_prefill_custom_mask_trace,
+    single_prefill_custom_mask_hnd_trace,
 ]
 
 

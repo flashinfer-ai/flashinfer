@@ -13,6 +13,9 @@ The output directory is controlled by FLASHINFER_TRACE_DUMP_DIR.
 Requires a CUDA-capable GPU.
 
 Results:
+- single_prefill_h32_kv8_d128.json
+- single_prefill_custom_mask_h32_kv8_d128.json
+- single_prefill_custom_mask_hnd_h32_kv8_d128.json
 - ulysses_exchange_chunks_ws1_c256.json
 - ulysses_lowp_k_sum_v_amax_h8_d64.json
 - ulysses_lowp_q_grouped_amax_h8_d64_p8.json
@@ -850,6 +853,14 @@ with contextlib.suppress(Exception):
     )
     flashinfer.single_prefill_with_kv_cache(
         sa_q_pf, sa_k_pf, sa_v_pf, custom_mask=sa_mask
+    )
+with contextlib.suppress(Exception):
+    flashinfer.single_prefill_with_kv_cache(
+        sa_q_pf,
+        sa_k_pf.transpose(0, 1).contiguous(),
+        sa_v_pf.transpose(0, 1).contiguous(),
+        kv_layout="HND",
+        custom_mask=sa_mask,
     )
 
 # ── GEMM bf16 ─────────────────────────────────────────────────────────────────

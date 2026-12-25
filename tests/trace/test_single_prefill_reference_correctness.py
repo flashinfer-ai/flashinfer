@@ -76,3 +76,47 @@ def test_single_prefill_trace_mask(mode):
         assert list(definition["inputs"]) == ["q", "k", "v"]
     else:
         assert {"packed_custom_mask", "custom_mask"} <= definition["inputs"].keys()
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_single_prefill_masked_export(layout, packed):
+    import flashinfer
+
+    q = torch.zeros(2, 4, 64, dtype=torch.bfloat16)
+    k = torch.zeros(5, 2, 64, dtype=q.dtype)
+    v = torch.arange(10, dtype=q.dtype).reshape(5, 2, 1).expand_as(k)
+    mask = torch.tensor([[False] * 4 + [True], [True] + [False] * 4])
+    inputs = {"q": q, "k": k, "v": v, "custom_mask": mask}
+    if packed:
+        inputs.pop("custom_mask")
+        inputs["packed_custom_mask"] = torch.tensor([0x30, 0], dtype=torch.uint8)
+    if layout == "HND":
+        for key in ("k", "v"):
+            inputs[key] = inputs[key].transpose(0, 1).contiguous()
+
+    definition = flashinfer.single_prefill_with_kv_cache.fi_trace(
+        **inputs, kv_layout=layout
+    )
+    assert definition["axes"]["num_kv_heads"]["value"] == 2
+    assert definition["axes"]["head_dim"]["value"] == 64
+
+    # Replay a non-default GQA definition using only variable dimensions.
+    namespace = {}
+    exec(definition["init"], namespace)
+    exec(definition["reference"], namespace)
+    suffix = "_hnd" if layout == "HND" else ""
+    init = namespace[f"_single_prefill_custom_mask{suffix}_init"]
+    sample = init(qo_len=2, kv_len=5, packed_mask_len=2 if packed else 0, device="cpu")
+    for key, tensor in inputs.items():
+        assert sample[key].shape == tensor.shape
+    assert sample.get("kv_layout", "NHD") == layout
+    assert (
+        flashinfer.single_prefill_with_kv_cache.fi_trace(**sample)["name"]
+        == definition["name"]
+    )
+
+    # The exported reference needs to know the layout from the definition alone.
+    reference = namespace[f"_single_prefill{suffix}_reference"]
+    expected = torch.tensor([[8, 8, 9, 9], [0, 0, 1, 1]], dtype=q.dtype)
+    torch.testing.assert_close(reference(**inputs), expected[..., None].expand_as(q))

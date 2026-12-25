@@ -1754,9 +1754,14 @@ def test_single_prefill_custom_mask_keeps_legacy_signature():
         assert custom_mask is not None or packed_custom_mask is not None
         return torch.zeros_like(q)
 
+    def masked_hnd(q, k, v, custom_mask=None, packed_custom_mask=None):
+        assert k.shape == v.shape == (1, 5, 64)
+        return torch.full_like(q, 2)
+
     ta.enable_apply(
         {
             "single_prefill_h2_kv1_d64": legacy,
+            "single_prefill_custom_mask_hnd_h2_kv1_d64": masked_hnd,
             "single_prefill_custom_mask_h2_kv1_d64": masked,
         }
     )
@@ -1770,3 +1775,11 @@ def test_single_prefill_custom_mask_keeps_legacy_signature():
     torch.testing.assert_close(
         prefill(q, k, v, packed_custom_mask=torch.tensor([1, 2], dtype=torch.uint8)), q
     )
+    hnd = prefill(
+        q,
+        k.transpose(0, 1),
+        v.transpose(0, 1),
+        kv_layout="HND",
+        custom_mask=torch.ones(2, 5, dtype=torch.bool),
+    )
+    torch.testing.assert_close(hnd, torch.full_like(q, 2))
