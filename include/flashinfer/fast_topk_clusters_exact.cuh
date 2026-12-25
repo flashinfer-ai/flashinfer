@@ -225,7 +225,10 @@ __device__ __forceinline__ TopkResults fast_topk_cuda_v4(
     int tid = block_id * 1024 + threadIdx.x;
     constexpr int VEC_SIZE = 4;
     vec_t<T, VEC_SIZE> score_vec;
-    int seq_len_aligned = seq_len / VEC_SIZE * VEC_SIZE;
+    // An odd row stride or storage offset can misalign this row. Let the scalar
+    // tail cover the entire row when a vector load would be invalid.
+    const bool aligned = reinterpret_cast<uintptr_t>(logits) % alignof(decltype(score_vec)) == 0;
+    const int seq_len_aligned = aligned ? seq_len / VEC_SIZE * VEC_SIZE : 0;
     for (int i = tid * VEC_SIZE; i < seq_len_aligned; i += NClusters * 1024 * VEC_SIZE) {
       score_vec.cast_load(&logits[i]);
       for (int j = 0; j < VEC_SIZE; j++) {
