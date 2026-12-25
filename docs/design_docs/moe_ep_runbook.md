@@ -1487,6 +1487,16 @@ not keep serving (its peers stopped sending it tokens). Tear the worker down,
 or rejoin through a fresh Fleet after the survivors call
 `clear_faults(readmit=True)`.
 
+### No coordinator published a mask
+
+If a rank exhausts all eligible coordinators before anyone publishes a
+decision, it atomically aborts the epoch. This prevents a late coordinator
+from keeping a worker active after that worker has exited. Every participant
+sees a `RuntimeError` ("no coordinator published an active mask"), not a
+single-rank eviction. Stop serving on the whole EP group and rebuild the
+Fleets with a fresh rendezvous store namespace. Retrying on the same key
+will only read the same abort; no all-zero mask is applied to the transport.
+
 ### Running the FT tests
 
 ```bash
