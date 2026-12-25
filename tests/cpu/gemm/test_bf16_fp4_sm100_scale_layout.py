@@ -1,5 +1,7 @@
 """CPU checks of the block-scale layout accepted by the SM100 cute-dsl W4A16 path."""
 
+import re
+
 import pytest
 import torch
 
@@ -8,7 +10,7 @@ pytest.importorskip("cutlass")
 import flashinfer.gemm.gemm_bf16_fp4_cute_dsl as mod
 from flashinfer.autotuner import AutoTuner
 
-M, N, K = 4, 256, 128
+M = 4
 
 
 @pytest.fixture
@@ -30,6 +32,7 @@ def launched(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("N,K", [(256, 128), (1024, 1024)])
 @pytest.mark.parametrize(
     "layout,accepted",
     [
@@ -40,7 +43,7 @@ def launched(monkeypatch):
         ("strided", False),
     ],
 )
-def test_sm100_reads_b_descale_in_128x4_order(launched, layout, accepted):
+def test_sm100_reads_b_descale_in_128x4_order(launched, N, K, layout, accepted):
     """Only the prepared view is accepted.
 
     Its .contiguous() and strided copies, the flat buffer and a 6-D view of the
@@ -65,6 +68,16 @@ def test_sm100_reads_b_descale_in_128x4_order(launched, layout, accepted):
         mod._compute_cute_dsl_sm100(*args)
         assert launched[0][2] is sf
     else:
-        with pytest.raises(ValueError):
+        # The message names the layout it wants, so the caller can see the mismatch.
+        expected = (
+            f"expected shape {tuple(prepared.shape)} with stride {prepared.stride()}"
+        )
+        with pytest.raises(ValueError, match=re.escape(expected)):
             mod._compute_cute_dsl_sm100(*args)
         assert not launched
+
+
+@pytest.mark.cpu_only
+def test_sm100_expected_layout_cache_is_bounded():
+    """The expected-layout cache has a size limit."""
+    assert mod._prepared_sm100_sf_layout.cache_info().maxsize is not None

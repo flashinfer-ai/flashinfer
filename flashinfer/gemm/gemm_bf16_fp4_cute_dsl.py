@@ -440,7 +440,7 @@ def _prepare_cute_dsl_sm100(
     return b.contiguous(), weight_sf, alpha
 
 
-@functools.cache
+@functools.lru_cache(maxsize=1024)
 def _prepared_sm100_sf_layout(n: int, k: int, block_size: int) -> Tuple[tuple, tuple]:
     """Shape and strides of the b_descale view _prepare_cute_dsl_sm100 returns."""
     from ..cute_dsl.utils import convert_sf_to_mma_layout, get_mma_sf_shape
@@ -991,15 +991,16 @@ def _compute_cute_dsl_sm100(
     # strides that convert_sf_to_mma_layout gives for (n, k, block_size). Only
     # shape and strides are checked, not the dtype of b_descale
     # (prepare_bf16_fp4_weights does not check it either).
-    if (tuple(b_descale.shape), b_descale.stride()) != _prepared_sm100_sf_layout(
-        n, k, block_size
-    ):
+    sf_shape, sf_stride = _prepared_sm100_sf_layout(n, k, block_size)
+    if (tuple(b_descale.shape), b_descale.stride()) != (sf_shape, sf_stride):
         raise ValueError(
             "SM100 cute-dsl takes b_descale only as returned by "
-            "prepare_bf16_fp4_weights(..., backend='cute-dsl'); got shape "
+            "prepare_bf16_fp4_weights(..., backend='cute-dsl'): expected shape "
+            f"{sf_shape} with stride {sf_stride}, got shape "
             f"{tuple(b_descale.shape)} with stride {b_descale.stride()}. "
-            "A .contiguous() or flattened copy of the prepared view can lose "
-            "its 128x4 storage order."
+            "Pass the returned b_descale unchanged. A .contiguous() or flattened "
+            "copy of it can lose its 128x4 storage order, and preparing such a "
+            "copy again does not restore that order."
         )
     if out is None:
         out = torch.empty((m, n), device=a.device, dtype=out_dtype)
