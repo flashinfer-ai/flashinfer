@@ -1365,10 +1365,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
 // shared memory. The rounds, the Philox draws, the pivots and the accept/reject rules are the same
 // as in the single-CTA kernels; only the floating-point summation order differs.
 //
+// Min-p needs no rejection: one pass finds the row maximum, a second one sums the mass at or above
+// min_p * maximum, and the single draw is always accepted.
+//
 // Warp w of a CTA covers the contiguous segment [w * seg, (w + 1) * seg) of the CTA's chunk, so
 // the inverse-CDF search walks rank -> warp -> thread -> element prefix sums in index order.
 
-enum class SplitRowSamplingMode { kTopP, kTopK, kTopKTopP };
+enum class SplitRowSamplingMode { kTopP, kTopK, kTopKTopP, kMinP };
 
 constexpr uint32_t SPLIT_ROW_SAMPLING_THREADS = 256;
 constexpr uint32_t SPLIT_ROW_SAMPLING_MAX_CLUSTER = 8;
@@ -1496,7 +1499,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
       for (uint32_t j = 0; j < 4; ++j) {
         s0[j] += v[j] > thr0 ? v[j] : 0.f;
         s1[j] += v[j] > thr1 ? v[j] : 0.f;
-        if constexpr (MODE != SplitRowSamplingMode::kTopP) {
+        if constexpr (MODE == SplitRowSamplingMode::kTopK ||
+                      MODE == SplitRowSamplingMode::kTopKTopP) {
           c0[j] += v[j] > thr0;
           c1[j] += v[j] > thr1;
         }
@@ -1513,13 +1517,57 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
     cluster.sync();
   };
 
-  // Mass above low = 0 (threshold slot 0).
-  threshold_pass(0.f, 0.f);
   int slot = 0;
 
   float q = 1;
   float low = 0, high = 1.f;
   int sampled_id = 0;
+  if constexpr (MODE == SplitRowSamplingMode::kMinP) {
+    // Row maximum: per-warp maxima gathered into threshold slot 1 of every rank.
+    float max_val = 0.f;
+    for (uint32_t i = warp_begin + lane * 4; i < warp_end; i += 128) {
+      const float4 v4 = *reinterpret_cast<const float4*>(chunk + i);
+      max_val = fmaxf(max_val, fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w)));
+    }
+#pragma unroll
+    for (uint32_t offset = 16; offset >= 1; offset /= 2) {
+      max_val = fmaxf(max_val, __shfl_xor_sync(0xffffffff, max_val, offset));
+    }
+    if (lane < cluster_size) {
+      cluster.map_shared_rank(&temp_storage.part[1][rank * NUM_WARPS + warp_id], lane)->value =
+          max_val;
+    }
+    cluster.sync();
+    max_val = 0.f;
+#pragma unroll
+    for (uint32_t w = lane; w < SPLIT_ROW_SAMPLING_MAX_CLUSTER * NUM_WARPS; w += 32) {
+      if (w < cluster_size * NUM_WARPS) max_val = fmaxf(max_val, temp_storage.part[1][w].value);
+    }
+#pragma unroll
+    for (uint32_t offset = 16; offset >= 1; offset /= 2) {
+      max_val = fmaxf(max_val, __shfl_xor_sync(0xffffffff, max_val, offset));
+    }
+    // The passes below keep v > low, so step one ulp down to keep v >= pivot. A zero pivot keeps
+    // every token with mass.
+    const float pivot = max_val * p;
+    low = pivot > 0.f ? __int_as_float(__float_as_int(pivot) - 1) : 0.f;
+    // part[1] is read above and overwritten below.
+    cluster.sync();
+    threshold_pass(low, low);
+    // Row total: lane r sums rank r over its warps, then one fixed shuffle tree over ranks.
+    ValueCount<float> kept{0.f, 0};
+    if (lane < cluster_size) {
+#pragma unroll
+      for (uint32_t w = 0; w < NUM_WARPS; ++w) {
+        kept += temp_storage.part[0][lane * NUM_WARPS + w];
+      }
+    }
+    q = WarpReduceValueCount(kept).value;
+  } else {
+    // Mass above low = 0 (threshold slot 0).
+    threshold_pass(0.f, 0.f);
+  }
+
   bool is_valid = true;
   do {
     const float u = curand_uniform(&state) * q;
@@ -1594,6 +1642,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
       is_valid = false;
       break;
     }
+    if constexpr (MODE == SplitRowSamplingMode::kMinP) break;
     // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
     const float pivot_0 = __int_as_float(temp_storage.sample.y);
     const float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
@@ -1664,6 +1713,13 @@ inline uint32_t GetSplitRowSamplingClusterSize(uint32_t batch_size, uint32_t d) 
   cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device);
   cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
   if (major != 9 || ceil_div(d, 2u) < kMinChunk) return 0;
+  if constexpr (MODE == SplitRowSamplingMode::kMinP) {
+    // Min-p has no rejection rounds to shorten, so it gains less than top-p and top-k do. Measured
+    // on H100: vocabularies under 32000 lose at small batches, and vocabularies under 96K lose once
+    // the single-CTA kernel has more than about half of the SMs busy.
+    const uint32_t max_batch = d < 98304 ? num_sms / 2 : num_sms * 2;
+    if (d < 32000 || batch_size > max_batch) return 0;
+  }
   using TempStorage = SplitRowSamplingTempStorage<SPLIT_ROW_SAMPLING_THREADS, SCAN_ALGO>;
   auto fits = [&](uint32_t c) {
     return round_up(sizeof(TempStorage), 16) + (round_up(ceil_div(d, c), 4u) + 4) * sizeof(float) <=
@@ -2029,6 +2085,17 @@ cudaError_t MinPSamplingFromProb(T* probs, T* min_p_arr, IdType* output, bool* v
                                  bool deterministic, uint64_t* seed_arr, uint64_t seed_val,
                                  uint64_t* offset_arr, uint64_t offset_val, cudaStream_t stream = 0,
                                  uint32_t seed_stride = 0, uint32_t offset_stride = 0) {
+  if (const uint32_t cluster_size =
+          GetSplitRowSamplingClusterSize<SplitRowSamplingMode::kMinP>(batch_size, d);
+      cluster_size > 1) {
+    // The min-p threshold travels in the top-p argument.
+    const cudaError_t status =
+        SplitRowRejectionSamplingFromProb<SplitRowSamplingMode::kMinP, T, IdType>(
+            cluster_size, probs, output, valid, indices, nullptr,
+            reinterpret_cast<float*>(min_p_arr), IdType(0), min_p_val, batch_size, d, seed_arr,
+            seed_val, offset_arr, offset_val, stream, seed_stride, offset_stride);
+    if (status != cudaErrorNotSupported) return status;
+  }
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
