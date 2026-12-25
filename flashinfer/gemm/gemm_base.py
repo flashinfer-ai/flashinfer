@@ -10507,8 +10507,10 @@ def mm_mxfp8(
         ``"auto"`` selects the CUTLASS backend when available and otherwise
         falls back to the cuDNN backend. On SM107, with CUTLASS available, the
         autotuner also ranks the CuTe-DSL and cuDNN backends where they are
-        suitable; untuned calls run CUTLASS. On SM120/SM121 it prefers the b12x
-        backend when its requirements are met. Eligible ``"cutedsl_low_latency"``
+        suitable; untuned calls run CUTLASS. On SM120/SM121, when the b12x
+        backend's requirements are met, ``"auto"`` prefers b12x for ``M <= 1024``
+        and prefers cuDNN over b12x when ``M > 1024`` and cuDNN is available and
+        suitable. Eligible ``"cutedsl_low_latency"``
         problems include it as the last heuristic candidate.
         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
