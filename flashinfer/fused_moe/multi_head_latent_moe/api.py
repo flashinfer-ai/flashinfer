@@ -330,18 +330,36 @@ def multi_head_latent_moe(
         return out
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
-    idx, probs, pos, blk_e, m_max, nvb, src, *pair = _route_cute.route_plan(
+    need_work_cnt = getattr(backend, "needs_work_cnt", None)
+    need_work_cnt = need_work_cnt is not None and need_work_cnt(dim, weights.inter)
+    select_bm = getattr(backend, "select_block_m", None)
+    bm = (
+        select_bm(tokens, top_k, experts, dim, weights.inter)
+        if select_bm is not None
+        else backend.BLOCK_M
+    )
+    idx, probs, pos, blk_e, m_max, nvb, src, *plan_extra = _route_cute.route_plan(
         x,
         weights.router3,
         expert_bias,
         top_k,
         route_scale,
-        backend.BLOCK_M,
+        bm,
         norm_eps,
         units,
+        need_work_cnt,
     )
     x_rows = x.view(tokens * heads, dim)
     run_experts = getattr(backend, f"run_experts_{weights.backend}")
+    extra = {}
+    ei = 0
+    if units:
+        extra["units"] = plan_extra[ei]
+        ei += 1
+    if need_work_cnt:
+        extra["work_cnt"] = plan_extra[ei]
+    if select_bm is not None:
+        extra["bm"] = bm
     y = run_experts(
         x_rows,
         src,
@@ -351,7 +369,7 @@ def multi_head_latent_moe(
         m_max,
         swiglu_alpha,
         swiglu_limit,
-        **({"units": pair[0]} if units else {}),
+        **extra,
     )
     out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
     _combine_cute.combine(y, pos, probs, out)

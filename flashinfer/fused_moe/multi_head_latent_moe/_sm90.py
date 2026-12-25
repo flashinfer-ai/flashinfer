@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM90 (Hopper) CuTe DSL backend of the multi-head latent MoE: the routed-expert GEMMs.
 
-Expert MLPs on H100/H200 (route/plan/combine stay shared; plan with ``bm = SM90_BLOCK_M``):
+Expert MLPs on H100/H200 (plan/combine stay shared; plan with ``bm`` from ``select_block_m``, 64 or 128):
 
-- fused (default where ``supports_fused``): one persistent kernel, both GEMMs per 128-row expert block with h kept on chip.
-- K1 + K2 (all other supported shapes): K1 up + clamped SwiGLU writes h bf16 [m_max, I], K2 down.
+- fused (default where ``supports_fused``): one persistent kernel, both GEMMs per ``bm``-row expert block with h kept on chip.
+- K1 + K2 (all other supported shapes, ``bm = SM90_BLOCK_M``): K1 up + clamped SwiGLU writes h bf16 [m_max, I], K2 down.
 
 Weights from ``prepare_sm90_weights`` and ``run_experts_sm90`` agree on the W13 column order by default
 (``default_h_vec``: 2 where the fused kernel applies, else 4).
@@ -107,6 +107,18 @@ def supports_fused(dim: int, inter: int) -> bool:
     return dim in (128, 256) and inter % 64 == 0 and inter >= 128
 
 
+def select_block_m(tokens: int, top_k: int, experts: int, dim: int, inter: int) -> int:
+    """Select plan block size for SM90: 64 for small token counts on the fused path, else 128."""
+    if supports_fused(dim, inter) and tokens * top_k <= 48 * experts:
+        return 64
+    return SM90_BLOCK_M
+
+
+def needs_work_cnt(dim: int, inter: int) -> bool:
+    """True when SM90 uses the fused dynamic-queue kernel and can consume a pre-zeroed work counter."""
+    return supports_fused(dim, inter)
+
+
 def default_h_vec(dim: int, inter: int) -> int:
     """W13 column order used by default: 2 (the fused kernel's) where it applies, else 4 (K1's 8-byte h stores)."""
     return 2 if supports_fused(dim, inter) else 4
@@ -133,7 +145,7 @@ _COMPILED: Dict[tuple, Any] = {}
 
 
 def _compiled(
-    kind: str, dim: int, inter: int, num_ctas: int, ptrs, dims, stream: int, **opts
+    kind: str, dim: int, inter: int, num_ctas: int, ptrs, scalars, stream: int, **opts
 ):
     key = (kind, dim, inter, num_ctas, tuple(sorted(opts.items())))
     fn = _COMPILED.get(key)
@@ -144,7 +156,12 @@ def _compiled(
     import cutlass.cute as cute
 
     from ...cute_dsl.utils import make_ptr
-    from ._sm90_kernels import Sm90DownKernel, Sm90FusedMlpKernel, Sm90UpSwigluKernel
+    from ._sm90_kernels import (
+        Sm90DownKernel,
+        Sm90FusedMlpConfig,
+        Sm90FusedMlpKernel,
+        Sm90UpSwigluKernel,
+    )
 
     bf16, i32 = cutlass.BFloat16, cutlass.Int32
     kern: Any
@@ -156,18 +173,21 @@ def _compiled(
         kern = Sm90DownKernel(dim, inter, **opts)
         dtypes = (bf16, bf16, bf16, i32, i32)
     else:
-        kern = Sm90FusedMlpKernel(dim, inter, **opts)
-        dtypes = (bf16, bf16, bf16, bf16, i32, i32, i32)
+        kern = Sm90FusedMlpKernel(Sm90FusedMlpConfig(dim, inter, **opts))
+        dtypes = (bf16, bf16, bf16, bf16, i32, i32, i32, i32)
     args = [
         make_ptr(
             dt, p, cute.AddressSpace.gmem, assumed_align=16 if dt is not i32 else 4
         )
         for dt, p in zip(dtypes, ptrs, strict=True)
     ]
+    compile_scalars = [
+        cutlass.Float32(v) if isinstance(v, float) else v for v in scalars
+    ]
     fn = cute.compile(
         kern,
         *args,
-        *dims,
+        *compile_scalars,
         num_ctas=num_ctas,
         stream=cuda.CUstream(stream),
         options="--enable-tvm-ffi --gpu-arch=sm_90a",
@@ -293,22 +313,44 @@ def run_fused_sm90(
     alpha=1.702,
     limit=7.0,
     *,
+    bm=SM90_BLOCK_M,
+    cluster_m=0,
     stages=0,
     a_bufs=0,
     num_ctas=None,
+    work_cnt=None,
     out=None,
 ):
-    """Fused up + SwiGLU + down, h on chip: y [m_max, D] bf16. Needs weights in the ``h_vec=2`` order."""
+    """Fused up + SwiGLU + down, h on chip: y [m_max, D] bf16. Needs weights in the ``h_vec=2`` order.
+
+    ``work_cnt``: optional pre-zeroed int32[1] counter (e.g. from ``_plan_cute.Workspace``) to avoid an extra
+    stream memset between ``plan`` and the fused kernel.
+    """
     groups, n2, dim = w13.shape
     inter = n2 // 2
     if not supports_fused(dim, inter):
         raise ValueError(f"fused kernel does not support D={dim} I={inter}")
+    if bm not in (64, 128) or m_max % bm:
+        raise ValueError(f"fused kernel needs bm in (64, 128) dividing m_max={m_max}")
     if x_rows.data_ptr() % 16:
         raise ValueError("x_rows must be 16-byte aligned")
     _check_rows(x_rows.shape[0], m_max)
     y = _slot_rows(m_max, dim, x_rows.device, out)
-    num_ctas = num_ctas or _max_ctas(1, _device_index(x_rows))
-    stream = torch._C._cuda_getCurrentRawStream(_device_index(x_rows))
+    if m_max == 0:
+        return y
+    cm = (1 if bm == 64 else 2) if cluster_m == 0 else cluster_m
+    if cm not in (1, 2):
+        raise ValueError(f"unsupported cluster_m={cm}, expected 1 or 2")
+    dev = _device_index(x_rows)
+    num_ctas = num_ctas or _max_ctas(cm, dev)
+    if num_ctas % cm:
+        raise ValueError(f"num_ctas={num_ctas} must be a multiple of cluster_m={cm}")
+    stream = torch._C._cuda_getCurrentRawStream(dev)
+    if work_cnt is None:
+        from . import _plan_cute
+
+        work_cnt = torch.empty(1, dtype=torch.int32, device=x_rows.device)
+        _plan_cute._memset0(work_cnt)
     ptrs = (
         x_rows.data_ptr(),
         w13.data_ptr(),
@@ -317,22 +359,23 @@ def run_fused_sm90(
         blk_e.data_ptr(),
         nvb.data_ptr(),
         src.data_ptr(),
+        work_cnt.data_ptr(),
     )
-    dims = (m_max, groups, x_rows.shape[0])
+    scalars = (m_max, groups, x_rows.shape[0], float(alpha), float(limit))
     fn = _compiled(
         "fused",
         dim,
         inter,
         num_ctas,
         ptrs,
-        dims,
+        scalars,
         stream,
-        alpha=float(alpha),
-        limit=float(limit),
-        stages=stages,
+        bm=bm,
+        cluster_m=cm,
+        w13_stages=stages,
         a_bufs=a_bufs,
     )
-    fn(*ptrs, *dims, stream)
+    fn(*ptrs, *scalars, stream)
     return y
 
 
@@ -352,6 +395,8 @@ def run_experts_sm90(
     alpha=1.702,
     limit=7.0,
     *,
+    bm=SM90_BLOCK_M,
+    work_cnt=None,
     fused=None,
     h_vec=None,
     cluster_up=1,
@@ -363,8 +408,6 @@ def run_experts_sm90(
     the fused kernel where it applies (it needs ``h_vec=2`` weights)."""
     if x_rows.dtype != torch.bfloat16 or not x_rows.is_contiguous():
         raise ValueError("x_rows must be contiguous bf16")
-    if m_max % SM90_BLOCK_M:
-        raise ValueError(f"plan must use {SM90_BLOCK_M}-row blocks")
     dim, inter = w13.shape[2], w13.shape[1] // 2
     h_vec = default_h_vec(dim, inter) if h_vec is None else h_vec
     if fused is None:
@@ -372,7 +415,21 @@ def run_experts_sm90(
     if fused:
         if h_vec != 2:
             raise ValueError("the fused kernel needs weights prepared with h_vec=2")
-        return run_fused_sm90(x_rows, src, blk_e, nvb, w13, w2, m_max, alpha, limit)
+        return run_fused_sm90(
+            x_rows,
+            src,
+            blk_e,
+            nvb,
+            w13,
+            w2,
+            m_max,
+            alpha,
+            limit,
+            bm=bm,
+            work_cnt=work_cnt,
+        )
+    if bm != SM90_BLOCK_M or m_max % SM90_BLOCK_M:
+        raise ValueError(f"plan must use {SM90_BLOCK_M}-row blocks")
     a_rows = x_rows if gather_a else gather_rows(x_rows, src)
     h = run_up_sm90(
         a_rows,
