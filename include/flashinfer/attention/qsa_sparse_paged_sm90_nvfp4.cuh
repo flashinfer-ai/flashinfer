@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <type_traits>
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 900)
 #error "qsa_sparse_paged_sm90_nvfp4.cuh requires SM90 or newer (stmatrix.trans)."
@@ -630,7 +631,8 @@ D void attend_row(const Args& a, int row, int h, int lane, uint4* stage,
                  : "memory");
   }
   __syncwarp();
-  auto gather = [&]<bool ScaledQ>(const auto& tile0) {
+  auto gather = [&](auto scaled_q_tag, const auto& tile0) {
+    constexpr bool ScaledQ = decltype(scaled_q_tag)::value;
     KTile<Group, PackK, PackV, ScaledQ> k;
     if constexpr (ScaledQ) {
 #pragma unroll
@@ -668,11 +670,11 @@ D void attend_row(const Args& a, int row, int h, int lane, uint4* stage,
       unsafe |= (v + 0x38803880u) | ((v + 0x7fff7fffu) ^ (v + 0x7f807f80u));
     }
     if (__any_sync(FULL, unsafe & 0x80008000u))
-      gather.template operator()<false>(first);
+      gather(std::false_type{}, first);
     else
-      gather.template operator()<true>(first);
+      gather(std::true_type{}, first);
   } else {
-    gather.template operator()<false>(first);
+    gather(std::false_type{}, first);
   }
   finish(a, start, out, sum, lane, stage, sm);
 }
