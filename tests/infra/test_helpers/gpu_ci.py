@@ -8,7 +8,9 @@ import pytest
 def pytest_sessionstart():
     """Fail a GPU lane before unavailable CUDA can turn its tests into skips."""
     lane = os.environ.get("CI_GPU_NAME")
-    if not lane:
+    # The CPU Unittest lane also sets CI_GPU_NAME (to "CPU") for lane
+    # reporting while running with --no-gpu; it must not require CUDA.
+    if not lane or lane == "CPU":
         return
 
     import torch

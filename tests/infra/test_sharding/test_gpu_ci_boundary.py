@@ -21,11 +21,12 @@ ROOT = Path(__file__).resolve().parents[3]
             "requires an available CUDA device",
         ),
         ("H100", True, pytest.ExitCode.OK, "1 passed"),
+        ("CPU", False, pytest.ExitCode.OK, "1 skipped"),
         (None, False, pytest.ExitCode.OK, "1 skipped"),
     ],
 )
 def test_gpu_ci_boundary(tmp_path, lane, available, exit_code, outcome):
-    """A declared GPU lane fails without CUDA while an ordinary CPU run can skip."""
+    """A declared GPU lane fails without CUDA; CPU lanes and ordinary runs can skip."""
     (tmp_path / "torch.py").write_text(
         "from types import SimpleNamespace\n"
         f"cuda = SimpleNamespace(is_available=lambda: {available!r})\n"
