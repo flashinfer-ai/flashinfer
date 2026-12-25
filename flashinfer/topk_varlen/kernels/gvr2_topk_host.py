@@ -1330,13 +1330,12 @@ _PREFILL_CACHE: dict = {}
 _PREFILL_ROW_SLAB = 32768  # gridDim.y <= 65535; slab so keys stay bounded
 _PREFILL_TIER_ROWS = (75, 149, 297)  # (rows<=148, 149..296, >296) band reps
 # Tiers 0 and 1 run the same BLK=512 engine: the envelope bucket is at most 32768,
-# where _big_regime keeps the 75-row representative off the BLK=1024 slab. They
-# differ in the tuning scalars of _prefill_launcher: tier 0 keeps those of the big
-# regime (it aims at more survivors and never samples a row below the sample gate:
-# 4096 columns for k <= 1024, 8192 for k > 1024). <= 148-row launches take tier 1
-# when the envelope is above that gate by a margin and at most 16384. Upstream
-# TRT-LLM refinement of #18702, which set these bounds when tier 0 was the
-# BLK=1024 slab.
+# where _big_regime keeps the 75-row representative off the BLK=1024 slab. Only
+# the tuning scalars of _prefill_launcher differ: tier 0 aims at more survivors
+# and, for k > 1024, does not sample rows of at most 8192 columns. <= 148-row
+# launches take tier 1 when the envelope is above the sample gate (4096 for
+# k <= 1024, 8192 for k > 1024) by a margin and at most 16384. Upstream TRT-LLM
+# refinement of #18702, which set these bounds when tier 0 was the BLK=1024 slab.
 _PREFILL_T1_MARGIN = 256
 _PREFILL_T1_MAX = 16384
 
@@ -1345,12 +1344,9 @@ def _prefill_scpb_tier1(k: int) -> int:
     return 8192 if k > 1024 else 4096
 
 
-def _prefill_tier(rows: int, n_env: int, k: int, max_smem: int | None = None) -> int:
+def _prefill_tier(rows: int, n_env: int, k: int) -> int:
     tier = 0 if rows <= 148 else 1 if rows <= 296 else 2
-    if tier == 0 and (
-        (max_smem is not None and max_smem < _BIG_R1_MIN_OPTIN_SMEM)
-        or _prefill_scpb_tier1(k) + _PREFILL_T1_MARGIN < n_env <= _PREFILL_T1_MAX
-    ):
+    if tier == 0 and _prefill_scpb_tier1(k) + _PREFILL_T1_MARGIN < n_env <= _PREFILL_T1_MAX:
         tier = 1
     return tier
 
@@ -1494,7 +1490,6 @@ def _prefill_cache_key(fam: str, tier_or_tpl, k: int, n_bucket: int, abs_out: bo
     # main: tiers 1/2 fix U, so the bucket does not change their engine —
     # collapse it to one key so warmup covers them with a single launch.
     # reg: the compile tuple + envelope constants identify the launcher.
-    sms, max_smem, _ = _device_caps()
     if fam == "main":
         tier = tier_or_tpl
         return (
@@ -1504,10 +1499,9 @@ def _prefill_cache_key(fam: str, tier_or_tpl, k: int, n_bucket: int, abs_out: bo
             n_bucket if tier == 0 else 0,
             bool(abs_out),
             _arch_token(),
-            sms,
-            max_smem,
+            _sm_count(),
         )
-    return ("reg", tier_or_tpl, k, bool(abs_out), _arch_token(), sms)
+    return ("reg", tier_or_tpl, k, bool(abs_out), _arch_token(), _sm_count())
 
 
 def _prefill_reg_launcher(plan: dict, k: int, abs_out: bool = False) -> tuple:
@@ -1557,7 +1551,7 @@ def _prefill_get(
         if lc is None and compile_ok:
             lc = _prefill_reg_launcher(plan, k, abs_out)
         return lc
-    tier = _prefill_tier(rows, n_hint, k, max_smem=_smem_optin())
+    tier = _prefill_tier(rows, n_hint, k)
     lc = _PREFILL_CACHE.get(_prefill_cache_key("main", tier, k, n_bucket, abs_out))
     if lc is None and compile_ok:
         lc = _prefill_launcher(tier, k, n_bucket, abs_out)
@@ -1574,15 +1568,7 @@ def _prefill_launcher(tier: int, k: int, n_bucket: int, abs_out: bool = False) -
         return hit
     b_route = _PREFILL_TIER_ROWS[tier]
     n_route = max(n_bucket, k + 1)
-    plan = route_streaming(
-        b_route,
-        n_route,
-        n_route,
-        k,
-        force_main=True,
-        max_smem=_smem_optin(),
-        allow_cluster=False,
-    )
+    plan = route_streaming(b_route, n_route, n_route, k, force_main=True)
     if plan["kernel"] != "main":
         raise RuntimeError(f"prefill route did not land on gvr_main: {plan['kernel']}")
     rt = plan["rt"]
@@ -1785,7 +1771,7 @@ def warmup_prefill(
                     reps.setdefault(key, ("reg", plan, n_h))
                 # the slab tier of this width: taken wherever the table admits
                 # no rung for the bound (max_window_len, or the width itself)
-                tier = _prefill_tier(rows, n_h, k, max_smem=_smem_optin())
+                tier = _prefill_tier(rows, n_h, k)
                 key = _prefill_cache_key("main", tier, k, bk, absolute_indices)
                 reps.setdefault(key, ("main", (tier, bk), n_h))
     done_key = (

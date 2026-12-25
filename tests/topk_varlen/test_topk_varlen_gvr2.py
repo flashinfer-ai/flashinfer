@@ -3072,8 +3072,9 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
 
 def test_gvr2_sm120_routing_respects_smem_and_cluster_caps():
     """On 99 KiB SMEM / cluster=1 GPUs (SM120/SM121), pure host dispatch never
-    emits cluster > 1 or unsplit big-slab SMEM > 101,376 B, keeps route_split
-    identical to route, and demotes prefill tier 0 to tier 1."""
+    emits cluster > 1 or unsplit big-slab SMEM > 101,376 B, and keeps route_split
+    identical to route. The windowed (prefill) slabs fit without a rule of their
+    own."""
     assert flashinfer.top_k_varlen.is_backend_supported("gvr_2", 120)
     assert flashinfer.top_k_varlen.is_backend_supported("gvr_2", 121)
     assert not flashinfer.top_k_varlen.is_backend_supported("gvr", 120)
@@ -3118,9 +3119,11 @@ def test_gvr2_sm120_routing_respects_smem_and_cluster_caps():
                     )
                     assert splan["cluster"] == 1, (sms, b, n, k, splan)
                     assert splan["smem"] <= sm120_smem - 2048, (sms, b, n, k, splan)
-            for rows in (1, 32, 70, 75, 128, 148):
-                assert _host._prefill_tier(rows, 1048576, k, max_smem=sm120_smem) == 1
-            assert _host._prefill_tier(128, 1048576, k, max_smem=232448) == 0
+            for rows in _host._PREFILL_TIER_ROWS:
+                for bucket in (4096, 16384, _host._prefill_bucket(1 << 20)):
+                    n = max(bucket, k + 1)
+                    splan = _host.route_streaming(rows, n, n, k, force_main=True)
+                    assert splan["smem"] <= sm120_smem - 2048, (rows, n, k, splan)
 
 
 @pytest.mark.parametrize(
