@@ -1195,6 +1195,7 @@ def _stage_fp32_scaled(
     return x
 
 
+@torch.no_grad()
 def _log_probs_regular(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
@@ -1449,6 +1450,7 @@ def log_probs(
     )
 
 
+@torch.no_grad()
 def _log_softmax_regular(
     logits: torch.Tensor,
     temperature: Optional[Union[torch.Tensor, float]] = None,

@@ -1153,6 +1153,56 @@ def test_log_softmax_default_on_any_cuda_device(dtype):
                         atol=2e-2,
                     )
 
+    # Grad-tracked logits (leaf and non-leaf): return values with no grad, matching SM100.
+    xg = torch.randn(4, 32, device="cuda", dtype=dtype, requires_grad=True) * 1.25
+    ids_g = torch.tensor([0, 7, 15, 31], device="cuda", dtype=torch.int64)
+    got_lsm_g = flashinfer.sampling.log_softmax(xg, temperature=0.7)
+    got_lp_g, got_lse_g = flashinfer.sampling.log_probs(
+        xg, ids_g, temperature=0.7, return_lse=True
+    )
+    assert (
+        not got_lsm_g.requires_grad
+        and not got_lp_g.requires_grad
+        and not got_lse_g.requires_grad
+    )
+    if on_lse_row:
+        assert torch.equal(
+            got_lsm_g,
+            flashinfer.sampling.log_softmax(
+                xg.detach(), temperature=0.7, batch_invariant=True
+            ),
+        )
+        bi_lp_g, bi_lse_g = flashinfer.sampling.log_probs(
+            xg.detach(), ids_g, temperature=0.7, return_lse=True, batch_invariant=True
+        )
+        assert torch.equal(got_lp_g, bi_lp_g) and torch.equal(got_lse_g, bi_lse_g)
+    else:
+        ref_g = torch.log_softmax(xg.detach().float() / 0.7, dim=-1)
+        torch.testing.assert_close(got_lsm_g, ref_g, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            got_lp_g,
+            ref_g.gather(-1, ids_g.unsqueeze(-1)).squeeze(-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        torch.testing.assert_close(
+            got_lse_g,
+            torch.logsumexp(xg.detach().float() / 0.7, dim=-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+    xg_ip = torch.randn(4, 32, device="cuda", dtype=dtype, requires_grad=True) * 1.25
+    ref_ip_g = flashinfer.sampling.log_softmax(
+        xg_ip.detach(), temperature=0.7, out_dtype=out_dt
+    )
+    assert (
+        flashinfer.sampling.log_softmax(
+            xg_ip, temperature=0.7, out_dtype=out_dt, out=xg_ip
+        )
+        is xg_ip
+    )
+    torch.testing.assert_close(xg_ip.detach(), ref_ip_g, rtol=1e-4, atol=1e-4)
+
     if not on_lse_row:
         with pytest.raises(bi.BatchInvariantUnsupportedError, match="lse.row"):
             flashinfer.sampling.log_softmax(x, batch_invariant=True)

@@ -58,6 +58,26 @@ def test_log_softmax_regular(dtype):
     # Empty batch.
     assert _log_softmax_regular(torch.empty(0, 33, dtype=dtype)).shape == (0, 33)
 
+    # Grad-tracked logits (leaf and non-leaf) match SM100 no-grad semantics.
+    xg_leaf = torch.randn(4, 32, dtype=dtype, requires_grad=True)
+    xg_nonleaf = (xg_leaf * 1.25)
+    t_grad = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=dtype, requires_grad=True)
+    ref_g = torch.log_softmax(xg_nonleaf.detach().float() / 0.7, dim=-1)
+    got_g = _log_softmax_regular(xg_nonleaf, temperature=0.7)
+    assert not got_g.requires_grad
+    torch.testing.assert_close(got_g, ref_g)
+    buf_g = torch.empty(4, 32, dtype=torch.float32)
+    assert _log_softmax_regular(xg_nonleaf, temperature=t_grad, out=buf_g) is buf_g
+    assert not buf_g.requires_grad
+    torch.testing.assert_close(
+        buf_g,
+        torch.log_softmax(xg_nonleaf.detach().float() / t_grad.detach().float().unsqueeze(-1), dim=-1),
+    )
+    xg_ip = (torch.randn(4, 32, dtype=dtype, requires_grad=True) * 1.25)
+    ref_ip_g = torch.log_softmax(xg_ip.detach().float() / 0.7, dim=-1).to(dtype)
+    assert _log_softmax_regular(xg_ip, temperature=0.7, out_dtype=out_dt, out=xg_ip) is xg_ip
+    torch.testing.assert_close(xg_ip.detach(), ref_ip_g)
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -113,6 +133,15 @@ def test_log_probs_regular(dtype):
         torch.empty(0, 33, dtype=dtype), torch.empty(0, 2, dtype=torch.int64), return_lse=True
     )
     assert e_lp.shape == (0, 2) and e_lse.shape == (0,)
+
+    # Grad-tracked logits and temperature.
+    xg = (torch.randn(4, 33, dtype=dtype, requires_grad=True) * 1.1)
+    t_grad = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=dtype, requires_grad=True)
+    got_lp_g, got_lse_g = _log_probs_regular(xg, ids_k, temperature=t_grad, return_lse=True)
+    assert not got_lp_g.requires_grad and not got_lse_g.requires_grad
+    scaled_g = xg.detach().float() / t_grad.detach().float().unsqueeze(-1)
+    torch.testing.assert_close(got_lp_g, torch.log_softmax(scaled_g, dim=-1).gather(-1, ids_k.long()))
+    torch.testing.assert_close(got_lse_g, torch.logsumexp(scaled_g, dim=-1))
 
 
 @pytest.mark.cpu_only
