@@ -193,6 +193,38 @@ def test_cake_nvcc_probe_is_target_specific(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("suffix", ["", "_bf16"])
+def test_cake_cp_cache_requires_each_dispatched_t_kernel(monkeypatch, suffix) -> None:
+    from flashinfer.jit import cake_gdn_cp_backend as cp
+
+    arch = "sm_103a"
+    kernels = cp.KERNELS[arch]
+    plain = f"t_precompute{suffix}"
+    cu32 = f"{plain}_cu32"
+    loaded = {
+        (kernels[name], arch)
+        for name in (
+            plain,
+            f"mn_precompute{suffix}",
+            "state_fixup_simt_row4",
+            f"cp_prefill_generic{suffix}",
+        )
+    }
+    monkeypatch.setattr(cp, "_loaded_programs", loaded)
+    monkeypatch.setattr(cp.jit_env, "get_aot_artifacts", lambda name: ())
+    assert not cp.has_cached_gdn_cp_route(arch, 0)
+    loaded.add((kernels[cu32], arch))
+    assert cp.has_cached_gdn_cp_route(arch, 0)
+    loaded.remove((kernels[plain], arch))
+    assert not cp.has_cached_gdn_cp_route(arch, 0)
+
+    # Without a cu32 program, dispatch stages int32 offsets for the plain kernel.
+    loaded.add((kernels[plain], arch))
+    monkeypatch.delitem(kernels, cu32)
+    assert cp.has_cached_gdn_cp_route(arch, 0)
+
+
+@pytest.mark.cpu_only
 def test_cake_cp_cached_stages(monkeypatch) -> None:
     from flashinfer.jit import cake_gdn_cp_backend as cp
 
@@ -202,6 +234,7 @@ def test_cake_cp_cached_stages(monkeypatch) -> None:
         (kernels[name], arch)
         for name in (
             "t_precompute",
+            "t_precompute_cu32",
             "mn_precompute",
             "state_fixup_simt_row4",
             "cp_prefill_bf16",

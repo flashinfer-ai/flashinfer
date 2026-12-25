@@ -1684,7 +1684,8 @@ def gdn_prefill_supported_backends(
         unavailable in the current environment. Set ``False`` to inspect the
         pure architectural/contract matrix. Cake checks the installed compiler
         against the target architecture. CP can also reuse loaded or AOT
-        kernels for its required stages. Specific shapes may need other variants.
+        kernels if the cache covers both int32 and int64 ``cu_seqlens``.
+        Specific shapes may need other variants.
 
     Returns
     -------

@@ -1749,7 +1749,13 @@ def has_cached_gdn_cp_route(arch: GDNCPArch, checkpoint_every_n_tokens: int) -> 
     generic_only = checkpoint_every_n_tokens % 128 != 0
     return any(
         cached(f"mn_precompute{suffix}")
-        and (cached(f"t_precompute{suffix}") or cached(f"t_precompute{suffix}_cu32"))
+        # The query has no cu_seqlens dtype. Cover int64 and the optional
+        # int32 program selected by the dispatcher for nonempty inputs.
+        and cached(f"t_precompute{suffix}")
+        and (
+            not has_gdn_cp_kernel(f"t_precompute{suffix}_cu32", arch)
+            or cached(f"t_precompute{suffix}_cu32")
+        )
         and any(
             cached(name)
             for name in kernels
