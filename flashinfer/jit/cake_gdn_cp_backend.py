@@ -1726,9 +1726,57 @@ def gen_gdn_cp_spec(program: str, arch: GDNCPArch) -> JitSpec:
     )
 
 
+# Only loaded programs and AOT artifacts bypass Ninja on a JIT cache hit.
+_loaded_programs: set[tuple[str, GDNCPArch]] = set()
+
+
+def has_cached_gdn_cp_route(arch: GDNCPArch, checkpoint_every_n_tokens: int) -> bool:
+    # A shape-free query needs a variant for each mandatory stage, with
+    # the same I/O dtype across T, MN and prefill. Paged kernels are separate.
+    kernels = KERNELS[arch]
+
+    def cached(name: str) -> bool:
+        program = kernels.get(name)
+        if program is None:
+            return False
+        return (program, arch) in _loaded_programs or bool(
+            jit_env.get_aot_artifacts(f"cake_gdn_cp_{program}_{arch}")
+        )
+
+    if checkpoint_every_n_tokens and not cached("state_gather_fp32_int64"):
+        return False
+    # Only the generic prefill can handle an incomplete pair of 64-token blocks.
+    generic_only = checkpoint_every_n_tokens % 128 != 0
+    return any(
+        cached(f"mn_precompute{suffix}")
+        # The query has no cu_seqlens dtype. Cover int64 and the optional
+        # int32 program selected by the dispatcher for nonempty inputs.
+        and cached(f"t_precompute{suffix}")
+        and (
+            not has_gdn_cp_kernel(f"t_precompute{suffix}_cu32", arch)
+            or cached(f"t_precompute{suffix}_cu32")
+        )
+        and any(
+            cached(name)
+            for name in kernels
+            if name.startswith("cp_prefill")
+            and not name.endswith("_paged")
+            and (not generic_only or name.startswith("cp_prefill_generic"))
+            and name.endswith("_bf16") == bool(suffix)
+        )
+        for suffix in ("", "_bf16")
+    ) and any(
+        cached(name)
+        for name in kernels
+        if name.startswith("state_fixup_") and not name.endswith("_paged")
+    )
+
+
 @functools.cache
 def load_gdn_cp_kernel_module(program: str, arch: GDNCPArch):
-    return gen_gdn_cp_spec(program, arch).build_and_load()
+    module = gen_gdn_cp_spec(program, arch).build_and_load()
+    _loaded_programs.add((program, arch))
+    return module
 
 
 @functools.cache

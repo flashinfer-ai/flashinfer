@@ -113,6 +113,33 @@ def _nvcc_identity() -> tuple[Path, str]:
     return nvcc, result.stdout
 
 
+@functools.cache
+def nvcc_available(arch: CakeGDNArch, compiler: str | None = None) -> bool:
+    # The toolkit can differ from torch.version.cuda. Validate the exact
+    # accelerated target without compiling a kernel or touching the GPU.
+    try:
+        if compiler is None:
+            nvcc, _ = _nvcc_identity()
+            compiler = str(nvcc)
+        result = subprocess.run(
+            [
+                compiler,
+                "--dryrun",
+                f"--gpu-architecture={arch}",
+                "-x",
+                "cu",
+                "-c",
+                os.devnull,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except (OSError, RuntimeError):
+        return False
+    return result.returncode == 0
+
+
 def _compile_cache_digest(
     *,
     arch: CakeGDNArch,
