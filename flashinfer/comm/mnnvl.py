@@ -220,6 +220,8 @@ class MnnvlMemory:  # type: ignore[no-redef]
 
     allocated_map: Dict[int, Any] = {}
     address_refcnt: Dict[int, Any] = {}
+    # Failed rollback in a live arena: do not reuse the offset before last close.
+    _pending_unmaps: Dict[int, List[Tuple[int, int]]] = {}
 
     config: Optional[MnnvlConfig] = None
 
@@ -393,9 +395,18 @@ class MnnvlMemory:  # type: ignore[no-redef]
                 )
         except Exception:
             for ptr in mapped:
-                checkCudaErrors(cuda.cuMemUnmap(ptr, aligned_size))
+                try:
+                    checkCudaErrors(cuda.cuMemUnmap(ptr, aligned_size))
+                except Exception as exc:
+                    MnnvlMemory._pending_unmaps.setdefault(start_address, []).append(
+                        (ptr, aligned_size)
+                    )
+                    logger.warning("MNNVL rollback: cannot unmap %#x: %s", ptr, exc)
             for handle in mem_handles:
-                checkCudaErrors(cuda.cuMemRelease(handle))
+                try:
+                    checkCudaErrors(cuda.cuMemRelease(handle))
+                except Exception as exc:
+                    logger.warning("MNNVL rollback: cannot release handle: %s", exc)
             raise
         return mem_handles, handle_type
 
@@ -444,7 +455,11 @@ class MnnvlMemory:  # type: ignore[no-redef]
         offset = MnnvlMemory.current_mem_offset
         reserved = False
         error = None
-        if comm_size != MnnvlMemory.current_comm_size or offset + aligned_size > stride:
+        if (
+            comm_size != MnnvlMemory.current_comm_size
+            or offset + aligned_size > stride
+            or start in MnnvlMemory._pending_unmaps
+        ):
             try:
                 start, stride = MnnvlMemory._reserve_address(comm_size, aligned_size)
                 offset = 0
@@ -465,10 +480,16 @@ class MnnvlMemory:  # type: ignore[no-redef]
                 comm, aligned_size, start, stride, offset
             )
         except Exception:
-            if reserved:
-                checkCudaErrors(
-                    cuda.cuMemAddressFree(cuda.CUdeviceptr(start), comm_size * stride)
-                )
+            # CUDA forbids freeing a VA range with any remaining mappings.
+            if reserved and not MnnvlMemory._pending_unmaps.pop(start, None):
+                try:
+                    checkCudaErrors(
+                        cuda.cuMemAddressFree(
+                            cuda.CUdeviceptr(start), comm_size * stride
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning("MNNVL rollback: cannot free %#x: %s", start, exc)
             raise
 
         ptr = start + offset
@@ -508,15 +529,17 @@ class MnnvlMemory:  # type: ignore[no-redef]
 
         if MnnvlMemory.address_refcnt[record.start_address] == 0:
             MnnvlMemory.address_refcnt.pop(record.start_address)
-            device_ptr = cuda.CUdeviceptr(record.start_address)
-            checkCudaErrors(
-                cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
-            )
             if record.start_address == MnnvlMemory.current_start_address:
                 MnnvlMemory.current_start_address = 0
                 MnnvlMemory.current_rank_stride = 0
                 MnnvlMemory.current_comm_size = 0
                 MnnvlMemory.current_mem_offset = 0
+            for ptr, size in MnnvlMemory._pending_unmaps.pop(record.start_address, ()):
+                checkCudaErrors(cuda.cuMemUnmap(ptr, size))
+            device_ptr = cuda.CUdeviceptr(record.start_address)
+            checkCudaErrors(
+                cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
+            )
 
     @staticmethod
     def support_nvlink(need_all_up: bool = True):
