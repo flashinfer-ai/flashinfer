@@ -243,6 +243,15 @@ def _process_group_alive(pgid: int) -> bool:
     return True
 
 
+def _decode_partial(chunk: str | bytes | None) -> str:
+    """Decode TimeoutExpired partial output (bytes even when text=True)."""
+    if chunk is None:
+        return ""
+    if isinstance(chunk, bytes):
+        return chunk.decode("utf-8", errors="replace")
+    return chunk
+
+
 def _kill_process_group(
     proc: subprocess.Popen[str], *, force: bool = False
 ) -> tuple[str, str]:
@@ -253,8 +262,9 @@ def _kill_process_group(
             os.killpg(proc.pid, signal.SIGTERM)
         try:
             stdout, stderr = proc.communicate(timeout=_TERM_GRACE_SEC)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
+        except subprocess.TimeoutExpired as exc:
+            stdout = _decode_partial(exc.output)
+            stderr = _decode_partial(exc.stderr)
         else:
             while _process_group_alive(proc.pid) and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -267,9 +277,11 @@ def _kill_process_group(
         os.killpg(proc.pid, signal.SIGKILL)
     try:
         extra_out, extra_err = proc.communicate(timeout=_TERM_GRACE_SEC)
-        return (stdout or extra_out), (stderr or extra_err)
-    except subprocess.TimeoutExpired:
+        return (extra_out or stdout), (extra_err or stderr)
+    except subprocess.TimeoutExpired as exc:
         # A descendant may have called setsid() and kept inherited pipes open.
+        stdout = _decode_partial(exc.output) or stdout
+        stderr = _decode_partial(exc.stderr) or stderr
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 with contextlib.suppress(OSError):
@@ -355,8 +367,10 @@ def _run_target(
     try:
         try:
             stdout, stderr = proc.communicate(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = _kill_process_group(proc)
+        except subprocess.TimeoutExpired as exc:
+            kill_out, kill_err = _kill_process_group(proc)
+            stdout = kill_out or _decode_partial(exc.output)
+            stderr = kill_err or _decode_partial(exc.stderr)
             base["elapsed_s"] = round(time.monotonic() - started, 3)
             base["exit_code"] = 1
             base["status"] = "timeout"

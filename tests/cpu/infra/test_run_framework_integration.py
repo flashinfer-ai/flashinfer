@@ -386,3 +386,62 @@ time.sleep(60)
     assert not _pid_alive(grandchild_pid), (
         f"detached SIGTERM-ignoring grandchild {grandchild_pid} still alive"
     )
+
+
+def test_timeout_detached_setsid_pipe_holder_preserves_partial_output(
+    tmp_path: Path,
+) -> None:
+    vllm, sglang = _populate_frameworks(tmp_path)
+    pid_file = tmp_path / "setsid_holder.pid"
+    fake_py = _write_fake_python(
+        tmp_path / "setsid_pipe_holder.py",
+        f"""
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    start_new_session=True,
+)
+Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+sys.stdout.write("PARTIAL_STDOUT_MARKER_11293\\n")
+sys.stdout.flush()
+sys.stderr.write("PARTIAL_STDERR_MARKER_11293\\n")
+sys.stderr.flush()
+time.sleep(60)
+""",
+    )
+    out = tmp_path / "setsid_timeout.json"
+    started = time.monotonic()
+    try:
+        proc = _run(
+            "--arch",
+            "sm86",
+            "--target",
+            "vllm-flashinfer-sampler",
+            "--vllm-path",
+            str(vllm),
+            "--sglang-path",
+            str(sglang),
+            "--python",
+            str(fake_py),
+            "--timeout-sec",
+            "0.5",
+            "--json-out",
+            str(out),
+        )
+        elapsed = time.monotonic() - started
+        assert proc.returncode == 1
+        assert elapsed < 20.0, f"runner hung on detached pipe holder ({elapsed:.1f}s)"
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["summary"]["timeout"] == 1
+        row = next(r for r in data["targets"] if r["name"] == "vllm-flashinfer-sampler")
+        assert "PARTIAL_STDOUT_MARKER_11293" in row["stdout_tail"]
+        assert "PARTIAL_STDERR_MARKER_11293" in row["stderr_tail"]
+    finally:
+        if pid_file.is_file():
+            import contextlib
+            import signal
+
+            holder_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(holder_pid, signal.SIGKILL)
