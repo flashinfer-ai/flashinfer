@@ -68,6 +68,7 @@ CUDA-graph capture.
 import math
 import operator
 import threading
+import warnings
 from collections.abc import Sequence
 
 import torch
@@ -534,6 +535,18 @@ def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object
     smem_main = (SCAP + 4) * (8 if (R > 1 or b <= 296) else 4) + (CMP + 1) * 8
 
     def _main(BLK, MINB, U, SPLIT):
+        # R > 1 parts of one row are merged only by the SPLIT body; an unsplit
+        # body would emit each part's own top-k (inexact, seen when forced).
+        if R > 1 and not SPLIT:
+            raise RuntimeError(
+                f"gvr_2 route: R={R} needs the SPLIT body (b={b}, n={n})"
+            )
+        # the workspace holds the SPLIT arrival words of _MAXC rows; a row past
+        # them would share row 0's slab offset word
+        if SPLIT and b > _MAXC:
+            raise RuntimeError(
+                f"gvr_2 route: a SPLIT launch takes at most {_MAXC} rows (b={b})"
+            )
         # KPT ladder 1/2/4/8; grid = (R, b).
         kpt = 1 if k <= BLK else (2 if k <= 2 * BLK else (4 if k <= 4 * BLK else 8))
         # TSH-floor staging gate.  The CUDA form is a grid-uniform RUNTIME
@@ -824,6 +837,16 @@ def route_streaming(
     smem_main = (scap + 4) * (8 if (R > 1 or b <= 296) else 4) + (cmp_ + 1) * 8
 
     def _main(blk_, minb_, u_, split_):
+        # R > 1 parts of one row are merged only by the SPLIT body; an unsplit
+        # body would emit each part's own top-k (inexact, seen when forced).
+        if R > 1 and not split_:
+            raise RuntimeError(
+                f"gvr_2 route_streaming: R={R} needs the SPLIT body (b={b}, n={n})"
+            )
+        if split_ and b > _MAXC:  # the workspace's SPLIT rows: see route()
+            raise RuntimeError(
+                f"gvr_2 route_streaming: a SPLIT launch takes at most {_MAXC} rows (b={b})"
+            )
         kpt = 1 if k <= blk_ else (2 if k <= 2 * blk_ else (4 if k <= 4 * blk_ else 8))
         tshg = bool(split_) and b > 15 and k <= 1024 and (n >> 2) <= 32768
         return {
@@ -917,6 +940,41 @@ def _first_call_done(gated_fn) -> bool:
 # (in a CUDA graph and in a serving stream alike). Measured on B200 decode cells
 # (K=2048, N=4096, 16 rows): 4.65 -> 4.0 us per call in graph replay.
 _DECODE_PDL = True
+
+# Same-process A/B toggles (harness: scripts/harness/grid_ab.py writes them before every
+# launch). Empty = the shipped behavior. For bf16 logits: "a", "b", "c", "f" = "0" turn off the
+# native 16-bit mechanisms BF16_K16, BF16_DENSE, BF16_V8, BF16_PROOF of the device module; all off is the
+# widen-on-load engine set. Every toggle reaches the launcher key and the compile keys through
+# the bf16 mode int.
+_AB = {}
+# the native bf16 mechanisms on by default (device-module bits)
+_BF16_NATIVE = {"a": 2, "b": 4, "c": 8, "f": 16}
+
+
+def _bf16_mode() -> int:
+    """bf16 compile mode for the current toggles: BF16_ON plus the native bits left on."""
+    m = 1
+    for key, bit in _BF16_NATIVE.items():
+        if str(_AB.get(key, "1")) != "0":
+            m |= bit
+    return m
+
+
+def _v8_layout(bmode: int, base: int, npad: int) -> int:
+    """Drop BF16_V8 (16-byte octet loads) for a bf16 layout they cannot read: a base that
+    is not 16-byte aligned or a row stride that is not a multiple of 8 values. Those rows
+    keep the 8-byte loads of four values, which every bf16 engine also has."""
+    if bmode & 8 and (base & 15 or npad & 7):
+        bmode &= ~8
+    return bmode
+
+
+def _main_bmode(bmode: int, k: int, blk: int) -> int:
+    """gvr_main's bf16 mode: one-code bins (bit 4) only at k >= 1024 or on 256-thread slabs,
+    where TensorRT-LLM #19285 measured them ahead of linear bins."""
+    if bmode and not (k >= 1024 or blk == 256):
+        bmode &= ~4
+    return bmode
 # clustered register family, paged output: winners staged into rank 0's smem
 # and written in one coalesced epilogue (the paged transform applied there)
 # instead of per-winner scattered stores with the transform inline
@@ -967,7 +1025,95 @@ def _main_reg_vpt(blk: int, split: bool, n_env: int) -> int:
     return 4 if blk in (512, 1024) and n_env >= _MAIN_REG_ENV * blk * 16 else 0
 
 
-def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page_shift=None):
+# FlashInfer-local: the clus engines rank a row of k < n <= 8192 columns with the
+# register family's VPT 2 body on rank 0 (``GvrClusKernel`` ``reg_vpt``) instead
+# of streaming it there alone (a solo row). Measured B200, K <= 1024 presets at
+# serving capacity, 17-74 rows: such rows 1.6-1.8x faster, longer rows within
+# +0.8%, batches of rows n <= k ~60 ns slower (the body's code costs that even
+# when no row takes it). A VPT 4 body for rows up to 16384 was 11-18% slower on
+# rows <= 8192; both bodies together made ptxas spill the streaming loops.
+_CLUS_REG_VPT = 2
+
+_MAX_CLUSTERS = {}
+
+
+def _max_clusters(cs: int) -> int:
+    """Clusters of ``cs`` CTAs of one CTA per SM (the 1024-thread decode engines)
+    that the CURRENT device runs at once: CUDA's occupancy query, cached per
+    device; 0 (no cluster path, with a warning) where it is unavailable. B200:
+    74, 33 and 15 for 2, 4 and 8, since its GPCs hold 16 to 20 SMs.
+
+    The query loads a probe kernel into the calling thread's current context. A
+    thread that has made no CUDA call yet has none (a warmup thread, or a process
+    before its first allocation), so the device's primary context is made current
+    first, as the CUDA runtime does on such a thread's first call."""
+    d = torch.cuda.current_device()
+    v = _MAX_CLUSTERS.get((d, cs))
+    if v is None:
+        try:
+            from cuda.bindings import driver
+            from cutlass import utils as _cutlass_utils
+
+            err, ctx = driver.cuCtxGetCurrent()
+            if err or not int(ctx):
+                _, dev = driver.cuDeviceGet(d)
+                _, ctx = driver.cuDevicePrimaryCtxRetain(dev)
+                driver.cuCtxSetCurrent(ctx)
+            v = int(_cutlass_utils.HardwareInfo(d).get_max_active_clusters(cs))
+        except Exception as e:  # noqa: BLE001 — no occupancy query: launch without clusters
+            warnings.warn(
+                f"gvr_2: cluster occupancy query failed ({type(e).__name__}: {e}); "
+                "SPLIT launches run without clusters",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            v = 0
+        _MAX_CLUSTERS[(d, cs)] = v
+    return v
+
+
+def _split_clusters(num_rows: int, r: int) -> tuple[int, int]:
+    """(cluster size, parts per row) of a decode SPLIT launch, FlashInfer-local;
+    (0, r) launches without clusters.
+
+    A launch planned for the capacity gets rows of 16K-131K columns that one
+    CTA's registers cannot hold (the register path, ``_main_reg_vpt``) but a
+    cluster's can: route() ranks them with the clustered register family at a
+    launch sized to them (5-7 us on B200), the SPLIT slab streams them (8-11 us).
+    With clusters of ``cs`` parts, such a row runs that family's body on its first
+    cluster (``GvrMainKernel`` ``clus_cs``). The parts per row must be a multiple
+    of ``cs`` and every cluster must fit one wave, so R drops to ``cs * min(r //
+    cs, clusters per row that fit)``; the widest of 8, 4 and 2 that keeps at least
+    3/4 of route()'s ``r`` is taken (B200: 8 at 1-3 rows, then 8, 4 or 2 as the
+    remainders fall; rows of up to 131072, 65536 or 32768 columns). Fewer parts
+    cost the slab's long rows more than they gain."""
+    for cs in (8, 4, 2):
+        parts = cs * min(r // cs, _max_clusters(cs) // num_rows)
+        if 4 * parts >= 3 * r:
+            return cs, parts
+    return 0, r
+
+
+def _main_engine(num_rows, n_route, npad, k, paged):
+    """The decode ``main`` engine of a varlen launch: (tpl, R, ``get_compiled``
+    cluster kwargs, route_streaming()'s rt). SPLIT launches take the cluster plan
+    of ``_split_clusters``; U stays route()'s."""
+    plan = route_streaming(num_rows, n_route, npad, k, force_main=True)
+    tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
+    r_const = plan["rt"]["R"]
+    clus = {}
+    if tpl[5] and _main_reg_vpt(tpl[0], tpl[5], n_route):
+        cs, r_const = _split_clusters(num_rows, r_const)
+        if cs:
+            # staged emit as the clustered register kernel's, and always on unpaged
+            # launches: there the scattered emit makes ptxas spill the slab loops
+            clus = dict(clus_cs=cs, clus_stage=(not paged) or _regclus_stage_out(num_rows, k, paged))
+    return tpl, r_const, clus, plan["rt"]
+
+
+def _varlen_launcher(
+    num_rows, npad, k, n_env, next_n, cr, hint_free=False, page_shift=None, bf16=False
+):
     """Capture-time varlen plan + compiled launcher.  The gvr_main port is
     the universally correct fallback; specialist family tiers below.  Every
     choice here is a function of capture-stable quantities only — mirroring
@@ -979,7 +1125,10 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     sample alone. Part of the cache key (distinct compiled objects).
     ``page_shift`` (log2 page size, hint-free only) selects the PAGED engines: the
     page table rides in the dead pre_idx slot and every emitted index leaves the
-    kernel as a physical KV slot (see ``_pt_xf`` in the device module)."""
+    kernel as a physical KV slot (see ``_pt_xf`` in the device module).
+    ``bf16`` is 0 (fp32 logits) or the bf16 compile mode (``_bf16_mode``): it
+    selects the engines that read bf16 logits, and extends the key only when set,
+    so fp32 keys keep their shape."""
     sms = _sm_count()
     hint_free = bool(hint_free)
     paged = page_shift is not None
@@ -993,7 +1142,13 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    # the device closes the key: a SPLIT launch's cluster plan rests on that
+    # device's cluster occupancy (_max_clusters), which another GPU of the same
+    # arch and SM count need not share
+    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms,
+           torch.cuda.current_device())
+    if bf16:
+        key = key + ("bf16", int(bf16))
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1036,6 +1191,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 hint_free=hint_free,
                 pt_smem=0 if stage_rc else pt_smem,
                 stage_out=stage_rc,
+                bf16=int(bf16) & 3,
                 **pg,
             )
         )
@@ -1064,6 +1220,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 hint_free=hint_free,
                 pt_smem=pt_smem,
                 stage_out=stage_out,
+                bf16=int(bf16) & 19,
                 **pg,
             )
         )
@@ -1087,6 +1244,13 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     # the sampling-ladder scalars (SMP/TGT/Q/SS2/TGT2) are dead launch slots,
     # re-derived per row in-kernel by the route_dynamic clus mirror.
     # Per-row n / short-row handling in-kernel.
+    # FlashInfer-local: solo rows (see the device family note). U comes from
+    # the envelope (U = 8 at every serving capacity), so a live row of <= one
+    # BLK * U chunk (32K columns) already ran on rank 0 alone; it now skips
+    # the cluster protocol as well. Measured B200, DSv4 Flash rows at 262,208
+    # columns, 32 / 64 rows: 12-19% faster on 1K-32K-column rows. A
+    # same-process A/B on the four K <= 1024 model shapes measured longer
+    # rows 0.1-1.7% slower at CS = 2 and at most 0.3% slower at CS = 4.
     if plan_free["kernel"] == "clus":
         rt_f = plan_free["rt"]
         fn = _gate_first_call(
@@ -1100,6 +1264,9 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 hint_free=hint_free,
                 pt_smem=pt_smem,
                 pdl=_DECODE_PDL,
+                solo=True,
+                reg_vpt=_CLUS_REG_VPT,
+                bf16=int(bf16) & 27,
                 **pg,
             )
         )
@@ -1110,12 +1277,9 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         )
         _VARLEN_CACHE[key] = lc
         return lc
-    plan = route_streaming(num_rows, n_route, npad, k, force_main=True)
-    tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
-    rt = plan["rt"]
-    r_const = rt["R"]
-    # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
-    # machinery in whenever SPLIT); normalize it out of the compile key so
+    tpl, r_const, clus, rt = _main_engine(num_rows, n_route, npad, k, paged)
+    # TSHG (tpl[6]) is dead under varlen (the ctor never compiles the TSH
+    # floor into a varlen engine); normalize it out of the compile key so
     # row counts differing only in that slot share one engine
     fn = _gate_first_call(
         dev.get_compiled(
@@ -1124,6 +1288,8 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
             pt_smem=pt_smem,
             pdl=_DECODE_PDL,
             reg_vpt=_main_reg_vpt(tpl[0], tpl[5], n_kernel),
+            bf16=_main_bmode(int(bf16), k, tpl[0]),
+            **clus,
             **pg,
         )
     )
@@ -1154,10 +1320,9 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     )
     amin = 3 * k if r_const == 2 else (7 * k) // 2
     sd_en = _small_row_sample(k, big, r_const, aim_base, hint_free)
-    # TSH-floor staging: gate on SPLIT and K only. Gating additionally on
-    # num_rows > 15 would strand small batches in SPLIT-main without the
-    # staged floor (a distribution-dependent tail regression); the kernel
-    # gates TSH per row at runtime anyway.
+    # TSH-floor gate: SPLIT and K only (the CUDA form also needs num_rows >
+    # 15). The varlen kernel gives the rows it admits (n4 <= 32768) a 4x
+    # denser sample in place of the floor; see GvrMainKernel's ladder.
     tsh_en = 1 if (tpl[5] and k <= 1024) else 0
     # slot 0 (`n`) carries the envelope: the varlen prologue clamps each row's
     # kv-derived length to it, never to the row stride npad (arena tails)
@@ -2026,6 +2191,7 @@ def _dummy_kv(dev_index, device):
 # hot-path local bindings: each torch.<attr> lookup costs ~0.1 us and the
 # validation battery runs on EVERY call
 _F32 = torch.float32
+_BF16 = torch.bfloat16
 _I32 = torch.int32
 _TENSOR = torch.Tensor
 _is_capturing = torch.cuda.is_current_stream_capturing
@@ -2388,11 +2554,13 @@ def run_varlen(
                 page_table=page_table,
                 page_size=page_size,
             )
-    if logits.dtype is not torch.float32:
-        raise RuntimeError(
-            f"logits must be float32 (got {logits.dtype}); bf16/fp16 paths "
-            "are a follow-up — see the PR roadmap"
-        )
+    # bf16 logits (decode mode): the engines load them at half width and widen
+    # each value exactly to fp32 in registers, so they rank the bf16 values
+    # exactly; fp16 is not supported
+    if logits.dtype is not _F32 and logits.dtype is not _BF16:
+        raise RuntimeError(f"logits must be float32 or bfloat16 (got {logits.dtype})")
+    bf16 = logits.dtype is _BF16
+    bmode = _bf16_mode() if bf16 else 0
     if not (isinstance(kv_lens, _TENSOR) and kv_lens.is_cuda):
         raise RuntimeError("kv_lens must be a CUDA tensor")
     if kv_lens.dtype is not _I32:
@@ -2466,6 +2634,8 @@ def run_varlen(
             )
         if not row_starts.is_contiguous():
             raise RuntimeError("row_starts must be contiguous")
+        if bf16:
+            raise RuntimeError("row_starts (windowed / prefill mode) takes float32 logits")
     elif absolute_indices:
         raise RuntimeError("absolute_indices requires row_starts (windowed / prefill mode)")
     paged = page_table is not None
@@ -2528,11 +2698,11 @@ def run_varlen(
         if not (logits.is_cuda and indices.is_cuda and (hint_free or pre_idx.is_cuda)):
             raise RuntimeError("all tensors must be CUDA")
         if (
-            logits.dtype is not _F32
+            (logits.dtype is not _F32 and logits.dtype is not _BF16)
             or indices.dtype is not _I32
             or (not hint_free and pre_idx.dtype is not _I32)
         ):
-            raise RuntimeError("logits must be float32; pre_idx/indices int32")
+            raise RuntimeError("logits must be float32 or bfloat16; pre_idx/indices int32")
         if len(indices.shape) != 2 or indices.shape[0] != num_rows:
             raise RuntimeError(
                 f"indices must be [num_rows={num_rows}, >=k], got {tuple(indices.shape)}"
@@ -2569,16 +2739,18 @@ def run_varlen(
         lg = logits
         if not logits.is_contiguous():
             need = logits.storage_offset() + num_rows * npad
-            if logits.untyped_storage().size() // 4 < need:
+            if logits.untyped_storage().size() // logits.element_size() < need:
                 raise RuntimeError("logits view storage too small to widen to its row stride")
             lg = logits.as_strided((num_rows, npad), (npad, 1), logits.storage_offset())
         if npad & 3:
             raise RuntimeError(f"npad (logits row stride) must be a multiple of 4, got {npad}")
-        if lg.data_ptr() & 15:
-            raise RuntimeError("logits base must be 16-byte aligned")
+        # the row loads are 16-byte float4 (fp32) or 8-byte (four bf16) vectors
+        if lg.data_ptr() & (7 if bf16 else 15):
+            raise RuntimeError(f"logits base must be {8 if bf16 else 16}-byte aligned")
+        bmode = _v8_layout(bmode, lg.data_ptr(), npad)
         if values is not None:
-            if not values.is_cuda or values.dtype is not _F32:
-                raise RuntimeError("values must be CUDA float32")
+            if not values.is_cuda or values.dtype is not logits.dtype:
+                raise RuntimeError(f"values must be CUDA {logits.dtype} (the logits dtype)")
             if (
                 len(values.shape) != 2
                 or values.shape[0] != num_rows
@@ -2647,7 +2819,10 @@ def run_varlen(
                 vals.copy_(lg.gather(1, idx64.clamp_min(0).clamp_max(npad - 1)))
                 vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
             return
-        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count())
+        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count(),
+               torch.cuda.current_device())
+        if bf16:
+            key = key + ("bf16", bmode)  # as _varlen_launcher keys it
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
             if _is_capturing():
@@ -2655,7 +2830,7 @@ def run_varlen(
                     "varlen launcher not compiled for this shape — warm up "
                     "before CUDA graph capture"
                 )
-            lc = _varlen_launcher(num_rows, npad, k, n_env, nn, cr, hint_free, page_shift)
+            lc = _varlen_launcher(num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, bmode)
         idx = indices
         if idx.shape[1] != k:
             idx = idx.reshape(-1)[: num_rows * k].view(num_rows, k)
@@ -2686,7 +2861,8 @@ def run_varlen(
         if vals is not None:
             idx64 = idx.to(torch.int64)
             vals.copy_(lg.gather(1, idx64.clamp_min(0)))
-            vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
+            # padding: the most negative finite value of the logits dtype
+            vals.masked_fill_(idx < 0, torch.finfo(logits.dtype).min)
         return
     if engine != "reference":
         raise RuntimeError(f"engine must be 'auto' or 'reference', got {engine!r}")
@@ -2717,6 +2893,13 @@ def run_varlen(
     vals = values
     if vals is not None and vals.shape[1] != k:
         vals = vals.reshape(-1)[: num_rows * k].view(num_rows, k)
+    vals_out = None
+    if bf16:
+        # the fp32 kernels rank the exact upcast (bf16 widens exactly); values
+        # are written to an fp32 copy and narrowed back at the end (exact)
+        logits = logits.float()
+        if vals is not None:
+            vals_out, vals = vals, torch.empty(vals.shape, dtype=_F32, device=vals.device)
     kl = kv_lens.tolist()  # the ONE documented D2H sync of this engine
     ksl = row_starts.tolist() if windowed else None
     if ws is None:
@@ -2756,6 +2939,9 @@ def run_varlen(
             pt = page_table[req].to(torch.int64)
             phys = (pt[(rr >> page_shift).clamp_min(0)] << page_shift) | (rr & ((1 << page_shift) - 1))
             idx[r] = torch.where(rr >= 0, phys, rr).to(_I32)
+    if vals_out is not None:
+        vals_out.copy_(vals)
+        vals_out.masked_fill_(idx < 0, torch.finfo(_BF16).min)
 
 
 __all__ = [
@@ -2794,6 +2980,7 @@ def warmup_varlen(
     num_rows_list: Sequence[int] = (1,),
     row_stride: int | None = None,
     page_size: int | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> None:
     """TESTING/INIT ONLY — compile the varlen engine's envelope tuples.
 
@@ -2814,7 +3001,14 @@ def warmup_varlen(
     ``page_size`` additionally compiles the PAGED hint-free engines and
     launchers for that page size (``run_varlen(page_table=..., page_size=)``
     is a distinct compiled set per page size).
+
+    ``dtype`` is the logits dtype the serving calls will pass (``torch.float32``
+    or ``torch.bfloat16``): each dtype is a distinct compiled set.
     """
+    if dtype is not _F32 and dtype is not _BF16:
+        raise RuntimeError(f"dtype must be torch.float32 or torch.bfloat16, got {dtype}")
+    bf16 = dtype is _BF16
+    bmode = _bf16_mode() if bf16 else 0
     page_shift = None
     if page_size is not None:
         ps = int(page_size)
@@ -2859,14 +3053,14 @@ def warmup_varlen(
         elif plan_free["kernel"] in ("reg", "regimg"):
             ekey = ("reg", tuple(plan_free["tpl"]), _reg_stage_out(r, sms))
         else:
-            p = route_streaming(
+            tpl, r_const, clus, _ = _main_engine(
                 r,
                 max(min(n_env_c, npad_c), int(top_k) + 1),
                 npad_c,
                 int(top_k),
-                force_main=True,
+                page_shift is not None,
             )
-            ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
+            ekey = ("main", tpl[:6], r_const, tuple(sorted(clus.items())))
         if ekey not in seen_keys:
             seen_keys.add(ekey)
             rows_list.append(r)
@@ -2892,6 +3086,9 @@ def warmup_varlen(
         npad,
         page_shift,
     )
+    bmode = _v8_layout(bmode, 0, npad)  # warm-up buffers are fresh (16-byte) allocations
+    if bf16:
+        key = key + ("bf16", bmode)
     n_env_l = min(max(int(max_seq_len) >> (0 if int(compress_ratio) == 1 else 2), 1), npad)
     with _VARLEN_WARMUP_LOCK:
         bands_done = key in _VARLEN_WARMUP_DONE
@@ -2904,10 +3101,12 @@ def warmup_varlen(
         # count misses the launcher cache.
         for r in req_rows:
             for hf in (False, True):
-                _varlen_launcher(r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf)
+                _varlen_launcher(
+                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf, bf16=bmode
+                )
             if page_shift is not None:
                 _varlen_launcher(
-                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift
+                    r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift, bmode
                 )
         return
     rows_max = rows_list[-1]
@@ -2916,7 +3115,7 @@ def warmup_varlen(
     # hinted and the hint-free engines are compiled: they are distinct
     # compiled objects and a serving stack may use either (``auto`` picks
     # hint-free whenever the caller passes no previous-step indices).
-    logits = torch.zeros((rows_max, npad), dtype=torch.float32, device=dev)
+    logits = torch.zeros((rows_max, npad), dtype=dtype, device=dev)
     kv_lens = torch.full((rows_max // nn,), int(max_seq_len), dtype=torch.int32, device=dev)
     pre_idx = torch.zeros((rows_max // nn, int(top_k)), dtype=torch.int32, device=dev)
     out = torch.empty((rows_max, int(top_k)), dtype=torch.int32, device=dev)
@@ -2959,10 +3158,10 @@ def warmup_varlen(
     # CUDA-graph capture at any requested geometry finds its key immediately.
     for r in req_rows:
         for hf in (False, True):
-            _varlen_launcher(r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf)
+            _varlen_launcher(r, npad, int(top_k), n_env_l, nn, int(compress_ratio), hf, bf16=bmode)
         if page_shift is not None:
             _varlen_launcher(
-                r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift
+                r, npad, int(top_k), n_env_l, nn, int(compress_ratio), True, page_shift, bmode
             )
     with _VARLEN_WARMUP_LOCK:
         _VARLEN_WARMUP_DONE.add(key)
