@@ -181,8 +181,8 @@ struct RadixDeterministicCollectScratch {
 };
 
 inline RadixDeterministicCollectScratch* MaybeGetRadixDeterministicCollectScratchBuffer(
-    RadixRowState* row_states_buffer, uint32_t num_groups, bool single_cta, bool deterministic) {
-  return (single_cta || !deterministic || row_states_buffer == nullptr)
+    RadixRowState* row_states_buffer, uint32_t num_groups, bool single_cta) {
+  return (single_cta || row_states_buffer == nullptr)
              ? nullptr
              : reinterpret_cast<RadixDeterministicCollectScratch*>(row_states_buffer + num_groups);
 }
@@ -741,11 +741,14 @@ __device__ __forceinline__ typename RadixTopKTraits<DType>::OrderedType RadixSel
  * \param k Number of top elements to select
  * \param ordered_pivot The pivot value in ordered representation
  * \param local_gt_count Number of > pivot elements in this CTA (from radix select)
+ * \param local_eq_count Number of == pivot elements in this CTA (from radix select)
  * \param local_histogram Shared memory for counters
  * \param shared_output_counter Pointer to shared output counter (SINGLE_CTA mode)
  * \param state RadixRowState pointer for multi-CTA sync (nullptr if SINGLE_CTA)
+ * \param det_scratch Per-group scratch for multi-CTA gt/eq counts (nullptr if SINGLE_CTA)
  * \param barrier_phase Reference to barrier phase counter (unused in new implementation)
  * \param ctas_per_group Number of CTAs per group
+ * \param cta_in_group CTA index within the current group
  * \param tx Thread index
  * \param output_func Functor called as output_func(original_idx, ordered_val, output_pos) for each
  * element
@@ -753,14 +756,21 @@ __device__ __forceinline__ typename RadixTopKTraits<DType>::OrderedType RadixSel
 template <uint32_t BLOCK_THREADS, bool SINGLE_CTA, typename OrderedType, typename OutputFunc>
 __device__ __forceinline__ void RadixCollectIndices(
     const OrderedType* shared_ordered, uint32_t actual_chunk_size, uint32_t chunk_start, uint32_t k,
-    OrderedType ordered_pivot, uint32_t local_gt_count, uint32_t* local_histogram,
-    uint32_t* shared_output_counter, RadixRowState* state, int& barrier_phase,
-    uint32_t ctas_per_group, uint32_t tx, OutputFunc output_func) {
+    OrderedType ordered_pivot, uint32_t local_gt_count, uint32_t local_eq_count,
+    uint32_t* local_histogram, uint32_t* shared_output_counter, RadixRowState* state,
+    RadixDeterministicCollectScratch* det_scratch, int& barrier_phase, uint32_t ctas_per_group,
+    uint32_t cta_in_group, uint32_t tx, OutputFunc output_func) {
 // Use local_histogram for counters:
 // [0]: local_offset_gt (local offset for > pivot elements within CTA's allocation)
 // [1]: global_base_gt (global base position for > pivot)
+// [2]: my_eq_quota (deterministic == pivot quota for this CTA, truncated-tie path)
+// [3]: eq_output_base (deterministic == pivot output base, truncated-tie path)
+// [4]: has_truncated_ties (row_total_gt + row_total_eq > k)
 #define local_offset_gt local_histogram[0]
 #define global_base_gt local_histogram[1]
+#define my_eq_quota local_histogram[2]
+#define eq_output_base local_histogram[3]
+#define has_truncated_ties local_histogram[4]
 
   // Get global base position for this CTA's > pivot elements (one atomic per CTA)
   if (tx == 0) {
@@ -771,6 +781,10 @@ __device__ __forceinline__ void RadixCollectIndices(
       } else {
         global_base_gt = atomicAdd(&state->output_counter, local_gt_count);
       }
+    }
+    if constexpr (!SINGLE_CTA) {
+      det_scratch->gt_count[cta_in_group] = local_gt_count;
+      det_scratch->eq_count[cta_in_group] = local_eq_count;
     }
   }
   __syncthreads();
@@ -791,14 +805,55 @@ __device__ __forceinline__ void RadixCollectIndices(
   // This is critical: without this barrier, CTAs may write == pivot elements while
   // other CTAs are still writing > pivot elements, causing incorrect positions.
   if constexpr (!SINGLE_CTA) {
+    __syncthreads();
     AdvanceRadixGroupBarrier(state, barrier_phase, ctas_per_group, tx);
+
+    // Compute the row-wide > pivot / == pivot counts and this CTA's deterministic
+    // == pivot quota. The boundary-tie set is fixed only when ties are truncated;
+    // otherwise every == pivot element is emitted and the atomic fast path is safe.
+    if (tx == 0) {
+      uint32_t row_total_gt = 0;
+      uint32_t row_total_eq = 0;
+      uint32_t eq_prefix = 0;
+      for (uint32_t c = 0; c < ctas_per_group; ++c) {
+        const uint32_t c_gt = det_scratch->gt_count[c];
+        const uint32_t c_eq = det_scratch->eq_count[c];
+        if (c < cta_in_group) {
+          eq_prefix += c_eq;
+        }
+        row_total_gt += c_gt;
+        row_total_eq += c_eq;
+      }
+      const uint32_t eq_needed = (k > row_total_gt) ? (k - row_total_gt) : 0;
+      my_eq_quota = 0;
+      if (eq_needed > eq_prefix) {
+        my_eq_quota = min(local_eq_count, eq_needed - eq_prefix);
+      }
+      eq_output_base = row_total_gt + eq_prefix;
+      has_truncated_ties = (row_total_gt + row_total_eq > k) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (has_truncated_ties != 0u) {
+      using ScalarBlockScan =
+          cub::BlockScan<uint32_t, BLOCK_THREADS, cub::BLOCK_SCAN_RAKING_MEMOIZE>;
+      __shared__ typename ScalarBlockScan::TempStorage scan_temp_storage;
+      DeterministicThreadStridedCollect<BLOCK_THREADS>(
+          tx, actual_chunk_size, scan_temp_storage,
+          [&](uint32_t i) { return shared_ordered[i] == ordered_pivot; }, my_eq_quota,
+          [&](uint32_t i, uint32_t local_pos) {
+            output_func(chunk_start + i, ordered_pivot,
+                        static_cast<int>(eq_output_base + local_pos));
+          });
+      return;
+    }
   } else {
     __syncthreads();
   }
 
   // Pass 2: Write elements == pivot
-  // Use global atomic directly since we need cross-CTA coordination to respect
-  // the k limit (some == pivot elements may be truncated).
+  // Single-CTA and multi-CTA rows with no truncated boundary ties keep the
+  // existing atomic path (all returned positions are < k, so the set is stable).
 #pragma unroll 2
   for (uint32_t i = tx; i < actual_chunk_size; i += BLOCK_THREADS) {
     OrderedType ordered_val = shared_ordered[i];
@@ -817,6 +872,9 @@ __device__ __forceinline__ void RadixCollectIndices(
 
 #undef local_offset_gt
 #undef global_base_gt
+#undef my_eq_quota
+#undef eq_output_base
+#undef has_truncated_ties
 }
 
 struct DeterministicCollectCountPair {
@@ -1165,7 +1223,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
     state = &row_states[group_id];
   }
   RadixDeterministicCollectScratch* det_scratch = nullptr;
-  if constexpr (!SINGLE_CTA && DETERMINISTIC) {
+  if constexpr (!SINGLE_CTA) {
     det_scratch = &det_scratches[group_id];
   }
   uint32_t num_groups = gridDim.x / ctas_per_group;
@@ -1290,10 +1348,11 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
     uint32_t cta_local_gt_count = 0;
     uint32_t cta_local_eq_count = 0;
     OrderedType ordered_pivot =
-        RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, DETERMINISTIC, DType>(
-            row_input, shared_ordered, local_histogram, suffix_sum, shared_scalars, state,
-            chunk_start, actual_chunk_size, k, barrier_phase, ctas_per_group, cta_in_group, tx,
-            iter, cta_local_gt_count, cta_local_eq_count);
+        RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, (DETERMINISTIC || !SINGLE_CTA),
+                              DType>(row_input, shared_ordered, local_histogram, suffix_sum,
+                                     shared_scalars, state, chunk_start, actual_chunk_size, k,
+                                     barrier_phase, ctas_per_group, cta_in_group, tx, iter,
+                                     cta_local_gt_count, cta_local_eq_count);
 
     auto collect_indices = [&](auto&& output_func) {
       if constexpr (DETERMINISTIC) {
@@ -1304,8 +1363,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
       } else {
         RadixCollectIndices<BLOCK_THREADS, SINGLE_CTA, OrderedType>(
             shared_ordered, actual_chunk_size, chunk_start, k, ordered_pivot, cta_local_gt_count,
-            local_histogram, &shared_output_counter, state, barrier_phase, ctas_per_group, tx,
-            output_func);
+            cta_local_eq_count, local_histogram, &shared_output_counter, state, det_scratch,
+            barrier_phase, ctas_per_group, cta_in_group, tx, output_func);
       }
     };
 
@@ -1385,8 +1444,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
   // The leading CTA must not do this: it could zero the arrival counter while a peer CTA is
   // still spinning in its final wait_ge, wedging the stream forever (issue #3610).
   if constexpr (!SINGLE_CTA) {
-    RadixGroupResetStateLastCTA<BLOCK_THREADS>(state, DETERMINISTIC ? det_scratch : nullptr,
-                                               barrier_phase, ctas_per_group, tx);
+    RadixGroupResetStateLastCTA<BLOCK_THREADS>(state, det_scratch, barrier_phase, ctas_per_group,
+                                               tx);
   }
 
 #undef shared_output_counter
@@ -2039,7 +2098,7 @@ cudaError_t RadixTopKPageTableTransformMultiCTA(
   FLASHINFER_CUDA_CALL(GetRadixTopKLaunchConfig<OrderedType>(
       max_len, vec_size, max_smem_per_block, fixed_smem_aligned, select_kernel, ctas_per_group,
       chunk_size, smem_size, kernel));
-  if (deterministic && ctas_per_group > RADIX_TOPK_MAX_DETERMINISTIC_CTAS_PER_GROUP) {
+  if (ctas_per_group > RADIX_TOPK_MAX_DETERMINISTIC_CTAS_PER_GROUP) {
     return cudaErrorInvalidConfiguration;
   }
   const bool single_cta = (ctas_per_group == 1);
@@ -2048,8 +2107,7 @@ cudaError_t RadixTopKPageTableTransformMultiCTA(
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
   RadixDeterministicCollectScratch* det_scratch_buffer =
-      MaybeGetRadixDeterministicCollectScratchBuffer(row_states_buffer, num_groups, single_cta,
-                                                     deterministic);
+      MaybeGetRadixDeterministicCollectScratchBuffer(row_states_buffer, num_groups, single_cta);
 
   // Unified kernel parameters
   DType* output_values = nullptr;  // Not used in PageTableTransform mode
@@ -2152,7 +2210,7 @@ cudaError_t RadixTopKRaggedTransformMultiCTA(DType* input, IdType* output_indice
   FLASHINFER_CUDA_CALL(GetRadixTopKLaunchConfig<OrderedType>(
       max_len, vec_size, max_smem_per_block, fixed_smem_aligned, select_kernel, ctas_per_group,
       chunk_size, smem_size, kernel));
-  if (deterministic && ctas_per_group > RADIX_TOPK_MAX_DETERMINISTIC_CTAS_PER_GROUP) {
+  if (ctas_per_group > RADIX_TOPK_MAX_DETERMINISTIC_CTAS_PER_GROUP) {
     return cudaErrorInvalidConfiguration;
   }
   const bool single_cta = (ctas_per_group == 1);
@@ -2161,8 +2219,7 @@ cudaError_t RadixTopKRaggedTransformMultiCTA(DType* input, IdType* output_indice
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
   RadixDeterministicCollectScratch* det_scratch_buffer =
-      MaybeGetRadixDeterministicCollectScratchBuffer(row_states_buffer, num_groups, single_cta,
-                                                     deterministic);
+      MaybeGetRadixDeterministicCollectScratchBuffer(row_states_buffer, num_groups, single_cta);
 
   // Unified kernel parameters
   DType* output_values = nullptr;        // Not used in RaggedTransform mode
@@ -2253,7 +2310,7 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
   FLASHINFER_CUDA_CALL(GetRadixTopKLaunchConfig<OrderedType>(
       vocab_size, vec_size, max_smem_per_block, fixed_smem_aligned, select_kernel, ctas_per_group,
       chunk_size, smem_size, kernel));
-  if (deterministic && ctas_per_group > RADIX_TOPK_MAX_DETERMINISTIC_CTAS_PER_GROUP) {
+  if (ctas_per_group > RADIX_TOPK_MAX_DETERMINISTIC_CTAS_PER_GROUP) {
     return cudaErrorInvalidConfiguration;
   }
   const bool single_cta = (ctas_per_group == 1);
@@ -2263,8 +2320,7 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
   RadixDeterministicCollectScratch* det_scratch_buffer =
-      MaybeGetRadixDeterministicCollectScratchBuffer(row_states_buffer, num_groups, single_cta,
-                                                     deterministic);
+      MaybeGetRadixDeterministicCollectScratchBuffer(row_states_buffer, num_groups, single_cta);
 
   // Unified kernel parameters
   IdType* lengths = nullptr;             // Not used in Basic mode
