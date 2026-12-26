@@ -1528,3 +1528,115 @@ def test_mm_mxfp8_sm_budget_drops_oversized_split_k():
             major, minor, True, torch.bfloat16, inputs
         )
         assert len(runners) == 1
+
+
+def test_mm_mxfp8_cudnn_refuses_strided_out_without_override_shape(monkeypatch):
+    """The cuDNN requirement refuses a strided out when the override-shape path
+    is unavailable, instead of writing it packed past the view (#10789)."""
+    _skip_if_unsupported("cudnn")
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
+    # E8M0 127 is 1.0; the length is the 128x4 swizzled length for 128 rows, k=128.
+    sf = torch.full((512,), 127, dtype=torch.uint8, device="cuda")
+    buf = torch.zeros(128, 192, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="requires a contiguous out"):
+        gemm_base._cudnn_mm_mxfp8_requirement(
+            a, b, sf, sf, out=buf[:, :128], use_8x4_sf_layout=False, backend="cudnn"
+        )
+
+
+def test_mm_mxfp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
+    """backend="auto" drops cuDNN for a strided out instead of raising (#10789)."""
+    _skip_if_unsupported("cudnn")
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
+    sf = torch.full((512,), 127, dtype=torch.uint8, device="cuda")
+    buf = torch.zeros(128, 192, dtype=torch.bfloat16, device="cuda")
+    assert not gemm_base._cudnn_mm_mxfp8_requirement(
+        a, b, sf, sf, out=buf[:, :128], use_8x4_sf_layout=False, backend="auto"
+    )
+
+
+def test_mm_mxfp8_cudnn_requires_contiguous_out_in_fallback_without_override_shape(
+    monkeypatch,
+):
+    """Without the override-shape path, the tactic-failure fallback's per-shape
+    graph still refuses a strided out instead of writing it packed (#10789)."""
+    _skip_if_unsupported("cudnn")
+    pytest.importorskip("cudnn")
+    factory = gemm_base._cudnn_mm_mxfp8_runner
+    factory.cache_clear()
+    try:
+        runner = factory()
+        monkeypatch.setattr(runner, "_use_override_shape", False)
+        a = torch.zeros(128, 128).to(torch.float8_e4m3fn)
+        b = torch.zeros(128, 128).to(torch.float8_e4m3fn).t()
+        sf = torch.full((512,), 127, dtype=torch.uint8)
+        buf = torch.zeros(128, 192, dtype=torch.bfloat16)
+        workspace = torch.zeros(1024, dtype=torch.uint8)
+        inputs = [a, b, sf, sf, torch.bfloat16, buf[:, :128], workspace]
+        with (
+            pytest.warns(UserWarning, match="falling back to default tactic=-1"),
+            pytest.raises(ValueError, match="requires a contiguous out"),
+        ):
+            runner.forward(inputs, tactic=0)
+    finally:
+        factory.cache_clear()
+
+
+def test_mm_mxfp8_cudnn_fallback_retries_override_graph_for_strided_out(monkeypatch):
+    """With the override-shape path, the tactic-failure fallback retries the
+    override graph with tactic=-1, which writes a strided out in place (#10789)."""
+    _skip_if_unsupported("cudnn")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no cuDNN MXFP8 kernel")
+    pytest.importorskip("cudnn")
+    if not gemm_base._is_cudnn_override_shape_available():
+        pytest.skip("The cuDNN override-shape path requires cuDNN >= 9.23.1.")
+    factory = gemm_base._cudnn_mm_mxfp8_runner
+    factory.cache_clear()
+    try:
+        runner = factory()
+        get_override_graph = runner._get_override_graph
+
+        def fail_tuned_tactic(a, b, out, tactic=-1, shared=False):
+            if tactic != -1:
+                raise RuntimeError("simulated tactic failure")
+            return get_override_graph(a, b, out, tactic=tactic, shared=shared)
+
+        monkeypatch.setattr(runner, "_get_override_graph", fail_tuned_tactic)
+        a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
+        b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
+        sf = torch.full((512,), 127, dtype=torch.uint8, device="cuda")
+        # Zero inputs give a zero product: a packed write would leave view rows
+        # at the sentinel and zero cells past the view.
+        buf = torch.full((128, 192), -123.0, dtype=torch.bfloat16, device="cuda")
+        workspace = torch.empty(
+            gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda"
+        )
+        inputs = [a, b, sf, sf, torch.bfloat16, buf[:, :128], workspace]
+        with pytest.warns(
+            UserWarning,
+            match=r"falling back to default tactic=-1.*simulated tactic failure",
+        ):
+            runner.forward(inputs, tactic=0)
+        assert torch.all(buf[:, :128] == 0)
+        assert torch.all(buf[:, 128:] == -123.0)
+    finally:
+        factory.cache_clear()
+
+
+def test_mm_mxfp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatch):
+    """A contiguous out stays eligible on the strideless cuDNN path (#10789)."""
+    _skip_if_unsupported("cudnn")
+    pytest.importorskip("cudnn")
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
+    sf = torch.full((512,), 127, dtype=torch.uint8, device="cuda")
+    out = torch.empty(128, 128, dtype=torch.bfloat16, device="cuda")
+    assert gemm_base._cudnn_mm_mxfp8_requirement(
+        a, b, sf, sf, out=out, use_8x4_sf_layout=False, backend="cudnn"
+    )
