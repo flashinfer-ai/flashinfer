@@ -8,22 +8,21 @@ import functools
 import logging
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 
 from ...batch_invariant.support import (
     _check_device_arch as check_device,
     byte_range,
-    check_device as check_cute_device,
     compute_capability,
     register_self_served,
     unsupported,
 )
 from ...utils import device_support_pdl
 from .generator import Knobs
-from .heuristic import family_of, on_rank_cache_clear
-from .schedule import chunks_for, default_config, fp4_class_for, mx_class_for
+from .heuristic import family_of
+from .schedule import chunks_for, fp4_class_for, mx_class_for
 from .spec import (
     BLOCK_K,
     FP8_BLOCKSCALE_FMTS,
@@ -51,7 +50,10 @@ register_self_served(
 )  # both flag values run the class: its errors advise no fallback
 #: The compute capabilities the classes are stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 MM_BF16_ARCHS = ((10, 0), (10, 3), (10, 7))
-BMM_FP8_ARCHS = MM_BF16_ARCHS
+#: cuDNN also runs per-tensor fp8 on SM90 (H100), with a K-major weight only: wgmma reads 8-bit operands K-major. The SM90
+#: bits are not specified to equal those of SM100 / SM103 / SM107 (each architecture is its own class).
+BMM_FP8_SM90 = (9, 0)
+BMM_FP8_ARCHS = (BMM_FP8_SM90, *MM_BF16_ARCHS)
 MM_MXFP8_ARCHS = MM_BF16_ARCHS
 MM_FP4_ARCHS = MM_BF16_ARCHS
 MM_MXW48_ARCHS = MM_BF16_ARCHS
@@ -77,9 +79,24 @@ MM_MXW48_OUT_DTYPES = MM_MXFP8_OUT_DTYPES
 CLASS_FP8BS = "gemm.e4m3.kblock128"
 GEMM_FP8BS_ARCHS = MM_BF16_ARCHS
 GEMM_FP8BS_API_OUT_DTYPES = MM_MXFP8_API_OUT_DTYPES
-#: The block-scale class also takes an fp32 output, which exposes the fold to the tests.
-GEMM_FP8BS_OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_FP8BS_OUT_FMT = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+GEMM_FP8BS_OUT_DTYPES = GEMM_FP8BS_API_OUT_DTYPES
+#: The fp32-weight class of :func:`flashinfer.mm_tf32` (an lm_head or router weight): the tensor cores read both operands
+#: as TF32, so a bf16 activation and its fp32 copy give the same bits.
+CLASS_TF32 = "gemm.tf32"
+MM_TF32_ARCHS = MM_BF16_ARCHS
+MM_TF32_IN_DTYPES = (torch.float32, torch.bfloat16)
+MM_TF32_OUT_DTYPES = (torch.float32, torch.bfloat16)
+
+
+def _require_cudnn(cls: str) -> None:
+    """The first check of the entries whose class needs ``nvidia-cudnn-frontend >= 1.36``
+    (:data:`~flashinfer.batch_invariant.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES`: ``mm_tf32``, ``mm_fp8`` /
+    ``bmm_fp8``, ``gemm_fp8_nt_groupwise``): the installed cuDNN Frontend has the BATCH_INVARIANT numerical note and that
+    release, or the call raises :class:`BatchInvariantUnsupportedError`, a call with no rows included. The other entries
+    reach the note check in their cuDNN graph runner (``cudnn_gemm``)."""
+    from ..gemm_base import _require_cudnn_batch_invariant
+
+    _require_cudnn_batch_invariant(cls)
 
 
 def _layout_of_b(b: torch.Tensor, K: int, N: int, cls: str = CLASS) -> str:
@@ -451,6 +468,77 @@ def mm_bf16_batch_invariant(
     return bf16_gemm(a, b, out, bias, config, chunks, workspace)
 
 
+def prepare_tf32_operands(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+) -> Tuple[torch.Tensor, torch.Tensor, int, int, int]:
+    """The fp32-weight class's typed checks: device and architecture, an fp32 or bf16 A and an fp32 B, 2-D shapes with
+    matching K, K and N multiples of 8, A's row placement, B the transpose of a contiguous row-major (N, K) weight (the
+    class reads the weight K-major only), the output's dtype (fp32 or bf16) / shape / layout (allocated when absent).
+    Returns ``(a, out, M, N, K)``."""
+    cls = CLASS_TF32
+    check_device(a.device, cls, MM_TF32_ARCHS)
+    if a.dtype not in MM_TF32_IN_DTYPES or b.dtype != torch.float32:
+        raise unsupported(
+            cls, f"dtypes ({a.dtype}, {b.dtype})", "an fp32 or bf16 A and an fp32 B"
+        )
+    if a.dim() != 2 or b.dim() != 2:
+        raise unsupported(
+            cls, f"{a.dim()}-D A and {b.dim()}-D B", "2-D operands (M, K) and (K, N)"
+        )
+    M, K = a.shape
+    K2, N = b.shape
+    if K != K2:
+        raise unsupported(cls, f"A (M, {K}) with B ({K2}, N)", "matching K")
+    if b.device != a.device:
+        raise unsupported(cls, "operands on different devices", "A and B on one device")
+    if K == 0 or N == 0:
+        raise unsupported(
+            cls, f"K = {K}, N = {N}", "K > 0 and N > 0 (only M may be empty)"
+        )
+    if K % _ALIGN or N % _ALIGN:
+        raise unsupported(cls, f"K = {K}, N = {N}", f"K and N multiples of {_ALIGN}")
+    if b.stride() != (1, K):
+        raise unsupported(
+            cls,
+            f"B with strides {tuple(b.stride())}",
+            "B (K, N) as the transpose of a contiguous row-major (N, K) weight",
+        )
+    _check_base(b, "B", cls)
+    a = _aligned_rows(a, M, K, _ALIGN)
+    if out_dtype not in MM_TF32_OUT_DTYPES:
+        raise unsupported(cls, f"out_dtype={out_dtype}", "fp32 or bf16 output")
+    out = _prepare_out(out, M, N, out_dtype, a.device, cls)
+    return a, out, M, N, K
+
+
+def mm_tf32_batch_invariant(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    out_dtype: torch.dtype = torch.float32,
+    workspace: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The fp32-weight class ``gemm.tf32`` of :func:`flashinfer.mm_tf32` (an lm_head or router weight) on cuDNN's
+    batch-invariant plan: ``out = a @ b`` with both operands read as TF32 (each fp32 value rounded to nearest even) and
+    an fp32 accumulation whose order the weight shape fixes. ``a`` (M, K) fp32 or bf16 row-major (a bf16 activation gives
+    the bits of its fp32 copy); ``b`` (K, N) fp32, the transpose of a contiguous row-major (N, K) weight; ``out`` (M, N)
+    fp32 or bf16 (the fp32 result rounded to nearest even), allocated as ``out_dtype`` when absent. ``workspace`` is the
+    plan's fp32 scratch (allocated per call when absent)."""
+    _require_cudnn(CLASS_TF32)
+    out_fresh = out is None
+    caller_a = a
+    a, out, M, N, K = prepare_tf32_operands(a, b, out, out_dtype)
+    if M == 0:
+        return out  # no rows: nothing to launch
+    from .cudnn_gemm import tf32_gemm
+
+    return tf32_gemm(a, b, out, out_fresh, caller_a, workspace)
+
+
 def _fp8_fmt(a: torch.Tensor, b: torch.Tensor) -> str:
     in_fmt = FP8_FMT_OF_DTYPE.get(a.dtype)
     if in_fmt is None or b.dtype != a.dtype:
@@ -460,6 +548,16 @@ def _fp8_fmt(a: torch.Tensor, b: torch.Tensor) -> str:
             "A and B both float8_e4m3fn or both float8_e5m2",
         )
     return in_fmt
+
+
+def _check_sm90_weight(cc: Tuple[int, int], b_major: str, cls: str, shape: str) -> None:
+    """SM90's fp8 class reads the weight K-major (wgmma takes 8-bit operands K-major only)."""
+    if cc == BMM_FP8_SM90 and b_major != "k":
+        raise unsupported(
+            cls,
+            f"a row-major {shape} weight on SM90",
+            "the transpose of a row-major (N, K) weight on SM90 (wgmma reads 8-bit operands K-major)",
+        )
 
 
 def prepare_fp8_operands(
@@ -475,9 +573,9 @@ def prepare_fp8_operands(
     """The fp8 classes' typed checks for one product: device and architecture, one fp8 dtype for A and B (e4m3 or e5m2:
     the class), 2-D shapes with matching K, 16-byte TMA alignment (K a multiple of 16; N of 8, or of 16 for a row-major
     (K, N) weight), A's row placement, B's layout (``"k"``: the transpose of a row-major (N, K) weight; ``"n"``: (K, N)
-    row-major), the two per-tensor scales, the output's dtype / shape / layout (allocated when absent). Returns
-    ``(a, a_scale, b_scale, out, in_fmt, b_major, M, N, K)``."""
-    check_device(a.device, CLASS_FP8, BMM_FP8_ARCHS)
+    row-major; SM90 takes ``"k"`` only), the two per-tensor scales, the output's dtype / shape / layout (allocated when
+    absent). Returns ``(a, a_scale, b_scale, out, in_fmt, b_major, M, N, K)``."""
+    cc = check_device(a.device, CLASS_FP8, BMM_FP8_ARCHS)
     in_fmt = _fp8_fmt(a, b)
     cls = f"gemm.{in_fmt}"
     if a.dim() != 2 or b.dim() != 2:
@@ -502,6 +600,7 @@ def prepare_fp8_operands(
         )
     a = _aligned_rows(a, M, K, _ALIGN_FP8)
     b_major = _layout_of_b(b, K, N, cls)
+    _check_sm90_weight(cc, b_major, cls, "(K, N)")
     _check_base(b, "B", cls)
     if b_major == "n" and N % _ALIGN_FP8:
         raise unsupported(
@@ -530,6 +629,7 @@ def mm_fp8_batch_invariant(
     workspace: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run one per-tensor FP8 product with FP32 scales."""
+    _require_cudnn(CLASS_FP8)
     out_fresh = out is None
     caller_a = a
     a, a_scale, b_scale, out, in_fmt, _, M, N, K = prepare_fp8_operands(
@@ -582,9 +682,9 @@ def prepare_bmm_fp8_operands(
     """The batched fp8 classes' typed checks, shared by the direct and public entries: device and architecture,
     one fp8 dtype for A and B, 3-D shapes (b, M, K) and (b, K, N), 16-byte TMA alignment (K a multiple of 16, N of 8, or of
     16 for a row-major B; the batch strides too), A's row placement, B's per-element layout, the two per-tensor scales,
-    the output (b, M, N) in bf16 or fp16 (allocated when absent). Returns
+    the output (b, M, N) in bf16 or fp16 (allocated when absent); SM90 takes the column-major B only. Returns
     ``(A, A_scale, B_scale, out, in_fmt, b_major, b, M, N, K)``."""
-    check_device(A.device, CLASS_FP8, BMM_FP8_ARCHS)
+    cc = check_device(A.device, CLASS_FP8, BMM_FP8_ARCHS)
     in_fmt = _fp8_fmt(A, B)
     cls = f"gemm.{in_fmt}"
     if A.dim() != 3 or B.dim() != 3:
@@ -621,6 +721,7 @@ def prepare_bmm_fp8_operands(
             memory_format=torch.contiguous_format
         )  # a placement: the kernel reads 16-byte-aligned rows and batch slices from a 16-byte-aligned base
     b_major = _layout_of_B_batched(B, K, N, cls) if b else "k"
+    _check_sm90_weight(cc, b_major, cls, "(b, K, N)")
     _check_base(B, "B", cls)
     if b_major == "n" and N % _ALIGN_FP8:
         raise unsupported(
@@ -676,6 +777,7 @@ def bmm_fp8_batch_invariant(
     workspace: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run a batch of per-tensor FP8 products with shared FP32 scales."""
+    _require_cudnn(CLASS_FP8)
     out_fresh = out is None
     caller_a = A
     A, A_scale, B_scale, out, in_fmt, _, b, M, N, K = prepare_bmm_fp8_operands(
@@ -1248,78 +1350,6 @@ def mm_mxfp8_mxfp4_batch_invariant(
     )
 
 
-class LaunchHandle(NamedTuple):
-    """What a launch needs besides its tensors: the compiled kernel (shared by the records of one tile / cluster bucket) and
-    the record's placements, the kernel's trailing Int32 arguments (persistent grid in clusters, swizzle size, raster-along-m
-    flag; ``blocks/compile.launch_args``). The kernel takes them after the tensors, so they cannot be bound into it; they are
-    kept next to it instead of being formed on every call."""
-
-    kernel: Any
-    placements: Tuple[int, int, int]
-
-
-# the launch handles by (device index, record, the launch's other compile parameters)
-_KERNELS: Dict[tuple, LaunchHandle] = {}
-
-
-def clear_kernel_cache() -> None:
-    """Forget every cached launch handle: the one supported way to drop them (tests; a device re-registration, which also
-    forgets the rankings)."""
-    _KERNELS.clear()
-
-
-on_rank_cache_clear(clear_kernel_cache)
-
-
-def _handle(
-    device: torch.device, config: Knobs, key: tuple, build: Callable[[str], Any]
-) -> LaunchHandle:
-    """The launch handle of ``config`` on ``device`` for ``key`` (what else selects the compile): the kernel from
-    ``build(family)`` with the record's placements; kept per (device index, record, key) once the grid is final (a device
-    whose occupancy query is still being retried is asked again on the next call, as `persistent_clusters` does)."""
-    from .blocks.compile_fp8bs import launch_args
-
-    index = _device_key(device)
-    k = (index, config, *key)
-    handle = _KERNELS.get(k)
-    if handle is None:
-        _sm, fam = part_of(device)
-        handle = LaunchHandle(
-            build(fam), launch_args(config, persistent_clusters(device, config))
-        )
-        if (
-            config.grid_clusters
-            or (index, config.cluster_m * config.cluster_n) in _CO_RESIDENT
-        ):
-            _KERNELS[k] = handle
-    return handle
-
-
-@functools.lru_cache(maxsize=8192)
-def _accepts(
-    config: Knobs, M: int, N: int, K: int, b_major: str, C: int, in_fmt: str
-) -> bool:
-    """The body's acceptance of a record at a shape (`blocks.operands.can_implement`), memoised: a pure function of its
-    arguments."""
-    from .blocks.operands import can_implement
-
-    return can_implement(config, M, N, K, b_major, C, in_fmt)
-
-
-#: The K-native scale staging: at most half the CTA tile's rows live (an empirical crossover).
-NATIVE_K_MAX_ROWS = 64
-
-
-def native_k_staging(M: int) -> bool:
-    """Whether the block-scale class stages ``K``-layout scales natively -- four blocks per ring stage, a row's four
-    consecutive scales one 16-byte ``cp.async`` from the caller's tensor as it is -- or through the MN-major copy and the
-    per-block ring. The gather costs one 32-byte sector per live row of the CTA tile and stage (the rows clamped to the
-    last one collapse onto its sector), the MN-major rows one sector per eight rows: with at most half the tile's rows
-    live the gather hides under the stage's operand TMA and the staging saves the copy's launch; with every row live it
-    stands on the chain's critical path. A placement: the bits never depend on it (``blocks/blockscale_fp8.py``)."""
-    return M <= NATIVE_K_MAX_ROWS
-
-
 def _blockscale_scale_view(
     s: torch.Tensor,
     name: str,
@@ -1329,9 +1359,8 @@ def _blockscale_scale_view(
     device: torch.device,
 ) -> torch.Tensor:
     """The (rows, KB) view of a block-scale tensor: ``major == "K"`` takes it as ``(rows, KB)``, ``"MN"`` as ``(KB, rows)``
-    (:func:`flashinfer.gemm.gemm_fp8_nt_groupwise`'s ``scale_major_mode``); fp32 on the operands' device, any strides (the
-    kernel's producer warp stages a block's scales in smem from the tensor's own layout; the ``K`` layout's staging is
-    the callers' choice, :func:`gemm_fp8_nt_groupwise_batch_invariant`)."""
+    (:func:`flashinfer.gemm.gemm_fp8_nt_groupwise`'s ``scale_major_mode``); fp32 on the operands' device, any strides
+    (cuDNN's plan reads the scales through the view's own strides: neither layout is copied)."""
     if not isinstance(s, torch.Tensor) or s.dtype != torch.float32:
         raise unsupported(
             CLASS_FP8BS,
@@ -1369,10 +1398,10 @@ def prepare_fp8_blockscale_operands(
     """The block-scale class's typed checks: device and architecture, e4m3 A and B, 2-D shapes with matching K, K a whole
     number of 128-element scale blocks, N a multiple of 8, A's row placement, B a row-major (N, K) weight (the NT
     operator: K contiguous, 16-byte rows), the scale tensors of the layout's shapes (handed over with their own strides),
-    the output's dtype / shape / layout (allocated when absent). Returns
+    the output's dtype (bf16 or fp16) / shape / layout (allocated when absent). Returns
     ``(a, b, sfa, sfb, out, M, N, K)`` with ``sfa`` (M, K / 128) and ``sfb`` (ceil(N / 128), K / 128) views."""
     cls = CLASS_FP8BS
-    check_cute_device(a.device, cls, GEMM_FP8BS_ARCHS)
+    check_device(a.device, cls, GEMM_FP8BS_ARCHS)
     if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
         raise unsupported(
             cls, f"dtypes ({a.dtype}, {b.dtype})", "A and B both float8_e4m3fn"
@@ -1441,90 +1470,38 @@ def gemm_fp8_nt_groupwise_batch_invariant(
     *,
     out_dtype: torch.dtype = torch.bfloat16,
     config: Optional[Knobs] = None,
-    native_k: Optional[bool] = None,
+    workspace: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """The block-scale class ``gemm.e4m3.kblock128`` of :func:`flashinfer.gemm_fp8_nt_groupwise` (``scale_granularity_mnk =
-    (1, 128, 128)``): per element ``out = cvt(fold_kb fma.rn(mul.rn(s_a[m, kb], s_b[n // 128, kb]), P_kb, acc))`` with
-    ``P_kb`` the 32-wide fp8 fold of K block ``kb`` from +0 and the block fold from +0 in block order. ``a`` (M, K) and
-    ``b`` (N, K) e4m3 row-major; ``a_scale`` (M, K / 128) and ``b_scale`` (ceil(N / 128), K / 128) fp32 in the ``K``
-    layout, or their transposes in the ``MN`` layout; ``out_dtype`` bf16 / fp16 (fp32 exposes the fold for tests);
-    ``config`` forces a record of the class's space (the dispatcher's pick by default: every record computes the same
-    bits), ``native_k`` the ``K`` layout's scale staging (:func:`native_k_staging` by default; a placement). One launch,
-    no split, no workspace."""
+    """The block-scale class ``gemm.e4m3.kblock128`` of :func:`flashinfer.gemm.gemm_fp8_nt_groupwise`
+    (``scale_granularity_mnk = (1, 128, 128)``) on cuDNN's batch-invariant plan: per output element the FP32 product of
+    each 128-element K block is multiplied by ``a_scale[m, kb] * b_scale[n // 128, kb]`` and added to the FP32 sum in
+    block order, then converted once. ``a`` (M, K) and ``b`` (N, K) e4m3 row-major; ``a_scale`` (M, K / 128) and
+    ``b_scale`` (ceil(N / 128), K / 128) fp32 in the ``K`` layout, or their transposes in the ``MN`` layout (the two
+    layouts give the same bits); ``out_dtype`` bf16 or fp16. ``config`` is refused (cuDNN selects the plan);
+    ``workspace`` is the plan's fp32 scratch (allocated per call when absent)."""
+    _require_cudnn(CLASS_FP8BS)
+    out_fresh = out is None
+    caller_a = a
     a, b, sfa, sfb, out, M, N, K = prepare_fp8_blockscale_operands(
         a, b, a_scale, b_scale, scale_major_mode, out, out_dtype
     )
     if M == 0:
         return out  # no rows: nothing to launch
-    if config is None:
-        config = default_config(
-            M, N, K, 1, "k", *part_of(a.device), FP8_BLOCKSCALE_FMTS[0]
-        )
-    # the K layout's staging (a placement: the fold never changes): the K-native ring at a few rows, the tensors read as they
-    # are from 16-byte-aligned bases (the four-block copies); the MN-major copy and the per-block ring otherwise
-    if native_k is None:
-        native_k = native_k_staging(M)
-    native_k = (
-        scale_major_mode == "K"
-        and native_k
-        and sfa.data_ptr() % 16 == 0
-        and sfb.data_ptr() % 16 == 0
-    )
-    if scale_major_mode == "K" and not native_k:
-        sfa = sfa.t().contiguous().t()
-    return _launch_fp8bs(
+    if config is not None:
+        _check_plan_options(CLASS_FP8BS, config, None, N, K, FP8_BLOCKSCALE_FMTS[0])
+    from flashinfer.gemm.batch_invariant.cudnn_gemm import quantized_gemm
+
+    # cuDNN describes B as (K, N) K-contiguous and B's scales as (K / 128, ceil(N / 128)).
+    return quantized_gemm(
+        CLASS_FP8BS,
         a,
-        b,
+        b.t(),
         sfa,
-        sfb,
+        sfb.t(),
         out,
-        M,
-        N,
-        K,
-        config,
-        native_k,
-        _FP8BS_OUT_FMT[out_dtype],
+        out_fresh,
+        caller_a=caller_a,
+        block_size=BLOCK_K,
+        workspace=workspace,
+        groupwise=True,
     )
-
-
-def _launch_fp8bs(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    sfa: torch.Tensor,
-    sfb: torch.Tensor,
-    out: torch.Tensor,
-    M: int,
-    N: int,
-    K: int,
-    config: Knobs,
-    native_k: bool,
-    out_fmt: str,
-) -> torch.Tensor:
-    """The block-scale class's launch on prepared operands: ``sfa`` (M, K / 128) and ``sfb`` (ceil(N / 128), K / 128) views
-    in the layout the staging reads (``native_k``: the caller's K-layout tensors as they are; else M-major views of the
-    MN-layout copies)."""
-    from .blocks.compile_fp8bs import get_compiled_fp8bs
-
-    cls = CLASS_FP8BS
-    if not _accepts(config, M, N, K, "k", 1, FP8_BLOCKSCALE_FMTS[0]):
-        raise unsupported(
-            cls,
-            f"the configuration {config.describe()} at (M, N, K) = ({M}, {N}, {K})",
-            "a configuration of the enumerated space for the shape (the dispatcher's, or the tuner's candidates)",
-        )
-    # the kernel sees (m, k, l) / (n, k, l) / (m, n, l) operands with l = 1 and the scale views with their own strides
-    a3 = a.as_strided((M, K, 1), (a.stride(0), 1, K))
-    b3 = b.as_strided((N, K, 1), (b.stride(0), 1, K))
-    c3 = out.as_strided((M, N, 1), (out.stride(0), 1, N))
-    # the compile's architecture query and the launch follow A's device, not the current one
-    with torch.cuda.device(a.device):
-        h = _handle(
-            a.device,
-            config,
-            ("fp8bs", out_fmt, native_k),
-            lambda fam: get_compiled_fp8bs(
-                config, out_fmt, family=fam, native_k=native_k
-            ),
-        )
-        h.kernel(a3, b3, sfa, sfb, c3, *h.placements)
-    return out

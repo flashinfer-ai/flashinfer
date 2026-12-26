@@ -40,7 +40,7 @@ def test_bmm_mxfp8(b, m, n, k, is_sf_swizzled_layout, backend, auto_tuning):
     input_dtype = torch.bfloat16
     res_dtype = torch.bfloat16
     compute_capability = get_compute_capability(torch.device("cuda"))
-    if backend == "cudnn" and compute_capability[0] != 10:
+    if backend == "cudnn" and compute_capability[0] not in (8, 10):
         pytest.skip("bmm_mxfp8 cudnn backend requires SM10x.")
     if backend == "cutlass" and compute_capability[0] != 12:
         pytest.skip("bmm_mxfp8 cutlass backend requires SM12x.")
@@ -166,7 +166,7 @@ def test_bmm_mxfp8_cudnn_scale_length_check_has_aligned_size_blind_spot():
 
 @pytest.mark.parametrize("m", [130, 200, 257, 384, 1000])
 def test_bmm_mxfp8_cudnn_dynamic_m(m: int):
-    if get_compute_capability(torch.device("cuda"))[0] != 10:
+    if get_compute_capability(torch.device("cuda"))[0] not in (8, 10):
         pytest.skip("bmm_mxfp8 cudnn backend requires SM10x.")
     override_shape_available = (
         gemm_base._is_cudnn_override_shape_available()  # pyright: ignore[reportPrivateUsage]
@@ -526,16 +526,18 @@ def test_bmm_mxfp8_cudnn_fallback_retries_override_graph_for_strided_out(monkeyp
     """With the override-shape path, the tactic-failure fallback retries the
     override graph with tactic=-1, which writes a strided out in place (#10789)."""
     _bmm_mxfp8_cudnn_gate()
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM8x runs no cuDNN MXFP8 kernel")
     pytest.importorskip("cudnn")
     if not gemm_base._is_cudnn_override_shape_available():  # pyright: ignore[reportPrivateUsage]
         pytest.skip("The cuDNN override-shape path requires cuDNN >= 9.23.1.")
     runner = gemm_base._cudnn_gemm_mxfp8_runner()  # pyright: ignore[reportPrivateUsage]
     get_override_graph = runner._get_override_graph
 
-    def fail_tuned_tactic(a, b, out, tactic=-1):
+    def fail_tuned_tactic(a, b, out, tactic=-1, shared=False):
         if tactic != -1:
             raise RuntimeError("simulated tactic failure")
-        return get_override_graph(a, b, out, tactic=tactic)
+        return get_override_graph(a, b, out, tactic=tactic, shared=shared)
 
     monkeypatch.setattr(runner, "_get_override_graph", fail_tuned_tactic)
     A = torch.zeros((2, 128, 256), device="cuda").to(torch.float8_e4m3fn)
@@ -550,7 +552,10 @@ def test_bmm_mxfp8_cudnn_fallback_retries_override_graph_for_strided_out(monkeyp
         gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda"
     )
     inputs = [A, B, A_scale, B_scale, buf[..., :128], workspace]
-    with pytest.warns(UserWarning, match="falling back to default tactic=-1"):
+    with pytest.warns(
+        UserWarning,
+        match=r"falling back to default tactic=-1.*simulated tactic failure",
+    ):
         runner.forward(inputs, tactic=0)
     assert torch.all(buf[..., :128] == 0)
     assert torch.all(buf[..., 128:] == -123.0)

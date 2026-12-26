@@ -31,6 +31,8 @@ from ....tllm_enums import (
 from ....utils import ceil_div
 from ._moe_utils import moe_activation, moe_epilogue, moe_scheduler
 from ._moe_utils.moe_copy import (
+    fence_smem_read_release,
+    fence_smem_refill_acquire,
     gmem_to_smem_gather4,
     gmem_to_smem_tokens,
     make_gather4_tma_atom,
@@ -207,6 +209,7 @@ def load_tokens(
         cute.arch.mbarrier_wait(empty + stage, phase)
         cute.arch.sync_warp()
         if cutlass.const_expr(tma_atom is not None):
+            fence_smem_refill_acquire()
             gmem_to_smem_gather4(
                 tma_atom,
                 tAgA,
@@ -286,6 +289,7 @@ def load_a_sfa(
                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
                 stage = local_k_tile & (ab_stages - 1)
                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
+                fence_smem_refill_acquire()
                 tx_bytes = a_bytes
                 if cutlass.const_expr(k_in_sf == 0):
                     tx_bytes += sfa_bytes
@@ -373,13 +377,14 @@ def load_b_sfb(
         cute.group_modes(sSFG, 0, 2),
         cute.group_modes(gSFG_nl, 0, 2),
     )
-    for sf_cycle in cutlass.range(num_sf_cycles):
+    for sf_cycle in cutlass.range(num_sf_cycles, unroll=1):
         for sf_stage in cutlass.range_constexpr(sf_stages):
             for k_in_sf in cutlass.range_constexpr(kt_per_pack):
                 local_k_tile = sf_stage * kt_per_pack + k_in_sf
                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
                 stage = local_k_tile & (ab_stages - 1)
                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
+                fence_smem_refill_acquire()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         b_full + stage, b_bytes + sfb_bytes
@@ -477,13 +482,14 @@ def load_a_sfa_swap(
         cute.group_modes(sSFG, 0, 2),
         cute.group_modes(gSFG_ml, 0, 2),
     )
-    for sf_cycle in cutlass.range(num_sf_cycles):
+    for sf_cycle in cutlass.range(num_sf_cycles, unroll=1):
         for sf_stage in cutlass.range_constexpr(sf_stages):
             for k_in_sf in cutlass.range_constexpr(kt_per_pack):
                 local_k_tile = sf_stage * kt_per_pack + k_in_sf
                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
                 stage = local_k_tile & (ab_stages - 1)
                 cute.arch.mbarrier_wait(a_empty + stage, a_phase)
+                fence_smem_refill_acquire()
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         a_full + stage, a_bytes + sfa_bytes
@@ -567,6 +573,7 @@ def load_b_sfb_swap(
                 global_k_tile = sf_cycle * sf_stages * kt_per_pack + local_k_tile
                 stage = local_k_tile & (ab_stages - 1)
                 cute.arch.mbarrier_wait(b_empty + stage, b_phase)
+                fence_smem_refill_acquire()
                 tx_bytes = b_bytes
                 if cutlass.const_expr(k_in_sf == 0):
                     tx_bytes += sfb_bytes
@@ -714,8 +721,7 @@ def mma(
                         [tCrG[None, None, k_block], tCrSFG_frg[None, None, k_block, 0]],
                         acc_g,
                     )
-                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
-                cute.arch.fence_proxy("async.shared", space="cta")
+                fence_smem_read_release()
                 cute.arch.mbarrier_arrive(a_empty + s)
                 cute.arch.mbarrier_arrive(b_empty + s)
                 if cutlass.const_expr(s == ab_stages - 1):
@@ -843,8 +849,7 @@ def mma_swap(
                         ],
                         acc_g,
                     )
-                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
-                cute.arch.fence_proxy("async.shared", space="cta")
+                fence_smem_read_release()
                 cute.arch.mbarrier_arrive(a_empty + s)
                 cute.arch.mbarrier_arrive(b_empty + s)
                 if cutlass.const_expr(s == ab_stages - 1):
@@ -1753,11 +1758,11 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1ActQ1SplitK:
 
     @cute.jit
     def unpack(self, packed):
-        nibbles = cute.recast_tensor(packed, cutlass.Int4)
-        expanded = cute.make_rmem_tensor_like(nibbles, cutlass.Uint8)
-        expanded.store(
-            (nibbles.load().to(cutlass.Uint8) & cutlass.Uint8(15)) * cutlass.Uint8(4)
-        )
+        layout = cute.make_layout((cute.size(packed, mode=[0]) << 2, 1), stride=(1, 0))
+        expanded = cute.make_rmem_tensor(layout, cutlass.Uint8)
+        for vi in cutlass.range_constexpr(cute.size(expanded)):
+            code = (packed[vi >> 2, 0] >> ((vi & 3) << 2)) & cutlass.Uint16(15)
+            expanded[vi, 0] = code.to(cutlass.Uint8) * cutlass.Uint8(4)
         return expanded
 
     @cute.jit

@@ -36,6 +36,7 @@ using bmm_fp8::CuBlasLtMatrixLayout;
 
 static constexpr int kMaxAlgorithms = 100;
 using bmm_fp8::kAlgoBytes;
+using bmm_fp8::kAlgoIdentityFields;
 
 /*!
  * \brief Set up cuBLASLt descriptors for BF16 GEMM in row-major convention.
@@ -75,18 +76,21 @@ struct GemmDescriptors {
 };
 
 /*!
- * \brief Query heuristics once and serialize all cublasLtMatmulAlgo_t structs into a buffer.
+ * \brief Query heuristics once and serialize all cublasLtMatmulAlgo_t structs and their canonical
+ *        configurations into buffers.
  *
- * Each algo occupies kAlgoBytes (64) contiguous bytes; any of them can later be passed
- * to run_with_descriptor(), including for a different M.
+ * Each algo occupies kAlgoBytes (64) contiguous bytes and kAlgoIdentityFields int64 entries; any of
+ * them can later be passed to run_with_descriptor(), including for a different M.
  *
- * \param algo_buf  Output buffer, must hold at least max_algos * kAlgoBytes bytes.
- * \param max_algos Maximum number of algorithms to retrieve.
- * \return Number of algorithms written to algo_buf.
+ * \param algo_buf   Output buffer, must hold at least max_algos * kAlgoBytes bytes.
+ * \param max_algos  Maximum number of algorithms to retrieve.
+ * \param identities Output buffer, must hold at least max_algos * kAlgoIdentityFields int64s.
+ * \return Number of algorithms written to algo_buf, or a negative error code (< -1000) if an
+ *         identity attribute is unavailable.
  */
 inline int get_algorithms(int m, int n, int k, cudaDataType_t d_type, const __nv_bfloat16* bias,
                           size_t workspace_size_in_bytes, cublasLtHandle_t lt_handle,
-                          void* algo_buf, int max_algos) {
+                          void* algo_buf, int max_algos, int64_t* identities) {
   GemmDescriptors desc(m, n, k, d_type, bias);
 
   CuBlasLtMatmulPreference preference;
@@ -104,6 +108,10 @@ inline int get_algorithms(int m, int n, int k, cudaDataType_t d_type, const __nv
   auto* out = static_cast<uint8_t*>(algo_buf);
   for (int i = 0; i < returned_count; ++i) {
     std::memcpy(out + i * kAlgoBytes, &results[i].algo, kAlgoBytes);
+    if (!bmm_fp8::get_algo_identity(out + i * kAlgoBytes, workspace_size_in_bytes,
+                                    identities + i * kAlgoIdentityFields)) {
+      return static_cast<int>(identities[i * kAlgoIdentityFields] - 1000);
+    }
   }
   return returned_count;
 }
