@@ -45,6 +45,7 @@ from .autotuner import (
     _tactic_to_json,
     _tactic_to_json_hashable,
 )
+from .autotuner.autotuner import _classify_metadata_mismatches
 from .jit.core import logger
 
 # The runner default; see the module docstring.
@@ -101,11 +102,12 @@ class TacticsBlocklist:
         saved_meta = data.get(_METADATA_KEY)
         if saved_meta is not None:
             current_meta = _collect_metadata()
-            mismatches = {
-                k: (saved_meta.get(k), current_meta.get(k))
-                for k in current_meta
-                if saved_meta.get(k) not in (current_meta.get(k), "*")
-            }
+            # Share the autotune cache-file compatibility rules (wildcards,
+            # indeterminate values, the pre-normalization strict CuTe-DSL
+            # fingerprint) so a blocklist and a cache file written by the
+            # same deployment agree on whether they apply here.
+            hard, soft = _classify_metadata_mismatches(saved_meta, current_meta)
+            mismatches = {**hard, **soft}
             if mismatches:
                 details = ", ".join(
                     f"{k}: saved={old} vs current={new}"

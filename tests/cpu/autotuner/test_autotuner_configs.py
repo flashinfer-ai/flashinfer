@@ -1311,6 +1311,134 @@ class TestClassifyMetadataMismatches:
         assert hard == {} and set(soft) == set(_FAKE_META)
 
 
+class TestStrictCutlassFingerprintCompatibility:
+    """A CuTe-DSL fingerprint recorded by the pre-normalization writer equals
+    this installation's strict fingerprint; autotune metadata now records the
+    relocated-install fingerprint. The two identify the same compiler stack
+    and must not reject each other's files."""
+
+    @staticmethod
+    def _fake_versions(monkeypatch, strict, normalized):
+        import flashinfer.jit.cute_dsl_core as cute_dsl_core
+
+        def fake(for_autotune=False):
+            return normalized if for_autotune else strict
+
+        monkeypatch.setattr(cute_dsl_core, "_get_cute_dsl_version", fake)
+
+    @pytest.mark.cpu_only
+    def test_strict_saved_value_matches_normalized_current(self, monkeypatch):
+        strict, normalized = "strict-v1", "normalized-v1"
+        self._fake_versions(monkeypatch, strict, normalized)
+        saved = dict(_FAKE_META, cutlass_dsl_version=strict)
+        current = dict(_FAKE_META, cutlass_dsl_version=normalized)
+        hard, soft = autotuner_module._classify_metadata_mismatches(saved, current)
+        assert hard == {} and soft == {}
+
+    @pytest.mark.cpu_only
+    def test_other_fingerprint_is_hard(self, monkeypatch):
+        self._fake_versions(monkeypatch, "strict-v1", "normalized-v1")
+        saved = dict(_FAKE_META, cutlass_dsl_version="strict-other-install")
+        current = dict(_FAKE_META, cutlass_dsl_version="normalized-v1")
+        hard, soft = autotuner_module._classify_metadata_mismatches(saved, current)
+        assert set(hard) == {"cutlass_dsl_version"} and soft == {}
+
+    @pytest.mark.cpu_only
+    def test_strict_saved_value_does_not_match_a_different_current(self, monkeypatch):
+        """The saved strict value is accepted only when it really is this
+        installation's strict fingerprint; a normalized mismatch still adds a
+        second environment's configs to the same file."""
+        strict, normalized = "strict-v1", "normalized-v1"
+        self._fake_versions(monkeypatch, strict, normalized)
+        saved = dict(_FAKE_META, cutlass_dsl_version=strict)
+        current = dict(_FAKE_META, cutlass_dsl_version="normalized-other")
+        hard, soft = autotuner_module._classify_metadata_mismatches(saved, current)
+        assert set(hard) == {"cutlass_dsl_version"} and soft == {}
+
+    @pytest.mark.cpu_only
+    def test_indeterminate_saved_value_stays_soft(self, monkeypatch):
+        self._fake_versions(monkeypatch, "strict-v1", "normalized-v1")
+        saved = dict(_FAKE_META, cutlass_dsl_version="unknown")
+        current = dict(_FAKE_META, cutlass_dsl_version="normalized-v1")
+        hard, soft = autotuner_module._classify_metadata_mismatches(saved, current)
+        assert hard == {} and set(soft) == {"cutlass_dsl_version"}
+
+    @pytest.mark.cpu_only
+    def test_blocklist_with_strict_fingerprint_loads(self, monkeypatch, tmp_path):
+        """A blocklist generated before the normalization (strict
+        fingerprint) still activates at head: the listed tactic stays
+        excluded instead of the loader warning and skipping the file."""
+        from flashinfer.tactics_blocklist import TacticsBlocklist
+
+        strict, normalized = "strict-v1", "normalized-v1"
+        self._fake_versions(monkeypatch, strict, normalized)
+        current = dict(_FAKE_META, cutlass_dsl_version=normalized)
+        monkeypatch.setattr(
+            "flashinfer.tactics_blocklist._collect_metadata", lambda: current
+        )
+        path = tmp_path / "blocklist.json"
+        TacticsBlocklist.save(
+            str(path),
+            {"op::StrictCompatRunner": [1, 2]},
+            metadata=dict(_FAKE_META, cutlass_dsl_version=strict),
+        )
+        bl = TacticsBlocklist()
+        assert bl.load(str(path)) is True
+        assert bl.is_blocked("op", "StrictCompatRunner", 1)
+        assert bl.filter("op", StrictCompatRunner(), [0, 1, 2]) == [0]
+
+    @pytest.mark.cpu_only
+    def test_blocklist_from_another_env_still_skips(self, monkeypatch, tmp_path):
+        from flashinfer.tactics_blocklist import TacticsBlocklist
+
+        self._fake_versions(monkeypatch, "strict-v1", "normalized-v1")
+        current = dict(_FAKE_META, cutlass_dsl_version="normalized-v1")
+        monkeypatch.setattr(
+            "flashinfer.tactics_blocklist._collect_metadata", lambda: current
+        )
+        path = tmp_path / "blocklist.json"
+        TacticsBlocklist.save(
+            str(path),
+            {"op::StrictCompatRunner": [1]},
+            metadata=dict(_FAKE_META, cutlass_dsl_version="strict-other-install"),
+        )
+        bl = TacticsBlocklist()
+        assert bl.load(str(path)) is False
+        assert not bl.is_loaded
+
+    @pytest.mark.cpu_only
+    def test_v1_cache_with_strict_fingerprint_loads(self, monkeypatch, tmp_path):
+        """A v1 config file written before the normalization recorded the
+        strict fingerprint as cutlass_dsl_version; it is still accepted
+        instead of being skipped forever on this unchanged install."""
+        strict, normalized = "strict-v1", "normalized-v1"
+        self._fake_versions(monkeypatch, strict, normalized)
+        current = dict(_FAKE_META, cutlass_dsl_version=normalized)
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: dict(current)
+        )
+        path = tmp_path / "configs.json"
+        _write_cache_file(str(path), dict(_FAKE_META, cutlass_dsl_version=strict))
+        AutoTuner._instance = None
+        tuner = AutoTuner.get()
+        try:
+            assert tuner.load_configs(str(path)) is True
+            assert _OLD_KEY in tuner._file_configs
+        finally:
+            AutoTuner._instance = None
+
+
+class StrictCompatRunner(TunableRunner):
+    def __init__(self):
+        pass
+
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1, 2]
+
+    def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+        return None
+
+
 class TestSoftwareUpgrade:
     @pytest.mark.cpu_only
     @pytest.mark.parametrize(
