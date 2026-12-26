@@ -1281,8 +1281,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           fc1_weight_block.size(0) == num_experts_on_rank &&
           fc1_weight_block.size(1) ==
               TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
-                  inter_size, TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentMXFPX) *
-                  fc1_n_mult &&
+                  inter_size * fc1_n_mult,
+                  TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentMXFPX) &&
           fc1_weight_block.size(2) * FP8_PER_INT32 *
                   TmaWarpSpecializedGroupedGemmInput::MXFPXBlockScaleVectorSize ==
               TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
@@ -1389,8 +1389,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           fc1_weight_block.size(0) == num_experts_on_rank &&
           fc1_weight_block.size(1) ==
               TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
-                  inter_size, TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentMXFPX) *
-                  fc1_n_mult &&
+                  inter_size * fc1_n_mult,
+                  TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentMXFPX) &&
           fc1_weight_block.size(2) * FP8_PER_INT32 *
                   TmaWarpSpecializedGroupedGemmInput::MXFPXBlockScaleVectorSize ==
               TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
@@ -1499,8 +1499,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           fc1_weight_block.size(0) == num_experts_on_rank &&
           fc1_weight_block.size(1) ==
               TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
-                  inter_size, TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentMXFPX) *
-                  fc1_n_mult &&
+                  inter_size * fc1_n_mult,
+                  TmaWarpSpecializedGroupedGemmInput::MinNDimAlignmentMXFPX) &&
           fc1_weight_block.size(2) * FP8_PER_INT32 *
                   TmaWarpSpecializedGroupedGemmInput::MXFPXBlockScaleVectorSize ==
               TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
