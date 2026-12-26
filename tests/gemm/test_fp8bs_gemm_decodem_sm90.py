@@ -59,13 +59,14 @@ def _admit_numerical_probe(monkeypatch, backend, shape):
 
 
 def _reference(x, wq, ws):
-    """FP32 reference: quantize with 448/amax (1 for an all-zero group),
+    """FP32 reference: quantize with 448/amax (1 for zero, 2**120 on overflow),
     then dequantize using the reciprocal multiplier before the dot product."""
     M, K = x.shape
     N = wq.shape[0]
     xf = x.float().view(M, K // G, G)
     amax = xf.abs().amax(dim=-1, keepdim=True)
     inv = torch.where(amax != 0, 448.0 / amax, torch.ones_like(amax))
+    inv = torch.where(torch.isposinf(inv), 2.0**120, inv)
     xq = (xf * inv).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
     xdq = (xq * (1.0 / inv)).view(M, K)
     wf = wq.float().view(N, K // G, G)
@@ -229,6 +230,42 @@ def test_normal_amax_below_replacement_floor(backend, record_property, monkeypat
     record_property("stock_min", stock.min().item())
     record_property("stock_max", stock.max().item())
     record_property("analytic_expected", 120)
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    "backend,shape",
+    [
+        ("auto", (1, 8192, 1536)),  # MWG, sparse row
+        ("auto", (24, 8192, 1536)),  # MWG, half warp
+        ("auto", (20, 8192, 1536)),  # HMMA
+        ("auto", (4, 2048, 2048)),  # KU
+        ("auto", (16, 8192, 1536)),  # KU, eight lanes per group
+        ("specialized", (4, 384, 256)),  # non-split WGMMA
+    ],
+)
+def test_tiny_normal_amax_does_not_overflow(backend, shape):
+    M, N, K = shape
+    x = torch.zeros((M, K), device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = 2.0**-120
+    if M >= 3:
+        x[1, -1] = -1.75 * 2.0**-120  # 448 / amax is exactly 2**128
+        x[2, G] = 2.0**-126  # smallest normal BF16
+    wq = torch.ones((N, K), device="cuda").to(torch.float8_e4m3fn)
+    ws = torch.ones((N // G, K // G), device="cuda", dtype=torch.float32)
+    ws[1, 0] = 2.0**-6
+    ws[2] = 2.0**120
+
+    _reset_fp8bs_decodem_stats()
+    out = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
+    assert _fp8bs_decodem_stats()["backend_dispatches"] == {
+        "specialized": 1,
+        "deepgemm": 0,
+    }
+    # With unit weights, each impulse contributes exactly x times its block scale.
+    groups = x.float().view(M, -1, G).sum(dim=-1)
+    expected = (groups[:, None, :] * ws).sum(dim=-1).repeat_interleave(G, dim=1)
+    torch.testing.assert_close(out, expected.bfloat16(), rtol=0, atol=0)
 
 
 @requires_sm90
