@@ -35,6 +35,18 @@ def _run_isolated(code: str) -> None:
 
 
 @pytest.mark.cpu_only
+def test_import_flashinfer_does_not_import_torch_dynamo():
+    _run_isolated(
+        """
+import sys
+import flashinfer
+
+assert "torch._dynamo" not in sys.modules
+"""
+    )
+
+
+@pytest.mark.cpu_only
 def test_every_row_is_bound_on_first_access_only():
     _run_isolated(
         """

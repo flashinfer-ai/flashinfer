@@ -42,7 +42,14 @@ from .utils import (
 _ROW_STATES_NBYTES = 1024 * 1024
 
 
-@torch.compiler.disable
+def _get_row_states_buffer_impl(
+    name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
+) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+    return _get_stream_cache_buf(name, num_bytes, device, zero_init=True)
+
+
 def _get_row_states_buffer(
     name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
 ) -> torch.Tensor:
@@ -64,12 +71,16 @@ def _get_row_states_buffer(
     concurrently, so each captured call gets its own allocation from the graph's
     private pool, whose captured memset re-zeroes it on every replay.
 
-    Skip Dynamo tracing so it won't guard on torch.cuda.is_current_stream_capturing()
-    during eager warmup and recompile inside CUDA graph capture.
+    Gate torch.compiler.disable on torch.compiler.is_compiling() to avoid
+    importing torch._dynamo at module load. Keep the wrapper local because
+    updating a global cache after warmup tracing would invalidate Dynamo
+    guards during CUDA graph capture.
     """
-    if torch.cuda.is_current_stream_capturing():
-        return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
-    return _get_stream_cache_buf(name, num_bytes, device, zero_init=True)
+    if torch.compiler.is_compiling():
+        return torch.compiler.disable(_get_row_states_buffer_impl)(
+            name, device, num_bytes
+        )
+    return _get_row_states_buffer_impl(name, device, num_bytes)
 
 
 class TopKTieBreak(IntEnum):
