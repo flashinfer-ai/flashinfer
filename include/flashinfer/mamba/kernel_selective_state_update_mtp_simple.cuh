@@ -242,11 +242,15 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
     if (IS_PAD || step >= seq_len) {
       sram.state_dst_slots[step] = SKIP;
     } else if (dst_state_batch_indices) {
-      // Varlen: read per-step destination index, mark pad slots as SKIP
-      auto const dst_idx = static_cast<int64_t>(
-          dst_state_batch_indices[seq_idx * params.dst_state_batch_indices_stride_batch +
-                                  step * params.dst_state_batch_indices_stride_T]);
-      sram.state_dst_slots[step] = (dst_idx == params.pad_slot_id) ? SKIP : dst_idx;
+      if (!params.update_state) {
+        sram.state_dst_slots[step] = SKIP;
+      } else {
+        // Varlen: read per-step destination index, mark pad slots as SKIP
+        auto const dst_idx = static_cast<int64_t>(
+            dst_state_batch_indices[seq_idx * params.dst_state_batch_indices_stride_batch +
+                                    step * params.dst_state_batch_indices_stride_T]);
+        sram.state_dst_slots[step] = (dst_idx == params.pad_slot_id) ? SKIP : dst_idx;
+      }
     } else if (params.intermediate_states) {
       // MTP cache: consecutive step slots within the icache entry
       auto const* __restrict__ intermediate_state_indices =
