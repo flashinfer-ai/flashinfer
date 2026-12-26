@@ -1023,3 +1023,59 @@ def test_dst_pad_slot_skips_state_writeback(algorithm, scaled):
         assert torch.equal(state_scale[0], initial_scale0)
         assert not torch.equal(state_scale[1], initial_scale1)
     torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("algorithm", [a for a in _get_algorithms() if a != "horizontal"])
+def test_src_pad_slot_skips_state_scale_read(algorithm):
+    """Reading a pad source slot with scaled int16 state must not read before state_scale."""
+    batch, nheads, dim, dstate, ngroups = 2, 8, 64, 128, 2
+    pool = torch.zeros((3, nheads, dim, dstate), dtype=torch.int16, device="cuda")
+    state = pool[1:]
+    state[0].fill_(1)
+    state[1].fill_(2)
+    initial_slot0 = state[0].clone()
+    initial_slot1 = state[1].clone()
+
+    scale_pool = torch.full((3, nheads, dim), 0.25, dtype=torch.float32, device="cuda")
+    scale_pool[0].fill_(float("nan"))
+    state_scale = scale_pool[1:]
+    initial_scale0 = state_scale[0].clone()
+    initial_scale1 = state_scale[1].clone()
+
+    x = torch.ones((batch, nheads, dim), dtype=torch.bfloat16, device="cuda")
+    dt = torch.full((batch, nheads, 1), 0.1, dtype=torch.bfloat16, device="cuda").expand(
+        -1, -1, dim
+    )
+    A = torch.full((nheads, 1, 1), -1.0, dtype=torch.float32, device="cuda").expand(
+        -1, dim, dstate
+    )
+    B = torch.ones((batch, ngroups, dstate), dtype=torch.bfloat16, device="cuda")
+    C = torch.ones((batch, ngroups, dstate), dtype=torch.bfloat16, device="cuda")
+    D = torch.ones((nheads, 1), dtype=torch.bfloat16, device="cuda").expand(-1, dim)
+    src_indices = torch.tensor([-1, 1], device="cuda", dtype=torch.int64)
+    dst_indices = torch.tensor([0, 1], device="cuda", dtype=torch.int64)
+
+    out = flashinfer.mamba.selective_state_update(
+        state,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D=D,
+        dt_softplus=True,
+        state_batch_indices=src_indices,
+        dst_state_batch_indices=dst_indices,
+        pad_slot_id=-1,
+        disable_state_update=False,
+        state_scale=state_scale,
+        algorithm=algorithm,
+    )
+
+    assert torch.isfinite(out[0]).all()
+    assert int(pool[0].count_nonzero()) == 0
+    assert torch.isnan(scale_pool[0]).all()
+    assert torch.equal(state[0], initial_slot0)
+    assert not torch.equal(state[1], initial_slot1)
+    assert torch.equal(state_scale[0], initial_scale0)
+    assert not torch.equal(state_scale[1], initial_scale1)
