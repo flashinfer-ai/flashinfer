@@ -216,8 +216,13 @@ def test_hash_topk_deep_negative_logits():
             weights, torch.full((1, 4), 0.25, device=device), rtol=1e-5, atol=1e-5
         )
 
-    # Distinct deep negative logits (including subnormal range) match FP64 shifted softmax.
-    for row in ([-90.0, -91.0, -92.0, -100.0], [-102.0, -103.0, -104.0, -105.0]):
+    # Distinct deep negative logits (including mixed-magnitude and subnormal ranges) match FP64 shifted softmax.
+    for row in (
+        [-68.0, -88.0, -88.0, -88.0],
+        [-90.0, -91.0, -92.0, -100.0],
+        [-102.0, -103.0, -104.0, -105.0],
+        [-170.0, -180.0, -180.0, -180.0],
+    ):
         logits = torch.tensor([row], dtype=torch.float32, device=device)
         weights, _ = hash_topk(logits, input_ids, tid2eid)
         expected = torch.softmax(0.5 * logits.double(), dim=-1).float()
