@@ -1487,6 +1487,20 @@ not keep serving (its peers stopped sending it tokens). Tear the worker down,
 or rejoin through a fresh Fleet after the survivors call
 `clear_faults(readmit=True)`.
 
+### No coordinator published a mask
+
+If a rank starts with no eligible coordinator after intersecting votes, it
+waits one `coordinator_takeover_s` interval for a peer with a different view
+to publish. A rank that already waited on its candidates gets no extra wait.
+
+Once its wait budget is exhausted, the rank attempts to publish an all-zero
+abort on the same decision key. If a coordinator publishes first, its mask
+stands, including any single-rank evictions. Only if the abort wins does
+every participant see a `RuntimeError` ("no coordinator published an active
+mask"). In that case, stop the whole EP group and rebuild the Fleets with a
+fresh rendezvous store namespace. Retrying on the same key will only read
+the same abort; no all-zero mask is applied to the transport.
+
 ### Running the FT tests
 
 ```bash
