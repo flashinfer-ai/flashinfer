@@ -800,8 +800,8 @@ def test_unrelated_autotune_context_preserves_workspace_cache(monkeypatch) -> No
             self.loaded = []
             self.lookups = 0
 
-        def load_configs(self, path: str) -> None:
-            self.loaded.append(path)
+        def load_configs(self, path: str, *, group) -> None:
+            self.loaded.append((path, group))
 
         def search_cache(self, *args, **kwargs):
             self.lookups += 1
@@ -829,9 +829,10 @@ def test_unrelated_autotune_context_preserves_workspace_cache(monkeypatch) -> No
     )
     tuner = Tuner()
     seed = IpcLaunchConfig(8, 64, IpcVariant.UNSTAGED)
-    result = workspace._resolve_tuned(torch.empty(4, 4096), seed, tuner)
+    with pytest.warns(RuntimeWarning, match="no matching autotune process group"):
+        result = workspace._resolve_tuned(torch.empty(4, 4096), seed, tuner)
 
-    assert tuner.loaded == [workspace._tune_cache]
+    assert tuner.loaded == [(workspace._tune_cache, workspace.group)]
     assert tuner.lookups == 1
     assert result == IpcLaunchConfig(16, 256, IpcVariant.STAGED)
 

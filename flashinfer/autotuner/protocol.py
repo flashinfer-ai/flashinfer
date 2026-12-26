@@ -77,10 +77,7 @@ class TuningContext:
     @property
     def disk_cache_enabled(self) -> bool:
         """Whether the caller permits persistence, including compatibility files."""
-        return (
-            not self.tuner._in_v2_context
-            or self.tuner._active_managed_store is not None
-        )
+        return self.tuner.disk_cache_enabled
 
     @property
     def measurement_policy(self):

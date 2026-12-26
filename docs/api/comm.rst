@@ -435,11 +435,33 @@ own collective.
 same answer without agreeing on one at runtime. It says nothing about speed: a
 supported shape runs a seed launch configuration — one crossover keyed on the
 payload in bytes, no per-machine constants — and warns once per workspace until
-:meth:`~PcieIpcAllReduceWorkspace.tune` has measured the real one and persisted
-it, since the crossovers depend on the fabric.
+:meth:`~PcieIpcAllReduceWorkspace.tune` has measured the real one, since the
+crossovers depend on the fabric.
 :func:`get_pcie_ipc_launch_config` exposes that seed for a
 ``(world_size, numel, elem_size)`` triple, and returns ``None`` only for shapes
 the kernels cannot run.
+
+Attach an ``autotune_v2`` store on each rank before constructing the
+workspace to reuse that rank's tuned configurations. Each rank publishes
+winners to its active store and skips the separate JSON file, even when
+given an explicit path. Without a store, the workspace loads its per-world-size
+JSON file and rank zero saves it. Pass ``tune_cache=False`` to disable that
+file, or ``ws.tune([hidden], cache=False)`` to skip JSON reads and writes
+for one call. Neither option disables the caller's store.
+An ``autotune_v2(persistent_cache=False)`` context keeps tuning in memory only.
+If the JSON file is inactive at construction, default directories may
+differ by rank. A later file-backed ``tune()`` uses rank zero's saved default.
+
+Workspaces with the same group members share in-memory winners and JSON
+loads. Overlapping groups with different members keep separate answers.
+Explicit ``AutoTuner.load_configs()`` calls without a group apply process-wide.
+Coordinate store switches, tactic override scopes and cache invalidations
+across all participating ranks.
+Call ``prepare()`` again before graph capture. Divergent managed stores warn
+at construction and after ``tune()`` for untouched buckets. Ranks agree on
+each shape before launch and use the seed if configurations differ.
+``tune()`` fails on disagreement for covered buckets or a managed write or
+readback failure. Restore access and retry ``tune()`` on every rank.
 
 By default the kernels spin on peer flags with no timeout, so ranks that
 disagree on shape, dtype or call order usually hang rather than raise; two
