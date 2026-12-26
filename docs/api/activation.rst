@@ -14,6 +14,7 @@ Up/Gate output activation
     :toctree: ../generated
 
     silu_and_mul
+    situ_and_mul
     gelu_tanh_and_mul
     gelu_and_mul
     silu_and_mul_scaled_nvfp4_experts_quantize

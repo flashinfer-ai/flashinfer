@@ -22,11 +22,13 @@ import torch
 
 from .api_logging import flashinfer_api
 from .jit import gen_act_and_mul_module
+from .jit.activation import gen_situ_and_mul_module
 from .trace.templates.activation import (
     gelu_and_mul_trace,
     gelu_tanh_and_mul_trace,
     silu_and_mul_scaled_nvfp4_experts_quantize_trace,
     silu_and_mul_trace,
+    situ_and_mul_trace,
 )
 from .utils import (
     device_support_pdl,
@@ -128,6 +130,95 @@ def silu_and_mul(
         input,
         enable_pdl,
     )
+    return out
+
+
+@functools.cache
+def _get_situ_and_mul_module():
+    module = gen_situ_and_mul_module().build_and_load()
+
+    @register_custom_op("flashinfer::situ_and_mul", mutates_args=("out",))
+    def run(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        beta: float,
+        linear_beta: float,
+        enable_pdl: bool,
+    ) -> None:
+        module.situ_and_mul(out, input, beta, linear_beta, enable_pdl)
+
+    @register_fake_op("flashinfer::situ_and_mul")
+    def fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        beta: float,
+        linear_beta: float,
+        enable_pdl: bool,
+    ) -> None:
+        pass
+
+    return run
+
+
+@flashinfer_api(trace=situ_and_mul_trace)
+def situ_and_mul(
+    input: torch.Tensor,
+    beta: float = 1.0,
+    linear_beta: float = -1.0,
+    out: Optional[torch.Tensor] = None,
+    enable_pdl: Optional[bool] = None,
+) -> torch.Tensor:
+    r"""Fused SiTU gate and multiplication for a packed gate/up projection.
+
+    For gate x and up projection y, computes
+    ``beta * tanh(x / beta) * sigmoid(x) * y`` in float32.
+    A positive linear_beta replaces y with ``linear_beta * tanh(y / linear_beta)``.
+
+    Parameters
+    ----------
+    input : torch.Tensor
+        Contiguous CUDA FP16 or BF16 tensor of shape (..., 2 * H).
+    beta : float
+        Positive gate soft-clipping scale.
+    linear_beta : float
+        Positive up-projection soft-clipping scale, or -1 to disable it.
+    out : Optional[torch.Tensor]
+        Contiguous output buffer of shape (..., H) matching input dtype and device.
+        Must not overlap the input.
+    enable_pdl : Optional[bool]
+        Enable programmatic dependent launch when supported.
+
+    Returns
+    -------
+    torch.Tensor
+        The gated projection of shape (..., H).
+    """
+    if input.ndim == 0 or not input.is_cuda or not input.is_contiguous():
+        raise ValueError("Expected a contiguous CUDA input with at least one dimension")
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("SiTU requires float16 or bfloat16 input")
+    _check_act_and_mul_input(input)
+    limits = torch.finfo(torch.float32)
+    if not (limits.tiny <= beta <= limits.max) or not (
+        linear_beta == -1 or limits.tiny <= linear_beta <= limits.max
+    ):
+        raise ValueError("Expected positive beta and positive linear_beta or -1")
+    shape = input.shape[:-1] + (input.shape[-1] // 2,)
+    if out is None:
+        out = input.new_empty(shape)
+    elif (
+        out.shape != shape
+        or out.dtype != input.dtype
+        or out.device != input.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous out with matching shape, dtype and device"
+        )
+    if out.numel():
+        if enable_pdl is None:
+            enable_pdl = device_support_pdl(input.device)
+        _get_situ_and_mul_module()(out, input, beta, linear_beta, enable_pdl)
     return out
 
 

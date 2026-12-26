@@ -17,7 +17,7 @@
 import torch
 import torch.nn.functional as F
 
-from ..template import Const, Tensor, TraceTemplate, Var
+from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 # ── SiLU and Mul ─────────────────────────────────────────────────────────────
 
@@ -79,6 +79,32 @@ silu_and_mul_trace = TraceTemplate(
     constraints=["hidden_size == 2 * hidden_div_2"],
     tags=["status:verified", "fused"],
     reference=_silu_and_mul_reference,
+    init=_gated_act_init,
+)
+
+
+@torch.no_grad()
+def _situ_and_mul_reference(input, beta=1.0, linear_beta=-1.0):
+    gate, up = input.float().chunk(2, dim=-1)
+    if linear_beta > 0:
+        up = linear_beta * torch.tanh(up / linear_beta)
+    return (beta * torch.tanh(gate / beta) * torch.sigmoid(gate) * up).to(input.dtype)
+
+
+situ_and_mul_trace = TraceTemplate(
+    op_type="activation",
+    name_prefix="situ_and_mul",
+    description="Fused SiTU gate and multiplication with optional up-projection clipping.",
+    axes=silu_and_mul_trace.axes,
+    inputs={
+        **silu_and_mul_trace.inputs,
+        "beta": Scalar("float32", optional=True),
+        "linear_beta": Scalar("float32", optional=True),
+    },
+    outputs=silu_and_mul_trace.outputs,
+    constraints=["hidden_size == 2 * hidden_div_2"],
+    tags=["status:verified", "fused"],
+    reference=_situ_and_mul_reference,
     init=_gated_act_init,
 )
 

@@ -33,7 +33,11 @@ from packaging.version import Version
 from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
-from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.activation import (
+    act_func_def_str,
+    gen_act_and_mul_module,
+    gen_situ_and_mul_module,
+)
 from .jit.allreduce_fusion_ws2_specialized import (
     gen_allreduce_fusion_ws2_specialized_module,
 )
@@ -1028,6 +1032,7 @@ def gen_all_modules(
     # flashinfer/gdn_kernels/experimental/README.md.
 
     if add_act:
+        jit_specs.append(gen_situ_and_mul_module())
         for act_name in act_func_def_str:
             jit_specs.append(gen_act_and_mul_module(act_name))
 

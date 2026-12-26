@@ -178,3 +178,9 @@ def gen_act_and_mul_module(act_func_name: str) -> JitSpec:
         f"{act_func_name}_and_mul",
         sources,
     )
+
+
+def gen_situ_and_mul_module() -> JitSpec:
+    return gen_jit_spec(
+        "situ_and_mul", [jit_env.FLASHINFER_CSRC_DIR / "situ_and_mul.cu"]
+    )
