@@ -250,20 +250,40 @@ def sm100_token_head_kv(cc=(10, 0)) -> bool:
     return bool(sm100_fp8_kv(cc) and "token_head" in getattr(caps, "kv_descales", ()))
 
 
-def sm100_ragged_token_head_kv(cc=(10, 0)) -> bool:
-    """Whether the batch-invariant row of ``cc`` serves per-(token, KV head) scales over ragged K / V, each scale tensor
-    sharing its K / V tensor's ragged offsets (cuDNN-FE #3457 on SM100 / SM103; rows listing ``ragged_kv_descales``,
-    SM90 included, after it)."""
+def sm100_ragged_token_head_kv(cc=(10, 0), head_dim=128) -> bool:
+    """Whether the batch-invariant row of ``cc`` for ``head_dim`` serves per-(token, KV head) scales over ragged K / V,
+    each scale tensor sharing its K / V tensor's ragged offsets (cuDNN-FE #3457 on SM100 / SM103; rows listing
+    ``ragged_kv_descales``, SM90 included, after it; head_dim 256: the D256 row's own list, cuDNN-FE #4012)."""
     if not sm100_token_head_kv(cc):
         return False
     binder = getattr(getattr(_cudnn(), "_pybind_module", None), "_SdpaThdBinder", None)
     if not getattr(binder, "supports_ragged_kv_scale_th", False):
         return False
+    if int(head_dim) == 256:
+        caps = _d256_capabilities(tuple(cc))
+        return "token_head" in getattr(caps, "ragged_kv_descales", ())
     caps = _bi_capabilities(tuple(cc))
     if hasattr(caps, "ragged_kv_descales"):
         return "token_head" in caps.ragged_kv_descales
     # A cuDNN-FE from before the capability: #3457 served SM100 / SM103 only.
     return tuple(cc) in _SM100_SM103
+
+
+def sm100_ragged_nvfp4_kv(cc=(10, 0), head_dim=128) -> bool:
+    """Whether the batch-invariant row of ``cc`` for ``head_dim`` serves an NVFP4 KV cache over ragged K / V, the block
+    scales sharing their K / V tensor's ragged offsets (cuDNN-FE #4012: rows listing ``"block"`` in
+    ``ragged_kv_descales`` with a native binder that binds it)."""
+    if not sm100_nvfp4_kv(cc):
+        return False
+    binder = getattr(getattr(_cudnn(), "_pybind_module", None), "_SdpaThdBinder", None)
+    if not getattr(binder, "supports_ragged_nvfp4_kv", False):
+        return False
+    caps = (
+        _d256_capabilities(tuple(cc))
+        if int(head_dim) == 256
+        else _bi_capabilities(tuple(cc))
+    )
+    return "block" in getattr(caps, "ragged_kv_descales", ())
 
 
 def sm100_key_mask(cc=(10, 0)) -> bool:
@@ -691,15 +711,20 @@ class CudnnBatchInvariantAttention:
                 f"a custom mask over {name}",
                 "a custom mask over an fp16 / bf16 KV cache (cuDNN-FE's key_mask)",
             )
+        ragged_probe = {
+            "th": sm100_ragged_token_head_kv,
+            "nvfp4": sm100_ragged_nvfp4_kv,
+        }.get(kv_fmt)
         if (
-            kv_fmt in _SCALED_FMTS
+            ragged_probe is not None
             and self.kind == "ragged"
-            and not (kv_fmt == "th" and sm100_ragged_token_head_kv(self.cc))
+            and not ragged_probe(self.cc, D)
         ):
             raise unsupported(
                 CLASS,
-                f"{name} on the ragged wrapper",
-                "the paged wrappers, or per-(token, KV head) scales with a cuDNN-FE whose row serves them over ragged K / V",
+                f"{name} on the ragged wrapper with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "the paged wrappers, or nvidia-cudnn-frontend whose row serves it over ragged K / V (per-(token, KV head) "
+                "scales: cuDNN-FE #3457; NVFP4: #4012)",
             )
         if v_sf_swizzled and kv_fmt != "nvfp4":
             raise unsupported(
@@ -1732,12 +1757,12 @@ class CudnnBatchInvariantAttention:
             if self.kind == "ragged":
                 ok = (
                     x.dim() == 3
-                    and x.shape[1:] == (Hkv, D)
+                    and x.shape[1:] == (Hkv, W)
                     and x.shape[0] >= p["kv_total"]
                     and x.stride(2)
                     == 1  # cuDNN-FE declares the ragged channel stride 1
                 )
-                want = f"({p['kv_total']}+, {Hkv}, {D}) ragged K / V with unit channel stride"
+                want = f"({p['kv_total']}+, {Hkv}, {W}) ragged K / V with unit channel stride"
             else:
                 heads, page = (2, 1) if self.kv_layout == "NHD" else (1, 2)
                 ok = (
@@ -2059,10 +2084,11 @@ class CudnnBatchInvariantAttention:
             ("sf_k", "sf_v"), sf_args, sf_views, strict=False
         ):
             if self.kind == "ragged":
-                # [tokens, Hkv, 1] scales declared like K / V, on K / V's own offset tensor in the same token units
+                # [tokens, Hkv, 1] per-key or [tokens, Hkv, D / 16] block scales declared like K / V, on K / V's own offset
+                # tensor in the same token units
                 t, h = strides[0], strides[1]
                 nodes[name] = paging[arg] = g.tensor(
-                    dim=[Bc, Hkv, Skv, 1],
+                    dim=[Bc, Hkv, Skv, dims[-1]],
                     stride=[Skv * t, h, t, 1],
                     data_type=sf_type,
                 )

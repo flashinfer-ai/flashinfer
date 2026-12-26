@@ -541,13 +541,29 @@ def _assert_close_to_reference(deq, rows, d, k_scale=1.0, v_scale=1.0):
 def test_nvfp4_kv_phases_agree_and_match_reference(d, dtype, swizzle):
     """An NVFP4 cache (``kv_data_type=torch.uint8``, ``kv_cache_sf`` e4m3 block scales) with per-tensor scales: one class
     over every wrapper, page size and batch, the same bits with linear and swizzled V scales, close to the reference on the
-    dequantized cache."""
+    dequantized cache. With a cuDNN-FE that serves NVFP4 over ragged K / V (#4012), the ragged wrapper too."""
     _skip_unless_low_bit(cudnn_class.sm100_nvfp4_kv, "an NVFP4 KV cache")
     reqs, deq = _nvfp4_problem(d, dtype)
     sc = dict(k_scale=0.75, v_scale=1.25)
     reference = _run("prefill", reqs, _full(LENGTHS), d, dtype, **sc)
     _assert_close_to_reference(deq, reference, d, **sc)
-    for label, rows in _low_bit_phases(reqs, d, dtype, swizzle=swizzle, **sc).items():
+    phases = _low_bit_phases(reqs, d, dtype, swizzle=swizzle, **sc)
+    if not swizzle and cudnn_class.sm100_ragged_nvfp4_kv(
+        torch.cuda.get_device_capability(), d
+    ):
+        phases["ragged prefill"] = _run("ragged", reqs, _full(LENGTHS), d, dtype, **sc)
+        phases["ragged prefill, batch reversed"] = _run(
+            "ragged", reqs, _full(LENGTHS)[::-1], d, dtype, **sc
+        )
+        phases["ragged chunked prefill"] = _run(
+            "ragged",
+            reqs,
+            [(r, n // 2, n) for r, n in enumerate(LENGTHS)],
+            d,
+            dtype,
+            **sc,
+        )
+    for label, rows in phases.items():
         _assert_same(reference, rows, label)
     if swizzle:
         rows = _run("prefill", reqs, _full(LENGTHS), d, dtype, swizzle=True, **sc)
@@ -622,6 +638,7 @@ def test_ragged_token_head_probe_reads_the_row(cc, caps, served, monkeypatch):
         "nvfp4_custom_mask",
         "th_custom_mask",
         "th_ragged",
+        "nvfp4_ragged",
         "fp8_swizzle",
         "swizzle_page_6",
         "fp8_page_4_sm90",
@@ -648,6 +665,8 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
         monkeypatch.setattr(
             cudnn_class, "sm100_ragged_token_head_kv", lambda *cc: False
         )
+    if case == "nvfp4_ragged":  # a cuDNN-FE without NVFP4 over ragged K / V
+        monkeypatch.setattr(cudnn_class, "sm100_ragged_nvfp4_kv", lambda *cc: False)
     nv = case.startswith("nvfp4") or "swizzle" in case
     if nv:
         reqs, _ = _nvfp4_problem(d, dtype, lengths=(40, 24))
@@ -659,9 +678,14 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
         reqs = _problem(d, dtype, lengths=(40, 24), kv_dtype=torch.float8_e4m3fn)
     i32 = dict(dtype=torch.int32, device="cuda")
     with pytest.raises(BatchInvariantUnsupportedError):
-        if case == "th_ragged":
+        if case in ("th_ragged", "nvfp4_ragged"):
             w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
                 _ws(), "NHD", backend="auto", batch_invariant=True
+            )
+            low_bit = (
+                dict(kv_data_type=torch.float8_e4m3fn, use_token_head_sf=True)
+                if case == "th_ragged"
+                else dict(kv_data_type=torch.uint8)
             )
             w.plan(
                 torch.tensor([0, 40, 64], **i32),
@@ -671,8 +695,7 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
                 head_dim_qk=d,
                 causal=True,
                 q_data_type=dtype,
-                kv_data_type=torch.float8_e4m3fn,
-                use_token_head_sf=True,
+                **low_bit,
             )
             return
         if case.endswith("custom_mask"):
