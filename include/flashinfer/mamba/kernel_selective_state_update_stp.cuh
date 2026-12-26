@@ -244,7 +244,8 @@ __global__ void selective_state_update_kernel_simple(SelectiveStateUpdateParams 
 
         out_value += new_state * C_value;
       }
-      if (!scaleState && params.update_state && state_batch != params.pad_slot_id) {
+      if (!scaleState && params.update_state && state_batch != params.pad_slot_id &&
+          dst_state_batch != params.pad_slot_id) {
         *reinterpret_cast<load_state_t*>(&dst_state[d * DSTATE + i]) = rState;
       }
     }
@@ -254,7 +255,8 @@ __global__ void selective_state_update_kernel_simple(SelectiveStateUpdateParams 
     }
 
     if constexpr (scaleState) {
-      if (params.update_state && state_batch != params.pad_slot_id) {
+      if (params.update_state && state_batch != params.pad_slot_id &&
+          dst_state_batch != params.pad_slot_id) {
         new_state_max = warpReduceMax(new_state_max);
         new_state_max = __shfl_sync(UINT32_MAX, new_state_max, 0);  // broadcast to all lanes
         float const new_state_encode_scale =
@@ -297,7 +299,8 @@ __global__ void selective_state_update_kernel_simple(SelectiveStateUpdateParams 
     }
   }
   if constexpr (scaleState) {
-    if (params.update_state && state_batch != params.pad_slot_id) {
+    if (params.update_state && state_batch != params.pad_slot_id &&
+        dst_state_batch != params.pad_slot_id) {
       for (int l = lane; l < rowsPerWarp; l += warpSize) {
         auto _d = warp * rowsPerWarp + l;
         auto d = dim_offset + _d;
@@ -714,7 +717,8 @@ __global__ void selective_state_update_kernel_producer_consumer_vertical(
   {
     // auto const state_offset = (state_batch * nheads + head) * DIM;
     auto const read_state = (state_batch != params.pad_slot_id);
-    auto const write_state = read_state && params.update_state;
+    auto const write_state =
+        read_state && params.update_state && (dst_state_batch != params.pad_slot_id);
 
     if (lane == 0) {
       auto const* x_global_ptr = &x[batch * params.x_stride_batch + head * DIM];
@@ -790,7 +794,8 @@ __global__ void selective_state_update_kernel_producer_consumer_vertical(
       }
       convertAndStore(&output[batch * params.out_stride_batch + head * DIM + d], out_value);
       if constexpr (scaleState) {
-        if (params.update_state && state_batch != params.pad_slot_id) {
+        if (params.update_state && state_batch != params.pad_slot_id &&
+            dst_state_batch != params.pad_slot_id) {
           state_scale[dst_state_batch * params.state_scale_stride_batch + head * DIM + d] =
               sram.state_scale[d];
         }
@@ -1098,7 +1103,8 @@ __global__ void selective_state_update_kernel_producer_consumer_horizontal(
   if (warp == consumerWarps)  // producer
   {
     auto const read_state = (state_batch != params.pad_slot_id);
-    auto const write_state = read_state && params.update_state;
+    auto const write_state =
+        read_state && params.update_state && (dst_state_batch != params.pad_slot_id);
 
     cg::invoke_one(cg::coalesced_threads(), [&]() {
       if (read_state && write_state)
