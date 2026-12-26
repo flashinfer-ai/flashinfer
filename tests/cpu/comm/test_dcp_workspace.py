@@ -26,7 +26,18 @@ from flashinfer.comm.comm_backend import MPIBackend, TorchDistBackend
 @pytest.mark.parametrize("stage", ["allocate", "view", "success"])
 @pytest.mark.parametrize(
     "backend",
-    ["default", "mpi", "torch", "borrowed", "cached", "cached_mpi", "cached_torch"],
+    [
+        "default",
+        "mpi",
+        "torch",
+        "inherited_mpi",
+        "inherited_torch",
+        "borrowed",
+        "cached",
+        "cached_mpi",
+        "cached_torch",
+        "instance_torch",
+    ],
 )
 def test_dcp_comm_lifetime(monkeypatch, backend, stage):
     parent, child = Mock(), Mock()
@@ -35,21 +46,31 @@ def test_dcp_comm_lifetime(monkeypatch, backend, stage):
     if backend == "default":
         monkeypatch.setattr(dcp, "MpiComm", lambda: parent)
         parent.Create_group.return_value = child
-    elif backend in ("mpi", "cached_mpi"):
+    elif backend in ("mpi", "inherited_mpi", "cached_mpi"):
+
+        class InheritedMPI(MPIBackend):
+            pass
 
         class CustomMPI(MPIBackend):
             def Split(self, color, key):
                 return expected
 
-        adapter = MPIBackend() if backend == "mpi" else CustomMPI()
+        adapter = {
+            "mpi": MPIBackend,
+            "inherited_mpi": InheritedMPI,
+            "cached_mpi": CustomMPI,
+        }[backend]()
         adapter._mpicomm = parent
         parent.Split.return_value = child
         if backend == "cached_mpi":
             expected = MPIBackend()
             expected._mpicomm = child
         config = dcp.MnnvlConfig(comm_backend=adapter)
-    elif backend in ("torch", "cached_torch"):
+    elif backend in ("torch", "inherited_torch", "cached_torch", "instance_torch"):
         import torch.distributed as dist
+
+        class InheritedTorch(TorchDistBackend):
+            pass
 
         class CustomTorch(TorchDistBackend):
             def Split(self, color, key):
@@ -57,11 +78,20 @@ def test_dcp_comm_lifetime(monkeypatch, backend, stage):
 
         monkeypatch.setattr(dist, "is_initialized", lambda: True)
         expected = TorchDistBackend(child)
-        if backend == "torch":
+        if backend == "instance_torch":
             adapter = TorchDistBackend(group=parent)
             monkeypatch.setattr(adapter, "Split", lambda *_: expected)
-        else:
+        elif backend == "cached_torch":
             adapter = CustomTorch(group=parent)
+        else:
+            cls = TorchDistBackend if backend == "torch" else InheritedTorch
+            adapter = cls(group=parent)
+            monkeypatch.setattr(adapter, "Get_rank", lambda: 0)
+            monkeypatch.setattr(adapter, "allgather", lambda x: (x, (0, 1, 1)))
+            monkeypatch.setattr(adapter, "barrier", Mock())
+            monkeypatch.setattr(
+                dist, "new_subgroups_by_enumeration", lambda _: (child, [child])
+            )
         destroy = Mock()
         monkeypatch.setattr(dist, "destroy_process_group", destroy)
         config = dcp.MnnvlConfig(comm_backend=adapter)
@@ -76,8 +106,10 @@ def test_dcp_comm_lifetime(monkeypatch, backend, stage):
 
     def check_state(phase):
         assert memory.config is config
-        if backend == "mpi":
+        if backend in ("mpi", "inherited_mpi"):
             assert memory.comm._mpicomm is child
+        elif backend in ("torch", "inherited_torch"):
+            assert memory.comm._group is child
         else:
             assert memory.comm is expected
         if phase == stage:
@@ -106,11 +138,11 @@ def test_dcp_comm_lifetime(monkeypatch, backend, stage):
 
     assert memory.comm is prev_comm and memory.config is prev_config
     parent.Free.assert_not_called()
-    if backend == "torch":
+    if backend in ("torch", "inherited_torch"):
         destroy.assert_called_once_with(child)
-    elif backend == "cached_torch":
+    elif backend in ("cached_torch", "instance_torch"):
         destroy.assert_not_called()
-    elif backend in ("default", "mpi"):
+    elif backend in ("default", "mpi", "inherited_mpi"):
         child.Free.assert_called_once_with()
     else:
         child.Free.assert_not_called()

@@ -195,12 +195,13 @@ class TorchDistBackend:
 def _release_owned_split(parent: Any, child: Any) -> None:
     """Only the built-in Split implementations guarantee a fresh subgroup.
 
-    Custom backends (including subclasses) can return cached communicators,
-    even when the result is itself a built-in adapter.
+    Inheriting Split preserves ownership. Overriding it on a class or
+    instance can instead return a cached child, even of a built-in type.
     """
     if child is parent:
         return
-    if type(parent) is MPIBackend:
+    split = getattr(parent.Split, "__func__", None)
+    if split is MPIBackend.Split:
         child._mpicomm.Free()
-    elif type(parent) is TorchDistBackend and child._group is not None:
+    elif split is TorchDistBackend.Split and child._group is not None:
         child._dist.destroy_process_group(child._group)
