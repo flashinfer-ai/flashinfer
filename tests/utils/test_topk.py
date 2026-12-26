@@ -581,6 +581,95 @@ def test_multi_cta_top_k_under_torch_compile_keeps_row_states_per_stream(
     assert buf_a is not buf_b
 
 
+@pytest.mark.parametrize(
+    "api_kind", ["top_k", "page_table", "ragged", "renorm_probs", "mask_logits"]
+)
+def test_multi_cta_top_k_under_torch_compile_captures_cuda_graph(
+    api_kind, set_topk_algo, monkeypatch
+):
+    """Warm up compiled top-k APIs on one stream and capture them on another."""
+    set_topk_algo("multi_cta")
+    device = torch.device("cuda")
+    batch_size, vocab_size, k = 4, 131072, 512
+    scores = _build_strictly_descending_logits(batch_size, vocab_size, device)
+    probs = scores / scores.sum(dim=-1, keepdim=True)
+    lengths = torch.full((batch_size,), vocab_size, device=device, dtype=torch.int32)
+    pages = torch.arange(vocab_size, device=device, dtype=torch.int32).repeat(
+        batch_size, 1
+    )
+    offsets = torch.arange(batch_size, device=device, dtype=torch.int32) * vocab_size
+
+    buf_names = {
+        "top_k": "radix_topk_row_states",
+        "page_table": "radix_topk_row_states",
+        "ragged": "radix_topk_row_states",
+        "renorm_probs": "top_k_renorm_probs_row_states",
+        "mask_logits": "top_k_mask_logits_row_states",
+    }
+
+    def fn(x, p):
+        if api_kind == "top_k":
+            return flashinfer.top_k(x, k, sorted=True, deterministic=True)
+        if api_kind == "page_table":
+            return flashinfer.top_k_page_table_transform(
+                x, pages, lengths, k, deterministic=True
+            )
+        if api_kind == "ragged":
+            return flashinfer.top_k_ragged_transform(
+                x, offsets, lengths, k, deterministic=True
+            )
+        if api_kind == "renorm_probs":
+            return flashinfer.top_k_renorm_probs(p, k, is_deterministic=True)
+        return flashinfer.top_k_mask_logits(x, k)
+
+    # Load JIT modules outside Dynamo so tracing exercises only the runtime path.
+    fn(scores, probs)
+    torch.cuda.synchronize()
+
+    warm_stream = torch.cuda.Stream()
+    capture_stream = torch.cuda.Stream()
+    cache = flashinfer_utils._stream_cache_buf
+    buf_key = (buf_names[api_kind], scores.device, warm_stream.cuda_stream)
+    try:
+        compiled = torch.compile(fn, dynamic=True)
+        warm_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warm_stream):
+            compiled(scores, probs)
+            warm_buf = cache[buf_key]
+            warm_snapshot = warm_buf.clone()
+        warm_stream.synchronize()
+
+        cache_keys_before_capture = set(cache.keys())
+        cache_calls_during_capture = 0
+        orig_get_stream_cache_buf = flashinfer.topk._get_stream_cache_buf
+
+        def counting_get_stream_cache_buf(*args, **kwargs):
+            nonlocal cache_calls_during_capture
+            cache_calls_during_capture += 1
+            return orig_get_stream_cache_buf(*args, **kwargs)
+
+        graph = torch.cuda.CUDAGraph()
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                flashinfer.topk, "_get_stream_cache_buf", counting_get_stream_cache_buf
+            )
+            with torch.cuda.graph(graph, stream=capture_stream):
+                actual = compiled(scores, probs)
+        assert cache_calls_during_capture == 0
+        assert set(cache.keys()) == cache_keys_before_capture
+
+        scores.copy_(scores.flip(-1) * 1.5)
+        probs.copy_(probs.flip(-1).square())
+        probs.div_(probs.sum(dim=-1, keepdim=True))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert cache[buf_key] is warm_buf
+        assert torch.equal(warm_buf, warm_snapshot)
+        torch.testing.assert_close(actual, fn(scores, probs), rtol=0, atol=0)
+    finally:
+        torch._dynamo.reset()
+
+
 def test_multi_cta_row_states_graph_replay_isolated_from_eager_stream(set_topk_algo):
     """Captured launches own their ``row_states``; eager launches on another stream own theirs."""
     set_topk_algo("multi_cta")
