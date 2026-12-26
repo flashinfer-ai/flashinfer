@@ -103,6 +103,13 @@ def test_ties_pick_lowest_base():
     assert exceptions[0].numel() == 16 * 4  # the 20/21 window is all exceptions
 
 
+@pytest.mark.parametrize("value", [0, 1, 123, 255])
+def test_constant_tensor_picks_lowest_base(value):
+    # Both adjacent pairs can cover a constant byte, except at 0 and 255.
+    scales = torch.full((2, 32, 9), value, dtype=torch.uint8)
+    _check(scales)
+
+
 def test_accepts_e8m0_dtype():
     if not hasattr(torch, "float8_e8m0fnu"):
         pytest.skip("torch.float8_e8m0fnu unavailable")

@@ -18,7 +18,7 @@ X4T_POSITION_MASK = (1 << 24) - 1
 # Upper bound for the temporary device (or, on CPU, host) memory of one row slab
 # (see _slab_rows), not counting the input or the returned planes.
 _SLAB_BUDGET_BYTES = 256 << 20
-# Per row: int32 ``counts`` (256 bins) and ``window`` (255 bins) plus the int64
+# Worst case per row: int32 ``counts`` (256 bins) and ``window`` (255 bins) plus the int64
 # ``argmax`` result are alive together while the base is chosen.
 _HISTOGRAM_BYTES_PER_ROW = (256 + 255) * 4 + 8
 # Per scale, at the exception stage (the peak): int64 nonzero pairs (16), uint8
@@ -43,7 +43,7 @@ def _slab_rows(rows: int, cols: int) -> int:
 
 
 def _encode_slab(
-    flat: torch.Tensor, first_row: int, rows: int
+    flat: torch.Tensor, first_row: int, rows: int, lo: int, width: int
 ) -> tuple[torch.Tensor, torch.Tensor, list[int], int]:
     """Encode ``uint8 [n, cols]`` global rows ``first_row ..``.
 
@@ -56,17 +56,17 @@ def _encode_slab(
     device = flat.device
     selector_bytes = (cols + 7) // 8
 
-    counts = torch.zeros((n, 256), dtype=torch.int32, device=device)
-    index = flat.to(torch.int64)
+    counts = torch.zeros((n, width), dtype=torch.int32, device=device)
+    index = flat.to(torch.int32).sub_(lo)
     counts.scatter_add_(
         1,
         index,
         torch.ones((1, 1), dtype=torch.int32, device=device).expand(n, cols),
     )
     del index
-    window = counts[:, :255] + counts[:, 1:]
+    window = counts[:, :-1] + counts[:, 1:]
     # torch.argmax returns the first maximal index, i.e. the lowest base wins ties.
-    bases = window.argmax(dim=1, keepdim=True)
+    bases = window.argmax(dim=1, keepdim=True).add_(lo)
     del counts, window
 
     offsets = flat.to(torch.int16) - bases.to(torch.int16)
@@ -165,13 +165,18 @@ def encode_x4t_scales(
         raise RuntimeError("encode_x4t_scales cannot run during CUDA graph capture")
 
     flat = scales.contiguous().view(torch.uint8).reshape(experts * rows, cols)
+    # A winning pair must contain an observed byte. Keep low - 1 for ties
+    # and at least two bins so an all-zero tensor still has a window.
+    low, high = torch.stack(torch.aminmax(flat)).tolist()
+    lo = max(low - 1, 0)
+    width = max(high - lo + 1, 2)
     slab = _slab_rows(rows, cols)
     fixed_slabs: list[torch.Tensor] = []
     word_slabs: list[torch.Tensor] = []
     exception_counts = [0] * experts
     for start in range(0, experts * rows, slab):
         fixed, words, counts, first_expert = _encode_slab(
-            flat[start : start + slab], start, rows
+            flat[start : start + slab], start, rows, lo, width
         )
         fixed_slabs.append(fixed)
         word_slabs.append((words & 0xFFFFFFFF).to(torch.uint32))
