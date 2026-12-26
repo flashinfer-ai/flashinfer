@@ -158,7 +158,7 @@ def test_fp8_recipe_validation_before_unsupported_arch(
     legacy_cuda_env = backend == "cuda" and from_env
     exception = RuntimeError if legacy_cuda_env else ValueError
     error = (
-        "nvfp4_quantize requires SM100 or newer; got SM90"
+        "nvfp4_quantize requires SM8x or SM100 or newer; got SM90"
         if legacy_cuda_env
         else "requires fp16 or bf16 input"
     )
@@ -167,7 +167,7 @@ def test_fp8_recipe_validation_before_unsupported_arch(
         _quantize(name, x, backend, kwargs)
 
     if legacy_cuda_env:
-        capability_query.assert_called_once_with(torch.device("cuda:0"))
+        capability_query.assert_called_once_with(x.device)
     else:
         capability_query.assert_not_called()
     copy.assert_not_called()
@@ -197,16 +197,14 @@ def test_per_token_host_scale_rejected_before_unsupported_arch(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(8, 9), (9, 0)])
+@pytest.mark.parametrize("capability", [(7, 5), (9, 0)])
 @pytest.mark.parametrize("backend", ["cuda", "cute-dsl"])
 @pytest.mark.parametrize("name,kwargs", _CASES)
 def test_unsupported_quantizer_arch_rejected_before_backend(
     monkeypatch, capability, backend, name, kwargs
 ):
     device = torch.device("cuda:3")
-    monkeypatch.setattr(
-        torch.cuda, "current_device", lambda: 0 if name == "fp4_quantize" else 3
-    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     x = SimpleNamespace(device=device, shape=(2, 32), is_cuda=True)
     capability_query = Mock(
         side_effect=lambda queried: capability if queried == device else (10, 0)
@@ -222,7 +220,8 @@ def test_unsupported_quantizer_arch_rejected_before_backend(
 
     major, minor = capability
     with pytest.raises(
-        RuntimeError, match=f"{name} requires SM100 or newer; got SM{major}{minor}"
+        RuntimeError,
+        match=f"{name} requires SM8x or SM100 or newer; got SM{major}{minor}",
     ):
         _quantize(name, x, backend, kwargs)
 
@@ -237,7 +236,7 @@ class _BackendReached(Exception):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 0)])
+@pytest.mark.parametrize("capability", [(8, 0), (10, 0), (10, 3), (12, 0)])
 def test_supported_quantizer_arch_reaches_existing_dispatch(monkeypatch, capability):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     x = SimpleNamespace(
@@ -264,14 +263,14 @@ def test_supported_quantizer_arch_reaches_existing_dispatch(monkeypatch, capabil
 @pytest.mark.parametrize("name,kwargs", _CASES)
 def test_quantizer_rejects_real_unsupported_gpu(backend, name, kwargs):
     if not torch.cuda.is_available():
-        pytest.skip("Requires a CUDA GPU below SM100")
+        pytest.skip("Requires a CUDA GPU below SM80 or SM90")
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = utils.get_compute_capability(device)
-    if major >= 10:
-        pytest.skip("Requires a CUDA GPU below SM100")
+    if major == 8 or major >= 10:
+        pytest.skip("Requires a CUDA GPU below SM80 or SM90")
     x = torch.ones(2, 32, dtype=torch.bfloat16, device=device)
     with pytest.raises(
-        RuntimeError, match=f"requires SM100 or newer; got SM{major}{minor}"
+        RuntimeError, match=f"requires SM8x or SM100 or newer; got SM{major}{minor}"
     ):
         _quantize(name, x, backend, kwargs)
 
@@ -282,7 +281,9 @@ def test_cpu_input_quantizer_checks_selected_cuda_device(monkeypatch, name):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
     capability_query = Mock(return_value=(9, 0))
     monkeypatch.setattr(utils, "get_compute_capability", capability_query)
-    with pytest.raises(RuntimeError, match=f"{name} requires SM100 or newer; got SM90"):
+    with pytest.raises(
+        RuntimeError, match=f"{name} requires SM8x or SM100 or newer; got SM90"
+    ):
         _quantize(name, torch.ones(2, 32), "cuda", {})
     capability_query.assert_called_once_with(torch.device("cuda:3"))
 
@@ -297,16 +298,10 @@ _WRAPPER_CASES = [
 ]
 
 
-def _wrapper_target(name, backend):
-    return torch.device(
-        "cuda:3" if name == "mxfp4_quantize" and backend == "cute-dsl" else "cuda:0"
-    )
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("name,backend,kwargs", _WRAPPER_CASES)
 def test_wrapper_rejects_unsupported_launch_device(monkeypatch, name, backend, kwargs):
-    target = _wrapper_target(name, backend)
+    target = torch.device("cuda:3")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     capability_query = Mock(
         side_effect=lambda device: (9, 0) if device == target else (10, 0)
@@ -316,8 +311,10 @@ def test_wrapper_rejects_unsupported_launch_device(monkeypatch, name, backend, k
     monkeypatch.setattr(torch.Tensor, "item", item_read)
     if name == "nvfp4_quantize" and kwargs.get("per_token_activation"):
         kwargs = {"nvfp4_4over6": None, **kwargs}
-    x = SimpleNamespace(device=torch.device("cuda:3"), is_cuda=True)
-    with pytest.raises(RuntimeError, match=f"{name} requires SM100 or newer; got SM90"):
+    x = SimpleNamespace(device=target, is_cuda=True)
+    with pytest.raises(
+        RuntimeError, match=f"{name} requires SM8x or SM100 or newer; got SM90"
+    ):
         _quantize(name, x, backend, kwargs)
     capability_query.assert_called_once_with(target)
     item_read.assert_not_called()
@@ -326,7 +323,7 @@ def test_wrapper_rejects_unsupported_launch_device(monkeypatch, name, backend, k
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("name,backend,kwargs", _WRAPPER_CASES)
 def test_wrapper_preserves_supported_launch_device(monkeypatch, name, backend, kwargs):
-    target = _wrapper_target(name, backend)
+    target = torch.device("cuda:3")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     capability_query = Mock(
         side_effect=lambda device: (10, 0) if device == target else (9, 0)
@@ -335,7 +332,7 @@ def test_wrapper_preserves_supported_launch_device(monkeypatch, name, backend, k
     monkeypatch.setattr(fp4, "get_compute_capability", capability_query)
     monkeypatch.setattr(torch.Tensor, "cuda", lambda self: self)
     x = SimpleNamespace(device=torch.device("cuda:3"), is_cuda=True)
-    x.cuda = Mock(return_value=SimpleNamespace(device=torch.device("cuda:0")))
+    x.cuda = Mock(side_effect=AssertionError("CUDA input must not be copied"))
     backend_call = Mock(side_effect=_BackendReached)
     monkeypatch.setattr(fp4, "fp4_quantize", backend_call)
     monkeypatch.setattr(fp4, "get_fp4_quantization_module", backend_call)

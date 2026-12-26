@@ -23,6 +23,16 @@ import flashinfer
 from flashinfer.cudnn import prefill
 
 
+@pytest.fixture(autouse=True)
+def _without_the_trtllm_gen_auto_route(monkeypatch):
+    """These tests pin auto's cuDNN-versus-fa2 paged-prefill rule. On SM100 /
+    SM103, auto runs trtllm-gen where it serves the plan and cuDNN does not beat
+    it; that route is covered in test_sm10x_auto_trtllm_gen.py."""
+    monkeypatch.setattr(
+        flashinfer.prefill, "_blackwell_paged_auto_trtllm_gen", lambda *a, **kw: False
+    )
+
+
 @pytest.mark.parametrize(
     "field",
     ["table_width", "table_stride", "length_dtype", "length_stride", "kv_dtype"],

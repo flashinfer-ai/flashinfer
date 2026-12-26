@@ -375,12 +375,9 @@ std::vector<CutlassGemmConfig> get_candidate_configs_sm100(
   if (config & CutlassGemmConfig::GROUPED_GEMM) {
     std::vector<CutlassGemmConfig> candidate_configs;
     for (auto schedule : {EpilogueScheduleType::TMA, EpilogueScheduleType::NO_SMEM}) {
-      // TODO The tactic profiling is a bit long with all of these shapes enabled
-      //   Shape 4x4x1 shapes do not seem to give better performance in the cases I tested so we
-      //   disable it here
-      auto cluster_shapes = {
-          ClusterShape::ClusterShape_1x1x1, ClusterShape::ClusterShape_4x1x1,
-          ClusterShape::ClusterShape_4x2x1 /*, ClusterShape::ClusterShape_4x4x1*/};
+      // Dynamic cluster shapes 4x2x1 and 4x4x1 are left out: on B300 MoE shapes they matched
+      // the other cluster shapes within noise and only lengthened autotuning (PR description).
+      auto cluster_shapes = {ClusterShape::ClusterShape_1x1x1, ClusterShape::ClusterShape_4x1x1};
       for (auto cluster_shape : cluster_shapes) {
         auto fallback_cluster_shape = cluster_shape == ClusterShape::ClusterShape_1x1x1
                                           ? ClusterShape::ClusterShape_1x1x1

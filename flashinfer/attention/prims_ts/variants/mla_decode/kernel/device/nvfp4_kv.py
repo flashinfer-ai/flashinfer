@@ -157,8 +157,9 @@ def convert_nvfp4x8(word: Int32, scale: Int32):
 
     ``word`` contains eight consecutive four-bit values; ``scale`` is the
     ``prepare_nvfp4_scale`` operand (the E4M3 byte in its low eight bits except
-    on SM107). Return two words containing eight E4M3 bytes, rounded once with
-    saturation for ordinary FP8 MMA. No tensor-wide NVFP4 scale is applied.
+    on SM107 and ``sm_100f``). Return two words containing eight E4M3 bytes,
+    rounded once with saturation for ordinary FP8 MMA. No tensor-wide NVFP4
+    scale is applied.
     """
     if cutlass.const_expr(use_sm107_nvfp4_converter()):
         # The f16x2 sequence of _cvt_e2m1_word_to_e4m3_words, with the scale
@@ -646,20 +647,21 @@ def prepare_nvfp4_scale(scale: Int32) -> Int32:
     """Return the ``convert_nvfp4x8`` scale operand for one block16 scale.
 
     ``scale`` is a zero-extended E4M3 byte; prepare it once per sixteen-value
-    block. Other targets get the byte unchanged. On SM107 it becomes the f16x2
-    pair (scale, scale), built on the FMA pipe: a non-negative E4M3 byte at
-    bit 7 of an f16 lane encodes scale * 2^-8 exactly, E4M3 subnormals
-    included, and one HMUL2 by 256 restores it. The per-value conversions are
-    ALU-pipe F2FP instructions, so a per-word E4M3 -> f16 scale convert would
-    compete with them. CuTe DSL has no plain f16x2 multiply primitive, hence
-    the inline PTX.
+    block. Other targets get the byte unchanged. On SM107 and ``sm_100f``
+    family-target builds (``Arch.sm_100f``, including SM100/SM103), it becomes
+    the f16x2 pair (scale, scale) through ``cvt.rn.f16x2.e4m3x2``, which
+    preserves negative E4M3 scales and ``0x7F``/``0xFF`` NaN encodings.
     """
     if cutlass.const_expr(not use_sm107_nvfp4_converter()):
         return scale
+    sf_pair = (scale & Int32(0xFF)) * Int32(0x101)
     return cute.arch.inline_ptx(
-        "{ .reg .b32 k;\n  mov.b32 k, 0x5C005C00;\n  mul.rn.f16x2 {$w0}, {$r0}, k;\n}",
+        "{ .reg .b16 sf;\n"
+        "  mov.b32 {sf, _}, {$r0};\n"
+        "  cvt.rn.f16x2.e4m3x2 {$w0}, sf;\n"
+        "}",
         write_only_types=[Int32],
-        read_only_args=[scale * Int32(0x00800080)],
+        read_only_args=[sf_pair],
     )
 
 

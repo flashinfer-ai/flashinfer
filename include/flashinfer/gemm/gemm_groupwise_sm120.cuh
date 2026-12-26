@@ -135,7 +135,13 @@ cudaError_t CutlassGroupwiseScaledGEMMSM120(void* float_buffer, size_t float_buf
   using LayoutB = cutlass::layout::ColumnMajor;
   constexpr int AlignmentB = 128 / cutlass::sizeof_bits<ElementB>::value;
 
-  using ElementC = void;
+  // DTypeOut, not void: the SM120 epilogue builder derives ReuseSmem and DelayTmaStore
+  // from ElementC. With void it picks ReuseSmem = false and DelayTmaStore = true, and
+  // that delayed TMA store reads a shared-memory staging buffer that compute-sanitizer
+  // --tool racecheck reports a write-write hazard in; the released v0.7.7 configuration
+  // (ElementC = DTypeOut) stores each subtile immediately. beta = 0 below, so C is not
+  // read and C may share D's buffer.
+  using ElementC = DTypeOut;
   using LayoutC = cutlass::layout::RowMajor;
   constexpr int AlignmentC = 128 / cutlass::sizeof_bits<DTypeOut>::value;
 
@@ -199,11 +205,14 @@ cudaError_t CutlassGroupwiseScaledGEMMSM120(void* float_buffer, size_t float_buf
   auto layout_SFA = ScaleConfig::tile_atom_to_shape_SFA(cute::make_shape(m, n, k, l));
   auto layout_SFB = ScaleConfig::tile_atom_to_shape_SFB(cute::make_shape(m, n, k, l));
 
+  // beta = 0, so C may alias D and is never read.
+  DTypeOut* C_ptr = D_ptr;
+
   typename Gemm::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm,
       {m, n, k, l},
       {A_ptr, stride_A, B_ptr, stride_B, SFA_ptr, layout_SFA, SFB_ptr, layout_SFB},
-      {{}, nullptr, stride_C, D_ptr, stride_D},
+      {{}, C_ptr, stride_C, D_ptr, stride_D},
       detail::MakeCutlassHardwareInfo()};
 
   // Set alpha and beta for the epilogue

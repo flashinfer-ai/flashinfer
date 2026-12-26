@@ -323,6 +323,7 @@ class MoEWeightsMXFP8:
         act: Optional[str] = None,
         params: Sequence[Optional[float]] = (),
         device: Optional[torch.device] = None,
+        gate_first: bool = False,
     ) -> "MoEWeightsMXFP8":
         """Quantize the experts (``fc1 [E, 2I, H]`` rows ``[up, gate]`` for a gated chain, ``[E, I, H]`` for an ungated
         one; ``fc2 [E, H, I]``; bf16, or a wider floating dtype cast to bf16 one expert at a time) with the ``mxfp8.quant``
@@ -383,7 +384,7 @@ class MoEWeightsMXFP8:
         for e in range(E):
             rows = expert(fc1, e)
             if gated and not interleaved:
-                rows = interleave_fc1(rows.unsqueeze(0))[0]
+                rows = interleave_fc1(rows.unsqueeze(0), gate_first=gate_first)[0]
             mx_quantize(rows, MXFP8_FORMAT, "128x4", out=(w1[e], w1_sf[e]))
             mx_quantize(expert(fc2, e), MXFP8_FORMAT, "128x4", out=(w2[e], w2_sf[e]))
         return MoEWeightsMXFP8(

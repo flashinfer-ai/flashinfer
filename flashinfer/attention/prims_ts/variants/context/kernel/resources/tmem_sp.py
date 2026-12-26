@@ -1746,7 +1746,7 @@ class TmemSPResource(MemoryResource):
     ) -> SoftmaxScalar:
         """Keep the old row max when the tile raises it by at most the threshold."""
         _ = stage_info
-        threshold = Float32(self.cfg.corr_skip_threshold_log2)
+        threshold = Float32(self.cfg.softmax_rescale_threshold_log2)
         frozen = row_max
         if cutlass.const_expr(self.cfg.vc_attention):
             # VC-Attention keeps the row max in log2 units.

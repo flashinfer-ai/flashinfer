@@ -16,8 +16,14 @@ Other options:
 """
 
 import argparse
+import sys
+from pathlib import Path
+
+# Direct script execution puts tests/comm on sys.path instead of the checkout.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 import pytest
-import random
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
@@ -25,15 +31,7 @@ import torch.multiprocessing as mp
 
 from flashinfer.comm import all_gather_matmul
 from flashinfer.utils import get_compute_capability
-
-# Direct script execution puts tests/comm on sys.path instead of the checkout.
-if not __package__:
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 HID = 8192
 OUT_HID = 2048
@@ -54,7 +52,7 @@ def ref_gather_matmul(
     return out
 
 
-def setup(rank: int, world_size: int, port: int):
+def setup(rank: int, world_size: int, init_method: str):
     """Initialize distributed process group and return common state."""
     print(f"Rank {rank} of {world_size} is initializing")
     symm_mem.set_backend("NVSHMEM")
@@ -62,7 +60,7 @@ def setup(rank: int, world_size: int, port: int):
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -73,8 +71,8 @@ def setup(rank: int, world_size: int, port: int):
     return device, group
 
 
-def unit_test(rank: int, world_size: int, port: int, dtype: torch.dtype):
-    device, group = setup(rank, world_size, port)
+def unit_test(rank: int, world_size: int, init_method: str, dtype: torch.dtype):
+    device, group = setup(rank, world_size, init_method)
     w = torch.randn((HID, OUT_HID), device=device, dtype=dtype)
     inp = symm_mem.empty(16 * 1024, HID, device=device, dtype=dtype).normal_()
     out_push = all_gather_matmul(inp, w, group, verbose=True)
@@ -96,12 +94,17 @@ def unit_test(rank: int, world_size: int, port: int, dtype: torch.dtype):
 def test_all_gather_matmul(world_size, dtype: torch.dtype):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} GPUs")
-    port = random.randint(30000, 60000)
-    mp.spawn(unit_test, args=(world_size, port, dtype), nprocs=world_size, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            unit_test,
+            args=(world_size, init_method, dtype),
+            nprocs=world_size,
+            join=True,
+        )
 
 
-def run_profile(rank: int, world_size: int, port: int, dtype: torch.dtype):
-    device, group = setup(rank, world_size, port)
+def run_profile(rank: int, world_size: int, init_method: str, dtype: torch.dtype):
+    device, group = setup(rank, world_size, init_method)
     w = torch.randn((HID, OUT_HID), device=device, dtype=dtype)
     inp = symm_mem.empty(16 * 1024, HID, device=device, dtype=dtype).normal_()
     # Warmup
@@ -127,8 +130,8 @@ def run_profile(rank: int, world_size: int, port: int, dtype: torch.dtype):
     dist.destroy_process_group()
 
 
-def run_correctness(rank: int, world_size: int, port: int, dtype: torch.dtype):
-    device, group = setup(rank, world_size, port)
+def run_correctness(rank: int, world_size: int, init_method: str, dtype: torch.dtype):
+    device, group = setup(rank, world_size, init_method)
     w = torch.randn((HID, OUT_HID), device=device, dtype=dtype)
     bs_list = [2**15, 2**14, 2**13, 2**12]
     # Non-power-of-two sizes
@@ -145,8 +148,8 @@ def run_correctness(rank: int, world_size: int, port: int, dtype: torch.dtype):
     dist.destroy_process_group()
 
 
-def run_benchmark(rank: int, world_size: int, port: int, dtype: torch.dtype):
-    device, group = setup(rank, world_size, port)
+def run_benchmark(rank: int, world_size: int, init_method: str, dtype: torch.dtype):
+    device, group = setup(rank, world_size, init_method)
     w = torch.randn((HID, OUT_HID), device=device, dtype=dtype)
 
     # Warmup
@@ -281,17 +284,18 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    # IP port number for multi-process rendezvous
-    port = random.randint(30000, 60000)
-    world_size = torch.cuda.device_count()
-    dtype = getattr(torch, args.dtype)
-    spawn_kwargs = dict(args=(world_size, port, dtype), nprocs=world_size, join=True)
+    with file_rendezvous() as init_method:
+        world_size = torch.cuda.device_count()
+        dtype = getattr(torch, args.dtype)
+        spawn_kwargs = dict(
+            args=(world_size, init_method, dtype), nprocs=world_size, join=True
+        )
 
-    if args.profile:
-        mp.spawn(run_profile, **spawn_kwargs)
-    elif args.correctness:
-        mp.spawn(run_correctness, **spawn_kwargs)
-    elif args.benchmark:
-        mp.spawn(run_benchmark, **spawn_kwargs)
-    else:
-        mp.spawn(unit_test, **spawn_kwargs)
+        if args.profile:
+            mp.spawn(run_profile, **spawn_kwargs)
+        elif args.correctness:
+            mp.spawn(run_correctness, **spawn_kwargs)
+        elif args.benchmark:
+            mp.spawn(run_benchmark, **spawn_kwargs)
+        else:
+            mp.spawn(unit_test, **spawn_kwargs)

@@ -428,11 +428,13 @@ def test_cake_payload_plumbing(fake_cake) -> None:
 
     payloads, rt, _, kwargs = fake_cake.calls["dispatch"]
     assert rt == 2
+    # Payloads are ordered descending by element size so Cake's contiguous
+    # workspace packing stays aligned to every payload's element size.
     assert [p.dtype for p in payloads] == [
-        torch.bfloat16,
-        torch.uint8,
         torch.int32,
         torch.float32,
+        torch.bfloat16,
+        torch.uint8,
     ]
     # enable_pdl=None leaves the choice to the ops (device_support_pdl).
     assert kwargs["enable_pdl"] is None
@@ -445,6 +447,7 @@ def test_cake_payload_plumbing(fake_cake) -> None:
     assert result.hidden_states_scale.shape == (4, 1)
     assert result.topk_ids.shape == (4, 2)
     assert result.topk_weights.dtype == torch.float32
+    assert result.extra_payloads == ()
 
     buffer = comm.get_combine_input_buffer(torch.bfloat16)
     assert buffer.shape == (4, 8)
@@ -463,6 +466,32 @@ def test_cake_payload_plumbing(fake_cake) -> None:
     comm.dispatch(hidden, ids, weights)
     comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16))
     assert fake_cake.calls["combine"][2][-1] is False
+
+    # Mixed-dtype extras (narrow uint8 before wider int32) are sorted by
+    # element size for Cake's op and returned in the caller's order.
+    extra = (torch.ones(2, 3, dtype=torch.uint8), torch.ones(2, 4, dtype=torch.int32))
+    result = comm.dispatch(hidden, ids, extra_payloads=extra)
+    payloads = fake_cake.calls["dispatch"][0]
+    assert [p.element_size() for p in payloads] == sorted(
+        (p.element_size() for p in payloads), reverse=True
+    )
+    assert [(p.dtype, p.shape) for p in result.extra_payloads] == [
+        (torch.uint8, (6, 3)),
+        (torch.int32, (6, 4)),
+    ]
+    comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16))
+
+    # Invalid extra payloads fail before the dispatch op runs.
+    fake_cake.calls.pop("dispatch")
+    for bad_extra, match in (
+        (torch.ones(2, dtype=torch.int32), "2-D"),
+        (torch.ones(1, 4, dtype=torch.int32), "2 rows"),
+        (torch.ones(2, 8, dtype=torch.int32)[:, ::2], "contiguous"),
+        (torch.ones(2, 4, dtype=torch.int32, device="meta"), "device|cpu"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            comm.dispatch(hidden, ids, extra_payloads=(bad_extra,))
+        assert "dispatch" not in fake_cake.calls
 
     with pytest.raises(ValueError, match="runtime_max_tokens_per_rank"):
         comm.dispatch(hidden, ids, weights, runtime_max_tokens_per_rank=4)
@@ -561,7 +590,7 @@ _ONE_SIDED_LAYOUT = {
     "COMBINE_INPUT_SIZE_INDEX": 16,
     "WORKSPACE_SIZE_INDEX": 24,
     "MAX_RANKS": 256,
-    "MAX_PAYLOADS": 4,
+    "MAX_PAYLOADS": 6,
     "WORKSPACE_ALIGNMENT": 256,
 }
 
@@ -573,7 +602,10 @@ class _FakeOneSidedModule:
         self.calls: dict = {}
 
     def moe_a2a_get_workspace_layout(self, *args):
-        self.calls["layout"] = args[:-1]
+        # (ep_size, max_tokens, top_k, dispatch, combine input, EPLB experts),
+        # then the sentinel limit, format and hidden size.
+        self.calls["layout"] = args[:6]
+        self.calls["sentinel_layout"] = args[6:9]
         metainfo = args[-1]
         metainfo.zero_()
         metainfo[_ONE_SIDED_LAYOUT["COMBINE_INPUT_SIZE_INDEX"]] = 1 << 16
@@ -672,16 +704,14 @@ def test_nvlink_one_sided_sizes_workspace_by_format(fake_one_sided) -> None:
         extra_payload_bytes_per_token=16,
         eplb_stats_num_experts=4,
     )
-    ep, max_tokens, top_k, dispatch, combine_input, combine_recv, eplb, cft = (
-        fake_one_sided.module.calls["layout"]
-    )
+    ep, max_tokens, top_k, dispatch, combine_input, eplb = fake_one_sided.module.calls[
+        "layout"
+    ]
     assert (ep, max_tokens, top_k, eplb) == (2, 3, 2, 4)
-    # No CFT receive inbox or counters.
-    assert combine_recv == 0 and cft is False
     tokens = ep * max_tokens
     # NVFP4 values and scales, int32 ids, FP32 weights and the extra payload,
     # plus one alignment unit for each payload's own boundary.
-    assert dispatch == tokens * (32 + 4 + 2 * 4 * 2 + 16) + 4 * 256
+    assert dispatch == tokens * (32 + 4 + 2 * 4 * 2 + 16) + 6 * 256
     assert combine_input == tokens * 64 * 2
 
 
@@ -695,12 +725,16 @@ def _fake_sentinel(monkeypatch, module) -> list:
     )
 
     extended = []
+    layout = module.moe_a2a_get_workspace_layout
 
-    def extend(metainfo, max_tokens, fmt, hidden):
-        extended.append(max_tokens)
-        metainfo[_ONE_SIDED_LAYOUT["WORKSPACE_SIZE_INDEX"]] += 1 << 12
+    def layout_with_sentinel(*args):
+        layout(*args)
+        max_tokens, metainfo = args[6], args[-1]
+        if max_tokens:
+            extended.append(max_tokens)
+            metainfo[_ONE_SIDED_LAYOUT["WORKSPACE_SIZE_INDEX"]] += 1 << 12
 
-    module.moe_a2a_sentinel_extend_workspace_layout = extend
+    module.moe_a2a_get_workspace_layout = layout_with_sentinel
     monkeypatch.setattr(
         one_sided,
         "layout_constants",
@@ -742,8 +776,29 @@ def test_nvlink_one_sided_config_sync_protocol() -> None:
             assert dataclasses.replace(config, timeout_sec=5).sync_protocol == protocol
         fence = dataclasses.replace(NVLinkOneSidedConfig(), sync_protocol="fence")
         assert fence == NVLinkOneSidedConfig(sync_protocol="fence")
+        assert (
+            NVLinkOneSidedConfig(
+                auto_protocol_token_threshold=64
+            )._effective_auto_protocol_token_threshold()
+            == 64
+        )
     with pytest.raises(ValueError, match="sync_protocol must be one of"):
         NVLinkOneSidedConfig(sync_protocol="lamport")
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(
+            ValueError, match="auto_protocol_token_threshold must be a positive integer"
+        ):
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=bad)
+    for protocol in ("fence", "sentinel"):
+        with pytest.raises(ValueError, match="cannot be combined with sync_protocol"):
+            NVLinkOneSidedConfig(
+                sync_protocol=protocol, auto_protocol_token_threshold=64
+            )
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="cannot both be set"),
+    ):
+        NVLinkOneSidedConfig(auto_protocol_token_threshold=64, lamport_max_tokens=64)
 
 
 @pytest.mark.cpu_only
@@ -812,10 +867,6 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
     """sentinel_max_tokens under each protocol, and the steps the sentinel
     protocol takes: those within it without EPLB statistics; the fence
     protocol takes the rest."""
-    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-        config as config_module,
-    )
-
     extended = _fake_sentinel(monkeypatch, fake_one_sided.module)
 
     def limit(capacity, **config):
@@ -824,21 +875,22 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
         assert comm.sentinel_enabled == (comm.sentinel_max_tokens > 0)
         return comm.sentinel_max_tokens
 
-    # "auto": steps of at most AUTO_SENTINEL_MAX_TOKENS (256), within the capacity.
     assert limit(1000) == 256 and limit(3) == 3
     assert limit(1000, sync_protocol="sentinel") == 1000
     assert limit(3, sync_protocol="fence") == 0
     assert extended == [256, 3, 1000]
-    monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
-    assert limit(3) == 1 and limit(3, sync_protocol="sentinel") == 3
+    assert limit(3, auto_protocol_token_threshold=1) == 1
+    assert limit(3, sync_protocol="sentinel") == 3
+    assert limit(1000, auto_protocol_token_threshold=300) == 300
+    assert limit(3, auto_protocol_token_threshold=300) == 3
     with pytest.warns(DeprecationWarning):
         assert limit(1000, lamport_max_tokens=300) == 300
         assert limit(3, lamport_max_tokens=300) == 3
-        assert limit(3, lamport=True) == 1
+        assert limit(1000, lamport=True) == 256
         assert limit(3, lamport=False) == 0
         assert limit(3, cft=True) == 0
 
-    comm = _one_sided(_params(num_experts=8, top_k=4))
+    comm = _one_sided(_params(num_experts=8, top_k=4), auto_protocol_token_threshold=1)
     hidden = torch.ones(3, 8, dtype=torch.bfloat16)
     weights = torch.ones(3, 4)
 
@@ -900,15 +952,9 @@ def test_split_layer_step_bound_selects_sentinel(
     """MoEEpSplitLayer passes MoEEpTensors.runtime_max_tokens_per_rank to
     dispatch, so a layer step within sentinel_max_tokens takes the sentinel
     protocol; a larger bound, or none (the capacity), does not."""
-    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-        config as config_module,
-    )
-
     _fake_sentinel(monkeypatch, fake_one_sided.module)
-    # Under "auto" the sentinel protocol takes steps of 1 token per rank.
-    monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)  # host workspace
-    layer = _split_layer(NVLinkOneSidedConfig())
+    layer = _split_layer(NVLinkOneSidedConfig(auto_protocol_token_threshold=1))
     calls = fake_one_sided.module.calls
     for bound, sentinel in ((1, True), (2, False), (None, False)):
         layer(
@@ -920,7 +966,7 @@ def test_split_layer_step_bound_selects_sentinel(
             )
         )
         _, _, tokens_per_rank, args = calls["dispatch"]
-        assert (tokens_per_rank, args[8]) == (bound or 3, sentinel)
+        assert (tokens_per_rank, args[7]) == (bound or 3, sentinel)
     layer.destroy()
 
 
@@ -956,6 +1002,7 @@ def test_split_layer_keeps_packed_rows_on_fence() -> None:
         warnings.simplefilter("error", DeprecationWarning)
         for config in (
             NVLinkOneSidedConfig(),
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=8),
             NVLinkOneSidedConfig(sync_protocol="sentinel", timeout_sec=7),
             *deprecated,
         ):
@@ -977,20 +1024,17 @@ def test_split_layer_keeps_packed_rows_on_fence() -> None:
 
 @pytest.mark.cpu_only
 def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
-    """Every rank votes its protocol, its deprecated lamport_max_tokens and
-    whether it can run the sentinel protocol: ranks that differ in the first
-    two fail alike, and a rank that cannot run the sentinel protocol leaves
-    every rank on the fence protocol. Every rank constructs on its own thread;
-    the group's collectives must pair up."""
+    """Every rank votes its protocol and whether it can run the sentinel
+    protocol: ranks that differ in the protocol fail alike, and a rank that
+    cannot run the sentinel protocol leaves every rank on the fence protocol.
+    Every rank constructs on its own thread; the group's collectives must pair
+    up."""
     import threading
     from types import SimpleNamespace
 
     from flashinfer.comm import mnnvl
     from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
         communication as one_sided,
-    )
-    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-        config as config_module,
     )
 
     class Group:
@@ -1019,8 +1063,6 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
         "_sentinel_unsupported_reason",
         lambda *a: "simulated" if local.unsupported else None,
     )
-    # "auto" takes steps of up to 2 of the capacity's 3 tokens per rank.
-    monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 2)
 
     def construct(*configs, unsupported=()):
         group["g"] = Group(len(configs))
@@ -1055,9 +1097,9 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
             assert isinstance(result, ValueError), results
             assert f"{name} must be the same on every EP rank" in str(result)
 
-    auto, fence, sentinel = (
-        NVLinkOneSidedConfig(sync_protocol=p) for p in ("auto", "fence", "sentinel")
-    )
+    auto = NVLinkOneSidedConfig(auto_protocol_token_threshold=2)
+    fence = NVLinkOneSidedConfig(sync_protocol="fence")
+    sentinel = NVLinkOneSidedConfig(sync_protocol="sentinel")
     assert limits(construct(auto, auto)) == [2] * 2
     assert limits(construct(sentinel, sentinel)) == [3] * 2
     assert limits(construct(fence, fence)) == [0] * 2
@@ -1066,21 +1108,31 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
     assert limits(construct(auto, auto, unsupported=(0,))) == [0] * 2
     assert limits(construct(sentinel, sentinel, unsupported=(1,))) == [0] * 2
 
-    # The deprecated fields vote as the protocol and limit they select.
+    # Ranks must agree on the explicit setting even if it matches the default.
+    fail(
+        construct(
+            NVLinkOneSidedConfig(),
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=256),
+        ),
+        "auto_protocol_token_threshold",
+    )
+    fail(
+        construct(NVLinkOneSidedConfig(auto_protocol_token_threshold=1), auto),
+        "auto_protocol_token_threshold",
+    )
     with pytest.warns(DeprecationWarning):
-        lamport_off = NVLinkOneSidedConfig(lamport=False)
-        lamport_off_8 = NVLinkOneSidedConfig(lamport=False, lamport_max_tokens=8)
-        lamport_on = NVLinkOneSidedConfig(lamport=True)
+        lamport_limit = NVLinkOneSidedConfig(lamport_max_tokens=1)
         cft_on = NVLinkOneSidedConfig(cft=True)
-        limit_1, limit_3 = [NVLinkOneSidedConfig(lamport_max_tokens=n) for n in (1, 3)]
-    assert limits(construct(lamport_off, fence)) == [0] * 2
-    assert limits(construct(lamport_off_8, fence)) == [0] * 2
-    assert limits(construct(lamport_on, auto)) == [2] * 2
+    assert (
+        limits(
+            construct(
+                NVLinkOneSidedConfig(auto_protocol_token_threshold=1), lamport_limit
+            )
+        )
+        == [1] * 2
+    )
+    assert limits(construct(cft_on, fence)) == [0] * 2
     fail(construct(cft_on, auto), "sync_protocol")
-    assert limits(construct(limit_1, limit_1)) == [1] * 2
-    assert limits(construct(limit_1, limit_1, unsupported=(1,))) == [0] * 2
-    fail(construct(limit_1, auto), "lamport_max_tokens")
-    fail(construct(limit_1, limit_3), "lamport_max_tokens")
 
 
 @pytest.mark.cpu_only
@@ -1149,12 +1201,10 @@ def test_nvlink_one_sided_payload_plumbing(fake_one_sided) -> None:
         torch.int32,
         torch.float32,
     ]
-    rank, ep, top_k, num_experts, eplb, use_cft, id_index, invalid, use_sentinel = args[
-        :9
-    ]
+    rank, ep, top_k, num_experts, eplb, id_index, invalid, use_sentinel = args[:8]
     assert (rank, ep, top_k, num_experts, eplb) == (0, 2, 4, 8, None)
     # A fence step leaves the padding rows' expert ids to the sanitize op.
-    assert use_cft is False and id_index == -1 and invalid == -1
+    assert id_index == -1 and invalid == -1
     assert use_sentinel is False
     assert args[-2] == 60
     assert calls["sanitize"][0].shape == (2, 2, 4)
@@ -1163,6 +1213,7 @@ def test_nvlink_one_sided_payload_plumbing(fake_one_sided) -> None:
     assert result.hidden_states_scale.shape == (4, 16)
     assert result.topk_ids.shape == (4, 4)
     assert result.topk_weights.dtype == torch.float32
+    assert result.extra_payloads == ()
 
     buffer = comm.get_combine_input_buffer(torch.bfloat16)
     assert buffer.shape == (4, 8)
@@ -1171,17 +1222,49 @@ def test_nvlink_one_sided_payload_plumbing(fake_one_sided) -> None:
     assert out.shape == (2, 8)
     payload, local_num_tokens = calls["combine"][:2]
     assert payload.shape == (2, 2, 8) and local_num_tokens == 2
-    assert calls["combine"][11] is False  # no CFT counted writes
-    assert calls["combine"][14] is out and calls["combine"][-1] is False
+    assert calls["combine"][13] is out and calls["combine"][-1] is False
 
     # A full-capacity step.
     comm.dispatch(hidden, ids, weights)
-    assert calls["dispatch"][2] == 3 and calls["dispatch"][3][6] == -1
+    assert calls["dispatch"][2] == 3 and calls["dispatch"][3][5] == -1
     assert calls["sanitize"][0].shape == (2, 3, 4)
     output = torch.empty(2, 8, dtype=torch.bfloat16)
     assert (
         comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16), output=output) is output
     )
+
+    # Extra payloads need the fence protocol for every step: "auto" and
+    # "sentinel" instances reject them.
+    extra = (torch.ones(2, 3, dtype=torch.int32), torch.ones(2, 16, dtype=torch.uint8))
+    for protocol in ("auto", "sentinel"):
+        other = _one_sided(_params(num_experts=8, top_k=4), sync_protocol=protocol)
+        with pytest.raises(ValueError, match='sync_protocol="fence"'):
+            other.dispatch(hidden, ids, weights, extra_payloads=extra)
+        assert other._round is None
+    # On a fence instance they travel after the routing and come back in their
+    # order.
+    comm = _one_sided(_params(num_experts=8, top_k=4), sync_protocol="fence")
+    result = comm.dispatch(hidden, ids, weights, extra_payloads=extra)
+    payloads = calls["dispatch"][1]
+    assert payloads[3:] == list(extra)
+    assert [(p.dtype, p.shape) for p in result.extra_payloads] == [
+        (torch.int32, (6, 3)),
+        (torch.uint8, (6, 16)),
+    ]
+    assert result.topk_weights.shape == (6, 4)
+    comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16))
+
+    # Invalid extra payloads are rejected before dispatch starts.
+    calls.pop("dispatch")
+    for bad_extra, match in (
+        (torch.ones(2, dtype=torch.int32), "2-D"),
+        (torch.ones(1, 3, dtype=torch.int32), "2 rows"),
+        (torch.ones(2, 6, dtype=torch.int32)[:, ::2], "contiguous"),
+        (torch.ones(2, 3, dtype=torch.int32, device="meta"), "cpu"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            comm.dispatch(hidden, ids, weights, extra_payloads=(bad_extra,))
+        assert "dispatch" not in calls
 
     with pytest.raises(ValueError, match="runtime_max_tokens_per_rank"):
         comm.dispatch(hidden, ids, weights, runtime_max_tokens_per_rank=4)
@@ -1274,6 +1357,8 @@ def test_nvlink_two_sided_marks_padding_rows_invalid(monkeypatch) -> None:
     _, recv_hidden, args = calls["comm"][-1]
     assert recv_hidden.shape == (3, 8) and args[2] == "workspace"
 
+    assert result.extra_payloads == ()
+
     out = torch.empty(1, 8)
     assert comm.combine(torch.ones(3, 8), output=out) is out
     # One row per top-k slot of the single local token, summed over the slots.
@@ -1291,6 +1376,46 @@ def test_nvlink_two_sided_marks_padding_rows_invalid(monkeypatch) -> None:
         combined = comm.combine(expert_output, output=out)
         assert len(calls["comm"]) == num_calls + 1 and combined.shape == (0, 8)
         assert out is None or combined is out
+
+    extra = torch.ones(1, 4, dtype=torch.int32)
+    result = comm.dispatch(
+        torch.ones(1, 8), torch.tensor([[1, 3]]), extra_payloads=(extra,)
+    )
+    sent, (recv_extra,) = calls["comm"][-1][0], result.extra_payloads
+    assert sent is extra and recv_extra.dtype == torch.int32
+    assert recv_extra.shape == (3, 4)
+    comm.combine(torch.ones(3, 8))
+
+    # Zero-token ranks with a valid extra row width still run cleanly.
+    zero_extra = torch.empty(0, 4, dtype=torch.int32)
+    result = comm.dispatch(
+        torch.ones(0, 8),
+        torch.ones(0, 2, dtype=torch.int32),
+        extra_payloads=(zero_extra,),
+    )
+    assert result.extra_payloads[0].shape == (3, 4)
+    assert result.extra_payloads[0].dtype == torch.int32
+    comm.combine(torch.ones(3, 8))
+
+    # Invalid extra payloads fail before prepare() runs any collective.
+    calls.pop("prepare")
+    unaligned = torch.ones(1, 5, dtype=torch.int32).as_strided((1, 4), (4, 1), 1)
+    for bad_extra, match in (
+        (torch.ones(1, dtype=torch.int32), "2-D"),
+        (torch.ones(2, 4, dtype=torch.int32), "1 rows"),
+        (torch.ones(1, 8, dtype=torch.int32)[:, ::2], "contiguous"),
+        (torch.ones(1, 4, dtype=torch.int32, device="meta"), "cpu"),
+        (torch.ones(1, 0, dtype=torch.int32), "positive multiple of 16"),
+        (torch.ones(1, 3, dtype=torch.int32), "positive multiple of 16"),
+        (torch.ones(1, 240 * 1024 + 16, dtype=torch.uint8), "at most"),
+        (torch.ones(1, 1, dtype=torch.complex128), "divide 8"),
+        (unaligned, "16-byte aligned"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            comm.dispatch(
+                torch.ones(1, 8), torch.tensor([[1, 3]]), extra_payloads=(bad_extra,)
+            )
+        assert "prepare" not in calls
 
     comm.destroy()
     with pytest.raises(RuntimeError, match="destroyed"):

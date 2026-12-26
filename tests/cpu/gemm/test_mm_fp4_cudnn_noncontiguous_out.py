@@ -30,8 +30,12 @@ pytestmark = pytest.mark.cpu_only
 def _nvfp4_cpu_operands(m: int = 16, n: int = 32, k: int = 64):
     a = torch.zeros((m, k // 2), dtype=torch.uint8)
     b = torch.zeros((n, k // 2), dtype=torch.uint8).T
-    a_descale = torch.zeros((m, k // 16), dtype=torch.float8_e4m3fn)
-    b_descale = torch.zeros((n, k // 16), dtype=torch.float8_e4m3fn).T
+    # Scales in the 128x4 layout mm_fp4 reads: rows padded to 128, scale
+    # columns to 4. A linear (m, k // 16) array is shorter than that layout. The
+    # storage check runs after the out check and would reject a call that the
+    # out check lets through.
+    a_descale = torch.zeros((128, 4), dtype=torch.float8_e4m3fn)
+    b_descale = torch.zeros((128, 4), dtype=torch.float8_e4m3fn).T
     alpha = torch.ones((1,), dtype=torch.float32)
     return a, b, a_descale, b_descale, alpha
 
@@ -54,6 +58,25 @@ def _mock_sm100_cudnn(monkeypatch, *, override_shape_available: bool):
         gemm_base, "_cudnn_available_or_raise_for_backend", lambda _: True
     )
     monkeypatch.setattr(gemm_base, "_check_cudnn_fp4_availability", lambda: None)
+
+
+def test_auto_fp4_keeps_per_token_alpha_candidate(monkeypatch):
+    _mock_sm100_cudnn(monkeypatch, override_shape_available=True)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_arch", lambda device: None)
+    monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", lambda *_: None)
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+    a, b, a_descale, b_descale, _ = _nvfp4_cpu_operands()
+
+    class Selected(Exception):
+        pass
+
+    def select(*args):
+        raise Selected
+
+    monkeypatch.setattr(gemm_base, "_cute_dsl_gemm_fp4_runner", select)
+    with pytest.raises(Selected):
+        mm_fp4(a, b, a_descale, b_descale, torch.ones(a.size(0)), backend="auto")
 
 
 def test_auto_fp4_keeps_candidates_local_to_each_call(monkeypatch):

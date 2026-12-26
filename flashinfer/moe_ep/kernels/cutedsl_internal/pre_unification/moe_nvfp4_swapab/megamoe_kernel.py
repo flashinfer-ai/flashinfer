@@ -370,8 +370,8 @@ class Sm100MegaMoEKernel(Sm100SwapABSwigluFp4Fc12Kernel):
         self.enable_internode_relay = enable_internode_relay
         self.enable_nccl_gin = enable_nccl_gin
         if self.enable_nccl_gin and load_balance_mode != "static":
-            # The internode kernel schedules statically; atomic-counter
-            # scheduling is an intranode option.
+            # The internode kernel schedules statically; the atomic-counter
+            # claim stays an intranode option (production ABBA neutral).
             raise ValueError(
                 "enable_nccl_gin requires load_balance_mode='static'; got "
                 f"{load_balance_mode!r}"

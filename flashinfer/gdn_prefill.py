@@ -1585,7 +1585,9 @@ def chunk_gated_delta_rule(
     use_cp: Literal["auto"] | bool = "auto",
     state_indices: Optional[torch.Tensor] = None,
     _cp_chunk_len: Optional[int] = None,
-    backend: Literal["auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"] = "auto",
+    backend: Literal[
+        "auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "qla_cute"
+    ] = "auto",
     max_seqlen: Optional[int] = None,
     *,
     gate_domain: Literal["linear", "log"] = "linear",
@@ -1737,7 +1739,7 @@ def chunk_gated_delta_rule(
         Internal context-parallel chunk-length override used for testing and
         tuning. ``None`` lets the CP backend select the length automatically;
         an explicit value must be a multiple of 64.
-    backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"}
+    backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "qla_cute"}
         ``auto`` uses the native SM90/SM100/SM120 kernels and context-parallel
         routing, and may select cuDNN for measured SM100 raw-gate inference
         workloads. Automatic cuDNN selection requires both gate-fusion flags,
@@ -1829,7 +1831,11 @@ def chunk_gated_delta_rule(
         same values (vLLM's ``query_start_loc_cpu``, the prefix sums of
         SGLang's ``extend_seq_lens_cpu``). Used by ``backend="cake_gdn"``
         without CP, and on SM8x by the ``use_cp="auto"`` and V32 rules, which
-        need the exact longest sequence and keep the fused path without it.
+        take the exact longest sequence from it.  Without it the V32 rule does
+        not apply and the ``use_cp="auto"`` rule uses
+        ``ceil(total_seq_len / num_seqs)``, exact for one sequence and a lower
+        bound otherwise, so a ragged batch can miss CP but never enters it
+        wrongly.
         It is also required by the explicit experimental ``sm120_cute`` route.
         When given, the Cake
         route validates it on the host (non-decreasing, first entry ``0``,
@@ -2033,6 +2039,12 @@ def chunk_gated_delta_rule(
       official implementation. Stable automatic dispatch never selects it.
     - Supports GQA (``num_q_heads > num_k_heads = num_v_heads``) and GVA
       (``num_v_heads > num_q_heads = num_k_heads``).
+    - ``backend="qla_cute"`` explicitly selects an experimental B300-only
+      packed prefill backend with FP16/BF16 inputs, dimension 128, FP32
+      linear/log gates, int32/int64 offsets and V-first FP32 states. Host
+      offsets are optional. Explicit ``g`` and ``beta`` tensors are required;
+      their unit defaults do not apply. Only use_cp="auto" is qualified; see
+      ``flashinfer/experimental/qla_cute/README.md`` for its numerical domain.
     - The final state layout is ``[N, H, V, K]``.
     - Requires SM8x (Ampere), SM90 (Hopper), SM100/SM103 (Blackwell), SM107, SM110 or SM120.
       SM110 runs the SM100 non-CP and CP CuTe-DSL kernels (not ``cake_gdn``).
@@ -2046,12 +2058,60 @@ def chunk_gated_delta_rule(
       ``nvidia-cutlass-dsl[cu13]>=4.4.2`` (``pip install
       flashinfer-python[cu13]``).
     - On SM8x the state may not be FP8.
-    - ``use_cp="auto"`` selects CP on compute capability 8.0 when
-      ``cu_seqlens_cpu`` gives a longest sequence of at least 8192 tokens and
-      ``num_seqs * max(num_q_heads, num_v_heads)`` is at most 16.
+    - ``use_cp="auto"`` selects CP on compute capability 8.0 when the longest
+      sequence is at least 8192 tokens and
+      ``num_seqs * max(num_q_heads, num_v_heads)`` is at most 16.  The longest
+      sequence is read from ``cu_seqlens_cpu``; without it,
+      ``ceil(total_seq_len / num_seqs)`` stands in for it.
     """
-    if backend not in ("auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"):
+    if backend not in (
+        "auto",
+        "flashinfer",
+        "cake_gdn",
+        "cudnn",
+        "sm120_cute",
+        "qla_cute",
+    ):
         raise ValueError(f"unsupported GDN backend: {backend!r}")
+    if backend == "qla_cute":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.qla_cute.backend import run as run_qla_cute
+
+        warn_experimental_backend_once("chunk_gated_delta_rule", "qla_cute")
+        return run_qla_cute(
+            q,
+            k,
+            v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            output=output,
+            output_state=output_state,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            use_cp=use_cp,
+            state_indices=state_indices,
+            _cp_chunk_len=_cp_chunk_len,
+            max_seqlen=max_seqlen,
+            gate_domain=gate_domain,
+            use_gate_in_kernel=use_gate_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            beta_is_logit=beta_is_logit,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            output_state_indices=output_state_indices,
+            checkpoint_state_indices=checkpoint_state_indices,
+            prefix_lens=prefix_lens,
+            use_affine_split=use_affine_split,
+            _affine_split_count=_affine_split_count,
+            batch_invariant=batch_invariant,
+            train_states=train_states,
+        )
     if train_states is not None and not batch_invariant:
         raise ValueError("train_states requires batch_invariant=True")
     if batch_invariant:
@@ -2513,6 +2573,7 @@ def chunk_gated_delta_rule(
             sm8x_max_seqlen,
             _parallel_work,
             _device_capability,
+            minimum_cp_max_seqlen,
         )
         or should_use_cp_sm110_host(
             _parallel_work,

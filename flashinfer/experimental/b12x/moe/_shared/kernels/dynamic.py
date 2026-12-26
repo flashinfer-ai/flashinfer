@@ -837,7 +837,6 @@ class MoEDynamicKernelBackend:
         quant_recipe: str = "nvfp4",
         nvfp4_inline_scales: bool = False,
         prq2: bool = False,
-        prq2_w2_g64: bool = False,
         prq2_i_tail: bool = False,
         prq_w2s: bool = False,
         fp32_atomic_output: bool = False,
@@ -873,11 +872,6 @@ class MoEDynamicKernelBackend:
         ):
             raise ValueError("FP32 atomic output requires monolithic NVFP4 ReLU2")
         self.prq2 = bool(prq2)
-        # PRQ2 FC2 with one scale per 64 weights (prq2_r128_w2g64), and I % 128
-        # == 64 (Gemma 4 I 704): FC1 reads separate up and gate row views of I
-        # rows (TMA zero-fills the tail tile; its scales are staged as zero),
-        # FC2 reads two G64 scales per K128 slice.
-        self.prq2_w2_g64 = bool(prq2_w2_g64)
         # W2-s A4 prefill (unstaged tile): each SFB byte |g| becomes T_G[|g|] with
         # G = alpha[E + e] (FC1) / down_alpha[E + e] (FC2), the G row of the
         # alpha's A4 global block (fused_moe._impl.prq_a4_global_block).
@@ -885,16 +879,12 @@ class MoEDynamicKernelBackend:
         if self.prq_w2s and not self.prq2:
             raise ValueError("W2-s scales require PRQ2 weights")
         self.prq2_i_tail = bool(prq2_i_tail)
-        if (self.prq2_w2_g64 or self.prq2_i_tail) and not self.prq2:
-            raise ValueError("PRQ2 FC2 G64 and the I tail require PRQ2 weights")
-        # P2 G32/G16 (staged phases only) read the I tail as K64 units without FC2 G64.
         if self.prq2_i_tail and (
-            not (self.prq2_w2_g64 or materialize_intermediate)
+            not self.prq2
+            or not materialize_intermediate
             or activation not in ("silu", GELU_TANH)
         ):
-            raise ValueError(
-                "The PRQ2 I tail requires gated experts with FC2 G64 (or the staged phases)"
-            )
+            raise ValueError("The PRQ2 I tail requires staged gated experts")
         if self.prq2 and (
             quant_recipe != "nvfp4"
             or activation not in PRQ2_A4_ACTIVATIONS
@@ -1382,7 +1372,7 @@ class MoEDynamicKernelBackend:
         self.swap_ab = bool(swap_ab) and self.is_gated
         self.separate_w13_halves = bool(separate_w13_halves) and self.is_gated
         if self.prq2 and (self.separate_w13_halves or self.sf_vec_size != 16):
-            # PRQ2 stages one up-first FC1 plane with G128/G64 scales over K128
+            # PRQ2 stages one up-first FC1 plane with G128 scales over K128
             # tiles; split gate/up TMA boxes and 32-wide scale vectors differ.
             raise ValueError(
                 "PRQ2 dynamic MoE needs sf_vec_size=16 and joint w13 halves"
@@ -2689,18 +2679,15 @@ class MoEDynamicKernelBackend:
         stage,
         lane,
         barrier,
-        set_offset: cutlass.Constexpr[int],
     ):
-        """Stage one signed scale byte per row of a 128-row tile (I tail, G64).
+        """Stage one signed scale byte per valid row of a 128-row tile.
 
         Tile row r reads row first_row + r, group ``group`` of ``groups_per_row``
         groups; rows r >= valid_rows stage a zero scale, so that their decoded
         weights are zero (TMA zero-fills their seeds, which do not decode to zero).
-        The bytes land at stage * 1024 + set_offset."""
+        The bytes land at stage * 1024."""
         source = cute.recast_ptr(signed_scales, dtype=cutlass.Uint8)
-        target_address = (
-            shared_ptr_to_u32(target.iterator) + stage * Int32(1024) + Int32(set_offset)
-        )
+        target_address = shared_ptr_to_u32(target.iterator) + stage * Int32(1024)
         word = Uint32(0)
         for byte in cutlass.range_constexpr(4):
             r = lane * Int32(4) + Int32(byte)
@@ -2729,27 +2716,18 @@ class MoEDynamicKernelBackend:
         packed,
         metadata,
         stage,
-        g64: cutlass.Constexpr[bool] = False,
         w2s_lut: Int32 = Int32(0),
     ):
         """Decode the native B fragment while preserving its register layout.
         ``w2s_lut``: shared address of the task's T_G (128 bytes, W2-s only): the
-        SFB byte becomes T_G[|g|], one lookup per row and K64 block (G128 and G64
-        repeat one byte over the four K16 blocks).
-        ``g64``: FC2 G64 scales, a second byte set at +128 for K 64..127 of the
-        K128 stage (one K64 MMA block per call)."""
+        SFB byte becomes T_G[|g|], one lookup per row and K64 block."""
         seeds = cute.recast_tensor(packed, cutlass.Uint16)
         words = cute.recast_tensor(fragment, Uint32)
         words_per_atom = cute.size(fragment, mode=[0]) // 8
         for rr in cutlass.range_constexpr(cute.size(coordinates, mode=[1])):
             rc = cute.idx2crd(rr, coordinates.shape[1])
-            row, local_k0 = coordinates[cute.idx2crd(0, coordinates.shape[0]), rc]
-            if cutlass.const_expr(g64):
-                scale = metadata[row + Int32(128) * (local_k0 // Int32(64)), stage].to(
-                    Uint32
-                )
-            else:
-                scale = metadata[row, stage].to(Uint32)
+            row, _ = coordinates[cute.idx2crd(0, coordinates.shape[0]), rc]
+            scale = metadata[row, stage].to(Uint32)
             scale_words[rr] = (scale & Uint32(127)) * Uint32(0x01010101)
             if cutlass.const_expr(self.prq_w2s):
                 scale_words[rr] = Uint32(
@@ -3464,9 +3442,6 @@ class MoEDynamicKernelBackend:
             + sfb_transfer_bytes
         )
         phase2_tma_copy_bytes = b_stage_tma_bytes + sfb_transfer_bytes
-        if cutlass.const_expr(self.prq2_w2_g64):
-            # FC2 stages a second G64 scale byte per row.
-            phase2_tma_copy_bytes = phase2_tma_copy_bytes + self.tile_shape_mnk[1]
         # swap_ab with a mid-atom gate base loads a second weight atom (atom-hi)
         # into sB_up/sSFB_up during the gate pass, so the gate mbarrier expects
         # those extra bytes; the up/phase2 pipelines are unchanged.
@@ -3621,11 +3596,6 @@ class MoEDynamicKernelBackend:
             prq2_scales = cute.make_tensor(
                 cute.recast_ptr(storage.sSFB.data_ptr(), dtype=cutlass.Uint8),
                 cute.make_layout((128, self.ab_stage), stride=(1, 1024)),
-            )
-            # FC2 G64: two 128-byte scale sets per stage (K 0..63, K 64..127).
-            prq2_scales_g64 = cute.make_tensor(
-                cute.recast_ptr(storage.sSFB.data_ptr(), dtype=cutlass.Uint8),
-                cute.make_layout((256, self.ab_stage), stride=(1, 1024)),
             )
             # Gated FC1 stages its up tiles in the separate up buffers.
             prq2_seeds_up = prq2_seeds
@@ -8582,11 +8552,8 @@ class MoEDynamicKernelBackend:
                                     prq2_b_coordinates[None, None, 0],
                                     prq2_scale_words[None, 0],
                                     prq2_seeds,
-                                    prq2_scales_g64
-                                    if self.prq2_w2_g64
-                                    else prq2_scales,
+                                    prq2_scales,
                                     phase2_cons_state.index,
-                                    g64=self.prq2_w2_g64,
                                     w2s_lut=w2s_lut2,
                                 )
                             else:
@@ -8937,11 +8904,8 @@ class MoEDynamicKernelBackend:
                                             prq2_b_coordinates[None, None, k_next],
                                             prq2_scale_words[None, k_next],
                                             prq2_seeds,
-                                            prq2_scales_g64
-                                            if self.prq2_w2_g64
-                                            else prq2_scales,
+                                            prq2_scales,
                                             phase2_cons_state.index,
-                                            g64=self.prq2_w2_g64,
                                             w2s_lut=w2s_lut2,
                                         )
                                     else:
@@ -10422,7 +10386,6 @@ class MoEDynamicKernelBackend:
                                     prod_state.index,
                                     lane_id,
                                     ml_pipeline.producer_get_barrier(prod_state),
-                                    0,
                                 )
                             else:
                                 self._stage_prq2_scales(
@@ -10609,7 +10572,6 @@ class MoEDynamicKernelBackend:
                                     up_prod_state.index,
                                     lane_id,
                                     up_pipeline.producer_get_barrier(up_prod_state),
-                                    0,
                                 )
                             elif cutlass.const_expr(self.prq2):
                                 self._stage_prq2_scales(
@@ -10689,54 +10651,21 @@ class MoEDynamicKernelBackend:
                                     phase2_prod_state
                                 ),
                             )
-                            if cutlass.const_expr(self.prq2_w2_g64):
-                                # G64: groups 2s and 2s + 1 of the K128 slice s; a
-                                # half last slice (I % 128 == 64) re-reads the row's
-                                # last group for K 64..127, where the activation is 0.
-                                down_groups = Int32(
+                            self._stage_prq2_scales(
+                                compressed_down,
+                                prq2_scales,
+                                task_expert_idx,
+                                output_tile_idx,
+                                intermediate_slice,
+                                Int32(a_input.shape[1]),
+                                # FC2 K is the intermediate size: half the gated w13 rows.
+                                Int32(
                                     b_w13_u32.shape[0] // (2 if self.is_gated else 1)
-                                ) // Int32(64)
-                                second_group = Int32(2) * intermediate_slice + Int32(1)
-                                if second_group > down_groups - Int32(1):
-                                    second_group = down_groups - Int32(1)
-                                for g64_set in cutlass.range_constexpr(2):
-                                    self._stage_prq2_scale_rows(
-                                        compressed_down,
-                                        prq2_scales,
-                                        task_expert_idx,
-                                        output_tile_idx * Int32(128),
-                                        Int32(128),
-                                        Int32(2) * intermediate_slice
-                                        if g64_set == 0
-                                        else second_group,
-                                        down_groups,
-                                        Int32(a_input.shape[1]),
-                                        phase2_prod_state.index,
-                                        lane_id,
-                                        phase2_pipeline.producer_get_barrier(
-                                            phase2_prod_state
-                                        ),
-                                        128 * g64_set,
-                                    )
-                            else:
-                                self._stage_prq2_scales(
-                                    compressed_down,
-                                    prq2_scales,
-                                    task_expert_idx,
-                                    output_tile_idx,
-                                    intermediate_slice,
-                                    Int32(a_input.shape[1]),
-                                    # FC2 K is the intermediate size: half the gated w13 rows.
-                                    Int32(
-                                        b_w13_u32.shape[0]
-                                        // (2 if self.is_gated else 1)
-                                    ),
-                                    phase2_prod_state.index,
-                                    lane_id,
-                                    phase2_pipeline.producer_get_barrier(
-                                        phase2_prod_state
-                                    ),
-                                )
+                                ),
+                                phase2_prod_state.index,
+                                lane_id,
+                                phase2_pipeline.producer_get_barrier(phase2_prod_state),
+                            )
                         else:
                             cute.copy(
                                 tma_b_down,

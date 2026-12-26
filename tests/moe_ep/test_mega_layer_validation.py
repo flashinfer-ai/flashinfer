@@ -445,6 +445,47 @@ def test_mega_layer_init_skips_fleet_weights_when_transformed_supplied(
     assert layer._transformed is not None
 
 
+def test_mega_layer_init_requires_weights_it_can_use(dist_not_initialized):
+    """preprocess_weights=False without transformed_weights leaves the layer no
+    weights to run: refused at construction, where the ranks agree on their
+    weights, not at the first forward."""
+    import torch
+
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        MegaConfig,
+        MoEEpConfigError,
+        MoEEpMegaLayer,
+        MoEWeightPack,
+        Sm100_Fp8_Fp4_Bf16_Deepgemm_MegaMoeConfig,
+    )
+
+    with (
+        mock.patch(
+            "flashinfer.moe_ep.backends.mega.kernel.sm100.fp8_fp4_bf16_deepgemm.backend.validate_mega_arch"
+        ),
+        pytest.raises(
+            MoEEpConfigError, match="requires MegaConfig.transformed_weights"
+        ),
+    ):
+        MoEEpMegaLayer(
+            bootstrap=BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False),
+            fleet_params=FleetParams(
+                num_experts=1, max_tokens_per_rank=64, token_hidden_size=128
+            ),
+            weights=MoEWeightPack(
+                w13=torch.zeros(1, 256, 128), w2=torch.zeros(1, 128, 128)
+            ),
+            backend=MegaConfig(
+                megakernel=Sm100_Fp8_Fp4_Bf16_Deepgemm_MegaMoeConfig(
+                    intermediate_size=128, top_k=2
+                ),
+                preprocess_weights=False,
+            ),
+        )
+
+
 def test_mega_layer_forward_deferred_bootstrap_validation():
     import torch
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import time
 from datetime import timedelta
 from unittest.mock import patch
@@ -16,6 +15,7 @@ import torch.multiprocessing as mp
 import b12x
 from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 
 pytestmark = pytest.mark.skipif(
@@ -24,25 +24,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _check_reduction(output: torch.Tensor, expected: float) -> None:
     torch.testing.assert_close(
         output, torch.full_like(output, expected), rtol=0, atol=0
     )
 
 
-def _worker(rank: int, port: int) -> None:
+def _worker(rank: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     other_device = 1 - rank
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=2,
         timeout=timedelta(seconds=90),
@@ -152,13 +146,9 @@ def _worker(rank: int, port: int) -> None:
 def test_pool_teardown_uses_resident_device_after_graph_replay() -> None:
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("two assigned CUDA devices are required")
-    context = mp.spawn(_worker, args=(_free_port(),), nprocs=2, join=False)
-    deadline = time.monotonic() + 180
-    while not context.join(timeout=1):
-        if time.monotonic() >= deadline:
-            for process in context.processes:
-                if process.is_alive():
-                    process.terminate()
-            for process in context.processes:
-                process.join(timeout=5)
-            pytest.fail("PCIe teardown workers exceeded the 180-second deadline")
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [(rank, init_method) for rank in range(2)],
+            timeout=180,
+        )
