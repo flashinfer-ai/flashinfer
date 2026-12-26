@@ -549,3 +549,174 @@ class TestSelectiveStateUpdateNumAcceptedTokens:
                     self.ATOL,
                     self.RTOL,
                 )
+
+
+def test_mtp_disable_state_update_with_dst_indices():
+    """Regression test for #11337: disable_state_update=True must skip state
+    and state_scale writes when dst_state_batch_indices is set."""
+    torch.manual_seed(42)
+    B, T, H, G, D, S = 4, 4, 64, 8, 64, 128
+
+    # 1. Fixed-length 4D MTP (bf16) with 1D dst_state_batch_indices.
+    state_init = torch.ones(8, H, D, S, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    dt = (
+        (0.1 * torch.randn(B, T, H, 1, dtype=torch.bfloat16, device="cuda").abs())
+        .expand(-1, -1, -1, D)
+    )
+    A = (-1.0 - torch.rand(H, 1, 1, dtype=torch.float32, device="cuda")).expand(
+        -1, D, S
+    )
+    Bm = torch.randn(B, T, G, S, dtype=torch.bfloat16, device="cuda")
+    Cm = torch.randn(B, T, G, S, dtype=torch.bfloat16, device="cuda")
+    Dm = torch.randn(H, 1, dtype=torch.bfloat16, device="cuda").expand(-1, D)
+    src = torch.arange(B, device="cuda")
+    dst = torch.arange(B, 2 * B, device="cuda")
+
+    state_dis = state_init.clone()
+    out_dis = torch.empty_like(x)
+    flashinfer.mamba.selective_state_update(
+        state_dis,
+        x,
+        dt,
+        A,
+        Bm,
+        Cm,
+        Dm,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst,
+        out=out_dis,
+        disable_state_update=True,
+        algorithm="simple",
+    )
+    state_en = state_init.clone()
+    out_en = torch.empty_like(x)
+    flashinfer.mamba.selective_state_update(
+        state_en,
+        x,
+        dt,
+        A,
+        Bm,
+        Cm,
+        Dm,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst,
+        out=out_en,
+        disable_state_update=False,
+        algorithm="simple",
+    )
+    assert torch.equal(state_dis, state_init)
+    assert torch.equal(out_dis, out_en)
+    assert torch.equal(state_en[:B], state_init[:B])
+    assert (state_en[B:] != state_init[B:]).flatten(1).any(dim=1).all()
+
+    # 2. Varlen 3D MTP with 2D dst_state_batch_indices including PAD_SLOT_ID.
+    cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32, device="cuda")
+    n_seqs = cu_seqlens.numel() - 1
+    total_tokens = int(cu_seqlens[-1].item())
+    tensors = _make_base_tensors(
+        total_tokens, H, D, S, G, state_cache_size=12, device="cuda"
+    )
+    vl_src = torch.tensor([0, 1, 2], dtype=torch.int64, device="cuda")
+    vl_dst = torch.tensor(
+        [
+            [3, 4, 5, 11],
+            [6, 7, 11, 11],
+            [8, PAD_SLOT_ID, 9, 10],
+        ],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    vl_init = tensors["state"].clone()
+    vl_state_dis = vl_init.clone()
+    vl_out_dis = torch.empty_like(tensors["x"])
+    flashinfer.mamba.selective_state_update(
+        vl_state_dis,
+        tensors["x"],
+        tensors["dt"],
+        tensors["A"],
+        tensors["B"],
+        tensors["C"],
+        D=tensors["D"],
+        dt_bias=tensors["dt_bias"],
+        dt_softplus=True,
+        state_batch_indices=vl_src,
+        dst_state_batch_indices=vl_dst,
+        pad_slot_id=PAD_SLOT_ID,
+        out=vl_out_dis,
+        cu_seqlens=cu_seqlens,
+        cache_steps=T,
+        disable_state_update=True,
+        algorithm="simple",
+    )
+    vl_state_en = vl_init.clone()
+    vl_out_en = torch.empty_like(tensors["x"])
+    flashinfer.mamba.selective_state_update(
+        vl_state_en,
+        tensors["x"],
+        tensors["dt"],
+        tensors["A"],
+        tensors["B"],
+        tensors["C"],
+        D=tensors["D"],
+        dt_bias=tensors["dt_bias"],
+        dt_softplus=True,
+        state_batch_indices=vl_src,
+        dst_state_batch_indices=vl_dst,
+        pad_slot_id=PAD_SLOT_ID,
+        out=vl_out_en,
+        cu_seqlens=cu_seqlens,
+        cache_steps=T,
+        disable_state_update=False,
+        algorithm="simple",
+    )
+    assert torch.equal(vl_state_dis, vl_init)
+    assert torch.equal(vl_out_dis, vl_out_en)
+    changed_vl = (vl_state_en != vl_init).flatten(1).any(dim=1).nonzero().flatten()
+    assert changed_vl.tolist() == [3, 4, 5, 6, 7, 8, 9, 10]
+    assert n_seqs == 3
+
+    # 3. Quantized int16 state + float32 state_scale with 1D dst_state_batch_indices.
+    q_state_init = torch.full((8, H, D, S), 100, dtype=torch.int16, device="cuda")
+    q_scale_init = torch.full((8, H, D), 0.01, dtype=torch.float32, device="cuda")
+    q_state_dis = q_state_init.clone()
+    q_scale_dis = q_scale_init.clone()
+    q_out_dis = torch.empty_like(x)
+    flashinfer.mamba.selective_state_update(
+        q_state_dis,
+        x,
+        dt,
+        A,
+        Bm,
+        Cm,
+        Dm,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst,
+        state_scale=q_scale_dis,
+        out=q_out_dis,
+        disable_state_update=True,
+        algorithm="simple",
+    )
+    q_state_en = q_state_init.clone()
+    q_scale_en = q_scale_init.clone()
+    q_out_en = torch.empty_like(x)
+    flashinfer.mamba.selective_state_update(
+        q_state_en,
+        x,
+        dt,
+        A,
+        Bm,
+        Cm,
+        Dm,
+        state_batch_indices=src,
+        dst_state_batch_indices=dst,
+        state_scale=q_scale_en,
+        out=q_out_en,
+        disable_state_update=False,
+        algorithm="simple",
+    )
+    assert torch.equal(q_state_dis, q_state_init)
+    assert torch.equal(q_scale_dis, q_scale_init)
+    assert torch.equal(q_out_dis, q_out_en)
+    assert (q_state_en[B:] != q_state_init[B:]).flatten(1).any(dim=1).all()
+    assert (q_scale_en[B:] != q_scale_init[B:]).flatten(1).any(dim=1).all()
