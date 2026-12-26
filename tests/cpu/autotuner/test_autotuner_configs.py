@@ -13,11 +13,13 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import types
 
 import pytest
 import torch
 
+import flashinfer.autotune_cache as autotune_cache
 import flashinfer.autotuner.autotuner as autotuner_module
 from flashinfer.autotuner import (
     AutoTuner,
@@ -28,6 +30,11 @@ from flashinfer.autotuner import (
     _tactic_to_json,
     autotune,
 )
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 def _config_entries(data: dict) -> dict:
@@ -1181,61 +1188,105 @@ class TestSaveKeepsAnotherWritersEntry:
             assert (hit, tactic) == (True, expected)
 
     @pytest.mark.cpu_only
-    def test_retune_retires_other_runner_instance_same_file_key(self):
-        """A retune under another measurement policy retires other runner_hash
-        instances sharing the same file_key, so they stop serving the
-        superseded tactic."""
-        first, second = FakeRunnerA(value=1), FakeRunnerA(value=2)
-        assert hash(first) != hash(second)
-        inputs = [torch.zeros(10, 20)]
-        retuned = TuningConfig(use_cuda_graph=True, cuda_graph_profile_replays=4)
-        tuner = self._process()
-        _populate_cache(tuner, first, "op1", self.PROFILE, 1)
+    @pytest.mark.skipif(fcntl is None, reason="needs flock")
+    def test_concurrent_saves_keep_each_others_entries(self, tmp_path, monkeypatch):
+        """A save that starts while another one is between its read and its
+        replace waits for it, so neither drops the other's new entry."""
+        path = str(tmp_path / "cache.json")
+        first, second = self._process(), self._process()
+        _populate_cache(second, FakeRunnerA(), "op2", self.PROFILE, 2)
+        waiting = threading.Event()
+        flock = fcntl.flock
 
-        key_second = AutoTuner._get_cache_key("op1", second, self.PROFILE, retuned)
-        assert key_second.file_key == self._key("op1", first)
-        tuner._discard_profile_cache(
-            "op1",
-            [second],
-            self.PROFILE,
-            retuned,
-            inputs,
-            republish_key=key_second.file_key,
-        )
-        tuner._cache_profile_result(key_second, None, retuned, 2, {})
+        def contended_flock(fd, operation):
+            try:
+                flock(fd, operation)
+            except BlockingIOError:
+                waiting.set()
+                raise
 
-        hit, _, tactic, _ = tuner.search_cache(
-            "op1", [first], self.PROFILE, _TUNING_CONFIG, inputs=inputs
-        )
-        assert not (hit and tactic == 1)
+        monkeypatch.setattr(fcntl, "flock", contended_flock)
+        other = threading.Thread(target=second.save_configs, args=(path,))
+        mkstemp = tempfile.mkstemp
+
+        def mkstemp_during_other_save(*args, **kwargs):
+            if threading.current_thread() is not other:
+                other.start()
+                assert waiting.wait(timeout=30)
+            return mkstemp(*args, **kwargs)
+
+        monkeypatch.setattr(tempfile, "mkstemp", mkstemp_during_other_save)
+        self._save(first, path, "op1", 1)
+        other.join(timeout=30)
+        assert self._saved(path) == {self._key("op1"): 1, self._key("op2"): 2}
 
     @pytest.mark.cpu_only
-    def test_live_runner_instances_do_not_evict_each_other(self, monkeypatch):
-        """Two live instances that share a file_key, such as MoE layers with
-        different expert offsets, are each profiled once and both replay."""
-        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-        monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
-        profiled = []
+    def test_unlocked_save_restores_an_entry_a_concurrent_save_dropped(
+        self, tmp_path, monkeypatch
+    ):
+        """After a save without the lock, a key missing from the file may be
+        one that a concurrent save dropped: the next save writes it again,
+        also when it does get the lock."""
 
-        def profile(self, runner, inputs, tactic, config, **kwargs):
-            profiled.append(runner.value)
-            return 1.0 if tactic == 1 else 2.0
+        def no_lock(fd):
+            raise OSError("no locks here")
 
-        monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
-        first, second = FakeRunnerA(value=0), FakeRunnerA(value=32)
-        assert hash(first) != hash(second)
-        assert self._key("op1", first) == self._key("op1", second)
-        inputs = [torch.zeros(10, 20)]
+        lock_exclusive = autotune_cache._lock_exclusive
+        monkeypatch.setattr(autotune_cache, "_lock_exclusive", no_lock)
+        path = str(tmp_path / "cache.json")
+        first, second = self._process(), self._process()
+        mkstemp = tempfile.mkstemp
+
+        def mkstemp_after_other_save(*args, **kwargs):
+            monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+            self._save(second, path, "op2", 2)
+            return mkstemp(*args, **kwargs)
+
+        monkeypatch.setattr(tempfile, "mkstemp", mkstemp_after_other_save)
+        self._save(first, path, "op1", 1)
+        assert self._saved(path) == {self._key("op1"): 1}
+
+        monkeypatch.setattr(autotune_cache, "_lock_exclusive", lock_exclusive)
+        self._save(second, path, "op3", 3)
+        assert self._saved(path) == {
+            self._key("op1"): 1,
+            self._key("op2"): 2,
+            self._key("op3"): 3,
+        }
+
+    @pytest.mark.cpu_only
+    def test_retired_winner_keeps_a_live_instances_saved_entry(self, tmp_path):
+        """Retiring one instance's winner takes its key out of this save's
+        merge. That is not another writer's removal: the winner of another
+        live instance with the same key stays in the file."""
+        path = str(tmp_path / "cache.json")
         tuner = self._process()
+        live, retired = FakeRunnerA(value=0), FakeRunnerA(value=32)
+        assert self._key("op1", live) == self._key("op1", retired)
+        self._save(tuner, path, "op1", 1, runner=live)
+        tuner._discard_profile_cache(
+            "op1",
+            [retired],
+            self.PROFILE,
+            _TUNING_CONFIG,
+            [torch.zeros(10, 20)],
+        )
+        tuner.save_configs(path)
+        assert self._saved(path) == {self._key("op1"): 1}
 
-        with autotune(True):
-            for runner in (first, second, first, second):
-                tuner.choose_one("op1", [runner], _TUNING_CONFIG, inputs)
-        num_tactics = len(first.get_valid_tactics(inputs, None))
-        assert profiled == [0] * num_tactics + [32] * num_tactics
-        for runner in (first, second):
-            _, tactic = tuner.choose_one("op1", [runner], _TUNING_CONFIG, inputs)
-            assert tactic == 1
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("content", ["[]", "null"])
+    def test_file_without_a_json_object_is_written_with_all_entries(
+        self, tmp_path, content
+    ):
+        """A file that no longer holds a JSON object is damaged. It does not
+        count as another writer's removal of every key."""
+        path = tmp_path / "cache.json"
+        tuner = self._process()
+        self._save(tuner, str(path), "op1", 1)
+        path.write_text(content)
+        self._save(tuner, str(path), "op2", 2)
+        assert self._saved(path) == {self._key("op1"): 1, self._key("op2"): 2}
 
     @pytest.mark.cpu_only
     def test_blocklist_loaded_after_cache_applies_on_save_without_lookup(
