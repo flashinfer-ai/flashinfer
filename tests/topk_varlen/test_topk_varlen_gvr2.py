@@ -29,6 +29,7 @@ The route-dispatch fuzz tests are CPU-only (pure-Python host dispatch).
 """
 
 import math
+import types
 
 import pytest
 import torch
@@ -69,8 +70,7 @@ def _gvr2_hw_supported() -> bool:
 _IS_GVR2_CAPABLE = _gvr2_hw_supported()
 requires_gvr2 = pytest.mark.skipif(
     not _IS_GVR2_CAPABLE,
-    reason="gvr_2 requires datacenter Blackwell (sm_100/103, Rubin sm_107) "
-    "+ nvidia-cutlass-dsl",
+    reason="gvr_2 requires Blackwell (sm_100/103/107/120/121) + nvidia-cutlass-dsl",
 )
 
 _DEV = "cuda"
@@ -534,6 +534,11 @@ def test_gvr2_workspace_override():
 # ---------------------------------------------------------------------------
 
 
+def _dev_cc() -> int:
+    major, minor = get_compute_capability(torch.device(_DEV))
+    return major * 10 + minor
+
+
 def _launcher_key(
     rows, msl_c, top_k, next_n, cr, hint_free=False, n_env=None, page_shift=None
 ):
@@ -541,7 +546,7 @@ def _launcher_key(
     envelope in columns (default: the buffer width ``msl_c``; a decode
     ``max_window_len`` bound sets it below that); ``page_shift`` is log2 of the
     page size of paged output (None: unpaged)."""
-    return (
+    return _host._varlen_cache_key(
         rows,
         msl_c,
         top_k,
@@ -550,8 +555,6 @@ def _launcher_key(
         cr,
         hint_free,
         page_shift,
-        _host._arch_token(),
-        _host._sm_count(),
     )
 
 
@@ -666,7 +669,7 @@ def test_gvr2_cuda_graph():
     torch.cuda.synchronize()
 
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, stream=s):
         _run_gvr2(logits, seq_lens, top_k, pre_idx, out_indices=out_i)
 
     # Replays must survive BOTH directions of in-place length change (a
@@ -690,9 +693,18 @@ def test_gvr2_warmup_then_capture():
     eager call at the captured geometry (row_stride pinned to the logits
     width, since FlashInfer's envelope is the logits row width)."""
     batch, msl, top_k = 4, 32768, 512
-    _host.warmup_varlen(
-        top_k, msl, compress_ratio=1, next_n=1, num_rows_list=(batch,), row_stride=msl
-    )
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _host.warmup_varlen(
+            top_k,
+            msl,
+            compress_ratio=1,
+            next_n=1,
+            num_rows_list=(batch,),
+            row_stride=msl,
+        )
+    torch.cuda.current_stream().wait_stream(s)
     gen = torch.Generator(device=_DEV).manual_seed(29)
     logits = torch.randn(batch, msl, generator=gen, device=_DEV) - 2.0
     kv = [msl, 20000, 5000, 600]
@@ -701,7 +713,7 @@ def test_gvr2_warmup_then_capture():
     out_i = torch.empty(batch, top_k, dtype=torch.int32, device=_DEV)
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, stream=s):
         _run_gvr2(logits, seq_lens, top_k, pre_idx, out_indices=out_i)
     g.replay()
     torch.cuda.synchronize()
@@ -1610,7 +1622,8 @@ def test_gvr2_auto_selects_gvr2():
     )
     order = flashinfer.top_k_varlen.suitable_auto_backends
     assert order[0] == "gvr_2"
-    assert "gvr" in order
+    if flashinfer.top_k_varlen.is_backend_supported("gvr", _dev_cc()):
+        assert "gvr" in order
     _check_varlen_rows(logits, indices, [8192] * 4, 512)
 
 
@@ -1649,15 +1662,20 @@ def test_gvr2_cross_backend_value_consistency():
     logits, seq_lens, pre_idx, _ = _make_case(4, n_valid, top_k, seed=3)
     logits = logits[:, :n_valid].contiguous()  # drop the poison pad
     seq_lens = torch.full((4,), n_valid, dtype=torch.int32, device=_DEV)
+    backends = (
+        ("gvr_2", "gvr", "radix", "radix_cutlass")
+        if flashinfer.top_k_varlen.is_backend_supported("gvr", _dev_cc())
+        else ("gvr_2", "radix", "radix_cutlass")
+    )
     vals = {}
-    for backend in ("gvr_2", "gvr", "radix", "radix_cutlass"):
+    for backend in backends:
         idx, _ = flashinfer.top_k_varlen(
             logits, seq_lens, top_k, pre_idx=pre_idx, backend=backend
         )
         vals[backend] = torch.sort(
             torch.gather(logits, 1, idx.long()), dim=1, descending=True
         ).values
-    for backend in ("gvr", "radix", "radix_cutlass"):
+    for backend in backends[1:]:
         assert torch.equal(vals["gvr_2"], vals[backend]), f"gvr_2 vs {backend}"
 
 
@@ -2208,11 +2226,20 @@ def test_gvr2_rejects_overlapping_rows():
     with pytest.raises(RuntimeError, match="overlap"):
         _host.run_varlen(x, pre_idx, seq_lens, out, max_seq_len=8192)
     # auto skips gvr_2 and radix (both gated) and lands on a backend that
-    # handles the view (gvr or radix_filter): the result is exact
-    indices, _ = flashinfer.top_k_varlen(x, seq_lens, 1024, pre_idx=pre_idx)
-    ref = torch.sort(torch.topk(base[0], 1024).values).values
-    for r in range(2):
-        assert torch.equal(torch.sort(base[0][indices[r].long()]).values, ref)
+    # handles the view (gvr or radix_filter) where available; on SM120/121
+    # neither v1 gvr nor radix_filter is registered, so auto raises cleanly.
+    cc = _dev_cc()
+    if any(
+        flashinfer.top_k_varlen.is_backend_supported(b, cc)
+        for b in ("gvr", "radix_filter")
+    ):
+        indices, _ = flashinfer.top_k_varlen(x, seq_lens, 1024, pre_idx=pre_idx)
+        ref = torch.sort(torch.topk(base[0], 1024).values).values
+        for r in range(2):
+            assert torch.equal(torch.sort(base[0][indices[r].long()]).values, ref)
+    else:
+        with pytest.raises(BackendSupportedError):
+            flashinfer.top_k_varlen(x, seq_lens, 1024, pre_idx=pre_idx)
 
 
 @requires_gvr2
@@ -2341,8 +2368,16 @@ def test_gvr2_hint_free_exact(kv, next_n, cr, top_k):
     rung (asserted through the launcher cache), not the pre-existing
     n4 <= 1024 branch."""
     logits, seq_lens, _, n_r, msl_c = _make_varlen_case(kv, next_n, cr, top_k, seed=7)
-    if len(kv) == 256:
-        want = _host.route(256, msl_c, msl_c, top_k, sms=_host._sm_count())
+    if len(kv) == 256 and 4 * _host._sm_count() >= 256:
+        want = _host.route(
+            256,
+            msl_c,
+            msl_c,
+            top_k,
+            sms=_host._sm_count(),
+            max_smem=_host._smem_optin(),
+            allow_cluster=_host._supports_cluster(),
+        )
         assert want["kernel"] == "reg" and want["tpl"][:3] == (512, 4, 2), want["tpl"]
     indices, values = _run_gvr2(
         logits,
@@ -3033,3 +3068,99 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+def test_gvr2_sm120_routing_respects_smem_and_cluster_caps():
+    """On SM120/SM121 (99 KiB SMEM, cluster kernels off), pure host dispatch never
+    emits cluster > 1 or unsplit big-slab SMEM > 101,376 B, and keeps route_split
+    identical to route. The windowed (prefill) slabs fit without a rule of their
+    own."""
+    assert flashinfer.top_k_varlen.is_backend_supported("gvr_2", 120)
+    assert flashinfer.top_k_varlen.is_backend_supported("gvr_2", 121)
+    assert not flashinfer.top_k_varlen.is_backend_supported("gvr", 120)
+
+    sm120_smem = 101376
+    for sms in (48, 70, 188):
+        for k in (512, 1024, 2048):
+            for b in (1, 4, 8, 16, 32, 48, 64, 70, 71, 96, 128, 148, 256, 512):
+                for n in (4096, 16384, 32768, 65536, 131072, 262144, 1048576):
+                    plan = _host.route(
+                        b, n, n, k, sms=sms, max_smem=sm120_smem, allow_cluster=False
+                    )
+                    assert plan["cluster"] == 1, (sms, b, n, k, plan)
+                    assert plan["kernel"] not in ("reg_clus", "clus"), (
+                        sms,
+                        b,
+                        n,
+                        k,
+                        plan,
+                    )
+                    assert plan["smem"] <= sm120_smem - 2048, (sms, b, n, k, plan)
+                    assert (
+                        _host.route_split(
+                            b,
+                            n,
+                            n,
+                            k,
+                            sms=sms,
+                            max_smem=sm120_smem,
+                            allow_cluster=False,
+                        )
+                        == plan
+                    )
+                    splan = _host.route_streaming(
+                        b,
+                        n,
+                        n,
+                        k,
+                        force_main=False,
+                        max_smem=sm120_smem,
+                        allow_cluster=False,
+                    )
+                    assert splan["cluster"] == 1, (sms, b, n, k, splan)
+                    assert splan["smem"] <= sm120_smem - 2048, (sms, b, n, k, splan)
+            for rows in _host._PREFILL_TIER_ROWS:
+                for bucket in (4096, 16384, _host._prefill_bucket(1 << 20)):
+                    n = max(bucket, k + 1)
+                    splan = _host.route_streaming(rows, n, n, k, force_main=True)
+                    assert splan["smem"] <= sm120_smem - 2048, (rows, n, k, splan)
+
+
+@pytest.mark.parametrize(
+    "arch,caps,want",
+    [("sm120", (188, 101376, False), 0), ("sm100", (148, 232448, True), 512)],
+)
+def test_gvr2_paged_main_page_table_smem_fits_the_device(monkeypatch, arch, caps, want):
+    """The 1024-thread split slab needs 98,344 B of dynamic smem at K = 2048. A
+    paged launch also stages its 512-entry page table there if that fits the
+    device's limit; under the 99 KiB of SM120/SM121 it does not, and the engine
+    is compiled without the staging. Host logic only, with a stub device module."""
+    staged = []
+
+    def get_compiled(tpl, **kw):
+        staged.append(kw["pt_smem"])
+        return object()
+
+    stub = types.SimpleNamespace(get_compiled=get_compiled)
+    monkeypatch.setattr(_host, "_device", lambda: stub)
+    monkeypatch.setattr(_host, "_gate_first_call", lambda fn: fn)
+    monkeypatch.setattr(_host, "_arch_token", lambda: arch)
+    monkeypatch.setattr(_host, "_device_caps", lambda: caps)
+    monkeypatch.setattr(_host, "_VARLEN_CACHE", {})
+    lc = _host._varlen_launcher(4, 262144, 2048, 262144, 1, 1, True, 9)
+    assert lc[0] == "main"
+    assert staged == [want]
+
+
+@requires_gvr2
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k", [(128, 262144, 2048), (64, 262144, 1024)]
+)
+def test_gvr2_sm120_unsplit_slab_and_nocluster_exact(rows, n_valid, top_k):
+    """Exactness on shapes that hit R==1 big-slab (>99 KiB SMEM on SM120) and
+    cluster paths (k<=1024) on datacenter Blackwell."""
+    logits, seq_lens, pre_idx, ref_vals = _make_case(rows, n_valid, top_k, seed=1201)
+    idx, _ = flashinfer.top_k_varlen(
+        logits, seq_lens, top_k, pre_idx=pre_idx, backend="gvr_2"
+    )
+    _check_exact(logits, idx, n_valid, ref_vals)

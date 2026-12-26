@@ -117,17 +117,8 @@ def _run_pair(lg, lens, top_k, pt, page_size, next_n=1, cr=1):
 
 def _launcher_key(rows, ncols, top_k, page_shift, next_n=1):
     """Cache key of a hint-free decode launch at the full-width envelope."""
-    return (
-        rows,
-        ncols,
-        top_k,
-        ncols,
-        next_n,
-        1,
-        True,
-        page_shift,
-        _host._arch_token(),
-        _host._sm_count(),
+    return _host._varlen_cache_key(
+        rows, ncols, top_k, ncols, next_n, 1, True, page_shift
     )
 
 
@@ -156,7 +147,10 @@ def test_paged_engine_families_covered():
     for rows, ncols in _SHAPES:
         lc = _host._varlen_launcher(rows, ncols, 512, ncols, 1, 1, True, 6)
         fams.add(lc[0])
-    assert len(fams) >= 3, fams
+    # Datacenter Blackwell exposes 4 families (reg_clus, reg, clus, main);
+    # the 2 cluster families are off on SM120/SM121.
+    min_fams = 3 if _host._supports_cluster() else 2
+    assert len(fams) >= min_fams, fams
 
 
 @requires_gvr2

@@ -25,6 +25,7 @@ CUDA-graph replay after warm-up, and the API/backends' admission rules.
 
 import subprocess
 import sys
+import types
 
 import pytest
 import torch
@@ -549,6 +550,22 @@ def test_prefill_route_table_pure():
         assert r(8192, 512, 8192) is None
     finally:
         mp.undo()
+
+
+@pytest.mark.parametrize("top_k,aim", [(512, 1024), (1024, 4096), (2048, 8192)])
+def test_prefill_tier0_tuning_scalars(monkeypatch, top_k, aim):
+    """Tier 0 (at most 148 rows) launches the BLK=512 engine with the scalars of
+    the big regime: it aims at 4k survivors (2k at k = 512) and never samples a
+    row below the sample gate. Host logic only, with a stub device module."""
+    stub = types.SimpleNamespace(get_compiled=lambda tpl, **kw: object())
+    monkeypatch.setattr(_host, "_device", lambda: stub)
+    monkeypatch.setattr(_host, "_gate_first_call", lambda fn: fn)
+    monkeypatch.setattr(_host, "_arch_token", lambda: "sm100")
+    monkeypatch.setattr(_host, "_device_caps", lambda: (148, 232448, True))
+    monkeypatch.setattr(_host, "_PREFILL_CACHE", {})
+    for bucket in (4096, 16384, 32768):
+        aim_base, _, _, sd_en, _ = _host._prefill_launcher(0, top_k, bucket)[3]
+        assert (aim_base, sd_en) == (aim, 0)
 
 
 @requires_gvr2
@@ -1281,11 +1298,13 @@ def test_prefill_warmup_recreates_slab_after_release():
 
 def test_prefill_env_probe_mirrors_gvr2_cc_list():
     """The host's environment probe admits exactly the compute capabilities the
-    public gvr_2 checker declares (every CC-10 part), so the two enumerations
-    cannot drift apart silently."""
+    public gvr_2 checker declares (CC-10 and SM120/SM121), so the two
+    enumerations cannot drift apart silently."""
     from flashinfer.topk_varlen import topk_varlen as _api
 
-    assert set(_api._GVR_CCS) == {cc for cc in _api._ALL_CCS if cc // 10 == 10}
+    assert set(_api._GVR2_CCS) == {
+        cc for cc in _api._ALL_CCS if cc // 10 == 10 or cc in (120, 121)
+    }
 
 
 @pytest.mark.skipif(
