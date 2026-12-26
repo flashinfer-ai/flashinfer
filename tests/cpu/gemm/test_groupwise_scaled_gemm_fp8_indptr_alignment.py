@@ -38,13 +38,17 @@ def _problem(m_indptr, scale_m=128):
         pytest.param([0, 64, 64, 192], id="empty-before-unaligned-start"),
     ],
 )
-def test_group_gemm_fp8_nt_groupwise_rejects_unaligned_m_indptr(monkeypatch, m_indptr):
+@pytest.mark.parametrize("backend", ["trtllm", "auto"])
+def test_group_gemm_fp8_nt_groupwise_rejects_unaligned_m_indptr(
+    monkeypatch, m_indptr, backend
+):
     """A segment starting at row 64 makes rows 128-191 use block 0's scale."""
     _mock_device(monkeypatch, 10)
 
     with pytest.raises(ValueError, match=r"multiples of scale_granularity_mnk.*\[64\]"):
         gemm_base.group_gemm_fp8_nt_groupwise(
             **_problem(m_indptr),
+            backend=backend,
             scale_granularity_mnk=(128, 128, 128),
             scale_major_mode="K",
         )

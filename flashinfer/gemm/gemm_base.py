@@ -15168,7 +15168,7 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
     # Only the Blackwell CUTLASS kernels restart scale blocks at group
     # boundaries. SM8x indexes scales by global row and cuTile requires gm=1.
     if (
-        backend == "trtllm"
+        backend != "cutile"
         and tuple(scale_granularity_mnk) == (128, 128, 128)
         and (sm12x or is_sm100a_supported(a.device))
     ):
