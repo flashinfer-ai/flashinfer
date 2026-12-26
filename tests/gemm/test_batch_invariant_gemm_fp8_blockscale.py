@@ -270,6 +270,9 @@ def test_fingerprint_is_a_function_of_k_and_the_output_format():
         bi.fingerprint("gemm_fp8_nt_groupwise", N=7168, K=7168, out_dtype="bf16")
     with pytest.raises(ValueError):
         bi.fingerprint("gemm_fp8_nt_groupwise", K=7168, out_dtype=torch.float32)
+    for K in (0, 129):  # shapes the operator refuses have no receipt
+        with pytest.raises(ValueError, match="positive multiple of 128"):
+            bi.fingerprint("gemm_fp8_nt_groupwise", K=K, out_dtype="bf16")
     with pytest.raises(ValueError):
         GemmSpec(256, "bf16", chunks=2, in_fmt=FMT)
 
@@ -703,6 +706,29 @@ def test_autotuning_profiles_every_candidate_and_keeps_the_bits(N, K, mode):
     assert torch.equal(post[1], post[2][:16])
 
 
+@pytest.mark.gpu_resources(count=2)
+@needs_device
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU")
+def test_autotuning_profiles_on_the_operands_device(monkeypatch):
+    """Cold tuning with another device current: the tuner times the current device's stream, so every candidate runs with
+    A's device current; the caller's current device and the bits are kept."""
+    a, w, sa, sb = operands(300, 576, 7168, seed=103)
+    ref = bits(api(a, w, sa, sb))
+    forward, current = tuning.BatchInvariantGemmRunner.forward, []
+
+    def spy(self, *args, **kw):
+        current.append(torch.cuda.current_device())
+        return forward(self, *args, **kw)
+
+    monkeypatch.setattr(tuning.BatchInvariantGemmRunner, "forward", spy)
+    AutoTuner.get().clear_cache()
+    with torch.cuda.device(1), autotune(True):
+        out = api(a, w, sa, sb)
+        assert torch.cuda.current_device() == 1
+    assert set(current) == {a.device.index}
+    assert torch.equal(bits(out), ref)
+
+
 @needs_device
 @pytest.mark.parametrize(
     "M,N,K", [(1000, 4096, 2048), (37, 2048, 1024), (16, 7168, 7168)]
@@ -851,6 +877,40 @@ def test_output_cannot_overlap_caller_buffers_copied_for_launch():
             bi.BatchInvariantUnsupportedError, match="a_scale overlapping the output"
         ):
             entry(a, w, alias_sa, sb, out=out)
+
+
+@needs_device
+@pytest.mark.parametrize("mode", ["K", "MN"])
+@pytest.mark.parametrize("M", [4, 300])
+def test_lazy_negative_views_are_refused(M, mode):
+    """The kernel reads storage, where a lazy negative view holds the opposite sign: such a tensor raises in both scale
+    layouts and on both sides of the K-native staging's row limit, instead of negating the product."""
+    a, w, sa, sb = operands(M, 256, 512, seed=111)
+    if mode == "MN":
+        sa, sb = sa.t().contiguous(), sb.t().contiguous()
+
+    def run(sa=sa, sb=sb, out=None):
+        return flashinfer.gemm.gemm_fp8_nt_groupwise(
+            a,
+            w,
+            sa,
+            sb,
+            scale_major_mode=mode,
+            out=out,
+            backend="auto",
+            batch_invariant=True,
+        )
+
+    out = run()
+    for name, bad in (
+        ("A's scales", {"sa": torch._neg_view(sa)}),
+        ("B's scales", {"sb": torch._neg_view(sb)}),
+        ("the output", {"out": torch._neg_view(out)}),
+    ):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match=f"{name} with the negative bit"
+        ):
+            run(**bad)
 
 
 @needs_device

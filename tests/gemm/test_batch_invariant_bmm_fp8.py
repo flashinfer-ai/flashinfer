@@ -300,6 +300,24 @@ def test_scale_chain_is_exact():
 
 
 @needs_device
+def test_lazy_negative_views_are_refused():
+    """The plan reads a scale or the output through its data pointer, and a lazy negative view's storage holds the opposite
+    sign: such a tensor raises, after a warm call of the layout too, instead of negating the product."""
+    A, B = adv_fp8(2, 16, 4096, seed=191), weights(2, 256, 4096, 192)
+    sa, sb = scales()
+    out = bi_bmm(A, B, sa, sb)
+    for name, run in (
+        ("A's scale", lambda: bi_bmm(A, B, torch._neg_view(sa), sb)),
+        ("B's scale", lambda: bi_bmm(A, B, sa, torch._neg_view(sb))),
+        ("the output", lambda: bi_bmm(A, B, sa, sb, out=torch._neg_view(out))),
+    ):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match=f"{name} with the negative bit"
+        ):
+            run()
+
+
+@needs_device
 @pytest.mark.parametrize("b,N,K,layout", [(1, 4096, 4096, "k"), (4, 64, 8192, "n")])
 def test_public_rows_keep_their_bits_inside_autotune(b, N, K, layout):
     """The public batch-invariant entry agrees before, during and after autotuning."""

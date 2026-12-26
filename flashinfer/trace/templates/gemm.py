@@ -276,6 +276,20 @@ def _mm_tf32_init(
 cast(Any, _mm_tf32_init)._trace_init_const_axes = ("N", "K")
 
 
+def _mm_tf32_reference(A, B):
+    """C = A @ B in fp32 from TF32 operands: each fp32 operand is rounded to TF32 (10 mantissa bits, to nearest even), as
+    the TF32 MMA reads it, and the products are summed in binary64."""
+
+    def to_tf32(x):
+        bits = x.view(torch.int32)
+        rounded = ((bits + 0x0FFF + ((bits >> 13) & 1)) & ~0x1FFF).view(torch.float32)
+        # The integer rounding would turn a NaN payload in the dropped bits into an infinity or a zero.
+        return torch.where(torch.isfinite(x), rounded, x)
+
+    # B is physically [K, N] (column-major weight), so C = A @ B.
+    return torch.matmul(to_tf32(A).double(), to_tf32(B).double()).float()
+
+
 mm_tf32_trace = TraceTemplate(
     op_type="gemm_tf32",
     description=(
@@ -299,7 +313,7 @@ mm_tf32_trace = TraceTemplate(
         "C": Tensor(["M", "N"], dtype_from="a"),
     },
     tags=["status:verified"],
-    reference=_mm_reference,
+    reference=_mm_tf32_reference,
     check=_gemm_check,
     init=_mm_tf32_init,
 )

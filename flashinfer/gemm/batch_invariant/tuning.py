@@ -428,13 +428,15 @@ def gemm_fp8_nt_groupwise_batch_invariant_auto(
             sfb_mn.t()
         )  # the (ceil(N / 128), K / 128) view of the copy: what the staging reads
     sm, fam = part_of(a.device)
-    cfg = _pick_fp8bs(
-        sm,
-        fam,
-        TUNING_CONFIG_FP8BS_K if native_k else TUNING_CONFIG_FP8BS,
-        inputs,
-        mode,
-    )
+    # The tuner times the current device's stream, and the launch runs on A's device whatever the current one.
+    with torch.cuda.device(a.device):
+        cfg = _pick_fp8bs(
+            sm,
+            fam,
+            TUNING_CONFIG_FP8BS_K if native_k else TUNING_CONFIG_FP8BS,
+            inputs,
+            mode,
+        )
     return _launch_fp8bs(
         a,
         b,

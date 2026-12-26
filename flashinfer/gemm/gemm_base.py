@@ -7454,9 +7454,36 @@ def _used_workspace(workspace, graph):
     return workspace.reshape(-1)[:n]
 
 
+def _refuse_negative_views(cls, buffers, uids):
+    """Raise for a bound tensor with the negative bit set. Its layout and its storage are those of the tensor it negates,
+    and the plan reads the storage, so the call would compute with the wrong sign."""
+    from ..batch_invariant.support import unsupported
+
+    names = {
+        UIDs.A_UID.value: "A",
+        UIDs.B_UID.value: "B",
+        UIDs.A_SCALE_UID.value: "A's scale",
+        UIDs.B_SCALE_UID.value: "B's scale",
+        UIDs.BLOCK_DESCALE_A_UID.value: "A's scales",
+        UIDs.BLOCK_DESCALE_B_UID.value: "B's scales",
+        UIDs.ALPHA_UID.value: "alpha",
+        UIDs.BIAS_UID.value: "bias",
+        UIDs.O_UID.value: "the output",
+    }
+    negated = [names[uid] for uid, t in zip(uids, buffers, strict=True) if t.is_neg()]
+    raise unsupported(
+        cls,
+        f"{' and '.join(negated)} with the negative bit set (a lazy negative view)",
+        "tensors without the negative bit: call .resolve_neg() first",
+    )
+
+
 def _execute_cudnn_batch_invariant(
     graph, buffers, uids, out, workspace, cls, original_a=None, *, extra_reads=()
 ):
+    # On every call: the negative bit is not part of the layout a cached graph covers.
+    if any(t.is_neg() for t in buffers):
+        _refuse_negative_views(cls, buffers, uids)
     # Each capture owns its scratch, including when two captures later
     # replay concurrently. Ordinary allocations use the current stream.
     size = graph._fi_bi_workspace_size
