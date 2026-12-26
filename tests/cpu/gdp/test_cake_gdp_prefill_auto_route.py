@@ -658,6 +658,21 @@ def test_auto_falls_back_when_cake_route_or_state_form_unavailable(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_triton_sm12x_rejects_checkpoint_options():
+    args = _qualified_call(H=4)
+    args["backend"] = "triton_sm12x"
+    buffer = _fake((3, 4, V, K), torch.float32, address=0xA00000)
+    for extra in (
+        {"checkpoint_every_n_tokens": 192},
+        {"checkpoint_after_block": True},
+        {"checkpoint_dtype": torch.float32},
+        {"state_checkpoints": buffer},
+    ):
+        with pytest.raises(ValueError, match="triton_sm12x.*checkpoints"):
+            chunk_gated_delta_product(**args, **extra)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("pool", [False, True])
 def test_checkpoint_auto_dispatch(monkeypatch, pool):
     args = _qualified_call(H=4)
