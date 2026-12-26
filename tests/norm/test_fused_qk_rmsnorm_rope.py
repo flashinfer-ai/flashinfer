@@ -1098,3 +1098,206 @@ def test_error_wrong_output_dtype():
             head_dim=128,
             q_out=bad_q_out,
         )
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("is_qk_norm", [True, False])
+@pytest.mark.parametrize("output_fp8", [False, True])
+def test_misaligned_contiguous_slices(head_dim, is_qk_norm, output_fp8):
+    """Contiguous slices with non-16B storage offsets must succeed without aborting."""
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    ppf, pph, ppw = 2, 2, 2
+    num_tokens = ppf * pph * ppw * 2
+    hq, hk, hv = 4, 4, 4
+    nf, nh = head_dim // 4, head_dim // 4
+    nw = head_dim - nf - nh
+    out_dtype = torch.float8_e4m3fn if output_fp8 else torch.bfloat16
+
+    qkv = torch.randn(
+        num_tokens, (hq + hk + hv) * head_dim, dtype=torch.bfloat16, device=device
+    )
+    qw = torch.randn(hq * head_dim, dtype=torch.bfloat16, device=device)
+    kw = torch.randn(hk * head_dim, dtype=torch.bfloat16, device=device)
+
+    ref_q, ref_k, ref_v = fused_qk_rmsnorm_rope(
+        qkv,
+        qw,
+        kw,
+        ppf=ppf,
+        pph=pph,
+        ppw=ppw,
+        num_frame_channels=nf,
+        num_height_channels=nh,
+        num_width_channels=nw,
+        num_heads_q=hq,
+        num_heads_k=hk,
+        num_heads_v=hv,
+        head_dim=head_dim,
+        is_qk_norm=is_qk_norm,
+        output_fp8=output_fp8,
+    )
+
+    def _slice_copy(src: torch.Tensor, offset: int) -> torch.Tensor:
+        flat = src.reshape(-1)
+        buf = torch.zeros(flat.numel() + offset + 16, dtype=src.dtype, device=device)
+        out = buf[offset : offset + flat.numel()].view(src.shape)
+        out.copy_(src)
+        return out
+
+    def _slice_empty(shape, dtype, offset: int) -> torch.Tensor:
+        numel = 1
+        for d in shape:
+            numel *= d
+        buf = torch.empty(numel + offset + 16, dtype=dtype, device=device)
+        return buf[offset : offset + numel].view(shape)
+
+    for slot in ("qkv", "q_weight", "k_weight", "q_out", "k_out", "v_out"):
+        for off in (1, 2, 4):
+            qkv_i = _slice_copy(qkv, off) if slot == "qkv" else qkv
+            qw_i = _slice_copy(qw, off) if slot == "q_weight" else qw
+            kw_i = _slice_copy(kw, off) if slot == "k_weight" else kw
+            qo_i = (
+                _slice_empty((num_tokens, hq, head_dim), out_dtype, off)
+                if slot == "q_out"
+                else None
+            )
+            ko_i = (
+                _slice_empty((num_tokens, hk, head_dim), out_dtype, off)
+                if slot == "k_out"
+                else None
+            )
+            vo_i = (
+                _slice_empty((num_tokens, hv, head_dim), out_dtype, off)
+                if slot == "v_out"
+                else None
+            )
+
+            oq, ok, ov = fused_qk_rmsnorm_rope(
+                qkv_i,
+                qw_i,
+                kw_i,
+                ppf=ppf,
+                pph=pph,
+                ppw=ppw,
+                num_frame_channels=nf,
+                num_height_channels=nh,
+                num_width_channels=nw,
+                num_heads_q=hq,
+                num_heads_k=hk,
+                num_heads_v=hv,
+                head_dim=head_dim,
+                is_qk_norm=is_qk_norm,
+                output_fp8=output_fp8,
+                q_out=qo_i,
+                k_out=ko_i,
+                v_out=vo_i,
+            )
+            if qo_i is not None:
+                assert oq.data_ptr() == qo_i.data_ptr()
+            if ko_i is not None:
+                assert ok.data_ptr() == ko_i.data_ptr()
+            if vo_i is not None:
+                assert ov.data_ptr() == vo_i.data_ptr()
+            assert torch.equal(oq.view(torch.uint8), ref_q.view(torch.uint8))
+            assert torch.equal(ok.view(torch.uint8), ref_k.view(torch.uint8))
+            assert torch.equal(ov.view(torch.uint8), ref_v.view(torch.uint8))
+
+
+def test_direct_ffi_misaligned_raises_runtime_error():
+    """Direct FFI calls reject misaligned pointers with RuntimeError (not SIGABRT),
+    ignore unused weights when is_qk_norm=False, and require 8 B for FP8 outputs."""
+    from flashinfer.norm import _get_fused_qk_rmsnorm_rope_module
+
+    device = torch.device("cuda")
+    mod = _get_fused_qk_rmsnorm_rope_module()
+    hd, hq, hk, hv, num_tokens = 64, 4, 4, 4, 8
+
+    def _offset_view(t: torch.Tensor, offset: int) -> torch.Tensor:
+        buf = torch.empty(t.numel() + offset + 16, dtype=t.dtype, device=device)
+        return buf[offset : offset + t.numel()].view_as(t)
+
+    qkv = torch.randn(
+        num_tokens, (hq + hk + hv) * hd, dtype=torch.bfloat16, device=device
+    )
+    qw = torch.randn(hq * hd, dtype=torch.bfloat16, device=device)
+    kw = torch.randn(hk * hd, dtype=torch.bfloat16, device=device)
+    qo = torch.empty(num_tokens, hq * hd, dtype=torch.bfloat16, device=device)
+    ko = torch.empty(num_tokens, hk * hd, dtype=torch.bfloat16, device=device)
+    vo = torch.empty(num_tokens, hv * hd, dtype=torch.bfloat16, device=device)
+
+    bad_qkv = _offset_view(qkv, 2)
+    bad_qw = _offset_view(qw, 2)
+    bad_kw = _offset_view(kw, 2)
+    bad_qo = _offset_view(qo, 2)
+    bad_ko = _offset_view(ko, 2)
+    bad_vo = _offset_view(vo, 2)
+
+    def _call(a_qkv, a_qw, a_kw, a_qo, a_ko, a_vo, is_qk_norm, output_fp8):
+        mod.fused_qk_rmsnorm_rope(
+            a_qkv,
+            a_qw,
+            a_kw,
+            a_qo,
+            a_ko,
+            a_vo,
+            num_tokens,
+            8,
+            2,
+            2,
+            2,
+            16,
+            16,
+            32,
+            hq,
+            hk,
+            hv,
+            hd,
+            1e-6,
+            10000.0,
+            True,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            is_qk_norm,
+            output_fp8,
+            1.0,
+            1.0,
+        )
+
+    # All 6 BF16 slots at 4 B alignment must raise RuntimeError (not SIGABRT)
+    for args in [
+        (bad_qkv, qw, kw, qo, ko, vo),
+        (qkv, bad_qw, kw, qo, ko, vo),
+        (qkv, qw, bad_kw, qo, ko, vo),
+        (qkv, qw, kw, bad_qo, ko, vo),
+        (qkv, qw, kw, qo, bad_ko, vo),
+        (qkv, qw, kw, qo, ko, bad_vo),
+    ]:
+        with pytest.raises(RuntimeError, match="aligned"):
+            _call(*args, True, False)
+
+    # Unused weights must not require alignment when is_qk_norm=False
+    _call(qkv, bad_qw, bad_kw, qo, ko, vo, False, False)
+
+    # FP8 outputs require 8 B alignment: 4 B must raise, 8 B (non-16 B) must succeed
+    qo_f8 = torch.empty(num_tokens, hq * hd, dtype=torch.float8_e4m3fn, device=device)
+    ko_f8 = torch.empty(num_tokens, hk * hd, dtype=torch.float8_e4m3fn, device=device)
+    vo_f8 = torch.empty(num_tokens, hv * hd, dtype=torch.float8_e4m3fn, device=device)
+
+    for bad_idx in range(3):
+        outs = [qo_f8, ko_f8, vo_f8]
+        outs[bad_idx] = _offset_view(outs[bad_idx], 4)
+        with pytest.raises(RuntimeError, match="aligned"):
+            _call(qkv, qw, kw, outs[0], outs[1], outs[2], True, True)
+
+    _call(
+        qkv,
+        qw,
+        kw,
+        _offset_view(qo_f8, 8),
+        _offset_view(ko_f8, 8),
+        _offset_view(vo_f8, 8),
+        True,
+        True,
+    )
+    torch.cuda.synchronize()

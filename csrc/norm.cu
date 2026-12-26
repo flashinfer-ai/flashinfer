@@ -456,6 +456,26 @@ void fused_qk_rmsnorm_rope_run(TensorView qkv_in, TensorView q_weight, TensorVie
   CHECK_INPUT_TYPE(qkv_in, dl_bfloat16);
   CHECK_INPUT_TYPE(q_weight, dl_bfloat16);
   CHECK_INPUT_TYPE(k_weight, dl_bfloat16);
+  
+  auto is_aligned = [](void const* p, uintptr_t a) {
+    return reinterpret_cast<uintptr_t>(p) % a == 0;
+  };
+  uintptr_t const out_align = output_fp8 ? 8 : 16;
+  TVM_FFI_ICHECK(is_aligned(qkv_in.data_ptr(), 16))
+      << "qkv_in must be 16-byte aligned for fused_qk_rmsnorm_rope";
+  if (is_qk_norm) {
+    TVM_FFI_ICHECK(is_aligned(q_weight.data_ptr(), 16))
+        << "q_weight must be 16-byte aligned when is_qk_norm=true";
+    TVM_FFI_ICHECK(is_aligned(k_weight.data_ptr(), 16))
+        << "k_weight must be 16-byte aligned when is_qk_norm=true";
+  }
+  TVM_FFI_ICHECK(is_aligned(q_out.data_ptr(), out_align))
+      << "q_out must be " << out_align << "-byte aligned";
+  TVM_FFI_ICHECK(is_aligned(k_out.data_ptr(), out_align))
+      << "k_out must be " << out_align << "-byte aligned";
+  TVM_FFI_ICHECK(is_aligned(v_out.data_ptr(), out_align))
+      << "v_out must be " << out_align << "-byte aligned";
+
 
   ffi::CUDADeviceGuard device_guard(qkv_in.device().device_id);
   const cudaStream_t stream = get_stream(qkv_in.device());
