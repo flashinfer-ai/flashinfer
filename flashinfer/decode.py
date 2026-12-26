@@ -1471,6 +1471,7 @@ _PLAN_ROUTE_STATE = (
     "_cached_q_data_type",
     "_cached_kv_data_type",
     "_cached_o_data_type",
+    "_cached_head_dim",
     "_batch_size",
     "_num_qo_heads",
     "_num_kv_heads",
@@ -2719,6 +2720,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._num_kv_heads = num_kv_heads
         self._cached_q_data_type = q_data_type
         self._cached_kv_data_type = kv_data_type
+        self._cached_head_dim = head_dim
         self._window_left = window_left
         self._q_len_per_req = q_len_per_req
         self._sm_scale = sm_scale
@@ -3068,6 +3070,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
 
         self._cached_q_data_type = q_data_type
         self._cached_kv_data_type = kv_data_type
+        self._cached_head_dim = head_dim
         self._cached_o_data_type = o_data_type
         self._batch_size = batch_size
         self._num_qo_heads = num_qo_heads
@@ -3989,6 +3992,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         _check_cached_qkv_data_type(
             q, k_cache, self._cached_q_data_type, self._cached_kv_data_type
         )
+        planned_head_dim = getattr(self, "_cached_head_dim", None)
+        if planned_head_dim is not None and q.shape[-1] != planned_head_dim:
+            raise ValueError(
+                f"q.shape[-1] ({q.shape[-1]}) does not match planned head_dim "
+                f"({planned_head_dim})."
+            )
         actual_batch_size = self._paged_kv_last_page_len_buf.size(0)
         # Soft-deprecation: q_len_per_req moved to plan(). Accept it at run()
         # with a warning and use to validate q.size(0)
