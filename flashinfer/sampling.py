@@ -783,18 +783,6 @@ def get_sampling_module():
         draft_probs = draft_probs.float()
         draft_token_ids = draft_token_ids.int()
         target_probs = target_probs.float()
-        if output_accepted_token_num.dtype != torch.int32:
-            raise ValueError(
-                f"output_accepted_token_num must be int32, got {output_accepted_token_num.dtype}"
-            )
-        if not output_accepted_token_num.is_contiguous():
-            raise ValueError("output_accepted_token_num must be contiguous")
-        if output_emitted_draft_token_num.dtype != torch.int32:
-            raise ValueError(
-                f"output_emitted_draft_token_num must be int32, got {output_emitted_draft_token_num.dtype}"
-            )
-        if not output_emitted_draft_token_num.is_contiguous():
-            raise ValueError("output_emitted_draft_token_num must be contiguous")
         b, n = draft_token_ids.shape
         output_token_ids = torch.empty((b, n + 1), dtype=torch.int32, device=device)
         batch_size = b
