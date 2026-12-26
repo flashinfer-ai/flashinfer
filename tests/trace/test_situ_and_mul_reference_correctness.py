@@ -1,4 +1,4 @@
-"""Check both soft-clipping scales against the FP32 trace reference."""
+"""Check both soft-clipping scales against the trace reference."""
 
 import pytest
 import torch
@@ -41,9 +41,8 @@ def test_situ_large_scales(beta, linear_beta, dtype):
     if linear_beta > 0:
         up = linear_beta * (up / linear_beta).tanh()
     expected = beta * (gate / beta).tanh() * gate.sigmoid() * up
-    torch.testing.assert_close(
-        flashinfer.situ_and_mul(x, beta, linear_beta), expected.to(dtype)
-    )
+    for fn in (flashinfer.situ_and_mul, situ_and_mul_trace.reference):
+        torch.testing.assert_close(fn(x, beta, linear_beta), expected.to(dtype))
 
 
 def test_situ_large_bfloat16_inputs():
@@ -54,3 +53,30 @@ def test_situ_large_bfloat16_inputs():
     )
     actual = flashinfer.situ_and_mul(x, 1e38, 1e38)
     torch.testing.assert_close(actual, expected.bfloat16())
+
+
+@pytest.mark.parametrize(
+    "gate,up,beta,linear_beta",
+    [
+        (1e-8, 1e38, 1e38, -1.0),
+        (1e38, 1e-8, 1e38, 1e38),
+        (-100.0, 1e38, 1.0, -1.0),
+        (-100.0, 1e38, 1e-20, -1.0),
+        (-100.0, -1e38, 2.0, 1e38),
+        (-176.0, 1e38, 1e38, -1.0),
+    ],
+)
+@pytest.mark.parametrize("width", [1, 8])
+def test_situ_extreme_products(gate, up, beta, linear_beta, width):
+    x = torch.tensor(
+        [[gate] * width + [up] * width], dtype=torch.bfloat16, device="cuda"
+    )
+    g, u = x.double().chunk(2, dim=-1)
+    if linear_beta > 0:
+        u = linear_beta * (u / linear_beta).tanh()
+    expected = (beta * (g / beta).tanh() * g.sigmoid() * u).bfloat16()
+    assert torch.all(expected != 0)
+    for fn in (flashinfer.situ_and_mul, situ_and_mul_trace.reference):
+        torch.testing.assert_close(
+            fn(x, beta, linear_beta), expected, atol=0, rtol=0.01
+        )

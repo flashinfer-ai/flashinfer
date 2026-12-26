@@ -88,7 +88,8 @@ silu_and_mul_trace = TraceTemplate(
 
 @torch.no_grad()
 def _situ_and_mul_reference(input, beta=1.0, linear_beta=-1.0):
-    gate, up = input.float().chunk(2, dim=-1)
+    # Keep tiny quotients and sigmoid tails until the final multiplication.
+    gate, up = input.double().chunk(2, dim=-1)
     if linear_beta > 0:
         up = linear_beta * torch.tanh(up / linear_beta)
     return (beta * torch.tanh(gate / beta) * torch.sigmoid(gate) * up).to(input.dtype)
