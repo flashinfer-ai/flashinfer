@@ -265,6 +265,7 @@ __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* inpu
 cudaError_t PackBits(const void* input, uint8_t* output, int64_t num_elements, BitOrder bitorder,
                      cudaStream_t stream) {
   DISPATCH_BITORDER(bitorder, BITORDER, {
+    if (num_elements == 0) return cudaSuccess;
     auto kernel = PackBitsKernel<BITORDER>;
     const dim3 nthrs(256);
     const dim3 nblks(ceil_div(num_elements, nthrs.x * 8));

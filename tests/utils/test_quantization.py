@@ -41,11 +41,30 @@ def test_packbits(num_elements, bitorder):
     assert torch.equal(x_packed_ref.cpu(), x_packed.cpu())
 
 
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8, torch.int8])
+def test_packbits_empty(bitorder, dtype):
+    x = torch.empty(0, dtype=dtype, device="cuda")
+    result = flashinfer.packbits(x, bitorder)
+    assert result.shape == (0,)
+    assert result.dtype == torch.uint8
+    assert result.device == x.device
+
+
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_packbits_noncanonical_bool(bitorder):
+    raw = torch.tensor([0, 2, 128, 255, 0, 254, 1, 0, 128], dtype=torch.uint8)
+    # Reinterpret the bytes directly. Casting to bool would normalize them.
+    x = raw.cuda().view(torch.bool)
+    result = flashinfer.packbits(x, bitorder)
+    assert torch.equal(result.cpu(), numpy_packbits_ref(raw, bitorder))
+
+
 @pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.bool])
 @pytest.mark.parametrize("bitorder", ["big", "little"])
 @pytest.mark.parametrize("offset,stride", [(0, 1), (1, 1), (0, 2)])
 def test_packbits_byte_masks(dtype, bitorder, offset, stride):
-    # Exercise every eight-bit pattern with noncanonical true bytes and a tail.
+    # Exercise every eight-bit pattern with a tail.
     patterns = (torch.arange(256)[:, None] >> torch.arange(8)) & 1
     values = torch.cat([patterns.flatten(), torch.ones(7, dtype=torch.long)])
     values = (values * (-128 if dtype == torch.int8 else 254)).to(dtype)
