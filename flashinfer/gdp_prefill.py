@@ -347,7 +347,7 @@ def chunk_gated_delta_product(
     initial_state : torch.Tensor, optional
         Incoming recurrent state ``[num_seqs, num_sab_heads, head_size,
         head_size]``, V-major (``[..., V, K]``), float32 or bfloat16 (also
-        float16 on the Cake backend).  A zero state when ``None``.
+        float16 on Cake and ``"triton_sm12x"``).  A zero state when ``None``.
     output_final_state : bool
         Return the outgoing recurrent state alongside the output.
     cu_seqlens : torch.Tensor
@@ -361,13 +361,20 @@ def chunk_gated_delta_product(
         real-token rows, written in place.  Allocated internally when ``None``.
     output_state : torch.Tensor, optional
         Pre-allocated final-state buffer, written in place.  Allocated
-        internally when ``None`` and ``output_final_state`` is set.  It must
+        internally when ``None`` and ``output_final_state`` is set, except
+        with ``state_indices`` or a Cake float16 ``initial_state``, which
+        require an explicit buffer (float16 for a float16 state). It must
         not alias ``initial_state`` without ``state_indices``; the kernel splits one sequence across
         CTAs, so the CTA reading the incoming state would race the one writing
         the outgoing state.  Its dtype is the state dtype of the call: when
         ``initial_state`` is given too, both share it, except that a bfloat16
-        ``initial_state`` with a float32 ``output_state`` (or one allocated
-        internally, always float32) is accepted and converted.
+        ``initial_state`` with a float32 ``output_state`` is accepted and converted
+        by Cake without ``state_indices``. Cake requires matching indexed pool
+        dtypes and allocates dense final states as float32. cuDNN uses the dtype
+        of ``initial_state`` if provided, otherwise float32.
+        ``"triton_sm12x"`` also accepts dense float16 or bfloat16 input with
+        float32 output, allocates dense final states as float32 and allows
+        independent float32, float16 or bfloat16 input and output pool dtypes.
     backend : Literal["auto", "cudnn", "cake", "triton_sm12x"], optional
         ``"auto"`` (default) selects the Cake backend on SM100 (B200 / GB200)
         and SM103 (B300 / GB300) when ``cu_seqlens_cpu`` is provided and the
@@ -430,11 +437,11 @@ def chunk_gated_delta_product(
         ``rand_seed``; the other backends raise ``ValueError`` when they are
         given.  ``"triton_sm12x"`` explicitly selects the experimental
         SM120 Triton backend (:mod:`flashinfer.experimental.gdp_sm12x_triton`):
-        packed THD BF16/FP16 input, ``num_householder`` in 1..4, ``K <= 128``,
-        FP32-or-16-bit dense or ``state_indices`` pool state.  This backend
-        rejects checkpoint options.  SM121 is eligible but not yet validated.
-        The ``"auto"`` route never selects it. See the backend README for
-        its qualified domain and limitations.
+        packed BF16 or FP16 inputs with the same head count for q, k and v,
+        ``num_householder`` in 1..4, ``1 <= K <= 128`` and ``V >= 16``.
+        It supports dense and indexed state, rejects checkpoint options
+        and runs in eager mode only. SM121 is eligible but untested.
+        The ``"auto"`` route never selects it.
     cu_seqlens_cpu : torch.Tensor, optional
         The host copy of ``cu_seqlens`` (a CPU int32 / int64 1-D tensor of ``N +
         1`` entries, as vLLM keeps ``query_start_loc_cpu``).  The Cake backend
@@ -459,12 +466,15 @@ def chunk_gated_delta_product(
         and the result of their replay over changed offsets is unspecified.
         The cuDNN backends read the lengths on the device and accept such a
         replay.
+        With ``"triton_sm12x"``, the host offsets, if provided, determine
+        both the plan and the kernel addresses. Each call uploads the plan
+        synchronously, even with ``cu_seqlens_cpu``.
 
     state_indices : torch.Tensor, optional
-        Contiguous int32 ``[num_seqs]`` slots in ``initial_state`` and
-        ``output_state`` pools, requiring cuDNN frontend 1.31+. Pools have
-        shape ``[N_pool, H, V, K]``, dense inner rows, and a 16-byte aligned
-        slot stride. Slot values must be unique and in range.
+        Slots ``[num_seqs]`` in the ``initial_state`` and ``output_state``
+        pools. cuDNN requires contiguous int32 indices and frontend 1.31+.
+        It requires ``[N_pool, H, V, K]`` pools with dense inner rows and a
+        16-byte aligned slot stride. Slot values must be unique and in range.
         When ``output_final_state=True``, an explicit output pool is required;
         it may be the identical input view or disjoint memory. The returned
         state is the whole output pool, with unselected slots unchanged.
@@ -481,6 +491,10 @@ def chunk_gated_delta_product(
         slot outside either pool starts that sequence from a zero state and
         stores nothing; bfloat16 / float16 pools, or ``output_state_indices``,
         follow the SM100 / SM103 / SM107 rules.
+        ``"triton_sm12x"`` accepts int32 or int64 indices. Out-of-range reads
+        start from zero and out-of-range writes are skipped. Valid write
+        slots must be unique. Output slots may be padded but each
+        ``[H, V, K]`` row must be dense.
     output_state_indices : torch.Tensor, optional
         ``backend="cake"`` only: int32 / int64
         ``[num_seqs]`` slots of ``output_state`` the final states are written
@@ -522,8 +536,8 @@ def chunk_gated_delta_product(
         checkpoints. With three updates per token, use 192 to save every
         64 real tokens. Cake supports dense FP32 recurrent state on SM100,
         SM103 and SM107. Long single-sequence, 40-head calls saving FP32
-        states after every 64 tokens can use a parallel prefix scan on SM103
-        and SM107. Other calls use the regular split kernel.
+        states after every 64 tokens can use a parallel prefix scan on SM100,
+        SM103 and SM107. Other calls use the regular split kernel.
     checkpoint_after_block : bool
         For a sequence of ``L`` expanded updates, save after each complete
         interval (positions ``C, 2*C, ..., floor(L/C)*C``) when true.

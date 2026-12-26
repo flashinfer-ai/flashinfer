@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant GEMM module's JIT disk-cache keys (the block-scale fp8 class; the other GEMM classes run cuDNN plans) and build path, without a device.
+"""The batch-invariant GEMM module's JIT disk-cache keys (FlashInfer's dense block-scale fp8 kernel; the public GEMM classes run cuDNN plans) and build path, without a device.
 
 The key closure of every GEMM module is its kernel sources and nothing of the mode's other surfaces (an edit to the
 sampling, GDN, KDA, quantization or attention classes, or to the GEMM dispatcher, must keep every compiled GEMM object

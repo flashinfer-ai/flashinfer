@@ -37,6 +37,7 @@ from .gemm_base import (
     _get_cudnn_plan_index_for_tactic,
     _get_cudnn_workspace_size,
     _cudnn_graph_engine_knob_tactics,
+    _is_valid_cudnn_engine_knob_tactic,
     _retain_cudnn_graph_if_capturing,
     _finalize_cudnn_graph_for_tactic,
     _get_cudnn_override_graph,
@@ -552,6 +553,11 @@ def _cudnn_bf16_fp4_runner(tuning_config):
                     tactic=0,
                 )
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,

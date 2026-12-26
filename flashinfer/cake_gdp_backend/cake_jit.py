@@ -26479,6 +26479,11 @@ ZX_PROBE_BOUNDS: dict[str, dict[tuple[int, int, int, int, int], int]] = {
         (24, 12289, 16384, 0, 0): -26000,
         (40, 1537, 2048, 0, 0): -110500,
         (40, 3073, 4096, 0, 0): -60000,
+        (40, 8192, 10240, 0, 0): -35500,
+        (40, 10241, 14336, 0, 0): -19000,
+        (40, 14337, 18432, 0, 0): -23500,
+        (40, 18433, 24576, 0, 0): -11100,
+        (40, 24577, 32768, 0, 0): -11100,
     },
 }
 ZX_PROBE_BOUNDS["sm_107a"] = {
@@ -26497,13 +26502,18 @@ def zx_probe_bound(arch: str, cls, flags: int = 0, length: int = 0) -> int:
     """Choose between the existing split and ZX using the actual split plan."""
     bound = ZX_PROBE_BOUNDS.get(arch, {}).get(tuple(cls[:5]), ZX_PROBE_BOUND)
     window = ZX_PROBE_CHUNKS * 64 // 3
-    if arch in ("sm_103a", "sm_107a") and cls[0] == 40 and 8192 <= length <= 32768:
+    if (
+        arch in ("sm_100a", "sm_103a", "sm_107a")
+        and cls[0] == 40
+        and 8192 <= length <= 32768
+    ):
         # The crossover is near a fifth of the sequence in replayed tokens
-        # (a sixth on long SM107 calls, a tenth with the cuts of record).
+        # (a sixth on long SM107 calls or SM100 three-way splits, a tenth with
+        # the cuts of record on SM103 and SM107).
         # Scale the log-decay threshold to the probe's 64-token window.
         factor = 6 if arch == "sm_107a" and length > 18432 else 5
         if flags & V6_FLAG_RECORD_CUTS:
-            factor = 10
+            factor = 6 if arch == "sm_100a" else 10
         return min(bound, _ZX_THR_Q * window * factor // length)
     return bound
 
@@ -26733,6 +26743,11 @@ _ZX_CLASSES_SM100 = (
     (24, 12289, 16384, 0, 0, 2, 1050, 3000, _SG, 2200, 2200, 2),
     (40, 1537, 2048, 0, 0, 2, 1100, 2000, _LS, 1000, 1300, 4),
     (40, 3073, 4096, 0, 0, 2, 1000, 3000, _LS, 1000, 1300, 4),
+    (40, 8192, 10240, 0, 0, 2, 1000, 500, _SG, 2200, 2200, ZX_MI | 2),
+    (40, 10241, 14336, 0, 0, 2, 1000, 500, _SG, 2200, 2200, ZX_MI | 2),
+    (40, 14337, 18432, 0, 0, 2, 1000, 1500, _SG, 2200, 2200, ZX_MI | 2),
+    (40, 18433, 24576, 0, 0, 2, 980, 1500, _SG, 2200, 2200, ZX_MI | 2),
+    (40, 24577, 32768, 0, 0, 2, 1015, 3000, _SG, 2200, 2200, ZX_MI | 2),
 )
 ZX_CLASSES: dict[str, tuple[tuple[int, ...], ...]] = {
     "sm_103a": _ZX_CLASSES_SM103,
@@ -27373,8 +27388,8 @@ def _zx_table_mi(
     m = 3 if share_last else K // H
     D = K - H * m
     # Each chain role belongs to one of the first ns single rows. On a
-    # 152-SM H40 grid both singles can own roles, leaving 32 double CTAs.
-    if D == 0 or (m <= ns and not (H == 40 and sm == 152 and m == ns == 2)):
+    # 148-SM or 152-SM H40 grid both singles can own roles, leaving 28 or 32 double CTAs.
+    if D == 0 or (m <= ns and not (H == 40 and sm in (148, 152) and m == ns == 2)):
         return None
     b0, ends = ZX_MI_ENDS.get((arch, *cls[:4], sm), (0, ()))
     if b0 <= blocks < b0 + len(ends):
