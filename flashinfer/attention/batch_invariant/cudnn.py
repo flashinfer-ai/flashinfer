@@ -274,13 +274,16 @@ def sm100_key_mask(cc=(10, 0)) -> bool:
     return bool(getattr(caps, "key_mask", False))
 
 
-def sm100_key_mask_thd(cc=(10, 0)) -> bool:
-    """Whether the installed cuDNN-FE's batch-invariant row of ``cc`` takes ``key_mask`` over THD (ragged) queries, i.e.
-    a custom mask over requests of different query lengths (cuDNN-FE #3413)."""
+def sm100_key_mask_thd(cc=(10, 0), head_dim=128) -> bool:
+    """Whether the installed cuDNN-FE's batch-invariant row of ``cc`` for ``head_dim`` takes ``key_mask`` over THD
+    (ragged) queries, i.e. a custom mask over requests of different query lengths or over ragged K / V (cuDNN-FE #3413;
+    at head_dim 256 the D256 lookahead row's own capability: SM100 / SM103, not SM107)."""
     if not sm100_key_mask(cc):
         return False
     binder = getattr(getattr(_cudnn(), "_pybind_module", None), "_SdpaThdBinder", None)
     caps = _bi_capabilities(tuple(cc))
+    if int(head_dim) == 256:
+        caps = _d256_capabilities(tuple(cc))
     return bool(
         getattr(binder, "supports_key_mask_thd", False)
         and getattr(caps, "key_mask_thd", False)
@@ -374,7 +377,12 @@ def fingerprint(
             f"head_dim {D} on SM{major}{minor}",
             f"head dims 64 or 128 on SM{major}{minor}",
         )
-    if custom_mask and D == 256 and ragged:
+    if (
+        custom_mask
+        and D == 256
+        and ragged
+        and not sm100_key_mask_thd((major, minor), D)
+    ):
         raise unsupported(
             CLASS,
             "a custom mask at head_dim 256 on the ragged wrapper",
@@ -833,11 +841,16 @@ class CudnnBatchInvariantAttention:
                 f"a custom mask with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
                 "nvidia-cudnn-frontend with the batch-invariant key_mask (cuDNN-FE #3212)",
             )
-        if masked and D == 256 and self.kind == "ragged":
+        if (
+            masked
+            and D == 256
+            and self.kind == "ragged"
+            and not sm100_key_mask_thd(self.cc, D)
+        ):
             raise unsupported(
                 CLASS,
-                "a custom mask at head_dim 256 on the ragged wrapper",
-                "head_dim 256 masks on the paged prefill wrapper (cuDNN-FE's D256 key_mask row reads paged K / V, one query length per request)",
+                f"a custom mask at head_dim 256 on the ragged wrapper with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "head_dim 256 masks on the paged prefill wrapper, or on SM100 / SM103 nvidia-cudnn-frontend whose D256 row takes key_mask over THD queries",
             )
         if (
             self.graph
@@ -1090,11 +1103,11 @@ class CudnnBatchInvariantAttention:
         # Equal query lengths (decode, multi-token decode, uniform prefill) run dense-Q: the class's KV-split placements
         # serve dense queries, and every layout of the class stores the same bits.
         dense = B > 0 and int(q_lens.min()) == int(q_lens.max()) > 0
-        if masked and not dense and (D == 256 or not sm100_key_mask_thd(self.cc)):
+        if masked and not dense and not sm100_key_mask_thd(self.cc, D):
             raise unsupported(
                 CLASS,
                 f"a custom mask over requests of different query lengths at head_dim {D} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
-                "a custom mask over requests of one query length, or at head dims 64 / 128 nvidia-cudnn-frontend with key_mask over THD queries (cuDNN-FE #3413) (or flashinfer.batch_invariant.set_attention_class('flashinfer') for FlashInfer's class)",
+                "a custom mask over requests of one query length, or nvidia-cudnn-frontend with key_mask over THD queries at this head dim (cuDNN-FE #3413; head_dim 256: SM100 / SM103) (or flashinfer.batch_invariant.set_attention_class('flashinfer') for FlashInfer's class)",
             )
         if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
             dense = (

@@ -7,6 +7,7 @@ a chunked prefill, a decode step and a multi-token decode step of one token are 
 must carry the same output and LSE bytes in every wrapper and batch composition, and stay close to an fp32 reference. The
 bits are cuDNN's class, not FlashInfer's ``attention.bf16``; they are compared only with themselves."""
 
+import contextlib
 import functools
 import math
 import sys
@@ -1536,14 +1537,16 @@ def test_custom_mask_rows_are_batch_invariant_and_match_reference():
         )
 
 
+@pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("kind", ["prefill", "ragged"])
-def test_custom_mask_over_mixed_query_lengths(kind):
+def test_custom_mask_over_mixed_query_lengths(kind, d):
     """A custom mask over requests of different query lengths (THD queries, cuDNN-FE #3413): each request's rows keep the
     bits of that request planned alone (dense queries), from the bool and the packed mask, and match an fp32 reference;
-    the causal pattern stores the causal plan's bits."""
-    if not cudnn_class.sm100_key_mask_thd(torch.cuda.get_device_capability()):
-        pytest.skip("cuDNN-FE without key_mask over THD queries here")
-    d, dtype = 128, torch.bfloat16
+    the causal pattern stores the causal plan's bits. Head_dim 256 runs where its row takes key_mask over THD queries
+    (SM100 / SM103)."""
+    if not cudnn_class.sm100_key_mask_thd(torch.cuda.get_device_capability(), d):
+        pytest.skip("cuDNN-FE without key_mask over THD queries at this head dim here")
+    dtype = torch.bfloat16
     q_lens, kv_lens = [6, 1, 3, 6, 2], [700, 33, 4096, 129, 2048]
     qo_host = [0] + torch.tensor(q_lens).cumsum(0).tolist()
     cache, perm, q = _graph_pool(d, dtype, qo_host[-1])
@@ -2995,7 +2998,8 @@ def test_cuda_graph_decode_writes_inference_outputs_outside_inference_mode():
 
 def test_d256_masked_verify_has_a_receipt():
     """A custom mask at head_dim 256 over requests of one query length (speculative verify) runs on cuDNN's class and has
-    its receipt; one over different query lengths is refused at plan()."""
+    its receipt. One over different query lengths, and one on the ragged wrapper, plan where the D256 row takes key_mask
+    over THD queries (SM100 / SM103) and are refused at plan() elsewhere (SM107)."""
     cc = torch.cuda.get_device_capability()
     if (
         cc not in _SM10X
@@ -3017,11 +3021,18 @@ def test_d256_masked_verify_has_a_receipt():
     assert "-d256-mask-" in receipt and receipt != cudnn_class.fingerprint(
         d, device=torch.device("cuda")
     )
+    thd = cudnn_class.sm100_key_mask_thd(cc, d)
+
+    def refused(match):
+        if thd:
+            return contextlib.nullcontext()
+        return pytest.raises(BatchInvariantUnsupportedError, match=match)
+
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         _ws(), "NHD", backend="auto", batch_invariant=True
     )
     i32 = dict(dtype=torch.int32, device="cuda")
-    with pytest.raises(BatchInvariantUnsupportedError, match="query lengths"):
+    with refused("query lengths"):
         w.plan(
             torch.tensor([0, 4, 5, 8], **i32),
             indptr,
@@ -3036,15 +3047,13 @@ def test_d256_masked_verify_has_a_receipt():
                 4 * 700 + 33 + 3 * 129, dtype=torch.bool, device="cuda"
             ),
         )
-    # cuDNN-FE takes key_mask at head_dim 256 for dense queries over a paged cache only: the ragged wrapper has no receipt
-    # and its masked plan is refused.
     from flashinfer.batch_invariant import fingerprint
 
-    with pytest.raises(BatchInvariantUnsupportedError, match="paged"):
+    with refused("ragged"):
         cudnn_class.fingerprint(
             d, custom_mask=True, ragged=True, device=torch.device("cuda")
         )
-    with pytest.raises(BatchInvariantUnsupportedError, match="paged"):
+    with refused("ragged"):
         fingerprint(
             "BatchPrefillWithRaggedKVCacheWrapper",
             head_dim=d,
@@ -3057,7 +3066,7 @@ def test_d256_masked_verify_has_a_receipt():
     w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
         _ws(), "NHD", backend="auto", batch_invariant=True
     )
-    with pytest.raises(BatchInvariantUnsupportedError, match="paged"):
+    with refused("ragged"):
         w.plan(
             torch.tensor([0, 4, 8, 12], **i32),
             torch.tensor([0, 700, 733, 862], **i32),
