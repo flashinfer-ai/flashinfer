@@ -30,8 +30,9 @@ num_kv_heads)))`` (the resident CTAs per SM of the architecture's plain decode,
 its launch bound: two for the ``mma.sync`` decode of SM80 / SM90 / SM120, one
 for the tcgen05 decode of SM100 / SM103 / SM107); then the measured table
 :data:`SPLIT_OVERRIDES` of the device's SM count replaces the formula where it
-names ``(sm_count, rows)``; then ``splits <= min(tiles, MAX_SPLITS)``.  The
-rule reads the architecture and the SM count alone, cached per device.  On a
+names ``(sm_count, rows)``.  The 110-SM entry applies only to ``sm_120a`` with
+two KV heads and 33 tiles.  Finally, ``splits <= min(tiles, MAX_SPLITS)``.
+The architecture and SM count are cached per device.  On a
 B200 (148 SMs) the formula gives 33, 33, 18, 9, 4, 2, 1, 1 splits for rows 1,
 2, 4, 8, 16, 32, 64, 128 of the owner's shape (2 KV heads, 33 tiles); the
 table has no entry for 148 SMs (nor for the GB300's 152): the formula wins or
@@ -235,21 +236,14 @@ _SQRT_HEAD_DIM = math.sqrt(HEAD_DIM)
 # +5 to +13 % whole call over the formula's 2 splits on three units, both layouts, both flushes, back-to-back / flushed-
 # stream / lone-call regimes -- the two-split cut's 256 CTAs run two per SM on 68 SMs and add the merge; 4 splits lose
 # 3 to 7 %) and rows 128 keep the formula (2 splits lose 3 to 7 %).
-# RTX PRO 5000 (110 SMs, the mma.sync decode's two CTAs per SM, 96 MB L2): rows 32 take 4
-# splits, rows 48 take 4, rows 64 take 2, rows 96 take 3 and rows 128 take 3 (about 6 / 10 /
-# 20 / 10 / 3 % whole-call gains over the formula's 3 / 2 / 1 / 1 / 1 on both layouts and both
-# flushes, 100-sample medians, three alternating rounds; rows 1-4 and 16 keep the formula and
-# rows 8 and 12/24 have mixed flush effects so they keep it too).
+# RTX PRO 5000 (110 SMs): two splits at 128 rows shorten a 33-tile stream for long selections.
+# With disjoint pages, extra splits lose at smaller row counts or with a single KV head.
 SPLIT_OVERRIDES: dict[tuple[int, int], int] = {
     (132, 4): 16,
     (132, 8): 8,
     (108, 64): 4,
     (108, 128): 2,
-    (110, 32): 4,
-    (110, 48): 4,
-    (110, 64): 2,
-    (110, 96): 3,
-    (110, 128): 3,
+    (110, 128): 2,
     (188, 4): 16,
     (188, 8): 11,
     (188, 16): 5,
@@ -284,7 +278,9 @@ def plain_splits(
             (CTAS_PER_SM[arch] * int(sm_count)) // (int(num_rows) * int(num_kv_heads)),
         ),
     )
-    chosen = SPLIT_OVERRIDES.get((int(sm_count), int(num_rows)), formula)
+    chosen = formula
+    if sm_count != 110 or (arch == "sm_120a" and num_kv_heads == 2 and tiles == 33):
+        chosen = SPLIT_OVERRIDES.get((int(sm_count), int(num_rows)), formula)
     return max(1, min(tiles, MAX_SPLITS, chosen))
 
 
