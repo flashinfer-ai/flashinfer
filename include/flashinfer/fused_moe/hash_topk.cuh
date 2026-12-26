@@ -48,6 +48,12 @@ constexpr uint32_t kHashTopKWarpThreads = 32;
  * \param x The input logit.
  */
 __device__ __forceinline__ float act_sqrt_softplus(float x) {
+  // For x < -40, softplus(x) = exp(x) * (1 + O(e^-40)), so sqrt(softplus(x)) = exp(x / 2)
+  // to well beyond float32 precision while avoiding subnormal flush of expf(-fabsf(x))
+  // under fast-math for mixed rows such as [-68, -88, -88, -88].
+  if (x < -40.0f) {
+    return expf(0.5f * x);
+  }
   const float softplus = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
   return sqrtf(softplus);
 }
@@ -60,6 +66,18 @@ __device__ __forceinline__ float hash_topk_warp_reduce_sum(float val) {
 #pragma unroll
   for (int offset = kHashTopKWarpThreads / 2; offset > 0; offset >>= 1) {
     val += __shfl_xor_sync(0xffffffffu, val, offset);
+  }
+  return val;
+}
+
+/*!
+ * \brief Full-warp butterfly max. Inactive lanes pass -INFINITY.
+ * \param val The per-lane value to reduce.
+ */
+__device__ __forceinline__ float hash_topk_warp_reduce_max(float val) {
+#pragma unroll
+  for (int offset = kHashTopKWarpThreads / 2; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
   }
   return val;
 }
@@ -112,14 +130,29 @@ __global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ pa
   // token counts, so widen before the multiply to avoid index overflow.
   const int64_t logits_row = static_cast<int64_t>(warp_id) * params.num_routed_experts;
 
+  float logit = -INFINITY;
   float routed_weight = 0.0f;
   int32_t expert_id = 0;
   if (lane_id < params.topk) {
     expert_id = params.tid2eid[token_id * params.topk + lane_id];
-    routed_weight = act_sqrt_softplus(params.router_logits[logits_row + expert_id]);
+    logit = params.router_logits[logits_row + expert_id];
+    routed_weight = act_sqrt_softplus(logit);
   }
 
-  const float routed_sum = hash_topk_warp_reduce_sum(routed_weight);
+  float routed_sum = hash_topk_warp_reduce_sum(routed_weight);
+  // act_sqrt_softplus returns expf(0.5f * x) below -40, so routed_sum < 1e-15f
+  // triggers when all selected logits are < -68 — well before expf(0.5f * x)
+  // approaches float32 subnormals (around x = -174.6). Factoring out
+  // exp(max_logit / 2) preserves exact normalized weights without adding shuffles
+  // to the normal path. routed_sum is identical across all lanes, so this branch
+  // is warp-uniform.
+  if (routed_sum < 1e-15f) {
+    const float max_logit = hash_topk_warp_reduce_max(logit);
+    if (isfinite(max_logit)) {
+      routed_weight = (lane_id < params.topk) ? expf(0.5f * (logit - max_logit)) : 0.0f;
+      routed_sum = hash_topk_warp_reduce_sum(routed_weight);
+    }
+  }
   if (lane_id < topk_fused) {
     const bool is_shared = lane_id >= params.topk;
     const int64_t output_offset = static_cast<int64_t>(warp_id) * topk_fused + lane_id;
