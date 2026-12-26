@@ -16,3 +16,41 @@ def test_situ_and_mul_reference_correctness(dtype, beta, linear_beta, tokens, wi
     expected = situ_and_mul_trace.reference(x, beta, linear_beta)
     actual = flashinfer.situ_and_mul(x, beta, linear_beta)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "shape,rows", [((14,), 1), ((17, 254), 17), ((2, 3, 256), 6), ((2, 0), 2)]
+)
+def test_situ_trace_replay(shape, rows):
+    x = torch.empty(shape, dtype=torch.bfloat16)
+    trace = flashinfer.situ_and_mul.fi_trace(input=x)
+    assert trace["name"] == f"situ_and_mul_h{shape[-1]}"
+    extract = situ_and_mul_trace._build_axis_extractors()
+    assert extract["num_tokens"]({"input": x}) == rows
+    namespace = {}
+    exec(trace["init"], namespace)
+    replay = namespace["_situ_init"](num_tokens=rows, device="cpu")
+    assert replay["input"].shape == (rows, shape[-1])
+
+
+@pytest.mark.parametrize("beta,linear_beta", [(1e38, -1.0), (1.0, 1e38), (1e38, 1e38)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_situ_large_scales(beta, linear_beta, dtype):
+    x = torch.tensor([[1.0, -1.0, 1.0, -1.0]], device="cuda", dtype=dtype)
+    gate, up = x.double().chunk(2, dim=-1)
+    if linear_beta > 0:
+        up = linear_beta * (up / linear_beta).tanh()
+    expected = beta * (gate / beta).tanh() * gate.sigmoid() * up
+    torch.testing.assert_close(
+        flashinfer.situ_and_mul(x, beta, linear_beta), expected.to(dtype)
+    )
+
+
+def test_situ_large_bfloat16_inputs():
+    x = torch.tensor([[1e38, 1.0, 1.0, 1e38]], dtype=torch.bfloat16, device="cuda")
+    gate, up = x.double().chunk(2, dim=-1)
+    expected = (
+        1e38 * (gate / 1e38).tanh() * gate.sigmoid() * (1e38 * (up / 1e38).tanh())
+    )
+    actual = flashinfer.situ_and_mul(x, 1e38, 1e38)
+    torch.testing.assert_close(actual, expected.bfloat16())
