@@ -279,3 +279,29 @@ def test_hash_topk_deep_negative_logits():
         weights[:, 4], torch.tensor([0.4], device=device), rtol=1e-5, atol=1e-5
     )
     assert ids[0, 4].item() == 4
+
+    # topk=1 deep negative logit -> weight 1.0.
+    w1, _ = hash_topk(
+        torch.tensor([[-90.0]], dtype=torch.float32, device=device),
+        input_ids,
+        torch.tensor([[0]], dtype=torch.int32, device=device),
+    )
+    assert torch.isfinite(w1).all()
+    torch.testing.assert_close(
+        w1, torch.tensor([[1.0]], device=device), rtol=1e-5, atol=1e-5
+    )
+
+    # topk=32 (full warp) deep negative distinct logits match FP64 shifted softmax.
+    logits32 = (-120.0 - 0.25 * torch.arange(32, dtype=torch.float32, device=device)).unsqueeze(0)
+    tid2eid32 = torch.arange(32, dtype=torch.int32, device=device).unsqueeze(0)
+    w32, _ = hash_topk(logits32, input_ids, tid2eid32)
+    expected32 = torch.softmax(0.5 * logits32.double(), dim=-1).float()
+    assert torch.isfinite(w32).all()
+    torch.testing.assert_close(w32, expected32, rtol=1e-5, atol=1e-5)
+
+    # Selected NaN propagates instead of entering the shifted fallback.
+    nan_logits = torch.tensor(
+        [[float("nan"), -90.0, -90.0, -90.0]], dtype=torch.float32, device=device
+    )
+    w_nan, _ = hash_topk(nan_logits, input_ids, tid2eid)
+    assert torch.isnan(w_nan).all()
