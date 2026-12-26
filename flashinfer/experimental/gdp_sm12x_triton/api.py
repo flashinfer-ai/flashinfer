@@ -23,6 +23,8 @@ caller's backend choice: it never reroutes a call to another backend.
 
 from __future__ import annotations
 
+import functools
+import itertools
 import numbers
 
 import torch
@@ -93,53 +95,35 @@ def _chunk_meta_lists(lengths, chunk_size: int):
     return indices, offsets
 
 
-def _plan_tensors(host_offsets, lengths, num_householder: int, device: torch.device):
-    """Upload the whole call plan with one host-to-device copy.
-
-    The host offsets define both the chunk tables and the device addressing used
-    by the kernels, so a stale ``cu_seqlens_cpu`` cannot size ``h`` from one plan
-    and index it with another.  The upload is a blocking pageable copy (the route
-    is eager-only); see the README.
-    """
-    real_indices, real_offsets = _chunk_meta_lists(lengths, _k.BT)
-    sub_indices, sub_offsets = _chunk_meta_lists(
+@functools.lru_cache(maxsize=1)
+def _host_plan(offsets: tuple[int, ...], num_householder: int):
+    """Keep one immutable pinned plan for layers processing the same batch."""
+    lengths = [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
+    real, real_offsets = _chunk_meta_lists(lengths, _k.BT)
+    sub, sub_offsets = _chunk_meta_lists(
         [length * num_householder for length in lengths], _k.BT
     )
-    num_seqs = len(lengths)
-    flat = torch.cat(
-        [
-            torch.tensor(host_offsets, dtype=torch.int64),
-            torch.tensor(real_offsets, dtype=torch.int64),
-            torch.tensor(sub_offsets, dtype=torch.int64),
-            torch.tensor(real_indices, dtype=torch.int64).reshape(-1),
-            torch.tensor(sub_indices, dtype=torch.int64).reshape(-1),
-        ]
-    ).to(device)
-    pos = 0
-    cu_dev = flat[pos : pos + num_seqs + 1]
-    pos += num_seqs + 1
-    chunk_offsets_real = flat[pos : pos + num_seqs + 1]
-    pos += num_seqs + 1
-    chunk_offsets_sub = flat[pos : pos + num_seqs + 1]
-    pos += num_seqs + 1
-    n_real = len(real_indices)
-    chunk_indices_real = (
-        flat[pos : pos + 2 * n_real].view(n_real, 2)
-        if n_real
-        else flat.new_empty((0, 2))
-    )
-    pos += 2 * n_real
-    n_sub = len(sub_indices)
-    chunk_indices_sub = (
-        flat[pos : pos + 2 * n_sub].view(n_sub, 2) if n_sub else flat.new_empty((0, 2))
-    )
+    words = list(offsets)
+    words.extend(x * num_householder for x in offsets)
+    words.extend(real_offsets)
+    words.extend(sub_offsets)
+    words.extend(itertools.chain.from_iterable(real))
+    words.extend(itertools.chain.from_iterable(sub))
     return (
-        cu_dev,
-        chunk_indices_real,
-        chunk_offsets_real,
-        chunk_indices_sub,
-        chunk_offsets_sub,
+        torch.tensor(words, dtype=torch.int64, device="cpu", pin_memory=True),
+        len(real),
     )
+
+
+def _plan_tensors(offsets: tuple[int, ...], num_householder: int, device: torch.device):
+    # The offsets and both chunk tables come from the same snapshot, even if
+    # the caller reuses a host tensor. Each stream gets its own device copy.
+    host, n_real = _host_plan(offsets, num_householder)
+    flat = host.to(device, non_blocking=True)
+    n = len(offsets)
+    cu, cu_sub, real_offsets, sub_offsets = flat[: 4 * n].view(4, n).unbind()
+    indices = flat[4 * n :].view(-1, 2)
+    return cu, cu_sub, indices[:n_real], real_offsets, indices[n_real:], sub_offsets
 
 
 def chunk_gated_delta_product(
@@ -216,16 +200,21 @@ def chunk_gated_delta_product(
     )
     cu_seqlens = cu_seqlens.contiguous()
     num_seqs = int(cu_seqlens.numel()) - 1
-    host = _host_offsets(cu_seqlens, cu_seqlens_cpu)
-    offsets_list = host.tolist()
+    # A captured memcpy would need the pinned source for every replay, even
+    # after a different batch evicts it. This backend supports eager calls only.
+    with torch.cuda.device(device):
+        _check(
+            not torch.cuda.is_current_stream_capturing(),
+            "triton_sm12x GDP prefill does not support CUDA Graph capture",
+        )
+    offsets = tuple(_host_offsets(cu_seqlens, cu_seqlens_cpu).tolist())
     _check(
-        offsets_list[0] == 0
-        and all(b >= a for a, b in zip(offsets_list, offsets_list[1:], strict=False))
-        and offsets_list[-1] <= T,
+        offsets[0] == 0
+        and all(b >= a for a, b in zip(offsets, offsets[1:], strict=False))
+        and offsets[-1] <= T,
         "cu_seqlens must start at 0, be non-decreasing and end at most at T",
     )
-    lengths = [b - a for a, b in zip(offsets_list, offsets_list[1:], strict=False)]
-    _check(sum(lengths) == T, "cu_seqlens[-1] must equal the real token count T")
+    _check(offsets[-1] == T, "cu_seqlens[-1] must equal the real token count T")
 
     if g is not None:
         _check(
@@ -341,13 +330,13 @@ def chunk_gated_delta_product(
     # ---- host-side chunk metadata (no chunk work for empty batches) ----------
     (
         cu_dev,
+        cu_sub,
         chunk_indices_real,
         chunk_offsets_real,
         chunk_indices_sub,
         chunk_offsets_sub,
-    ) = _plan_tensors(offsets_list, lengths, n, device)
+    ) = _plan_tensors(offsets, n, device)
     num_chunks_real = int(chunk_indices_real.shape[0])
-    cu_sub = (cu_dev * n).contiguous()
 
     # ---- gate preparation ---------------------------------------------------
     if g is None:

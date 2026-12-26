@@ -467,8 +467,9 @@ def chunk_gated_delta_product(
         The cuDNN backends read the lengths on the device and accept such a
         replay.
         With ``"triton_sm12x"``, the host offsets, if provided, determine
-        both the plan and the kernel addresses. Each call uploads the plan
-        synchronously, even with ``cu_seqlens_cpu``.
+        both the plan and the kernel addresses. The backend uploads the plan
+        asynchronously. Omitting ``cu_seqlens_cpu`` requires a synchronous
+        device-to-host read. CUDA Graph capture is unsupported in either case.
 
     state_indices : torch.Tensor, optional
         Slots ``[num_seqs]`` in the ``initial_state`` and ``output_state``

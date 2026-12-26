@@ -59,12 +59,12 @@ the expanded sub-token timeline.
 ## Not yet qualified
 
 - No `backend="auto"` routing; callers opt in explicitly.
-- CUDA graph capture / host synchronization: the chunk tables (and the device
-  offsets when `cu_seqlens_cpu` is given) are rebuilt on the host and uploaded
-  with one blocking pageable host-to-device copy on every call, which waits for
-  work queued on the current stream. Without `cu_seqlens_cpu`, reading the
-  offsets adds a device-to-host copy too. Treat the route as eager-only until a
-  pinned, graph-safe plan cache is added.
+- CUDA Graph capture is rejected. The backend keeps one pinned CPU plan
+  keyed by the actual sequence offsets and `num_householder`, so layers can
+  share the same plan even when they receive separate offset tensors.
+  Each eager call uploads a fresh device copy asynchronously. Omitting
+  `cu_seqlens_cpu` still incurs a synchronous read of the device offsets.
+  A later batch can evict the pinned source needed by a captured replay.
 - `output_state_indices` and `rand_seed` (stochastic state rounding) remain
   cake-only and are rejected by the shared API validation.
 - Performance is functional-first: not yet tuned for long sequences or

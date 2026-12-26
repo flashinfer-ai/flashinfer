@@ -334,6 +334,40 @@ def test_cu_seqlens_cpu_matches_device_plan():
     assert torch.equal(state_a, state_b)
 
 
+def test_host_plan_follows_reused_offsets_and_householder_count():
+    # Keep the same buffer, total token count and batch size. The middle
+    # offset changes the real and expanded chunk boundaries independently.
+    offsets = torch.empty(3, dtype=torch.int32)
+    for lens, n in [((64, 96), 3), ((65, 95), 3), ((65, 95), 1)]:
+        c = _make(lens, n, 2, torch.bfloat16)
+        offsets.copy_(c["cu"])
+        out, state = _run_case(c, cu_seqlens_cpu=offsets)
+        ref_out, ref_state = _reference(
+            c["q"],
+            c["k"],
+            c["v"],
+            c["g"],
+            c["beta"],
+            n,
+            lens,
+            initial_state=c["initial_state"],
+        )
+        _assert_close(out, ref_out, O_ATOL, O_RTOL, "replanned output")
+        _assert_close(state, ref_state, S_ATOL, S_RTOL, "replanned state")
+
+
+def test_host_plan_rejects_graph_capture():
+    c = _make((64, 96), 3, 2, torch.bfloat16)
+    host = c["cu"].cpu()
+    _run_case(c, cu_seqlens_cpu=host)
+    # A warm plan may be evicted before replay. Reject even that cache hit.
+    with (
+        torch.cuda.graph(torch.cuda.CUDAGraph()),
+        pytest.raises(ValueError, match="CUDA Graph capture"),
+    ):
+        _run_case(c, cu_seqlens_cpu=host)
+
+
 def test_output_and_state_are_written_in_place():
     lens, n, H, dtype = (96, 160, 64), 3, 2, torch.bfloat16
     c = _make(lens, n, H, dtype)
