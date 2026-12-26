@@ -21,42 +21,6 @@
 
 using namespace flashinfer;
 
-namespace {
-__device__ __forceinline__ float scaled_tanh(float x, float scale) {
-  // Fast math flushes subnormal quotients to zero. In this limit the
-  // scaled tanh rounds to x, even for nonzero inputs.
-  // For very large scales the fast reciprocal itself can underflow,
-  // even when x / scale is near one.
-  const float ratio = scale >= 0x1p126f ? __fdiv_rn(x, scale) : x / scale;
-  return ratio == 0.f ? x : scale * math::tanh(ratio);
-}
-
-template <typename T, int V>
-__global__ void SituAndMul(T* out, const T* input, int64_t width, int64_t count, float beta,
-                           float linear_beta) {
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;");
-#endif
-  const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * V;
-  if (i < count) {
-    const int64_t off = i + (i / width) * width;
-    vec_t<float, V> gate, up, result;
-    gate.cast_load(input + off);
-    up.cast_load(input + off + width);
-#pragma unroll
-    for (int j = 0; j < V; ++j) {
-      const float x = gate[j];
-      const float y = linear_beta > 0 ? scaled_tanh(up[j], linear_beta) : up[j];
-      result[j] = scaled_tanh(x, beta) / (1.f + __expf(-x)) * y;
-    }
-    result.cast_store(out + i);
-  }
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;");
-#endif
-}
-}  // namespace
-
 void situ_and_mul(TensorView out, TensorView input, double beta, double linear_beta,
                   bool enable_pdl) {
   CHECK_INPUT(input);
@@ -86,7 +50,8 @@ void situ_and_mul(TensorView out, TensorView input, double beta, double linear_b
     const bool aligned = width % 8 == 0 && src % 16 == 0 && dst % 16 == 0;
     const int elements = config.blockDim.x * (aligned ? 8 : 1);
     config.gridDim = (out.numel() + elements - 1) / elements;
-    auto kernel = aligned ? SituAndMul<c_type, 8> : SituAndMul<c_type, 1>;
+    auto kernel = aligned ? activation::situ_and_mul_kernel<c_type, 8>
+                          : activation::situ_and_mul_kernel<c_type, 1>;
     auto status = cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
                                      static_cast<const c_type*>(input.data_ptr()), width,
                                      int64_t(out.numel()), float(beta), float(linear_beta));
