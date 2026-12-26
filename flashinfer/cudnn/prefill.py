@@ -2662,6 +2662,23 @@ def cudnn_batch_prefill_with_kv_cache(
             )
         return result
     else:
+        # cudnn_sdpa_kernel_launcher.cu initialises every TMA descriptor of this
+        # path with BF16_RN and dispatches the bf16 cubin, so a float16 (or
+        # mixed-dtype) call is reinterpreted rather than converted and returns
+        # silently wrong values. There is no fp16 cubin to dispatch to, so
+        # reject here instead of letting the kernel read the wrong bit pattern.
+        if not (
+            q.dtype == torch.bfloat16
+            and k_cache.dtype == torch.bfloat16
+            and v_cache.dtype == torch.bfloat16
+        ):
+            raise NotImplementedError(
+                "the cubin cuDNN prefill path only supports bfloat16 inputs; got "
+                f"q={q.dtype}, k_cache={k_cache.dtype}, v_cache={v_cache.dtype}. "
+                "Pass backend=None to use the cuDNN graph backend for float16, "
+                "or cast the inputs to bfloat16."
+            )
+
         if actual_seq_lens_q is None or actual_seq_lens_kv is None:
             raise ValueError(
                 "the cubin backend requires actual_seq_lens_q and actual_seq_lens_kv"
