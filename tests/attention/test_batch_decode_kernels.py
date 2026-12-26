@@ -1659,3 +1659,27 @@ def test_tensor_core_decode_cuda_graph_padding_without_split_kv():
 
     o = wrapper.run(q, kv_data)
     torch.testing.assert_close(o, o_ref, rtol=1e-3, atol=1e-3)
+
+
+def test_batch_decode_rejects_non_contiguous_last_dim():
+    batch_size, num_qo_heads, num_kv_heads, head_dim, page_size = 4, 32, 16, 256, 16
+    k = torch.zeros(16, page_size, num_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+    v = torch.zeros_like(k)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"), "NHD", backend="fa2"
+    )
+    wrapper.plan(
+        torch.arange(0, 17, 4, dtype=torch.int32, device="cuda"),
+        torch.arange(16, dtype=torch.int32, device="cuda"),
+        torch.full((batch_size,), page_size, dtype=torch.int32, device="cuda"),
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        data_type=torch.float16,
+        q_data_type=torch.float16,
+    )
+    q_backing = torch.ones((batch_size, num_qo_heads, 8), dtype=torch.float16, device="cuda")
+    q_strided = q_backing[..., :1].expand(batch_size, num_qo_heads, head_dim)
+    with pytest.raises(ValueError, match="contiguous along the last dimension"):
+        wrapper.run(q_strided, (k, v))
