@@ -42,6 +42,7 @@ from .utils import (
 _ROW_STATES_NBYTES = 1024 * 1024
 
 
+@torch.compiler.disable
 def _get_row_states_buffer(
     name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
 ) -> torch.Tensor:
@@ -62,6 +63,9 @@ def _get_row_states_buffer(
     Under capture the replay stream is unknown and two graphs may replay
     concurrently, so each captured call gets its own allocation from the graph's
     private pool, whose captured memset re-zeroes it on every replay.
+
+    Skip Dynamo tracing so it won't guard on torch.cuda.is_current_stream_capturing()
+    during eager warmup and recompile inside CUDA graph capture.
     """
     if torch.cuda.is_current_stream_capturing():
         return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
