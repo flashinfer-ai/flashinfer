@@ -1839,6 +1839,37 @@ def test_mm_fp4_trtllm_8x4_rejects_transposed_b_scale_copy():
             run(b_descale)
 
 
+def test_mm_fp4_cutlass_sm120_untuned_small_m_boundary():
+    # Exercise the untuned dispatcher directly so a cached tactic cannot mask
+    # the transition between the narrow and ordinary tiles at M=8/9.
+    from flashinfer.gemm import gemm_base
+
+    if get_compute_capability(torch.device("cuda")) != (12, 0):
+        pytest.skip("The small-M default targets SM120.")
+    n, k = 4096, 4096
+    a, sa, b, sb, alpha = _nvfp4_operands_wide_range(9, n, k, 20261226)
+    alpha = torch.tensor([alpha], dtype=torch.float32, device="cuda")
+    workspace = torch.empty(
+        gemm_base.DEFAULT_WORKSPACE_SIZE, device="cuda", dtype=torch.uint8
+    )
+    runner = gemm_base.get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
+
+    def untuned(m):
+        out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        runner(
+            inputs=[a[:m], b.T, sa, sb.T, alpha, None, out, None, None, workspace],
+            tactic=-1,
+        )
+        return out
+
+    reference = untuned(9)
+    assert torch.isfinite(reference).all()
+    for m in (1, 7, 8):
+        assert torch.equal(
+            untuned(m).view(torch.int16), reference[:m].view(torch.int16)
+        )
+
+
 @pytest.mark.parametrize("m", [1, 16, 128])
 def test_mm_fp4_cutlass_sm120_disable_stream_k(m, monkeypatch):
     # With FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 the SM120 CUTLASS runner offers the
