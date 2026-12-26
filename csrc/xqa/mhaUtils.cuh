@@ -40,8 +40,9 @@ struct IndexedHeadPtrImpl {
     assert(beamIdx < beamWidth);
     uint32_t const absoluteTokenIdx = tokenOffset + i;
     auto const pageIdx = pageIndices[beamIdx][nbPages == 1 ? 0U : absoluteTokenIdx / tokensPerPage];
-    return pool + pageIdx * stride_page + (absoluteTokenIdx % tokensPerPage) * stride_token +
-           headIdx * stride_head;
+    // 64-bit: past 32 GiB of 8-byte scale-factor heads the product exceeds uint32_t.
+    return pool + static_cast<uint64_t>(pageIdx) * stride_page +
+           (absoluteTokenIdx % tokensPerPage) * stride_token + headIdx * stride_head;
   }
 };
 
@@ -82,8 +83,8 @@ struct HeadPtr {
     auto const pageIdx = pageIndices[nbPages == 1 ? 0U : absoluteTokenIdx / tokensPerPage];
     return (pageIdx & (1U << 31))
                ? nullptr
-               : pool + pageIdx * stride_page + (absoluteTokenIdx % tokensPerPage) * stride_token +
-                     headIdx * stride_head;
+               : pool + static_cast<uint64_t>(pageIdx) * stride_page +
+                     (absoluteTokenIdx % tokensPerPage) * stride_token + headIdx * stride_head;
   }
 };
 
