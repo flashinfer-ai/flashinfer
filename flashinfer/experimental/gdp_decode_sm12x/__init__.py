@@ -142,6 +142,7 @@ def run(
             state_checkpoints,
             pool,
             read,
+            write if write is not read else None,
             scatter,
             q,
             k,

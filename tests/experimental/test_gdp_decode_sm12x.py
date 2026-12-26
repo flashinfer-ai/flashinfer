@@ -234,6 +234,16 @@ def test_invalid_snapshot_and_rounding_modes():
             ssm_state_indices=slots,
             state_checkpoints=live[1:],
         )
+    # The first checkpoint would overwrite the caller's output indices.
+    write = live[6, 0, 0, :3].view(torch.int32)
+    write.copy_(args["initial_state_indices"])
+    with pytest.raises(ValueError, match="disjoint"):
+        decode(
+            **args,
+            output_state_indices=write,
+            ssm_state_indices=slots,
+            state_checkpoints=live,
+        )
     with pytest.raises(ValueError, match="disable_state_update"):
         decode(**args, ssm_state_indices=slots, disable_state_update=True)
     with pytest.raises(ValueError, match="ssm_state_indices"):
