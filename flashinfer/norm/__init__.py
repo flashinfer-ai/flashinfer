@@ -2528,6 +2528,27 @@ def _dit_ln_empty_f32(device: torch.device) -> torch.Tensor:
     return torch.empty(0, dtype=torch.float32, device=device)
 
 
+@functools.cache
+def _dit_ln_zero_bias_f32(device: torch.device, hidden_dim: int) -> torch.Tensor:
+    """Zero bias used when an optional bias argument is omitted.
+
+    ``meta_fused_layernorm`` loads ``gate_bias``/``scale_bias``/``shift_bias``
+    unconditionally whenever the selected mode reads them, so the pointer has to
+    stay valid. A zero-length tensor has ``data_ptr() == nullptr`` and faults
+    with an illegal memory access; a cached zero vector avoids a per-call
+    allocation while keeping ``bias=None`` a true no-op.
+    """
+    return torch.zeros(hidden_dim, dtype=torch.float32, device=device)
+
+
+def _dit_ln_bias_or_zeros(
+    bias: Optional[torch.Tensor], device: torch.device, hidden_dim: int
+) -> torch.Tensor:
+    if bias is not None:
+        return bias
+    return _dit_ln_zero_bias_f32(device, hidden_dim)
+
+
 @flashinfer_api
 def fused_dit_gate_residual_layernorm_gamma_beta(
     input: torch.Tensor,
@@ -2633,7 +2654,7 @@ def fused_dit_gate_residual_layernorm_gamma_beta(
         input,
         residual,
         gate,
-        gate_bias if gate_bias is not None else _dit_ln_empty_f32(device),
+        _dit_ln_bias_or_zeros(gate_bias, device, input.shape[2]),
         gamma,
         beta,
         _dit_ln_empty_bf16(device),
@@ -2755,13 +2776,13 @@ def fused_dit_gate_residual_layernorm_scale_shift(
         input,
         residual,
         gate,
-        gate_bias if gate_bias is not None else _dit_ln_empty_f32(device),
+        _dit_ln_bias_or_zeros(gate_bias, device, input.shape[2]),
         _dit_ln_empty_f32(device),
         _dit_ln_empty_f32(device),
         scale,
-        scale_bias if scale_bias is not None else _dit_ln_empty_f32(device),
+        _dit_ln_bias_or_zeros(scale_bias, device, input.shape[2]),
         shift,
-        shift_bias if shift_bias is not None else _dit_ln_empty_f32(device),
+        _dit_ln_bias_or_zeros(shift_bias, device, input.shape[2]),
         residual_out,
         norm_out,
         sf_out,
@@ -2875,9 +2896,9 @@ def fused_dit_residual_layernorm_scale_shift(
         _dit_ln_empty_f32(device),
         _dit_ln_empty_f32(device),
         scale,
-        scale_bias if scale_bias is not None else _dit_ln_empty_f32(device),
+        _dit_ln_bias_or_zeros(scale_bias, device, input.shape[2]),
         shift,
-        shift_bias if shift_bias is not None else _dit_ln_empty_f32(device),
+        _dit_ln_bias_or_zeros(shift_bias, device, input.shape[2]),
         residual_out,
         norm_out,
         sf_out,

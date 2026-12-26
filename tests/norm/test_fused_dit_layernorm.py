@@ -764,3 +764,118 @@ def test_error_pre_allocated_wrong_shape():
             epsilon=EPSILON,
             norm_out=wrong_norm_out,
         )
+
+
+# ---------------------------------------------------------------------------
+# Optional bias defaults (issue #11318)
+# ---------------------------------------------------------------------------
+
+
+def _make_optional_bias_inputs(batch_size, seq_len, device):
+    input_tensor = torch.randn(
+        batch_size, seq_len, HIDDEN_DIM, dtype=torch.bfloat16, device=device
+    )
+    residual = torch.randn_like(input_tensor)
+    gamma = torch.randn(HIDDEN_DIM, dtype=torch.float32, device=device)
+    beta = torch.randn(HIDDEN_DIM, dtype=torch.float32, device=device)
+    gate = _make_strided_gate(batch_size, seq_len, HIDDEN_DIM, device)
+    temb = torch.randn(
+        batch_size, seq_len, 6, HIDDEN_DIM, dtype=torch.bfloat16, device=device
+    )
+    chunks = temb.chunk(6, dim=2)
+    scale = chunks[1].squeeze(2)
+    shift = chunks[0].squeeze(2)
+    return input_tensor, residual, gate, scale, shift, gamma, beta
+
+
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 128), (2, 256)])
+def test_gate_residual_gamma_beta_optional_gate_bias(batch_size, seq_len):
+    """Omitting ``gate_bias`` must equal passing an explicit zero bias."""
+    device = torch.device("cuda")
+    input_tensor, residual, gate, _, _, gamma, beta = _make_optional_bias_inputs(
+        batch_size, seq_len, device
+    )
+    zero_bias = torch.zeros(HIDDEN_DIM, dtype=torch.float32, device=device)
+
+    default_residual, default_norm = fused_dit_gate_residual_layernorm_gamma_beta(
+        input_tensor, residual, gate, gamma, beta, epsilon=EPSILON
+    )
+    zero_residual, zero_norm = fused_dit_gate_residual_layernorm_gamma_beta(
+        input_tensor,
+        residual,
+        gate,
+        gamma,
+        beta,
+        gate_bias=zero_bias,
+        epsilon=EPSILON,
+    )
+
+    torch.testing.assert_close(default_residual, zero_residual, atol=0, rtol=0)
+    torch.testing.assert_close(default_norm, zero_norm, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 128), (2, 256)])
+def test_gate_residual_scale_shift_optional_biases(batch_size, seq_len):
+    """Omitting all three biases must equal passing explicit zero biases."""
+    device = torch.device("cuda")
+    input_tensor, residual, gate, scale, shift, _, _ = _make_optional_bias_inputs(
+        batch_size, seq_len, device
+    )
+    zero_bias = torch.zeros(HIDDEN_DIM, dtype=torch.float32, device=device)
+
+    default_residual, default_norm = fused_dit_gate_residual_layernorm_scale_shift(
+        input_tensor, residual, gate, scale, shift, epsilon=EPSILON
+    )
+    zero_residual, zero_norm = fused_dit_gate_residual_layernorm_scale_shift(
+        input_tensor,
+        residual,
+        gate,
+        scale,
+        shift,
+        gate_bias=zero_bias,
+        scale_bias=zero_bias,
+        shift_bias=zero_bias,
+        epsilon=EPSILON,
+    )
+
+    torch.testing.assert_close(default_residual, zero_residual, atol=0, rtol=0)
+    torch.testing.assert_close(default_norm, zero_norm, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 128), (2, 256)])
+def test_residual_scale_shift_optional_biases(batch_size, seq_len):
+    """Omitting ``scale_bias``/``shift_bias`` must equal explicit zero biases."""
+    device = torch.device("cuda")
+    input_tensor, _, _, scale, shift, _, _ = _make_optional_bias_inputs(
+        batch_size, seq_len, device
+    )
+    zero_bias = torch.zeros(HIDDEN_DIM, dtype=torch.float32, device=device)
+
+    default_residual, default_norm = fused_dit_residual_layernorm_scale_shift(
+        input_tensor, scale, shift, epsilon=EPSILON
+    )
+    zero_residual, zero_norm = fused_dit_residual_layernorm_scale_shift(
+        input_tensor,
+        scale,
+        shift,
+        scale_bias=zero_bias,
+        shift_bias=zero_bias,
+        epsilon=EPSILON,
+    )
+
+    torch.testing.assert_close(default_residual, zero_residual, atol=0, rtol=0)
+    torch.testing.assert_close(default_norm, zero_norm, atol=0, rtol=0)
+
+
+def test_optional_bias_helper_returns_zero_vector():
+    """The ``bias=None`` helper must hand the kernel a readable zero vector."""
+    from flashinfer.norm import _dit_ln_bias_or_zeros
+
+    zeros = _dit_ln_bias_or_zeros(None, torch.device("cpu"), HIDDEN_DIM)
+    assert zeros.shape == (HIDDEN_DIM,)
+    assert zeros.dtype == torch.float32
+    assert torch.count_nonzero(zeros) == 0
+    assert zeros.data_ptr() != 0
+
+    provided = torch.ones(HIDDEN_DIM, dtype=torch.float32)
+    assert _dit_ln_bias_or_zeros(provided, torch.device("cpu"), HIDDEN_DIM) is provided
