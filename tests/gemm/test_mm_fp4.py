@@ -284,6 +284,118 @@ def test_mm_fp4_backend_auto(m, n, k, res_dtype, auto_tuning, fp4_type):
     _test_mm_fp4(m, n, k, res_dtype, "auto", True, auto_tuning, fp4_type)
 
 
+@pytest.mark.cpu_only
+def test_mm_fp4_sm121_auto_order(monkeypatch):
+    from types import SimpleNamespace
+
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(
+        gemm_base, "get_cuda_version", lambda: gemm_base.Version("13.0")
+    )
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    monkeypatch.setattr(
+        gemm_base,
+        "cudnn",
+        SimpleNamespace(backend_version=lambda: 92000),
+        raising=False,
+    )
+    x = torch.empty(0)
+
+    def order(backends, nvfp4=True):
+        return gemm_base._heuristic_func_mm_fp4(backends, x, x, x, x, use_nvfp4=nvfp4)
+
+    assert order(["cudnn", "cutlass", "b12x"]) == ["b12x", "cudnn", "cutlass"]
+    assert order(["cudnn", "cutlass"]) == ["cudnn", "cutlass"]
+    assert order(["cudnn", "b12x"], nvfp4=False) == ["cudnn"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("operand", ["a", "b", "a_descale", "b_descale", "out"])
+@pytest.mark.parametrize("misaligned", [False, True])
+def test_mm_fp4_b12x_rejects_invalid_views(monkeypatch, operand, misaligned):
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(
+        gemm_base, "get_cuda_version", lambda: gemm_base.Version("13.0")
+    )
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
+    a = torch.empty((128, 64), dtype=torch.uint8)
+    sf = torch.empty((128, 8), dtype=torch.float8_e4m3fn)
+    args = dict(
+        a=a,
+        b=a.T,
+        a_descale=sf,
+        b_descale=sf.T,
+        out=torch.empty(128, 128, dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(
+        gemm_base, "_cudnn_available_or_raise_for_backend", lambda _: False
+    )
+
+    # Observe the candidates after auto handles both False and ValueError.
+    # Stop before ranking or allocating a CUDA workspace on this CPU lane.
+    class Candidates(Exception):
+        pass
+
+    def capture(backends, *args, **kwargs):
+        raise Candidates(backends)
+
+    monkeypatch.setattr(gemm_base, "_heuristic_func_mm_fp4", capture)
+
+    def eligible():
+        with pytest.raises(Candidates) as result:
+            mm_fp4(**args, backend="auto")
+        return result.value.args[0]
+
+    assert "b12x" in eligible()
+
+    x = args[operand]
+    if misaligned:
+        # A and B can be 16-byte aligned but miss the compiled 32-byte contract.
+        offset = 16 if operand in ("a", "b") else 1
+        args[operand] = x.new_empty(x.numel() + offset).as_strided(
+            x.shape, x.stride(), offset
+        )
+    elif operand in ("b", "b_descale"):
+        args[operand] = x.new_empty((128, 2 * x.size(0)))[:, : x.size(0)].T
+    else:
+        args[operand] = x.new_empty((128, 2 * x.size(1)))[:, : x.size(1)]
+    candidates = eligible()
+    assert "b12x" not in candidates
+    if not misaligned and operand in ("a_descale", "b_descale"):
+        assert "cutlass" not in candidates
+        with pytest.raises(ValueError, match="packed scale"):
+            mm_fp4(**args, backend="cutlass")
+    with pytest.raises(ValueError, match="align" if misaligned else "contiguous"):
+        mm_fp4(**args, backend="b12x")
+
+
+def test_mm_fp4_b12x_native_operands():
+    if not hasattr(torch, "float4_e2m1fn_x2") or not (
+        is_sm12x_supported(torch.device("cuda"))
+        and version_at_least(torch.version.cuda, "12.9")
+    ):
+        pytest.skip("Requires native FP4, SM120/SM121 and CUDA 12.9+.")
+
+    # Each packed byte holds two E2M1 values: 0x22 gives ones, 0x44 gives twos.
+    a = torch.full((128, 64), 0x22, device="cuda", dtype=torch.uint8)
+    b = torch.full_like(a, 0x44)
+    sf = torch.ones((128, 8), device="cuda").to(torch.float8_e4m3fn)
+    out = mm_fp4(
+        a.view(torch.float4_e2m1fn_x2),
+        b.view(torch.float4_e2m1fn_x2).T,
+        sf,
+        sf.T,
+        torch.ones(1, device="cuda"),
+        backend="b12x",
+    )
+    assert torch.all(out == 256)
+
+
 # Regression (#3560): b12x must accept ragged K (real floor K%32==0, not tile_k=128).
 # K=192 (packed_k=96) is the shape #3560 broke; both auto_tuning values hit distinct paths.
 @pytest.mark.parametrize("k", [96, 192])

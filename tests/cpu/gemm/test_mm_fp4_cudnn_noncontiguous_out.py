@@ -60,6 +60,70 @@ def _mock_sm100_cudnn(monkeypatch, *, override_shape_available: bool):
     monkeypatch.setattr(gemm_base, "_check_cudnn_fp4_availability", lambda: None)
 
 
+def test_auto_fp4_keeps_per_token_alpha_candidate(monkeypatch):
+    _mock_sm100_cudnn(monkeypatch, override_shape_available=True)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_arch", lambda device: None)
+    monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", lambda *_: None)
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+    a, b, a_descale, b_descale, _ = _nvfp4_cpu_operands()
+
+    class Selected(Exception):
+        pass
+
+    def select(*args):
+        raise Selected
+
+    monkeypatch.setattr(gemm_base, "_cute_dsl_gemm_fp4_runner", select)
+    with pytest.raises(Selected):
+        mm_fp4(a, b, a_descale, b_descale, torch.ones(a.size(0)), backend="auto")
+
+
+def test_auto_fp4_keeps_candidates_local_to_each_call(monkeypatch):
+    from types import SimpleNamespace
+
+    _mock_sm100_cudnn(monkeypatch, override_shape_available=True)
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    monkeypatch.setattr(
+        gemm_base,
+        "cudnn",
+        SimpleNamespace(backend_version=lambda: 92301),
+        raising=False,
+    )
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
+    args = _nvfp4_cpu_operands()
+    out = torch.empty((16, 64), dtype=torch.bfloat16)[:, :32]
+
+    # Interrupt the outer call after selection, before it constructs its runners.
+    class Selected(Exception):
+        pass
+
+    def select(name):
+        def factory(*args):
+            raise Selected(name)
+
+        return factory
+
+    monkeypatch.setattr(gemm_base, "_b12x_gemm_fp4_runner", select("b12x"))
+    monkeypatch.setattr(gemm_base, "_cudnn_gemm_fp4_runner", select("cudnn"))
+
+    def nested(*_):
+        monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", lambda *_: None)
+        with pytest.raises(Selected, match="b12x"):
+            mm_fp4(*args, skip_check=True)
+
+    monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", nested)
+    with pytest.raises(Selected, match="cudnn"):
+        mm_fp4(*args, out=out)
+
+    # Without override-shape support no backend accepts the strided output.
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        mm_fp4(*args, out=out, backend="auto", skip_check=True)
+
+
 def test_cudnn_fp4_rejects_noncontiguous_out_before_cudnn_9_23_1(monkeypatch):
     a, b, a_descale, b_descale, alpha = _nvfp4_cpu_operands()
     buf = torch.zeros((16, 64), dtype=torch.bfloat16)
