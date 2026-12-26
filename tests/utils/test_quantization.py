@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import importlib
 from typing import Literal
 
 import numpy
@@ -39,6 +40,61 @@ def test_packbits(num_elements, bitorder):
     x_packed = flashinfer.quantization.packbits(x_gpu, bitorder)
 
     assert torch.equal(x_packed_ref.cpu(), x_packed.cpu())
+
+
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8, torch.int8])
+def test_packbits_empty(bitorder, dtype):
+    x = torch.empty(0, dtype=dtype, device="cuda")
+    result = flashinfer.packbits(x, bitorder)
+    assert result.shape == (0,)
+    assert result.dtype == torch.uint8
+    assert result.device == x.device
+
+
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_packbits_noncanonical_bool(bitorder):
+    raw = torch.tensor([0, 2, 128, 255, 0, 254, 1, 0, 128], dtype=torch.uint8)
+    # Reinterpret the bytes directly. Casting to bool would normalize them.
+    x = raw.cuda().view(torch.bool)
+    result = flashinfer.packbits(x, bitorder)
+    assert torch.equal(result.cpu(), numpy_packbits_ref(raw, bitorder))
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.bool])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+@pytest.mark.parametrize("offset,stride", [(0, 1), (1, 1), (0, 2)])
+def test_packbits_byte_masks(dtype, bitorder, offset, stride):
+    # Exercise every eight-bit pattern with a tail.
+    patterns = (torch.arange(256)[:, None] >> torch.arange(8)) & 1
+    values = torch.cat([patterns.flatten(), torch.ones(7, dtype=torch.long)])
+    values = (values * (-128 if dtype == torch.int8 else 254)).to(dtype)
+    storage = torch.empty(offset + stride * values.numel(), device="cuda", dtype=dtype)
+    x = storage[offset::stride]
+    x.copy_(values)
+    for n in (7, 8, 9, 2047, 2048, 2055):
+        result = flashinfer.packbits(x[:n], bitorder)
+        assert torch.equal(result.cpu(), numpy_packbits_ref(values[:n], bitorder))
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int8, torch.uint8])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_packbits_legacy_provider(monkeypatch, dtype, bitorder):
+    module = importlib.import_module("flashinfer.quantization.packbits")
+    raw = torch.tensor([0, 2, 254, 128, 0, 0, 255, 0, 254], dtype=torch.uint8)
+
+    class LegacyProvider:
+        def packbits(self, mask, order, out):
+            assert mask.numel() > 0
+            assert mask.dtype == torch.bool
+            assert torch.equal(mask.view(torch.uint8).cpu(), raw.ne(0).byte())
+            out.copy_(numpy_packbits_ref(mask.cpu(), order))
+
+    monkeypatch.setattr(module, "get_quantization_module", LegacyProvider)
+    x = raw.cuda().view(dtype)
+    assert flashinfer.packbits(x[:0], bitorder).numel() == 0
+    result = flashinfer.packbits(x, bitorder)
+    assert torch.equal(result.cpu(), numpy_packbits_ref(raw, bitorder))
 
 
 @pytest.mark.parametrize("batch_size", [1, 10, 99, 128, 777, 999])
@@ -81,6 +137,77 @@ def test_segment_packbits_input_dtype(dtype, bitorder):
 
     assert torch.equal(packed.cpu(), torch.cat(expected_segments))
     assert indptr.cpu().tolist() == expected_indptr
+
+
+@pytest.mark.parametrize("arch,expected", [("sm90a", "legacy"), ("sm89", "modern")])
+@pytest.mark.parametrize(
+    "cross_device",
+    [
+        pytest.param(False, id="same-device"),
+        pytest.param(
+            True,
+            id="cross-device",
+            marks=pytest.mark.skipif(
+                torch.cuda.device_count() < 2,
+                reason="Requires two visible CUDA devices",
+            ),
+        ),
+    ],
+)
+def test_packbits_mixed_aot_providers(
+    monkeypatch, tmp_path, arch, expected, cross_device
+):
+    from types import SimpleNamespace
+    from flashinfer.jit import core, env
+
+    module = importlib.import_module("flashinfer.quantization.packbits")
+    raw = torch.tensor([0, 254, 128, 2, 0, 0, 255, 0], dtype=torch.uint8, device="cuda")
+
+    calls = []
+
+    def legacy(mask, order, out):
+        calls.append("legacy")
+        assert torch.cuda.current_device() == mask.device.index
+        assert mask.dtype == torch.bool
+        assert torch.equal(mask.view(torch.uint8), raw.ne(0).byte())
+        out.fill_(114)
+
+    def modern(mask, order, out):
+        calls.append("modern")
+        assert torch.cuda.current_device() == mask.device.index
+        assert mask.data_ptr() == raw.data_ptr()
+        out.fill_(114)
+
+    def no_jit():
+        pytest.fail("A compatible AOT provider was available")
+
+    providers = core._HeterogeneousAOTModule(
+        [
+            (
+                env.AOTArtifact("old", tmp_path / "old.so", frozenset({"sm90a"})),
+                SimpleNamespace(packbits=legacy),
+            ),
+            (
+                env.AOTArtifact("new", tmp_path / "new.so", frozenset({"sm89"})),
+                SimpleNamespace(packbits_bytes=modern),
+            ),
+        ],
+        no_jit,
+    )
+    monkeypatch.setattr(module, "get_quantization_module", lambda: providers)
+
+    def target(device_index):
+        assert device_index == raw.device.index
+        return arch
+
+    monkeypatch.setattr(env, "_cuda_architecture_for_device", target)
+    current = raw.device.index
+    if cross_device:
+        current = (current + 1) % torch.cuda.device_count()
+    with torch.cuda.device(current):
+        assert flashinfer.packbits(raw).item() == 114
+        assert calls == [expected]
+        assert torch.cuda.current_device() == current
 
 
 if __name__ == "__main__":
