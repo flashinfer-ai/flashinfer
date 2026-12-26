@@ -127,12 +127,10 @@ __global__ __launch_bounds__(256) void act_and_mul_split_kernel(T* __restrict__ 
 }
 
 __device__ __forceinline__ float scaled_tanh(float x, float scale) {
-  // Fast math flushes subnormal quotients to zero. In this limit the
-  // scaled tanh rounds to x, even for nonzero inputs.
-  // For very large scales the fast reciprocal itself can underflow,
-  // even when x / scale is near one.
-  const float ratio = scale >= 0x1p126f ? __fdiv_rn(x, scale) : x / scale;
-  return ratio == 0.f ? x : scale * math::tanh(ratio);
+  // Below this threshold tanh(ratio) rounds to ratio. Returning x directly
+  // also avoids losing precision when the quotient is subnormal.
+  const float ratio = x / scale;
+  return fabsf(ratio) < 0x1p-13f ? x : scale * math::tanh(ratio);
 }
 
 // V must divide the half-width and both pointers must be V-element aligned.
@@ -155,11 +153,15 @@ __global__ void situ_and_mul_kernel(T* out, const T* input, int64_t width, int64
       const float gate_value = scaled_tanh(x, beta);
       if (x < -80.f) {
         // sigmoid(x) rounds to exp(x) here. Distribute its exponent so a
-        // large up value can rescue the product before fast math flushes it.
+        // large up value can rescue the product before it underflows.
         const float q = __expf(x * 0.25f);
         result[j] = (((y * q) * gate_value) * q) * q * q;
       } else {
-        result[j] = gate_value / (1.f + __expf(-x)) * y;
+        // Apply sigmoid to the larger factor first. Multiplying the two
+        // factors first can overflow, while scaling the smaller can underflow.
+        const float sigmoid = 1.f / (1.f + __expf(-x));
+        result[j] =
+            fabsf(gate_value) < fabsf(y) ? (y * sigmoid) * gate_value : (gate_value * sigmoid) * y;
       }
     }
     result.cast_store(out + i);
