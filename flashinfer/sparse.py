@@ -2958,6 +2958,11 @@ def qsa_sparse_paged_attention(
         :mod:`flashinfer.experimental.cake_qsa_nvfp4` (NVFP4 only, on the capabilities that
         package exports a library for: 12.0 on the ``mma.sync`` programs; 10.0, 10.3 and 10.7
         on the tcgen05 programs) and emits an ``ExperimentalWarning`` once.
+        ``"sm120_bf16_prefill"`` runs the experimental SM120 kernels of
+        :mod:`flashinfer.experimental.sm120_bf16_prefill_qsa` for prefill batches over a BF16
+        cache at the Qwen4-35B-A3B geometry (16 query heads over 2 kv heads, page size 1088).
+        It emits an ``ExperimentalWarning`` once, raises ``ValueError`` for a call it cannot
+        serve, and is never selected by ``"auto"``. Its README lists the limits.
         ``"specialized"`` runs the agent-generated SM107 Triton kernel for FP8
         caches at the Qwen QSA TP4 geometry (see Notes); it is never silently swapped and
         never falls back: a call it cannot serve
@@ -3053,8 +3058,8 @@ def qsa_sparse_paged_attention(
                 warn_experimental_backend_once(
                     "qsa_sparse_paged_attention", "cake", automatic=True
                 )
-    elif backend == "cake":
-        warn_experimental_backend_once("qsa_sparse_paged_attention", "cake")
+    elif backend in ("cake", "sm120_bf16_prefill"):
+        warn_experimental_backend_once("qsa_sparse_paged_attention", backend)
     elif backend == "specialized":
         reason = _qsa_specialized_unservable_reason(
             q,
@@ -3112,6 +3117,23 @@ def qsa_sparse_paged_attention(
             output_gate=output_gate,
             k_sf=k_sf,
             v_sf=v_sf,
+        )
+    if backend == "sm120_bf16_prefill":
+        from .experimental.sm120_bf16_prefill_qsa.backend import (
+            qsa_sparse_paged_attention as run_sm120_bf16_prefill,
+        )
+
+        return run_sm120_bf16_prefill(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            out,
+            output_gate=output_gate,
+            sm_scale=sm_scale,
+            kv_row_scales=kv_row_scales,
         )
     if backend != "default":
         raise ValueError(f"unsupported qsa_sparse_paged_attention backend: {backend!r}")

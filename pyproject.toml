@@ -203,6 +203,11 @@ exclude = [
 "flashinfer.experimental.gdn_sm120_cute.autocp" = [
   "coefs/*.csv",
 ]
+# Docs of the experimental SM120 CuTe BF16 QSA prefill.
+"flashinfer.experimental.sm120_bf16_prefill_qsa" = [
+  "README.md",
+  "HANDWRITTEN_PTX.md",
+]
 # Generated sources for the experimental exact-SM103a MXFP8 MegaMoE backend.
 "flashinfer.experimental.cake_mxfp8_megamoe_ep16" = ["csrc/**"]
 # Generated programs, hand-written bindings and manifest of the experimental
