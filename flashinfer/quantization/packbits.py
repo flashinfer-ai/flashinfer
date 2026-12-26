@@ -20,6 +20,7 @@ from typing import Tuple
 import torch
 
 from ..api_logging import flashinfer_api
+from ..jit.core import _HeterogeneousAOTModule
 from ..jit.quantization import gen_quantization_module
 from ..utils import register_custom_op, register_fake_op
 
@@ -31,8 +32,17 @@ def get_quantization_module():
 
 @register_custom_op("flashinfer::packbits", mutates_args=())
 def _packbits(x: torch.Tensor, bitorder: str) -> torch.Tensor:
+    # Older providers launch on the current device, which can differ from
+    # the input device when multiple GPU architectures are visible.
+    with torch.cuda.device(x.device):
+        return _packbits_on_device(x, bitorder)
+
+
+def _packbits_on_device(x: torch.Tensor, bitorder: str) -> torch.Tensor:
     device = x.device
     module = get_quantization_module()
+    if isinstance(module, _HeterogeneousAOTModule):
+        module = module._resolve_for_current_device()
     pack_bytes = getattr(module, "packbits_bytes", None)
     y = torch.empty((x.size(0) + 7) // 8, dtype=torch.uint8, device=device)
     if pack_bytes is None:

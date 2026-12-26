@@ -139,6 +139,54 @@ def test_segment_packbits_input_dtype(dtype, bitorder):
     assert indptr.cpu().tolist() == expected_indptr
 
 
+@pytest.mark.parametrize("arch", ["sm90a", "sm89"])
+def test_packbits_mixed_aot_providers(monkeypatch, tmp_path, arch):
+    from types import SimpleNamespace
+    from flashinfer.jit import core, env
+
+    module = importlib.import_module("flashinfer.quantization.packbits")
+    raw = torch.tensor([0, 254, 128, 2, 0, 0, 255, 0], dtype=torch.uint8, device="cuda")
+
+    def legacy(mask, order, out):
+        assert torch.cuda.current_device() == mask.device.index
+        assert mask.dtype == torch.bool
+        assert torch.equal(mask.view(torch.uint8), raw.ne(0).byte())
+        out.fill_(114)
+
+    def modern(mask, order, out):
+        assert torch.cuda.current_device() == mask.device.index
+        assert mask.data_ptr() == raw.data_ptr()
+        out.fill_(114)
+
+    def no_jit():
+        pytest.fail("A compatible AOT provider was available")
+
+    providers = core._HeterogeneousAOTModule(
+        [
+            (
+                env.AOTArtifact("old", tmp_path / "old.so", frozenset({"sm90a"})),
+                SimpleNamespace(packbits=legacy),
+            ),
+            (
+                env.AOTArtifact("new", tmp_path / "new.so", frozenset({"sm89"})),
+                SimpleNamespace(packbits_bytes=modern),
+            ),
+        ],
+        no_jit,
+    )
+    monkeypatch.setattr(module, "get_quantization_module", lambda: providers)
+
+    def target(device_index):
+        assert device_index == raw.device.index
+        return arch
+
+    monkeypatch.setattr(env, "_cuda_architecture_for_device", target)
+    other = (raw.device.index + 1) % torch.cuda.device_count()
+    with torch.cuda.device(other):
+        assert flashinfer.packbits(raw).item() == 114
+        assert torch.cuda.current_device() == other
+
+
 if __name__ == "__main__":
     test_packbits(999999, "big")
     test_segment_packbits(77, "little")
