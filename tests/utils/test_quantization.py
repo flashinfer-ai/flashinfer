@@ -41,6 +41,22 @@ def test_packbits(num_elements, bitorder):
     assert torch.equal(x_packed_ref.cpu(), x_packed.cpu())
 
 
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.bool])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+@pytest.mark.parametrize("offset,stride", [(0, 1), (1, 1), (0, 2)])
+def test_packbits_byte_masks(dtype, bitorder, offset, stride):
+    # Exercise every eight-bit pattern with noncanonical true bytes and a tail.
+    patterns = (torch.arange(256)[:, None] >> torch.arange(8)) & 1
+    values = torch.cat([patterns.flatten(), torch.ones(7, dtype=torch.long)])
+    values = (values * (-128 if dtype == torch.int8 else 254)).to(dtype)
+    storage = torch.empty(offset + stride * values.numel(), device="cuda", dtype=dtype)
+    x = storage[offset::stride]
+    x.copy_(values)
+    for n in (7, 8, 9, 2047, 2048, 2055):
+        result = flashinfer.packbits(x[:n], bitorder)
+        assert torch.equal(result.cpu(), numpy_packbits_ref(values[:n], bitorder))
+
+
 @pytest.mark.parametrize("batch_size", [1, 10, 99, 128, 777, 999])
 @pytest.mark.parametrize("bitorder", ["big", "little"])
 def test_segment_packbits(batch_size, bitorder):

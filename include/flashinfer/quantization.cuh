@@ -212,29 +212,28 @@ cudaError_t PerTokenGroupQuant8BitRegister(const DTypeIn* input, DTypeOut* outpu
   }
 
 template <BitOrder BITORDER>
-__global__ void PackBitsKernel(bool* input, uint8_t* output, int64_t num_elements) {
+__global__ void PackBitsKernel(const uint8_t* input, uint8_t* output, int64_t num_elements) {
   int64_t start_offset = static_cast<int64_t>(blockIdx.x) * blockDim.x * 8, tx = threadIdx.x;
-  uint8_t ret = 0;
-  bool input_vec[8];
-  typedef cub::BlockLoad<bool, 256, 8, cub::BLOCK_LOAD_VECTORIZE> BlockLoad;
-  __shared__ typename BlockLoad::TempStorage temp_storage;
-
-  // This fix the INT32_T overflow issue, which is possible in DiT video models
-  // where the kv_len could be 128K.
-  // ref:
-  // https://github.com/NVIDIA/cub/blob/0fc3c3701632a4be906765b73be20a9ad0da603d/cub/block/block_load.cuh#L711C13-L711C100
-  int block_items_end =
-      (num_elements - start_offset > INT32_MAX) ? INT32_MAX : num_elements - start_offset;
-  BlockLoad(temp_storage).Load(input + start_offset, input_vec, block_items_end, /*default=*/0);
-
-  if constexpr (BITORDER == BitOrder::kBig) {
-    ret = (input_vec[0] << 7) | (input_vec[1] << 6) | (input_vec[2] << 5) | (input_vec[3] << 4) |
-          (input_vec[4] << 3) | (input_vec[5] << 2) | (input_vec[6] << 1) | input_vec[7];
+  const int64_t offset = start_offset + tx * 8;
+  if (offset >= num_elements) return;
+  uint8_t result = 0;
+  if (offset + 8 <= num_elements && reinterpret_cast<uintptr_t>(input) % 8 == 0) {
+    // Each nonzero byte becomes 1. Multiplication shifts these flags into
+    // distinct bits of the high byte, in the requested order.
+    const uint2 bytes = *reinterpret_cast<const uint2*>(input + offset);
+    const uint64_t flags = __vsetne4(bytes.x, 0) | (uint64_t(__vsetne4(bytes.y, 0)) << 32);
+    constexpr uint64_t gather =
+        BITORDER == BitOrder::kBig ? 0x8040201008040201ULL : 0x0102040810204080ULL;
+    result = (flags * gather) >> 56;
   } else {
-    ret = (input_vec[7] << 7) | (input_vec[6] << 6) | (input_vec[5] << 5) | (input_vec[4] << 4) |
-          (input_vec[3] << 3) | (input_vec[2] << 2) | (input_vec[1] << 1) | input_vec[0];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (offset + j < num_elements) {
+        result |= (input[offset + j] != 0) << (BITORDER == BitOrder::kBig ? 7 - j : j);
+      }
+    }
   }
-  if (start_offset + tx * 8 < num_elements) output[start_offset / 8 + tx] = ret;
+  output[offset / 8] = result;
 }
 
 template <BitOrder BITORDER, typename IdType>
@@ -263,7 +262,7 @@ __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* inpu
   }
 }
 
-cudaError_t PackBits(bool* input, uint8_t* output, int64_t num_elements, BitOrder bitorder,
+cudaError_t PackBits(const void* input, uint8_t* output, int64_t num_elements, BitOrder bitorder,
                      cudaStream_t stream) {
   DISPATCH_BITORDER(bitorder, BITORDER, {
     auto kernel = PackBitsKernel<BITORDER>;

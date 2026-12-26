@@ -32,7 +32,11 @@ def get_quantization_module():
 @register_custom_op("flashinfer::packbits", mutates_args=())
 def _packbits(x: torch.Tensor, bitorder: str) -> torch.Tensor:
     device = x.device
-    x = x.to(torch.bool)
+    # Byte masks can be normalized in the packing kernel without a bool copy.
+    if x.dtype in (torch.bool, torch.uint8, torch.int8):
+        x = x.contiguous()
+    else:
+        x = x.to(torch.bool)
     y = torch.empty((x.size(0) + 7) // 8, dtype=torch.uint8, device=device)
     get_quantization_module().packbits(x, bitorder, y)
     return y
