@@ -5410,10 +5410,16 @@ class AutoTuner:
         retired_key_fields: set[tuple[Any, ...]] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
-            # Retire the lookup key, the synthesized bucket's key, and any
-            # read-only legacy alias keys so a restart cannot revive them.
+            # Retire both the lookup key and the synthesized bucket's key. A
+            # group rejection also covers the read-only legacy alias keys, so
+            # a restart cannot revive them. A retune leaves those: other
+            # configurations may share them, and the new entry comes first.
             keys = set()
-            legacy = getattr(runner, "legacy_cache_key_extras", None)
+            legacy = (
+                getattr(runner, "legacy_cache_key_extras", None)
+                if record_group_rejection
+                else None
+            )
             for tensors in (inputs, profile_inputs):
                 if tensors is None:
                     continue
@@ -5457,7 +5463,25 @@ class AutoTuner:
                     if key.file_key != republish_key:
                         store.discard(key.file_key, keep=keep)
         if retired_key_fields:
-            # Retire other runner_hash instances of the same key_fields in this identity.
+            # Retire other runner_hash instances of the same key_fields in this
+            # identity: all of them after a group rejection, otherwise those
+            # tuned under another policy, which this retune supersedes. Live
+            # instances tuned alike keep their own winners, or they would evict
+            # each other in turn and profile again on every call.
+            policy = self._profiling_policy(tuning_config)
+            default_policy = (
+                self._default_profiling_policy(tuning_config)
+                if identity is None
+                else None
+            )
+
+            def superseded(alias_key: ProfilingCacheKey) -> bool:
+                return record_group_rejection or policy != (
+                    self._profiling_cache_policies.get(
+                        (identity, alias_key), default_policy
+                    )
+                )
+
             winner_aliases = (
                 [
                     alias_key
@@ -5467,19 +5491,15 @@ class AutoTuner:
                 if isinstance(winners, _WinnerSourceDict)
                 else [k for k in winners if k.key_fields in retired_key_fields]
             )
-            for alias_key in winner_aliases:
+            ranked_aliases = [k for k in ranked if k.key_fields in retired_key_fields]
+            for alias_key in {*winner_aliases, *ranked_aliases}:
+                if not superseded(alias_key):
+                    continue
                 winners.pop(alias_key, None)
+                ranked.pop(alias_key, None)
                 self._profiling_cache_policies.pop((identity, alias_key), None)
                 self._profiling_cache_selections.pop((identity, alias_key), None)
                 self._profiling_cache_candidates.pop((identity, alias_key), None)
-            if ranked:
-                for alias_key in [
-                    k for k in ranked if k.key_fields in retired_key_fields
-                ]:
-                    ranked.pop(alias_key, None)
-                    self._profiling_cache_policies.pop((identity, alias_key), None)
-                    self._profiling_cache_selections.pop((identity, alias_key), None)
-                    self._profiling_cache_candidates.pop((identity, alias_key), None)
         if identity is None:
             self._dirty = True
             self._dirty_seq += 1

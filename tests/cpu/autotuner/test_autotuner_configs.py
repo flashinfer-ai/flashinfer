@@ -1079,32 +1079,117 @@ class TestSaveKeepsAnotherWritersEntry:
         assert not hit
 
     @pytest.mark.cpu_only
+    def test_retune_keeps_shared_legacy_alias_entry(self, tmp_path, monkeypatch):
+        """Tuning one configuration keeps the legacy entry that another one
+        still replays. Its own new entry takes precedence after a restart."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+
+        class PdlRunner(FakeRunnerA):
+            def get_cache_key_extras(self, inputs):
+                return ("base", self.value)
+
+            def legacy_cache_key_extras(self, inputs):
+                return (("base",),)
+
+            def validate_cached_tactic(self, inputs, tactic):
+                return True
+
+        pdl_on, pdl_off = PdlRunner(value=True), PdlRunner(value=False)
+        inputs = [torch.zeros(10, 20)]
+        key = AutoTuner._get_cache_key(
+            "op1", pdl_on, self.PROFILE, _TUNING_CONFIG, ("base", True)
+        )
+        legacy_key = AutoTuner._get_cache_key(
+            "op1", pdl_on, self.PROFILE, _TUNING_CONFIG, ("base",)
+        )
+        path = str(tmp_path / "cache.json")
+        with open(path, "w") as f:
+            json.dump(
+                {
+                    autotuner_module._METADATA_KEY: {"gpu": "test-gpu"},
+                    legacy_key.file_key: ["PdlRunner", 1],
+                },
+                f,
+            )
+
+        tuner = self._process()
+        with autotune(True, cache=path):
+            tuner._discard_profile_cache(
+                "op1",
+                [pdl_on],
+                self.PROFILE,
+                _TUNING_CONFIG,
+                inputs,
+                republish_key=key.file_key,
+            )
+            tuner._cache_profile_result(key, None, _TUNING_CONFIG, 2, {})
+
+        restarted = self._process()
+        assert restarted.load_configs(path)
+        for runner, expected in ((pdl_on, 2), (pdl_off, 1)):
+            hit, _, tactic, _ = restarted.search_cache(
+                "op1", [runner], self.PROFILE, _TUNING_CONFIG, inputs=inputs
+            )
+            assert (hit, tactic) == (True, expected)
+
+    @pytest.mark.cpu_only
     def test_retune_retires_other_runner_instance_same_file_key(self):
-        """A normal retune retires other runner_hash instances sharing the
-        same file_key so they stop serving the superseded tactic."""
+        """A retune under another measurement policy retires other runner_hash
+        instances sharing the same file_key, so they stop serving the
+        superseded tactic."""
         first, second = FakeRunnerA(value=1), FakeRunnerA(value=2)
         assert hash(first) != hash(second)
         inputs = [torch.zeros(10, 20)]
+        retuned = TuningConfig(use_cuda_graph=True, cuda_graph_profile_replays=4)
         tuner = self._process()
         _populate_cache(tuner, first, "op1", self.PROFILE, 1)
 
-        key_second = AutoTuner._get_cache_key(
-            "op1", second, self.PROFILE, _TUNING_CONFIG
-        )
+        key_second = AutoTuner._get_cache_key("op1", second, self.PROFILE, retuned)
+        assert key_second.file_key == self._key("op1", first)
         tuner._discard_profile_cache(
             "op1",
             [second],
             self.PROFILE,
-            _TUNING_CONFIG,
+            retuned,
             inputs,
             republish_key=key_second.file_key,
         )
-        tuner._cache_profile_result(key_second, None, _TUNING_CONFIG, 2, {})
+        tuner._cache_profile_result(key_second, None, retuned, 2, {})
 
         hit, _, tactic, _ = tuner.search_cache(
             "op1", [first], self.PROFILE, _TUNING_CONFIG, inputs=inputs
         )
         assert not (hit and tactic == 1)
+
+    @pytest.mark.cpu_only
+    def test_live_runner_instances_do_not_evict_each_other(self, monkeypatch):
+        """Two live instances that share a file_key, such as MoE layers with
+        different expert offsets, are each profiled once and both replay."""
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+        profiled = []
+
+        def profile(self, runner, inputs, tactic, config, **kwargs):
+            profiled.append(runner.value)
+            return 1.0 if tactic == 1 else 2.0
+
+        monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
+        first, second = FakeRunnerA(value=0), FakeRunnerA(value=32)
+        assert hash(first) != hash(second)
+        assert self._key("op1", first) == self._key("op1", second)
+        inputs = [torch.zeros(10, 20)]
+        tuner = self._process()
+
+        with autotune(True):
+            for runner in (first, second, first, second):
+                tuner.choose_one("op1", [runner], _TUNING_CONFIG, inputs)
+        num_tactics = len(first.get_valid_tactics(inputs, None))
+        assert profiled == [0] * num_tactics + [32] * num_tactics
+        for runner in (first, second):
+            _, tactic = tuner.choose_one("op1", [runner], _TUNING_CONFIG, inputs)
+            assert tactic == 1
 
     @pytest.mark.cpu_only
     def test_nested_autotune_contexts_save_outer_cache(self, tmp_path, monkeypatch):
