@@ -2728,6 +2728,11 @@ class AutoBatchInvariantAttention:
             for th in (False, True)
             for p in pages
         }
+        # a page size FlashInfer's class cannot plan leaves cuDNN's the only class a plan may select
+        if len(keeps) > 1 and self._args[2] != "ragged":
+            p = int(page_size)
+            if p > _MAX_PAGE or (p & (p - 1)):
+                keeps.discard(True)
         return max(
             (self._flashinfer_class() if keep else self._cudnn).workspace_bytes(
                 qo_indptr,

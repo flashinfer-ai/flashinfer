@@ -2394,6 +2394,46 @@ def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
     )
 
 
+@pytest.mark.parametrize("page", [256, 512])
+def test_auto_d256_per_tensor_fp8_kv_workspace_size_beyond_flashinfer_pages(
+    page, real_routing
+):
+    """SM10x: a per-tensor fp8 layer at head_dim 256 with pages larger than FlashInfer's class plans (cuDNN's class plans
+    them) is sized by ``workspace_size()`` of the paged prefill and decode wrappers under ``backend="auto"``, and plans on
+    a buffer of that size."""
+    _skip_unless_auto_fallback()
+    if not cudnn_class.sm100_fp8_kv_d256(torch.cuda.get_device_capability()):
+        pytest.skip("this cuDNN-FE's D256 batch-invariant row takes no fp8 K / V")
+    d, dtype, kv_dtype = 256, torch.bfloat16, torch.float8_e4m3fn
+    i32 = dict(dtype=torch.int32, device="cuda")
+    kv_lens = torch.tensor([300, 700], **i32)
+    pages = -(-kv_lens // page)
+    kv_indptr = torch.cat([torch.zeros(1, **i32), pages.cumsum(0, dtype=torch.int32)])
+    indices = torch.arange(int(kv_indptr[-1]), **i32)
+    last = kv_lens - (pages - 1) * page
+    qo_indptr = torch.tensor([0, 5, 12], **i32)
+    heads = (H_Q, H_KV, d, page)
+    for kind in ("prefill", "decode"):
+        if kind == "prefill":
+            w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                _ws(), "NHD", backend="auto", batch_invariant=True
+            )
+            args = (qo_indptr, kv_indptr, indices, last, *heads)
+            kw = dict(causal=True, q_data_type=dtype, kv_data_type=kv_dtype)
+        else:
+            w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                _ws(), "NHD", backend="auto", batch_invariant=True
+            )
+            args = (kv_indptr, indices, last, *heads)
+            kw = dict(q_data_type=dtype, kv_data_type=kv_dtype)
+        float_bytes, _ = w.workspace_size(*args, **kw)
+        w.reset_workspace_buffer(
+            torch.empty(max(float_bytes, 1), dtype=torch.uint8, device="cuda"),
+            torch.empty(8 << 20, dtype=torch.uint8, device="cuda"),
+        )
+        w.plan(*args, **kw)
+
+
 def test_ragged_hnd_matches_nhd():
     """The ragged wrapper with head-major K / V (``kv_layout="HND"``) stores the bits of the token-major layout."""
     d, dtype = 128, torch.bfloat16
