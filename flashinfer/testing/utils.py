@@ -573,7 +573,7 @@ def attention_flops(
         total_flops (int): Total FLOPs for the layer.
     """
     # Causal attention requires kv_len >= q_len
-    if qo_seqlen > kv_seqlen:
+    if causal and qo_seqlen > kv_seqlen:
         raise ValueError(
             "qo_seqlen must be less than or equal to kv_seqlen for causal attention"
         )
