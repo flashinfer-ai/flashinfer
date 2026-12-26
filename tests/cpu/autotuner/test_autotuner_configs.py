@@ -925,6 +925,55 @@ class TestSaveKeepsAnotherWritersEntry:
         }
 
     @pytest.mark.cpu_only
+    @pytest.mark.parametrize("source", ["loaded", "saved"])
+    def test_removed_key_still_reaches_other_files(self, tmp_path, source):
+        """A key that another writer removed from one file is still exported to
+        other files, whether they exist or not."""
+        path = str(tmp_path / "cache.json")
+        existing, new = str(tmp_path / "existing.json"), str(tmp_path / "new.json")
+        tuner = self._process()
+        self._save(tuner, path, "op1", 1)
+        if source == "loaded":
+            tuner = self._process()
+            assert tuner.load_configs(path)
+        self._save(self._process(), existing, "op2", 2)
+        with open(path) as f:
+            data = json.load(f)
+        del data[self._key("op1")]
+        with open(path, "w") as f:
+            json.dump(data, f)
+
+        AutoTuner._instance = tuner
+        for target in (path, existing, new):
+            tuner.save_configs(target)
+        assert self._saved(path) == {}
+        assert self._saved(existing) == {self._key("op1"): 1, self._key("op2"): 2}
+        assert self._saved(new) == {self._key("op1"): 1}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("source", ["loaded", "saved"])
+    def test_deleted_file_is_written_again_with_all_entries(self, tmp_path, source):
+        """A save that creates a deleted cache file again writes every entry
+        this process loaded from it or saved to it, not only new ones."""
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        self._save(tuner, path, "op1", 1)
+        if source == "loaded":
+            tuner = self._process()
+            assert tuner.load_configs(path)
+        os.remove(path)
+        self._save(tuner, path, "op2", 2)
+        assert self._saved(path) == {self._key("op1"): 1, self._key("op2"): 2}
+
+        # The next save does not take the entries out again.
+        self._save(tuner, path, "op3", 3)
+        assert self._saved(path) == {
+            self._key("op1"): 1,
+            self._key("op2"): 2,
+            self._key("op3"): 3,
+        }
+
+    @pytest.mark.cpu_only
     def test_autotune_v2_reload_preserves_retuned_winner_and_pending_retirements(
         self, tmp_path
     ):
