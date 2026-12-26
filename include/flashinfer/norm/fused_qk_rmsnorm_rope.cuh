@@ -660,6 +660,22 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
     FLASHINFER_FUSED_CHECK(attention_factor == 1.0f);
   }
 
+  // 128-bit vectorized access requires 16 B aligned BF16 tensors (8 B for FP8 outputs).
+  // Validate before touching device/cache state and throw instead of abort() so direct
+  // C++ callers receive a catchable exception with no side effects.
+  auto is_aligned = [](void const* p, uintptr_t a) {
+    return reinterpret_cast<uintptr_t>(p) % a == 0;
+  };
+  uintptr_t const out_align = output_fp8 ? 8 : 16;
+  bool const weights_aligned =
+      !is_qk_norm || (is_aligned(q_weight, 16) && is_aligned(k_weight, 16));
+  if (!(is_aligned(qkv_in, 16) && weights_aligned && is_aligned(q_out, out_align) &&
+        is_aligned(k_out, out_align) && is_aligned(v_out, out_align))) {
+    throw std::invalid_argument(
+        "fused_qk_rmsnorm_rope: qkv_in (and q_weight/k_weight when is_qk_norm=true) must be "
+        "16-byte aligned, and q_out/k_out/v_out must be 16-byte (BF16) or 8-byte (FP8) aligned");
+  }
+
   int device_id;
   FLASHINFER_FUSED_CHECK(cudaGetDevice(&device_id) == cudaSuccess);
   FreqCacheEntry& cache = s_freq_cache_map[device_id];
@@ -722,13 +738,7 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
   FLASHINFER_FUSED_CHECK(warpsPerBlock <= 32);
   int const blockSize = warpsPerBlock * THREADS_PER_WARP;
 
-  // 128-bit vectorized access requires 16 B aligned BF16 tensors (8 B for FP8 outputs).
-  auto is_aligned = [](void const* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
-  uintptr_t const out_align = output_fp8 ? 8 : 16;
-  FLASHINFER_FUSED_CHECK(is_aligned(qkv_in, 16) && is_aligned(q_weight, 16) &&
-                         is_aligned(k_weight, 16));
-  FLASHINFER_FUSED_CHECK(is_aligned(q_out, out_align) && is_aligned(k_out, out_align) &&
-                         is_aligned(v_out, out_align));
+ 
   FLASHINFER_FUSED_CHECK(num_tokens > 0);
   FLASHINFER_FUSED_CHECK(num_tokens <= static_cast<int64_t>(INT32_MAX));
   dim3 gridDim(static_cast<unsigned int>(num_tokens), 3);
