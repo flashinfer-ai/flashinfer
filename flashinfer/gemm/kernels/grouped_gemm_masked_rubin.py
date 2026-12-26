@@ -1814,7 +1814,12 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
                             tile_sched_params.dst_signals is not None
                         ):
                             dsm_counter = (dsm_counter + 1).to(Uint8)
+                            # Only experts this CTA has already passed: the pending
+                            # byte of the others is still 0, which the 8-bit
+                            # counter equals again after 256 stores.
                             will_write_signals = (
+                                dsm_pending_idx < cur_tile_coord[2]
+                            ) and (
                                 read_byte(dsm_pending_packed, dsm_pending_idx)
                                 == dsm_counter
                             )
@@ -1838,7 +1843,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
                     if cutlass.const_expr(tile_sched_params.dst_signals is not None):
                         lane_id = tidx % 32
                         if warp_idx == self.epilog_warp_id[0] and lane_id == 0:
-                            while (dsm_pending_idx < num_experts) and (
+                            while (dsm_pending_idx < cur_tile_coord[2]) and (
                                 read_byte(dsm_pending_packed, dsm_pending_idx)
                                 == dsm_counter
                             ):
