@@ -155,6 +155,10 @@ void BatchDecodeWithPagedKVCacheRun(TensorView float_workspace_buffer,
   uint32_t head_dim_qk = q.size(2);
   uint32_t head_dim_vo = paged_v_cache.size(3);
 
+  TVM_FFI_ICHECK_EQ(batch_size, paged_kv_last_page_len.size(0))
+      << "q.size(0) (" << batch_size << ") must match planned batch_size ("
+      << paged_kv_last_page_len.size(0) << ")";
+
   TVM_FFI_ICHECK_EQ(head_dim_qk, head_dim_vo)
       << "CUDA cores template only supports equal head dim for QK and VO, please use tensor "
          "cores template for different head dim";
