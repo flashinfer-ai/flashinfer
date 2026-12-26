@@ -22,6 +22,15 @@
 using namespace flashinfer;
 
 namespace {
+__device__ __forceinline__ float scaled_tanh(float x, float scale) {
+  // Fast math flushes subnormal quotients to zero. In this limit the
+  // scaled tanh rounds to x, even for nonzero inputs.
+  // For very large scales the fast reciprocal itself can underflow,
+  // even when x / scale is near one.
+  const float ratio = scale >= 0x1p126f ? __fdiv_rn(x, scale) : x / scale;
+  return ratio == 0.f ? x : scale * math::tanh(ratio);
+}
+
 template <typename T, int V>
 __global__ void SituAndMul(T* out, const T* input, int64_t width, int64_t count, float beta,
                            float linear_beta) {
@@ -37,8 +46,8 @@ __global__ void SituAndMul(T* out, const T* input, int64_t width, int64_t count,
 #pragma unroll
     for (int j = 0; j < V; ++j) {
       const float x = gate[j];
-      const float y = linear_beta > 0 ? linear_beta * math::tanh(up[j] / linear_beta) : up[j];
-      result[j] = beta * math::tanh(x / beta) / (1.f + __expf(-x)) * y;
+      const float y = linear_beta > 0 ? scaled_tanh(up[j], linear_beta) : up[j];
+      result[j] = scaled_tanh(x, beta) / (1.f + __expf(-x)) * y;
     }
     result.cast_store(out + i);
   }
