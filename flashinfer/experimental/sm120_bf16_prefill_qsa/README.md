@@ -30,6 +30,7 @@ sharing it is slower than the default backend; see [Benchmark](#benchmark).
 | Values | a NaN or infinity only affects the rows that select it, as in the default backend, but such a call is slower (see [Values that are not finite](#values-that-are-not-finite)). A row whose scores are NaN or overflow FP32 gives NaN; the default backend can give zeros. Tokens that no row selects are never read, so their values do not matter |
 | Options | `output_gate` is required; `k_sf`, `v_sf`, `sm_scale` and `kv_row_scales` are rejected |
 | Inputs | contiguous, starting at a 16-byte aligned address |
+| `out` | must not overlap any input, so `out=q` is rejected. The default backend does not check this |
 | Output | the same call always gives the same bits. They differ from the default backend's, and a row's lowest bits can change with the other rows of the call, as in the default backend |
 
 A call outside the contract raises `ValueError`. The rules about the values of the selection
@@ -66,9 +67,10 @@ without the repair. With one it is much slower: a call of 7,616 rows took 21 to 
 ## Memory
 
 - The first call on a device loads the kernels and allocates about 50 MB of scratch memory,
-  enough for the largest batch. It is kept until the process ends, and later calls allocate
-  nothing. The first call cannot be inside a CUDA graph capture, so make one call with at
-  least one row before it; otherwise the capture raises `RuntimeError`.
+  enough for the largest batch. It is kept until the process ends, and later calls allocate no
+  scratch memory. A call without `out` still allocates its output.
+- The first call cannot be inside a CUDA graph capture, so make one call with at least one row
+  before it; otherwise the capture raises `RuntimeError`.
 - All calls on a device share the scratch memory, so they run one after another. Calls from
   one thread may use different streams: a call waits for the previous one. Two threads may
   call at the same time if they use the same stream.

@@ -95,6 +95,45 @@ def test_rejects_unsupported_options(change, message):
         support.check_arguments(**{**_arguments(), **change})
 
 
+def _place(buffer, start, like):
+    """A tensor like ``like`` on the bytes of ``buffer`` from ``start`` on."""
+    return buffer[start : start + like.nbytes].view(like.dtype).view(like.shape)
+
+
+@pytest.mark.parametrize("out_first", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["q", "output_gate", "kv", "logical_indices", "block_table", "token_to_req"],
+)
+def test_rejects_out_that_overlaps_an_input(name, out_first):
+    arguments = _arguments()
+    out = arguments["out"]
+    if name == "kv":
+        t = torch.zeros(BLOCKS, 1088, 2, 2, 256, dtype=torch.bfloat16)
+    else:
+        t = arguments[name]
+    # The second tensor starts within the last 16 bytes of the first.
+    start = ((out if out_first else t).nbytes - 1) // 16 * 16
+    buffer = torch.zeros(start + max(out.nbytes, t.nbytes), dtype=torch.uint8)
+    arguments["out"] = _place(buffer, 0 if out_first else start, out)
+    t = _place(buffer, start if out_first else 0, t)
+    if name == "kv":
+        arguments.update(k_cache=t[:, :, :, 0], v_cache=t[:, :, :, 1])
+    else:
+        arguments[name] = t
+    with pytest.raises(ValueError, match="out must not overlap"):
+        support.check_arguments(**arguments)
+
+
+def test_accepts_neighbours_in_one_buffer():
+    arguments = _arguments()
+    size = arguments["q"].nbytes
+    buffer = torch.zeros(3 * size, dtype=torch.uint8)
+    for i, name in enumerate(("q", "out", "output_gate")):
+        arguments[name] = _place(buffer, i * size, arguments[name])
+    support.check_arguments(**arguments)
+
+
 def test_check_selection():
     selection = torch.full((16, 2052), -1, dtype=torch.int32)
     requests = torch.zeros(16, dtype=torch.int32)

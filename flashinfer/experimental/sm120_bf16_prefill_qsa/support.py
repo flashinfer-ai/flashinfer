@@ -69,6 +69,11 @@ def _check_tensor(name, t, shape, dtype, device) -> None:
     _require(t.is_contiguous(), f"{name} must be contiguous")
 
 
+def _overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    """Whether two (address, bytes) ranges share a byte."""
+    return a[1] > 0 and b[1] > 0 and a[0] < b[0] + b[1] and b[0] < a[0] + a[1]
+
+
 def check_arguments(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -152,6 +157,26 @@ def check_arguments(
         f"block_table must have at most {MAX_PAGES} columns",
     )
     _check_tensor("token_to_req", token_to_req, (rows,), torch.int32, device)
+
+    # The kernels read the inputs again after they have written parts of the output.
+    # Every tensor is contiguous here; k_cache starts the buffer that v_cache shares.
+    out_range = (out.data_ptr(), out.nbytes)
+    cache_range = (k_cache.data_ptr(), k_cache.nbytes + v_cache.nbytes)
+    _require(
+        not _overlap(out_range, cache_range),
+        "out must not overlap k_cache or v_cache",
+    )
+    for name, t in (
+        ("q", q),
+        ("output_gate", output_gate),
+        ("logical_indices", logical_indices),
+        ("block_table", block_table),
+        ("token_to_req", token_to_req),
+    ):
+        _require(
+            not _overlap(out_range, (t.data_ptr(), t.nbytes)),
+            f"out must not overlap {name}",
+        )
 
 
 def check_selection(

@@ -18,7 +18,7 @@ limitations under the License.
 
 import math
 import sys
-import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -348,17 +348,16 @@ def test_calls_from_two_threads():
     batches = [_inputs(700, "blocks", seed=1), _inputs(300, "blocks", seed=2)]
     expected = [_run(b) for b in batches]
     wrong = [torch.zeros((), dtype=torch.int64, device="cuda") for _ in batches]
-    threads = [
-        threading.Thread(target=_count_wrong, args=(b, e, 400, w))
-        for b, e, w in zip(batches, expected, wrong, strict=True)
-    ]
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-5)  # switch threads often
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [
+                pool.submit(_count_wrong, b, e, 400, w)
+                for b, e, w in zip(batches, expected, wrong, strict=True)
+            ]
+        for call in calls:
+            call.result()  # raises what the thread raised
     finally:
         sys.setswitchinterval(interval)
     assert [int(w) for w in wrong] == [0, 0]
