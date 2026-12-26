@@ -139,21 +139,41 @@ def test_segment_packbits_input_dtype(dtype, bitorder):
     assert indptr.cpu().tolist() == expected_indptr
 
 
-@pytest.mark.parametrize("arch", ["sm90a", "sm89"])
-def test_packbits_mixed_aot_providers(monkeypatch, tmp_path, arch):
+@pytest.mark.parametrize("arch,expected", [("sm90a", "legacy"), ("sm89", "modern")])
+@pytest.mark.parametrize(
+    "cross_device",
+    [
+        pytest.param(False, id="same-device"),
+        pytest.param(
+            True,
+            id="cross-device",
+            marks=pytest.mark.skipif(
+                torch.cuda.device_count() < 2,
+                reason="Requires two visible CUDA devices",
+            ),
+        ),
+    ],
+)
+def test_packbits_mixed_aot_providers(
+    monkeypatch, tmp_path, arch, expected, cross_device
+):
     from types import SimpleNamespace
     from flashinfer.jit import core, env
 
     module = importlib.import_module("flashinfer.quantization.packbits")
     raw = torch.tensor([0, 254, 128, 2, 0, 0, 255, 0], dtype=torch.uint8, device="cuda")
 
+    calls = []
+
     def legacy(mask, order, out):
+        calls.append("legacy")
         assert torch.cuda.current_device() == mask.device.index
         assert mask.dtype == torch.bool
         assert torch.equal(mask.view(torch.uint8), raw.ne(0).byte())
         out.fill_(114)
 
     def modern(mask, order, out):
+        calls.append("modern")
         assert torch.cuda.current_device() == mask.device.index
         assert mask.data_ptr() == raw.data_ptr()
         out.fill_(114)
@@ -181,10 +201,13 @@ def test_packbits_mixed_aot_providers(monkeypatch, tmp_path, arch):
         return arch
 
     monkeypatch.setattr(env, "_cuda_architecture_for_device", target)
-    other = (raw.device.index + 1) % torch.cuda.device_count()
-    with torch.cuda.device(other):
+    current = raw.device.index
+    if cross_device:
+        current = (current + 1) % torch.cuda.device_count()
+    with torch.cuda.device(current):
         assert flashinfer.packbits(raw).item() == 114
-        assert torch.cuda.current_device() == other
+        assert calls == [expected]
+        assert torch.cuda.current_device() == current
 
 
 if __name__ == "__main__":
