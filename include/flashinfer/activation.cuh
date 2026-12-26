@@ -152,7 +152,15 @@ __global__ void situ_and_mul_kernel(T* out, const T* input, int64_t width, int64
     for (int j = 0; j < V; ++j) {
       const float x = gate[j];
       const float y = linear_beta > 0 ? scaled_tanh(up[j], linear_beta) : up[j];
-      result[j] = scaled_tanh(x, beta) / (1.f + __expf(-x)) * y;
+      const float gate_value = scaled_tanh(x, beta);
+      if (x < -80.f) {
+        // sigmoid(x) rounds to exp(x) here. Distribute its exponent so a
+        // large up value can rescue the product before fast math flushes it.
+        const float q = __expf(x * 0.25f);
+        result[j] = (((y * q) * gate_value) * q) * q * q;
+      } else {
+        result[j] = gate_value / (1.f + __expf(-x)) * y;
+      }
     }
     result.cast_store(out + i);
   }
