@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from flashinfer import autotune, bmm_fp8, mm_fp8
 from flashinfer.gemm.gemm_base import get_gemm_module
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, is_sm12x_supported
 from tests.utils.test_helpers.pdl import late_store
 from tests.utils_fp8 import to_float8
 
@@ -305,6 +305,78 @@ def test_bmm_fp8_bias_tuning_key() -> None:
     assert runner.get_cache_key_extras(inputs + [bias]) != runner.get_cache_key_extras(
         inputs + [bias_16]
     )
+
+
+@pytest.mark.parametrize(
+    "m,n,k,dtype",
+    [
+        (1, 16, 128, torch.float16),
+        (3, 528, 256, torch.bfloat16),
+        (7, 24, 144, torch.float16),
+        (1, 2688, 10304, torch.bfloat16),
+        (8, 10304, 2688, torch.bfloat16),
+    ],
+)
+def test_bmm_fp8_sm12x_decode_replay(m, n, k, dtype):
+    """Force the warp tactic, including the single-stage drain and an odd M."""
+    from flashinfer.gemm import gemm_base
+
+    if not torch.cuda.is_available() or not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("SM12x CUTLASS only")
+    runner = gemm_base.get_gemm_sm120_module_cutlass_fp8().cutlass_fp8_gemm_runner()
+
+    def fp8(rows):
+        return torch.randint(-2, 3, (1, rows, k), device="cuda").to(torch.float8_e4m3fn)
+
+    a, w = fp8(m), fp8(n)
+    sa, sb = torch.ones(1, device="cuda"), torch.full((1,), 0.5, device="cuda")
+    out = torch.empty((1, m, n), device="cuda", dtype=dtype)
+    inputs = [a, w.mT, sa, sb, out, torch.empty(0, device="cuda")]
+    assert runner.get_valid_tactics(inputs, None) == [-1, 0]
+
+    def check():
+        ref = torch.bmm(a.float(), w.mT.float()) * (sa * sb)
+        torch.testing.assert_close(out, ref.to(dtype), rtol=0, atol=0)
+
+    runner.forward(inputs, tactic=0)
+    late_store(sa, 0.25)
+    runner.forward(inputs, tactic=0)
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner.forward(inputs, tactic=0)
+    a.copy_(fp8(m))
+    w.copy_(fp8(n))
+    sb.fill_(0.25)
+    out.fill_(torch.nan)
+    graph.replay()
+    check()
+
+
+def test_bmm_fp8_sm12x_decode_revalidates_cached_tactic():
+    from flashinfer.gemm import gemm_base
+
+    if not torch.cuda.is_available() or not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("SM12x CUTLASS only")
+    runner = gemm_base.get_gemm_sm120_module_cutlass_fp8().cutlass_fp8_gemm_runner()
+    a = torch.ones((1, 9, 128), device="cuda").to(torch.float8_e4m3fn)
+    storage = torch.ones(16 * 128 + 1, device="cuda").to(a.dtype)
+    w = storage[:-1].view(1, 16, 128)
+    s = torch.ones(1, device="cuda")
+    out = torch.empty((1, 9, 16), device="cuda", dtype=torch.bfloat16)
+    work = torch.empty(
+        gemm_base.DEFAULT_WORKSPACE_SIZE, device="cuda", dtype=torch.uint8
+    )
+    for x, weight, dst in [
+        (a, w, out),
+        (a[:, :8], storage[1:].view_as(w), out[:, :8]),
+    ]:
+        inputs = [x, weight.mT, s, s, dst, work]
+        assert runner.get_valid_tactics(inputs, None) == [-1]
+        assert not runner.validate_tactic(inputs, 0)
+        dst.fill_(torch.nan)
+        runner.forward(inputs, tactic=0)
+        assert (dst == 128).all()
 
 
 # The fuzzer has no axis for a scale that the previous kernel is still writing, so

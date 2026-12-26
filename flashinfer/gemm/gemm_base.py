@@ -3214,14 +3214,40 @@ def get_gemm_sm120_module_cutlass_fp8():
 
     def cutlass_fp8_gemm_runner():
         class CutlassFp8GemmRunner(TunableRunner):
+            def validate_tactic(self, inputs: List[torch.Tensor], tactic: int) -> bool:
+                if tactic == -1:
+                    return True
+                if tactic != 0:
+                    return False
+                a, b, _, _, out, _ = inputs
+                if a.ndim != 3 or b.ndim != 3:
+                    return False
+                batch, m, k = a.shape
+                n = b.shape[-1]
+                return (
+                    batch == 1
+                    and 0 < m <= 8
+                    and 0 < n < 2**31
+                    and n % 8 == 0
+                    and 0 < k < 2**31
+                    and k % 16 == 0
+                    and b.shape == (1, k, n)
+                    and out.shape == (1, m, n)
+                    and a.dtype == b.dtype == torch.float8_e4m3fn
+                    and out.dtype in (torch.float16, torch.bfloat16)
+                    and a.is_contiguous()
+                    and b.mT.is_contiguous()
+                    and out.is_contiguous()
+                    and a.data_ptr() % 4 == 0
+                    and b.data_ptr() % 16 == 0
+                )
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
                 profile: OptimizationProfile,
             ) -> List[int]:
-                # TODO: add multi-tactic support when PingPong 64x128x128 schedule
-                # is implemented (see gemm_groupwise_sm120.cuh)
-                return [-1]
+                return [-1, 0] if self.validate_tactic(inputs, 0) else [-1]
 
             def forward(
                 self,
@@ -3232,6 +3258,12 @@ def get_gemm_sm120_module_cutlass_fp8():
             ) -> torch.Tensor:
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs
                 _validate_bmm_fp8_scales(a, b, scale_a, scale_b)
+
+                # A profile can cover other row counts or storage offsets. The
+                # default groupwise path remains valid for the whole bucket.
+                if tactic == 0 and self.validate_tactic(inputs, tactic):
+                    module.fp8_decode(a, b.mT, scale_a, scale_b, out)
+                    return out
 
                 # Handle both 2D (MM) and 3D (BMM) cases
                 # SM120/SM121 kernel now supports batch operations natively
