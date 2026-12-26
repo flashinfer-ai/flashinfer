@@ -1680,3 +1680,40 @@ def test_batch_decode_rejects_mismatched_head_dim():
     kv = torch.ones((16, 16, 16, 64), dtype=torch.float16, device="cuda")
     with pytest.raises(ValueError, match="does not match planned head_dim"):
         wrapper.run(q, (kv, kv))
+
+
+def test_batch_decode_restores_cached_head_dim_on_failed_replan():
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"), "NHD", backend="fa2"
+    )
+    indptr = torch.arange(0, 5, dtype=torch.int32, device="cuda")
+    indices = torch.arange(4, dtype=torch.int32, device="cuda")
+    last_page = torch.full((4,), 16, dtype=torch.int32, device="cuda")
+    wrapper.plan(
+        indptr,
+        indices,
+        last_page,
+        32,
+        8,
+        128,
+        16,
+        data_type=torch.float16,
+        q_data_type=torch.float16,
+    )
+    with pytest.raises((ValueError, KeyError)):
+        wrapper.plan(
+            indptr,
+            indices,
+            last_page,
+            32,
+            8,
+            256,
+            16,
+            pos_encoding_mode="INVALID",
+            data_type=torch.float16,
+            q_data_type=torch.float16,
+        )
+    q = torch.randn((4, 32, 128), dtype=torch.float16, device="cuda")
+    kv = torch.randn((4, 16, 8, 128), dtype=torch.float16, device="cuda")
+    out = wrapper.run(q, (kv, kv))
+    assert out.shape == q.shape

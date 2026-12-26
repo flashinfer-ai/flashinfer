@@ -1471,6 +1471,7 @@ _PLAN_ROUTE_STATE = (
     "_cached_q_data_type",
     "_cached_kv_data_type",
     "_cached_o_data_type",
+    "_cached_head_dim",
     "_batch_size",
     "_num_qo_heads",
     "_num_kv_heads",
