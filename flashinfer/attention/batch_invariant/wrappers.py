@@ -210,11 +210,12 @@ them). Scales:
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
 
-from ...batch_invariant.support import check_device, unsupported
+from ...batch_invariant.support import check_device, compute_capability, unsupported
 from . import engine, neutral
 from .spec import (
     HEAD_DIMS,
@@ -244,6 +245,12 @@ if hasattr(torch, "float4_e2m1fn_x2"):
 _SF_BLOCK = 16
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 ATTENTION_ARCHS = ((10, 0), (10, 3), (10, 7))
+#: Architectures where ``backend="auto"`` takes cuDNN's class even though FlashInfer's class serves them. A custom mask over
+#: requests of different query lengths in a use_cuda_graph=True wrapper has no cuDNN path on any of them, nor one at
+#: head_dim 256 on SM107; such a deployment selects FlashInfer's class process-wide with ``set_attention_class("flashinfer")``.
+#: The bidirectional-ranges wrapper has no cuDNN counterpart and keeps FlashInfer's class on every architecture, so on these
+#: architectures a ranged row with an empty range is no longer bit-identical to the causal row of the other wrappers.
+AUTO_CUDNN_ARCHS = ((10, 0), (10, 3), (10, 7))
 _MAX_PAGE = 128
 
 
@@ -860,6 +867,7 @@ class BatchInvariantAttention:
         keep_format: bool = False,
         v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
+        layer_page_size: Optional[int] = None,
     ) -> None:
         """The wrappers' ``plan`` arguments; every input outside the class raises before any work. ``has_sinks`` declares
         whether every ``run()`` of this plan is given sinks (``True`` / ``False``: a run that departs from it raises);
@@ -1086,6 +1094,7 @@ class BatchInvariantAttention:
         for name, t in (
             ("qo_indptr", qo_indptr),
             ("kv_indptr", kv_indptr),
+            ("kv_indptr_host", kv_indptr_host),
             ("kv_indices", kv_indices),
             ("kv_last_page_len", kv_last_page_len),
         ):
@@ -1095,6 +1104,12 @@ class BatchInvariantAttention:
                     f"{name} of shape {tuple(t.shape)}",
                     "one-dimensional page-table metadata",
                 )
+        if kv_indptr_host is not None and kv_indptr_host.numel() != kv_indptr.numel():
+            raise unsupported(
+                CLASS,
+                f"kv_indptr_host of {kv_indptr_host.numel()} entries with a kv_indptr of {kv_indptr.numel()}",
+                "a host kv_indptr override of kv_indptr's length",
+            )
         kv_indptr_host = (
             (kv_indptr if kv_indptr_host is None else kv_indptr_host)
             .to("cpu", non_blocking=False)
@@ -2462,3 +2477,345 @@ class BatchInvariantAttention:
         (a device tensor is read back once per tensor version and must be known before a CUDA-graph capture:
         ``neutral.resolve_scale``)."""
         return neutral.scale_value(x, name, cls)
+
+
+ATTENTION_CLASS_ENV = "FLASHINFER_BI_ATTENTION_CLASS"
+ATTENTION_CLASSES = ("auto", "flashinfer")
+_attention_class: Optional[str] = None
+
+
+def set_attention_class(mode: Optional[str]) -> Optional[str]:
+    """Select the attention class of ``backend="auto", batch_invariant=True`` for the wrappers built and the receipts named
+    from here on: ``"flashinfer"`` (FlashInfer's own class on every architecture; it refuses the ones it has no kernel for)
+    or ``"auto"`` (the routing rule, ``routes_to_cudnn``). Precedence: a value set here overrides the
+    ``FLASHINFER_BI_ATTENTION_CLASS`` environment variable; ``None`` clears it, so the variable applies again (``"auto"``
+    when unset). One process-wide policy, read when a wrapper is built (a wrapper keeps that class; there is no per-plan
+    choice): set it before building a layer's prefill, verify and decode wrappers so they and ``fingerprint()`` name one
+    class. Returns the previous value set here."""
+    global _attention_class
+    if mode is not None and mode not in ATTENTION_CLASSES:
+        raise ValueError(
+            f"attention class {mode!r}: one of {ATTENTION_CLASSES} or None"
+        )
+    previous, _attention_class = _attention_class, mode
+    return previous
+
+
+def attention_class_mode() -> str:
+    """The policy in force: ``set_attention_class``'s value, else ``FLASHINFER_BI_ATTENTION_CLASS``, else ``"auto"``."""
+    mode = _attention_class or os.environ.get(ATTENTION_CLASS_ENV, "") or "auto"
+    if mode not in ATTENTION_CLASSES:
+        raise ValueError(f"{ATTENTION_CLASS_ENV}={mode!r}: one of {ATTENTION_CLASSES}")
+    return mode
+
+
+def routes_to_cudnn(backend: Optional[str], device) -> bool:
+    """Whether the decode / paged prefill / ragged prefill wrappers' ``batch_invariant=True`` delegate on ``device`` is
+    cuDNN's class: ``backend="auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
+    (``ATTENTION_ARCHS``) or one in ``AUTO_CUDNN_ARCHS``, where cuDNN-FE provides one. FlashInfer's class stays the
+    delegate there when the installed cuDNN-FE has no class for the architecture, and everywhere under
+    ``set_attention_class("flashinfer")``. The mode takes no other backend.
+    ``fingerprint()`` names the class by the same rule; moving an architecture between the classes changes its receipt
+    (a release-note item)."""
+    from . import cudnn as cudnn_class
+
+    device = torch.device(device)
+    if backend not in ("auto", None) or device.type != "cuda":
+        return False
+    if attention_class_mode() == "flashinfer":
+        return False
+    cc = compute_capability(device)
+    return (
+        cc not in ATTENTION_ARCHS or cc in AUTO_CUDNN_ARCHS
+    ) and cudnn_class.available(device)
+
+
+def _low_bit_kv_fmt(kv_dtype, use_token_head_sf: bool = False) -> Optional[str]:
+    """The low-bit KV format (``spec.KV_FMTS``) of a KV dtype as plan() or fingerprint() takes it, or None for an fp16 /
+    bf16 cache or a dtype neither class takes (the delegate raises the typed error for those)."""
+    if isinstance(kv_dtype, str) and kv_dtype in TH_KV_FMTS:
+        return kv_dtype
+    if isinstance(kv_dtype, str) and kv_dtype in ("e4m3", "e5m2", "nvfp4"):
+        fmt = kv_dtype
+    else:
+        try:
+            from ...utils import canonicalize_torch_dtype
+
+            fmt = KV_DTYPES.get(canonicalize_torch_dtype(kv_dtype))
+        except (AttributeError, TypeError, ValueError):
+            return None
+    if fmt in (None, "bf16"):
+        return None
+    if use_token_head_sf and fmt + "th" in TH_KV_FMTS:
+        fmt += "th"
+    return fmt
+
+
+def auto_keeps_flashinfer_class(
+    cc,
+    head_dim,
+    kv_fmt: Optional[str],
+    masked: bool,
+    window_left,
+    page_size: Optional[int] = None,
+) -> bool:
+    """Whether ``backend="auto"`` on an ``AUTO_CUDNN_ARCHS`` architecture plans a layer on FlashInfer's class instead of
+    cuDNN's: a windowed layer (``window_left >= 0``) at head_dim 256, where cuDNN's class does not yet serve a window with a
+    custom mask, so every plan of the layer, its masked verify plans included, stays on FlashInfer's class; and a low-bit
+    KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8 (NVFP4, per-(token, KV head)
+    fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it, or whose layer's paged cache has pages of fewer
+    than 8 tokens (``page_size``: the paged wrappers' own, the ragged wrapper's ``kv_page_size``, which
+    ``auto_class_needs_page_size`` makes required for such a layer). The rule reads facts fixed per layer (window, KV
+    format, head dim, page size), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
+    plans all run one class."""
+    from . import cudnn as cudnn_class
+
+    cc = tuple(cc)
+    if cc not in AUTO_CUDNN_ARCHS or cc not in ATTENTION_ARCHS or int(head_dim) != 256:
+        return False
+    if window_left is not None and int(window_left) >= 0:
+        return True
+    if kv_fmt is None:
+        return False
+    return not (
+        kv_fmt in ("e4m3", "e5m2")
+        and cudnn_class.sm100_fp8_kv_d256(cc)
+        and page_size is not None
+        and int(page_size) >= 8
+    )
+
+
+def auto_class_needs_page_size(
+    cc, head_dim, kv_fmt: Optional[str], masked: bool, window_left
+) -> bool:
+    """Whether the class ``backend="auto"`` runs for this layer depends on its paged cache's page size, which a ragged plan
+    and ``fingerprint()`` must then be given: no default could match the layer's paged plans."""
+    return auto_keeps_flashinfer_class(
+        cc, head_dim, kv_fmt, masked, window_left, None
+    ) != auto_keeps_flashinfer_class(cc, head_dim, kv_fmt, masked, window_left, 8)
+
+
+class AutoBatchInvariantAttention:
+    """The ``backend="auto"`` delegate on an ``AUTO_CUDNN_ARCHS`` architecture: cuDNN's class, and FlashInfer's class for the
+    layer configurations ``auto_keeps_flashinfer_class`` names. Each ``plan()`` selects the class; ``delegate`` is the one the
+    last plan selected. A ``use_cuda_graph=True`` wrapper keeps the class of its first plan (a captured launch belongs to
+    one delegate)."""
+
+    def __init__(
+        self,
+        float_workspace_buffer: torch.Tensor,
+        kv_layout: str,
+        kind: str,
+        backend: str,
+        jit_args,
+        use_cuda_graph: bool = False,
+    ) -> None:
+        from . import cudnn as cudnn_class
+
+        self._args = (float_workspace_buffer, kv_layout, kind, backend, jit_args)
+        self._graph = bool(use_cuda_graph)
+        self._cc = compute_capability(float_workspace_buffer.device)
+        self._workspace = float_workspace_buffer
+        self._bound: Optional[tuple] = None
+        self._cudnn = cudnn_class.CudnnBatchInvariantAttention(
+            *self._args, use_cuda_graph
+        )
+        self._flashinfer: Optional[BatchInvariantAttention] = None
+        self._planned = False
+        self._last_th = False
+        self.delegate: Any = self._cudnn
+
+    def _flashinfer_class(self) -> "BatchInvariantAttention":
+        if self._flashinfer is None:
+            d = BatchInvariantAttention(*self._args, use_cuda_graph=self._graph)
+            if d.workspace is not self._workspace:
+                d.reset_workspace(self._workspace)
+            if self._bound is not None:
+                d.bind_graph_buffers(*self._bound[0], **self._bound[1])
+            self._flashinfer = d
+        return self._flashinfer
+
+    def _keeps_flashinfer(
+        self, head_dim, kv_data_type, use_token_head_sf, masked, window_left, page_size
+    ) -> bool:
+        return auto_keeps_flashinfer_class(
+            self._cc,
+            head_dim,
+            _low_bit_kv_fmt(kv_data_type, use_token_head_sf),
+            masked,
+            window_left,
+            page_size,
+        )
+
+    def plan(self, **kw) -> None:
+        masked = (
+            kw.get("custom_mask") is not None
+            or kw.get("packed_custom_mask") is not None
+        )
+        fast = bool(kw.get("keep_format")) and self._planned
+        # fast_decode_plan keeps the last plan's KV format but names no scale mode: the rule reads the last plan's
+        th = self._last_th if fast else kw.get("use_token_head_sf", False)
+        if (
+            self._args[2] == "ragged"
+            and kw.get("layer_page_size") is None
+            and auto_class_needs_page_size(
+                self._cc,
+                kw["head_dim_qk"],
+                _low_bit_kv_fmt(kw.get("kv_data_type"), th),
+                masked,
+                kw.get("window_left", -1),
+            )
+        ):
+            raise ValueError(
+                "kv_page_size is required by batch_invariant=True for this layer (head_dim 256, per-tensor fp8 KV on "
+                "SM100 / SM103): the class it runs follows the page size of the layer's paged cache"
+            )
+        keep = self._keeps_flashinfer(
+            kw["head_dim_qk"],
+            kw.get("kv_data_type"),
+            th,
+            masked,
+            kw.get("window_left", -1),
+            kw.get("layer_page_size")
+            if self._args[2] == "ragged"
+            else kw.get("page_size"),
+        )
+        if fast and keep != isinstance(self.delegate, BatchInvariantAttention):
+            raise unsupported(
+                FAMILY,
+                "a fast replan (fast_decode_plan) whose window, head dim, KV format or page size moves the layer to "
+                + ("FlashInfer's" if keep else "cuDNN's")
+                + " batch-invariant class",
+                "plan() for a layer configuration of another class",
+            )
+        delegate: Any = self._flashinfer_class() if keep else self._cudnn
+        if self._graph and self._planned and delegate is not self.delegate:
+            raise unsupported(
+                FAMILY,
+                "a plan() of a use_cuda_graph=True wrapper on another batch-invariant class than its first plan() "
+                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this window, KV format, head dim and page size)",
+                "one window declaration, KV format and head dim per use_cuda_graph=True wrapper",
+            )
+        # the active delegate changes only once its plan succeeds: a refused plan leaves the last good plan in force
+        delegate.plan(**kw)
+        self.delegate = delegate
+        self._planned = True
+        if not fast:
+            self._last_th = bool(kw.get("use_token_head_sf", False))
+
+    def workspace_bytes(
+        self,
+        qo_indptr,
+        kv_indptr,
+        kv_last_page_len,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        window_left=-1,
+        q_len_per_req=1,
+        *,
+        causal=True,
+        masked=False,
+        packed=False,
+        kv_data_type=None,
+    ) -> int:
+        # the workspace query names no use_token_head_sf, and on the ragged wrapper no layer page size: size for every class
+        # a plan of these arguments may select
+        pages = (None, 8) if self._args[2] == "ragged" else (page_size,)
+        keeps = {
+            self._keeps_flashinfer(head_dim, kv_data_type, th, masked, window_left, p)
+            for th in (False, True)
+            for p in pages
+        }
+        # a page size FlashInfer's class cannot plan leaves cuDNN's the only class a plan may select
+        if len(keeps) > 1 and self._args[2] != "ragged":
+            p = int(page_size)
+            if p > _MAX_PAGE or (p & (p - 1)):
+                keeps.discard(True)
+        return max(
+            (self._flashinfer_class() if keep else self._cudnn).workspace_bytes(
+                qo_indptr,
+                kv_indptr,
+                kv_last_page_len,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                window_left,
+                q_len_per_req,
+                causal=causal,
+                masked=masked,
+                packed=packed,
+                kv_data_type=kv_data_type,
+            )
+            for keep in keeps
+        )
+
+    def reset_workspace(self, float_workspace_buffer: torch.Tensor) -> None:
+        self.delegate.reset_workspace(float_workspace_buffer)
+        for d in (self._cudnn, self._flashinfer):
+            if d is not None and d is not self.delegate:
+                d.reset_workspace(float_workspace_buffer)
+        self._workspace = float_workspace_buffer
+
+    def bind_graph_buffers(self, *args, **kwargs) -> None:
+        self._bound = (args, kwargs)
+        for d in (self._cudnn, self._flashinfer):
+            if d is not None:
+                d.bind_graph_buffers(*args, **kwargs)
+
+    def refuse(self, **args) -> None:
+        self.delegate.refuse(**args)
+
+    def check_dtype_args(self, **dtypes) -> None:
+        self.delegate.check_dtype_args(**dtypes)
+
+    def validate_forward_options(self, *args, **kwargs):
+        return self.delegate.validate_forward_options(*args, **kwargs)
+
+    def run(self, *args, **kwargs):
+        return self.delegate.run(*args, **kwargs)
+
+    @property
+    def _total_q(self) -> int:
+        return self.delegate._total_q
+
+
+def make_batch_invariant_attention(
+    float_workspace_buffer: torch.Tensor,
+    kv_layout: str,
+    kind: str,
+    backend: str,
+    jit_args,
+    use_cuda_graph: bool = False,
+):
+    """The wrappers' ``batch_invariant=True`` delegate: ``backend="auto"`` selects cuDNN's class (``cudnn.py``) where
+    ``routes_to_cudnn`` says so and FlashInfer's class otherwise (and for the ranges wrapper); any other backend reaches
+    FlashInfer's class, which refuses it. On ``AUTO_CUDNN_ARCHS`` the delegate is ``AutoBatchInvariantAttention``, which
+    plans the layer configurations cuDNN's class does not serve on FlashInfer's class (``auto_keeps_flashinfer_class``). The
+    choice depends on the backend argument, the device and facts fixed per layer, never on the batch or the mask."""
+    from . import cudnn as cudnn_class
+
+    if kind != "ranges" and routes_to_cudnn(backend, float_workspace_buffer.device):
+        cc = compute_capability(float_workspace_buffer.device)
+        if cc in AUTO_CUDNN_ARCHS and cc in ATTENTION_ARCHS:
+            return AutoBatchInvariantAttention(
+                float_workspace_buffer,
+                kv_layout,
+                kind,
+                backend,
+                jit_args,
+                use_cuda_graph,
+            )
+        return cudnn_class.CudnnBatchInvariantAttention(
+            float_workspace_buffer, kv_layout, kind, backend, jit_args, use_cuda_graph
+        )
+    return BatchInvariantAttention(
+        float_workspace_buffer,
+        kv_layout,
+        kind,
+        backend,
+        jit_args,
+        use_cuda_graph=use_cuda_graph,
+    )
