@@ -431,9 +431,9 @@ __global__ void AppendPagedKVCacheKernel(paged_kv_t<DType, IdType> paged_kv,
 
 #pragma unroll 4
   for (uint32_t i = cta_id; i < nnz; i += num_ctas) {
-    uint32_t page_iter, entry_idx;
-    paged_kv.page_size.divmod(paged_kv.indptr[batch_indices[i]] * paged_kv.page_size + positions[i],
-                              page_iter, entry_idx);
+    uint32_t page_offset, entry_idx;
+    paged_kv.page_size.divmod(positions[i], page_offset, entry_idx);
+    uint32_t page_iter = paged_kv.indptr[batch_indices[i]] + page_offset;
     DType* k_ptr = paged_kv.get_k_ptr(page_iter, head_idx, entry_idx, tx * vec_size);
     DType* v_ptr = paged_kv.get_v_ptr(page_iter, head_idx, entry_idx, tx * vec_size);
     vec_t<DType, vec_size>::memcpy(
@@ -541,9 +541,9 @@ __global__ void NVFP4QuantizeAppendPagedKVCacheKernel(
 
   const IdType batch_idx = batch_indices[token_idx];
   const IdType pos = positions[token_idx];
-  uint32_t page_iter, entry_idx;
-  paged_kv.page_size.divmod(paged_kv.indptr[batch_idx] * paged_kv.page_size + pos, page_iter,
-                            entry_idx);
+  uint32_t page_offset, entry_idx;
+  paged_kv.page_size.divmod(pos, page_offset, entry_idx);
+  const uint32_t page_iter = paged_kv.indptr[batch_idx] + page_offset;
   const IdType page_idx = paged_kv.indices[page_iter];
 
   const size_t append_k_base =
@@ -1078,10 +1078,9 @@ __global__ void AppendPagedKVMlaCacheKernel(paged_kv_mla_t<DType, IdType> paged_
 
 #pragma unroll 4
   for (uint32_t i = cta_id; i < nnz; i += num_ctas) {
-    uint32_t page_iter, entry_idx;
-    paged_kv_mla.page_size.divmod(
-        paged_kv_mla.indptr[batch_indices[i]] * paged_kv_mla.page_size + positions[i], page_iter,
-        entry_idx);
+    uint32_t page_offset, entry_idx;
+    paged_kv_mla.page_size.divmod(positions[i], page_offset, entry_idx);
+    uint32_t page_iter = paged_kv_mla.indptr[batch_indices[i]] + page_offset;
     DType* ckv_ptr = paged_kv_mla.get_ckv_ptr(page_iter, entry_idx, tx * vec_size);
     vec_t<DType, vec_size>::memcpy(ckv_ptr, append_ckv + i * append_ckv_stride_n + tx * vec_size);
 
@@ -1153,10 +1152,9 @@ __global__ void NVFP4QuantizeAppendPagedKVMlaCacheKernel(
   const float kpe_inv_scale = __frcp_rn(kpe_scale);
 
   for (uint32_t i = cta_id; i < nnz; i += num_ctas) {
-    uint32_t page_iter, entry_idx;
-    paged_kv_mla.page_size.divmod(
-        paged_kv_mla.indptr[batch_indices[i]] * paged_kv_mla.page_size + positions[i], page_iter,
-        entry_idx);
+    uint32_t page_offset, entry_idx;
+    paged_kv_mla.page_size.divmod(positions[i], page_offset, entry_idx);
+    const uint32_t page_iter = paged_kv_mla.indptr[batch_indices[i]] + page_offset;
     const IdType page_idx = __ldg(paged_kv_mla.indices + page_iter);
     if (tx < NUM_SF_BLOCKS) {
       uint8_t* packed_out = paged_kv_mla.ckv_data + paged_kv_mla.get_elem_offset_ckv(
