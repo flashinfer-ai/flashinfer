@@ -36,6 +36,13 @@ def popc(x):
     return cute.arch.popc(cutlass.Int32(x))
 
 
+def nonfinite_bf16_pair(word):
+    """Not 0 if either BF16 number in a 32-bit word is an infinity or a NaN: its 8
+    exponent bits are all 1, so adding 1 to them carries into bit 8 or bit 24."""
+    exponents = (word >> 7) & 0x00FF00FF
+    return (exponents + 0x00010001) & 0x01000100
+
+
 def or_shared(addr, val):
     """Atomic OR on shared memory. The result does not depend on the order."""
     cute.arch.atomic_or(_shared(addr), cutlass.Int32(val))

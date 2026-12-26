@@ -2898,7 +2898,7 @@ def qsa_sparse_paged_attention(
         ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes.
     sm_scale : Optional[float]
         Softmax scale applied to ``q @ k``; ``None`` is ``1 / sqrt(256)``. The default backend
-        only; the Cake and specialized backends serve ``None`` only, so under ``"auto"`` an
+        only; the other backends serve ``None`` only, so under ``"auto"`` an
         explicit value, even ``1 / sqrt(256)``, selects ``"default"``: pass ``None`` for the
         default scale. ``k_scale * log2(e) * sm_scale`` must be in ``[2**-126, 2**16]``: the
         kernel scales the FP32 ``q @ k`` with no overflow guard, so the logits stay finite for
@@ -2962,7 +2962,9 @@ def qsa_sparse_paged_attention(
         :mod:`flashinfer.experimental.sm120_bf16_prefill_qsa` for prefill batches over a BF16
         cache at the Qwen4-35B-A3B geometry (16 query heads over 2 kv heads, page size 1088).
         It emits an ``ExperimentalWarning`` once, raises ``ValueError`` for a call it cannot
-        serve, and is never selected by ``"auto"``. Its README lists the limits.
+        serve, and is never selected by ``"auto"``. All calls on a device share scratch memory,
+        so a captured graph must not be replayed while another call or graph of this backend
+        runs on a different stream. Its README lists the limits.
         ``"specialized"`` runs the agent-generated SM107 Triton kernel for FP8
         caches at the Qwen QSA TP4 geometry (see Notes); it is never silently swapped and
         never falls back: a call it cannot serve
@@ -3132,6 +3134,8 @@ def qsa_sparse_paged_attention(
             token_to_req,
             out,
             output_gate=output_gate,
+            k_sf=k_sf,
+            v_sf=v_sf,
             sm_scale=sm_scale,
             kv_row_scales=kv_row_scales,
         )

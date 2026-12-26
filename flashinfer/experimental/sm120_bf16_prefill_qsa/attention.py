@@ -59,6 +59,7 @@ from .primitives import (
     keep_in_register,
     load_shared,
     no_speculate,
+    nonfinite_bf16_pair,
     store_shared,
     sync_warp,
 )
@@ -270,6 +271,7 @@ class GroupedAttention:
         mOrder: cute.Tensor,  # [2 * groups]
         mPerm: cute.Tensor,  # [groups]
         mNext: cute.Tensor,  # [1]: items handed out so far
+        mBad: cute.Tensor,  # [2 * groups]: set to 1 if an item's output is not finite
         stream: cuda.CUstream,
     ):
         atom = cute.make_composed_layout(
@@ -313,6 +315,7 @@ class GroupedAttention:
             mOrder,
             mPerm,
             mNext,
+            mBad,
             q_layout,
             kv_layout,
             mma,
@@ -739,6 +742,7 @@ class GroupedAttention:
         mOrder: cute.Tensor,
         mPerm: cute.Tensor,
         mNext: cute.Tensor,
+        mBad: cute.Tensor,
         q_layout: cute.ComposedLayout,
         kv_layout: cute.ComposedLayout,
         mma: cute.TiledMma,
@@ -1148,12 +1152,13 @@ class GroupedAttention:
                     top_finite = top
                     if top == -math.inf:
                         top_finite = cutlass.Float32(0.0)
-                    top_scaled = top_finite * SCORE_SCALE
+                    # Subtract before scaling: as a fused multiply-add, a * s - b * s can
+                    # come out far above 0 for large scores, and exp2 of it overflows.
                     p_row = cute.math.exp2(
-                        scores * SCORE_SCALE - top_scaled, fastmath=True
+                        (scores - top_finite) * SCORE_SCALE, fastmath=True
                     )
                     factor = cute.math.exp2(
-                        old_max * SCORE_SCALE - top_scaled, fastmath=True
+                        (old_max - top_finite) * SCORE_SCALE, fastmath=True
                     )
                     row_sum[r] = row_sum[r] * factor + p_row.reduce(
                         cute.ReductionOp.ADD, 0.0, 0
@@ -1360,6 +1365,18 @@ class GroupedAttention:
                 if _all_bits(exact) == 0:
                     no_speculate()
                     rQuot.store(numerator / denominator)
+                    # A value that is not finite also reaches rows that did not select
+                    # it, because 0 * NaN is NaN. Such values always fail the check
+                    # above, so looking for them here costs other calls nothing.
+                    # RecomputeRows then repairs the item.
+                    rCheck = cute.make_rmem_tensor_like(acc_o[part], cutlass.BFloat16)
+                    rCheck.store(rQuot.load().to(cutlass.BFloat16))
+                    check_words = _words(rCheck)
+                    bad = cutlass.Int32(0)
+                    for k in cutlass.range_constexpr(num_words):
+                        bad = bad | nonfinite_bf16_pair(check_words[k])
+                    if bad != 0:
+                        mBad[order_entry] = cutlass.Int32(1)
                 rOut = cute.make_rmem_tensor_like(acc_o[part], cutlass.BFloat16)
                 rOut.store(rQuot.load().to(cutlass.BFloat16))
                 out_words = _words(rOut)

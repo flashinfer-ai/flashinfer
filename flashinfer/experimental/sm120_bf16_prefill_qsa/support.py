@@ -78,6 +78,9 @@ def check_arguments(
     token_to_req: torch.Tensor,
     out: torch.Tensor,
     output_gate: torch.Tensor | None,
+    *,
+    k_sf: torch.Tensor | None = None,
+    v_sf: torch.Tensor | None = None,
     sm_scale: float | None = None,
     kv_row_scales: torch.Tensor | None = None,
 ) -> None:
@@ -88,6 +91,7 @@ def check_arguments(
     """
     _require(output_gate is not None, "output_gate is required")
     assert output_gate is not None
+    _require(k_sf is None and v_sf is None, "k_sf and v_sf are not supported")
     _require(sm_scale is None, "sm_scale is not supported")
     _require(kv_row_scales is None, "kv_row_scales is not supported")
     device = q.device
@@ -150,11 +154,16 @@ def check_arguments(
     _check_tensor("token_to_req", token_to_req, (rows,), torch.int32, device)
 
 
-def check_selection(logical_indices: torch.Tensor, token_to_req: torch.Tensor) -> None:
+def check_selection(
+    logical_indices: torch.Tensor,
+    token_to_req: torch.Tensor,
+    block_table: torch.Tensor,
+) -> None:
     """Raise ``ValueError`` if the selection breaks a rule the kernels do not check.
 
     A debugging aid. It copies the selection to the CPU, so it is slow, and the backend
-    never calls it. The rules:
+    never calls it. Entries that the kernels skip are ignored: negative tokens, tokens past
+    the end of the block table, and rows without a valid request. The rules:
 
     - A row selects no token twice. (The default backend would count it twice, this
       backend counts it once.)
@@ -164,15 +173,17 @@ def check_selection(logical_indices: torch.Tensor, token_to_req: torch.Tensor) -
     """
     indices, requests = logical_indices.cpu(), token_to_req.cpu()
     width = indices.shape[1] - 1
+    num_requests, max_tokens = block_table.shape[0], block_table.shape[1] * PAGE_SIZE
     for first in range(0, len(indices), GROUP_ROWS):
         blocks = []
         for row in range(first, min(first + GROUP_ROWS, len(indices))):
+            if not 0 <= requests[row] < num_requests:
+                continue
             tokens = indices[row, : min(max(int(indices[row, width]), 0), width)]
-            tokens = tokens[tokens >= 0].long()
+            tokens = tokens[(tokens >= 0) & (tokens < max_tokens)].long()
             if len(tokens.unique()) != len(tokens):
                 raise ValueError(f"sm120_bf16_prefill: row {row} repeats a token")
-            if requests[row] >= 0:
-                blocks.append((requests[row].long() << 32) | (tokens // BLOCK_TOKENS))
+            blocks.append((requests[row].long() << 32) | (tokens // BLOCK_TOKENS))
         num_blocks = len(torch.cat(blocks).unique()) if blocks else 0
         if num_blocks > MAX_GROUP_BLOCKS:
             raise ValueError(

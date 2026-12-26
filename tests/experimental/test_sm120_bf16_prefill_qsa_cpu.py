@@ -84,6 +84,8 @@ def test_rejects_other_arguments(name, change, message):
     "change,message",
     [
         ({"output_gate": None}, "output_gate is required"),
+        ({"k_sf": torch.zeros(1)}, "k_sf and v_sf are not supported"),
+        ({"v_sf": torch.zeros(1)}, "k_sf and v_sf are not supported"),
         ({"sm_scale": 0.0625}, "sm_scale is not supported"),
         ({"kv_row_scales": torch.zeros(1)}, "kv_row_scales is not supported"),
     ],
@@ -96,17 +98,23 @@ def test_rejects_unsupported_options(change, message):
 def test_check_selection():
     selection = torch.full((16, 2052), -1, dtype=torch.int32)
     requests = torch.zeros(16, dtype=torch.int32)
+    table = torch.zeros((1, 200), dtype=torch.int32)
     selection[:, :3] = torch.tensor([9, 4, 7])
     selection[:, -1] = 3
-    support.check_selection(selection, requests)
+    support.check_selection(selection, requests, table)
+    # Repeats that the kernels skip: past the table's end, and in a row without a request.
+    selection[1, :2] = 2**31 - 1
+    selection[2, 2], requests[2] = 9, -1
+    support.check_selection(selection, requests, table)
     selection[5, 2] = 9
     with pytest.raises(ValueError, match="row 5 repeats a token"):
-        support.check_selection(selection, requests)
+        support.check_selection(selection, requests, table)
     # Every token of every row in a block of its own.
+    requests[2] = 0
     selection[:, :2051] = 4 * torch.arange(16 * 2051, dtype=torch.int32).view(16, -1)
     selection[:, -1] = 2051
     with pytest.raises(ValueError, match="at most 8208"):
-        support.check_selection(selection, requests)
+        support.check_selection(selection, requests, table)
 
 
 def test_flashinfer_import_does_not_load_the_backend():

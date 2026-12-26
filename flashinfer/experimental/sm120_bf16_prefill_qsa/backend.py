@@ -30,16 +30,20 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_ptr
 
+from ...gdn_kernels.experimental.kernel._stream_order import (
+    order_after_previous_stream,
+)
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ...utils import get_compute_capability
-from . import attention, prep, primitives, support
+from . import attention, prep, primitives, recompute, support
 from .attention import GroupedAttention
 from .prep import OrderPerm, UnionPrep
-from .support import ALIGNMENT, GROUP_ROWS, MAX_GROUP_BLOCKS, NUM_KV_HEADS
+from .recompute import RecomputeRows
+from .support import ALIGNMENT, GROUP_ROWS, MAX_GROUP_BLOCKS, MAX_ROWS, NUM_KV_HEADS
 
-_SOURCE_FILES = tuple(m.__file__ for m in (attention, prep, primitives, support)) + (
-    __file__,
-)
+_SOURCE_FILES = tuple(
+    m.__file__ for m in (attention, prep, primitives, recompute, support)
+) + (__file__,)
 
 # The pointer arguments of the launch sequence, in order, with their element types and
 # alignment: the call's tensors, then the scratch buffers (``mask`` twice, as 32-bit and
@@ -61,6 +65,7 @@ _SCRATCH_ARGS = (
     ("order", cutlass.Int32, ALIGNMENT),
     ("perm", cutlass.Int64, ALIGNMENT),
     ("next", cutlass.Int32, ALIGNMENT),
+    ("bad", cutlass.Int32, ALIGNMENT),
 )
 
 
@@ -74,17 +79,19 @@ def scratch_shapes(groups: int) -> dict[str, tuple[tuple[int, ...], torch.dtype]
         "order": ((groups * NUM_KV_HEADS,), torch.int32),
         "perm": ((groups,), torch.int64),
         "next": ((1,), torch.int32),
+        "bad": ((groups * NUM_KV_HEADS,), torch.int32),
     }
 
 
 class _LaunchSequence:
-    """The three kernels in order. Every size is a run-time argument, so one compiled
+    """The four kernels in order. Every size is a run-time argument, so one compiled
     sequence serves every batch."""
 
     def __init__(self, num_sms: int):
         self.union_prep = UnionPrep()
         self.order_perm = OrderPerm()
         self.attention = GroupedAttention(num_sms)
+        self.recompute = RecomputeRows()
 
     @cute.jit
     def __call__(
@@ -103,6 +110,7 @@ class _LaunchSequence:
         order: cute.Pointer,
         perm: cute.Pointer,
         next_item: cute.Pointer,
+        bad: cute.Pointer,
         rows: cutlass.Int32,
         columns: cutlass.Int32,
         num_requests: cutlass.Int32,
@@ -132,8 +140,18 @@ class _LaunchSequence:
         mOrder = cute.make_tensor(order, cute.make_layout((groups * NUM_KV_HEADS,)))
         mPerm = cute.make_tensor(perm, cute.make_layout((groups,)))
         mNext = cute.make_tensor(next_item, cute.make_layout((1,)))
+        mBad = cute.make_tensor(bad, cute.make_layout((groups * NUM_KV_HEADS,)))
         self.union_prep(
-            mTok, mTable, mReq, num_blocks, mCount, mCacheRow, mMask32, mNext, stream
+            mTok,
+            mTable,
+            mReq,
+            num_blocks,
+            mCount,
+            mCacheRow,
+            mMask32,
+            mNext,
+            mBad,
+            stream,
         )
         self.order_perm(mCount, mMask, mPerm, mOrder, stream)
         self.attention(
@@ -148,8 +166,10 @@ class _LaunchSequence:
             mOrder,
             mPerm,
             mNext,
+            mBad,
             stream,
         )
+        self.recompute(q, kv, gate, out, rows, mCount, mCacheRow, mMask, mBad, stream)
 
 
 def _current_stream(device: torch.device) -> Any:
@@ -157,8 +177,9 @@ def _current_stream(device: torch.device) -> Any:
 
 
 @functools.cache
-def _load_kernels(num_sms: int) -> Callable[..., Any]:
-    """The launch sequence, from FlashInfer's on-disk CuTe DSL cache or compiled."""
+def _load_kernels(num_sms: int, device_index: int) -> Callable[..., Any]:
+    """The launch sequence, from FlashInfer's on-disk CuTe DSL cache or compiled. Loaded
+    once per device, because a loaded kernel belongs to one CUDA context."""
     # The compiled function takes raw addresses. Compilation only uses their types.
     pointers = [
         make_ptr(dtype, 0, cute.AddressSpace.gmem, assumed_align=alignment)
@@ -183,39 +204,39 @@ def _load_kernels(num_sms: int) -> Callable[..., Any]:
 
 
 class _Workspace:
-    """Scratch buffers of one device, for up to ``max_rows`` rows."""
+    """Scratch buffers of one device, for the largest batch the backend accepts."""
 
-    def __init__(self, max_rows: int, device: torch.device):
-        self.max_rows = max_rows
-        groups = (max_rows + GROUP_ROWS - 1) // GROUP_ROWS
+    def __init__(self, device: torch.device):
         self.buffers = {
             name: torch.empty(shape, dtype=dtype, device=device)
-            for name, (shape, dtype) in scratch_shapes(groups).items()
+            for name, (shape, dtype) in scratch_shapes(MAX_ROWS // GROUP_ROWS).items()
         }
         self.addresses = tuple(
             self.buffers[name].data_ptr() for name, _, _ in _SCRATCH_ARGS
         )
 
 
-# By device index. A replaced workspace stays in the list: a captured CUDA graph may
+# By device index. A workspace is never replaced or freed: a captured CUDA graph may
 # still use it.
-_WORKSPACES: dict[int, list[_Workspace]] = {}
+_WORKSPACES: dict[int, _Workspace] = {}
+# The stream of the last call on each device.
+_LAST_STREAMS: dict[str, torch.cuda.Stream] = {}
+# Held until a call's last kernel is launched. The kernels pass data to each other
+# in the scratch buffers, so another thread must not launch between them.
 _LOCK = threading.Lock()
 
 
-def _workspace(rows: int, device: torch.device) -> _Workspace:
-    with _LOCK:
-        existing = _WORKSPACES.setdefault(device.index, [])
-        if not existing or existing[-1].max_rows < rows:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "sm120_bf16_prefill: scratch buffers are allocated by the first "
-                    "call, and again by a call with more rows than any before it. That "
-                    "cannot happen inside a CUDA graph capture: call the function once "
-                    f"with {rows} or more rows first."
-                )
-            existing.append(_Workspace(rows, device))
-        return existing[-1]
+def _workspace(device: torch.device) -> _Workspace:
+    """The caller holds ``_LOCK``."""
+    if device.index not in _WORKSPACES:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "sm120_bf16_prefill: the first call on a device allocates scratch "
+                "buffers. That cannot happen inside a CUDA graph capture: call the "
+                "function once, with at least one row, first."
+            )
+        _WORKSPACES[device.index] = _Workspace(device)
+    return _WORKSPACES[device.index]
 
 
 def qsa_sparse_paged_attention(
@@ -228,6 +249,8 @@ def qsa_sparse_paged_attention(
     out: torch.Tensor | None,
     *,
     output_gate: torch.Tensor | None,
+    k_sf: torch.Tensor | None = None,
+    v_sf: torch.Tensor | None = None,
     sm_scale: float | None = None,
     kv_row_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -254,18 +277,22 @@ def qsa_sparse_paged_attention(
         token_to_req,
         out,
         output_gate,
-        sm_scale,
-        kv_row_scales,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        sm_scale=sm_scale,
+        kv_row_scales=kv_row_scales,
     )
     assert output_gate is not None  # check_arguments requires it
     rows = q.shape[0]
     if rows == 0:
         return out
-    with torch.cuda.device(device):
-        workspace = _workspace(rows, device)
+    with _LOCK, torch.cuda.device(device):
+        workspace = _workspace(device)
         launch = _load_kernels(
-            torch.cuda.get_device_properties(device).multi_processor_count
+            torch.cuda.get_device_properties(device).multi_processor_count,
+            device.index,
         )
+        order_after_previous_stream(_LAST_STREAMS, device)
         launch(
             q.data_ptr(),
             k_cache.data_ptr(),

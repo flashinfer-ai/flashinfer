@@ -24,37 +24,57 @@ sharing it is slower than the default backend; see [Benchmark](#benchmark).
 | Data | BF16 `q`, cache, gate and output |
 | Batch | up to 8192 rows per call. Meant for prefill batches of thousands of rows; smaller ones are correct but not tuned |
 | Cache | `k_cache` and `v_cache` must be `kv[:, :, :, 0]` and `kv[:, :, :, 1]` of one contiguous `[num_blocks, 1088, 2, 2, 256]` buffer |
-| Selection | at most 2051 tokens per row. Invalid entries are skipped as in the default backend, and a row without a valid entry gives zeros |
+| Selection | at most 2051 tokens per row. Invalid entries are skipped as in the default backend, and a row without a valid entry gives zeros. Entries past a row's count are ignored; the default backend may still use some of them if they are valid positions |
 | Repeated tokens | a token that a row selects twice counts once. The default backend counts it twice |
 | Blocks per group | 16 neighbouring rows may select from at most 8208 different blocks of 4 tokens. QSA selections always satisfy this. Beyond it there is no out-of-bounds access, but the result is wrong |
-| Options | `output_gate` is required; `sm_scale` and `kv_row_scales` are rejected |
+| Values | a NaN or infinity only affects the rows that select it, as in the default backend, but such a call is slower (see [Values that are not finite](#values-that-are-not-finite)). A row whose scores are NaN or overflow FP32 gives NaN; the default backend can give zeros. Tokens that no row selects are never read, so their values do not matter |
+| Options | `output_gate` is required; `k_sf`, `v_sf`, `sm_scale` and `kv_row_scales` are rejected |
 | Inputs | contiguous, starting at a 16-byte aligned address |
-| Output | deterministic, and not bit-identical to the default backend |
+| Output | the same call always gives the same bits. They differ from the default backend's, and a row's lowest bits can change with the other rows of the call, as in the default backend |
 
-A call outside the contract raises `ValueError`. The two rules about the values of the
-selection are not checked, because that would take a device-to-host sync per call.
+A call outside the contract raises `ValueError`. The rules about the values of the selection
+are not checked, because that would take a device-to-host sync per call.
 `support.check_selection` checks them for debugging.
 
 ## How it works
 
-Three kernels run per call, one compiled launch sequence for every batch size:
+Four kernels run per call, one compiled launch sequence for every batch size:
 
 1. `UnionPrep` lists, for each group of 16 rows, the 4-token blocks that any of the rows
    selects, with a 64-bit mask that says which row takes which token.
-2. `OrderPerm` sorts the work so that large items start first, and pairs up rows whose
+2. `OrderPerm` sorts the work of each KV head so that large items start first, and pairs up rows whose
    selections are alike.
 3. `GroupedAttention` computes attention over each group's list. Tokens that a row did not
    select are masked. Where neither row of a pair needs a stretch of 16 tokens, the products
    are skipped.
+4. `RecomputeRows` repairs rows that were spoiled by a NaN or infinity they did not select. It
+   normally finds nothing to do.
+
+## Values that are not finite
+
+The 16 rows of a group share one copy of the values. A row gives the tokens it did not select
+the weight 0, but `0 * NaN` is NaN, so one bad value would spoil other rows of the group, even
+rows of another request. `GroupedAttention` therefore flags an item whose output is not finite,
+and `RecomputeRows` computes the bad rows of flagged items again, one at a time and from their
+own tokens only. A repaired row can differ in its lowest bits from the same row in a call
+without the bad value.
+
+Without such a value this adds 0.04% to the time of a call, and the output bits are the same as
+without the repair. With one it is much slower: a call of 7,616 rows took 21 to 36 ms instead of
+2.9 ms, even if only one row selected the bad value.
 
 ## Memory
 
-- The first call allocates about 47 MB of scratch memory per 7,616 rows, and loads the
-  kernels. A call with more rows than any before it allocates again. Neither can happen
-  inside a CUDA graph capture, so make one call of the largest size first; otherwise the
-  capture raises `RuntimeError`.
-- All calls on a device share the scratch memory, so they must not overlap: one stream at a
-  time.
+- The first call on a device loads the kernels and allocates about 50 MB of scratch memory,
+  enough for the largest batch. It is kept until the process ends, and later calls allocate
+  nothing. The first call cannot be inside a CUDA graph capture, so make one call with at
+  least one row before it; otherwise the capture raises `RuntimeError`.
+- All calls on a device share the scratch memory, so they run one after another. Calls from
+  one thread may use different streams: a call waits for the previous one. Two threads may
+  call at the same time if they use the same stream.
+- The caller has to keep two cases apart: threads that use different streams, and a captured
+  graph that is replayed on one stream while a call or another graph runs on a different one.
+  Overlapping there gives wrong results without an error.
 - The compiled kernels are kept in FlashInfer's on-disk CuTe DSL cache, so only the first
   process on a machine compiles them (about 8 seconds).
 - A captured graph can be replayed with new values in the same tensors.
@@ -64,6 +84,7 @@ Three kernels run per call, one compiled launch sequence for every batch size:
 - `support.py`: shape limits and argument checks; no kernel imports
 - `prep.py`: `UnionPrep` and `OrderPerm`
 - `attention.py`: `GroupedAttention`
+- `recompute.py`: `RecomputeRows`
 - `primitives.py`: small helpers
 - `backend.py`: scratch memory, compilation and the call
 - [HANDWRITTEN_PTX.md](./HANDWRITTEN_PTX.md): every use of inline PTX and why
@@ -74,9 +95,10 @@ Example: `examples/experimental/sm120_bf16_prefill_qsa.py`. Tests:
 
 `compute-sanitizer` reports no errors with `memcheck`, `initcheck`, `synccheck` and `racecheck`
 on a call of 7,616 rows. `racecheck` takes about 8 minutes if it only checks this backend's
-kernels (`--kernel-name kernel_substring=cutlass_kernel`). A block takes a second work item only
-if a call has more items than the GPU has SMs, so a small `racecheck` run should also limit the
-number of blocks. A 300-row call on 4 blocks is clean too.
+kernels (`--kernel-name kernel_substring=cutlass_kernel`). A block is only certain
+to take a second work item if a call has more items than the GPU has SMs, so a small `racecheck`
+run should also limit the number of blocks. A 300-row call on 4 blocks is clean too,
+and so are calls with NaN values.
 The K/V copies are ordered before the loads that follow by `cp.async.mbarrier.arrive`. Two
 points about `racecheck` and that signal:
 
@@ -95,16 +117,16 @@ in common.
 
 | Rows | Shared | Default, µs | This backend, µs | Speed-up |
 | ---: | ---: | ---: | ---: | ---: |
-| 2,048 | 0% | 2,043 | 2,877 | 0.71× |
-| 2,048 | 25% | 2,044 | 2,333 | 0.88× |
-| 2,048 | 50% | 2,047 | 1,733 | 1.18× |
-| 2,048 | 75% | 2,054 | 1,073 | 1.91× |
-| 2,048 | 90% | 2,037 | 654 | 3.11× |
-| 7,616 | 0% | 7,553 | 8,515 | 0.89× |
-| 7,616 | 25% | 7,553 | 6,864 | 1.10× |
-| 7,616 | 50% | 7,557 | 5,054 | 1.50× |
-| 7,616 | 75% | 7,561 | 3,093 | 2.44× |
-| 7,616 | 90% | 7,561 | 1,838 | 4.11× |
+| 2,048 | 0% | 2,044 | 2,891 | 0.71× |
+| 2,048 | 25% | 2,045 | 2,342 | 0.87× |
+| 2,048 | 50% | 2,048 | 1,738 | 1.18× |
+| 2,048 | 75% | 2,056 | 1,078 | 1.91× |
+| 2,048 | 90% | 2,038 | 659 | 3.09× |
+| 7,616 | 0% | 7,560 | 8,547 | 0.88× |
+| 7,616 | 25% | 7,563 | 6,891 | 1.10× |
+| 7,616 | 50% | 7,567 | 5,073 | 1.49× |
+| 7,616 | 75% | 7,574 | 3,107 | 2.44× |
+| 7,616 | 90% | 7,571 | 1,848 | 4.10× |
 
 RTX PRO 6000 Blackwell Server Edition, SM clock locked at 2250 MHz, 65,280 tokens of context.
 

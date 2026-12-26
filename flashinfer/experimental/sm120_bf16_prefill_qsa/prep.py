@@ -23,8 +23,9 @@ and a 64-bit mask: bit ``4 * row + j`` says that the row reads token j of the bl
 
 ``OrderPerm`` makes two decisions for the attention kernel:
 
-- the order of the work items (a group and a KV head), longest union first, so that the
-  last items to finish are short ones;
+- the order of the work items (a group and a KV head): all groups for the first KV head,
+  then all for the second, each with the longest union first, so that the last items to
+  finish are short ones;
 - which two rows each warp computes. The attention kernel skips 16 tokens at a time if
   neither row of a warp reads them, so rows that read the same tokens belong together.
 """
@@ -40,7 +41,13 @@ from .primitives import (
     permute_bytes,
     popc,
 )
-from .support import BLOCK_TOKENS, GROUP_ROWS, MAX_GROUP_BLOCKS, PAGE_SIZE
+from .support import (
+    BLOCK_TOKENS,
+    GROUP_ROWS,
+    MAX_GROUP_BLOCKS,
+    NUM_KV_HEADS,
+    PAGE_SIZE,
+)
 
 INT_MAX = 0x7FFFFFFF
 LOW_WORD = 0xFFFFFFFF
@@ -88,6 +95,7 @@ class UnionPrep:
         mCacheRow: cute.Tensor,  # out [groups, MAX_GROUP_BLOCKS]
         mMask: cute.Tensor,  # out [groups, MAX_GROUP_BLOCKS, 2]: rows 0-7, rows 8-15
         mNext: cute.Tensor,  # out [1]: the attention kernel's work counter, set to 0
+        mBad: cute.Tensor,  # out [2 * groups]: the attention kernel's flags, set to 0
         stream: cuda.CUstream,
     ):
         @cute.struct
@@ -117,6 +125,7 @@ class UnionPrep:
             mCacheRow,
             mMask,
             mNext,
+            mBad,
             SharedStorage,
         ).launch(
             grid=[groups, 1, 1],
@@ -136,6 +145,7 @@ class UnionPrep:
         mCacheRow: cute.Tensor,
         mMask: cute.Tensor,
         mNext: cute.Tensor,
+        mBad: cute.Tensor,
         SharedStorage: cutlass.Constexpr,
     ):
         tid, _, _ = cute.arch.thread_idx()
@@ -169,6 +179,8 @@ class UnionPrep:
             sNextBase[0] = cutlass.Int32(INT_MAX)
             if g == 0:
                 mNext[0] = cutlass.Int32(0)
+        if tid < NUM_KV_HEADS:
+            mBad[g * NUM_KV_HEADS + tid] = cutlass.Int32(0)
         if tid < GROUP_ROWS:
             row = row0 + tid
             req = cutlass.Int32(-1)
