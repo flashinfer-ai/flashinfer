@@ -1828,14 +1828,6 @@ def autotune(
     parsed_tactic_overrides: _TacticOverrideTable | None = None
     if tactic_overrides is not None:
         parsed_tactic_overrides = _parse_tactic_overrides(tactic_overrides)
-    # Build these here too: an argument they reject must not leave the cache
-    # context below registered.
-    own_skip_ops = (
-        None
-        if skip_ops is None
-        else frozenset({skip_ops} if isinstance(skip_ops, str) else skip_ops)
-    )
-    own_buckets = None if tuning_buckets is None else tuple(sorted(set(tuning_buckets)))
 
     # Load configs from cache file on entry (if it exists).  The file's
     # entries are added to any configs loaded earlier in this process (for
@@ -1843,36 +1835,30 @@ def autotune(
     # process that keeps one cache file per model, e.g. a serving engine
     # tuning a target model and its speculative draft model, keeps serving
     # every model's configs.  Namespaced product records are single-writer
-    # per cache path, so they are reset and then re-read from this file, plus
-    # the unsaved records of an enclosing context for the same path.
+    # per cache path, so they are reset and then re-read from this file.
     # A file with mismatched metadata is ignored here; whether it may be
     # overwritten on exit is decided by save_configs at save time (it
     # re-reads the file, so a heal or replacement by another process is
     # re-evaluated).
-    view: _NamespacedView | None = None
     if cache is not None:
-        view, enclosing = tuner._enter_namespaced_view(
-            os.path.abspath(cache), tuning=tune_mode
-        )
-        try:
-            if os.path.isfile(cache):
-                tuner._load_configs(cache, view)
-            else:
-                with tuner._lock:
-                    view.generations.setdefault(view.path, None)
-                if tune_mode:
-                    _log_cold_cache_hint(view.path)
-            tuner._carry_unsaved_namespaces(enclosing, view)
-        except BaseException:
-            tuner._exit_namespaced_view(view, loaded=False)
-            raise
+        with tuner._lock:
+            tuner._namespaced_records.clear()
+            tuner._dirty_namespaces.clear()
+            tuner._logged_file_hits.clear()
+        if os.path.isfile(cache):
+            tuner.load_configs(cache)
+        else:
+            tuner._observe_cache_generation(cache, None)
+            if tune_mode:
+                _log_cold_cache_hint(os.path.abspath(cache))
 
     # Push skip_ops onto per-thread stack.  Each entry is the cumulative
     # union so that _effective_skip_ops is an O(1) read from the top.
     skip_ops_stack = tuner._get_skip_ops_stack()
-    if own_skip_ops is not None:
+    if skip_ops is not None:
+        skip_ops_set = {skip_ops} if isinstance(skip_ops, str) else skip_ops
         current = skip_ops_stack[-1] if skip_ops_stack else frozenset()
-        skip_ops_stack.append(current | own_skip_ops)
+        skip_ops_stack.append(current | frozenset(skip_ops_set))
 
     # Push tuning bucket overrides onto per-thread stack.  Inherits from the
     # current top-of-stack when a parameter is not explicitly supplied.
@@ -1881,7 +1867,11 @@ def autotune(
     current_round_up = override_stack[-1][1] if override_stack else False
     current_profile_replays = override_stack[-1][2] if override_stack else None
     current_tie_tolerance = override_stack[-1][3] if override_stack else None
-    new_buckets = own_buckets if own_buckets is not None else current_buckets
+    new_buckets = (
+        tuple(sorted(set(tuning_buckets)))
+        if tuning_buckets is not None
+        else current_buckets
+    )
     new_round_up = round_up if round_up is not None else current_round_up
     new_profile_replays = (
         cuda_graph_profile_replays
@@ -1934,8 +1924,6 @@ def autotune(
         if autotune_enabled:
             logger.info("[Autotuner]: Autotuning process starts ...")
     except BaseException:
-        if view is not None:
-            tuner._exit_namespaced_view(view)
         _tuning_scope.reset(scope_token)
         if pushed_tactic_overrides:
             tactic_overrides_stack.pop()
@@ -1952,13 +1940,10 @@ def autotune(
             yield
     finally:
         _tuning_scope.reset(scope_token)
-        should_save = False
         with tuner._lock:
             if tune_mode:
                 tuner._active_tuning_contexts -= 1
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
-            if view is not None and tune_mode:
-                should_save = tuner._dirty or view.unsaved_tactics or bool(view.dirty)
 
         # Pop the overrides we pushed (thread-local, no lock needed).
         if pushed_tactic_overrides:
@@ -1974,17 +1959,12 @@ def autotune(
             logger.info("[Autotuner]: Autotuning process ends")
 
         # Save configs on exit when tuning with a cache path, but only if
-        # new profiling results were added this session (including before an
-        # inner cache context cleared _dirty).  save_configs itself refuses
-        # to overwrite a file that belongs to a genuinely different
-        # environment, and replaces one whose recorded environment is
-        # indeterminate.
-        try:
-            if view is not None and should_save:
-                tuner._save_configs(view.path, view)
-        finally:
-            if view is not None:
-                tuner._exit_namespaced_view(view)
+        # new profiling results were added this session.  save_configs
+        # itself refuses to overwrite a file that belongs to a genuinely
+        # different environment, and replaces one whose recorded
+        # environment is indeterminate.
+        if cache is not None and tune_mode and tuner._dirty:
+            tuner.save_configs(cache)
 
 
 # Thread-local "currently inside the per-tactic measurement window" flag.
@@ -2760,34 +2740,6 @@ OverrideStack: TypeAlias = list[Override]
 _NO_SKIP_OPS: frozenset[str] = frozenset()
 
 
-@dataclass(eq=False)
-class _NamespacedView:
-    """Namespaced records as one autotune(cache=...) context sees them.
-
-    Contexts of one thread nest, and each has its own view. Contexts that
-    overlap on several threads are kept apart at entry and exit, but records
-    are read and published through the most recently entered one.
-    """
-
-    # Cache path of the context; None outside any context.
-    path: str | None = None
-    # File the records were last loaded from: the context's own, unless the
-    # caller loaded another one explicitly.
-    source: str | None = None
-    # Replaced, never changed in place: one record, or all on a load or clear.
-    records: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # Changed namespaces that still have to be saved, with single-writer checks,
-    # and the _namespace_seq of their publication.
-    dirty: dict[str, int] = field(default_factory=dict)
-    # Generation of each cache file that the records are based on.
-    generations: dict[str, str | None] = field(default_factory=dict)
-    tuning: bool = False
-    # False once the context has exited.
-    active: bool = False
-    # Tactics changed, but another path's save has cleared _dirty since.
-    unsaved_tactics: bool = False
-
-
 class _OverrideLocal(threading.local):
     stack: OverrideStack
     moe_search_stack: list[str]
@@ -3017,23 +2969,22 @@ class AutoTuner:
             set()
         )
         # Per-op memo of _has_tune_data's in-memory scan, valid for one value of
-        # _dirty_seq (every winner publication bumps it, and so does
-        # clear_cache, which also empties this memo).
+        # _dirty_seq (every winner publication bumps it; clear_cache resets it
+        # and empties this memo).
         self._tune_data_memo: dict[str, tuple[int, bool]] = {}
-        # Set when tactics are added or retired; cleared on save.
+        # Set when new profiling results are added; cleared on save.
         self._dirty = False
         self._dirty_seq = 0
-        # Product-owned current-schema records persisted beside tactic records:
-        # the views of the active cache contexts, outermost first. The last is
-        # current; it stays when its context exits and none encloses it.
-        self._namespaced_views: list[_NamespacedView] = [_NamespacedView()]
-        # Counts publications and loads of namespaced records. For each file,
-        # publications up to the stored count are older than its records.
-        self._namespace_seq = 0
-        self._namespace_file_seq: dict[str, int] = {}
+        # Product-owned current-schema records persisted beside tactic records.
+        self._namespaced_records: dict[str, dict[str, Any]] = {}
         # Namespace index of JSON results, partitioned like managed winners.
         self._protocol_record_partitions: dict[tuple, dict[str, dict[str, Any]]] = {}
         self._protocol_cache_generation = 0
+        # Namespaces changed in this process and requiring single-writer checks.
+        self._dirty_namespaces: set[str] = set()
+        # File generation observed at cache-context entry or explicit load.
+        self._observed_cache_generations: dict[str, str | None] = {}
+
         # Per-thread stack of (tuning_buckets, round_up,
         # cuda_graph_profile_replays) overrides set by
         # autotune() context manager.  Using threading.local ensures concurrent
@@ -6881,12 +6832,7 @@ class AutoTuner:
         Note:
             This is called automatically on exit from
             ``with autotune(True, cache=path):``. Direct calls are only needed
-            for advanced use cases. A call for the path of an enclosing
-            context writes that context's namespaced records, not those of the
-            current one, unless ``load_configs(path)`` made them current.
-
-            Namespaced records need one writer per path. Cache contexts that
-            overlap on several threads must not publish them concurrently.
+            for advanced use cases.
 
         Args:
             path: File path to write the JSON config to.
@@ -6902,56 +6848,16 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
-        abs_path = os.path.abspath(path)
-        with self._lock:
-            view = self._namespaced_views[-1]
-            if abs_path != view.path:
-                # Write the records of an enclosing context for this file, unless
-                # the current one loaded it, or those that an exited one could
-                # not save.
-                for other in reversed(self._namespaced_views):
-                    if other.path == abs_path and (
-                        view.source != abs_path or not other.active
-                    ):
-                        view = other
-                        break
-                if not view.active:
-                    # Records published since then are to be saved, too.
-                    current = self._namespaced_views[-1]
-                    file_seq = self._namespace_file_seq.get(abs_path, 0)
-                    for ns, seq in current.dirty.items():
-                        if seq > max(file_seq, view.dirty.get(ns, 0)) or (
-                            current.source == abs_path and ns not in view.records
-                        ):
-                            view.records[ns] = current.records[ns]
-                            view.dirty[ns] = seq
-        self._save_configs(path, view)
-
-    def _save_configs(self, path: str, view: _NamespacedView) -> None:
-        """save_configs() with the namespaced records of ``view``."""
         # A blocklist loaded after load_configs() must drop listed entries
         # even if save_configs() runs before any search_cache() lookup.
         self._drop_blocklisted_file_configs("previously loaded cache files")
         with self._lock:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
-            abs_path = os.path.abspath(path)
-            namespaced_records = copy.deepcopy(view.records)
-            # An export must not replace records of the file that are newer.
-            file_seq = self._namespace_file_seq.get(abs_path, 0)
-            dirty_namespaces = {
-                ns: seq
-                for ns, seq in view.dirty.items()
-                if abs_path == view.path or seq > file_seq
-            }
-            observed = view.generations.get(abs_path)
-            # This view and the others for this file, with their records now.
-            views = [
-                (other, other.records)
-                for other in self._namespaced_views
-                if other is view or other.path == abs_path
-            ]
+            namespaced_records = copy.deepcopy(self._namespaced_records)
+            dirty_namespaces = frozenset(self._dirty_namespaces)
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
+            abs_path = os.path.abspath(path)
             # Winners tuned since this process last saved them to this file.
             saved_generations = self._saved_tuned_generations.get(abs_path, {})
             unsaved_tuned_generations = {
@@ -7046,8 +6952,6 @@ class AutoTuner:
         # current on-disk metadata.
         original_metadata = None
         disk_generation: str | None = None
-        # False if the file holds other namespaced records than this view.
-        namespaces_current = True
         written_entries: dict[str, Any] = dict(configs)
         try:
             with open(abs_path, "r") as f:
@@ -7058,6 +6962,8 @@ class AutoTuner:
             disk_generation = disk_configs.pop(_CACHE_GENERATION_KEY, None)
             disk_namespaced_records = disk_configs.pop(_NAMESPACED_RECORDS_KEY, {})
             if dirty_namespaces:
+                with self._lock:
+                    observed = self._observed_cache_generations.get(abs_path)
                 if disk_generation != observed:
                     raise RuntimeError(
                         "Autotuner cache changed after it was loaded; namespaced "
@@ -7126,7 +7032,6 @@ class AutoTuner:
                 configs = disk_configs
                 original_metadata = disk_meta
                 if isinstance(disk_namespaced_records, dict):
-                    namespaces_current = disk_namespaced_records == namespaced_records
                     # Changed namespaces replace the file's; the others only
                     # fill a namespace the file lacks, so another writer's
                     # update is kept.
@@ -7143,6 +7048,8 @@ class AutoTuner:
             # otherwise be ignored by every future load_configs() forever.
         except FileNotFoundError:
             if dirty_namespaces:
+                with self._lock:
+                    observed = self._observed_cache_generations.get(abs_path)
                 if observed is not None:
                     raise RuntimeError(
                         "Autotuner cache disappeared after it was loaded; namespaced "
@@ -7227,49 +7134,9 @@ class AutoTuner:
                         self._file_config_selections[file_key] = dict(selection)
             # Only clear dirty if no new results arrived during the save.
             if self._dirty_seq == seq_at_snapshot:
-                if self._dirty:
-                    # Contexts for other paths still have to save the tactics.
-                    for other in self._namespaced_views:
-                        if other.tuning and other.path != abs_path:
-                            other.unsaved_tactics = True
                 self._dirty = False
-            self._namespace_file_seq[abs_path] = max(
-                self._namespace_file_seq.get(abs_path, 0), *dirty_namespaces.values(), 0
-            )
-            for other, records in views:
-                # A save for export leaves the context's own save to be done.
-                exported = other.active and abs_path not in (other.path, other.source)
-                # A load or clear_cache() during the save replaced the records.
-                if other.records is records and not exported:
-                    for ns, seq in dirty_namespaces.items():
-                        # Unless a newer publication still has to be saved, it
-                        # is saved now, also for the contexts of the same file.
-                        if other.dirty.get(ns, 0) <= seq:
-                            records[ns] = namespaced_records[ns]
-                            other.dirty.pop(ns, None)
-            for other in self._namespaced_views:
-                if other.path == abs_path:
-                    # Entered during the save: what it inherited is saved now.
-                    for ns, seq in dirty_namespaces.items():
-                        if other.dirty.get(ns) == seq:
-                            del other.dirty[ns]
-                # The view is now based on the saved file, unless it had missed
-                # another writer's change: the check must still see that.
-                if (
-                    other.generations.get(
-                        abs_path,
-                        disk_generation if other.path == abs_path else new_generation,
-                    )
-                    == disk_generation
-                ):
-                    other.generations[abs_path] = new_generation
-            if namespaces_current or abs_path not in view.generations:
-                view.generations[abs_path] = new_generation
-            # Exited contexts are only kept for unsaved records.
-            self._namespaced_views = [
-                *(o for o in self._namespaced_views[:-1] if o.active or o.dirty),
-                self._namespaced_views[-1],
-            ]
+                self._dirty_namespaces.difference_update(dirty_namespaces)
+            self._observed_cache_generations[abs_path] = new_generation
 
         logger.info(
             f"[Autotuner]: Saved {len(configs)} configs to {path} "
@@ -7340,13 +7207,6 @@ class AutoTuner:
             # Advanced: manual load
             AutoTuner.get().load_configs("/path/to/config.json")
         """
-        return self._load_configs(path, self._namespaced_views[-1])
-
-    def _load_configs(self, path: str, view: _NamespacedView) -> bool:
-        """load_configs() with ``view`` receiving the namespaced records."""
-        abs_path = os.path.abspath(path)
-        with self._lock:
-            records_before = view.records
         with open(path, "r") as f:
             configs = json.load(f)
 
@@ -7354,6 +7214,7 @@ class AutoTuner:
         saved_meta = configs.pop(_METADATA_KEY, None)
         saved_generation = configs.pop(_CACHE_GENERATION_KEY, None)
         namespaced_records = configs.pop(_NAMESPACED_RECORDS_KEY, {})
+        self._observe_cache_generation(path, saved_generation)
 
         # If the cache was created in a different environment, skip it
         # entirely to avoid silently using invalid or suboptimal tactics.
@@ -7391,10 +7252,8 @@ class AutoTuner:
                     f"Ignoring all {len(configs)} cached configs. {consequence}"
                 )
                 with self._lock:
-                    view.generations[abs_path] = saved_generation
-                    if view.records is records_before:
-                        view.records = {}
-                        view.dirty.clear()
+                    self._namespaced_records.clear()
+                    self._dirty_namespaces.clear()
                     if severity in self._warned_cache_mismatch:
                         logger.debug(message)
                     else:
@@ -7407,16 +7266,13 @@ class AutoTuner:
         )
         loaded_keys: list[str] = []
         with self._lock:
-            loaded_here = self._loaded_file_entries.setdefault(abs_path, {})
+            loaded_here = self._loaded_file_entries.setdefault(
+                os.path.abspath(path), {}
+            )
             if not isinstance(namespaced_records, dict):
                 raise ValueError("Autotuner namespaced records must be a JSON object")
-            view.generations[abs_path] = saved_generation
-            # clear_cache() during the load also clears the records read before it.
-            if view.records is records_before:
-                view.records = copy.deepcopy(namespaced_records)
-                view.source = abs_path
-                view.dirty.clear()
-                self._namespace_file_seq[abs_path] = self._namespace_seq
+            self._namespaced_records = copy.deepcopy(namespaced_records)
+            self._dirty_namespaces.clear()
             rejected_file_keys = self._rejected_file_keys.get(None, ())
             for key, (runner_name, tactic, value) in parsed_entries.items():
                 if key in self._invalidated_file_keys or key in rejected_file_keys:
@@ -7458,109 +7314,10 @@ class AutoTuner:
         )
         return True
 
-    def _enter_namespaced_view(
-        self, path: str, *, tuning: bool
-    ) -> tuple[_NamespacedView, _NamespacedView | None]:
-        """Make a new view current, for a context whose load comes next.
-
-        Also returns the innermost enclosing view of the same path, if any.
-        """
+    def _observe_cache_generation(self, path: str, generation: str | None) -> None:
+        """Record the cache generation seen before a single-writer update."""
         with self._lock:
-            generations = dict(self._namespaced_views[-1].generations)
-            generations.pop(path, None)
-            view = _NamespacedView(
-                path, path, generations=generations, tuning=tuning, active=True
-            )
-            # Views of exited contexts are only kept for unsaved records. Those of
-            # a replay context are not for this one to save.
-            enclosing = []
-            if any(other.active for other in self._namespaced_views):
-                enclosing = [
-                    other
-                    for other in self._namespaced_views
-                    if other.active
-                    or (other.dirty and (other.tuning or other.path != path))
-                ]
-            self._namespaced_views = [*enclosing, view]
-            self._logged_file_hits.clear()
-            same_path = [other for other in enclosing if other.path == path]
-            return view, same_path[-1] if same_path else None
-
-    def _carry_unsaved_namespaces(
-        self, source: _NamespacedView | None, view: _NamespacedView
-    ) -> None:
-        """Show the unsaved records of an enclosing context in a nested one,
-        once that has loaded its file."""
-        with self._lock:
-            self._namespace_file_seq[view.path] = self._namespace_seq
-            if source is None or source not in self._namespaced_views:
-                return
-            if source.dirty:
-                for ns in source.dirty:
-                    view.records[ns] = source.records[ns]
-                view.dirty.update(source.dirty)
-                # An external write since the enclosing context's load must
-                # still fail the single-writer check.
-                view.generations[view.path] = source.generations.get(view.path)
-
-    def _exit_namespaced_view(
-        self,
-        view: _NamespacedView,
-        *,
-        loaded: bool = True,
-    ) -> None:
-        """Drop the view of a context that exits, whatever the exit order.
-
-        Enclosing contexts for the same path adopt its records, so they do not
-        write their older ones over them. If the view has unsaved records (it only
-        replays, or its save failed) and none of them will save those, it is
-        kept: saving the path picks them up. So does entering it before the
-        enclosing contexts exit, if their save failed. With ``loaded=False``
-        (the load failed), nothing is adopted.
-        """
-        with self._lock:
-            view.active = False
-            index = self._namespaced_views.index(view)
-            same_path = [
-                other
-                for other in self._namespaced_views[:index]
-                if other.path == view.path and loaded
-            ]
-            for other in same_path:
-                if view.source == view.path == other.source:
-                    other.records = dict(view.records)
-                    other.dirty = dict(view.dirty)
-                    other.generations[view.path] = view.generations.get(view.path)
-                else:
-                    # One of them shows another file: hand over what is unsaved,
-                    # with its generation unless older records depend on theirs.
-                    older = other.dirty if other.source != view.path else other.records
-                    if view.dirty and older.keys() <= view.dirty.keys():
-                        other.generations[view.path] = view.generations.get(view.path)
-                    for ns in view.dirty:
-                        other.records[ns] = view.records[ns]
-                    other.dirty.update(view.dirty)
-            if not any(other.active for other in self._namespaced_views):
-                # Unsaved records of other files stay available for a direct save.
-                self._namespaced_views = [
-                    *(o for o in self._namespaced_views if o.dirty and o is not view),
-                    view,
-                ]
-                return
-            del self._namespaced_views[index]
-            # The innermost context's saves and loads of other files are the latest.
-            # For its own files, the current view keeps what it is based on.
-            current = self._namespaced_views[-1]
-            innermost = index == len(self._namespaced_views)
-            for path, generation in view.generations.items():
-                if path not in current.generations or (
-                    innermost and path not in (current.path, current.source)
-                ):
-                    current.generations[path] = generation
-            if view.dirty and not any(
-                other.tuning or not other.active for other in same_path
-            ):
-                self._namespaced_views.insert(0, view)
+            self._observed_cache_generations[os.path.abspath(path)] = generation
 
     def _protocol_records_for_namespace(self, namespace: str) -> dict[str, Any]:
         _protocol_cache_key(namespace, "")
@@ -7611,16 +7368,12 @@ class AutoTuner:
         if not namespace or namespace.startswith("_"):
             raise ValueError("namespace must be a nonempty public identifier")
         with self._lock:
-            return copy.deepcopy(self._namespaced_views[-1].records.get(namespace, {}))
+            return copy.deepcopy(self._namespaced_records.get(namespace, {}))
 
     def publish_namespaced_records(
         self, namespace: str, records: dict[str, Any]
     ) -> None:
-        """Replace one product namespace and mark it for the next save.
-
-        The records belong to the cache path of the current ``autotune``
-        context, even if ``load_configs()`` has loaded another file in it.
-        """
+        """Replace one product namespace and mark the shared cache dirty."""
         if not namespace or namespace.startswith("_"):
             raise ValueError("namespace must be a nonempty public identifier")
         if not isinstance(records, dict):
@@ -7628,10 +7381,10 @@ class AutoTuner:
         # Validate the transport boundary now, before an autotune context exits.
         json.dumps(records, sort_keys=True, separators=(",", ":"))
         with self._lock:
-            view = self._namespaced_views[-1]
-            view.records[namespace] = copy.deepcopy(records)
-            self._namespace_seq += 1
-            view.dirty[namespace] = self._namespace_seq
+            self._namespaced_records[namespace] = copy.deepcopy(records)
+            self._dirty_namespaces.add(namespace)
+            self._dirty = True
+            self._dirty_seq += 1
 
     def _prepare_input_tensors_with_batches(
         self,
@@ -7752,28 +7505,14 @@ class AutoTuner:
             self._blocklisted_file_keys.clear()
             self._excluded_file_keys.clear()
             self._rejected_file_keys.clear()
-            # Exiting a nested context must not bring cleared records back.
-            # Active contexts may still publish and save records, which needs
-            # the generation of their file.
-            active = [view for view in self._namespaced_views if view.active]
-            self._namespaced_views = active or [_NamespacedView()]
-            active_paths = {view.path for view in active}
-            for view in active:
-                view.records = {}
-                view.dirty = {}
-                view.unsaved_tactics = False
-                view.generations = {
-                    path: generation
-                    for path, generation in view.generations.items()
-                    if path in active_paths
-                }
-            self._namespace_file_seq.clear()
+            self._namespaced_records.clear()
+            self._dirty_namespaces.clear()
+            self._observed_cache_generations.clear()
             self._logged_file_hits.clear()
             self._logged_cache_miss_oor.clear()
             self._tune_data_memo.clear()
             self._dirty = False
-            # Not reset: a save in progress compares it with its snapshot.
-            self._dirty_seq += 1
+            self._dirty_seq = 0
             self._winner_partitions.clear()
             self._protocol_record_partitions.clear()
             self._protocol_cache_generation += 1
