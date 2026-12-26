@@ -1659,3 +1659,29 @@ def test_tensor_core_decode_cuda_graph_padding_without_split_kv():
 
     o = wrapper.run(q, kv_data)
     torch.testing.assert_close(o, o_ref, rtol=1e-3, atol=1e-3)
+
+
+def test_batch_decode_rejects_mismatched_head_counts():
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(4 << 20, dtype=torch.uint8, device="cuda"), "NHD", backend="fa2"
+    )
+    wrapper.plan(
+        torch.tensor([0, 16], dtype=torch.int32, device="cuda"),
+        torch.arange(16, dtype=torch.int32, device="cuda"),
+        torch.tensor([16], dtype=torch.int32, device="cuda"),
+        8,
+        4,
+        256,
+        16,
+        data_type=torch.float16,
+        q_data_type=torch.float16,
+    )
+    q_bad = torch.zeros(1, 32, 256, dtype=torch.float16, device="cuda")
+    kv_good = torch.zeros(16, 16, 4, 256, dtype=torch.float16, device="cuda")
+    with pytest.raises(ValueError, match="does not match planned num_qo_heads"):
+        wrapper.run(q_bad, (kv_good, kv_good))
+
+    q_good = torch.zeros(1, 8, 256, dtype=torch.float16, device="cuda")
+    kv_bad = torch.zeros(16, 16, 16, 256, dtype=torch.float16, device="cuda")
+    with pytest.raises(ValueError, match="does not match planned num_kv_heads"):
+        wrapper.run(q_good, (kv_bad, kv_bad))
