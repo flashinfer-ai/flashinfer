@@ -91,12 +91,17 @@ from .backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl import (
     preprocess_mega_weights as preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights,
 )
 from .backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_nosync import (
+    Nvfp4MoEWeights,
     Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig,
     preprocess_mega_weights as preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights,
 )
 from .backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl import (
     Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     preprocess_mega_weights as preprocess_sm120_mxfp8_cutedsl_mega_weights,
+)
+from .backends.mega.kernel.sm120.nvfp4_nvfp4_bf16_cutedsl import (
+    Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+    preprocess_mega_weights as preprocess_sm120_nvfp4_cutedsl_mega_weights,
 )
 from .backends.mega.kernel.sm90.bf16_bf16_bf16_pull_cutedsl import (
     Sm90_Bf16_Bf16_Bf16_PullCutedsl_MegaMoeConfig,
@@ -114,6 +119,10 @@ from .backends.mega.kernel.sm90.fp8_mxfp4_bf16_pull_cutedsl import (
     Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig,
     preprocess_mega_weights as preprocess_sm90_pull_mxfp4_mega_weights,
 )
+from .backends.mega.kernel.sm90.fp8_int4_bf16_pull_cutedsl import (
+    Sm90_Fp8_Int4_Bf16_PullCutedsl_MegaMoeConfig,
+    preprocess_mega_weights as preprocess_sm90_pull_int4_mega_weights,
+)
 from .backends.mega.kernel.sm90.fp8_nvfp4_bf16_pull_cutedsl import (
     Nvfp4WeightPack,
     Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig,
@@ -122,6 +131,12 @@ from .backends.mega.kernel.sm90.fp8_nvfp4_bf16_pull_cutedsl import (
 from .backends.mega.kernel.sm90.fp8_fp8_bf16_push_cuda import (
     Sm90_Fp8_Fp8_Bf16_PushCuda_MegaMoeConfig,
     preprocess_mega_weights as preprocess_sm90_push_fp8_mega_weights,
+)
+from .backends.mega.kernel.sm107.cutedsl_internal import (
+    Sm107_Mxfp4_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig,
+    Sm107_Mxfp8_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig,
+    Sm107_Mxfp8_Mxfp8_Bf16_CutedslInternal_MegaMoeConfig,
+    Sm107_Nvfp4_Nvfp4_Bf16_CutedslInternal_MegaMoeConfig,
 )
 from .backends.mega.kernel.sm107.mxfp4_mxfp4_bf16_cutedsl import (
     Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
@@ -182,6 +197,7 @@ from .config import (
     FleetParams,
     HandleParams,
     QuantType,
+    Sm100SharedExpertConfig,
 )
 from .core.bootstrap_utils import (
     bootstrap_comm_group,
@@ -240,7 +256,7 @@ from .modes import (
     kernel_requires_weights,
     run_split_kernel,
 )
-from .tensors import MoEEpTensors
+from .tensors import EplbRouting, MoEEpTensors
 from .weights import (
     MoEWeightPack,
     PrequantizedMoEWeights,
@@ -249,6 +265,8 @@ from .weights import (
 )
 
 __all__ = [
+    "Sm100SharedExpertConfig",
+    "Sm100SharedExpertWeights",
     "Sm107SharedExpertConfig",
     "Sm107SharedExpertWeights",
     "AutoConfig",
@@ -316,6 +334,7 @@ __all__ = [
     "MoEEpSplitLayer",
     "MoEEpTransportError",
     "MoEEpTensors",
+    "EplbRouting",
     "MoEWeightPack",
     "PrequantizedMoEWeights",
     "UnquantizedMoEWeights",
@@ -333,6 +352,10 @@ __all__ = [
     "CakePrequantizedMoEWeightsWithSharedExpert",
     "NvepConfig",
     "QuantType",
+    "Sm107_Mxfp4_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig",
+    "Sm107_Mxfp8_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig",
+    "Sm107_Mxfp8_Mxfp8_Bf16_CutedslInternal_MegaMoeConfig",
+    "Sm107_Nvfp4_Nvfp4_Bf16_CutedslInternal_MegaMoeConfig",
     "Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig",
     "Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig",
     "Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
@@ -341,14 +364,17 @@ __all__ = [
     "Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig",
     "Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig",
     "Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig",
+    "Sm90_Fp8_Int4_Bf16_PullCutedsl_MegaMoeConfig",
     "Nvfp4WeightPack",
     "Sm103_Bf16_Nvfp4_Bf16_Cake_MegaMoeConfig",
     "Sm103_Mxfp8_Mxfp8_Bf16_Cake_MegaMoeConfig",
     "Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig",
     "Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
+    "Nvfp4MoEWeights",
     "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig",
     "NosyncOptions",
     "Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
+    "Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
     "TransformedCakeMegaWeights",
     "TransformedCakeW8a8MegaWeights",
     "SplitConfig",
@@ -379,12 +405,14 @@ __all__ = [
     "preprocess_sm120_mxfp4_mxfp8_cutedsl_mega_weights",
     "preprocess_sm120_mxfp4_mxfp8_nosync_mega_weights",
     "preprocess_sm120_mxfp8_cutedsl_mega_weights",
+    "preprocess_sm120_nvfp4_cutedsl_mega_weights",
     "preprocess_sm107_mxfp4_mega_weights",
     "preprocess_sm107_mxfp8_mega_weights",
     "preprocess_sm107_nvfp4_mega_weights",
     "preprocess_sm90_pull_bf16_mega_weights",
     "preprocess_sm90_pull_fp8_mega_weights",
     "preprocess_sm90_pull_mxfp4_mega_weights",
+    "preprocess_sm90_pull_int4_mega_weights",
     "preprocess_sm90_pull_nvfp4_mega_weights",
     "preprocess_sm90_push_cake_bf16_mega_weights",
     "preprocess_sm90_push_fp8_mega_weights",
@@ -531,6 +559,7 @@ from .backends.split.comm.nvlink_two_sided.communication import (  # noqa: E402
     NVLinkTwoSidedAlltoAll,
 )
 
+from .backends.mega.kernel.sm100.shared_expert import Sm100SharedExpertWeights
 from .backends.mega.kernel.sm107.shared_expert import (
     Sm107SharedExpertConfig,
     Sm107SharedExpertWeights,

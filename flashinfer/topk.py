@@ -538,6 +538,12 @@ def can_implement_filtered_topk() -> bool:
     return get_topk_module().can_implement_filtered_topk()
 
 
+@functools.cache
+def _can_implement_filtered_topk(device: torch.device) -> bool:
+    with torch.cuda.device(device):
+        return can_implement_filtered_topk()
+
+
 def roundup_kbyte(x):
     return (x + 1023) // 1024 * 1024
 
@@ -676,6 +682,56 @@ def can_use_clusters_topk(algo, device, deterministic, tie_break, dsa_graph_safe
     return (algo is None or algo == "clusters") and not deterministic and cap[0] == 10
 
 
+# The SM90 sampled-threshold kernel serves only k == 512; below this many rows
+# the native radix backend's per-row launch latency is lower (H200, 32k-long rows).
+_SAMPLED_TOPK_K = 512
+_SAMPLED_TOPK_MIN_ROWS = 16
+
+
+def _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts):
+    """The per-row tensors of ``top_k_ragged_transform``: int32 ``[num_rows]``,
+    contiguous, on the input's device (the kernel reads one entry per row)."""
+    for name, t in (
+        ("offsets", offsets),
+        ("lengths", lengths),
+        ("row_starts", row_starts),
+    ):
+        if t is None:
+            continue
+        if (
+            t.dim() != 1
+            or t.size(0) != num_rows
+            or t.dtype != torch.int32
+            or not t.is_contiguous()
+            or t.device != device
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous int32 tensor of shape ({num_rows},) "
+                f"on {device}, got {tuple(t.shape)} {t.dtype} on {t.device}"
+            )
+
+
+def can_use_sampled_topk_sm90(algo, input_tensor, k, deterministic, tie_break):
+    """Whether the SM90 sampled-threshold top-512 kernel can serve a
+    ``top_k_ragged_transform`` call (``FLASHINFER_TOPK_ALGO="sampled"`` forces it
+    where it applies)."""
+    if algo is not None and algo != "sampled":
+        return False
+    if k != _SAMPLED_TOPK_K or deterministic or tie_break != TopKTieBreak.NONE:
+        return False
+    if get_compute_capability(input_tensor.device)[0] != 9:
+        return False
+    if algo is None and input_tensor.size(0) < _SAMPLED_TOPK_MIN_ROWS:
+        return False
+    from .cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        return False
+    from .topk_varlen.kernels import sampled_topk_sm90
+
+    return sampled_topk_sm90.supports(input_tensor)
+
+
 def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output=False):
     """Whether the CUB (DeviceBatchedTopK) backend can serve this call."""
 
@@ -699,18 +755,35 @@ def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output
     return True
 
 
-def _resolve_graph_safe_backend(api_name, k, algo, cub_supported, device):
-    """Return whether CUB is required when the preferred path is native."""
+def _resolve_topk_fallback(
+    api_name, k, algo, cub_supported, device, tie_break, dsa_graph_safe
+):
+    """Return whether a native-preferring call needs CUB to provide the requested mode."""
+    if not dsa_graph_safe and tie_break == TopKTieBreak.NONE:
+        return False
+
     # Capability takes precedence over performance: FilteredTopK needs
     # 128 KiB of shared memory, which does not fit on SM120/SM121.
-    with torch.cuda.device(device):
-        # Keep the k limit in sync with FILTERED_TOPK_MAX_K in topk.cuh.
-        native_supported = k <= 2048 and can_implement_filtered_topk()
-    if native_supported:
-        return False
+    # Keep the k limit in sync with FILTERED_TOPK_MAX_K in topk.cuh.
+    if k <= 2048:
+        # Resolve an implicit CUDA index before caching, as the current device can change.
+        if device.index is None and device.type == "cuda":
+            device = torch.device("cuda", torch.cuda.current_device())
+        if _can_implement_filtered_topk(device):
+            return False
     if not cub_supported:
+        modes = []
+        if dsa_graph_safe:
+            modes.append("dsa_graph_safe=True")
+        if tie_break != TopKTieBreak.NONE:
+            tie_mode = (
+                repr(TopKTieBreak(tie_break))
+                if tie_break in (TopKTieBreak.SMALL, TopKTieBreak.LARGE)
+                else repr(tie_break)
+            )
+            modes.append(f"tie_break={tie_mode}")
         raise NotImplementedError(
-            f"{api_name} with dsa_graph_safe=True requires "
+            f"{api_name} with {' and '.join(modes)} requires "
             "native FilteredTopK (k <= 2048 and 128 KiB shared memory) "
             "or a supported CUB call. Native FilteredTopK cannot serve "
             f"this call (k={k}, device={device}), and CUB is unavailable "
@@ -1021,8 +1094,10 @@ def top_k(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend("top_k", k, algo, cub_supported, device)
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k", k, algo, cub_supported, device, tie_break, dsa_graph_safe
+        )
 
     if use_cub:
         topk_module = get_topk_module()
@@ -1276,9 +1351,15 @@ def top_k_page_table_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend(
-            "top_k_page_table_transform", k, algo, cub_supported, device
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_page_table_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
         )
 
     if use_cub:
@@ -1359,10 +1440,12 @@ def top_k_ragged_transform(
     selected indices by adding an offset in a single fused kernel.
     Used in sparse attention's second stage with ragged/variable-length KV cache.
     It automatically dispatches between several backends — the native
-    radix-based kernels, the clusters kernel (SM100), and CUB's
-    ``DeviceBatchedTopK`` — based on shape, dtype, and the requested modes. Set
-    ``FLASHINFER_TOPK_ALGO`` (``"default"``, ``"clusters"``, ``"cub"``) to
-    force a specific backend.
+    radix-based kernels, the clusters kernel (SM100), CUB's
+    ``DeviceBatchedTopK``, and a sampled-threshold kernel for ``k == 512`` on
+    float32 inputs on SM90 (16-byte aligned rows, at least 16 rows, neither
+    ``deterministic`` nor a ``tie_break``) — based on shape, dtype, and the
+    requested modes. Set ``FLASHINFER_TOPK_ALGO`` (``"default"``,
+    ``"clusters"``, ``"cub"``, ``"sampled"``) to force a specific backend.
 
     For each row i:
         output_indices[i, j] = topk_indices[j] + offsets[i]
@@ -1438,6 +1521,20 @@ def top_k_ragged_transform(
     num_rows = input.size(0)
 
     algo = os.environ.get("FLASHINFER_TOPK_ALGO")
+    if can_use_sampled_topk_sm90(algo, input, k, deterministic, tie_break):
+        from .topk_varlen.kernels import sampled_topk_sm90
+
+        _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts)
+        output_indices = torch.empty(num_rows, k, dtype=torch.int32, device=device)
+        sampled_topk_sm90.run(
+            input,
+            torch.zeros_like(lengths) if row_starts is None else row_starts,
+            lengths,
+            offsets,
+            output_indices,
+        )
+        return output_indices
+
     clusters_eligible = (
         can_use_clusters_topk(
             algo, input.device, deterministic, tie_break, dsa_graph_safe
@@ -1455,9 +1552,15 @@ def top_k_ragged_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
-        use_cub = _resolve_graph_safe_backend(
-            "top_k_ragged_transform", k, algo, cub_supported, device
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_ragged_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
         )
 
     if use_cub:

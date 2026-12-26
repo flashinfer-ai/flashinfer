@@ -159,7 +159,7 @@ static_assert(3 * 16 * 8 <= kSmemWtOff, "mbarriers must fit below the weight rin
 // STAGES/4 ring passes per loader warp use the mbarrier phase bit.
 template <int STAGES, bool USE_PDL>
 __global__ __launch_bounds__(384, 1) void
-tinygemm2_kernel(__nv_bfloat16* __restrict__ output, __nv_bfloat16* __restrict__ bias, int M, int N, int K, __grid_constant__ TensorMapPack<2> const tma_params)
+tinygemm2_kernel(__nv_bfloat16* output, __nv_bfloat16* bias, int M, int N, int K, __grid_constant__ TensorMapPack<2> const tma_params)
 {
     static_assert(STAGES == 4 || STAGES == 8 || STAGES == 16, "ring depth must be 4, 8 or 16");
     constexpr int kRing = STAGES / 4;  // ring passes per loader warp
@@ -223,6 +223,12 @@ tinygemm2_kernel(__nv_bfloat16* __restrict__ output, __nv_bfloat16* __restrict__
             int k_loops_c = (K + 1024 - 1) / 1024;
             int mib_c = blockIdx.x * 16;
             int ni_c = blockIdx.y * 8;
+            // The bias can be produced by the preceding kernel.  The activation
+            // loader's wait only orders that thread's TMA operations. The
+            // bias pointer must allow a coherent load in the PDL path.
+            if constexpr (USE_PDL) {
+                asm volatile("griddepcontrol.wait;" ::: "memory");
+            }
             if (tid < 16) {
                 smem_bias[tid] = bias[mib_c + tid];
             }
@@ -530,6 +536,10 @@ inline ProblemDims CheckInputs(const TensorView& input, const TensorView& weight
 // the activation descriptor (box_rows = kTileN) may exceed the batch for
 // batch 1..7 and TMA zero-fills those rows.
 inline CUtensorMap EncodeTma(const TensorView& matrix, int box_rows, const char* name) {
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(matrix.data_ptr()) % 16 == 0)
+      << name << " must be 16-byte aligned for TMA";
+  TVM_FFI_ICHECK((static_cast<uint64_t>(matrix.stride(0)) * sizeof(__nv_bfloat16)) % 16 == 0)
+      << name << " row stride must be a multiple of 16 bytes for TMA";
   const uint64_t global_dim[2] = {static_cast<uint64_t>(matrix.size(1)),
                                   static_cast<uint64_t>(matrix.size(0))};
   const uint64_t global_strides[1] = {static_cast<uint64_t>(matrix.stride(0)) *

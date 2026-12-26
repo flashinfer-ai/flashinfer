@@ -20,10 +20,10 @@ radix of 4 steps), so the kernel is the dense fp8 kernel with three changes, all
   caller's fp32 tensors are read with their own strides (the ``K`` and ``MN`` layouts are one kernel). Scales read by the promotion
   itself, one global load per block on the epilogue's critical path, bound the kernel by the load's latency (the smem carve-out
   leaves the L1 no room for the gathered lines): section 7 of the design note has the measurement;
-  The K-native staging (``native_k``: the API's choice at a few rows in the K layout, `api.native_k_staging`): a ring stage holds
+  The K-native staging (``native_k``, for a few rows in the K layout): a ring stage holds
   four consecutive blocks, a row's four scales one 16-byte ``cp.async`` from the caller's tensor as it is (four 4-byte copies
   where a row's address is not 16-byte aligned), the promotion reading each block's scale from the stage's vector in block
-  order -- which bytes a stage holds, never the fold; the per-block staging reads the MN-major rows (the API's copy of a
+  order -- which bytes a stage holds, never the fold; the per-block staging reads the MN-major rows (an MN-major copy of a
   K-layout tensor), one coalesced 4-byte copy per row and block.
 * **the promotion** (:func:`blockscale_epilogue_loop`): eight promotion warps in two warpgroups, each warpgroup owning one
   contiguous column half of the tile (both read the same TMEM lane quadrants at different columns; the group index is a runtime
@@ -61,7 +61,6 @@ from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 from ....batch_invariant.fp_interface.cute import CuteF32
 from ..generator import Knobs, MainloopBlock
 from ..spec import BLOCK_K, SCALE_BLOCK_N, EpilogueChain
-from .epilogue import apply_chain_pre_cvt
 from .mainloop import mma_fold
 from .operands import (
     ACC_DTYPE,
@@ -102,6 +101,14 @@ PROMO_BATCH = 2  # subtiles of a group's half loaded from TMEM before their fmas
 NUM_SCALE_STAGES = 16  # the scale ring's depth in blocks: blocks whose scales wait in smem ahead of the promotion; deeper than the operand
 # ring plus the accumulator ring, so the operand stage is always the producer's binding wait (empirical)
 SCALE_GROUP_NATIVE_K = 4  # the K-native staging (a few rows, K-layout scales): blocks per ring stage, a row's four block scales one 16-byte copy
+
+
+def apply_chain_pre_cvt(chain, frag, alpha):
+    """The chain's ops before the conversion, per element, in fp32 through ``CuteF32``; the conversion itself is the
+    vector ``.to(out dtype)`` that follows in the caller."""
+    if chain.pre:
+        for i in range(cute.size(frag)):
+            frag[i] = chain.apply_pre(CuteF32, frag[i], alpha)
 
 
 def scale_ring_bytes(knobs: Knobs) -> int:

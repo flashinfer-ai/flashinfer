@@ -49,6 +49,7 @@ struct Args {
   const uint8_t *aq, *bq, *asf, *bsf;
   __nv_bfloat16* out;
   int64_t M, N, K, m0;
+  bool pdl = false;  // launch the route as its PDL twin (the default entry, RunPdl)
 };
 static inline int64_t cdiv(int64_t a, int64_t b) { return a / b + (a % b != 0); }
 
@@ -91,6 +92,33 @@ static void gen_m(const Args& A, cudaStream_t st);
 // tests/gemm/test_mm_mxfp8_smallm_sm107.py (which runs every allowlisted
 // shape numerically). Routes must beat BOTH measured stock arms with margin
 // before their shape enters the dispatch allowlist JSON.
+//
+// Every measured route has a programmatic-dependent-launch twin (see the PDL
+// note in the header), which is the default launch; the plain kernel is kept
+// for callers that turn PDL off (enable_pdl=False).  pdl_mode() is the
+// measured choice of when the twin releases the stream's next kernel.  A/B in
+// serving decode graphs (PDL producers in front, PDL consumers behind, a
+// second stream sharing the device):
+//   * single-CTA routes (CLS == 1) release at entry: their consumer is
+//     resident by the time they finish.  Releasing only on completion gives
+//     back most of what the wait gains.
+//   * cluster routes (CLS > 1) release on completion: a consumer admitted
+//     early competes with the cluster's CTAs for the same SMs and slows the
+//     K fold more than it saves.
+//   * the N=6144, K=1024 routes are the single-CTA routes that measured
+//     slower back-to-back with the entry release, so they release on
+//     completion.
+//   * the K=5120 rows up to M = 16 (N=1152) / M = 8 (N=1792) take a
+//     lower-block-count single-CTA twin instead of their cluster route; see
+//     the K == 5120 block in Run().
+// Re-measure both modes when a route's launch shape changes.
+template <int CLS, int CM, int CN, int CK>
+constexpr int pdl_mode() {
+  if (CLS > 1) return kPdlWait;
+  if (CN == 6144 && CK == 1024) return kPdlWait;
+  return kPdlEntry;
+}
+
 template <int MSUB, int NSUB, int WK, bool PIPE, int BPS, int CLS, bool SCV = SCVD, int CLSC = CLS,
           int MZ = 1, bool HALF = false, int GPW = 0, bool Q32 = false, bool AFFB = false,
           bool AFFA = false, bool FS = false, bool DACC = false, int CM = 0, int CN = 0, int CK = 0,
@@ -99,6 +127,14 @@ static void launch(const Args& A, int64_t gpc, cudaStream_t st) {
   constexpr int NTOT = 16 * NSUB;
   const int64_t nkb = A.K / 32;
   dim3 grid(cdiv(A.N, NTOT), CLS, MZ);
+  // Two instantiations per route: its PDL twin (the default launch) and the
+  // plain kernel (enable_pdl=False, the launch this backend used before).
+  const auto kernel =
+      A.pdl ? kmain<MSUB, NSUB, 1, WK, PIPE, BPS, (CLS > 1), (CLS > 1 ? CLSC : 0), SCV, HALF, GPW,
+                    Q32, AFFB, AFFA, FS, DACC, CM, CN, CK, CGPC, L2P, MBH, L1B, false,
+                    pdl_mode<CLS, CM, CN, CK>()>
+            : kmain<MSUB, NSUB, 1, WK, PIPE, BPS, (CLS > 1), (CLS > 1 ? CLSC : 0), SCV, HALF, GPW,
+                    Q32, AFFB, AFFA, FS, DACC, CM, CN, CK, CGPC, L2P, MBH, L1B, false, kPdlOff>;
   // A green context may restrict cluster co-scheduling.  Query this call's
   // stream before capture/launch, and retain the tuned route whenever it fits.
   // No context, stream or resource decision is cached between calls.
@@ -112,11 +148,7 @@ static void launch(const Args& A, int64_t gpc, cudaStream_t st) {
       cfg.blockDim = dim3(32 * WK, 1, 1);
       cfg.stream = st;
       int active = 0;
-      cudaError_t status = cudaOccupancyMaxActiveClusters(
-          &active,
-          kmain<MSUB, NSUB, 1, WK, PIPE, BPS, (CLS > 1), (CLS > 1 ? CLSC : 0), SCV, HALF, GPW, Q32,
-                AFFB, AFFA, FS, DACC, CM, CN, CK, CGPC, L2P, MBH, L1B>,
-          &cfg);
+      cudaError_t status = cudaOccupancyMaxActiveClusters(&active, kernel, &cfg);
       if ((status == cudaSuccess && active == 0) || status == cudaErrorInvalidConfiguration ||
           status == cudaErrorInvalidClusterSize) {
         if (status != cudaSuccess) (void)cudaGetLastError();
@@ -128,10 +160,22 @@ static void launch(const Args& A, int64_t gpc, cudaStream_t st) {
           << cudaGetErrorString(status);
     }
   }
-  kmain<MSUB, NSUB, 1, WK, PIPE, BPS, (CLS > 1), (CLS > 1 ? CLSC : 0), SCV, HALF, GPW, Q32, AFFB,
-        AFFA, FS, DACC, CM, CN, CK, CGPC, L2P, MBH, L1B><<<grid, 32 * WK, 0, st>>>(
-      A.aq, A.bq, A.asf, A.bsf, A.out, A.M, A.N, A.K, nkb, cdiv(nkb, 4), gpc, CLS, A.m0);
-  cudaError_t launch_status = cudaGetLastError();
+  // The kernel's own __cluster_dims__ still sets the cluster shape; the only
+  // launch attribute is the PDL one, and only for the PDL twin.
+  cudaLaunchConfig_t launch_cfg = {};
+  launch_cfg.gridDim = grid;
+  launch_cfg.blockDim = dim3(32 * WK, 1, 1);
+  launch_cfg.dynamicSmemBytes = 0;
+  launch_cfg.stream = st;
+  cudaLaunchAttribute launch_attrs[1];
+  launch_attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  launch_attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  launch_cfg.attrs = launch_attrs;
+  launch_cfg.numAttrs = A.pdl ? 1 : 0;
+  cudaError_t launch_status =
+      cudaLaunchKernelEx(&launch_cfg, kernel, A.aq, A.bq, A.asf, A.bsf, A.out, A.M, A.N, A.K, nkb,
+                         cdiv(nkb, 4), gpc, CLS, A.m0);
+  if (launch_status != cudaSuccess) (void)cudaGetLastError();
   TVM_FFI_ICHECK(launch_status == cudaSuccess)
       << "mm_mxfp8_smallm_sm107: kernel launch failed: " << cudaGetErrorString(launch_status);
 }
@@ -234,7 +278,10 @@ static void gen_m(const Args& A, cudaStream_t st) {
 // swizzled 128x4 UE8M0 block-32 scale buffers mxfp8_quantize(...,
 // is_sf_swizzled_layout=True) produces. The Python dispatch gate guarantees
 // layout, dtype and shape preconditions; only cheap invariants are re-checked.
-void Run(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf, TensorView result) {
+// enable_pdl selects the PDL twin of the measured routes (the generic fallback
+// routes are always plain launches).
+static void RunImpl(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf,
+                    TensorView result, bool enable_pdl) {
   check_cuda_tensor(aq, "aq");
   check_same_device(bq, aq, "bq", "aq");
   check_same_device(a_sf, aq, "a_sf", "aq");
@@ -249,6 +296,7 @@ void Run(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf, TensorV
   TVM_FFI_ICHECK_EQ(result.shape()[1], N) << "mm_mxfp8_smallm_sm107: N mismatch";
   TVM_FFI_ICHECK_EQ(K % 32, 0) << "mm_mxfp8_smallm_sm107: K must be a multiple of 32";
   Args A;
+  A.pdl = enable_pdl;
   A.M = M;
   A.K = K;
   A.N = N;
@@ -386,6 +434,29 @@ void Run(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf, TensorV
       }
     }
   } else if (K == 5120) {
+    // PDL twins of the K=5120 rows at M <= 16 (N=1152) / M <= 8 (N=1792) are a
+    // different launch shape, not the cluster route with the attribute added.
+    // The cluster routes below win single stream by spreading 576-896 CTAs
+    // over every SM.  In a decode graph these GEMMs run beside a longer
+    // kernel on a second stream (80 CTAs); a GEMM that occupies every SM
+    // slows that kernel by more than the GEMM saves (the neighbour's own time
+    // beside the GEMM: 10.5 us alone, 11.3 beside the 112-CTA stock kernel,
+    // 12.5 beside the 896-CTA cluster route, 11.3 beside the form below).
+    // One CTA per 16 n rows (72 / 112 CTAs, the stock kernels' counts) with
+    // the K range split over 20 warps keeps the SMs the neighbour needs free;
+    // released at entry it replays faster in the graph than the stock kernel,
+    // where the cluster route replays slower.  M = 32 keeps the cluster
+    // route: this form is slower than the stock kernel there.
+    if (A.pdl && ((N == 1152 && M <= 16) || (N == 1792 && M <= 8))) {
+      if (M <= 8) {
+        launch<1, 1, 20, false, 1, 1, SCVD, 1, 1, false, 0, false, true, false, false, false, 0, 0,
+               5120, 0>(A, 40, st);
+      } else {
+        launch<2, 1, 20, false, 1, 1, SCVD, 1, 1, false, 0, false, true, false, false, false, 0, 0,
+               5120, 0>(A, 40, st);
+      }
+      return;
+    }
     if (N == 1152) {
       if (M == 1) {
         launch<1, 1, 5, false, 2, 8, SCVD, 8, 1, false, 1, true, true, false, true, false, 1, 1152,
@@ -737,7 +808,18 @@ void Run(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf, TensorV
   }
 }
 
+void Run(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf, TensorView result) {
+  RunImpl(aq, bq, a_sf, b_sf, result, false);
+}
+
+// The same entry with every measured route launched as its PDL twin.
+void RunPdl(TensorView aq, TensorView bq, TensorView a_sf, TensorView b_sf, TensorView result) {
+  RunImpl(aq, bq, a_sf, b_sf, result, true);
+}
+
 }  // namespace mxfp8_smallm_sm107
 }  // namespace flashinfer
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_mxfp8_smallm_sm107_run, flashinfer::mxfp8_smallm_sm107::Run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_mxfp8_smallm_sm107_run_pdl,
+                              flashinfer::mxfp8_smallm_sm107::RunPdl);

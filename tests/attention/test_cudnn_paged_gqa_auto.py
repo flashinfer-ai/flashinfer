@@ -21,7 +21,7 @@ def test_paged_gqa_auto_retained_capture(dtype, backend, return_lse, dim, capaci
     cudnn = cudnn_prefill.cudnn
     if (
         cudnn.backend_version() < 92400
-        or not cudnn_prefill._cudnn_supports_paged_gqa_auto(dim)
+        or not cudnn_prefill._cudnn_supports_paged_auto_head_dim(dim)
         or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
         or not cudnn_prefill.cudnn_frontend_frost_runtime_available()
     ):

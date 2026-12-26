@@ -30,7 +30,7 @@ from typing import Literal, Optional
 
 import torch
 
-from .api_logging import flashinfer_api
+from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .trace.templates.kda import (
     packed_fused_kda_decode_trace,
     fused_kda_decode_trace,
@@ -132,6 +132,7 @@ def _dispatch_recurrent_kda_decode(
     disable_state_update: bool,
     correction_cache: Optional[torch.Tensor],
     kg_cache: Optional[torch.Tensor],
+    verify_parents: Optional[torch.Tensor],
     backend: Literal["cute-dsl", "cake", "auto"],
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """The one decode contract, shared by both public ``recurrent_kda`` facades.
@@ -166,6 +167,11 @@ def _dispatch_recurrent_kda_decode(
             raise ValueError(
                 "num_accepted_tokens applies to the state-updating fused "
                 "spec path, not the frozen-verify mode"
+            )
+        if verify_parents is not None:
+            raise ValueError(
+                "verify_parents applies to the state-updating fused spec path, "
+                "not the frozen-verify mode"
             )
         return _run_frozen_recurrent_kda(
             q=q,
@@ -215,6 +221,7 @@ def _dispatch_recurrent_kda_decode(
         initial_state_source=initial_state_source,
         initial_state_indices=initial_state_indices,
         beta_is_logit=beta_is_logit,
+        verify_parents=verify_parents,
         backend=backend,
     )
 
@@ -246,6 +253,7 @@ def recurrent_kda(
     disable_state_update: bool = False,
     correction_cache: Optional[torch.Tensor] = None,
     kg_cache: Optional[torch.Tensor] = None,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Optional[Literal["cute-dsl", "cake", "auto"]] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Recurrent KDA (Kimi Delta Attention) decode kernel.
@@ -264,18 +272,21 @@ def recurrent_kda(
 
     Args:
         q (torch.Tensor):
-            Current query of shape ``[B, 1, H, K]``, or ``[1, total_tokens, H, K]``
-            when using ``cu_seqlens``. Must be bfloat16.
+            Current query of shape ``[B, T, H, K]``, where ``T=1`` for standard
+            decode and ``T=1+S`` for speculative decode with ``num_spec_tokens=S``.
+            With ``cu_seqlens``, use packed shape ``[1, total_tokens, H, K]``;
+            k, v, g, beta, and output use the same packed leading dimensions.
+            Must be bfloat16.
         k (torch.Tensor):
-            Current key of shape ``[B, 1, H, K]``. Must be bfloat16.
+            Current key of shape ``[B, T, H, K]``. Must be bfloat16.
         v (torch.Tensor):
-            Current value of shape ``[B, 1, HV, V]``. Must be bfloat16.
+            Current value of shape ``[B, T, HV, V]``. Must be bfloat16.
             GQA is applied when ``HV != H``.
         g (torch.Tensor):
-            Per-K-dimension gate of shape ``[B, 1, HV, K]``. Must be bfloat16.
+            Per-K-dimension gate of shape ``[B, T, HV, K]``. Must be bfloat16.
             Log-space if pre-computed, raw input if ``use_gate_in_kernel=True``.
         beta (torch.Tensor):
-            Delta-rule learning rate of shape ``[B, 1, HV]``. Must be bfloat16.
+            Delta-rule learning rate of shape ``[B, T, HV]``. Must be bfloat16.
             Pre-sigmoided unless ``beta_is_logit=True``.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
@@ -317,9 +328,10 @@ def recurrent_kda(
             from ``ssm_state_indices[n, 0]``. Values above ``1+S`` are clamped
             to the final checkpoint slot.
         output (Optional[torch.Tensor]):
-            Pre-allocated output tensor. Shape ``[B, 1, HV, V]`` for standard
-            decode, ``[1, N*(1+S), HV, V]`` for spec decode with
-            ``cu_seqlens``. If ``None``, a new tensor is allocated.
+            Pre-allocated output tensor. Shape ``[B, T, HV, V]`` without
+            ``cu_seqlens``, or ``[1, total_tokens, HV, V]`` with ``cu_seqlens``.
+            For packed speculative decode, ``total_tokens=N*(1+S)``.
+            If ``None``, a new tensor is allocated.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded from this pool instead of
@@ -329,6 +341,10 @@ def recurrent_kda(
             with ``initial_state_source``.
         beta_is_logit (bool):
             If ``True``, apply sigmoid to ``beta`` inside the recurrent kernel.
+        verify_parents (Optional[torch.Tensor]):
+            State-updating spec decode only: int32 ``[N, 1+S]`` parent index of
+            each draft token for tree-structured drafts. See
+            :func:`flashinfer.kda_kernels.recurrent_kda.run_recurrent_kda`.
         disable_state_update (bool):
             Frozen / speculative-verify mode (mirrors GDN's
             ``gated_delta_rule_mtp`` flag): compute the outputs for up to 16
@@ -420,6 +436,7 @@ def recurrent_kda(
         disable_state_update=disable_state_update,
         correction_cache=correction_cache,
         kg_cache=kg_cache,
+        verify_parents=verify_parents,
         backend=backend,
     )
 
@@ -1040,3 +1057,179 @@ def _run_frozen_recurrent_kda(
     if reshape_out is not None:
         out = out.reshape(reshape_out[0], reshape_out[1], out.shape[2], out.shape[3])
     return out, None
+
+
+@flashinfer_experimental_api(
+    feature="KDA ReplaySSM verify+flush decode (kda_delta_rule_mtp_ucache_flush)"
+)
+def kda_delta_rule_mtp_ucache_flush(
+    A_log: torch.Tensor,
+    g: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float = -5.0,
+    q: Optional[torch.Tensor] = None,
+    k: Optional[torch.Tensor] = None,
+    v: Optional[torch.Tensor] = None,
+    b: Optional[torch.Tensor] = None,
+    initial_state_source: Optional[torch.Tensor] = None,
+    initial_state_indices: Optional[torch.Tensor] = None,
+    use_qk_l2norm_in_kernel: bool = True,
+    scale: Optional[float] = None,
+    output: Optional[torch.Tensor] = None,
+    k_cache: Optional[torch.Tensor] = None,
+    u_cache: Optional[torch.Tensor] = None,
+    g_cache: Optional[torch.Tensor] = None,
+    hist_len: Optional[torch.Tensor] = None,
+    cache_base: Optional[torch.Tensor] = None,
+    flush_min: Optional[int] = None,
+    restart_hist_on_flush: bool = True,
+    pdl_trigger: bool = False,
+    w_ring: int = 16,
+    tma_late: Optional[bool] = None,
+    backend: str = "auto",
+    stochastic_rounding: Optional[str] = None,
+    rand_seed: Optional[torch.Tensor] = None,
+    philox_rounds: int = 10,
+) -> torch.Tensor:
+    r"""KDA (Kimi K3) speculative-decode verify with a ReplaySSM history ring.
+
+    Instead of writing the recurrent state back after every verified draft
+    token, each call appends the T new (L2-normalized key, correction
+    ``u = beta * (v - S k)``, per-channel cumulative log-decay) entries to a
+    32-slot per-request ring and replays the live ring window on the fly.
+    Requests whose fill level ``hist_len[b]`` reaches ``flush_min`` also fold
+    their ring into the checkpoint state at ``initial_state_indices[b]``.
+
+    Experimental: SM90+ only, bf16 q / k / v / g / b, rings and output (fp32
+    ``g_cache``, ``A_log`` and ``dt_bias``); the state pool is bf16, or fp16 on
+    the SM10x UMMA backend. ``K == V == 128``, ``H == HV``, draft length ``T``
+    in ``{4, 8}`` (``T`` in ``1..8`` with the UMMA backend), contiguous pools. The kernel is JIT-compiled with
+    ``cute.compile`` on first use per configuration (no on-disk cache).
+
+    Parameters
+    ----------
+    A_log : torch.Tensor
+        ``[H]`` per-head log-decay rate.
+    g : torch.Tensor
+        ``[B, T, H, 128]`` bf16 raw per-channel gate pre-activation; the
+        kernel applies ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))``.
+    dt_bias : torch.Tensor
+        ``[H, 128]`` or ``[H * 128]`` gate bias.
+    lower_bound : float
+        Gate lower bound, in ``[-80 / T, 0)`` (Kimi K3 uses ``-5``).
+    q, k, v : torch.Tensor
+        ``[B, T, H, 128]`` bf16 draft queries / keys / values.
+    b : torch.Tensor
+        ``[B, T, H]`` bf16 beta logits (sigmoid applied in-kernel).
+    initial_state_source : torch.Tensor
+        ``[pool, H, 128, 128]`` bf16 or fp16 checkpoint state pool
+        (``[.., V, K]``); written in place on a fold (an fp16 pool saturates to
+        +-Inf above 65504, with or without stochastic rounding). fp16 needs the UMMA
+        backend (SM10x).
+    initial_state_indices : torch.Tensor, optional
+        ``[B]`` int32 pool slot per request; ``-1`` marks a padded row whose
+        output row is left untouched (pass a preallocated ``output``).
+        Non-negative slots must be unique across rows (rows sharing a slot
+        would race on the same pool and ring entries). Defaults to
+        ``arange(B)``.
+    use_qk_l2norm_in_kernel : bool
+        Must be ``True``.
+    scale : float, optional
+        Query scale; ``1 / sqrt(128)`` when ``None``.
+    output : torch.Tensor, optional
+        ``[B, T, H, 128]`` bf16 output buffer.
+    k_cache, u_cache : torch.Tensor
+        ``[pool, H, 32, 128]`` bf16 key / correction rings (zero-initialized
+        at allocation).
+    g_cache : torch.Tensor
+        ``[pool, H, 32, 128]`` fp32 per-channel cumulative log-decay ring.
+    hist_len, cache_base : torch.Tensor
+        ``[B]`` int32 ring fill level in ``[0, 16]`` and window origin in
+        ``[0, 32)``.
+    flush_min : int, optional
+        Fold threshold, an integer (a fractional value raises ``ValueError``);
+        defaults to ``16 - T + 1`` (lazy flush: fold when the 16-row window
+        would overflow).
+    restart_hist_on_flush : bool
+        ``True`` commits the ring cursors in place after the launch;
+        ``False`` leaves the commit to the caller (serving, where several
+        layers share one cursor set).
+    pdl_trigger : bool
+        Emit the programmatic-dependent-launch trigger.
+    w_ring : int
+        History window depth; must be 16 (a 16-row window over the 32-slot
+        ring). Other values raise ``ValueError``.
+    tma_late : bool, optional
+        Load-schedule override; ``None`` picks by batch size. Never changes
+        results.
+    backend : str
+        ``"auto"`` (default), ``"hmma"`` (mma.sync kernel, SM90+) or
+        ``"umma"`` (tcgen05 / TMEM kernel, SM10x only). ``"umma"`` raises
+        ``ValueError`` for configurations it does not support; ``"auto"``
+        selects ``"umma"`` on SM100 (B200) and SM107 (Rubin) whenever UMMA
+        supports the configuration, and ``"hmma"`` otherwise (SM90, other
+        SM10x parts, ``pdl_trigger=True``); ``T`` outside ``{4, 8}``, an fp16
+        pool or stochastic rounding always route ``"auto"`` to UMMA
+        (``NotImplementedError`` / ``ValueError`` when UMMA is unavailable).
+        The UMMA kernel ignores ``tma_late``.
+    stochastic_rounding : str, optional
+        Rounding of the flushed fp16 state (UMMA only): ``None`` / ``"none"``
+        (round to nearest), ``"philox"`` (Philox4x32, key ``rand_seed``,
+        counter = flat pool offset of the 8-element chunk) or ``"lcg"`` (LCG
+        dither seeded by ``rand_seed``, or by %clock without one). Outputs,
+        rings and verify rows are unaffected.
+    rand_seed : torch.Tensor, optional
+        Single-element int64 CUDA tensor read on device by ``"philox"`` (required)
+        and ``"lcg"``; advance it every step and use a different seed per layer.
+    philox_rounds : int
+        Philox rounds (default 10, at least 2). Each distinct value compiles a
+        separate kernel.
+
+    Returns
+    -------
+    torch.Tensor
+        ``[B, T, H, 128]`` bf16 draft-token outputs.
+
+    Raises
+    ------
+    ValueError
+        On any shape / dtype / device / range violation. The device-value
+        checks (slot range and uniqueness, ``hist_len``, ``cache_base``) need
+        one host synchronization and are skipped during CUDA-graph capture.
+    NotImplementedError
+        For ``T`` outside ``{4, 8}`` on ``"hmma"`` (outside ``1..8``, or
+        with UMMA unavailable, on ``"auto"``) or block-strided pools.
+    """
+    from .experimental.kda_ucache_flush import (
+        kda_delta_rule_mtp_ucache_flush as _run,
+    )
+
+    return _run(
+        A_log,
+        g,
+        dt_bias,
+        lower_bound=lower_bound,
+        q=q,
+        k=k,
+        v=v,
+        b=b,
+        initial_state_source=initial_state_source,
+        initial_state_indices=initial_state_indices,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        scale=scale,
+        output=output,
+        k_cache=k_cache,
+        u_cache=u_cache,
+        g_cache=g_cache,
+        hist_len=hist_len,
+        cache_base=cache_base,
+        flush_min=flush_min,
+        restart_hist_on_flush=restart_hist_on_flush,
+        pdl_trigger=pdl_trigger,
+        w_ring=w_ring,
+        tma_late=tma_late,
+        backend=backend,
+        stochastic_rounding=stochastic_rounding,
+        rand_seed=rand_seed,
+        philox_rounds=philox_rounds,
+    )
