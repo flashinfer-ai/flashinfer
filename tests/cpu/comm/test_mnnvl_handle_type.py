@@ -23,8 +23,10 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from flashinfer.comm import mnnvl
+from flashinfer.comm.mapping import Mapping
 
 FABRIC = mnnvl._FABRIC_HANDLE
 POSIX = mnnvl._POSIX_FD_HANDLE
@@ -442,3 +444,342 @@ def test_make_prop_failure_across_hosts_raises_on_every_rank(
         assert f"rank {failing_rank}: querying the allocation properties" in message
         assert "IMEX" in message
     assert calls[0] == calls[1]
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    memory = mnnvl.MnnvlMemory
+    reserved, freed, mapped, released = {}, [], set(), []
+
+    def reserve(size, *args):
+        base = (1 + len(reserved)) * 16 * memory.fabric_page_size
+        reserved[base] = size
+        return base
+
+    def free(ptr, size):
+        assert not any(ptr <= p < ptr + size for p in mapped)
+        freed.append((ptr, size))
+
+    monkeypatch.setattr(mnnvl, "checkCudaErrors", lambda x: x)
+    monkeypatch.setattr(
+        mnnvl,
+        "cuda",
+        SimpleNamespace(
+            cuCtxGetDevice=lambda: 0,
+            cuMemAddressReserve=reserve,
+            CUdeviceptr=int,
+            cuMemAddressFree=free,
+            CUmemAccessDesc=SimpleNamespace,
+            CUmemAccess_flags=SimpleNamespace(CU_MEM_ACCESS_FLAGS_PROT_READWRITE=1),
+            cuMemMap=lambda ptr, *args: mapped.add(ptr),
+            cuMemSetAccess=lambda *args: None,
+            cuMemUnmap=lambda ptr, size: mapped.remove(ptr),
+            cuMemRelease=released.append,
+        ),
+    )
+    monkeypatch.setattr(memory, "allocated_map", {})
+    monkeypatch.setattr(memory, "address_refcnt", {})
+    monkeypatch.setattr(memory, "_pending_unmaps", {}, raising=False)
+    monkeypatch.setattr(memory, "_pending_releases", [], raising=False)
+    monkeypatch.setattr(memory, "_orphaned_reservations", {}, raising=False)
+    monkeypatch.setattr(memory, "dev_id", None)
+    monkeypatch.setattr(memory, "current_mem_offset", 0)
+    monkeypatch.setattr(memory, "current_rank_stride", 0)
+    monkeypatch.setattr(memory, "current_comm_size", 0, raising=False)
+    monkeypatch.setattr(memory, "current_start_address", 0)
+    monkeypatch.setattr(memory, "allocation_granularity", 4096)
+    monkeypatch.setattr(
+        memory, "get_allocation_prop", lambda *args: SimpleNamespace(location=0)
+    )
+    monkeypatch.setattr(
+        mnnvl,
+        "allocate_mnnvl_handles",
+        lambda comm, *args: (list(range(comm.Get_size())), FABRIC),
+    )
+    monkeypatch.setattr(mnnvl, "pack_strided_memory", lambda *args, **kw: args[3])
+
+    def allocate(size, peers=None):
+        monkeypatch.setattr(
+            memory, "comm", _GroupComm(0, peers or (lambda x: [x] * size))
+        )
+        return memory(Mapping(world_size=size, tp_size=size), 4096)
+
+    yield allocate, reserved, freed, released
+    assert not mapped
+    assert sorted(freed) == sorted(reserved.items())
+    assert not memory.allocated_map and not memory.address_refcnt
+    assert not memory._pending_unmaps
+    assert not memory._pending_releases
+    assert not memory._orphaned_reservations
+    assert memory.current_start_address == memory.current_rank_stride == 0
+    assert memory.current_mem_offset == memory.current_comm_size == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reject", [False, True])
+def test_last_close_during_reuse_vote(workspace, reject):
+    allocate, reserved, freed, _ = workspace
+    previous = [allocate(2)]
+    base = previous[0].ptr
+    observed = []
+
+    def peers(value):
+        if isinstance(value, tuple):
+            previous.clear()  # Last owner goes away inside allgather.
+            observed.extend(freed)
+            if reject:
+                return [value, (4096, "no VA")]
+        return [value, value]
+
+    if reject:
+        with pytest.raises(RuntimeError, match="rank 1: no VA"):
+            allocate(2, peers)
+    else:
+        current = allocate(2, peers)
+        assert current.ptr == base + 4096
+        del current
+    assert not observed
+    assert freed == list(reserved.items())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("live_sibling", [False, True])
+def test_partial_close_defers_only_failed_segment(monkeypatch, workspace, live_sibling):
+    allocate, reserved, freed, released = workspace
+    a = allocate(3)
+    first = list(reserved.items())
+    bad = a.ptr + a.rank_stride
+    segments = [a.ptr + i * a.rank_stride for i in range(3)]
+    sibling = allocate(3) if live_sibling else None
+    attempts = []
+    unmap = mnnvl.cuda.cuMemUnmap
+
+    def fail_middle(ptr, size):
+        attempts.append(ptr)
+        if ptr == bad:
+            raise RuntimeError("unmap failed")
+        unmap(ptr, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemUnmap", fail_middle)
+        del a
+        assert attempts[:3] == segments
+        assert all(ptr == bad for ptr in attempts[3:])
+        assert released == [0, 2]
+        assert not freed
+        b = allocate(3)
+        assert len(reserved) == 2
+        assert not freed
+    if live_sibling:
+        del sibling
+    else:
+        c = allocate(3)
+        del c
+    assert freed == first
+    assert released.count(1) == 2
+    del b
+
+
+@pytest.mark.cpu_only
+def test_release_retry_on_close(monkeypatch, workspace):
+    allocate, _, _, released = workspace
+    a, b = allocate(2), allocate(2)
+    release = mnnvl.cuda.cuMemRelease
+
+    def fail_first(handle):
+        if handle == 0:
+            raise RuntimeError("release failed")
+        release(handle)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemRelease", fail_first)
+        del a
+        assert released == [1]
+    del b
+    assert sorted(released) == [0, 0, 1, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("first, second", [(2, 4), (4, 2), (2, 2)])
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_workspace_reservation_tracks_group_size(
+    workspace, first, second, newest_first
+):
+    """Switch groups with live workspaces and room left in the current VA."""
+    allocate, reserved, freed, _ = workspace
+    a = allocate(first)
+    b = allocate(second)
+    assert len(reserved) == (1 if first == second else 2)
+    if newest_first:
+        del b
+        assert a.as_torch_strided_tensor(torch.int64) == first
+        del a
+    else:
+        del a
+        assert b.as_torch_strided_tensor(torch.int64) == second
+        del b
+    assert sorted(freed) == sorted(reserved.items())
+    c = allocate(second)
+    assert c.ptr == max(reserved)
+    del c
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("op", ["cuMemMap", "cuMemSetAccess"])
+def test_failed_group_switch_preserves_live_workspace(monkeypatch, workspace, op):
+    allocate, reserved, freed, released = workspace
+    a = allocate(2)
+    stride = a.rank_stride
+    original = getattr(mnnvl.cuda, op)
+
+    def fail_second(ptr, *args):
+        if ptr == max(reserved) + stride:
+            raise RuntimeError("second segment")
+        return original(ptr, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, op, fail_second)
+        with pytest.raises(RuntimeError, match="second segment"):
+            allocate(4)
+    assert freed == [(max(reserved), 4 * a.rank_stride)]
+    assert released == [0, 1, 2, 3]
+    assert a.as_torch_strided_tensor(torch.int64) == 2
+    c = allocate(2)
+    assert c.ptr == a.ptr + 4096
+    del c, a
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reuse", [False, True])
+def test_peer_reservation_failure_stops_before_handles(monkeypatch, workspace, reuse):
+    allocate, reserved, freed, _ = workspace
+    a = allocate(2) if reuse else None
+    monkeypatch.setattr(
+        mnnvl,
+        "allocate_mnnvl_handles",
+        lambda *args: pytest.fail("unexpected handle exchange"),
+    )
+    with pytest.raises(RuntimeError, match="rank 1: no VA"):
+        allocate(2, lambda x: [x, (4096, "no VA")])
+    assert freed == ([] if reuse else list(reserved.items()))
+    del a
+
+
+@pytest.mark.cpu_only
+def test_local_reservation_failure_is_reported_to_peers(monkeypatch, workspace):
+    allocate, reserved, _, _ = workspace
+
+    def fail(*args):
+        raise RuntimeError("no VA")
+
+    monkeypatch.setattr(mnnvl.cuda, "cuMemAddressReserve", fail)
+    with pytest.raises(RuntimeError, match="rank 0: .*no VA"):
+        allocate(2, lambda x: [x, (4096, None)])
+    assert not reserved
+    assert len(mnnvl.MnnvlMemory.comm.gathered) == 1
+
+
+@pytest.mark.cpu_only
+def test_peer_mapping_failure_unwinds_local_maps(workspace):
+    allocate, _, _, released = workspace
+
+    def peers(value):
+        return [value, value if isinstance(value, tuple) else "map failed"]
+
+    with pytest.raises(RuntimeError, match="rank 1: map failed"):
+        allocate(2, peers)
+    assert released == [0, 1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("op", ["cuMemUnmap", "cuMemRelease", "cuMemAddressFree"])
+def test_rollback_keeps_mapping_error(monkeypatch, workspace, caplog, op):
+    allocate, reserved, freed, released = workspace
+    original = getattr(mnnvl.cuda, op)
+    attempted = []
+
+    def fail_first(*args):
+        attempted.append(args)
+        if len(attempted) == 1:
+            raise RuntimeError(f"{op} failed")
+        return original(*args)
+
+    def peers(value):
+        return [value, value if isinstance(value, tuple) else "map failed"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, op, fail_first)
+        if op == "cuMemUnmap":
+            patch.setattr(
+                mnnvl.cuda,
+                "cuMemAddressFree",
+                lambda *args: pytest.fail("freed VA with live mappings"),
+            )
+        with pytest.raises(RuntimeError, match="rank 1: map failed"):
+            allocate(2, peers)
+    assert f"{op} failed" in caplog.text
+    # A failed unmap keeps the corresponding handle until we can unmap it.
+    assert released == ([0, 1] if op == "cuMemAddressFree" else [1])
+    assert len(attempted) == (1 if op == "cuMemAddressFree" else 2)
+    first = list(reserved.items())
+    assert freed == (first if op == "cuMemRelease" else [])
+    # A later open reclaims the original extent, even for a different group.
+    b = allocate(4)
+    assert freed == first
+    assert sorted(released) == [0, 1]
+    del b
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("peer", [(4096, "no VA"), (8192, None)])
+def test_rejected_reservation_retries_free(monkeypatch, workspace, peer):
+    allocate, reserved, freed, _ = workspace
+
+    def fail_free(*args):
+        raise RuntimeError("free failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemAddressFree", fail_free)
+        error = RuntimeError if peer[1] else ValueError
+        with pytest.raises(error, match="rank 1: no VA|sizes must match"):
+            allocate(2, lambda x: [x, peer])
+        first = list(reserved.items())
+        b = allocate(4)
+        assert not freed
+    c = allocate(4)
+    assert freed == first
+    del c, b
+
+
+@pytest.mark.cpu_only
+def test_incomplete_rollback_retires_arena(monkeypatch, workspace):
+    allocate, reserved, freed, _ = workspace
+    a = allocate(2)
+    first = list(reserved.items())
+    bad = [a.ptr + 4096, a.ptr + a.rank_stride + 4096]
+    attempted = []
+    unmap = mnnvl.cuda.cuMemUnmap
+
+    def fail_unmap(ptr, size):
+        if ptr in bad:
+            attempted.append(ptr)
+            if ptr == bad[0] or len(attempted) <= 2:
+                raise RuntimeError("failed unmap")
+        unmap(ptr, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemUnmap", fail_unmap)
+        with pytest.raises(RuntimeError, match="rank 1: map failed"):
+            allocate(2, lambda x: [x, x if isinstance(x, tuple) else "map failed"])
+        assert a.as_torch_strided_tensor(torch.int64) == 2
+        b = allocate(2)
+        assert len(reserved) == 2
+        assert attempted == bad  # Still live: do not retry or reuse it.
+        del a
+        assert attempted == bad * 2  # Last close tries both pending segments.
+        c = allocate(2)
+        assert attempted == bad * 2 + [bad[0]]
+        assert not freed
+    d = allocate(2)
+    assert freed == first
+    del d, c, b
