@@ -3989,6 +3989,17 @@ class BatchDecodeWithPagedKVCacheWrapper:
         _check_cached_qkv_data_type(
             q, k_cache, self._cached_q_data_type, self._cached_kv_data_type
         )
+        if q.stride(-1) != 1:
+            raise ValueError(
+                "q must be contiguous along the last dimension (head_dim), "
+                f"got stride(-1)={q.stride(-1)}."
+            )
+        if k_cache.stride(-1) != 1 or v_cache.stride(-1) != 1:
+            raise ValueError(
+                "k_cache and v_cache must be contiguous along the last dimension "
+                f"(head_dim), got k_cache.stride(-1)={k_cache.stride(-1)}, "
+                f"v_cache.stride(-1)={v_cache.stride(-1)}."
+            )
         actual_batch_size = self._paged_kv_last_page_len_buf.size(0)
         # Soft-deprecation: q_len_per_req moved to plan(). Accept it at run()
         # with a warning and use to validate q.size(0)
