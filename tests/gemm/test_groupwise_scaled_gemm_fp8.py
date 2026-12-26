@@ -987,6 +987,34 @@ def test_fp8_groupwise_group_gemm(
     torch.testing.assert_close(out, ref_c, atol=1e-2, rtol=1e-2)
 
 
+def test_fp8_groupwise_group_gemm_partial_final_block():
+    """The last group may end inside a scale block, but may not start there."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("Requires the SM100 family grouped block-scale kernel.")
+
+    a = torch.ones(192, 128, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.ones(2, 128, 128, device="cuda").to(torch.float8_e4m3fn)
+    a_scale = torch.tensor([[1.0], [2.0]], device="cuda")
+    b_scale = torch.ones(2, 1, 1, device="cuda")
+
+    def run(boundary):
+        return group_gemm_fp8_nt_groupwise(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            torch.tensor([0, boundary, 192], dtype=torch.int32, device="cuda"),
+            scale_granularity_mnk=(128, 128, 128),
+            scale_major_mode="K",
+        )
+
+    expected = torch.full((192, 128), 128.0, dtype=torch.bfloat16, device="cuda")
+    expected[128:] = 256.0
+    torch.testing.assert_close(run(128), expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="multiples of scale_granularity_mnk"):
+        run(64)
+
+
 @pytest.mark.parametrize(
     "m,n,k,group_size",
     [
