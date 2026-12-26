@@ -723,9 +723,13 @@ def test_mla_plan_async_double_buffer_overlap_and_dealloc():
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
-def test_mla_legacy_plan_double_buffer_rotation():
-    """Verify legacy cached_module.plan() rotates slots 0 <-> 1 and records events."""
-    dev = torch.device("cuda:0")
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_mla_legacy_plan_double_buffer_rotation(monkeypatch, device):
+    """Only legacy CUDA plans need to rotate the host workspace."""
+    dev = torch.device(device)
+    if dev.type == "cpu":
+        # Model one two-SM cluster for the 128-head workload.
+        monkeypatch.setattr(mla_fa_common, "get_device_sm_count", lambda device: 2)
     ws = torch.empty(16 * 1024 * 1024, dtype=torch.uint8, device=dev)
     mech = _BatchMLAGeneratedFaMechanics(
         backend="fa2",
@@ -768,6 +772,12 @@ def test_mla_legacy_plan_double_buffer_rotation():
 
     assert len(seen_pin_bufs) == 3
     assert seen_pin_bufs[0] is mech._pin_memory_int_workspace_buffers[0]
+    if dev.type == "cpu":
+        assert not seen_pin_bufs[0].is_pinned()
+        assert all(buf is seen_pin_bufs[0] for buf in seen_pin_bufs)
+        assert mech._pin_memory_int_workspace_buffers[1] is None
+        assert not mech._pin_memory_copy_events
+        return
     assert seen_pin_bufs[1] is mech._pin_memory_int_workspace_buffers[1]
     assert seen_pin_bufs[1] is not seen_pin_bufs[0]
     assert seen_pin_bufs[1].is_pinned()

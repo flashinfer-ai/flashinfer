@@ -412,7 +412,7 @@ class _BatchMLAGeneratedFaMechanics:
             pin_memory_int_workspace_buffer = torch.empty(
                 int_workspace_buffer.shape,
                 dtype=int_workspace_buffer.dtype,
-                pin_memory=True,
+                pin_memory=self.device.type == "cuda",
                 device="cpu",
             )
         self._pin_memory_int_workspace_buffers: list[Optional[torch.Tensor]] = [
@@ -661,11 +661,12 @@ class _BatchMLAGeneratedFaMechanics:
                 cached_module.plan_with_staged_workspace_bytes(*plan_args)
             )
         else:
-            # Compatibility for externally cached legacy modules that launch
-            # cudaMemcpyAsync directly from pin_buf; double-buffer with events.
+            # Legacy CUDA modules copy asynchronously from pin_buf. CPU plans
+            # have no pending copy and can keep reusing slot 0.
             buf_idx = self._pin_buffer_idx % 2
-            ev = self._pin_memory_copy_events[buf_idx]
-            if not ev.query():
+            events = self._pin_memory_copy_events
+            ev = events[buf_idx] if events else None
+            if ev is not None and not ev.query():
                 ev.synchronize()
             pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
             if pin_buf is None:
@@ -693,8 +694,9 @@ class _BatchMLAGeneratedFaMechanics:
             try:
                 plan_info = cached_module.plan(*plan_args)
             finally:
-                ev.record(torch.cuda.current_stream(self.device))
-                self._pin_buffer_idx += 1
+                if ev is not None:
+                    ev.record(torch.cuda.current_stream(self.device))
+                    self._pin_buffer_idx += 1
             staged_int_workspace_bytes = 0
 
         # ---------------------------------------------------------------------------
