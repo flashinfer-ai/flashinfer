@@ -182,5 +182,8 @@ def gen_act_and_mul_module(act_func_name: str) -> JitSpec:
 
 def gen_situ_and_mul_module() -> JitSpec:
     return gen_jit_spec(
-        "situ_and_mul", [jit_env.FLASHINFER_CSRC_DIR / "situ_and_mul.cu"]
+        "situ_and_mul",
+        [jit_env.FLASHINFER_CSRC_DIR / "situ_and_mul.cu"],
+        # BF16 subnormal products must survive FP32 arithmetic and conversion.
+        use_fast_math=False,
     )
