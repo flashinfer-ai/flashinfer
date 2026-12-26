@@ -578,7 +578,6 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
 
             assert states_match, f"Intermediate state at step {t} mismatch"
 
-
     def test_default_intermediate_state_indices_use_batch_rows(self):
         """Omitting intermediate_state_indices must use the batch row, not the state slot.
 
@@ -597,38 +596,41 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
         inputs["slot_idx"] = torch.arange(
             slot_base, slot_base + batch, dtype=torch.int64, device="cuda"
         )
-        # Back the documented buffer with the rows the old fallback addressed, so an
-        # out-of-bounds write lands in known memory and fails the assertion instead of
-        # corrupting unrelated allocations.
-        room = torch.zeros(
-            slot_base + batch,
-            cache_steps,
-            nheads,
-            dim,
-            dstate,
-            dtype=torch.bfloat16,
-            device="cuda",
-        )
-        inputs["intermediate_states_buffer"] = room[:batch]
-        # The Triton reference needs explicit rows. The kernel under test gets None.
-        inputs["intermediate_slot_idx"] = torch.arange(
-            batch, dtype=torch.int64, device="cuda"
-        )
-        y_ref, _state_ref, intermediate_states_ref = self.make_reference_output(inputs)
-        inputs["intermediate_slot_idx"] = None
+        # Back both states and any int16 decode scales with the extra rows the
+        # old fallback addressed. The subclasses choose their own state dtype.
+        guards = {}
+        for key in ("intermediate_states_buffer", "intermediate_state_scales"):
+            if key in inputs:
+                buf = inputs[key]
+                room = buf.new_zeros((slot_base + batch, *buf.shape[1:]))
+                inputs[key] = room[:batch]
+                guards[key] = room[batch:]
 
+        # The input helper supplies explicit batch rows for the Triton reference.
+        ref_inputs = inputs.copy()
+        inputs["intermediate_slot_idx"] = None
+        scaled = "intermediate_state_scales" in inputs
+        if scaled and self._algo in ("vertical", "horizontal"):
+            with pytest.raises(RuntimeError, match="does not support scaled"):
+                self.run_kernel_with_intermediate_states(inputs)
+            return
+
+        y_ref, _state_ref, states_ref, *scales_ref = self.make_reference_output(
+            ref_inputs
+        )
         y_test = self.run_kernel_with_intermediate_states(inputs)
 
         self.assert_outputs_match(y_ref, y_test, msg_prefix="[default_islots] ")
+        states_test = inputs["intermediate_states_buffer"]
+        if scaled:
+            scales_test = inputs["intermediate_state_scales"]
+            states_ref = states_ref.float() * scales_ref[0].unsqueeze(-1)
+            states_test = states_test.float() * scales_test.unsqueeze(-1)
         assert torch.allclose(
-            inputs["intermediate_states_buffer"],
-            intermediate_states_ref,
-            atol=self.ATOL,
-            rtol=self.RTOL,
+            states_test, states_ref, atol=self.ATOL, rtol=self.RTOL
         ), "default intermediate_state_indices did not fill the buffer in batch order"
-        assert not room[batch:].any(), (
-            "kernel wrote past the documented (batch, cache_steps, ...) buffer shape"
-        )
+        for key, guard in guards.items():
+            assert not guard.any(), f"kernel wrote past the documented shape of {key}"
 
 
 class TestSelectiveStateUpdateMTPNonContiguous(TestSelectiveStateUpdateMTP):
