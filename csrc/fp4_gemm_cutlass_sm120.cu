@@ -51,6 +51,33 @@ CutlassGemmConfig getFp4GemmConfig(int64_t tactic) {
   return configs[tactic];
 }
 
+// The narrow tile is instantiated only on non-Windows builds. Keep the generic
+// fallback for batched inputs, FP16, and layouts outside the dense NVFP4 path.
+bool useSmallMDefault(TensorView a, TensorView b, TensorView aScale, TensorView bScale,
+                      TensorView out, int64_t m, int64_t n, int64_t k) {
+#if defined(_WIN32)
+  return false;
+#else
+  if (m < 1 || m > 8 || n < 4096 || n > 65536 || k < 4096 || k > 32768 || n % 128 || k % 256 ||
+      a.ndim() != 2 || b.ndim() != 2 || out.ndim() != 2 || out.dtype() != dl_bfloat16 ||
+      aScale.numel() != 128 * (k / 16) || bScale.numel() != n * (k / 16)) {
+    return false;
+  }
+  for (const auto& t : {a, b, aScale, bScale, out}) {
+    if (!t.IsContiguous() || reinterpret_cast<uintptr_t>(t.data_ptr()) % 16) {
+      return false;
+    }
+  }
+  // This entry point is also used by SM121. Query the input device, not the
+  // process's first device, so a mixed-device process keeps the original path.
+  int major = 0, minor = 0;
+  const int device = a.device().device_id;
+  return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+         major == 12 && minor == 0;
+#endif
+}
+
 template <typename T>
 void runGemm(TensorView out, TensorView mat1, TensorView mat2, TensorView mat1Scale,
              TensorView mat2Scale, TensorView globalScale, int64_t m, int64_t n, int64_t k,
@@ -139,12 +166,18 @@ void fp4_bmm_impl(TensorView mat1, TensorView mat2, TensorView mat1Scale, Tensor
 
   TVM_FFI_ICHECK_EQ(globalScale.numel(), 1) << "globalScale must be a scalar tensor";
 
-  // Configure the kernel
-  CutlassGemmConfig config =
-      (tactic >= 0) ? getFp4GemmConfig(tactic)
-                    : CutlassGemmConfig(CutlassTileConfigSM120::CtaShape128x128x128B,
-                                        MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
-                                        ClusterShape::ClusterShape_1x1x1, /*swap_ab*/ false);
+  // A tuned choice always wins. Swapping A/B puts the short activation
+  // dimension on the 32-wide tile axis without splitting the K reduction.
+  const bool small_m =
+      tactic == -1 && useSmallMDefault(mat1, mat2, mat1Scale, mat2Scale, out, m, n, k);
+  const auto tile = small_m ? CutlassTileConfigSM120::CtaShape128x32x128B
+                            : CutlassTileConfigSM120::CtaShape128x128x128B;
+  const CutlassGemmConfig config =
+      (tactic >= 0)
+          ? getFp4GemmConfig(tactic)
+          : CutlassGemmConfig(tile, MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
+                              ClusterShape::ClusterShape_1x1x1, /*swap_ab=*/small_m,
+                              /*use_stream_k=*/false);
 
   // Validate output dimensions
   std::vector<int64_t> out_shape =
