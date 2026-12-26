@@ -190,3 +190,18 @@ class TorchDistBackend:
         # once at setup, so the cost is irrelevant.
         self.barrier()
         return TorchDistBackend(group=cur_group)  # pyright: ignore
+
+
+def _release_owned_split(parent: Any, child: Any) -> None:
+    """Only the built-in Split implementations guarantee a fresh subgroup.
+
+    Inheriting Split preserves ownership. Overriding it on a class or
+    instance can instead return a cached child, even of a built-in type.
+    """
+    if child is parent:
+        return
+    split = getattr(parent.Split, "__func__", None)
+    if split is MPIBackend.Split:
+        child._mpicomm.Free()
+    elif split is TorchDistBackend.Split and child._group is not None:
+        child._dist.destroy_process_group(child._group)

@@ -54,6 +54,7 @@ from ..api_logging import flashinfer_api
 from ..jit.comm import gen_dcp_alltoall_module
 from ..trace.templates.comm import decode_cp_a2a_alltoall_trace
 from ..utils import device_support_pdl, register_custom_op
+from .comm_backend import MpiComm, _release_owned_split
 from .mapping import Mapping
 from .mnnvl import MnnvlConfig, MnnvlMemory
 
@@ -181,15 +182,13 @@ def decode_cp_a2a_allocate_mnnvl_workspace(
     Parameters
     ----------
     mapping : Mapping
-        Mapping object for MNNVL allocation.  Carries ``cp_size`` and
-        ``cp_rank``.  The communicator is split using ``mapping.pp_rank``,
-        ``mapping.cp_rank``, and ``mapping.tp_rank``.
+        The workspace spans ``mapping.cp_group`` in CP rank order. By default
+        these ranks are relative to the active MPI communicator; only members
+        of the CP group need to participate.
     mnnvl_config : MnnvlConfig, optional
-        Configuration for the MNNVL communication backend.  Required when
-        using MNNVL with ``torch.distributed`` (pass
-        ``MnnvlConfig(comm_backend=TorchDistBackend(group))``); the backend is
-        split into context-parallel groups (same ``pp_rank`` / ``tp_rank``,
-        ordered by ``cp_rank``) so the workspace holds one segment per CP rank.
+        An explicit backend is split collectively by PP and TP rank. All
+        ranks required by its ``Split`` must participate. For torch.distributed
+        pass ``MnnvlConfig(comm_backend=TorchDistBackend(group))``.
 
     Returns
     -------
@@ -199,18 +198,38 @@ def decode_cp_a2a_allocate_mnnvl_workspace(
     ws_bytes = decode_cp_a2a_workspace_size(mapping.cp_size)
 
     MnnvlMemory.initialize()
-    if mnnvl_config:
-        # The DCP workspace spans the context-parallel group: one segment per
-        # CP rank, ordered by ``cp_rank``. ``MnnvlMemory.set_comm_from_config``
-        # builds tensor-parallel groups instead (ranks sharing a ``cp_rank``),
-        # which would leave every CP rank alone with a single-segment workspace.
-        MnnvlMemory.config = mnnvl_config
-        MnnvlMemory.comm = mnnvl_config.comm_backend.Split(
+    backend = mnnvl_config.comm_backend if mnnvl_config is not None else None
+    if backend is None:
+        # Unlike Split, Create_group is collective only over the CP peers.
+        parent = MpiComm()
+        group = parent.Get_group()
+        try:
+            peers = group.Incl(mapping.cp_group)
+        finally:
+            group.Free()
+        try:
+            cp_comm = parent.Create_group(peers)
+        finally:
+            peers.Free()
+    else:
+        cp_comm = backend.Split(
             mapping.pp_rank * mapping.tp_size + mapping.tp_rank, mapping.cp_rank
         )
 
-    mnnvl_mem = MnnvlMemory(mapping, ws_bytes)
-    workspace = mnnvl_mem.as_torch_strided_tensor(torch.int64)
+    # Both allocation and view construction consult shared MNNVL state.
+    prev_comm, prev_config = MnnvlMemory.comm, MnnvlMemory.config
+    try:
+        MnnvlMemory.comm, MnnvlMemory.config = cp_comm, mnnvl_config
+        mnnvl_mem = MnnvlMemory(mapping, ws_bytes)
+        workspace = mnnvl_mem.as_torch_strided_tensor(torch.int64)
+    finally:
+        MnnvlMemory.comm, MnnvlMemory.config = prev_comm, prev_config
+        # The DCP kernel and buffer teardown use the mapping, not collectives.
+        # Release here on all ranks rather than in a tensor finalizer.
+        if backend is None:
+            cp_comm.Free()
+        else:
+            _release_owned_split(backend, cp_comm)
     _workspace_keepalive[workspace.data_ptr()] = mnnvl_mem
     logger.info(
         "Rank %d: DCP MNNVL workspace allocated — shape=%s, stride=%s",
