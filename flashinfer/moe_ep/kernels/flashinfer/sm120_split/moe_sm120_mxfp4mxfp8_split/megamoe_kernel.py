@@ -536,8 +536,13 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             else "fused"
         )
         self.scheduler_generation_mode = self.scheduler_phase_mode
+        # Under PDL (Programmatic Dependent Launch), k2_drain starts on freed
+        # K1 SMs while straggler K1 CTAs are still finishing earlier FC1
+        # K-bundles; K1 enqueues a ready-queue entry as soon as the final
+        # K-bundle finishes, so k2_drain must keep per-bundle fc1_done_counter
+        # waits enabled even though its producer_sm_count is 0.
         self.fc2_ready_wait_enabled = not (
-            split_role == "k2" and producer_sm_count == 0
+            split_role == "k2" and producer_sm_count == 0 and not k2_tail_reclaim
         )
         # K2 consumes expert extents published by K1, so its static scheduler
         # must still defer the first decode even though K2 has no dispatch

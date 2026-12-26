@@ -503,10 +503,22 @@ class NativeGreenContextGraph:
             "cudaStreamBeginCapture",
         )
         overlap_sender_active = bool(
-            overlap_sender and xnuma is not None and not skip_green_binding
+            overlap_sender
+            and xnuma is not None
+            and not skip_green_binding
+        )
+        pdl_sender_k1 = bool(
+            not overlap_sender_active
+            and skip_green_binding
+            and launch_k2 is None
+            and xnuma is not None
+            and getattr(xnuma, "compiled_sender", None) is not None
+            and xnuma.layout.chunks > 0
+            and has_pdl_graph_api()
+            and pdl_toggle("MEGAMOE_PDL_SENDER_K1", default=True)
         )
         try:
-            if overlap_sender_active:
+            if overlap_sender_active or pdl_sender_k1:
                 xnuma.launch_bump(root_stream)
             if launch_reset is not None:
                 # Reset belongs to the same replay DAG as queue publication
@@ -515,6 +527,8 @@ class NativeGreenContextGraph:
                 # while an earlier Green-Context consumer is still retiring.
                 with torch.cuda.stream(root_stream):
                     launch_reset()
+            if pdl_sender_k1:
+                xnuma.launch_sender(root_stream, t0_pf=xnuma_t0_pf)
             capture_ready.record(root_stream)
             k1_stream.wait_event(capture_ready)
             k2_stream.wait_event(capture_ready)
@@ -743,7 +757,7 @@ class NativeGreenContextGraph:
                 and not early_forwarder
                 and pdl_toggle("MEGAMOE_PDL_K1_FWD", default=_pdl_k1_fwd_default)
             )
-            any_pdl = pdl_k1_drain or pdl_k1_fwd
+            any_pdl = pdl_k1_drain or pdl_k1_fwd or pdl_sender_k1
 
             nodes = ()
             num_nodes = 0
@@ -857,6 +871,28 @@ class NativeGreenContextGraph:
                         "k1->fwd",
                         upgraded_pairs,
                     )
+                if pdl_sender_k1:
+                    sender_funcs = set(cls._library_kernels((xnuma.compiled_sender,)).keys())
+                    pdl_counts["sender->k1"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        sender_funcs,
+                        k1_funcs,
+                        "sender->k1",
+                        upgraded_pairs,
+                    )
+                    if getattr(xnuma, "_forwarder", None) is not None:
+                        fwd_funcs = set(cls._library_kernels((xnuma._forwarder,)).keys())
+                        pdl_counts["sender->fwd"] = upgrade_graph_edges_to_pdl(
+                            graph,
+                            nodes,
+                            orig_node_funcs,
+                            sender_funcs,
+                            fwd_funcs,
+                            "sender->fwd",
+                            upgraded_pairs,
+                        )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
             (graph_exec,) = _check_cuda(
@@ -888,7 +924,7 @@ class NativeGreenContextGraph:
             _xnuma=xnuma,
             _xnuma_t0_pf=xnuma_t0_pf,
             _xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
-            _overlap_sender=overlap_sender_active,
+            _overlap_sender=(overlap_sender_active or pdl_sender_k1),
         )
 
     def launch(self, caller_stream: torch.cuda.Stream) -> None:

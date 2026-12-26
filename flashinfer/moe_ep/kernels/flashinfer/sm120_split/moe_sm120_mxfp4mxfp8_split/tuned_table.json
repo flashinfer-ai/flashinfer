@@ -151,9 +151,11 @@
        0,
        0,
        30
-      ]
+      ],
+      "fused_single_kernel": "on",
+      "fused_tile_n": 32
      },
-     "note": "DSv4.1-Flash EP16 2026-12-06 opt (w12_n16 k2s4 + tile_fwd + fuse_scatter_k3 + active_fill t0_pf): 532.5/686.1 us vs 544.8/708.6 base (beats DG PL 704.5)."
+     "note": "DSv4.1-Flash EP16 decode (2026-12-25): B3 fused single-kernel 64x32x128 s5 (493.6/581.6 us vs 600.1/714.8 base; ties DG bal 489.5, beats DG pl 709.6 by -18.0%)."
     },
     {
      "tokens": 64,
@@ -178,62 +180,218 @@
        0,
        0,
        30
-      ]
+      ],
+      "fused_single_kernel": "on",
+      "fused_tile_n": 32
      },
-     "note": "DSv4.1-Flash EP16 2026-12-06 opt (k1n32c1 + k2n16s3 + opt=112 + tile_fwd + fuse_scatter_k3): 575.5/870.4 us vs 667.7/1084.4 base (ties DG 573.4/868.9)."
+     "note": "DSv4.1-Flash EP16 decode (2026-12-25): B3 fused single-kernel 64x32x128 s5 (510.0/772.1 us vs 649.2/1011.7 base; beats DG 516.1/841.7 by -1.2%/-8.3%)."
     },
     {
      "tokens": 128,
      "knobs": {
       "backend": "p2p_split",
+      "k1_m": 128,
       "k1_n": 64,
+      "k2_m": 128,
       "k2_n": 64,
       "k1_stages": 3,
       "k2_stages": 3,
       "k1_ctas_per_sm": 1,
       "k2_launch_factor": 1,
-      "k2_warps": 8,
       "k2_ready_queue_bundle": 1,
       "k2_tail_reclaim": "on",
-      "fc1_utility_postprocess": "on",
+      "rank_local_combine": "on",
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ],
       "weight_eviction_policy": "evict_first",
       "activation_eviction_policy": "evict_last",
-      "weight_prefetch_ahead": 4,
-      "k1_t0_prefetch": 64,
-      "sms": [
-       80,
-       0,
-       0,
-       30
-      ]
+      "weight_prefetch_ahead": 4
      },
-     "note": "DSv4.1-Flash EP16 2026-12-06 opt (k1n64 + k2n64s3 + fcu=on + opt=112 + owner_combine): 708.6/1205.3 us vs 744.5/1284.1 base (beats DG 763.9/1398.3 by -7.2%/-13.8%)."
+     "note": "DSv4.1-Flash EP16 decode (2026-12-25): M=128 128x64x128 s3, RLC + early_forwarder + pack_fwd_sm + fsplit=1 + overlap_sender=off, 72/38 SMs (623.6/884.7 us vs 734.2/1317.9 base; ties DG bal 622.6, beats DG pl 1089.5 by -18.8%)."
     },
     {
      "tokens": 256,
      "knobs": {
       "backend": "p2p_split",
+      "k1_m": 128,
       "k1_n": 128,
-      "k2_n": 64,
-      "k1_stages": 3,
-      "k2_stages": 3,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
       "k1_ctas_per_sm": 1,
       "k2_launch_factor": 1,
-      "k2_warps": 8,
-      "k2_ready_queue_bundle": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
-      "fc1_utility_postprocess": "off",
+      "rank_local_combine": "on",
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ],
       "weight_eviction_policy": "evict_first",
       "activation_eviction_policy": "evict_last",
-      "weight_prefetch_ahead": 4,
+      "weight_prefetch_ahead": 4
+     },
+     "note": "DSv4.1-Flash EP16 decode (2026-12-25): M=128 128x128x128 s2, RLC + early_forwarder + pack_fwd_sm + fsplit=1 + overlap_sender=off, 72/38 SMs (871.9/1609.7 us vs 1075.2/2079.7 base, -18.9%/-22.6%)."
+    },
+    {
+     "tokens": 512,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
-       88,
+       72,
        0,
        0,
-       22
+       38
+      ],
+      "weight_eviction_policy": "evict_first",
+      "activation_eviction_policy": "evict_last",
+      "weight_prefetch_ahead": 4
+     },
+     "note": "DSv4.1-Flash EP16 prefill (2026-12-25): M=128 128x128x128 s2, chunks=4, dq=0, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm, 72/38 SMs"
+    },
+    {
+     "tokens": 1024,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
+      "sms": [
+       72,
+       0,
+       0,
+       38
       ]
      },
-     "note": "DSv4.1-Flash EP16 2026-12-06 opt (k1n128 + k2n64s3 + 88/22 + opt=61 + after_k1 + tile_fwd + fuse_scatter_k3): 1039.4/2099.2 us vs 1310.2/2580.5 base (beats DG 1073.2/2166.8 by -3.2%/-3.1%)."
+     "note": "DSv4.1-Flash EP16 prefill (2026-12-24): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm, 72/38 SMs"
+    },
+    {
+     "tokens": 2048,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
+     },
+     "note": "DSv4.1-Flash EP16 prefill (2026-12-24): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm, 72/38 SMs"
+    },
+    {
+     "tokens": 4096,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
+     },
+     "note": "DSv4.1-Flash EP16 prefill (2026-12-24): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm, 72/38 SMs"
+    },
+    {
+     "tokens": 8192,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
+     },
+     "note": "DSv4.1-Flash EP16 prefill (2026-12-24): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm, 72/38 SMs"
+    },
+    {
+     "tokens": 24576,
+     "knobs": {
+      "backend": "p2p_split",
+      "k1_m": 128,
+      "k1_n": 128,
+      "k2_m": 128,
+      "k2_n": 128,
+      "k1_stages": 2,
+      "k2_stages": 2,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
+      "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
+      "sms": [
+       72,
+       0,
+       0,
+       38
+      ]
+     },
+     "note": "DSv4.1-Flash EP16 prefill (2026-12-24): M=128 128x128x128 s2, dispatch_warps=1, self + compact_rec + RLC + early_forwarder + pack_fwd_sm, 72/38 SMs"
     }
    ]
   },

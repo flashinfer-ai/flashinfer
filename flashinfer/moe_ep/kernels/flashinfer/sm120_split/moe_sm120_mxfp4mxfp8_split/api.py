@@ -74,7 +74,9 @@ from .jit_config import Sm120JitConfig
 # and pure-ratio L2 prefetch scaling.
 # ABI59: EP8/EP4 large-T prefill optimizations + VRAM P0/P1 & opt-in direct RDMA return.
 # ABI60: weight_cache_policy on weight-scale TMA loads.
-KERNEL_CACHE_ABI = 60
+# ABI61: B3 fused_tile_n32, coalesced K2 progress fence, 128-bit K1 landed-chunk mask,
+# and xnuma streaming return / sender->B3 PDL.
+KERNEL_CACHE_ABI = 61
 
 
 @dataclass(frozen=True)
@@ -392,8 +394,8 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     if config.fused_single_kernel:
         from .megamoe_kernel import Sm120MegaMoEMxfp8SwapABKernel
 
-        fused_tile_n = 16
-        fused_stages = 5
+        fused_tile_n = int(config.fused_tile_n)
+        fused_stages = 5 if fused_tile_n <= 32 else 3
         fused_ctas_per_sm = 1
         fused_dw = 4
         fused_launch_ctas = (

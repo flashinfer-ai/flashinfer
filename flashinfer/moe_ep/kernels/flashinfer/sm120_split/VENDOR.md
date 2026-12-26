@@ -8,6 +8,30 @@ contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
 The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
+## 2026-12-26 Sync — EP16 Decode/Prefill & General xnuma Optimizations (`b86c34de` W4A8)
+
+- Synced standalone `hanyueh/sm120-mxfp4mxfp8-split` through `b86c34de` (`b1465f69` + `b86c34de`,
+  `ABI 61`) while preserving all FlashInfer multi-bucket / multi-layer adaptations:
+  - **B3 `fused_tile_n=32` & sender->B3 PDL (`megamoe_kernel.py`, `api.py`, `heuristic.py`,
+    `runtime/green_context.py`, `transport/xnuma.py`)**: allows `fused_tile_n=32` (`fused_stages=3`)
+    for small-T cross-domain decode, lifts `sender` into `NativeGreenContextGraph` with PDL
+    `sender->k1` / `sender->fwd` edges, and emits early `griddepcontrol_launch_dependents()`.
+  - **128-bit K1 landed-chunk mask & topology-driven `xnuma` heuristics (`token_comm.py`,
+    `transport/xnuma_layout.py`, `heuristic.py`, `tuned_table.py`, `tuned_table.json`)**: doubles
+    K1 chunk tracking capacity from 64 to 128 (`n_cross * chunks <= 128`), keys chunk/record-flag/
+    fsplit/overlap-sender policies on `n_cross`, and adds multi-node EP16 decode/prefill tuned
+    table entries.
+  - **Coalesced K2 progress fence (`kernel_fc2_combine.py`, `kernel_fc2_combine_n16_dual.py`,
+    `transport/xnuma.py`)**: eliminates per-row `fence.acq_rel.sys` on the K2/forwarder hot path
+    in favor of coalesced release signaling.
+  - **General streaming return (`STREAM_RET`, `transport/xnuma.py`, `transport/nccl/device.py`)**:
+    adds `read_signal64` and persistent arrival-ordered `scatter_k3_stream_kernel` (guarded on
+    dedicated single-bucket `region is layout` so shared multi-bucket FlashInfer workspaces keep
+    uniform `done[j]` epoch semantics).
+  - Updated `flashinfer/moe_ep/shims/sm120/split_cutedsl/runtime.py` (`n_cross`-aware
+    `select_xnuma_record_flags`, `fsplit`, `pack_fwd_sm` SM budget, `overlap_sender`, and
+    `xnuma_progress_addr` guard).
+
 ## 2026-12-24 Sync — Cleanup & Weight-Scale Eviction (`9b7a58b7` W4A8 / `088ebc02` W8A8)
 
 - Synced standalone `hanyueh/sm120-mxfp4mxfp8-split` through `9b7a58b7` (`ABI 60`) and

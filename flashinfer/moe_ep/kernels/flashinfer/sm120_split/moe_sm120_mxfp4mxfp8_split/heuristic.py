@@ -326,13 +326,28 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
 
     if int(n_cross) <= 0:
         return 0
-    entry = XNUMA_CHUNKS.get(int(expert_parallel_size))
-    if entry is None or int(tokens_per_rank) < entry[0]:
+    ep = int(expert_parallel_size)
+    t = int(tokens_per_rank)
+    nc = int(n_cross)
+    entry = XNUMA_CHUNKS.get(ep)
+    if entry is not None:
+        if t < entry[0]:
+            return 0
+        upper = XNUMA_CHUNKS_MAX_TOKENS.get(ep)
+        if upper is not None and t > upper:
+            return 0
+        if nc >= 8:
+            target = 8 if t >= 1024 else 4
+        else:
+            target = entry[1]
+    elif nc >= 8 and t >= 16:
+        # Topology-driven fallback for large multi-domain worlds (e.g. EP16
+        # single-node/multi-node, EP32+): scale chunks with batch size, clamped
+        # by the 128-bit landed-chunk mask and local expert count.
+        target = 8 if t >= 1024 else 4
+    else:
         return 0
-    upper = XNUMA_CHUNKS_MAX_TOKENS.get(int(expert_parallel_size))
-    if upper is not None and int(tokens_per_rank) > upper:
-        return 0
-    return min(entry[1], max_chunks(n_cross, experts_per_rank))
+    return min(target, max_chunks(nc, experts_per_rank))
 
 
 # Flagged p2p_split records (``XnumaLayout.rflags``): the record put carries
@@ -350,13 +365,37 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
 # The span dispatch variant (record flagged, commit moved to the span put;
 # EP8 T < 128 and T > 256) measured -0.1..-0.4 % geomean at EP8 T16 / T64
 # (no route past -0.7 %) and stays opt-in (MEGAMOE_XNUMA_RECORD_FLAGS=1).
-XNUMA_RECORD_FLAGS_TOKENS = {8: (128, 192), 16: (64, 128)}
+def select_xnuma_record_flags(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    chunks: int,
+    *,
+    n_cross: Optional[int] = None,
+) -> bool:
+    """Default for flagged records: chunked dispatch in small-T latency-bound regimes.
 
-
-def select_xnuma_record_flags(tokens_per_rank: int, expert_parallel_size: int, chunks: int) -> bool:
-    """Default for flagged records: chunked dispatch inside the measured windows."""
-    win = XNUMA_RECORD_FLAGS_TOKENS.get(int(expert_parallel_size))
-    return bool(chunks) and win is not None and win[0] <= int(tokens_per_rank) <= win[1]
+    Driven by cross-domain peer fan-out (``n_cross``) and batch size rather than
+    hard-coded EP sizes: wide cross-domain fan-out (``n_cross >= 8``) benefits
+    from flagged records across ``16 <= T <= 128`` (eliminating the extra commit
+    signal on the K1 dispatch barrier critical path), while medium fan-out
+    (``4 <= n_cross < 8``) engages on ``128 <= T <= 192``.
+    """
+    if not chunks:
+        return False
+    t = int(tokens_per_rank)
+    if n_cross is not None:
+        nc = int(n_cross)
+        if nc >= 8:
+            return 16 <= t <= 128
+        if nc >= 4:
+            return 128 <= t <= 192
+        return False
+    ep = int(expert_parallel_size)
+    if ep > 8:
+        return 16 <= t <= 128
+    if ep >= 8:
+        return 128 <= t <= 192
+    return False
 
 
 def select_p2p_domain(
@@ -380,7 +419,7 @@ def select_p2p_domain(
     t = int(tokens_per_rank)
     if ep == 4 and t >= 512 and (experts_per_rank is None or int(experts_per_rank) <= 128):
         return "self"
-    if ep == 8 and t >= 512:
+    if ep >= 8 and t >= 512:
         return "self"
     return "numa"
 
@@ -403,7 +442,7 @@ def select_xnuma_compact_rec(
     if env:
         return env not in ("0", "false", "off")
     ep = int(expert_parallel_size)
-    min_t = 512 if ep in (4, 8) else 8192
+    min_t = 512 if ep >= 4 else 8192
     return int(tokens_per_rank) >= min_t
 
 
@@ -603,6 +642,8 @@ class MegaMoEHeuristicOverrides:
     # Fused single-kernel decode (B3) for p2p_split small decode (None: auto
     # T <= FUSED_SINGLE_KERNEL_MAX_TOKENS; True/False: explicit override).
     fused_single_kernel: Optional[bool] = None
+    # Fused single-kernel N tile size (None: 16; 16/32/64 supported).
+    fused_tile_n: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -677,6 +718,8 @@ class MegaMoEKernelConfig:
     k1_t0_prefetch: int = 0
     # Fused single-kernel decode (B3) on p2p_split small decode (T <= 16).
     fused_single_kernel: bool = False
+    # Fused single-kernel N tile size (16/32/64; 16 default, 32 for EP16 T=32..64).
+    fused_tile_n: int = 16
 
     def __post_init__(self):
         if self.weight_prefetch_ahead not in (0, 4, 8):
@@ -687,6 +730,8 @@ class MegaMoEKernelConfig:
             raise ValueError("k1_stages must be 2..5 or None")
         if self.k2_launch_factor not in (1, 2):
             raise ValueError("k2_launch_factor must be 1 or 2")
+        if self.fused_tile_n not in (16, 32, 64):
+            raise ValueError("fused_tile_n must be 16, 32 or 64")
         if self.k2_launch_factor == 2 and self.k2_warps == 12:
             raise ValueError("k2_launch_factor=2 applies to 8-warp K2 only (12-warp K2 already runs two CTAs/SM)")
         if (self.k1_ctas_per_sm == 2 or self.k2_launch_factor == 2) and (
@@ -1601,8 +1646,10 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
     push_explicit = overrides.push_dispatch if overrides is not None else None
     t0_explicit = overrides.k1_t0_prefetch if overrides is not None else None
     fused_explicit = overrides.fused_single_kernel if overrides is not None else None
+    fused_n_explicit = overrides.fused_tile_n if overrides is not None else None
     geometry_overrides = (replace(overrides, weight_eviction_policy=None, activation_eviction_policy=None,
-                                  push_dispatch=None, k1_t0_prefetch=None, fused_single_kernel=None)
+                                  push_dispatch=None, k1_t0_prefetch=None, fused_single_kernel=None,
+                                  fused_tile_n=None)
                           if overrides is not None else None)
     config, dispatch = _select_config_and_dispatch_base(
         shape, geometry_overrides, use_tuned_defaults=use_tuned_defaults)
@@ -1619,7 +1666,8 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
                      push_dispatch=push,
                      k1_t0_prefetch=(t0_explicit if t0_explicit is not None
                                      else _select_k1_t0_prefetch(shape, config)),
-                     fused_single_kernel=fused)
+                     fused_single_kernel=fused,
+                     fused_tile_n=(int(fused_n_explicit) if fused_n_explicit is not None else 16))
     check_launch_safety(shape, config)
     if table_dispatch is not None:
         dispatch = table_dispatch
@@ -1666,6 +1714,10 @@ def check_launch_safety(shape, config) -> None:
         raise ValueError(
             f"k2_launch_factor=2 with k2_tail_reclaim off hangs at the first launch with {what}; "
             "set k2_tail_reclaim=on or k2_launch_factor=1")
+    if config.fc1_utility_postprocess and config.k1_tile[0] != 64:
+        raise ValueError(
+            f"fc1_utility_postprocess requires K1 M=64 (got k1_tile={config.k1_tile}); "
+            "set fc1_utility_postprocess=off for M=128 tiles")
 
 
 def _select_k1_t0_prefetch(shape, config) -> int:
@@ -1773,8 +1825,17 @@ def select_xnuma_early_forwarder(
     # For EP8 pxb/self (n_cross = 6..7) with M=128/N=128 prefill tiles, early
     # forwarder pairs with pack_fwd_sm (reserving ceil(n_cross * fsplit / 3) SMs)
     # to avoid K2 starvation and win on both balanced and power-law routes.
-    if n_cross is not None and int(n_cross) > (7 if is_large_tile else 4):
-        return False
+    is_prefill_rlc = bool(is_large_tile and config.rank_local_combine)
+    if n_cross is not None:
+        nc = int(n_cross)
+        if is_prefill_rlc:
+            # Co-resident packed forwarders reserve ceil(nc / 3) SMs (3 CTAs/SM);
+            # allow whenever the reservation fits within a modest share of K2 SMs.
+            fwd_sms = (nc + 2) // 3
+            if fwd_sms > max(6, int(config.k2_sms) // 3):
+                return False
+        elif nc > (7 if is_large_tile else 4):
+            return False
     if is_large_tile:
         return True
     if (

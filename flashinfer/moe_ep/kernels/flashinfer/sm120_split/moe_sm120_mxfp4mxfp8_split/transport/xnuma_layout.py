@@ -74,8 +74,8 @@ CSCR_SMALL = 128  # i32 words of per-CTA counters before the token list
 
 
 def max_chunks(n_cross: int, experts_per_rank: int) -> int:
-    """Largest chunk count the K1 landed-chunk mask allows."""
-    return max(1, min(MAX_CHUNKS, experts_per_rank, 64 // max(1, n_cross)))
+    """Largest chunk count the K1 landed-chunk mask allows (128-bit mask)."""
+    return max(1, min(MAX_CHUNKS, experts_per_rank, 128 // max(1, n_cross)))
 
 
 def select_xnuma_tile_fwd(
@@ -162,8 +162,8 @@ class XnumaLayout:
                 raise ValueError("xnuma chunked dispatch replaces pack")
             if not 1 <= self.chunks <= min(self.experts_per_rank, MAX_CHUNKS):
                 raise ValueError(f"xnuma chunks must be in 1..min(experts_per_rank, {MAX_CHUNKS})")
-            if self.n_cross * self.chunks > 64:
-                raise ValueError("xnuma chunked dispatch tracks landed chunks in a 64-bit mask (n_cross * chunks <= 64)")
+            if self.n_cross * self.chunks > 128:
+                raise ValueError("xnuma chunked dispatch tracks landed chunks in a 128-bit mask (n_cross * chunks <= 128)")
             if self.tokens_per_rank >= 1 << 24:
                 raise ValueError("xnuma chunked map packs the row index in 24 bits")
         if self.rflags:

@@ -82,6 +82,7 @@ _REAL_LAYOUTS = {
     (8, 0, 7): "ep8_2numa",
     (8, 7, 0): "ep8_1domain",
     (16, 3, 12): "ep16_2x2numa",
+    (16, 0, 15): "ep16_2x2numa",
     (16, 7, 8): "ep16_2x1domain",
 }
 # p2p_split folds the network peers into one P2P group (the runner passes
@@ -93,6 +94,7 @@ _SPLIT_LAYOUTS = {
     (8, 2): "ep8_2numa",
     (8, 1): "ep8_2numa",
     (16, 4): "ep16_2x2numa",
+    (16, 1): "ep16_2x2numa",
     (16, 8): "ep16_2x1domain",
 }
 # Topologies whose table entries carry a backend (p2p_split / hybrid).
@@ -222,7 +224,7 @@ def overrides_for(knobs: dict) -> dict:
     if knobs.get("k2_n") is not None:
         out["k2_tile"] = (int(knobs.get("k2_m", 64)), int(knobs["k2_n"]), 128)
     for key in ("k1_ctas_per_sm", "k2_launch_factor", "k1_stages", "k2_stages", "weight_prefetch_ahead",
-                "dispatch_chunk_tokens", "k1_t0_prefetch"):
+                "dispatch_chunk_tokens", "k1_t0_prefetch", "fused_tile_n"):
         if knobs.get(key) is not None:
             out[key] = int(knobs[key])
     if knobs.get("k2_warps") is not None:

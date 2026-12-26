@@ -605,7 +605,7 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
-    assert KERNEL_CACHE_ABI == 60
+    assert KERNEL_CACHE_ABI == 61
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
@@ -642,9 +642,9 @@ def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
         select_xnuma_chunks as w8_select_xnuma_chunks,
     )
 
-    for max_tokens, select_chunks in (
-        (W4_MAX_TOKENS, w4_select_xnuma_chunks),
-        (W8_MAX_TOKENS, w8_select_xnuma_chunks),
+    for max_tokens, select_chunks, ep16_prefill_chunks in (
+        (W4_MAX_TOKENS, w4_select_xnuma_chunks, 8),  # 128-bit K1 landed-chunk mask
+        (W8_MAX_TOKENS, w8_select_xnuma_chunks, 4),  # 64-bit K1 landed-chunk mask
     ):
         assert max_tokens == {}
         for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
@@ -666,7 +666,7 @@ def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
                 assert select_chunks(tokens, 8, 4, experts) == 8, tokens
         for tokens in (512, 4096, 16384, 32768):
             assert select_chunks(tokens, 4, 3, 96) == 11, tokens
-        assert select_chunks(4096, 16, 12, 24) == 4
+        assert select_chunks(4096, 16, 12, 24) == ep16_prefill_chunks
 
 
 def test_p2p_split_early_forwarder_only_with_prefill_tail_reclaim(
@@ -716,6 +716,9 @@ def test_p2p_split_record_flags_follow_vendored_defaults(monkeypatch) -> None:
     assert select_xnuma_record_flags(cfg, 128, chunks=8)
     assert not select_xnuma_record_flags(cfg, 128, chunks=0)
     assert not select_xnuma_record_flags(cfg, 256, chunks=8)
+    cfg16 = _config(DSV41, rank=0, world_size=16)
+    assert select_xnuma_record_flags(cfg16, 16, chunks=4, n_cross=12)
+    assert not select_xnuma_record_flags(cfg16, 256, chunks=4, n_cross=12)
     monkeypatch.setenv("MEGAMOE_XNUMA_RECORD_FLAGS", "0")
     assert not select_xnuma_record_flags(cfg, 128, chunks=8)
     monkeypatch.setenv("MEGAMOE_XNUMA_RECORD_FLAGS", "1")

@@ -1051,7 +1051,11 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
         # Chunked cross-NUMA dispatch (XnumaK1Config.chunks): bit j*chunks+c
         # is set once this warp saw chunk c of cross source j land.
         _xchunk = self.xnuma is not None and getattr(self.xnuma, "chunks", 0) > 0
+        _xchunk_wide = _xchunk and (
+            len(self.xnuma.cross_sources) * int(self.xnuma.chunks) > 64
+        )
         xready = Int64(0)
+        xready_hi = Int64(0)
         xepoch = Int64(0)
         if cutlass.const_expr(_xchunk):
             xepoch = cute.arch.load(
@@ -1500,7 +1504,14 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                 mv = ldg_b32_raw(rec_base + Int64(xc.map_off) + Int64(src_token * Int32(4)))
                             row_tok = mv & Int32(0xFFFFFF)
                             xbit = xj * Int32(xc.chunks) + (mv >> Int32(24))
-                            if (xready >> Int64(xbit)) & Int64(1) == Int64(0):
+                            if cutlass.const_expr(_xchunk_wide):
+                                _xr_word = xready
+                                if xbit >= Int32(64):
+                                    _xr_word = xready_hi
+                                _xr_seen = (_xr_word >> Int64(xbit & Int32(63))) & Int64(1)
+                            else:
+                                _xr_seen = (xready >> Int64(xbit)) & Int64(1)
+                            if _xr_seen == Int64(0):
                                 if cutlass.const_expr(_ps.ENABLED):
                                     ps_xw0 = _gt()
                                 if lane_idx == Int32(0):
@@ -1515,7 +1526,14 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                 cute.arch.fence_acq_rel_sys()
                                 # NIC-written chunk rows feed TMA loads; fence once per chunk arrival.
                                 cute.arch.fence_proxy("async.global")
-                                xready = xready | (Int64(1) << Int64(xbit))
+                                if cutlass.const_expr(_xchunk_wide):
+                                    _xr_bit = Int64(1) << Int64(xbit & Int32(63))
+                                    if xbit >= Int32(64):
+                                        xready_hi = xready_hi | _xr_bit
+                                    else:
+                                        xready = xready | _xr_bit
+                                else:
+                                    xready = xready | (Int64(1) << Int64(xbit))
                                 if cutlass.const_expr(_ps.ENABLED):
                                     if lane_idx == Int32(0):
                                         ps_xw1 = _gt()
