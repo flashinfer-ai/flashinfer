@@ -126,6 +126,27 @@ struct EpilogueSelector<true, TileShape, ClusterShape, ElementAccumulator, Eleme
   using Type = cutlass::epilogue::collective::detail::Sm90TmaWarpSpecializedAdapter<Epilogue>;
 };
 
+// Gives the producer-acquire kernel its own mainloop type. When both H20 kernels of a tactic share
+// one, nvcc leaves some mma() lambdas out of line, making several large tiles many times slower.
+struct ProducerAcquireTransformB : cute::identity {};
+
+template <class Mainloop>
+struct ProducerAcquireMainloop;
+
+template <class DispatchPolicy, class TileShape, class ElementA, class StrideA, class ElementB,
+          class StrideB, class TiledMma, class GmemTiledCopyA, class SmemLayoutAtomA,
+          class SmemCopyAtomA, class TransformA, class GmemTiledCopyB, class SmemLayoutAtomB,
+          class SmemCopyAtomB, class TransformB>
+struct ProducerAcquireMainloop<cutlass::gemm::collective::CollectiveMmaArrayMixedInput<
+    DispatchPolicy, TileShape, ElementA, StrideA, ElementB, StrideB, TiledMma, GmemTiledCopyA,
+    SmemLayoutAtomA, SmemCopyAtomA, TransformA, GmemTiledCopyB, SmemLayoutAtomB, SmemCopyAtomB,
+    TransformB>> {
+  using Type = cutlass::gemm::collective::CollectiveMmaArrayMixedInput<
+      DispatchPolicy, TileShape, ElementA, StrideA, ElementB, StrideB, TiledMma, GmemTiledCopyA,
+      SmemLayoutAtomA, SmemCopyAtomA, TransformA, GmemTiledCopyB, SmemLayoutAtomB, SmemCopyAtomB,
+      ProducerAcquireTransformB>;
+};
+
 template <bool UseSingleWarpgroup, class ProblemShape, class CollectiveMainloop,
           class CollectiveEpilogue, int CtasPerSm, bool RollingRefill>
 struct GemmKernelSelector;
@@ -277,10 +298,14 @@ void sm90_generic_mixed_moe_gemm_kernelLauncher_impl(
       std::conditional_t<use_single_warpgroup, cutlass::gemm::collective::StageCount<3>,
                          cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
                              sizeof(typename CollectiveEpilogue::SharedStorage))>>;
-  using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilderMixedInput<
+  using BaseMainloop = typename cutlass::gemm::collective::CollectiveBuilderMixedInput<
       ArchTag, OperatorClass, cute::tuple<ElementB, ElementScale>, LayoutB_Transpose*, AlignmentB,
       ElementA, LayoutA_Transpose*, AlignmentA, ElementAccumulator, TileShape, ClusterShape,
       StageCountType, KernelSchedule, ScaleMode>::CollectiveOp;
+  using CollectiveMainloop =
+      std::conditional_t<detail::kIsH20PrebuiltDModule && ProducerAcquiresPrebuiltD,
+                         typename mixed_input_detail::ProducerAcquireMainloop<BaseMainloop>::Type,
+                         BaseMainloop>;
 
   using ProblemShape = cutlass::gemm::GroupProblemShape<Shape<int, int, int>>;
   using GemmKernel =
