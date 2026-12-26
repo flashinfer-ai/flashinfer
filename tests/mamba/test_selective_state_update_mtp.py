@@ -579,6 +579,58 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
             assert states_match, f"Intermediate state at step {t} mismatch"
 
 
+    def test_default_intermediate_state_indices_use_batch_rows(self):
+        """Omitting intermediate_state_indices must use the batch row, not the state slot.
+
+        ``intermediate_states_buffer`` is documented as
+        ``(batch, cache_steps, nheads, dim, dstate)``, while the slots in
+        ``state_batch_indices`` point into the much larger state cache. The kernel reused
+        the slot as the cache row, so it wrote past the buffer whenever ``state_cache_size >
+        batch``.
+        """
+        batch, nheads, dim, dstate, cache_steps = 4, 8, 64, 128, 4
+        inputs = self.make_inputs(
+            batch, nheads, dim, dstate, cache_steps, torch.bfloat16, torch.float32
+        )
+        # Every state slot sits above the batch size: the reported trigger.
+        slot_base = 2 * batch
+        inputs["slot_idx"] = torch.arange(
+            slot_base, slot_base + batch, dtype=torch.int64, device="cuda"
+        )
+        # Back the documented buffer with the rows the old fallback addressed, so an
+        # out-of-bounds write lands in known memory and fails the assertion instead of
+        # corrupting unrelated allocations.
+        room = torch.zeros(
+            slot_base + batch,
+            cache_steps,
+            nheads,
+            dim,
+            dstate,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        inputs["intermediate_states_buffer"] = room[:batch]
+        # The Triton reference needs explicit rows. The kernel under test gets None.
+        inputs["intermediate_slot_idx"] = torch.arange(
+            batch, dtype=torch.int64, device="cuda"
+        )
+        y_ref, _state_ref, intermediate_states_ref = self.make_reference_output(inputs)
+        inputs["intermediate_slot_idx"] = None
+
+        y_test = self.run_kernel_with_intermediate_states(inputs)
+
+        self.assert_outputs_match(y_ref, y_test, msg_prefix="[default_islots] ")
+        assert torch.allclose(
+            inputs["intermediate_states_buffer"],
+            intermediate_states_ref,
+            atol=self.ATOL,
+            rtol=self.RTOL,
+        ), "default intermediate_state_indices did not fill the buffer in batch order"
+        assert not room[batch:].any(), (
+            "kernel wrote past the documented (batch, cache_steps, ...) buffer shape"
+        )
+
+
 class TestSelectiveStateUpdateMTPNonContiguous(TestSelectiveStateUpdateMTP):
     """Test multi-token selective_state_update with non-contiguous state cache."""
 
