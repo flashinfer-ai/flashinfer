@@ -189,6 +189,7 @@ rmsnorm_quant_h7168.json
 silu_and_mul_h16384.json
 silu_and_mul_mxfp8_experts_quantize_k8192.json
 silu_and_mul_nvfp4_quantize_k16384.json
+situ_and_mul_h16384.json
 softcap_sampling_from_logits_v262144.json
 sdsa_thresholds_from_sample_counters2.json
 sdsa_token_sparse_kv_indices_top_k2048_lists2.json
@@ -511,6 +512,7 @@ flashinfer.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
 # Input shape is [T, 2*H] where H is the output (post-gate) hidden dim.
 act_input = torch.randn(128, 2 * 8192, dtype=torch.bfloat16, device=device)
 flashinfer.silu_and_mul(act_input)
+flashinfer.situ_and_mul(act_input)
 flashinfer.gelu_tanh_and_mul(act_input)
 flashinfer.gelu_and_mul(act_input)
 

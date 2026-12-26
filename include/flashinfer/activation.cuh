@@ -126,6 +126,51 @@ __global__ __launch_bounds__(256) void act_and_mul_split_kernel(T* __restrict__ 
 #endif
 }
 
+__device__ __forceinline__ float scaled_tanh(float x, float scale) {
+  // Below this threshold tanh(ratio) rounds to ratio. Returning x directly
+  // also avoids losing precision when the quotient is subnormal.
+  const float ratio = x / scale;
+  return fabsf(ratio) < 0x1p-13f ? x : scale * math::tanh(ratio);
+}
+
+// V must divide the half-width and both pointers must be V-element aligned.
+template <typename T, int V>
+__global__ void situ_and_mul_kernel(T* out, const T* input, int64_t width, int64_t count,
+                                    float beta, float linear_beta) {
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;");
+#endif
+  const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * V;
+  if (i < count) {
+    const int64_t off = i + (i / width) * width;
+    vec_t<float, V> gate, up, result;
+    gate.cast_load(input + off);
+    up.cast_load(input + off + width);
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+      const float x = gate[j];
+      const float y = linear_beta > 0 ? scaled_tanh(up[j], linear_beta) : up[j];
+      const float gate_value = scaled_tanh(x, beta);
+      if (x < -80.f) {
+        // sigmoid(x) rounds to exp(x) here. Distribute its exponent so a
+        // large up value can rescue the product before it underflows.
+        const float q = __expf(x * 0.25f);
+        result[j] = (((y * q) * gate_value) * q) * q * q;
+      } else {
+        // Apply sigmoid to the larger factor first. Multiplying the two
+        // factors first can overflow, while scaling the smaller can underflow.
+        const float sigmoid = 1.f / (1.f + __expf(-x));
+        result[j] =
+            fabsf(gate_value) < fabsf(y) ? (y * sigmoid) * gate_value : (gate_value * sigmoid) * y;
+      }
+    }
+    result.cast_store(out + i);
+  }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
 }  // namespace activation
 }  // namespace flashinfer
 

@@ -14,10 +14,13 @@
 
 """TraceTemplates for activation functions."""
 
+import math
+from typing import Any, cast
+
 import torch
 import torch.nn.functional as F
 
-from ..template import Const, Tensor, TraceTemplate, Var
+from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 # ── SiLU and Mul ─────────────────────────────────────────────────────────────
 
@@ -80,6 +83,62 @@ silu_and_mul_trace = TraceTemplate(
     tags=["status:verified", "fused"],
     reference=_silu_and_mul_reference,
     init=_gated_act_init,
+)
+
+
+@torch.no_grad()
+def _situ_and_mul_reference(input, beta=1.0, linear_beta=-1.0):
+    # Keep tiny quotients and sigmoid tails until the final multiplication.
+    gate, up = input.double().chunk(2, dim=-1)
+    if linear_beta > 0:
+        up = linear_beta * torch.tanh(up / linear_beta)
+    return (beta * torch.tanh(gate / beta) * torch.sigmoid(gate) * up).to(input.dtype)
+
+
+class _SituTrace(TraceTemplate):
+    def _build_axis_extractors(self):
+        extractors = super()._build_axis_extractors()
+        # Replay arbitrary leading dimensions as a single row dimension.
+        extractors["num_tokens"] = lambda kw: math.prod(kw["input"].shape[:-1])
+        extractors["hidden_size"] = lambda kw: kw["input"].shape[-1]
+        extractors["hidden_div_2"] = lambda kw: kw["input"].shape[-1] // 2
+        return extractors
+
+
+def _situ_init(
+    *,
+    num_tokens: int,
+    hidden_size: int = 16384,
+    hidden_div_2: int = 0,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    torch.manual_seed(seed)
+    return {
+        "input": torch.randn(
+            num_tokens, hidden_size, dtype=torch.bfloat16, device=device
+        )
+    }
+
+
+cast(Any, _situ_init)._trace_init_const_axes = ("hidden_size",)
+
+
+situ_and_mul_trace = _SituTrace(
+    op_type="activation",
+    name_prefix="situ_and_mul",
+    description="Fused SiTU gate and multiplication with optional up-projection clipping.",
+    axes=silu_and_mul_trace.axes,
+    inputs={
+        **silu_and_mul_trace.inputs,
+        "beta": Scalar("float32", optional=True),
+        "linear_beta": Scalar("float32", optional=True),
+    },
+    outputs=silu_and_mul_trace.outputs,
+    constraints=["hidden_size == 2 * hidden_div_2"],
+    tags=["status:verified", "fused"],
+    reference=_situ_and_mul_reference,
+    init=_situ_init,
 )
 
 # ── GeLU Tanh and Mul ────────────────────────────────────────────────────────
