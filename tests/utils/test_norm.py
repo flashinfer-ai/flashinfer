@@ -1573,6 +1573,38 @@ def test_triton_rms_norm_add_residual_fp16_overflow():
     torch.testing.assert_close(x, x_ref, rtol=1e-3, atol=1e-3)
     assert torch.equal(r, r_ref)
 
+    # Separate output buffer with nontrivial input/output scales under FP16 residual overflow.
+    x_sc = torch.full((4, n), -20000.0, dtype=torch.float16, device="cuda")
+    x_sc[:, : n // 2] = 50000.0
+    x_sc_orig = x_sc.clone()
+    r_sc = torch.full((4, n), 5000.0, dtype=torch.float16, device="cuda")
+    w_sc = torch.ones((n,), dtype=torch.float16, device="cuda")
+    w_sc[1::2] = -0.5
+    x_in_scale = torch.tensor(1.5, dtype=torch.float32, device="cuda")
+    x_out_scale = torch.tensor(0.5, dtype=torch.float32, device="cuda")
+    x_out = torch.empty_like(x_sc)
+
+    sum_ref = x_sc.float() * x_in_scale + r_sc.float()
+    r_sc_ref = sum_ref.to(torch.float16)
+    rms_ref = torch.rsqrt((sum_ref * sum_ref).mean(dim=-1, keepdim=True) + eps)
+    x_out_ref = torch.clamp(
+        w_sc.float() * (sum_ref * rms_ref) * x_out_scale, -65504.0, 65504.0
+    ).to(torch.float16)
+
+    rms_norm_add_residual(
+        x_sc,
+        r_sc,
+        w_sc,
+        eps,
+        x_out=x_out,
+        x_in_scale=x_in_scale,
+        x_out_scale=x_out_scale,
+    )
+    assert torch.isfinite(x_out).all()
+    torch.testing.assert_close(x_out, x_out_ref, rtol=1e-3, atol=1e-3)
+    assert torch.equal(r_sc, r_sc_ref)
+    assert torch.equal(x_sc, x_sc_orig)
+
     # Non-power-of-two hidden size and BF16 parity against FP32 reference.
     torch.manual_seed(0)
     for dtype in (torch.float16, torch.bfloat16):
