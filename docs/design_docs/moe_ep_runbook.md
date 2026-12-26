@@ -1489,13 +1489,17 @@ or rejoin through a fresh Fleet after the survivors call
 
 ### No coordinator published a mask
 
-If a rank exhausts all eligible coordinators before anyone publishes a
-decision, it atomically aborts the epoch. This prevents a late coordinator
-from keeping a worker active after that worker has exited. Every participant
-sees a `RuntimeError` ("no coordinator published an active mask"), not a
-single-rank eviction. Stop serving on the whole EP group and rebuild the
-Fleets with a fresh rendezvous store namespace. Retrying on the same key
-will only read the same abort; no all-zero mask is applied to the transport.
+If a rank starts with no eligible coordinator after intersecting votes, it
+waits one `coordinator_takeover_s` interval for a peer with a different view
+to publish. A rank that already waited on its candidates gets no extra wait.
+
+Once its wait budget is exhausted, the rank attempts to publish an all-zero
+abort on the same decision key. If a coordinator publishes first, its mask
+stands, including any single-rank evictions. Only if the abort wins does
+every participant see a `RuntimeError` ("no coordinator published an active
+mask"). In that case, stop the whole EP group and rebuild the Fleets with a
+fresh rendezvous store namespace. Retrying on the same key will only read
+the same abort; no all-zero mask is applied to the transport.
 
 ### Running the FT tests
 

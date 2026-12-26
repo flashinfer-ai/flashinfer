@@ -124,8 +124,8 @@ def reconcile_masks_via_store(
             dead by its peers and may compute a decision of its own.
         timeout_s: budget for the gather phase. A rank whose key has not
             appeared by then is presumed dead.
-        takeover_s: budget for waiting on the coordinator's decision before
-            presuming the coordinator itself is dead.
+        takeover_s: budget per coordinator. If the initial intersection
+            is empty, allow one such interval for a peer to publish.
         clock: injectable monotonic clock (tests).
 
     Returns:
@@ -206,6 +206,13 @@ def reconcile_masks_via_store(
 
     # 4. single-source the decision through the lowest-numbered survivor
     decision = _decision_key(epoch)
+    if not any(agreed):
+        # We have no candidate to wait on below, but peers with different
+        # views may still elect one. Give them one takeover window.
+        published = _wait_for_key(store, decision, clock() + takeover_s, clock)
+        if published is not None:
+            return _adopt(published, world_size, rank, epoch)
+
     for coord in range(world_size):
         if agreed[coord] != ACTIVE:
             continue
@@ -223,7 +230,7 @@ def reconcile_masks_via_store(
 
     # A local exit alone would let a late coordinator keep us active. Race
     # its publication on the same key. No coordinator can propose all zeros
-    # (it must include itself), so this unambiguously aborts the epoch.
+    # (it must include itself). Abort only if our all-zero decision wins.
     winner = store.compare_set(decision, b"", bytes(world_size))
     return _adopt(winner, world_size, rank, epoch)
 

@@ -333,6 +333,9 @@ class TestEviction:
         paused = Mock(wraps=store)
 
         def interleave(key, expected, desired):
+            if first == 0:
+                # Rank 0 publishes inside rank 2's abort CAS, after the last poll.
+                assert desired == bytes(3)
             results.update(_run_ranks(store, 3, masks, [first], takeover_s=0))
             return store.compare_set(key, expected, desired)
 
@@ -340,9 +343,60 @@ class TestEviction:
         results.update(_run_ranks(paused, 3, masks, [other], takeover_s=0))
         assert results.keys() == {0, 2}
         if first == 0:
+            assert store.get("ft/gen0/decision") == bytes(masks[0])
             _assert_all_agree(results, [ACTIVE, MASKED, ACTIVE])
         else:
             _assert_aborted(store, 3, results)
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        ("peer_vote", "publish"),
+        [
+            ([0, 0, 1], True),  # empty intersection, rank 1 publishes
+            ([0, 0, 1], False),  # empty intersection, no publisher
+            ([0, 1, 1], False),  # rank 1 times out: no second grace period
+        ],
+    )
+    def test_one_takeover_window_with_zero_or_one_candidate(self, peer_vote, publish):
+        """Rank 1 can publish even if rank 0 sees no candidates."""
+        from unittest.mock import patch
+
+        from flashinfer.moe_ep.errors import MoEEpRankEvictedError
+
+        store = dist.HashStore()
+        masks = {0: [1, 1, 1], 1: [0, 1, 0], 2: peer_vote}
+        for rank in (1, 2):
+            store.set(f"ft/gen0/local/{rank}", bytes(masks[rank]))
+
+        now = 0.0
+
+        def advance(_):
+            nonlocal now
+            # Advance to the deadline without racing a wall-clock timeout.
+            assert now == 0.0
+            now += 1.0
+            if publish:
+                assert _run_ranks(store, 3, masks, [1])[1] == masks[1]
+
+        with patch("flashinfer.moe_ep.core.comm.fault_tolerance.time") as timer:
+            timer.sleep.side_effect = advance
+            expected = MoEEpRankEvictedError if publish else RuntimeError
+            with pytest.raises(expected):
+                reconcile_masks_via_store(
+                    store,
+                    rank=0,
+                    world_size=3,
+                    local_mask=masks[0],
+                    epoch=0,
+                    timeout_s=0,
+                    takeover_s=1.0,
+                    clock=lambda: now,
+                )
+        assert now == 1.0
+        assert store.check(["ft/gen0/decision"])
+        assert store.get("ft/gen0/decision") == (
+            bytes(masks[1]) if publish else bytes(3)
+        )
 
     @pytest.mark.cpu_only
     def test_cyclic_votes_abort_the_epoch(self):
