@@ -459,12 +459,11 @@ def _collect_metadata() -> dict[str, str]:
     except Exception:
         meta["cudnn_frontend_version"] = "unknown"
     try:
-        # Reuse the JIT cache's fingerprint of the whole DSL stack (main
-        # package + libs variants); cached, so the site-packages scan runs
-        # once per process.
+        # Tactics can travel between installations of the same wheels.
+        # The executable JIT cache keeps its stricter provenance.
         from ..jit.cute_dsl_core import _get_cute_dsl_version
 
-        meta["cutlass_dsl_version"] = _get_cute_dsl_version()
+        meta["cutlass_dsl_version"] = _get_cute_dsl_version(for_autotune=True)
     except Exception:
         meta["cutlass_dsl_version"] = "unknown"
     try:
@@ -493,6 +492,11 @@ def _classify_metadata_mismatches(
     ``saved_meta`` that ``current_meta`` does not track are ignored.  A
     corrupt (non-dict) ``saved_meta`` is treated as all-keys-missing: the
     file is unattributable, i.e. every mismatch is soft.
+
+    A ``cutlass_dsl_version`` that still carries this installation's strict
+    executable-JIT fingerprint (a file written before the autotune
+    fingerprint ignored install locations) is accepted as a match; see
+    :func:`_cutlass_dsl_version_compatible`.
     """
     if not isinstance(saved_meta, dict):
         saved_meta = {}
@@ -502,9 +506,39 @@ def _classify_metadata_mismatches(
         saved = saved_meta.get(key)
         if saved in (current, "*"):
             continue
+        if key == "cutlass_dsl_version" and _cutlass_dsl_version_compatible(
+            saved, current
+        ):
+            continue
         target = soft if saved in _INDETERMINATE_META_VALUES else hard
         target[key] = (saved, current)
     return hard, soft
+
+
+def _cutlass_dsl_version_compatible(saved: Any, current: str) -> bool:
+    """Whether a saved ``cutlass_dsl_version`` names the same CuTe-DSL stack.
+
+    Autotune metadata records the relocated-install invariant fingerprint
+    (``_get_cute_dsl_version(for_autotune=True)``), which ignores generated
+    console-script shebangs, local wheel URLs and uv cache timestamps.  Files
+    written before that normalization recorded the strict executable-JIT
+    fingerprint instead.  Accept that value when it equals this
+    installation's strict fingerprint: it proves the same installed payloads
+    at the same paths, so the blocklist exclusions and cached tactics were
+    produced by this compiler stack.  Any other value is a genuine mismatch.
+    """
+    if saved == current or saved == "*":
+        return True
+    if saved in _INDETERMINATE_META_VALUES:
+        return False
+    try:
+        from ..jit.cute_dsl_core import _get_cute_dsl_version
+
+        return saved == _get_cute_dsl_version() and current == (
+            _get_cute_dsl_version(for_autotune=True)
+        )
+    except Exception:
+        return False
 
 
 _SOFTWARE_META_KEYS = frozenset(
