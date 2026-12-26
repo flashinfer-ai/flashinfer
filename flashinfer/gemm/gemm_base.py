@@ -26,6 +26,7 @@ import warnings
 import weakref
 from dataclasses import astuple, replace
 from enum import Enum
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -15065,6 +15066,34 @@ def gemm_fp8_nt_blockscaled(
     )
 
 
+def _check_group_gemm_fp8_nt_groupwise_m_indptr(
+    m_indptr: torch.Tensor, scale_granularity_m: int
+) -> None:
+    """Check scale-block alignment at the start of each nonempty segment.
+
+    The block-scaled grouped kernels advance the per-group scale pointer by
+    ``m_indptr[i] // scale_granularity_m`` and index each group's rows from
+    there. The terminal offset and empty segments consume no scales.
+    """
+    if scale_granularity_m <= 1:
+        return
+    if m_indptr.is_cuda and torch.cuda.is_current_stream_capturing():
+        # A device-to-host read would abort capture.
+        return
+    misaligned = [
+        start
+        for start, end in pairwise(m_indptr.tolist())
+        if start != end and start % scale_granularity_m
+    ]
+    if misaligned:
+        raise ValueError(
+            "Nonempty segment starts in m_indptr must be multiples of "
+            f"scale_granularity_mnk[0] ({scale_granularity_m}), but got "
+            f"{misaligned[:4]}. Pad the preceding segments or use "
+            "scale_granularity_mnk[0] == 1."
+        )
+
+
 @supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])
 def _check_group_gemm_fp8_nt_groupwise_problem_size(
     a: torch.Tensor,
@@ -15130,11 +15159,20 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
 
     num_groups = m_indptr.shape[0] - 1
 
-    if is_sm12x_supported(a.device):
-        if num_groups > 1:
-            raise RuntimeError(
-                "group_gemm_fp8_nt_groupwise has correctness issues for num_groups > 1 on SM120/121"
-            )
+    sm12x = is_sm12x_supported(a.device)
+    if sm12x and num_groups > 1:
+        raise RuntimeError(
+            "group_gemm_fp8_nt_groupwise has correctness issues for num_groups > 1 on SM120/121"
+        )
+
+    # Only the Blackwell CUTLASS kernels restart scale blocks at group
+    # boundaries. SM8x indexes scales by global row and cuTile requires gm=1.
+    if (
+        backend != "cutile"
+        and tuple(scale_granularity_mnk) == (128, 128, 128)
+        and (sm12x or is_sm100a_supported(a.device))
+    ):
+        _check_group_gemm_fp8_nt_groupwise_m_indptr(m_indptr, scale_granularity_mnk[0])
 
     return True
 
@@ -15182,7 +15220,9 @@ def group_gemm_fp8_nt_groupwise(
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
-        Each element in ``m_indptr`` must be a multiple of 4.
+        Each element must be a multiple of 4. On Blackwell with ``backend="trtllm"``
+        and ``scale_granularity_mnk=(128, 128, 128)``, each nonempty segment
+        must start at a multiple of 128 rows (see Notes).
 
     scale_granularity_mnk: Tuple[int, int, int]
         The granularity of the scale tensor, (m_granularity, n_granularity, k_granularity).
@@ -15226,6 +15266,14 @@ def group_gemm_fp8_nt_groupwise(
     -----
     Each value in ``m_indptr`` should be padded to a multiple of 4 before calling this function,
     to accommodate the kernel's requirement.
+
+    Blackwell CUTLASS kernels count scale blocks from each segment's first row.
+    A nonempty segment that starts inside a block can reuse the wrong scale
+    after crossing a block boundary. Such starts raise ``ValueError``. The last
+    block may be partial. On SM100 with 128-row scales, ``[0, 128, 192]`` is
+    valid and ``[0, 64, 192]`` is invalid.
+    The host check is skipped during CUDA graph capture and with ``skip_check=True``.
+    In these cases, ensure that the starts remain aligned on every call or replay.
     """
     if out is None:
         if out_dtype is None:
