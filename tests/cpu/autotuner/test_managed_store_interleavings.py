@@ -13,8 +13,8 @@ one thread at a time and switches only around a step on a shared file:
   ``os.link``, ``os.unlink`` or ``os.remove`` of an entry file, which every
   pathlib and ``os.path`` spelling of these goes through;
 - after an entry file is opened for writing, before anything is written;
-- before ``flock`` of an entry's lock file. A thread waiting for a held lock
-  does not run. Its first attempt fails, so the store's waiting path runs.
+- before ``flock`` of an entry's lock file, or of the cache file's
+  directory. A thread waiting for a held lock does not run. Its first attempt fails, so the store's waiting path runs.
 
 Every schedule of a scenario is run, and each must be linearizable: some
 order of the operations that keeps each process's program order, and the
@@ -29,9 +29,8 @@ an operation takes no step the Interleaver sees. Lookups through memos may
 be stale by design and are not checked.
 
 The v1 cache file (``load_configs``/``save_configs``) is checked the same
-way, with one AutoTuner per process. ``save_configs`` takes no lock, so its
-serial meaning reads the file and later replaces it: a save landing in
-between may be lost. What it writes must still follow from what it read.
+way, with one AutoTuner per process. ``save_configs`` holds the lock of the
+file's directory from its read to its replace, so no save may be lost.
 
 To check a new operation, give it a serial meaning like the operation classes
 below and add it to a scenario.
@@ -333,7 +332,8 @@ class Interleaver:
             path = pathlib.Path(_fd_path(fd))
         except (OSError, ValueError, AttributeError):
             return None
-        return path if path.parent == self.entries_dir.parent / "locks" else None
+        locks = self.entries_dir.parent / "locks"
+        return path if path.parent == locks or path == self.entries_dir else None
 
     def _flock(self, fd, operation):
         mode = operation & (fcntl.LOCK_SH | fcntl.LOCK_EX)
@@ -357,7 +357,7 @@ class Interleaver:
                 pass
 
     def _free(self, lock, mode):
-        fd = self._real_open(lock, os.O_RDWR)
+        fd = self._real_open(lock, os.O_RDONLY if lock.is_dir() else os.O_RDWR)
         try:
             self._real_flock(fd, mode | fcntl.LOCK_NB)
             return True
@@ -706,7 +706,8 @@ class _Process(NamedTuple):
     loaded: frozenset = frozenset()  # (name, tactic) loaded and still held
     tuned: frozenset = frozenset()  # (name, tactic) tuned in memory
     invalidated: frozenset = frozenset()  # names retired
-    read: frozenset = frozenset()  # the file its running save read
+    unsaved: frozenset = frozenset()  # names tuned since its last save
+    seen: frozenset = frozenset()  # (name, tactic) it last loaded or saved there
 
 
 class LoadConfigs(Op):
@@ -723,7 +724,8 @@ class LoadConfigs(Op):
     def outcomes(self, record, local, part):
         names = {name for name, _ in record}
         held = record | frozenset(e for e in local.loaded if e[0] not in names)
-        return [(record, local._replace(loaded=held), held)]
+        seen = frozenset({**dict(local.seen), **dict(record)}.items())
+        return [(record, local._replace(loaded=held, seen=seen), held)]
 
 
 class Tuned(Op):
@@ -743,7 +745,10 @@ class Tuned(Op):
 
     def outcomes(self, record, local, part):
         tuned = {**dict(local.tuned), self.name: self.tactic}
-        return [(record, local._replace(tuned=frozenset(tuned.items())), ANY)]
+        local = local._replace(
+            tuned=frozenset(tuned.items()), unsaved=local.unsaved | {self.name}
+        )
+        return [(record, local, ANY)]
 
 
 class RetireKey(Op):
@@ -793,9 +798,7 @@ class RejectGroup(RetireKey):
 
 
 class SaveConfigs(Op):
-    """``save_configs``: reads the file, then replaces it with the merge."""
-
-    parts = 2
+    """``save_configs``: merges its entries into the file."""
 
     def __repr__(self):
         return "save_configs()"
@@ -804,16 +807,19 @@ class SaveConfigs(Op):
         actor.tuner.save_configs(actor.path)
 
     def outcomes(self, record, local, part):
-        if part == 0:
-            return [(record, local._replace(read=record), ANY)]
-        merged = dict(local.read)
+        merged, seen = dict(record), dict(local.seen)
         for name in local.invalidated:
             merged.pop(name, None)  # a superseded runner's key, whatever it holds
-        tuned = dict(local.tuned)
-        for name, tactic in local.loaded:
-            if name not in tuned:
-                merged.setdefault(name, tactic)  # fills a key the file lacks
-        merged.update(tuned)
+        for name, tactic in {**dict(local.loaded), **dict(local.tuned)}.items():
+            if (
+                name not in local.unsaved
+                and name not in local.invalidated
+                and name in seen
+                and merged.get(name) != seen[name]
+            ):
+                continue  # another process changed or removed it since
+            merged[name] = seen[name] = tactic
+        local = local._replace(unsaved=frozenset(), seen=frozenset(seen.items()))
         return [(frozenset(merged.items()), local, ANY)]
 
 
@@ -861,6 +867,22 @@ CACHE_FILE_SCENARIOS = {
         {
             "P": [LoadConfigs(), Tuned("b", 5), SaveConfigs()],
             "Q": [Tuned("a", 2), SaveConfigs()],
+        },
+    ),
+    # Each process saves a winner the other one does not know.
+    "two_new_winners": (
+        {},
+        {
+            "P": [Tuned("a", 1), SaveConfigs()],
+            "Q": [Tuned("b", 1), SaveConfigs()],
+        },
+    ),
+    # Another process removes a key this one loaded.
+    "loaded_entry_next_to_a_removal": (
+        {"a": 1},
+        {
+            "P": [LoadConfigs(), Tuned("b", 5), SaveConfigs()],
+            "Q": [LoadConfigs(), RetireKey("a"), SaveConfigs()],
         },
     ),
     # A retired key is removed whatever the file holds (backend_notes.md).

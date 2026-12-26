@@ -49,7 +49,17 @@ import pathlib
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from .jit.core import logger
 
@@ -62,7 +72,7 @@ except ImportError:  # Windows: writers proceed unlocked
 _LOCK_TIMEOUT_S = 10.0
 _held_lock_fds: Set[int] = set()
 _fd_registry_lock = threading.Lock()
-_unlocked_env_dirs: Set[str] = set()
+_unlocked_writers: Set[str] = set()
 
 
 def _close_inherited_locks() -> None:
@@ -99,6 +109,45 @@ def _lock_exclusive(fd: int) -> None:
                 ) from None
             time.sleep(delay)
             delay = min(delay * 2, 0.05)
+
+
+@contextlib.contextmanager
+def _file_lock(path: pathlib.Path, writers: str) -> Iterator[bool]:
+    """Lock *path*, a lock file or an existing directory, for one block.
+
+    Yields whether the lock is held. Without ``fcntl``, on a filesystem
+    without ``flock``, or after waiting ``_LOCK_TIMEOUT_S`` for a stuck
+    holder, the block runs unlocked, and a warning logged once names the
+    affected *writers*.
+    """
+    fd = None
+    locked = False
+    owner_pid = os.getpid()
+    try:
+        if fcntl is not None:
+            try:
+                flags = os.O_RDONLY
+                if not path.is_dir():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    flags = os.O_RDWR | os.O_CREAT
+                with _fd_registry_lock:
+                    fd = os.open(path, flags, 0o644)
+                    _held_lock_fds.add(fd)
+                _lock_exclusive(fd)
+                locked = True
+            except OSError as e:
+                if writers not in _unlocked_writers:
+                    _unlocked_writers.add(writers)
+                    logger.warning(
+                        f"[Autotuner]: {writers} proceed without a lock: {e}"
+                    )
+        yield locked
+    finally:
+        if fd is not None and owner_pid == os.getpid():
+            with _fd_registry_lock:
+                _held_lock_fds.discard(fd)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 # Bump the schema directory (v2 -> v3) on any incompatible change to the
@@ -441,8 +490,8 @@ class ManagedAutotuneCache:
         self.env_dir = root / _SCHEMA / self.env_hash
         self.entries_dir = self.env_dir / "entries"
         # Positive/negative lookup memos: at most one filesystem probe per
-        # key per process.  A concurrent process's publish becomes visible
-        # on the next attach.
+        # key until refreshed.  A concurrent process's publish becomes visible
+        # after autotune_v2_reload() (or AutoTuner.clear_cache()).
         self._hits: Dict[str, _ManagedCacheRecord] = {}
         self._missing: Set[str] = set()
 
@@ -462,31 +511,11 @@ class ManagedAutotuneCache:
         on a filesystem without ``flock``, or after waiting
         ``_LOCK_TIMEOUT_S`` for a stuck holder, the writer proceeds unlocked.
         """
-        fd = None
-        owner_pid = os.getpid()
-        try:
-            if fcntl is not None:
-                try:
-                    path = self._lock_path(file_key)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with _fd_registry_lock:
-                        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-                        _held_lock_fds.add(fd)
-                    _lock_exclusive(fd)
-                except OSError as e:
-                    if str(self.env_dir) not in _unlocked_env_dirs:
-                        _unlocked_env_dirs.add(str(self.env_dir))
-                        logger.warning(
-                            f"[Autotuner]: Managed cache writers under "
-                            f"{self.env_dir} proceed without a lock: {e}"
-                        )
+        with _file_lock(
+            self._lock_path(file_key),
+            f"Managed cache writers under {self.env_dir}",
+        ):
             yield
-        finally:
-            if fd is not None and owner_pid == os.getpid():
-                with _fd_registry_lock:
-                    _held_lock_fds.discard(fd)
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
 
     def _ensure_dirs(self) -> None:
         self.entries_dir.mkdir(parents=True, exist_ok=True)

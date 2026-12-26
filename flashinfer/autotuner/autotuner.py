@@ -9,6 +9,7 @@ import logging
 import itertools
 import json
 import os
+import pathlib
 import pkgutil
 import statistics
 import tempfile
@@ -33,7 +34,7 @@ import torch
 from packaging.version import InvalidVersion, Version
 
 from flashinfer.api_logging import cake_auto_candidates_enabled
-from flashinfer.autotune_cache import _ManagedCacheRecord
+from flashinfer.autotune_cache import _file_lock, _ManagedCacheRecord
 from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
 from flashinfer.utils import (
     next_positive_power_of_2,
@@ -2884,6 +2885,8 @@ class AutoTuner:
         # path, so that a save to that file can tell an entry another writer
         # saved there since from the one this process loaded.
         self._loaded_file_entries: dict[str, dict[str, Any]] = {}
+        # Cache files this process has saved without their lock.
+        self._unlocked_save_paths: set[str] = set()
         # Cache-file keys dropped because their tactic is blocklisted, so a
         # lookup for one reports "blocklisted_tactic" rather than "not_found"
         # whichever of the blocklist and the cache file was loaded first.
@@ -5346,18 +5349,30 @@ class AutoTuner:
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
-            # Retire both the lookup key and the synthesized bucket's key.
-            keys = {
-                self._get_cache_key(
+            # Retire both the lookup key and the synthesized bucket's key. A
+            # group rejection also covers the read-only legacy alias keys, so
+            # a restart cannot revive them. A retune leaves those: other
+            # configurations may share them, and the new entry comes first.
+            keys = set()
+            legacy = (
+                getattr(runner, "legacy_cache_key_extras", None)
+                if record_group_rejection
+                else None
+            )
+            for tensors in (inputs, profile_inputs):
+                if tensors is None:
+                    continue
+                key = self._get_cache_key(
                     custom_op,
                     runner,
                     input_shapes,
                     tuning_config,
                     runner.get_cache_key_extras(tensors),
                 )
-                for tensors in (inputs, profile_inputs)
-                if tensors is not None
-            }
+                keys.add(key)
+                if legacy is not None:
+                    for extras in legacy(tensors):
+                        keys.add(replace(key, extras=extras))
             for key in keys:
                 winners.pop(key, None)
                 ranked.pop(key, None)
@@ -6751,8 +6766,8 @@ class AutoTuner:
         saved to this file, which yields to a different loaded entry). This
         ensures the saved file is always a complete, self-contained config. A
         loaded entry does
-        not replace an entry another writer saved over it in this file since
-        this process loaded it from there. Entries include their
+        not replace or revive an entry another writer changed or removed in
+        this file since this process loaded or saved it there. Entries include their
         replay/L2 measurement policy when known, so tuning can reuse results
         measured under the same policy. Legacy entries without provenance are
         treated as hot-L2 measurements.
@@ -6791,6 +6806,20 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
+        # Processes that save this file at the same time take turns, or each
+        # could replace it without the entries the other has just added.
+        # The lock is on the directory, so that no lock file is left behind.
+        directory = pathlib.Path(os.path.abspath(path)).parent
+        directory.mkdir(parents=True, exist_ok=True)
+        with _file_lock(directory, f"Autotuner cache writers in {directory}") as locked:
+            self._save_configs(path, locked)
+
+    def _save_configs(self, path: str, locked: bool) -> None:
+        """save_configs() while this process holds the file's lock, if
+        ``locked``."""
+        # A blocklist loaded after load_configs() must drop listed entries
+        # even if save_configs() runs before any search_cache() lookup.
+        self._drop_blocklisted_file_configs("previously loaded cache files")
         with self._lock:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
@@ -6807,7 +6836,11 @@ class AutoTuner:
             }
             unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
             loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
-            blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
+            if not locked:
+                self._unlocked_save_paths.add(abs_path)
+            # An entry that a concurrent save dropped looks like a removed one.
+            keep_removed = abs_path not in self._unlocked_save_paths
+            blocklisted_file_keys = set(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
             for file_key, (runner_name, tactic) in self._file_configs.items():
@@ -6844,6 +6877,7 @@ class AutoTuner:
                 ):
                     if is_unsaved:
                         blocked_unsaved.add(file_key)
+                    blocklisted_file_keys.add(file_key)
                     continue
 
                 # Store runner class name (not positional index) for robustness
@@ -6896,7 +6930,9 @@ class AutoTuner:
             with open(abs_path, "r") as f:
                 disk_configs = json.load(f)
             if not isinstance(disk_configs, dict):
+                # Damaged, not another writer's removals: write every entry.
                 disk_configs = {}
+                loaded_here = {}
             disk_meta = disk_configs.pop(_METADATA_KEY, None)
             disk_generation = disk_configs.pop(_CACHE_GENERATION_KEY, None)
             disk_namespaced_records = disk_configs.pop(_NAMESPACED_RECORDS_KEY, {})
@@ -6949,17 +6985,24 @@ class AutoTuner:
                     value = disk_configs.get(file_key)
                     if isinstance(value, list) and len(value) >= 2:
                         stale[file_key] = (value[0], _json_to_tactic(value[1]))
-                for file_key in self._blocklisted_keys_in(stale, stale):
+                locally_blocked = set(self._blocklisted_keys_in(stale, stale))
+                for file_key in locally_blocked:
                     disk_configs.pop(file_key, None)
                 written_entries = {}
                 for file_key, value in configs.items():
-                    # Another writer saved this key here since this process
-                    # loaded or last saved it in this file: keep that entry.
+                    # Another writer changed or removed this key here since
+                    # this process loaded or last saved it in this file: keep
+                    # that change. A key taken out above, by this process's
+                    # own retirement or blocklist, was not removed by another
+                    # writer.
                     seen = loaded_here.get(file_key)
                     if (
                         file_key not in unsaved_tuned_file_keys
                         and seen is not None
-                        and disk_configs.get(file_key, seen) != seen
+                        and (keep_removed or file_key in disk_configs)
+                        and file_key not in invalidated_file_keys
+                        and file_key not in locally_blocked
+                        and disk_configs.get(file_key) != seen
                     ):
                         continue
                     disk_configs[file_key] = value
@@ -7432,6 +7475,7 @@ class AutoTuner:
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
             self._loaded_file_entries.clear()
+            self._unlocked_save_paths.clear()
             self._tuned_file_key_generations.clear()
             self._saved_tuned_generations.clear()
             self._file_config_policies.clear()

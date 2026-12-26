@@ -230,8 +230,9 @@ Config Caching
 
    Config caching (the ``cache`` parameter) is **experimental**.
    Single-process and multi-threaded use is fully supported.
-   Multi-process and multi-node use is best-effort: concurrent writes to
-   a shared cache file may result in lost updates from race conditions.
+   Multi-process and multi-node use is best-effort: where file locks are not
+   available, concurrent writes to a shared cache file may result in lost
+   updates from race conditions.
 
    This race-condition caveat applies to the **v1 file cache** described
    here.  The experimental :func:`flashinfer.autotune_v2` managed store
@@ -735,11 +736,15 @@ in-memory state is fully isolated.  The only shared resource is the cache
 - **Reads are safe.**  Writes use ``os.replace`` (atomic on local filesystems),
   so a concurrent reader always sees either the old or new complete file, never
   a partial one.
-- **Concurrent writes are best-effort.**  Before writing, ``save_configs``
-  re-reads the file from disk and merges any new entries from other processes
-  (in-memory results win on overlap).  This significantly reduces the
-  lost-update window.  However, the read-merge-write sequence is not itself
-  atomic, so two truly simultaneous writers can still race::
+- **Saves take turns where file locks work.**  Before writing,
+  ``save_configs`` re-reads the file from disk and merges any new entries from
+  other processes.  It holds an ``flock`` lock on the file's directory from
+  the read to the write, so simultaneous writers do not lose each other's new
+  entries.
+- **Other concurrent writes are best-effort.**  Without ``flock`` (Windows, or
+  a filesystem that does not support it, such as some network filesystems),
+  or after waiting 10 seconds for the lock, a save goes ahead unlocked and
+  logs a warning.  Two simultaneous writers can then still race::
 
       Process A                          Process B
       ─────────                          ─────────

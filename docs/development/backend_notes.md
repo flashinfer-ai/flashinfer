@@ -52,12 +52,15 @@ On cuDNN Frontend 1.32, cover the bitmap boundary at 512/513 tokens.
 The autotuner cache file (`load_configs` / `save_configs` /
 `autotune(cache=...)`) is shared by independent processes: `save_configs`
 re-reads the file and merges this process's entries over the on-disk ones
-instead of overwriting the file. Any change that drops, invalidates, or
-rewrites cached entries must respect that:
+instead of overwriting the file, under a lock on the file's directory. Any
+change that drops, invalidates, or rewrites cached entries must respect that:
 
 - Decide what to remove from disk at save time against the entry currently on
   disk, not from a load-time snapshot; another writer may have re-tuned the
   same key to a valid tactic since this process loaded the file.
+- A key that this process loaded from or saved to the file and that is gone
+  from it counts as removed by another writer, and is not written back. After
+  a save without the lock it is, since a concurrent save may have dropped it.
 - `AutoTuner._invalidated_file_keys` is reserved for superseded-runner
   invalidation and is removed from the file unconditionally. Do not reuse it
   for a new reason; keep separate state and re-check the on-disk value.
