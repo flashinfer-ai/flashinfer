@@ -1659,3 +1659,47 @@ def test_tensor_core_decode_cuda_graph_padding_without_split_kv():
 
     o = wrapper.run(q, kv_data)
     torch.testing.assert_close(o, o_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "runtime_qo_heads,runtime_kv_heads,error_match",
+    [(32, 4, "num_qo_heads"), (8, 16, "num_kv_heads")],
+)
+def test_batch_decode_run_rejects_head_count_mismatch(
+    runtime_qo_heads, runtime_kv_heads, error_match
+):
+    batch_size, page_size, head_dim = 4, 16, 64
+    dtype = torch.float16
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda:0"),
+        "NHD",
+        use_tensor_cores=True,
+    )
+    wrapper.plan(
+        torch.arange(
+            0, batch_size * page_size + 1, page_size, dtype=torch.int32, device="cuda:0"
+        ),
+        torch.arange(batch_size * page_size, dtype=torch.int32, device="cuda:0"),
+        torch.full((batch_size,), page_size, dtype=torch.int32, device="cuda:0"),
+        8,
+        4,
+        head_dim,
+        page_size,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+
+    q = torch.randn(
+        batch_size, runtime_qo_heads, head_dim, dtype=dtype, device="cuda:0"
+    )
+    kv_data = torch.randn(
+        batch_size * page_size,
+        2,
+        page_size,
+        runtime_kv_heads,
+        head_dim,
+        dtype=dtype,
+        device="cuda:0",
+    )
+    with pytest.raises(ValueError, match=error_match):
+        wrapper.run(q, kv_data)

@@ -3894,6 +3894,26 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(q.device)
         k_cache, v_cache = _unpack_paged_kv_cache(paged_kv_cache, self._kv_layout)
+        # The split-KV workspace offsets are sized from the planned head counts.
+        # A larger runtime head count would write past the partial-output region.
+        planned_num_qo_heads = getattr(self, "_num_qo_heads", None)
+        if planned_num_qo_heads is not None and q.size(1) != planned_num_qo_heads:
+            raise ValueError(
+                f"q.size(1) ({q.size(1)}) does not match the planned "
+                f"num_qo_heads ({planned_num_qo_heads}); re-plan with the "
+                "matching head count."
+            )
+        planned_num_kv_heads = getattr(self, "_num_kv_heads", None)
+        if planned_num_kv_heads is not None:
+            kv_head_axis = 2 if self._kv_layout == "NHD" else 1
+            for cache_name, cache in (("k_cache", k_cache), ("v_cache", v_cache)):
+                runtime_num_kv_heads = cache.size(kv_head_axis)
+                if runtime_num_kv_heads != planned_num_kv_heads:
+                    raise ValueError(
+                        f"{cache_name} has {runtime_num_kv_heads} KV heads, but "
+                        f"the planned num_kv_heads is {planned_num_kv_heads}; "
+                        "re-plan with the matching head count."
+                    )
         if self._batch_invariant is not None:
             self._batch_invariant.refuse(positional_arguments=args or None)
             if q_len_per_req is not None:
