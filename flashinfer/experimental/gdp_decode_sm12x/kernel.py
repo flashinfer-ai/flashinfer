@@ -33,7 +33,7 @@ def _noise(seed, rows, ROUNDS: tl.constexpr, BLOCK_V: tl.constexpr):
 
 @triton.jit
 def _pool_tile(ptr):
-    # Both pool layouts guarantee four-element alignment even for padded heads.
+    # Group four adjacent columns, including views with padding between rows.
     return tl.reshape(ptr, (ptr.shape[0], 32, 4))
 
 
@@ -83,11 +83,13 @@ def decode(
     B,
     Out,
     Scatter,
+    Snapshots,
     Write,
     Seed,
     scale,
     lower_bound,
     slots,
+    snapshot_slots,
     T,
     H,
     N: tl.constexpr,
@@ -157,8 +159,14 @@ def decode(
         tl.store(Out + row * so[0] + t * so[1] + h * so[2] + vv * so[3], result)
         if Scatter is not None:
             dst = tl.load(Scatter + row * sc[0] + t * sc[1]).to(tl.int64)
-            if dst >= 0 and dst < slots:
-                _store(Pool + dst * sp[0] + offsets, state, noise)
+            limit = slots if Snapshots is None else snapshot_slots
+            if dst >= 0 and dst < limit:
+                if Snapshots is None:
+                    ptr = Pool + dst * sp[0] + offsets
+                else:
+                    first = (dst * H + h) * 64
+                    ptr = Snapshots + (first + vv[:, None]) * 128 + vk[None, :]
+                _store(ptr, state, noise)
 
     if Write is not None:
         dst = tl.load(Write + row * sw).to(tl.int64)

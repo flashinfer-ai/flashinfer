@@ -45,6 +45,8 @@ def triton_gated_delta_product_mtp(
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
     lower_bound: Optional[float] = None,
+    *,
+    state_checkpoints: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run Gated DeltaProduct decode or MTP verification on SM120/SM121.
 
@@ -59,6 +61,10 @@ def triton_gated_delta_product_mtp(
 
     Returns ``(output, initial_state)``. Each live row writes its final state
     to its write slot, or a snapshot per token to ``ssm_state_indices``.
+    With a separate contiguous ``state_checkpoints`` of shape ``[P,H,64,128]`` and
+    the same dtype, snapshot indices address that pool. Reads still index
+    ``initial_state``, which stays unchanged. The checkpoint buffer must be
+    writable and disjoint from all other arguments.
     A negative read skips the entire row. A negative store skips only that
     store. No other row may read or write a slot written by a live row.
     Slot values are read on the device, including during graph replay.
@@ -84,4 +90,5 @@ def triton_gated_delta_product_mtp(
         rand_seed,
         philox_rounds,
         lower_bound,
+        state_checkpoints,
     )

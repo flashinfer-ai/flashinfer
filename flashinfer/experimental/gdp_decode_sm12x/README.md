@@ -75,6 +75,16 @@ assert next_out.shape == (2, 1, 12, 64) and pool[0].count_nonzero() > 0
   negative sentinels. A slot written by one row must be exclusive to it.
   Snapshots replace the final write. To read without writing, omit
   snapshots and set `disable_state_update=True`.
+- To verify without first copying the live state into scratch, pass
+  `state_checkpoints=scratch.flatten(0, 1)` for a separate contiguous
+  `[rows, capacity, H, 64, 128]` tensor with the pool dtype. Set
+  `ssm_state_indices[b, t] = scratch_rows[b] * capacity + t` for active
+  rows. Use the allocated capacity even when verifying fewer tokens.
+  For example, construct the indices once with
+  `torch.add(steps[None, :], scratch_rows[:, None], alpha=capacity)`
+  where both inputs are CUDA int32 tensors and `steps` runs from 0 to T−1.
+  Share this index tensor across layers with the same layout. Stochastic
+  stores still use the read slot in the live pool to select their noise.
 - Warm up the desired shapes before CUDA graph capture. Preallocate `output`
   to preserve skipped rows. Downstream callers must select this function
   explicitly and supply the post-convolution inputs.

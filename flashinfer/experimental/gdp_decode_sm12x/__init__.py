@@ -38,6 +38,7 @@ def run(
     rand_seed,
     philox_rounds,
     lower_bound,
+    state_checkpoints=None,
 ):
     if not isinstance(q, torch.Tensor) or q.ndim != 4 or not q.is_cuda:
         raise ValueError("q must be a CUDA tensor [B, T, H, 128]")
@@ -114,6 +115,44 @@ def run(
         gdp._check_tensor(
             output, "output", shape=(B, T, H, 64), device=device, dtypes=model_dtypes
         )
+    if state_checkpoints is not None:
+        from ...gdp_checkpoint import check_disjoint
+
+        if scatter is None:
+            raise ValueError("state_checkpoints requires ssm_state_indices")
+        if (
+            not isinstance(state_checkpoints, torch.Tensor)
+            or state_checkpoints.ndim != 4
+            or state_checkpoints.size(0) == 0
+            or state_checkpoints.shape[1:] != (H, 64, 128)
+            or state_checkpoints.device != device
+            or state_checkpoints.dtype != pool.dtype
+            or not state_checkpoints.is_contiguous()
+            or (torch.is_grad_enabled() and state_checkpoints.requires_grad)
+            or (
+                torch.is_inference(state_checkpoints)
+                and not torch.is_inference_mode_enabled()
+            )
+        ):
+            raise ValueError(
+                "state_checkpoints must be writable, contiguous [P,H,64,128] "
+                "on the same device with the state pool dtype"
+            )
+        check_disjoint(
+            state_checkpoints,
+            pool,
+            read,
+            scatter,
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            output,
+            rand_seed,
+        )
     if B == 0 or T == 0:
         return output, pool
 
@@ -134,11 +173,13 @@ def run(
             b,
             output,
             scatter,
+            state_checkpoints,
             None if disable_state_update or scatter is not None else write,
             rand_seed,
             K**-0.5 if scale is None else float(scale),
             bound,
             pool.size(0),
+            state_checkpoints.size(0) if state_checkpoints is not None else None,
             T,
             H,
             n,

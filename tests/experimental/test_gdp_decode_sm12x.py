@@ -191,9 +191,49 @@ def test_graph_reads_current_slots_and_rounding_seed():
     assert torch.equal(out, expected) and not torch.equal(pool, after)
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.float16])
+def test_verify_into_separate_state_checkpoints(state_dtype):
+    args = _inputs(3, 3, pool_dtype=state_dtype)
+    if state_dtype == torch.float16:
+        args["rand_seed"] = torch.tensor([42], device="cuda")
+    slots = torch.tensor(
+        [[6, -1, 8], [10, 11, 12], [7, 9, 13]], device="cuda", dtype=torch.int32
+    )
+    live = args["initial_state"][:3]
+    before = live.clone()
+    expected, states = decode(**args, ssm_state_indices=slots)
+    snapshots = torch.full_like(states.contiguous(), -1.25)
+    args.update(
+        initial_state=live, ssm_state_indices=slots, state_checkpoints=snapshots
+    )
+    out, pool = decode(**args)
+
+    assert pool is live and torch.equal(live, before)
+    assert torch.equal(out, expected)
+    written = [6, 8, 10, 11, 12]
+    assert torch.equal(snapshots[written], states[written])
+    snapshots[written] = -1.25
+    assert (snapshots == -1.25).all()
+
+
 def test_invalid_snapshot_and_rounding_modes():
     args = _inputs(2, 2)
     slots = torch.arange(6, 12, device="cuda", dtype=torch.int32).view(3, 2)
+    with pytest.raises(ValueError, match="ssm_state_indices"):
+        decode(**args, state_checkpoints=args["initial_state"].contiguous())
+    with pytest.raises(ValueError, match="state_checkpoints"):
+        decode(
+            **args,
+            ssm_state_indices=slots,
+            state_checkpoints=args["initial_state"].half(),
+        )
+    live = args["initial_state"].contiguous()
+    with pytest.raises(ValueError, match="disjoint"):
+        decode(
+            **dict(args, initial_state=live),
+            ssm_state_indices=slots,
+            state_checkpoints=live[1:],
+        )
     with pytest.raises(ValueError, match="disable_state_update"):
         decode(**args, ssm_state_indices=slots, disable_state_update=True)
     with pytest.raises(ValueError, match="ssm_state_indices"):
