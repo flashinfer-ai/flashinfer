@@ -17,6 +17,7 @@ import ctypes
 import logging
 import os
 import socket
+import threading
 
 from dataclasses import dataclass
 import sys
@@ -220,9 +221,13 @@ class MnnvlMemory:  # type: ignore[no-redef]
 
     allocated_map: Dict[int, Any] = {}
     address_refcnt: Dict[int, Any] = {}
+    # Callers serialize collective opens. The last local owner can still
+    # disappear mid-vote; never hold this lock across a collective.
+    _arena_lock = threading.RLock()
     # Failed unmaps block reuse. Only reservations with no live users may be
     # retried on the next open; remember their original byte extent.
-    _pending_unmaps: Dict[int, List[Tuple[int, int]]] = {}
+    _pending_unmaps: Dict[int, List[Tuple[int, int, Any]]] = {}
+    _pending_releases: List[Any] = []
     _orphaned_reservations: Dict[int, int] = {}
 
     config: Optional[MnnvlConfig] = None
@@ -396,19 +401,14 @@ class MnnvlMemory:  # type: ignore[no-redef]
                     "MNNVL mapping failed:\n" + _format_rank_errors(errors)
                 )
         except Exception:
-            for ptr in mapped:
-                try:
-                    checkCudaErrors(cuda.cuMemUnmap(ptr, aligned_size))
-                except Exception as exc:
-                    MnnvlMemory._pending_unmaps.setdefault(start_address, []).append(
-                        (ptr, aligned_size)
-                    )
-                    logger.warning("MNNVL rollback: cannot unmap %#x: %s", ptr, exc)
-            for handle in mem_handles:
-                try:
-                    checkCudaErrors(cuda.cuMemRelease(handle))
-                except Exception as exc:
-                    logger.warning("MNNVL rollback: cannot release handle: %s", exc)
+            with MnnvlMemory._arena_lock:
+                for i, handle in enumerate(mem_handles):
+                    if i < len(mapped):
+                        MnnvlMemory._discard_segment(
+                            start_address, mapped[i], aligned_size, handle
+                        )
+                    else:
+                        MnnvlMemory._release_handle(handle)
             raise
         return mem_handles, handle_type
 
@@ -437,22 +437,40 @@ class MnnvlMemory:  # type: ignore[no-redef]
         MnnvlMemory.current_mem_offset = 0
 
     @staticmethod
+    def _release_handle(handle: Any) -> None:
+        try:
+            checkCudaErrors(cuda.cuMemRelease(handle))
+        except Exception as exc:
+            MnnvlMemory._pending_releases.append(handle)
+            logger.warning("MNNVL cleanup: cannot release handle: %s", str(exc))
+
+    @staticmethod
+    def _retry_releases() -> None:
+        # A failed release owns a handle, but no longer needs the VA.
+        handles, MnnvlMemory._pending_releases = MnnvlMemory._pending_releases, []
+        for handle in handles:
+            MnnvlMemory._release_handle(handle)
+
+    @staticmethod
+    def _discard_segment(start: int, ptr: int, size: int, handle: Any) -> None:
+        try:
+            checkCudaErrors(cuda.cuMemUnmap(ptr, size))
+        except Exception as exc:
+            MnnvlMemory._pending_unmaps.setdefault(start, []).append(
+                (ptr, size, handle)
+            )
+            logger.warning("MNNVL cleanup: cannot unmap %#x: %s", ptr, str(exc))
+            return
+        MnnvlMemory._release_handle(handle)
+
+    @staticmethod
     def _release_reservation(start: int, extent: int, *, retry: bool = True):
         """Reclaim an unused VA, retaining only failed work for the next open."""
         pending = MnnvlMemory._pending_unmaps
         orphans = MnnvlMemory._orphaned_reservations
-        if retry and start in pending:
-            remaining = []
-            for ptr, size in pending[start]:
-                try:
-                    checkCudaErrors(cuda.cuMemUnmap(ptr, size))
-                except Exception as exc:
-                    remaining.append((ptr, size))
-                    logger.warning("MNNVL cleanup: cannot unmap %#x: %s", ptr, str(exc))
-            if remaining:
-                pending[start] = remaining
-            else:
-                del pending[start]
+        if retry:
+            for ptr, size, handle in pending.pop(start, []):
+                MnnvlMemory._discard_segment(start, ptr, size, handle)
         # CUDA forbids freeing a VA range with any remaining mappings.
         if start in pending:
             orphans[start] = extent
@@ -474,25 +492,33 @@ class MnnvlMemory:  # type: ignore[no-redef]
         assert dev_id == MnnvlMemory.dev_id, (
             f"Different dev_id found dev_id={dev_id} but MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
         )
-        for start, extent in list(MnnvlMemory._orphaned_reservations.items()):
-            MnnvlMemory._release_reservation(start, extent)
         comm = MnnvlMemory.get_comm(mapping)
         comm_rank = comm.Get_rank()
         comm_size = comm.Get_size()
         granularity = MnnvlMemory.get_allocation_granularity(dev_id)
         aligned_size = (size + granularity - 1) // granularity * granularity
 
-        # Keep the current arena intact until every rank has mapped its segments.
-        start = MnnvlMemory.current_start_address
-        stride = MnnvlMemory.current_rank_stride
-        offset = MnnvlMemory.current_mem_offset
+        with MnnvlMemory._arena_lock:
+            MnnvlMemory._retry_releases()
+            for start, extent in list(MnnvlMemory._orphaned_reservations.items()):
+                MnnvlMemory._release_reservation(start, extent)
+            start = MnnvlMemory.current_start_address
+            stride = MnnvlMemory.current_rank_stride
+            offset = MnnvlMemory.current_mem_offset
+            reuse = (
+                comm_size == MnnvlMemory.current_comm_size
+                and offset + aligned_size <= stride
+                and start not in MnnvlMemory._pending_unmaps
+            )
+            if reuse:
+                # Pin before the first allgather. On success the allocation
+                # takes over this reference; on failure we drop it below.
+                MnnvlMemory.address_refcnt[start] = (
+                    MnnvlMemory.address_refcnt.get(start, 0) + 1
+                )
         reserved = False
         error = None
-        if (
-            comm_size != MnnvlMemory.current_comm_size
-            or offset + aligned_size > stride
-            or start in MnnvlMemory._pending_unmaps
-        ):
+        if not reuse:
             try:
                 start, stride = MnnvlMemory._reserve_address(comm_size, aligned_size)
                 offset = 0
@@ -513,12 +539,17 @@ class MnnvlMemory:  # type: ignore[no-redef]
                 comm, aligned_size, start, stride, offset
             )
         except Exception:
-            if reserved:
-                MnnvlMemory._release_reservation(start, comm_size * stride, retry=False)
+            with MnnvlMemory._arena_lock:
+                if reserved:
+                    MnnvlMemory._release_reservation(
+                        start, comm_size * stride, retry=False
+                    )
+                elif reuse:
+                    MnnvlMemory._drop_reference(start, comm_size * stride)
             raise
 
         ptr = start + offset
-        MnnvlMemory.allocated_map[ptr] = _MnnvlAllocationRecord(
+        record = _MnnvlAllocationRecord(
             comm=comm,
             comm_size=comm_size,
             comm_rank=comm_rank,
@@ -529,11 +560,14 @@ class MnnvlMemory:  # type: ignore[no-redef]
             address_offset=offset,
             handle_type=handle_type,
         )
-        MnnvlMemory.address_refcnt[start] = MnnvlMemory.address_refcnt.get(start, 0) + 1
-        MnnvlMemory.current_start_address = start
-        MnnvlMemory.current_rank_stride = stride
-        MnnvlMemory.current_comm_size = comm_size
-        MnnvlMemory.current_mem_offset = offset + aligned_size
+        with MnnvlMemory._arena_lock:
+            MnnvlMemory.allocated_map[ptr] = record
+            if reserved:
+                MnnvlMemory.address_refcnt[start] = 1
+            MnnvlMemory.current_start_address = start
+            MnnvlMemory.current_rank_stride = stride
+            MnnvlMemory.current_comm_size = comm_size
+            MnnvlMemory.current_mem_offset = offset + aligned_size
         return ptr, stride
 
     @staticmethod
@@ -547,21 +581,34 @@ class MnnvlMemory:  # type: ignore[no-redef]
 
     @staticmethod
     def close_mnnvl_memory(ptr: int):
-        record = MnnvlMemory.allocated_map.pop(ptr)
-        if record.mapped:
-            MnnvlMemory._unmap_and_release_handles(record)
-        MnnvlMemory.address_refcnt[record.start_address] -= 1
+        with MnnvlMemory._arena_lock:
+            MnnvlMemory._retry_releases()
+            record = MnnvlMemory.allocated_map.pop(ptr)
+            if record.mapped:
+                # Unlike a checkpoint unmap, close must relinquish ownership
+                # even when the driver rejects cleanup of one segment.
+                for i, handle in enumerate(record.mem_handles):
+                    MnnvlMemory._discard_segment(
+                        record.start_address,
+                        ptr + i * record.rank_stride,
+                        record.aligned_size,
+                        handle,
+                    )
+            MnnvlMemory._drop_reference(
+                record.start_address, record.comm_size * record.rank_stride
+            )
 
-        if MnnvlMemory.address_refcnt[record.start_address] == 0:
-            MnnvlMemory.address_refcnt.pop(record.start_address)
-            if record.start_address == MnnvlMemory.current_start_address:
+    @staticmethod
+    def _drop_reference(start: int, extent: int) -> None:
+        MnnvlMemory.address_refcnt[start] -= 1
+        if MnnvlMemory.address_refcnt[start] == 0:
+            MnnvlMemory.address_refcnt.pop(start)
+            if start == MnnvlMemory.current_start_address:
                 MnnvlMemory.current_start_address = 0
                 MnnvlMemory.current_rank_stride = 0
                 MnnvlMemory.current_comm_size = 0
                 MnnvlMemory.current_mem_offset = 0
-            MnnvlMemory._release_reservation(
-                record.start_address, record.comm_size * record.rank_stride
-            )
+            MnnvlMemory._release_reservation(start, extent)
 
     @staticmethod
     def support_nvlink(need_all_up: bool = True):

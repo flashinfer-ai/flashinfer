@@ -480,6 +480,7 @@ def workspace(monkeypatch):
     monkeypatch.setattr(memory, "allocated_map", {})
     monkeypatch.setattr(memory, "address_refcnt", {})
     monkeypatch.setattr(memory, "_pending_unmaps", {}, raising=False)
+    monkeypatch.setattr(memory, "_pending_releases", [], raising=False)
     monkeypatch.setattr(memory, "_orphaned_reservations", {}, raising=False)
     monkeypatch.setattr(memory, "dev_id", None)
     monkeypatch.setattr(memory, "current_mem_offset", 0)
@@ -508,9 +509,94 @@ def workspace(monkeypatch):
     assert sorted(freed) == sorted(reserved.items())
     assert not memory.allocated_map and not memory.address_refcnt
     assert not memory._pending_unmaps
+    assert not memory._pending_releases
     assert not memory._orphaned_reservations
     assert memory.current_start_address == memory.current_rank_stride == 0
     assert memory.current_mem_offset == memory.current_comm_size == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reject", [False, True])
+def test_last_close_during_reuse_vote(workspace, reject):
+    allocate, reserved, freed, _ = workspace
+    previous = [allocate(2)]
+    base = previous[0].ptr
+    observed = []
+
+    def peers(value):
+        if isinstance(value, tuple):
+            previous.clear()  # Last owner goes away inside allgather.
+            observed.extend(freed)
+            if reject:
+                return [value, (4096, "no VA")]
+        return [value, value]
+
+    if reject:
+        with pytest.raises(RuntimeError, match="rank 1: no VA"):
+            allocate(2, peers)
+    else:
+        current = allocate(2, peers)
+        assert current.ptr == base + 4096
+        del current
+    assert not observed
+    assert freed == list(reserved.items())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("live_sibling", [False, True])
+def test_partial_close_defers_only_failed_segment(monkeypatch, workspace, live_sibling):
+    allocate, reserved, freed, released = workspace
+    a = allocate(3)
+    first = list(reserved.items())
+    bad = a.ptr + a.rank_stride
+    segments = [a.ptr + i * a.rank_stride for i in range(3)]
+    sibling = allocate(3) if live_sibling else None
+    attempts = []
+    unmap = mnnvl.cuda.cuMemUnmap
+
+    def fail_middle(ptr, size):
+        attempts.append(ptr)
+        if ptr == bad:
+            raise RuntimeError("unmap failed")
+        unmap(ptr, size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemUnmap", fail_middle)
+        del a
+        assert attempts[:3] == segments
+        assert all(ptr == bad for ptr in attempts[3:])
+        assert released == [0, 2]
+        assert not freed
+        b = allocate(3)
+        assert len(reserved) == 2
+        assert not freed
+    if live_sibling:
+        del sibling
+    else:
+        c = allocate(3)
+        del c
+    assert freed == first
+    assert released.count(1) == 2
+    del b
+
+
+@pytest.mark.cpu_only
+def test_release_retry_on_close(monkeypatch, workspace):
+    allocate, _, _, released = workspace
+    a, b = allocate(2), allocate(2)
+    release = mnnvl.cuda.cuMemRelease
+
+    def fail_first(handle):
+        if handle == 0:
+            raise RuntimeError("release failed")
+        release(handle)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mnnvl.cuda, "cuMemRelease", fail_first)
+        del a
+        assert released == [1]
+    del b
+    assert sorted(released) == [0, 0, 1, 1]
 
 
 @pytest.mark.cpu_only
@@ -632,13 +718,15 @@ def test_rollback_keeps_mapping_error(monkeypatch, workspace, caplog, op):
         with pytest.raises(RuntimeError, match="rank 1: map failed"):
             allocate(2, peers)
     assert f"{op} failed" in caplog.text
-    assert released == ([1] if op == "cuMemRelease" else [0, 1])
+    # A failed unmap keeps the corresponding handle until we can unmap it.
+    assert released == ([0, 1] if op == "cuMemAddressFree" else [1])
     assert len(attempted) == (1 if op == "cuMemAddressFree" else 2)
     first = list(reserved.items())
     assert freed == (first if op == "cuMemRelease" else [])
     # A later open reclaims the original extent, even for a different group.
     b = allocate(4)
     assert freed == first
+    assert sorted(released) == [0, 1]
     del b
 
 
