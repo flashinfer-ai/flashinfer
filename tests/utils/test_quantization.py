@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import importlib
 from typing import Literal
 
 import numpy
@@ -74,6 +75,26 @@ def test_packbits_byte_masks(dtype, bitorder, offset, stride):
     for n in (7, 8, 9, 2047, 2048, 2055):
         result = flashinfer.packbits(x[:n], bitorder)
         assert torch.equal(result.cpu(), numpy_packbits_ref(values[:n], bitorder))
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int8, torch.uint8])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_packbits_legacy_provider(monkeypatch, dtype, bitorder):
+    module = importlib.import_module("flashinfer.quantization.packbits")
+    raw = torch.tensor([0, 2, 254, 128, 0, 0, 255, 0, 254], dtype=torch.uint8)
+
+    class LegacyProvider:
+        def packbits(self, mask, order, out):
+            assert mask.numel() > 0
+            assert mask.dtype == torch.bool
+            assert torch.equal(mask.view(torch.uint8).cpu(), raw.ne(0).byte())
+            out.copy_(numpy_packbits_ref(mask.cpu(), order))
+
+    monkeypatch.setattr(module, "get_quantization_module", LegacyProvider)
+    x = raw.cuda().view(dtype)
+    assert flashinfer.packbits(x[:0], bitorder).numel() == 0
+    result = flashinfer.packbits(x, bitorder)
+    assert torch.equal(result.cpu(), numpy_packbits_ref(raw, bitorder))
 
 
 @pytest.mark.parametrize("batch_size", [1, 10, 99, 128, 777, 999])

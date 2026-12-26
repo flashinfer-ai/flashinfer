@@ -32,13 +32,26 @@ def get_quantization_module():
 @register_custom_op("flashinfer::packbits", mutates_args=())
 def _packbits(x: torch.Tensor, bitorder: str) -> torch.Tensor:
     device = x.device
-    # Byte masks can be normalized in the packing kernel without a bool copy.
-    if x.dtype in (torch.bool, torch.uint8, torch.int8):
-        x = x.contiguous()
-    else:
-        x = x.to(torch.bool)
+    module = get_quantization_module()
+    pack_bytes = getattr(module, "packbits_bytes", None)
     y = torch.empty((x.size(0) + 7) // 8, dtype=torch.uint8, device=device)
-    get_quantization_module().packbits(x, bitorder, y)
+    if pack_bytes is None:
+        # Older prebuilt modules require canonical bool storage and launch
+        # a zero-block grid for empty masks. Preserve native validation.
+        if (
+            x.is_cuda
+            and x.ndim == 1
+            and not x.numel()
+            and bitorder in ("big", "little")
+        ):
+            return y
+        if x.dtype == torch.bool:
+            x = x.view(torch.uint8)
+        module.packbits(x.ne(0).contiguous(), bitorder, y)
+    else:
+        if x.dtype not in (torch.bool, torch.uint8, torch.int8):
+            x = x.to(torch.bool)
+        pack_bytes(x.contiguous(), bitorder, y)
     return y
 
 
