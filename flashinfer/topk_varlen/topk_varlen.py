@@ -105,9 +105,8 @@ _BLACKWELL_PLUS_CCS = [100, 103, 107, 110, 120, 121]
 # lacks. Rubin keeps both (datacentre cluster shape, same PTX surface). radix
 # serves SM110+.
 _GVR_CCS = [100, 103, 107]
-# GVR V2 self-sampling kernels compile and run cleanly on SM120/SM121 as well
-# when cluster > 1 paths are disabled (1x1x1 cluster shape) and unsplit big-slab
-# dynamic SMEM is gated by the device opt-in shared memory limit.
+# GVR V2 also runs on SM120/SM121: its planner leaves out the kernels that need
+# more than 99 KiB of shared memory, and the cluster kernels (not tested there).
 _GVR2_CCS = [100, 103, 107, 120, 121]
 
 # DKG filtered-radix backend (vendored CuTe-DSL kernel, see
@@ -1868,9 +1867,8 @@ def top_k_varlen(
                               affecting only the speed; ``load_balance``
                               ignored; padded value slots hold
                               ``finfo(float32).min``; NaN ordering is
-                              implementation-specific (the engines used on
-                              SM120 and SM121 skip NaN logits, which
-                              ``"radix"`` selects). Decode mode, and the
+                              implementation-specific (rows with NaN can
+                              differ from ``"radix"``). Decode mode, and the
                               only backend of windowed (prefill) mode. CUDA
                               graphs: a geometry must be compiled before it is
                               captured. Warm up each decode geometry (row

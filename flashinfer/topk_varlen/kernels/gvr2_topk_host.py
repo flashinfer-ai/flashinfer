@@ -1147,13 +1147,6 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         # scattered stores for a barrier + copy, a 5-25% win when latency-bound and
         # a 3-4% loss when the grid is several waves deep (measured B200/B300)
         stage_out = _reg_stage_out(num_rows, sms)
-        reg_pt_smem = pt_smem
-        if (
-            reg_pt_smem > 0
-            and dev.STATIC_BYTES + plan_free["smem"] + 4 * reg_pt_smem + (4 * k if stage_out else 0)
-            > max_smem
-        ):
-            reg_pt_smem = 0
         fn = _gate_first_call(
             dev.get_compiled__reg(
                 tuple(plan_free["tpl"]),
@@ -1162,7 +1155,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 next_n=next_n,
                 cr_shift=cr_shift,
                 hint_free=hint_free,
-                pt_smem=reg_pt_smem,
+                pt_smem=pt_smem,
                 stage_out=stage_out,
                 **pg,
             )
@@ -1175,10 +1168,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 n_kernel,
                 rt_f["CMP"],
                 rt_f["QC"],
-                dev.STATIC_BYTES
-                + plan_free["smem"]
-                + 4 * reg_pt_smem
-                + (4 * k if stage_out else 0),
+                dev.STATIC_BYTES + plan_free["smem"] + 4 * pt_smem + (4 * k if stage_out else 0),
             ),
         )
         _VARLEN_CACHE[key] = lc
