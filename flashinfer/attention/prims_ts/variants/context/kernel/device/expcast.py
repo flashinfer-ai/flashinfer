@@ -197,6 +197,29 @@ def f32x2_fma_clamp128(
 
 
 @cute.jit
+def f32x2_shift_fma_clamp128(
+    s0: Float32, s1: Float32, rm: Float32, scale: Float32, bias: Float32
+) -> Int32:
+    """Subtract tile row max before FP32 ExpCast affine for huge finite logits."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .f32 d0, d1, c0, c1;
+            .reg .b32 y, k128;
+            mov.b32 k128, 0x43004300;
+            sub.rn.f32 d0, {$r0}, {$r2};
+            sub.rn.f32 d1, {$r1}, {$r2};
+            fma.rn.f32 c0, d0, {$r3}, {$r4};
+            fma.rn.f32 c1, d1, {$r3}, {$r4};
+            cvt.rn.relu.bf16x2.f32 y, c1, c0;
+            add.rn.bf16x2 {$w0}, y, k128;
+        }""",
+        write_only_types=[Int32],
+        read_only_args=[s0, s1, rm, scale, bias],
+    )
+
+
+@cute.jit
 def tail_pair_mask(k_even: Int32, tail_len: Int32) -> Int32:
     """Bitmask keeping valid halves of a magic-128 bf16x2 pair before ``tail_len``."""
     return cute.arch.inline_ptx(

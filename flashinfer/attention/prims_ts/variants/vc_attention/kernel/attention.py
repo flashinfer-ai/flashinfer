@@ -35,6 +35,7 @@ from ...context.kernel.device.expcast import (
     ceil_eighth,
     e4m3x4_rowsum_f32,
     f32x2_fma_clamp128,
+    f32x2_shift_fma_clamp128,
     split_bf16_hi_lo_word,
     tail_pair_mask,
 )
@@ -81,6 +82,72 @@ from ..ops import (
 # ---------------------------------------------------------------------------
 # SM90 Warp-Specialized WGMMA + TMA VC-Attention Kernel
 # ---------------------------------------------------------------------------
+# Above this |m|, -8*m + VC_EXPCAST_CODE_BIAS loses sub-code FP32 precision.
+_LARGE_M_THRESHOLD = 65536.0
+
+
+@cute.jit
+def _pack_expcast_pairs(
+    s_acc,
+    rm0: Float32,
+    rm1: Float32,
+    new_m0: Float32,
+    new_m1: Float32,
+    tile_scale: Float32,
+):
+    """Pack 64 scores into two 16-word magic-128 bf16x2 ExpCast arrays."""
+    code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
+    y0 = cute.make_rmem_tensor((16,), Int32)
+    y1 = cute.make_rmem_tensor((16,), Int32)
+    large_m = cute.arch.vote_any_sync(
+        (cute.arch.fmax(new_m0, Float32(0.0) - new_m0) > Float32(_LARGE_M_THRESHOLD))
+        | (cute.arch.fmax(new_m1, Float32(0.0) - new_m1) > Float32(_LARGE_M_THRESHOLD))
+    ) != Int32(0)
+    if large_m:
+        shift0 = (rm0 * tile_scale - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        shift1 = (rm1 * tile_scale - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        for nt in cutlass.range_constexpr(16):
+            y0[nt] = f32x2_shift_fma_clamp128(
+                Float32(s_acc[nt * 4 + 0]),
+                Float32(s_acc[nt * 4 + 1]),
+                rm0,
+                code_scale,
+                shift0,
+            )
+            y1[nt] = f32x2_shift_fma_clamp128(
+                Float32(s_acc[nt * 4 + 2]),
+                Float32(s_acc[nt * 4 + 3]),
+                rm1,
+                code_scale,
+                shift1,
+            )
+    else:
+        code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        code_bias1 = (Float32(0.0) - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        for nt in cutlass.range_constexpr(16):
+            y0[nt] = f32x2_fma_clamp128(
+                Float32(s_acc[nt * 4 + 0]),
+                Float32(s_acc[nt * 4 + 1]),
+                code_scale,
+                code_bias0,
+            )
+            y1[nt] = f32x2_fma_clamp128(
+                Float32(s_acc[nt * 4 + 2]),
+                Float32(s_acc[nt * 4 + 3]),
+                code_scale,
+                code_bias1,
+            )
+    return [y0[nt] for nt in range(16)], [y1[nt] for nt in range(16)]
+
+
 class VcWgmmaAttention:
     """Warp-specialized 3-WG WGMMA + TMA VC-Attention kernel for SM90."""
 
@@ -90,27 +157,25 @@ class VcWgmmaAttention:
         qk_kind: str,
         out_is_bf16: bool,
         demean: bool,
-        repair_tiles: int,
+        repair_tokens: int,
         num_heads: int,
         seq_len_q: int,
         seq_len_kv: int,
         is_persistent: bool,
         max_active_clusters: int,
         enable_pdl: bool,
-        repair_tail_len: int = 0,
     ) -> None:
         self.cfg = VcProblem(
             qk_kind=qk_kind,
             out_is_bf16=out_is_bf16,
             demean=demean,
-            repair_tiles=repair_tiles,
+            repair_tokens=repair_tokens,
             num_heads=num_heads,
             seq_len_q=seq_len_q,
             seq_len_kv=seq_len_kv,
             is_persistent=is_persistent,
             max_active_clusters=max_active_clusters,
             enable_pdl=enable_pdl,
-            repair_tail_len=repair_tail_len,
         )
         self.smem = SmemLayout.pack(
             [
@@ -350,31 +415,9 @@ class VcWgmmaAttention:
                 new_m0 = cute.arch.fmax(m0, tm0)
                 new_m1 = cute.arch.fmax(m1, tm1)
 
-            code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
-            code_bias0 = (Float32(0.0) - new_m0) * Float32(
-                E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS)
-            code_bias1 = (Float32(0.0) - new_m1) * Float32(
-                E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS)
-            y0 = [
-                f32x2_fma_clamp128(
-                    Float32(s_acc[nt * 4 + 0]),
-                    Float32(s_acc[nt * 4 + 1]),
-                    code_scale,
-                    code_bias0,
-                )
-                for nt in range(16)
-            ]
-            y1 = [
-                f32x2_fma_clamp128(
-                    Float32(s_acc[nt * 4 + 2]),
-                    Float32(s_acc[nt * 4 + 3]),
-                    code_scale,
-                    code_bias1,
-                )
-                for nt in range(16)
-            ]
+            y0, y1 = _pack_expcast_pairs(
+                s_acc, Float32(rm0_i), Float32(rm1_i), new_m0, new_m1, tile_scale
+            )
             if cutlass.const_expr(mask_len > 0):
                 tm = [
                     tail_pair_mask(Int32(nt * 8) + (qlane << Int32(1)), Int32(mask_len))
@@ -448,25 +491,7 @@ class VcWgmmaAttention:
                 new_m0 = cute.arch.fmax(m0, tm0)
                 new_m1 = cute.arch.fmax(m1, tm1)
 
-            code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
-            code_bias0 = (Float32(0.0) - new_m0) * Float32(
-                E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS)
-            code_bias1 = (Float32(0.0) - new_m1) * Float32(
-                E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS)
-            y0 = [
-                f32x2_fma_clamp128(
-                    s_acc[nt * 4 + 0], s_acc[nt * 4 + 1], code_scale, code_bias0
-                )
-                for nt in range(16)
-            ]
-            y1 = [
-                f32x2_fma_clamp128(
-                    s_acc[nt * 4 + 2], s_acc[nt * 4 + 3], code_scale, code_bias1
-                )
-                for nt in range(16)
-            ]
+            y0, y1 = _pack_expcast_pairs(s_acc, rm0, rm1, new_m0, new_m1, tile_scale)
             if cutlass.const_expr(mask_len > 0):
                 tm = [
                     tail_pair_mask(Int32(nt * 8) + (qlane << Int32(1)), Int32(mask_len))
@@ -1716,27 +1741,25 @@ class VcWarpMmaAttention:
         qk_kind: str,
         out_is_bf16: bool,
         demean: bool,
-        repair_tiles: int,
+        repair_tokens: int,
         num_heads: int,
         seq_len_q: int,
         seq_len_kv: int,
         is_persistent: bool,
         max_active_clusters: int,
         enable_pdl: bool,
-        repair_tail_len: int = 0,
     ) -> None:
         self.cfg = VcProblem(
             qk_kind=qk_kind,
             out_is_bf16=out_is_bf16,
             demean=demean,
-            repair_tiles=repair_tiles,
+            repair_tokens=repair_tokens,
             num_heads=num_heads,
             seq_len_q=seq_len_q,
             seq_len_kv=seq_len_kv,
             is_persistent=is_persistent,
             max_active_clusters=max_active_clusters,
             enable_pdl=enable_pdl,
-            repair_tail_len=repair_tail_len,
         )
         self.smem = SmemLayout.pack(
             [
@@ -2127,8 +2150,10 @@ class VcWarpMmaAttention:
                 max(max(r1[2], r1_b[2]), max(r1[3], r1_b[3])),
             )
             rm0_i, rm1_i = dual_i32_group4_max(lm0_i, lm1_i)
-            tm0 = ceil_eighth(Float32(rm0_i) * tile_scale)
-            tm1 = ceil_eighth(Float32(rm1_i) * tile_scale)
+            rm0 = Float32(rm0_i)
+            rm1 = Float32(rm1_i)
+            tm0 = ceil_eighth(rm0 * tile_scale)
+            tm1 = ceil_eighth(rm1 * tile_scale)
         else:
             if cutlass.const_expr(mask_len > 0):
                 for nt in cutlass.range_constexpr(16):
@@ -2194,53 +2219,120 @@ class VcWarpMmaAttention:
             new_m0 = cute.arch.fmax(m0, tm0)
             new_m1 = cute.arch.fmax(m1, tm1)
 
-        # Pack FP32 ExpCast into p_regs before rescaling O so s_acc dies first.
+        # Pack FP32 ExpCast directly into p_regs before rescaling O so s_acc dies first.
         code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
-        code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-            VC_EXPCAST_CODE_BIAS
-        )
-        code_bias1 = (Float32(0.0) - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-            VC_EXPCAST_CODE_BIAS
-        )
-        y0 = [
-            f32x2_fma_clamp128(
-                Float32(s_acc[nt * 4 + 0]),
-                Float32(s_acc[nt * 4 + 1]),
-                code_scale,
-                code_bias0,
+        large_m = cute.arch.vote_any_sync(
+            (
+                cute.arch.fmax(new_m0, Float32(0.0) - new_m0)
+                > Float32(_LARGE_M_THRESHOLD)
             )
-            for nt in range(16)
-        ]
-        y1 = [
-            f32x2_fma_clamp128(
-                Float32(s_acc[nt * 4 + 2]),
-                Float32(s_acc[nt * 4 + 3]),
-                code_scale,
-                code_bias1,
+            | (
+                cute.arch.fmax(new_m1, Float32(0.0) - new_m1)
+                > Float32(_LARGE_M_THRESHOLD)
             )
-            for nt in range(16)
-        ]
-        if cutlass.const_expr(mask_len > 0):
-            tm = [
-                tail_pair_mask(
-                    Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4)),
-                    Int32(mask_len),
-                )
-                for nt in range(16)
-            ]
-            y0 = [y0[nt] & tm[nt] for nt in range(16)]
-            y1 = [y1[nt] & tm[nt] for nt in range(16)]
-
-        for vf in cutlass.range_constexpr(4):
-            for half in cutlass.range_constexpr(2):
-                nt0 = vf * 4 + half * 2
-                nt1 = nt0 + 1
-                p_regs[vf * 4 + half * 2 + 0] = cute.arch.prmt(
-                    y0[nt0], y0[nt1], Int32(0x6420)
-                )
-                p_regs[vf * 4 + half * 2 + 1] = cute.arch.prmt(
-                    y1[nt0], y1[nt1], Int32(0x6420)
-                )
+        ) != Int32(0)
+        if large_m:
+            shift0 = (rm0 * tile_scale - new_m0) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
+            shift1 = (rm1 * tile_scale - new_m1) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
+            for vf in cutlass.range_constexpr(4):
+                for half in cutlass.range_constexpr(2):
+                    nt0 = vf * 4 + half * 2
+                    nt1 = nt0 + 1
+                    a0 = f32x2_shift_fma_clamp128(
+                        Float32(s_acc[nt0 * 4 + 0]),
+                        Float32(s_acc[nt0 * 4 + 1]),
+                        rm0,
+                        code_scale,
+                        shift0,
+                    )
+                    a1 = f32x2_shift_fma_clamp128(
+                        Float32(s_acc[nt1 * 4 + 0]),
+                        Float32(s_acc[nt1 * 4 + 1]),
+                        rm0,
+                        code_scale,
+                        shift0,
+                    )
+                    b0 = f32x2_shift_fma_clamp128(
+                        Float32(s_acc[nt0 * 4 + 2]),
+                        Float32(s_acc[nt0 * 4 + 3]),
+                        rm1,
+                        code_scale,
+                        shift1,
+                    )
+                    b1 = f32x2_shift_fma_clamp128(
+                        Float32(s_acc[nt1 * 4 + 2]),
+                        Float32(s_acc[nt1 * 4 + 3]),
+                        rm1,
+                        code_scale,
+                        shift1,
+                    )
+                    if cutlass.const_expr(mask_len > 0):
+                        m_a = tail_pair_mask(
+                            Int32(nt0 * 8)
+                            + ((qlane << Int32(1)) ^ Int32((nt0 & 1) * 4)),
+                            Int32(mask_len),
+                        )
+                        m_b = tail_pair_mask(
+                            Int32(nt1 * 8)
+                            + ((qlane << Int32(1)) ^ Int32((nt1 & 1) * 4)),
+                            Int32(mask_len),
+                        )
+                        a0, a1, b0, b1 = a0 & m_a, a1 & m_b, b0 & m_a, b1 & m_b
+                    p_regs[nt0] = cute.arch.prmt(a0, a1, Int32(0x6420))
+                    p_regs[nt1] = cute.arch.prmt(b0, b1, Int32(0x6420))
+        else:
+            code_bias0 = (Float32(0.0) - new_m0) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
+            code_bias1 = (Float32(0.0) - new_m1) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
+            for vf in cutlass.range_constexpr(4):
+                for half in cutlass.range_constexpr(2):
+                    nt0 = vf * 4 + half * 2
+                    nt1 = nt0 + 1
+                    a0 = f32x2_fma_clamp128(
+                        Float32(s_acc[nt0 * 4 + 0]),
+                        Float32(s_acc[nt0 * 4 + 1]),
+                        code_scale,
+                        code_bias0,
+                    )
+                    a1 = f32x2_fma_clamp128(
+                        Float32(s_acc[nt1 * 4 + 0]),
+                        Float32(s_acc[nt1 * 4 + 1]),
+                        code_scale,
+                        code_bias0,
+                    )
+                    b0 = f32x2_fma_clamp128(
+                        Float32(s_acc[nt0 * 4 + 2]),
+                        Float32(s_acc[nt0 * 4 + 3]),
+                        code_scale,
+                        code_bias1,
+                    )
+                    b1 = f32x2_fma_clamp128(
+                        Float32(s_acc[nt1 * 4 + 2]),
+                        Float32(s_acc[nt1 * 4 + 3]),
+                        code_scale,
+                        code_bias1,
+                    )
+                    if cutlass.const_expr(mask_len > 0):
+                        m_a = tail_pair_mask(
+                            Int32(nt0 * 8)
+                            + ((qlane << Int32(1)) ^ Int32((nt0 & 1) * 4)),
+                            Int32(mask_len),
+                        )
+                        m_b = tail_pair_mask(
+                            Int32(nt1 * 8)
+                            + ((qlane << Int32(1)) ^ Int32((nt1 & 1) * 4)),
+                            Int32(mask_len),
+                        )
+                        a0, a1, b0, b1 = a0 & m_a, a1 & m_b, b0 & m_a, b1 & m_b
+                    p_regs[nt0] = cute.arch.prmt(a0, a1, Int32(0x6420))
+                    p_regs[nt1] = cute.arch.prmt(b0, b1, Int32(0x6420))
 
         if cutlass.const_expr(not is_first):
             do_rescale = Int32(
@@ -3096,8 +3188,7 @@ def compile_vc_context(compile_spec: Any):
         qk_kind=qk_kind,
         out_is_bf16=compile_spec.out_dtype == torch.bfloat16,
         demean=vc_cfg.demean,
-        repair_tiles=vc_cfg.repair_tiles,
-        repair_tail_len=vc_cfg.repair_tail_len,
+        repair_tokens=vc_cfg.repair_tokens,
         num_heads=num_heads,
         seq_len_q=max_q_len,
         seq_len_kv=max_seq_len_k,

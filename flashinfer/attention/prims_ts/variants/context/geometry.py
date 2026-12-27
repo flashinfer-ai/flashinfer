@@ -754,11 +754,7 @@ def resolve_context_plan_geometry(
         if head_dim_vo is None
         else validate_static_extent(head_dim_vo, "head_dim_vo")
     )
-    if (
-        vc is not None
-        and vc.repair_tokens is not None
-        and vc.repair_tokens > max_kv_len
-    ):
+    if vc is not None and vc.repair_tokens > max_kv_len:
         raise ValueError(
             f"repair_tokens ({vc.repair_tokens}) cannot exceed max_kv_len ({max_kv_len})"
         )

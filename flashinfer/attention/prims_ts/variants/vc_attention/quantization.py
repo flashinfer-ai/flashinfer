@@ -57,8 +57,8 @@ from . import (
     VC_HEAD_DIM,
     VC_K_BLOCK_SIZE,
     VCAttentionParams,
+    blocks,
     vc_qk8_dtype,
-    vc_repair_tiles,
 )
 
 # V-Smooth schedule. The paper groups and demeans on the first quarter of the
@@ -103,12 +103,16 @@ class VCAttentionOperands:
     )  # [B, H, ceil(num_kv_tiles / 16), 16, 256] bf16 packed kernel operands
     perm: torch.Tensor | None  # [B, H, S_k] int32/int64 token permutation
     demean: bool = True  # whether the means were subtracted (else zero)
-    repair_tiles: int = 0
     repair_tokens: int = 0
     seq_len_kv: int | None = None  # K/V tokens before the repair tiles and padding
     q: torch.Tensor | None = None  # [B, S_q, H, D] E4M3 rotated Q (QK8)
     q_scale: torch.Tensor | None = None  # [H, B, ceil(S_q / 128)] fp32
     k_scale: torch.Tensor | None = None  # [H, B, ceil(S_k / 128)] fp32
+
+    @property
+    def repair_tiles(self) -> int:
+        """Number of 128-row repair tiles holding ``repair_tokens``."""
+        return blocks(self.repair_tokens, VC_K_BLOCK_SIZE)
 
     @property
     def params(self) -> "VCAttentionParams":
@@ -412,13 +416,13 @@ def quantize_repair(
         )
     validate_prepare_inputs(k)
     s_k = k.shape[1]
-    repair_tiles = vc_repair_tiles(s_k, budget)
+    if not (0.0 < budget < 1.0):
+        raise ValueError(f"budget must be in (0, 1), got {budget}")
     repair_tokens = max(1, round(budget * s_k))
     q8, k_all, v_all, q_scale, k_scale, v_scale = prepare_fn(
         None if q is None else q.contiguous(),
         k.contiguous(),
         v.contiguous(),
-        repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
         enable_pdl=enable_pdl,
     )
@@ -430,7 +434,6 @@ def quantize_repair(
         mu=None,
         perm=None,
         demean=False,
-        repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
         seq_len_kv=s_k,
         q=q8,

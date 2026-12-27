@@ -54,14 +54,21 @@ class VcProblem:
     qk_kind: str
     out_is_bf16: bool
     demean: bool
-    repair_tiles: int
+    repair_tokens: int
     num_heads: int
     seq_len_q: int
     seq_len_kv: int
     is_persistent: bool
     max_active_clusters: int
     enable_pdl: bool
-    repair_tail_len: int = 0
+
+    @property
+    def repair_tiles(self) -> int:
+        return (self.repair_tokens + KT - 1) // KT
+
+    @property
+    def repair_tail_len(self) -> int:
+        return self.repair_tokens % KT
 
     @property
     def is_bf16_qk(self) -> bool:

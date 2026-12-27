@@ -469,8 +469,7 @@ def _run_case(case: _VCCase):
             vc=ops.params,
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
-                repair_tiles=ops.repair_tiles,
-                repair_tokens=ops.repair_tokens if ops.repair_tiles else None,
+                repair_tokens=ops.repair_tokens,
             ),
         )
     else:
@@ -485,8 +484,7 @@ def _run_case(case: _VCCase):
             seq_len_q=case.seq_len_q,
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
-                repair_tiles=ops.repair_tiles,
-                repair_tokens=ops.repair_tokens if ops.repair_tiles else None,
+                repair_tokens=ops.repair_tokens,
             ),
         )
         out = wrapper.run(q_run, ops.k, ops.v, vc=ops.params)
@@ -573,7 +571,7 @@ def test_vc_mean_step():
         num_heads=2,
         vc_config=VCAttentionConfig(
             demean=plain.demean,
-            repair_tiles=plain.repair_tiles,
+            repair_tokens=plain.repair_tokens,
         ),
     )
     out_off = wrapper_off.run(q, plain.k, plain.v, vc=plain.params)
@@ -742,7 +740,7 @@ def test_one_shot_vc_config_requires_the_operands():
             vc=repair.params,
             vc_config=VCAttentionConfig(
                 demean=repair.demean,
-                repair_tiles=repair.repair_tiles,
+                repair_tokens=repair.repair_tokens,
             ),
         )
 
@@ -766,7 +764,7 @@ def test_vc_prepare_compiles_enable_pdl_into_every_pass(
     monkeypatch.setattr(prepare.cute, "compile", lambda kernel, *a, **kw: kernel)
     # QK8 with repair builds all five passes.
     prepare.compiled.__wrapped__(
-        torch.bfloat16, qk8_dtype, False, 1, 1000, 2, 2, 500, 100, enable_pdl
+        torch.bfloat16, qk8_dtype, False, 1, 1000, 2, 500, 100, enable_pdl
     )
     assert set(builds) == {"p1", "p2", "select", "rows", "qk"}
     for spec, compile_fn in builds.values():
@@ -1033,8 +1031,7 @@ def test_vc_preprocessor_step_schedule():
         sm_scale=sm_scale,
         vc_config=VCAttentionConfig(
             demean=late.demean,
-            repair_tiles=late.repair_tiles,
-            repair_tokens=late.repair_tokens if late.repair_tiles else None,
+            repair_tokens=late.repair_tokens,
         ),
     )
     out_late = wrapper_late.run(q, late.k, late.v, vc=late.params)
@@ -1269,29 +1266,21 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
         context_compile.get_compiled_context.cache_clear()
         context_compile.context_compile_spec.cache_clear()
 
-    # VCAttentionConfig validates repair_tokens bounds.
-    assert (
-        VCAttentionConfig(demean=False, repair_tiles=1, repair_tokens=3).repair_tail_len
-        == 3
-    )
-    assert (
-        VCAttentionConfig(
-            demean=False, repair_tiles=1, repair_tokens=128
-        ).repair_tail_len
-        == 0
-    )
-    assert (
-        VCAttentionConfig(
-            demean=False, repair_tiles=2, repair_tokens=200
-        ).repair_tail_len
-        == 72
-    )
-    with pytest.raises(ValueError, match="repair_tokens requires repair_tiles"):
-        VCAttentionConfig(demean=False, repair_tiles=0, repair_tokens=1)
-    with pytest.raises(ValueError, match="repair_tokens must be in"):
-        VCAttentionConfig(demean=False, repair_tiles=1, repair_tokens=0)
-    with pytest.raises(ValueError, match="repair_tokens must be in"):
-        VCAttentionConfig(demean=False, repair_tiles=2, repair_tokens=128)
+    # VCAttentionConfig derives repair_tiles and repair_tail_len from repair_tokens.
+    cfg_partial = VCAttentionConfig(demean=False, repair_tokens=3)
+    assert cfg_partial.repair_tiles == 1 and cfg_partial.repair_tail_len == 3
+    cfg_full = VCAttentionConfig(demean=False, repair_tokens=128)
+    assert cfg_full.repair_tiles == 1 and cfg_full.repair_tail_len == 0
+    cfg_multi = VCAttentionConfig(demean=False, repair_tokens=200)
+    assert cfg_multi.repair_tiles == 2 and cfg_multi.repair_tail_len == 72
+    with pytest.raises(ValueError, match="repair_tokens must be >= 0"):
+        VCAttentionConfig(demean=False, repair_tokens=-1)
+    with pytest.raises(ValueError, match="repair_tokens requires demean=False"):
+        VCAttentionConfig(demean=True, repair_tokens=3)
+    with pytest.raises(TypeError, match="repair_tokens must be an integer"):
+        VCAttentionConfig(demean=False, repair_tokens=True)
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        VCAttentionConfig(demean=False, repair_tiles=1)
 
 
 @_REQUIRES_CONTEXT_GPU
@@ -1376,6 +1365,36 @@ def test_vc_expcast_large_logits():
     torch.testing.assert_close(
         out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
     )
+
+    # Huge uniform finite BF16 logits (Q=K=8192, default scale -> s = 2^33):
+    # -8*m + VC_EXPCAST_CODE_BIAS would round away the bias in FP32 without row-max shift.
+    if torch.cuda.get_device_capability() in vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES:
+        q_huge = torch.full(
+            (1, 1, 1, _HEAD_DIM), 8192.0, device=device, dtype=torch.bfloat16
+        )
+        k_huge = torch.full(
+            (1, 128, 1, _HEAD_DIM), 8192.0, device=device, dtype=torch.bfloat16
+        )
+        ops_huge = vc_quantize(k_huge, v, perm=perm, demean=False)
+        w_huge = BatchPrefillTSWrapper()
+        _plan(
+            w_huge,
+            batch_size=1,
+            seq_len=128,
+            num_heads=1,
+            sm_scale=1.0 / math.sqrt(_HEAD_DIM),
+            qk_dtype=torch.bfloat16,
+            seq_len_q=1,
+            vc_config=VCAttentionConfig(demean=False),
+        )
+        out_huge = w_huge.run(q_huge, ops_huge.k, ops_huge.v, vc=ops_huge.params)
+        assert torch.isfinite(out_huge).all()
+        torch.testing.assert_close(
+            out_huge.float(),
+            torch.ones_like(out_huge, dtype=torch.float32),
+            rtol=0,
+            atol=2e-2,
+        )
 
     # Default 1/sqrt(128) scale with differing logits near 116 (where BF16 affine rounding
     # overflows magic-128 +128 -> 0x437f into E4M3 NaN) and varying V across keys so
@@ -1472,7 +1491,6 @@ def test_vc_repair_unused_slots_masked(seq_kv):
         seq_len_q=16,
         vc_config=VCAttentionConfig(
             demean=False,
-            repair_tiles=ops.repair_tiles,
             repair_tokens=ops.repair_tokens,
         ),
     )

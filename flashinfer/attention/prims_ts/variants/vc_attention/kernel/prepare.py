@@ -1373,7 +1373,6 @@ def compiled(
     batch: int,
     seq_len_kv: int,
     num_heads: int,
-    repair_tiles: int,
     seq_len_q: int,
     repair_tokens: int,
     enable_pdl: bool,
@@ -1389,6 +1388,7 @@ def compiled(
     loads a kernel it or an earlier process compiled on this machine.
     """
     cdt, is_bf16 = in_dtype(dtype)
+    repair_tiles = (repair_tokens + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
     spec = (
         str(dtype),
         str(qk8_dtype),
@@ -1517,7 +1517,6 @@ def vc_prepare(
         perm,
         qk8_dtype=torch.float8_e4m3fn,
         demean=demean,
-        repair_tiles=0,
         repair_tokens=0,
         enable_pdl=enable_pdl,
     )[:5]
@@ -1541,7 +1540,6 @@ def prepare_qk8(
         perm,
         qk8_dtype=qk8_dtype,
         demean=demean,
-        repair_tiles=0,
         repair_tokens=0,
         enable_pdl=enable_pdl,
     )
@@ -1579,19 +1577,19 @@ def prepare_repair(
     v,
     *,
     qk8_dtype: torch.dtype,
-    repair_tiles: int,
     repair_tokens: int,
     enable_pdl: Optional[bool],
 ):
     """V repair operands ``(q8, k_all, v_all, q_scale, k_scale, v_scale)`` in
-    input order plus ``repair_tiles`` tiles of the ``repair_tokens`` largest-residual
-    tokens. The QK8 entries, Q/K codes of ``qk8_dtype``, are ``None`` under QK16."""
+    input order plus ``ceil(repair_tokens / 128)`` tiles of the
+    ``repair_tokens`` largest-residual tokens. The QK8 entries, Q/K codes of
+    ``qk8_dtype``, are ``None`` under QK16."""
     if q is not None and (q.shape[-1] != VC_HEAD_DIM or not q.is_contiguous()):
         raise ValueError(
             f"VC fused preparation needs contiguous head_dim {VC_HEAD_DIM} Q"
         )
-    if not 0 < repair_tokens <= min(repair_tiles * VC_K_BLOCK_SIZE, k.shape[1]):
-        raise ValueError("repair_tokens must fit the repair tiles and the sequence")
+    if not 0 < repair_tokens <= k.shape[1]:
+        raise ValueError("repair_tokens must be in (0, seq_len_kv]")
     k_all, v_all, v_scale, _, _, q8, q_scale, k_scale = prepare(
         q,
         k,
@@ -1599,7 +1597,6 @@ def prepare_repair(
         None,
         qk8_dtype=qk8_dtype,
         demean=False,
-        repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
         enable_pdl=enable_pdl,
     )
@@ -1611,7 +1608,6 @@ def vc_prepare_repair(
     k,
     v,
     *,
-    repair_tiles: int,
     repair_tokens: int,
     enable_pdl: Optional[bool] = None,
 ):
@@ -1621,7 +1617,6 @@ def vc_prepare_repair(
         k,
         v,
         qk8_dtype=torch.float8_e4m3fn,
-        repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
         enable_pdl=enable_pdl,
     )
@@ -1632,7 +1627,6 @@ def vc_prepare_repair_int8(
     k,
     v,
     *,
-    repair_tiles: int,
     repair_tokens: int,
     enable_pdl: Optional[bool] = None,
 ):
@@ -1642,7 +1636,6 @@ def vc_prepare_repair_int8(
         k,
         v,
         qk8_dtype=torch.int8,
-        repair_tiles=repair_tiles,
         repair_tokens=repair_tokens,
         enable_pdl=enable_pdl,
     )
@@ -1656,7 +1649,6 @@ def prepare(
     *,
     qk8_dtype: torch.dtype,
     demean: bool,
-    repair_tiles: int,
     repair_tokens: int,
     enable_pdl: Optional[bool],
 ):
@@ -1676,6 +1668,7 @@ def prepare(
         raise ValueError("k and v must be contiguous")
     dev = k.device
     t = (s_k + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
+    repair_tiles = (repair_tokens + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
     repair = repair_tiles > 0
     rows = vc_repair_kv_len(s_k, repair_tiles) if repair else s_k
     s_q = 0 if q is None else q.shape[1]
@@ -1688,7 +1681,6 @@ def prepare(
             b,
             s_k,
             h,
-            repair_tiles,
             s_q,
             repair_tokens,
             enable_pdl,

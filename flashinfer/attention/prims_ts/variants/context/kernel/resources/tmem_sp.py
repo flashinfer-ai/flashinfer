@@ -287,8 +287,7 @@ class TmemSPResource(MemoryResource):
         smem_p: Optional[SmemPResource] = None,
         vc_q_scale: cute.Tensor | None = None,
         vc_k_scale: cute.Tensor | None = None,
-        vc_repair_tiles: int = 0,
-        vc_repair_tail_rows: int = 0,
+        vc_repair_tokens: int = 0,
         sage_scales: cute.Pointer | None = None,
         num_kv_heads: int | Int32 = 0,
         score_seed_owner: Optional["TmemSPResource"] = None,
@@ -297,17 +296,16 @@ class TmemSPResource(MemoryResource):
     ) -> None:
         """Bind S/P TMEM offsets, Q peer index, and optional varlen metadata.
 
-        The repair tile count is a compile-time constant. It says how many
-        K/V tiles at the end of the loop are VC-Attention outlier tiles. It is
-        zero on plans that restore the tile means. VC-Attention-QK8 plans carry
-        the fixed Q and K/V lengths on ``cfg``, which address the scale tables.
-        ``smem_k`` is the K staging resource whose scale atoms an MXFP8 QK step
-        copies.
+        ``vc_repair_tokens`` is a compile-time constant giving the valid
+        VC-Attention outlier token count (0 on plans that restore tile means).
+        VC-Attention-QK8 plans carry the fixed Q and K/V lengths on ``cfg``,
+        which address the scale tables. ``smem_k`` is the K staging resource
+        whose scale atoms an MXFP8 QK step copies.
         """
         super().__init__(pipeline_config=pipeline_config, **kwargs)
         self.cfg = cfg
-        self.vc_repair_tiles = vc_repair_tiles
-        self.vc_repair_tail_rows = vc_repair_tail_rows
+        self.vc_repair_tiles = (vc_repair_tokens + 127) // 128
+        self.vc_repair_tail_rows = vc_repair_tokens % 128
         self.score_seed_owner = score_seed_owner
         if smem_k is not None:
             self.smem_k_alloc = smem_k.alloc

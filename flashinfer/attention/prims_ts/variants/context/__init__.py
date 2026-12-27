@@ -1357,7 +1357,7 @@ def batch_prefill(
         # config, operands with no tile means may be repair operands.
         raise NotImplementedError(
             "batch_prefill does not run V repair operands; plan "
-            "BatchPrefillTSWrapper with VCAttentionConfig(repair_tiles=...), or "
+            "BatchPrefillTSWrapper with VCAttentionConfig(demean=False, repair_tokens=...), or "
             "pass vc_config=VCAttentionConfig(demean=False) for plain operands"
         )
     if vc is not None and vc_config is None:

@@ -71,7 +71,7 @@ operands; `vc_config` without `vc` is rejected, and V repair operands need a wra
 | Output dtype | `torch.bfloat16` or `torch.float16` |
 | Geometry | `head_dim=128`, `num_qo_heads == num_kv_heads`, `packed_query=False`, `mask_type="dense"` |
 | Kernel form | SM100/SM103: QK16 runs two-CTA UMMA, QK8 follows the device default; SM90: warp-specialized WGMMA + TMA; SM120: warp-MMA + TMA (static persistent when work exceeds one wave) |
-| Recipes | Tile means (`demean=True`, default); plain E4M3 V (`demean=False`); V repair (`demean=False`, `repair_tiles > 0`) |
+| Recipes | Tile means (`demean=True`, default); plain E4M3 V (`demean=False`); V repair (`demean=False`, `repair_tokens > 0`) |
 | Preparation inputs | CUDA bf16/fp16 `[B, S, H, 128]` K/V (and Q under QK8); QK16 plans need bf16 Q/K |
 | LSE / attention sinks | Unsupported |
 
@@ -119,7 +119,7 @@ and return `VCAttentionOperands`, whose `.params` is the run-time object:
 codes), and `vc_quantize_repair` / `vc_quantize_repair_int8` (V repair operands of
 either recipe: the budget fraction of tokens with the largest residual energy gets
 a repair row). A repair plan sets `VCAttentionConfig(demean=False,
-repair_tiles=ops.repair_tiles, repair_tokens=ops.repair_tokens)`. `vc_reference`
+repair_tokens=ops.repair_tokens)`. `vc_reference`
 is the fp32 torch reference.
 
 ## Dataflow
