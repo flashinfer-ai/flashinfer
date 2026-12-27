@@ -612,7 +612,6 @@ def test_mtp_disable_state_update_with_dst_indices():
 
     # 2. Varlen 3D MTP with 2D dst_state_batch_indices including PAD_SLOT_ID.
     cu_seqlens = torch.tensor([0, 3, 5, 9], dtype=torch.int32, device="cuda")
-    n_seqs = cu_seqlens.numel() - 1
     total_tokens = int(cu_seqlens[-1].item())
     tensors = _make_base_tensors(
         total_tokens, H, D, S, G, state_cache_size=12, device="cuda"
@@ -674,7 +673,6 @@ def test_mtp_disable_state_update_with_dst_indices():
     assert torch.equal(vl_out_dis, vl_out_en)
     changed_vl = (vl_state_en != vl_init).flatten(1).any(dim=1).nonzero().flatten()
     assert changed_vl.tolist() == [3, 4, 5, 6, 7, 8, 9, 10]
-    assert n_seqs == 3
 
     # 3. Quantized int16 state + float32 state_scale with 1D dst_state_batch_indices.
     q_state_init = torch.full((8, H, D, S), 100, dtype=torch.int16, device="cuda")
