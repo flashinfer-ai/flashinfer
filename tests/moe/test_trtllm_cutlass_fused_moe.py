@@ -5823,6 +5823,7 @@ def _run_dup_moe(
     enable_alltoall=False,
     ws=None,
     init_out=None,
+    num_active_tokens=None,
 ):
     from flashinfer.fused_moe.core import cutlass_fused_moe
 
@@ -5839,7 +5840,8 @@ def _run_dup_moe(
         enable_alltoall=enable_alltoall,
         enable_pdl=False,
         use_fused_finalize=False,
-        tune_max_num_tokens=max(x.shape[0], 256),
+        num_active_tokens=num_active_tokens,
+        profile_ids=[-1, -1],
         workspace_buffer=ws,
         output=torch.zeros_like(x) if init_out is None else init_out,
     )[0]
@@ -6052,6 +6054,38 @@ def test_duplicate_expert_ids_workspace_reuse_across_calls():
         torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
         if label == "large_all_zero":
             assert torch.all(out == 0)
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("enable_alltoall", [False, True])
+def test_duplicate_expert_ids_num_active_tokens(enable_alltoall):
+    """The map stride stays full num_tokens when only a prefix is live."""
+    torch.manual_seed(5)
+    n, k, ep_size, e_local, h, i = 512, 8, 4, 16, 256, 256
+    x = torch.randn(n, h, dtype=torch.bfloat16, device="cuda")
+    w1 = torch.randn(e_local, 2 * i, h, dtype=x.dtype, device=x.device) * 0.02
+    w2 = torch.randn(e_local, h, i, dtype=x.dtype, device=x.device) * 0.02
+    ids, w = _make_dup_routing(n, k, e_local, ep_size=ep_size)
+    ref = _fp32_swiglu_moe_ref(x, ids, w, w1, w2)
+    ws = _alloc_dup_ws(n, k, e_local * ep_size, ep_size=ep_size, h=h, i=i)
+    active = torch.empty(1, dtype=torch.int32, device=x.device)
+
+    for count in (300, 100, 0):
+        active.fill_(count)
+        _poison_ws(ws, n, k, "tail_index")
+        out = _run_dup_moe(
+            x,
+            ids,
+            w,
+            w1,
+            w2,
+            enable_alltoall=enable_alltoall,
+            ws=ws,
+            init_out=torch.full_like(x, 7.0),
+            num_active_tokens=active,
+        )
+        torch.testing.assert_close(out[:count], ref[:count], rtol=2e-2, atol=2e-2)
+        assert torch.all(out[count:] == 7.0)
 
 
 def _small_moe_inputs(m, hidden, inter, e, top_k, dtype=torch.bfloat16):
