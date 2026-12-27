@@ -19,7 +19,7 @@ from typing import List, Optional, Tuple, Union
 
 import torch
 
-from .api_logging import flashinfer_api
+from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .decode import BatchDecodeWithPagedKVCacheWrapper
 from .jit.cascade import gen_cascade_module
 from .prefill import BatchPrefillWithPagedKVCacheWrapper, single_prefill_with_kv_cache
@@ -221,6 +221,105 @@ def _fake_merge_states(
     v_merged = torch.empty(seq_len, num_heads, head_dim, dtype=v.dtype)
     s_merged = torch.empty(seq_len, num_heads, dtype=torch.float32)
     return v_merged, s_merged
+
+
+@flashinfer_experimental_api(feature="Shared paged KV decode")
+def prepare_shared_paged_decode(
+    query: torch.Tensor,
+    paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    block_tables: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    seq_lens: Optional[torch.Tensor] = None,
+    *,
+    max_pages_per_seq: Optional[int] = None,
+    kv_layout: str = "NHD",
+    q_len_per_req: int = 1,
+    sm_scale: Optional[float] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
+    fixed_split_size: Optional[int] = None,
+):
+    r"""Prepare an on-device schedule for requests sharing physical KV pages.
+
+    The schedule groups identical, aligned runs of pages independently at each
+    position. It needs no prefix tree, query permutation or KV repacking. It
+    is intended for shared-context batches on SM80 or newer. Calling this
+    experimental API explicitly opts in.
+
+    Parameters
+    ----------
+    query : torch.Tensor
+        FP16 or BF16 example of shape ``[batch * q_len_per_req, num_qo_heads, head_dim]``.
+        The head dimension must be 64 or 128. Query and key positional
+        embeddings, if used, must already have been applied.
+    paged_kv_cache : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
+        K and V of shape ``[num_pages, page_size, num_kv_heads, head_dim]`` for
+        NHD, or with the two middle axes swapped for HND. A single tensor
+        stacks K and V along axis 1. Use the query dtype and a power-of-two
+        page size up to 128. K and V must have equal strides and their head
+        vectors must be 16-byte aligned.
+    block_tables : torch.Tensor or tuple of three tensors
+        CUDA int32 ``[batch, max_pages]`` page IDs with unit last stride, or
+        FlashInfer's CSR triple ``(indptr, indices, last_page_len)`` of
+        contiguous CUDA int32 vectors. The latter has one offset per
+        request plus a final offset, a page index stream and one last-page
+        length per request. Equal adjacent offsets mark an empty request.
+    seq_lens : Optional[torch.Tensor]
+        For a dense table, contiguous CUDA int32 ``[batch]`` lengths including
+        query tokens. Zero marks an inactive request. Unused entries are
+        ignored. Omit this argument with CSR.
+    max_pages_per_seq : Optional[int]
+        Capacity for all plans, required for CSR preparation. Defaults to
+        the table width for a dense input. Neither layout requires reading
+        device lengths on the host.
+    kv_layout : str
+        Either ``"NHD"`` or ``"HND"``.
+    q_len_per_req : int
+        One query for decode or up to eight for causal verification. The
+        product with the integer GQA ratio cannot exceed 64. Query j sees
+        the first ``max(0, seq_len - q_len_per_req + j + 1)`` keys.
+    sm_scale : Optional[float]
+        Positive softmax scale, default ``1 / sqrt(head_dim)``.
+
+    workspace_buffer : Optional[torch.Tensor]
+        A contiguous, 16-byte aligned CUDA uint8 vector for partial states.
+        Supply at least ``query.shape[0] * num_qo_heads * (head_dim + 2) * 4``
+        bytes. A smaller budget uses fewer, longer splits. The default
+        internal budget is 128 MiB or one split, whichever is larger. The
+        runner owns the schedule separately. Reserve scratch exclusively
+        during both planning and execution. Keep inputs and outputs
+        disjoint from it.
+
+    fixed_split_size : Optional[int]
+        Pin the split width in pages, disabling adaptive cuts while
+        retaining page sharing. The split must contain at least
+        ``q_len_per_req`` tokens. The scratch budget must accommodate
+        all splits. By default, choose boundaries from the shape, budget
+        and current page runs.
+
+    Returns
+    -------
+    SharedPagedDecode
+        A runner with an initial plan. Call ``plan(block_tables, seq_lens)``
+        or ``plan((indptr, indices, last_page_len))`` once per update, then
+        ``run(query, paged_kv_cache, return_lse=False)``
+        per layer. Both methods support CUDA Graph capture. Keep the runner
+        alive until all its graphs have retired. The optional FP32 LSE is
+        base 2. Empty rows return zero and negative infinity. An invalid
+        length or live page ID yields NaN for the affected request.
+    """
+    from .experimental.shared_kv_decode.backend import SharedPagedDecode
+
+    return SharedPagedDecode(
+        query,
+        paged_kv_cache,
+        block_tables,
+        seq_lens,
+        max_pages_per_seq=max_pages_per_seq,
+        kv_layout=kv_layout,
+        q_len_per_req=q_len_per_req,
+        sm_scale=sm_scale,
+        workspace_buffer=workspace_buffer,
+        fixed_split_size=fixed_split_size,
+    )
 
 
 class MultiLevelCascadeAttentionWrapper:
