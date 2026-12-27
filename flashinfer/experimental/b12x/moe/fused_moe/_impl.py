@@ -2019,8 +2019,8 @@ def _select_dynamic_tile_mn(
         # for dense prefill.  DSV4 TP2 graph-replay probes place M32->M64
         # between 34.5 and 36 routed rows/expert (M32 wins at 34.5; M64 wins
         # at 36).  Keep the conservative integer boundary at 36.  M128 remains
-        # an explicit research override: its external compute tasks are also
-        # M64, while its coarser routing domain adds expert-tail waste.
+        # an explicit override. Only the SM121 materialized specialization
+        # below computes M128 directly. Coarser routing can waste tail rows.
         if routed_rows >= 36 * num_experts:
             return (64, _LEVEL_TILE_N)
         if routed_rows > 16 * num_experts:
@@ -11951,7 +11951,26 @@ def _get_dynamic_kernel(
     )
     if prq_w2s and not prq2:
         raise ValueError("W2-s scales need PRQ weights")
+    # The 128-row FC2 strip addresses eight N128 tiles at once. Keep the
+    # proven geometry and the standard packed layout separate from compact
+    # N64, Trellis and the deterministic partial-output layout.
+    w4a8_compute_m128 = bool(
+        quant_mode == "w4a8_mx"
+        and w4a8_repacked
+        and not w4a8_n64_repacked
+        and not w4a8_csf_inline
+        and materialize_intermediate
+        and not deterministic_output
+        and activation == "silu"
+        and swiglu_limit is None
+        and mma_tiler_mn == (128, 128)
+        and not direct_routing
+        and not external_route_plan
+        and (E, k, n, num_topk) == (256, 2048, 512, 8)
+        and _current_compute_capability() == (12, 1)
+    )
     cache_key = (
+        *(("w4a8_compute_m128_v1",) if w4a8_compute_m128 else ()),
         *(("prq_w2s",) if prq_w2s else ()),
         *(("prq2_staged_compute_m128_v1",) if staged_m128 else ()),
         str(quant_mode),
@@ -12066,6 +12085,8 @@ def _get_dynamic_kernel(
         kernel_kwargs["nvfp4_inline_scales"] = True
     if w4a8_csf_inline:
         kernel_kwargs["w4a8_csf_inline"] = True
+    if w4a8_compute_m128:
+        kernel_kwargs["w4a8_compute_m128"] = True
     kernel = activation_spec.make_dynamic_kernel(**kernel_kwargs)
     if staged_m128:
         kernel.materialized_phase1_kernel = type(kernel.materialized_phase1_kernel)(
