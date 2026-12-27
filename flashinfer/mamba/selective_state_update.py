@@ -184,7 +184,8 @@ def selective_state_update(
         in place.
     intermediate_state_indices : Optional[torch.Tensor]
         Optional indices mapping batch elements to intermediate state buffer positions
-        with shape (batch,)
+        with shape (batch,). The FlashInfer backend does not cache intermediate states
+        for rows whose index equals ``pad_slot_id``; their output is unaffected.
     intermediate_state_scales : Optional[torch.Tensor]
         Optional per-block float32 scale tensor matching ``intermediate_states_buffer``.
         When provided alongside an int16 ``intermediate_states_buffer``, the kernel

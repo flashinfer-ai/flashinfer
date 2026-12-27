@@ -205,6 +205,8 @@ __device__ __forceinline__ void role_update_state_horizontal(SramT& sram, int la
       reinterpret_cast<stateIndex_t const*>(params.intermediate_state_indices);
   auto const icache_idx =
       intermediate_state_indices ? (int64_t)intermediate_state_indices[batch] : state_batch;
+  // Padded intermediate slot: don't cache intermediate states for this row
+  if (icache_idx == params.pad_slot_id) istate_ptr = nullptr;
 
   // Logical column within DSTATE_PAD (for B/C/state smem access and global store bounds)
   auto baseCol = [&](int t, int e) -> int {
@@ -299,7 +301,7 @@ __device__ __forceinline__ void role_update_state_horizontal(SramT& sram, int la
         int64_t const istate_base_dd = icache_idx * params.intermediate_state_stride_batch +
                                        (int64_t)head * DIM * DSTATE + (int64_t)dd * DSTATE;
         int64_t const istate_step_stride = (int64_t)params.nheads * DIM * DSTATE;
-        state_t* __restrict__ istate_dd_ptr = istate_ptr + istate_base_dd;
+        state_t* __restrict__ istate_dd_ptr = istate_ptr ? istate_ptr + istate_base_dd : nullptr;
 
         // Strength-reduce step-dependent shared memory indexing:
         // replace step * stride multiplies with pointer increments.

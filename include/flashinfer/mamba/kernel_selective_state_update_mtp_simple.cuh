@@ -254,7 +254,8 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
       auto const icache_idx = intermediate_state_indices
                                   ? static_cast<int64_t>(intermediate_state_indices[seq_idx])
                                   : state_batch;
-      sram.state_dst_slots[step] = icache_idx * params.cache_steps + step;
+      sram.state_dst_slots[step] =
+          (icache_idx == params.pad_slot_id) ? SKIP : icache_idx * params.cache_steps + step;
     } else {
       // Final-state only: write at last step
       sram.state_dst_slots[step] =
