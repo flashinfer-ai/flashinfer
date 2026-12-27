@@ -58,6 +58,20 @@ _UNKEYED_PACKAGE_FILES = ("version.py", "_build_meta.py")
 _TRY_STATEMENTS = (ast.Try, getattr(ast, "TryStar", ast.Try))
 
 
+def _dir_py_entries(directory: Path) -> list[str]:
+    entries = []
+    with os.scandir(directory) as it:
+        for entry in it:
+            if entry.name == "__pycache__":
+                continue
+            if entry.name.endswith(".py"):
+                entries.append(entry.name)
+            elif entry.is_dir(follow_symlinks=True):
+                entries.append(f"{entry.name}/")
+    entries.sort()
+    return entries
+
+
 def _resolve_package_module(parts: Sequence[str]) -> Optional[Path]:
     """File of the dotted flashinfer module ``parts`` (first part ``flashinfer``)."""
     if not parts or parts[0] != _PACKAGE_DIR.name:
@@ -258,8 +272,8 @@ class _Source:
                 loaded.add(node.id)
         return imports, sorted(loaded), calls
 
-    def import_target(self, statement: ast.ImportFrom) -> Optional[Path]:
-        """File of the module a ``from ... import`` statement imports from."""
+    def import_parts(self, statement: ast.ImportFrom) -> Optional[list[str]]:
+        """Dotted module parts a ``from ... import`` statement resolves."""
         if statement.level:
             if statement.level - 1 > len(self.package):
                 return None
@@ -267,7 +281,7 @@ class _Source:
         else:
             base = []
         module = statement.module.split(".") if statement.module else []
-        return _resolve_package_module(base + module)
+        return base + module
 
     def dynamic_imports(self, calls: list[ast.Call]):
         """Dotted names of literal ``importlib.import_module`` / ``__import__`` calls."""
@@ -376,13 +390,61 @@ class _ImportClosure:
     def __init__(self):
         self.files: set = set()  # keyed by content
         self.initializers: dict = {}  # path -> names whose import lines are keyed
+        self.directories: set = set()  # package directories consulted during resolution
+        self.file_fingerprints: dict = {}  # path -> pre-read [mtime_ns, size, sha256] or None
+        self.dir_entries: dict = {}  # dir -> pre-traversal sorted entries
         self._sources: dict = {}
         self._seen: set = set()
         self._unkeyed = {_PACKAGE_DIR / name for name in _UNKEYED_PACKAGE_FILES}
 
+    @property
+    def parsed_files(self) -> frozenset:
+        """Every source file read while constructing this closure."""
+        return frozenset(self._sources)
+
+    def _record_dir(self, directory: Path) -> None:
+        if directory not in self.directories:
+            self.directories.add(directory)
+            self.dir_entries[directory] = _dir_py_entries(directory)
+
+    def _resolve(self, parts: Sequence[str]) -> Optional[Path]:
+        if not parts or parts[0] != _PACKAGE_DIR.name:
+            return None
+        directory = _PACKAGE_DIR
+        if directory.is_dir():
+            self._record_dir(directory)
+        for part in parts[1:]:
+            candidate = directory / part
+            if candidate.is_dir():
+                self._record_dir(candidate)
+                directory = candidate
+            else:
+                break
+        return _resolve_package_module(parts)
+
+    def _import_target(
+        self, source: _Source, statement: ast.ImportFrom
+    ) -> Optional[Path]:
+        parts = source.import_parts(statement)
+        return self._resolve(parts) if parts is not None else None
+
     def _source(self, path: Path) -> _Source:
         if path not in self._sources:
-            self._sources[path] = _parse_source(path, path.read_bytes())
+            st_before = path.stat()
+            data = path.read_bytes()
+            st_after = path.stat()
+            if (st_before.st_mtime_ns, st_before.st_size) == (
+                st_after.st_mtime_ns,
+                st_after.st_size,
+            ):
+                self.file_fingerprints[path] = [
+                    st_before.st_mtime_ns,
+                    st_before.st_size,
+                    hashlib.sha256(data).hexdigest(),
+                ]
+            else:
+                self.file_fingerprints[path] = None
+            self._sources[path] = _parse_source(path, data)
         return self._sources[path]
 
     def _once(self, *key) -> bool:
@@ -395,6 +457,7 @@ class _ImportClosure:
         for directory in path.parents:
             if not directory.is_relative_to(_PACKAGE_DIR):
                 break
+            self._record_dir(directory)
             initializer = directory / "__init__.py"
             if initializer != path and initializer.is_file():
                 self.add_initializer(initializer)
@@ -423,7 +486,7 @@ class _ImportClosure:
                 if alias is None:
                     continue
                 if isinstance(statement, ast.ImportFrom):
-                    target = source.import_target(statement)
+                    target = self._import_target(source, statement)
                     if target is not None and not self._source(target).is_initializer:
                         self.add_module(target, frozenset())
                         # A missing from-import can invoke module __getattr__.
@@ -432,7 +495,7 @@ class _ImportClosure:
                         continue
                 self._add_alias(source, statement, alias, lambda: frozenset())
         for statement in source.star_imports:
-            self.add_module(source.import_target(statement), None)
+            self.add_module(self._import_target(source, statement), None)
         self._add_code(source, source.executed)
 
     def add_initializer(self, path: Path) -> None:
@@ -460,17 +523,20 @@ class _ImportClosure:
             # Any attribute may be read: every binding, and every submodule,
             # which becomes an attribute once anything imports it.
             names = set(source.bindings)
-            names.update(
-                child.stem if child.suffix == ".py" else child.name
-                for child in path.parent.iterdir()
-                if child.suffix == ".py"
-                and child.name != "__init__.py"
-                or (child / "__init__.py").is_file()
-            )
+            self._record_dir(path.parent)
+            for child in path.parent.iterdir():
+                if child.is_dir() and child.name != "__pycache__":
+                    self._record_dir(child)
+                if (
+                    child.suffix == ".py"
+                    and child.name != "__init__.py"
+                    or (child / "__init__.py").is_file()
+                ):
+                    names.add(child.stem if child.suffix == ".py" else child.name)
             for name in sorted(names):
                 self.add_symbol(path, name, None)
             for statement in source.star_imports:
-                self.add_module(source.import_target(statement), None)
+                self.add_module(self._import_target(source, statement), None)
             return
         for chain in uses:
             self.add_symbol(
@@ -494,7 +560,7 @@ class _ImportClosure:
             self.initializers[path].add(name)
             # ``from pkg import name`` returns pkg's attribute when it binds
             # one, else the submodule; key both rather than model import order.
-            self.add_module(_resolve_package_module(source.package + [name]), uses)
+            self.add_module(self._resolve(source.package + [name]), uses)
         else:
             self._add_module_code(source)
         bindings = source.bindings.get(name, [])
@@ -506,7 +572,7 @@ class _ImportClosure:
             # Other bindings take their value from code already run at import.
         # A later star import can replace even an unconditional binding.
         for statement in source.star_imports:
-            target = source.import_target(statement)
+            target = self._import_target(source, statement)
             if target is not None and self._source(target).is_initializer:
                 self.add_symbol(target, name, uses)
             elif target is not None:
@@ -527,10 +593,10 @@ class _ImportClosure:
             parts = alias.name.split(".")
             # Every package along the dotted path is imported.
             for depth in range(1, len(parts) + 1):
-                self.add_module(_resolve_package_module(parts[:depth]), frozenset())
-            target = _resolve_package_module(parts if alias.asname else parts[:1])
+                self.add_module(self._resolve(parts[:depth]), frozenset())
+            target = self._resolve(parts if alias.asname else parts[:1])
         else:
-            target = source.import_target(statement)
+            target = self._import_target(source, statement)
         if target is None or (is_import and target in self._unkeyed):
             return
 
@@ -555,12 +621,12 @@ class _ImportClosure:
         imports, loaded, dynamic = source.scope_imports(scope)
         for node, alias in imports:
             if alias.name == "*" and isinstance(node, ast.ImportFrom):
-                self.add_module(source.import_target(node), None)
+                self.add_module(self._import_target(source, node), None)
             else:
                 name = _bound_name(node, alias)
                 self._add_alias(source, node, alias, lambda: source.uses(scope, name))
         for name in dynamic:
-            self.add_module(_resolve_package_module(name.split(".")), None)
+            self.add_module(self._resolve(name.split(".")), None)
         return loaded
 
     def _add_code(self, source: _Source, nodes: list) -> None:
