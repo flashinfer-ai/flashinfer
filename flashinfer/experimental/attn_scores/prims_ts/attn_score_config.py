@@ -1533,7 +1533,12 @@ class AttnScoreConfig:
 
     @property
     def w_stage_bytes(self) -> int:
-        return 0 if self.uniform_query_weight else self.mma_n * (Float32.width // 8)
+        if self.uniform_query_weight:
+            return 0
+        if self.rescale_q:
+            # H4 needs a flat transfer rounded up to TMA's 16-byte minimum.
+            return (self.mma_n + 7) // 8 * 16
+        return self.mma_n * (Float32.width // 8)
 
     @property
     def kv_stage_bytes(self) -> int:

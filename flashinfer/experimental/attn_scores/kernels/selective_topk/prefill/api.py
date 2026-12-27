@@ -16,6 +16,13 @@ Stratified sampling proposes thresholds; exact recovery handles failed rows."""
 import torch
 import functools
 from cutlass import testing
+from ...._selective_math_policy import (
+    acc_math_mode_resolved,
+    is_h64_short_route,
+    resolve_acc_math_mode,
+    resolve_prefill_backend,
+    validate_acc_dtype,
+)
 from ..api import DTYPES, _prefill_weights
 from .candidate_publication import candidate_records_per_row
 from ..mqa_logits_util import KernelLaunch
@@ -99,7 +106,11 @@ class ThrowawayTopK:
     Bounds are not read back or validated here; FP8 scales must cover N keys.
 
     For FP8, Q is [M, H, 128], K is [N, 128], key scales are FP32 [N],
-    and weights are [M, H]. K1 owns the FP32 thresholds, retained samples,
+    and weight tensors are [M, H]. FP16 accumulation requires FP16 weight
+    tensors and selects native_fp16, while uniform weights stay scalar.
+    FP32 accumulation defaults to relu_strict.
+
+    K1 owns the FP32 thresholds, retained samples,
     row-count reset and recovery-queue reset. K2 publishes packed scores and
     request-local indices into four banks per KV part of the int64 candidate
     arena. Each row begins with eight header words (sixteen for the balanced
@@ -129,7 +140,7 @@ class ThrowawayTopK:
         _filter_config=None,
         chunk_rows=256,
         pdl=True,
-        math_mode="relu_strict",
+        math_mode=None,
         acc_dtype=torch.float32,
         uniform_query_weight=False,
         unit_scale=False,
@@ -181,14 +192,18 @@ class ThrowawayTopK:
             raise ValueError("Q and K encodings must match")
         m, n = q.shape[0], k.shape[0]
         heads = q.shape[1]
-        from ...._selective_math_policy import validate_acc_dtype, validate_math_mode
-
-        math_mode = validate_math_mode(
-            math_mode,
-            qkv_dtype=self.qkv_dtype,
-            num_heads=heads,
-            logits_dtype=logits_dtype,
-            backend=backend,
+        resolved_weights_dtype = (
+            acc_dtype if uniform_query_weight else getattr(weights, "dtype", None)
+        )
+        if not acc_math_mode_resolved(acc_dtype, math_mode, resolved_weights_dtype):
+            math_mode = resolve_acc_math_mode(
+                acc_dtype,
+                math_mode,
+                resolved_weights_dtype,
+                default="relu_strict",
+            )
+        weights, weights_dtype = _prefill_weights(
+            q, weights, uniform_query_weight, math_mode, acc_dtype
         )
         acc_dtype = validate_acc_dtype(
             acc_dtype,
@@ -196,6 +211,7 @@ class ThrowawayTopK:
             qkv_dtype=self.qkv_dtype,
             num_heads=heads,
             logits_dtype=logits_dtype,
+            weights_dtype=weights_dtype,
             top_k=top_k,
             backend=backend,
         )
@@ -210,10 +226,18 @@ class ThrowawayTopK:
                 max_keys = 2**31 - 1
         if m == 0 or not 0 < n <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
-        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight, math_mode)
         self._uniform_query_weight = weights if uniform_query_weight else None
-        from ...._selective_math_policy import resolve_prefill_backend
-
+        if backend == "primsts" and acc_dtype == torch.float16:
+            if (_filter_config or {}).get("publish_blocks"):
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "publish_blocks: PrimsTS has no candidate-block publication kernel"
+                )
+            if candidate_k_block_ids is not None:
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "candidate_k_block_ids: PrimsTS has no sparse candidate-block consumption kernel"
+                )
         backend = resolve_prefill_backend(
             backend,
             num_heads=heads,
@@ -223,23 +247,27 @@ class ThrowawayTopK:
             logits_dtype=logits_dtype,
             math_mode=math_mode,
             acc_dtype=acc_dtype,
-            fp16_filter=_capacity_staged
-            and not (heads == 64 and k.shape[0] <= 32 * top_k),
+            fp16_filter=True,
         )
         self.resolved_backend = backend
         if uniform_query_weight and backend != "primsts":
             raise ValueError("uniform_query_weight requires PrimsTS FP8 scoring")
         use_banked = self._prims_banked_candidates = backend == "primsts"
         packed_acc = use_banked and acc_dtype == torch.float16
-        requested_mode = math_mode
+        fp16_rescale = (not unit_scale) if packed_acc else None
+        # Match K2's FP16 arithmetic in K1/K4 while keeping the FP32 arena and serving geometry.
+        self._geometry_math_mode = geometry_mode = (
+            "relu_fast" if packed_acc else math_mode
+        )
         if packed_acc:
-            # K1, the arena layout and the serving geometry follow FP32. Only
-            # K2 changes arithmetic; the selector still ranks FP16 logits.
-            math_mode = "relu_fast"
             self._unit_scale = unit_scale
         sample_dtype = torch.float32 if packed_acc else logits_dtype
         if use_banked and (_filter_config or {}).get("publish_blocks"):
             raise ValueError("PrimsTS does not support candidate block publication")
+        if use_banked and candidate_k_block_ids is not None:
+            raise ValueError(
+                "PrimsTS does not support sparse candidate block consumption"
+            )
         # The CuTe DSL backend stores every key for short domains. Native
         # H32/K2048 block-scaled inputs use sampling to limit FP32 candidate
         # reads. PrimsTS always samples.
@@ -301,7 +329,7 @@ class ThrowawayTopK:
         if (
             candidate_k_block_ids is not None
             or (_filter_config or {}).get("publish_blocks")
-        ) and math_mode == "relu_fast":
+        ) and geometry_mode == "relu_fast":
             raise ValueError(
                 "candidate publication and consumption require strict or native head reduction"
             )
@@ -613,7 +641,7 @@ class ThrowawayTopK:
             heads,
             self.qkv_dtype,
             sample_dtype,
-            policy.get("strict_interleave") and math_mode == "relu_strict",
+            policy.get("strict_interleave") and geometry_mode == "relu_strict",
             dsv4,
         )
         if policy.get("ds41") and self.qkv_dtype == "mxfp4":
@@ -716,7 +744,7 @@ class ThrowawayTopK:
                         "FP32 logits or native FP16 accumulation"
                     )
                 raster_cfg = prefill_binding.banked_raster_config(
-                    candidate_arch, heads, math_mode, self.pdl, uniform_query_weight,
+                    candidate_arch, heads, geometry_mode, self.pdl, uniform_query_weight,
                     tactic=explicit_candidate_tactic,
                 )
                 table = prefill_binding._banked_raster(
@@ -726,7 +754,7 @@ class ThrowawayTopK:
                 self.max_partitions = max_partitions or raster_cfg.num_count_segments
             elif explicit_candidate_tactic is None and supports_raster:
                 offered_raster, table, exchange_cluster = prefill_binding.raster_offer(
-                    candidate_arch, heads, m, n, top_k, math_mode, sms, compression_ratio,
+                    candidate_arch, heads, m, n, top_k, geometry_mode, sms, compression_ratio,
                     self.pdl, uniform_query_weight, max_partitions,
                     max_num_banks=max_num_banks,
                     rescale_q=packed_acc and not unit_scale,
@@ -813,13 +841,13 @@ class ThrowawayTopK:
             (rows // qtile + 2,), device=q.device, dtype=torch.int32
         )
         kb, qb = k.view(torch.uint8), q.view(torch.uint8)
-        safe = math_mode == "relu_fast" and self.qkv_dtype != "mxfp8"
+        safe = geometry_mode == "relu_fast" and self.qkv_dtype != "mxfp8"
         # Block-scaled MXFP8 uses strict ReLU. Unscaled D128 E4M3 dots can double safely,
         # and BF16 weights, including subnormals, halve exactly in FP32.
         prepare_filter_weights = (
             sm100
             and self.qkv_dtype == "fp8"
-            and math_mode == "relu_strict"
+            and geometry_mode == "relu_strict"
             and weights_dtype == torch.bfloat16
             and heads in (32, 64)
         )
@@ -1073,12 +1101,12 @@ class ThrowawayTopK:
             self._candidate_key = candidate_shortlist_key(
                 num_heads=heads,
                 head_dim=128,
-                math_mode=requested_mode,
+                math_mode=math_mode,
                 arch=candidate_arch.name,
                 top_k=top_k,
             )
             default_split = prefill_binding.default_split(
-                heads, m, sms, math_mode, candidate_arch.name
+                heads, m, sms, geometry_mode, candidate_arch.name
             )
             # The incumbent must itself bind before we can build the shortlist.
             if self._max_candidates is not None and candidate_cols % (8 * default_split):
@@ -1113,7 +1141,7 @@ class ThrowawayTopK:
                     heads,
                     m,
                     sms,
-                    math_mode=math_mode,
+                    math_mode=geometry_mode,
                     arch=candidate_arch.name,
                     tactic=candidate_tactic,
                 )
@@ -1202,6 +1230,7 @@ class ThrowawayTopK:
                 uniform_query_weight=uniform_query_weight,
                 uniform_weight=self._uniform_query_weight,
                 sample_limit=sample_limit,
+                fp16_rescale=fp16_rescale,
                 **self._sampler_build.keywords,
             )
             self.sampler_tactic = prepared_sampler.tactic
@@ -1258,9 +1287,10 @@ class ThrowawayTopK:
             and n % 128 == 0
             and sm100
         )
-        # acc_dtype=torch.float16: the filter (K2) accumulates in FP16 and is fp8_safe_filter, not the shared-FP8 one.
-        # The sampler, the recovery and the dense H64 filter of at most 32 * top_k keys (dsv32_short) keep FP32.
-        dsv32_short = heads == 64 and top_k == 2048 and n <= 32 * top_k
+        # The FP16 accumulator uses the safe filter, not the shared-FP8 one.
+        # On CuTeDSL the dense H64/Top2048 short route keeps the FP32 accumulator;
+        # PrimsTS serves FP16 accumulation across all H64 context lengths.
+        dsv32_short = not use_banked and is_h64_short_route(heads, top_k, n)
         fp16_acc = acc_dtype == torch.float16 and not dsv32_short
         if fp16_acc:
             shared_fp8_queries = False
@@ -1317,7 +1347,7 @@ class ThrowawayTopK:
                 ends,
                 k_scale,
                 _score_ends,
-                math_mode,
+                geometry_mode,
                 sms,
                 split_kv=candidate_split_kv,
                 tile_q=candidate_tile,
@@ -1725,6 +1755,8 @@ class ThrowawayTopK:
         )
         if use_banked:
             recovery_args = (recovery_args, recovery_ctas)
+        if fp16_rescale is not None:
+            tuning["fp16_rescale"] = fp16_rescale
         recovery = _compile_gemm(
             self.qkv_dtype,
             "recover",
@@ -1848,7 +1880,7 @@ class ThrowawayTopK:
                     rows=m,
                     keys=n,
                     top_k=top_k,
-                    math_mode=math_mode,
+                    math_mode=geometry_mode,
                     capacity=candidate_cols,
                     spec=spec,
                     pdl=self.pdl,
@@ -1907,7 +1939,7 @@ class ThrowawayTopK:
                     _filter_config=_filter_config,
                     chunk_rows=chunk_rows,
                     pdl=self.pdl,
-                    math_mode=requested_mode,
+                    math_mode=math_mode,
                     acc_dtype=acc_dtype,
                     unit_scale=unit_scale,
                     uniform_query_weight=uniform_query_weight,
@@ -1998,7 +2030,7 @@ class ThrowawayTopK:
                             choice,
                             heads,
                             128,
-                            math_mode,
+                            geometry_mode,
                             self.pdl,
                             uniform_query_weight=uniform_query_weight,
                         )
@@ -2078,7 +2110,7 @@ class ThrowawayTopK:
                         ends,
                         k_scale,
                         _score_ends,
-                        math_mode,
+                        geometry_mode,
                         sms,
                         split_kv=choice.split_kv,
                         tactic=tactic,

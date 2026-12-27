@@ -855,7 +855,8 @@ def _create_tasks(
                 if cutlass.const_expr(cfg.uses_raster_exchange):
                     out.publish_piece_count()
                 elif cutlass.const_expr(proposal is not None):
-                    resources[-1].finish_tile(output=gmem_out)
+                    # K1 appends the optional Q-rescale token after the proposal.
+                    resources[-2 if rescale else -1].finish_tile(output=gmem_out)
                 elif cutlass.const_expr(direct):
                     out.publish_row_count()
                 _work_queue_tail(queue)

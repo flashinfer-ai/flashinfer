@@ -99,6 +99,16 @@ def _shared_row_base(cfg):
 
 
 @cute.jit
+def _stored_score_bits(score, canonicalize_zero: Constexpr[bool] = False):
+    if cutlass.const_expr(canonicalize_zero):
+        # Unit-scale negative-weight XOR leaves zero sums as -0.0; adding +0.0
+        # only at admitted-candidate stores keeps the drain loop unchanged while
+        # matching CuTeDSL +0.0 score bits.
+        score = Float32(score) + Float32(0.0)
+    return fp32_to_i32_bits(score)
+
+
+@cute.jit
 def _publish_warp_ranked(
     base,
     score,
@@ -111,6 +121,7 @@ def _publish_warp_ranked(
     slot_offset_fits_u32: Constexpr[bool],
     interior: Constexpr[bool] = False,
     uniform_ballot: Constexpr[bool] = False,
+    canonicalize_zero: Constexpr[bool] = False,
 ):
     """Append selected records at their warp ballot ranks and return the count."""
     if cutlass.const_expr(interior):
@@ -139,7 +150,7 @@ def _publish_warp_ranked(
             hit & (slot < span),
             cutlass.Uint64(base) + cutlass.Uint64(offset),
             index,
-            fp32_to_i32_bits(score),
+            _stored_score_bits(score, canonicalize_zero),
         )
         if cutlass.const_expr(not skip_popc):
             count = Int32(cute.arch.popc(mask))
@@ -450,7 +461,9 @@ class GmemThrowawayOutResource(MemoryResource):
                         pointer = self.staging._slice(stage_info, local_row, half)
                         pointer += slot * Int32(ThrowawayOutLayout.record_words)
                         pointer.store(Int32(index))
-                        (pointer + 1).store(fp32_to_i32_bits(score))
+                        (pointer + 1).store(
+                            _stored_score_bits(score, self.cfg.unit_scale)
+                        )
                     cursor += n
                     cute.arch.sync_warp()
             self.bulk_state[5 * group] = cursor
@@ -627,7 +640,10 @@ class GmemThrowawayOutResource(MemoryResource):
     @cute.jit
     def _packed(self, score, logical):
         return (
-            cutlass.Uint64(cutlass.Uint32(fp32_to_i32_bits(score))) << 32
+            cutlass.Uint64(
+                cutlass.Uint32(_stored_score_bits(score, self.cfg.unit_scale))
+            )
+            << 32
         ) | cutlass.Uint64(cutlass.Uint32(logical))
 
     @cute.jit
@@ -656,10 +672,16 @@ class GmemThrowawayOutResource(MemoryResource):
             ok_0 = sel_0 & (slot_0 < seg_end)
             ok_1 = sel_1 & (slot_1 < seg_end)
         _store_pair_if(
-            ok_0, addr + Int64(slot_0) * Int64(8), base_0, fp32_to_i32_bits(s0)
+            ok_0,
+            addr + Int64(slot_0) * Int64(8),
+            base_0,
+            _stored_score_bits(s0, self.cfg.unit_scale),
         )
         _store_pair_if(
-            ok_1, addr + Int64(slot_1) * Int64(8), base_1, fp32_to_i32_bits(s1)
+            ok_1,
+            addr + Int64(slot_1) * Int64(8),
+            base_1,
+            _stored_score_bits(s1, self.cfg.unit_scale),
         )
         return cursor_1 + Int32(sel_1)
 
@@ -1115,7 +1137,7 @@ class GmemThrowawayOutResource(MemoryResource):
                 cursor < self.item[1],
                 cutlass.Uint64(dest) + cutlass.Uint64(Uint32(cursor)) * 8,
                 lo + k,
-                fp32_to_i32_bits(score),
+                _stored_score_bits(score, self.cfg.unit_scale),
             )
             cursor += Int32(1)
             mask = mask & (mask - Uint32(1))
@@ -1727,7 +1749,7 @@ class GmemThrowawayOutResource(MemoryResource):
                     hit & (slot < span),
                     cutlass.Uint64(row_addr) + cutlass.Uint64(Uint32(slot)) * 8,
                     kv_pos,
-                    fp32_to_i32_bits(score),
+                    _stored_score_bits(score, self.cfg.unit_scale),
                 )
                 count = Int32(cute.arch.popc(mask))
                 if cutlass.const_expr(peeled):
@@ -1780,6 +1802,7 @@ class GmemThrowawayOutResource(MemoryResource):
             and self.cfg.num_count_segments >= 4,
             interior=interior,
             uniform_ballot=peeled,
+            canonicalize_zero=self.cfg.unit_scale,
         )
 
     @producer_work

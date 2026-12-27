@@ -484,7 +484,7 @@ class _PrimsTSCandidateKernelBase:
                             (head_dim + 4)]`` (with one FP32 scale per key); contiguous KV (``page_size`` 0): FP8 key rows as
                             uint8 ``[tokens, head_dim]``.
             q: FP8 E4M3 queries as uint8 ``[rows * num_heads, head_dim, 1]``.
-            weights: FP32 head weights ``[rows, num_heads]``.
+            weights: Head weights ``[rows, num_heads]`` (FP16 for native_fp16, otherwise FP32).
             values: CANDIDATE: int64 ``[rows, capacity]`` packed candidates (FP32
                             score bits in the high word, request-local key index in
                             the low word), fixed segments at ``s * segment_capacity``;
@@ -784,6 +784,15 @@ class _PrimsTSCandidateKernelBase:
         uniform_weight = None
         if cutlass.const_expr(cfg.uniform_query_weight):
             uniform_weight = weights
+        elif cutlass.const_expr(cfg.rescale_q and cfg.num_heads == 4):
+            # A 4-head half row has only 8 bytes; its row stride is not TMA aligned.
+            w_view = cute.make_tensor(
+                weights.iterator,
+                cute.make_layout((weights.shape[0] * cfg.num_heads,)),
+            )
+            tma_w = ts_cuda.create_tensor_map_tiled_from_view(
+                w_view, box_dims=(min(256, cfg.w_stage_bytes // 2),), stride_order=(0,)
+            )
         else:
             w_view = cute.make_tensor(
                 weights.iterator,

@@ -31,7 +31,7 @@ class FP8PagedMQATopKWrapper:
     per-request lengths and an int32 logical-to-physical page table; query t
     sees ``max(0, length - next_n + t + 1)`` keys. Output contains logical
     per-request key indices and -1 padding. Q is FP8 ``[B,next_n,H,128]`` and
-    weights are FP32 ``[B,next_n,H]``.
+    weights are ``[B,next_n,H]`` in the accumulation dtype.
 
     ``max_batch_size`` bounds the number of requests per ``plan``.
     ``max_chunk_size`` bounds the total query rows per plan, not the rows per
@@ -132,8 +132,8 @@ class FP8PagedMQATopKWrapper:
             Q and K storage format. Only FP8 E4M3FN is supported.
         logits_dtype, weights_dtype : torch.dtype, optional
             Score and head-weight dtypes, both defaulting to ``torch.float32``.
-            ``torch.float16`` logits are supported only with FP16 accumulation;
-            head weights use ``torch.float32`` in either mode.
+            FP16 accumulation requires both to be ``torch.float16``, even
+            when ``uniform_query_weight=True``.
         model_config : str, optional
             Model name that must agree with ``num_heads``, ``head_dim``,
             ``top_k`` and ``compression_ratio``. ``"Qwen3.8-Flash-Next"``
@@ -169,15 +169,17 @@ class FP8PagedMQATopKWrapper:
             Positive original-token to compressed-key ratio. Default is 1.
             ``plan`` lengths and page indices already use compressed keys.
         math_mode : {"relu_fast", "relu_strict", "native_fp16"}, optional
-            Head-reduction arithmetic. None selects ``"relu_fast"``.
+            Head-reduction arithmetic. None selects ``"relu_fast"`` with
+            FP32 accumulation. FP16 accumulation defaults to ``"native_fp16"``
+            and rejects any other mode.
             Fast mode requires finite weights that are zero or have magnitude
             at least ``2**-125``. ``"native_fp16"`` requires FP16 accumulation.
         acc_dtype : torch.dtype, optional
             Filter QK accumulation defaults to FP32. Opt in with
-            ``acc_dtype=torch.float16``, ``math_mode="native_fp16"`` and
-            ``logits_dtype=torch.float16`` for FP8 inputs with head dimension
-            128, 4/8/32/64 heads, and ``top_k=512``. This supports ordinary
-            unsorted, nondeterministic index selection without ``spec`` or
+            ``acc_dtype=torch.float16`` and ``torch.float16`` for both
+            ``weights_dtype`` and ``logits_dtype`` with FP8 inputs, head
+            dimension 128, 4/8/32/64 heads, and ``top_k=512``. This supports
+            ordinary unsorted, nondeterministic index selection without ``spec`` or
             tactic overrides.
             Generic Q must fill the E4M3FN range (448 / amax per head).
             The filter multiplies Q by ``2**-9`` in shared memory before MMA
@@ -318,8 +320,9 @@ class FP8PagedMQATopKWrapper:
         q : torch.Tensor
             Contiguous CUDA E4M3FN ``[B, next_n, num_heads, 128]`` queries.
         weights : torch.Tensor, float, or None
-            Contiguous CUDA float32 ``[B, next_n, num_heads]`` head weights
-            when ``uniform_query_weight=False``. With
+            Contiguous CUDA ``[B, next_n, num_heads]`` head weights when
+            ``uniform_query_weight=False``: FP16 tensors for FP16 accumulation,
+            FP32 tensors otherwise. With
             ``uniform_query_weight=True``, pass a finite Python float scalar
             applied to every head at runtime without recompiling. Omit this
             operand to use ``1.0``.

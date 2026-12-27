@@ -684,7 +684,7 @@ def add_public_options(parser):
         "omission preserves the input profile's weight distribution.",
     )
     parser.add_argument(
-        "--weights-dtype", choices=("float32", "bfloat16"), default="float32"
+        "--weights-dtype", choices=("float32", "bfloat16", "float16"), default="float32"
     )
     parser.add_argument("--qkv-dtype", choices=("fp8", "mxfp4", "mxfp8"), default="fp8")
     parser.add_argument(
@@ -695,7 +695,8 @@ def add_public_options(parser):
         choices=("float32", "float16"),
         default="float32",
         help="QK accumulation type of the selective filter; float16 needs "
-        "--math-mode native_fp16, FP8 inputs and --logits-dtype float16. It "
+        "FP8 inputs, --weights-dtype float16 and --logits-dtype float16, "
+        "and implies --math-mode native_fp16. It "
         "does not change the inputs: see --q-full-range",
     )
     parser.add_argument(
@@ -1256,7 +1257,8 @@ def run_row(kv_len, args):
                 qkv_dtype=encoding,
                 weights_dtype=weights.dtype,
                 logits_dtype=logits_dtype,
-                math_mode=getattr(args, "math_mode", None) or "relu_fast",
+                math_mode=getattr(args, "math_mode", None),
+                acc_dtype=acc_dtype,
             )
         except ValueError as error:
             cutedsl_unavailable = str(error)
@@ -1347,7 +1349,7 @@ def run_row(kv_len, args):
                 rtol=rtol,
                 logits_dtype=logits_dtype,
                 native_scores=full.scores if full is not None else None,
-                math_mode=getattr(args, "math_mode", None),
+                math_mode=selective.math_mode,
                 encoding=encoding,
                 label=label,
                 deterministic=deterministic,
@@ -1674,8 +1676,7 @@ def run_row(kv_len, args):
                         "atol": max(atol, _native_tolerance(fp16_acc)),
                         "rtol": max(rtol, _native_tolerance(fp16_acc)),
                     }
-                    if getattr(args, "math_mode", None)
-                    in ("native_bf16", "native_fp16")
+                    if selective.math_mode in ("native_bf16", "native_fp16")
                     else {"atol": 0.0, "rtol": 0.0}
                     if logits_dtype != torch.float32
                     else {"atol": atol, "rtol": rtol}

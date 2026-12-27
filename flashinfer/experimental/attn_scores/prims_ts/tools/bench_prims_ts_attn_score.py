@@ -4542,6 +4542,8 @@ class _Workload:
                 seed=args.seed,
                 request_lengths=args.request_lengths,
             )
+            if args.math_mode == "native_fp16":
+                data.weights = data.weights.half()
             self.requests = tuple(
                 zip(
                     data.q,
@@ -4563,6 +4565,8 @@ class _Workload:
                 distribution="normalized",
                 positive_weights=True,
             )
+            if args.math_mode == "native_fp16":
+                self.weights = self.weights.half()
             self.qo = self._prefix(args.query_rows)
             self.kv = self._prefix(args.kv_len * args.compression_ratio)
             end = (
@@ -5177,7 +5181,11 @@ def _public_owner(workload, *, reference=False, native_prefill=False, align_rows
         math_mode=args.math_mode,
     )
     if args.math_mode == "native_fp16":
-        common.update(acc_dtype=torch.float16, logits_dtype=torch.float16)
+        common.update(
+            acc_dtype=torch.float16,
+            weights_dtype=torch.float16,
+            logits_dtype=torch.float16,
+        )
     uniform_weight = _uniform_weight_value(args) if uniform else None
     if uniform:
         common["uniform_query_weight"] = True

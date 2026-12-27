@@ -148,7 +148,7 @@ class FP8MQATopKWrapper:
     FP32 scales, weights and logits, and head dimension 128, including
     ``deterministic``, ``sort`` and ``return_topk_scores``. Candidate-block
     publication and consumption use cutedsl.
-    With FP8 inputs, FP32 weights, FP16 logits and ``native_fp16``, opt in
+    With FP8 inputs, FP16 weights and FP16 logits, opt in
     to FP16 filter accumulation with ``acc_dtype=torch.float16``. Generic Q
     must fill the E4M3FN range (448 / amax); no range check is performed.
     An unsupported PrimsTS input contract uses cutedsl when supported there.
@@ -197,8 +197,10 @@ class FP8MQATopKWrapper:
         auto preserves the tensor-weight contract. Other auto requests use
         cutedsl or specialized as described below. Explicit
         ``"primsts"`` supports H4/H8/H32/H64,
-        contiguous FP8 keys with FP32 key scales, FP32 weights and logits,
-        TopK 512/1024/2048, and ``relu_fast`` or ``relu_strict`` arithmetic.
+        contiguous FP8 keys with FP32 key scales, TopK 512/1024/2048, FP32
+        weights and logits with ``relu_fast`` or ``relu_strict`` arithmetic,
+        and FP16 weights and logits with ``acc_dtype=torch.float16``
+        (``native_fp16``).
         PrimsTS accepts up to 8,192 query rows and 1,048,576 compressed keys,
         the same key limit as paged decode. Larger capacities raise.
         Unsupported head, dtype or math contracts
@@ -209,14 +211,17 @@ class FP8MQATopKWrapper:
     top_k : int
         Selected token count per row (512, 1024 or 2048).
     math_mode : str, optional
-        Head reduction mode. The default depends on the Q/K encoding.
+        Head reduction mode. With FP32 accumulation, the default depends on
+        the Q/K encoding and candidate options. FP16 accumulation defaults to
+        ``"native_fp16"`` and rejects any other mode.
     acc_dtype : torch.dtype
         QK dot accumulation type in the filter (``torch.float32`` or
-        ``torch.float16``). ``torch.float16`` requires ``math_mode="native_fp16"``,
-        FP8 inputs, FP16 logits and H4 (``top_k=512``, 1024 or 2048), H32
+        ``torch.float16``). ``torch.float16`` requires FP8 inputs, FP16 weights
+        and logits, and H4 (``top_k=512``, 1024 or 2048), H32
         (``top_k=2048`` or 512) or H64 (``top_k=2048``). PrimsTS also supports
-        H8 with ``top_k=512`` or 2048. The sampler, recovery and H64 K buffers
-        of at most ``32 * top_k`` keys keep FP32 dots.
+        H8 with ``top_k=512`` or 2048 and serves FP16 across all H64 context
+        lengths. On CuTeDSL, the dense H64 route with at most ``32 * top_k``
+        keys keeps FP32 dots.
     compression_ratio : int
         Original tokens per physical key.
     num_keys : int, optional
@@ -233,12 +238,14 @@ class FP8MQATopKWrapper:
         automatically for ``model_config="Qwen3.8-Flash-Next"`` when resolved
         to PrimsTS (keeping real key scales in FP32 accumulation) and leaves
         other configs opt-in. Only explicitly named Qwen with native FP16
-        accumulation requires unit key scales and a nonnegative scalar weight;
-        it does not rescale Q. Pass ``False`` explicitly to keep the ``[Q, H]``
-        head-weight tensor contract (including ``input_buffers()["weights"]``)
-        for ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
+        accumulation requires unit key scales; it does not rescale Q. Pass
+        ``False`` explicitly to keep the ``[Q, H]`` head-weight tensor
+        contract (including ``input_buffers()["weights"]``) for
+        ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
     weights_dtype : torch.dtype
-        Head-weight storage dtype (FP32 or BF16).
+        Head-weight storage dtype (FP32 or BF16 for FP32 accumulation).
+        FP16 accumulation requires ``torch.float16`` even when passing a
+        scalar or ``None`` with ``uniform_query_weight=True``.
     model_config : str, optional
         Model policy matching the head geometry, TopK and compression ratio.
     publish_candidate_blocks : bool
@@ -304,7 +311,7 @@ class FP8MQATopKWrapper:
     factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
     range because values with ``|q| < 8`` round to integers. Exception:
     ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
-    (``k_scale=1``) and a nonnegative scalar weight, skips the ``2**-9`` Q
+    (``k_scale=1``) and a scalar weight, skips the ``2**-9`` Q
     rescale, and therefore requires raw ``Q . K`` dot products and partial sums
     to stay within FP16 range (``<= 65504``).
 
@@ -367,6 +374,13 @@ class FP8MQATopKWrapper:
                 "spec requires backend='primsts' with continuous token TopK"
             )
 
+        if acc_dtype == torch.float16:
+            from ..experimental.attn_scores._selective_math_policy import (
+                resolve_acc_math_mode,
+            )
+
+            math_mode = resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype)
+
         options = dict(
             max_context_length=max_context_length,
             max_chunk_size=max_chunk_size,
@@ -391,6 +405,7 @@ class FP8MQATopKWrapper:
             sort=sort,
             return_topk_scores=return_topk_scores,
         )
+        auto_primsts = False
         if (
             backend == "auto"
             and acc_dtype == torch.float16
@@ -405,6 +420,7 @@ class FP8MQATopKWrapper:
             if prefer_fp16_prefill(options):
                 require_experimental_auto_backends("FP8MQATopKWrapper -> primsts")
                 backend = "primsts"
+                auto_primsts = True
         if uniform_query_weight and backend != "primsts":
             raise ValueError("uniform_query_weight requires backend='primsts'")
         self._capacity_plan: Any
@@ -441,7 +457,9 @@ class FP8MQATopKWrapper:
             if backend == "primsts" and self._capacity_plan._backend == "primsts":
                 from ..api_logging import warn_experimental_backend_once
 
-                warn_experimental_backend_once("FP8MQATopKWrapper", backend)
+                warn_experimental_backend_once(
+                    "FP8MQATopKWrapper", backend, automatic=auto_primsts
+                )
         self._uniform_query_weight = bool(
             getattr(self._capacity_plan, "_uniform_query_weight", False)
         )
@@ -598,12 +616,13 @@ class FP8MQATopKWrapper:
             Contiguous CUDA queries. FP8 and MXFP8 use E4M3FN ``[Q, H, D]``;
             MXFP4 uses packed int8 or uint8 ``[Q, H, D/2]``.
         weights : torch.Tensor, float, or None
-            CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype
-            when ``uniform_query_weight=False``. FP32 weights are contiguous;
-            BF16 rows may be padded. With ``uniform_query_weight=True``, pass a
-            finite Python float scalar applied to every head at runtime without
-            recompiling, or omit this operand to use ``1.0``. The scalar must
-            be nonnegative for explicitly named Qwen with FP16 accumulation.
+            CUDA head weights ``[Q, H]`` with the configured dtype when
+            ``uniform_query_weight=False``. FP16 accumulation accepts only
+            FP16 weight tensors. With FP32 accumulation, FP32 weights are
+            contiguous and BF16 rows may be padded. With
+            ``uniform_query_weight=True``, pass a finite Python float scalar
+            applied to every head at runtime without
+            recompiling, or omit this operand to use ``1.0``.
             No head-dimension normalization is applied. CUDA graphs retain the
             captured scalar.
         k : torch.Tensor
@@ -833,7 +852,7 @@ class FP8MQATopKWrapper:
 
     @property
     def acc_dtype(self) -> torch.dtype:
-        """The requested QK accumulation type. The filter of an H64 wrapper whose
+        """The requested QK accumulation type. On CuTeDSL, an H64 wrapper whose
         K buffer holds at most ``32 * top_k`` keys accumulates in FP32 regardless."""
         return self._capacity_plan.acc_dtype
 

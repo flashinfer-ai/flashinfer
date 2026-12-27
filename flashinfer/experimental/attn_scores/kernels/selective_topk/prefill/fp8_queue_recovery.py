@@ -34,7 +34,20 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-
+from .native_lowp_math import (
+    e4m3x4_shift9,
+    fp16_drain_finish,
+    fp16_drain_packed_pair,
+    fp16_drain_pair,
+    native_add,
+    native_fma,
+    native_fp8_pack,
+    native_fp8_pack_relu,
+    native_hi,
+    native_lo,
+    native_pack,
+    scale_fp16_weights,
+)
 from .selection import sample_tile, propose
 
 _RND_RN = "rn"
@@ -51,6 +64,7 @@ class FP8PrefillMQALogitsKernel:
     Two math warp groups share Q and process adjacent KV blocks."""
 
     uniform_query_weight = False
+    fp16_rescale = None
 
     def __init__(
         self,
@@ -93,6 +107,7 @@ class FP8PrefillMQALogitsKernel:
         next_n: int = 1,
         task_queries: int = 0,
         request_recovery: bool = False,
+        fp16_rescale=None,
     ):
         self.paged_kv = paged_kv
         self.request_recovery = bool(request_recovery)
@@ -105,13 +120,18 @@ class FP8PrefillMQALogitsKernel:
         self.pdl = bool(pdl)
         self.deterministic = deterministic
         self.sort = sort
+        if fp16_rescale is not None:
+            self.fp16_rescale = fp16_rescale
+            acc_dtype = cutlass.Float16
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
         assert not (native_bf16 and native_fp16)
         assert not self.native_lowp or (
             supports_native_recovery(
-                num_heads, top_k, primsts_fp16=native_fp16 and not paged_kv
+                num_heads,
+                top_k,
+                primsts_fp16=native_fp16 and (not paged_kv or fp16_rescale is not None),
             )
             and not use_relu_trick
             and not weights_prepared
@@ -120,6 +140,9 @@ class FP8PrefillMQALogitsKernel:
             (cutlass.Float32, cutlass.Float32),
             (cutlass.Float32, cutlass.Float16),
             (cutlass.Float16, cutlass.Float16),
+        ) and not (
+            fp16_rescale is not None
+            and (acc_dtype, epi_dtype) == (cutlass.Float16, cutlass.Float32)
         ):
             raise ValueError(
                 "FP8PrefillMQALogitsKernel supports only (acc_dtype, epi_dtype) "
@@ -143,8 +166,8 @@ class FP8PrefillMQALogitsKernel:
         self.mode, self.top_k, self.capacity = mode, top_k, capacity
         self.splits, self.packed = splits, packed
         self.persistent_sample = persistent_sample
-        # Uniform recovery stages unit weights. Correct fast ReLU in the
-        # per-key multiplier, just as K1 and K2 do at the admission cutoff.
+        # Uniform recovery bypasses the weight TMA; the FP32 path folds its
+        # weight and fast ReLU correction into the per-key multiplier.
         self.weights_prepared = weights_prepared or uniform_query_weight
         self.sample_size = sample_size
         self.math_registers, self.store_registers = math_registers, store_registers
@@ -167,9 +190,14 @@ class FP8PrefillMQALogitsKernel:
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
         self.weight_dtype = weight_dtype
+        self.packed_weights = (
+            fp16_rescale is True
+            and weight_dtype == cutlass.Float16
+            and not uniform_query_weight
+        )
         if uniform_query_weight:
             self.uniform_query_weight = True
-        self.weight_bytes = 2 if weight_dtype == cutlass.BFloat16 else 4
+        self.weight_bytes = weight_dtype.width // 8
         # The optional ReLU identity (x+abs(x))/2 can overflow for x >= 2**127.
         # Enable it only when input scales and weights keep the intermediate finite.
         self.use_relu_trick = use_relu_trick
@@ -1013,12 +1041,84 @@ class FP8PrefillMQALogitsKernel:
 
     @cute.jit
     def _key_scale(self, scale, weights):
+        if cutlass.const_expr(self.fp16_rescale is not None):
+            return scale
         if cutlass.const_expr(self.uniform_query_weight):
             weight = cutlass.Float32(1.0 if cutlass.const_expr(weights is None) else weights)
             if cutlass.const_expr(self.use_relu_trick):
                 weight *= 0.5
             return scale * weight
         return scale
+
+    @cute.jit
+    def _rescale_query(self, query, stage, tidx):
+        # Match K2's rounded E4M3 Q before either UMMA warp issues.
+        width = self.N * self.head_dim // 4
+        words = cute.make_tensor(
+            cute.recast_ptr(query.iterator, dtype=cutlass.Uint32),
+            cute.make_layout(width * self.num_q_stages),
+        )
+        for j in cutlass.range(tidx - 10 * 32, width, 64, unroll=1):
+            i = stage * width + j
+            words[i] = e4m3x4_shift9(words[i])
+        cute.arch.fence_view_async_shared()
+        subset_barrier(barrier_id=13, number_of_threads=64)
+
+    @cute.jit
+    def _accumulate_native(self, x4, w4, s_acc):
+        if cutlass.const_expr(self.packed_weights):
+            for p in cutlass.range_constexpr(2):
+                pair = native_pack(cutlass.Float16, x4[2 * p], x4[2 * p + 1])
+                s_acc[p] = fp16_drain_packed_pair(
+                    pair,
+                    scale_fp16_weights(w4[p]),
+                    s_acc[p],
+                    True,
+                    self.num_heads,
+                )
+        elif cutlass.const_expr(self.fp16_rescale is not None):
+            if cutlass.const_expr(not self.fp16_rescale):
+                assert self.num_heads == 4, "unit-scale FP16 recovery drain assumes H4"
+            # Match K2's four FP16 chains in both recovery warpgroups.
+            for p in cutlass.range_constexpr(2):
+                s_acc[p] = fp16_drain_pair(
+                    x4[2 * p],
+                    x4[2 * p + 1],
+                    w4[2 * p],
+                    w4[2 * p + 1],
+                    s_acc[p],
+                    self.fp16_rescale,
+                    self.num_heads,
+                )
+        else:
+            s_acc[0] = native_fma(
+                self.native_dtype,
+                native_fp8_pack_relu(self.native_dtype, x4[0], x4[1]),
+                native_fp8_pack(self.native_dtype, w4[0], w4[1]),
+                s_acc[0],
+            )
+            s_acc[1] = native_fma(
+                self.native_dtype,
+                native_fp8_pack_relu(self.native_dtype, x4[2], x4[3]),
+                native_fp8_pack(self.native_dtype, w4[2], w4[3]),
+                s_acc[1],
+            )
+
+    @cute.jit
+    def _finish_native(self, s_acc, scale, weight):
+        reduced = native_add(self.native_dtype, s_acc[0], s_acc[1])
+        if cutlass.const_expr(self.fp16_rescale is not None):
+            # Match K2's half tree and final round before recovery ranks.
+            w = None
+            if cutlass.const_expr(not self.fp16_rescale):
+                w = 1.0 if cutlass.const_expr(weight is None) else weight
+            return fp16_drain_finish(reduced, scale, w, self.fp16_rescale)
+        return cutlass.Float32(
+            self.native_dtype(
+                native_lo(self.native_dtype, reduced)
+                + native_hi(self.native_dtype, reduced)
+            )
+        )
 
     @cute.jit
     def _gemm_body(
@@ -1297,7 +1397,12 @@ class FP8PrefillMQALogitsKernel:
         )
         if cutlass.const_expr(self.uniform_query_weight):
             for index in range(tidx, self.N * self.num_q_stages, self.threads_per_cta):
-                sW[index % self.N, index // self.N] = cutlass.Float32(1.0)
+                if cutlass.const_expr(
+                    self.fp16_rescale is not None and mW_raw is not None
+                ):
+                    sW[index % self.N, index // self.N] = cutlass.Float32(mW_raw)
+                else:
+                    sW[index % self.N, index // self.N] = cutlass.Float32(1.0)
         sScales_0 = smem.allocate_tensor(
             element_type=cutlass.Float32,
             layout=s_smem_layout_staged,
@@ -1745,6 +1850,8 @@ class FP8PrefillMQALogitsKernel:
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
                         q_stage_0 = q_cons_state_umma_0.index
+                        if cutlass.const_expr(self.fp16_rescale is True):
+                            self._rescale_query(sQ, q_stage_0, tidx)
 
                     kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
                     umma_pipeline_0.producer_acquire(umma_prod_state_0)
@@ -1830,6 +1937,8 @@ class FP8PrefillMQALogitsKernel:
                             q_cons_state_umma_1.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_1)
                         q_stage_1 = q_cons_state_umma_1.index
+                        if cutlass.const_expr(self.fp16_rescale is True):
+                            self._rescale_query(sQ, q_stage_1, tidx)
 
                     kv_pipeline_1.consumer_wait(kv_cons_state_umma_1)
                     umma_pipeline_1.producer_acquire(umma_prod_state_1)
@@ -1922,9 +2031,13 @@ class FP8PrefillMQALogitsKernel:
                     MAX_NUM_W_IN_REG = 40
                 else:
                     MAX_NUM_W_IN_REG = min(48, (144 // block_q_val) // 4 * 4)
-                NUM_W_IN_REG = min(MAX_NUM_W_IN_REG, num_heads)
+                NUM_W_IN_REG = (
+                    0
+                    if cutlass.const_expr(self.packed_weights)
+                    else min(MAX_NUM_W_IN_REG, num_heads)
+                )
                 w_cache = cute.make_rmem_tensor(
-                    (NUM_W_IN_REG * block_q_val,), self.epi_dtype
+                    (max(1, NUM_W_IN_REG * block_q_val),), self.epi_dtype
                 )
                 # Per-token KV boundary cache (loaded on Q-block change)
                 kv_start_cache = [cutlass.Int32(0) for _ in range(block_q_val)]
@@ -2223,6 +2336,9 @@ class FP8PrefillMQALogitsKernel:
                                     query_base + q_block_idx * block_q_val
                                 ) + token
                                 if outrow < num_q_tokens:
+                                    assert (
+                                        self.fp16_rescale is None
+                                    ), "fp16_rescale requires recover mode with FP32 epi_dtype"
                                     private_cursors[token] = publish_bank(
                                         result * scale_half,
                                         (kv_pos >= kv_start_cache[token])
@@ -2293,26 +2409,7 @@ class FP8PrefillMQALogitsKernel:
                                             w4 = _subview(
                                                 w_cache, t * NUM_W_IN_REG + h_g, 4
                                             )
-                                            s_acc[0] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[0], x4[1]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[0], w4[1]
-                                                ),
-                                                s_acc[0],
-                                            )
-                                            s_acc[1] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[2], x4[3]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[2], w4[3]
-                                                ),
-                                                s_acc[1],
-                                            )
+                                            self._accumulate_native(x4, w4, s_acc)
                                     else:
                                         for h in cutlass.range_constexpr(
                                             0, reg_h_end, 4
@@ -2358,29 +2455,22 @@ class FP8PrefillMQALogitsKernel:
                                         ):
                                             h_g = i * subtile_n + h
                                             x4 = _subview(tTR_rAcc, h, 4)
-                                            w4 = _subview(
-                                                sw_col, t * num_heads + h_g, 4
-                                            )
-                                            s_acc[0] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[0], x4[1]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[0], w4[1]
-                                                ),
-                                                s_acc[0],
-                                            )
-                                            s_acc[1] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[2], x4[3]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[2], w4[3]
-                                                ),
-                                                s_acc[1],
-                                            )
+                                            if cutlass.const_expr(self.packed_weights):
+                                                packed_w = cute.make_tensor(
+                                                    cute.recast_ptr(
+                                                        sw_col.iterator,
+                                                        dtype=cutlass.Uint32,
+                                                    ),
+                                                    cute.make_layout(self.N // 2),
+                                                )
+                                                w4 = _subview(
+                                                    packed_w, (t * num_heads + h_g) // 2, 2
+                                                )
+                                            else:
+                                                w4 = _subview(
+                                                    sw_col, t * num_heads + h_g, 4
+                                                )
+                                            self._accumulate_native(x4, w4, s_acc)
                                     else:
                                         for h in cutlass.range_constexpr(
                                             smem_h_start, subtile_n, 4
@@ -2432,14 +2522,8 @@ class FP8PrefillMQALogitsKernel:
                                     result_t = (ps[0] + ps[2]) + (ps[1] + ps[3])
                                 else:
                                     if cutlass.const_expr(self.native_lowp):
-                                        reduced = native_add(
-                                            self.native_dtype, s_acc[0], s_acc[1]
-                                        )
-                                        result_t = cutlass.Float32(
-                                            self.native_dtype(
-                                                native_lo(self.native_dtype, reduced)
-                                                + native_hi(self.native_dtype, reduced)
-                                            )
+                                        result_t = self._finish_native(
+                                            s_acc, scale_half, mW_raw
                                         )
                                     else:
                                         result_t = (
@@ -2448,6 +2532,9 @@ class FP8PrefillMQALogitsKernel:
 
                                 # Prefill boundary check + flat logits store
                                 if cutlass.const_expr(self.mode == "filter"):
+                                    assert (
+                                        self.fp16_rescale is None
+                                    ), "fp16_rescale requires recover mode with FP32 epi_dtype"
                                     outrow = (
                                         query_base + q_block_idx * block_q_val
                                     ) + t
@@ -2465,7 +2552,11 @@ class FP8PrefillMQALogitsKernel:
                                         )
                                 else:
                                     emit(
-                                        result_t * scale_half,
+                                        result_t
+                                        if cutlass.const_expr(
+                                            self.fp16_rescale is not None
+                                        )
+                                        else result_t * scale_half,
                                         (query_base + q_block_idx * block_q_val) + t,
                                         kv_pos,
                                         sample_pos,
@@ -2592,9 +2683,13 @@ class FP8PrefillMQALogitsKernel:
                     MAX_NUM_W_IN_REG = 48
                 else:
                     MAX_NUM_W_IN_REG = 36
-                NUM_W_IN_REG = min(MAX_NUM_W_IN_REG, num_heads)
+                NUM_W_IN_REG = (
+                    0
+                    if cutlass.const_expr(self.packed_weights)
+                    else min(MAX_NUM_W_IN_REG, num_heads)
+                )
                 w_cache = cute.make_rmem_tensor(
-                    (NUM_W_IN_REG * block_q_val,), self.epi_dtype
+                    (max(1, NUM_W_IN_REG * block_q_val),), self.epi_dtype
                 )
                 kv_start_cache = [cutlass.Int32(0) for _ in range(block_q_val)]
                 kv_end_cache = [cutlass.Int32(0) for _ in range(block_q_val)]
@@ -2887,6 +2982,9 @@ class FP8PrefillMQALogitsKernel:
                                     query_base + q_block_idx * block_q_val
                                 ) + token
                                 if outrow < num_q_tokens:
+                                    assert (
+                                        self.fp16_rescale is None
+                                    ), "fp16_rescale requires recover mode with FP32 epi_dtype"
                                     private_cursors[token] = publish_bank(
                                         result * scale_half,
                                         (kv_pos >= kv_start_cache[token])
@@ -2956,26 +3054,7 @@ class FP8PrefillMQALogitsKernel:
                                             w4 = _subview(
                                                 w_cache, t * NUM_W_IN_REG + h_g, 4
                                             )
-                                            s_acc[0] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[0], x4[1]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[0], w4[1]
-                                                ),
-                                                s_acc[0],
-                                            )
-                                            s_acc[1] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[2], x4[3]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[2], w4[3]
-                                                ),
-                                                s_acc[1],
-                                            )
+                                            self._accumulate_native(x4, w4, s_acc)
                                     else:
                                         for h in cutlass.range_constexpr(
                                             0, reg_h_end, 4
@@ -3020,29 +3099,22 @@ class FP8PrefillMQALogitsKernel:
                                         ):
                                             h_g = i * subtile_n + h
                                             x4 = _subview(tTR_rAcc, h, 4)
-                                            w4 = _subview(
-                                                sw_col, t * num_heads + h_g, 4
-                                            )
-                                            s_acc[0] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[0], x4[1]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[0], w4[1]
-                                                ),
-                                                s_acc[0],
-                                            )
-                                            s_acc[1] = native_fma(
-                                                self.native_dtype,
-                                                native_fp8_pack_relu(
-                                                    self.native_dtype, x4[2], x4[3]
-                                                ),
-                                                native_fp8_pack(
-                                                    self.native_dtype, w4[2], w4[3]
-                                                ),
-                                                s_acc[1],
-                                            )
+                                            if cutlass.const_expr(self.packed_weights):
+                                                packed_w = cute.make_tensor(
+                                                    cute.recast_ptr(
+                                                        sw_col.iterator,
+                                                        dtype=cutlass.Uint32,
+                                                    ),
+                                                    cute.make_layout(self.N // 2),
+                                                )
+                                                w4 = _subview(
+                                                    packed_w, (t * num_heads + h_g) // 2, 2
+                                                )
+                                            else:
+                                                w4 = _subview(
+                                                    sw_col, t * num_heads + h_g, 4
+                                                )
+                                            self._accumulate_native(x4, w4, s_acc)
                                     else:
                                         for h in cutlass.range_constexpr(
                                             smem_h_start, subtile_n, 4
@@ -3094,14 +3166,8 @@ class FP8PrefillMQALogitsKernel:
                                     result_t = (ps[0] + ps[2]) + (ps[1] + ps[3])
                                 else:
                                     if cutlass.const_expr(self.native_lowp):
-                                        reduced = native_add(
-                                            self.native_dtype, s_acc[0], s_acc[1]
-                                        )
-                                        result_t = cutlass.Float32(
-                                            self.native_dtype(
-                                                native_lo(self.native_dtype, reduced)
-                                                + native_hi(self.native_dtype, reduced)
-                                            )
+                                        result_t = self._finish_native(
+                                            s_acc, scale_half, mW_raw
                                         )
                                     else:
                                         result_t = (
@@ -3109,6 +3175,9 @@ class FP8PrefillMQALogitsKernel:
                                         )
 
                                 if cutlass.const_expr(self.mode == "filter"):
+                                    assert (
+                                        self.fp16_rescale is None
+                                    ), "fp16_rescale requires recover mode with FP32 epi_dtype"
                                     outrow = (
                                         query_base + q_block_idx * block_q_val
                                     ) + t
@@ -3126,7 +3195,11 @@ class FP8PrefillMQALogitsKernel:
                                         )
                                 else:
                                     emit(
-                                        result_t * scale_half,
+                                        result_t
+                                        if cutlass.const_expr(
+                                            self.fp16_rescale is not None
+                                        )
+                                        else result_t * scale_half,
                                         (query_base + q_block_idx * block_q_val) + t,
                                         kv_pos,
                                         sample_pos,
@@ -3273,12 +3346,3 @@ from .deterministic import finite_retry_bound
 from .fused_recovery_emit import emit, finish_recovery
 
 from .fused_recovery_emit import prepare_threshold
-
-from .native_lowp_math import (
-    native_fma,
-    native_add,
-    native_lo,
-    native_hi,
-)
-
-from .native_lowp_math import native_fp8_pack, native_fp8_pack_relu

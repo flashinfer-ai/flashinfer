@@ -18,7 +18,6 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 import cutlass
-from cutlass._mlir.dialects import llvm
 from cutlass._mlir.dialects._nvvm_enum_gen import SharedSpace
 import cutlass.cute as cute
 from cutlass import Float16, Float32, Int32, Int64, Uint32
@@ -35,6 +34,10 @@ from cutlass.experimental.task_scheduling.resources import (
     producer_work,
 )
 
+from ..kernels.selective_topk.prefill.native_lowp_math import (
+    FP16_REBALANCE_SCALE,
+    fp16_drain_vec,
+)
 from .attn_score_config import AttnScoreConfig
 from .attn_score_math import (
     abs_f32,
@@ -195,7 +198,7 @@ class TmemAccResource(MemoryResource):
         self.idesc = prims.Tcgen05InstrDesc.build(
             a_dtype=cutlass.Float8E4M3FN,
             b_dtype=cutlass.Float8E4M3FN,
-            c_dtype=Float16 if cfg.math_mode == "native_fp16" else Float32,
+            c_dtype=cfg.acc_dtype,
             n_dim=cfg.instruction_n,
             m_dim=cfg.mma_m,
         )
@@ -212,7 +215,7 @@ class TmemAccResource(MemoryResource):
             default_factory=lambda: cutlass.vector.full(
                 [
                     cfg.raster_words
-                    if cfg.uses_raster_exchange or getattr(cfg, "rescale_q", False)
+                    if cfg.uses_raster_exchange or cfg.rescale_q
                     else max(1, cfg.eager_fragment_values)
                 ],
                 0.0,
@@ -251,10 +254,7 @@ class TmemAccResource(MemoryResource):
 
     def get_smem_requirements(self) -> list:
         # MMA-owned scales share accumulator full/empty barriers.
-        if self.cfg.uses_separate_scale_pipeline or (
-            self.cfg.math_mode == "native_fp16"
-            and not getattr(self.cfg, "rescale_q", False)
-        ):
+        if self.cfg.uses_separate_scale_pipeline or self.cfg.unit_scale:
             return []
         return self.sf_k.get_smem_requirements()
 
@@ -291,11 +291,7 @@ class TmemAccResource(MemoryResource):
         # Only an embedded K scale crosses SMEM proxies on the raster exchange.
         # SASS otherwise puts MEMBAR.ALL.CTA on the TMEM-only release path.
         if cutlass.const_expr(
-            self.cfg.uses_raster_exchange
-            and (
-                self.cfg.math_mode != "native_fp16"
-                or getattr(self.cfg, "rescale_q", False)
-            )
+            self.cfg.uses_raster_exchange and not self.cfg.unit_scale
         ):
             prims.fence_proxy(
                 kind=prims.Proxy.ASYNC_SHARED, space=SharedSpace.shared_cta
@@ -393,10 +389,7 @@ class TmemAccResource(MemoryResource):
     ) -> None:
         # SASS shows four redundant scale TMAs per stream on the accumulator
         # barrier. Unit-scale filtering needs neither the copies nor their byte count.
-        if cutlass.const_expr(
-            self.cfg.math_mode == "native_fp16"
-            and not getattr(self.cfg, "rescale_q", False)
-        ):
+        if cutlass.const_expr(self.cfg.unit_scale):
             return
         # Raster scales address the unrolled stage's keys; others use the page.
         unrolled = dict(stage=stage) if self.cfg.banked_raster else {}
@@ -421,10 +414,7 @@ class TmemAccResource(MemoryResource):
     @consumer_work(returns=(scale,))
     @cute.jit
     def read_scale(self, stage_info: StageInfo, *, block: Constexpr[int] = 0):
-        if cutlass.const_expr(
-            self.cfg.math_mode == "native_fp16"
-            and not getattr(self.cfg, "rescale_q", False)
-        ):
+        if cutlass.const_expr(self.cfg.unit_scale):
             return Float32(1.0)
         return self.sf_k.read_scale(stage_info, block=block)
 
@@ -444,7 +434,7 @@ class TmemAccResource(MemoryResource):
             self.tmem_base
             + stage_info.stage_idx * Int32(self.cfg.tmem_stage_cols)
             + Int32(block * self.cfg.tmem_slice_cols),
-            Float16 if self.cfg.math_mode == "native_fp16" else Float32,
+            self.cfg.acc_dtype,
         )
         if cutlass.const_expr(self.cfg.epi_stream_q > 1):
             # Complete every slice before the schedule commits acc and releases K.
@@ -461,7 +451,7 @@ class TmemAccResource(MemoryResource):
                             block * (cfg.tmem_slice_cols // cfg.epi_stream_q)
                             + s * cfg.instruction_n
                         ),
-                        Float16 if cfg.math_mode == "native_fp16" else Float32,
+                        cfg.acc_dtype,
                     )
                     op = (
                         prims.Tcgen05MMACollectorOp.FILL
@@ -601,16 +591,14 @@ class TmemAccResource(MemoryResource):
     ):
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         scale = None
-        if cutlass.const_expr(
-            self.cfg.math_mode != "native_fp16" or getattr(self.cfg, "rescale_q", False)
-        ):
+        if cutlass.const_expr(not self.cfg.unit_scale):
             scale = self.sf_k.read_scale(stage_info, block=block, acquire=True)
         values = cute.make_rmem_tensor(self.cfg.raster_words, Float32)
 
         def collect(row, score):
             values[row] = score
 
-        if cutlass.const_expr(getattr(self.cfg, "rescale_q", False)):
+        if cutlass.const_expr(self.cfg.rescale_q):
             _drain_scaled_scores(
                 self.cfg,
                 self._lanes(stage_info, block),
@@ -621,7 +609,7 @@ class TmemAccResource(MemoryResource):
                 defer_round=direct_pair,
                 split_rows=direct_pair,
             )
-        elif cutlass.const_expr(self.cfg.math_mode == "native_fp16"):
+        elif cutlass.const_expr(self.cfg.unit_scale):
             _drain_packed_scores(
                 self.cfg, self._lanes(stage_info, block), self.uniform_weight, values
             )
@@ -733,35 +721,22 @@ def _drain_scaled_scores(
         width = min(width, cfg.num_heads & -cfg.num_heads)
     zero = cutlass.vector.full([2], 0.0, Float16)
     if cfg.uniform_query_weight:
-        w = Float16(Float32(uniform_weight) * Float32(512.0))
+        w = Float16(Float32(uniform_weight) * Float32(FP16_REBALANCE_SCALE))
         factors = cutlass.Vector.from_elements((w, w), Float16)
     else:
         factors = weights.bitcast(Float16)
 
     def accumulate(pair, factor, total):
-        # SASS: with three resident CTAs, the multi-row HMNMX2.NAN drain
-        # spills four registers. HFMA2.RELU keeps the clamp in registers.
-        if cfg.ctas_per_sm == 3 and cfg.tile_q > 1:
-            one = cutlass.vector.full([2], 1.0, Float16)
-            pos = cutlass.Vector(
-                llvm.call_intrinsic(
-                    zero.type, "llvm.nvvm.fma.rn.relu.f16x2", [pair, one, zero], [], []
-                ),
-                dtype=Float16,
-            )
-        else:
-            # Keep the clamp off the signed weight's HFMA2 pipe.
-            pos = cutlass.Vector(
-                llvm.call_intrinsic(
-                    zero.type, "llvm.nvvm.fmax.nan.f16x2", [pair, zero], [], []
-                ),
-                dtype=Float16,
-            )
-        return cutlass.Vector(
-            llvm.call_intrinsic(
-                zero.type, "llvm.fma.v2f16", [pos, factor, total], [], []
-            ),
-            dtype=Float16,
+        # SASS: HMNMX2.NAN keeps ReLU off the saturated FP16 FMA pipe on 1/2-CTA
+        # drains (HFMA2.RELU doubles FP16 FMA issue pressure in rescaled prefill).
+        # At three resident CTAs on multi-row drains, HMNMX2.NAN spills four
+        # registers while HFMA2.RELU keeps the clamp in registers with zero spills.
+        return fp16_drain_vec(
+            pair,
+            factor,
+            total,
+            rescale=True,
+            use_relu_fma=cfg.ctas_per_sm == 3 and cfg.tile_q > 1,
         )
 
     for first in range(0, cfg.cols_per_epi_wg, width):
@@ -796,10 +771,10 @@ def _drain_scaled_scores(
 
 
 def _drain_packed_scores(cfg, lanes, weight, values):
+    assert cfg.num_heads == 4, "unit-scale packed FP16 drain assumes H4"
     # SASS: x32.PACK16BIT splits the slice around the first reductions.
     # Each 32-bit destination word can drain two accumulator columns.
     width = _packed_load_cols(cfg)
-    zero = cutlass.vector.full([2], 0.0, Float16)
     w = Float16(abs_f32(Float32(weight)))
     sign = fp32_to_i32_bits(Float32(weight)) & Int32(-2147483648)
     factor = cutlass.Vector.from_elements((w, w), Float16)
@@ -809,12 +784,7 @@ def _drain_packed_scores(cfg, lanes, weight, values):
     def weighted(pair):
         # With a positive weight the packed ReLU FMA avoids the HSETP2/SEL/PRMT
         # sequence seen in SASS for a vector maximum. K scales are checked units.
-        return cutlass.Vector(
-            llvm.call_intrinsic(
-                zero.type, "llvm.nvvm.fma.rn.relu.f16x2", [pair, factor, zero], [], []
-            ),
-            dtype=Float16,
-        )
+        return fp16_drain_vec(pair, factor, rescale=False)
 
     for first in range(0, cfg.cols_per_epi_wg, width):
         # SASS shows two columns per register; only the load count is halved.
@@ -826,6 +796,9 @@ def _drain_packed_scores(cfg, lanes, weight, values):
         )
         if cfg.paired_raster:
             # Each half now follows one query through the same reduction tree.
+            # Negative weights turn zero sums into -0.0 here; IEEE-754 >= in
+            # load_packed_mask treats -0.0 == +0.0, and gmem_out_resources
+            # canonicalizes -0.0 -> +0.0 only on admitted candidates.
             for j in range(0, width, 2 * cfg.num_heads):
                 even = weighted(dots[j : j + 2]) + weighted(dots[j + 4 : j + 6])
                 odd = weighted(dots[j + 2 : j + 4]) + weighted(dots[j + 6 : j + 8])
@@ -909,12 +882,12 @@ def _drain_rows(
     fma(x + abs(x), w / 2, acc) has the same bits as fma(max.NaN(x, 0), w, acc)
     for these FP8 dot products. The uniform branch covers the complete drain.
     """
-    if cutlass.const_expr(getattr(cfg, "rescale_q", False)):
+    if cutlass.const_expr(cfg.rescale_q):
         _drain_scaled_scores(
             cfg, lanes, weights, uniform_weight, scale, emit, defer_round
         )
         return
-    if cutlass.const_expr(cfg.math_mode == "native_fp16"):
+    if cutlass.const_expr(cfg.unit_scale):
         values = cute.make_rmem_tensor(cfg.queries_per_epi_wg, Float32)
         _drain_packed_scores(cfg, lanes, uniform_weight, values)
         for i in cutlass.range_constexpr(cfg.queries_per_epi_wg):

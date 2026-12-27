@@ -23,7 +23,7 @@ from .attn_score_config import (
 
 @cute.jit
 def decode_boundary_scores(inputs, row, indices, size, scratch, threads: Constexpr):
-    # SASS: K2 publishes widened half scores. Refine only Qwen cutoff ties.
+    # Thread 1: rank only exact K2 ties; this secondary key never replaces a score.
     raw_q, raw_pages, binding = inputs
     table, weight = binding
     page_size = raw_pages.shape[1] // 132

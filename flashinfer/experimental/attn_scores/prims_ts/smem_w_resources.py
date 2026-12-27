@@ -31,6 +31,7 @@ from cutlass.experimental.task_scheduling.resources import (
     producer_work,
 )
 
+from ..kernels.selective_topk.prefill.native_lowp_math import FP16_REBALANCE_SCALE
 from .attn_score_config import AttnScoreConfig
 from .attn_score_math import (
     fp32_to_i32_bits,
@@ -65,7 +66,7 @@ def _double_half_weight(value: Float32) -> Float32:
 
 @dataclass(kw_only=True)
 class SmemWResource(MemoryResource):
-    """Per-query-head weights ``[tile_q, num_heads]`` FP32."""
+    """Per-query-head weights ``[tile_q, num_heads]`` in FP16 or FP32."""
 
     # NOTE: must sort field names alphabetically; each must write comment under 2 lines x 100 chars.
 
@@ -116,7 +117,7 @@ class SmemWResource(MemoryResource):
                 alignment=alignment,
             )
             n = cfg.cols_per_epi_wg
-            if cutlass.const_expr(getattr(cfg, "rescale_q", False)):
+            if cutlass.const_expr(cfg.rescale_q):
                 n = 2 if cfg.banked_raster else n // 2
             if cutlass.const_expr(cfg.epi_qi):
                 n //= 4
@@ -150,7 +151,27 @@ class SmemWResource(MemoryResource):
     @producer_work
     @cute.jit
     def load_w(self, stage_info: StageInfo, *, query_start: Int32) -> None:
-        if cutlass.const_expr(not self.cfg.uniform_query_weight):
+        if cutlass.const_expr(
+            self.cfg.rescale_q
+            and self.cfg.num_heads == 4
+            and not self.cfg.uniform_query_weight
+        ):
+            width = min(256, self.cfg.w_stage_bytes // 2)
+            stage = self._stage(stage_info, cutlass.Float16)
+            if prims.elect_sync():
+                for j in cutlass.range_constexpr(0, self.cfg.w_stage_bytes // 2, width):
+                    prims.cp_async_bulk_tensor_shared_cta_global(
+                        cutlass.Array(
+                            stage.data_ptr(j),
+                            dtype=cutlass.Float16,
+                            shape=(width,),
+                            addrspace=3,
+                        ),
+                        self.tma_desc,
+                        (query_start * Int32(4) + Int32(j),),
+                        stage_info.barrier,
+                    )
+        elif cutlass.const_expr(not self.cfg.uniform_query_weight):
             self._tma(stage_info, (Int32(0), query_start))
 
     @consumer_work(returns=(weights_addr,))
@@ -197,8 +218,14 @@ class SmemWResource(MemoryResource):
         """Mark a weight shared by all lanes as warp uniform."""
         if cutlass.const_expr(self.prove_weight_uniform):
             bits = fp32_to_i32_bits(value)
+            weight_regs = (
+                self.cfg.cols_per_epi_wg // 2
+                if self.cfg.rescale_q
+                else self.cfg.queries_per_epi_wg * self.cfg.num_heads
+            )
             if cutlass.const_expr(
-                (
+                not self.cfg.rescale_q
+                and (
                     self.cfg.clc_queue
                     or (
                         self.cfg.sched_mode == "grid_stride"
@@ -207,8 +234,7 @@ class SmemWResource(MemoryResource):
                     )
                 )
                 and self.cfg.queries_per_epi_wg > 1
-                and self.cfg.cols_per_epi_wg
-                + self.cfg.queries_per_epi_wg * self.cfg.num_heads
+                and self.cfg.cols_per_epi_wg + weight_regs
                 > (self.cfg.math_registers or 96)
             ):
                 # CLC and static split SASS can demote weights to vector registers.
@@ -222,35 +248,31 @@ class SmemWResource(MemoryResource):
     def load_weights(self, stage_info: StageInfo):
         if cutlass.const_expr(self.cfg.uniform_query_weight):
             return cutlass.vector.full([1], 0.0, Float32)
-        w = self._stage(stage_info, Float32)
-        if cutlass.const_expr(getattr(self.cfg, "rescale_q", False)):
-            if cutlass.const_expr(self.cfg.banked_raster):
-                # SASS: replicating all 64 packed weights spills across the KV loop.
-                # Each lane owns four of the raster's 128 columns instead.
-                base = (
-                    _epi_wg_q(self.cfg) * Int32(self.cfg.cols_per_epi_wg)
-                    + cute.arch.lane_idx() * 4
-                )
-                factors = tuple(
-                    cutlass.Float16(Float32(w[base + k]) * Float32(512.0))
-                    for k in range(4)
-                )
-                return cutlass.Vector.from_elements(factors, cutlass.Float16).bitcast(
-                    Float32
-                )
-            # SASS: packing in the drain repeats PRMT for every key tile.
+        if cutlass.const_expr(self.cfg.rescale_q):
+            # load.ext accepts integer halfwords, not floating-point halves.
+            w = self._stage(stage_info, cutlass.Int16)
             base = _epi_wg_q(self.cfg) * Int32(self.cfg.cols_per_epi_wg)
+            if cutlass.const_expr(self.cfg.banked_raster):
+                # Each lane owns four columns and broadcasts two pairs in the drain.
+                base += cute.arch.lane_idx() * 4
+                values = prims.load_ext(
+                    w.data_ptr(base), dtype=cutlass.Int16, count=4
+                ).bitcast(cutlass.Float16)
+                return (
+                    values
+                    * cutlass.vector.full([4], FP16_REBALANCE_SCALE, cutlass.Float16)
+                ).bitcast(Float32)
             pairs = []
             for h in cutlass.range_constexpr(0, self.cfg.cols_per_epi_wg, 2):
-                pair = cutlass.Vector.from_elements(
-                    (
-                        cutlass.Float16(Float32(w[base + h]) * Float32(512.0)),
-                        cutlass.Float16(Float32(w[base + h + 1]) * Float32(512.0)),
-                    ),
-                    cutlass.Float16,
+                values = prims.load_ext(
+                    w.data_ptr(base + h), dtype=cutlass.Int16, count=2
+                ).bitcast(cutlass.Float16)
+                pair = values * cutlass.vector.full(
+                    [2], FP16_REBALANCE_SCALE, cutlass.Float16
                 )
                 pairs.append(self._uniform_weight(pair.bitcast(Float32)[0]))
             return cutlass.Vector.from_elements(tuple(pairs), Float32)
+        w = self._stage(stage_info, Float32)
         uniform_lanes = (
             self.cfg.epi_wg_q > 1 or self.cfg.has_store_wg
         ) and not self.cfg.epi_qi

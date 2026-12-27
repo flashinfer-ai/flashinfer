@@ -368,7 +368,7 @@ def compile_filter(
     )
     if h4_fast:
         attrs.update(h4_fast=True, monotone_starts=monotone_starts)
-    if weight_dtype == cutlass.BFloat16:
+    if weight_dtype in (cutlass.BFloat16, cutlass.Float16):
         if qkv == "fp8":
             from .fp8_safe_filter import FP8PrefillMQALogitsKernel as GEMM
 

@@ -1302,9 +1302,8 @@ class DecodeSelectiveWorkspace:
             )
         if plan.kernel.cfg.math_mode != math_mode:
             raise ValueError("candidate_plan math_mode must match math_mode")
-        if math_mode == "native_fp16":
-            # Sampling thresholds and queue recovery stay in FP32.
-            math_mode = "relu_fast"
+        # Preserve sampling geometry; K1/K4 take FP16 math from the plan.
+        geometry_mode = "relu_fast" if math_mode == "native_fp16" else math_mode
         global_pooled, balanced_kv = (
             plan.dispatch.global_pooled,
             plan.dispatch.balanced_kv,
@@ -1508,13 +1507,18 @@ class DecodeSelectiveWorkspace:
             max_keys=max_keys,
             next_n=next_n,
             top_k=top_k,
-            math_mode=math_mode,
+            math_mode=geometry_mode,
             sms=sms,
             request_recovery=self._request_recovery,
             recycle=True,
             reset_counts=None if global_pooled else counts,
             deterministic=deterministic,
             sort=sort if deterministic else True,
+            fp16_rescale=(
+                candidate.cfg.rescale_q
+                if candidate.cfg.math_mode == "native_fp16"
+                else None
+            ),
         )
 
         sharded = candidate.cfg.cta_shards is not None
@@ -1598,7 +1602,7 @@ class DecodeSelectiveWorkspace:
             page_size=page_size,
             next_n=next_n,
             top_k=top_k,
-            math_mode=math_mode,
+            math_mode=geometry_mode,
             sms=sms,
             arch=arch,
             compile_stage=compile_stage,
@@ -1813,7 +1817,7 @@ class DecodeSelectiveWorkspace:
             )
 
             score, args = bind_paged_scores(
-                operands, score_ready, self.out, self.scores, sms, math_mode
+                operands, score_ready, self.out, self.scores, sms, geometry_mode
             )
             post.append(("scores", score, args))
         self._post_stages = tuple(post)

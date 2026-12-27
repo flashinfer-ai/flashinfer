@@ -17,6 +17,11 @@ import weakref
 
 import torch
 
+from ._selective_math_policy import (
+    _PRIMS_TS_FP16_ACC_TOP_K,
+    resolve_acc_math_mode,
+    validate_acc_dtype,
+)
 from .indexer_config import (
     resolve_model_config,
     resolve_uniform_query_weight,
@@ -167,7 +172,7 @@ class PagedSelectiveTopK:
         strategy,
         head_dim,
         top_k,
-        math_mode,
+        math_mode=None,
         acc_dtype=torch.float32,
         uniform_query_weight,
         compression_ratio,
@@ -185,25 +190,32 @@ class PagedSelectiveTopK:
         self._deterministic = deterministic
         self._sort = sort
         self._return_topk_scores = return_topk_scores
-        self.acc_dtype = acc_dtype
-        if acc_dtype not in (torch.float32, torch.float16):
-            raise ValueError("acc_dtype must be torch.float32 or torch.float16")
+        math_mode = resolve_acc_math_mode(
+            acc_dtype, math_mode, weights_dtype, default="relu_fast"
+        )
+        self.acc_dtype = validate_acc_dtype(
+            acc_dtype,
+            math_mode,
+            qkv_dtype=qkv_dtype,
+            num_heads=num_heads,
+            logits_dtype=logits_dtype,
+            weights_dtype=weights_dtype,
+            top_k=top_k,
+            backend="primsts",
+            supported={h: (512,) for h in _PRIMS_TS_FP16_ACC_TOP_K},
+        )
+        self._weights_dtype = weights_dtype
         if acc_dtype == torch.float16:
-            if not (
-                math_mode == "native_fp16"
-                and qkv_dtype == "fp8"
-                and logits_dtype == torch.float16
-                and weights_dtype == torch.float32
-                and num_heads in (4, 8, 32, 64)
-                and head_dim == 128
-                and top_k == 512
-                and not (deterministic or sort or return_topk_scores)
-                and spec is None
+            if (
+                head_dim != 128
+                or deterministic
+                or sort
+                or return_topk_scores
+                or spec is not None
             ):
                 raise ValueError(
-                    "acc_dtype=torch.float16 requires math_mode='native_fp16', FP8 Q/K, "
-                    "FP16 logits, FP32 weights, H4/H8/H32/H64, D128, top_k=512, "
-                    "and default index-only selection without spec"
+                    "acc_dtype=torch.float16 requires D128 and default index-only "
+                    "selection without spec"
                 )
         elif (
             head_dim != 128
@@ -265,13 +277,16 @@ class PagedSelectiveTopK:
                 f"PrimsTS paged shortlist supports at most {AttnScoreBindingEnvelope.decode_batch} requests"
             )
         self._max_chunk_size, self._max_batch_size = max_chunk_size, max_batch_size
-        self._math_mode = "relu_fast" if math_mode is None else math_mode
+        self._math_mode = math_mode
         self.uniform_query_weight = uniform_query_weight
         if acc_dtype == torch.float32 and self._math_mode not in (
             "relu_fast",
             "relu_strict",
         ):
-            raise ValueError("backend='primsts' requires relu_fast or relu_strict")
+            raise ValueError(
+                "backend='primsts' with acc_dtype=torch.float32 requires "
+                f"math_mode='relu_fast' or 'relu_strict'; got math_mode={self._math_mode!r}"
+            )
         from flashinfer.experimental.attn_scores.selective_decode import decode_dispatch
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
             attn_score_arch,
@@ -402,9 +417,11 @@ class PagedSelectiveTopK:
             math_mode=self.math_mode,
         )
         if not self.uniform_query_weight:
-            _check_tensor("weights", weights, self.device, torch.float32)
+            _check_tensor("weights", weights, self.device, self._weights_dtype)
             if tuple(weights.shape) != (batch, next_n, self.num_heads):
-                raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
+                raise ValueError(
+                    f"weights must be contiguous {self._weights_dtype} [B,next_n,H]"
+                )
         _check_tensor("kv_fused", kv_fused, self.device, torch.uint8)
         if (
             kv_fused.ndim != 4

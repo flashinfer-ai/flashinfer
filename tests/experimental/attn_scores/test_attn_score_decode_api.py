@@ -1099,6 +1099,7 @@ def test_scaled_fp16_paged_decode():
         page_size=32,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
         logits_dtype=torch.float16,
     )
     lengths = torch.full((2,), 8192, device="cuda", dtype=torch.int32)
@@ -1112,8 +1113,10 @@ def test_scaled_fp16_paged_decode():
     scales[0].fill_(0.25)
     scales[1].fill_(0.5)
     q = torch.full((2, 5, 8, 128), 448.0, device="cuda").to(torch.float8_e4m3fn)
-    weights = torch.full((2, 5, 8), 1 / 128, device="cuda", dtype=torch.float32)
+    weights = torch.full((2, 5, 8), 1 / 128, device="cuda", dtype=torch.float16)
     wrapper.plan(lengths, table, next_n=5)
+    with pytest.raises(ValueError, match="torch.float16"):
+        wrapper.run(q, weights.float(), pool)
     actual = wrapper.run(q, weights, pool)
     expected = torch.arange(512, device="cuda", dtype=torch.int32)[None, None, :]
     expected = (
@@ -1145,10 +1148,11 @@ def test_native_fp16_paged_decode():
         compression_ratio=4,
         page_size=64,
         model_config="Qwen3.8-Flash-Next",
-        math_mode="native_fp16",
         acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
         logits_dtype=torch.float16,
     )
+    assert wrapper.math_mode == "native_fp16"
     lengths = torch.full((32,), 131072, dtype=torch.int32, device="cuda")
     table = torch.zeros((32, 2048), dtype=torch.int32, device="cuda")
     # Give the sampler a middle band so the zero tail doesn't force recovery.

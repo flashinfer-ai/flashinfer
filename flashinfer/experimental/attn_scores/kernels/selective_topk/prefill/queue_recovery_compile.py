@@ -14,7 +14,7 @@ import cutlass
 import cutlass.cute as cute
 from ...._compile_cache import disk_cached_compile
 from ...._selective_math_policy import supports_native_recovery
-from ..api import DTYPES, _bf16_weights
+from ..api import DTYPES, _weight_dtype
 
 
 @functools.lru_cache(maxsize=128)
@@ -72,7 +72,10 @@ def _compile_gemm(
         )
     if mode != "recover":
         raise ValueError("only recovery GEMM is supported")
-    bf16_weights = not uniform_query_weight and _bf16_weights(qkv_dtype, signature)
+    weight_dtype = (
+        cutlass.Float32 if uniform_query_weight else _weight_dtype(qkv_dtype, signature)
+    )
+    bf16_weights = weight_dtype == cutlass.BFloat16
     allow_glm = not (native_bf16 or native_fp16 or bf16_weights or uniform_query_weight)
     if qkv_dtype == "fp8":
         if glm_mid_idle and allow_glm:
@@ -109,8 +112,8 @@ def _compile_gemm(
         attrs.update(input_dtype=cutlass.Float8E4M3FN, num_kv_stages=4)
     if uniform_query_weight:
         attrs["uniform_query_weight"] = True
-    elif bf16_weights:
-        attrs["weight_dtype"] = cutlass.BFloat16
+    elif weight_dtype != cutlass.Float32:
+        attrs["weight_dtype"] = weight_dtype
     if single_row_tasks:
         if (
             qkv_dtype != "mxfp4"

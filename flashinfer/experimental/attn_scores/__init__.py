@@ -41,6 +41,17 @@ def _continuous_plan_factory(backend):
                     raise ValueError("capacity device must be CUDA") from exc
                 if options["device"].type != "cuda":
                     raise ValueError("capacity device must be CUDA")
+                if (
+                    options.get("acc_dtype", torch.float32) == torch.float32
+                    and options.get("math_mode") is None
+                ):
+                    options["math_mode"] = (
+                        "relu_strict"
+                        if options.get("qkv_dtype") == "mxfp8"
+                        or options.get("publish_candidate_blocks")
+                        or options.get("candidate_capacity")
+                        else "relu_fast"
+                    )
                 complete = _complete_candidate_domain(options)
                 if complete:
                     options["_complete_candidates"] = True

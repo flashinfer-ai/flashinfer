@@ -721,6 +721,7 @@ def resolve_bound_decode(
         next_n=next_n,
         top_k=plan.top_k,
         math_mode="relu_fast" if cfg.math_mode == "native_fp16" else cfg.math_mode,
+        fp16_rescale=cfg.rescale_q if cfg.math_mode == "native_fp16" else None,
         uniform_query_weight=cfg.uniform_query_weight,
         sms=num_sms,
         arch=arch,

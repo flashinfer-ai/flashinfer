@@ -34,28 +34,66 @@ _FP16_ACC_TOP_K = {4: (512, 1024, 2048), 32: (512, 2048), 64: (2048,)}
 _PRIMS_TS_FP16_ACC_TOP_K = {**_FP16_ACC_TOP_K, 8: (512, 2048)}
 
 
+def is_h64_short_route(num_heads, top_k, num_keys):
+    """Dense H64/Top2048 short route where CuTeDSL keeps FP32 accumulation."""
+    return num_heads == 64 and top_k == 2048 and num_keys <= 32 * top_k
+
+
 def supports_native_recovery(num_heads, top_k, *, primsts_fp16):
     return num_heads in _FP16_ACC_TOP_K or (
         primsts_fp16 and top_k in _PRIMS_TS_FP16_ACC_TOP_K.get(num_heads, ())
     )
 
 
+def acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+    """Return True when ``math_mode`` is already resolved for ``acc_dtype``."""
+    if math_mode is None:
+        return False
+    return acc_dtype != torch.float16 or (
+        math_mode == "native_fp16" and weights_dtype == torch.float16
+    )
+
+
+def resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype, *, default=None):
+    """Validate the FP16 input contract before choosing a backend."""
+    if acc_dtype == torch.float16:
+        if math_mode is not None and math_mode != "native_fp16":
+            raise ValueError(
+                "acc_dtype=torch.float16 requires math_mode='native_fp16'; "
+                f"got math_mode={math_mode!r}"
+            )
+        if weights_dtype != torch.float16:
+            raise ValueError(
+                "acc_dtype=torch.float16 requires weights_dtype=torch.float16 "
+                f"and math_mode='native_fp16'; got weights_dtype={weights_dtype!r}"
+            )
+        return "native_fp16"
+    return default if math_mode is None else math_mode
+
+
 def validate_acc_dtype(
     acc_dtype,
-    math_mode,
+    math_mode=None,
     *,
     qkv_dtype,
     num_heads,
     logits_dtype,
+    weights_dtype,
     top_k,
     backend="cutedsl",
+    supported=None,
 ):
     """Type the filter (K2) accumulates the QK dots in: FP32, or FP16 where the FP16 head math can read it."""
     if acc_dtype == torch.float32:
         return acc_dtype
     if acc_dtype != torch.float16:
         raise ValueError("acc_dtype must be torch.float32 or torch.float16")
-    supported = _PRIMS_TS_FP16_ACC_TOP_K if backend == "primsts" else _FP16_ACC_TOP_K
+    if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+        math_mode = resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype)
+    if supported is None:
+        supported = (
+            _PRIMS_TS_FP16_ACC_TOP_K if backend == "primsts" else _FP16_ACC_TOP_K
+        )
     if (
         math_mode != "native_fp16"
         or qkv_dtype != "fp8"
@@ -104,7 +142,13 @@ def prefer_fp16_prefill(options):
     from .prims_ts.attn_score_config import AttnScoreBindingEnvelope, TacticRejected
 
     if (
-        options["num_heads"] != 4
+        options.get("acc_dtype") != torch.float16
+        or options["num_heads"] != 4
+        or options["head_dim"] != 128
+        or options["qkv_dtype"] != "fp8"
+        or options["weights_dtype"] != torch.float16
+        or options["logits_dtype"] != torch.float16
+        or options["math_mode"] not in (None, "native_fp16")
         or options["max_batch_size"] != 1
         or options["max_chunk_size"] > AttnScoreBindingEnvelope.prefill_query_rows
         or options["candidate_capacity"]
@@ -122,20 +166,7 @@ def prefer_fp16_prefill(options):
         )
     except TacticRejected:
         return False
-    return (
-        resolve_prefill_backend(
-            "primsts",
-            num_heads=4,
-            head_dim=options["head_dim"],
-            qkv_dtype=options["qkv_dtype"],
-            weights_dtype=options["weights_dtype"],
-            logits_dtype=options["logits_dtype"],
-            math_mode=options["math_mode"],
-            acc_dtype=options["acc_dtype"],
-            fp16_filter=True,
-        )
-        == "primsts"
-    )
+    return True
 
 
 def resolve_prefill_backend(
@@ -153,8 +184,13 @@ def resolve_prefill_backend(
     """Resolve the input contract once, before binding captured stage launches."""
     if backend not in ("cutedsl", "primsts"):
         raise ValueError("unsupported selective prefill backend")
-    if math_mode is None:
-        math_mode = "relu_strict" if qkv_dtype == "mxfp8" else "relu_fast"
+    if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+        math_mode = resolve_acc_math_mode(
+            acc_dtype,
+            math_mode,
+            weights_dtype,
+            default="relu_strict" if qkv_dtype == "mxfp8" else "relu_fast",
+        )
     validate_math_mode(
         math_mode,
         qkv_dtype=qkv_dtype,
@@ -162,18 +198,30 @@ def resolve_prefill_backend(
         logits_dtype=logits_dtype,
         backend=backend,
     )
-    if (
-        backend == "primsts"
-        and fp16_filter
-        and num_heads in _PRIMS_TS_FP16_ACC_TOP_K
-        and head_dim == 128
-        and qkv_dtype == "fp8"
-        and weights_dtype == torch.float32
-        and logits_dtype == torch.float16
-        and math_mode == "native_fp16"
-        and acc_dtype == torch.float16
-    ):
-        return "primsts"
+    if backend == "primsts" and acc_dtype == torch.float16:
+        fp16_requirements = (
+            ("num_heads", num_heads, num_heads in _PRIMS_TS_FP16_ACC_TOP_K),
+            ("head_dim", head_dim, head_dim == 128),
+            ("qkv_dtype", qkv_dtype, qkv_dtype == "fp8"),
+            ("weights_dtype", weights_dtype, weights_dtype == torch.float16),
+            ("logits_dtype", logits_dtype, logits_dtype == torch.float16),
+            ("math_mode", math_mode, math_mode == "native_fp16"),
+        )
+        fp16_unsupported = tuple(
+            f"{field}={value!r}"
+            for field, value, valid in fp16_requirements
+            if not valid
+        )
+        if not fp16_unsupported and fp16_filter:
+            return "primsts"
+        reason = (
+            ", ".join(fp16_unsupported)
+            if fp16_unsupported
+            else "the requested prefill route"
+        )
+        raise ValueError(
+            f"backend='primsts' with acc_dtype=torch.float16 does not support {reason}"
+        )
     requirements = (
         ("num_heads", num_heads, num_heads in (4, 8, 32, 64)),
         ("head_dim", head_dim, head_dim == 128),
@@ -189,7 +237,11 @@ def resolve_prefill_backend(
     cutedsl = (
         cutedsl_geometry
         and qkv_dtype in ("fp8", "mxfp4", "mxfp8")
-        and weights_dtype in (torch.float32, torch.bfloat16)
+        and (
+            weights_dtype == torch.float16
+            if acc_dtype == torch.float16
+            else weights_dtype in (torch.float32, torch.bfloat16)
+        )
         and logits_dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
     if backend == "primsts" and not unsupported:

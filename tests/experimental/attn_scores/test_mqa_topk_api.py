@@ -680,6 +680,7 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         logits_dtype=torch.float16,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
         return_topk_scores=True,
     )
     assert seen["return_topk_scores"] is scored.return_topk_scores is True
@@ -791,8 +792,53 @@ _FP16_ACC = dict(
     qkv_dtype="fp8",
     num_heads=64,
     logits_dtype=torch.float16,
+    weights_dtype=torch.float16,
     top_k=2048,
 )
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "change", "match"),
+    [
+        (
+            "FP8MQATopKWrapper",
+            dict(weights_dtype=torch.float32, uniform_query_weight=True),
+            "weights_dtype=torch.float16",
+        ),
+        (
+            "FP8PagedMQATopKWrapper",
+            dict(weights_dtype=torch.float32, uniform_query_weight=True),
+            "weights_dtype=torch.float16",
+        ),
+        (
+            "FP8MQATopKWrapper",
+            dict(num_heads=64, top_k=2048, publish_candidate_blocks=True),
+            "publish_candidate_blocks",
+        ),
+        (
+            "FP8MQATopKWrapper",
+            dict(num_heads=64, top_k=2048, candidate_capacity=2048),
+            "candidate_capacity",
+        ),
+    ],
+)
+def test_fp16_constructor_rejects(wrapper, change, match):
+    import flashinfer
+
+    opts = dict(
+        max_context_length=16384,
+        max_chunk_size=128,
+        max_batch_size=1,
+        device="cuda",
+        backend="primsts",
+        num_heads=4,
+        top_k=512,
+        logits_dtype=torch.float16,
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+    )
+    with pytest.raises(ValueError, match=match):
+        getattr(flashinfer, wrapper)(**{**opts, **change})
 
 
 def test_selective_acc_dtype_accepted():
@@ -843,7 +889,10 @@ def test_selective_acc_dtype_rejected(change):
 
     options = {**_FP16_ACC, **change}
     # FP32 accumulation is the default and is accepted with every mode.
-    assert validate_acc_dtype(torch.float32, **options) == torch.float32
+    assert (
+        validate_acc_dtype(torch.float32, **dict(options, weights_dtype=torch.float32))
+        == torch.float32
+    )
     with pytest.raises(ValueError, match="acc_dtype=torch.float16 requires") as error:
         validate_acc_dtype(torch.float16, **options)
     # The message names the values it was given.
@@ -1110,7 +1159,10 @@ def test_benchmark_cli_fp16_accumulation(tmp_path):
     output = tmp_path / "result.json"
     arguments = "--q 64 --kv 4096 --num-heads 32 --top-k 512 --input-distribution model"
     arguments += " --q-full-range"
-    arguments += " --math-mode native_fp16 --logits-dtype float16 --acc-dtype float16"
+    arguments += (
+        " --math-mode native_fp16 --logits-dtype float16 --acc-dtype float16"
+        " --weights-dtype float16"
+    )
     arguments += " --warmups 1 --repeats 2 --settle-seconds 0 --pause-seconds 0"
     arguments += " --construction-order a-first --layer-only"
     run = subprocess.run(
@@ -1124,6 +1176,7 @@ def test_benchmark_cli_fp16_accumulation(tmp_path):
     assert data["status"] == "complete" and "PASS B 1 H 32" in run.stdout
     (row,) = data["rows"]
     assert row["acc_dtype"] == "float16"
+    assert row["weights_dtype"] == "float16"
     assert row["filter_acc_dtype"] == "float16"
     # Recall uses the input Q before the FP16 filter rescales it.
     assert row["q_full_range"] is True

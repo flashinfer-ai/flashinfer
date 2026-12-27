@@ -20,10 +20,15 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
 from .native_lowp_math import (
+    e4m3x4_shift9,
+    fp16_drain_finish,
+    fp16_drain_pair,
     native_add,
     native_fma,
     native_fp8_pack,
     native_fp8_pack_relu,
+    native_hi,
+    native_lo,
     native_pack,
     native_pack_relu,
     native_sum_fp32,
@@ -60,6 +65,41 @@ def _mma(a, b, c, *, loc=None, ip=None):
             )
         )
         for i in range(4)
+    )
+
+
+@dsl_user_op
+def _mma_half(a, b, c, *, loc=None, ip=None):
+    v2f16 = ir.VectorType.get([2], cutlass.Float16.mlir_type)
+    ret_ty = ir.Type.parse("!llvm.struct<(vector<2xf16>, vector<2xf16>)>")
+    operands = [
+        *(cutlass.Uint32(v).ir_value(loc=loc, ip=ip) for v in (*a, *b)),
+        *(
+            llvm.bitcast(
+                v2f16, cutlass.Uint32(v).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+            )
+            for v in c
+        ),
+    ]
+    result = llvm.call_intrinsic(
+        ret_ty,
+        "llvm.nvvm.mma.m16n8k32.row.col.f16.e4m3.e4m3.f16",
+        operands,
+        [],
+        [],
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Uint32(
+            llvm.bitcast(
+                cutlass.Uint32.mlir_type,
+                llvm.extractvalue(v2f16, result, [i], loc=loc, ip=ip),
+                loc=loc,
+                ip=ip,
+            )
+        )
+        for i in range(2)
     )
 
 
@@ -294,7 +334,16 @@ def attach_candidate_scores(engine, starts, ends, scores, ready):
 
 class SelectedScores:
     def __init__(
-        self, heads, encoding, mode, pdl, page_size=0, next_n=1, *, uniform_weight=None
+        self,
+        heads,
+        encoding,
+        mode,
+        pdl,
+        page_size=0,
+        next_n=1,
+        *,
+        uniform_weight=None,
+        fp16_rescale=None,
     ):
         self.pdl = pdl
         self.heads = heads
@@ -302,6 +351,7 @@ class SelectedScores:
         self.fp4 = encoding == "mxfp4"
         self.page_size, self.next_n = page_size, next_n
         self.uniform_weight = uniform_weight
+        self.fp16_rescale = fp16_rescale
         self.fast_relu = mode == "relu_fast"
         self.native = {
             "native_fp16": cutlass.Float16,
@@ -382,6 +432,12 @@ class SelectedScores:
         sums.fill(0)
         native = cute.make_rmem_tensor(2, cutlass.Uint32)
         native.fill(0)
+        aligned_weight = None
+        if cutlass.const_expr(self.fp16_rescale is not None):
+            if cutlass.const_expr(self.uniform_weight is not None):
+                aligned_weight = cutlass.Float32(self.uniform_weight)
+            elif cutlass.const_expr(not isinstance(w, cute.Tensor)):
+                aligned_weight = cutlass.Float32(w)
         for chunk in cutlass.range_constexpr((self.heads + 7) // 8):
             h = chunk * 8
             qrow = cutlass.Int64(row) * self.heads + (h + group) % self.heads
@@ -391,10 +447,15 @@ class SelectedScores:
             ):
                 wa = cutlass.Float32(w[row, head])
                 wb = cutlass.Float32(w[row, head + 1])
+            elif cutlass.const_expr(self.fp16_rescale is not None):
+                wa, wb = aligned_weight, aligned_weight
             else:
                 wa, wb = cutlass.Float32(1), cutlass.Float32(1)
             dots = cute.make_rmem_tensor(4, cutlass.Float32)
             dots.fill(0)
+            if cutlass.const_expr(self.fp16_rescale is not None):
+                half_dots = cute.make_rmem_tensor(2, cutlass.Uint32)
+                half_dots.fill(0)
             for block in cutlass.range_constexpr(4):
                 d = block * 32 + lane * 4
                 b = (_word(q, qrow, d, self.fp4), _word(q, qrow, d + 16, self.fp4))
@@ -404,7 +465,14 @@ class SelectedScores:
                     keys[4 * block + 2],
                     keys[4 * block + 3],
                 )
-                if cutlass.const_expr(self.mx):
+                if cutlass.const_expr(self.fp16_rescale is not None):
+                    # Match K2's E4M3 rounding and four FP16 MMAs.
+                    if cutlass.const_expr(self.fp16_rescale):
+                        b = (e4m3x4_shift9(b[0]), e4m3x4_shift9(b[1]))
+                    half_dots[0], half_dots[1] = _mma_half(
+                        a, b, (half_dots[0], half_dots[1])
+                    )
+                elif cutlass.const_expr(self.mx):
                     z = cutlass.Float32(0)
                     partial = _mma(a, b, (z, z, z, z))
                     for i in cutlass.range_constexpr(4):
@@ -416,9 +484,30 @@ class SelectedScores:
                     values = _mma(a, b, (dots[0], dots[1], dots[2], dots[3]))
                     for i in cutlass.range_constexpr(4):
                         dots[i] = values[i]
+            if cutlass.const_expr(self.fp16_rescale is not None):
+                for pair in cutlass.range_constexpr(2):
+                    dots[2 * pair] = native_lo(cutlass.Float16, half_dots[pair])
+                    dots[2 * pair + 1] = native_hi(cutlass.Float16, half_dots[pair])
             for pair in cutlass.range_constexpr(2):
                 x, y = dots[pair * 2], dots[pair * 2 + 1]
-                if cutlass.const_expr(self.native is not None):
+                if cutlass.const_expr(self.fp16_rescale is not None):
+                    if cutlass.const_expr(not self.fp16_rescale):
+                        assert self.heads == 4, "unit-scale FP16 score mirror assumes H4"
+                    # Match K2's four FP16 chains across the lanes.
+                    native[pair] = fp16_drain_pair(
+                        x, y, wa, wb, native[pair], self.fp16_rescale, self.heads
+                    )
+                    if cutlass.const_expr(self.heads >= 8):
+                        native[pair] = fp16_drain_pair(
+                            cute.arch.shuffle_sync_bfly(x, 2),
+                            cute.arch.shuffle_sync_bfly(y, 2),
+                            cute.arch.shuffle_sync_bfly(wa, 2),
+                            cute.arch.shuffle_sync_bfly(wb, 2),
+                            native[pair],
+                            self.fp16_rescale,
+                            self.heads,
+                        )
+                elif cutlass.const_expr(self.native is not None):
                     if cutlass.const_expr(self.mx):
                         xx, ww = (
                             native_pack_relu(self.native, x, y),
@@ -448,7 +537,13 @@ class SelectedScores:
                                 v, 2
                             ) * cute.arch.shuffle_sync_bfly(weight, 2)
         for pair in cutlass.range_constexpr(2):
-            if cutlass.const_expr(self.native is not None):
+            if cutlass.const_expr(self.fp16_rescale is not None):
+                reduced = native_add(
+                    cutlass.Float16,
+                    native[pair],
+                    cute.arch.shuffle_sync_bfly(native[pair], 1),
+                )
+            elif cutlass.const_expr(self.native is not None):
                 value = native_sum_fp32(
                     self.native,
                     native_add(
@@ -473,22 +568,28 @@ class SelectedScores:
                 scale = ks[key, self.page_size * 32 + offset]
             elif cutlass.const_expr(not self.mx):
                 scale = ks[key]
-            if cutlass.const_expr(
-                self.uniform_weight is not None or not isinstance(w, cute.Tensor)
-            ):
-                weight = cutlass.Float32(
-                    self.uniform_weight
-                    if cutlass.const_expr(self.uniform_weight is not None)
-                    else w
+            if cutlass.const_expr(self.fp16_rescale is not None):
+                # Match K2's half tree, then scale or restore the sign.
+                value = fp16_drain_finish(
+                    reduced, scale, aligned_weight, self.fp16_rescale
                 )
-                # Recompute uses ordinary ReLU. Reproduce K2's rounded
-                # coefficient, including its fast-mode factor of two.
-                if cutlass.const_expr(self.fast_relu):
-                    value += value
-                    weight *= 0.5
-                scale = weight if cutlass.const_expr(scale is None) else scale * weight
-            if cutlass.const_expr(scale is not None):
-                value *= scale
+            else:
+                if cutlass.const_expr(
+                    self.uniform_weight is not None or not isinstance(w, cute.Tensor)
+                ):
+                    weight = cutlass.Float32(
+                        self.uniform_weight
+                        if cutlass.const_expr(self.uniform_weight is not None)
+                        else w
+                    )
+                    # Recompute uses ordinary ReLU. Reproduce K2's rounded
+                    # coefficient, including its fast-mode factor of two.
+                    if cutlass.const_expr(self.fast_relu):
+                        value += value
+                        weight *= 0.5
+                    scale = weight if cutlass.const_expr(scale is None) else scale * weight
+                if cutlass.const_expr(scale is not None):
+                    value *= scale
             if lane == 0:
                 idx = idx0 if cutlass.const_expr(pair == 0) else idx1
                 if idx < 0 or value != value:
@@ -548,6 +649,7 @@ def bind_scores(
     pdl,
     *,
     uniform_weight=None,
+    fp16_rescale=None,
 ):
     q = state.q.view(torch.int32).flatten(0, 1)
     w_arg, static_uniform_weight = _score_weights(
@@ -572,4 +674,5 @@ def bind_scores(
         pdl,
         uniform_weight=static_uniform_weight,
         sms=torch.cuda.get_device_properties(keys.device).multi_processor_count,
+        **({"fp16_rescale": fp16_rescale} if fp16_rescale is not None else {}),
     ), args

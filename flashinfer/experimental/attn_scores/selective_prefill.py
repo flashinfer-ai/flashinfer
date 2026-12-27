@@ -12,6 +12,12 @@ import warnings
 import torch
 
 from ...utils import get_compute_capability
+from ._selective_math_policy import (
+    acc_math_mode_resolved,
+    resolve_acc_math_mode,
+    resolve_prefill_backend,
+    validate_acc_dtype,
+)
 from .indexer_config import (
     resolve_model_config,
     resolve_uniform_query_weight,
@@ -138,7 +144,15 @@ class _SelectiveStepInputs(_CapacityStepInputs):
 
 def _complete_candidate_domain(options):
     capacity = options.get("candidate_capacity")
-    if capacity != 2048 or options.get("deterministic") or options.get("sort"):
+    if (
+        capacity != 2048
+        or options.get("deterministic")
+        or options.get("sort")
+        or (
+            options.get("backend") == "primsts"
+            and options.get("acc_dtype") == torch.float16
+        )
+    ):
         return False
     context = options["max_context_length"]
     chunk = options["max_chunk_size"]
@@ -207,7 +221,7 @@ class _CapacitySelectiveTopKPlan:
         head_dim=128,
         top_k=512,
         compression_ratio=1,
-        math_mode="relu_strict",
+        math_mode=None,
         acc_dtype=torch.float32,
         uniform_query_weight=None,
         qkv_dtype="fp8",
@@ -260,12 +274,28 @@ class _CapacitySelectiveTopKPlan:
             raise ValueError("qkv_dtype must be 'fp8', 'mxfp4' or 'mxfp8'")
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError("logits_dtype must be float16, bfloat16 or float32")
-        if weights_dtype not in (torch.float32, torch.bfloat16):
+        if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+            math_mode = resolve_acc_math_mode(
+                acc_dtype, math_mode, weights_dtype, default="relu_strict"
+            )
+        if acc_dtype != torch.float16 and weights_dtype not in (
+            torch.float32,
+            torch.bfloat16,
+        ):
             raise ValueError("weights_dtype must be float32 or bfloat16")
         if top_k not in (512, 1024, 2048):
             raise ValueError("selective prefill supports top_k=512/1024/2048")
-        from ._selective_math_policy import resolve_prefill_backend
-
+        if backend == "primsts" and acc_dtype == torch.float16:
+            if publish_candidate_blocks:
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "publish_candidate_blocks: PrimsTS has no candidate-block publication kernel"
+                )
+            if candidate_capacity:
+                raise ValueError(
+                    "backend='primsts' with acc_dtype=torch.float16 does not support "
+                    "candidate_capacity: PrimsTS has no sparse candidate-block consumption kernel"
+                )
         backend = resolve_prefill_backend(
             backend,
             num_heads=num_heads,
@@ -275,14 +305,7 @@ class _CapacitySelectiveTopKPlan:
             logits_dtype=logits_dtype,
             math_mode=math_mode,
             acc_dtype=acc_dtype,
-            fp16_filter=not (
-                publish_candidate_blocks
-                or candidate_capacity
-                or (
-                    num_heads == 64
-                    and max_context_length // compression_ratio <= 32 * top_k
-                )
-            ),
+            fp16_filter=True,
         )
         if backend == "primsts" and (
             (self._supports_packed and not self._packed_windows)
@@ -297,6 +320,7 @@ class _CapacitySelectiveTopKPlan:
                 weights_dtype=weights_dtype,
                 logits_dtype=logits_dtype,
                 math_mode=math_mode,
+                acc_dtype=acc_dtype,
             )
         if spec is not None and backend != "primsts":
             raise ValueError("spec requires PrimsTS FP8 scoring on this path")
@@ -369,35 +393,20 @@ class _CapacitySelectiveTopKPlan:
         self._logits_dtype = logits_dtype
         self._model_config = model_config
         self._top_k = top_k
-        from ._selective_math_policy import validate_acc_dtype, validate_math_mode
-
-        if math_mode is None:
-            math_mode = (
-                "relu_strict"
-                if qkv_dtype == "mxfp8"
-                or publish_candidate_blocks
-                or candidate_capacity
-                else "relu_fast"
-            )
         if (
             publish_candidate_blocks or candidate_capacity
         ) and math_mode == "relu_fast":
             raise ValueError(
                 "candidate publication and consumption require relu_strict, native_bf16 or native_fp16"
             )
-        self._math_mode = validate_math_mode(
-            math_mode,
-            qkv_dtype=qkv_dtype,
-            num_heads=num_heads,
-            logits_dtype=logits_dtype,
-            backend=backend,
-        )
+        self._math_mode = math_mode
         self._acc_dtype = validate_acc_dtype(
             acc_dtype,
             self._math_mode,
             qkv_dtype=qkv_dtype,
             num_heads=num_heads,
             logits_dtype=logits_dtype,
+            weights_dtype=weights_dtype,
             top_k=top_k,
             backend=backend,
         )
@@ -921,6 +930,12 @@ class _CapacitySelectiveTopKPlan:
                         self._score_ready,
                         engine.pdl,
                         uniform_weight=uniform_weight,
+                        fp16_rescale=(
+                            not engine._unit_scale
+                            if getattr(engine, "fp16_acc", False)
+                            and engine.resolved_backend == "primsts"
+                            else None
+                        ),
                     )
                     rows = self._step_rows
                     launch(*args, self._selected[:rows], self._scores[:rows])
@@ -1287,6 +1302,14 @@ class _CapacitySelectiveTopKPlan:
         uniform_weight = None
         if self._uniform_query_weight:
             uniform_weight, weights = weights, None
+        elif (
+            self._acc_dtype == torch.float16
+            and getattr(weights, "dtype", None) != torch.float16
+        ):
+            raise ValueError(
+                "acc_dtype=torch.float16 requires weights_dtype=torch.float16; "
+                f"got weights.dtype={getattr(weights, 'dtype', None)!r}"
+            )
         copies = self._state._payload_copies(q, weights)
         direct_candidates = None
         key = self._pool_key(kv_fused, k_scale)

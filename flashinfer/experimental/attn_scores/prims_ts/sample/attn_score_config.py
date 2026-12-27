@@ -52,7 +52,7 @@ def _sample_fields(cfg):
         and (field.name != "rescale_q" or cfg.rescale_q)
         and (field.name != "cluster_q" or cfg.cluster_q != 1)
         and (
-            field.name not in ("sample_limit", "sample_rank_sigma")
+            field.name not in ("fp16_rescale", "sample_limit", "sample_rank_sigma")
             or getattr(cfg, field.name) is not None
         )
     }
@@ -415,6 +415,8 @@ class SampleConfigMaxCtas:
     # ---------------------------------------------------------------------------
     # ABI
     # ---------------------------------------------------------------------------
+    # FP16 accumulation: None uses FP32, False uses checked unit scales, True rebases Q.
+    fp16_rescale: bool | None = dataclasses.field(default=None, repr=False)
     # Query heads per token.
     heads: int
     # K1 implementation name; always "max_ctas" here.

@@ -136,10 +136,12 @@ class SelectivePrefillMetadata:
                 w = weights[weight_base + index]
                 if cutlass.const_expr(self.qwen):
                     # Compare against the representable input constant. The DSL
-                    # can fold a BF16 -> FP32 constant cast before rounding it.
+                    # can fold a BF16/FP16 -> FP32 constant cast before rounding it.
                     expected = (
                         181 / 2048
-                        if cutlass.const_expr(weights.element_type == cutlass.BFloat16)
+                        if cutlass.const_expr(
+                            weights.element_type in (cutlass.BFloat16, cutlass.Float16)
+                        )
                         else 128**-0.5
                     )
                     good = cutlass.Float32(w) == cutlass.Float32(expected)

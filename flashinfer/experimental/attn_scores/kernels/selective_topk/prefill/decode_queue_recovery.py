@@ -111,7 +111,7 @@ class DecodeQueueRecovery:
         thresholds, counts, upper, row_queue, out, page_size, max_keys,
         next_n, top_k, math_mode, sms, request_recovery=False,
         recycle=False, reset_counts=None, uniform_query_weight=False,
-        deterministic=False, sort=True,
+        deterministic=False, sort=True, fp16_rescale=None,
     ):
         import torch
         import weakref
@@ -166,6 +166,12 @@ class DecodeQueueRecovery:
             task_queries=task_queries,
             uniform_query_weight=uniform_query_weight,
         )
+        if fp16_rescale is not None:
+            kernel_options.update(
+                native_fp16=True, use_relu_trick=False, fp16_rescale=fp16_rescale
+            )
+        if fp16_rescale is not None and not uniform_query_weight:
+            kernel_options["weight_dtype"] = cutlass.Float16
         self._args = (
             keys, scales, query, weight,
             self.dense, starts, ends, thresholds, counts, self.candidates, out,
