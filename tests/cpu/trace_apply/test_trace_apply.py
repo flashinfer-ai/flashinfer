@@ -1146,6 +1146,36 @@ def test_plan_stash_weakref_cleanup():
 
 
 @pytest.mark.cpu_only
+def test_sampling_from_logits_separates_scored_calls(tmp_path):
+    logits = torch.randn(2, 17)
+    indices = torch.tensor([1, 0], dtype=torch.int32)
+    sample = flashinfer.sampling_from_logits
+    plain = sample.fi_trace(logits=logits, indices=indices, save_dir=tmp_path)
+    scored = sample.fi_trace(
+        logits=logits, indices=indices, return_logprob=True, save_dir=tmp_path
+    )
+    assert plain["name"] == "sampling_from_logits_v17"
+    assert list(plain["inputs"]) == ["logits", "indices"]
+    assert list(plain["outputs"]) == ["samples"]
+    assert list(scored["outputs"]) == ["samples", "logprobs"]
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+    def legacy(logits, indices):
+        return indices
+
+    def with_scores(logits, indices):
+        return indices, logits[:, 0]
+
+    ta.enable_apply({plain["name"]: legacy, scored["name"]: with_scores})
+    assert flashinfer.sampling_from_logits(logits, indices) is indices
+    tokens, scores = flashinfer.sampling_from_logits(
+        logits, indices, return_logprob=True
+    )
+    assert tokens is indices
+    torch.testing.assert_close(scores, logits[:, 0])
+
+
+@pytest.mark.cpu_only
 def test_enable_apply_dispatches_to_callable():
     calls = []
 

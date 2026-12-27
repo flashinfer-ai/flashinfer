@@ -82,10 +82,11 @@ void softmax(TensorView workspace_buffer, TensorView logits, TensorView output,
       << "OnlineSoftmax failed with error code " << cudaGetErrorString(status);
 }
 
-void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorView> maybe_indices,
-                          bool deterministic, Optional<TensorView> maybe_seed_arr,
-                          uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
-                          uint64_t offset_val, Optional<TensorView> maybe_logprobs) {
+void sampling_from_logits_with_logprob(TensorView logits, TensorView output,
+                                       Optional<TensorView> maybe_indices, bool deterministic,
+                                       Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
+                                       Optional<TensorView> maybe_offset_arr, uint64_t offset_val,
+                                       Optional<TensorView> maybe_logprobs) {
   CHECK_DIM(2, logits);  // logits: (batch_size, vocab_size)
   if (maybe_logprobs.has_value()) {
     TVM_FFI_ICHECK_GT(logits.size(1), 0) << "vocab_size must be positive when returning logprobs";

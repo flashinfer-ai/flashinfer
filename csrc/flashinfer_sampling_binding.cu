@@ -25,10 +25,20 @@ void sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
                          Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
                          Optional<TensorView> maybe_offset_arr, uint64_t offset_val);
 
-void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorView> maybe_indices,
-                          bool deterministic, Optional<TensorView> maybe_seed_arr,
-                          uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
-                          uint64_t offset_val, Optional<TensorView> maybe_logprobs);
+void sampling_from_logits_with_logprob(TensorView logits, TensorView output,
+                                       Optional<TensorView> maybe_indices, bool deterministic,
+                                       Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
+                                       Optional<TensorView> maybe_offset_arr, uint64_t offset_val,
+                                       Optional<TensorView> maybe_logprobs);
+
+// Keep the original eight-argument export for token-only callers.
+static void sampling_from_logits(TensorView logits, TensorView output,
+                                 Optional<TensorView> maybe_indices, bool deterministic,
+                                 Optional<TensorView> maybe_seed_arr, uint64_t seed_val,
+                                 Optional<TensorView> maybe_offset_arr, uint64_t offset_val) {
+  sampling_from_logits_with_logprob(logits, output, maybe_indices, deterministic, maybe_seed_arr,
+                                    seed_val, maybe_offset_arr, offset_val, std::nullopt);
+}
 
 void top_p_sampling_from_probs(TensorView probs, TensorView output, TensorView valid,
                                Optional<TensorView> maybe_indices,
@@ -84,6 +94,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(softmax, softmax);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(sampling_from_probs, sampling_from_probs);
 // Sample from logits
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(sampling_from_logits, sampling_from_logits);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(sampling_from_logits_with_logprob, sampling_from_logits_with_logprob);
 // Top-k sampling from probabilities
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_k_sampling_from_probs, top_k_sampling_from_probs);
 // Min-p sampling from probabilities

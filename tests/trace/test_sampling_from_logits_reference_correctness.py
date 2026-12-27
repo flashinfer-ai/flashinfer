@@ -34,9 +34,11 @@ def test_sampling_from_logits_reference_correctness(shape_kwargs):
 @pytest.mark.parametrize("indices", [None, [2, 0, 2]])
 def test_sampling_from_logits_logprob_reference(indices):
     import flashinfer
-    from flashinfer.trace.templates.sampling import sampling_from_logits_trace
+    from flashinfer.trace.templates.sampling import (
+        sampling_from_logits_with_logprob_trace,
+    )
 
-    inputs = sampling_from_logits_trace.init(
+    inputs = flashinfer.sampling_from_logits.fi_init(
         batch_size=4, vocab_size=33, return_logprob=True
     )
     logits = inputs["logits"]
@@ -48,9 +50,7 @@ def test_sampling_from_logits_logprob_reference(indices):
         else torch.tensor(indices, device="cuda", dtype=torch.int32)
     )
     actual = flashinfer.sampling_from_logits(logits, indices=idx, return_logprob=True)
-    expected = sampling_from_logits_trace.reference(
-        logits, indices=idx, return_logprob=True
-    )
+    expected = sampling_from_logits_with_logprob_trace.reference(logits, indices=idx)
     torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
 
@@ -58,19 +58,19 @@ def test_sampling_from_logits_logprob_reference(indices):
 @pytest.mark.parametrize("return_logprob", [False, True])
 def test_sampling_from_logits_serialized_reference(return_logprob):
     import flashinfer
-    from flashinfer.trace.templates.sampling import sampling_from_logits_trace
+    from flashinfer.trace.templates.sampling import sampling_from_logits_trace_dispatch
 
     logits = torch.tensor([[1.0, -2.0, 3.0], [-1.0, 0.0, 2.0]])
     indices = torch.tensor([1, 0, 1], dtype=torch.int32)
     definition = flashinfer.sampling_from_logits.fi_trace(
         logits=logits, indices=indices, return_logprob=return_logprob
     )
+    template = sampling_from_logits_trace_dispatch(return_logprob=return_logprob)
     namespace = {}
+    exec(definition["init"], namespace)
+    inputs = namespace[template.init.__name__](batch_size=2, vocab_size=3, device="cpu")
+    assert inputs.get("return_logprob", False) is return_logprob
     exec(definition["reference"], namespace)
-    actual = namespace["_sampling_from_logits_reference"](
-        logits, indices=indices, return_logprob=return_logprob
-    )
-    expected = sampling_from_logits_trace.reference(
-        logits, indices=indices, return_logprob=return_logprob
-    )
+    actual = namespace[template.reference.__name__](logits, indices=indices)
+    expected = template.reference(logits, indices=indices)
     torch.testing.assert_close(actual, expected)

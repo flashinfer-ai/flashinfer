@@ -181,9 +181,7 @@ def test_sampling_rng_tensor_ffi_rejects_invalid_length(name, size):
     else:
         offset = invalid
     with pytest.raises(RuntimeError, match=f"{name} tensor length must be 1 or 4"):
-        module.sampling_from_logits(
-            logits, output, indices, True, seed, 0, offset, 0, None
-        )
+        module.sampling_from_logits(logits, output, indices, True, seed, 0, offset, 0)
 
 
 @pytest.mark.parametrize("use_default_generator", [False, True])

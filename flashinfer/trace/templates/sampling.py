@@ -645,16 +645,20 @@ sampling_from_probs_trace = TraceTemplate(
 
 
 @torch.no_grad()
-def _sampling_from_logits_reference(
-    logits, indices=None, return_logprob=False, **_unused
-):
+def _sampling_from_logits_reference(logits, indices=None, **_unused):
     rows = logits.to(torch.float32)
     if indices is not None:
         rows = rows[indices.long()]
     probs = torch.softmax(rows, dim=-1)
-    samples = probs.argmax(dim=-1).to(torch.int32)
-    if not return_logprob:
-        return samples
+    return probs.argmax(dim=-1).to(torch.int32)
+
+
+@torch.no_grad()
+def _sampling_from_logits_with_logprob_reference(logits, indices=None, **_unused):
+    rows = logits.to(torch.float32)
+    if indices is not None:
+        rows = rows[indices.long()]
+    samples = rows.softmax(-1).argmax(dim=-1).to(torch.int32)
     logprobs = rows.log_softmax(-1).gather(1, samples.long()[:, None]).squeeze(1)
     return samples, logprobs
 
@@ -669,12 +673,27 @@ def _sampling_from_logits_init(
     return_logprob: bool = False,
 ):
     """Build inputs for ``flashinfer.sampling_from_logits``."""
+    del num_indices, return_logprob
+    torch.manual_seed(seed)
+    return {"logits": make_logits(batch_size, vocab_size, device=device)}
+
+
+def _sampling_from_logits_with_logprob_init(
+    *,
+    batch_size: int,
+    vocab_size: int = 32000,
+    num_indices: int = 0,
+    device: str = "cuda",
+    seed: int = 0,
+    return_logprob: bool = True,
+):
+    """Replay the scored API even when the caller supplies only the axes."""
     del num_indices
     torch.manual_seed(seed)
-    inputs = {"logits": make_logits(batch_size, vocab_size, device=device)}
-    if return_logprob:
-        inputs["return_logprob"] = True
-    return inputs
+    return {
+        "logits": make_logits(batch_size, vocab_size, device=device),
+        "return_logprob": return_logprob,
+    }
 
 
 sampling_from_logits_trace = TraceTemplate(
@@ -682,26 +701,49 @@ sampling_from_logits_trace = TraceTemplate(
     name_prefix="sampling_from_logits",
     description=(
         "Fused sampling from logits (equivalent to softmax + sampling). "
-        "Optional selected-token log-probabilities avoid a full output matrix. "
-        "Reference uses softmax + argmax and log_softmax + gather."
+        "Reference uses softmax + argmax."
     ),
     axes=dict(_sampling_common_axes),
     inputs={
         "logits": Tensor(["batch_size", "vocab_size"]),
-        "return_logprob": Scalar("bool", optional=True),
         "indices": Tensor(
             ["num_indices"],
             dtype="int32",
             optional=True,
         ),
     },
-    outputs={
-        "samples": Tensor(["batch_size"], dtype="int32"),
-        "logprobs": Tensor(["batch_size"], dtype="float32", optional=True),
-    },
+    outputs={"samples": Tensor(["batch_size"], dtype="int32")},
     tags=["status:verified"],
     reference=_sampling_from_logits_reference,
     init=_sampling_from_logits_init,
+)
+
+
+sampling_from_logits_with_logprob_trace = TraceTemplate(
+    op_type="sampling",
+    name_prefix="sampling_from_logits_with_logprob",
+    description="Sample from logits and return the selected tokens and their log-probabilities.",
+    axes=dict(_sampling_common_axes),
+    inputs=dict(sampling_from_logits_trace.inputs),
+    outputs={
+        "samples": Tensor(["batch_size"], dtype="int32"),
+        "logprobs": Tensor(["batch_size"], dtype="float32"),
+    },
+    tags=["status:verified"],
+    reference=_sampling_from_logits_with_logprob_reference,
+    init=_sampling_from_logits_with_logprob_init,
+)
+
+
+def sampling_from_logits_trace_dispatch(**kwargs):
+    if kwargs.get("return_logprob"):
+        return sampling_from_logits_with_logprob_trace
+    return sampling_from_logits_trace
+
+
+sampling_from_logits_trace_dispatch.templates = (  # type: ignore[attr-defined]
+    sampling_from_logits_trace,
+    sampling_from_logits_with_logprob_trace,
 )
 
 
