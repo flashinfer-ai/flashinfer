@@ -68,6 +68,18 @@ def test_native_block_fp8_pack_and_refit(hidden, physical, intermediate, compact
         w1.view(torch.uint8).flip((0,)).view(fp8),
         w2.view(torch.uint8).flip((0,)).view(fp8),
     )
+    # A contiguous slice can be misaligned. Reject it before overwriting L1.
+    original_l1 = packed[0].clone()
+    misaligned_l2 = packed[1].new_empty((packed[1].numel() + 1,))[1:].view_as(packed[1])
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        transform_fp8_block_weights_for_mega_moe_native(
+            (new_w1, s1),
+            (new_w2, s2_padded),
+            padded_hidden=packed_hidden,
+            out=(packed[0], misaligned_l2),
+        )
+    assert torch.equal(packed[0], original_l1)
+
     updated = transform_fp8_block_weights_for_mega_moe_native(
         (new_w1, s1),
         (new_w2, s2_padded),

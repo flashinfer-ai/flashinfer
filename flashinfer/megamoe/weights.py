@@ -332,7 +332,8 @@ def transform_fp8_block_weights_for_mega_moe_native(
     logical K blocks or HPC's physical pad-to-four K scale width. The output
     matches the canonical PyTorch packer's record layout byte for byte when the
     canonical inputs are zero padded and the added weight scales are one.
-    Optional preallocated record buffers must not share input or output storage.
+    Optional preallocated record buffers must be 16-byte aligned and must not
+    share storage with each other or with the inputs.
     Use for weight preparation outside CUDA Graph recording.
     """
     from ..jit.megamoe import gen_megamoe_sm90_fp8_block_pack_module
@@ -398,6 +399,9 @@ def transform_fp8_block_weights_for_mega_moe_native(
             for t, shape in zip(out, output_shapes, strict=True)
         ):
             raise ValueError("out must be two contiguous UINT8 packed record buffers")
+        # Both destinations must support uint4 stores before either pack starts.
+        if any(t.data_ptr() % 16 for t in out):
+            raise ValueError("packed record buffers must be 16-byte aligned")
         input_storage = {t.untyped_storage().data_ptr() for t in (w1, s1, w2, s2)}
         output_storage = {t.untyped_storage().data_ptr() for t in out}
         if output_storage & input_storage or len(output_storage) != 2:
