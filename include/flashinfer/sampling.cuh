@@ -733,13 +733,22 @@ __device__ __forceinline__ vec_t<DType, VEC_SIZE> GenerateGumbelNoise(uint64_t p
   }
 }
 
-// Equal values resolve to the larger position, as they did when each vocabulary tile was
-// reduced separately: CUB folds left to right, DataAndIndex::operator+ keeps the right
-// operand on a tie, and later tiles replaced earlier ones. Deciding ties by position makes
-// the result independent of reduction order, so each thread keeps a single candidate.
+// A strict total order on (value, position), so the result does not depend on reduction order.
+// NaN ranks above every number, as in torch.argmax: a row with a NaN logit samples a NaN slot,
+// which surfaces the bad input instead of hiding it. Without this, both IEEE comparisons are
+// false for a NaN and the op returns its right operand, so the result depended on fold order.
+// Equal values, and two NaNs, resolve to the larger position, as they did when each vocabulary
+// tile was reduced separately: CUB folds left to right, DataAndIndex::operator+ keeps the right
+// operand on a tie, and later tiles replaced earlier ones. Deciding ties by position lets each
+// thread keep a single candidate.
 struct LogitsArgMaxOp {
   template <typename T>
   __device__ __forceinline__ T operator()(const T& a, const T& b) const {
+    const bool a_nan = a.data != a.data;
+    const bool b_nan = b.data != b.data;
+    if (a_nan || b_nan) {
+      return (a_nan == b_nan) ? (a.index > b.index ? a : b) : (a_nan ? a : b);
+    }
     return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
   }
 };
