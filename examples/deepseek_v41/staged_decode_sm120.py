@@ -2,7 +2,7 @@
 """Fixed-budget sparse MLA on SM120, with a shared V4.1 compressed cache.
 
 Run this example on a single GPU. Four query tokens select up to 512 FP4
-records each. Keep the FP8 window, 512 hot FP4 rows and just 512 staging
+records each. Keep the FP8 window, optional hot FP4 rows and just 512 staging
 slots on the GPU. The full device copy below is only the test oracle.
 Use inline scales so that one 288-byte copy moves a complete FP4 record.
 Placement is fixed here. The serving framework owns any change of residency.
@@ -20,8 +20,8 @@ from flashinfer.mla import (
 )
 
 T, H, K, WINDOW = 4, 64, 512, 128
-HOT, HOST, SLOTS, PAGE = 512, 4096, 512, 64
-PASSES = triton.cdiv(min(T * K, HOST), SLOTS)
+HOT, HOST, SLOTS, PAGE = 512, 8192, 512, 64
+PASSES = triton.cdiv(T * K, SLOTS)
 
 
 @triton.jit
@@ -91,30 +91,41 @@ def attention(
     return out, lse
 
 
-def pair(runner, layers, indices, window_lengths, pool, host, ids):
-    """Two consecutive calls share immutable compressed rows and selections."""
-    assert len(layers) == 2
+def prepare(pool, host, ids):
+    """Capture once per shared KV pool and selection, before the first layer.
+
+    The pool ends with SLOTS scratch rows. Any preceding rows are hot.
+    Keep the pinned host storage alive and run the whole group on one stream.
+    The inputs can change between replays, including the number of misses.
+    """
+    hot = pool.size(0) * PAGE - SLOTS
+    host_rows = host.size(0) * PAGE
     ranks = torch.empty_like(ids)
     order = torch.empty_like(ids)
     count = ids.new_empty(())
     mapped = ids.new_empty((PASSES, T, K))
     lengths = ids.new_empty((PASSES, T))
-    empty = torch.zeros_like(window_lengths)
-    _rank_misses[(1,)](ids, ranks, order, count, HOT, HOST, T * K)
-    _remap[(PASSES, T)](ids, ranks, mapped, lengths, K, HOT, SLOTS)
-    staging = pool[HOT // PAGE :].view(torch.int32)
-    outputs = []
-    for layer, (q, window, sink) in enumerate(layers):
-        # Finish the first call with pass 0 resident. Consume it first on the
-        # second call. Never assume anything about staging across graph replays.
-        # Preserve the same optional inputs on every pass so the wrapper
-        # can reuse its captured split-K scratch. A logit of -inf adds no mass.
+    empty = ids.new_zeros((T,))
+    _rank_misses[(1,)](ids, ranks, order, count, hot, host_rows, T * K)
+    _remap[(PASSES, T)](ids, ranks, mapped, lengths, K, hot, SLOTS)
+    staging = pool[hot // PAGE :].view(torch.int32)
+
+    # This Python value only determines launch order at capture. The first
+    # layer always reloads the scratch area, even on a repeated graph replay.
+    resident = None
+
+    def run_layer(runner, q, window, indices, window_lengths, sink):
+        nonlocal resident
+        # Visit the previous layer's last pass first, so the next query can
+        # use its rows without a second host read. The other layers can
+        # compute their own queries between calls.
+        passes = range(PASSES)
         masked_sink = torch.full_like(sink, -torch.inf) if sink is not None else None
         total = None
-        passes = range(PASSES)
-        for p in reversed(passes) if layer == 0 else passes:
-            if layer == 0 or p != 0:
+        for p in passes if resident == 0 else reversed(passes):
+            if p != resident:
                 _gather[(SLOTS,)](host, staging, order, count, p * SLOTS)
+            resident = p
             v, lse = attention(
                 runner,
                 q,
@@ -126,11 +137,19 @@ def pair(runner, layers, indices, window_lengths, pool, host, ids):
                 mapped[p],
                 lengths[p],
             )
-            # Merge one (token, head) per block. This keeps the 64 heads
-            # independent and avoids stacking every pass in device memory.
+            # Merge one (token, head) per block without stacking all passes.
             part = v.view(-1, 1, 512), lse.view(-1, 1)
             total = part if total is None else merge_state(*total, *part)
-        outputs.append((total[0].view_as(q), total[1].view(T, H)))
+        return total[0].view_as(q), total[1].view(T, H)
+
+    return run_layer, count
+
+
+def pair(runner, layers, indices, window_lengths, pool, host, ids):
+    run_layer, count = prepare(pool, host, ids)
+    outputs = []
+    for q, window, sink in layers:
+        outputs.append(run_layer(runner, q, window, indices, window_lengths, sink))
     return outputs, count
 
 
