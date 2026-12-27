@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import functools
 import math
+import sys
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -750,3 +751,13 @@ __all__ = [
     "vc_quantize_repair_int8",
     "vc_token_permutation",
 ]
+
+# The legacy parent package is an alias. Either spelling may be imported first.
+for _prefix in (
+    "flashinfer.attention.prims_ts",
+    "flashinfer.attention.prims_ts.variants",
+):
+    sys.modules.setdefault(
+        f"{_prefix}.vc_attention.quantization", sys.modules[__name__]
+    )
+del _prefix

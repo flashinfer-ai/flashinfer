@@ -14,6 +14,8 @@
 
 """Experimental task-scheduled attention entry points."""
 
+import sys
+
 from .common.tuning import AttentionTuning
 from .variants.block_sparse import (
     BlockSparsePagedTSWrapper,
@@ -59,7 +61,15 @@ from .variants.q_token_kv_block_sparse_metadata import (
 )
 from .variants.sage import SageAttentionConfig, SageAttentionParams
 from .variants.vc_attention import VCAttentionConfig, VCAttentionParams, vc_qk8_dtype
-from .variants.vc_attention.quantization import VCAttentionPreprocessor
+
+
+def __getattr__(name):
+    if name == "VCAttentionPreprocessor":
+        from .variants.vc_attention.quantization import VCAttentionPreprocessor
+
+        return VCAttentionPreprocessor
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "AttentionTuning",
@@ -107,8 +117,6 @@ __all__ = [
 # (``flashinfer.attention.prims_ts.decode`` and so on) importable as before.
 # The loop looks the packages up by name so kernel cache keys that depend on
 # this initializer do not pull in every feature.
-import sys
-
 from .variants import (  # noqa: F401  (public module attributes)
     block_sparse,
     context,
@@ -128,9 +136,8 @@ for name in (
     "sage",
     "sage.config",
     "vc_attention",
-    "vc_attention.quantization",
 ):
     sys.modules.setdefault(
         f"{__name__}.{name}", sys.modules[f"{__name__}.variants.{name}"]
     )
-del name, sys
+del name
