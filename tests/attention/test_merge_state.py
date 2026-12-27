@@ -1,0 +1,111 @@
+"""
+Copyright (c) 2026 by FlashInfer team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+"""
+
+import pytest
+import torch
+
+import flashinfer
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_merge_state_nan_and_empty_lse_semantics(dtype):
+    """MergeState* kernels must propagate NaN LSEs while preserving -inf empty states."""
+    seq_len, num_heads, head_dim = 4, 2, 64
+    device = "cuda:0"
+    v_ones = torch.ones((seq_len, num_heads, head_dim), dtype=dtype, device=device)
+    v_twos = torch.full((seq_len, num_heads, head_dim), 2.0, dtype=dtype, device=device)
+
+    s_nan = torch.full(
+        (seq_len, num_heads), float("nan"), dtype=torch.float32, device=device
+    )
+    s_fin = torch.full((seq_len, num_heads), 1.5, dtype=torch.float32, device=device)
+    s_ninf = torch.full(
+        (seq_len, num_heads), float("-inf"), dtype=torch.float32, device=device
+    )
+
+    # 1. merge_state: NaN in either or both inputs must propagate to v and s.
+    for sa, sb in ((s_nan, s_nan), (s_nan, s_fin), (s_fin, s_nan), (s_nan, s_ninf)):
+        vm, sm = flashinfer.merge_state(v_ones, sa, v_twos, sb)
+        assert torch.isnan(vm).all()
+        assert torch.isnan(sm).all()
+
+    # Empty states (-inf, -inf) keep zero output and -inf LSE; (-inf, finite) keeps finite.
+    vm_empty, sm_empty = flashinfer.merge_state(v_ones, s_ninf, v_twos, s_ninf)
+    assert torch.equal(vm_empty, torch.zeros_like(vm_empty))
+    assert torch.isneginf(sm_empty).all()
+    vm_one, sm_one = flashinfer.merge_state(v_ones, s_ninf, v_twos, s_fin)
+    torch.testing.assert_close(vm_one, v_twos, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(sm_one, s_fin, rtol=1e-3, atol=1e-3)
+
+    # 2. merge_state_in_place: NaN propagates on unmasked rows; masked rows stay unchanged.
+    for sa, sb in ((s_nan, s_nan), (s_nan, s_fin), (s_fin, s_nan)):
+        v_buf = v_ones.clone()
+        s_buf = sa.clone()
+        flashinfer.merge_state_in_place(v_buf, s_buf, v_twos, sb)
+        assert torch.isnan(v_buf).all()
+        assert torch.isnan(s_buf).all()
+
+    v_masked = v_ones.clone()
+    s_masked = s_fin.clone()
+    mask = torch.tensor([True, False, True, False], dtype=torch.bool, device=device)
+    flashinfer.merge_state_in_place(v_masked, s_masked, v_twos, s_nan, mask=mask)
+    assert torch.isnan(v_masked[mask]).all()
+    assert torch.isnan(s_masked[mask]).all()
+    torch.testing.assert_close(v_masked[~mask], v_ones[~mask])
+    torch.testing.assert_close(s_masked[~mask], s_fin[~mask])
+
+    v_empty = v_ones.clone()
+    s_empty = s_ninf.clone()
+    flashinfer.merge_state_in_place(v_empty, s_empty, v_twos, s_ninf)
+    assert torch.equal(v_empty, torch.zeros_like(v_empty))
+    assert torch.isneginf(s_empty).all()
+
+    # 3. merge_states (both small and large num_index_sets paths).
+    for num_states in (2, 32):
+        v_multi = torch.ones(
+            (seq_len, num_states, num_heads, head_dim), dtype=dtype, device=device
+        )
+
+        # All-NaN LSE
+        s_all_nan = torch.full(
+            (seq_len, num_states, num_heads),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        )
+        vm, sm = flashinfer.merge_states(v_multi, s_all_nan)
+        assert torch.isnan(vm).all()
+        assert torch.isnan(sm).all()
+
+        # Single NaN mixed with finite states
+        s_mix = torch.full(
+            (seq_len, num_states, num_heads), 1.0, dtype=torch.float32, device=device
+        )
+        s_mix[:, -1, :] = float("nan")
+        vm_mix, sm_mix = flashinfer.merge_states(v_multi, s_mix)
+        assert torch.isnan(vm_mix).all()
+        assert torch.isnan(sm_mix).all()
+
+        # All -inf empty states
+        s_all_ninf = torch.full(
+            (seq_len, num_states, num_heads),
+            float("-inf"),
+            dtype=torch.float32,
+            device=device,
+        )
+        vm_ninf, sm_ninf = flashinfer.merge_states(v_multi, s_all_ninf)
+        assert torch.equal(vm_ninf, torch.zeros_like(vm_ninf))
+        assert torch.isneginf(sm_ninf).all()
