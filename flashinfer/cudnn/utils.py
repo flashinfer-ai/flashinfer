@@ -25,6 +25,7 @@ import torch
 from ..jit.cubin_loader import setup_cubin_loader
 from ..utils import _configure_cudnn_compiled_cache
 from ..jit import gen_cudnn_fmha_module
+from .aot_bundle import seed_cudnn_frontend_bundles
 
 
 _attention_handles = threading.local()
@@ -123,6 +124,9 @@ def require_native_cudnn_log2(graph, backend):
 class _AttentionHandle:
     def __init__(self, backend):
         _configure_cudnn_compiled_cache()
+        # Kernels shipped with a jit-cache provider reach cuDNN-FE's compiled cache before the first build.
+        # Entries are accepted per device architecture, so seeding is per device.
+        seed_cudnn_frontend_bundles(torch.cuda.current_device())
         self.value = backend.create_handle()
         weakref.finalize(self, backend.destroy_handle, self.value)
 

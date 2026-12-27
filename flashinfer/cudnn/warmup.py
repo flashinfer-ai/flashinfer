@@ -17,15 +17,25 @@ import torch
 from ..api_logging import flashinfer_api
 
 # (batch, query tokens per request): batch one and the short-chunk classes at both
-# query bounds, then fresh prompts at batch one and above.
+# query bounds, chunks of a long prompt that a mixed batch carries over a long
+# cache, then fresh prompts at batch one and above.
 _REPRESENTATIVE_STEPS: Tuple[Tuple[int, int], ...] = (
     (1, 64),
     (1, 128),
     (2, 64),
     (2, 128),
+    (2, 512),
+    (4, 512),
+    (4, 1024),
     (1, 2048),
     (2, 2048),
 )
+
+# Query tokens per request up to which a representative step reads a long cache.
+_CHUNK_OVER_CACHE = 1024
+
+# (batch, tokens per request) of fresh ragged prompts: short and long rows at batch one and above.
+_RAGGED_STEPS: Tuple[Tuple[int, int], ...] = ((1, 128), (2, 128), (1, 2048), (4, 2048))
 
 
 @flashinfer_api
@@ -69,7 +79,8 @@ def precompile_cudnn_paged_prefill(
         longer than 8K.
     steps : Sequence[Tuple[int, int]]
         ``(batch, query tokens per request)`` pairs to plan and run. The default
-        covers batch one and the short-chunk classes, then fresh prompts.
+        covers batch one, the short-chunk classes and chunks of up to 1024
+        tokens over a ``kv_len`` cache, then fresh prompts.
     device : Optional[torch.device]
         Device to compile for. Default: the current CUDA device.
 
@@ -94,8 +105,8 @@ def precompile_cudnn_paged_prefill(
     workspace = torch.empty(256 << 20, dtype=torch.uint8, device=device)
     used = {}
     for batch, q_len in steps:
-        # Short chunks read a long cache; longer chunks are fresh prompts.
-        kv = kv_len if q_len <= 128 else q_len
+        # Chunks read a long cache; longer steps are fresh prompts.
+        kv = kv_len if q_len <= _CHUNK_OVER_CACHE else q_len
         pages = -(-kv // page_size)
         wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             workspace, kv_layout, backend="auto"
@@ -118,5 +129,78 @@ def precompile_cudnn_paged_prefill(
         )
         wrapper.run(q, kv_cache)
         used[(batch, q_len)] = wrapper._backend
+    torch.cuda.synchronize(device)
+    return used
+
+
+@flashinfer_api
+def precompile_cudnn_ragged_prefill(
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    causal: bool = True,
+    steps: Sequence[Tuple[int, int]] = _RAGGED_STEPS,
+    device: Optional[torch.device] = None,
+) -> Dict[Tuple[int, int], str]:
+    """Plan and run one ragged (contiguous KV) prefill per step; returns the backend each step used.
+
+    The ragged counterpart of :func:`precompile_cudnn_paged_prefill`: steps that the
+    auto backend routes away from cuDNN compile nothing here.
+
+    Parameters
+    ----------
+    num_qo_heads : int
+        Query/output heads of the served model, as passed to ``plan``.
+    num_kv_heads : int
+        Key/value heads; must divide ``num_qo_heads``.
+    head_dim : int
+        Head dimension of Q, K and V.
+    dtype : torch.dtype
+        Q, K and V dtype. Default ``torch.bfloat16``.
+    causal : bool
+        Whether the served attention is causal. Default ``True``.
+    steps : Sequence[Tuple[int, int]]
+        ``(batch, tokens per request)`` pairs to plan and run; each request's
+        query and key lengths are equal.
+    device : Optional[torch.device]
+        Device to compile for. Default: the current CUDA device.
+
+    Returns
+    -------
+    Dict[Tuple[int, int], str]
+        The backend ``backend="auto"`` chose for each step.
+    """
+    import flashinfer
+
+    device = (
+        torch.device("cuda", torch.cuda.current_device()) if device is None else device
+    )
+    workspace = torch.empty(256 << 20, dtype=torch.uint8, device=device)
+    used = {}
+    for batch, length in steps:
+        indptr = torch.arange(batch + 1, dtype=torch.int32, device=device) * length
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            workspace, "NHD", backend="auto"
+        )
+        wrapper.plan(
+            indptr,
+            indptr,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            causal=causal,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+        )
+        q = torch.zeros(
+            batch * length, num_qo_heads, head_dim, dtype=dtype, device=device
+        )
+        kv = torch.zeros(
+            batch * length, num_kv_heads, head_dim, dtype=dtype, device=device
+        )
+        wrapper.run(q, kv, kv)
+        used[(batch, length)] = wrapper._backend
     torch.cuda.synchronize(device)
     return used

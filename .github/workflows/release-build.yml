@@ -40,6 +40,10 @@ on:
         description: 'FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS for the cubin download'
         type: string
         default: '0'
+      cudnn_bundle_url:
+        description: 'Base URL of per-architecture cuDNN-FE bundles staged into the provider wheels (empty: none)'
+        type: string
+        default: ''
     secrets:
       SCCACHE_AWS_ACCESS_KEY_ID:
         required: false
@@ -260,6 +264,21 @@ jobs:
         with:
           username: flashinfer
           password: ${{ env.DOCKERHUB_TOKEN }}
+
+      # Bundles are built on a GPU of each architecture (python -m flashinfer.cudnn.aot_bundle)
+      # and published as cudnn-frontend-<provider_tag>-<cpu_architecture>.tar.gz; a provider
+      # without one ships no cuDNN-FE kernels.
+      - name: Fetch cuDNN-FE bundle
+        if: inputs.cudnn_bundle_url != ''
+        env:
+          BUNDLE_URL: ${{ inputs.cudnn_bundle_url }}/cudnn-frontend-${{ matrix.provider_tag }}-${{ matrix.cpu_architecture }}.tar.gz
+        run: |
+          rm -rf cudnn-bundle && mkdir cudnn-bundle
+          if curl -fsSL --retry 3 "${BUNDLE_URL}" | tar -xz -C cudnn-bundle; then
+            echo "FLASHINFER_JIT_CACHE_CUDNN_BUNDLE=${PWD}/cudnn-bundle" >> "${GITHUB_ENV}"
+          else
+            echo "::notice::no cuDNN-FE bundle at ${BUNDLE_URL}"
+          fi
 
       - name: Build and validate provider wheel
         env:

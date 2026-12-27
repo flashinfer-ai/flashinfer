@@ -33,15 +33,28 @@ DEFAULT_PAGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = (
     (32, 8, 128, 64),
     (64, 8, 128, 16),
     (64, 8, 128, 64),
+    (64, 8, 64, 16),
+    (64, 8, 64, 64),
 )
+
+# (num_qo_heads, num_kv_heads, head_dim) of the ragged-prefill configs a bundle covers by default.
+DEFAULT_RAGGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int], ...] = (
+    (32, 8, 128),
+    (64, 8, 128),
+    (64, 8, 64),
+)
+
+DEFAULT_DTYPES: Tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16)
 
 
 def build_cudnn_frontend_bundle(
     out_dir,
     configs: Iterable[Tuple[int, int, int, int]] = DEFAULT_PAGED_PREFILL_CONFIGS,
-    dtype: torch.dtype = torch.bfloat16,
+    dtypes: Iterable[torch.dtype] = DEFAULT_DTYPES,
+    ragged_configs: Iterable[Tuple[int, int, int]] = DEFAULT_RAGGED_PREFILL_CONFIGS,
 ) -> int:
-    """Compile every paged-prefill kernel of ``configs`` and copy the portable entries to ``out_dir``.
+    """Compile every paged-prefill kernel of ``configs`` and every ragged-prefill kernel of
+    ``ragged_configs``, in each of ``dtypes``, and copy the portable entries to ``out_dir``.
 
     Runs on a GPU of the target architecture. The compiles run in a fresh child
     process: graphs this process already built would otherwise be served from
@@ -49,20 +62,23 @@ def build_cudnn_frontend_bundle(
     """
     code = (
         "import json, sys, torch\n"
-        "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill\n"
-        "for config in json.loads(sys.argv[1]):\n"
-        "    precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, sys.argv[2]))\n"
+        "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
+        "paged, ragged, dtypes = json.loads(sys.argv[1])\n"
+        "for name in dtypes:\n"
+        "    for config in paged:\n"
+        "        precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name))\n"
+        "    for config in ragged:\n"
+        "        precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name))\n"
     )
+    plan = [
+        [list(c) for c in configs],
+        [list(c) for c in ragged_configs],
+        [str(d).rsplit(".", 1)[-1] for d in dtypes],
+    ]
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=scratch)
         subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                code,
-                json.dumps([list(c) for c in configs]),
-                str(dtype).rsplit(".", 1)[-1],
-            ],
+            [sys.executable, "-c", code, json.dumps(plan)],
             env=env,
             check=True,
         )
@@ -112,3 +128,13 @@ def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
                 logger.warning("cuDNN-FE bundle seeding stopped: %s", e)
                 return accepted
     return accepted
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Build the default cuDNN-FE bundle for this GPU's architecture."
+    )
+    parser.add_argument("out_dir", help="directory that receives cudnn_frontend/")
+    print(build_cudnn_frontend_bundle(parser.parse_args().out_dir), "entries")
