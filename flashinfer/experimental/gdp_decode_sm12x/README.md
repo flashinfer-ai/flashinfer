@@ -58,7 +58,8 @@ assert next_out.shape == (2, 1, 12, 64) and pool[0].count_nonzero() > 0
 
 ## Contract and limits
 
-- SM120 or SM121, with Triton JIT. Only SM120 has been exercised so far.
+- SM120 or SM121, with Triton JIT. The decode tests passed on an RTX PRO
+  5000 (SM120) and [a GB10 (SM121)](https://github.com/flashinfer-ai/flashinfer/pull/11104#issuecomment-8114112871).
   Use 1–16 tokens, 1–4 Householder updates, equal Q/K/V head counts,
   K=128 and V=64. An empty batch or window is a no-op.
 - Q/K/V and the raw gates `a` and `b` share a BF16 or FP16 dtype.
