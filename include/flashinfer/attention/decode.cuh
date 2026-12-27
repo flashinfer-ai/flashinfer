@@ -225,8 +225,7 @@ __global__ void SingleDecodeWithKVCacheKernel(const __grid_constant__ Params par
   const DTypeQ* q = params.q;
   const DTypeKV* k = params.k;
   const DTypeKV* v = params.v;
-  const uint32_t q_stride_n = params.q_stride_n;
-  const uint32_t q_stride_h = params.q_stride_h;
+  const int64_t q_stride_h = params.q_stride_h;
   const uint32_t kv_stride_n = params.kv_stride_n;
   const uint32_t kv_stride_h = params.kv_stride_h;
   DTypeO* o = params.o;
@@ -372,10 +371,10 @@ __global__ void SingleDecodeWithKVCacheKernel(const __grid_constant__ Params par
   }
 
   if (tz == 0) {
-    st_local.o.cast_store(o + (kv_chunk_idx * num_qo_heads + qo_head_idx) * head_dim +
-                          tx * vec_size);
+    const size_t o_row = static_cast<size_t>(kv_chunk_idx) * num_qo_heads + qo_head_idx;
+    st_local.o.cast_store(o + o_row * head_dim + tx * vec_size);
     if (lse != nullptr) {
-      lse[kv_chunk_idx * num_qo_heads + qo_head_idx] = st_local.get_lse();
+      lse[o_row] = st_local.get_lse();
     }
   }
 }
@@ -431,6 +430,8 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
   const uint32_t kv_tile_idx = params.kv_tile_indices[bx];
   const uint32_t kv_head_idx = by;
   const uint32_t qo_head_idx = kv_head_idx * bdy + ty;
+  // Split-KV can map multiple output rows to the same input request.
+  const size_t o_row = static_cast<size_t>(bx) * num_qo_heads + qo_head_idx;
   // NOTE(Zihao): when CUDAGraph is enabled, we will launch more blocks than
   // the actual batch size, so we need to check if the current batch is valid
   if (block_valid_mask && !block_valid_mask[bx]) return;
@@ -456,8 +457,10 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
 
   vec_t<float, vec_size> q_vec;
   vec_t<float, vec_size> freq;
-  const uint32_t q_stride_n = params.q_stride_n;
-  const uint32_t q_stride_h = params.q_stride_h;
+  // Element offsets can exceed 32 bits even when the page indices fit in int32.
+  const int64_t q_stride_n = params.q_stride_n;
+  const int64_t q_stride_h = params.q_stride_h;
+  const DTypeQ* q_ptr = q + batch_idx * q_stride_n + qo_head_idx * q_stride_h;
   if constexpr (POS_ENCODING_MODE == PosEncodingMode::kRoPELlama) {
     const IdType* q_rope_offset = nullptr;
     if constexpr (has_decode_maybe_q_rope_offset_v<Params>) {
@@ -477,14 +480,13 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
     asm volatile("griddepcontrol.wait;");
 #endif
     // apply rotary embedding to q matrix
-    q_vec = vec_apply_llama_rope<vec_size, bdx>(
-        q + batch_idx * q_stride_n + qo_head_idx * q_stride_h, freq, q_rope_offset_val);
+    q_vec = vec_apply_llama_rope<vec_size, bdx>(q_ptr, freq, q_rope_offset_val);
   } else {
 // do not apply rotary embedding to q matrix
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
     asm volatile("griddepcontrol.wait;");
 #endif
-    q_vec.cast_load(q + batch_idx * q_stride_n + qo_head_idx * q_stride_h + tx * vec_size);
+    q_vec.cast_load(q_ptr + tx * vec_size);
   }
 
   // preload k/v tiles
@@ -612,10 +614,9 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
   }
 
   if (tz == 0) {
-    st.o.cast_store(o + (bx * num_qo_heads + qo_head_idx) * head_dim + tx * vec_size);
-    // write lse
+    st.o.cast_store(o + o_row * head_dim + tx * vec_size);
     if (lse != nullptr) {
-      lse[bx * num_qo_heads + qo_head_idx] = st.get_lse();
+      lse[o_row] = st.get_lse();
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -740,7 +741,8 @@ cudaError_t SingleDecodeWithKVCacheDispatched(Params params, typename Params::DT
           FLASHINFER_ERROR(err_msg.str());
         }
         dim3 nthrs = dim3(bdx, bdy, bdz);
-        float* tmp_lse = (float*)(tmp + num_chunks * num_qo_heads * HEAD_DIM);
+        const size_t tmp_o_size = static_cast<size_t>(num_chunks) * num_qo_heads * HEAD_DIM;
+        float* tmp_lse = reinterpret_cast<float*>(tmp + tmp_o_size);
         auto o = params.o;
         auto lse = params.lse;
         params.o = tmp;

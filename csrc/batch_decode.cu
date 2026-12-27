@@ -168,10 +168,6 @@ void BatchDecodeWithPagedKVCacheRun(TensorView float_workspace_buffer,
   void* float_buffer = static_cast<void*>(float_workspace_buffer.data_ptr());
   void* int_buffer = static_cast<void*>(int_workspace_buffer.data_ptr());
 
-  // get q_stride_n and q_stride_h
-  const auto q_stride_n = q.stride(0);
-  const auto q_stride_h = q.stride(1);
-
   // get kv-cache strides
   auto k_strides = paged_k_cache.strides();
   auto v_strides = paged_v_cache.strides();
@@ -206,8 +202,8 @@ void BatchDecodeWithPagedKVCacheRun(TensorView float_workspace_buffer,
             maybe_lse.has_value() ? static_cast<float*>(maybe_lse.value().data_ptr()) : nullptr;
         params.padded_batch_size = 0;
         params.num_qo_heads = num_qo_heads;
-        params.q_stride_n = q_stride_n;
-        params.q_stride_h = q_stride_h;
+        params.q_stride_n = q.stride(0);
+        params.q_stride_h = q.stride(1);
         params.window_left = window_left;
         params.request_indices = nullptr;
         params.kv_tile_indices = nullptr;
