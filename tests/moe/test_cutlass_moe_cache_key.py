@@ -88,3 +88,18 @@ def test_cutlass_moe_release_profile_workspace_preserves_runner_hash(moe_runner_
     runner.fused_moe_runner.reset_profile_workspace.assert_called_once_with()
     assert id(runner.fused_moe_runner) == runner_id_before
     assert hash(runner) == hash_before
+
+
+def test_cutlass_unified_adapter_delegates_release_profile_workspace():
+    """_CutlassRunnerBase must forward release_profile_workspace to _inner
+    and stay a no-op when _inner is None (e.g., SM8x or unbuilt)."""
+    from flashinfer.fused_moe.runners import _CutlassRunnerBase
+
+    adapter = object.__new__(_CutlassRunnerBase)
+    adapter._inner = None
+    adapter.release_profile_workspace()
+
+    inner = MagicMock()
+    adapter._inner = inner
+    adapter.release_profile_workspace()
+    inner.release_profile_workspace.assert_called_once_with()
