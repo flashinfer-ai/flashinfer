@@ -311,6 +311,17 @@ def test_bucket_overrides_are_rejected_before_selection(state, controls, mode):
         assert tuning_context().skipped
 
 
+def test_native_record_keeps_installation_fingerprint(state, monkeypatch):
+    from flashinfer.jit import cute_dsl_core
+
+    def fingerprint(*, for_autotune=False):
+        return "portable" if for_autotune else "installed"
+
+    monkeypatch.setattr(cute_dsl_core, "_get_cute_dsl_version", fingerprint)
+    contract = tuning_protocol.tuning_contract(state.workspace.config, None)
+    assert contract["environment"]["cutlass_dsl_version"] == "installed"
+
+
 def test_record_fallback_and_numerical_contract_are_shared(state):
     protocol = tuning_protocol.RubinTuningProtocol(None, None, None, state.workspace)
     query = protocol._query(4)
@@ -390,16 +401,15 @@ def test_native_cache_keyword_aliases(state, routing_before_fc2):
 
 @pytest.mark.parametrize("change", ["backend_revision", "environment", "resources"])
 def test_cache_compatibility_after_runtime_change(state, monkeypatch, change):
-    import importlib
-
     with autotune_v2():
         assert state.run() == {"fc2_use_bulk": False}
     if change == "backend_revision":
         monkeypatch.setattr(knob_cache, "BACKEND_REVISION", "new-revision")
     elif change == "environment":
-        module = importlib.import_module("flashinfer.autotuner.autotuner")
-        metadata = {**module._collect_metadata(), "cutlass_dsl_version": "new-version"}
-        monkeypatch.setattr(module, "_collect_metadata", lambda: metadata)
+        monkeypatch.setattr(
+            "flashinfer.jit.cute_dsl_core._get_cute_dsl_version",
+            lambda *, for_autotune=False: "new-version",
+        )
     else:
         state.workspace.config = dataclasses.replace(
             state.workspace.config, max_sm_count=16

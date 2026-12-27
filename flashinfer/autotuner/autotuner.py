@@ -379,7 +379,7 @@ def _get_cudnn_backend_version() -> str:
     return "unknown"
 
 
-def _collect_metadata() -> dict[str, str]:
+def _collect_metadata(*, relocatable: bool = True) -> dict[str, str]:
     """Collect environment metadata that can affect tactic-to-kernel mappings.
 
     Tactics in flashinfer's autotune cache are stored as plan indices into
@@ -387,6 +387,9 @@ def _collect_metadata() -> dict[str, str]:
     other backends).  Anything that can shuffle that ordering must be
     captured here so ``load_configs`` rejects a cache that no longer
     matches the runtime environment.
+
+    Set ``relocatable=False`` for native protocols that persist the exact
+    installation fingerprint as part of their replay contract.
 
     Specifically tracked:
 
@@ -429,7 +432,7 @@ def _collect_metadata() -> dict[str, str]:
         # The executable JIT cache keeps its stricter provenance.
         from ..jit.cute_dsl_core import _get_cute_dsl_version
 
-        meta["cutlass_dsl_version"] = _get_cute_dsl_version(for_autotune=True)
+        meta["cutlass_dsl_version"] = _get_cute_dsl_version(for_autotune=relocatable)
     except Exception:
         meta["cutlass_dsl_version"] = "unknown"
     try:
