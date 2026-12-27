@@ -3993,11 +3993,23 @@ class BatchDecodeWithPagedKVCacheWrapper:
             q, k_cache, self._cached_q_data_type, self._cached_kv_data_type
         )
         planned_head_dim = getattr(self, "_cached_head_dim", None)
-        if planned_head_dim is not None and q.shape[-1] != planned_head_dim:
-            raise ValueError(
-                f"q.shape[-1] ({q.shape[-1]}) does not match planned head_dim "
-                f"({planned_head_dim})."
-            )
+        if planned_head_dim is not None:
+            if q.shape[-1] != planned_head_dim:
+                raise ValueError(
+                    f"q.shape[-1] ({q.shape[-1]}) does not match planned head_dim "
+                    f"({planned_head_dim})."
+                )
+            for cache_name, cache in (("k_cache", k_cache), ("v_cache", v_cache)):
+                cache_head_dim = (
+                    cache.shape[-1] * 2
+                    if kv_cache_sf is not None and cache.dtype == torch.uint8
+                    else cache.shape[-1]
+                )
+                if cache_head_dim != planned_head_dim:
+                    raise ValueError(
+                        f"{cache_name}.shape[-1] ({cache.shape[-1]}) does not match "
+                        f"planned head_dim ({planned_head_dim})."
+                    )
         actual_batch_size = self._paged_kv_last_page_len_buf.size(0)
         # Soft-deprecation: q_len_per_req moved to plan(). Accept it at run()
         # with a warning and use to validate q.size(0)

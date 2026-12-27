@@ -1682,6 +1682,29 @@ def test_batch_decode_rejects_mismatched_head_dim():
         wrapper.run(q, (kv, kv))
 
 
+def test_batch_decode_tensor_core_rejects_mismatched_kv_head_dim():
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.empty(32 << 20, dtype=torch.uint8, device="cuda"),
+        "NHD",
+        use_tensor_cores=True,
+    )
+    wrapper.plan(
+        torch.arange(0, 17, 4, dtype=torch.int32, device="cuda"),
+        torch.arange(16, dtype=torch.int32, device="cuda"),
+        torch.full((4,), 16, dtype=torch.int32, device="cuda"),
+        32,
+        4,
+        256,
+        16,
+        data_type=torch.float16,
+        q_data_type=torch.float16,
+    )
+    q = torch.zeros((4, 32, 256), dtype=torch.float16, device="cuda")
+    kv = torch.ones((16, 16, 4, 64), dtype=torch.float16, device="cuda")
+    with pytest.raises(ValueError, match="k_cache.shape\\[-1\\].*does not match planned head_dim"):
+        wrapper.run(q, (kv, kv))
+
+
 def test_batch_decode_restores_cached_head_dim_on_failed_replan():
     wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
         torch.empty(32 << 20, dtype=torch.uint8, device="cuda"), "NHD", backend="fa2"

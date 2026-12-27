@@ -75,6 +75,15 @@ void BatchPrefillWithPagedKVCacheRun(TensorView float_workspace_buffer,
       DTypeQ, DTypeKV, DTypeO, IdType, MASK_MODE, HEAD_DIM_QK, HEAD_DIM_VO, POS_ENCODING_MODE,
       USE_SLIDING_WINDOW, USE_LOGITS_SOFT_CAP, USE_FP16_QK_REDUCTION, AttentionVariant,
       RaggedParams, PagedParams, [&] {
+        TVM_FFI_ICHECK_EQ(head_dim_qk, HEAD_DIM_QK)
+            << "q.size(2) (" << head_dim_qk << ") does not match planned HEAD_DIM_QK ("
+            << HEAD_DIM_QK << ")";
+        TVM_FFI_ICHECK_EQ(paged_k_cache.size(3), HEAD_DIM_QK)
+            << "paged_k_cache.size(3) (" << paged_k_cache.size(3)
+            << ") does not match planned HEAD_DIM_QK (" << HEAD_DIM_QK << ")";
+        TVM_FFI_ICHECK_EQ(paged_v_cache.size(3), HEAD_DIM_VO)
+            << "paged_v_cache.size(3) (" << paged_v_cache.size(3)
+            << ") does not match planned HEAD_DIM_VO (" << HEAD_DIM_VO << ")";
         PagedParams params;
 
         params.q = static_cast<DTypeQ*>(q.data_ptr());
