@@ -50,8 +50,13 @@ def test_multitoken_dispatch_other_token_counts(
     capability, sm_count, tokens, waves, offset
 ):
     sequence_heads = waves * sm_count + offset
+    one_wave = capability == (10, 0) and sm_count < sequence_heads < 2 * sm_count
     if tokens == 1:
         expected = (2, 16, 4, 4, 1)
+    elif one_wave and tokens in (2, 3, 6, 7):
+        expected = (2, 16, 2, 2, 1)
+    elif one_wave and tokens == 4:
+        expected = (2, 16, 3, 2, 1)
     elif waves == 1 or offset == -1:
         expected = (2, 16, 1, 1, 1)
     elif tokens <= 3:
@@ -140,10 +145,10 @@ def test_multitoken_norm_order_dispatch(
     )
     expected = 1
     sequence_heads = sequences * heads
-    if tokens > 3 and (
-        sequence_heads >= 2 * sm_count
-        or (tokens in (5, 8) and sm_count < sequence_heads)
-    ):
+    one_wave = sm_count < sequence_heads < 2 * sm_count and (
+        tokens in (5, 8) or (capability == (10, 0) and tokens in (2, 3, 4, 6, 7))
+    )
+    if one_wave or (tokens > 3 and sequence_heads >= 2 * sm_count):
         expected = 3
     assert chosen == [expected]
 

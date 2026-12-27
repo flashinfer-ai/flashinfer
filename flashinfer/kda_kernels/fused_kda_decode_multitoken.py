@@ -757,19 +757,35 @@ def _pick_split(sequence_heads, sm_count):
     return 1
 
 
+# One-wave tiles by device capability and token count, for grids that span more than
+# one and fewer than two waves at one CTA per SM. Two CTAs per SM fit one wave without
+# the tighter register budget of three; at T = 4 on SM100 three CTAs per SM (the long
+# wide tile) is faster, and the two-CTA tile is slower than the two-wave tall tile.
+_ONE_WAVE_TILE_2CTA = (2, 16, 2, 2)
+_ONE_WAVE_TILES = {
+    (10, 0): {
+        2: _ONE_WAVE_TILE_2CTA,
+        3: _ONE_WAVE_TILE_2CTA,
+        4: _TILE_WIDE_LONG,
+        5: _ONE_WAVE_TILE_2CTA,
+        6: _ONE_WAVE_TILE_2CTA,
+        7: _ONE_WAVE_TILE_2CTA,
+        8: _ONE_WAVE_TILE_2CTA,
+    },
+    (10, 3): {5: _ONE_WAVE_TILE_2CTA, 8: _ONE_WAVE_TILE_2CTA},
+    (10, 7): {5: _ONE_WAVE_TILE_2CTA, 8: _ONE_WAVE_TILE_2CTA},
+}
+
+
 def _pick_tile(T, sequence_heads, sm_count, capability):
     if T == 1:
         return (*_TILE_T1, 1)
     SPLIT = _pick_split(sequence_heads, sm_count)
+    one_wave = _ONE_WAVE_TILES.get(capability, {}).get(T)
     if SPLIT > 1:
         tile = _TILE_SPLIT[SPLIT]
-    elif (
-        capability in ((10, 0), (10, 3), (10, 7))
-        and T in (5, 8)
-        and sm_count < sequence_heads < 2 * sm_count
-    ):
-        # Two CTAs per SM fit one wave without the tighter register budget of three.
-        tile = (2, 16, 2, 2)
+    elif one_wave is not None and sm_count < sequence_heads < 2 * sm_count:
+        tile = one_wave
     elif 2 * sm_count > sequence_heads:
         tile = _TILE_TALL
     elif T <= 3:
