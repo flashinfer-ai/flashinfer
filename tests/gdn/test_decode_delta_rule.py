@@ -5160,3 +5160,46 @@ def test_gdn_decode_wy_output_only_fp16_inputs_are_converted(batch_size=4):
     out_bf16 = run(x)
     out_fp16 = run(_dtype_case_to(x, torch.float16))
     torch.testing.assert_close(out_fp16.float(), out_bf16.float(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("split_pool", [False, True])
+@pytest.mark.parametrize("seq_len", [1, 4])
+@pytest.mark.parametrize("batch_size", [4, 64])
+def test_decode_bf16_state_accepts_int64_indices(batch_size, seq_len, split_pool):
+    """int64 slot indices are documented and must match int32 on a bf16 pool."""
+    _skip_if_not_sm90_or_later()
+    torch.manual_seed(0)
+    num_v_heads = 8
+    with torch.device("cuda"):
+        q = torch.randn(batch_size, seq_len, num_v_heads, 128, dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        a = torch.randn(batch_size, seq_len, num_v_heads, dtype=torch.bfloat16)
+        b = torch.randn_like(a)
+        A_log = torch.zeros(num_v_heads)
+        dt_bias = torch.zeros(num_v_heads)
+        pool = torch.randn(
+            2 * batch_size, num_v_heads, 128, 128, dtype=torch.bfloat16
+        ).mul_(0.1)
+
+        results = []
+        for dtype in (torch.int32, torch.int64):
+            state = pool.clone()
+            read = torch.arange(batch_size, dtype=dtype)
+            write = read + batch_size if split_pool else None
+            out, _ = gated_delta_rule_decode_pretranspose(
+                q=q,
+                k=k,
+                v=v,
+                state=None,
+                A_log=A_log,
+                a=a,
+                dt_bias=dt_bias,
+                b=b,
+                initial_state=state,
+                initial_state_indices=read,
+                output_state_indices=write,
+            )
+            results.append((out, state))
+
+    torch.testing.assert_close(results[1], results[0], atol=0, rtol=0)
