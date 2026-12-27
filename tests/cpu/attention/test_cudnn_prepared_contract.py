@@ -1050,36 +1050,50 @@ def test_prefill_capacity_is_a_plan_descriptor(monkeypatch, supported, shape_ove
 
 
 @pytest.mark.cpu_only
-def test_bundle_builder_exports_kernels_served_from_an_installed_bundle(
+def test_bundle_builder_compiles_what_an_installed_bundle_would_serve(
     monkeypatch, tmp_path
 ):
     import json
+    import os
     import subprocess
+    import sys
     from pathlib import Path
 
     from flashinfer.cudnn import aot_bundle
+    from flashinfer.jit import env as jit_env
 
-    def entry(root, environment, name):
-        path = Path(root) / "v2" / environment / name
-        path.mkdir(parents=True)
-        (path / "entry.json").write_text("{}")
-        (path / "kernel.o").write_bytes(b"o")
-        (path.parent / "manifest.json").write_text(json.dumps({"tier": "portable"}))
-        return path
-
-    installed = entry(tmp_path / "installed", "env", "served")
+    installed = tmp_path / "installed"
+    (installed / aot_bundle.BUNDLE_DIR_NAME).mkdir(parents=True)
+    roots = []
+    cache = SimpleNamespace(
+        read_entry=None, seed_entry=None, add_lookup_root=roots.append
+    )
+    monkeypatch.setitem(
+        sys.modules, "cudnn.frost", SimpleNamespace(compiled_cache=cache)
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_DIRS", (installed,))
+    monkeypatch.setattr(
+        "flashinfer.utils._configure_cudnn_compiled_cache", lambda: None
+    )
 
     def child(argv, env, check):
-        compiled = entry(env["CUDNN_FRONTEND_COMPILED_CACHE"], "env", "compiled")
-        if len(argv) > 4:  # the builder asked for the entries its warmups used
-            Path(argv[4]).write_text(json.dumps([str(compiled), str(installed)]))
+        # The warmups seed first; a registered bundle then serves the kernel in place,
+        # and cuDNN-FE records it only in its own inner recording.
+        monkeypatch.setattr(os, "environ", env)
+        aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
+        aot_bundle.seed_cudnn_frontend_bundles()
+        if len(argv) > 4:
+            Path(argv[4]).write_text("[]")
+        if roots:
+            return
+        entry = Path(env["CUDNN_FRONTEND_COMPILED_CACHE"]) / "v2" / "env" / "compiled"
+        entry.mkdir(parents=True)
+        (entry / "entry.json").write_text("{}")
+        (entry.parent / "manifest.json").write_text(json.dumps({"tier": "portable"}))
 
     monkeypatch.setattr(subprocess, "run", child)
-    out = tmp_path / "out"
-    assert aot_bundle.build_cudnn_frontend_bundle(out, (), (), ()) == 2
-    bundle = out / aot_bundle.BUNDLE_DIR_NAME / "v2" / "env"
-    assert sorted(p.name for p in bundle.iterdir() if p.is_dir()) == [
-        "compiled",
-        "served",
-    ]
-    assert (bundle / "manifest.json").is_file()
+    try:
+        assert aot_bundle.build_cudnn_frontend_bundle(tmp_path / "out", (), (), ()) == 1
+        assert roots == []
+    finally:
+        aot_bundle.seed_cudnn_frontend_bundles.cache_clear()

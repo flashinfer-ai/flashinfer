@@ -26,6 +26,8 @@ from typing import Iterable, Optional, Tuple
 import torch
 
 BUNDLE_DIR_NAME = "cudnn_frontend"
+# Set in the bundle builder's child process: no installed bundle may stand in for a compile.
+_NO_SEED_ENV = "FLASHINFER_CUDNN_BUNDLE_BUILD"
 
 # (num_qo_heads, num_kv_heads, head_dim, page_size) of the paged-prefill configs a bundle covers by default.
 DEFAULT_PAGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = (
@@ -64,22 +66,15 @@ def build_cudnn_frontend_bundle(
     its in-process caches and compile nothing. Returns the number of entries written.
     """
     code = (
-        "import contextlib, json, sys, torch\n"
+        "import json, sys, torch\n"
         "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
-        "try:\n"
-        "    from cudnn.frost.compiled_cache import record_entries\n"
-        "except ImportError:\n"
-        "    record_entries = lambda: contextlib.nullcontext([])\n"
         "paged, ragged, dtypes = json.loads(sys.argv[1])\n"
-        "with record_entries() as used:\n"
-        "    for backend in ('auto', 'cudnn'):\n"
-        "        for name in dtypes:\n"
-        "            for config in paged:\n"
-        "                precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
-        "            for config in ragged:\n"
-        "                precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
-        "with open(sys.argv[2], 'w') as f:\n"
-        "    json.dump([str(p) for p in used], f)\n"
+        "for backend in ('auto', 'cudnn'):\n"
+        "    for name in dtypes:\n"
+        "        for config in paged:\n"
+        "            precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "        for config in ragged:\n"
+        "            precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
     )
     plan = [
         [list(c) for c in configs],
@@ -87,32 +82,23 @@ def build_cudnn_frontend_bundle(
         [str(d).rsplit(".", 1)[-1] for d in dtypes],
     ]
     with tempfile.TemporaryDirectory() as scratch:
-        env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=scratch)
-        used = Path(scratch) / "used.json"
+        # An installed bundle would serve kernels in place, so they would never reach the scratch cache.
+        env = dict(
+            os.environ, CUDNN_FRONTEND_COMPILED_CACHE=scratch, **{_NO_SEED_ENV: "1"}
+        )
         subprocess.run(
-            [sys.executable, "-c", code, json.dumps(plan), str(used)],
+            [sys.executable, "-c", code, json.dumps(plan)],
             env=env,
             check=True,
         )
-        # Kernels compiled here, plus those served from a bundle already installed
-        # (a lookup root, which this process's cache never copies).
-        entries = {m.parent for m in Path(scratch).rglob("entry.json")}
-        if used.is_file():
-            entries.update(Path(p) for p in json.loads(used.read_text()))
         written = 0
-        for entry in sorted(entries):
-            manifest = entry.parent / "manifest.json"
-            if not manifest.is_file():
-                continue
+        for manifest in Path(scratch).rglob("manifest.json"):
             if json.loads(manifest.read_text()).get("tier") != "portable":
                 continue
-            # <root>/<schema>/<environment>/<entry>
-            target = (
-                Path(out_dir) / BUNDLE_DIR_NAME / entry.relative_to(entry.parents[2])
-            )
-            shutil.copytree(entry, target, dirs_exist_ok=True)
-            shutil.copy2(manifest, target.parent / "manifest.json")
-            written += 1
+            environment = manifest.parent
+            target = Path(out_dir) / BUNDLE_DIR_NAME / environment.relative_to(scratch)
+            shutil.copytree(environment, target, dirs_exist_ok=True)
+            written += sum(1 for _ in target.rglob("entry.json"))
     return written
 
 
@@ -125,6 +111,8 @@ def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
     returns how many were installed. Seeding is best effort: a cache that cannot be written leaves the
     kernels to compile as usual.
     """
+    if os.environ.get(_NO_SEED_ENV) == "1":
+        return 0
     try:
         from cudnn.frost import compiled_cache
     except ImportError:
