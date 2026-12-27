@@ -639,6 +639,8 @@ def test_multi_cta_top_k_under_torch_compile_captures_cuda_graph(
             warm_snapshot = warm_buf.clone()
         warm_stream.synchronize()
 
+        monkeypatch.setattr(torch._dynamo.config, "error_on_recompile", True)
+        monkeypatch.setattr(torch._dynamo.config, "fail_on_recompile_limit_hit", True)
         cache_keys_before_capture = set(cache.keys())
         cache_calls_during_capture = 0
         orig_get_stream_cache_buf = flashinfer.topk._get_stream_cache_buf
@@ -666,6 +668,12 @@ def test_multi_cta_top_k_under_torch_compile_captures_cuda_graph(
         assert cache[buf_key] is warm_buf
         assert torch.equal(warm_buf, warm_snapshot)
         torch.testing.assert_close(actual, fn(scores, probs), rtol=0, atol=0)
+
+        # Exceed Dynamo's default recompile limit of eight.
+        with torch.cuda.stream(warm_stream):
+            for _ in range(9):
+                compiled(scores, probs)
+        warm_stream.synchronize()
     finally:
         torch._dynamo.reset()
 

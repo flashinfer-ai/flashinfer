@@ -50,6 +50,14 @@ def _get_row_states_buffer_impl(
     return _get_stream_cache_buf(name, num_bytes, device, zero_init=True)
 
 
+def __getattr__(name: str):
+    if name == "_get_row_states_buffer_disabled":
+        return globals().setdefault(
+            name, torch.compiler.disable(_get_row_states_buffer_impl)
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _get_row_states_buffer(
     name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
 ) -> torch.Tensor:
@@ -71,15 +79,16 @@ def _get_row_states_buffer(
     concurrently, so each captured call gets its own allocation from the graph's
     private pool, whose captured memset re-zeroes it on every replay.
 
-    Gate torch.compiler.disable on torch.compiler.is_compiling() to avoid
-    importing torch._dynamo at module load. Keep the wrapper local because
-    updating a global cache after warmup tracing would invalidate Dynamo
-    guards during CUDA graph capture.
+    The first compiled call lazily binds the disabled wrapper through module
+    ``__getattr__`` (PEP 562), keeping ``torch._dynamo`` out of import and eager
+    paths. Reusing that module attribute prevents recompilation during CUDA
+    graph capture due to closure deallocation or guard invalidation from
+    mutating a cache after warmup.
     """
     if torch.compiler.is_compiling():
-        return torch.compiler.disable(_get_row_states_buffer_impl)(
-            name, device, num_bytes
-        )
+        from .topk import _get_row_states_buffer_disabled
+
+        return _get_row_states_buffer_disabled(name, device, num_bytes)
     return _get_row_states_buffer_impl(name, device, num_bytes)
 
 
