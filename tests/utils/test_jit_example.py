@@ -337,10 +337,9 @@ def test_batch_decode_flash_sigmoid(use_tensor_cores):
     torch.testing.assert_close(o, o_ref, rtol=2e-2, atol=2e-2)
 
 
-def test_batch_prefill_flash_sigmoid():
-    torch.manual_seed(42)
+def _batch_prefill_flash_sigmoid_args():
     variant_decl = flash_sigmoid_sm80_decl
-    jit_args = (
+    return (
         "batch_prefill_flash_sigmoid_sm80",  # uri
         torch.float16,  # dtype_q
         torch.float16,  # dtype_kv
@@ -356,6 +355,41 @@ def test_batch_prefill_flash_sigmoid():
         variant_decl,
     )
 
+
+def test_batch_prefill_flash_sigmoid_split_kv():
+    # One, two and five chunks. The last request makes persistent blocks reuse
+    # their accumulators across multiple output rows.
+    wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device="cuda"),
+        kv_layout="NHD",
+        backend="fa2",
+        jit_args=_batch_prefill_flash_sigmoid_args(),
+    )
+    wrapper.plan(
+        torch.tensor([0, 1, 2, 514], dtype=torch.int32),
+        torch.tensor([0, 128, 257, 770], dtype=torch.int32),
+        32,
+        32,
+        128,
+        causal=False,
+        fixed_split_size=128,
+        q_data_type=torch.float16,
+        kv_data_type=torch.float16,
+    )
+    q = torch.zeros(514, 32, 128, dtype=torch.float16, device="cuda")
+    k = q.new_zeros(770, 32, 128)
+    v = torch.ones_like(k)
+    # With zero logits and bias, every sigmoid weight is exactly 0.5.
+    out = wrapper.run(q, k, v, 1.0, 0.0)
+    expected = torch.full_like(q, 513 / 2)
+    expected[0].fill_(128 / 2)
+    expected[1].fill_(129 / 2)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def test_batch_prefill_flash_sigmoid():
+    torch.manual_seed(42)
+    jit_args = _batch_prefill_flash_sigmoid_args()
     float_workspace_buffer = torch.empty(
         128 * 1024 * 1024, dtype=torch.uint8, device="cuda"
     )
