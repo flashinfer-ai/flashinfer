@@ -315,6 +315,7 @@ class MoEWeightsFp4:
         intermediate: str = "per_token",
         intermediate_scales: Optional[torch.Tensor] = None,
         device: Optional[torch.device] = None,
+        gate_first: bool = False,
     ) -> "MoEWeightsFp4":
         """Quantize the experts (``fc1 [E, 2I, H]`` rows ``[up, gate]``, or ``[E, I, H]`` ungated; ``fc2 [E, H, I]``; bf16, or
         a wider floating dtype cast to bf16 one expert at a time) with the pair's quantizer class: NVFP4 per expert and GEMM
@@ -403,7 +404,7 @@ class MoEWeightsFp4:
             """Expert ``e``'s GEMM1 rows, contiguous: the gate / up interleave applied to this expert alone."""
             if interleaved or not gated:
                 return expert(fc1, e)
-            return interleave_fc1(expert(fc1, e).unsqueeze(0))[0]
+            return interleave_fc1(expert(fc1, e).unsqueeze(0), gate_first=gate_first)[0]
 
         def fc2_rows(e: int) -> torch.Tensor:
             return expert(fc2, e)

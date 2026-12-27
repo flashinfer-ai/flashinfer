@@ -31,6 +31,11 @@ KNOB_KEYS = (
     "work_id_mode",
     "fc2_use_bulk",
     "fc2_tma_stages",
+    "fc2_scale_tma",
+    "comm_stage_depths",
+    "dispatch_sf_group",
+    "token_back_ready_granularity",
+    "dedup_copies_per_fill",
     "epi_flag_batches",
     "token_in_flag_batch",
     "genphase_pusher_ctas",
@@ -122,6 +127,8 @@ def sm107_candidates(
     batch_invariant: bool = False,
     combine_dedup: bool = False,
     token_back_mode: str = "reuse_dispatch_warps",
+    provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> List[Dict[str, Any]]:
     """Default SM107 candidate knob dicts (tile x launch x epi x fc2-bulk).
 
@@ -148,6 +155,38 @@ def sm107_candidates(
     sweep them with :func:`sm107_schedule_candidates` instead.  An ikr winner
     makes the output accumulation order nondeterministic; it stays opt-in.
     """
+    if die_aware not in ("off", "on", "expert_half"):
+        raise ValueError(f"unknown die_aware {die_aware!r}")
+    if die_aware != "off":
+        # The die-aware forms run on GenPhase's decode scheduler only: its tiles
+        # and epilogue flag batches, cluster (4, 1) first, then (2, 1), whose
+        # 256-row cluster tiles fit dies' halves that are no whole number of
+        # 512-row tiles (e.g. hidden 3584 under "on"); in-kernel FC2 reduction
+        # only on opt-in, as for the die-blind GenPhase candidates.
+        if kernel_variant != "genphase" or batch_invariant or combine_dedup:
+            raise ValueError(
+                "die-aware candidates require GenPhase without batch invariance or dedup"
+            )
+        decode_tile_k = 256 if quant_kind in ("nvfp4", "mxfp4") else 128
+        return [
+            {
+                "mma_tiler_mnk": (256, tile_n, decode_tile_k),
+                "cluster_shape_mn": cluster,
+                "fallback_cluster_shape_mn": None,
+                "schedule_policy": ("decode", None),
+                "work_id_mode": "atomic_counter",
+                "fc2_use_bulk": True,
+                "fc2_tma_stages": 2,
+                "epi_flag_batches": epi,
+                "token_in_flag_batch": 1,
+                "token_back_mode": "epi_warps",
+                "reduce_topk_in_kernel": ikr,
+            }
+            for cluster in ((4, 1), (2, 1))
+            for tile_n in (128, 256)
+            for epi in ((1, 4), (2, 4))
+            for ikr in ((False, True) if allow_in_kernel_fc2_reduce else (False,))
+        ]
     if combine_dedup and (
         kernel_variant != "inference"
         or batch_invariant
@@ -258,9 +297,9 @@ def sm107_candidates(
                                 "reduce_topk_in_kernel": ikr,
                             }
                         )
-    if kernel_variant == "genphase" and quant_kind in (
-        "mxfp8_e4m3",
-        "mxfp4_mxfp8",
+    if kernel_variant == "genphase" and (
+        quant_kind in ("mxfp8_e4m3", "mxfp4_mxfp8")
+        or (provider == "cutedsl_internal" and quant_kind == "nvfp4")
     ):
         # These are additional candidates, not a replacement for wider tiles:
         # routing, cache residency and token count change the best pipeline.
@@ -271,7 +310,7 @@ def sm107_candidates(
         ):
             out.append(
                 {
-                    "mma_tiler_mnk": (256, 64, 128),
+                    "mma_tiler_mnk": (256, 64, tile_k),
                     "cluster_shape_mn": (4, 1),
                     "fallback_cluster_shape_mn": None,
                     "schedule_policy": schedule,
@@ -304,6 +343,22 @@ def sm107_candidates(
             if index < len(groups)
             for candidate in groups[index]
         ]
+        if provider == "cutedsl_internal":
+            return [
+                dict(
+                    candidate,
+                    schedule_policy=("decode", lead),
+                    cluster_shape_mn=cluster,
+                )
+                for candidate in out
+                if candidate["schedule_policy"][0] == "phase_interleave"
+                for lead in (None, 2)
+                for cluster in (
+                    ((4, 1),)
+                    if candidate["mma_tiler_mnk"][1] == 64
+                    else ((4, 1), (2, 1))
+                )
+            ]
         out += [
             dict(candidate, schedule_policy=("decode", None))
             for candidate in out
@@ -320,10 +375,18 @@ def sm107_candidates(
 
 
 def sm107_schedule_candidates(
-    base: Dict[str, Any], *, kernel_variant: str = "inference"
+    base: Dict[str, Any],
+    *,
+    kernel_variant: str = "inference",
+    provider: str = "cutedsl_megamoe",
 ) -> List[Dict[str, Any]]:
     """Expand a base knob dict into the skew-sensitive schedule grid
-    (phase-interleave hint x token-in flag batch)."""
+    (phase-interleave hint x token-in flag batch, or Decode FC1 lead)."""
+    if kernel_variant == "genphase" and provider == "cutedsl_internal":
+        return [
+            dict(base, schedule_policy=("decode", lead), work_id_mode="atomic_counter")
+            for lead in (None, 0, 2, 4)
+        ]
     out: List[Dict[str, Any]] = []
     for hint in (None, 3, 4, 6):
         for tif in (1,) if kernel_variant == "genphase" else (1, 4):
@@ -409,6 +472,7 @@ def _sweep_sm107_block_scaled_mega_moe(
             batch_invariant=getattr(cfg, "batch_invariant", False),
             combine_dedup=getattr(cfg, "combine_dedup", False),
             token_back_mode=cfg.token_back_mode,
+            die_aware=getattr(cfg, "die_aware", "off"),
         )
         if candidates is None
         else candidates
@@ -506,13 +570,18 @@ def _sweep_sm107_block_scaled_mega_moe(
                 for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
                     # Copy the actual bound per-call scales, including defaults.
                     getattr(trial, name).copy_(symm_buffer._scalar_tensor(name))
+            staged_rows = num_tokens
             if cfg.shared_expert is not None:
+                if (source_rows := symm_buffer.staged_tokens()) is not None:
+                    staged_rows = source_rows
                 for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear"):
                     getattr(trial, name).view(torch.uint8).copy_(
                         getattr(symm_buffer, name).view(torch.uint8)
                     )
+                trial._shared_staged_rows = symm_buffer._shared_staged_rows
+                trial._extend_shared_staging(staged_rows)
                 trial.bind_shared_weights(symm_buffer._shared_weights)
-            trial.note_staged_tokens(num_tokens)
+            trial.note_staged_tokens(staged_rows)
             trial.prepare(transformed_l1, transformed_l2)
             return trial if make_trial is None else make_trial(trial)
 
@@ -530,7 +599,9 @@ def _sweep_sm107_block_scaled_mega_moe(
             else:
                 measured_trial.launch(transformed_l1, transformed_l2)
         torch.cuda.synchronize()
-        actual = y if y is not None else trial.output_activation[:num_tokens]
+        actual = (
+            y[:num_tokens] if y is not None else trial.output_activation[:num_tokens]
+        )
         error = torch.tensor(
             output_error(actual, indices, expected), dtype=torch.float64, device="cuda"
         )
@@ -550,7 +621,9 @@ def _sweep_sm107_block_scaled_mega_moe(
                 timed_iters,
                 measurement
                 or {
-                    "cuda_graph_profile_replays": None,
+                    "cuda_graph_profile_replays": 1,
+                    "calls_per_sample": 8,
+                    "warmup_iters": 8,
                     "cold_l2": False,
                     "timer": "native_events",
                 },
@@ -569,7 +642,7 @@ def _sweep_sm107_block_scaled_mega_moe(
             # Reduce each matched sample before taking its median.
             dist.all_reduce(times, op=dist.ReduceOp.MAX, group=process_group)
         actual = (
-            y
+            y[:num_tokens]
             if make_trial is not None and y is not None
             else trial.output_activation[:num_tokens]
         )

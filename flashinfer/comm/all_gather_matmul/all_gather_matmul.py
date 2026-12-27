@@ -23,6 +23,7 @@ Algorithm (push-wait):
 
 Routing:
     - SM >= 100 (Blackwell+): cuTile implementation (all_gather_matmul_cutile)
+      when the cuTile toolchain can compile for the device, Triton otherwise
     - SM <  100             : Triton implementation  (all_gather_matmul_triton)
     - ``backend="cake"``    : exact source-built SM100/SM103 implementation
 
@@ -50,12 +51,22 @@ Example (run with torchrun or mp.spawn across all GPU ranks)::
     out = all_gather_matmul(inp, w, group)
 """
 
+import functools
 from typing import Callable, Optional
 
 import torch
 import torch.distributed as dist
 
 from flashinfer.utils import register_custom_op
+
+
+@functools.cache
+def _cutile_toolchain_ready(device) -> bool:
+    # cuda-tile can be installed without its tileiras compiler (the CUDA 12
+    # images); is_cuda_tile_available probes the binary, so cache the answer.
+    from flashinfer.cutile import is_cuda_tile_available
+
+    return is_cuda_tile_available(device)
 
 
 @register_custom_op(
@@ -72,8 +83,8 @@ def all_gather_matmul(
 ):
     """Run push-wait all-gather matmul.
 
-    ``backend="auto"`` preserves the existing cuTile-on-Blackwell and
-    Triton-otherwise routing. ``backend="cake"`` selects the exact
+    ``backend="auto"`` runs cuTile on Blackwell when its toolchain can compile
+    for the device, and Triton otherwise. ``backend="cake"`` selects the exact
     source-built Blackwell implementation and rejects unsupported inputs.
     """
     if backend == "cake":
@@ -83,7 +94,7 @@ def all_gather_matmul(
     if backend != "auto":
         raise ValueError("backend must be exactly 'auto' or 'cake'")
     major, _ = torch.cuda.get_device_capability(inp.device)
-    if major >= 10:
+    if major >= 10 and _cutile_toolchain_ready(inp.device):
         from .all_gather_matmul_cutile import all_gather_matmul_cutile
 
         return all_gather_matmul_cutile(inp, w, group, verbose=verbose)

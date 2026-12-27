@@ -590,3 +590,21 @@ def test_fails():
     report = log.split("Captured stdout call", 1)
     assert len(report) == 2, log
     assert "OUTPUT OF A FAILING TEST" in report[1]
+
+
+def test_packed_port_lease_skips_busy_blocks_and_releases_guard(monkeypatch):
+    import socket
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        base = occupied.getsockname()[1] - 1
+        monkeypatch.setattr(workers_module, "_DEFAULT_MASTER_PORT", base)
+        monkeypatch.setattr(workers_module, "_MASTER_PORT_STRIDE", 2)
+        with workers_module.reserve_master_port_block() as selected:
+            assert selected >= base + 3, (
+                "the first block contains an occupied auxiliary port"
+            )
+            with socket.socket() as probe, pytest.raises(OSError):
+                probe.bind(("127.0.0.1", selected + 2))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", selected + 2))

@@ -32,7 +32,7 @@ import torch
 
 from flashinfer import SfLayout, autotune, bmm_bf16, mm_bf16, mm_fp4, nvfp4_quantize
 from flashinfer.autotune_cache import autotune_v2
-from flashinfer.autotuner import AutoTuner, ProfilingCacheKey
+from flashinfer.autotuner import AutoTuner, ProfilingCacheKey, make_bucket_mapper
 from flashinfer.cute_dsl.availability import is_cute_dsl_available
 from flashinfer.experimental.cake_nvfp4_per_token import (
     auto_candidate as cake_candidate,
@@ -562,7 +562,9 @@ def test_bmm_bf16_cake_measured_under_autotune(monkeypatch, fresh_tuner, res_dty
     out = torch.empty((4, 64, 256), device="cuda", dtype=res_dtype)
     replayed = torch.empty_like(out)
 
-    with autotune(True, tuning_buckets=(64,)):
+    # Include a sentinel bucket above 64 with round_up=True so bucket 64 stays
+    # bounded above after #10475 (a clamping top bucket fails the int32 check).
+    with autotune(True, tuning_buckets=(64, 128), round_up=True):
         bmm_bf16(a, mat2, out=out, out_dtype=res_dtype, backend="auto")
     tuning_launches = len(cake_launches)
     bmm_bf16(a, mat2, out=replayed, out_dtype=res_dtype, backend="auto")
@@ -643,6 +645,14 @@ def test_cake_bf16_bmm_bucket_verdict():
     # bucket (3584, 4096] holds an M cake rejects and bucket (3072, 3584] none.
     assert not verdict(hybrid, 4096, None, 512, 64, 1024, torch.bfloat16, 2)
     assert verdict(hybrid, 3584, None, 512, 64, 1024, torch.bfloat16, 2)
+    # Custom bucket mappers (#10475): a clamping top bucket accepts arbitrarily
+    # large M past the int32 limits and is refused; a bounded non-top bucket is
+    # admitted.
+    single_bucket = make_bucket_mapper((64,), round_map=False)
+    bounded_buckets = make_bucket_mapper((64, 128), round_map=True)
+    assert not verdict(single_bucket, 64, None, 4, 256, 256, torch.bfloat16, 2)
+    assert not verdict(bounded_buckets, 128, None, 4, 256, 256, torch.bfloat16, 2)
+    assert verdict(bounded_buckets, 64, None, 4, 256, 256, torch.bfloat16, 2)
 
 
 # (batch, N, K, output dtype, every M of the default bucket of one swap-AB row)
@@ -712,9 +722,11 @@ def test_bmm_bf16_cake_not_timed_on_swap_ab_row_bucket(monkeypatch, fresh_tuner)
 
     a, mat2, ref = _bmm_case(batch, 64, n, k, seed=3)
     out = torch.empty((batch, 64, n), device="cuda", dtype=res_dtype)
-    with autotune(True, tuning_buckets=(8, 16, 64)):
+    # Sentinel bucket 128 with round_up=True (#10475) keeps bucket 64 bounded
+    # above while bucket 16 still spans (8, 16] around swap-AB row M=16.
+    with autotune(True, tuning_buckets=(8, 16, 64, 128), round_up=True):
         bmm_bf16(a, mat2, out=out, out_dtype=res_dtype, backend="auto")
-    assert calls[0].runners[-1] == CAKE_BMM_RUNNER  # bucket (32, 64]: no row
+    assert calls[0].runners[-1] == CAKE_BMM_RUNNER  # bucket (16, 64]: no row
     assert launched_m, "tuning never ran the cake runner"
     assert all(map_to_hybrid_bucket_uncapped(m) != 16 for m in launched_m)
     torch.testing.assert_close(out, ref.to(res_dtype), rtol=2e-2, atol=5e-2)
@@ -1016,7 +1028,8 @@ def test_bmm_bf16_cake_winner_served_after_tuning_and_from_cache_file(
     calls = _spy_choose_one(monkeypatch)
     timed = _cake_wins_timing(monkeypatch, CAKE_BMM_RUNNER)
 
-    with autotune(True, tuning_buckets=(64,), cache=str(cache)):
+    # Sentinel bucket 128 with round_up=True keeps bucket 64 bounded (#10475).
+    with autotune(True, tuning_buckets=(64, 128), round_up=True, cache=str(cache)):
         bmm_bf16(a, mat2, backend="auto")
     assert CAKE_BMM_RUNNER in timed and len(set(timed)) > 1
     assert calls[-1].runner == CAKE_BMM_RUNNER
@@ -1060,7 +1073,8 @@ def test_bmm_bf16_cake_winner_served_from_managed_store(
     calls = _spy_choose_one(monkeypatch)
     timed = _cake_wins_timing(monkeypatch, CAKE_BMM_RUNNER)
 
-    with autotune_v2(cache_root=str(tmp_path), tuning_buckets=(64,)):
+    # Sentinel bucket 128 with round_up=True keeps bucket 64 bounded (#10475).
+    with autotune_v2(cache_root=str(tmp_path), tuning_buckets=(64, 128), round_up=True):
         bmm_bf16(a, mat2, backend="auto")
     assert CAKE_BMM_RUNNER in timed and len(set(timed)) > 1
     assert calls[-1].runner == CAKE_BMM_RUNNER

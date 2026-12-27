@@ -9,6 +9,9 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from flashinfer.autotuner import TuningContext, TuningResult
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_measurement import (
+    measurement_settings,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
     NAMESPACE as NATIVE_NAMESPACE,
 )
@@ -55,6 +58,7 @@ class RubinVariantBackend(VariantBackend):
     variant_namespace = NAMESPACE
     native_namespace = NATIVE_NAMESPACE
     _validate_context = staticmethod(validate_context)
+    _measurement_settings = staticmethod(measurement_settings)
 
     def _protocol(
         self, workspace, weights, output, *, install_winner=True, kernel_variant="auto"
@@ -85,18 +89,20 @@ class RubinVariantBackend(VariantBackend):
             ("inference", "genphase") if kernel_variant == "auto" else (kernel_variant,)
         )
         for variant in variants:
-            backend = self._backend(variant)
             error = None
             try:
-                cfg = backend._resolved_config(fleet)
+                # a variant the layer's config rules out is not eligible
+                cfg = self._backend(variant)._resolved_config(fleet)
                 valid = False
                 for knobs in sm107_candidates(
                     cfg.quant_kind,
+                    provider=cfg.provider,
                     kernel_variant=variant,
                     allow_in_kernel_fc2_reduce=self._config.in_kernel_fc2_reduce
                     and cfg.combine_dtype == "bf16",
                     combine_dedup=cfg.combine_dedup,
                     token_back_mode=cfg.token_back_mode,
+                    die_aware=cfg.die_aware,
                 ):
                     if not is_valid_sm107(knobs, cfg):
                         continue
@@ -242,7 +248,6 @@ class _VariantProtocol:
             return False
 
     def run(self, context: TuningContext):
-        from .....core.tuning_measurement import measurement_settings
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
             NAMESPACE as NATIVE_NAMESPACE,
             RubinTuningProtocol,
@@ -364,9 +369,11 @@ class _VariantProtocol:
                     if self.candidates is not None
                     else sm107_candidates(
                         workspace.config.quant_kind,
+                        provider=workspace.config.provider,
                         kernel_variant=variant,
                         allow_in_kernel_fc2_reduce=backend._config.in_kernel_fc2_reduce
                         and workspace.config.combine_dtype == "bf16",
+                        die_aware=workspace.config.die_aware,
                         **(
                             dict(
                                 combine_dedup=True,

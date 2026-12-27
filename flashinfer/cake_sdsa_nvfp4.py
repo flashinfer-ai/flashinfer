@@ -176,6 +176,13 @@ def module(target: str):
         return None
 
 
+def _check_aligned(query, kv_cache, workspace, out) -> None:
+    if any(t.data_ptr() % 32 for t in (query, kv_cache, workspace, out)):
+        raise ValueError(
+            "query, kv_cache, workspace and out must start at 32-byte aligned addresses"
+        )
+
+
 def run(
     target: str,
     kernel: str,
@@ -193,10 +200,7 @@ def run(
     least the kernel's ``workspace_bytes`` (sm103 ``prefill`` uses more of it
     when it is larger). ``query``, ``kv_cache``, ``workspace`` and ``out`` start
     at 32-byte aligned addresses (the kernels' widest vector accesses)."""
-    if any(t.data_ptr() % 32 for t in (query, kv_cache, workspace, out)):
-        raise ValueError(
-            "query, kv_cache, workspace and out must start at 32-byte aligned addresses"
-        )
+    _check_aligned(query, kv_cache, workspace, out)
     module(target).run(
         KERNEL_IDS[kernel],
         query,
@@ -207,4 +211,69 @@ def run(
         float(bmm1_scale),
         float(bmm2_scale),
         out,
+    )
+
+
+def run_lse(
+    target: str,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace: torch.Tensor,
+    bmm1_scale: float,
+    bmm2_scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    lengths: Optional[torch.Tensor] = None,
+) -> None:
+    """``mtp0`` (sm103 only) with the base-2 LSE of every (row, head) written to ``lse``
+    (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero), the
+    quantity decode context parallelism combines ranks with. ``lengths`` (int32 ``[rows]``,
+    optional) is each row's count of valid keys (they come first in ``positions``).
+    Splitting only the valid tiles can change the local maxima used to round
+    probabilities to FP8 and the partial outputs rounded to BF16."""
+    _check_aligned(query, kv_cache, workspace, out)
+    empty = torch.empty(0, dtype=torch.int32, device=query.device)
+    module(target).run_lse(
+        query,
+        kv_cache,
+        positions,
+        block_table,
+        workspace,
+        float(bmm1_scale),
+        float(bmm2_scale),
+        out,
+        lse,
+        empty if lengths is None else lengths,
+    )
+
+
+def run_prefill_lse(
+    target: str,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    workspace: torch.Tensor,
+    bmm1_scale: float,
+    bmm2_scale: float,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+) -> bool:
+    """sm103 ``prefill`` with the base-2 LSE of every (row, head) written to ``lse``
+    (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero).
+    Returns ``False`` without running when the block table is wider than the workspace's
+    key capacity (the caller runs another route)."""
+    _check_aligned(query, kv_cache, workspace, out)
+    return module(target).run_prefill_lse(
+        query,
+        kv_cache,
+        positions,
+        block_table,
+        workspace,
+        float(bmm1_scale),
+        float(bmm2_scale),
+        out,
+        lse,
     )

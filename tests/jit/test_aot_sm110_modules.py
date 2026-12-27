@@ -73,6 +73,15 @@ def _registered_generators(monkeypatch, sm_capabilities, overrides=None):
                 monkeypatch.setattr(
                     module, attr, lambda *args, _result=result, **kwargs: _result
                 )
+    # SM8x reuses this generator with an arch argument; only "100" is SM100.
+    monkeypatch.setattr(
+        aot,
+        "gen_mxfp8_quantization_sm100_module",
+        lambda device_arch="100": SimpleNamespace(
+            name="gen_mxfp8_quantization_sm100_module"
+            + ("" if device_arch == "100" else f"_sm{device_arch}")
+        ),
+    )
     for attr, stub in (overrides or {}).items():
         monkeypatch.setattr(aot, attr, stub)
     monkeypatch.setattr(aot, "_gen_blackwell_bf16_bmm_aot_specs", lambda caps: [])

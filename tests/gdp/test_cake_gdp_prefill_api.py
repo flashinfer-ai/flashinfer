@@ -64,6 +64,10 @@ PARAMETERS = (
     "output_state_indices",
     "rand_seed",
     "philox_rounds",
+    "state_checkpoints",
+    "checkpoint_every_n_tokens",
+    "checkpoint_after_block",
+    "checkpoint_dtype",
 )
 
 
@@ -121,6 +125,10 @@ def test_signature_adds_the_cake_backend() -> None:
         ("output_state_indices", None),
         ("rand_seed", None),
         ("philox_rounds", 10),
+        ("state_checkpoints", None),
+        ("checkpoint_every_n_tokens", 0),
+        ("checkpoint_after_block", False),
+        ("checkpoint_dtype", None),
     ):
         parameter = signature.parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY

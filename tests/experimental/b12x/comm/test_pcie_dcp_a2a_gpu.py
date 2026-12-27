@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import socket
 import time
 
 import pytest
@@ -20,6 +19,7 @@ from b12x.comm.pcie.pcie_dcp_a2a import (
     _staging_layout,
     lse_reduce_scatter_reference,
 )
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 pytestmark = pytest.mark.skipif(
@@ -32,12 +32,6 @@ HEAD_DIM = 512
 QUERY_HEAD_DIM = 576
 MAX_BATCH = 64
 TEST_BATCHES = (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64)
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _rank_inputs(
@@ -923,12 +917,12 @@ def _check_queued_mixed_grid_graph(
         )
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -984,7 +978,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-def _residency_rejection_worker(rank: int, world_size: int, port: int) -> None:
+def _residency_rejection_worker(rank: int, world_size: int, init_method: str) -> None:
     if rank != 0:
         # Simulate one constrained/MIG-like rank in an otherwise full device
         # group; every peer must reject before any IPC allocation.
@@ -993,7 +987,7 @@ def _residency_rejection_worker(rank: int, world_size: int, port: int) -> None:
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -1020,12 +1014,12 @@ def _residency_rejection_worker(rank: int, world_size: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-def _preflight_rejection_worker(rank: int, world_size: int, port: int) -> None:
+def _preflight_rejection_worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -1082,7 +1076,8 @@ def test_pcie_dcp_a2a_eager_and_cuda_graph_correctness():
         pytest.skip(
             f"need {world_size} CUDA devices, found {torch.cuda.device_count()}"
         )
-    mp.spawn(_worker, args=(world_size, _free_port()), nprocs=world_size, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(world_size, init_method), nprocs=world_size, join=True)
 
 
 def test_pcie_dcp_a2a_rejects_reduced_sm_slice_before_ipc_allocation():
@@ -1102,12 +1097,13 @@ def test_pcie_dcp_a2a_rejects_reduced_sm_slice_before_ipc_allocation():
         pytest.skip(
             f"need {world_size} CUDA devices, found {torch.cuda.device_count()}"
         )
-    mp.spawn(
-        _residency_rejection_worker,
-        args=(world_size, _free_port()),
-        nprocs=world_size,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _residency_rejection_worker,
+            args=(world_size, init_method),
+            nprocs=world_size,
+            join=True,
+        )
 
 
 def test_pcie_dcp_a2a_coordinates_one_rank_preflight_failure_before_ipc():
@@ -1122,9 +1118,10 @@ def test_pcie_dcp_a2a_coordinates_one_rank_preflight_failure_before_ipc():
         pytest.skip(
             f"need {world_size} CUDA devices, found {torch.cuda.device_count()}"
         )
-    mp.spawn(
-        _preflight_rejection_worker,
-        args=(world_size, _free_port()),
-        nprocs=world_size,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _preflight_rejection_worker,
+            args=(world_size, init_method),
+            nprocs=world_size,
+            join=True,
+        )

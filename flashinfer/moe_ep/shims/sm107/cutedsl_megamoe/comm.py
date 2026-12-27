@@ -27,8 +27,11 @@ def prepare_local(
     """Agree on rank-local failures before any following symmetric operation.
 
     Only call at a collective preparation boundary, never from a rank-local
-    compile-cache miss or a steady-state/captured launch. Failed local trials
-    must not release symmetric storage that the existing session still owns.
+    compile-cache miss or a steady-state/captured launch. (A compile every rank
+    reaches at the same step is at such a boundary: a tuning winner's, or that
+    of a die_aware "on" workspace's first launch, whose launch stream the ranks
+    agree on there.) Failed local trials must not release symmetric storage
+    that the existing session still owns.
     """
     if world_size <= 1 or _no_dist():
         return prepare()

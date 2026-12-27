@@ -24,6 +24,10 @@ from flashinfer.utils import (
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
 )
 from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 global_workspace_buffer = None  # can.be empty initialized
 global_trtllm_gen_fmha_workspace_buffer = None
@@ -1213,25 +1217,96 @@ def test_trtllm_batch_decode_sparse_mla_small_power_of_two_heads(
     )
 
 
-@pytest.mark.parametrize(
-    "layer_dimensions",
-    supported_mla_layer_dimensions,
-)
-@pytest.mark.parametrize(
-    "batch_size",
-    [1, 2, 4, 16, 32, 64, 128, 256, 512, 768, 1024],
-)
-@pytest.mark.parametrize("scale", [1.0, 0.5])
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
-@pytest.mark.parametrize("page_size", [32, 64])
-@pytest.mark.parametrize(
-    "q_len_per_request", [1, 2]
-)  # todo(Yingyi): verify larger q_len_per_request
-@pytest.mark.parametrize("dynamic_scale", [False])
-@pytest.mark.parametrize("enable_pdl", [True, False, None])
-@pytest.mark.parametrize("backend", ["trtllm-gen", "xqa", "cute-dsl"])
-@pytest.mark.parametrize("skips_softmax", [False, True])
-@pytest.mark.parametrize("uses_shared_paged_kv_idx", [True, False])
+_MLA_DECODE_AXES = {
+    "layer_dimensions": supported_mla_layer_dimensions,
+    "batch_size": [1, 2, 4, 16, 32, 64, 128, 256, 512, 768, 1024],
+    "scale": [1.0, 0.5],
+    "dtype": [torch.float8_e4m3fn, torch.bfloat16],
+    "page_size": [32, 64],
+    "q_len_per_request": [1, 2],
+    "dynamic_scale": [False],
+    "enable_pdl": [True, False, None],
+    "backend": ["trtllm-gen", "xqa", "cute-dsl"],
+    "skips_softmax": [False, True],
+    "uses_shared_paged_kv_idx": [True, False],
+}
+
+# Regular lane: pairwise within each backend's supported domain, so every
+# selected case can run on that backend's architecture instead of skipping.
+_MLA_DECODE_BACKEND_DOMAINS = {
+    "trtllm-gen": {},
+    "cute-dsl": {
+        "layer_dimensions": [
+            d
+            for d in supported_mla_layer_dimensions
+            if d.head_dimensions != smaller_mla_dimensions
+        ],
+        "enable_pdl": [None],
+        "skips_softmax": [False],
+        "uses_shared_paged_kv_idx": [True],
+    },
+    "xqa": {
+        "layer_dimensions": [
+            d
+            for d in supported_mla_layer_dimensions
+            if d.head_dimensions != smaller_mla_dimensions and d.num_heads == 128
+        ],
+        "dtype": [torch.float8_e4m3fn],
+        "q_len_per_request": [1],
+        "skips_softmax": [False],
+        "uses_shared_paged_kv_idx": [True],
+    },
+}
+
+_MLA_DECODE_REGULAR_EXTRA = [
+    # Largest batch x heads x q_len: the softmax slab overruns the workspace,
+    # so the LSE guard subcheck is skipped and only the output path is checked.
+    (
+        supported_mla_layer_dimensions[0],
+        1024,
+        1.0,
+        torch.bfloat16,
+        64,
+        2,
+        False,
+        None,
+        "trtllm-gen",
+        False,
+        True,
+    ),
+    # Smaller MLA dimensions with the LSE check active.
+    (
+        supported_mla_layer_dimensions[2],
+        2,
+        1.0,
+        torch.bfloat16,
+        32,
+        1,
+        False,
+        None,
+        "trtllm-gen",
+        False,
+        False,
+    ),
+]
+
+
+def _mla_decode_regular_cases(axes):
+    names = list(_MLA_DECODE_AXES)
+    cases = []
+    for backend, domain in _MLA_DECODE_BACKEND_DOMAINS.items():
+        restricted = [
+            [backend] if name == "backend" else domain.get(name, axis)
+            for name, axis in zip(names, axes, strict=True)
+        ]
+        cases.extend(pairwise_product_cases(restricted))
+    for case in _MLA_DECODE_REGULAR_EXTRA:
+        if case not in cases:
+            cases.append(case)
+    return cases
+
+
+@parametrize_product(_MLA_DECODE_AXES, regular=_mla_decode_regular_cases)
 def test_trtllm_batch_decode_mla(
     layer_dimensions: MLALayerDimensions,
     batch_size: int,
@@ -1276,9 +1351,33 @@ def test_trtllm_batch_decode_mla(
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
-@pytest.mark.parametrize("num_heads", [8, 16, 32])
-@pytest.mark.parametrize("q_len_per_request", [2, 3, 4, 5, 6, 7, 8, 9, 16, 32])
+_FP8 = torch.float8_e4m3fn
+_BF16 = torch.bfloat16
+
+
+# Regular lane: each head count on both sides of the grouped kernel's
+# ceil(q_len * num_heads / 64) CTA buckets (1 -> V128, 2-4 -> V256, >4 -> V512).
+@parametrize_product(
+    {
+        "dtype": [_FP8, _BF16],
+        "num_heads": [8, 16, 32],
+        "q_len_per_request": [2, 3, 4, 5, 6, 7, 8, 9, 16, 32],
+    },
+    regular=[
+        (_FP8, 8, 2),
+        (_BF16, 8, 8),
+        (_FP8, 8, 9),
+        (_BF16, 8, 32),
+        (_BF16, 16, 4),
+        (_FP8, 16, 5),
+        (_BF16, 16, 16),
+        (_FP8, 16, 32),
+        (_BF16, 32, 2),
+        (_FP8, 32, 3),
+        (_BF16, 32, 9),
+        (_FP8, 32, 32),
+    ],
+)
 def test_trtllm_batch_decode_grouped_mla(
     dtype: torch.dtype,
     num_heads: int,
@@ -1484,19 +1583,21 @@ def test_trtllm_batch_decode_mla_variable_q_capacity_overestimate(backend: str):
     )
 
 
-@pytest.mark.parametrize(
-    "batch_size",
-    [1, 2, 4, 16, 32, 64, 128],
+@parametrize_product(
+    {
+        "batch_size": [1, 2, 4, 16, 32, 64, 128],
+        "scale": [1.0],
+        "dtype": [torch.float8_e4m3fn, torch.bfloat16],
+        "q_len_per_request": [1, 2],
+        "topk": [128, 2048],
+        "is_varlen": [False, True],
+        "enable_pdl": [True, False, None],
+        "backend": ["trtllm-gen"],
+        "qk_nope_head_dim": [128, 192],
+        "num_attn_heads": [128, 64],
+    },
+    regular=pairwise_product_cases,
 )
-@pytest.mark.parametrize("scale", [1.0])
-@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
-@pytest.mark.parametrize("q_len_per_request", [1, 2])
-@pytest.mark.parametrize("topk", [128, 2048])
-@pytest.mark.parametrize("is_varlen", [False, True])
-@pytest.mark.parametrize("enable_pdl", [True, False, None])
-@pytest.mark.parametrize("backend", ["trtllm-gen"])
-@pytest.mark.parametrize("qk_nope_head_dim", [128, 192])
-@pytest.mark.parametrize("num_attn_heads", [128, 64])
 def test_trtllm_batch_decode_mla_sparse(
     batch_size: int,
     scale: float,

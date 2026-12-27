@@ -57,6 +57,7 @@
 #pragma GCC diagnostic pop
 #endif  // __GNUC__
 
+#include "flashinfer/trtllm/common/config.h"
 #include "moe_gemm_tma_ws_mixed_input_launcher.h"
 #include "moe_gemm_tma_ws_mixed_input_prebuild.h"
 #include "tensorrt_llm/common/assert.h"
@@ -65,7 +66,7 @@
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_heuristic.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_type_conversion.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 namespace cutlass_kernels_oss {
 using namespace tensorrt_llm::kernels::cutlass_kernels;
@@ -526,4 +527,4 @@ void sm90_generic_mixed_moe_small_k_kernelLauncher(
 
 }  // namespace cutlass_kernels_oss
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

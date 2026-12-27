@@ -267,7 +267,7 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
           CUDA_VERSION: ${{ matrix.cuda_version }}
-          DOCKER_IMAGE: ${{ matrix.cpu_architecture == 'aarch64' && format('pytorch/manylinuxaarch64-builder:cuda{0}', matrix.cuda_version) || format('pytorch/manylinux2_28-builder:cuda{0}', matrix.cuda_version) }}
+          DOCKER_IMAGE: ${{ fromJSON('{"x86_64-13.4":"pytorch/manylinux2_28-builder@sha256:4163e62a8ebfa78de24eee0d24b3cf13b32403bf2fde9e5e70608f84920f3450","x86_64-13.5":"pytorch/manylinux2_28-builder@sha256:3d5863eee24d9793d0b31ee719e3d2020a7de09a47a2858527263ae2ea8b82f1","aarch64-13.4":"pytorch/manylinuxaarch64-builder@sha256:f2e8cbc725dfa45379c9267da9bb5c467b12eae836c27c3bb21cfe3b0eb7e627","aarch64-13.5":"pytorch/manylinuxaarch64-builder@sha256:33a423f88e9e955cccd0ce7196b08182df8fe9514ef7734abc97536fffac4878"}')[format('{0}-{1}', matrix.cpu_architecture, matrix.cuda_version)] || (matrix.cpu_architecture == 'aarch64' && format('pytorch/manylinuxaarch64-builder:cuda{0}', matrix.cuda_version) || format('pytorch/manylinux2_28-builder:cuda{0}', matrix.cuda_version)) }}
           FLASHINFER_CI_CACHE: ${{ github.workspace }}/ci-cache
           FLASHINFER_DEV_RELEASE_SUFFIX: ${{ inputs.dev_suffix }}
           FLASHINFER_JIT_CACHE_BUILD_TARGET: provider

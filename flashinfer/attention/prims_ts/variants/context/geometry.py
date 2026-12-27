@@ -20,6 +20,7 @@ import torch
 from dataclasses import dataclass
 from ...common.hardware import get_max_active_clusters, query_max_active_clusters
 from ...common.paged_kv import validate_native_hnd_tma_strides
+from ...common.tuning import DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
 from .validation import (
     CONTEXT_KV_TILE_N,
     CONTEXT_TILE_SIZE_Q,
@@ -458,6 +459,7 @@ def make_context_kernel(
     sage_scale_layout: SageScaleLayout | None = None,
     out_sf_dtype=None,
     enable_pdl: bool = False,
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
 ):
     """Build one context kernel from its batch-independent static topology."""
 
@@ -508,6 +510,7 @@ def make_context_kernel(
         window_size_left=window_left if window_left > 0 else 0,
         h_r=num_qo_heads // num_kv_heads,
         enable_skip_correction=True,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
         uses_ldtm_stat=uses_ldtm_stat,
         causal_single_kv_tile=(causal_single_kv_tile and not use_paged_kv),
         vc_attention=vc_attention,

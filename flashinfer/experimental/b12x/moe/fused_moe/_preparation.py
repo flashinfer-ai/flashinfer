@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x._lib.prq_codec import P1_ROWS_SCALE_FORMATS, split_p1_rows_scale_format
+from b12x._lib.prq_codec import P1_ROWS_SCALE_FORMATS
 
 import math
 from collections.abc import Mapping
@@ -24,7 +24,6 @@ from b12x.preparation.types import (
 from ._impl import (
     TPMoEScratchCaps,
     _prq2_group_size,
-    _prq2_w2_group_size,
     plan_b12x_fp4_moe_weights,
     plan_tp_moe_scratch,
 )
@@ -255,11 +254,6 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "source_format": plan.source_format,
         "prq2_group_size": (
             _prq2_group_size(plan.w4a16_scale_format)
-            if plan.source_format == "prq2"
-            else None
-        ),
-        "prq2_w2_group_size": (
-            _prq2_w2_group_size(plan.w4a16_scale_format)
             if plan.source_format == "prq2"
             else None
         ),
@@ -726,9 +720,6 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
     return {
         "n": n,
         "prq2": caps.weight_plan.source_format == "prq2" and quant_mode == "nvfp4",
-        "prq2_w2_g64": caps.weight_plan.source_format == "prq2"
-        and quant_mode == "nvfp4"
-        and caps.weight_plan.w4a16_scale_format in _impl._PRQ_ROWS_W2G64_SCALE_FORMATS,
         "prq1": caps.weight_plan.source_format == "prq2"
         and quant_mode == "nvfp4"
         and caps.weight_plan.w4a16_scale_format in P1_ROWS_SCALE_FORMATS,
@@ -736,18 +727,8 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "prq_w2s": caps.weight_plan.prq_w2s and quant_mode == "nvfp4",
         "prq3": caps.weight_plan.source_format == "prq2"
         and quant_mode == "nvfp4"
-        and caps.weight_plan.w4a16_scale_format
-        in ("prq3_r128", "prq3_r128_w2g64", "prq3_r32", "prq3_r16"),
-        # P2 G32/G16 (prq2_r32 / prq2_r16): the staged phases read small groups.
-        # P1 and P3 G32/G16 (prq1_r32 / prq1_r16, prq3_r32 / prq3_r16) as well.
-        "prq2_group": {
-            "prq2_r32": 32,
-            "prq2_r16": 16,
-            "prq1_r32": 32,
-            "prq1_r16": 16,
-            "prq3_r32": 32,
-            "prq3_r16": 16,
-        }.get(split_p1_rows_scale_format(caps.weight_plan.w4a16_scale_format)[1], 128)
+        and str(caps.weight_plan.w4a16_scale_format).startswith("prq3_"),
+        "prq2_group": _impl._prq2_group_size(caps.weight_plan.w4a16_scale_format)
         if caps.weight_plan.source_format == "prq2" and quant_mode == "nvfp4"
         else 128,
         "fp32_atomic_output": _impl._m1_fp32_atomic_eligible(
@@ -952,7 +933,6 @@ def _program_carriers(
                 nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
                 nvfp4_inline_scales=dynamic["nvfp4_inline_scales"],
                 prq2=dynamic["prq2"],
-                prq2_w2_g64=dynamic["prq2_w2_g64"],
                 prq1=dynamic["prq1"],
                 p1_codebook=dynamic["p1_codebook"],
                 prq_w2s=dynamic["prq_w2s"],
@@ -1275,19 +1255,6 @@ def plan(
         )
     )
     from . import _impl
-    from ._tuning import _PRQ2_A4_FUSED_MAX_TOKENS, _prq_fused_only
-
-    largest = _query(
-        experts, capacity, capacity.max_tokens, routing, controls, invocation
-    )
-    if _prq_fused_only(largest) and capacity.max_tokens > _PRQ2_A4_FUSED_MAX_TOKENS:
-        # G128 FC2 rows with I % 128 == 64 (a partial last group): only the fused
-        # W4A16 loop reads them, up to its token limit.
-        raise ValueError(
-            "PRQ2 A4 with G128 FC2 and I % 128 == 64 supports at most "
-            f"{_PRQ2_A4_FUSED_MAX_TOKENS} tokens (fused W4A16 loop), got capacity "
-            f"{capacity.max_tokens}; use FC2 G64 for larger N"
-        )
 
     fp32_atomic_source = _impl._m1_fp32_atomic_source(experts.plan._impl.source_format)
     weight_payload = _weight_payload(experts)

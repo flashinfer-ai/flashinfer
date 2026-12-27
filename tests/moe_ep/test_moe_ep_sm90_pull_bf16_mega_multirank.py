@@ -44,11 +44,28 @@ import os
 
 import pytest
 
+from tests.infra.test_helpers.parametrize import parametrize_product
+
 # This test verifies the mega path only through the pull_style_cutedsl_megakernel
 # shim public API (``flashinfer.moe_ep.shims.sm90.cutedsl_megamoe``);
 # it never imports the src/ kernel packages directly, so a new src/ drop can't
 # silently break it.
 pytest.importorskip("flashinfer.moe_ep.shims.sm90.cutedsl_megamoe")
+
+
+def _cases(argnames, rows, ids, *, regular):
+    """Parametrize ``rows``; the regular lane runs the rows named in ``regular``.
+
+    Every case spawns four fresh ranks, so the regular lane keeps one row per
+    kernel path and ``--full`` runs them all.
+    """
+    names = dict(zip(rows, ids, strict=True))
+    by_id = dict(zip(ids, rows, strict=True))
+    return parametrize_product(
+        {argnames: rows},
+        regular=[(by_id[name],) for name in regular],
+        ids=lambda case: names[case[0]],
+    )
 
 
 def _require_cuda():
@@ -636,7 +653,13 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_rank_dedup_and_layout(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("active_dispatch_warps", [2, 4])
+@_cases(
+    "active_dispatch_warps",
+    [2, 4],
+    ["2", "4"],
+    # Both counts only re-partition the pull loop over the dispatch warps.
+    regular=["4"],
+)
 def test_moe_ep_sm90_pull_bf16_mega_layer_active_dispatch_warps(active_dispatch_warps):
     """Non-default active pull-warp counts are bit-exact.
 
@@ -663,7 +686,14 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_active_dispatch_warps(active_dispatch_
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("swap_ab", [False, True])
+@_cases(
+    "swap_ab",
+    [False, True],
+    ["False", "True"],
+    # fold_producer_warps defaults to True, so these repeat
+    # test_..._matches_reference and test_..._swap_ab_matches_reference.
+    regular=["True"],
+)
 def test_moe_ep_sm90_pull_bf16_mega_layer_fold_producer_warps(swap_ab):
     """TMA-A/TMA-B/sched folded into the dispatch warpgroup (no producer WG).
 
@@ -689,7 +719,13 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_fold_producer_warps(swap_ab):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("cluster_shape_mnk", [(1, 1, 1), (2, 2, 1)])
+@_cases(
+    "cluster_shape_mnk",
+    [(1, 1, 1), (2, 2, 1)],
+    ["cga111", "cga221"],
+    # The tail-split coop_N256_cga21 rows also run M64N256.
+    regular=["cga221"],
+)
 def test_moe_ep_sm90_pull_bf16_mega_layer_coop_n256(cluster_shape_mnk):
     """Non-swap cooperative M64N256 (2 epilogue WGs, no ping-pong).
 
@@ -719,7 +755,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_coop_n256(cluster_shape_mnk):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "case",
     [
         # (tile, pingpong, cga, token_back, num_tokens, tail_split_pairs) --
@@ -733,7 +769,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_coop_n256(cluster_shape_mnk):
         ((128, 64, 64), True, (1, 2, 1), "epi_warps", 1024, True),
         ((128, 128, 64), True, (1, 2, 1), "epi_warps", 2048, True),
     ],
-    ids=[
+    [
         "t8_basic_M128N16_cga21",
         "t16_basic_M128N16_cga12",
         "t32_basic_M128N8_cga11",
@@ -741,6 +777,16 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_coop_n256(cluster_shape_mnk):
         "t256_basic_M128N32_cga21",
         "t512_basic_M128N64_cga11",
         "t1024_pp_M128N64_cga12_split",
+        "t2048_pp_M128N128_cga12_split",
+    ],
+    # Every tile and cluster shape once; t16 repeats the N16 tile of t8 and
+    # the cga of t128, t1024 the ping-pong tail split of t2048.
+    regular=[
+        "t8_basic_M128N16_cga21",
+        "t32_basic_M128N8_cga11",
+        "t128_basic_M128N8_cga12",
+        "t256_basic_M128N32_cga21",
+        "t512_basic_M128N64_cga11",
         "t2048_pp_M128N128_cga12_split",
     ],
 )
@@ -778,7 +824,7 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_heuristic_rows(case):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "case",
     [
         # (swap_ab, tile, pingpong, cga, token_back): the swap-AB ping-pong
@@ -791,8 +837,14 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_heuristic_rows(case):
         (False, (64, 256, 64), False, (2, 1, 1), "epi_warps"),
         (False, (64, 256, 64), False, (2, 1, 1), "reuse_dispatch_warps"),
     ],
-    ids=[
+    [
         "pp_M128N128_cga12_epi",
+        "pp_M128N128_cga12_reuse",
+        "coop_N256_cga21_epi",
+        "coop_N256_cga21_reuse",
+    ],
+    # The t2048 heuristic row runs pp_M128N128_cga12_epi with the tail split.
+    regular=[
         "pp_M128N128_cga12_reuse",
         "coop_N256_cga21_epi",
         "coop_N256_cga21_reuse",
@@ -833,14 +885,15 @@ def test_moe_ep_sm90_pull_bf16_mega_layer_tail_split_pairs(case):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "case",
     [
         ((128, 8, 64), True, (2, 1, 1)),
         ((256, 8, 64), False, (2, 1, 1)),
         ((256, 8, 64), False, (1, 1, 1)),
     ],
-    ids=["pp_M128N8_cga21", "coop_M256N8_cga21", "coop_M256N8_cga11"],
+    ["pp_M128N8_cga21", "coop_M256N8_cga21", "coop_M256N8_cga11"],
+    regular=["pp_M128N8_cga21", "coop_M256N8_cga21"],
 )
 def test_moe_ep_sm90_pull_bf16_mega_layer_swapab_token_tile_8(case):
     """Swap-AB token tile N=8 (wgmma m64n8k16) bit-exact check."""
@@ -1383,7 +1436,13 @@ def _run_mega_torch_oracle(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("swap_ab", [False, True])
+@_cases(
+    "swap_ab",
+    [False, True],
+    ["False", "True"],
+    # generate_c and the shrinking-routing test cover the other layout.
+    regular=["True"],
+)
 def test_moe_ep_sm90_pull_bf16_mega_multirank_deterministic(swap_ab):
     """deterministic=True (launch-order-independent dispatch slots) with
     generate_c: the first launch matches the torch oracle, and relaunches on
@@ -1460,7 +1519,7 @@ def test_sm90_pull_bf16_mega_kernel_is_registered():
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("swap_ab", [False, True])
+@_cases("swap_ab", [False, True], ["False", "True"], regular=["False"])
 def test_moe_ep_sm90_pull_bf16_mega_multirank_generate_c(swap_ab):
     """Training forward (generate_c=True): the raw pre-SwiGLU fc1 gate+up
     pool written by the kernel matches the multi-rank torch reference for
@@ -1475,7 +1534,7 @@ def test_moe_ep_sm90_pull_bf16_mega_multirank_generate_c(swap_ab):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("swap_ab", [False, True])
+@_cases("swap_ab", [False, True], ["False", "True"], regular=["True"])
 def test_moe_ep_sm90_pull_bf16_mega_multirank_generate_c_shrinking_routing(swap_ab):
     """generate_c pad-rows-zero contract ACROSS launches on one session.
 

@@ -33,6 +33,7 @@ _SOURCE = Path(__file__).with_name("cake_gdp_qk_l2norm.cu")
 _GENCODE = {
     "sm_100a": "-gencode=arch=compute_100a,code=sm_100a",
     "sm_103a": "-gencode=arch=compute_103a,code=sm_103a",
+    "sm_107a": "-gencode=arch=compute_107a,code=sm_107a",
 }
 _VECTOR_BYTES = 16
 

@@ -69,6 +69,11 @@ def support(
             "the FROST GDN kernels are written for d_model 5120, 48 V heads, 16 K heads, head dims 128 and conv "
             f"kernel 4 (Qwen3.8-27B at TP 1); got {off}",
         )
+    if geometry.output_gate != "silu":
+        return Qwen35GdnDecline(
+            "geometry",
+            f"the FROST GDN kernels gate the norm with SiLU(z); got output_gate={geometry.output_gate!r}",
+        )
     cc = device_cc(device)
     if cc != SUPPORTED_CC:
         found = "no CUDA device" if cc is None else f"SM{cc[0]}{cc[1]}"
