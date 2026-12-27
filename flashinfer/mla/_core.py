@@ -6194,9 +6194,15 @@ def _mla_with_kv_cache_impl(
         the current batch size, query-head count, and device SM count; a contiguous
         ``torch.uint8`` tensor created with ``torch.zeros`` is recommended. Reuse
         is safe only for ordered, non-overlapping launches; use a distinct buffer
-        for each concurrently executing CUDA stream or graph. Autotune profiling
-        uses runner-owned internal storage; the caller buffer is used only for the
-        final request.
+        for each concurrently executing CUDA stream or graph. When omitted, a
+        functional ``trtllm-gen`` call caches a zero-initialized buffer on the
+        supplied ``workspace_buffer`` tensor, with the same rules as
+        ``trtllm_batch_decode_with_kv_cache``: warm up before CUDA graph capture
+        with a call that needs at least as much counter capacity, serialize GPU
+        work that shares a workspace, including graph replays, and keep the
+        workspace tensor alive until the last replay of every graph that uses
+        it has completed. Autotune profiling also uses that workspace-owned
+        storage; the caller buffer is used only for the final request.
     sparse_mla_top_k_lens : Optional[torch.Tensor] = None
         Flattened active sparse top-k lengths, one INT32 value per query token.
         Optional for cuDNN at either QK dimension; when omitted at QK576,
@@ -7079,7 +7085,8 @@ def _mla_with_kv_cache_impl(
         return (out, user_lse) if return_lse else out
     elif resolved_backend == "trtllm-gen":
         # Validate caller storage before acquiring the executable, preserving
-        # public error ordering. The runner owns allocation when none is supplied.
+        # public error ordering. Without a caller buffer, the runner uses the
+        # counters cached on the workspace.
         if multi_ctas_kv_counter_buffer is not None:
             multi_ctas_kv_counter_buffer = (
                 _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(

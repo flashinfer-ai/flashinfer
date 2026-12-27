@@ -17,11 +17,11 @@ from flashinfer.jit import gen_trtllm_gen_fmha_module, setup_cubin_loader
 from flashinfer.utils import (
     _check_block_tables_shape,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
+    _get_trtllm_gen_workspace_counter_buffer,
     check_shape_dtype_device,
     device_support_pdl,
     get_compute_capability,
     get_device_sm_count,
-    get_trtllm_gen_multi_ctas_kv_counter_bytes,
     log2e,
 )
 
@@ -128,8 +128,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         self._backend = "trtllm-gen"
         self._workspace_buffer = workspace_buffer
         self.device = workspace_buffer.device
-        # Functional profiling allocates counters lazily; wrapper planning
-        # prepares them up front. Both paths retain them for ordered launches.
+        # Wrapper planning prepares counters up front and retains them for
+        # ordered launches. Functional calls that pass no counter, and their
+        # autotune profiling in any case, use the counters cached on the
+        # workspace instead (see ``forward``).
         self._multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
 
     def _initialize_execution(
@@ -721,23 +723,16 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
 
         counter_buffer = multi_ctas_kv_counter_buffer
         if counter_buffer is None:
-            counter_buffer = self._multi_ctas_kv_counter_buffer
-            required_counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-                batch_size, num_qo_heads, self._sm_count
+            # Each functional call builds a new backend, so a counter cached on
+            # it would be zero-filled again on every call. Reuse the zero-once
+            # counters owned by the caller's workspace, as decode does.
+            counter_buffer = _get_trtllm_gen_workspace_counter_buffer(
+                self._workspace_buffer,
+                batch_size,
+                num_qo_heads,
+                self._sm_count,
+                query.device,
             )
-            counter_buffer_bytes = (
-                0
-                if counter_buffer is None
-                else counter_buffer.numel() * counter_buffer.element_size()
-            )
-            if counter_buffer is None or counter_buffer_bytes < required_counter_bytes:
-                counter_buffer = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
-                    batch_size,
-                    num_qo_heads,
-                    self._sm_count,
-                    query.device,
-                )
-                self._multi_ctas_kv_counter_buffer = counter_buffer
         self._execute(
             query=query_flat,
             kv_cache=self.kv_cache,
