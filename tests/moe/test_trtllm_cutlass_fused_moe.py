@@ -6341,7 +6341,11 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
     without invalidating in-memory AutoTuner cache hits."""
     from flashinfer.autotuner import AutoTuner
 
+    # Overrides are loaded at construction and can report hits without profiling.
+    monkeypatch.delenv("FLASHINFER_TACTIC_OVERRIDES", raising=False)
     monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
     dev = torch.device("cuda:0")
     num_tokens = 4096
     hidden, inter, num_experts, top_k = 2048, 1024, 32, 8
@@ -6360,8 +6364,6 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
     torch.cuda.synchronize()
     alloc_before = torch.cuda.memory_allocated(dev)
 
-    tuner = AutoTuner.get()
-    tuner.clear_cache()
     with autotune(tune_mode=True, tuning_buckets=(num_tokens,)):
         out1 = fused_moe.cutlass_fused_moe(
             input=x,
@@ -6385,7 +6387,9 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
         f"mProfileWorkspace leaked {leaked_mib:.1f} MiB after autotuning"
     )
 
-    # Verify in-memory AutoTuner cache stays valid on subsequent serving call.
+    # Verify both stages were profiled, then served from the in-memory cache.
+    profiled_ops = {key.custom_op for key in tuner.profiling_cache}
+    assert {"trtllm::fused_moe::gemm1", "trtllm::fused_moe::gemm2"} <= profiled_ops
     search_hits = []
     orig_search_cache = tuner.search_cache
 
@@ -6396,7 +6400,7 @@ def test_cutlass_moe_releases_profile_workspace_after_autotune(monkeypatch):
         return result
 
     monkeypatch.setattr(tuner, "search_cache", _recording_search_cache)
-    with autotune(tune_mode=False):
+    with autotune(tune_mode=False, tuning_buckets=(num_tokens,)):
         out2 = fused_moe.cutlass_fused_moe(
             input=x,
             token_selected_experts=ids,

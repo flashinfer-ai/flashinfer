@@ -3720,10 +3720,22 @@ class _WorkspaceTrackingRunner(TunableRunner):
         self._state_cache["events"].append("release")
 
 
-def test_choose_one_releases_profile_workspace_after_near_tie_retiming(monkeypatch):
+@pytest.fixture
+def workspace_tuner(monkeypatch):
+    # Patching a method on the shared singleton can shadow later class-level mocks.
+    monkeypatch.delenv("FLASHINFER_TACTIC_OVERRIDES", raising=False)
+    monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0")
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    return tuner
+
+
+def test_choose_one_releases_profile_workspace_after_near_tie_retiming(
+    monkeypatch, workspace_tuner
+):
     """Workspace must stay alive through near-tie re-timing, then be released."""
-    reset_autotuner()
-    tuner = AutoTuner.get()
+    tuner = workspace_tuner
     runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
     x = torch.empty((4, 8), dtype=torch.float32)
 
@@ -3773,10 +3785,9 @@ def test_choose_one_releases_profile_workspace_after_near_tie_retiming(monkeypat
     assert runner.release_calls == 1
 
 
-def test_choose_one_releases_profile_workspace_on_oom(monkeypatch):
+def test_choose_one_releases_profile_workspace_on_oom(monkeypatch, workspace_tuner):
     """Workspace allocated during preparation must be released on OOM."""
-    reset_autotuner()
-    tuner = AutoTuner.get()
+    tuner = workspace_tuner
     runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
     x = torch.empty((4, 8), dtype=torch.float32)
 
@@ -3800,10 +3811,9 @@ def test_choose_one_releases_profile_workspace_on_oom(monkeypatch):
     assert runner.release_calls == 1
 
 
-def test_rank_tactics_releases_profile_workspace(monkeypatch):
+def test_rank_tactics_releases_profile_workspace(monkeypatch, workspace_tuner):
     """rank_tactics must release profiling workspace on both success and failure."""
-    reset_autotuner()
-    tuner = AutoTuner.get()
+    tuner = workspace_tuner
     runner = _WorkspaceTrackingRunner(valid_tactics=(0, 1))
     x = torch.empty((4, 8), dtype=torch.float32)
 
