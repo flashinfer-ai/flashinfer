@@ -12,7 +12,7 @@ import math
 from typing import Callable, ClassVar, List, Literal, Optional, Union
 import torch
 
-from flashinfer.autotuner import TunableRunner
+from flashinfer.autotuner import TunableRunner, is_in_profile_measurement
 from flashinfer.jit import gen_trtllm_gen_fmha_module, setup_cubin_loader
 from flashinfer.utils import (
     _check_block_tables_shape,
@@ -22,6 +22,7 @@ from flashinfer.utils import (
     device_support_pdl,
     get_compute_capability,
     get_device_sm_count,
+    get_trtllm_gen_multi_ctas_kv_counter_bytes,
     log2e,
 )
 
@@ -128,10 +129,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         self._backend = "trtllm-gen"
         self._workspace_buffer = workspace_buffer
         self.device = workspace_buffer.device
-        # Wrapper planning prepares counters up front and retains them for
-        # ordered launches. Functional calls that pass no counter, and their
-        # autotune profiling in any case, use the counters cached on the
-        # workspace instead (see ``forward``).
+        # Functional profiling allocates counters lazily; wrapper planning
+        # prepares them up front. Both paths retain them for ordered launches.
+        # Other functional calls that pass no counter use the counters cached
+        # on the workspace instead (see ``forward``).
         self._multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
 
     def _initialize_execution(
@@ -722,7 +723,29 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             lse = None
 
         counter_buffer = multi_ctas_kv_counter_buffer
-        if counter_buffer is None:
+        if counter_buffer is None and (do_preparation or is_in_profile_measurement()):
+            # Autotune reuses this runner for the preparation, warmup and
+            # profiling launches, and its profiling graphs do not outlive the
+            # measurement. Counters owned by the runner suffice there, so tuning
+            # sweeps leave no bucket-sized counters cached on the workspace.
+            counter_buffer = self._multi_ctas_kv_counter_buffer
+            required_counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+                batch_size, num_qo_heads, self._sm_count
+            )
+            counter_buffer_bytes = (
+                0
+                if counter_buffer is None
+                else counter_buffer.numel() * counter_buffer.element_size()
+            )
+            if counter_buffer is None or counter_buffer_bytes < required_counter_bytes:
+                counter_buffer = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+                    batch_size,
+                    num_qo_heads,
+                    self._sm_count,
+                    query.device,
+                )
+                self._multi_ctas_kv_counter_buffer = counter_buffer
+        elif counter_buffer is None:
             # Each functional call builds a new backend, so a counter cached on
             # it would be zero-filled again on every call. Reuse the zero-once
             # counters owned by the caller's workspace, as decode does.

@@ -24,7 +24,6 @@ from flashinfer.utils import (
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
 )
 from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
-from tests.attention.test_trtllm_gen_attention_decode import _WORKSPACE_COUNTERS_ATTR
 from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
     parametrize_product,
@@ -36,6 +35,8 @@ workspace_size = 128 * 1024 * 1024
 
 # Guard region we zero past the softmax slab so we can detect OOB writes.
 TRTLLM_GEN_WORKSPACE_CHECK_BYTES = 1 * 1024 * 1024
+# Attribute the trtllm-gen workspace counter cache uses on the workspace tensor.
+_WORKSPACE_COUNTERS_ATTR = "_flashinfer_trtllm_gen_multi_ctas_kv_counter_buffers"
 
 
 def test_grouped_mla_selection_is_not_a_public_option():

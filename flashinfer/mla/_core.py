@@ -6201,8 +6201,8 @@ def _mla_with_kv_cache_impl(
         with a call that needs at least as much counter capacity, serialize GPU
         work that shares a workspace, including graph replays, and keep the
         workspace tensor alive until the last replay of every graph that uses
-        it has completed. Autotune profiling also uses that workspace-owned
-        storage; the caller buffer is used only for the final request.
+        it has completed. Autotune profiling uses runner-owned internal storage;
+        the caller buffer is used only for the final request.
     sparse_mla_top_k_lens : Optional[torch.Tensor] = None
         Flattened active sparse top-k lengths, one INT32 value per query token.
         Optional for cuDNN at either QK dimension; when omitted at QK576,
