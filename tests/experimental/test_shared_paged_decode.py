@@ -16,7 +16,9 @@ limitations under the License.
 
 import math
 import random
+import sys
 from collections import Counter, defaultdict
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -44,6 +46,38 @@ def test_split_budget():
         )
         assert (width + pages - 1) // pages <= budget
         assert pages >= 4 and pages * page >= 64
+
+
+@pytest.mark.parametrize(
+    "cold,cupti_version,accepted",
+    [
+        (True, None, False),
+        (True, "12.9", False),
+        (True, "13.0", True),
+        (False, None, True),
+    ],
+)
+def test_benchmark_cold_cache(monkeypatch, cold, cupti_version, accepted):
+    from benchmarks.experimental import bench_shared_paged_decode as bench
+
+    # Stop at input allocation, so this check never needs CUDA or CUPTI.
+    class InputsRequested(Exception):
+        pass
+
+    def stop(args):
+        raise InputsRequested
+
+    cupti = SimpleNamespace(cupti=object()) if cupti_version else None
+    monkeypatch.setitem(sys.modules, "cupti", cupti)
+    monkeypatch.setattr(bench, "_inputs", stop)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: cupti_version)
+    args = SimpleNamespace(cold=cold, seed=42)
+    if accepted:
+        with pytest.raises(InputsRequested):
+            bench.benchmark(args)
+    else:
+        with pytest.raises(RuntimeError, match="--cold requires"):
+            bench.benchmark(args)
 
 
 def test_explicit_api():

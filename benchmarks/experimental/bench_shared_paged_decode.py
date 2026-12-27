@@ -24,6 +24,7 @@ import argparse
 import json
 import statistics
 from collections import Counter
+from importlib import metadata
 
 import torch
 
@@ -262,8 +263,25 @@ def _stage_lower_bound(table, page_size, height):
     return best[-1]
 
 
+def _require_cold_cache_timer():
+    # The CUDA graph fallback rotates input tensors. These callbacks close
+    # over their inputs, so the fallback has no buffers to rotate.
+    message = "--cold requires cupti-python >= 13 to flush L2 between measurements"
+    try:
+        from cupti import cupti  # noqa: F401
+
+        installed = metadata.version("cupti-python")
+        major = int(installed.split(".", 1)[0])
+    except Exception as exc:
+        raise RuntimeError(message) from exc
+    if major < 13:
+        raise RuntimeError(f"{message} (found {installed})")
+
+
 @torch.inference_mode()
 def benchmark(args):
+    if args.cold:
+        _require_cold_cache_timer()
     torch.manual_seed(args.seed)
     q, kv, table, lens, levels = _inputs(args)
     funcs = _native(args, q, kv, table, levels)
@@ -378,7 +396,9 @@ def main():
         help="Use this much external scratch. Zero selects the internal buffer.",
     )
     p.add_argument(
-        "--cold", action="store_true", help="Flush L2 before each measurement."
+        "--cold",
+        action="store_true",
+        help="Flush L2 before each measurement (requires cupti-python >= 13).",
     )
     args = p.parse_args()
     if min(args.batch_size, args.kv_heads, args.iters) <= 0 or args.workspace_mib < 0:

@@ -171,6 +171,9 @@ python benchmarks/experimental/bench_shared_paged_decode.py --workload skewed --
 python benchmarks/experimental/bench_shared_paged_decode.py --workload private
 ```
 
+`--cold` requires `cupti-python >= 13` to flush L2 before each measurement.
+Without it, omit `--cold` to use the default warm-cache benchmark.
+
 The benchmark checks outputs, then reports GPU time for prepared attention,
 planning alone and an update followed by one layer. The manual cascade
 receives exact contiguous groups for free on the tree workloads. The
