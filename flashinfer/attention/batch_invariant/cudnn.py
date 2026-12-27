@@ -84,15 +84,17 @@ _GRAPHS_KEPT = 64
 
 def _read_back(*xs):
     """Flat host int64 copies of the tensors (None stays None); the CUDA ones cross in one transfer."""
-    out = [None if x is None else x.reshape(-1) for x in xs]
-    cuda = [i for i, x in enumerate(out) if x is not None and x.is_cuda]
-    if cuda:
-        flat = torch.cat([out[i].to(torch.int64) for i in cuda]).cpu()
+    flat = [None if x is None else x.reshape(-1) for x in xs]
+    cuda = [i for i, x in enumerate(flat) if x is not None and x.is_cuda]
+    if len(cuda) == 1:
+        flat[cuda[0]] = flat[cuda[0]].cpu()
+    elif cuda:
+        both = torch.cat([flat[i] for i in cuda]).cpu()
         for i, part in zip(
-            cuda, flat.split([out[i].numel() for i in cuda]), strict=True
+            cuda, both.split([flat[i].numel() for i in cuda]), strict=True
         ):
-            out[i] = part
-    return [None if x is None else x.to(torch.int64) for x in out]
+            flat[i] = part
+    return [None if x is None else x.to(torch.int64) for x in flat]
 
 
 _DTYPES = (torch.float16, torch.bfloat16)
@@ -1179,24 +1181,21 @@ class CudnnBatchInvariantAttention:
         else:
             Pmax = _pow2(max(int(spans.max()) if B else 1, 1))
             Skv = Pmax * page
-            # table[i, j] = kv_indices[kv_indptr[i] + j] for the request's pages, page 0 elsewhere (never read); built on
-            # the device from each request's first page and page count, which cross with the other metadata
-            meta["start"], meta["span"] = kv_host[:-1].clone(), spans.clone()
-            table = (Bc, Pmax)
+            # table[i, j] = kv_indices[kv_indptr[i] + j] for the request's pages; past a request's pages the entry is a
+            # neighbouring page id, never read (seq_kv bounds the keys). One gather from the device's kv_indices.
+            j = torch.arange(Pmax, dtype=torch.int64)
+            src = (kv_host[:-1, None] + j[None, :]).clamp_(
+                max=max(int(kv_host[-1]) - 1, 0)
+            )
+            table = (src, Bc, Pmax)
         on_dev = {k: v.to(dev, non_blocking=True) for k, v in meta.items()}
         if table is not None:
-            Bc_, Pmax = table
-            start, span = on_dev.pop("start"), on_dev.pop("span")
+            src, Bc_, Pmax = table
             t = torch.zeros(Bc_, Pmax, dtype=torch.int32, device=dev)
             if (
                 B and int(kv_host[-1]) > 0
             ):  # an all-empty batch references no page: the table stays zero
-                j = torch.arange(Pmax, dtype=torch.int64, device=dev)
-                src = (start[:, None] + j[None, :]).clamp(max=int(kv_host[-1]) - 1)
-                valid = j[None, :] < span[:, None]
-                t[:B] = torch.where(
-                    valid, kv_indices.to(dev, torch.int64, non_blocking=True)[src], 0
-                ).to(torch.int32)
+                t[:B] = kv_indices[src.to(kv_indices.device, non_blocking=True)]
             on_dev["table"] = t.view(Bc_, 1, Pmax, 1)
         if masked:
             on_dev["key_mask"] = _key_mask_words(
