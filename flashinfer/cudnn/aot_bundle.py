@@ -64,15 +64,22 @@ def build_cudnn_frontend_bundle(
     its in-process caches and compile nothing. Returns the number of entries written.
     """
     code = (
-        "import json, sys, torch\n"
+        "import contextlib, json, sys, torch\n"
         "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
+        "try:\n"
+        "    from cudnn.frost.compiled_cache import record_entries\n"
+        "except ImportError:\n"
+        "    record_entries = lambda: contextlib.nullcontext([])\n"
         "paged, ragged, dtypes = json.loads(sys.argv[1])\n"
-        "for backend in ('auto', 'cudnn'):\n"
-        "    for name in dtypes:\n"
-        "        for config in paged:\n"
-        "            precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
-        "        for config in ragged:\n"
-        "            precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "with record_entries() as used:\n"
+        "    for backend in ('auto', 'cudnn'):\n"
+        "        for name in dtypes:\n"
+        "            for config in paged:\n"
+        "                precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "            for config in ragged:\n"
+        "                precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "with open(sys.argv[2], 'w') as f:\n"
+        "    json.dump([str(p) for p in used], f)\n"
     )
     plan = [
         [list(c) for c in configs],
@@ -81,19 +88,31 @@ def build_cudnn_frontend_bundle(
     ]
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, CUDNN_FRONTEND_COMPILED_CACHE=scratch)
+        used = Path(scratch) / "used.json"
         subprocess.run(
-            [sys.executable, "-c", code, json.dumps(plan)],
+            [sys.executable, "-c", code, json.dumps(plan), str(used)],
             env=env,
             check=True,
         )
+        # Kernels compiled here, plus those served from a bundle already installed
+        # (a lookup root, which this process's cache never copies).
+        entries = {m.parent for m in Path(scratch).rglob("entry.json")}
+        if used.is_file():
+            entries.update(Path(p) for p in json.loads(used.read_text()))
         written = 0
-        for manifest in Path(scratch).rglob("manifest.json"):
+        for entry in sorted(entries):
+            manifest = entry.parent / "manifest.json"
+            if not manifest.is_file():
+                continue
             if json.loads(manifest.read_text()).get("tier") != "portable":
                 continue
-            environment = manifest.parent
-            target = Path(out_dir) / BUNDLE_DIR_NAME / environment.relative_to(scratch)
-            shutil.copytree(environment, target, dirs_exist_ok=True)
-            written += sum(1 for _ in target.rglob("entry.json"))
+            # <root>/<schema>/<environment>/<entry>
+            target = (
+                Path(out_dir) / BUNDLE_DIR_NAME / entry.relative_to(entry.parents[2])
+            )
+            shutil.copytree(entry, target, dirs_exist_ok=True)
+            shutil.copy2(manifest, target.parent / "manifest.json")
+            written += 1
     return written
 
 

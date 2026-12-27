@@ -1047,3 +1047,39 @@ def test_prefill_capacity_is_a_plan_descriptor(monkeypatch, supported, shape_ove
         assert larger.metadata.max_total_num_rows >= 384
     else:
         assert first.max_total_num_rows is None
+
+
+@pytest.mark.cpu_only
+def test_bundle_builder_exports_kernels_served_from_an_installed_bundle(
+    monkeypatch, tmp_path
+):
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from flashinfer.cudnn import aot_bundle
+
+    def entry(root, environment, name):
+        path = Path(root) / "v2" / environment / name
+        path.mkdir(parents=True)
+        (path / "entry.json").write_text("{}")
+        (path / "kernel.o").write_bytes(b"o")
+        (path.parent / "manifest.json").write_text(json.dumps({"tier": "portable"}))
+        return path
+
+    installed = entry(tmp_path / "installed", "env", "served")
+
+    def child(argv, env, check):
+        compiled = entry(env["CUDNN_FRONTEND_COMPILED_CACHE"], "env", "compiled")
+        if len(argv) > 4:  # the builder asked for the entries its warmups used
+            Path(argv[4]).write_text(json.dumps([str(compiled), str(installed)]))
+
+    monkeypatch.setattr(subprocess, "run", child)
+    out = tmp_path / "out"
+    assert aot_bundle.build_cudnn_frontend_bundle(out, (), (), ()) == 2
+    bundle = out / aot_bundle.BUNDLE_DIR_NAME / "v2" / "env"
+    assert sorted(p.name for p in bundle.iterdir() if p.is_dir()) == [
+        "compiled",
+        "served",
+    ]
+    assert (bundle / "manifest.json").is_file()
