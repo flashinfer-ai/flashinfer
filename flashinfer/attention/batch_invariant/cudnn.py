@@ -31,6 +31,7 @@ captured into a CUDA graph once the same batch geometry has run eagerly (the fir
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 from collections import OrderedDict
@@ -78,7 +79,24 @@ def _f32(x: float) -> float:
     return float(torch.tensor(float(x), dtype=torch.float32))
 
 
-_GRAPHS_KEPT = 32
+_GRAPHS_KEPT = 64
+
+
+def _read_back(*xs):
+    """Flat host int64 copies of the tensors (None stays None); the CUDA ones cross in one transfer."""
+    flat = [None if x is None else x.reshape(-1) for x in xs]
+    cuda = [i for i, x in enumerate(flat) if x is not None and x.is_cuda]
+    if len(cuda) == 1:
+        flat[cuda[0]] = flat[cuda[0]].cpu()
+    elif cuda:
+        both = torch.cat([flat[i] for i in cuda]).cpu()
+        for i, part in zip(
+            cuda, both.split([flat[i].numel() for i in cuda]), strict=True
+        ):
+            flat[i] = part
+    return [None if x is None else x.to(torch.int64) for x in flat]
+
+
 _DTYPES = (torch.float16, torch.bfloat16)
 # low-bit KV caches: cuDNN's class widens the stored values exactly into its half KV ring
 _FP8_KV = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -1017,24 +1035,39 @@ class CudnnBatchInvariantAttention:
                     f"kv_indptr up to {int(kv_host[-1])} over {kv_indices.numel()} page indices",
                     "kv_indptr within kv_indices",
                 )
+            page = int(page_size)
+            # every device scalar the plan checks crosses in one readback
+            mismatches = lo_hi = None
             if (
                 block_tables is not None and not sizing
             ):  # serving engines restate the CSR triple; accepted when it agrees
                 neutral.check_block_table_shape(CLASS, block_tables, spans)
-                count = int(
+                mismatches = torch.as_tensor(
                     neutral.block_table_mismatches(
                         block_tables, kv_indices, kv_host, spans
                     )
-                )
-                if count:
-                    raise neutral.block_table_mismatch_error(CLASS, count)
-            page = int(page_size)
+                ).reshape(1)
             if fast and page == 1 and kv_last_page_len.device.type != "cpu":
                 # a fast replan reads nothing back from the device: with one-key pages a request's key count is its page
                 # count (as FlashInfer's class counts it); last-page lengths given on the host are read below
                 last = torch.ones(B, dtype=torch.int64)
             else:
-                last = kv_last_page_len.to("cpu").to(torch.int64)
+                last = kv_last_page_len
+            # a captured wrapper's later plans trust the page ids (prefill, and the fast decode replan); a full decode
+            # replan reads them back, since a replay reads them without a run() in between
+            if (
+                not sizing
+                and int(kv_host[-1])
+                and not (
+                    self.graph
+                    and self._fixed is not None
+                    and (keep_format or self.kind != "decode")
+                )
+            ):
+                lo_hi = torch.stack(torch.aminmax(kv_indices[: int(kv_host[-1])]))
+            mismatches, last, lo_hi = _read_back(mismatches, last, lo_hi)
+            if mismatches is not None and int(mismatches[0]):
+                raise neutral.block_table_mismatch_error(CLASS, int(mismatches[0]))
             if last.numel() != B or bool(((last < 0) | (last > page)).any()):
                 raise unsupported(
                     CLASS,
@@ -1042,21 +1075,14 @@ class CudnnBatchInvariantAttention:
                     "one last-page length per request",
                 )
             kv_lens = torch.where(spans > 0, (spans - 1) * page + last, 0)
-            # a captured wrapper's later plans trust the page ids (prefill, and the fast decode replan); a full decode
-            # replan reads them back, since a replay reads them without a run() in between
-            if not sizing and not (
-                self.graph
-                and self._fixed is not None
-                and (keep_format or self.kind != "decode")
-            ):
-                used = kv_indices[: int(kv_host[-1])].to("cpu", torch.int64)
-                if used.numel() and int(used.min()) < 0:
+            if lo_hi is not None:
+                if int(lo_hi[0]) < 0:
                     raise unsupported(
                         CLASS,
                         "a negative page index in kv_indices",
                         "page indices >= 0",
                     )
-                max_page = int(used.max()) if used.numel() else -1
+                max_page = int(lo_hi[1])
         null = (kv_lens == 0) & (q_lens > 0)
         if self.kind != "decode":
             if causal and bool((q_lens > kv_lens).any()):
@@ -1180,23 +1206,21 @@ class CudnnBatchInvariantAttention:
         else:
             Pmax = _pow2(max(int(spans.max()) if B else 1, 1))
             Skv = Pmax * page
-            # table[i, j] = kv_indices[kv_indptr[i] + j] for the request's pages, page 0 elsewhere (never read)
+            # table[i, j] = kv_indices[kv_indptr[i] + j] for the request's pages; past a request's pages the entry is a
+            # neighbouring page id, never read (seq_kv bounds the keys). One gather from the device's kv_indices.
             j = torch.arange(Pmax, dtype=torch.int64)
-            src = (kv_host[:-1, None] + j[None, :]).clamp(
+            src = (kv_host[:-1, None] + j[None, :]).clamp_(
                 max=max(int(kv_host[-1]) - 1, 0)
             )
-            valid = j[None, :] < spans[:, None]
-            table = (src.to(dev), valid.to(dev), Bc, Pmax)
+            table = (src, Bc, Pmax)
         on_dev = {k: v.to(dev, non_blocking=True) for k, v in meta.items()}
         if table is not None:
-            src, valid, Bc_, Pmax = table
+            src, Bc_, Pmax = table
             t = torch.zeros(Bc_, Pmax, dtype=torch.int32, device=dev)
             if (
                 B and int(kv_host[-1]) > 0
             ):  # an all-empty batch references no page: the table stays zero
-                t[:B] = torch.where(valid, kv_indices.to(dev, torch.int64)[src], 0).to(
-                    torch.int32
-                )
+                t[:B] = kv_indices[src.to(kv_indices.device, non_blocking=True)]
             on_dev["table"] = t.view(Bc_, 1, Pmax, 1)
         if masked:
             on_dev["key_mask"] = _key_mask_words(
@@ -1699,7 +1723,14 @@ class CudnnBatchInvariantAttention:
                 stats.mul_(_LOG2E)
             result = stats if lse_layout == "NH" else stats.t().contiguous()
         # the caller's out / lse may be inference tensors; under inference mode each write is legal on either side
-        with torch.inference_mode():
+        writes = (
+            mask is not None or rows is not None or (return_lse and lse is not None)
+        )
+        with (
+            torch.inference_mode()
+            if writes and not torch.is_inference_mode_enabled()
+            else contextlib.nullcontext()
+        ):
             if mask is not None:
                 # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
                 out3.masked_fill_(mask[:, None, None], 0)
@@ -1824,40 +1855,49 @@ class CudnnBatchInvariantAttention:
         kd, ks = self._kv_view(k, fp4=fmt == "nvfp4")
         vd, vs = self._kv_view(v, fp4=fmt == "nvfp4")
         sf_views = tuple(self._kv_view(x, unit=fmt == "th") for x in sf)
-        scale = p["scale"]
-        if not (
-            _f32(_f32(scale) * descales[0]) > 0
-            and math.isfinite(_f32(_f32(scale) * descales[0] * _LOG2E))
-        ):
-            raise unsupported(
-                CLASS,
-                f"sm_scale {p['scale']} with k_scale {descales[0]}",
-                "a positive finite sm_scale * k_scale in binary32",
+        if descales[0] != p.get("_descale_ok", 1.0):
+            # plan() checked sm_scale alone; a per-tensor k_scale folds into it
+            scale = p["scale"]
+            if not (
+                _f32(_f32(scale) * descales[0]) > 0
+                and math.isfinite(_f32(_f32(scale) * descales[0] * _LOG2E))
+            ):
+                raise unsupported(
+                    CLASS,
+                    f"sm_scale {p['scale']} with k_scale {descales[0]}",
+                    "a positive finite sm_scale * k_scale in binary32",
+                )
+            p["_descale_ok"] = descales[0]
+        prefix = p.get("_key_prefix")
+        if prefix is None:
+            prefix = p["_key_prefix"] = (
+                p["dt"],
+                p["kv_dt"],
+                fmt,
+                p["v_sf_swizzled"],
+                p["D"],
+                p["Hq"],
+                p["Hkv"],
+                p["page"],
+                p["causal"],
+                p["window"],
+                p["scale"],
+                p["dense"],
+                p.get("masked", False),
+                p["Bc"],
+                p["Sq"],
+                p["Skv"],
             )
+        if self.kind == "ragged":
+            # the graph declares ragged K / V (and their scales) by strides alone: the token count is not a graph input
+            kv_key: tuple = (ks, vs, tuple(st for _d, st in sf_views))
+        else:
+            kv_key = (kd, ks, vd, vs, sf_views)
         base = (
-            p["dt"],
-            p["kv_dt"],
-            fmt,
-            p["v_sf_swizzled"],
-            sf_views,
-            p["D"],
-            p["Hq"],
-            p["Hkv"],
-            p["page"],
-            p["causal"],
-            p["window"],
-            p["scale"],
-            p["dense"],
-            p.get("masked", False),
-            p["Bc"],
-            p["Sq"],
-            p["Skv"],
+            *prefix,
             q.stride(),
             out.stride(),
-            kd,
-            ks,
-            vd,
-            vs,
+            *kv_key,
             stats is not None,
             sinks is not None,
         )

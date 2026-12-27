@@ -24,7 +24,11 @@ from flashinfer.utils import ceil_div
 
 from ...common.tensors import cutlass_dtype, attention_dtype_key
 from ...common.attention_args import validate_mask, validate_positive_int
-from ..decode.kernel.device.constants import SOFTMAX_RESCALE_THRESHOLD_LOG2
+from ...common.tuning import (
+    AttentionTuning,
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    resolve_attention_tuning,
+)
 from ..sage.config import SageAttentionConfig, validate_sage_recipe
 from .common import (
     PREPARED_KV_ROUTE_SIZE,
@@ -99,7 +103,7 @@ class BlockSparseCompileKey:
     # A dense key ignores the routing fields above.
     use_block_sparse: bool = True
     sage: SageAttentionConfig | None = None
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
     scale_types: tuple[bool, bool] = (False, False)
     # Launch every kernel of the plan with programmatic dependent launch.
     enable_pdl: bool = False
@@ -148,7 +152,32 @@ class BlockSparseStaticProfile:
     share_pattern_across_kv_heads: bool = False
     sage: SageAttentionConfig | None = None
     use_block_sparse: bool = True
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+
+
+def resolve_block_sparse_softmax_rescale_threshold_log2(
+    *,
+    tuning: AttentionTuning | None,
+    softmax_rescale_threshold_log2: float | None,
+    p_dtype: object,
+    q_tile_size: int,
+) -> float:
+    """Validate and resolve block-sparse softmax rescale threshold.
+
+    Accepts either ``tuning=AttentionTuning(softmax_rescale_threshold_log2=...)``
+    or the legacy ``softmax_rescale_threshold_log2`` keyword argument (not both).
+    Validates against the effective P/PV dtype before normalizing SwapsMmaAb
+    profiles (``q_tile_size < 64``) to ``0.0`` so ineffective thresholds do not
+    fragment compile cache keys.
+    """
+    canonical = resolve_attention_tuning(
+        tuning,
+        p_dtype=p_dtype,
+        legacy_softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+    )
+    if q_tile_size < 64:
+        return DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+    return canonical
 
 
 def make_block_sparse_config(key: BlockSparseCompileKey) -> "FmhaDecodeConfig":
@@ -240,7 +269,7 @@ def plan_dtype_key(dtype: torch.dtype) -> str:
     return "int8" if dtype == torch.int8 else attention_dtype_key(dtype)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None, typed=True)
 def resolve_block_sparse_launch_spec(
     device_index: int,
     batch_size: int,
@@ -265,7 +294,7 @@ def resolve_block_sparse_launch_spec(
     out_dtype_key: str,
     v_dtype_key: str,
     sage: SageAttentionConfig | None = None,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
     scale_types: tuple[bool, bool] = (False, False),
     enable_pdl: bool = False,
 ) -> BlockSparseLaunchSpec:
@@ -277,7 +306,6 @@ def resolve_block_sparse_launch_spec(
     unsupported persistent profile falls back to its valid static
     counterpart.
     """
-
     q_tile_size, use_persistent_scheduler = select_block_sparse_scheduler(
         device_index=device_index,
         batch_size=batch_size,
@@ -292,6 +320,14 @@ def resolve_block_sparse_launch_spec(
         use_kv_valid_bits=use_kv_valid_bits,
         max_row_route_capacity=max_row_route_capacity,
         use_block_sparse=use_block_sparse,
+    )
+    softmax_rescale_threshold_log2 = (
+        resolve_block_sparse_softmax_rescale_threshold_log2(
+            tuning=None,
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            p_dtype=v_dtype_key,
+            q_tile_size=q_tile_size,
+        )
     )
     if not use_block_sparse:
         validate_dense_contiguous_kv_extent(
@@ -618,7 +654,8 @@ def validate_block_sparse_static_profile(
     share_pattern_across_kv_heads: bool = False,
     sage: SageAttentionConfig | None = None,
     use_block_sparse: bool = True,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float | None = None,
+    tuning: AttentionTuning | None = None,
 ) -> BlockSparseStaticProfile:
     """Validate static policy before any device work or BSR inspection."""
 
@@ -676,6 +713,12 @@ def validate_block_sparse_static_profile(
     kv_dtype, v_dtype, output_dtype, dtype_key = resolve_plan_dtypes(
         q_dtype, kv_dtype, v_dtype, output_dtype, sage
     )
+    resolved_threshold = resolve_block_sparse_softmax_rescale_threshold_log2(
+        tuning=tuning,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        p_dtype=v_dtype,
+        q_tile_size=q_tile_size,
+    )
     kv_route_size = select_block_sparse_kv_route_size(
         q_tile_size=q_tile_size,
         kv_block_size=kv_block_size,
@@ -716,7 +759,7 @@ def validate_block_sparse_static_profile(
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         sage=sage,
         use_block_sparse=use_block_sparse,
-        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        softmax_rescale_threshold_log2=resolved_threshold,
     )
 
 

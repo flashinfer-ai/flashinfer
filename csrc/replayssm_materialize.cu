@@ -209,7 +209,8 @@ __global__ void materialize_replay_kernel(MaterializeParams p) {
     float const a = a_ptr[head];
     // Scan dt then multiply by A, matching checkpointing_ssu's recurrence.
     if (warp == 2) {
-      load_old_dt_cumAdt(view, lane, src_slot, start, head, count, a, smem.old_dt, smem.old_cumAdt);
+      load_old_dt_cumAdt(view, lane, src_slot, start, head, count, count, a, smem.old_dt,
+                         smem.old_cumAdt);
     }
     __pipeline_commit();
     __pipeline_wait_prior(0);

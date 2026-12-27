@@ -26,6 +26,7 @@ from .kda_prefill import (
     _check_output_does_not_overlap_inputs,
     _get_stream_workspace,
     _storage_ranges_overlap,
+    _supports_cute_beta_layout,
     _supports_strided_qkv,
 )
 from .utils import get_compute_capability
@@ -111,9 +112,20 @@ def _run_persistent_kda(
         _validate_tensor(
             name, tensor, q.shape, torch.bfloat16, q.device, token_strided=name != "g"
         )
-    _validate_tensor(
-        "beta", beta, (B, T, H), torch.bfloat16, q.device, token_strided=False
-    )
+    if (
+        not isinstance(beta, torch.Tensor)
+        or tuple(beta.shape) != (B, T, H)
+        or beta.dtype != torch.bfloat16
+        or beta.device != q.device
+    ):
+        raise ValueError("beta must be a CUDA bfloat16 tensor of shape [B, T, H]")
+    if not _supports_cute_beta_layout(beta):
+        raise ValueError(
+            "beta must have non-overlapping token rows, unit head stride, "
+            "and a flattenable batch"
+        )
+    if beta.data_ptr() % 16 or (T > 1 and beta.stride(1) % 8):
+        raise ValueError("beta must have 16-byte-aligned base and token row pitch")
     _validate_tensor("A_log", A_log, (H,), torch.float32, q.device, token_strided=False)
     if dt_bias is None or dt_bias.shape not in ((H * D,), (H, D)):
         raise ValueError("dt_bias must have shape [H*128] or [H, 128]")

@@ -17,7 +17,6 @@ import copy
 import enum
 import math
 import operator
-from collections import OrderedDict
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -84,133 +83,17 @@ _OUT = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 _DTYPE_OF = {v: k for k, v in _OUT.items()}
 
 
-def interleave_fc1(w1: torch.Tensor) -> torch.Tensor:
-    """FlashInfer's canonical ``fc1 [E, 2I, H]`` (up rows first, then gate rows) -> the GEMM1 weight with gate and up
-    interleaved in groups of ``GROUP`` rows (``u_0..u_7, g_0..g_7, u_8..``), so the two accumulators of one SwiGLU term
-    sit in one thread's fragment. A row permutation: no arithmetic."""
-    from .blocks.epilogue import GROUP
-
-    E, N2, H = w1.shape
-    I = N2 // 2
-    if N2 % (2 * GROUP):
-        raise ValueError(f"intermediate size {I} must be a multiple of {GROUP}")
-    up, gate = w1[:, :I], w1[:, I:]
-    return (
-        torch.stack(
-            [
-                up.reshape(E, I // GROUP, GROUP, H),
-                gate.reshape(E, I // GROUP, GROUP, H),
-            ],
-            dim=2,
-        )
-        .reshape(E, N2, H)
-        .contiguous()
-    )
-
-
-#: bytes: the base alignment of a weight operand -- the TMA alignment the grouped GEMMs' bindings check (a smaller offset is
-#: refused at the first forward: ``Misaligned Tensor data``), and 32 for the e2m1 weight the SM100 / SM103 mixed class's
-#: TMA reads through its unpacking format (a ``16U4_ALIGN16B`` tensor map needs a 32-byte-aligned global address,
-#: ``cuTensorMapEncodeTiled``; 16-byte offsets pass the binding and fault on a B200: misaligned address)
-WEIGHT_BASE_ALIGN = 16
-UNPACKED_E2M1_BASE_ALIGN = 32
-
-
-def check_weight_base(
-    cls: str, name: str, w: torch.Tensor, align: int = WEIGHT_BASE_ALIGN
-) -> None:
-    """A CUDA weight the view keeps in the caller's storage starts at an ``align``-byte-aligned address: refused at
-    preparation, naming the tensor, instead of at the first forward. A fresh tensor of the caching allocator always is; a
-    view at an offset inside a larger buffer may not be. A host tensor is not checked: no TMA reads it, and its move to
-    the device is a fresh allocation."""
-    if w.device.type != "cuda":
-        return
-    off = w.data_ptr() % align
-    if off:
-        raise ValueError(
-            f"{cls}: {name} must start at a {align}-byte-aligned address (the kernels' TMA alignment), got "
-            f"data_ptr() % {align} == {off}; pass a copy ({name}.clone())"
-        )
-
-
-def _indexed_device(device) -> torch.device:
-    """``device`` with its index: ``"cuda"`` is the current CUDA device, so it compares equal to that device's ``"cuda:N"``
-    (a ``torch.device("cuda")`` does not)."""
-    d = torch.device(device)
-    if d.type == "cuda" and d.index is None:
-        d = torch.device("cuda", torch.cuda.current_device())
-    return d
-
-
-class _WeightView(dict):
-    """The weight view a :class:`flashinfer.fused_moe.MoEWeightPack` stores: a mapping that keeps the weights object a
-    runner built and checked from it (:func:`kept_weights` / :func:`keep_weights`), so a layer reads and checks a weight
-    pack once instead of at every call. Setting, deleting or updating an item retires what was kept, and it is handed out
-    only while every tensor of the view is in the state it was checked in (:func:`_tensor_state`,
-    :func:`_inference_tensor_state`). The kept object lives
-    in the view and dies with it: a runner holds nothing of a weight pack between calls. A copy (``dict(view)``,
-    ``copy``, pickle) is a builtin mapping of the items, read and checked at every call."""
-
-    __slots__ = ("_token", "_kept")
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._token: object = object()
-        self._kept: Optional[tuple] = None
-
-    def _retire(self) -> None:
-        # after the write: a reader that took the token before it keeps under a token that is no longer the view's
-        self._kept = None
-        self._token = object()
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        super().__setitem__(key, value)
-        self._retire()
-
-    def __delitem__(self, key: Any) -> None:
-        super().__delitem__(key)
-        self._retire()
-
-    def __ior__(self, other: Any) -> "_WeightView":  # type: ignore[misc]
-        try:
-            super().update(other)
-        finally:
-            self._retire()  # an update that raises part-way has already replaced items
-        return self
-
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        try:
-            super().update(*args, **kwargs)
-        finally:
-            self._retire()  # an update that raises part-way has already replaced items
-
-    def setdefault(self, key: Any, default: Any = None) -> Any:
-        value = super().setdefault(key, default)
-        self._retire()
-        return value
-
-    def pop(self, *args: Any) -> Any:
-        try:
-            return super().pop(*args)
-        finally:
-            self._retire()
-
-    def popitem(self) -> Tuple[Any, Any]:
-        try:
-            return super().popitem()
-        finally:
-            self._retire()
-
-    def clear(self) -> None:
-        super().clear()
-        self._retire()
-
-    def copy(self) -> Dict[Any, Any]:
-        return dict(self)
-
-    def __reduce__(self) -> tuple:
-        # copies and pickles carry the items alone, as a builtin mapping every loader accepts
-        return (OrderedDict, (), None, None, iter(self.items()))
+from .weight_layout import (
+    UNPACKED_E2M1_BASE_ALIGN as UNPACKED_E2M1_BASE_ALIGN,
+    WEIGHT_BASE_ALIGN as WEIGHT_BASE_ALIGN,
+    _WeightView as _WeightView,
+    _indexed_device as _indexed_device,
+    check_weight_base as check_weight_base,
+    interleave_fc1 as interleave_fc1,
+    interleave_fc1_ as interleave_fc1_,
+    uninterleave_fc1 as uninterleave_fc1,
+    uninterleave_fc1_ as uninterleave_fc1_,
+)
 
 
 _DATA_PTR = operator.methodcaller("data_ptr")
@@ -381,6 +264,7 @@ class MoEWeights:
         gated: bool = True,
         act: Optional[str] = None,
         params: Sequence[Optional[float]] = (),
+        gate_first: bool = False,
     ) -> "MoEWeights":
         """``act`` defaults to the class's default chain of the gating (``silu`` gated, ``relu2`` ungated)."""
         act = act if act is not None else ("silu" if gated else "relu2")
@@ -417,7 +301,9 @@ class MoEWeights:
         if not gated:
             return MoEWeights(fc1.contiguous(), fc2.contiguous(), False, act, key)
         return MoEWeights(
-            fc1.contiguous() if interleaved else interleave_fc1(fc1),
+            fc1.contiguous()
+            if interleaved
+            else interleave_fc1(fc1, gate_first=gate_first),
             fc2.contiguous(),
             True,
             act,

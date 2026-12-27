@@ -16,7 +16,6 @@ def _plan(
     geometry=(2, 128, 256),
     nonlinearity="relu2",
     w13_layout="w13",
-    w2_group=None,
 ):
     e, h, i = geometry
     return moe.plan_weights(
@@ -24,7 +23,6 @@ def _plan(
             format="prq2",
             prq2_group_size=group,
             w13_layout=w13_layout,
-            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode=mode,
@@ -50,21 +48,12 @@ def test_cutoff_selects_prq2_r128_on_the_a4_layout(cutoff):
     layout = hybrid.required_weight_layout("nvfp4")
     assert layout is PreparedWeightLayout.PRQ2_COMPACT
     assert hybrid.required_weight_layout("w4a16") is layout
-    # Plain W2A16 keeps its own paired G128 format.
-    assert _plan(0, mode="a16")._impl.w4a16_scale_format == "prq2_g128"
+    assert _plan(0, mode="a16")._impl.w4a16_scale_format == hybrid.w4a16_scale_format
 
 
-@pytest.mark.parametrize(
-    "cutoff,mode,group,match",
-    [
-        (1, "a4", 64, "G128"),
-        (0, "a4", 64, "G128"),
-        (1, "a16", 128, "A16 token cutoff"),
-    ],
-)
-def test_unsupported_cutoffs_are_rejected(cutoff, mode, group, match):
-    with pytest.raises(ValueError, match=match):
-        _plan(cutoff, mode=mode, group=group)
+def test_a16_rejects_token_cutoff():
+    with pytest.raises(ValueError, match="A16 token cutoff"):
+        _plan(1, mode="a16")
 
 
 def test_gated_silu_requires_up_first_rows_and_keeps_one_layout():
@@ -210,8 +199,6 @@ def test_hybrid_a16_meets_the_bf16_bound_and_prefill_matches_w2a4(cutoff, token_
         route_weights = route_weights.to(device)
         plan, actual = _run(hybrid, x, ids, route_weights)
         if tokens <= cutoff:
-            # The rows kernel may use another split-K grid than the paired one,
-            # so the A16 cells use the BF16 output bound, not bit equality.
             previous = torch.backends.cuda.matmul.fp32_precision
             torch.backends.cuda.matmul.fp32_precision = "ieee"
             try:
@@ -230,7 +217,7 @@ def test_hybrid_a16_meets_the_bf16_bound_and_prefill_matches_w2a4(cutoff, token_
             )
 
 
-def _random_prq2(e, n13, h, i, gen, device, w2_group=128):
+def _random_prq2(e, n13, h, i, gen, device, group=128):
     def seeds(*shape):
         return torch.randint(0, 65536, shape, generator=gen).to(torch.uint16).to(device)
 
@@ -243,9 +230,9 @@ def _random_prq2(e, n13, h, i, gen, device, w2_group=128):
 
     return moe.PRQ2Weights(
         w13_seeds=seeds(e, n13, h // 8).view(torch.uint8),
-        w13_scales=scales(e, n13, h // 128),
+        w13_scales=scales(e, n13, h // group),
         w2_seeds=seeds(e, h, i // 8).view(torch.uint8),
-        w2_scales=scales(e, h, i // w2_group),
+        w2_scales=scales(e, h, i // group),
     )
 
 
@@ -337,32 +324,6 @@ def test_gated_a16_on_the_a4_planes_meets_the_bf16_bound(activation):
             assert delta > 0.05, f"GELU-tanh output is close to SiLU: {delta.item()}"
 
 
-def test_fc2_g64_plans_admit_i_704_on_the_a4_planes_only():
-    geometry = (4, 2816, 704)
-    for cutoff in (0, 128):
-        plan = _plan(
-            cutoff, geometry=geometry, nonlinearity="gelu_tanh", w2_group=64
-        )._impl
-        assert plan.quant_modes == frozenset({"nvfp4", "w4a16"})
-        assert plan.w4a16_scale_format == "prq2_r128_w2g64"
-    # G128 FC2 at I % 128 == 64 (a partial last group, K-tail lane) is admitted on the
-    # A4 planes and runs in the fused W4A16 loop; G64 needs A4 planes and FC1 G128.
-    plan = _plan(0, geometry=geometry, nonlinearity="gelu_tanh")._impl
-    assert plan.w4a16_scale_format == "prq2_r128"
-    with pytest.raises(ValueError, match="H by 256"):
-        _plan(0, geometry=(4, 384, 704), nonlinearity="gelu_tanh", w2_group=64)
-    # The I % 128 == 64 tail runs for gated FC1 only: ReLU2 keeps I % 128.
-    with pytest.raises(ValueError, match="divisible by 128"):
-        _plan(0, geometry=(4, 256, 192), nonlinearity="relu2", w2_group=64)
-    with pytest.raises(ValueError, match="A4 mode"):
-        _plan(0, mode="a16", geometry=geometry, nonlinearity="gelu_tanh", w2_group=64)
-    # I = 64: one FC2 scale group, the same bytes as G128.
-    with pytest.raises(ValueError, match="I >= 128"):
-        _plan(0, geometry=(4, 256, 64), nonlinearity="gelu_tanh", w2_group=64)
-    with pytest.raises(ValueError, match="FC2 scale group"):
-        moe.PackedSource(format="prq2", prq2_group_size=64, prq2_w2_group_size=32)
-
-
 def _a4_reference(weights, x, ids, route_weights, i, activation):
     """FP32 reference of the A4 kernels (test_prq2_a4_fused oracle): NVFP4 input,
     BF16 activation rounding, NVFP4 requant of the activation, FC2."""
@@ -388,7 +349,7 @@ def _a4_reference(weights, x, ids, route_weights, i, activation):
 
 
 @pytest.mark.parametrize("activation", ["gelu_tanh", "silu"])
-def test_gemma4_fc2_g64_a16_and_a4_at_i_704(activation):
+def test_gemma4_g64_a16_and_a4_at_i_704(activation):
     """Gemma 4 routed shape at the true I 704 with FC2 G64: A16 on the A4 planes
     meets the BF16 bound; A4 (fused loop) meets the NVFP4-oracle bound."""
     from b12x.testing.reference.helpers import require_b12x
@@ -398,14 +359,14 @@ def test_gemma4_fc2_g64_a16_and_a4_at_i_704(activation):
         pytest.skip("The PRQ2 hybrid runs on SM12x")
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(704)
-    weights = _random_prq2(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_prq2(e, 2 * i, h, i, gen, device, group=64)
     geometry = (e, h, i)
     hybrid = moe.prepare_weights(
-        plan=_plan(128, geometry=geometry, nonlinearity=activation, w2_group=64),
+        plan=_plan(128, geometry=geometry, nonlinearity=activation, group=64),
         weights=weights,
     )
     a4 = moe.prepare_weights(
-        plan=_plan(0, geometry=geometry, nonlinearity=activation, w2_group=64),
+        plan=_plan(0, geometry=geometry, nonlinearity=activation, group=64),
         weights=weights,
     )
     assert hybrid._impl.w2_fp4.data_ptr() == weights.w2_seeds.data_ptr()
@@ -420,7 +381,6 @@ def test_gemma4_fc2_g64_a16_and_a4_at_i_704(activation):
         assert plan.query.quant_mode == "w4a16"
         plan4, actual4 = _run(a4, x, ids, route_weights)
         assert plan4.query.quant_mode == "nvfp4"
-        # FC2 G64 A4 runs only in the fused W4A16 loop (other A4 kernels reject it).
         previous = torch.backends.cuda.matmul.fp32_precision
         torch.backends.cuda.matmul.fp32_precision = "ieee"
         try:
@@ -442,9 +402,8 @@ def test_gemma4_fc2_g64_a16_and_a4_at_i_704(activation):
 
 @pytest.mark.parametrize("activation", ["gelu_tanh", "silu"])
 @pytest.mark.parametrize("tokens", [129, 512])
-def test_gemma4_fc2_g64_a4_prefill_at_i_704(activation, tokens):
-    """A4 above N 128 runs the monolithic dynamic kernel: separate up/gate row
-    views with a zero-filled I tail, and two G64 FC2 scales per K128 slice."""
+def test_gemma4_g64_a4_prefill_at_i_704(activation, tokens):
+    """Check G64 prefill at I = 704 against the A4 reference."""
     from b12x.testing.reference.helpers import require_b12x
 
     device = require_b12x()
@@ -452,9 +411,9 @@ def test_gemma4_fc2_g64_a4_prefill_at_i_704(activation, tokens):
         pytest.skip("The PRQ2 hybrid runs on SM12x")
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(705)
-    weights = _random_prq2(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_prq2(e, 2 * i, h, i, gen, device, group=64)
     a4 = moe.prepare_weights(
-        plan=_plan(0, geometry=(e, h, i), nonlinearity=activation, w2_group=64),
+        plan=_plan(0, geometry=(e, h, i), nonlinearity=activation, group=64),
         weights=weights,
     )
     x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)

@@ -81,7 +81,7 @@ from .launch import (
 from ...common.paged_kv import PagedKVCache
 from ...common.tensors import resolve_cuda_device, validate_runtime_device
 from ...common.attention_args import resolve_kv_dtypes
-from ..decode.kernel.device.constants import SOFTMAX_RESCALE_THRESHOLD_LOG2
+from ...common.tuning import AttentionTuning
 from ..sage.config import SageAttentionConfig, SageAttentionParams
 
 
@@ -159,11 +159,12 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
         q_data_type: torch.dtype = torch.float16,
         kv_data_type: torch.dtype | None = None,
         o_data_type: torch.dtype | None = None,
-        softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+        softmax_rescale_threshold_log2: float | None = None,
         sm_scale: GlobalScale | None = None,
         output_scale: GlobalScale = 1.0,
         enable_pdl: bool | None = None,
         workspace_buffer: torch.Tensor | None = None,
+        tuning: AttentionTuning | None = None,
     ) -> None:
         """Plan fixed-Q geometry and a maximum variable-K capacity.
 
@@ -190,9 +191,10 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
         ``kv_block_size`` remains restricted to 8, 16, 32, or a positive
         multiple of 64.
 
-        ``softmax_rescale_threshold_log2`` (0 to 8, default 8) is the number of
-        binades a row maximum may rise on the Q64/KV256 and Q128/KV128
-        profiles before the output is rescaled; see
+        ``tuning`` (an :class:`AttentionTuning`) or the legacy
+        ``softmax_rescale_threshold_log2`` keyword sets the number of binades a
+        row maximum may rise on the Q64/KV256 and Q128/KV128 profiles before the
+        output is rescaled (default ``0.0``); see
         :meth:`BlockSparseTSWrapper.plan`.
 
         ``enable_pdl`` launches the route prepare and attention with
@@ -221,6 +223,7 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
             output_dtype=o_data_type,
             max_blocks_per_row=max_blocks_per_row,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
         )
         assert static.page_size is not None
         device, device_index = resolve_cuda_device(device)
@@ -421,11 +424,12 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
         kv_data_type: torch.dtype | None = None,
         o_data_type: torch.dtype | None = None,
         sage_config: SageAttentionConfig | None = None,
-        softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+        softmax_rescale_threshold_log2: float | None = None,
         sm_scale: GlobalScale | None = None,
         output_scale: GlobalScale = 1.0,
         enable_pdl: bool | None = None,
         workspace_buffer: torch.Tensor | None = None,
+        tuning: AttentionTuning | None = None,
     ) -> None:
         """Choose a legal profile and allocate reusable routing capacity.
 
@@ -502,16 +506,19 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
         ``torch.float16``. Every :meth:`run` then supplies the scale tensors as
         :class:`SageAttentionParams`.
 
-        ``softmax_rescale_threshold_log2`` (0 to 8, default 8) applies to the
-        Q64/KV256 and Q128/KV128 profiles of dense and block-sparse plans: a
-        row keeps its softmax exponent anchor while a tile raises the row
-        maximum by at most this many binades, which skips the rescale of the
-        accumulated output. Probabilities then reach ``2**threshold``, so Sage
-        FP8 P is quantized at ``448 * 2**-threshold`` and probabilities far
-        below the anchor lose E4M3 precision; rows whose largest scores come
-        first, such as attention sinks in the first blocks, are the most
-        exposed. 0 rescales on every new row maximum and quantizes FP8 P at
-        448.
+        ``tuning`` (an :class:`AttentionTuning`) or the legacy
+        ``softmax_rescale_threshold_log2`` keyword (default ``0.0``; up to ``8.0``
+        for FP8/FP16 P and ``32.0`` for BF16 P) applies to the Q64/KV256 and
+        Q128/KV128 profiles of dense and block-sparse plans: a row keeps its
+        softmax exponent anchor while a tile raises the row maximum by at most
+        this many binades, which skips the rescale of the accumulated output.
+        Probabilities then reach ``2**threshold``, so Sage FP8 P is quantized at
+        ``448 * 2**-threshold`` and probabilities far below the anchor lose E4M3
+        precision; rows whose largest scores come first, such as attention sinks
+        in the first blocks, are the most exposed. ``0.0`` (default) rescales on
+        every new row maximum and quantizes FP8 P at 448. Pass at most one of
+        ``tuning.softmax_rescale_threshold_log2`` and
+        ``softmax_rescale_threshold_log2``.
 
         ``enable_pdl`` launches a Sage plan's scale prepare, a block-sparse
         plan's route prepare and attention with programmatic dependent launch
@@ -567,6 +574,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
             sage=sage_config,
             use_block_sparse=use_block_sparse,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
         )
         if use_proxy_routes and static.mask_type != "dense":
             raise ValueError("block-sparse proxy routes require mask_type='dense'")
@@ -757,8 +765,9 @@ def block_sparse_attention(
     out: torch.Tensor | None = None,
     sage: SageAttentionParams | None = None,
     sage_config: SageAttentionConfig | None = None,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float | None = None,
     enable_pdl: bool | None = None,
+    tuning: AttentionTuning | None = None,
 ) -> torch.Tensor:
     """Plan and run one compact-BSHD block-sparse or dense attention launch.
 
@@ -827,8 +836,13 @@ def block_sparse_attention(
         The Sage recipe to plan. Defaults to :class:`SageAttentionConfig` with
         ``v_mean`` set when ``sage.v_mean`` is present.
     softmax_rescale_threshold_log2 : float, optional
-        Binades a row maximum may rise before the output is rescaled, 0 to 8
-        (default 8); see :meth:`BlockSparseTSWrapper.plan`.
+        Legacy alias for ``tuning=AttentionTuning(softmax_rescale_threshold_log2=...)``.
+        Binades a row maximum may rise before the output is rescaled (default
+        ``0.0``); see :meth:`BlockSparseTSWrapper.plan`.
+    tuning : AttentionTuning, optional
+        Optional compile-time attention tuning. Defaults to exact softmax
+        rescaling (``0.0``). Cannot be combined with a non-None
+        ``softmax_rescale_threshold_log2``.
 
     share_pattern_across_kv_heads : bool
         False (default) uses one pattern per KV head. True requires a singleton
@@ -883,6 +897,8 @@ def block_sparse_attention(
         output_dtype=None if out is None else out.dtype,
         sage=sage_config,
         use_block_sparse=use_block_sparse,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        tuning=tuning,
     )
     if use_proxy_routes and static.mask_type != "dense":
         raise ValueError("block-sparse proxy routes require mask_type='dense'")
@@ -949,6 +965,7 @@ def block_sparse_attention(
         sm_scale=sm_scale,
         output_scale=output_scale,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,
@@ -985,8 +1002,9 @@ def block_sparse_attention_with_paged_kv_cache(
     sm_scale: GlobalScale | None = None,
     output_scale: GlobalScale = 1.0,
     out: torch.Tensor | None = None,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float | None = None,
     enable_pdl: bool | None = None,
+    tuning: AttentionTuning | None = None,
 ) -> torch.Tensor:
     """Plan and run one fixed-Q paged block-sparse attention launch.
 
@@ -1038,8 +1056,13 @@ def block_sparse_attention_with_paged_kv_cache(
         Caller-owned compact output buffer ``[B, Sq, Hq, D]``.
         Must not overlap any live input; storage overlap is not checked.
     softmax_rescale_threshold_log2 : float, optional
-        Binades a row maximum may rise before the output is rescaled, 0 to 8
-        (default 8); see :meth:`BlockSparseTSWrapper.plan`.
+        Legacy alias for ``tuning=AttentionTuning(softmax_rescale_threshold_log2=...)``.
+        Binades a row maximum may rise before the output is rescaled (default
+        ``0.0``); see :meth:`BlockSparseTSWrapper.plan`.
+    tuning : AttentionTuning, optional
+        Optional compile-time attention tuning. Defaults to exact softmax
+        rescaling (``0.0``). Cannot be combined with a non-None
+        ``softmax_rescale_threshold_log2``.
 
     share_pattern_across_kv_heads : bool
         False (default) uses one pattern per KV head. True requires a singleton
@@ -1099,6 +1122,8 @@ def block_sparse_attention_with_paged_kv_cache(
         q_dtype=q.dtype,
         kv_dtype=paged.k.dtype,
         output_dtype=q.dtype if out is None else out.dtype,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        tuning=tuning,
     )
     validate_block_sparse_metadata(
         sparse_format="bsr",
@@ -1151,6 +1176,7 @@ def block_sparse_attention_with_paged_kv_cache(
         sm_scale=sm_scale,
         output_scale=output_scale,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,
@@ -1192,7 +1218,8 @@ def get_prims_ts_block_sparse_workspace_size(
     kv_data_type: torch.dtype | None = None,
     o_data_type: torch.dtype | None = None,
     sage_config: SageAttentionConfig | None = None,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float | None = None,
+    tuning: AttentionTuning | None = None,
 ) -> int:
     """Return mutable caller-workspace bytes for a contiguous or paged block-sparse plan.
 
@@ -1237,6 +1264,7 @@ def get_prims_ts_block_sparse_workspace_size(
             output_dtype=o_data_type,
             max_blocks_per_row=max_blocks_per_row,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
         )
     else:
         if use_block_sparse:
@@ -1284,6 +1312,7 @@ def get_prims_ts_block_sparse_workspace_size(
             sage=sage_config,
             use_block_sparse=use_block_sparse,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
         )
         if use_proxy_routes and static.mask_type != "dense":
             raise ValueError("block-sparse proxy routes require mask_type='dense'")

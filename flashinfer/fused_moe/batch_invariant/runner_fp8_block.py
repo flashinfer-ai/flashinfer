@@ -22,7 +22,7 @@ from typing import Any, ClassVar, List, Optional, Tuple, Type
 
 import torch
 
-from ...batch_invariant.support import BatchInvariantUnsupportedError, unsupported
+from ...batch_invariant.support import BatchInvariantUnsupportedError
 from ..api import MoEActivationPack, MoEConfig, MoEWeightPack, QuantConfig, QuantFormat
 from .runner import BatchInvariantMoeRunnerBase
 
@@ -127,30 +127,8 @@ class BatchInvariantFp8BlockRunner(BatchInvariantMoeRunnerBase):
         return super().forward(inputs, tactic, do_preparation, **kwargs)
 
     # ---- the backend's rules ---------------------------------------------------------------------------------------
-    def _check_support(self) -> None:
-        self._check_experts()
-        super()._check_support()
-
-    def _check_experts(self) -> None:
-        experts, routing = self.config.experts, self.config.routing
-        if experts.local_expert_offset or (
-            experts.local_num_experts not in (None, 0, routing.num_experts)
-        ):
-            raise unsupported(
-                self.CLASS,
-                "expert-parallel shards (local_expert_offset / local_num_experts)",
-                "the full expert set (the classes' EP form is not part of this backend)",
-            )
-        # the shared range rule: local_num_experts=0 is neither a shard nor the full set, and _local_experts keeps the 0
-        super()._check_experts()
-
-    def _check_support_extra(self) -> None:
-        if not self.config.finalize.do_finalize:
-            raise unsupported(
-                self.CLASS,
-                "do_finalize=False",
-                "do_finalize=True (the slot-order combine is part of the class)",
-            )
+    # Static support checks (quant pairs, EP shards, swizzled_scale_factors, shapes, do_finalize)
+    # are delegated to ``check_static_support(self.backend_key, ...)`` in ``BatchInvariantMoeRunnerBase._check_support``.
 
 
 __all__ = [

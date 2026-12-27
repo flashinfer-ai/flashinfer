@@ -83,6 +83,7 @@ from .epilogue import (
     GroupedEpilogueBlock,
     MoeF32,
     fragment_offsets,
+    select_f32,
     sf_byte_offset,
 )
 from .epilogue_fp8bs import IN_FMT_BS
@@ -263,7 +264,7 @@ class SwappedGroupedGemm:
         self.operands = operands_for(
             self.in_fmt, chain=chain
         )  # the body reads the dense packing
-        assert is_swapped_record(knobs, self.in_fmt), (
+        assert self.takes_record(knobs), (
             "the swapped body takes the narrow swapped records of the format (128 or 64 weight rows x its narrow token "
             "tiles, 1-CTA)",
             knobs,
@@ -326,6 +327,10 @@ class SwappedGroupedGemm:
         self.mma_warp = len(self.epilogue_warps) + (1 if bs else 0)
         self.tma_warp = self.mma_warp + 1
         self.threads = 32 * (self.tma_warp + 1)
+
+    def takes_record(self, knobs: Knobs) -> bool:
+        """The records this body compiles: the format's swapped records (a subclass may take more)."""
+        return is_swapped_record(knobs, self.in_fmt)
 
     @cute.jit
     def __call__(
@@ -2018,10 +2023,12 @@ def swapped_epilogue_loop(
     subtile=None,
     mSrc: cute.Tensor = None,
     k_div: Int32 = None,
+    split_pairs: cutlass.Constexpr = False,
+    ilp: cutlass.Constexpr = 1,
 ):
-    """The transposed group-masked epilogue (``subtile``: this warpgroup's one token subtile of the tile when several
-    warpgroups split the tile's columns, the accumulator released once every warp has arrived; None: one warpgroup takes
-    every subtile): the accumulator tile is (weight rows, tokens); the 128-row TMEM layout gives
+    """The transposed group-masked epilogue (``subtile``: this warpgroup's token subtile -- or list of subtiles -- of the
+    tile when several warpgroups split the tile's columns, the accumulator released once every warp has arrived; None: one
+    warpgroup takes every subtile): the accumulator tile is (weight rows, tokens); the 128-row TMEM layout gives
     thread ``t`` weight row ``t`` of the tile and its token columns (the record's N tile). Gated chain: the gate accumulators
     come from lane ``+8`` (``shfl.sync.down``); the up lanes (row % 16 < 8) compute the chain and store output column
     ``(n // 16) * 8 + n % 8``; plain and ungated chains: every lane stores column ``n``. Token ``j`` of the tile is dense row
@@ -2036,10 +2043,18 @@ def swapped_epilogue_loop(
     the up lanes of one warp for the gated chain, 16 consecutive lanes for the ungated one): the block amax by a butterfly
     (exact in every association), the e4m3 scale and the encode scale on every lane, the codes paired into bytes by the even
     lanes (``mOut`` the packed-code buffer ``[rows, I/2]`` uint8, ``mOutSf`` the flat 128x4 scale bytes at the padded positions,
-    ``mAux[e] = gs2[e]``); its GEMM2 (``scale == "w4a4s"``): ``s = mul(alpha[e], mAux[e])`` once per tile."""
+    ``mAux[e] = gs2[e]``); its GEMM2 (``scale == "w4a4s"``): ``s = mul(alpha[e], mAux[e])`` once per tile.
+
+    ``split_pairs`` (a gated chain without scale operands on the 128-row layout): the (up, gate) lane pair ``r``, ``r + 8``
+    splits the subtile's token columns -- the up lane computes the first half, the gate lane the second, after one
+    ``shfl.bfly 8`` exchange per column pair -- so every lane computes chains (by default the gate lanes' chains are
+    discarded); ``ilp`` columns per lane go through one warp-uniform liveness branch (independent chains the scheduler can
+    interleave). Every output is still one thread's chain on the same two accumulators in the same fp32 sequence."""
     pair = chain.pair
     paired_cvt = chain.paired_cvt
     static_q = chain.static_quant
+    # the split-lane form is the plain gated chain's (one bf16 value per output, no scale operand)
+    assert not (split_pairs and (paired_cvt or static_q or bool(chain.operands))), chain
     per_row = chain.per_row_scale
     n_blocks = pcols = Int32(0)
     if cutlass.const_expr(static_q):
@@ -2124,11 +2139,13 @@ def swapped_epilogue_loop(
         acc_pipeline.consumer_wait(acc_state)
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
         subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
-        subtiles = (
-            [subtile]
-            if cutlass.const_expr(subtile is not None)
-            else list(range(subtile_cnt))
-        )
+        subtiles = list(range(subtile_cnt))
+        if cutlass.const_expr(isinstance(subtile, (list, tuple))):
+            subtiles = list(
+                subtile
+            )  # this warpgroup's several subtiles (a wide token tile)
+        elif cutlass.const_expr(subtile is not None):
+            subtiles = [subtile]
         for s in subtiles:
             cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, s)], tTR_rAcc)
             crd0 = tTR_cF[(None, None, None, s)][(0, 0, 0)]
@@ -2138,13 +2155,14 @@ def swapped_epilogue_loop(
             # the gate accumulators of the up rows: lane + 8 (rows 16q + 8 + r sit 8 lanes below rows 16q + r in the 128-row
             # layout), or the thread's own second row (the 64-row layout)
             gate = None
+            split = split_pairs and pair and not two_rows and not per_row
             if cutlass.const_expr(pair):
                 if cutlass.const_expr(two_rows):
                     gate = [
                         tTR_rAcc[partner[v]] if partner[v] is not None else tTR_rAcc[v]
                         for v in range(nv)
                     ]
-                else:
+                elif cutlass.const_expr(not split):
                     gate = [
                         cute.arch.shuffle_sync_down(tTR_rAcc[v], offset=8)
                         for v in range(nv)
@@ -2215,6 +2233,35 @@ def swapped_epilogue_loop(
                             mOutSf[sf_byte_offset(prow + shift, bcol, pcols)] = (
                                 sf_byte.to(Uint8)
                             )
+            elif cutlass.const_expr(split):
+                h = nv // 2
+                gsel = (wrow % Int32(2 * GROUP)) // Int32(GROUP)  # 1 on the gate lanes
+                # the pair's validity is the up row's (out_col is the pair's one output column)
+                ok_n = (n_glob - gsel * Int32(GROUP)) < N
+                for q0 in cutlass.range_constexpr(0, h, ilp):
+                    qs = list(range(q0, min(q0 + ilp, h)))
+                    first = min(min(cols[q], cols[q + h]) for q in qs)
+                    if (
+                        col0 + Int32(first) < rows_left
+                    ):  # warp-uniform: some column of the group is a live token
+                        vals = []
+                        for q in qs:
+                            lo, hi = tTR_rAcc[q], tTR_rAcc[q + h]
+                            # up lane: up = own column q, gate = the partner's column q; gate lane: up = the partner's
+                            # column q + h, gate = own column q + h
+                            r_lo = cute.arch.shuffle_sync_bfly(lo, offset=GROUP)
+                            r_hi = cute.arch.shuffle_sync_bfly(hi, offset=GROUP)
+                            up_v = select_f32(is_up, lo, r_hi)
+                            gt_v = select_f32(is_up, r_lo, hi)
+                            vals.append(chain.elem(MoeF32, up_v, gt_v, alpha_e, inv))
+                        for i, q in enumerate(qs):
+                            j = (
+                                col0
+                                + Int32(cols[q])
+                                + gsel * Int32(cols[q + h] - cols[q])
+                            )
+                            if ok_n & (j < rows_left):
+                                mOut[(row0 + j, out_col)] = vals[i]
             elif cutlass.const_expr(paired_cvt):
                 outs = ups if cutlass.const_expr(pair) else list(range(nv))
                 assert len(outs) % 2 == 0, offs

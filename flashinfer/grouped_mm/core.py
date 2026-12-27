@@ -154,7 +154,7 @@ def grouped_mm_bf16(
 # =========================================================================
 
 
-@supported_compute_capability([89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _check_grouped_mm_fp8(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -246,6 +246,8 @@ def grouped_mm_fp8(
         Output data type.  ``torch.bfloat16`` (default) or ``torch.float16``, ``torch.float32``.
     backend : str
         Backend selector.  Currently only ``"cudnn"`` is supported.
+        SM80 / SM86 / SM87 have no cuDNN FP8: they run the SM8x dense FP8 GEMM
+        (``K % 16 == 0``, no execution plans).
     tactic : int
         cuDNN execution plan index.  ``-1`` (default) uses the heuristic-best
         plan.  Non-negative values select a specific plan.
@@ -269,7 +271,9 @@ def grouped_mm_fp8(
         out_dtype = out.dtype
 
     if backend == "cudnn":
-        _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, "grouped_mm_fp8")
+        major, minor = get_compute_capability(a.device)
+        if major != 8 or minor == 9:  # SM80 / SM86 / SM87 run without cuDNN
+            _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, "grouped_mm_fp8")
         return _run_cudnn_moe_grouped_gemm(
             a,
             b,
@@ -288,7 +292,7 @@ def grouped_mm_fp8(
 # =========================================================================
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _check_grouped_mm_mxfp8(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -395,6 +399,8 @@ def grouped_mm_mxfp8(
         Output data type.  ``torch.bfloat16`` (default) or ``torch.float16``, ``torch.float32``.
     backend : str
         Backend selector.  Currently only ``"cudnn"`` is supported.
+        SM80 / SM86 / SM87 / SM89 have no cuDNN block-scaled grouped GEMM: they run
+        the SM8x dense MXFP8 GEMM (``K % 32 == 0``, no execution plans).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
         plan; non-negative values select a specific plan.
@@ -410,9 +416,11 @@ def grouped_mm_mxfp8(
 
     if backend == "cudnn":
         major, minor = get_compute_capability(a.device)
-        _check_cudnn_version(
-            _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_mxfp8"
-        )
+        if major != 8:  # SM8x runs without cuDNN
+            _check_cudnn_version(
+                _cudnn_moe_block_scale_min_version(major * 10 + minor),
+                "grouped_mm_mxfp8",
+            )
         return _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             a,
             b,
@@ -432,7 +440,7 @@ def grouped_mm_mxfp8(
 # =========================================================================
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _check_grouped_mm_fp4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -566,6 +574,8 @@ def grouped_mm_fp4(
         scales).  Defaults to ``16``.
     backend : str
         Backend selector.  Currently only ``"cudnn"`` is supported.
+        SM80 / SM86 / SM87 / SM89 have no cuDNN block-scaled grouped GEMM: they run
+        the SM8x dense FP4 GEMM (``K % 32 == 0``, no execution plans).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
         plan; non-negative values select a specific plan.
@@ -581,9 +591,10 @@ def grouped_mm_fp4(
 
     if backend == "cudnn":
         major, minor = get_compute_capability(a.device)
-        _check_cudnn_version(
-            _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_fp4"
-        )
+        if major != 8:  # SM8x runs without cuDNN
+            _check_cudnn_version(
+                _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_fp4"
+            )
         return _run_cudnn_moe_block_scale_grouped_gemm_fp4(
             a,
             b,

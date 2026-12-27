@@ -216,7 +216,8 @@ def should_use_cp_host(
     return num_parallel_work * threshold_den < num_sms * threshold_num
 
 
-#: SM80 auto-CP: exact longest sequence at least this, parallel work at most this.
+#: SM80 auto-CP: longest sequence (or its lower bound) at least this, parallel
+#: work at most this.
 CP_SM80_MIN_MAX_SEQ_LEN = 8192
 CP_SM80_MAX_PARALLEL_WORK = 16
 
@@ -225,9 +226,19 @@ def should_use_cp_sm80_host(
     max_seq_len: int | None,
     num_parallel_work: int,
     device_capability: tuple[int, int],
+    mean_seq_len_ceil: int | None = None,
 ) -> bool:
-    """Whether SM80 `use_cp="auto"` takes CP; an unknown longest sequence means no."""
+    """Whether SM80 `use_cp="auto"` takes CP.
+
+    `max_seq_len` is the exact longest sequence, known from `cu_seqlens_cpu`.
+    Without it `mean_seq_len_ceil` = ceil(total_seq_len / num_seqs) stands in:
+    exact for one sequence and a lower bound otherwise, so a batch whose longest
+    sequence is shorter never enters CP (a ragged batch can only miss it).
+    With neither, the answer is no.
+    """
     # Measured on compute capability 8.0 only.
+    if max_seq_len is None:
+        max_seq_len = mean_seq_len_ceil
     if device_capability != (8, 0) or max_seq_len is None:
         return False
     return (

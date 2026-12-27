@@ -101,7 +101,7 @@ def stage_mega_moe_inputs(
         )
 
     if fused_stage:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
             fused_quant_stage,
             note_staged_tokens,
         )

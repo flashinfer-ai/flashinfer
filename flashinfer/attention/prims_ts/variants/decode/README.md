@@ -9,7 +9,9 @@ APIs: both are front ends that prepare route metadata and then launch this
 decode kernel.
 
 Tile shapes, MMA orientation (Swaps or Keeps), split-KV fanout and launch mode
-are chosen internally; there is no tuning knob and no fallback backend.
+are chosen internally; there is no fallback backend. Optional numerical tuning
+is exposed through `tuning=AttentionTuning(softmax_rescale_threshold_log2=...)`
+(default `0.0`, exact rescaling).
 
 ## Example
 

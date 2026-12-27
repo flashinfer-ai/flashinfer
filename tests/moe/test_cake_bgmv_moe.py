@@ -15,18 +15,16 @@ limitations under the License.
 """
 
 import math
+import warnings
 
 import pytest
 import torch
-
-import warnings
 
 from flashinfer.fused_moe.bgmv_moe import (
     BGMVMoECakePlan,
     BGMVMoEPortablePlan,
     prepare_bgmv_moe,
 )
-
 
 _PERF_SHAPES = [
     (hidden_size, num_tokens, torch.bfloat16)
@@ -37,7 +35,6 @@ _FP16_SHAPES = [
     (3072, 8, torch.float16),
     (2688, 4, torch.float16),
 ]
-
 
 _SUPPORTED_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (10, 7))
 

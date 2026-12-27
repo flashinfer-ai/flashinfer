@@ -21,6 +21,7 @@
 #pragma GCC diagnostic ignored "-Wstrict-aliasing"
 #endif  // __GNUC__
 #include "cutlass/arch/arch.h"
+#include "cutlass/arch/grid_dependency_control.h"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
 #include "cutlass/epilogue/fusion/sm90_visitor_load_tma_warpspecialized.hpp"
@@ -63,6 +64,97 @@ struct SMTypeAdapter<_2SM> {
   static int const Scale = 2;
   using EpilogueSchedule = cutlass::epilogue::TmaWarpSpecialized2Sm;
   using MainloopSchedule = cutlass::gemm::KernelTmaWarpSpecialized2SmSm100;
+};
+
+// Scalar broadcast for the scale_a / scale_b epilogue inputs. CUTLASS's Sm90ScalarBroadcast reads
+// *scalar_ptr in its constructor, which runs at kernel entry before griddepcontrol.wait, so with
+// PDL it can read a scale before the previous kernel has written it. This node reads the scale in
+// the consumer-store callbacks, after waiting on the previous grid. Switch back to
+// Sm90ScalarBroadcast once the CUTLASS submodule includes NVIDIA/cutlass#3786.
+template <class Element>
+struct ScalarBroadcastAfterPdlWait {
+  struct SharedStorage {};
+
+  // Same fields as Sm90ScalarBroadcast<Element>::Arguments without the batch stride.
+  struct Arguments {
+    Element scalars[1] = {};
+    Element const* scalar_ptrs[1] = {};
+  };
+
+  using Params = Arguments;
+
+  template <class ProblemShape>
+  static constexpr Params to_underlying_arguments(ProblemShape const&, Arguments const& args,
+                                                  void*) {
+    return args;
+  }
+
+  template <class ProblemShape>
+  static bool can_implement(ProblemShape const&, Arguments const&) {
+    return true;
+  }
+
+  template <class ProblemShape>
+  static size_t get_workspace_size(ProblemShape const&, Arguments const&) {
+    return 0;
+  }
+
+  template <class ProblemShape>
+  static cutlass::Status initialize_workspace(ProblemShape const&, Arguments const&, void*,
+                                              cudaStream_t, cutlass::CudaHostAdapter* = nullptr) {
+    return cutlass::Status::kSuccess;
+  }
+
+  CUTLASS_HOST_DEVICE ScalarBroadcastAfterPdlWait() {}
+
+  // Does not read the scalar: the previous grid may still be writing it.
+  CUTLASS_HOST_DEVICE ScalarBroadcastAfterPdlWait(Params const& params, SharedStorage const&)
+      : params_ptr(&params) {}
+
+  Params const* params_ptr = nullptr;
+  Element scalar = Element(0);
+  bool valid_scalar = false;
+
+  CUTLASS_DEVICE bool is_producer_load_needed() const { return false; }
+
+  CUTLASS_DEVICE bool is_C_load_needed() const { return false; }
+
+  template <class... Args>
+  CUTLASS_DEVICE auto get_producer_load_callbacks(
+      cutlass::epilogue::fusion::detail::ProducerLoadArgs<Args...> const&) {
+    return cutlass::epilogue::fusion::EmptyProducerLoadCallbacks{};
+  }
+
+  struct ConsumerStoreCallbacks : cutlass::epilogue::fusion::EmptyConsumerStoreCallbacks {
+    CUTLASS_DEVICE ConsumerStoreCallbacks(Element scalar) : scalar(scalar) {}
+
+    Element scalar;
+
+    template <typename ElementAccumulator, int FragmentSize>
+    CUTLASS_DEVICE cutlass::Array<Element, FragmentSize> visit(
+        cutlass::Array<ElementAccumulator, FragmentSize> const&, int, int, int) {
+      cutlass::Array<Element, FragmentSize> frg_scalar;
+      frg_scalar.fill(scalar);
+      return frg_scalar;
+    }
+  };
+
+  template <bool ReferenceSrc, class... Args>
+  CUTLASS_DEVICE auto get_consumer_store_callbacks(
+      cutlass::epilogue::fusion::detail::ConsumerStoreArgs<Args...> const&) {
+    if (!valid_scalar) {
+      if (params_ptr->scalar_ptrs[0] != nullptr) {
+        // The epilogue warps build these callbacks before their first accumulator wait, with no
+        // ordering against the producer warp's wait, so they wait on the previous grid here.
+        cutlass::arch::wait_on_dependent_grids();
+        scalar = params_ptr->scalar_ptrs[0][0];
+      } else {
+        scalar = params_ptr->scalars[0];
+      }
+      valid_scalar = true;
+    }
+    return ConsumerStoreCallbacks(scalar);
+  }
 };
 
 // only support fp8 TN gemm
@@ -131,14 +223,14 @@ size_t genericFp8GemmKernelLauncherSm100(__nv_fp8_e4m3 const* A, __nv_fp8_e4m3 c
   using CustomEVT = cutlass::epilogue::fusion::Sm90EVT<
       cutlass::epilogue::fusion::Sm90Compute<
           cutlass::multiplies, ElementD, float,
-          cutlass::FloatRoundStyle::round_to_nearest>,        // scale_a * scale_b * acc
-      cutlass::epilogue::fusion::Sm90ScalarBroadcast<float>,  // scale_a
+          cutlass::FloatRoundStyle::round_to_nearest>,       // scale_a * scale_b * acc
+      flashinfer::gemm::ScalarBroadcastAfterPdlWait<float>,  // scale_a
       cutlass::epilogue::fusion::Sm90EVT<
           cutlass::epilogue::fusion::Sm90Compute<
               cutlass::multiplies, float, float,
-              cutlass::FloatRoundStyle::round_to_nearest>,        // scale_b * acc
-          cutlass::epilogue::fusion::Sm90ScalarBroadcast<float>,  // scale_b
-          cutlass::epilogue::fusion::Sm90AccFetch                 // acc
+              cutlass::FloatRoundStyle::round_to_nearest>,       // scale_b * acc
+          flashinfer::gemm::ScalarBroadcastAfterPdlWait<float>,  // scale_b
+          cutlass::epilogue::fusion::Sm90AccFetch                // acc
           >>;
 
   using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<

@@ -19,6 +19,7 @@ from flashinfer.moe_ep.core.runtime import (
     sm107_block_scaled_runtime_requirements,
 )
 from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as pkg
+from tests.moe_ep.sm107_test_utils import quantize
 
 pytestmark = [
     pytest.mark.arch_rubin,
@@ -72,6 +73,22 @@ def test_sparse_to_dense_graph_multirank(
     )
 
 
+@pytest.mark.parametrize(
+    "kind", ["mxfp8_e4m3", "mxfp4_mxfp8", "nvfp4", "mxfp4", "mxfp8_e5m2"]
+)
+def test_genphase_n64_decode_graph_multirank(ep_runtime, kind):
+    _check_sparse_to_dense_graph_multirank(
+        ep_runtime,
+        "genphase",
+        kind,
+        4,
+        1024,
+        False,
+        caller_output=True,
+        schedule_policy=("decode", None),
+    )
+
+
 def _check_sparse_to_dense_graph_multirank(
     ep_runtime,
     family,
@@ -85,6 +102,7 @@ def _check_sparse_to_dense_graph_multirank(
     remote_experts_only=False,
     initial_epoch=None,
     graph_replays=65,
+    schedule_policy=None,
 ):
     """Check graph replay against the oracle after poisoning combine and output.
 
@@ -120,11 +138,13 @@ def _check_sparse_to_dense_graph_multirank(
     )
     if family == "genphase":
         knobs.update(
-            mma_tiler_mnk=(256, 64, 128),
+            mma_tiler_mnk=(256, 64, 256 if kind in ("nvfp4", "mxfp4") else 128),
             fc2_tma_stages=1,
             epi_flag_batches=(1, 4),
             work_id_mode="atomic_counter",
         )
+        if schedule_policy is not None:
+            knobs["schedule_policy"] = schedule_policy
     ws = pkg.get_symm_buffer_for_sm107_block_scaled_mega_moe(
         experts,
         capacity,
@@ -167,10 +187,10 @@ def _check_sparse_to_dense_graph_multirank(
             assert ws.kernel.tail.world_size == world
         torch.manual_seed(17000 + rank)
         x = torch.randn(capacity, hidden, device="cuda").bfloat16()
-        qx, sx = pkg.quantize_mxfp8_block32(x, torch.float8_e4m3fn)
+        qx, sx = quantize(x, kind)
         ws.x.copy_(qx)
         ws.x_sf.zero_()
-        ws.x_sf[:, : hidden // 32].copy_(sx)
+        ws.x_sf[:, : sx.shape[1]].copy_(sx)
         ws.topk_weights.fill_(1 / topk)
         ws.note_staged_tokens(capacity)
         base_ids = (
@@ -213,7 +233,10 @@ def _check_sparse_to_dense_graph_multirank(
             signals[1] = world if phase in (2, 3) else 0
             _barrier()
 
-        states = ("dense129", "empty", "tail", "holes", "asymmetric", "restore")
+        states = ["dense129", "empty", "tail", "holes", "asymmetric"]
+        if family == "inference" and ws.kernel.token_comm.ll_route_exchange:
+            states.append("one_receiver")
+        states.append("restore")
         for step, state in enumerate(states):
             ids = (base_ids + 5 * step) % experts
             if state == "dense129":
@@ -233,11 +256,15 @@ def _check_sparse_to_dense_graph_multirank(
                 valid_counts = (0, capacity) if world == 2 else (0, 1, 129, capacity)
                 ids[valid_counts[rank % len(valid_counts)] :] = -1
                 ids[::3, 0] = -1
+            elif state == "one_receiver":
+                # Most ranks publish routes but have no incoming records to wait for.
+                ids.fill_(-1)
+                ids[:129, 0] = (world - 1) * (experts // world)
             # Keep pointers, descriptors and graph fixed; change their contents.
             ws.topk_idx.copy_(ids)
-            qx, sx = pkg.quantize_mxfp8_block32(x * (1 + step / 8), torch.float8_e4m3fn)
+            qx, sx = quantize(x * (1 + step / 8), kind)
             ws.x.copy_(qx)
-            ws.x_sf[:, : hidden // 32].copy_(sx)
+            ws.x_sf[:, : sx.shape[1]].copy_(sx)
             ws.topk_weights.fill_((1 + step / 16) / topk)
             _barrier()
             rows, expected = pkg.sampled_reference(

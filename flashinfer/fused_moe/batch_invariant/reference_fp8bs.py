@@ -5,8 +5,8 @@
 :class:`.reference.ExactF32` for one block; the gate / up interleave's column map (an interleaved weight column reads its
 original row's 128x128 scale block); the MoE class's GEMM1 chains on promoted accumulators (the bf16 classes' references).
 The block amax is torch's ``amax`` (exact: the max of non-negative values has no rounding, so every order gives the tree's
-bits). The promoted fold itself is the dense block-scale class's exact model (the device block partials promoted in exact
-fp32 arithmetic: ``tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py``).
+bits). The promoted fold itself is the dense block-scale class's exact model (the block partials promoted in exact fp32
+arithmetic: ``tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py``).
 """
 
 from __future__ import annotations

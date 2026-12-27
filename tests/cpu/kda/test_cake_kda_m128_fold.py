@@ -14,12 +14,12 @@
 
 """CPU checks of the shared fused-M128 kernel bodies of the KDA prefill modules."""
 
-import pytest
-
 import hashlib
 import json
 import re
 from pathlib import Path
+
+import pytest
 
 from flashinfer.jit import cake_kda_tf32
 

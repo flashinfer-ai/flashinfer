@@ -808,6 +808,7 @@ _STANDARD_OUTPUTS = {
     "output": Tensor(
         ["seq_len", "hidden_size"],
         dtype="bfloat16",
+        dtype_from="output",
         description="Final MoE output tensor.",
     ),
 }
@@ -1258,6 +1259,7 @@ def _make_fp8_block_ds_trace(*, shared_experts: bool) -> TraceTemplate:
             "output": Tensor(
                 ["seq_len", "hidden_size"],
                 dtype="bfloat16",
+                dtype_from="output",
                 description="Final MoE output tensor.",
             ),
         },
@@ -3293,7 +3295,12 @@ cutlass_fused_moe_trace = TraceTemplate(
         ),
     },
     outputs={
-        "output": Tensor(["seq_len", "hidden_size"], dtype="bfloat16"),
+        "output": Tensor(
+            ["seq_len", "hidden_size"],
+            dtype="bfloat16",
+            dtype_from="output",
+            dtype_from_scalar="output_dtype",
+        ),
     },
     tags=["status:verified", "backend:cutlass"],
     reference=_cutlass_fused_moe_reference,
@@ -3565,7 +3572,10 @@ _TRTLLM_MOE_COMMON_AXES: dict[str, Var | Const] = {
 
 _TRTLLM_MOE_COMMON_OUTPUTS: dict[str, Tensor | Scalar] = {
     "output": Tensor(
-        ["seq_len", "hidden_size"], dtype="bfloat16", description="MoE output."
+        ["seq_len", "hidden_size"],
+        dtype="bfloat16",
+        dtype_from="output",
+        description="MoE output.",
     ),
 }
 

@@ -69,6 +69,32 @@ def minimum_phase_interleave_hint(
     return max(1, ceil_div(required_fc1_claims, launch_cluster_cnt_merge_as_preferred))
 
 
+def minimum_phase_interleave_ring_token_blocks(
+    *, blocks_fc1: int, blocks_fc2: int, launch_cluster_cnt_merge_as_preferred: int, hint: int
+) -> int:
+    """Return the smallest ring workspace, in token blocks, a kernel accepts for the phase-interleaved claim order.
+
+    With a ring workspace of R token blocks, block b takes over the slot of block b - R, so an FC1 tile of
+    block b cannot run before every FC2 tile of block b - R has: until then token_in does not write the tokens
+    of b (in the local kernel: their scale rows). A cluster runs its claims in order, so those FC2 tiles are
+    certain to run only if they were claimed before the FC1 tile, not behind it in some cluster's queue. Each
+    cluster claims ``hint`` FC1 tiles and then keeps the blocks_fc1 : blocks_fc2 cadence, in which the FC1 and
+    the FC2 count of a cluster each stay within one claim of their share. In token blocks the FC1 stream
+    therefore leads the FC2 stream by at most
+
+        clusters * hint / blocks_fc1 + clusters * (1 / blocks_fc1 + 1 / blocks_fc2)
+
+    and the bound is that many blocks, rounded up, plus two (the block an id falls into, and one block of
+    margin). This conservative bound has been checked against sampled cluster claim orders; it is not a proof.
+    """
+    if blocks_fc1 <= 0 or blocks_fc2 <= 0 or launch_cluster_cnt_merge_as_preferred <= 0 or hint < 0:
+        raise ValueError("The ring bound needs positive block and cluster counts and a non-negative hint.")
+    clusters = launch_cluster_cnt_merge_as_preferred
+    # Integer ceiling of clusters * (hint + 1) / blocks_fc1 + clusters / blocks_fc2.
+    numerator = clusters * (hint + 1) * blocks_fc2 + clusters * blocks_fc1
+    return ceil_div(numerator, blocks_fc1 * blocks_fc2) + 2
+
+
 def _to_fc12_mapping_cta_coord(cta_coord_in_preferred_cluster: cute.Coord, is_swap_ab: bool) -> cute.Coord:
     if cutlass.const_expr(not is_swap_ab):
         return cta_coord_in_preferred_cluster
@@ -126,6 +152,8 @@ class SharedExpertStreamMixin:
         self._shared_next = None
         self._routed_done = None
         self.shared_fc2_position = None
+        self._shared_execution_rows = None
+        self._shared_execution_blocks = None
         self._shared_fc1_swizzle = 0
         if not (impl_desc.get("shared_expert_stream", False) and problem_desc.get("shared_expert", False)):
             return
@@ -202,6 +230,12 @@ class SharedExpertStreamMixin:
         return sizes_ready
 
     @cute.jit
+    def _execution_token_blocks(self) -> Int32:
+        if cutlass.const_expr(self._shared_execution_blocks is None):
+            return Int32(self.shared_token_blocks)
+        return self._shared_execution_blocks
+
+    @cute.jit
     def _decode_shared_tile(self, local_id: Int32, phase_offset: int, segment=None) -> SwapAbFc12WorkTileInfo:
         """Map a shared FC1 (``phase_offset`` 0) or FC2 (1) cluster work id to this CTA's tile, feature block fast.
 
@@ -215,7 +249,7 @@ class SharedExpertStreamMixin:
         if cutlass.const_expr(phase_offset == 0 and self._shared_fc1_swizzle > 0):
             # L2 swizzle: every token block of one group of feature blocks before the next group.
             group_width = Int32(self._shared_fc1_swizzle)
-            group_tiles = group_width * Int32(self.shared_token_blocks)
+            group_tiles = group_width * self._execution_token_blocks()
             group = local_id // group_tiles
             in_group = local_id - group * group_tiles
             width = cutlass.min(group_width, feature_blocks - group * group_width)
@@ -227,9 +261,10 @@ class SharedExpertStreamMixin:
         if cutlass.const_expr(self.non_clc_mixed_cga_config.is_mixed):
             # A fallback cluster's CTAs take their place in the logical preferred cluster their group claims for.
             cta_m = Int32(self._work_id_worker.cta_coord_in_preferred_cluster[0]) % Int32(self._shared_cluster_m)
-        valid_tokens = cutlass.min(
-            Int32(self._shared_token_count) - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
-        )
+        token_count = Int32(self._shared_token_count)
+        if cutlass.const_expr(self._shared_execution_rows is not None):
+            token_count = self._shared_execution_rows
+        valid_tokens = cutlass.min(token_count - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n))
         return SwapAbFc12WorkTileInfo(
             expert_idx=Int32(0),
             tile_m_idx=feature_block * Int32(self._shared_cluster_m) + cta_m,
@@ -250,7 +285,7 @@ class SharedExpertStreamMixin:
         else:
             local_id = next_id
             next_id = next_id + Int32(self.compute_cluster_count)
-        phase_tiles = Int32(self._shared_phase_tiles[fc2])
+        phase_tiles = Int32(self._shared_feature_blocks[fc2]) * self._execution_token_blocks()
         work_tile = make_fc12_done_tile(True)
         if local_id < phase_tiles:
             work_tile = self._decode_shared_tile(local_id, fc2)
@@ -1517,4 +1552,5 @@ __all__ = [
     "BlackwellFusedExtFc12Scheduler",
     "PhaseInterleavedFc12Scheduler",
     "minimum_phase_interleave_hint",
+    "minimum_phase_interleave_ring_token_blocks",
 ]

@@ -175,10 +175,38 @@ _PRIMS_TS_LAZY_EXPORTS = frozenset(
 # ``name -> (module, attribute)``.  ``module`` is resolved relative to this
 # package when it starts with ``.``; an ``attribute`` of ``None`` binds the
 # module itself.  Packages whose backend sits under ``flashinfer.experimental``
-# add their top-level names here, so that importing ``flashinfer`` does not
-# import the experimental tree.
+# or optional/heavier subpackages (such as graduated PrimTS attention) add
+# their top-level names here so ``import flashinfer`` stays lightweight.
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     **{name: (".fused_moe", name) for name in sorted(_PRIMS_TS_LAZY_EXPORTS)},
+    "QTokenKvBlockSparsePagedTSWrapper": (
+        ".attention.prims_ts",
+        "QTokenKvBlockSparsePagedTSWrapper",
+    ),
+    "get_q_token_kv_block_sparse_max_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_max_workspace_size",
+    ),
+    "get_q_token_kv_block_sparse_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_workspace_size",
+    ),
+    "make_q_token_kv_block_sparse_qo_indptr": (
+        ".attention.prims_ts",
+        "make_q_token_kv_block_sparse_qo_indptr",
+    ),
+    "q_token_kv_block_sparse_attention_with_paged_kv_cache": (
+        ".attention.prims_ts",
+        "q_token_kv_block_sparse_attention_with_paged_kv_cache",
+    ),
+    "suggest_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "suggest_q_token_kv_block_sparse_group_size",
+    ),
+    "validate_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "validate_q_token_kv_block_sparse_group_size",
+    ),
 }
 
 
@@ -189,7 +217,8 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
     module = importlib.import_module(module_name, __name__)
     value = module if attribute is None else getattr(module, attribute)
-    globals()[name] = value
+    if not getattr(value, "_trace_apply", False):
+        globals()[name] = value
     return value
 
 
@@ -219,6 +248,14 @@ with contextlib.suppress(ImportError):
     )
 from .gdn2_prefill import chunk_gated_delta_rule2 as chunk_gated_delta_rule2
 from .gdp_prefill import chunk_gated_delta_product as chunk_gated_delta_product
+
+# GDP speculative-decode replay (CuTe DSL, sm_100a / sm_103a); absent without the CuTe DSL.
+with contextlib.suppress(ImportError):
+    from .gdp_conv_replay_decode import gdp_conv_replay as gdp_conv_replay
+    from .gdp_conv_replay_decode import (
+        gdp_conv_replay_materialize as gdp_conv_replay_materialize,
+    )
+    from .gdp_conv_replay_decode import gdp_gated_rmsnorm as gdp_gated_rmsnorm
 
 
 # The fused GDN decode step is surfaced here like the other GDN APIs; the
@@ -366,6 +403,7 @@ from .quantization import packbits as packbits
 from .quantization import segment_packbits as segment_packbits
 from .qsa import qsa_forward as qsa_forward
 from .qsa import qsa_indexed_forward as qsa_indexed_forward
+from .qsa import qsa_prefill_topk_indexer as qsa_prefill_topk_indexer
 from .qsa import qsa_topk_indexer as qsa_topk_indexer
 from .rope import apply_llama31_rope as apply_llama31_rope
 from .rope import apply_llama31_rope_inplace as apply_llama31_rope_inplace
@@ -425,6 +463,8 @@ from .trtllm_low_latency_gemm import (
     prepare_low_latency_gemm_weights as prepare_low_latency_gemm_weights,
 )
 from .utils import next_positive_power_of_2 as next_positive_power_of_2
+from .utils import set_sm_budget as set_sm_budget
+from .utils import sm_budget as sm_budget
 from .mla_kv_pack import concat_mla_kv_quant_fp8 as concat_mla_kv_quant_fp8
 from .xqa import xqa as xqa
 from .xqa import xqa_mla as xqa_mla

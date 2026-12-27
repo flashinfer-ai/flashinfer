@@ -9,6 +9,7 @@ import dataclasses
 import os
 import weakref
 from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Sequence
 
 import torch
@@ -292,74 +293,92 @@ class MoEEpAutoLayer(nn.Module):
                 if config.candidate is None
                 else [config.candidate]
             )
-            for index in indices:
-                candidate = config.candidates[index]
-                prototype, error, fatal = None, None, False
-                try:
-                    if isinstance(candidate, MegaConfig):
-                        backend = create_mega_kernel(candidate.megakernel)
-                        backend.bind_ep_bootstrap(bootstrap)
-                        backend.ep_tuning_contract(fleet_params)
-                        native_weights = backend.ep_weight_pack(weights)
-                        try:
-                            prototype = MoEEpMegaLayer(
-                                bootstrap, fleet_params, native_weights, candidate
-                            )
-                        finally:
-                            del native_weights
-                    else:
-                        from .. import have_nccl_ep, have_nixl_ep
 
-                        name = getattr(candidate.comm, "backend_name", candidate.comm)
-                        if isinstance(name, str):
-                            from ..backends.split.comm.nccl_ep._runtime import (
-                                ep_version,
-                            )
+            def prepare_candidate(candidate, state):
+                # The rank-local steps before the layer's construction.
+                if isinstance(candidate, MegaConfig):
+                    backend = create_mega_kernel(candidate.megakernel)
+                    backend.bind_ep_bootstrap(bootstrap)
+                    backend.ep_tuning_contract(fleet_params)
+                    state.weights = backend.ep_weight_pack(weights)
+                    return
+                from .. import have_nccl_ep, have_nixl_ep
 
-                            validate_ll_hidden_size(
-                                fleet_params,
-                                name,
-                                nccl_ep_version=ep_version()
-                                if name == "nccl_ep"
-                                else None,
-                            )
-                        available = {"nccl_ep": have_nccl_ep, "nixl_ep": have_nixl_ep}
-                        if (
-                            isinstance(name, str)
-                            and name in available
-                            and not available[name]()
-                        ):
-                            raise NotImplementedError(
-                                f"Split transport {name} is not available"
-                            )
-                        prototype = MoEEpSplitLayer(
-                            bootstrap,
-                            fleet_params,
-                            weights,
-                            fleet_knobs,
-                            backend=candidate,
+                name = getattr(candidate.comm, "backend_name", candidate.comm)
+                if isinstance(name, str):
+                    from ..backends.split.comm.nccl_ep._runtime import ep_version
+
+                    validate_ll_hidden_size(
+                        fleet_params,
+                        name,
+                        nccl_ep_version=ep_version() if name == "nccl_ep" else None,
+                    )
+                available = {"nccl_ep": have_nccl_ep, "nixl_ep": have_nixl_ep}
+                if (
+                    isinstance(name, str)
+                    and name in available
+                    and not available[name]()
+                ):
+                    raise NotImplementedError(
+                        f"Split transport {name} is not available"
+                    )
+
+            def construct_candidate(candidate, state):
+                if isinstance(candidate, MegaConfig):
+                    try:
+                        state.prototype = MoEEpMegaLayer(
+                            bootstrap, fleet_params, state.weights, candidate
                         )
-                    contract = numerical_contract(candidate, prototype, fleet_params)
-                    if isinstance(prototype, MoEEpSplitLayer):
-                        assert isinstance(prototype._kernel, FusedMoeSplitKernelBackend)
-                        prototype._kernel._ensure_compute(fleet_params)
+                    finally:
+                        state.weights = None
+                else:
+                    state.prototype = MoEEpSplitLayer(
+                        bootstrap, fleet_params, weights, fleet_knobs, backend=candidate
+                    )
+                state.contract = numerical_contract(
+                    candidate, state.prototype, fleet_params
+                )
+                if isinstance(state.prototype, MoEEpSplitLayer):
+                    assert isinstance(
+                        state.prototype._kernel, FusedMoeSplitKernelBackend
+                    )
+                    state.prototype._kernel._ensure_compute(fleet_params)
+
+            def agreed(step, candidate, state):
+                """Run ``step`` here and gather each rank's (error, fatal) for it."""
+                error, fatal = None, False
+                try:
+                    step(candidate, state)
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
                     fatal = not isinstance(
                         exc,
                         (ValueError, TypeError, NotImplementedError, NoEligibleBackend),
                     )
-                errors = c.gather((error, fatal))
+                return c.gather((error, fatal))
+
+            for index in indices:
+                candidate = config.candidates[index]
+                state = SimpleNamespace(weights=None, prototype=None, contract=None)
+                # The ranks agree on the rank-local steps (e.g. a Mega backend's
+                # weight conversion) before any of them constructs the layer: the
+                # constructor may take collective steps (a die-aware Mega layer's
+                # weight preparation, the runtime's first initialization), which
+                # a rank that failed before it would never join.
+                errors = agreed(prepare_candidate, candidate, state)
+                if not any(e[0] for e in errors):
+                    errors = agreed(construct_candidate, candidate, state)
+                state.weights = None
                 if any(e[0] for e in errors):
-                    if prototype is not None:
-                        prototype.destroy()
+                    if state.prototype is not None:
+                        state.prototype.destroy()
                     if any(e[1] for e in errors):
                         raise RuntimeError(f"EP candidate preparation failed: {errors}")
                     rejected[index] = [e[0] for e in errors]
                     continue
-                c.agree(contract, "candidate numerical contract")
-                contracts.append(contract)
-                self._prototypes[index] = prototype
+                c.agree(state.contract, "candidate numerical contract")
+                contracts.append(state.contract)
+                self._prototypes[index] = state.prototype
             if not contracts:
                 raise ValueError(f"No eligible EP candidate: {rejected}")
             if any(contract != contracts[0] for contract in contracts):

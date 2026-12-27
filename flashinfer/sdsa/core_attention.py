@@ -63,6 +63,9 @@ def core_attention_nvfp4(
     bmm1_scale: float,
     bmm2_scale: float = 1.0,
     out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+    lengths: Optional[torch.Tensor] = None,
+    shared_block_table: bool = False,
 ) -> torch.Tensor:
     r"""SDSA core attention over an NVFP4 KV cache, computed in FP8.
 
@@ -96,8 +99,8 @@ def core_attention_nvfp4(
     positions : torch.Tensor
         int32 ``[rows, top_k]``: each row's key positions within its request
         (0 is the request's first token), distinct, valid ones first, then -1.
-        Rows with no valid key (padding) are allowed; their output is
-        unspecified.
+        Rows with no valid key (padding) are allowed. Their output is
+        unspecified unless ``lse`` is given.
     block_table : torch.Tensor
         int32 ``[batch_size, max_pages]``: each request's pages.
     workspace_buffer : torch.Tensor
@@ -112,6 +115,27 @@ def core_attention_nvfp4(
         The output scale (the V global scale).
     out : Optional[torch.Tensor]
         BF16 ``[rows, num_heads, 256]``; allocated when ``None``.
+
+    lse : Optional[torch.Tensor]
+        float32 ``[rows, num_heads]``: when given, receives the base-2 log-sum-exp of each
+        row's scaled scores (``-inf`` for a row without keys, whose output is zero), as
+        decode context parallelism needs. On sm103 Cake's ``mtp0`` kernel (decode rows)
+        and ``prefill`` kernel (chunks) write it, and must get a contiguous float32 tensor
+        on the query's device; every other call runs on trtllm-gen, which writes it.
+    lengths : Optional[torch.Tensor]
+        int32 ``[rows]``, with ``lse``: each row's count of valid keys (the first entries
+        of ``positions``). On sm103, Cake's ``mtp0`` divides the valid keys
+        into splits of whole 128-key tiles and skips the remaining tiles.
+        Changing split boundaries can change both the FP8 rounding of
+        probabilities relative to each split's maximum and the BF16 rounding
+        of partial outputs. Other routes ignore ``lengths``.
+
+    shared_block_table : bool
+        With a one-row ``block_table``: every row is its own request and all rows
+        read pages through that one table (``positions`` are then positions in
+        the table's page space, e.g. pool slots with an identity table). Decode
+        kernel only (Cake ``mtp0`` on sm103, needs ``lse``); any other target or call
+        raises ``ValueError``.
 
     Returns
     -------
@@ -139,17 +163,58 @@ def core_attention_nvfp4(
     if rows == 0:
         return out
     target = _cake.target_of(query.device)
-    kernel = _cake.TRTLLM_GEN
-    # The cake kernels take 32 heads and Top-K 2048; other calls run on trtllm-gen.
-    if (
-        target is not None
-        and num_heads == _CAKE_HEADS
-        and positions.shape[1] == _CAKE_TOP_K
-    ):
-        batch = block_table.shape[0]
-        kernel = _cake.select_kernel(target, rows // batch, batch)
+    kernel = _route(
+        target,
+        num_heads,
+        positions.shape[1],
+        rows,
+        block_table.shape[0],
+        lse is not None,
+        shared_block_table,
+    )
     # The kernels' module is loaded (built on first use) only for a call routed to one.
+    if shared_block_table and (
+        block_table.shape[0] != 1 or lse is None or _cake.module(target) is None
+    ):
+        raise ValueError(
+            "shared_block_table needs a one-row block_table, lse, and the Cake mtp0 kernel (sm103, 32 heads, top_k 2048)"
+        )
+    if (
+        lse is not None
+        and kernel == _cake.PREFILL
+        and _cake.module(target) is not None
+        and _cake.run_prefill_lse(
+            target,
+            query,
+            kv_cache,
+            positions,
+            block_table,
+            workspace_buffer[ZEROED_WORKSPACE_BYTES:],
+            bmm1_scale,
+            bmm2_scale,
+            out,
+            lse,
+        )
+    ):
+        return out
+    if lse is not None and kernel == _cake.PREFILL:
+        kernel = _cake.TRTLLM_GEN  # block table wider than the prefill workspace
     if kernel != _cake.TRTLLM_GEN and _cake.module(target) is not None:
+        if lse is not None:
+            _cake.run_lse(
+                target,
+                query,
+                kv_cache,
+                positions,
+                block_table,
+                workspace_buffer[ZEROED_WORKSPACE_BYTES:],
+                bmm1_scale,
+                bmm2_scale,
+                out,
+                lse,
+                lengths,
+            )
+            return out
         _run_cake(
             target,
             kernel,
@@ -172,8 +237,37 @@ def core_attention_nvfp4(
         bmm1_scale,
         bmm2_scale,
         out,
+        lse,
     )
     return out
+
+
+def _route(
+    target: Optional[str],
+    num_heads: int,
+    top_k: int,
+    rows: int,
+    batch: int,
+    with_lse: bool,
+    shared_block_table: bool,
+) -> str:
+    """The kernel a call runs on. Raises for a ``shared_block_table`` call that is not the
+    sm103 Cake ``mtp0`` decode kernel (the one that reads the shared table)."""
+    kernel = _cake.TRTLLM_GEN
+    # The cake kernels take 32 heads and Top-K 2048; other calls run on trtllm-gen.
+    if target is not None and num_heads == _CAKE_HEADS and top_k == _CAKE_TOP_K:
+        if shared_block_table:
+            kernel = _cake.select_kernel(target, 1, rows)
+        else:
+            kernel = _cake.select_kernel(target, rows // batch, batch)
+    if shared_block_table and (target != "sm103" or kernel != _cake.MTP0):
+        raise ValueError(
+            "shared_block_table needs a one-row block_table, lse, and the Cake mtp0 kernel (sm103, 32 heads, top_k 2048)"
+        )
+    if with_lse and (target != "sm103" or kernel not in (_cake.MTP0, _cake.PREFILL)):
+        # only the sm103 mtp0 and prefill kernels write the LSE; trtllm-gen writes it elsewhere
+        kernel = _cake.TRTLLM_GEN
+    return kernel
 
 
 def _check(query, kv_cache, positions, block_table, workspace, out) -> tuple[int, int]:
@@ -420,7 +514,15 @@ def _largest_fitting(limit: int, fits) -> int:
 
 
 def _run_trtllm_gen(
-    query, kv_cache, positions, block_table, workspace, bmm1_scale, bmm2_scale, out
+    query,
+    kv_cache,
+    positions,
+    block_table,
+    workspace,
+    bmm1_scale,
+    bmm2_scale,
+    out,
+    lse=None,
 ):
     from ..decode import trtllm_batch_decode_with_kv_cache
     from ..utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
@@ -434,11 +536,14 @@ def _run_trtllm_gen(
     sms = _sm_count(query.device.index)
     counters = workspace[:_COUNTER_BYTES]
     bitmap = workspace[_COUNTER_BYTES:ZEROED_WORKSPACE_BYTES].view(torch.int32)
-    trtllm_workspace = workspace[
-        ZEROED_WORKSPACE_BYTES : ZEROED_WORKSPACE_BYTES + _TRTLLM_GEN_WORKSPACE_BYTES
-    ]
-    dynamic_start = ZEROED_WORKSPACE_BYTES + _TRTLLM_GEN_WORKSPACE_BYTES
-    dynamic_bytes = workspace.numel() - dynamic_start
+    available = workspace.numel() - ZEROED_WORKSPACE_BYTES
+
+    def trtllm_bytes(n: int) -> int:
+        # Sparse decode treats each row as a one-token request. With LSE the
+        # launcher takes 256 float2 slots per head and request plus a 1 MiB
+        # guard before it uses the remaining space for split-KV partials.
+        stats = 0 if lse is None else n * num_heads * 256 * 8 + (1 << 20)
+        return _TRTLLM_GEN_WORKSPACE_BYTES + stats
 
     def fits(groups: int, group_rows: int) -> bool:
         region = min(max_keys, group_rows * top_k)
@@ -447,7 +552,7 @@ def _run_trtllm_gen(
             groups * group_rows, num_heads, sms
         )
         return (
-            need <= dynamic_bytes
+            trtllm_bytes(groups * group_rows) + need <= available
             and bitmap_need <= _BITMAP_BYTES
             and counter_need <= _COUNTER_BYTES
             and groups * group_rows <= _TRTLLM_GEN_MAX_ROWS
@@ -467,6 +572,10 @@ def _run_trtllm_gen(
     per_request_groups = -(-per_request // group_rows)
     total_groups = batch * per_request_groups
     groups_per_launch = _largest_fitting(total_groups, lambda n: fits(n, group_rows))
+    dynamic_start = ZEROED_WORKSPACE_BYTES + trtllm_bytes(
+        groups_per_launch * group_rows
+    )
+    trtllm_workspace = workspace[ZEROED_WORKSPACE_BYTES:dynamic_start]
     # A dense group converts every key below its last selected one, which beats a
     # union when its rows select more keys in all than the request holds.
     key = (
@@ -529,6 +638,10 @@ def _run_trtllm_gen(
             group_dense=group_dense[g0 : g0 + groups],
         )
         fp8_keys, fp8_values = fp8.chunk(2, dim=-1)
+        if lse is not None:
+            # Decode can skip zero-length rows, leaving stale output and
+            # softmax stats. Their padded indices point at the zero K/V row.
+            counts.clamp_min_(1)
         # compact_nvfp4_kv_cache stores the values divided by 6; the BMM scales
         # take the 6 back.
         # trtllm-gen picks its kernels by the current device's architecture.
@@ -547,7 +660,17 @@ def _run_trtllm_gen(
                 uses_shared_paged_kv_idx=False,
                 multi_ctas_kv_counter_buffer=counters,
                 sparse_top_k=top_k,
+                **(
+                    {}
+                    if lse is None
+                    else dict(return_lse=True, lse=lse[first : first + n])
+                ),
             )
+
+    if lse is not None:
+        # The dummy key produces zero output but must have zero mass in a
+        # cross-rank merge. Valid positions always precede padding.
+        lse.masked_fill_(positions[:, :1] < 0, float("-inf"))
 
 
 def _launch_scratch_numel(groups: int, max_keys: int, fp8_rows: int) -> int:

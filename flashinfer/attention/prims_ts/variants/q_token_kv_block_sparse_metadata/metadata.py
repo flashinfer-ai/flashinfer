@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from ..block_sparse.common import num_sparse_pattern_heads
 from ...common.scales import GlobalScale, resolve_scale
+from ...common.tuning import AttentionTuning
 from .selection import (
     MAX_GROUP_SIZE,
     MAX_TILE_SIZE_Q,
@@ -148,6 +149,9 @@ class PlanConfig:
     sm_scale: GlobalScale
     v_scale: GlobalScale
     enable_pdl: bool
+    fp32_partial_o: bool = False
+    tuning: Optional[AttentionTuning] = None
+    softmax_rescale_threshold_log2: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -624,7 +628,7 @@ def build_plan_metadata(
     validate_wide_metadata_fits(
         group_size, max_seq_len_kv, sparse_block_size, block_indices.device.index
     )
-    metadata_module = get_metadata_module()
+    metadata_module = resolve_metadata_module_for_device(block_indices.device)
     if packed_query:
         metadata_module.run_packed(
             block_indices,
@@ -700,6 +704,23 @@ def get_metadata_module() -> Any:
     return gen_prims_ts_q_token_kv_block_sparse_metadata_module().build_and_load()
 
 
+def resolve_metadata_module_for_device(device: torch.device | int) -> Any:
+    """Return the concrete native metadata module for ``device``.
+
+    On homogeneous hosts ``get_metadata_module()`` already returns the native
+    TVM-FFI module directly. On mixed-GPU hosts where ``_HeterogeneousAOTModule``
+    is returned, resolving once at plan time binds the concrete ``PackedFunc``
+    with no per-launch Python dispatch and triggers any fallback before capture.
+    """
+
+    module = get_metadata_module()
+    resolver = getattr(module, "_resolve_for_current_device", None)
+    if resolver is None:
+        return module
+    with torch.cuda.device(device):
+        return resolver()
+
+
 def get_max_workspace_size(
     max_num_tokens: int,
     max_num_requests: int,
@@ -719,6 +740,7 @@ def get_max_workspace_size(
     max_num_routes: Optional[int] = None,
     packed_query: bool = True,
     split_kv: Optional[bool] = None,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> int:
@@ -826,12 +848,22 @@ def get_max_workspace_size(
                     max_smem = torch.cuda.get_device_properties(
                         device_index
                     ).shared_memory_per_block_optin
-                needed = wide_metadata_smem_bytes(
-                    group, max_seq_len_kv, sparse_block_size
-                )
+                with torch.cuda.device(device_index):
+                    needed = wide_metadata_smem_bytes(
+                        group, max_seq_len_kv, sparse_block_size
+                    )
                 if needed < 0 or needed > max_smem:
                     continue
             candidate_groups.append(group)
+
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and (
+        packed_query or candidate_groups != [1] or split_kv is False
+    ):
+        raise ValueError(
+            "partial_o_dtype=torch.float32 requires split enabled and fixed group_sizes=(1,)"
+        )
 
     split_route_limit = 0
     if True in split_modes:
@@ -891,6 +923,7 @@ def get_max_workspace_size(
                     packed_query=packed_query,
                     sparse_block_size=sparse_block_size,
                     split_kv=split_mode,
+                    fp32_partial_o=fp32_partial_o and split_mode,
                     share_pattern_across_kv_heads=share_pattern_across_kv_heads,
                     count_current_block_in_topk=count_current_block_in_topk,
                 ).total_bytes
@@ -988,6 +1021,7 @@ def get_workspace_layout(
     packed_query: bool = False,
     sparse_block_size: int = 4,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> WorkspaceLayout:
@@ -1011,6 +1045,10 @@ def get_workspace_layout(
         )
     if not isinstance(split_kv, bool):
         raise TypeError("split_kv must be a bool")
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and sparse_block_size != 4:
+        raise ValueError("partial_o_dtype=torch.float32 requires 4-token blocks")
     if not isinstance(max_num_storage_pages, int) or isinstance(
         max_num_storage_pages, bool
     ):
@@ -1091,6 +1129,7 @@ def get_workspace_layout(
         # PDL changes neither the selected launch nor its scratch.
         use_pdl=False,
         split_kv=split_kv,
+        fp32_partial_o=fp32_partial_o,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
     )
     # Eligible Keeps G2..G8/page-4 profiles consume one bit-plane per query.
@@ -1129,6 +1168,7 @@ def get_workspace_layout(
         use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
         use_split_kv=spec.config.use_split_kv,
         scratch_reserve=spec.scratch_reserve,
+        fp32_partial_o=spec.config.fp32_partial_o,
     )
     attention_scratch_bytes = attention_layout.total_bytes
     uses_split_kv = attention_layout.uses_split_kv
@@ -1179,6 +1219,7 @@ def resolve_workspace_size_call(
     group_size: int,
     kv_block_size: int,
     split_kv: bool,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool,
     count_current_block_in_topk: bool,
     q: Any,
@@ -1288,6 +1329,7 @@ def resolve_workspace_size_call(
                 group_size=group_size,
                 sparse_block_size=kv_block_size,
                 split_kv=split_kv,
+                fp32_partial_o=fp32_partial_o,
                 share_pattern_across_kv_heads=share_pattern_across_kv_heads,
                 count_current_block_in_topk=count_current_block_in_topk,
             ),
@@ -1342,6 +1384,7 @@ def resolve_workspace_size_call(
             group_size=group_size,
             sparse_block_size=kv_block_size,
             split_kv=split_kv,
+            fp32_partial_o=fp32_partial_o,
             share_pattern_across_kv_heads=share_pattern_across_kv_heads,
             count_current_block_in_topk=count_current_block_in_topk,
         ),
@@ -1365,6 +1408,7 @@ def get_workspace_layout_from_scalars(
     group_size: int = 1,
     sparse_block_size: int = 4,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> WorkspaceLayout:
@@ -1412,6 +1456,7 @@ def get_workspace_layout_from_scalars(
         packed_query=packed_query,
         sparse_block_size=sparse_block_size,
         split_kv=split_kv,
+        fp32_partial_o=fp32_partial_o,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
     )
@@ -1429,6 +1474,7 @@ def get_workspace_layout_from_tensors(
     group_size: int = 1,
     sparse_block_size: int = 4,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> WorkspaceLayout:
@@ -1476,6 +1522,10 @@ def get_workspace_layout_from_tensors(
         if k_cache.dtype == torch.uint8
         else (head_dim,)
     )
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and k_cache.shape[3] != head_dim // 2:
+        raise ValueError("partial_o_dtype=torch.float32 requires separate NVFP4 scales")
     if k_cache.device != query.device or k_cache.shape[3] not in cache_head_dims:
         raise ValueError("query and k_cache must share device and head dimension")
     if block_table.ndim != 2 or block_table.dtype != torch.int32:
@@ -1506,6 +1556,7 @@ def get_workspace_layout_from_tensors(
         packed_query=packed_query,
         sparse_block_size=sparse_block_size,
         split_kv=split_kv,
+        fp32_partial_o=fp32_partial_o,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
     )
@@ -1559,7 +1610,7 @@ def prepare_metadata_plan(
         block_table_token_capacity=block_table.shape[1] * storage_page_size,
     )
     enable_pdl = resolve_enable_pdl(enable_pdl, block_indices.device)
-    metadata_module = get_metadata_module()
+    metadata_module = resolve_metadata_module_for_device(block_indices.device)
     if query_major_memberships:
         metadata_run = (
             metadata_module.run_packed_query_major
@@ -1930,7 +1981,8 @@ def validate_wide_metadata_fits(
     """
     if group_size <= 8:
         return
-    needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
+    with torch.cuda.device(device_index):
+        needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
     available = torch.cuda.get_device_properties(
         device_index
     ).shared_memory_per_block_optin

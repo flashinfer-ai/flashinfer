@@ -35,7 +35,7 @@ four warp groups with zero local spills:
 
 | Warp group | Warps | Regs / thread | Role |
 | --- | --- | ---: | --- |
-| WG0 | 0–3 | 240 | Softmax, sparse membership masking, in-place TMEM `P`, inline lazy `scale_o`, direct `32-byte st.global.v8.b32` epilogue |
+| WG0 | 0–3 | 240 | Softmax, sparse membership masking, in-place TMEM `P`, inline `scale_o` (controlled by `softmax_rescale_threshold_log2`, default `0.0`), direct `32-byte st.global.v8.b32` epilogue |
 | WG1–2 | 4–11 | 96 | NVFP4 -> BF16 SW128 transform into unified 32-KiB D128 half-stages (`rows` 0-way `16-byte ld.shared` scales; `sep` hoisted loads) |
 | WG3 | 12 | 80 | `tcgen05` QK / PV MMA issuer (S0/S1 double-buffered TMEM with in-place BF16 P0/P1, 2x64 P streaming on Q128) |
 | WG3 | 13–14 | 80 | Raw K/V TMA loader warps (3-stage raw ring; 2-D `gather4` for HND, 3-D `tile` + async `cp.async.cg` scales for NHD) |

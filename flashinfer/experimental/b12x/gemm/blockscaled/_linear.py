@@ -439,8 +439,8 @@ def pack_weight(
     Preparation losslessly rearranges descriptors and metadata for A16 GEMM.
 
     ``recipe='prq2'`` takes uint8 seed bytes ``[N,K/4]`` and signed E4M3
-    ``scale`` values ``[N,ceil(K/G)]``; the scale shape selects the group G
-    (128, 32 or 16). K must be divisible by 64 and N by 8 (K % 256 != 0 uses
+    ``scale`` values ``[N,K/G]``; the scale shape selects the group G
+    (16, 32, 64, 128 or 256). K must be divisible by 64 and G, N by 8 (K % 256 != 0 uses
     K64 tail units). All three PRQ recipes share these rules.
     ``recipe='prq1'`` (P1) takes uint8 seed bytes ``[N,K/8]`` and the same scales;
     ``p1_codebook`` ("dual32" default, "lcg64", "knuth64") names its seed

@@ -16,10 +16,14 @@
 #ifndef FLASHINFER_CUTLASS_GEMM_CONFIG_H_
 #define FLASHINFER_CUTLASS_GEMM_CONFIG_H_
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
+#include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "cute/tensor.hpp"
 
@@ -461,6 +465,52 @@ inline std::ostream& operator<<(std::ostream& out, CutlassGemmConfig const& conf
     }
   // clang-format on
   return out;
+}
+
+struct Sm100TileCluster {
+  CutlassTileConfigSM100 tile;
+  ClusterShape cluster;
+
+  bool operator==(Sm100TileCluster const& other) const {
+    return tile == other.tile && cluster == other.cluster;
+  }
+};
+
+// Every tile x cluster pair, with `preferred` first: without autotuning, the first config runs.
+inline std::vector<CutlassGemmConfig> sm100CandidateConfigs(
+    std::vector<CutlassTileConfigSM100> const& tiles, std::vector<ClusterShape> const& clusters,
+    std::vector<Sm100TileCluster> const& preferred) {
+  auto is_candidate = [&](Sm100TileCluster const& pair) {
+    return std::find(tiles.begin(), tiles.end(), pair.tile) != tiles.end() &&
+           std::find(clusters.begin(), clusters.end(), pair.cluster) != clusters.end();
+  };
+  auto is_preferred = [&](Sm100TileCluster const& pair) {
+    return std::find(preferred.begin(), preferred.end(), pair) != preferred.end();
+  };
+  if (!std::all_of(preferred.begin(), preferred.end(), is_candidate)) {
+    throw std::invalid_argument("preferred SM100 GEMM config is not among the candidates");
+  }
+  for (auto it = preferred.begin(); it != preferred.end(); ++it) {
+    if (std::find(std::next(it), preferred.end(), *it) != preferred.end()) {
+      throw std::invalid_argument("preferred SM100 GEMM config is listed twice");
+    }
+  }
+
+  std::vector<Sm100TileCluster> order = preferred;
+  for (auto tile : tiles) {
+    for (auto cluster : clusters) {
+      if (!is_preferred({tile, cluster})) {
+        order.push_back({tile, cluster});
+      }
+    }
+  }
+
+  std::vector<CutlassGemmConfig> configs;
+  for (auto const& pair : order) {
+    configs.emplace_back(pair.tile, MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
+                         pair.cluster);
+  }
+  return configs;
 }
 
 }  // namespace gemm

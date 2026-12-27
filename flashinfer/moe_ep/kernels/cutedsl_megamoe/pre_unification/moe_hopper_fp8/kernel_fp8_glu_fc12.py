@@ -979,7 +979,7 @@ class Sm90SwigluFp8Fc12Kernel:
         else:
             # No room for the store server: fall back to early fc1_done
             # publication, which recovers most of the mid-token win
-            # without a dedicated warp (see TUNING.md).
+            # without a dedicated warp.
             self.fc1_store_offload = False
             self.fc1_early_done_publish = True
             self.epi_aux_reg_cnt = 24

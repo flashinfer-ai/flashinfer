@@ -154,12 +154,14 @@ def prepare_auto_configuration(
         state.initial_knobs = {name: getattr(cfg, name) for name in KNOB_KEYS}
     candidates = sm107_candidates(
         cfg.quant_kind,
+        provider=cfg.provider,
         batch_invariant=getattr(cfg, "batch_invariant", False),
         kernel_variant=cfg.kernel_variant,
         allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce
         and cfg.combine_dtype == "bf16",
         combine_dedup=cfg.combine_dedup,
         token_back_mode=cfg.token_back_mode,
+        die_aware=cfg.die_aware,
     )
     from .forward_tuning import ForwardExecution
 
@@ -216,7 +218,7 @@ def ep_tuning_contract(backend, fleet_params):
 
     cfg = backend._resolved_config(fleet_params)
     return {
-        "revision": knob_cache.BACKEND_REVISION,
+        "revision": knob_cache.backend_revision(cfg.provider),
         "quantization": cfg.quant_kind,
         "intermediate": cfg.intermediate,
         "top_k": cfg.num_topk,
@@ -253,13 +255,25 @@ def ep_tuning_contract(backend, fleet_params):
 
 
 def ep_selected_config(backend, workspace):
-    import dataclasses
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
+    cfg = workspace.config
+    knob_keys = KNOB_KEYS
+    if cfg.batch_invariant:
+        from ..sm100.common.block_scaled_batch_invariant import (
+            block_scaled_batch_invariant_default_knobs,
+        )
+
+        implementation = "genphase" if cfg.kernel_variant == "genphase" else "standard"
+        knob_keys = tuple(
+            block_scaled_batch_invariant_default_knobs(
+                cfg, implementation, arch="sm_107"
+            )
+        )
     return dataclasses.replace(
         backend._kernel_config,
-        kernel_variant=workspace.config.kernel_variant,
-        knobs={name: getattr(workspace.config, name) for name in KNOB_KEYS},
+        kernel_variant=cfg.kernel_variant,
+        knobs={name: getattr(cfg, name) for name in knob_keys},
     )
 
 
@@ -294,12 +308,14 @@ def ep_force_tune(backend, workspace, tensors, weights, output):
             num_tokens=tensors.num_tokens,
             candidates=sm107_candidates(
                 cfg.quant_kind,
+                provider=cfg.provider,
                 kernel_variant=cfg.kernel_variant,
                 batch_invariant=getattr(cfg, "batch_invariant", False),
                 allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce
                 and cfg.combine_dtype == "bf16",
                 combine_dedup=cfg.combine_dedup,
                 token_back_mode=cfg.token_back_mode,
+                die_aware=cfg.die_aware,
             ),
             process_group=backend.ep_comm_group if backend.ep_world_size > 1 else None,
             install_winner=True,

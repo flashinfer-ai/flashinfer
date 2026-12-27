@@ -26,7 +26,6 @@ the PDL launch.
 from __future__ import annotations
 
 import os
-import socket
 from types import SimpleNamespace
 
 import pytest
@@ -35,7 +34,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from flashinfer.jit import cake_gemm_allreduce as loader
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 HIDDEN = 7168
 K_SHARD = 1536
@@ -162,18 +161,12 @@ def _supported_platform(world_size: int) -> str | None:
     return None
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -282,4 +275,5 @@ def test_fused_gemm_allreduce_matches_the_all_reduced_partials(
         "FLASHINFER_CUDA_ARCH_LIST" not in os.environ
     ):  # scoped to this test; the spawned workers inherit it
         monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "10.0a 10.3a")
-    mp.spawn(_worker, args=(world_size, _free_port()), nprocs=world_size, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(world_size, init_method), nprocs=world_size, join=True)

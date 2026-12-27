@@ -34,7 +34,7 @@ def merge_state_kernel(
     bdx: tl.constexpr,
     bdy: tl.constexpr,
 ):
-    pos = tl.program_id(axis=0)
+    pos = tl.program_id(axis=0).to(tl.int64)
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
             s_a_val = tl.load(s_a_ptr + pos * num_heads + head_idx)
@@ -70,7 +70,7 @@ def merge_state_in_place_kernel(
     bdx: tl.constexpr,
     bdy: tl.constexpr,
 ):
-    pos = tl.program_id(axis=0)
+    pos = tl.program_id(axis=0).to(tl.int64)
     if mask_ptr:
         if tl.load(mask_ptr + pos) == 0:
             return
@@ -108,7 +108,7 @@ def merge_states_kernel(
     bdx: tl.constexpr,
     bdy: tl.constexpr,
 ):
-    pos = tl.program_id(axis=0)
+    pos = tl.program_id(axis=0).to(tl.int64)
 
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
@@ -143,7 +143,7 @@ def variable_length_merge_states_kernel(
     bdx: tl.constexpr,
     bdy: tl.constexpr,
 ):
-    pos = tl.program_id(axis=0)
+    pos = tl.program_id(axis=0).to(tl.int64)
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
             o, m, d = 0.0, -5e4, 1.0

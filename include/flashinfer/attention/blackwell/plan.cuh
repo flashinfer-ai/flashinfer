@@ -55,18 +55,20 @@ __device__ __forceinline__ CostIndex get_min_cost_index(CostIndex* warp_min_cost
       cost_index = min(cost_index, other);
     }
     if (static_cast<int>(threadIdx.x) == 0) {
-      warp_min_cost[0] = cost_index;
+      // The block result goes to its own slot: slot 0 is rewritten by warp 0 at the start of the
+      // next call, possibly before every warp has read this call's result.
+      warp_min_cost[32] = cost_index;
     }
   }
   __syncthreads();
-  return warp_min_cost[0];
+  return warp_min_cost[32];
 }
 
 __global__ void plan_kernel(int* qo_segment_offsets, int* kv_segment_offsets, int* qo_lens,
                             int* kv_lens, int* work_indptr, int* qo_tile_indices, int* head_indices,
                             int* batch_indices, int qo_tile_size, int batch_size, int num_heads,
                             int num_buckets, bool causal) {
-  __shared__ CostIndex warp_min_cost[32];
+  __shared__ CostIndex warp_min_cost[33];  // [0, 32): per-warp minima, [32]: block minimum
   constexpr int MAX_BUCKET_SIZE = 256;
   using BlockScan = cub::BlockScan<int, MAX_BUCKET_SIZE>;
   __shared__ typename BlockScan::TempStorage temp_storage;

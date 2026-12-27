@@ -1459,9 +1459,10 @@ class CuteDslFusedMoEW4A16Runner(TunableRunner):
                 use_2cta_instrs=mma_tiler_m == 256,
             )
 
-        # Each token selects distinct experts, so no expert can receive more
-        # than num_tokens tokens. Larger routing tiles only add zero-padding;
-        # keep a floor of 16 so 2-CTA (mma_m=256) tactics stay eligible at <= 8.
+        # Heuristic: standard top-k routing assigns distinct experts per token
+        # (at most num_tokens rows per expert); duplicate expert IDs are still
+        # valid at runtime, so this cap only prunes oversized routing tiles.
+        # Keep a floor of 16 so 2-CTA (mma_m=256) tactics stay eligible at <= 8.
         max_route_tile = (
             max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16
         )

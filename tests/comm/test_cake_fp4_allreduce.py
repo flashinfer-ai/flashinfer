@@ -40,9 +40,6 @@ target of the export (``FLASHINFER_CUDA_ARCH_LIST`` or the visible devices).
 
 from __future__ import annotations
 
-import multiprocessing as mp
-import socket
-import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -63,7 +60,11 @@ from flashinfer.comm.cake_fp4_allreduce import (
 from flashinfer.jit import cake_fp4_allreduce as loader
 from flashinfer.jit.cake_fp4_allreduce_programs import LIMITS, PROGRAMS, WINDOWS
 from tests.comm import cake_fp4_allreduce_reference as ref
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 
 HIDDEN = ref.HIDDEN
 RECORD_BYTES = ref.RECORD_BYTES
@@ -115,7 +116,6 @@ GRAPH_CALLS = 3
 GRAPH_REPLAYS = 10
 SEEDS = {"allreduce": 1000, "rmsnorm": 2000}
 JOIN_TIMEOUT_S = 1800.0  # the first run compiles the programs of the family
-CLEANUP_TIMEOUT_S = 30.0
 CASES = [
     ("allreduce", "bf16", 2),
     ("allreduce", "nvfp4", 2),
@@ -135,12 +135,6 @@ OUTPUTS = (
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
-
-
-def _open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _gather(tensor: torch.Tensor, group: dist.ProcessGroup) -> list[torch.Tensor]:
@@ -1285,13 +1279,13 @@ def _rmsnorm_suite(input_format, world_size, rank, device, group):
 
 
 def _worker(
-    family: str, input_format: str, world_size: int, rank: int, port: int
+    family: str, input_format: str, world_size: int, rank: int, init_method: str
 ) -> None:
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -1324,34 +1318,15 @@ def _skip_unless_supported(world_size: int) -> None:
 
 def _run_workers(family: str, input_format: str, world_size: int) -> None:
     _skip_unless_supported(world_size)
-    port = _open_port()
-    context = mp.get_context("spawn")
-    processes = [
-        context.Process(
-            target=_worker, args=(family, input_format, world_size, rank, port)
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [
+                (family, input_format, world_size, rank, init_method)
+                for rank in range(world_size)
+            ],
+            timeout=JOIN_TIMEOUT_S,
         )
-        for rank in range(world_size)
-    ]
-    for process in processes:
-        process.start()
-    deadline = time.monotonic() + JOIN_TIMEOUT_S
-    try:
-        for rank, process in enumerate(processes):
-            process.join(timeout=max(1.0, deadline - time.monotonic()))
-            if process.is_alive():
-                raise AssertionError(
-                    f"rank {rank} did not finish within {JOIN_TIMEOUT_S}s"
-                )
-            assert process.exitcode == 0, f"rank {rank} exited with {process.exitcode}"
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-        for process in processes:
-            process.join(timeout=CLEANUP_TIMEOUT_S)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=CLEANUP_TIMEOUT_S)
 
 
 @pytest.mark.parametrize(

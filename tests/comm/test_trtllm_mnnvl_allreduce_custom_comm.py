@@ -12,12 +12,12 @@ import flashinfer.comm.trtllm_mnnvl_ar as trtllm_mnnvl_ar
 from flashinfer.comm.mapping import Mapping
 from flashinfer.comm.mnnvl import CommBackend as CommBackend
 
-import pynvml
+from .conftest import init_nvml
 
 pytestmark = pytest.mark.gpu_resources(count=4)
 
 
-pynvml.nvmlInit()
+init_nvml()
 
 
 class CustomCommunicator(CommBackend):
