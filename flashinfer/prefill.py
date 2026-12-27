@@ -4675,12 +4675,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         _check_kv_layout(kv_layout)
 
-        if variant_owns_mask and backend != "fa2":
-            raise ValueError(
-                "variant_owns_mask is only supported on the fa2 backend: the "
-                "SM90 (fa3) batch prefill kernels return cudaErrorNotSupported "
-                "under MaskMode.CUSTOM."
-            )
+        self._set_jit_module(backend, jit_args, jit_kwargs, variant_owns_mask)
 
         self._cute_dsl_wrapper = None
         if backend == "cute-dsl":
@@ -4689,37 +4684,6 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._cute_dsl_wrapper = BatchPrefillCuteDSLWrapper(
                 float_workspace_buffer, use_cuda_graph=use_cuda_graph
             )
-
-        if (
-            jit_args is not None
-            and backend != "cute-dsl"
-            and backend != "cute-dsl-prims"
-        ):
-            if jit_kwargs is None:
-                jit_kwargs = {}
-            self._jit_module = get_batch_prefill_jit_module(
-                jit_args[0],
-                get_customize_batch_prefill_module(backend, *jit_args, **jit_kwargs),
-            )
-            # jit_args[7] is additional_tensor_names from gen_customize_batch_prefill_module
-            self._jit_additional_tensor_names = list(jit_args[7])
-            self._jit_additional_scalar_names = list(jit_args[9])
-            self._jit_use_token_head_sf = bool(
-                jit_kwargs.get("use_token_head_sf", False)
-            )
-        else:
-            self._jit_module = None
-            self._jit_additional_tensor_names = []
-            self._jit_additional_scalar_names = []
-            self._jit_use_token_head_sf = False
-
-        if variant_owns_mask and self._jit_module is None:
-            raise ValueError(
-                "variant_owns_mask requires a custom JIT module (jit_args): the "
-                "default attention variant dereferences the custom mask buffer "
-                "under MaskMode.CUSTOM."
-            )
-        self._variant_owns_mask = variant_owns_mask
 
         self._kv_layout = kv_layout
         self._float_workspace_buffer = float_workspace_buffer
@@ -4806,10 +4770,6 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 custom_mask_buf,
                 mask_indptr_buf,
             )
-        # `auto` is re-resolved on every plan() (its answer depends on plan
-        # arguments such as window_left); _backend holds the resolved value.
-        self._requested_backend = backend
-        self._backend = backend
         self._plan_info = None
         self._cuda_graph_backend: Optional[str] = None
         self._cached_module = None
@@ -4849,6 +4809,56 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     "providing cutlass.experimental"
                 ) from exc
             self._prims_backend = SM120PrimsBatchPrefillBackend(self.device)
+
+    def _set_jit_module(
+        self,
+        backend: str,
+        jit_args: Optional[List[Any]],
+        jit_kwargs: Optional[Dict[str, Any]],
+        variant_owns_mask: bool,
+    ) -> None:
+        """Bind a variant without replacing workspaces or CUDA graph buffers."""
+        if variant_owns_mask and backend != "fa2":
+            raise ValueError(
+                "variant_owns_mask is only supported on the fa2 backend: the "
+                "SM90 (fa3) batch prefill kernels return cudaErrorNotSupported "
+                "under MaskMode.CUSTOM."
+            )
+
+        if (
+            jit_args is not None
+            and backend != "cute-dsl"
+            and backend != "cute-dsl-prims"
+        ):
+            if jit_kwargs is None:
+                jit_kwargs = {}
+            self._jit_module = get_batch_prefill_jit_module(
+                jit_args[0],
+                get_customize_batch_prefill_module(backend, *jit_args, **jit_kwargs),
+            )
+            # jit_args[7] is additional_tensor_names from gen_customize_batch_prefill_module
+            self._jit_additional_tensor_names = list(jit_args[7])
+            self._jit_additional_scalar_names = list(jit_args[9])
+            self._jit_use_token_head_sf = bool(
+                jit_kwargs.get("use_token_head_sf", False)
+            )
+        else:
+            self._jit_module = None
+            self._jit_additional_tensor_names = []
+            self._jit_additional_scalar_names = []
+            self._jit_use_token_head_sf = False
+
+        if variant_owns_mask and self._jit_module is None:
+            raise ValueError(
+                "variant_owns_mask requires a custom JIT module (jit_args): the "
+                "default attention variant dereferences the custom mask buffer "
+                "under MaskMode.CUSTOM."
+            )
+        self._variant_owns_mask = variant_owns_mask
+        # `auto` is re-resolved on every plan() (its answer depends on plan
+        # arguments such as window_left); _backend holds the resolved value.
+        self._requested_backend = backend
+        self._backend = backend
 
     @property
     def is_cuda_graph_enabled(self) -> bool:

@@ -92,6 +92,37 @@ struct DefaultAttention : AttentionVariantBase {
   })
 };
 
+// Shared cascade nodes concatenate queries from different requests. The
+// positions below are relative to this KV segment, in flattened query order.
+template <bool use_custom_mask, bool use_sliding_window, bool use_logits_soft_cap, bool use_alibi>
+struct CascadeAttention
+    : DefaultAttention<false, use_sliding_window, use_logits_soft_cap, use_alibi> {
+  using Base = DefaultAttention<false, use_sliding_window, use_logits_soft_cap, use_alibi>;
+  using Base::Base;
+
+  REGISTER_LOGITS_MASK(params, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx, {
+    if constexpr (use_custom_mask) {
+      if (qo_idx >= this->qo_len) return false;
+      const auto position = params.maybe_q_rope_offset[params.q_indptr[batch_idx] + qo_idx];
+      return (!params.cascade_causal || int(kv_idx) <= position) &&
+             (!use_sliding_window || int(kv_idx) >= position - params.cascade_window_left);
+    }
+    return Base::LogitsMask(params, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx);
+  })
+
+  REGISTER_LOGITS_TRANSFORM(params, logits, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx, {
+    if constexpr (use_alibi) {
+      if (qo_idx >= this->qo_len) return logits;
+      const auto row = params.q_indptr[batch_idx] + qo_idx;
+      // Match full prefill's global key minus request-local query before soft capping.
+      qo_idx = params.maybe_q_rope_offset[row];
+      kv_idx += params.alibi_base[row];
+    }
+    return Base::LogitsTransform(params, logits, batch_idx, qo_idx, kv_idx, qo_head_idx,
+                                 kv_head_idx);
+  })
+};
+
 };  // namespace flashinfer
 
 #endif  // FLASHINFER_ATTENTION_VARIANTS_CUH_

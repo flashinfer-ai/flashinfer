@@ -43,6 +43,7 @@
 namespace flashinfer {
 
 DEFINE_HAS_MEMBER(maybe_q_rope_offset)
+DEFINE_HAS_MEMBER(cascade_window_left)
 DEFINE_HAS_MEMBER(maybe_k_rope_offset)
 DEFINE_HAS_MEMBER(maybe_prefix_len_ptr)
 DEFINE_HAS_MEMBER(maybe_token_pos_in_items_ptr)
@@ -591,13 +592,13 @@ __device__ __forceinline__ void q_frag_apply_llama_rope(T* x_first_half, T* x_se
 }
 
 template <typename T, typename IdType>
-__device__ __forceinline__ void q_frag_apply_llama_rope_with_pos(T* x_first_half, T* x_second_half,
-                                                                 const float* rope_freq,
-                                                                 const uint32_t qo_packed_offset,
-                                                                 const uint_fastdiv group_size,
-                                                                 const IdType* q_rope_offset) {
-  float pos[2] = {static_cast<float>(q_rope_offset[qo_packed_offset / group_size]),
-                  static_cast<float>(q_rope_offset[(qo_packed_offset + 8) / group_size])};
+__device__ __forceinline__ void q_frag_apply_llama_rope_with_pos(
+    T* x_first_half, T* x_second_half, const float* rope_freq, const uint32_t qo_packed_offset,
+    const uint_fastdiv group_size, const IdType* q_rope_offset, const uint32_t qo_len) {
+  // The final MMA tile can contain lanes beyond the last query position.
+  const uint32_t q0 = qo_packed_offset / group_size, q1 = (qo_packed_offset + 8) / group_size;
+  float pos[2] = {q0 < qo_len ? static_cast<float>(q_rope_offset[q0]) : 0.f,
+                  q1 < qo_len ? static_cast<float>(q_rope_offset[q1]) : 0.f};
 #pragma unroll
   for (uint32_t reg_id = 0; reg_id < 8; ++reg_id) {
     float cos, sin, tmp;
@@ -1315,9 +1316,10 @@ __device__ __forceinline__ void q_smem_inplace_apply_rotary(
 
 template <typename KTraits>
 __device__ __forceinline__ void q_smem_inplace_apply_rotary_with_pos(
-    const uint32_t q_packed_idx_base, const typename KTraits::IdType* q_rope_offset,
-    smem_t<KTraits::SWIZZLE_MODE_Q>* q_smem, const uint_fastdiv group_size,
-    uint32_t* q_smem_offset_r, float (*rope_freq)[4], const dim3 tid = threadIdx) {
+    const uint32_t q_packed_idx_base, const uint32_t qo_len,
+    const typename KTraits::IdType* q_rope_offset, smem_t<KTraits::SWIZZLE_MODE_Q>* q_smem,
+    const uint_fastdiv group_size, uint32_t* q_smem_offset_r, float (*rope_freq)[4],
+    const dim3 tid = threadIdx) {
   if (get_warp_idx_kv<KTraits>(tid.z) == 0) {
     constexpr uint32_t UPCAST_STRIDE_Q = KTraits::UPCAST_STRIDE_Q;
     const uint32_t lane_idx = tid.x;
@@ -1336,7 +1338,7 @@ __device__ __forceinline__ void q_smem_inplace_apply_rotary_with_pos(
         q_frag_apply_llama_rope_with_pos<typename KTraits::DTypeQ, typename KTraits::IdType>(
             (typename KTraits::DTypeQ*)q_frag_local[0], (typename KTraits::DTypeQ*)q_frag_local[1],
             rope_freq[mma_di], q_packed_idx_base + mma_q * 16 + lane_idx / 4, group_size,
-            q_rope_offset);
+            q_rope_offset, qo_len);
         q_smem->stmatrix_m8n8x4(q_smem_offset_r_last_half, q_frag_local[1]);
         q_smem->stmatrix_m8n8x4(q_smem_offset_r_first_half, q_frag_local[0]);
         q_smem_offset_r_first_half =
@@ -3548,8 +3550,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
                                                &qo_smem, &q_smem_offset_r, rope_freq, tid);
         } else {
           q_smem_inplace_apply_rotary_with_pos<KTraits>(
-              qo_packed_idx_base, q_rope_offset + q_indptr[request_idx], &qo_smem, group_size,
-              &q_smem_offset_r, rope_freq, tid);
+              qo_packed_idx_base, qo_len, q_rope_offset + q_indptr[request_idx], &qo_smem,
+              group_size, &q_smem_offset_r, rope_freq, tid);
         }
         block.sync();
       }
@@ -4376,8 +4378,13 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
     const uint32_t qo_upper_bound =
         min(qo_len, ceil_div((qo_tile_idx + 1) * CTA_TILE_Q, group_size));
 
-    const uint32_t kv_start_idx = sub_if_greater_or_zero(
-        kv_len + (qo_tile_idx * CTA_TILE_Q) / group_size, qo_len + window_left);
+    // A cascade node's Q tile may contain unrelated requests. Its scheduled
+    // window covers the tail of the segment, independent of the tile index.
+    const uint32_t kv_start_idx =
+        has_cascade_window_left_v<Params> && MASK_MODE == MaskMode::kCustom
+            ? sub_if_greater_or_zero(kv_len, window_left)
+            : sub_if_greater_or_zero(kv_len + (qo_tile_idx * CTA_TILE_Q) / group_size,
+                                     qo_len + window_left);
     const uint32_t max_chunk_size = partition_kv ? kv_chunk_size : kv_len - kv_start_idx;
     const uint32_t chunk_start =
         partition_kv ? min(kv_tile_idx * max_chunk_size + kv_start_idx, kv_len) : kv_start_idx;
@@ -4475,8 +4482,8 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
                                                &qo_smem, &q_smem_offset_r, rope_freq, tid);
         } else {
           q_smem_inplace_apply_rotary_with_pos<KTraits>(
-              qo_packed_idx_base, q_rope_offset + q_indptr[request_idx], &qo_smem, group_size,
-              &q_smem_offset_r, rope_freq, tid);
+              qo_packed_idx_base, qo_len, q_rope_offset + q_indptr[request_idx], &qo_smem,
+              group_size, &q_smem_offset_r, rope_freq, tid);
         }
         block.sync();
       }
@@ -4635,6 +4642,16 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
                                  qo_len + window_left + chunk_start),
           CTA_TILE_KV);
 
+      // Without a left window all rows can see the first kv_len - qo_len
+      // keys. Only full tiles strictly inside that prefix can skip the mask.
+      uint32_t custom_mask_iteration = 0;
+      if constexpr (has_cascade_window_left_v<Params> && MASK_MODE == MaskMode::kCustom) {
+        if (params.cascade_window_left < 0) {
+          custom_mask_iteration =
+              min(chunk_size, sub_if_greater_or_zero(kv_len, qo_len + chunk_start)) / CTA_TILE_KV;
+        }
+      }
+
       const uint32_t mask_iteration =
           (MASK_MODE == MaskMode::kCausal || MASK_MODE == MaskMode::kMultiItemScoring
                ? min(chunk_size,
@@ -4744,9 +4761,11 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
 
         // apply mask
         if (MASK_MODE == MaskMode::kCustom) {
-          logits_mask<KTraits>(params, variant, /*batch_idx=*/request_idx, qo_packed_idx_base,
-                               kv_idx_base, qo_len, kv_len, chunk_end, group_size, s_frag, tid,
-                               kv_head_idx);
+          if (iter >= custom_mask_iteration) {
+            logits_mask<KTraits>(params, variant, /*batch_idx=*/request_idx, qo_packed_idx_base,
+                                 kv_idx_base, qo_len, kv_len, chunk_end, group_size, s_frag, tid,
+                                 kv_head_idx);
+          }
         } else {
           if constexpr (MASK_MODE != MaskMode::kMultiItemScoring) {
             if (iter >= mask_iteration || iter < window_iteration) {
