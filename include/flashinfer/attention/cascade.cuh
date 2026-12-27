@@ -47,7 +47,7 @@ __global__ void MergeStateKernel(DTypeIn* __restrict__ v_a, float* __restrict__ 
                                  DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                  uint32_t num_heads, uint32_t head_dim) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  const size_t pos = blockIdx.x;
   uint32_t head_idx = ty;
 
   float s_a_val = s_a[pos * num_heads + head_idx];
@@ -91,7 +91,7 @@ __global__ void MergeStateInPlaceKernel(DType* __restrict__ v, float* __restrict
                                         DType* __restrict__ v_other, float* __restrict__ s_other,
                                         uint8_t* __restrict__ mask, uint32_t num_heads,
                                         uint32_t head_dim) {
-  uint32_t pos = blockIdx.x;
+  const size_t pos = blockIdx.x;
 
   if (mask != nullptr && mask[pos] == 0) return;
 
@@ -225,7 +225,7 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
                                   DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                   uint32_t num_index_sets, uint32_t num_heads, uint32_t head_dim) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  const size_t pos = blockIdx.x;
   uint32_t head_idx = ty;
 
   if (num_index_sets == 0) {
@@ -289,7 +289,7 @@ __global__ void MergeStatesLargeNumIndexSetsKernel(DTypeIn* __restrict__ V, floa
                                                    float* __restrict__ s_merged,
                                                    uint32_t num_index_sets, uint32_t num_heads) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  const size_t pos = blockIdx.x;
   uint32_t head_idx = blockIdx.y;
   state_t<vec_size> st;
   constexpr uint32_t vec_bits = sizeof(DTypeIn) * vec_size * 8;
