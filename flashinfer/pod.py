@@ -277,7 +277,7 @@ class PODWithPagedKVCacheWrapper:
         page_size: int,
         pos_encoding_mode: str = "NONE",
         window_left: int = -1,
-        q_data_type: Optional[Union[str, torch.dtype]] = "float16",
+        q_data_type: Optional[Union[str, torch.dtype]] = None,
         kv_data_type: Optional[Union[str, torch.dtype]] = None,
         data_type: Optional[Union[str, torch.dtype]] = None,
         sm_scale: Optional[float] = None,
@@ -390,6 +390,8 @@ class PODWithPagedKVCacheWrapper:
                 q_data_type = data_type
             if kv_data_type is None:
                 kv_data_type = data_type
+        elif q_data_type is None:
+            q_data_type = "float16"
 
         q_data_type = canonicalize_torch_dtype(q_data_type)
         if kv_data_type is None:
@@ -916,7 +918,7 @@ class BatchPODWithPagedKVCacheWrapper:
         page_size: int,
         pos_encoding_mode: str = "NONE",
         window_left: int = -1,
-        q_data_type: Optional[Union[str, torch.dtype]] = "float16",
+        q_data_type: Optional[Union[str, torch.dtype]] = None,
         kv_data_type: Optional[Union[str, torch.dtype]] = None,
         data_type: Optional[Union[str, torch.dtype]] = None,
         sm_scale: Optional[float] = None,
@@ -1018,6 +1020,8 @@ class BatchPODWithPagedKVCacheWrapper:
                 q_data_type = data_type
             if kv_data_type is None:
                 kv_data_type = data_type
+        elif q_data_type is None:
+            q_data_type = "float16"
 
         q_data_type = canonicalize_torch_dtype(q_data_type)
         if kv_data_type is None:
