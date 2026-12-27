@@ -108,7 +108,7 @@ from .smem_out_resources import (
     SmemThrowawayOutResource,
     ThrowawayOutLayout,
 )
-from .smem_q_resources import SmemQResource
+from .smem_q_resources import RescaledQResource, SmemQResource
 from .smem_sf_k_resources import SmemSfKResource
 from .smem_w_resources import SmemWResource
 from .tmem_acc_resources import TmemAccResource
@@ -344,7 +344,7 @@ class _PrimsTSCandidateKernelBase:
 
     def _register_output_smem(self, allocator, output):
         if cutlass.const_expr(output.exchange is not None):
-            allocator.add_resource(output.exchange)
+            output.exchange.bind(allocator)
 
     @property
     def static_register_cap(self) -> Optional[int]:
@@ -1039,6 +1039,25 @@ class _PrimsTSCandidateKernelBase:
             pipeline_config=q_cfg,
             name="SmemQ",
         )
+        q_ready = None
+        if cutlass.const_expr(cfg.rescale_q):
+            threads = self.task_warps.math[0].num_warps * WARP_SIZE
+            q_ready = RescaledQResource(
+                name="RescaledQ",
+                allocation=smem_q._alloc,
+                stage_bytes=smem_q.stage_bytes,
+                threads=threads,
+                pipeline_config=PipelineConfig.create_async_async_pipeline_cfg(
+                    num_stages=cfg.num_q_stages,
+                    producer_group=pipeline.CooperativeGroup(
+                        pipeline.Agent.Thread, threads
+                    ),
+                    consumer_group=pipeline.CooperativeGroup(
+                        pipeline.Agent.Thread, WARP_SIZE
+                    ),
+                    cta_layout_vmnk=vmnk,
+                ),
+            )
         smem_w = SmemWResource(
             cfg=cfg,
             tma_desc=w_ptr,
@@ -1246,6 +1265,8 @@ class _PrimsTSCandidateKernelBase:
                 ),
             )
         smem_allocator = SmemAllocator()
+        if cutlass.const_expr(q_ready is not None):
+            smem_allocator.add_resource(q_ready)
         if cutlass.const_expr(cfg.uses_raster_exchange):
             for output in stream_outputs:
                 self._register_output_smem(smem_allocator, output)
@@ -1369,6 +1390,8 @@ class _PrimsTSCandidateKernelBase:
             and not wait_for_sampler_bounds
         )
         task_options = {}
+        if cutlass.const_expr(q_ready is not None):
+            task_options["q_ready"] = q_ready
         if cutlass.const_expr(pdl_output):
             task_options["pdl_wait"] = PdlWaitBarrier(
                 name="PdlWait",

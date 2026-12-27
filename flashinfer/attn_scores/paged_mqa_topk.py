@@ -101,6 +101,7 @@ class FP8PagedMQATopKWrapper:
         head_dim: int = 128,
         top_k: int = 512,
         math_mode: str | None = None,
+        acc_dtype: torch.dtype = torch.float32,
         uniform_query_weight: bool | None = None,
         compression_ratio: int = 1,
         qkv_dtype: Literal["fp8"] = "fp8",
@@ -130,13 +131,18 @@ class FP8PagedMQATopKWrapper:
         qkv_dtype : {"fp8"}, optional
             Q and K storage format. Only FP8 E4M3FN is supported.
         logits_dtype, weights_dtype : torch.dtype, optional
-            Score and head-weight dtypes. Only ``torch.float32`` is supported.
+            Score and head-weight dtypes, both defaulting to ``torch.float32``.
+            ``torch.float16`` logits are supported only with FP16 accumulation;
+            head weights use ``torch.float32`` in either mode.
         model_config : str, optional
             Model name that must agree with ``num_heads``, ``head_dim``,
             ``top_k`` and ``compression_ratio``. ``"Qwen3.8-Flash-Next"``
             automatically enables ``uniform_query_weight`` when omitted
-            (while keeping real key scales); pass ``uniform_query_weight=False``
-            explicitly to keep the ``[B, next_n, H]`` head-weight tensor contract.
+            (keeping real key scales in FP32 mode); pass
+            ``uniform_query_weight=False`` explicitly to keep the
+            ``[B, next_n, H]`` head-weight tensor contract. Only explicitly
+            named Qwen skips query rescaling and requires unit key scales in
+            FP16 mode.
         max_context_length : int
             Positive context capacity in original tokens. The compressed-key
             capacity ``max_keys = max_context_length // compression_ratio``
@@ -145,8 +151,7 @@ class FP8PagedMQATopKWrapper:
             tighter limit when preparing a binding.
         max_chunk_size : int
             Positive capacity for total query rows per plan, ``B * next_n``;
-            this is not a per-request bound. Q1 decode at B32 requires at
-            least 32, as well as ``max_batch_size >= 32``.
+            this is not a per-request bound.
         max_batch_size : int
             Maximum number of requests B per plan, from 1 to 256.
         device : torch.device or str
@@ -163,14 +168,30 @@ class FP8PagedMQATopKWrapper:
         compression_ratio : int, optional
             Positive original-token to compressed-key ratio. Default is 1.
             ``plan`` lengths and page indices already use compressed keys.
-        math_mode : {"relu_fast", "relu_strict"}, optional
+        math_mode : {"relu_fast", "relu_strict", "native_fp16"}, optional
             Head-reduction arithmetic. None selects ``"relu_fast"``.
             Fast mode requires finite weights that are zero or have magnitude
-            at least ``2**-125``.
+            at least ``2**-125``. ``"native_fp16"`` requires FP16 accumulation.
+        acc_dtype : torch.dtype, optional
+            Filter QK accumulation defaults to FP32. Opt in with
+            ``acc_dtype=torch.float16``, ``math_mode="native_fp16"`` and
+            ``logits_dtype=torch.float16`` for FP8 inputs with head dimension
+            128, 4/8/32/64 heads, and ``top_k=512``. This supports ordinary
+            unsorted, nondeterministic index selection without ``spec`` or
+            tactic overrides.
+            Generic Q must fill the E4M3FN range (448 / amax per head).
+            The filter multiplies Q by ``2**-9`` in shared memory before MMA
+            and multiplies the weights by 512, using the actual per-key scales.
+            Only explicitly named Qwen skips the Q and weight rescaling and
+            requires unit key scales. On the Qwen pooled path, the selector
+            uses FP32 dot products to refine ties in the FP16 cutoff bin
+            only; distinct FP16 scores can still reverse the FP32 ranking.
+            FP16 intermediates must remain finite on every run and replay.
+            These numerical preconditions are not checked at runtime.
         uniform_query_weight : bool, optional
             Apply one runtime scalar weight to every head after ReLU instead of
             reading a per-head weight tensor. Pass a Python float as
-            ``weights`` in ``run``, or omit ``weights`` to use ``1.0``.
+            ``weights`` in ``run`` or omit it to use ``1.0``.
             ``None`` (the default) enables this automatically for
             ``model_config="Qwen3.8-Flash-Next"`` and leaves other configs
             opt-in.
@@ -222,6 +243,7 @@ class FP8PagedMQATopKWrapper:
             head_dim=head_dim,
             top_k=top_k,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
             uniform_query_weight=uniform_query_weight,
             compression_ratio=compression_ratio,
             qkv_dtype=qkv_dtype,
@@ -299,7 +321,7 @@ class FP8PagedMQATopKWrapper:
             Contiguous CUDA float32 ``[B, next_n, num_heads]`` head weights
             when ``uniform_query_weight=False``. With
             ``uniform_query_weight=True``, pass a finite Python float scalar
-            applied to every head at runtime without recompiling, or omit this
+            applied to every head at runtime without recompiling. Omit this
             operand to use ``1.0``.
             Fast-mode weights must be finite and zero or at least ``2**-125``
             in magnitude. A scalar uniform weight is validated when passed;
@@ -312,6 +334,8 @@ class FP8PagedMQATopKWrapper:
             than an interleaved 132-byte record for each key. All input and
             output tensors must be on the wrapper's device and have
             16-byte-aligned storage. Input storage is read directly.
+            With FP16 accumulation, only explicitly named Qwen requires unit
+            key scales. Other models use the actual per-key scales.
         out : torch.Tensor, optional
             Contiguous CUDA int32 ``[B * next_n, top_k]``, 16-byte aligned
             and disjoint from q, weights, kv_fused, both plan tensors and
@@ -389,6 +413,11 @@ class FP8PagedMQATopKWrapper:
     @property
     def math_mode(self) -> str:
         return self._impl.math_mode
+
+    @property
+    def acc_dtype(self) -> torch.dtype:
+        """QK accumulation type of the paged candidate filter."""
+        return self._impl.acc_dtype
 
     @property
     def deterministic(self) -> bool:

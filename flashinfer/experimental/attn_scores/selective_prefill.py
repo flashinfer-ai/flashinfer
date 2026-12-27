@@ -274,13 +274,21 @@ class _CapacitySelectiveTopKPlan:
             weights_dtype=weights_dtype,
             logits_dtype=logits_dtype,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
+            fp16_filter=not (
+                publish_candidate_blocks
+                or candidate_capacity
+                or (
+                    num_heads == 64
+                    and max_context_length // compression_ratio <= 32 * top_k
+                )
+            ),
         )
         if backend == "primsts" and (
             (self._supports_packed and not self._packed_windows)
-            or acc_dtype != torch.float32
+            or (acc_dtype != torch.float32 and math_mode != "native_fp16")
         ):
-            # PrimsTS serves token TopK over one request or packed request windows,
-            # with FP32 accumulation; candidate-block plans stay on cutedsl.
+            # PrimsTS serves token TopK over one request or packed request windows.
             backend = resolve_prefill_backend(
                 "cutedsl",
                 num_heads=num_heads,
@@ -513,7 +521,9 @@ class _CapacitySelectiveTopKPlan:
             self._candidate_starts = torch.zeros_like(self._starts)
         self._keys = None
         self._scales = None
-        self._qwen = model_config == "Qwen3.8-Flash-Next" and backend != "primsts"
+        self._qwen = model_config == "Qwen3.8-Flash-Next" and (
+            backend != "primsts" or self._acc_dtype == torch.float16
+        )
         self._fast = math_mode == "relu_fast"
         # PrimsTS checks the bound K extent in per-layer metadata. Step-only
         # bounds check a shorter K with the key-capacity guard.

@@ -547,7 +547,35 @@ def table_decode_offers(
     compression_ratio=None,
     alternates=False,
     spec=None,
+    unit_scale=False,
 ):
+    if shape.math_mode == "native_fp16":
+        source = replace(shape, math_mode="relu_fast")
+        found = set()
+        for index, offer, _ in table_decode_offers(
+            source,
+            num_pages=num_pages,
+            limits=limits,
+            compression_ratio=compression_ratio,
+            alternates=True,
+            spec=spec,
+        ):
+            try:
+                cfg = offer.k2.fp16_twin(unit_scale=unit_scale)
+                twin = replace(offer, k2=cfg)
+                if twin in found:
+                    continue
+                plan = bind_decode_offer(source, twin, num_pages=num_pages)
+                resolve_shape_decode(source, plan, num_pages=num_pages, spec=spec)
+            except TacticRejected:
+                continue
+            found.add(twin)
+            yield index, twin, plan
+            if not alternates:
+                return
+        if not found:
+            raise TacticRejected("no FP16 twin binds this paged shortlist")
+        return
     base = _decode_base_shortlist(shape)
     if not base:
         return
@@ -674,7 +702,7 @@ def resolve_bound_decode(
         page_size=cfg.page_size,
         next_n=next_n,
         top_k=plan.top_k,
-        math_mode=cfg.math_mode,
+        math_mode="relu_fast" if cfg.math_mode == "native_fp16" else cfg.math_mode,
         uniform_query_weight=cfg.uniform_query_weight,
         sms=num_sms,
         arch=arch,

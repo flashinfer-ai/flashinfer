@@ -59,7 +59,8 @@ def banked_raster_config(
         num_kv_stages=4,
         num_umma_stages=1,
         stage_unroll=1,
-        tmem_ld_width=16,
+        # SASS: wider packed loads move the accumulator release earlier.
+        tmem_ld_width=64 if math_mode == "native_fp16" else 16,
         tmem_ld_wait="stage",
         math_registers=112,
         specialized_registers=32,
@@ -408,6 +409,18 @@ def work_item_length(cfg, rows, num_sms, arch, tactic=None):
         if tiling is None or tiling[0] != cfg.tile_q:
             quantum = 256
     return cfg.work_item_length((quantum + unroll - 1) // unroll * unroll)
+
+
+def fp16_choices(cell_choices, unit_scale, sampler_identity):
+    unique = {}
+    for choice, entry in cell_choices.items():
+        try:
+            twin = entry[1].fp16_twin(unit_scale=unit_scale)
+        except TacticRejected:
+            continue
+        identity = (twin, choice.kv_per_work_item, sampler_identity(choice.sampler))
+        unique.setdefault(identity, (choice, entry))
+    return dict(unique.values())
 
 
 def capacity_profile_engine(

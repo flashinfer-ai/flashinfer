@@ -168,6 +168,7 @@ class PagedSelectiveTopK:
         head_dim,
         top_k,
         math_mode,
+        acc_dtype=torch.float32,
         uniform_query_weight,
         compression_ratio,
         qkv_dtype,
@@ -184,7 +185,27 @@ class PagedSelectiveTopK:
         self._deterministic = deterministic
         self._sort = sort
         self._return_topk_scores = return_topk_scores
-        if (
+        self.acc_dtype = acc_dtype
+        if acc_dtype not in (torch.float32, torch.float16):
+            raise ValueError("acc_dtype must be torch.float32 or torch.float16")
+        if acc_dtype == torch.float16:
+            if not (
+                math_mode == "native_fp16"
+                and qkv_dtype == "fp8"
+                and logits_dtype == torch.float16
+                and weights_dtype == torch.float32
+                and num_heads in (4, 8, 32, 64)
+                and head_dim == 128
+                and top_k == 512
+                and not (deterministic or sort or return_topk_scores)
+                and spec is None
+            ):
+                raise ValueError(
+                    "acc_dtype=torch.float16 requires math_mode='native_fp16', FP8 Q/K, "
+                    "FP16 logits, FP32 weights, H4/H8/H32/H64, D128, top_k=512, "
+                    "and default index-only selection without spec"
+                )
+        elif (
             head_dim != 128
             or qkv_dtype != "fp8"
             or logits_dtype != torch.float32
@@ -196,6 +217,7 @@ class PagedSelectiveTopK:
         model_config = resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
         )
+        self._unit_scale = model_config == "Qwen3.8-Flash-Next"
         uniform_query_weight = resolve_uniform_query_weight(
             uniform_query_weight,
             backend="primsts",
@@ -245,7 +267,10 @@ class PagedSelectiveTopK:
         self._max_chunk_size, self._max_batch_size = max_chunk_size, max_batch_size
         self._math_mode = "relu_fast" if math_mode is None else math_mode
         self.uniform_query_weight = uniform_query_weight
-        if self._math_mode not in ("relu_fast", "relu_strict"):
+        if acc_dtype == torch.float32 and self._math_mode not in (
+            "relu_fast",
+            "relu_strict",
+        ):
             raise ValueError("backend='primsts' requires relu_fast or relu_strict")
         from flashinfer.experimental.attn_scores.selective_decode import decode_dispatch
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
@@ -493,6 +518,10 @@ class PagedSelectiveTopK:
             )
             if selected is not None:
                 return self._launch(selected, out=out)
+        if self.acc_dtype == torch.float16:
+            raise ValueError(
+                "FP16 accumulation requires a supported paged shortlist plan without tactic overrides"
+            )
 
         # The selected sampler determines whether K2 needs a written range.
         plan_key = (batch, next_n, tactic_key, sampler_tactic)
@@ -692,6 +721,7 @@ class PagedSelectiveTopK:
                 compression_ratio=self._compression_ratio,
                 alternates=True,
                 spec=self._spec,
+                unit_scale=self._unit_scale,
             )
         )
         if not entries:
@@ -699,9 +729,16 @@ class PagedSelectiveTopK:
         indices, offers, plans = zip(*entries, strict=True)
         context, tactic_keys = (), ()
         if len(offers) > 1:
-            choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
+            lookup = (
+                replace(shape, math_mode="relu_fast")
+                if self.acc_dtype == torch.float16
+                else shape
+            )
+            choices = decode_shortlist(lookup, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
             context = (shape.tuning_key(), decode_winner_source_digest(), "layer_cupti")
+            if self.acc_dtype == torch.float16:
+                context = (*context, ("unit_scale", self._unit_scale))
             if self._spec is not None:
                 context = (*context, ("spec", self._spec._key))
             options = (self.deterministic, self.sort, self.return_topk_scores)

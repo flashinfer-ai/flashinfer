@@ -132,6 +132,7 @@ class ThrowawayTopK:
         math_mode="relu_strict",
         acc_dtype=torch.float32,
         uniform_query_weight=False,
+        unit_scale=False,
         out=None,
         _score_ends=None,
         _token_score_buffers=None,
@@ -219,11 +220,22 @@ class ThrowawayTopK:
             weights_dtype=weights_dtype,
             logits_dtype=logits_dtype,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
+            fp16_filter=_capacity_staged
+            and not (heads == 64 and k.shape[0] <= 32 * top_k),
         )
         self.resolved_backend = backend
         if uniform_query_weight and backend != "primsts":
             raise ValueError("uniform_query_weight requires PrimsTS FP8 scoring")
         use_banked = self._prims_banked_candidates = backend == "primsts"
+        packed_acc = use_banked and acc_dtype == torch.float16
+        requested_mode = math_mode
+        if packed_acc:
+            # K1, the arena layout and the serving geometry follow FP32. Only
+            # K2 changes arithmetic; the selector still ranks FP16 logits.
+            math_mode = "relu_fast"
+            self._unit_scale = unit_scale
+        sample_dtype = torch.float32 if packed_acc else logits_dtype
         if use_banked and (_filter_config or {}).get("publish_blocks"):
             raise ValueError("PrimsTS does not support candidate block publication")
         # The CuTe DSL backend stores every key for short domains. Native
@@ -598,7 +610,7 @@ class ThrowawayTopK:
             top_k,
             heads,
             self.qkv_dtype,
-            logits_dtype,
+            sample_dtype,
             policy.get("strict_interleave") and math_mode == "relu_strict",
             dsv4,
         )
@@ -663,7 +675,9 @@ class ThrowawayTopK:
             and logits_dtype in (torch.float16, torch.bfloat16)
             and cols <= 65536
         )
-        if heads == 4 and self.qkv_dtype == "fp8" and (native_bf16 or native_fp16):
+        if use_banked or (
+            heads == 4 and self.qkv_dtype == "fp8" and (native_bf16 or native_fp16)
+        ):
             self.packed = False
         raster_cfg = None
         offered_raster = None
@@ -687,7 +701,7 @@ class ThrowawayTopK:
             supports_raster = (
                 not policy.get("packed_windows")
                 and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
+                and (logits_dtype == torch.float32 or packed_acc)
             )
             if (
                 explicit_candidate_tactic is not None
@@ -695,7 +709,8 @@ class ThrowawayTopK:
             ):
                 if not supports_raster:
                     raise TacticRejected(
-                        "banked raster requires single-request FP8 prefill with FP32 logits"
+                        "banked raster requires single-request FP8 prefill with "
+                        "FP32 logits or native FP16 accumulation"
                     )
                 raster_cfg = prefill_binding.banked_raster_config(
                     candidate_arch, heads, math_mode, self.pdl, uniform_query_weight,
@@ -748,7 +763,7 @@ class ThrowawayTopK:
         arena_words = max(
             candidate_words,
             qtile * words_per_recovery_row,
-            rows * (sample_extent + 32) * score_bytes // 8,
+            rows * (sample_extent + 32) * sample_dtype.itemsize // 8,
         )
         # K2/K3 variants never run concurrently. Keep the incumbent row stride
         # and K4 recovery geometry independent of any raster view, allocating a
@@ -778,10 +793,10 @@ class ThrowawayTopK:
         self.recovery_candidates = self._candidate_arena[
             dense_words : dense_words + self.recovery_rows * recovery_words
         ].view(self.recovery_rows, recovery_words)
-        sample_logits = self._candidate_arena.view(logits_dtype)[
+        sample_logits = self._candidate_arena.view(sample_dtype)[
             : rows * (sample_extent + 32)
         ].view(rows, sample_extent + 32)
-        self.upper_samples = empty((rows, 288), logits_dtype)
+        self.upper_samples = empty((rows, 288), sample_dtype)
         self.workspace = {
             "arena": self._candidate_arena,
             "samples": self.upper_samples,
@@ -1054,7 +1069,7 @@ class ThrowawayTopK:
             self._candidate_key = candidate_shortlist_key(
                 num_heads=heads,
                 head_dim=128,
-                math_mode=math_mode,
+                math_mode=requested_mode,
                 arch=candidate_arch.name,
                 top_k=top_k,
             )
@@ -1141,7 +1156,7 @@ class ThrowawayTopK:
             self.qkv_dtype,
             top_k,
             self.capacity,
-            dtype,
+            DTYPES[sample_dtype],
             sms,
             6 if heads in (4, 32) or dsv4 else 4,
             signature(sample_args, ()),
@@ -1157,7 +1172,7 @@ class ThrowawayTopK:
             exhaustive=exhaustive,
             prepare_filter_weights=prepare_filter_weights,
             native_bf16=native_bf16,
-            native_fp16=native_fp16,
+            native_fp16=native_fp16 and not packed_acc,
             cache_native_weights=short_publisher,
             separate_span_loops=separate_span_loops,
             pair_native_queries=(
@@ -1713,7 +1728,7 @@ class ThrowawayTopK:
             recovery_splits,
             512,
             recovery_signature,
-            safe,
+            safe and not packed_acc,
             tuple(sorted(tuning.items())),
             heads=heads,
             glm_mid_idle=glm_mid_window,
@@ -1812,12 +1827,12 @@ class ThrowawayTopK:
                     sampler_choices[tactic] = prepared_sampler.with_tactic(tactic)
                 return sampler_choices[tactic].variant_name
 
-            cfg = self._candidate_config
+            cfg = self._geometry_config if packed_acc else self._candidate_config
             cell_choices = {}
             if (
                 explicit_candidate_tactic is None
                 and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
+                and (logits_dtype == torch.float32 or packed_acc)
             ):
                 cell_choices = table_prefill_choices(
                     candidate_arch,
@@ -1844,6 +1859,10 @@ class ThrowawayTopK:
                     sampler_identity=sampler_identity,
                     uniform_query_weight=uniform_query_weight,
                 )
+                if packed_acc:
+                    cell_choices = prefill_binding.fp16_choices(
+                        cell_choices, unit_scale, sampler_identity
+                    )
             if deterministic:
                 # Deterministic tie rescue reads the banked arena layout.
                 cell_choices = {
@@ -1878,7 +1897,9 @@ class ThrowawayTopK:
                     _filter_config=_filter_config,
                     chunk_rows=chunk_rows,
                     pdl=self.pdl,
-                    math_mode=math_mode,
+                    math_mode=requested_mode,
+                    acc_dtype=acc_dtype,
+                    unit_scale=unit_scale,
                     uniform_query_weight=uniform_query_weight,
                     _validate_numerics=False,
                     backend=backend,
@@ -1901,7 +1922,7 @@ class ThrowawayTopK:
                 candidate_cols,
                 self.pdl,
                 tuple(sorted(policy.items())),
-                tuple(sorted(cfg.cache_fields().items())),
+                tuple(sorted(self._candidate_config.cache_fields().items())),
                 *(("return-topk-scores", str(_token_score_buffers[0].dtype))
                   if self.emits_scores else ()),
                 ("deterministic", deterministic, "sort", sort),
@@ -1925,7 +1946,7 @@ class ThrowawayTopK:
                     self._candidate_chains[choice] = [
                         stage for stage in self.stages if stage[0] != "K1"
                     ]
-                    self._candidate_configs[choice] = cfg
+                    self._candidate_configs[choice] = self._candidate_config
             # Sampler variants share the prepared sample plane and bounds.
             sampler_stages = {None: self.stages[0]}
 
@@ -2010,12 +2031,20 @@ class ThrowawayTopK:
                 else:
                     offered_cfg = offered_configs.get(choice)
                     raster = offered_cfg if choice.split_kv == "auto" else None
-                    resolved = raster or (
-                        prefill_mixed_incumbent(
-                            offered_cfg, cfg, choice.kv_per_work_item, incumbent_work_item
+                    resolved = (
+                        offered_cfg
+                        if packed_acc
+                        else raster
+                        or (
+                            prefill_mixed_incumbent(
+                                offered_cfg,
+                                cfg,
+                                choice.kv_per_work_item,
+                                incumbent_work_item,
+                            )
+                            if offered_cfg is not None
+                            else None
                         )
-                        if offered_cfg is not None
-                        else None
                     )
                     tactic = choice.tactic
                     if choice.epi_wg_kv > 1:

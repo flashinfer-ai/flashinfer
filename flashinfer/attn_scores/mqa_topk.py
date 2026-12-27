@@ -19,7 +19,11 @@ from typing import Any, Literal
 
 import torch
 
-from ..api_logging import flashinfer_experimental_api
+from ..api_logging import (
+    experimental_auto_backends_allowed,
+    flashinfer_experimental_api,
+    require_experimental_auto_backends,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -144,6 +148,9 @@ class FP8MQATopKWrapper:
     FP32 scales, weights and logits, and head dimension 128, including
     ``deterministic``, ``sort`` and ``return_topk_scores``. Candidate-block
     publication and consumption use cutedsl.
+    With FP8 inputs, FP32 weights, FP16 logits and ``native_fp16``, opt in
+    to FP16 filter accumulation with ``acc_dtype=torch.float16``. Generic Q
+    must fill the E4M3FN range (448 / amax); no range check is performed.
     An unsupported PrimsTS input contract uses cutedsl when supported there.
     Construction raises if neither backend supports the contract.
     ``resolved_backend`` reports the serving backend, including PrimsTS
@@ -154,9 +161,10 @@ class FP8MQATopKWrapper:
     Model selection uses head count, head dimension, TopK and compression ratio.
     Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection on
     CuTeDSL requires weights equal to ``1/sqrt(128)`` rounded to the planned
-    dtype and unit K scales for FP8. PrimsTS uses a runtime scalar (default
-    ``1.0``) and retains K scales. Head arithmetic and logits precision are
-    independent. ``logits_dtype`` defines score ordering, including ties.
+    dtype and unit K scales for FP8. With FP32 accumulation, PrimsTS uses a
+    runtime scalar (default ``1.0``) and retains K scales. Head arithmetic
+    and logits precision are independent. ``logits_dtype`` defines score
+    ordering, including ties.
 
     ``run`` returns shared int32 token indices local to each request, padded
     with -1. ``deterministic=True`` favors smaller indices at the cutoff.
@@ -182,8 +190,13 @@ class FP8MQATopKWrapper:
         Scoring strategy, currently ``"selective"``.
     backend : {"auto", "cutedsl", "primsts", "specialized"}, optional
         Kernel backend, default ``"cutedsl"``. ``"specialized"`` serves SM103
-        full prefill. ``"auto"`` routes between cutedsl and specialized as
-        described below. Explicit ``"primsts"`` supports H4/H8/H32/H64,
+        full prefill. With ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``,
+        ``"auto"`` prefers PrimsTS for single-request H4 FP16 accumulation
+        within its capacity limits, with default index-only output. Named
+        Qwen requires ``uniform_query_weight=True`` for this route; otherwise
+        auto preserves the tensor-weight contract. Other auto requests use
+        cutedsl or specialized as described below. Explicit
+        ``"primsts"`` supports H4/H8/H32/H64,
         contiguous FP8 keys with FP32 key scales, FP32 weights and logits,
         TopK 512/1024/2048, and ``relu_fast`` or ``relu_strict`` arithmetic.
         PrimsTS accepts up to 8,192 query rows and 1,048,576 compressed keys,
@@ -217,10 +230,12 @@ class FP8MQATopKWrapper:
         Python float as ``weights`` in ``run`` or ``run_scaled``, or omit
         ``weights`` to use ``1.0``. ``None`` (the default) enables this
         automatically for ``model_config="Qwen3.8-Flash-Next"`` when resolved
-        to PrimsTS (keeping real key scales) and leaves other configs opt-in.
-        Pass ``False`` explicitly to keep the ``[Q, H]`` head-weight tensor
-        contract (including ``input_buffers()["weights"]``) for
-        ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
+        to PrimsTS (keeping real key scales in FP32 accumulation) and leaves
+        other configs opt-in. Only explicitly named Qwen with native FP16
+        accumulation requires unit key scales and a nonnegative scalar weight;
+        it does not rescale Q. Pass ``False`` explicitly to keep the ``[Q, H]``
+        head-weight tensor contract (including ``input_buffers()["weights"]``)
+        for ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
     weights_dtype : torch.dtype
         Head-weight storage dtype (FP32 or BF16).
     model_config : str, optional
@@ -253,7 +268,7 @@ class FP8MQATopKWrapper:
     lifetime of the graph. Avoid ``plan``, ``clear_pools`` and a ``run`` that
     binds new K storage while another thread performs global capture.
 
-    ``backend="auto"`` routes between the named backends and preserves this
+    Outside the FP16 route, ``backend="auto"`` preserves the following
     common contract: the "specialized" backend's narrower numerical
     contract (unit ``k_scale``, positive per-row-constant ``weights``) is
     verified on every eager call, and a violating eager call falls back to
@@ -287,10 +302,10 @@ class FP8MQATopKWrapper:
     tile by ``2**-9`` in shared memory (rounded to E4M3FN) and apply the 512
     factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
     range because values with ``|q| < 8`` round to integers. Exception:
-    CuTeDSL with ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
-    (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
-    ``Q . K`` dot products and partial sums to stay within FP16 range
-    (``<= 65504``).
+    ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
+    (``k_scale=1``) and a nonnegative scalar weight, skips the ``2**-9`` Q
+    rescale, and therefore requires raw ``Q . K`` dot products and partial sums
+    to stay within FP16 range (``<= 65504``).
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
@@ -342,8 +357,6 @@ class FP8MQATopKWrapper:
             )
         if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
             raise TypeError("uniform_query_weight must be bool or None")
-        if uniform_query_weight and backend != "primsts":
-            raise ValueError("uniform_query_weight requires backend='primsts'")
 
         spec = _validate_spec(spec, top_k)
         if spec is not None and (
@@ -377,6 +390,22 @@ class FP8MQATopKWrapper:
             sort=sort,
             return_topk_scores=return_topk_scores,
         )
+        if (
+            backend == "auto"
+            and acc_dtype == torch.float16
+            and experimental_auto_backends_allowed()
+            and not declare_specialized_contract
+            and (model_config != "Qwen3.8-Flash-Next" or uniform_query_weight is True)
+        ):
+            from ..experimental.attn_scores._selective_math_policy import (
+                prefer_fp16_prefill,
+            )
+
+            if prefer_fp16_prefill(options):
+                require_experimental_auto_backends("FP8MQATopKWrapper -> primsts")
+                backend = "primsts"
+        if uniform_query_weight and backend != "primsts":
+            raise ValueError("uniform_query_weight requires backend='primsts'")
         self._capacity_plan: Any
         if backend == "specialized":
             # Agent-generated SM103 kernel for aligned full prefill
@@ -572,8 +601,10 @@ class FP8MQATopKWrapper:
             when ``uniform_query_weight=False``. FP32 weights are contiguous;
             BF16 rows may be padded. With ``uniform_query_weight=True``, pass a
             finite Python float scalar applied to every head at runtime without
-            recompiling, or omit this operand to use ``1.0``. No head-dimension
-            normalization is applied. CUDA graphs retain the captured scalar.
+            recompiling, or omit this operand to use ``1.0``. The scalar must
+            be nonnegative for explicitly named Qwen with FP16 accumulation.
+            No head-dimension normalization is applied. CUDA graphs retain the
+            captured scalar.
         k : torch.Tensor
             Contiguous CUDA keys: E4M3FN ``[N, D]`` for FP8 and MXFP8, or
             packed int8 or uint8 ``[N, D/2]`` for MXFP4. Block-scaled storage has

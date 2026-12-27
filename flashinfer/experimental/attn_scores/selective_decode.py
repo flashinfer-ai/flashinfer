@@ -1300,6 +1300,11 @@ class DecodeSelectiveWorkspace:
             raise ValueError(
                 "candidate_plan uniform_query_weight must match uniform_query_weight"
             )
+        if plan.kernel.cfg.math_mode != math_mode:
+            raise ValueError("candidate_plan math_mode must match math_mode")
+        if math_mode == "native_fp16":
+            # Sampling thresholds and queue recovery stay in FP32.
+            math_mode = "relu_fast"
         global_pooled, balanced_kv = (
             plan.dispatch.global_pooled,
             plan.dispatch.balanced_kv,
@@ -1710,7 +1715,24 @@ class DecodeSelectiveWorkspace:
         selector_builder = (
             compile_private_selector if split_kv == 2 else compile_selector
         )
-        if global_pooled:
+        if (
+            candidate.cfg.math_mode == "native_fp16"
+            and not candidate.cfg.rescale_q
+            and global_pooled
+        ):
+            from .kernels.selective_topk.prefill.pooled_selection import PooledSelector
+            from .prims_ts.attn_score_decode import decode_boundary_scores
+
+            assert not selector_options
+            selector = PooledSelector(top_k, 1, 1, pdl=True, recover_failed_row=True)
+            selector.boundary_scores = decode_boundary_scores
+            select_args = (
+                *select_args[:-2],
+                (upper, qview, pageview, (block_table, wview)),
+                selector_queue,
+            )
+            selector = compile_stage(selector, select_args)
+        elif global_pooled:
             from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
                 compile_pooled_selector,
             )

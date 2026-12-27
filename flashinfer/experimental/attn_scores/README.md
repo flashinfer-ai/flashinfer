@@ -1,14 +1,15 @@
 # Experimental MQA TopK
 
 `FP8MQATopKWrapper` accepts contiguous K and scales for selective prefill.
-It uses `backend="cutedsl"`, the only supported backend.
+It defaults to `backend="cutedsl"`. Explicit `backend="primsts"` requests use
+CuTeDSL for unsupported input contracts when available.
 
 Selective prefill accepts
 H4/H32/H64, D128, TopK 512/1024/2048, compression ratio 1, 2 or 4, and FP8,
 MXFP8 or MXFP4 inputs. Full-domain prefill supports packed requests with up to
 1,048,576 keys per request after pooling. Each request may contribute any number
-of Q rows within its capacity, including zero or one. There is no dedicated
-decode backend. Candidate consumption
+of Q rows within its capacity, including zero or one. For paged decode, use the
+separate experimental `FP8PagedMQATopKWrapper`. Candidate consumption
 allows 1,048,576 + max_chunk_size keys in the source pool. Q capacity must be a
 multiple of 64, 8 or 4 for H4, H32 or H64 respectively. Output indices are
 request-local and followed by -1 padding. Pack Q and KV by request and pass
@@ -64,7 +65,7 @@ H64 (`top_k=2048`). For standard 448 / amax callers it accepts the full E4M3FN
 range because the filter multiplies its Q tiles by `2**-9` before the tensor
 cores read them. That step rounds Q elements below 8 in magnitude to integers,
 so Q must fill the range as the 448 / amax quantization does; a much smaller
-range loses recall silently. On CuTeDSL, `model_config="Qwen3.8-Flash-Next"` uses unscaled
+range loses recall silently. `model_config="Qwen3.8-Flash-Next"` uses unscaled
 unit-scale FP8 inputs, skips the `2**-9` Q rescale, and requires raw `Q . K`
 dot products and partial sums to remain within FP16 range (`<= 65504`). See
 `FP8MQATopKWrapper`.
@@ -72,12 +73,28 @@ dot products and partial sums to remain within FP16 range (`<= 65504`). See
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` on
 `backend="cutedsl"` requires weights of `1/sqrt(128)` rounded to the planned
-weight dtype and unit K scales for FP8. On `backend="primsts"`, omitting `uniform_query_weight` automatically
-enables `uniform_query_weight=True` (keeping real K scales; omit `weights` in
-`run()` for `1.0` or pass a float), while passing `uniform_query_weight=False`
-explicitly keeps the per-head weight tensor contract (including
-`input_buffers()["weights"]`). Other inputs with the same shape
-retain the general numerical contract.
+weight dtype and unit K scales for FP8. On `backend="primsts"`, omitting
+`uniform_query_weight` automatically enables `uniform_query_weight=True`
+(keeping real K scales in FP32 accumulation; omit `weights` in `run()` for
+`1.0` or pass a float), while passing `uniform_query_weight=False` explicitly
+keeps the per-head weight tensor contract (including
+`input_buffers()["weights"]`). Named Qwen with FP16 accumulation instead
+requires unit K scales; no other model skips query rescaling, even when using
+a scalar weight. Other inputs with the same shape retain the general numerical
+contract.
+
+Use `math_mode="native_fp16"`, `acc_dtype=torch.float16` and
+`logits_dtype=torch.float16` with FP8 inputs and FP32 weights. With
+`FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`, `backend="auto"` prefers
+PrimsTS for single-request H4 prefill with default index-only output within
+its capacity limits. For named Qwen opt into scalar weights with
+`uniform_query_weight=True`; auto otherwise preserves tensor weights.
+Explicit `backend="cutedsl"` and FP32 accumulation keep their existing routes.
+
+Paged decode supports the same FP16 options for H4/H8/H32/H64, D128,
+TopK 512 and page sizes 32/64/128, with unsorted, nondeterministic indices
+and no tactic overrides. The filter uses FP16; sampling and recovery use
+FP32. Keep FP16 intermediates finite on every layer and replay.
 
 > [!NOTE]
 > Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1 and use one policy.

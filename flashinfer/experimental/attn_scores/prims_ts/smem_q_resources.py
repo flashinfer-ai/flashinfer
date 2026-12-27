@@ -20,6 +20,7 @@ from typing import Any, Optional
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
+from cutlass._mlir.dialects._nvvm_enum_gen import SharedSpace
 from cutlass.cutlass_dsl import Constexpr
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.memory import SmemAllocation
@@ -31,6 +32,7 @@ from cutlass.experimental.task_scheduling.resources import (
     producer_work,
 )
 
+from ..kernels.selective_topk.prefill.native_lowp_math import FP16_REBALANCE_INV
 from .attn_score_config import AttnScoreConfig
 from .attn_score_math import make_warp_uniform_i64
 from .attn_score_utils import _smem_stage
@@ -156,3 +158,29 @@ class SmemQResource(MemoryResource):
                     )
         else:
             self._tma(stage_info, (Int32(0), query_start * Int32(self.cfg.num_heads)))
+
+
+@dataclass(kw_only=True)
+class RescaledQResource(MemoryResource):
+    # Borrow Q's physical stages; UMMA still owns the final read and release.
+    allocation: Constexpr[SmemAllocation] = None
+    # Size of one swizzled stage in bytes.
+    stage_bytes: Constexpr[int] = 0
+    # Math threads in the first stream.
+    threads: Constexpr[int] = 0
+
+    @producer_work
+    @cute.jit
+    def rescale(self, stage_info: StageInfo) -> None:
+        stage = _smem_stage(stage_info, self.allocation, self.stage_bytes, Int32)
+        tidx = cute.arch.thread_idx()[0]
+        # Every byte is transformed independently, so the swizzle is immaterial.
+        for i in cutlass.range(tidx, self.stage_bytes // 16, self.threads, unroll=1):
+            ptr = stage.data_ptr(i * 4)
+            words = prims.load_ext(ptr, dtype=Int32, count=4)
+            values = words.bitcast(cutlass.Float8E4M3FN).to(cutlass.Float16)
+            scaled = values * cutlass.vector.full(
+                [16], FP16_REBALANCE_INV, cutlass.Float16
+            )
+            prims.store_ext(scaled.to(cutlass.Float8E4M3FN).bitcast(Int32), ptr)
+        prims.fence_proxy(kind=prims.Proxy.ASYNC_SHARED, space=SharedSpace.shared_cta)

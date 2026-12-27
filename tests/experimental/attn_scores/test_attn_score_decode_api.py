@@ -1085,3 +1085,104 @@ def test_qwen38_paged_decode_auto_enables_uniform_query_weight(uniform_query_wei
         ValueError, match="scalar weights require uniform_query_weight=True"
     ):
         wrapper.run(case.q, 1.0, case.pool)
+
+
+def test_scaled_fp16_paged_decode():
+    from flashinfer import FP8PagedMQATopKWrapper
+
+    wrapper = FP8PagedMQATopKWrapper(
+        max_context_length=8192,
+        max_chunk_size=10,
+        max_batch_size=2,
+        device="cuda",
+        num_heads=8,
+        page_size=32,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    lengths = torch.full((2,), 8192, device="cuda", dtype=torch.int32)
+    table = torch.zeros((2, 256), device="cuda", dtype=torch.int32)
+    table[0, 16:32] = 1
+    table[1, 32:48] = 1
+    pool = torch.zeros((2, 32, 1, 132), device="cuda", dtype=torch.uint8)
+    pages = pool.view(2, -1)
+    pages[:, : 32 * 128].view(torch.float8_e4m3fn).fill_(2)
+    scales = pages[:, 32 * 128 :].view(torch.float32)
+    scales[0].fill_(0.25)
+    scales[1].fill_(0.5)
+    q = torch.full((2, 5, 8, 128), 448.0, device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.full((2, 5, 8), 1 / 128, device="cuda", dtype=torch.float32)
+    wrapper.plan(lengths, table, next_n=5)
+    actual = wrapper.run(q, weights, pool)
+    expected = torch.arange(512, device="cuda", dtype=torch.int32)[None, None, :]
+    expected = (
+        expected
+        + torch.tensor([512, 1024], device="cuda", dtype=torch.int32)[:, None, None]
+    )
+    assert torch.equal(actual.view(2, 5, 512).sort().values, expected.expand(-1, 5, -1))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(lengths, table, next_n=5)
+        indices = wrapper.run(q, weights, pool)
+    indices.fill_(-2)
+    table.copy_(table.flip(0))
+    graph.replay()
+    assert torch.equal(
+        indices.view(2, 5, 512).sort().values, expected.flip(0).expand(-1, 5, -1)
+    )
+
+
+def test_native_fp16_paged_decode():
+    from flashinfer import FP8PagedMQATopKWrapper
+
+    wrapper = FP8PagedMQATopKWrapper(
+        max_context_length=4 * 131072,
+        max_chunk_size=32,
+        max_batch_size=32,
+        device="cuda",
+        num_heads=4,
+        compression_ratio=4,
+        page_size=64,
+        model_config="Qwen3.8-Flash-Next",
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    lengths = torch.full((32,), 131072, dtype=torch.int32, device="cuda")
+    table = torch.zeros((32, 2048), dtype=torch.int32, device="cuda")
+    # Give the sampler a middle band so the zero tail doesn't force recovery.
+    table[:, :64] = 2
+    table[:, 64:72] = 1
+    pool = torch.zeros((5, 64, 1, 132), dtype=torch.uint8, device="cuda")
+    pages = pool.view(5, -1)
+    pages[:, 64 * 128 :].view(torch.float32).fill_(1)
+    pages[1, : 64 * 128].view(torch.float8_e4m3fn).fill_(1)
+    pages[2, : 64 * 128].view(torch.float8_e4m3fn).fill_(0.5)
+    q = (
+        torch.eye(4, device="cuda")
+        .repeat(8, 1)
+        .view(32, 1, 4, 1)
+        .expand(-1, -1, -1, 128)
+        .to(torch.float8_e4m3fn)
+        .contiguous()
+    )
+    wrapper.plan(lengths, table, next_n=1)
+    indices = wrapper.run(q, kv_fused=pool)
+    expected = torch.arange(4096, 4608, device="cuda", dtype=torch.int32).expand(32, -1)
+    assert torch.equal(indices.sort().values, expected)
+
+    # Leave 511 clear winners. The last key beats 64 others by 1/64
+    # in FP32, but all 65 dots round to 95.25 in the FP16 filter.
+    table[:, 71] = 3
+    table[:, 72] = 4
+    keys = pages[:, : 64 * 128].view(torch.float8_e4m3fn).view(5, 64, 128)
+    keys[3, :63].fill_(1)
+    keys[3, 63, :127].fill_(0.75)
+    keys[4, :, :127].fill_(0.75)
+    keys[4, 63, 127].fill_(1 / 64)
+    wrapper.plan(lengths, table, next_n=1)
+    indices = wrapper.run(q, 128**-0.5, pool)
+    winners = expected.clone()
+    winners[:, -1] = 73 * 64 - 1
+    assert torch.equal(indices.sort().values, winners)

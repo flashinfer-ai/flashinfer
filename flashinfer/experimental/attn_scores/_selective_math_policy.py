@@ -73,8 +73,56 @@ def validate_math_mode(math_mode, *, qkv_dtype, num_heads, logits_dtype):
     return _validate_math_mode(math_mode)
 
 
+def prefer_fp16_prefill(options):
+    """Use the packed H4 filter within the single-request shortlist envelope."""
+    from .prims_ts.attn_score_config import AttnScoreBindingEnvelope, TacticRejected
+
+    if (
+        options["num_heads"] != 4
+        or options["max_batch_size"] != 1
+        or options["max_chunk_size"] > AttnScoreBindingEnvelope.prefill_query_rows
+        or options["candidate_capacity"]
+        or options["publish_candidate_blocks"]
+        or options["return_topk_scores"]
+        or options["sort"]
+        or options["deterministic"]
+        or type(options["compression_ratio"]) is not int
+        or options["compression_ratio"] <= 0
+    ):
+        return False
+    try:
+        AttnScoreBindingEnvelope.validate_context(
+            options["max_context_length"] // options["compression_ratio"]
+        )
+    except TacticRejected:
+        return False
+    return (
+        resolve_prefill_backend(
+            "primsts",
+            num_heads=4,
+            head_dim=options["head_dim"],
+            qkv_dtype=options["qkv_dtype"],
+            weights_dtype=options["weights_dtype"],
+            logits_dtype=options["logits_dtype"],
+            math_mode=options["math_mode"],
+            acc_dtype=options["acc_dtype"],
+            fp16_filter=True,
+        )
+        == "primsts"
+    )
+
+
 def resolve_prefill_backend(
-    backend, *, num_heads, head_dim, qkv_dtype, weights_dtype, logits_dtype, math_mode
+    backend,
+    *,
+    num_heads,
+    head_dim,
+    qkv_dtype,
+    weights_dtype,
+    logits_dtype,
+    math_mode,
+    acc_dtype=torch.float32,
+    fp16_filter=False,
 ):
     """Resolve the input contract once, before binding captured stage launches."""
     if backend not in ("cutedsl", "primsts"):
@@ -84,6 +132,18 @@ def resolve_prefill_backend(
     validate_math_mode(
         math_mode, qkv_dtype=qkv_dtype, num_heads=num_heads, logits_dtype=logits_dtype
     )
+    if (
+        backend == "primsts"
+        and fp16_filter
+        and num_heads in _FP16_ACC_TOP_K
+        and head_dim == 128
+        and qkv_dtype == "fp8"
+        and weights_dtype == torch.float32
+        and logits_dtype == torch.float16
+        and math_mode == "native_fp16"
+        and acc_dtype == torch.float16
+    ):
+        return "primsts"
     requirements = (
         ("num_heads", num_heads, num_heads in (4, 8, 32, 64)),
         ("head_dim", head_dim, head_dim == 128),

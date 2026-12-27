@@ -23,6 +23,11 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 from cutlass._mlir import ir
 
+FP16_REBALANCE_SHIFT = 9
+FP16_REBALANCE_SCALE = float(1 << FP16_REBALANCE_SHIFT)
+FP16_REBALANCE_INV = 2.0**-FP16_REBALANCE_SHIFT
+_FP16_REBALANCE_INV_F16X2_BITS = ((15 - FP16_REBALANCE_SHIFT) << 10) * 0x10001
+
 
 @dsl_user_op
 def native_pack(dtype, a, b, *, loc=None, ip=None):

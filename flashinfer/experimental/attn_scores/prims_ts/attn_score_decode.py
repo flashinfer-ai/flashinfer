@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # Licensed under the Apache License, Version 2.0.
-"""Device metadata for the paged PrimsTS selective scorer."""
+"""Device metadata and boundary scores for the paged PrimsTS selective scorer."""
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -19,6 +19,39 @@ from .attn_score_config import (
 )
 
 # NOTE: Do NOT add global constants here.
+
+
+@cute.jit
+def decode_boundary_scores(inputs, row, indices, size, scratch, threads: Constexpr):
+    # SASS: K2 publishes widened half scores. Refine only Qwen cutoff ties.
+    raw_q, raw_pages, binding = inputs
+    table, weight = binding
+    page_size = raw_pages.shape[1] // 132
+    next_n = raw_q.shape[0] // (4 * table.shape[0])
+    q = cute.recast_tensor(raw_q, cutlass.Float8E4M3FN)
+    pages = cute.recast_tensor(raw_pages, cutlass.Float8E4M3FN)
+    lane = cute.arch.lane_idx()
+    warp = cute.arch.thread_idx()[0] // WARP_SIZE
+    for item in cutlass.range(warp, size, threads // WARP_SIZE):
+        token = indices[item]
+        page = table[row // next_n, token // page_size]
+        offset = (token % page_size) * 128
+        score = cutlass.Float32(0)
+        for head in cutlass.range_constexpr(4):
+            dot = cutlass.Float32(0)
+            for part in cutlass.range_constexpr(4):
+                d = part * WARP_SIZE + lane
+                dot += cutlass.Float32(q[row * 4 + head, d, 0]) * cutlass.Float32(
+                    pages[cutlass.Int64(page), offset + d]
+                )
+            for step in cutlass.range_constexpr(5):
+                dot += cute.arch.shuffle_sync_bfly(dot, 1 << step)
+            score += max(cutlass.Float32(0), dot)
+        if lane == 0:
+            if weight >= 0:
+                scratch[item] = score.bitcast(Int32)
+            else:
+                scratch[item] = -score.bitcast(Int32)
 
 
 def inline_candidate_schedule(lengths, *, l2_raster):

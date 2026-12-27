@@ -1060,15 +1060,18 @@ class GmemThrowawayOutResource(MemoryResource):
             lo += first_key
             group = (row & 7) ^ (first_key >> 2)
         end = self.row_end[0]
-        partial = cute.make_rmem_tensor(4, Uint32)
-        for r in cutlass.range_constexpr(4):
-            partial[r] = Uint32(0)
-        for j in cutlass.range_constexpr(0, rows, 4):
-            quad = self.exchange.load_quad(stage_info, group ^ (j // 4), row)
+        if cutlass.const_expr(self.exchange.packed):
+            mask = self.exchange.load_packed_mask(stage_info, self.row_thr[0])
+        else:
+            partial = cute.make_rmem_tensor(4, Uint32)
             for r in cutlass.range_constexpr(4):
-                if quad[r] >= self.row_thr[0]:
-                    partial[r] = partial[r] | Uint32(1 << (j + r))
-        mask = (partial[0] | partial[1]) | (partial[2] | partial[3])
+                partial[r] = Uint32(0)
+            for j in cutlass.range_constexpr(0, rows, 4):
+                quad = self.exchange.load_quad(stage_info, group ^ (j // 4), row)
+                for r in cutlass.range_constexpr(4):
+                    if quad[r] >= self.row_thr[0]:
+                        partial[r] = partial[r] | Uint32(1 << (j + r))
+            mask = (partial[0] | partial[1]) | (partial[2] | partial[3])
         count = cutlass.max(Int32(0), cutlass.min(Int32(rows), end - lo))
         if count < rows:
             mask = mask & ((Uint32(1) << Uint32(count)) - Uint32(1))
@@ -1360,7 +1363,10 @@ class GmemThrowawayOutResource(MemoryResource):
                     weights is not None and not cfg.uniform_query_weight
                 ):
                     lane = Int32(cute.arch.lane_idx())
-                    w_bits = fp32_to_i32_bits(weights[cfg.num_heads - 1])
+                    last = (
+                        cfg.num_heads // 2 - 1 if cfg.rescale_q else cfg.num_heads - 1
+                    )
+                    w_bits = fp32_to_i32_bits(weights[last])
                     tagged = w_bits ^ lane
                     delta = tagged ^ cute.arch.shuffle_sync(tagged, lane)
                 raw0 = self.row_start[0]

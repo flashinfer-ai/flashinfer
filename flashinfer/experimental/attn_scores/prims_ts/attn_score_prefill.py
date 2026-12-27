@@ -326,6 +326,10 @@ def build_prefill_candidate(
         kv_per_work_item = prefill_binding.work_item_length(
             kernel.cfg, m, sms, arch.name, tactic
         )
+    if getattr(engine, "fp16_acc", False):
+        engine._geometry_config = kernel.cfg
+        twin = kernel.cfg.fp16_twin(unit_scale=engine._unit_scale)
+        kernel = PrimsTSFP8MQASelectiveLogitsKernel.from_config(twin, sms)
     cfg = engine._candidate_config = kernel.cfg
     buffers = cfg.candidate_buffers(m, capacity)
     if cfg.banked_candidates:

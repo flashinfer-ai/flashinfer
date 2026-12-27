@@ -116,6 +116,8 @@ class SmemWResource(MemoryResource):
                 alignment=alignment,
             )
             n = cfg.cols_per_epi_wg
+            if cutlass.const_expr(getattr(cfg, "rescale_q", False)):
+                n //= 2
             if cutlass.const_expr(cfg.epi_qi):
                 n //= 4
             elif cutlass.const_expr(_strict_query_group_halved(cfg)):
@@ -221,6 +223,20 @@ class SmemWResource(MemoryResource):
         if cutlass.const_expr(self.cfg.uniform_query_weight):
             return cutlass.vector.full([1], 0.0, Float32)
         w = self._stage(stage_info, Float32)
+        if cutlass.const_expr(getattr(self.cfg, "rescale_q", False)):
+            # SASS: packing in the drain repeats PRMT for every key tile.
+            base = _epi_wg_q(self.cfg) * Int32(self.cfg.cols_per_epi_wg)
+            pairs = []
+            for h in cutlass.range_constexpr(0, self.cfg.cols_per_epi_wg, 2):
+                pair = cutlass.Vector.from_elements(
+                    (
+                        cutlass.Float16(Float32(w[base + h]) * Float32(512.0)),
+                        cutlass.Float16(Float32(w[base + h + 1]) * Float32(512.0)),
+                    ),
+                    cutlass.Float16,
+                )
+                pairs.append(self._uniform_weight(pair.bitcast(Float32)[0]))
+            return cutlass.Vector.from_elements(tuple(pairs), Float32)
         uniform_lanes = (
             self.cfg.epi_wg_q > 1 or self.cfg.has_store_wg
         ) and not self.cfg.epi_qi

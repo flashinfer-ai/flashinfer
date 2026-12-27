@@ -224,6 +224,10 @@ class Crossing:
         request_marks, request_queue, request_rows = None, None, None
         if cutlass.const_expr(isinstance(recovery_queue, tuple)):
             recovery_queue, request_marks, request_queue, request_rows = recovery_queue
+        boundary_inputs = None
+        if cutlass.const_expr(isinstance(samples, tuple)):
+            samples, q, pages, table = samples
+            boundary_inputs = (q, pages, table)
         pdl_prologue(self.pdl)
         pooled_cursors = None
         if cutlass.const_expr(self.pooled_segments):
@@ -935,6 +939,16 @@ class Crossing:
                     if (not whole) & (not uniform_boundary):
                         # One warp ranks one candidate using parallel comparisons.
                         # Original ck order breaks ties, so ranks remain unique.
+                        if cutlass.const_expr(boundary_inputs is not None):
+                            # The staging barrier retires the histogram; its first
+                            # 128 bins can now hold the secondary keys.
+                            self.boundary_scores(
+                                boundary_inputs, row, ci, m, hist, self.threads
+                            )
+                            cute.arch.barrier(
+                                barrier_id=self.barrier_id,
+                                number_of_threads=self.threads,
+                            )
                         for item in cutlass.range(warp, m, self.threads // 32):
                             key = cutlass.Uint32(ck[item])
                             rank = cutlass.Int32(0)
@@ -943,10 +957,21 @@ class Crossing:
                                 other_key = cutlass.Uint32(0xFFFFFFFF)
                                 if j < m:
                                     other_key = cutlass.Uint32(ck[j])
-                                less = (j < m) & (
-                                    (other_key < key)
-                                    | ((other_key == key) & (j < item))
-                                )
+                                if cutlass.const_expr(boundary_inputs is not None):
+                                    precedes = j < item
+                                    if j < m:
+                                        precedes = (hist[j] > hist[item]) | (
+                                            (hist[j] == hist[item]) & (j < item)
+                                        )
+                                    less = (j < m) & (
+                                        (other_key < key)
+                                        | ((other_key == key) & precedes)
+                                    )
+                                else:
+                                    less = (j < m) & (
+                                        (other_key < key)
+                                        | ((other_key == key) & (j < item))
+                                    )
                                 rank += cutlass.Int32(
                                     cute.arch.popc(cute.arch.vote_ballot_sync(less))
                                 )
@@ -1029,7 +1054,7 @@ class Crossing:
                                 if col + j < required:
                                     out[row, col + j] = staged[col + j]
             else:
-                if cutlass.const_expr(self.det_words):
+                if cutlass.const_expr(self.det_words or boundary_inputs is not None):
                     if tid == 0:
                         if cutlass.const_expr(self.pooled_segments and self.recover_failed_row):
                             # K4 rescans the request when its pooled crossing bin

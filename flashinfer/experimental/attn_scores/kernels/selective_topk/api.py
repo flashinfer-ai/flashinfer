@@ -143,6 +143,9 @@ class ThrowawayTopK:
             weights_dtype=weights_dtype,
             logits_dtype=logits_dtype,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
+            fp16_filter=_capacity_staged
+            and not (q.shape[1] == 64 and k.shape[0] <= 32 * top_k),
         )
         for bounds in (starts, ends):
             if bounds.shape != (q.shape[0],) or bounds.dtype != torch.int32:
@@ -302,6 +305,7 @@ class ThrowawayTopK:
             math_mode=math_mode,
             acc_dtype=acc_dtype,
             uniform_query_weight=uniform_query_weight,
+            unit_scale=model_config == "Qwen3.8-Flash-Next",
             out=out,
             _score_ends=_score_ends,
             _token_score_buffers=_token_score_buffers,

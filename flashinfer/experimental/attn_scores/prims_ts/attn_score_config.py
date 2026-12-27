@@ -14,7 +14,7 @@
 
 """Static configuration of the PrimsTS attention-score (selective logits) kernels."""
 
-from dataclasses import MISSING, asdict, dataclass, field, fields
+from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from enum import Enum
 from functools import cache
 import hashlib
@@ -23,7 +23,7 @@ import math
 from typing import ClassVar, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 import warnings
 
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float16, Float32, Int32, Int64, Uint32
 from cutlass.cute.arch import WARPS_PER_WARPGROUP, WARP_SIZE, clz
 
 
@@ -43,6 +43,7 @@ class StrEnum(str, Enum):
 class MathMode(StrEnum):
     RELU_STRICT = "relu_strict"
     RELU_FAST = "relu_fast"
+    NATIVE_FP16 = "native_fp16"
 
 
 class KScaleLoadRole(StrEnum):
@@ -141,6 +142,8 @@ def score_config_dict(config):
             values.pop(name, None)
     if values.get("uniform_query_weight") is False:
         del values["uniform_query_weight"]
+    if values.get("rescale_q") is False:
+        del values["rescale_q"]
     return values
 
 
@@ -187,7 +190,8 @@ class AttnScoreConfig:
     # Q/K head dim, in FP8 elements; 128 only. ABI.
     head_dim: int
     # "relu_strict": explicit FP32 ReLU; "relu_fast": x + abs(x) with scaled weights.
-    # Required ABI contract; both sum signed weighted head contributions.
+    # Both FP32 modes sum signed weighted head contributions.
+    # "native_fp16": packed FP16 accumulation and head reduction. ABI.
     math_mode: MathMode
     # Request-local affine query metadata; None keeps the explicit row/request loads.
     next_n: Optional[int] = field(default=None, metadata={"tunable": False})
@@ -200,6 +204,8 @@ class AttnScoreConfig:
     page_size: int = 128
     # Enable programmatic dependent launch ordering.
     pdl: bool = False
+    # Rescale the FP8 query stage before packed accumulation.
+    rescale_q: bool = field(default=False, repr=False, metadata={"tunable": False})
     # Rank-two schedule includes an initialized active-tile sentinel at num_sms. ABI.
     schedule_has_sentinel: bool = False
     # Power-of-two splits 1..64 (banked: 1 or 2); "auto" requires sched_mode="balanced".
@@ -356,6 +362,7 @@ class AttnScoreConfig:
             "page_size",
             "next_n",
             "pdl",
+            "rescale_q",
             "schedule_has_sentinel",
             "split_kv",
             "uniform_query_weight",
@@ -435,10 +442,36 @@ class AttnScoreConfig:
             *(
                 getattr(self, name)
                 for name in sorted(self.ABI_FIELDS)
-                if name != "packed_kv_origin" or self.packed_kv_origin
+                if (name != "packed_kv_origin" or self.packed_kv_origin)
+                and (name != "rescale_q" or self.rescale_q)
             ),
             self.num_count_segments,
         )
+
+    def fp16_twin(self, *, unit_scale: bool):
+        """Keep one packed drain for each eligible FP32 geometry."""
+        return replace(
+            self,
+            math_mode="native_fp16",
+            rescale_q=not unit_scale,
+            query_interleaved=False,
+            tmem_ld_wait="stage",
+            tmem_ld_width=64 if self.banked_raster else self.tmem_ld_width,
+            weight_in_smem=self.banked_raster,
+            relu_alu_count=0,
+            relu_alu_period=0,
+            relu_alu_slot_period=0,
+            split_qw_pipelines=self.split_qw_pipelines and unit_scale,
+            num_w_stages=self.num_w_stages if unit_scale else None,
+        )
+
+    @property
+    def acc_dtype(self):
+        return Float16 if self.math_mode == "native_fp16" else Float32
+
+    @property
+    def unit_scale(self) -> bool:
+        return self.math_mode == "native_fp16" and not self.rescale_q
 
     def cache_fields(self) -> dict:
         """Serialize the cache key, omitting the default packed-window specialization.
@@ -659,6 +692,21 @@ class AttnScoreConfig:
             type(self.raster_parts) is not int or self.raster_parts not in (2, 4)
         ):
             raise TacticRejected("raster_parts must be None or in (2, 4)")
+        if self.rescale_q and self.math_mode != "native_fp16":
+            raise TacticRejected("query rescaling requires native_fp16")
+        if self.math_mode == "native_fp16" and (
+            self.epi_qi
+            or self.tmem_ld_wait != "stage"
+            or self.relu_alu_count
+            or (self.rescale_q and self.split_qw_pipelines)
+            or (
+                not self.rescale_q
+                and not (self.uniform_query_weight and self.num_heads == 4)
+            )
+        ):
+            raise TacticRejected(
+                "packed accumulation needs a row-major stage drain and a joint load for scaled queries"
+            )
         if self.banked_raster:
             # Limits of the balanced scorer itself: two Q streams of two math
             # warpgroups, each warp draining 32 lanes of an M128 block and
@@ -686,7 +734,7 @@ class AttnScoreConfig:
                 and collector_ok
                 and not self.has_store_wg
                 and not self.publish_pipeline
-                and self.math_mode == "relu_fast"
+                and self.math_mode in ("relu_fast", "native_fp16")
                 and self.k_scale_load_role == "mma"
                 and not self.interleave_mma_scales
                 and self.cta_shards is None
@@ -858,6 +906,7 @@ class AttnScoreConfig:
                 reduction_publication_registers = 32
                 if self.cols_per_epi_wg > width:
                     reduction_publication_registers = {
+                        "native_fp16": 16,
                         "relu_fast": 16,
                         "relu_strict": 32,
                     }[self.math_mode]
@@ -1368,6 +1417,8 @@ class AttnScoreConfig:
             + self.num_kv_ring_stages
             + self.num_accumulator_slots
         )
+        if self.rescale_q:
+            stages += self.num_q_stages
         if self.uses_separate_scale_pipeline:
             stages += scale_stages
         data = q + w + kv + scales + Int64.width // 8
@@ -1681,6 +1732,7 @@ class AttnScoreConfig:
                     "raster_direct_publish",
                     "raster_wide_tma",
                     "relu_alu_slot_period",
+                    "rescale_q",
                     "skip_popc",
                     "uniform_query_weight",
                     "warp_local_store",
@@ -1851,6 +1903,14 @@ class AttnScoreConfig:
 
     @property
     def num_score_ring_stages(self) -> int:
+        # NCU samples the score-pipeline waits in SASS. Buffer the first
+        # tiles while the store task waits for the sampler's threshold.
+        if (
+            self.math_mode == "native_fp16"
+            and self.cta_shards is not None
+            and self.tile_q == 1
+        ):
+            return 16
         return 2
 
     @property

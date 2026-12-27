@@ -1293,3 +1293,67 @@ def test_prefill_raster_arena_allocated_lazily_on_bind(heads):
     del raster_wrapper, keys2, scales2
     gc.collect()
     torch.cuda.synchronize()
+
+
+def test_native_fp16_prefill_accumulator_slices():
+    """An unpacked TMEM load or a half-stride aliases adjacent MMA slices."""
+    case = prefill_case(8192, 4 * 131072, 4, compression_ratio=4)
+    case.key_scales.fill_(1)
+    weight = 128**-0.5
+    wrapper = make_wrapper(
+        "primsts",
+        case,
+        model_config="Qwen3.8-Flash-Next",
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    assert wrapper.resolved_backend == "primsts"
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    indices = wrapper.run(case.q, weight, case.keys, k_scale=case.key_scales)
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    # Check the first row of each MMA slice against its own FP32 cutoff.
+    rows = slice(0, 128, 32)
+    scores = reference_scores(
+        case.q[rows], case.weights[rows].fill_(weight), case.keys, case.key_scales
+    )
+    ends = case.visible(int(case.kv_indptr[-1]))[rows]
+    for ids, values, end in zip(indices[rows].cpu().long(), scores, ends, strict=True):
+        assert ids.unique().numel() == 512 and (0 <= ids.min() <= ids.max() < end)
+        cutoff = values[:end].topk(512).values[-1]
+        assert (values[ids] >= cutoff).float().mean() >= 0.99
+
+
+@pytest.mark.parametrize(("heads", "backend"), [(4, "auto"), (32, "primsts")])
+def test_native_fp16_rescaled_prefill(monkeypatch, heads, backend):
+    monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
+    case = prefill_case(256, 16384, heads, seed=1)
+    q = case.q.float()
+    case.q.copy_((q * (448.0 / q.abs().amax(-1, keepdim=True))).to(case.q.dtype))
+    case.weights.sub_(0.5).mul_(0.01)
+    wrapper = make_wrapper(
+        backend,
+        case,
+        top_k=2048,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    assert wrapper.resolved_backend == "primsts"
+    first = run_eager(wrapper, case).clone()
+    graph, indices = capture_prefill(wrapper, case)
+    indices.fill_(-2)
+    graph.replay()
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    rows = slice(None, None, 17)
+    scores = reference_scores(
+        case.q[rows], case.weights[rows], case.keys, case.key_scales
+    )
+    visible = case.visible(int(case.kv_indptr[-1]))[rows]
+    for output in (first, indices):
+        for ids, values, end in zip(
+            output[rows].cpu().long(), scores, visible, strict=True
+        ):
+            assert ids.unique().numel() == 2048 and 0 <= ids.min() <= ids.max() < end
+            cutoff = values[:end].topk(2048).values[-1]
+            assert (values[ids] >= cutoff).float().mean() >= 0.99
