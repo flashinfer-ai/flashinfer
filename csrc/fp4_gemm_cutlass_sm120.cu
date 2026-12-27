@@ -78,6 +78,21 @@ bool useSmallMDefault(TensorView a, TensorView b, TensorView aScale, TensorView 
 #endif
 }
 
+CutlassGemmConfig selectFp4GemmConfig(TensorView a, TensorView b, TensorView aScale,
+                                      TensorView bScale, TensorView out, int64_t m, int64_t n,
+                                      int64_t k, int64_t tactic) {
+  if (tactic >= 0) return getFp4GemmConfig(tactic);
+
+  // Swapping A/B puts the short activation dimension on the 32-wide tile axis
+  // without splitting the K reduction.
+  const bool small_m = tactic == -1 && useSmallMDefault(a, b, aScale, bScale, out, m, n, k);
+  const auto tile = small_m ? CutlassTileConfigSM120::CtaShape128x32x128B
+                            : CutlassTileConfigSM120::CtaShape128x128x128B;
+  return CutlassGemmConfig(tile, MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
+                           ClusterShape::ClusterShape_1x1x1, /*swap_ab=*/small_m,
+                           /*use_stream_k=*/false);
+}
+
 template <typename T>
 void runGemm(TensorView out, TensorView mat1, TensorView mat2, TensorView mat1Scale,
              TensorView mat2Scale, TensorView globalScale, int64_t m, int64_t n, int64_t k,
@@ -166,18 +181,7 @@ void fp4_bmm_impl(TensorView mat1, TensorView mat2, TensorView mat1Scale, Tensor
 
   TVM_FFI_ICHECK_EQ(globalScale.numel(), 1) << "globalScale must be a scalar tensor";
 
-  // A tuned choice always wins. Swapping A/B puts the short activation
-  // dimension on the 32-wide tile axis without splitting the K reduction.
-  const bool small_m =
-      tactic == -1 && useSmallMDefault(mat1, mat2, mat1Scale, mat2Scale, out, m, n, k);
-  const auto tile = small_m ? CutlassTileConfigSM120::CtaShape128x32x128B
-                            : CutlassTileConfigSM120::CtaShape128x128x128B;
-  const CutlassGemmConfig config =
-      (tactic >= 0)
-          ? getFp4GemmConfig(tactic)
-          : CutlassGemmConfig(tile, MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
-                              ClusterShape::ClusterShape_1x1x1, /*swap_ab=*/small_m,
-                              /*use_stream_k=*/false);
+  const auto config = selectFp4GemmConfig(mat1, mat2, mat1Scale, mat2Scale, out, m, n, k, tactic);
 
   // Validate output dimensions
   std::vector<int64_t> out_shape =
@@ -210,6 +214,22 @@ void fp4_gemm(TensorView mat1, TensorView mat2, TensorView mat1Scale, TensorView
   fp4_bmm_impl(mat1, mat2, mat1Scale, mat2Scale, globalScale, out, workspace_buffer, tactic);
 }
 
+// Report the untuned CTA width without depending on tactic enumeration order.
+int64_t fp4_gemm_default_tile_n(TensorView a, TensorView b, TensorView aScale, TensorView bScale,
+                                TensorView out) {
+  TVM_FFI_ICHECK_EQ(a.ndim(), 2);
+  TVM_FFI_ICHECK_EQ(b.ndim(), 2);
+  const auto config =
+      selectFp4GemmConfig(a, b, aScale, bScale, out, a.size(0), b.size(0), 2 * a.size(1), -1);
+  TVM_FFI_ICHECK(!config.use_stream_k);
+  if (config.swap_ab) {
+    TVM_FFI_ICHECK(config.tile_config_sm120 == CutlassTileConfigSM120::CtaShape128x32x128B);
+    return 32;
+  }
+  TVM_FFI_ICHECK(config.tile_config_sm120 == CutlassTileConfigSM120::CtaShape128x128x128B);
+  return 128;
+}
+
 int64_t fp4_gemm_tactic_num() { return getFp4GemmConfigs().size(); }
 
 bool fp4_gemm_tactic_is_stream_k(int64_t tactic) { return getFp4GemmConfig(tactic).use_stream_k; }
@@ -230,6 +250,7 @@ int64_t fp4_gemm_128x128x128_dp_tactic() {
 }  // namespace torch_ext
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm, torch_ext::fp4_gemm);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_default_tile_n, torch_ext::fp4_gemm_default_tile_n);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_tactic_num, torch_ext::fp4_gemm_tactic_num);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_tactic_is_stream_k, torch_ext::fp4_gemm_tactic_is_stream_k);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_128x128x128_dp_tactic,

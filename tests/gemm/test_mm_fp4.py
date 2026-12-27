@@ -3,6 +3,8 @@
 # tests/gemm/test_unified_gemm_fuzz.py -- extend an adapter/axis there. Add cases
 # here only as deliberate regression anchors or for paths the fuzzer cannot express.
 
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -1839,14 +1841,16 @@ def test_mm_fp4_trtllm_8x4_rejects_transposed_b_scale_copy():
             run(b_descale)
 
 
-def test_mm_fp4_cutlass_sm120_untuned_small_m_boundary():
+@pytest.mark.parametrize("n,k", [(4096, 4096), (5376, 21504)])
+def test_mm_fp4_cutlass_sm120_untuned_small_m_boundary(n, k):
     # Exercise the untuned dispatcher directly so a cached tactic cannot mask
     # the transition between the narrow and ordinary tiles at M=8/9.
     from flashinfer.gemm import gemm_base
 
     if get_compute_capability(torch.device("cuda")) != (12, 0):
         pytest.skip("The small-M default targets SM120.")
-    n, k = 4096, 4096
+    # Windows builds omit the narrow tile.
+    small_tile_n = 128 if sys.platform == "win32" else 32
     a, sa, b, sb, alpha = _nvfp4_operands_wide_range(9, n, k, 20261226)
     alpha = torch.tensor([alpha], dtype=torch.float32, device="cuda")
     workspace = torch.empty(
@@ -1854,19 +1858,24 @@ def test_mm_fp4_cutlass_sm120_untuned_small_m_boundary():
     )
     runner = gemm_base.get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
 
-    def untuned(m):
+    module = gemm_base.gen_gemm_sm120_module_cutlass_fp4().build_and_load()
+
+    def untuned(m, expected_tile_n):
         out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        # The binding sees B and its scales after the runner transposes them back.
+        assert module.fp4_gemm_default_tile_n(a[:m], b, sa, sb, out) == expected_tile_n
         runner(
             inputs=[a[:m], b.T, sa, sb.T, alpha, None, out, None, None, workspace],
             tactic=-1,
         )
         return out
 
-    reference = untuned(9)
+    reference = untuned(9, expected_tile_n=128)
     assert torch.isfinite(reference).all()
     for m in (1, 7, 8):
         assert torch.equal(
-            untuned(m).view(torch.int16), reference[:m].view(torch.int16)
+            untuned(m, expected_tile_n=small_tile_n).view(torch.int16),
+            reference[:m].view(torch.int16),
         )
 
 
