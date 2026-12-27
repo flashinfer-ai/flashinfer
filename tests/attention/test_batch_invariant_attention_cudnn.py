@@ -1108,6 +1108,42 @@ def test_ragged_strided_channels_are_refused():
         w.run(q, k, wide[..., ::2])
 
 
+def test_ragged_token_counts_share_a_graph(monkeypatch):
+    """Ragged steps in one bucket with different token totals run one cuDNN graph, with a fresh wrapper's bits."""
+    d, dtype = 128, torch.bfloat16
+    builds = []
+    build = cudnn_class.CudnnBatchInvariantAttention._build
+
+    def counted(self, *a, **kw):
+        builds.append(self)
+        return build(self, *a, **kw)
+
+    monkeypatch.setattr(cudnn_class.CudnnBatchInvariantAttention, "_build", counted)
+
+    def step(w, q_lens, kv_lens, seed):
+        reqs = _problem(d, dtype, kv_lens, seed=seed)
+        q = torch.cat([r[0][:n] for r, n in zip(reqs, q_lens, strict=True)])
+        k, v = (torch.cat([r[i] for r in reqs]) for i in (1, 2))
+        i32 = dict(dtype=torch.int32, device="cuda")
+        qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], **i32)
+        kv = torch.tensor([0, *torch.tensor(kv_lens).cumsum(0).tolist()], **i32)
+        w.plan(qo, kv, H_Q, H_KV, d, causal=True, q_data_type=dtype)
+        return w.run(q, k, v)
+
+    def ragged():
+        return flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            _ws(), "NHD", backend="auto", batch_invariant=True
+        )
+
+    w = ragged()
+    step(w, [3, 5], [300, 500], seed=1)
+    out = step(w, [4, 6], [310, 480], seed=2)
+    mine = [b for b in builds if b is w._batch_invariant]
+    assert len(mine) == 1
+    alone = step(ragged(), [4, 6], [310, 480], seed=2)
+    assert torch.equal(out.view(torch.int16), alone.view(torch.int16))
+
+
 @pytest.mark.parametrize("kind", ["fp8", "nvfp4", "th"])
 def test_cuda_graph_low_bit_decode_follows_replans(kind):
     """use_cuda_graph=True decode over a low-bit cache: one capture, then plan(), fast_decode_plan and its begin_forward
