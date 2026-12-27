@@ -613,6 +613,7 @@ class DecodeSamplerMaxCtas:
                     stage_weights=False,
                 )
             else:
+                # Explicit fp16_rescale only (see _stage_query MMA-warp weight offload).
                 if cutlass.const_expr(
                     self.cfg.fp16_rescale is True and not self.cfg.uniform_query_weight
                 ):
@@ -894,6 +895,8 @@ class DecodeSamplerMaxCtas:
                 cute.arch.cp_async_commit_group()
                 cute.arch.cp_async_wait_group(0)
             cute.arch.fence_view_async_shared()
+        # Explicit fp16_rescale only: overlaps weight packing with synchronous Q
+        # rescaling; unit-scale has no weight array and FP32 uses cp.async.
         elif cutlass.const_expr(
             stage_weights
             and self.cfg.fp16_rescale is True

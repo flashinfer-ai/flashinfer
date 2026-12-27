@@ -1560,6 +1560,8 @@ class _PrimsTSCandidateKernelBase:
             if warp_idx == self.task_warps.load.warp_idx:
                 gmem_meta.consume_first_item(Int32(wq.clc_ring[0]))
 
+        # SASS: only the unit-scale half selector has boundary scoring to
+        # set up. Otherwise an early PREEXIT leaves K3 waiting on K2's stores.
         early_selector = cutlass.const_expr(
             pdl_output
             and cfg.inline_balanced
