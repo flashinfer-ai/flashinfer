@@ -845,7 +845,7 @@ after = compiled_cache.stats()
 print(json.dumps(dict(
     backend=w._backend,
     seeded=seeded,
-    hits=after["hits"] - before["hits"],
+    hits=sum(after.get(k, 0) - before.get(k, 0) for k in ("hits", "lookup_hits")),
     misses=after["misses"] - before["misses"],
 )))
 """

@@ -99,9 +99,12 @@ def build_cudnn_frontend_bundle(
 
 @functools.cache
 def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
-    """Install every bundled entry cuDNN-FE accepts for ``device`` (default: current); returns how many.
+    """Make the bundled entries reachable by cuDNN-FE's compiled cache for ``device`` (default: current).
 
-    Seeding is best effort: a cache that cannot be written leaves the kernels to compile as usual.
+    A cuDNN-FE that reads lookup roots loads them in place, and this returns the number of bundle
+    directories registered. An older one gets every entry it accepts copied into its cache, and this
+    returns how many were installed. Seeding is best effort: a cache that cannot be written leaves the
+    kernels to compile as usual.
     """
     try:
         from cudnn.frost import compiled_cache
@@ -117,11 +120,14 @@ def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
 
     # Seeding writes into the cache directory; it must be the one the handles will use.
     _configure_cudnn_compiled_cache()
+    roots = [Path(d) / BUNDLE_DIR_NAME for d in FLASHINFER_AOT_DIRS]
+    roots = [r for r in roots if r.is_dir()]
+    if hasattr(compiled_cache, "add_lookup_root"):
+        for root in roots:
+            compiled_cache.add_lookup_root(root)
+        return len(roots)
     accepted = 0
-    for aot_dir in FLASHINFER_AOT_DIRS:
-        root = Path(aot_dir) / BUNDLE_DIR_NAME
-        if not root.is_dir():
-            continue
+    for root in roots:
         for record in root.rglob("entry.json"):
             entry = compiled_cache.read_entry(record.parent)
             if entry is None:
