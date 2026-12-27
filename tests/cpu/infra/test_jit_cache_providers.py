@@ -1566,6 +1566,7 @@ def _cute_dsl_provider_wheel(
     manifest_extra=(),
     provider="sm103a",
     target=None,
+    cudnn_files=None,
 ):
     target = target or provider
     prefix = f"flashinfer_jit_cache/providers/{provider}"
@@ -1582,6 +1583,7 @@ def _cute_dsl_provider_wheel(
         "version": "0.7.8+cu130",
         "cuda_architectures": [provider],
         "modules": sorted(["sampling", module, *manifest_extra]),
+        "cudnn_frontend": bool(cudnn_files),
     }
     files = {
         f"{prefix}/manifest.json": json.dumps(manifest),
@@ -1589,6 +1591,8 @@ def _cute_dsl_provider_wheel(
         f"{prefix}/jit_cache/{module}/k0.o": "o",
         f"{prefix}/jit_cache/{module}/meta.json": json.dumps(meta),
     }
+    for name, data in (cudnn_files or {}).items():
+        files[f"{prefix}/jit_cache/cudnn_frontend/{name}"] = data
     wheel_path = tmp_path / "provider.whl"
     with zipfile.ZipFile(wheel_path, "w") as archive:
         for name, data in files.items():
@@ -1674,3 +1678,49 @@ def test_family_provider_validation_rejects_other_cute_dsl_targets(
     )
     with pytest.raises(ValueError, match=match):
         validation.validate_provider(wheel, provider, "0.7.8+cu130")
+
+
+def _cudnn_frontend_files(tier="portable", capability="10.3", drop=None, extra=None):
+    files = {
+        "v2/env0/manifest.json": json.dumps(
+            {"tier": tier, "compute_capability": capability}
+        ),
+        "v2/env0/key0/entry.json": "{}",
+        "v2/env0/key0/kernel.o": "o",
+    }
+    files.pop(drop, None)
+    files.update(extra or {})
+    return files
+
+
+@pytest.mark.cpu_only
+def test_provider_validation_accepts_cudnn_frontend_bundle(
+    tmp_path, provider_validation_module
+):
+    validation = provider_validation_module
+    wheel = _cute_dsl_provider_wheel(
+        tmp_path, validation, cudnn_files=_cudnn_frontend_files()
+    )
+    with pytest.raises(ValueError, match="entry point"):
+        # Bundle checks pass; the synthetic wheel has no entry points file.
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("files", "match"),
+    [
+        (_cudnn_frontend_files(tier="local"), "not portable"),
+        (_cudnn_frontend_files(capability="10.0"), "not portable"),
+        (_cudnn_frontend_files(drop="v2/env0/key0/entry.json"), "Incomplete"),
+        (_cudnn_frontend_files(drop="v2/env0/manifest.json"), "Incomplete"),
+        (_cudnn_frontend_files(extra={"v2/env0/key0/x.so": "so"}), "Unexpected"),
+    ],
+)
+def test_provider_validation_rejects_bad_cudnn_frontend_bundle(
+    tmp_path, provider_validation_module, files, match
+):
+    validation = provider_validation_module
+    wheel = _cute_dsl_provider_wheel(tmp_path, validation, cudnn_files=files)
+    with pytest.raises(ValueError, match=match):
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
