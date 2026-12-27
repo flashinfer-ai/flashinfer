@@ -28,6 +28,27 @@ from flashinfer.experimental.shared_kv_decode.backend import _pages_per_split
 from flashinfer.utils import get_compute_capability
 
 
+@pytest.mark.parametrize("detected_at_import", [True, False])
+def test_jit_filters_pre_sm80_targets(monkeypatch, detected_at_import):
+    from flashinfer.experimental.shared_kv_decode.jit import get_shared_kv_decode_module
+    from flashinfer.jit import core
+
+    monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "7.5 8.0 8.6 9.0")
+    targets = (
+        core.CompilationContext().TARGET_CUDA_ARCHS if detected_at_import else set()
+    )
+    monkeypatch.setattr(core.current_compilation_context, "TARGET_CUDA_ARCHS", targets)
+    # Inspect the spec without compiling or populating the module cache.
+    monkeypatch.setattr(core, "jit_spec_registry", core.JitSpecRegistry())
+    monkeypatch.setattr(core.JitSpecNvcc, "build_and_load", lambda spec: spec)
+    spec = get_shared_kv_decode_module.__wrapped__()
+    assert {f for f in spec.extra_cuda_cflags if f.startswith("-gencode=")} == {
+        "-gencode=arch=compute_80,code=sm_80",
+        "-gencode=arch=compute_86,code=sm_86",
+        "-gencode=arch=compute_90a,code=sm_90a",
+    }
+
+
 def test_split_budget():
     # Include one-key pages and capacities which do not divide a split.
     rng = random.Random(19)
