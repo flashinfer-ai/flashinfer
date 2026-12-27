@@ -76,7 +76,8 @@ from .jit_config import Sm120JitConfig
 # ABI60: weight_cache_policy on weight-scale TMA loads.
 # ABI61: B3 fused_tile_n32, coalesced K2 progress fence, 128-bit K1 landed-chunk mask,
 # and xnuma streaming return / sender->B3 PDL.
-KERNEL_CACHE_ABI = 61
+# ABI62: 2D (source_j, expert_e) parallel cross-NUMA record unpack.
+KERNEL_CACHE_ABI = 62
 
 
 @dataclass(frozen=True)

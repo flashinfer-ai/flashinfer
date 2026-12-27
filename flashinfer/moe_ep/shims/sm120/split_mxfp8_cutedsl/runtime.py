@@ -275,6 +275,7 @@ def select_xnuma_record_flags(
     config: Any,
     bucket: int,
     chunks: int,
+    n_cross: int | None = None,
 ) -> bool:
     """``p2p_split`` flagged dispatch records (``XnumaLayout.rflags``):
     follows vendored ``heuristic.select_xnuma_record_flags`` by default.
@@ -287,7 +288,7 @@ def select_xnuma_record_flags(
         select_xnuma_record_flags as select,
     )
 
-    return bool(select(bucket, config.world_size, chunks))
+    return bool(select(bucket, config.world_size, chunks, n_cross=n_cross))
 
 
 def select_xnuma_early_forwarder(
@@ -1024,7 +1025,9 @@ class MegaMoESm120W8A8Frontend:
             if kernel is not None:
                 kernel.xnuma_tile_fwd = tile_fwd_cfg
                 kernel.xnuma_progress_addr = (
-                    None if tile_fwd_cfg is not None else transport.k2_progress_addr
+                    None
+                    if (tile_fwd_cfg is not None or layout.rlc)
+                    else transport.k2_progress_addr
                 )
                 kernel.xnuma_rlc = rlc_cfg
         if rlc:
@@ -1225,7 +1228,15 @@ class MegaMoESm120W8A8Frontend:
             xnuma_preview is not None
             and early_fwd_enabled
             and xnuma_preview.layout.rlc
-            and xnuma_preview.layout.n_cross <= 7
+            and (
+                (
+                    int(xnuma_preview.layout.n_cross)
+                    * int(xnuma_preview.layout.fsplit)
+                    + 2
+                )
+                // 3
+                <= max(6, spec.kernel.k2_sms // 3)
+            )
             and spec.kernel.k2_sms >= 16
             and not is_fused
         )
@@ -1417,10 +1428,21 @@ class MegaMoESm120W8A8Frontend:
             if xnuma is not None and early_fwd_enabled
             else None
         )
+        overlap_sender_default = not (
+            xnuma is not None
+            and int(xnuma.layout.n_cross) >= 8
+            and self.compile_bucket < 512
+        )
+        overlap_sender_env = os.environ.get("MEGAMOE_XNUMA_OVERLAP_SENDER", "").strip()
         overlap_sender = bool(
             xnuma is not None
             and xnuma.layout.chunks > 0
             and not is_fused
+            and (
+                overlap_sender_default
+                if not overlap_sender_env
+                else overlap_sender_env != "0"
+            )
         )
         overlap_sender_kernel = (
             xnuma.compiled_sender
@@ -1831,7 +1853,9 @@ def allocate_workspace(
                     f"p2p_split buckets select different chunk counts {chunk_counts}"
                 )
             workspace._xnuma_rflags = {
-                bucket: select_xnuma_record_flags(config, bucket, chunks)
+                bucket: select_xnuma_record_flags(
+                    config, bucket, chunks, n_cross=shadow.num_cross
+                )
                 for bucket, (chunks, _) in workspace._xnuma_options.items()
             }
             if chunk_counts and any(
@@ -1845,7 +1869,15 @@ def allocate_workspace(
             fsplit = (
                 int(fsplit_env)
                 if fsplit_env
-                else (1 if (max(buckets) <= 4 or min(buckets) >= 512) else 2)
+                else (
+                    1
+                    if (
+                        max(buckets) <= 4
+                        or min(buckets) >= 512
+                        or (shadow.num_cross >= 8 and max(buckets) <= 64)
+                    )
+                    else 2
+                )
             )
             any_rlc = any(
                 bool(spec.kernel.rank_local_combine) for spec, _ in plans.values()

@@ -179,6 +179,11 @@ def read_signal32(obj, addr):
 
 
 @cute.jit
+def read_signal64(obj, addr):
+    return _read_signal(Int64(obj.gin_state_ptr), addr)
+
+
+@cute.jit
 def wait_signal32(obj, addr, expected):
     _wait_signal(Int64(obj.gin_state_ptr), addr, Int64(expected), Int32(32))
 
@@ -191,5 +196,5 @@ def wait_owner_signal(obj, ptr, epoch):
 __all__ = [
     "bind", "commit_block", "commit_nbi_block", "fence", "link_libraries", "put_block", "put_commit_nbi_block",
     "put_commit_nbi_thread0", "put_nbi_block", "put_nbi_thread0", "quiet_thread0",
-    "quiet", "read_signal32", "required_gin_contexts", "wait_owner_signal", "wait_signal32",
+    "quiet", "read_signal32", "read_signal64", "required_gin_contexts", "wait_owner_signal", "wait_signal32",
 ]

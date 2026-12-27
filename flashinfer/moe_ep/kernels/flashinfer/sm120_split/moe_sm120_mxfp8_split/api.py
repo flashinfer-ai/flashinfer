@@ -72,7 +72,9 @@ from .jit_config import Sm120JitConfig
 # w12_n16 xnuma epilogue support, and p2p_split T<=16 160-CTA reset-barrier elision.
 # ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
 # and pure-ratio L2 prefetch scaling.
-KERNEL_CACHE_ABI = 59
+# ABI60: weight-scale TMA cache_policy, B3 fused_tile_n32, coalesced K2 progress fence,
+# 128-bit K1 landed-chunk mask, STREAM_RET, sender->B3 PDL, and n_cross xnuma heuristics.
+KERNEL_CACHE_ABI = 62
 
 
 @dataclass(frozen=True)
@@ -390,8 +392,8 @@ def build_split_kernels(spec: MegaMoECompileSpec) -> SplitKernelBundle:
     if config.fused_single_kernel:
         from .megamoe_kernel import Sm120MegaMoEMxfp8SwapABKernel
 
-        fused_tile_n = 16
-        fused_stages = 5
+        fused_tile_n = int(config.fused_tile_n)
+        fused_stages = 5 if fused_tile_n <= 32 else 3
         fused_ctas_per_sm = 1
         fused_dw = 4
         fused_launch_ctas = (

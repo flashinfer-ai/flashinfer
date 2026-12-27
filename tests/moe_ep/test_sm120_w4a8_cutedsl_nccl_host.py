@@ -605,7 +605,7 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
     [91, 128])."""
     from moe_sm120_mxfp4mxfp8_split.api import KERNEL_CACHE_ABI
 
-    assert KERNEL_CACHE_ABI == 61
+    assert KERNEL_CACHE_ABI == 62
     monkeypatch.delenv("MEGAMOE_XNUMA_CHUNKS", raising=False)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     for bucket in (7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024, 4096):
@@ -644,7 +644,7 @@ def test_p2p_split_prefill_buckets_use_paced_chunked_dispatch() -> None:
 
     for max_tokens, select_chunks, ep16_prefill_chunks in (
         (W4_MAX_TOKENS, w4_select_xnuma_chunks, 8),  # 128-bit K1 landed-chunk mask
-        (W8_MAX_TOKENS, w8_select_xnuma_chunks, 4),  # 64-bit K1 landed-chunk mask
+        (W8_MAX_TOKENS, w8_select_xnuma_chunks, 8),  # 128-bit K1 landed-chunk mask
     ):
         assert max_tokens == {}
         for experts in (36, 48):  # GLM-5.3 / DSv4.1 experts per rank at EP8
