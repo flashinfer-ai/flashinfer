@@ -21,10 +21,19 @@ from dataclasses import dataclass
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint8
+from cutlass import (
+    BFloat16,
+    Float32,
+    Float8E4M3FN,
+    Int8,
+    Int32,
+    Int64,
+    Uint8,
+    Uint16,
+)
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.nvgpu import cpasync
+from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from ...device.packing import pack_float2_to_bf16, pack_float2_to_fp16
@@ -43,8 +52,6 @@ MU_OPERAND_BYTES = 4096
 EP_ROW_STRIDE_BYTES = 272
 WGMMA_O_ACC_BYTES = 256 * 64 * 4  # 64 KiB periodic FP32 promotion buffer for long KV
 WGMMA_O_FLUSH_PERIOD = 8
-
-_WGMMA_D_OPS = ",".join(f"${i}" for i in range(64))
 
 
 @dataclass(frozen=True)
@@ -159,272 +166,261 @@ class SmemLayout:
 
 
 # ---------------------------------------------------------------------------
-# WGMMA and 4-lane quad reduction PTX primitives
+# WGMMA and 4-lane quad reduction primitives
 # ---------------------------------------------------------------------------
-@dsl_user_op
-def wgmma_rs_asm(
-    acc_vals,
-    a0,
-    a1,
-    a2,
-    a3,
-    desc_b,
-    *,
-    acc_dtype,
-    ptx_inst: str,
-    loc=None,
-    ip=None,
-):
-    """Emit a register-shared WGMMA step over a 64-register accumulator."""
-    reg_cls = "f" if acc_dtype is Float32 else "r"
-    elem_ty = T.f32() if acc_dtype is Float32 else T.i32()
-    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 64) + ")>")
-    constraints = ",".join(
-        [f"={reg_cls}"] * 64 + ["r", "r", "r", "r", "l"] + [str(i) for i in range(64)]
-    )
-    operands = [
-        Int32(a0).ir_value(loc=loc, ip=ip),
-        Int32(a1).ir_value(loc=loc, ip=ip),
-        Int32(a2).ir_value(loc=loc, ip=ip),
-        Int32(a3).ir_value(loc=loc, ip=ip),
-        Int64(desc_b).ir_value(loc=loc, ip=ip),
-    ] + [acc_dtype(x).ir_value(loc=loc, ip=ip) for x in acc_vals]
-    struct_val = llvm.inline_asm(
-        ret,
-        operands,
-        ptx_inst,
-        constraints,
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return [
-        acc_dtype(llvm.extractvalue(elem_ty, struct_val, [i], loc=loc, ip=ip))
-        for i in range(64)
-    ]
-
-
-@dsl_user_op
-def wgmma_ss_ksteps_asm(
-    acc_vals,
-    desc_a_list,
-    desc_b_list,
-    *,
-    acc_dtype,
-    kind: str,
-    loc=None,
-    ip=None,
-):
-    """Emit all K-steps of an SS WGMMA in one asm block so ptxas pipelines them."""
-    n_steps = len(desc_a_list)
-    reg_cls = "f" if acc_dtype is Float32 else "r"
-    elem_ty = T.f32() if acc_dtype is Float32 else T.i32()
-    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 64) + ")>")
-    constraints = ",".join([f"={reg_cls}"] * 64 + ["l"] * (2 * n_steps))
-    operands = [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_a_list] + [
-        Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list
-    ]
-    lines = ["wgmma.fence.sync.aligned;"]
-    for ks in range(n_steps):
-        da_idx = 64 + ks
-        db_idx = 64 + n_steps + ks
-        scale_d = 0 if ks == 0 else 1
-        if kind == "bf16":
-            lines.append(
-                f"wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
-                f"{{{_WGMMA_D_OPS}}}, ${da_idx}, ${db_idx}, {scale_d}, 1, 1, 0, 0;"
-            )
-        elif kind == "e4m3":
-            lines.append(
-                f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
-                f"{{{_WGMMA_D_OPS}}}, ${da_idx}, ${db_idx}, {scale_d}, 1, 1;"
-            )
-        else:
-            lines.append(
-                f"wgmma.mma_async.sync.aligned.m64n128k32.s32.s8.s8 "
-                f"{{{_WGMMA_D_OPS}}}, ${da_idx}, ${db_idx}, {scale_d};"
-            )
-    lines.append("wgmma.commit_group.sync.aligned;")
-    struct_val = llvm.inline_asm(
-        ret,
-        operands,
-        "\n".join(lines),
-        constraints,
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return [
-        acc_dtype(llvm.extractvalue(elem_ty, struct_val, [i], loc=loc, ip=ip))
-        for i in range(64)
-    ]
-
-
-@dsl_user_op
-def wgmma_rs_pv_asm(
-    acc_vals,
-    p_vals,
-    desc_b_list,
-    desc_ones,
-    *,
-    init_zero: bool,
-    loc=None,
-    ip=None,
-):
-    """Emit all 4 K-steps of E4M3 PV RS WGMMA and m64n8k32 row-sum back-to-back."""
-    elem_ty = T.f32()
-    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 68) + ")>")
-    constraints = ",".join(
-        ["=f"] * 68 + ["r"] * 16 + ["l"] * 5 + [str(i) for i in range(64)]
-    )
-    operands = (
-        [Int32(p).ir_value(loc=loc, ip=ip) for p in p_vals]
-        + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list]
-        + [Int64(desc_ones).ir_value(loc=loc, ip=ip)]
-        + [Float32(x).ir_value(loc=loc, ip=ip) for x in acc_vals]
-    )
-    r_ops = "$64,$65,$66,$67"
-    p_base = 68
-    b_base = 84
-    ones_op = 88
-    lines = ["wgmma.fence.sync.aligned;"]
-    for vf in range(4):
-        p0, p1, p2, p3 = (
-            p_base + vf * 4,
-            p_base + vf * 4 + 1,
-            p_base + vf * 4 + 2,
-            p_base + vf * 4 + 3,
-        )
-        db = b_base + vf
-        scale_d = 0 if (init_zero and vf == 0) else 1
-        lines.append(
-            f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
-            f"{{{_WGMMA_D_OPS}}}, {{${p0},${p1},${p2},${p3}}}, ${db}, {scale_d}, 1, 1;"
-        )
-    for vf in range(4):
-        p0, p1, p2, p3 = (
-            p_base + vf * 4,
-            p_base + vf * 4 + 1,
-            p_base + vf * 4 + 2,
-            p_base + vf * 4 + 3,
-        )
-        sd_r = 0 if vf == 0 else 1
-        lines.append(
-            f"wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 "
-            f"{{{r_ops}}}, {{${p0},${p1},${p2},${p3}}}, ${ones_op}, {sd_r}, 1, 1;"
-        )
-    lines.append("wgmma.commit_group.sync.aligned;")
-    struct_val = llvm.inline_asm(
-        ret,
-        operands,
-        "\n".join(lines),
-        constraints,
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    out_o = [
-        Float32(llvm.extractvalue(elem_ty, struct_val, [i], loc=loc, ip=ip))
-        for i in range(64)
-    ]
-    rsum0 = Float32(llvm.extractvalue(elem_ty, struct_val, [64], loc=loc, ip=ip))
-    rsum1 = Float32(llvm.extractvalue(elem_ty, struct_val, [66], loc=loc, ip=ip))
-    return out_o, rsum0, rsum1
-
-
 @cute.jit
-def make_wgmma_desc(
-    smem_addr: Int32,
-    lbo: cutlass.Constexpr[int],
-    sbo: cutlass.Constexpr[int],
-    layout_type: cutlass.Constexpr[int],
-) -> Int64:
-    """Build a 64-bit Hopper WGMMA shared-memory matrix descriptor."""
-    addr_field = Int64((smem_addr & Int32(0x3FFFF)) >> Int32(4))
-    hi_const = (
-        (((lbo & 0x3FFFF) >> 4) << 16)
-        | (((sbo & 0x3FFFF) >> 4) << 32)
-        | (layout_type << 62)
-    )
-    return addr_field | Int64(hi_const)
-
-
-@cute.jit
-def ptx_wgmma_rs(
-    acc,
-    a0: Int32,
-    a1: Int32,
-    a2: Int32,
-    a3: Int32,
-    desc_b: Int64,
-    kind: cutlass.Constexpr[str],
-    scale_d: cutlass.Constexpr[int],
+def wgmma_rs_mu(
+    o_regs,
+    ma0: Int32,
+    ma1: Int32,
+    ma2: Int32,
+    ma3: Int32,
+    sMu_addr: Int32,
 ) -> None:
-    """Issue one BF16 m64n128k16 register-shared WGMMA step into ``acc``."""
-    ptx = (
-        "wgmma.fence.sync.aligned;\n"
-        "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
-        "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
-        f"{scale_d}, 1, 1, 0;\n"
-        "wgmma.commit_group.sync.aligned;"
+    """Issue one RS BF16 m64n128k16 WGMMA accumulating tile-mean contribution into ``o_regs``."""
+    tidx, _, _ = cute.arch.thread_idx()
+    mma_op = warpgroup.MmaF16BF16Op(
+        BFloat16,
+        Float32,
+        (64, 128, 16),
+        warpgroup.OperandSource.RMEM,
+        cute.nvgpu.OperandMajorMode.K,
+        cute.nvgpu.OperandMajorMode.K,
     )
-    res = wgmma_rs_asm(
-        [acc[i] for i in range(64)],
-        a0,
-        a1,
-        a2,
-        a3,
-        desc_b,
-        acc_dtype=Float32,
-        ptx_inst=ptx,
+    tiled_mma = cute.make_tiled_mma(mma_op)
+    thr_mma = tiled_mma.get_slice(tidx & Int32(127))
+    b_atom = warpgroup.make_smem_layout_atom(
+        warpgroup.SmemLayoutAtomKind.K_INTER, BFloat16
     )
-    for i in cutlass.range_constexpr(64):
-        acc[i] = res[i]
+    sB_ptr = cute.make_ptr(
+        BFloat16, sMu_addr, cutlass.AddressSpace.smem, assumed_align=16
+    )
+    sB = cute.make_tensor(sB_ptr, cute.tile_to_shape(b_atom, (128, 16), order=(1, 0)))
+    tCrB = thr_mma.make_fragment_B(thr_mma.partition_B(sB))
+    a_i32 = cute.make_rmem_tensor((4,), Int32)
+    a_i32[0] = ma0
+    a_i32[1] = ma1
+    a_i32[2] = ma2
+    a_i32[3] = ma3
+    tCrA = cute.make_tensor(
+        cute.recast_tensor(a_i32, BFloat16).iterator,
+        cute.make_layout(((2, 2, 2), 1, 1)),
+    )
+    tCrC = cute.make_tensor(o_regs.iterator, tiled_mma.partition_shape_C((64, 128)))
+    tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+    warpgroup.fence()
+    cute.gemm(tiled_mma, tCrC, tCrA, tCrB, tCrC)
+    warpgroup.commit_group()
+
+
+@cute.jit
+def wgmma_ss_qk(
+    s_acc,
+    sQ_addr: Int32,
+    sK_addr: Int32,
+    kind: cutlass.Constexpr[str],
+) -> None:
+    """Issue all K-steps of an SS m64n128 QK WGMMA (bf16, e4m3, or int8) in one group."""
+    tidx, _, _ = cute.arch.thread_idx()
+    lane_wg = tidx & Int32(127)
+    if cutlass.const_expr(kind == "bf16"):
+        ab_ty = BFloat16
+        k_steps = 8
+        mma_op = warpgroup.MmaF16BF16Op(
+            BFloat16,
+            Float32,
+            (64, 128, 16),
+            warpgroup.OperandSource.SMEM,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+        )
+    elif cutlass.const_expr(kind == "e4m3"):
+        ab_ty = Float8E4M3FN
+        k_steps = 4
+        mma_op = warpgroup.MmaF8Op(
+            Float8E4M3FN,
+            Float8E4M3FN,
+            Float32,
+            (64, 128, 32),
+            warpgroup.OperandSource.SMEM,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+        )
+    else:
+        ab_ty = Int8
+        k_steps = 4
+        mma_op = warpgroup.MmaI8Op(
+            Int8,
+            Int8,
+            Int32,
+            (64, 128, 32),
+            warpgroup.OperandSource.SMEM,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+        )
+    tiled_mma = cute.make_tiled_mma(mma_op)
+    thr_mma = tiled_mma.get_slice(lane_wg)
+    sw_atom = warpgroup.make_smem_layout_atom(
+        warpgroup.SmemLayoutAtomKind.K_SW128, ab_ty
+    )
+    if cutlass.const_expr(kind == "bf16"):
+        # BF16 Q is two 128x64 SW128 boxes 16384 B apart; slicing the first 64
+        # rows from sQ_addr = sQ_base + wg_c * 8192 preserves that 16384 B step.
+        sQ_full_l = cute.tile_to_shape(sw_atom, (128, 128), order=(0, 1))
+        sQ_full = cute.make_tensor(
+            cute.recast_ptr(
+                cute.make_ptr(
+                    ab_ty, sQ_addr, cutlass.AddressSpace.smem, assumed_align=128
+                ),
+                sQ_full_l.inner,
+                ab_ty,
+            ),
+            sQ_full_l.outer,
+        )
+        sA = cute.local_tile(sQ_full, (64, 128), (0, 0))
+    else:
+        sA_l = cute.tile_to_shape(sw_atom, (64, 128), order=(0, 1))
+        sA = cute.make_tensor(
+            cute.recast_ptr(
+                cute.make_ptr(
+                    ab_ty, sQ_addr, cutlass.AddressSpace.smem, assumed_align=128
+                ),
+                sA_l.inner,
+                ab_ty,
+            ),
+            sA_l.outer,
+        )
+    sB_l = cute.tile_to_shape(sw_atom, (128, 128), order=(0, 1))
+    sB = cute.make_tensor(
+        cute.recast_ptr(
+            cute.make_ptr(ab_ty, sK_addr, cutlass.AddressSpace.smem, assumed_align=128),
+            sB_l.inner,
+            ab_ty,
+        ),
+        sB_l.outer,
+    )
+    tCrA = thr_mma.make_fragment_A(thr_mma.partition_A(sA))
+    tCrB = thr_mma.make_fragment_B(thr_mma.partition_B(sB))
+    tCrC = cute.make_tensor(s_acc.iterator, tiled_mma.partition_shape_C((64, 128)))
+    warpgroup.fence()
+    for ks in cutlass.range_constexpr(k_steps):
+        tiled_mma.set(warpgroup.Field.ACCUMULATE, ks > 0)
+        cute.gemm(tiled_mma, tCrC, tCrA[None, None, ks], tCrB[None, None, ks], tCrC)
+    warpgroup.commit_group()
+
+
+@cute.jit
+def wgmma_rs_pv(
+    o_regs,
+    p_regs,
+    sVt_addr: Int32,
+    sOnes_addr: Int32,
+    init_zero: cutlass.Constexpr[bool],
+) -> tuple[Float32, Float32]:
+    """Issue 4x RS FP8 PV WGMMA (m64n128k32) + 4x RowSum WGMMA (m64n8k32) in one group."""
+    tidx, _, _ = cute.arch.thread_idx()
+    lane_wg = tidx & Int32(127)
+    pv_mma = cute.make_tiled_mma(
+        warpgroup.MmaF8Op(
+            Float8E4M3FN,
+            Float8E4M3FN,
+            Float32,
+            (64, 128, 32),
+            warpgroup.OperandSource.RMEM,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+        )
+    )
+    rs_mma = cute.make_tiled_mma(
+        warpgroup.MmaF8Op(
+            Float8E4M3FN,
+            Float8E4M3FN,
+            Float32,
+            (64, 8, 32),
+            warpgroup.OperandSource.RMEM,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+        )
+    )
+    thr_pv = pv_mma.get_slice(lane_wg)
+    thr_rs = rs_mma.get_slice(lane_wg)
+    vt_atom = warpgroup.make_smem_layout_atom(
+        warpgroup.SmemLayoutAtomKind.K_SW128, Float8E4M3FN
+    )
+    sVt_l = cute.tile_to_shape(vt_atom, (128, 128), order=(0, 1))
+    sVt = cute.make_tensor(
+        cute.recast_ptr(
+            cute.make_ptr(
+                Float8E4M3FN, sVt_addr, cutlass.AddressSpace.smem, assumed_align=128
+            ),
+            sVt_l.inner,
+            Float8E4M3FN,
+        ),
+        sVt_l.outer,
+    )
+    ones_atom = warpgroup.make_smem_layout_atom(
+        warpgroup.SmemLayoutAtomKind.K_INTER, Float8E4M3FN
+    )
+    sOnes_l = cute.tile_to_shape(ones_atom, (8, 32), order=(0, 1))
+    sOnes = cute.make_tensor(
+        cute.recast_ptr(
+            cute.make_ptr(
+                Float8E4M3FN,
+                sOnes_addr,
+                cutlass.AddressSpace.smem,
+                assumed_align=128,
+            ),
+            sOnes_l.inner,
+            Float8E4M3FN,
+        ),
+        sOnes_l.outer,
+    )
+    tCrB_pv = thr_pv.make_fragment_B(thr_pv.partition_B(sVt))
+    tCrB_rs = thr_rs.make_fragment_B(thr_rs.partition_B(sOnes))
+    tCrA = cute.make_tensor(
+        cute.recast_tensor(p_regs, Float8E4M3FN).iterator,
+        cute.make_layout(((4, 2, 2), 1, 4)),
+    )
+    tCrC_pv = cute.make_tensor(o_regs.iterator, pv_mma.partition_shape_C((64, 128)))
+    rsum_regs = cute.make_rmem_tensor((4,), Float32)
+    tCrC_rs = cute.make_tensor(rsum_regs.iterator, rs_mma.partition_shape_C((64, 8)))
+    warpgroup.fence()
+    for vf in cutlass.range_constexpr(4):
+        pv_mma.set(warpgroup.Field.ACCUMULATE, (not init_zero) or (vf > 0))
+        cute.gemm(
+            pv_mma, tCrC_pv, tCrA[None, None, vf], tCrB_pv[None, None, vf], tCrC_pv
+        )
+    for vf in cutlass.range_constexpr(4):
+        rs_mma.set(warpgroup.Field.ACCUMULATE, vf > 0)
+        cute.gemm(
+            rs_mma, tCrC_rs, tCrA[None, None, vf], tCrB_rs[None, None, 0], tCrC_rs
+        )
+    warpgroup.commit_group()
+    return rsum_regs[0], rsum_regs[2]
 
 
 @cute.jit
 def dual_f32_group4_max(lm0: Float32, lm1: Float32) -> tuple[Float32, Float32]:
     """Interleaved 4-lane butterfly max on two fp32 accumulators."""
-    return cute.arch.inline_ptx(
-        """
-        {
-            .reg .f32 a0, a1, t0, t1;
-            shfl.sync.bfly.b32 t0, {$r0}, 1, 0x1f, 0xffffffff;
-            shfl.sync.bfly.b32 t1, {$r1}, 1, 0x1f, 0xffffffff;
-            max.f32 a0, {$r0}, t0;
-            max.f32 a1, {$r1}, t1;
-            shfl.sync.bfly.b32 t0, a0, 2, 0x1f, 0xffffffff;
-            shfl.sync.bfly.b32 t1, a1, 2, 0x1f, 0xffffffff;
-            max.f32 {$w0}, a0, t0;
-            max.f32 {$w1}, a1, t1;
-        }""",
-        write_only_types=[Float32, Float32],
-        read_only_args=[lm0, lm1],
-    )
+    t0 = cute.arch.shuffle_sync_bfly(lm0, offset=1)
+    t1 = cute.arch.shuffle_sync_bfly(lm1, offset=1)
+    a0 = cute.arch.fmax(lm0, t0)
+    a1 = cute.arch.fmax(lm1, t1)
+    t0 = cute.arch.shuffle_sync_bfly(a0, offset=2)
+    t1 = cute.arch.shuffle_sync_bfly(a1, offset=2)
+    return cute.arch.fmax(a0, t0), cute.arch.fmax(a1, t1)
 
 
 @cute.jit
 def dual_i32_group4_max(lm0: Int32, lm1: Int32) -> tuple[Int32, Int32]:
     """Interleaved 4-lane butterfly max on two int32 accumulators."""
-    return cute.arch.inline_ptx(
-        """
-        {
-            .reg .s32 a0, a1, t0, t1;
-            shfl.sync.bfly.b32 t0, {$r0}, 1, 0x1f, 0xffffffff;
-            shfl.sync.bfly.b32 t1, {$r1}, 1, 0x1f, 0xffffffff;
-            max.s32 a0, {$r0}, t0;
-            max.s32 a1, {$r1}, t1;
-            shfl.sync.bfly.b32 t0, a0, 2, 0x1f, 0xffffffff;
-            shfl.sync.bfly.b32 t1, a1, 2, 0x1f, 0xffffffff;
-            max.s32 {$w0}, a0, t0;
-            max.s32 {$w1}, a1, t1;
-        }""",
-        write_only_types=[Int32, Int32],
-        read_only_args=[lm0, lm1],
-    )
+    t0 = cute.arch.shuffle_sync_bfly(lm0, offset=1)
+    t1 = cute.arch.shuffle_sync_bfly(lm1, offset=1)
+    a0 = max(lm0, t0)
+    a1 = max(lm1, t1)
+    t0 = cute.arch.shuffle_sync_bfly(a0, offset=2)
+    t1 = cute.arch.shuffle_sync_bfly(a1, offset=2)
+    return max(a0, t0), max(a1, t1)
 
 
 # ---------------------------------------------------------------------------
@@ -446,19 +442,51 @@ def ptx_mma_sync(
 ):
     """Issue one warp-level m16n8k16 (bf16) or m16n8k32 (e4m3/int8) MMA."""
     if cutlass.const_expr(kind == "bf16"):
-        inst = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
-        out_ty = Float32
+        mma = cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)))
+        tA = cute.make_rmem_tensor((4,), Int32)
+        tA[0], tA[1], tA[2], tA[3] = a0, a1, a2, a3
+        tB = cute.make_rmem_tensor((2,), Int32)
+        tB[0], tB[1] = b0, b1
+        tC = cute.make_rmem_tensor((4,), Float32)
+        tC[0], tC[1], tC[2], tC[3] = c0, c1, c2, c3
+        rA = cute.make_tensor(
+            cute.recast_tensor(tA, BFloat16).iterator,
+            cute.make_layout(((2, 2, 2), 1, 1)),
+        )
+        rB = cute.make_tensor(
+            cute.recast_tensor(tB, BFloat16).iterator,
+            cute.make_layout(((2, 2), 1, 1)),
+        )
+        rC = cute.make_tensor(tC.iterator, cute.make_layout(((2, 2), 1, 1)))
+        cute.gemm(mma, rC, rA, rB, rC)
+        return tC[0], tC[1], tC[2], tC[3]
     elif cutlass.const_expr(kind == "e4m3"):
-        inst = "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
-        out_ty = Float32
+        mma = cute.make_tiled_mma(warp.MmaFP8Op(Float8E4M3FN, Float32, (16, 8, 32)))
+        tA = cute.make_rmem_tensor((4,), Int32)
+        tA[0], tA[1], tA[2], tA[3] = a0, a1, a2, a3
+        tB = cute.make_rmem_tensor((2,), Int32)
+        tB[0], tB[1] = b0, b1
+        tC = cute.make_rmem_tensor((4,), Float32)
+        tC[0], tC[1], tC[2], tC[3] = c0, c1, c2, c3
+        rA = cute.make_tensor(
+            cute.recast_tensor(tA, Float8E4M3FN).iterator,
+            cute.make_layout(((4, 2, 2), 1, 1)),
+        )
+        rB = cute.make_tensor(
+            cute.recast_tensor(tB, Float8E4M3FN).iterator,
+            cute.make_layout(((4, 2), 1, 1)),
+        )
+        rC = cute.make_tensor(tC.iterator, cute.make_layout(((2, 2), 1, 1)))
+        cute.gemm(mma, rC, rA, rB, rC)
+        return tC[0], tC[1], tC[2], tC[3]
     else:
-        inst = "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"
-        out_ty = Int32
-    return cute.arch.inline_ptx(
-        f"{inst} {{$0,$1,$2,$3}}, {{$4,$5,$6,$7}}, {{$8,$9}}, {{$10,$11,$12,$13}};",
-        write_only_types=[out_ty, out_ty, out_ty, out_ty],
-        read_only_args=[a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
-    )
+        # cutlass.cute.nvgpu.warp does not expose an integer MmaI8Op.
+        return cute.arch.inline_ptx(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{$0,$1,$2,$3}, {$4,$5,$6,$7}, {$8,$9}, {$10,$11,$12,$13};",
+            write_only_types=[Int32, Int32, Int32, Int32],
+            read_only_args=[a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
+        )
 
 
 @cute.jit
@@ -466,26 +494,45 @@ def ptx_ldmatrix(
     smem_addr: Int32, trans_b8: cutlass.Constexpr[bool]
 ) -> tuple[Int32, Int32, Int32, Int32]:
     """Load four 32-bit matrix operand registers from SMEM via ldmatrix."""
-    inst = (
-        "ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8"
-        if trans_b8
-        else "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
-    )
-    return cute.arch.inline_ptx(
-        f"{inst} {{$0,$1,$2,$3}}, [$4];",
-        write_only_types=[Int32, Int32, Int32, Int32],
-        read_only_args=[smem_addr],
-    )
+    dst_i32 = cute.make_rmem_tensor((4,), Int32)
+    if cutlass.const_expr(trans_b8):
+        atom = cute.make_copy_atom(
+            warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), Uint8
+        )
+        src = cute.make_tensor(
+            cute.make_ptr(
+                Uint8, smem_addr, cutlass.AddressSpace.smem, assumed_align=16
+            ),
+            cute.make_layout((16,)),
+        )
+        cute.copy(atom, src, cute.recast_tensor(dst_i32, Uint8))
+    else:
+        atom = cute.make_copy_atom(
+            warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), Uint16
+        )
+        src = cute.make_tensor(
+            cute.make_ptr(
+                Uint16, smem_addr, cutlass.AddressSpace.smem, assumed_align=16
+            ),
+            cute.make_layout((8,)),
+        )
+        cute.copy(atom, src, cute.recast_tensor(dst_i32, Uint16))
+    return dst_i32[0], dst_i32[1], dst_i32[2], dst_i32[3]
 
 
 @cute.jit
 def ptx_ldmatrix_x4_trans(smem_addr: Int32) -> tuple[Int32, Int32, Int32, Int32]:
     """Load transposed 4x 8x8 b16 tiles from SMEM."""
-    return cute.arch.inline_ptx(
-        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {$0,$1,$2,$3}, [$4];",
-        write_only_types=[Int32, Int32, Int32, Int32],
-        read_only_args=[smem_addr],
+    atom = cute.make_copy_atom(
+        warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), Uint16
     )
+    src = cute.make_tensor(
+        cute.make_ptr(Uint16, smem_addr, cutlass.AddressSpace.smem, assumed_align=16),
+        cute.make_layout((8,)),
+    )
+    dst_i32 = cute.make_rmem_tensor((4,), Int32)
+    cute.copy(atom, src, cute.recast_tensor(dst_i32, Uint16))
+    return dst_i32[0], dst_i32[1], dst_i32[2], dst_i32[3]
 
 
 @cute.jit
@@ -493,10 +540,19 @@ def ptx_stmatrix_x4(
     smem_addr: Int32, r0: Int32, r1: Int32, r2: Int32, r3: Int32
 ) -> None:
     """Store 4x 8x8 b16 tiles to SMEM."""
-    cute.arch.inline_ptx(
-        "stmatrix.sync.aligned.m8n8.x4.shared.b16 [$0], {$1,$2,$3,$4};",
-        read_only_args=[smem_addr, r0, r1, r2, r3],
+    atom = cute.make_copy_atom(
+        warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), Uint16
     )
+    src_i32 = cute.make_rmem_tensor((4,), Int32)
+    src_i32[0] = r0
+    src_i32[1] = r1
+    src_i32[2] = r2
+    src_i32[3] = r3
+    dst = cute.make_tensor(
+        cute.make_ptr(Uint16, smem_addr, cutlass.AddressSpace.smem, assumed_align=16),
+        cute.make_layout((8,)),
+    )
+    cute.copy(atom, cute.recast_tensor(src_i32, Uint16), dst)
 
 
 @cute.jit
@@ -538,31 +594,31 @@ def transpose_v_tile_smem_128(
         )
         ptx_stmatrix_x4(
             sV_t_stage + (ch_base << Int32(7)) + dst_col,
-            cute.arch.prmt(a0, a1, sel_e),
-            cute.arch.prmt(a0, a1, sel_o),
-            cute.arch.prmt(a2, a3, sel_e),
-            cute.arch.prmt(a2, a3, sel_o),
+            Int32(cute.arch.prmt(a0, a1, sel_e)),
+            Int32(cute.arch.prmt(a0, a1, sel_o)),
+            Int32(cute.arch.prmt(a2, a3, sel_e)),
+            Int32(cute.arch.prmt(a2, a3, sel_o)),
         )
         ptx_stmatrix_x4(
             sV_t_stage + ((ch_base + Int32(32)) << Int32(7)) + dst_col,
-            cute.arch.prmt(b0, b1, sel_e),
-            cute.arch.prmt(b0, b1, sel_o),
-            cute.arch.prmt(b2, b3, sel_e),
-            cute.arch.prmt(b2, b3, sel_o),
+            Int32(cute.arch.prmt(b0, b1, sel_e)),
+            Int32(cute.arch.prmt(b0, b1, sel_o)),
+            Int32(cute.arch.prmt(b2, b3, sel_e)),
+            Int32(cute.arch.prmt(b2, b3, sel_o)),
         )
         ptx_stmatrix_x4(
             sV_t_stage + ((ch_base + Int32(64)) << Int32(7)) + dst_col,
-            cute.arch.prmt(c0, c1, sel_e),
-            cute.arch.prmt(c0, c1, sel_o),
-            cute.arch.prmt(c2, c3, sel_e),
-            cute.arch.prmt(c2, c3, sel_o),
+            Int32(cute.arch.prmt(c0, c1, sel_e)),
+            Int32(cute.arch.prmt(c0, c1, sel_o)),
+            Int32(cute.arch.prmt(c2, c3, sel_e)),
+            Int32(cute.arch.prmt(c2, c3, sel_o)),
         )
         ptx_stmatrix_x4(
             sV_t_stage + ((ch_base + Int32(96)) << Int32(7)) + dst_col,
-            cute.arch.prmt(d0, d1, sel_e),
-            cute.arch.prmt(d0, d1, sel_o),
-            cute.arch.prmt(d2, d3, sel_e),
-            cute.arch.prmt(d2, d3, sel_o),
+            Int32(cute.arch.prmt(d0, d1, sel_e)),
+            Int32(cute.arch.prmt(d0, d1, sel_o)),
+            Int32(cute.arch.prmt(d2, d3, sel_e)),
+            Int32(cute.arch.prmt(d2, d3, sel_o)),
         )
 
 
@@ -579,20 +635,16 @@ def st_smem_f32x4(
     addr: Int32, v0: Float32, v1: Float32, v2: Float32, v3: Float32
 ) -> None:
     """Store 4 FP32 values to a 16-byte aligned shared-memory address."""
-    cute.arch.inline_ptx(
-        "st.shared.v4.f32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
-        read_only_args=[addr, v0, v1, v2, v3],
+    cutlass.inttoptr(addr, mem_space=3, dtype=Float32).store(
+        cutlass.Vector.from_elements((v0, v1, v2, v3), Float32), alignment=16
     )
 
 
 @cute.jit
 def ld_smem_f32x4(addr: Int32) -> tuple[Float32, Float32, Float32, Float32]:
     """Load 4 FP32 values from a 16-byte aligned shared-memory address."""
-    return cute.arch.inline_ptx(
-        "ld.shared.v4.f32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
-        write_only_types=[Float32, Float32, Float32, Float32],
-        read_only_args=[addr],
-    )
+    v = cutlass.inttoptr(addr, mem_space=3, dtype=Float32).load(count=4, alignment=16)
+    return v[0], v[1], v[2], v[3]
 
 
 @dsl_user_op
@@ -733,18 +785,22 @@ def mbar_arrive(bar_addr: Int32) -> None:
 @cute.jit
 def bar_sync_64(bid: Int32) -> None:
     """Synchronize a 64-thread warp pair on named barrier ``bid``."""
-    cute.arch.inline_ptx("bar.sync {$r0}, 64;", read_only_args=[bid])
+    cute.arch.barrier(barrier_id=bid, number_of_threads=64)
 
 
 @cute.jit
 def bar_arrive_64(bid: Int32) -> None:
     """Signal a 64-thread warp pair named barrier ``bid`` without blocking."""
-    cute.arch.inline_ptx("bar.arrive {$r0}, 64;", read_only_args=[bid])
+    cute.arch.barrier_arrive(barrier_id=bid, number_of_threads=64)
 
 
 @cute.jit
 def atom_add_smem_lane0(addr: Int32, lane: Int32) -> Int32:
-    """Increment shared-memory uint32 at ``addr`` on lane 0 and broadcast old value."""
+    """Increment shared-memory uint32 at ``addr`` on lane 0 and broadcast old value.
+
+    Kept as branchless predicated PTX so ``if lane == 0`` does not split the
+    CFG inside SM120's 255-register main loop and induce spills.
+    """
     cute.arch.sync_warp()
     return cute.arch.inline_ptx(
         """
@@ -938,7 +994,6 @@ __all__ = [
     "dual_i32_group4_max",
     "ld_smem_f32x4",
     "make_kv_tma_atoms",
-    "make_wgmma_desc",
     "mbar_arrive",
     "mbar_wait",
     "mma_mean_l1_branch",
@@ -946,12 +1001,11 @@ __all__ = [
     "ptx_ldmatrix_x4_trans",
     "ptx_mma_sync",
     "ptx_stmatrix_x4",
-    "ptx_wgmma_rs",
     "rescale_o_branch",
     "st_smem_f32x4",
     "store_epilogue_rows",
     "transpose_v_tile_smem_128",
-    "wgmma_rs_asm",
-    "wgmma_rs_pv_asm",
-    "wgmma_ss_ksteps_asm",
+    "wgmma_rs_mu",
+    "wgmma_rs_pv",
+    "wgmma_ss_qk",
 ]

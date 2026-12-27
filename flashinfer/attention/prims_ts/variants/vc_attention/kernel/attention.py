@@ -22,7 +22,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
-from cutlass.cute.nvgpu import cpasync
+from cutlass.cute.nvgpu import cpasync, warpgroup
 from cutlass.experimental import primitives as prims
 
 from ....common.hardware import get_max_active_clusters
@@ -63,19 +63,18 @@ from ..ops import (
     dual_i32_group4_max,
     ld_smem_f32x4,
     make_kv_tma_atoms,
-    make_wgmma_desc,
     mbar_arrive,
     mbar_wait,
     mma_mean_l1_branch,
     ptx_ldmatrix,
     ptx_mma_sync,
-    ptx_wgmma_rs,
     rescale_o_branch,
     st_smem_f32x4,
     store_epilogue_rows,
     transpose_v_tile_smem_128,
-    wgmma_rs_pv_asm,
-    wgmma_ss_ksteps_asm,
+    wgmma_rs_mu,
+    wgmma_rs_pv,
+    wgmma_ss_qk,
 )
 
 
@@ -326,28 +325,8 @@ class VcWgmmaAttention:
         )
 
     @cute.jit
-    def _issue_qk(self, s_acc, desc_q0: Int64, desc_q1: Int64, sK_stage: Int32) -> None:
-        qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
-        desc_k0 = make_wgmma_desc(sK_stage, 16, 1024, 1)
-        desc_k1 = make_wgmma_desc(sK_stage + Int32(16384), 16, 1024, 1)
-        da_list = [
-            desc_q0 + Int64(ks * 2) if ks < 4 else desc_q1 + Int64((ks - 4) * 2)
-            for ks in range(qk_k_steps)
-        ]
-        db_list = [
-            desc_k0 + Int64(ks * 2) if ks < 4 else desc_k1 + Int64((ks - 4) * 2)
-            for ks in range(qk_k_steps)
-        ]
-        acc_dtype = Int32 if self.cfg.is_int8_qk else Float32
-        res = wgmma_ss_ksteps_asm(
-            [s_acc[i] for i in range(64)],
-            da_list,
-            db_list,
-            acc_dtype=acc_dtype,
-            kind=self.cfg.qk_kind,
-        )
-        for i in cutlass.range_constexpr(64):
-            s_acc[i] = res[i]
+    def _issue_qk(self, s_acc, sQ_wg: Int32, sK_stage: Int32) -> None:
+        wgmma_ss_qk(s_acc, sQ_wg, sK_stage, self.cfg.qk_kind)
 
     @cute.jit
     def _issue_pv(
@@ -355,21 +334,10 @@ class VcWgmmaAttention:
         o_regs,
         p_regs,
         sVt_stage: Int32,
-        desc_ones: Int64,
+        sOnes_base: Int32,
         is_first_pv: cutlass.Constexpr[bool],
     ) -> tuple[Float32, Float32]:
-        desc_vt = make_wgmma_desc(sVt_stage, 16, 1024, 1)
-        db_list = [desc_vt + Int64(vf * 2) for vf in range(4)]
-        res, rsum0, rsum1 = wgmma_rs_pv_asm(
-            [o_regs[i] for i in range(64)],
-            [p_regs[i] for i in range(16)],
-            db_list,
-            desc_ones,
-            init_zero=is_first_pv,
-        )
-        for i in cutlass.range_constexpr(64):
-            o_regs[i] = res[i]
-        return rsum0, rsum1
+        return wgmma_rs_pv(o_regs, p_regs, sVt_stage, sOnes_base, is_first_pv)
 
     @cute.jit
     def _softmax_stage1(
@@ -568,9 +536,31 @@ class VcWgmmaAttention:
                 cute.make_ptr(Int64, mbar_mu, cutlass.AddressSpace.smem),
                 MU_OPERAND_BYTES,
             )
-            cute.arch.inline_ptx(
-                "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [{$r0}], [{$r1}], 4096, [{$r2}];",
-                read_only_args=[dst_mu, mu_base, mbar_mu],
+            bulk_atom = cute.make_copy_atom(
+                cpasync.CopyBulkG2SOp(),
+                Uint8,
+                num_bits_per_copy=MU_OPERAND_BYTES * 8,
+            )
+            g_mu = cute.make_tensor(
+                cute.make_ptr(
+                    Uint8, mu_base, cutlass.AddressSpace.gmem, assumed_align=16
+                ),
+                cute.make_layout((MU_OPERAND_BYTES,)),
+            )
+            s_mu = cute.make_tensor(
+                cute.make_ptr(
+                    Uint8, dst_mu, cutlass.AddressSpace.smem, assumed_align=16
+                ),
+                cute.make_layout((MU_OPERAND_BYTES,)),
+            )
+            cute.copy(
+                bulk_atom,
+                g_mu,
+                s_mu,
+                mbar_ptr=cute.make_ptr(
+                    Int64, mbar_mu, cutlass.AddressSpace.smem, assumed_align=8
+                ),
+                cache_policy=Int64(0),
             )
 
     @cute.jit
@@ -857,7 +847,7 @@ class VcWgmmaAttention:
                 if ks_n == n_stages:
                     ks_n = Int32(0)
                     kpar_n = kpar_n ^ Int32(1)
-            cute.arch.inline_ptx("bar.sync 1, 128;")
+            cute.arch.barrier(barrier_id=1, number_of_threads=128)
         else:
             # Single sV buffer (BF16 QK with sO_acc): finish sV transpose before
             # launching the next V TMA into sV[0].
@@ -903,7 +893,7 @@ class VcWgmmaAttention:
                     sV_base, sVt_base + vts * Int32(V_STAGE_BYTES), tidx
                 )
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.inline_ptx("bar.sync 1, 128;")
+                cute.arch.barrier(barrier_id=1, number_of_threads=128)
                 if tidx == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
                     if cutlass.const_expr(self.cfg.demean):
@@ -932,9 +922,8 @@ class VcWgmmaAttention:
         s_acc,
         o_regs,
         p_regs,
-        desc_q0: Int64,
-        desc_q1: Int64,
-        desc_ones: Int64,
+        sQ_wg: Int32,
+        sOnes_base: Int32,
         smem_base: Int32,
         tidx_c: Int32,
         lane_in_wg: Int32,
@@ -970,28 +959,18 @@ class VcWgmmaAttention:
         sK_cur = smem_base + Int32(self.smem["k"]) + ks * Int32(self.cfg.k_stage_bytes)
         sVt_cur = smem_base + Int32(self.smem["vt"]) + vts * Int32(V_STAGE_BYTES)
 
-        # Commit 1: QK(t), Commit 2: PV(t-1) + RowSum(t-1) with precomputed descriptors.
-        desc_vt = make_wgmma_desc(sVt_cur, 16, 1024, 1)
-        db_vt = [desc_vt + Int64(vf * 2) for vf in range(4)]
-        self._issue_qk(s_acc, desc_q0, desc_q1, sK_cur)
-        o_vals, rsum0, rsum1 = wgmma_rs_pv_asm(
-            [o_regs[i] for i in range(64)],
-            [p_regs[i] for i in range(16)],
-            db_vt,
-            desc_ones,
-            init_zero=False,
-        )
-        for i in cutlass.range_constexpr(64):
-            o_regs[i] = o_vals[i]
+        # Commit 1: QK(t), Commit 2: PV(t-1) + RowSum(t-1).
+        self._issue_qk(s_acc, sQ_wg, sK_cur)
+        rsum0, rsum1 = self._issue_pv(o_regs, p_regs, sVt_cur, sOnes_base, False)
 
-        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 1;")
+        warpgroup.wait_group(1)
         if lane_in_wg == Int32(0):
             mbar_arrive(smem_base + Int32(self.smem["k_empty"]) + ks * Int32(8))
 
         y0, y1, new_m0, new_m1 = self._softmax_stage1(
             s_acc, m0, m1, tile_scale, qlane, False, mask_len
         )
-        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+        warpgroup.wait_group(0)
         if lane_in_wg == Int32(0):
             mbar_arrive(smem_base + Int32(self.smem["vt_empty"]) + vts * Int32(8))
         for vf in cutlass.range_constexpr(4):
@@ -1017,16 +996,11 @@ class VcWgmmaAttention:
                 ma1 = split_bf16_hi_lo_word(ms1_lo)
                 ma2 = split_bf16_hi_lo_word(ms0_hi)
                 ma3 = split_bf16_hi_lo_word(ms1_hi)
-                desc_mu = make_wgmma_desc(
-                    smem_base
-                    + Int32(self.smem["mu"])
-                    + mu_ms * Int32(MU_OPERAND_BYTES),
-                    128,
-                    256,
-                    0,
+                sMu_cur = (
+                    smem_base + Int32(self.smem["mu"]) + mu_ms * Int32(MU_OPERAND_BYTES)
                 )
-                ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
-                cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                wgmma_rs_mu(o_regs, ma0, ma1, ma2, ma3, sMu_cur)
+                warpgroup.wait_group(0)
                 if lane_in_wg == Int32(0):
                     mbar_arrive(
                         smem_base + Int32(self.smem["mu_empty"]) + mu_ms * Int32(8)
@@ -1179,10 +1153,8 @@ class VcWgmmaAttention:
                 hh * vc_k_scale.shape[1] + k_scale_base
             ) * Int64(4)
 
-        q_wg_off = wg_c * Int32(8192)
-        desc_q0 = make_wgmma_desc(sQ_base + q_wg_off, 16, 1024, 1)
-        desc_q1 = make_wgmma_desc(sQ_base + Int32(16384) + q_wg_off, 16, 1024, 1)
-        desc_ones = make_wgmma_desc(smem_base + Int32(self.smem["ones"]), 16, 256, 0)
+        sQ_wg = sQ_base + wg_c * Int32(8192)
+        sOnes_base = smem_base + Int32(self.smem["ones"])
 
         o_regs = cute.make_rmem_tensor(cute.make_layout(64), Float32)
         o_regs.fill(0.0)
@@ -1211,10 +1183,8 @@ class VcWgmmaAttention:
         k_par0 = Int32(Uint32(g_t_base) // Uint32(self.k_stages)) & Int32(1)
         mbar_wait(k_full + ks0 * Int32(8), k_par0)
 
-        self._issue_qk(
-            s_acc, desc_q0, desc_q1, sK_base + ks0 * Int32(self.cfg.k_stage_bytes)
-        )
-        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+        self._issue_qk(s_acc, sQ_wg, sK_base + ks0 * Int32(self.cfg.k_stage_bytes))
+        warpgroup.wait_group(0)
         if lane_in_wg == Int32(0):
             mbar_arrive(k_empty + ks0 * Int32(8))
 
@@ -1291,9 +1261,8 @@ class VcWgmmaAttention:
                 s_acc,
                 o_regs,
                 p_regs,
-                desc_q0,
-                desc_q1,
-                desc_ones,
+                sQ_wg,
+                sOnes_base,
                 smem_base,
                 tidx_c,
                 lane_in_wg,
@@ -1340,9 +1309,8 @@ class VcWgmmaAttention:
                 s_acc,
                 o_regs,
                 p_regs,
-                desc_q0,
-                desc_q1,
-                desc_ones,
+                sQ_wg,
+                sOnes_base,
                 smem_base,
                 tidx_c,
                 lane_in_wg,
@@ -1389,9 +1357,8 @@ class VcWgmmaAttention:
                 s_acc,
                 o_regs,
                 p_regs,
-                desc_q0,
-                desc_q1,
-                desc_ones,
+                sQ_wg,
+                sOnes_base,
                 smem_base,
                 tidx_c,
                 lane_in_wg,
@@ -1417,10 +1384,10 @@ class VcWgmmaAttention:
             o_regs,
             p_regs,
             sVt_base + vts_last * Int32(V_STAGE_BYTES),
-            desc_ones,
+            sOnes_base,
             False,
         )
-        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+        warpgroup.wait_group(0)
         if lane_in_wg == Int32(0):
             mbar_arrive(vt_empty + vts_last * Int32(8))
 
@@ -1449,11 +1416,15 @@ class VcWgmmaAttention:
                 ma1 = split_bf16_hi_lo_word(ms1_lo)
                 ma2 = split_bf16_hi_lo_word(ms0_hi)
                 ma3 = split_bf16_hi_lo_word(ms1_hi)
-                desc_mu = make_wgmma_desc(
-                    sMu_base + ms_prev * Int32(MU_OPERAND_BYTES), 128, 256, 0
+                wgmma_rs_mu(
+                    o_regs,
+                    ma0,
+                    ma1,
+                    ma2,
+                    ma3,
+                    sMu_base + ms_prev * Int32(MU_OPERAND_BYTES),
                 )
-                ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
-                cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                warpgroup.wait_group(0)
                 if lane_in_wg == Int32(0):
                     mbar_arrive(mu_empty + ms_prev * Int32(8))
                 ms0_lo = Float32(0.0)
@@ -1477,11 +1448,15 @@ class VcWgmmaAttention:
             ma1 = split_bf16_hi_lo_word(ms1_lo)
             ma2 = split_bf16_hi_lo_word(ms0_hi)
             ma3 = split_bf16_hi_lo_word(ms1_hi)
-            desc_mu = make_wgmma_desc(
-                sMu_base + ms_last * Int32(MU_OPERAND_BYTES), 128, 256, 0
+            wgmma_rs_mu(
+                o_regs,
+                ma0,
+                ma1,
+                ma2,
+                ma3,
+                sMu_base + ms_last * Int32(MU_OPERAND_BYTES),
             )
-            ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
-            cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+            warpgroup.wait_group(0)
             if lane_in_wg == Int32(0):
                 mbar_arrive(mu_empty + ms_last * Int32(8))
 
@@ -1509,7 +1484,7 @@ class VcWgmmaAttention:
                 o_regs[df * 4 + 3] = p3 * fs1 + o_regs[df * 4 + 3]
 
         # Synchronize consumers around SMEM epilogue staging, then release q_empty.
-        cute.arch.inline_ptx("bar.sync 2, 256;")
+        cute.arch.barrier(barrier_id=2, number_of_threads=256)
         store_epilogue_rows(
             o_regs,
             row_sum0,
@@ -1528,7 +1503,7 @@ class VcWgmmaAttention:
             seq_len_q=self.cfg.seq_len_q,
             out_is_bf16=self.cfg.out_is_bf16,
         )
-        cute.arch.inline_ptx("bar.sync 2, 256;")
+        cute.arch.barrier(barrier_id=2, number_of_threads=256)
         if lane_in_wg == Int32(0):
             mbar_arrive(q_empty)
 
@@ -1649,7 +1624,7 @@ class VcWgmmaAttention:
 
         # Disjoint producer/consumer branches so ptxas honors setmaxnreg.
         if wg_idx == Int32(0):
-            cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 72;")
+            cute.arch.setmaxregister_decrease(72)
             if cutlass.const_expr(self.cfg.is_persistent):
                 grid_x, _, _ = cute.arch.grid_dim()
                 cta_tile = cta_idx
@@ -1687,7 +1662,7 @@ class VcWgmmaAttention:
                     tma_v,
                 )
         else:
-            cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 200;")
+            cute.arch.setmaxregister_increase(200)
             if cutlass.const_expr(isinstance(softmax_scale, cute.Tensor)):
                 scale_log2 = Float32(softmax_scale[Int32(0)]) * Float32(LOG2E)
             else:
