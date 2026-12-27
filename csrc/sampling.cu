@@ -86,8 +86,11 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
                           bool deterministic, Optional<TensorView> maybe_seed_arr,
                           uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
                           uint64_t offset_val, Optional<TensorView> maybe_logprobs) {
-  CHECK_INPUT(logits);
   CHECK_DIM(2, logits);  // logits: (batch_size, vocab_size)
+  if (maybe_logprobs.has_value()) {
+    TVM_FFI_ICHECK_GT(logits.size(1), 0) << "vocab_size must be positive when returning logprobs";
+  }
+  CHECK_INPUT(logits);
   CHECK_MAYBE_INPUT_TYPES(maybe_indices, dl_int32, dl_int64);
   CHECK_MAYBE_SAME_DTYPE(maybe_indices, output);
   const auto rng_strides =

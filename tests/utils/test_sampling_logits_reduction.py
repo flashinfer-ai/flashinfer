@@ -150,6 +150,14 @@ def test_logits_sampling_selected_logprob(vocab_size, dtype, indices_dtype):
     torch.testing.assert_close(logprobs.double(), reference, rtol=2e-5, atol=2e-5)
 
 
+def test_logits_sampling_selected_logprob_rejects_empty_vocab():
+    logits = torch.empty(4, 0, device="cuda")
+    with pytest.raises(RuntimeError, match="vocab_size must be positive"):
+        flashinfer.sampling_from_logits(
+            logits, seed=12345, offset=17, return_logprob=True
+        )
+
+
 @pytest.mark.parametrize("vocab_size", [4096, 4097, 4098])
 def test_logits_sampling_selected_logprob_masked_and_nonfinite(vocab_size):
     logits = torch.full((5, vocab_size), -torch.inf, device="cuda")
