@@ -854,9 +854,9 @@ class DecodeSamplerMaxCtas:
                 self._stage_rescaled_query(
                     thread, row, query_fp8, shared_query, copy, load_columns
                 )
-            elif cutlass.const_expr(self.cfg.fp16_rescale is True):
-                # Expose independent loads before E4M3 rescaling. Each pass
-                # covers 128 lanes of 16 bytes, or 16 query columns.
+            else:
+                # Expose independent loads across the CTA width. Each pass covers
+                # 128 lanes of 16 bytes, or 16 query columns.
                 for i in cutlass.range_constexpr(load_columns // 16):
                     self._stage_query_chunk(
                         thread + i * 128, row, query_fp8, shared_query, copy
@@ -870,9 +870,6 @@ class DecodeSamplerMaxCtas:
                             shared_query,
                             copy,
                         )
-            else:
-                for index in cutlass.range(thread, load_columns * 8, 128):
-                    self._stage_query_chunk(index, row, query_fp8, shared_query, copy)
             if cutlass.const_expr(
                 not self.cfg.uniform_query_weight and self.cfg.fp16_rescale is not True
             ):
