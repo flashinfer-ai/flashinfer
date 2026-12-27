@@ -5605,7 +5605,7 @@ class AutoTuner:
             )
             return [-1]
 
-        with self._lock:
+        with self._lock, contextlib.ExitStack() as cleanup:
             if self._tuning_overrides_active:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
             if self._effective_measure_policy is not None:
@@ -5803,108 +5803,101 @@ class AutoTuner:
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
 
-            runner_prepared = False
             try:
-                try:
-                    if valid_tactics and "do_preparation" in runner_arg_names:
-                        runner_prepared = True
-                        runner(tensors, tactic=-1, do_preparation=True, **kwargs)
-                except (torch.cuda.OutOfMemoryError, MemoryError):
-                    if _tune_process_group is None:
-                        raise
-                    runner_preparation_oom = True
-                    tensors = None
-                except (_TuningGroupError, _StickyCudaError):
+                if valid_tactics and "do_preparation" in runner_arg_names:
+                    cleanup.callback(self._release_runner_profile_workspaces, [runner])
+                    runner(tensors, tactic=-1, do_preparation=True, **kwargs)
+            except (torch.cuda.OutOfMemoryError, MemoryError):
+                if _tune_process_group is None:
                     raise
-                except Exception as exc:
-                    if _tune_process_group is None:
-                        raise
-                    runner_error = f"{type(exc).__name__}: {exc}"
-                    tensors = None
+                runner_preparation_oom = True
+                tensors = None
+            except (_TuningGroupError, _StickyCudaError):
+                raise
+            except Exception as exc:
+                if _tune_process_group is None:
+                    raise
+                runner_error = f"{type(exc).__name__}: {exc}"
+                tensors = None
 
-                if _sync_oom_across_tune_group(
-                    runner_preparation_oom,
-                    phase=("ranking_prepared", custom_op),
-                    error=runner_error,
-                ):
-                    tensors = None
-                    raise MemoryError("OOM during tactic-ranking runner preparation")
+            if _sync_oom_across_tune_group(
+                runner_preparation_oom,
+                phase=("ranking_prepared", custom_op),
+                error=runner_error,
+            ):
+                tensors = None
+                raise MemoryError("OOM during tactic-ranking runner preparation")
 
-                if not valid_tactics:
-                    return [-1]
+            if not valid_tactics:
+                return [-1]
 
-                scored: list[tuple[float, Any]] = []
-                for tac in valid_tactics:
-                    try:
-                        time_measured = self._profile_single_kernel(
-                            runner, tensors, tac, tuning_config, **kwargs
-                        )
-                    except Exception as e:
-                        logger.debug(
-                            f"[Autotuner]: Skipping tactic {runner} {tac} while "
-                            f"ranking {custom_op}: {e}"
-                        )
-                        self._stop_on_lost_cuda_context(
-                            e, custom_op, runner, tac, tensors
-                        )
-                        time_measured = float("inf")
-                    scored.append((time_measured, tac))
+            scored: list[tuple[float, Any]] = []
+            for tac in valid_tactics:
+                try:
+                    time_measured = self._profile_single_kernel(
+                        runner, tensors, tac, tuning_config, **kwargs
+                    )
+                except Exception as e:
+                    logger.debug(
+                        f"[Autotuner]: Skipping tactic {runner} {tac} while "
+                        f"ranking {custom_op}: {e}"
+                    )
+                    self._stop_on_lost_cuda_context(e, custom_op, runner, tac, tensors)
+                    time_measured = float("inf")
+                scored.append((time_measured, tac))
 
-                scored.sort(key=lambda item: item[0])
-                ranked = [
-                    tac for time_measured, tac in scored if time_measured < float("inf")
-                ]
-                if not ranked:
-                    return [-1]
+            scored.sort(key=lambda item: item[0])
+            ranked = [
+                tac for time_measured, tac in scored if time_measured < float("inf")
+            ]
+            if not ranked:
+                return [-1]
 
-                cache_key = self._get_cache_key(
+            cache_key = self._get_cache_key(
+                custom_op,
+                runner,
+                profile.get_opt_shapes(),
+                tuning_config,
+                runner.get_cache_key_extras(tensors),
+            )
+            if _tune_process_group is None:
+                self._discard_profile_cache(
                     custom_op,
-                    runner,
+                    runners,
                     profile.get_opt_shapes(),
                     tuning_config,
-                    runner.get_cache_key_extras(tensors),
-                )
-                if _tune_process_group is None:
-                    self._discard_profile_cache(
-                        custom_op,
-                        runners,
-                        profile.get_opt_shapes(),
-                        tuning_config,
-                        inputs,
-                        profile_inputs=tensors,
-                        republish_key=cache_key.file_key,
-                    )
-                # Publish coverage using the prepared runner's hash, the
-                # tactic-pool signature read before enumeration (matching
-                # choose_one), and whether default tactic -1 participated so
-                # v1->v1 warm reuse stays intact while autotune_v2() consumers
-                # still compare -1 when it was not ranked.
-                profiling_candidates = _ProfilingCandidates.from_runners(
-                    runners,
                     inputs,
-                    [tactic_key],
-                    race_default=-1 in valid_tactics,
+                    profile_inputs=tensors,
+                    republish_key=cache_key.file_key,
                 )
-                self._cache_profile_result(
-                    cache_key,
-                    profile,
-                    tuning_config,
-                    ranked[0],
-                    self._selection_record([t for t, _ in scored], 0),
-                    profiling_candidates=profiling_candidates,
-                )
-                ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
+            # Publish coverage using the prepared runner's hash, the
+            # tactic-pool signature read before enumeration (matching
+            # choose_one), and whether default tactic -1 participated so
+            # v1->v1 warm reuse stays intact while autotune_v2() consumers
+            # still compare -1 when it was not ranked.
+            profiling_candidates = _ProfilingCandidates.from_runners(
+                runners,
+                inputs,
+                [tactic_key],
+                race_default=-1 in valid_tactics,
+            )
+            self._cache_profile_result(
+                cache_key,
+                profile,
+                tuning_config,
+                ranked[0],
+                self._selection_record([t for t, _ in scored], 0),
+                profiling_candidates=profiling_candidates,
+            )
+            ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
-                _check_tuning_group_phase(
-                    ("ranking_selection", custom_op),
-                    (type(runner).__name__, k, ranked[:k]),
-                    identity_runner=(runner, inputs) if _tune_process_group else None,
-                    selection_kind="ranking",
-                )
-                return ranked[:k]
-            finally:
-                if runner_prepared:
-                    self._release_runner_profile_workspaces([runner])
+            _check_tuning_group_phase(
+                ("ranking_selection", custom_op),
+                (type(runner).__name__, k, ranked[:k]),
+                identity_runner=(runner, inputs) if _tune_process_group else None,
+                selection_kind="ranking",
+            )
+            return ranked[:k]
 
     @staticmethod
     def _release_runner_profile_workspaces(runners: Sequence[TunableRunner]) -> None:
