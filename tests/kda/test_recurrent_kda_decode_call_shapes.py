@@ -28,15 +28,10 @@ fails, and slots outside the indices must come through untouched. All three
 forms must produce bit-identical outputs and final states, and each call must
 be exactly one device launch. The full-census assertion (every kernel and
 memcpy per call, via ``tests.cake.test_helpers.cake_profiler``, not a
-name-filtered count) is intentional: the batched + ``ssm_state_indices`` form
-currently wraps the same decode kernel in a gather and scatter of the B
-selected state rows (5 launches per call: two int32->int64 index casts, the
-gather, the decode kernel, and the scatter), which a name-filtered census
-does not see. That case is a strict xfail: the PR that routes the batched
-indexed form onto the packed kernel path (#6560) must remove the mark. On a
-part where the profiler raises or returns no device records, the census
-helper skips, so the census tests (the strict xfail included) report skipped
-there rather than a false pass or XPASS.
+name-filtered count) guards against regressing the batched +
+``ssm_state_indices`` form back to host gather/scatter around the decode
+kernel (#6560). On a part where the profiler raises or returns no device
+records, the census helper skips rather than reporting a false pass.
 
 Float32 state pools are covered by ``test_recurrent_kda_fp32_state.py``.
 """
@@ -150,12 +145,10 @@ def _call(p):
 def _selected_final_state(p, final_state, B):
     """The B sequences' final states of one call form, in sequence order.
 
-    The returned-state shape is per form: the packed state-pool call returns
-    the whole pool (indexed by slot), while the batched indexed call returns
-    its gathered per-sequence copy and the contiguous-slice call returns the
-    B rows, both already in sequence order. Falls back to the
-    in-place-updated ``initial_state`` when the call returned no state
-    tensor.
+    Both state-pool forms (packed and batched indexed) return the updated pool
+    in place, indexed by ``ssm_state_indices``; the contiguous-slice form
+    returns its ``B`` rows already in sequence order. Falls back to the
+    in-place-updated ``initial_state`` when the call returned no state tensor.
     """
     idx = p["idx"].long()
     state = final_state if final_state is not None else p["state"]
@@ -193,6 +186,9 @@ def test_call_forms_bit_identical(B):
         sel = _selected_final_state(p, final_state, B)
         assert torch.equal(sel_ref, sel), f"{name} final state differs from packed"
         if p["pass_idx"]:
+            assert final_state is p["state"], (
+                f"{name} must return the updated state pool in place"
+            )
             untouched = torch.ones(
                 p["base_pool"].shape[0], dtype=torch.bool, device=p["idx"].device
             )
@@ -236,17 +232,7 @@ def test_batched_contiguous_decode_is_one_launch(B):
 
 
 @pytest.mark.parametrize("B", BATCHES)
-@pytest.mark.xfail(
-    reason="batched [B,1] + ssm_state_indices gathers and scatters the B "
-    "selected state rows around the same decode kernel (5 launches per call: "
-    "two int32->int64 index casts, the gather, the decode kernel, the "
-    "scatter); remove this mark when the batched indexed form is routed onto "
-    "the packed kernel path, see #6560",
-    strict=True,
-)
 def test_batched_indexed_decode_is_one_launch(B):
-    """Batched [B, 1] + ssm_state_indices is the issue's 4-6x call form: the
-    full census fails it (strictly) until the routing lands; the routing PR
-    removes the xfail mark. Where the profiler cannot read launches, the
-    census helper skips, so this never XPASSes for lack of records."""
+    """Batched [B, 1] + ssm_state_indices routes onto the packed kernel path
+    (one-warp at B=8, grouped at B=1): one launch per call (#6560)."""
     _assert_single_launch(B, "batched", indexed=True)

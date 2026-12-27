@@ -1970,6 +1970,22 @@ def _assert_verify_parents(parents: torch.Tensor) -> None:
     )
 
 
+def _can_index_state_in_place(
+    state: Optional[torch.Tensor], hv: int, v: int, k: int
+) -> bool:
+    """Whether ``state`` satisfies the packed CuTe-DSL pool stride contract."""
+    if state is None:
+        return True
+    if state.is_contiguous():
+        return state.ndim == 4 and (hv * v * k) % 16 == 0
+    return (
+        state.ndim == 4
+        and tuple(state.stride()[1:]) == (v * k, k, 1)
+        and state.stride(0) >= hv * v * k
+        and state.stride(0) % 16 == 0
+    )
+
+
 def run_recurrent_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2110,11 +2126,9 @@ def run_recurrent_kda(
             raises rather than falling back when its contract is unsupported.
             ``"auto"`` selects Cake only for its native equal-head/D128/T1
             unbounded-softplus contract and otherwise preserves CuTe DSL.
-            ``"auto"`` accepts exactly what ``"cute-dsl"`` accepts. Note that
-            with ``ssm_state_indices`` and ``output_final_state=True`` the
-            returned state follows whichever backend ran: the whole pool from
-            Cake, or the gathered ``[B, HV, V, K]`` rows from CuTe DSL. The
-            in-place pool update is the same either way.
+            ``"auto"`` accepts exactly what ``"cute-dsl"`` accepts. With
+            ``ssm_state_indices`` and ``output_final_state=True``, both Cake
+            and CuTe DSL update and return the caller's state pool in place.
 
     Returns:
         Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -2452,17 +2466,40 @@ def run_recurrent_kda(
                 "initial_state_indices must contain one entry per batch row, "
                 f"got {initial_state_indices.shape[0]} entries for B={B}"
             )
+        if ssm_state_indices is not None:
+            if (
+                ssm_state_indices.ndim not in (1, 2)
+                or (ssm_state_indices.ndim == 2 and ssm_state_indices.shape != (B, 1))
+                or ssm_state_indices.numel() != B
+            ):
+                raise ValueError(
+                    "ssm_state_indices must have shape [B] or [B, 1] for single-token "
+                    f"decode, got {list(ssm_state_indices.shape)} for B={B}"
+                )
+            ssi = (
+                ssm_state_indices
+                if ssm_state_indices.dtype == torch.int32
+                and ssm_state_indices.ndim == 1
+                and ssm_state_indices.is_contiguous()
+                else ssm_state_indices.to(torch.int32).contiguous().view(-1)
+            )
         if initial_state is None:
-            state = torch.zeros(B, HV, V, K, device=device, dtype=torch.bfloat16)
-        elif ssm_state_indices is not None and (
-            backend == "cake" or auto_unbounded_softplus_candidate
+            if ssm_state_indices is not None:
+                max_idx = (
+                    max(0, int(ssi[ssi >= 0].max().item())) + 1
+                    if (ssi >= 0).any()
+                    else 1
+                )
+                state = torch.zeros(
+                    max_idx, HV, V, K, device=device, dtype=torch.bfloat16
+                )
+            else:
+                state = torch.zeros(B, HV, V, K, device=device, dtype=torch.bfloat16)
+        elif (
+            ssm_state_indices is not None
+            or backend == "cake"
+            or auto_unbounded_softplus_candidate
         ):
-            state = initial_state
-            ssi = ssm_state_indices.to(torch.int32).contiguous().view(-1)
-        elif ssm_state_indices is not None:
-            state = initial_state[ssm_state_indices].contiguous()
-            copy_back_indices = ssm_state_indices
-        elif backend == "cake" or auto_unbounded_softplus_candidate:
             state = initial_state
         else:
             state = initial_state.contiguous()
@@ -2680,16 +2717,10 @@ def run_recurrent_kda(
             auto_unbounded_softplus
             and cu_seqlens_i32 is None
             and initial_state is not None
+            and ssm_state_indices is None
         ):
-            # The state convention above was chosen before the variant was known.
-            # Cake was not selected after all, so restore CuTe's convention before
-            # falling through to it.
-            if ssm_state_indices is not None:
-                state = initial_state[ssm_state_indices].contiguous()
-                copy_back_indices = ssm_state_indices
-                ssi = None
-            else:
-                state = initial_state.contiguous()
+            # Cake was not selected; restore CuTe's dense convention.
+            state = initial_state.contiguous()
     if flash_kda_decode_variant is not None:
         _run_flash_kda_decode(
             flash_kda_decode_variant,
@@ -2712,6 +2743,75 @@ def run_recurrent_kda(
         if _batched_spec_B is not None:
             out_buf = out_buf.reshape(_batched_spec_B, 1 + num_spec_tokens, HV, V)
         return (out_buf, state if output_final_state else None)
+
+    q_kern = q
+    k_kern = k
+    v_kern = v
+    g_kern = g
+    beta_kern = beta
+    out_kern = out_buf
+    copy_out_back = False
+    if cu_seqlens_i32 is None and ssm_state_indices is not None:
+        if _can_index_state_in_place(initial_state, HV, V, K):
+            if B == 0:
+                return (out_buf, state if output_final_state else None)
+            if use_one_warp:
+                # Route batched [B, 1] + ssm_state_indices onto the packed kernel
+                # path to avoid host gather/scatter of the selected state rows (#6560).
+                cu_key = f"batched_t1_cu_seqlens_{B}"
+                if cu_key not in dc:
+                    dc[cu_key] = torch.arange(B + 1, dtype=torch.int32, device=device)
+                cu_seqlens_i32 = dc[cu_key]
+                q_kern = (
+                    q.view(1, B, H, K)
+                    if q.is_contiguous()
+                    else q.reshape(1, B, H, K).contiguous()
+                )
+                k_kern = (
+                    k.view(1, B, H, K)
+                    if k.is_contiguous()
+                    else k.reshape(1, B, H, K).contiguous()
+                )
+                v_kern = (
+                    v.view(1, B, HV, V)
+                    if v.is_contiguous()
+                    else v.reshape(1, B, HV, V).contiguous()
+                )
+                beta_kern = (
+                    beta.view(1, B, HV)
+                    if beta.is_contiguous()
+                    else beta.reshape(1, B, HV).contiguous()
+                )
+                if g.is_contiguous():
+                    g_kern = g.view(1, B, HV, K)
+                elif g.stride(2) == K and g.stride(3) == 1 and g.stride(0) % 16 == 0:
+                    g_kern = torch.as_strided(
+                        g,
+                        (1, B, HV, K),
+                        (B * g.stride(0), g.stride(0), g.stride(2), g.stride(3)),
+                        storage_offset=g.storage_offset(),
+                    )
+                else:
+                    g_kern = g.reshape(1, B, HV, K).contiguous()
+                if out_buf.is_contiguous():
+                    out_kern = out_buf.view(1, B, HV, V)
+                else:
+                    out_kern = torch.empty(1, B, HV, V, device=device, dtype=q.dtype)
+                    copy_out_back = True
+                zero_padded_output = K == 128
+                if not zero_padded_output:
+                    out_kern.zero_()
+            elif not out_buf.is_contiguous():
+                # The grouped branch already normalizes inputs to [1, -1, ...] and
+                # caches grouped_cu_seqlens; only stage a non-contiguous caller output.
+                out_kern = torch.empty(1, B, HV, V, device=device, dtype=q.dtype)
+                copy_out_back = True
+        else:
+            # Non-16-aligned outer stride can arrive via the auto fallback for
+            # Cake; keep gather/scatter because state_fake requires div-16 stride.
+            state = initial_state[ssm_state_indices].contiguous()
+            copy_back_indices = ssm_state_indices
+            ssi = None
 
     if dt_bias is not None and dt_bias.ndim != 1:
         dt_bias = dt_bias.reshape(-1)
@@ -2744,17 +2844,17 @@ def run_recurrent_kda(
             1 if state.dtype == torch.float32 else 0,
         )
         compiled(
-            q,
-            k,
-            v,
-            g,
-            beta,
+            q_kern,
+            k_kern,
+            v_kern,
+            g_kern,
+            beta_kern,
             state,
             initial_state_source if initial_state_source is not None else state,
             initial_state_indices.to(torch.int32).contiguous()
             if initial_state_indices is not None
             else dc["i32_1"],
-            out_buf,
+            out_kern,
             A_log if A_log is not None else dc["f32_1"],
             dt_bias if dt_bias is not None else dc["f32_1"],
             cu_seqlens_i32 if cu_seqlens_i32 is not None else dc["i32_1"],
@@ -2767,14 +2867,14 @@ def run_recurrent_kda(
     else:
         # Normalize both dense and indexed calls to the grouped kernel's packed
         # token axis. Only a non-contiguous gate requires materialization.
-        q_grouped = q.reshape(1, -1, H, K)
-        k_grouped = k.reshape(1, -1, H, K)
-        v_grouped = v.reshape(1, -1, HV, V)
-        g_grouped = g.reshape(1, -1, HV, K)
+        q_grouped = q_kern.reshape(1, -1, H, K)
+        k_grouped = k_kern.reshape(1, -1, H, K)
+        v_grouped = v_kern.reshape(1, -1, HV, V)
+        g_grouped = g_kern.reshape(1, -1, HV, K)
         if not g_grouped.is_contiguous():
             g_grouped = g_grouped.contiguous()
-        beta_grouped = beta.reshape(1, -1, HV)
-        out_grouped = out_buf.reshape(1, -1, HV, V)
+        beta_grouped = beta_kern.reshape(1, -1, HV)
+        out_grouped = out_kern.reshape(1, -1, HV, V)
 
         # The grouped kernel always uses packed sequence metadata. Cache the
         # identity forms needed by dense standard decode and optional sources.
@@ -2883,12 +2983,18 @@ def run_recurrent_kda(
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
 
+    if copy_out_back:
+        out_buf.copy_(out_kern.view(B, 1, HV, V))
+
     if cu_seqlens_i32 is None and copy_back_indices is not None:
         initial_state[copy_back_indices] = state
+        returned_state = initial_state
+    else:
+        returned_state = state
 
     # Reshape output back to [B, T, HV, V] for batched spec decode
     if _batched_spec_B is not None:
         T_spec = 1 + num_spec_tokens
         out_buf = out_buf.reshape(_batched_spec_B, T_spec, HV, V)
 
-    return (out_buf, state if output_final_state else None)
+    return (out_buf, returned_state if output_final_state else None)
