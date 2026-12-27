@@ -4733,10 +4733,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._kv_lens_buffer = torch.empty(
             (32768,), dtype=torch.int32, device=self.device
         )
-        # The batch-invariant class keeps its plan in its own buffers and never reads the integer workspace.
-        int_workspace_bytes = (
-            0 if self._batch_invariant is not None else 8 * 1024 * 1024
+        # Batch-invariant and explicit cuDNN plans need no integer workspace.
+        # Keep it for auto, which can switch back to FA2 on a later plan.
+        self._uses_int_workspace = self._batch_invariant is None and (
+            backend != "cudnn" or self._jit_module is not None
         )
+        int_workspace_bytes = 8 * 1024 * 1024 if self._uses_int_workspace else 0
         self._int_workspace_buffer = torch.empty(
             (int_workspace_bytes,), dtype=torch.uint8, device=self.device
         )
@@ -4902,9 +4904,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 ev.synchronize()
         self._pin_memory_int_workspace_buffers = [
             torch.empty(
-                (0,)
-                if self._batch_invariant is not None
-                else int_workspace_buffer.shape,
+                int_workspace_buffer.shape if self._uses_int_workspace else (0,),
                 dtype=self._int_workspace_buffer.dtype,
                 device="cpu",
                 pin_memory=True,
@@ -8493,10 +8493,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._kv_layout = kv_layout
         self._float_workspace_buffer = float_workspace_buffer
         self.device = float_workspace_buffer.device
-        # The batch-invariant class keeps its plan in its own buffers and never reads the integer workspace.
-        int_workspace_bytes = (
-            0 if self._batch_invariant is not None else 8 * 1024 * 1024
+        # Batch-invariant and explicit cuDNN plans need no integer workspace.
+        # Keep it for auto, which can switch back to FA2 on a later plan.
+        self._uses_int_workspace = self._batch_invariant is None and (
+            backend != "cudnn" or self._jit_module is not None
         )
+        int_workspace_bytes = 8 * 1024 * 1024 if self._uses_int_workspace else 0
         self._int_workspace_buffer = torch.empty(
             (int_workspace_bytes,), dtype=torch.uint8, device=self.device
         )
@@ -8667,9 +8669,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 ev.synchronize()
         self._pin_memory_int_workspace_buffers = [
             torch.empty(
-                (0,)
-                if self._batch_invariant is not None
-                else int_workspace_buffer.shape,
+                int_workspace_buffer.shape if self._uses_int_workspace else (0,),
                 dtype=self._int_workspace_buffer.dtype,
                 device="cpu",
                 pin_memory=True,
