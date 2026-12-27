@@ -236,14 +236,15 @@ _SQRT_HEAD_DIM = math.sqrt(HEAD_DIM)
 # +5 to +13 % whole call over the formula's 2 splits on three units, both layouts, both flushes, back-to-back / flushed-
 # stream / lone-call regimes -- the two-split cut's 256 CTAs run two per SM on 68 SMs and add the merge; 4 splits lose
 # 3 to 7 %) and rows 128 keep the formula (2 splits lose 3 to 7 %).
-# RTX PRO 5000 (110 SMs): two splits at 128 rows shorten a 33-tile stream for long selections.
-# With disjoint pages, extra splits lose at smaller row counts or with a single KV head.
+# RTX PRO 5000 (110 SMs): at two rows, 17 splits cover 33 tiles in at most
+# two iterations and nearly halve the partials to merge. Keep one split at
+# 128 rows: a second slows short selections of the same padded width.
 SPLIT_OVERRIDES: dict[tuple[int, int], int] = {
     (132, 4): 16,
     (132, 8): 8,
     (108, 64): 4,
     (108, 128): 2,
-    (110, 128): 2,
+    (110, 2): 17,
     (188, 4): 16,
     (188, 8): 11,
     (188, 16): 5,
