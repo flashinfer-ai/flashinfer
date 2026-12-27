@@ -100,6 +100,9 @@ def prepare(pool, host, ids):
     """
     hot = pool.size(0) * PAGE - SLOTS
     host_rows = host.size(0) * PAGE
+    # _rank_misses packs the sentinel row and its position into an int32.
+    if (host_rows + 1) * (T * K) > 2**31:
+        raise ValueError("Too many host rows for the int32 sort key")
     ranks = torch.empty_like(ids)
     order = torch.empty_like(ids)
     count = ids.new_empty(())
@@ -194,11 +197,13 @@ def main():
 
     # Synchronization below is confined to validation after each replay.
     for misses in (0, SLOTS, SLOTS + 1, 1828, T * K, 0):
+        if not misses and not HOT:
+            continue  # No hot rows to select for the zero-miss case.
         if misses:
             cold = torch.randperm(HOST, device="cuda", dtype=torch.int32)[:misses]
             positions = torch.arange(T * K, device="cuda")
             selected = HOT + cold[positions % misses]
-            if misses == SLOTS + 1:
+            if HOT and misses == SLOTS + 1:
                 # Mix hot and cold rows in each request.
                 selected[misses:] = (positions[misses:] % HOT).int()
                 selected = selected[torch.randperm(T * K, device="cuda")]
