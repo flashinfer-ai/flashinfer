@@ -6,7 +6,12 @@
 
 """Exact selection directly from pooled candidate prefixes."""
 
+import dataclasses
 import functools
+import hashlib
+import inspect
+import sys
+from pathlib import Path
 from ...._compile_cache import disk_cached_compile
 from .decode_queue_recovery import request_recovery_arguments
 
@@ -21,7 +26,88 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.crossing
 )
 
 
+def _callback_source_digest(target):
+    path_str = inspect.getsourcefile(target)
+    if not path_str:
+        return None
+    path = Path(path_str).resolve()
+    if not path.is_file():
+        return None
+    from ....prims_ts.attn_score_compile_cache import _decode_source_files
+
+    if str(path) in _decode_source_files():
+        return "decode_sources"
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _boundary_scores_spec(callback):
+    """Describe a boundary-score callback by stable identity and configuration.
+
+    Returns ``callback`` unchanged when its identity, configuration or source
+    cannot be keyed without process-local state, so persistent caching fails
+    closed instead of risking a stale or wrong hit.
+    """
+    if callback is None:
+        return None
+    if isinstance(callback, functools.partial):
+        inner = _boundary_scores_spec(callback.func)
+        if inner is callback.func:
+            return callback
+        return (
+            "partial",
+            inner,
+            callback.args,
+            tuple(sorted(callback.keywords.items())),
+        )
+    spec = getattr(callback, "compile_spec", dataclasses.MISSING)
+    if spec is not dataclasses.MISSING:
+        target = inspect.unwrap(callback)
+        if inspect.isfunction(target):
+            source = _callback_source_digest(target)
+            identity = (target.__module__, target.__qualname__)
+        else:
+            cls = type(callback)
+            source = _callback_source_digest(cls)
+            identity = (cls.__module__, cls.__qualname__)
+        if source is None:
+            return callback
+        return ("spec", identity, source, spec)
+    if dataclasses.is_dataclass(callback) and not isinstance(callback, type):
+        source = _callback_source_digest(type(callback))
+        if source is None:
+            return callback
+        return ("dataclass", source, callback)
+    if inspect.isfunction(callback):
+        fn = inspect.unwrap(callback)
+        if (
+            not inspect.isfunction(fn)
+            or fn.__closure__
+            or fn.__name__ == "<lambda>"
+            or "<locals>" in fn.__qualname__
+        ):
+            return callback
+        resolved = sys.modules.get(fn.__module__)
+        for part in fn.__qualname__.split("."):
+            resolved = getattr(resolved, part, None)
+        if resolved is not callback and resolved is not fn:
+            return callback
+        source = _callback_source_digest(fn)
+        if source is None:
+            return callback
+        return (
+            "function",
+            fn.__module__,
+            fn.__qualname__,
+            source,
+            fn.__defaults__,
+            tuple(sorted((fn.__kwdefaults__ or {}).items())),
+        )
+    return callback
+
+
 class PooledSelector(Crossing):
+    variant_name = "pooled_selector"
+
     def __init__(
         self,
         k,
@@ -35,6 +121,7 @@ class PooledSelector(Crossing):
         with_scores=False,
         det_capacity=0,
         sort=True,
+        boundary_scores=None,
     ):
         if k <= 0 or k % 4 != 0 or not 1 <= qblock <= 32 or segments not in (1, 2, 4, 8):
             raise ValueError(
@@ -61,6 +148,17 @@ class PooledSelector(Crossing):
         )
         # SASS: pooled selection metadata spills at the 32-register launch bound.
         self.minblocks = min(self.minblocks, 1536 // self.threads)
+        self.boundary_scores = boundary_scores
+
+    @property
+    def compile_spec(self):
+        return tuple(
+            (
+                name,
+                _boundary_scores_spec(value) if name == "boundary_scores" else value,
+            )
+            for name, value in sorted(vars(self).items())
+        )
 
     @cute.jit
     def __call__(

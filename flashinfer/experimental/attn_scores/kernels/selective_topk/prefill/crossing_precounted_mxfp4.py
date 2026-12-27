@@ -228,12 +228,23 @@ class Crossing:
         if cutlass.const_expr(isinstance(samples, tuple)):
             samples, q, pages, table = samples
             boundary_inputs = (q, pages, table)
+        q_word = None
+        preload_q = None
+        if cutlass.const_expr(boundary_inputs is not None):
+            preload_q = getattr(self.boundary_scores, "preload_q", None)
+            if cutlass.const_expr(preload_q is not None):
+                # Q is a read-only chain input that no predecessor kernel writes,
+                # so preloading it before pdl_prologue overlaps GMEM latency safely.
+                row = cute.arch.block_idx()[0]
+                tid = cute.arch.thread_idx()[0]
+                q_word = preload_q(boundary_inputs, row, tid)
         pdl_prologue(self.pdl)
         pooled_cursors = None
         if cutlass.const_expr(self.pooled_segments):
             counts, pooled_cursors = counts
-        row = cute.arch.block_idx()[0]
-        tid = cute.arch.thread_idx()[0]
+        if cutlass.const_expr(preload_q is None):
+            row = cute.arch.block_idx()[0]
+            tid = cute.arch.thread_idx()[0]
         offsets = None
         if cutlass.const_expr(self.raster_tile):
             counts, boundaries = counts
@@ -382,6 +393,9 @@ class Crossing:
         ci = cute.make_tensor(hist.iterator + 1152, cute.make_layout(128))
         state = cute.make_tensor(hist.iterator + 1280, cute.make_layout(8))
         _scalars = cute.make_tensor(hist.iterator + 1290, cute.make_layout(2))
+        q_smem = cute.make_tensor(hist.iterator + 1408, cute.make_layout(128))
+        tie_ci = cute.make_tensor(hist.iterator + 1536, cute.make_layout(128))
+        tie_orig = cute.make_tensor(hist.iterator + 1664, cute.make_layout(128))
         if cutlass.const_expr(self.det_words):
             if cutlass.const_expr(self.det_bitmap):
                 # The winner bitmap is populated after the last candidate-cache read.
@@ -568,6 +582,8 @@ class Crossing:
             stream_start = bank_cache
             hist[tid * 2] = 0
             hist[tid * 2 + 1] = 0
+            if cutlass.const_expr(q_word is not None):
+                self.boundary_scores.store_q(q_word, tid, q_smem)
             cute.arch.barrier(
                 barrier_id=self.barrier_id, number_of_threads=self.threads
             )
@@ -714,6 +730,9 @@ class Crossing:
                     state[4] = cutlass.Int32(proof)
             if tid == 0:
                 state[3] = 0
+                if cutlass.const_expr(boundary_inputs is not None):
+                    state[5] = 0
+                    state[6] = 0
             cute.arch.barrier(
                 barrier_id=self.barrier_id, number_of_threads=self.threads
             )
@@ -940,43 +959,126 @@ class Crossing:
                         # One warp ranks one candidate using parallel comparisons.
                         # Original ck order breaks ties, so ranks remain unique.
                         if cutlass.const_expr(boundary_inputs is not None):
-                            # The staging barrier retires the histogram; its first
-                            # 128 bins can now hold the secondary keys.
-                            self.boundary_scores(
-                                boundary_inputs, row, ci, m, hist, self.threads
-                            )
+                            for item in cutlass.range(warp, m, self.threads // 32):
+                                key = cutlass.Uint32(ck[item])
+                                strict = cutlass.Int32(0)
+                                equal = cutlass.Int32(0)
+                                eq_before = cutlass.Int32(0)
+                                for base in cutlass.range(0, m, 32):
+                                    j = base + lane
+                                    valid = j < m
+                                    other_key = cutlass.Uint32(0xFFFFFFFF)
+                                    if valid:
+                                        other_key = cutlass.Uint32(ck[j])
+                                    strict += cutlass.Int32(
+                                        cute.arch.popc(
+                                            cute.arch.vote_ballot_sync(
+                                                valid & (other_key < key)
+                                            )
+                                        )
+                                    )
+                                    is_eq = valid & (other_key == key)
+                                    equal += cutlass.Int32(
+                                        cute.arch.popc(
+                                            cute.arch.vote_ballot_sync(is_eq)
+                                        )
+                                    )
+                                    eq_before += cutlass.Int32(
+                                        cute.arch.popc(
+                                            cute.arch.vote_ballot_sync(
+                                                is_eq & (j < item)
+                                            )
+                                        )
+                                    )
+                                if lane == 0:
+                                    if strict + equal <= need:
+                                        staged[above + strict + eq_before] = ci[item]
+                                    elif strict < need:
+                                        pos = cute.arch.atomic_add(
+                                            (state.iterator + 5).llvm_ptr,
+                                            cutlass.Int32(1),
+                                            sem="relaxed",
+                                            scope="cta",
+                                        )
+                                        tie_ci[pos] = ci[item]
+                                        tie_orig[pos] = item
+                                        state[6] = strict
                             cute.arch.barrier(
                                 barrier_id=self.barrier_id,
                                 number_of_threads=self.threads,
                             )
-                        for item in cutlass.range(warp, m, self.threads // 32):
-                            key = cutlass.Uint32(ck[item])
-                            rank = cutlass.Int32(0)
-                            for base in cutlass.range(0, m, 32):
-                                j = base + lane
-                                other_key = cutlass.Uint32(0xFFFFFFFF)
-                                if j < m:
-                                    other_key = cutlass.Uint32(ck[j])
-                                if cutlass.const_expr(boundary_inputs is not None):
-                                    precedes = j < item
-                                    if j < m:
-                                        precedes = (hist[j] > hist[item]) | (
-                                            (hist[j] == hist[item]) & (j < item)
-                                        )
-                                    less = (j < m) & (
-                                        (other_key < key)
-                                        | ((other_key == key) & precedes)
+                            tie_count = state[5]
+                            if tie_count > 0:
+                                # The staging barrier retires the histogram; its first
+                                # 128 bins can now hold the secondary keys.
+                                if cutlass.const_expr(preload_q is not None):
+                                    self.boundary_scores(
+                                        boundary_inputs,
+                                        row,
+                                        tie_ci,
+                                        tie_count,
+                                        hist,
+                                        self.threads,
+                                        q_smem=q_smem,
                                     )
                                 else:
+                                    self.boundary_scores(
+                                        boundary_inputs,
+                                        row,
+                                        tie_ci,
+                                        tie_count,
+                                        hist,
+                                        self.threads,
+                                    )
+                                cute.arch.barrier(
+                                    barrier_id=self.barrier_id,
+                                    number_of_threads=self.threads,
+                                )
+                                tie_strict = state[6]
+                                tie_need = need - tie_strict
+                                for item in cutlass.range(
+                                    warp, tie_count, self.threads // 32
+                                ):
+                                    my_sec = hist[item]
+                                    my_orig = tie_orig[item]
+                                    rank = cutlass.Int32(0)
+                                    for base in cutlass.range(0, tie_count, 32):
+                                        j = base + lane
+                                        valid = j < tie_count
+                                        precedes = cutlass.Boolean(False)
+                                        if valid:
+                                            other_sec = hist[j]
+                                            precedes = (other_sec > my_sec) | (
+                                                (other_sec == my_sec)
+                                                & (tie_orig[j] < my_orig)
+                                            )
+                                        rank += cutlass.Int32(
+                                            cute.arch.popc(
+                                                cute.arch.vote_ballot_sync(
+                                                    valid & precedes
+                                                )
+                                            )
+                                        )
+                                    if lane == 0 and rank < tie_need:
+                                        staged[above + tie_strict + rank] = tie_ci[item]
+                        else:
+                            for item in cutlass.range(warp, m, self.threads // 32):
+                                key = cutlass.Uint32(ck[item])
+                                rank = cutlass.Int32(0)
+                                for base in cutlass.range(0, m, 32):
+                                    j = base + lane
+                                    other_key = cutlass.Uint32(0xFFFFFFFF)
+                                    if j < m:
+                                        other_key = cutlass.Uint32(ck[j])
                                     less = (j < m) & (
                                         (other_key < key)
                                         | ((other_key == key) & (j < item))
                                     )
-                                rank += cutlass.Int32(
-                                    cute.arch.popc(cute.arch.vote_ballot_sync(less))
-                                )
-                            if lane == 0 and rank < need:
-                                staged[above + rank] = ci[item]
+                                    rank += cutlass.Int32(
+                                        cute.arch.popc(cute.arch.vote_ballot_sync(less))
+                                    )
+                                if lane == 0 and rank < need:
+                                    staged[above + rank] = ci[item]
                 cute.arch.barrier(
                     barrier_id=self.barrier_id, number_of_threads=self.threads
                 )

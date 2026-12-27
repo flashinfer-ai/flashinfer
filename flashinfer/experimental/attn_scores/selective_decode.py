@@ -1702,7 +1702,7 @@ class DecodeSelectiveWorkspace:
             else queue
         )
 
-        def selector_args(output, recovery):
+        def selector_args(output, recovery, *, samples=upper):
             banks = (candidates, reservations) if global_pooled else (candidates,)
             return (
                 *banks,
@@ -1711,7 +1711,7 @@ class DecodeSelectiveWorkspace:
                 ends,
                 output,
                 thresholds[:rows],
-                upper,
+                samples,
                 recovery,
             )
 
@@ -1719,23 +1719,25 @@ class DecodeSelectiveWorkspace:
         selector_builder = (
             compile_private_selector if split_kv == 2 else compile_selector
         )
-        if (
-            candidate.cfg.math_mode == "native_fp16"
-            and not candidate.cfg.rescale_q
-            and global_pooled
-        ):
+        if candidate.cfg.unit_scale and global_pooled:
             from .kernels.selective_topk.prefill.pooled_selection import PooledSelector
             from .prims_ts.attn_score_decode import decode_boundary_scores
 
             assert not selector_options
-            selector = PooledSelector(top_k, 1, 1, pdl=True, recover_failed_row=True)
-            selector.boundary_scores = decode_boundary_scores
-            select_args = (
-                *select_args[:-2],
-                (upper, qview, pageview, (block_table, wview)),
-                selector_queue,
+            selector = PooledSelector(
+                top_k,
+                1,
+                1,
+                pdl=True,
+                recover_failed_row=True,
+                boundary_scores=decode_boundary_scores,
             )
-            selector = compile_stage(selector, select_args)
+            select_args = selector_args(
+                selector_output,
+                selector_queue,
+                samples=(upper, qview, pageview, (block_table, wview)),
+            )
+            selector = compile_stage(selector, select_args, persistent=True)
         elif global_pooled:
             from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
                 compile_pooled_selector,

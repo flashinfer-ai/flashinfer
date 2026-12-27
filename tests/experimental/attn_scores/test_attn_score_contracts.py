@@ -1181,9 +1181,54 @@ wrapper.plan(case.seq_lens, case.block_table)
 check_decode(wrapper.run(case.q, case.weights, case.pool), case, 512)
 """
 
+D16_DECODE_PROBE = """
+import torch
+from flashinfer import FP8PagedMQATopKWrapper
+
+wrapper = FP8PagedMQATopKWrapper(
+    max_context_length=8192,
+    max_chunk_size=10,
+    max_batch_size=2,
+    device="cuda",
+    num_heads=8,
+    page_size=32,
+    math_mode="native_fp16",
+    acc_dtype=torch.float16,
+    weights_dtype=torch.float16,
+    logits_dtype=torch.float16,
+)
+lengths = torch.full((2,), 8192, device="cuda", dtype=torch.int32)
+table = torch.zeros((2, 256), device="cuda", dtype=torch.int32)
+table[0, 16:32] = 1
+table[1, 32:48] = 1
+pool = torch.zeros((2, 32, 1, 132), device="cuda", dtype=torch.uint8)
+pages = pool.view(2, -1)
+pages[:, : 32 * 128].view(torch.float8_e4m3fn).fill_(2)
+scales = pages[:, 32 * 128 :].view(torch.float32)
+scales[0].fill_(0.25)
+scales[1].fill_(0.5)
+q = torch.full((2, 5, 8, 128), 448.0, device="cuda").to(torch.float8_e4m3fn)
+weights = torch.full((2, 5, 8), 1 / 128, device="cuda", dtype=torch.float16)
+wrapper.plan(lengths, table, next_n=5)
+actual = wrapper.run(q, weights, pool)
+expected = torch.arange(512, device="cuda", dtype=torch.int32)[None, None, :]
+expected = (
+    expected
+    + torch.tensor([512, 1024], device="cuda", dtype=torch.int32)[:, None, None]
+)
+assert torch.equal(actual.view(2, 5, 512).sort().values, expected.expand(-1, 5, -1))
+"""
+
 
 @gpu
-def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
+@pytest.mark.parametrize(
+    "probe",
+    [
+        pytest.param(DECODE_PROBE, id="fp32"),
+        pytest.param(D16_DECODE_PROBE, id="fp16"),
+    ],
+)
+def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path, probe):
     """Concurrent cold processes build each kernel once; a read-only cache serves hits."""
     from collections import Counter
 
@@ -1201,7 +1246,7 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
         try:
             for _ in range(count):
                 process = subprocess.Popen(
-                    [sys.executable, "-c", DECODE_PROBE],
+                    [sys.executable, "-c", probe],
                     cwd=REPO,
                     env={**env, **extra},
                     stdout=subprocess.PIPE,
