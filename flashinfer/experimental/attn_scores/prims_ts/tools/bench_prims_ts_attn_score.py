@@ -5245,13 +5245,12 @@ def explore_rescaled_prefill(args):
         )
         records = prefill_offers(binding)
         choices = table_prefill_choices(**vars(binding), pdl=True)
-    offers = prefill_binding.fp16_choices(
+    offers = prefill_binding.prefill_choices(
         choices,
         False,
         lambda sampler: sampler,
-        resident=prefill_binding.resident_window(
-            args.top_k, 128 // args.num_heads, args.kv_len
-        ),
+        resident=True,
+        packed=True,
     )
     key = serving_key(
         arch.name,

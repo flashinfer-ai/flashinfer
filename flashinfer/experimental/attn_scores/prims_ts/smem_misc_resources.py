@@ -1373,7 +1373,6 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
                     )
                     if cutlass.const_expr(
                         self.cfg.banked_candidates
-                        and getattr(self.cfg, "rescale_q", False)
                         and self.cfg.queries_per_epi_wg > 1
                         and self.cfg.sched_reverse_q is None
                     ):

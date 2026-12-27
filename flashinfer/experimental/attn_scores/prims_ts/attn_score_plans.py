@@ -607,6 +607,12 @@ def _fp32_decode_offers(shape, *, num_pages, limits, compression_ratio, spec):
     for index, tactic in enumerate(choices):
         try:
             offer, plan = bind_decode_cell_tactic(shape, tactic, incumbent, **options)
+            cfg = offer.k2
+            if cfg.inline_balanced and cfg.buffered_store:
+                cfg = cfg.with_inline_store(tactic.get("k2_candidate", {}))
+            if cfg is not offer.k2:
+                offer = replace(offer, k2=cfg)
+                plan = bind_decode_offer(shape, offer, num_pages=num_pages)
             resolve_shape_decode(shape, plan, num_pages=num_pages, spec=spec)
         except TacticRejected:
             # The first tactic that binds this shape serves it.
@@ -806,6 +812,8 @@ class PrefillBinding:
     top_k: int
     # Apply one uniform head weight after ReLU instead of reading a weight tensor.
     uniform_query_weight: bool
+    # Fund a second arena view from the automatic cluster search budget.
+    exchange_cluster: bool = False
 
 
 @dataclass(frozen=True)
@@ -851,7 +859,7 @@ def prefill_binding_for(
         top_k,
         uniform_query_weight=uniform_query_weight,
     )
-    raster, _ = prefill_binding.raster_offer(
+    raster, _, exchange_cluster = prefill_binding.raster_offer(
         arch,
         heads,
         rows,
@@ -881,6 +889,7 @@ def prefill_binding_for(
         capacity=capacity,
         max_partitions=incumbent[1].partitions,
         raster=raster,
+        exchange_cluster=exchange_cluster,
         incumbent=incumbent,
     )
 
@@ -981,6 +990,7 @@ def _prefill_table(
     max_partitions,
     raster=None,
     raster_planner=None,
+    exchange_cluster=False,
     qkv_dtype="fp8",
     num_sms=None,
     incumbent=None,
@@ -1105,29 +1115,52 @@ def _prefill_table(
         return replace(choice, sampler=sampler), cfg
 
     if records is None and not base.packed_kv_origin and raster is not None:
-        first = tactics[0]
-        # Pair the geometry-derived scorer with the band's existing samplers.
-        balanced = dict(first, k2_candidate={"sched_mode": "balanced"})
-        sampler = {name: first[name] for name in SAMPLER_FIELDS if name in first}
+        if exchange_cluster:
+            cluster = [
+                index
+                for index, record in enumerate(tactics)
+                if record.get("k2_candidate", {}).get("cluster_q")
+            ]
+            if len(cluster) >= 2:
+                # Spend two stored cluster slots on one alternate writer. Leave
+                # non-cluster tactics and all other sampler indices in place.
+                first, last = cluster[0], cluster[-1]
+                balanced = dict(tactics[first], k2_candidate={"sched_mode": "balanced"})
+                tactics = tuple(
+                    balanced if index == first else record
+                    for index, record in enumerate(tactics)
+                    if index != last
+                )
+        else:
+            first = tactics[0]
+            # Pair the geometry-derived scorer with the band's existing samplers.
+            balanced = dict(first, k2_candidate={"sched_mode": "balanced"})
+            sampler = {name: first[name] for name in SAMPLER_FIELDS if name in first}
 
-        def promoted(record):
-            # Like uniform-weight promotion, each stored scorer kernel is also tried
-            # on the balanced schedule, once, with the default offer's sampler.
-            scorer = {name: record[name] for name in SCORER_FIELDS if name in record}
-            k2 = prefill_binding.balanced_scorer(scorer.get("k2_candidate", {}))
-            return {**sampler, **scorer, "k2_candidate": k2}
+            def promoted(record):
+                # Like uniform-weight promotion, each stored scorer kernel is also tried
+                # on the balanced schedule, once, with the default offer's sampler.
+                scorer = {
+                    name: record[name] for name in SCORER_FIELDS if name in record
+                }
+                k2 = prefill_binding.balanced_scorer(scorer.get("k2_candidate", {}))
+                return {**sampler, **scorer, "k2_candidate": k2}
 
-        def promoted_direct(record):
-            scorer = {name: record[name] for name in SCORER_FIELDS if name in record}
-            k2 = prefill_binding.balanced_direct_scorer(scorer.get("k2_candidate", {}))
-            return {**sampler, **scorer, "k2_candidate": k2}
+            def promoted_direct(record):
+                scorer = {
+                    name: record[name] for name in SCORER_FIELDS if name in record
+                }
+                k2 = prefill_binding.balanced_direct_scorer(
+                    scorer.get("k2_candidate", {})
+                )
+                return {**sampler, **scorer, "k2_candidate": k2}
 
-        base_tactics = tactics
-        tactics = append_variants(
-            chain_product(tactics, fallback=(balanced,)), base_tactics, promoted
-        )
-        if base.num_heads == 8:
-            tactics = append_variants(tactics, base_tactics, promoted_direct)
+            base_tactics = tactics
+            tactics = append_variants(
+                chain_product(tactics, fallback=(balanced,)), base_tactics, promoted
+            )
+            if base.num_heads == 8:
+                tactics = append_variants(tactics, base_tactics, promoted_direct)
     return tactics, bind
 
 

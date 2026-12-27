@@ -206,7 +206,6 @@ class Crossing:
             and self.full_warps
             and self.threads == 256
             and k == 512
-            and qblock == 4
             and not det_capacity
             and not exhaustive
             and candidate_cols > 8

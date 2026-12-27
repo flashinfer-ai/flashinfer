@@ -1686,10 +1686,10 @@ def test_banked_raster_caps_ctas_on_high_sm_count_devices():
     # Automatic raster_offer requires full-device occupancy on SM100/SM103.
     assert prefill_binding.raster_offer(
         arch, 8, 256, 8192, 512, "relu_fast", 148, 4, True, False
-    ) == (None, None)
+    ) == (None, None, False)
     assert prefill_binding.raster_offer(
         arch, 4, 2048, 32768, 512, "relu_fast", 148, 1, True, False
-    ) == (None, None)
+    ) == (None, None, False)
     assert (
         prefill_binding.raster_offer(
             arch, 4, 8192, 32768, 512, "relu_fast", 148, 1, True, False

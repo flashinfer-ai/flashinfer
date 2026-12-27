@@ -35,6 +35,7 @@ class SelectivePrefillMetadata:
         top_k=512,
         pdl=True,
         uniform_weights=False,
+        early_sampler=False,
     ):
         self.top_k = top_k
         self.heads = heads
@@ -43,6 +44,7 @@ class SelectivePrefillMetadata:
         self.block_scaled = block_scaled
         if uniform_weights:
             self.uniform_weights = True
+        self.early_sampler = early_sampler or uniform_weights
         self.check = qwen or (fast and not uniform_weights)
         self.check_ctas = check_ctas
         # Without validate there is no predecessor in this module to depend on.
@@ -202,7 +204,7 @@ class SelectivePrefillMetadata:
         block, _, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             # Wait before reading validation flags or reusing row outputs still owned by K4.
-            if cutlass.const_expr(self.uniform_weights):
+            if cutlass.const_expr(self.early_sampler):
                 # SASS: let K1 set up before the validation acquire. Its own
                 # dependency wait still orders reads of the published bounds.
                 cute.arch.griddepcontrol_launch_dependents()

@@ -738,7 +738,11 @@ class _CapacitySelectiveTopKPlan:
             layout = template = None
             self._keys, self._scales = keys, self._k_scale
             try:
-                self._prepare_metadata(keys)
+                primsts_bounds = (
+                    self._backend == "primsts" and not self._candidate_capacity
+                )
+                if not primsts_bounds:
+                    self._prepare_metadata(keys)
                 score_keys, score_scale = self._scoring_pool(keys, scale)
                 # One template engine and scratch arena per scored K/scale layout;
                 # bindings of the same layout rebind its stages.
@@ -892,6 +896,10 @@ class _CapacitySelectiveTopKPlan:
                             engine, key, uniform_weight
                         )
                 self._engines[key] = self._engine = engine
+                if primsts_bounds:
+                    # The sampler and the publisher must agree on PDL before
+                    # the first layer binds its validation and bounds kernels.
+                    self._prepare_metadata(keys)
                 self._prepare_key_capacity_guard(keys, key)
                 self._guard_key_capacity(key)
                 self._prepare_layer_inputs(keys, warmup=True)
@@ -1170,6 +1178,7 @@ class _CapacitySelectiveTopKPlan:
                     self._metadata_flags.numel(),
                     top_k=self.top_k,
                     uniform_weights=self._uniform_query_weight,
+                    early_sampler=self._engine._candidate_config.pdl,
                 )
                 self._metadata_compiled = _bind_metadata_module_lifetime(
                     _compile_runtime_metadata(kernel, arguments, state.device)

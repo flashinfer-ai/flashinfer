@@ -447,22 +447,33 @@ class AttnScoreConfig:
             self.num_count_segments,
         )
 
-    def fp16_twin(self, *, unit_scale: bool):
-        """Keep one packed drain for each eligible FP32 geometry."""
-        inline_store = unit_scale and self.inline_balanced and self.buffered_store
-        kv_stages = self.num_kv_stages
+    def with_inline_store(self, requested):
+        """Tune the inline slot after binding, leaving its regular twin alone."""
+        changes = {}
+        # SASS: private slices remove repeated store-group BAR.SYNCs.
+        # With one row they expand the store tail for just one counter.
         if (
-            inline_store
-            and self.store_q_groups == 1
-            and self.kv_banks < self.stage_unroll
+            self.tile_q > 1
+            and not self.warp_local_store
+            and requested.get("warp_local_store") is None
+        ):
+            changes["warp_local_store"] = True
+        if (
+            self.store_q_groups == 1
+            and self.kv_banks < self.stage_unroll < self.num_kv_stages
+            and requested.get("num_kv_stages") is None
         ):
             # SASS: fitting the KV ring to the unroll removes rotating-bank
             # USELs and reduces shared memory while the sampler is resident.
-            kv_stages = min(kv_stages, self.stage_unroll)
+            changes["num_kv_stages"] = self.stage_unroll
+        return replace(self, **changes) if changes else self
+
+    def fp16_twin(self, *, unit_scale: bool):
+        """Keep one packed drain for each eligible FP32 geometry."""
+        inline_store = unit_scale and self.inline_balanced and self.buffered_store
         return replace(
             self,
             math_mode="native_fp16",
-            num_kv_stages=kv_stages,
             rescale_q=not unit_scale,
             query_interleaved=False,
             tmem_ld_wait="stage",
@@ -1029,7 +1040,7 @@ class AttnScoreConfig:
                 and self.ctas_per_sm == 2
                 and self.contiguous_kv
                 and self.banked_candidates
-                and self.rescale_q
+                and (self.rescale_q or self.math_mode == "relu_fast")
                 and self.split_kv == 1
                 and self.queries_per_epi_wg == 2
                 and self.sched == "clc"
@@ -1956,11 +1967,7 @@ class AttnScoreConfig:
     def num_score_ring_stages(self) -> int:
         # NCU samples the score-pipeline waits in SASS. Buffer the first
         # tiles while the store task waits for the sampler's threshold.
-        if (
-            self.math_mode == "native_fp16"
-            and self.cta_shards is not None
-            and self.tile_q == 1
-        ):
+        if self.cta_shards is not None and self.tile_q == 1:
             return 16
         return 2
 

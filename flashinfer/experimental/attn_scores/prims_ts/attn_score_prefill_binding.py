@@ -309,12 +309,13 @@ def raster_offer(
     if (
         not is_sm100_family(arch.name)
         or heads not in (4, 8)
-        or (not rescale_q and top_k != 512)
         or math_mode != "relu_fast"
     ):
-        return None, None
+        return None, None, False
     try:
         cfg = banked_raster_config(arch, heads, math_mode, pdl, uniform_query_weight)
+        if rows > sms * cfg.tile_q:
+            return None, None, False
         table = _banked_raster(
             cfg,
             rows,
@@ -327,17 +328,28 @@ def raster_offer(
         )
     except TacticRejected:
         # A serving band can include partial tiles and over-split schedules.
-        return None, None
-    if rescale_q:
-        # NCU: distributing rescaled weights removes the raster's spill cost.
-        # Keep enough keys per piece to amortize its private candidate banks.
+        return None, None, False
+    if rescale_q or top_k != 512:
         pieces = stages = 0
         for row in table[:-1]:
             pieces += 1 + (row[4] >= 0)
             stages += row[2] - row[1] + row[6] - row[5]
-        if stages * cfg.tile_kv < pieces * cfg.num_count_segments * top_k:
-            return None, None
-    return cfg, table
+        if rescale_q:
+            # NCU: distributing rescaled weights removes the raster's spill cost.
+            # Keep enough keys per piece to amortize its private candidate banks.
+            if stages * cfg.tile_kv < pieces * cfg.num_count_segments * top_k:
+                return None, None, False
+        else:
+            # SASS: the half-warp FP32 transpose spills its schedule state. The
+            # wider selector spills bank cursors too, so amortize the entire
+            # private arena per piece before trading cluster slots for a raster.
+            if (
+                cfg.raster_words < WARP_SIZE
+                or stages * cfg.tile_kv < pieces * raster_capacity(cfg, top_k)
+            ):
+                return None, None, False
+            return cfg, table, True
+    return cfg, table, False
 
 
 def _candidate_tiling(heads, rows, num_sms, math_mode, arch, tactic=None):
@@ -421,16 +433,11 @@ def work_item_length(cfg, rows, num_sms, arch, tactic=None):
     return cfg.work_item_length((quantum + unroll - 1) // unroll * unroll)
 
 
-def resident_window(top_k, qtile, keys):
-    """Short-window family qualified for the two-CTA CLC offer."""
-    return top_k == 512 and qtile == 4 and keys <= 65536
-
-
 def fp16_prefill_offer(cfg, *, unit_scale, resident):
     """Bind the packed drain before a tactic is offered or compiled."""
     cfg = cfg.fp16_twin(unit_scale=unit_scale)
-    if cfg.rescale_q and cfg.banked_raster:
-        # SASS: both raster widths spill the second schedule address at 32
+    if cfg.banked_raster and (cfg.rescale_q or cfg.raster_words < WARP_SIZE):
+        # SASS: rescaled and half-warp rasters spill the schedule pointer at 32
         # registers. Give the specialized group the spare math registers.
         cfg = replace(cfg, math_registers=104, specialized_registers=64)
     if (
@@ -443,9 +450,13 @@ def fp16_prefill_offer(cfg, *, unit_scale, resident):
         # SASS: x16.PACK16BIT leaves a second load behind the first stores.
         # Drain up to 64 half columns with one x32 load instead.
         cfg = replace(cfg, tmem_ld_width=32)
+    return resident_prefill_offer(cfg) if resident else (cfg, None)
+
+
+def resident_prefill_offer(cfg):
+    """Retile a direct CLC slot without changing its sampler or work size."""
     if (
-        resident
-        and cfg.rescale_q
+        (cfg.rescale_q or cfg.math_mode == "relu_fast")
         and cfg.banked_candidates
         and cfg.contiguous_kv
         and not cfg.packed_kv_origin
@@ -480,16 +491,19 @@ def fp16_prefill_offer(cfg, *, unit_scale, resident):
     return cfg, None
 
 
-def fp16_choices(cell_choices, unit_scale, sampler_identity, *, resident):
+def prefill_choices(cell_choices, unit_scale, sampler_identity, *, resident, packed):
     unique = {}
     for choice, (index, source) in cell_choices.items():
         try:
-            twin, layout = fp16_prefill_offer(
-                source, unit_scale=unit_scale, resident=resident
-            )
+            if packed:
+                twin, layout = fp16_prefill_offer(
+                    source, unit_scale=unit_scale, resident=resident
+                )
+            else:
+                twin, layout = resident_prefill_offer(source)
         except TacticRejected:
             continue
-        # Keep the actual FP16 layout, not FP32-only overrides or an obsolete total WG count.
+        # Keep the actual layout rather than an obsolete total WG count.
         fields = {
             name: getattr(twin, name)
             for name in sorted(twin.TACTIC_FIELDS)

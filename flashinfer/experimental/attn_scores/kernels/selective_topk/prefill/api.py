@@ -685,6 +685,7 @@ class ThrowawayTopK:
         offered_raster = None
         # Plans the raster table of a balanced config's tiles for this workload.
         self._raster_planner = None
+        exchange_cluster = False
         header_slots = 8
         if use_banked:
             from flashinfer.experimental.attn_scores.prims_ts import attn_score_prefill_binding as prefill_binding
@@ -724,7 +725,7 @@ class ThrowawayTopK:
                 )
                 self.max_partitions = max_partitions or raster_cfg.num_count_segments
             elif explicit_candidate_tactic is None and supports_raster:
-                offered_raster, table = prefill_binding.raster_offer(
+                offered_raster, table, exchange_cluster = prefill_binding.raster_offer(
                     candidate_arch, heads, m, n, top_k, math_mode, sms, compression_ratio,
                     self.pdl, uniform_query_weight, max_partitions,
                     max_num_banks=max_num_banks,
@@ -1306,9 +1307,7 @@ class ThrowawayTopK:
                 build_prefill_candidate,
             )
 
-            resident = packed_acc and not deterministic and prefill_binding.resident_window(
-                top_k, qtile, n
-            )
+            resident = not deterministic
             filt, filter_args = build_prefill_candidate(
                 self,
                 q,
@@ -1856,6 +1855,7 @@ class ThrowawayTopK:
                     max_partitions=self.max_partitions,
                     raster=offered_raster,
                     raster_planner=self._raster_planner,
+                    exchange_cluster=exchange_cluster,
                     num_sms=sms,
                     incumbent=(
                         cfg,
@@ -1868,9 +1868,10 @@ class ThrowawayTopK:
                     sampler_identity=sampler_identity,
                     uniform_query_weight=uniform_query_weight,
                 )
-                if packed_acc:
-                    cell_choices = prefill_binding.fp16_choices(
-                        cell_choices, unit_scale, sampler_identity, resident=resident
+                if packed_acc or resident:
+                    cell_choices = prefill_binding.prefill_choices(
+                        cell_choices, unit_scale, sampler_identity,
+                        resident=resident, packed=packed_acc,
                     )
             if deterministic:
                 # Deterministic tie rescue reads the banked arena layout.
@@ -2050,7 +2051,7 @@ class ThrowawayTopK:
                     raster = offered_cfg if choice.split_kv == "auto" else None
                     resolved = (
                         offered_cfg
-                        if packed_acc
+                        if packed_acc or (offered_cfg is not None and offered_cfg.ctas_per_sm == 2)
                         else raster
                         or (
                             prefill_mixed_incumbent(
