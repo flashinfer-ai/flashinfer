@@ -136,7 +136,7 @@ def test_attention_handle_binds_current_stream_by_device(monkeypatch):
     from flashinfer.cudnn import utils
 
     current = threading.local()
-    handles, bound, queries, contexts = itertools.count(1), [], [], []
+    handles, bound, queries, contexts, seeded = itertools.count(1), [], [], [], []
 
     def raw_stream(index):
         queries.append(index)
@@ -154,6 +154,7 @@ def test_attention_handle_binds_current_stream_by_device(monkeypatch):
     )
     monkeypatch.setattr(utils, "_attention_handles", threading.local())
     monkeypatch.setattr(utils, "_get_current_raw_stream", raw_stream)
+    monkeypatch.setattr(utils, "seed_cudnn_frontend_bundles", seeded.append)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "device", device_context)
     device = torch.device("cuda", 1)
@@ -166,6 +167,8 @@ def test_attention_handle_binds_current_stream_by_device(monkeypatch):
     second = utils.get_cudnn_attention_handle(backend, device=torch.device("cuda", 0))
     assert second != first and queries[-1] == 0
     assert contexts == [device, torch.device("cuda", 0)]
+    # Each new handle seeds the bundle for the device it was requested on.
+    assert seeded == [1, 0]
 
     # An explicit Stream remains authoritative, independent of current state.
     explicit = SimpleNamespace(device=device, cuda_stream=303)
@@ -209,7 +212,7 @@ def test_attention_handle_keeps_torch_stream_fallback(monkeypatch, fallback):
     def raw_stream(index):
         raise AssertionError("fallback must retain Torch lazy-init/device resolution")
 
-    bound = []
+    bound, seeded = [], []
     backend = SimpleNamespace(
         create_handle=lambda: 17,
         destroy_handle=lambda handle: None,
@@ -222,9 +225,10 @@ def test_attention_handle_keeps_torch_stream_fallback(monkeypatch, fallback):
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: fallback != "cold")
     monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(utils, "seed_cudnn_frontend_bundles", seeded.append)
     assert utils.get_cudnn_attention_handle(backend, device=requested) == 17
     expected_index = 1 if fallback in ("cold", "missing") else None
-    assert calls == [expected_index] and bound == [(17, 515)]
+    assert calls == [expected_index] and bound == [(17, 515)] and seeded == [1]
     assert set(utils._attention_handles.handles) == {resolved}
 
 

@@ -36,16 +36,8 @@ if ! docker image inspect "${DOCKER_IMAGE}" >/dev/null 2>&1; then
   done
 fi
 
-# A cuDNN-FE bundle (python -m flashinfer.cudnn.aot_bundle, built on a GPU of the
-# provider's architecture) is staged into the provider wheel when given.
-bundle_args=()
-if [ -n "${FLASHINFER_JIT_CACHE_CUDNN_BUNDLE:-}" ]; then
-  bundle_args=(-v "$(cd "${FLASHINFER_JIT_CACHE_CUDNN_BUNDLE}" && pwd):/cudnn-bundle:ro" -e FLASHINFER_JIT_CACHE_CUDNN_BUNDLE=/cudnn-bundle)
-fi
-
 docker run --rm --pull=never \
   -v "${REPO_ROOT}:/workspace" \
-  ${bundle_args[@]+"${bundle_args[@]}"} \
   -v "${FLASHINFER_CI_CACHE}:/ci-cache" \
   -e AOT_MAX_JOBS_CAP="${AOT_MAX_JOBS_CAP:-0}" \
   -e AOT_MAX_JOBS_MEMORY_GB="${AOT_MAX_JOBS_MEMORY_GB:-}" \

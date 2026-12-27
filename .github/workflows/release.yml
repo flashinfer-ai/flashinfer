@@ -7,11 +7,6 @@ on:
         description: 'Tag (e.g., v1.2.3) to build and publish'
         required: true
         type: string
-      cudnn_bundle_url:
-        description: 'Base URL of per-architecture cuDNN-FE bundles for the jit-cache providers (empty: none)'
-        required: false
-        type: string
-        default: ''
   pull_request:
     types: [labeled]
     paths:
@@ -156,7 +151,6 @@ jobs:
       repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
       wheel_version: ${{ needs.setup.outputs.version }}
       exclude_experimental_sources: true
-      cudnn_bundle_url: ${{ inputs.cudnn_bundle_url || '' }}
     secrets:
       SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
       SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
