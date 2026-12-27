@@ -51,6 +51,7 @@ def precompile_cudnn_paged_prefill(
     kv_len: int = 16384,
     steps: Sequence[Tuple[int, int]] = _REPRESENTATIVE_STEPS,
     device: Optional[torch.device] = None,
+    backend: str = "auto",
 ) -> Dict[Tuple[int, int], str]:
     """Plan and run one representative step per graph class; returns the backend each step used.
 
@@ -83,11 +84,14 @@ def precompile_cudnn_paged_prefill(
         tokens over a ``kv_len`` cache, then fresh prompts.
     device : Optional[torch.device]
         Device to compile for. Default: the current CUDA device.
+    backend : str
+        Wrapper backend to plan with. Default ``"auto"`` compiles what auto
+        routes to cuDNN; ``"cudnn"`` compiles every step on cuDNN.
 
     Returns
     -------
     Dict[Tuple[int, int], str]
-        The backend ``backend="auto"`` chose for each step.
+        The backend the wrapper used for each step.
     """
     import flashinfer
 
@@ -109,7 +113,7 @@ def precompile_cudnn_paged_prefill(
         kv = kv_len if q_len <= _CHUNK_OVER_CACHE else q_len
         pages = -(-kv // page_size)
         wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            workspace, kv_layout, backend="auto"
+            workspace, kv_layout, backend=backend
         )
         wrapper.plan(
             torch.arange(batch + 1, dtype=torch.int32) * q_len,
@@ -143,6 +147,7 @@ def precompile_cudnn_ragged_prefill(
     causal: bool = True,
     steps: Sequence[Tuple[int, int]] = _RAGGED_STEPS,
     device: Optional[torch.device] = None,
+    backend: str = "auto",
 ) -> Dict[Tuple[int, int], str]:
     """Plan and run one ragged (contiguous KV) prefill per step; returns the backend each step used.
 
@@ -166,11 +171,14 @@ def precompile_cudnn_ragged_prefill(
         query and key lengths are equal.
     device : Optional[torch.device]
         Device to compile for. Default: the current CUDA device.
+    backend : str
+        Wrapper backend to plan with. Default ``"auto"`` compiles what auto
+        routes to cuDNN; ``"cudnn"`` compiles every step on cuDNN.
 
     Returns
     -------
     Dict[Tuple[int, int], str]
-        The backend ``backend="auto"`` chose for each step.
+        The backend the wrapper used for each step.
     """
     import flashinfer
 
@@ -182,7 +190,7 @@ def precompile_cudnn_ragged_prefill(
     for batch, length in steps:
         indptr = torch.arange(batch + 1, dtype=torch.int32, device=device) * length
         wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            workspace, "NHD", backend="auto"
+            workspace, "NHD", backend=backend
         )
         wrapper.plan(
             indptr,
