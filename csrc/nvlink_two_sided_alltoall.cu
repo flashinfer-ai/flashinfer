@@ -110,6 +110,8 @@ void moePrepareOp(TensorView expertsIds, Optional<TensorView> scales,
 
   int64_t maxSendRanksPerToken = std::max(epSize, topK);
   int64_t tokenCount = expertsIds.size(0);
+  TVM_FFI_ICHECK_LE(tokenCount, maxTokenCountPerRank)
+      << "expert_ids.size(0) must not exceed max_token_count_per_rank";
 
   CHECK_DEVICE(preparedLocalExpertIds, expertsIds);
   CHECK_INPUT_TYPE(preparedLocalExpertIds, dl_int32);
