@@ -13,6 +13,7 @@ import functools
 import cutlass
 import cutlass.cute as cute
 from ...._compile_cache import disk_cached_compile
+from ...._selective_math_policy import supports_native_recovery
 from ..api import DTYPES, _bf16_weights
 
 
@@ -50,11 +51,18 @@ def _compile_gemm(
         qkv_dtype = "mxfp4"
     if native_bf16 and native_fp16:
         raise ValueError("native modes are mutually exclusive")
+    # Only banked PrimsTS prefill uses the runtime recovery grid.
     if native_fp16 and (
-        qkv_dtype not in ("fp8", "mxfp4") or heads not in (4, 32, 64) or safe_relu
+        qkv_dtype not in ("fp8", "mxfp4")
+        or not supports_native_recovery(
+            heads, k, primsts_fp16=runtime_grid and qkv_dtype == "fp8"
+        )
+        or safe_relu
     ):
         raise ValueError(
-            "native_fp16 requires H4/H32/H64 FP8 or MXFP4 inputs and FP16/BF16/FP32 logits with strict sampler"
+            "native_fp16 requires H4/H32/H64 FP8 or MXFP4 inputs "
+            "(H8 FP8 also supported at TopK 512 or 2048 with the PrimsTS runtime grid) "
+            "and FP16/BF16/FP32 logits with strict sampler"
         )
     if native_bf16 and (
         qkv_dtype not in ("fp8", "mxfp4") or heads not in (4, 32, 64) or safe_relu

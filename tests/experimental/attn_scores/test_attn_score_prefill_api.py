@@ -835,14 +835,23 @@ def test_host_hint_violation_sets_bit_2(backend):
 
 
 @pytest.mark.parametrize(
-    "bad",
+    ("bad", "match"),
     [
-        dict(num_heads=12),
-        dict(top_k=300),
-        dict(max_context_length=0),
+        (dict(num_heads=12), None),
+        (dict(top_k=300), None),
+        (dict(max_context_length=0), None),
+        (
+            dict(
+                top_k=1024,
+                math_mode="native_fp16",
+                acc_dtype=torch.float16,
+                logits_dtype=torch.float16,
+            ),
+            r"H8 \(top_k=512 or 2048\).*top_k=1024",
+        ),
     ],
 )
-def test_constructor_rejects_unsupported_arguments(bad):
+def test_constructor_rejects_unsupported_arguments(bad, match):
     from flashinfer import FP8MQATopKWrapper
 
     args = dict(
@@ -854,7 +863,7 @@ def test_constructor_rejects_unsupported_arguments(bad):
         device="cuda",
         backend="primsts",
     )
-    with pytest.raises((ValueError, TypeError)):
+    with pytest.raises((ValueError, TypeError), match=match):
         FP8MQATopKWrapper(**{**args, **bad})
 
 
@@ -1508,17 +1517,23 @@ def test_native_fp16_mirror_scores_match_k2_bits(route):
 
 
 @pytest.mark.parametrize(
-    ("heads", "backend", "keys", "top_k"),
+    ("heads", "backend", "keys", "top_k", "unit_scales"),
     [
-        (4, "auto", 16384, 2048),
-        (32, "primsts", 16384, 2048),
-        (32, "primsts", 8192, 512),
+        (4, "auto", 16384, 2048, False),
+        (32, "primsts", 16384, 2048, False),
+        (32, "primsts", 8192, 512, False),
+        (8, "primsts", 8192, 512, False),
+        (8, "primsts", 16384, 2048, True),
     ],
 )
-def test_native_fp16_rescaled_prefill(monkeypatch, heads, backend, keys, top_k):
+def test_native_fp16_rescaled_prefill(
+    monkeypatch, heads, backend, keys, top_k, unit_scales
+):
     monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
     # Enough query tiles for the unsplit banked writer and persistent sample reuse.
     case = prefill_case(1024 if top_k == 512 else 256, keys, heads, seed=1)
+    if unit_scales:
+        case.key_scales.fill_(1)
     q = case.q.float()
     case.q.copy_((q * (448.0 / q.abs().amax(-1, keepdim=True))).to(case.q.dtype))
     case.weights.sub_(0.5).mul_(0.01)

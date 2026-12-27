@@ -31,43 +31,69 @@ def _validate_math_mode(math_mode):
 
 
 _FP16_ACC_TOP_K = {4: (512, 1024, 2048), 32: (512, 2048), 64: (2048,)}
+_PRIMS_TS_FP16_ACC_TOP_K = {**_FP16_ACC_TOP_K, 8: (512, 2048)}
+
+
+def supports_native_recovery(num_heads, top_k, *, primsts_fp16):
+    return num_heads in _FP16_ACC_TOP_K or (
+        primsts_fp16 and top_k in _PRIMS_TS_FP16_ACC_TOP_K.get(num_heads, ())
+    )
 
 
 def validate_acc_dtype(
-    acc_dtype, math_mode, *, qkv_dtype, num_heads, logits_dtype, top_k
+    acc_dtype,
+    math_mode,
+    *,
+    qkv_dtype,
+    num_heads,
+    logits_dtype,
+    top_k,
+    backend="cutedsl",
 ):
     """Type the filter (K2) accumulates the QK dots in: FP32, or FP16 where the FP16 head math can read it."""
     if acc_dtype == torch.float32:
         return acc_dtype
     if acc_dtype != torch.float16:
         raise ValueError("acc_dtype must be torch.float32 or torch.float16")
+    supported = _PRIMS_TS_FP16_ACC_TOP_K if backend == "primsts" else _FP16_ACC_TOP_K
     if (
         math_mode != "native_fp16"
         or qkv_dtype != "fp8"
-        or num_heads not in _FP16_ACC_TOP_K
         or logits_dtype != torch.float16
-        or top_k not in _FP16_ACC_TOP_K[num_heads]
+        or top_k not in supported.get(num_heads, ())
     ):
         raise ValueError(
             "acc_dtype=torch.float16 requires math_mode='native_fp16', FP8 inputs, torch.float16 logits "
-            "and H4 (top_k=512, 1024 or 2048), H32 (top_k=2048 or 512) or H64 (top_k=2048); got "
-            f"math_mode={math_mode!r}, qkv_dtype={qkv_dtype!r}, num_heads={num_heads!r}, "
+            "and H4 (top_k=512, 1024 or 2048), H32 (top_k=2048 or 512) or H64 (top_k=2048); "
+            "H8 (top_k=512 or 2048) additionally requires backend='primsts'; "
+            f"got math_mode={math_mode!r}, qkv_dtype={qkv_dtype!r}, num_heads={num_heads!r}, "
             f"logits_dtype={logits_dtype!r}, top_k={top_k!r}"
         )
     return acc_dtype
 
 
-def validate_math_mode(math_mode, *, qkv_dtype, num_heads, logits_dtype):
+def validate_math_mode(
+    math_mode, *, qkv_dtype, num_heads, logits_dtype, backend="cutedsl"
+):
     if qkv_dtype == "mxfp8" and math_mode == "relu_fast":
         raise ValueError("MXFP8 requires strict ReLU; relu_fast is unsupported")
     if math_mode in ("native_bf16", "native_fp16"):
+        heads = (
+            _PRIMS_TS_FP16_ACC_TOP_K
+            if backend == "primsts"
+            and math_mode == "native_fp16"
+            and qkv_dtype == "fp8"
+            and logits_dtype == torch.float16
+            else _FP16_ACC_TOP_K
+        )
         if (
             qkv_dtype not in ("fp8", "mxfp4", "mxfp8")
-            or num_heads not in (4, 32, 64)
+            or num_heads not in heads
             or logits_dtype not in (torch.float16, torch.bfloat16, torch.float32)
         ):
+            supported = "/".join(f"H{h}" for h in sorted(heads))
             raise ValueError(
-                f"{math_mode} requires FP8, MXFP8 or MXFP4 inputs, H4/H32/H64 and FP16/BF16/FP32 logits"
+                f"{math_mode} requires FP8, MXFP8 or MXFP4 inputs, {supported} and FP16/BF16/FP32 logits"
             )
         return math_mode
     return _validate_math_mode(math_mode)
@@ -130,12 +156,16 @@ def resolve_prefill_backend(
     if math_mode is None:
         math_mode = "relu_strict" if qkv_dtype == "mxfp8" else "relu_fast"
     validate_math_mode(
-        math_mode, qkv_dtype=qkv_dtype, num_heads=num_heads, logits_dtype=logits_dtype
+        math_mode,
+        qkv_dtype=qkv_dtype,
+        num_heads=num_heads,
+        logits_dtype=logits_dtype,
+        backend=backend,
     )
     if (
         backend == "primsts"
         and fp16_filter
-        and num_heads in _FP16_ACC_TOP_K
+        and num_heads in _PRIMS_TS_FP16_ACC_TOP_K
         and head_dim == 128
         and qkv_dtype == "fp8"
         and weights_dtype == torch.float32

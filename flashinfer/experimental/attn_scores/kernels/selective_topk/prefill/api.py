@@ -188,6 +188,7 @@ class ThrowawayTopK:
             qkv_dtype=self.qkv_dtype,
             num_heads=heads,
             logits_dtype=logits_dtype,
+            backend=backend,
         )
         acc_dtype = validate_acc_dtype(
             acc_dtype,
@@ -196,6 +197,7 @@ class ThrowawayTopK:
             num_heads=heads,
             logits_dtype=logits_dtype,
             top_k=top_k,
+            backend=backend,
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"

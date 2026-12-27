@@ -1376,6 +1376,8 @@ SAMPLER = "--kernel sample --config k1.implementation="
         "--preset prefill --query-rows 255 --config k2.tile_kv=128",
         # The autotuned public plan needs an H8-aligned Q capacity.
         "--preset prefill --num-heads 8 --query-rows 16 --config k2.tile_kv=128",
+        "--preset prefill --num-heads 8 --query-rows 8192 --top-k 512 "
+        "--config k2.rescale_q=true --config k2.cluster_q=4 --config k2.tmem_ld_width=32",
         # The resident drain must be recorded as offered, not retiled after selection.
         "--preset prefill --query-rows 1024 --kv-len 8192 --top-k 512 "
         "--config k2.rescale_q=true --config k2.ctas_per_sm=2",

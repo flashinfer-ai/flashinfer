@@ -14,6 +14,7 @@
 Persistent CTAs share Q across KV tiles. TMA uses true operand extents,
 zero-filling ragged tiles; per-row visible bounds mask output stores."""
 
+from ...._selective_math_policy import supports_native_recovery
 from .. import memory as indexer_memory
 from .. import tensor_utils as indexer_tensor_utils
 from ..packed import fma_packed_f32x2 as indexer_fma_packed_f32x2
@@ -109,7 +110,11 @@ class FP8PrefillMQALogitsKernel:
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
         assert not (native_bf16 and native_fp16)
         assert not self.native_lowp or (
-            num_heads in (4, 32, 64) and not use_relu_trick and not weights_prepared
+            supports_native_recovery(
+                num_heads, top_k, primsts_fp16=native_fp16 and not paged_kv
+            )
+            and not use_relu_trick
+            and not weights_prepared
         )
         if (acc_dtype, epi_dtype) not in (
             (cutlass.Float32, cutlass.Float32),

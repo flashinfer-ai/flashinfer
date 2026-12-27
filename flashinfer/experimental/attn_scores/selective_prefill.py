@@ -390,6 +390,7 @@ class _CapacitySelectiveTopKPlan:
             qkv_dtype=qkv_dtype,
             num_heads=num_heads,
             logits_dtype=logits_dtype,
+            backend=backend,
         )
         self._acc_dtype = validate_acc_dtype(
             acc_dtype,
@@ -398,6 +399,7 @@ class _CapacitySelectiveTopKPlan:
             num_heads=num_heads,
             logits_dtype=logits_dtype,
             top_k=top_k,
+            backend=backend,
         )
         if publish_candidate_blocks and not (
             model_config == "DS-V4.1-Flash"

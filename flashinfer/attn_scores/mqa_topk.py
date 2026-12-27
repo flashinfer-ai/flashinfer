@@ -214,8 +214,9 @@ class FP8MQATopKWrapper:
         QK dot accumulation type in the filter (``torch.float32`` or
         ``torch.float16``). ``torch.float16`` requires ``math_mode="native_fp16"``,
         FP8 inputs, FP16 logits and H4 (``top_k=512``, 1024 or 2048), H32
-        (``top_k=2048`` or 512) or H64 (``top_k=2048``). The sampler, recovery
-        and H64 K buffers of at most ``32 * top_k`` keys keep FP32 dots.
+        (``top_k=2048`` or 512) or H64 (``top_k=2048``). PrimsTS also supports
+        H8 with ``top_k=512`` or 2048. The sampler, recovery and H64 K buffers
+        of at most ``32 * top_k`` keys keep FP32 dots.
     compression_ratio : int
         Original tokens per physical key.
     num_keys : int, optional
