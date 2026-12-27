@@ -202,6 +202,10 @@ class SelectivePrefillMetadata:
         block, _, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             # Wait before reading validation flags or reusing row outputs still owned by K4.
+            if cutlass.const_expr(self.uniform_weights):
+                # SASS: let K1 set up before the validation acquire. Its own
+                # dependency wait still orders reads of the published bounds.
+                cute.arch.griddepcontrol_launch_dependents()
             pre_row = block * 32 + lane
             pre_live = active[0]
             pre_end = cutlass.Int32(0)

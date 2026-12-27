@@ -206,6 +206,7 @@ class PrefillSampleKernel(PrimsTSFP8MQASelectiveLogitsKernel):
             name="proposal",
             histogram_words=ThresholdOutLayout.histogram_words,
             scalar_words=ThresholdOutLayout.scalar_words if parallel else 0,
+            score_cols=self.cfg.shared_sample_cols,
             slots=self.cfg.tile_q,
             join_barrier=self.sample_join_barrier,
             proposal_barrier=self.sample_proposal_barriers,
@@ -215,7 +216,7 @@ class PrefillSampleKernel(PrimsTSFP8MQASelectiveLogitsKernel):
         )
 
     def _register_output_smem(self, allocator, output):
-        allocator.add_resource(output.proposal)
+        output.proposal.bind(allocator)
 
 
 class PrimsTSPrefillSampler:

@@ -5176,6 +5176,8 @@ def _public_owner(workload, *, reference=False, native_prefill=False, align_rows
         compression_ratio=args.compression_ratio,
         math_mode=args.math_mode,
     )
+    if args.math_mode == "native_fp16":
+        common.update(acc_dtype=torch.float16, logits_dtype=torch.float16)
     uniform_weight = _uniform_weight_value(args) if uniform else None
     if uniform:
         common["uniform_query_weight"] = True
@@ -5219,6 +5221,97 @@ def prepare_public_chain(workload, *, enabled, cache=None):
         "prepare_seconds": time.perf_counter() - begin,
     }
     return owner, call, output, identity
+
+
+def explore_rescaled_prefill(args):
+    """Match --config against packed offers and check the public wrapper's launch.
+
+    Rescaling belongs to the input ABI, not the FP32 shortlist. Filter the
+    resolved FP16 offers instead of writing that ABI into a tuning record.
+    """
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        prefill_offers,
+        table_prefill_choices,
+    )
+
+    if _decode_route(args) or args.batch != 1 or args.kernel != "candidate":
+        raise ValueError("k2.rescale_q requires single-request prefill exploration")
+    arch = attn_score_arch(torch.cuda.get_device_capability())
+    args.compression_ratio = _decode_compression_ratio(args)
+    table = parse_shortlists(json.loads(args.explore_shape_cells.read_bytes()))
+    with use_probe_table(table):
+        binding = _prefill_binding(
+            args, arch, args.query_rows, args.kv_len, args.capacity
+        )
+        records = prefill_offers(binding)
+        choices = table_prefill_choices(**vars(binding), pdl=True)
+    offers = prefill_binding.fp16_choices(
+        choices,
+        False,
+        lambda sampler: sampler,
+        resident=prefill_binding.resident_window(
+            args.top_k, 128 // args.num_heads, args.kv_len
+        ),
+    )
+    key = serving_key(
+        arch.name,
+        args.num_heads,
+        args.head_dim,
+        args.kv_len,
+        rows=args.query_rows,
+        sms=arch.num_sms,
+        top_k=args.top_k,
+        math_mode=args.math_mode,
+        uniform_query_weight=binding.uniform_query_weight,
+    )
+    args.math_mode = "native_fp16"
+    workload = _Workload(args)
+    candidates, arms = [], {}
+    for label, arm in arm_args(args).items():
+        requested = _stage_values(arm.config)["k2"]
+        if requested.get("rescale_q") is not True:
+            raise ValueError("k2.rescale_q=true selects the full-range FP16 contract")
+        matching = {
+            index: cfg
+            for _, (index, cfg) in offers.items()
+            if all(getattr(cfg, k, None) == v for k, v in requested.items())
+        }
+        if not matching:
+            raise ValueError(f"no rescaled prefill offer matches {requested}")
+        with use_probe_table({key: tuple(records[i] for i in matching)}):
+            owner, _, _, report = prepare_public_chain(workload, enabled=True)
+        engine = owner._capacity_plan._engine
+        if int(owner.error) or int(owner.repair_error):
+            raise RuntimeError("public FP16 launch reported invalid inputs")
+        cfg = ConfigResolver._checked_config(engine._candidate_config, requested)
+        plan = engine._candidate_plan
+        if "epi_wg_kv" in requested:
+            ConfigResolver._checked_config(plan, {"epi_wg_kv": requested["epi_wg_kv"]})
+        ConfigResolver._checked_config(
+            plan.tactic,
+            {
+                k: v
+                for k, v in requested.items()
+                if k in cfg.TACTIC_FIELDS and k != "epi_wg_kv"
+            },
+        )
+        expected = tuple(matching.values())[engine.tactic]
+        if cfg != expected:
+            raise RuntimeError("public FP16 launch differs from the draft bind")
+        report["variant"] = cfg.variant_name
+        arms[label] = report
+        candidates.append(
+            dict(
+                arm=label,
+                overrides={"k2": requested},
+                kernel_names=resolved_kernel_names(k2=expected),
+            )
+        )
+    result = dict(status="pass", arms=arms, time_graph="public prefill autotune")
+    record_cell_measurements(
+        result, dict(key=asdict(key), candidates=candidates, rejected=[])
+    )
+    _save_result(args.output, result)
 
 
 def _details(owner, paged):
@@ -6282,6 +6375,12 @@ def main(argv=None):
                 "measured cell exploration requires an autotune-on candidate or sampler sweep "
                 "with --config and --output"
             )
+        if args.explore_shape_cells and any(
+            item.startswith("k2.rescale_q=") for item in args.config
+        ):
+            _reserve_output(args.output)
+            _run_with_l2_policy(args, explore_rescaled_prefill)
+            return
         validate_args(args, gpu=not args.list_config)
         if args.list_config:
             if args.kernel == "chain":

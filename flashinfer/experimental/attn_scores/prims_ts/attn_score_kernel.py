@@ -377,6 +377,9 @@ class _PrimsTSCandidateKernelBase:
         blocks = self.min_blocks_per_mp
         if blocks == 1:
             return None
+        if self.cfg.cta_shards is None:
+            # NCU: the default carveout fits only one direct CTA despite the register bound.
+            return 100
         # Size the carveout for the resident shards using the target budget.
         # An explicit hint avoids a CuTe device query during offline builds.
         capacity = self.cfg.smem_capacity
@@ -385,7 +388,7 @@ class _PrimsTSCandidateKernelBase:
 
     @property
     def launch_thread_bound(self):
-        if self.static_register_cap is not None:
+        if self.static_register_cap is not None or self.min_blocks_per_mp > 1:
             return (self.threads, 1, 1)
         cfg = self.cfg
         budget = 96
@@ -416,6 +419,9 @@ class _PrimsTSCandidateKernelBase:
         """Launch register cap before the tasks redistribute the CTA pool."""
         if self.static_register_cap is not None:
             return self.static_register_cap
+        if self.min_blocks_per_mp > 1:
+            # SASS: 80 launch registers fund the 104/32 math/producer split.
+            return (65536 // self.min_blocks_per_mp // self.threads) // 8 * 8
         if self.cfg.publish_pipeline or (
             self.cfg.has_store_wg and self.cfg.num_epi_wg > 2
         ):
@@ -643,7 +649,29 @@ class _PrimsTSCandidateKernelBase:
             q_fp8.iterator,
             cute.make_layout((cfg.head_dim, q.shape[0]), stride=(1, cfg.head_dim)),
         )
-        if cutlass.const_expr(cfg.epi_qi or cfg.tile_q == 1):
+        if cutlass.const_expr(cfg.paired_raster):
+            # Put the same head of two rows half a warp apart in adjacent
+            # columns; otherwise scores are widened and repacked before SMEM store.
+            cols = cfg.instruction_n
+            pairs = cute.make_tensor(
+                q_fp8.iterator,
+                cute.make_layout(
+                    (cfg.head_dim, 2, cols // 2, q.shape[0] // cols),
+                    stride=(
+                        1,
+                        cfg.head_dim * (cols // 2),
+                        cfg.head_dim,
+                        cfg.head_dim * cols,
+                    ),
+                ),
+            )
+            tma_q = ts_cuda.create_tensor_map_tiled_from_view(
+                pairs,
+                box_dims=(cfg.head_dim, 2, cols // 2, 1),
+                stride_order=(0, 1, 2, 3),
+                swizzle=ts_cuda.TensorMapSwizzle.s128b,
+            )
+        elif cutlass.const_expr(cfg.epi_qi or cfg.tile_q == 1):
             q_heads = cute.make_tensor(
                 q_fp8.iterator,
                 cute.make_layout(
@@ -1457,7 +1485,9 @@ class _PrimsTSCandidateKernelBase:
             # PTXAS requires each register action to start from the launch pool,
             # rather than the scheduler's unconstrained 64K-per-CTA estimate.
             for task in tasks:
-                task.default_num_registers = 96
+                task.default_num_registers = (
+                    self.ptxas_max_registers if self.min_blocks_per_mp > 1 else 96
+                )
 
         if cutlass.const_expr(inline_schedule):
             # Read bounds after their producer and publish this CTA's range at
@@ -1498,6 +1528,11 @@ class _PrimsTSCandidateKernelBase:
                     and warp_idx != self.task_warps.mma.warp_idx
                 ):
                     wait_for_predecessor()
+                    if cutlass.const_expr(
+                        cfg.cta_shards is None and cfg.ctas_per_sm == 2
+                    ):
+                        # SASS: trigger after the acquire so K3 can launch as CLC drains.
+                        launch_dependents()
 
         clear_headers = cutlass.const_expr(
             not skip_empty_headers
@@ -1700,8 +1735,14 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
                 buffered_store=tactic.buffered_store if tactic is not None else None,
                 tmem_ld_width=tiling.tmem_ld_width,
             )
-        if math_registers is None and tactic is not None:
-            math_registers = tactic.math_registers
+        if tactic is not None:
+            if math_registers is None and tactic.math_registers is not None:
+                math_registers = tactic.math_registers
+            if (
+                specialized_registers is None
+                and tactic.specialized_registers is not None
+            ):
+                specialized_registers = tactic.specialized_registers
         if math_registers is None:
             math_registers = default_registers[0]
             if global_pooled and direct and requested_store is not True:

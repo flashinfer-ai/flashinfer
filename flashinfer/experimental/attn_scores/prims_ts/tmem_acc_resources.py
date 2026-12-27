@@ -165,7 +165,7 @@ class TmemAccResource(MemoryResource):
     q_stream: Constexpr[int] = 0
     # Task-local KV scales loaded before their stage is released.
     scale: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
-    # Eager drain: this thread's stage columns, block-major, loaded before release.
+    # Task-local reduced scores, or the whole stage for an eager drain.
     fragment: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     # Eager drain: MMA-owned per-block KV scales read before release.
     stage_scales: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
@@ -211,8 +211,8 @@ class TmemAccResource(MemoryResource):
             dtype=Float32,
             default_factory=lambda: cutlass.vector.full(
                 [
-                    cfg.queries_per_epi_wg
-                    if cfg.uses_raster_exchange
+                    cfg.raster_words
+                    if cfg.uses_raster_exchange or getattr(cfg, "rescale_q", False)
                     else max(1, cfg.eager_fragment_values)
                 ],
                 0.0,
@@ -575,8 +575,29 @@ class TmemAccResource(MemoryResource):
 
     @consumer_work(returns=(fragment,))
     @cute.jit
+    def drain_direct(
+        self, stage_info: StageInfo, *, weights, block: Constexpr[int] = 0
+    ):
+        return self._drain_scores(
+            stage_info, weights, None, self.cfg.queries_per_epi_wg > 1, block=block
+        )
+
+    @consumer_work(returns=(fragment,))
+    @cute.jit
     def drain_scores(
         self, stage_info: StageInfo, *, weights, unit, block: Constexpr[int] = 0
+    ):
+        return self._drain_scores(stage_info, weights, unit, False, block=block)
+
+    @cute.jit
+    def _drain_scores(
+        self,
+        stage_info,
+        weights,
+        unit,
+        direct_pair: Constexpr[bool],
+        *,
+        block: Constexpr[int] = 0,
     ):
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         scale = None
@@ -584,7 +605,7 @@ class TmemAccResource(MemoryResource):
             self.cfg.math_mode != "native_fp16" or getattr(self.cfg, "rescale_q", False)
         ):
             scale = self.sf_k.read_scale(stage_info, block=block, acquire=True)
-        values = cute.make_rmem_tensor(self.cfg.queries_per_epi_wg, Float32)
+        values = cute.make_rmem_tensor(self.cfg.raster_words, Float32)
 
         def collect(row, score):
             values[row] = score
@@ -597,6 +618,8 @@ class TmemAccResource(MemoryResource):
                 self.uniform_weight,
                 scale,
                 collect,
+                defer_round=direct_pair,
+                split_rows=direct_pair,
             )
         elif cutlass.const_expr(self.cfg.math_mode == "native_fp16"):
             _drain_packed_scores(
@@ -628,7 +651,7 @@ class TmemAccResource(MemoryResource):
                 self.cfg, self._lanes(stage_info, block), scale, weights, collect, False
             )
         return cutlass.Vector.from_elements(
-            tuple(values[j] for j in range(self.cfg.queries_per_epi_wg)), Float32
+            tuple(values[j] for j in range(self.cfg.raster_words)), Float32
         )
 
     @consumer_work(returns=(fragment, stage_scales))
@@ -694,10 +717,21 @@ def _packed_load_cols(cfg):
     return min(2 * cfg.tmem_ld_width, columns & -columns)
 
 
-def _drain_scaled_scores(cfg, lanes, weights, uniform_weight, scale, emit):
+def _drain_scaled_scores(
+    cfg,
+    lanes,
+    weights,
+    uniform_weight,
+    scale,
+    emit,
+    defer_round=False,
+    split_rows=False,
+):
     width = _packed_load_cols(cfg)
+    if split_rows:
+        # Keep packed loads within one row, even for non-power-of-two head counts.
+        width = min(width, cfg.num_heads & -cfg.num_heads)
     zero = cutlass.vector.full([2], 0.0, Float16)
-    one = cutlass.vector.full([2], 1.0, Float16)
     if cfg.uniform_query_weight:
         w = Float16(Float32(uniform_weight) * Float32(512.0))
         factors = cutlass.Vector.from_elements((w, w), Float16)
@@ -705,13 +739,24 @@ def _drain_scaled_scores(cfg, lanes, weights, uniform_weight, scale, emit):
         factors = weights.bitcast(Float16)
 
     def accumulate(pair, factor, total):
-        # Apply ReLU before the signed weight, never to the weighted sum.
-        pos = cutlass.Vector(
-            llvm.call_intrinsic(
-                zero.type, "llvm.nvvm.fma.rn.relu.f16x2", [pair, one, zero], [], []
-            ),
-            dtype=Float16,
-        )
+        # SASS: with three resident CTAs, the multi-row HMNMX2.NAN drain
+        # spills four registers. HFMA2.RELU keeps the clamp in registers.
+        if cfg.ctas_per_sm == 3 and cfg.tile_q > 1:
+            one = cutlass.vector.full([2], 1.0, Float16)
+            pos = cutlass.Vector(
+                llvm.call_intrinsic(
+                    zero.type, "llvm.nvvm.fma.rn.relu.f16x2", [pair, one, zero], [], []
+                ),
+                dtype=Float16,
+            )
+        else:
+            # Keep the clamp off the signed weight's HFMA2 pipe.
+            pos = cutlass.Vector(
+                llvm.call_intrinsic(
+                    zero.type, "llvm.nvvm.fmax.nan.f16x2", [pair, zero], [], []
+                ),
+                dtype=Float16,
+            )
         return cutlass.Vector(
             llvm.call_intrinsic(
                 zero.type, "llvm.fma.v2f16", [pos, factor, total], [], []
@@ -730,17 +775,23 @@ def _drain_scaled_scores(cfg, lanes, weights, uniform_weight, scale, emit):
             n = first + j
             if n % cfg.num_heads == 0:
                 even, odd = zero, zero
-            a = factors if cfg.uniform_query_weight else factors[n : n + 2]
-            b = factors if cfg.uniform_query_weight else factors[n + 2 : n + 4]
+            if cfg.banked_raster and not cfg.uniform_query_weight:
+                # NCU: two broadcasts per quartet avoid the spilled weight reloads.
+                va = cute.arch.shuffle_sync(Float32(weights[0]), n // 4)
+                vb = cute.arch.shuffle_sync(Float32(weights[1]), n // 4)
+                pair = cutlass.Vector.from_elements((va, vb), Float32).bitcast(Float16)
+                a, b = pair[0:2], pair[2:4]
+            else:
+                a = factors if cfg.uniform_query_weight else factors[n : n + 2]
+                b = factors if cfg.uniform_query_weight else factors[n + 2 : n + 4]
             even = accumulate(dots[j : j + 2], a, even)
             odd = accumulate(dots[j + 2 : j + 4], b, odd)
             if (n + 4) % cfg.num_heads == 0:
                 sums = even + odd
+                score = Float32(Float16(sums[0] + sums[1])) * Float32(scale)
                 emit(
                     n // cfg.num_heads,
-                    Float32(
-                        Float16(Float32(Float16(sums[0] + sums[1])) * Float32(scale))
-                    ),
+                    score if defer_round else Float32(Float16(score)),
                 )
 
 
@@ -752,6 +803,8 @@ def _drain_packed_scores(cfg, lanes, weight, values):
     w = Float16(abs_f32(Float32(weight)))
     sign = fp32_to_i32_bits(Float32(weight)) & Int32(-2147483648)
     factor = cutlass.Vector.from_elements((w, w), Float16)
+    if cfg.paired_raster:
+        sign = sign | Int32(Uint32(sign) >> 16)
 
     def weighted(pair):
         # With a positive weight the packed ReLU FMA avoids the HSETP2/SEL/PRMT
@@ -771,11 +824,21 @@ def _drain_packed_scores(cfg, lanes, weight, values):
             num=width // 2,
             pack=True,
         )
-        for j in range(0, width, cfg.num_heads):
-            pair = weighted(dots[j : j + 2]) + weighted(dots[j + 2 : j + 4])
-            values[(first + j) // cfg.num_heads] = i32_bits_to_fp32(
-                fp32_to_i32_bits(Float32(Float16(pair[0] + pair[1]))) ^ sign
-            )
+        if cfg.paired_raster:
+            # Each half now follows one query through the same reduction tree.
+            for j in range(0, width, 2 * cfg.num_heads):
+                even = weighted(dots[j : j + 2]) + weighted(dots[j + 4 : j + 6])
+                odd = weighted(dots[j + 2 : j + 4]) + weighted(dots[j + 6 : j + 8])
+                bits = (even + odd).bitcast(Int32)[0]
+                values[(first + j) // (2 * cfg.num_heads)] = i32_bits_to_fp32(
+                    bits ^ sign
+                )
+        else:
+            for j in range(0, width, cfg.num_heads):
+                pair = weighted(dots[j : j + 2]) + weighted(dots[j + 2 : j + 4])
+                values[(first + j) // cfg.num_heads] = i32_bits_to_fp32(
+                    fp32_to_i32_bits(Float32(Float16(pair[0] + pair[1]))) ^ sign
+                )
 
 
 def _load_row_chunk(cfg, address, first):
@@ -838,6 +901,7 @@ def _drain_rows(
     key_slot: Constexpr[int] = 0,
     relu_block_base=None,
     uniform_weight=None,
+    defer_round: Constexpr[bool] = False,
 ):
     """Reduce query-major columns and hand each finished row to its output sink.
 
@@ -846,7 +910,9 @@ def _drain_rows(
     for these FP8 dot products. The uniform branch covers the complete drain.
     """
     if cutlass.const_expr(getattr(cfg, "rescale_q", False)):
-        _drain_scaled_scores(cfg, lanes, weights, uniform_weight, scale, emit)
+        _drain_scaled_scores(
+            cfg, lanes, weights, uniform_weight, scale, emit, defer_round
+        )
         return
     if cutlass.const_expr(cfg.math_mode == "native_fp16"):
         values = cute.make_rmem_tensor(cfg.queries_per_epi_wg, Float32)

@@ -521,16 +521,13 @@ class _CapacitySelectiveTopKPlan:
             self._candidate_starts = torch.zeros_like(self._starts)
         self._keys = None
         self._scales = None
-        self._qwen = model_config == "Qwen3.8-Flash-Next" and (
-            backend != "primsts" or self._acc_dtype == torch.float16
-        )
+        qwen = model_config == "Qwen3.8-Flash-Next"
+        self._qwen = qwen and (backend != "primsts" or self._acc_dtype == torch.float16)
         self._fast = math_mode == "relu_fast"
-        # PrimsTS checks the bound K extent in per-layer metadata. Step-only
-        # bounds check a shorter K with the key-capacity guard.
-        self._step_only_bounds = (
-            not self._supports_packed
-            and backend != "primsts"
-            and not (candidate_capacity or self._fast or self._qwen)
+        # Publish layer-independent score windows once during plan refresh.
+        # A layer bound to a shorter K pool still runs the capacity guard.
+        self._step_only_bounds = not (
+            self._supports_packed or candidate_capacity or self._fast or qwen
         )
         if self._step_only_bounds:
             self._state.bind_score_windows(

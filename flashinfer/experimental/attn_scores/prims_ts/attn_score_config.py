@@ -230,7 +230,7 @@ class AttnScoreConfig:
     cluster_q: int = _tactic_field(1)
     # Static KV shards per query tile. Each shard launches one CTA.
     cta_shards: Optional[int] = _tactic_field(None)
-    # Minimum intended K2 residency for the static shard layout.
+    # Minimum K2 residency for sharded decode or direct banked prefill.
     ctas_per_sm: Optional[int] = _tactic_field(None)
     # Reserve the last buffered append before record stores; applies only to buffered publication.
     early_store_reservation: bool = _tactic_field(True)
@@ -305,7 +305,7 @@ class AttnScoreConfig:
     # Skip ballot population counts for empty and full candidate append masks.
     skip_popc: bool = _tactic_field(False)
     # Load/MMA-warp register budget per thread; None keeps the launch budget.
-    specialized_registers: Optional[int]
+    specialized_registers: Optional[int] = _tactic_field()
     # Give query weights independent full and empty pipeline barriers.
     split_qw_pipelines: bool = _tactic_field(False)
     # Pipeline stages in one statically scheduled loop iteration.
@@ -456,7 +456,9 @@ class AttnScoreConfig:
             rescale_q=not unit_scale,
             query_interleaved=False,
             tmem_ld_wait="stage",
-            tmem_ld_width=64 if self.banked_raster else self.tmem_ld_width,
+            tmem_ld_width=64
+            if self.banked_raster and unit_scale
+            else self.tmem_ld_width,
             weight_in_smem=self.banked_raster,
             relu_alu_count=0,
             relu_alu_period=0,
@@ -1010,7 +1012,32 @@ class AttnScoreConfig:
         if self.cta_shards is not None:
             self._validate_shard_layout()
         elif self.ctas_per_sm is not None:
-            raise TacticRejected("ctas_per_sm requires cta_shards")
+            if not (
+                type(self.ctas_per_sm) is int
+                and self.ctas_per_sm == 2
+                and self.contiguous_kv
+                and self.banked_candidates
+                and self.rescale_q
+                and self.split_kv == 1
+                and self.queries_per_epi_wg == 2
+                and self.sched == "clc"
+                and self.cluster_q == 1
+                and self.epi_wg_q == 2
+                and self.epi_wg_kv == 1
+                and not self.has_store_wg
+                and not self.publish_pipeline
+                and not self.static_register_pool
+            ):
+                raise TacticRejected(
+                    "ctas_per_sm requires sharded decode or two direct CLC math warpgroups"
+                )
+            if (
+                self.smem_bytes * self.ctas_per_sm > self.smem_capacity
+                or self.num_tmem_cols * self.ctas_per_sm > self.tmem_columns
+            ):
+                raise TacticRejected(
+                    "prefill rings exceed the resident SMEM or TMEM budget"
+                )
         if self.cluster_q > 1:
             if not self.contiguous_kv or self.tile_q == 1:
                 raise TacticRejected(
@@ -1115,7 +1142,10 @@ class AttnScoreConfig:
         warps = _assign_task_warps(
             self.epi_wg_q, self.epi_wg_kv, self.has_store_wg, self.publish_pipeline
         )
-        registers_per_cta, allocation_granularity = 65536, 8
+        registers_per_cta = (
+            65536 if self.cta_shards is not None else 65536 // (self.ctas_per_sm or 1)
+        )
+        allocation_granularity = 8
         cap = registers_per_cta // warps.threads // allocation_granularity
         cap *= allocation_granularity
         if self.publish_pipeline or not self.has_store_wg:
@@ -1278,6 +1308,18 @@ class AttnScoreConfig:
     def uses_raster_exchange(self) -> bool:
         """Whether banked-raster math warps transpose reduced scores through SMEM."""
         return self.banked_raster and not self.raster_direct_publish
+
+    @property
+    def paired_raster(self) -> bool:
+        return (
+            self.uses_raster_exchange
+            and self.math_mode == "native_fp16"
+            and not self.rescale_q
+        )
+
+    @property
+    def raster_words(self) -> int:
+        return self.queries_per_epi_wg // (2 if self.paired_raster else 1)
 
     @property
     def epi_stream_q(self) -> int:

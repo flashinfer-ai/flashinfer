@@ -63,6 +63,7 @@ class TmemSampleAccResource(TmemAccResource):
     # The preallocated rings have their own task schedules.
     read_scale: ClassVar = None
     acc_lanes: ClassVar = None
+    drain_direct: ClassVar = None
     drain_scores: ClassVar = None
     load_stage: ClassVar = None
 

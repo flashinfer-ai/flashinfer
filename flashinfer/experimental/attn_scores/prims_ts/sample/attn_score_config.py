@@ -338,9 +338,25 @@ class PrefillSampleConfig(PipelineSampleConfig):
         )
 
     @property
+    def shared_sample_cols(self) -> int:
+        # One fixed draw tile fits in the retained prefix consumed by K3.
+        if (
+            self.sample_fixed == self.tile_kv
+            and self.sample_limit is None
+            and not self.sample_parallel_proposal
+            and self.sample_fixed <= ThresholdOutLayout.retained_scores
+        ):
+            return self.sample_fixed
+        return 0
+
+    @property
     def smem_bytes(self):
-        return super().smem_bytes + ThresholdOutLayout.storage_bytes(
-            self.tile_q, self.sample_parallel_proposal
+        return (
+            super().smem_bytes
+            + ThresholdOutLayout.storage_bytes(
+                self.tile_q, self.sample_parallel_proposal
+            )
+            + self.tile_q * self.shared_sample_cols * ThresholdOutLayout.word_bytes
         )
 
     @property

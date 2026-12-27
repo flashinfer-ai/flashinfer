@@ -726,6 +726,7 @@ class ThrowawayTopK:
                     candidate_arch, heads, m, n, top_k, math_mode, sms, compression_ratio,
                     self.pdl, uniform_query_weight, max_partitions,
                     max_num_banks=max_num_banks,
+                    rescale_q=packed_acc and not unit_scale,
                 )
                 if (offered_raster is not None and self._max_candidates is not None
                         and candidate_cols % offered_raster.capacity_multiple):
@@ -1303,6 +1304,9 @@ class ThrowawayTopK:
                 build_prefill_candidate,
             )
 
+            resident = packed_acc and not deterministic and prefill_binding.resident_window(
+                top_k, qtile, n
+            )
             filt, filter_args = build_prefill_candidate(
                 self,
                 q,
@@ -1323,6 +1327,7 @@ class ThrowawayTopK:
                 use_family_defaults=(
                     offline_plan is not None and offline_plan.publication == "banked"
                 ),
+                resident=resident,
             )
         else:
             filter_args = (
@@ -1535,6 +1540,8 @@ class ThrowawayTopK:
                 if raster is not None:
                     self.candidate_banks = raster.num_count_segments
                     capacity_policy["header_slots"] = raster.candidate_header_words
+                if compile_selection is compile_precounted_selector:
+                    capacity_policy["primsts"] = True
             if (
                 compile_selection is compile_precounted_selector
                 and policy.get("ds41")
@@ -1861,7 +1868,7 @@ class ThrowawayTopK:
                 )
                 if packed_acc:
                     cell_choices = prefill_binding.fp16_choices(
-                        cell_choices, unit_scale, sampler_identity
+                        cell_choices, unit_scale, sampler_identity, resident=resident
                     )
             if deterministic:
                 # Deterministic tie rescue reads the banked arena layout.
@@ -1941,7 +1948,11 @@ class ThrowawayTopK:
             incumbent_work_item = filter_args[-1]
             for choice, (_, offered_cfg) in cell_choices.items():
                 offered_configs[replace(choice, sampler=None)] = offered_cfg
-                if offered_cfg is cfg and choice.kv_per_work_item == incumbent_work_item:
+                if (
+                    offered_cfg == self._candidate_config
+                    if packed_acc
+                    else offered_cfg is cfg
+                ) and choice.kv_per_work_item == incumbent_work_item:
                     choice = replace(choice, sampler=None)
                     self._candidate_chains[choice] = [
                         stage for stage in self.stages if stage[0] != "K1"
@@ -1977,13 +1988,17 @@ class ThrowawayTopK:
                     )
                     from .pooled_selection import compile_pooled_selector
 
-                    pooled_cfg = pooled_prefill_config(
-                        choice,
-                        heads,
-                        128,
-                        math_mode,
-                        self.pdl,
-                        uniform_query_weight=uniform_query_weight,
+                    pooled_cfg = (
+                        offered_configs[choice]
+                        if packed_acc and choice in offered_configs
+                        else pooled_prefill_config(
+                            choice,
+                            heads,
+                            128,
+                            math_mode,
+                            self.pdl,
+                            uniform_query_weight=uniform_query_weight,
+                        )
                     )
                     if not prefill_binding.fits_bank_limit(pooled_cfg, max_num_banks):
                         raise TacticRejected("pooled candidate segments exceed max_num_banks")

@@ -201,9 +201,10 @@ class AttnScoreTactic:
         self._validate_optional_flags("weight_in_smem")
         for name in (
             "math_registers",
-            "tile_q",
             "num_epi_wg",
             "num_w_stages",
+            "specialized_registers",
+            "tile_q",
         ):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value <= 0):
@@ -314,6 +315,7 @@ class AttnScoreTactic:
             self.sched_mode,
             self.sched_reverse_q,
             self.skip_popc,
+            *optional("specialized_registers"),
             self.split_qw_pipelines,
             self.stage_unroll,
             self.static_register_pool,

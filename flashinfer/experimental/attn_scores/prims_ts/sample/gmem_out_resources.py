@@ -218,7 +218,11 @@ class GmemSampleOutResource(MemoryResource):
             def emit(query, score):
                 row = first + Int32(query)
                 if row < self.values.shape[0]:
-                    self.values[(row, position)] = Float32(score)
+                    if cutlass.const_expr(cfg.shared_sample_cols != 0):
+                        plane = self.proposal.score_plane()
+                        plane[(row % cfg.tile_q, position)] = Float32(score)
+                    else:
+                        self.values[(row, position)] = Float32(score)
 
         # Keep the prefill score tensor outside the staged strict ReLU branch.
         _drain_rows(

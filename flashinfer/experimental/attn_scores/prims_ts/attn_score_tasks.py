@@ -47,6 +47,7 @@ from .gmem_meta_resources import GmemMetaResource
 from .gmem_out_resources import (
     GmemThrowawayOutResource,
     _InteriorKvPublish,
+    _defer_score_round,
     _peel_candidate_bounds,
 )
 from .smem_k_resources import SmemKResource
@@ -701,6 +702,26 @@ def _create_tasks(
         stream: int,
     ) -> None:
         acc.wait()
+        if cutlass.const_expr(
+            not load_scales
+            and cfg.blocks_per_unit == 1
+            and (
+                _defer_score_round(cfg)
+                or (
+                    cfg.rescale_q
+                    and cfg.banked_candidates
+                    and cfg.queries_per_epi_wg == 1
+                    and _peel_candidate_bounds(cfg)
+                )
+            )
+        ):
+            # SASS: publishing before release holds the stage through the
+            # ballot and store even after the last packed TMEM load.
+            scores = acc.drain_direct(weights=weights)
+            acc.fence_reads()
+            acc.release()
+            out.publish_reduced(scores=scores, sub=stage)
+            return
         if cutlass.const_expr(load_scales):
             scales.wait()
         if cutlass.const_expr(eager):

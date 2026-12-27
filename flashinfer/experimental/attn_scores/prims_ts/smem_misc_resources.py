@@ -1371,7 +1371,20 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
                         if cutlass.const_expr(self.cfg.reverse_q)
                         else cta
                     )
-                    item = self._query_tile_item(tile, first_item=True)
+                    if cutlass.const_expr(
+                        self.cfg.banked_candidates
+                        and getattr(self.cfg, "rescale_q", False)
+                        and self.cfg.queries_per_epi_wg > 1
+                        and self.cfg.sched_reverse_q is None
+                    ):
+                        # SASS: grid stride assigns long causal tiles to the
+                        # same CTAs each wave. Mirror only the first wave,
+                        # keeping the original cursor for all later tiles.
+                        first = self.num_tiles - Int32(cute.arch.grid_dim()[0]) + cta
+                        item = self._query_tile_item(first, first_item=True)
+                        self.cursor[0] = tile
+                    else:
+                        item = self._query_tile_item(tile, first_item=True)
                 else:
                     item = self._stride_item(cta)
         return item

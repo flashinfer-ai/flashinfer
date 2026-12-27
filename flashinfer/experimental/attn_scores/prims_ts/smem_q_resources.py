@@ -150,10 +150,19 @@ class SmemQResource(MemoryResource):
             if prims.elect_sync():
                 for i in cutlass.range_constexpr(cfg.mma_n // cfg.instruction_n):
                     col = i * cfg.instruction_n
+                    if cutlass.const_expr(cfg.paired_raster):
+                        coords = (
+                            Int32(0),
+                            Int32(0),
+                            Int32(0),
+                            query_start // cfg.queries_per_epi_wg + i,
+                        )
+                    else:
+                        coords = (Int32(0), query_start * cfg.num_heads + col)
                     prims.cp_async_bulk_tensor_shared_cta_global(
                         stage.data_ptr(col * cfg.head_dim),
                         self.tma_desc,
-                        (Int32(0), query_start * cfg.num_heads + col),
+                        coords,
                         stage_info.barrier,
                     )
         else:

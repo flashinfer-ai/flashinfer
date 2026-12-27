@@ -781,17 +781,42 @@ def test_all_keys_tied_returns_distinct_valid_keys(backend):
     check_result(wrapper, run_eager(wrapper, case), case)
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_over_capacity_step_sets_bit_4_and_publishes_no_rows(backend):
+@pytest.mark.parametrize(
+    ("mode", "dtype", "backend"),
+    [
+        *both_backends("relu_fast", torch.float32),
+        ("native_fp16", torch.float16, "primsts"),
+    ],
+)
+def test_over_capacity_step_sets_bit_4_and_publishes_no_rows(backend, mode, dtype):
     """K with fewer rows than the live compressed length fails closed."""
     case = serving_case(seed=41)
-    wrapper = make_wrapper(backend, case)
+    wrapper = make_wrapper(
+        backend, case, math_mode=mode, acc_dtype=dtype, logits_dtype=dtype
+    )
     short = replace(
         case, keys=case.keys[:1024].clone(), key_scales=case.key_scales[:1024].clone()
     )
     indices = run_eager(wrapper, short)
+    assert wrapper.resolved_backend == backend
     assert wrapper.error.item() & 4
     assert torch.all(indices.cpu() == -1)
+    if mode != "relu_fast":
+        assert wrapper.active_shape.tolist() == [0, 0]
+    graph, indices = capture_prefill(wrapper, short)
+    for live in (1024, 1025, 1024):
+        short.kv_indptr[-1] = live * short.compression_ratio
+        indices.fill_(-43)
+        graph.replay()
+        if live > len(short.keys):
+            assert wrapper.error.item() & 4
+            if mode != "relu_fast":
+                assert wrapper.active_shape.tolist() == [0, 0]
+            assert torch.all(indices.cpu() == -1)
+        else:
+            assert wrapper.error.item() == 0
+            assert wrapper.active_shape.tolist() == [short.rows, 1]
+            assert ((indices >= 0) & (indices < live)).all()
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -1324,17 +1349,183 @@ def test_native_fp16_prefill_accumulator_slices():
         assert (values[ids] >= cutoff).float().mean() >= 0.99
 
 
-@pytest.mark.parametrize(("heads", "backend"), [(4, "auto"), (32, "primsts")])
-def test_native_fp16_rescaled_prefill(monkeypatch, heads, backend):
+@requires_cutedsl_topk
+def test_native_fp16_packed_mask_negative_weight_and_nan():
+    """Packed admission mask matches CuTeDSL for negative weights, -0, and NaN."""
+    case = prefill_case(8192, 4 * 131072, 4, seed=7, compression_ratio=4)
+    case.key_scales.fill_(1)
+    # Positive q with three key bands:
+    # - keys[:256] < 0 -> ReLU(dot) = 0 -> score = -0.0 under negative weight
+    # - keys[256:1024] small > 0 -> small negative scores straddling a negative cutoff
+    # - keys[1024:] larger > 0 -> more-negative scores below the cutoff
+    case.q.copy_(case.q.float().abs().clamp(min=0.5, max=1.0).to(case.q.dtype))
+    k_pos = case.keys.float().abs()
+    case.keys[:256].copy_(torch.full_like(k_pos[:256], -1.0).to(case.keys.dtype))
+    case.keys[256:1024].copy_(
+        (0.125 + 0.25 * (k_pos[256:1024] % 1.0)).to(case.keys.dtype)
+    )
+    case.keys[1024:].copy_((1.0 + 0.5 * (k_pos[1024:] % 1.0)).to(case.keys.dtype))
+
+    shared = dict(
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+        return_topk_scores=True,
+    )
+    primsts = make_wrapper("primsts", case, model_config="Qwen3.8-Flash-Next", **shared)
+    cutedsl = make_wrapper("cutedsl", case, **shared)
+    assert primsts.resolved_backend == "primsts"
+    assert cutedsl.resolved_backend == "cutedsl"
+
+    weight = -(128**-0.5)
+    primsts.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    cutedsl.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    got_neg, got_neg_scores = primsts.run(
+        case.q, weight, case.keys, k_scale=case.key_scales
+    )
+    ref_neg, ref_neg_scores = cutedsl.run(
+        case.q, case.weights.fill_(weight).half(), case.keys, k_scale=case.key_scales
+    )
+    assert primsts.error.item() == primsts.repair_error.item() == 0
+    rows = slice(0, 128, 16)
+    scores_neg = reference_scores(
+        case.q[rows], case.weights[rows].fill_(weight), case.keys, case.key_scales
+    )
+    ends = case.visible(int(case.kv_indptr[-1]))[rows]
+    for got_ids, got_vals, ref_ids, ref_vals, values, end in zip(
+        got_neg[rows].cpu().long(),
+        got_neg_scores[rows].cpu().view(torch.uint16),
+        ref_neg[rows].cpu().long(),
+        ref_neg_scores[rows].cpu().view(torch.uint16),
+        scores_neg,
+        ends,
+        strict=True,
+    ):
+        assert (
+            got_ids.unique().numel() == 512
+            and 0 <= got_ids.min() <= got_ids.max() < end
+        )
+        # All 256 zero-ReLU keys must be admitted with exact +0.0 bits (0x0000),
+        # matching CuTeDSL instead of emitting -0.0 (0x8000) under negative weight.
+        zero_mask = got_ids < 256
+        assert zero_mask.sum().item() == 256
+        assert (got_vals[zero_mask] == 0).all()
+        assert (ref_vals[ref_ids < 256] == 0).all()
+        ref_cut = values[ref_ids].min()
+        assert ref_cut < 0.0
+        assert (values[got_ids] >= ref_cut).float().mean() >= 0.99
+
+    # Inject E4M3 NaN keys (0x7F) and verify NaN scores are never admitted.
+    nan_keys = case.keys.clone()
+    nan_keys[:600].view(torch.uint8).fill_(0x7F)
+    pos_weight = 128**-0.5
+    got_nan, _ = primsts.run(case.q, pos_weight, nan_keys, k_scale=case.key_scales)
+    ref_nan, _ = cutedsl.run(
+        case.q,
+        case.weights.fill_(pos_weight).half(),
+        nan_keys,
+        k_scale=case.key_scales,
+    )
+    assert primsts.error.item() == primsts.repair_error.item() == 0
+    got_nan_rows = got_nan[rows].cpu().long()
+    ref_nan_rows = ref_nan[rows].cpu().long()
+    assert (got_nan_rows >= 600).all()
+    assert (ref_nan_rows >= 600).all()
+    scores_pos = reference_scores(
+        case.q[rows], case.weights[rows].fill_(pos_weight), case.keys, case.key_scales
+    )
+    for got_ids, ref_ids, values, end in zip(
+        got_nan_rows, ref_nan_rows, scores_pos, ends, strict=True
+    ):
+        assert (
+            got_ids.unique().numel() == 512
+            and 600 <= got_ids.min() <= got_ids.max() < end
+        )
+        ref_cut = values[ref_ids].min()
+        assert (values[got_ids] >= ref_cut).float().mean() >= 0.99
+
+
+@pytest.mark.parametrize("route", ["unit_scale", "rescaled"])
+def test_native_fp16_mirror_scores_match_k2_bits(route):
+    """Returned scores (mma.sync m16n8k32) match K2 tcgen05 candidate bits on large dots."""
+    from flashinfer import ThrowawayTopKSpec
+
+    if route == "unit_scale":
+        case = prefill_case(256, 32768, 4, seed=11, compression_ratio=4)
+        case.key_scales.fill_(1)
+        case.q.copy_((case.q.float() * 4.0).clamp(-32.0, 32.0).to(case.q.dtype))
+        case.keys.copy_(
+            (case.keys.float() * 4.0).clamp(-32.0, 32.0).to(case.keys.dtype)
+        )
+        weights = 128**-0.5
+        extra = dict(model_config="Qwen3.8-Flash-Next")
+    else:
+        case = prefill_case(256, 8192, 32, seed=13)
+        q = case.q.float()
+        case.q.copy_((q * (448.0 / q.abs().amax(-1, keepdim=True))).to(case.q.dtype))
+        case.weights.sub_(0.5).mul_(0.02)
+        weights = case.weights.half()
+        extra = {}
+
+    shared = dict(
+        top_k=512,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        logits_dtype=torch.float16,
+        sort=True,
+        return_topk_scores=True,
+        spec=ThrowawayTopKSpec(max_candidates=16384),
+        **extra,
+    )
+    # Non-deterministic emits K2 tcgen05 candidate bits directly; deterministic
+    # recomputes returned scores through the mma.sync m16n8k32 mirror kernel.
+    k2_wrapper = make_wrapper("primsts", case, deterministic=False, **shared)
+    mirror_wrapper = make_wrapper("primsts", case, deterministic=True, **shared)
+    case_run = replace(case, weights=weights)
+    k2_ids, k2_scores = run_eager(k2_wrapper, case_run)
+    mirror_ids, mirror_scores = run_eager(mirror_wrapper, case_run)
+    assert k2_wrapper.error.item() == k2_wrapper.repair_error.item() == 0
+    assert mirror_wrapper.error.item() == mirror_wrapper.repair_error.item() == 0
+
+    rows = slice(0, 256, 16)
+    for ids_a, bits_a, ids_b, bits_b in zip(
+        k2_ids[rows].cpu().tolist(),
+        k2_scores[rows].cpu().view(torch.uint16).tolist(),
+        mirror_ids[rows].cpu().tolist(),
+        mirror_scores[rows].cpu().view(torch.uint16).tolist(),
+        strict=True,
+    ):
+        by_id_a = dict(zip(ids_a, bits_a, strict=True))
+        by_id_b = dict(zip(ids_b, bits_b, strict=True))
+        shared_ids = by_id_a.keys() & by_id_b.keys()
+        assert len(shared_ids) >= 500
+        mismatches = [
+            (k, hex(by_id_a[k]), hex(by_id_b[k]))
+            for k in sorted(shared_ids)
+            if by_id_a[k] != by_id_b[k]
+        ]
+        assert not mismatches, mismatches[:8]
+
+
+@pytest.mark.parametrize(
+    ("heads", "backend", "keys", "top_k"),
+    [
+        (4, "auto", 16384, 2048),
+        (32, "primsts", 16384, 2048),
+        (32, "primsts", 8192, 512),
+    ],
+)
+def test_native_fp16_rescaled_prefill(monkeypatch, heads, backend, keys, top_k):
     monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
-    case = prefill_case(256, 16384, heads, seed=1)
+    # Enough query tiles for the unsplit banked writer and persistent sample reuse.
+    case = prefill_case(1024 if top_k == 512 else 256, keys, heads, seed=1)
     q = case.q.float()
     case.q.copy_((q * (448.0 / q.abs().amax(-1, keepdim=True))).to(case.q.dtype))
     case.weights.sub_(0.5).mul_(0.01)
     wrapper = make_wrapper(
         backend,
         case,
-        top_k=2048,
+        top_k=top_k,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
         logits_dtype=torch.float16,
@@ -1354,6 +1545,6 @@ def test_native_fp16_rescaled_prefill(monkeypatch, heads, backend):
         for ids, values, end in zip(
             output[rows].cpu().long(), scores, visible, strict=True
         ):
-            assert ids.unique().numel() == 2048 and 0 <= ids.min() <= ids.max() < end
-            cutoff = values[:end].topk(2048).values[-1]
+            assert ids.unique().numel() == top_k and 0 <= ids.min() <= ids.max() < end
+            cutoff = values[:end].topk(top_k).values[-1]
             assert (values[ids] >= cutoff).float().mean() >= 0.99

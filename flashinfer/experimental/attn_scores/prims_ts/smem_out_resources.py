@@ -21,10 +21,12 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass import Float16, Float32, Int32, Int64, Uint16, Uint32
-from cutlass.cute.nvgpu import warp as nvwarp
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith, llvm, vector
 from cutlass._mlir.dialects._nvvm_enum_gen import SharedSpace
 from cutlass.cute.arch import WARP_SIZE, WARPS_PER_WARPGROUP
-from cutlass.cutlass_dsl import Constexpr
+from cutlass.cute.nvgpu import warp as nvwarp
+from cutlass.cutlass_dsl import Constexpr, dsl_user_op
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.enums import WorkAttr
 from cutlass.experimental.task_scheduling.memory import SmemAllocation, SmemAllocator
@@ -47,6 +49,18 @@ from .attn_score_utils import (
 from .tmem_acc_resources import _reduce_rows, relu_kv_block_base
 
 
+@dsl_user_op
+def _f16x2_oge(a, b, *, loc=None, ip=None):
+    v2f16 = ir.VectorType.get([2], Float16.mlir_type)
+    va = llvm.bitcast(v2f16, Uint32(a).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    vb = llvm.bitcast(v2f16, Uint32(b).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    cmp = arith.cmpf(arith.CmpFPredicate.OGE, va, vb, loc=loc, ip=ip)
+    return (
+        cutlass.Boolean(vector.extract(cmp, [], [0], loc=loc, ip=ip)),
+        cutlass.Boolean(vector.extract(cmp, [], [1], loc=loc, ip=ip)),
+    )
+
+
 @dataclass(kw_only=True)
 class SmemScoreTransposeResource(MemoryResource):
     """Warp-private tiles of FP32 scores or packed FP16 score pairs.
@@ -61,19 +75,15 @@ class SmemScoreTransposeResource(MemoryResource):
     _allocator: Constexpr[SmemAllocator] = None
     # Each 32-bit word holds two FP16 scores for the same key.
     packed: Constexpr[bool] = False
-    # Query rows in each stripe.
+    # Rows of 32-bit words in each stripe.
     rows: Constexpr[int] = 0
     # Number of consecutive math warps assigned to this stream.
     warps: Constexpr[int] = 0
 
     def __init__(self, cfg: AttnScoreConfig, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.rows = cfg.queries_per_epi_wg
-        self.packed = (
-            cfg.math_mode == "native_fp16"
-            and not cfg.rescale_q
-            and self.rows == WARP_SIZE
-        )
+        self.packed = cfg.paired_raster
+        self.rows = cfg.raster_words
         self.warps = cfg.num_epi_wg * WARPS_PER_WARPGROUP // cfg.epi_stream_q
         self._alloc = SmemAllocation(
             self.name,
@@ -114,33 +124,15 @@ class SmemScoreTransposeResource(MemoryResource):
         # Lane 8*m+r supplies the STSM address for row j+m, keys 4*r..4*r+3.
         matrix = lane >> Int32(3)
         atom = cute.make_copy_atom(nvwarp.StMatrix8x8x16bOp(False, 4), Uint16)
-        if cutlass.const_expr(self.packed):
-            # The compiler widens each half before SMEM matrix store. Pair rows
-            # so one word carries two scores for the same key.
-            for j in cutlass.range_constexpr(0, 16, 4):
-                src = cute.make_rmem_tensor((8,), Float16)
-                for m in cutlass.range_constexpr(4):
-                    src[2 * m] = Float16(scores[j + m])
-                    src[2 * m + 1] = Float16(scores[16 + j + m])
-                row = matrix + j
-                dst = tile[None, (lane ^ row) & 7, row, warp]
-                cute.copy(
-                    atom,
-                    cute.recast_tensor(src, Uint16),
-                    cute.recast_tensor(dst, Uint16),
-                )
-        else:
-            for j in cutlass.range_constexpr(0, rows, 4):
-                src = cute.make_rmem_tensor((4,), Float32)
-                for m in cutlass.range_constexpr(4):
-                    src[m] = Float32(scores[j + m])
-                row = matrix + j
-                dst = tile[None, (lane ^ row) & 7, row, warp]
-                cute.copy(
-                    atom,
-                    cute.recast_tensor(src, Uint16),
-                    cute.recast_tensor(dst, Uint16),
-                )
+        for j in cutlass.range_constexpr(0, rows, 4):
+            src = cute.make_rmem_tensor((4,), Float32)
+            for m in cutlass.range_constexpr(4):
+                src[m] = Float32(scores[j + m])
+            row = matrix + j
+            dst = tile[None, (lane ^ row) & 7, row, warp]
+            cute.copy(
+                atom, cute.recast_tensor(src, Uint16), cute.recast_tensor(dst, Uint16)
+            )
         cute.arch.sync_warp()
 
     @cute.jit
@@ -156,37 +148,37 @@ class SmemScoreTransposeResource(MemoryResource):
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx() % self.warps
         tile = self._tile()
-        # For nonnegative finite half scores, adding 0x8000 - ceil_half(t)
-        # sets each sign bit exactly on admission, without a carry between halves.
-        t = max(Float32(0.0), threshold)
-        rounded = Float16(t)
-        ceiling = Uint32(rounded.bitcast(Uint16)) + Uint32(Float32(rounded) < t)
-        bias = Uint32(0x8000) - ceiling
-        peer = cute.arch.shuffle_sync_bfly(bias, 16)
-        both = bias | (peer << 16)
+        # Round threshold up to the smallest half c >= threshold so ordered
+        # half compare (h >= c) matches Float32(h) >= threshold for all signs,
+        # signed zeros, infinities, and NaNs.
+        rounded = Float16(threshold)
+        thr = Uint32(rounded.bitcast(Uint16))
+        if Float32(rounded) < threshold:
+            if thr >= Uint32(0x8000):
+                thr = thr - Uint32(1)
+            else:
+                thr = thr + Uint32(1)
+        peer = cute.arch.shuffle_sync_bfly(thr, 16)
+        both = thr | (peer << 16)
         if lane >= 16:
-            both = peer | (bias << 16)
+            both = peer | (thr << 16)
         words = cute.recast_tensor(tile, Uint32)
         group = (lane & 7) ^ ((lane >> 4) * 4)
-        # SASS serializes the per-key shifts and mask merges. Sign-replicate
-        # keys eight apart into adjacent bytes, one byte pair per row.
-        bits = Uint32(0)
-        for j in cutlass.range_constexpr(0, 8, 4):
-            lo = prims.load_ext(
+        lo = Uint32(0)
+        hi = Uint32(0)
+        for j in cutlass.range_constexpr(0, 16, 4):
+            quad = prims.load_ext(
                 words[None, group ^ (j // 4), lane & 15, warp].iterator,
                 dtype=Uint32,
                 count=4,
             )
-            hi = prims.load_ext(
-                words[None, group ^ (j // 4 + 2), lane & 15, warp].iterator,
-                dtype=Uint32,
-                count=4,
-            )
             for r in cutlass.range_constexpr(4):
-                flags = cute.arch.prmt(
-                    Uint32(lo[r]) + both, Uint32(hi[r]) + both, Uint32(0xFBD9)
-                )
-                bits = bits | (Uint32(flags) & Uint32(0x01010101 << (j + r)))
+                p0, p1 = _f16x2_oge(Uint32(quad[r]), both)
+                if p0:
+                    lo = lo | Uint32(1 << (j + r))
+                if p1:
+                    hi = hi | Uint32(1 << (16 + j + r))
+        bits = lo | hi
         # Each half-warp reads sixteen keys for both rows; restore one row per lane.
         other = cute.arch.shuffle_sync_bfly(bits, 16)
         mask = (bits & Uint32(0xFFFF)) | (other << 16)
