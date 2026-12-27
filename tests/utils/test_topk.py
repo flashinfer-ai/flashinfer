@@ -4720,6 +4720,19 @@ def test_sampled_topk_sm90_cuda_graph(set_topk_algo):
     _check_sampled_out(out, x, lengths, None, offsets, k)
 
 
+@pytest.mark.parametrize("name", ["offsets", "lengths", "row_starts"])
+def test_top_k_ragged_transform_rejects_int64(name, set_topk_algo):
+    set_topk_algo("auto")
+    x = torch.randn(4, 4096, device="cuda")
+    offsets = torch.arange(4, device=x.device, dtype=torch.int32) * 4096
+    args = {"offsets": offsets, "lengths": torch.full_like(offsets, 4096)}
+    if name == "row_starts":
+        args[name] = torch.zeros_like(offsets)
+    args[name] = args[name].long()
+    with pytest.raises(ValueError, match=f"{name}.*int32"):
+        flashinfer.top_k_ragged_transform(x, k=3000, **args)
+
+
 def test_sampled_topk_sm90_argument_errors(set_topk_algo):
     _require_sampled_topk_sm90()
     x = torch.randn(32, 4096, device="cuda")
