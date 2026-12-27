@@ -11957,6 +11957,7 @@ def _get_dynamic_kernel(
     w4a8_compute_m128 = bool(
         quant_mode == "w4a8_mx"
         and w4a8_repacked
+        and int(trellis_bits) == 0
         and not w4a8_n64_repacked
         and not w4a8_csf_inline
         and materialize_intermediate

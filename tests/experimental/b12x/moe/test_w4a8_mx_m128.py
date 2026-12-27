@@ -1,9 +1,43 @@
-"""SM121 graph coverage for materialized W4A8 MX prefill with a 128-row tile."""
+"""SM121 dispatch and graph coverage for materialized W4A8 MX prefill."""
 
 import pytest
 import torch
 
 from benchmarks.experimental.b12x.benchmark_ds4_moe import make_synthetic_mxfp4_moe
+
+
+@pytest.mark.parametrize(
+    "trellis_bits,expected_m", [(0, 128), (2, 64), (3, 64), (4, 64)]
+)
+def test_sm121_w4a8_m128_dispatch(monkeypatch, trellis_bits, expected_m) -> None:
+    """Only standard packed MXFP4 can use M128 compute on a 128-row routing tile."""
+    from b12x.moe.fused_moe import _impl
+
+    # Inspect the actual phase kernels before compilation or any device access.
+    monkeypatch.setattr(_impl, "_current_compute_capability", lambda: (12, 1))
+    monkeypatch.setattr(_impl, "_DYNAMIC_KERNEL_CACHE", {})
+    monkeypatch.setattr(_impl, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(_impl, "b12x_compile", lambda launch, *a, **kw: launch._kernel)
+    kernel, _ = _impl._get_dynamic_kernel(
+        E=256,
+        m=4096,
+        k=2048,
+        n=512,
+        num_topk=8,
+        max_rows=4096,
+        topk_ids_dtype=torch.int32,
+        fast_math=True,
+        mac_override=1,
+        quant_mode="w4a8_mx",
+        w4a8_repacked=True,
+        share_input_across_experts=True,
+        trellis_bits=trellis_bits,
+        planned_tile_m=128,
+    )
+    for phase in (kernel.materialized_phase1_kernel, kernel.materialized_phase2_kernel):
+        assert phase.source_tile_m == 128
+        assert phase.trellis_bits == trellis_bits
+        assert phase.tile_m == expected_m
 
 
 def test_sm121_w4a8_m128_graph_changes_routes(monkeypatch) -> None:
