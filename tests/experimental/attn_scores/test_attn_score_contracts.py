@@ -1363,6 +1363,12 @@ def test_decode_route_check_validates_layer_graph():
 
 
 SAMPLER = "--kernel sample --config k1.implementation="
+MULTI_GROUP_STORE = (
+    "--preset decode --num-heads 4 --query-rows 5 --kv-len 262144 "
+    "--compression-ratio 4 --config k2.warp_local_store=true "
+    "--config k2.store_warps_q=2 --config k2.store_warps_kv=2 "
+    "--config k2.kv_per_work_item=256"
+)
 
 
 @gpu
@@ -1373,6 +1379,8 @@ SAMPLER = "--kernel sample --config k1.implementation="
         f"--preset decode --query-rows 1 {SAMPLER}pipeline,max_ctas",
         f"--preset decode --query-rows 5 {SAMPLER}max_ctas",
         "--preset decode --query-rows 1 --kv-len 2048 --config k2.tile_kv=128",
+        f"{MULTI_GROUP_STORE} --config k2.num_umma_stages=2 "
+        "--config k2.early_store_reservation=false",
         "--preset prefill --query-rows 255 --config k2.tile_kv=128",
         # The autotuned public plan needs an H8-aligned Q capacity.
         "--preset prefill --num-heads 8 --query-rows 16 --config k2.tile_kv=128",

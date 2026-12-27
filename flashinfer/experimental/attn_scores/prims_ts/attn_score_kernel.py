@@ -1551,6 +1551,20 @@ class _PrimsTSCandidateKernelBase:
             if warp_idx == self.task_warps.load.warp_idx:
                 gmem_meta.consume_first_item(Int32(wq.clc_ring[0]))
 
+        early_selector = cutlass.const_expr(
+            pdl_output
+            and cfg.inline_balanced
+            and cfg.warp_local_store
+            and cfg.math_mode == "native_fp16"
+            and not cfg.rescale_q
+        )
+        if cutlass.const_expr(early_selector):
+            # SASS: move PREEXIT off the final CTA barrier. The padding warp
+            # acquires K1 even on empty tiles; K3 still acquires K2 before reads.
+            if warp_idx == self.task_warps.padding.warp_idx:
+                wait_for_predecessor()
+                launch_dependents()
+
         task_manager.run()
         if cutlass.const_expr(clear_headers and pdl_output and not cfg.global_pooled):
             self._initialize_empty_headers(gmem_out, wq, num_tiles, warp_idx, True)
@@ -1575,7 +1589,7 @@ class _PrimsTSCandidateKernelBase:
 
         self.finalize_output(gmem_out, smem_allocator)
 
-        if cutlass.const_expr(cfg.global_pooled and cfg.pdl):
+        if cutlass.const_expr(cfg.global_pooled and cfg.pdl and not early_selector):
             cute.arch.barrier()
             launch_dependents()
 

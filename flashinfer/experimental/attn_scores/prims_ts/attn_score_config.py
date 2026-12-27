@@ -232,7 +232,7 @@ class AttnScoreConfig:
     cta_shards: Optional[int] = _tactic_field(None)
     # Minimum K2 residency for sharded decode or direct banked prefill.
     ctas_per_sm: Optional[int] = _tactic_field(None)
-    # Reserve the last buffered append before record stores; applies only to buffered publication.
+    # Reserve before the final buffered copies; warp-private stores batch query groups.
     early_store_reservation: bool = _tactic_field(True)
     # "32x32b": row-wise drain; "16x256b": whole-query interleaved drain.
     # None chooses from query_interleaved; an explicit layout must match it.
@@ -262,8 +262,7 @@ class AttnScoreConfig:
     num_scale_stages: Optional[int] = _tactic_field(None)
     # Store warps per CTA; query r belongs to warp r % num_store_warps. Fixed at 4.
     num_store_warps: int = 4
-    # TMEM accumulator stages per stream (1, 2 or 4); the ring must fit
-    # tmem_columns. Set by the request-tile selection.
+    # TMEM stages per stream. Single-chunk drains can overlap multiple store groups.
     num_umma_stages: int = _tactic_field()
     # Weight ring depth in query tiles; None follows num_q_stages, including overrides.
     num_w_stages: Optional[int] = _tactic_field(None)
@@ -450,9 +449,20 @@ class AttnScoreConfig:
 
     def fp16_twin(self, *, unit_scale: bool):
         """Keep one packed drain for each eligible FP32 geometry."""
+        inline_store = unit_scale and self.inline_balanced and self.buffered_store
+        kv_stages = self.num_kv_stages
+        if (
+            inline_store
+            and self.store_q_groups == 1
+            and self.kv_banks < self.stage_unroll
+        ):
+            # SASS: fitting the KV ring to the unroll removes rotating-bank
+            # USELs and reduces shared memory while the sampler is resident.
+            kv_stages = min(kv_stages, self.stage_unroll)
         return replace(
             self,
             math_mode="native_fp16",
+            num_kv_stages=kv_stages,
             rescale_q=not unit_scale,
             query_interleaved=False,
             tmem_ld_wait="stage",
@@ -465,6 +475,8 @@ class AttnScoreConfig:
             relu_alu_slot_period=0,
             split_qw_pipelines=self.split_qw_pipelines and unit_scale,
             num_w_stages=self.num_w_stages if unit_scale else None,
+            # SASS: private slices avoid the store-group BAR.SYNCs after K1.
+            warp_local_store=self.warp_local_store or inline_store,
         )
 
     @property
@@ -1120,14 +1132,13 @@ class AttnScoreConfig:
                 "sharded accumulator rings exceed the resident TMEM budget"
             )
         roles = (self.math_registers, self.specialized_registers, self.store_registers)
-        if (
-            not self.static_register_pool
-            or any(role is None for role in roles)
-            or max(roles) * 3 * WARPS_PER_WARPGROUP * WARP_SIZE * self.ctas_per_sm
+        if any(role is None for role in roles) or (
+            self.static_register_pool
+            and max(roles) * 3 * WARPS_PER_WARPGROUP * WARP_SIZE * self.ctas_per_sm
             > 65536
         ):
             raise TacticRejected(
-                "sharded scorer requires a static register pool fitting its residency"
+                "sharded register budgets must fit the requested residency"
             )
 
     def _validate_register_split(self):
@@ -1142,9 +1153,7 @@ class AttnScoreConfig:
         warps = _assign_task_warps(
             self.epi_wg_q, self.epi_wg_kv, self.has_store_wg, self.publish_pipeline
         )
-        registers_per_cta = (
-            65536 if self.cta_shards is not None else 65536 // (self.ctas_per_sm or 1)
-        )
+        registers_per_cta = 65536 // (self.ctas_per_sm or 1)
         allocation_granularity = 8
         cap = registers_per_cta // warps.threads // allocation_granularity
         cap *= allocation_granularity
@@ -2112,6 +2121,64 @@ class AttnScoreConfig:
         if stages < 1:
             raise TacticRejected("one accumulator stage per KV stream exceeds TMEM")
         return 1 << (stages.bit_length() - 1)
+
+    def fit_decode_drain(self):
+        """Budget the final drain after choosing the weight representation."""
+        if self.uniform_query_weight or self.smem_weights or not self.math_registers:
+            return self
+        weights = self.cols_per_epi_wg // (2 if self.rescale_q else 1)
+        if (
+            self.cta_shards is not None
+            and self.queries_per_epi_wg == 1
+            and self.static_register_pool
+            and weights + self.tmem_chunk_cols(0) + 8 == self.math_registers
+            and self.math_registers
+            == self.specialized_registers
+            == self.store_registers
+        ):
+            # SASS: four scaled weights spill across a TMEM load when sums and
+            # head terms exhaust the pool. Transfer one allocation quantum.
+            step = AttnScoreArchitectures.default.register_granularity
+            return replace(
+                self,
+                static_register_pool=False,
+                math_registers=self.math_registers + step,
+                specialized_registers=self.specialized_registers - step,
+            )
+        if (
+            self.sched == "balanced"
+            and self.buffered_store
+            and not self.warp_local_store
+            and self.num_epi_wg == 1
+        ):
+            # SASS: adjacent TMEM loads overlap cached weights and spill the
+            # balanced bounds and barrier phases. Reserve 16 for loop state.
+            available = self.math_registers - weights - 16
+            if 2 * 16 <= available < 2 * self.tmem_ld_width:
+                return replace(self, tmem_ld_width=16)
+        return self
+
+    def with_store_depth(self, tactic):
+        """Fit the accumulator ring after resolving the store-warp layout."""
+        if self.store_q_groups == 1 or (
+            tactic is not None and tactic.num_umma_stages is not None
+        ):
+            return self
+        # SASS: when a drain needs multiple loads, extra slots add bank
+        # selects and barrier setup without reducing the phase checks.
+        if self.cols_per_epi_wg > self.tmem_ld_width:
+            return self
+        # NCU: the final barrier stalls K2 while store warps drain successive
+        # query groups. Let MMA run ahead without shrinking the KV ring.
+        depth = self.budgeted_umma_stages()
+        if depth <= self.num_umma_stages:
+            return self
+        try:
+            deeper = replace(self, num_umma_stages=depth)
+        except TacticRejected:
+            # The score planes and scale stages must also fit at CTA residency.
+            return self
+        return deeper if deeper.num_kv_stages == self.num_kv_stages else self
 
     @property
     def kv_producer_warps(self) -> int:

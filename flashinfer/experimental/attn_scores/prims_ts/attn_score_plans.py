@@ -344,8 +344,10 @@ def resolve_decode_offer(
         metadata = decode_metadata_plan(
             plan, cfg, sampler, next_n=shape.next_n, max_keys=shape.keys
         )
+    # Size the ring after planning: extra slots should not enlarge the
+    # scheduler's KV work item or change the sampler paired with this drain.
     return DecodePlanOffer(
-        k2=cfg,
+        k2=cfg.with_store_depth(tactic),
         capacity=plan.capacity,
         metadata=metadata.mode,
         l2_raster=plan.dispatch.l2_raster,
@@ -549,33 +551,45 @@ def table_decode_offers(
     spec=None,
     unit_scale=False,
 ):
-    if shape.math_mode == "native_fp16":
-        source = replace(shape, math_mode="relu_fast")
-        found = set()
-        for index, offer, _ in table_decode_offers(
-            source,
-            num_pages=num_pages,
-            limits=limits,
-            compression_ratio=compression_ratio,
-            alternates=True,
-            spec=spec,
-        ):
-            try:
-                cfg = offer.k2.fp16_twin(unit_scale=unit_scale)
-                twin = replace(offer, k2=cfg)
-                if twin in found:
-                    continue
-                plan = bind_decode_offer(source, twin, num_pages=num_pages)
-                resolve_shape_decode(source, plan, num_pages=num_pages, spec=spec)
-            except TacticRejected:
+    native = shape.math_mode == "native_fp16"
+    source = replace(shape, math_mode="relu_fast") if native else shape
+    found = set()
+    for index, offer, plan in _fp32_decode_offers(
+        source,
+        num_pages=num_pages,
+        limits=limits,
+        compression_ratio=compression_ratio,
+        spec=spec,
+    ):
+        try:
+            cfg = offer.k2
+            if native:
+                cfg = cfg.fp16_twin(unit_scale=unit_scale)
+            offer, plan = _fit_decode_offer(source, offer, plan, cfg, num_pages)
+            if offer in found:
                 continue
-            found.add(twin)
-            yield index, twin, plan
-            if not alternates:
-                return
-        if not found:
-            raise TacticRejected("no FP16 twin binds this paged shortlist")
-        return
+            if native or plan.kernel.cfg is not cfg:
+                resolve_shape_decode(source, plan, num_pages=num_pages, spec=spec)
+        except TacticRejected:
+            continue
+        found.add(offer)
+        yield index, offer, plan
+        if not alternates:
+            return
+    if native and not found:
+        raise TacticRejected("no FP16 twin binds this paged shortlist")
+
+
+def _fit_decode_offer(shape, offer, plan, cfg, num_pages):
+    # FP16 inherits FP32 geometry, not the FP32 weight register footprint.
+    cfg = cfg.fit_decode_drain()
+    if cfg is offer.k2:
+        return offer, plan
+    offer = replace(offer, k2=cfg)
+    return offer, bind_decode_offer(shape, offer, num_pages=num_pages)
+
+
+def _fp32_decode_offers(shape, *, num_pages, limits, compression_ratio, spec):
     base = _decode_base_shortlist(shape)
     if not base:
         return
@@ -602,8 +616,6 @@ def table_decode_offers(
         if offer in found:
             continue
         yield index, offer, plan
-        if not alternates:
-            return
         found.add(offer)
     if not found:
         if spec is not None and spec.max_num_banks is not None:
@@ -759,7 +771,8 @@ def resolve_shape_decode(shape, plan, *, num_pages, spec=None):
 
 def resolve_decode_plan(shape, record, incumbent, *, num_pages):
     """Bind a shortlist record through K2, METADATA and K1 on the CPU."""
-    _, plan = bind_decode_cell_tactic(shape, record, incumbent, num_pages=num_pages)
+    offer, plan = bind_decode_cell_tactic(shape, record, incumbent, num_pages=num_pages)
+    _, plan = _fit_decode_offer(shape, offer, plan, offer.k2, num_pages)
     return resolve_shape_decode(shape, plan, num_pages=num_pages)
 
 
@@ -1348,7 +1361,7 @@ def prefill_candidate_kernel(
         tactic=tactic,
     )
     _validate_prefill_stage_pair(kernel.cfg.selector_kv_parts)
-    cfg = kernel.cfg
+    cfg = kernel.cfg.with_store_depth(tactic)
     drain = prefill_binding.eager_drain(
         cfg,
         arch=arch,
@@ -1360,7 +1373,6 @@ def prefill_candidate_kernel(
     )
     if drain is not None:
         cfg = replace(cfg, **drain)
-        kernel = type(kernel).from_config(cfg, sms)
     if prefill_binding.paired_append(
         cfg,
         arch=arch,
@@ -1370,12 +1382,10 @@ def prefill_candidate_kernel(
         tactic=tactic,
         capacity=capacity,
     ):
-        kernel = type(kernel).from_config(replace(cfg, skip_popc=True), sms)
+        cfg = replace(cfg, skip_popc=True)
     if packed_kv_origin:
-        kernel = type(kernel).from_config(
-            replace(kernel.cfg, packed_kv_origin=True), sms
-        )
-    return kernel
+        cfg = replace(cfg, packed_kv_origin=True)
+    return kernel if cfg is kernel.cfg else type(kernel).from_config(cfg, sms)
 
 
 def pooled_prefill_config(
@@ -1399,7 +1409,7 @@ def pooled_prefill_config(
         pdl=pdl,
         **prefill_binding.pooled_options(plan, heads),
     )
-    cfg = plan.tactic.apply_to_config(cfg)
+    cfg = plan.tactic.apply_to_config(cfg).with_store_depth(plan.tactic)
     if cfg.num_count_segments != plan.raw_segments:
         raise TacticRejected(
             f"pooled layout derives {cfg.num_count_segments} count segments; "

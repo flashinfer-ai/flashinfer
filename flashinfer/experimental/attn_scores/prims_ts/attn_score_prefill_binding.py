@@ -429,8 +429,8 @@ def resident_window(top_k, qtile, keys):
 def fp16_prefill_offer(cfg, *, unit_scale, resident):
     """Bind the packed drain before a tactic is offered or compiled."""
     cfg = cfg.fp16_twin(unit_scale=unit_scale)
-    if cfg.rescale_q and cfg.banked_raster and cfg.raster_words < WARP_SIZE:
-        # SASS: the half-warp transpose spills the schedule pointer at 32
+    if cfg.rescale_q and cfg.banked_raster:
+        # SASS: both raster widths spill the second schedule address at 32
         # registers. Give the specialized group the spare math registers.
         cfg = replace(cfg, math_registers=104, specialized_registers=64)
     if (

@@ -1397,7 +1397,7 @@ class SmemBufferedThrowawayOutResource(MemoryResource):
                 (destination + offset + record).store((source + record).load())
 
     @cute.jit
-    def _flush_warp(self, stage_info, group: Constexpr[int], count):
+    def _flush_warp(self, stage_info, group: Constexpr[int], count, reservations=None):
         warp = cute.arch.make_warp_uniform(
             cute.arch.warp_idx() % self.cfg.num_store_warps
         )
@@ -1406,15 +1406,18 @@ class SmemBufferedThrowawayOutResource(MemoryResource):
         half = self.state[2 * group + 1]
         count = cute.arch.make_warp_uniform(count)
         if count > 0:
-            offset = Int32(0)
-            if lane == 0:
-                offset = cute.arch.atomic_add(
-                    (self.index_counts.iterator + row * 2 + 1).llvm_ptr,
-                    count,
-                    sem="relaxed",
-                    scope="gpu",
-                )
-            offset = cute.arch.shuffle_sync(offset, 0)
+            if cutlass.const_expr(reservations is not None):
+                offset = cute.arch.shuffle_sync(reservations, group)
+            else:
+                offset = Int32(0)
+                if lane == 0:
+                    offset = cute.arch.atomic_add(
+                        (self.index_counts.iterator + row * 2 + 1).llvm_ptr,
+                        count,
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                offset = cute.arch.shuffle_sync(offset, 0)
             valid = min(count, max(Int32(0), self.capacity - offset))
             kv_warps = self.cfg.resolved_store_warps_kv
             local_row = warp // kv_warps + group * self.cfg.resolved_store_warps_q
@@ -1793,10 +1796,37 @@ class SmemBufferedThrowawayOutResource(MemoryResource):
     @producer_work
     @cute.jit
     def publish_counts(self, stage_info: StageInfo) -> None:
+        cfg = self.cfg
+        reservations = None
+        if cutlass.const_expr(
+            self.warp_local
+            and cfg.early_store_reservation
+            and cfg.store_q_groups <= WARP_SIZE
+            # SASS: lane selection adds SEL and IMAD.WIDE even for warps
+            # with just one row. Batch only with two full groups to drain.
+            and not cfg.store_query_group_has_padding(1)
+        ):
+            # SASS: serial ATOMG/SHFL pairs delay the final CTA barrier.
+            # Reserve all nonempty rows together, one per lane. Overflow
+            # flushes still reserve independently as each slice fills.
+            lane = cute.arch.lane_idx()
+            row, count = Int32(0), Int32(0)
+            for group in cutlass.range_constexpr(cfg.store_q_groups):
+                if lane == group:
+                    row = self.row_info[4 * group]
+                    count = self.state[2 * group]
+            reservations = Int32(0)
+            if count > 0:
+                reservations = cute.arch.atomic_add(
+                    (self.index_counts.iterator + row * 2 + 1).llvm_ptr,
+                    count,
+                    sem="relaxed",
+                    scope="gpu",
+                )
         for group in cutlass.range_constexpr(self.cfg.store_q_groups):
             if cutlass.const_expr(self.warp_local):
                 cursor, half = self._flush_warp(
-                    stage_info, group, self.state[2 * group]
+                    stage_info, group, self.state[2 * group], reservations
                 )
             else:
                 cursor, half = self._flush(stage_info, group, self.state[2 * group])
