@@ -39,7 +39,7 @@ def _bind_trace_reference_dependencies(wrapper: Any, *dependencies: Any) -> Any:
 
 @torch.no_grad()
 def _fp4_e2m1_quantize_block(
-    block: torch.Tensor, amax_per_block: torch.Tensor
+    block: torch.Tensor, amax_per_block: torch.Tensor, *, ties_to_even: bool = False
 ) -> torch.Tensor:
     """Round a float block to the nearest FP4 e2m1fn value and pack sign/magnitude.
 
@@ -59,16 +59,14 @@ def _fp4_e2m1_quantize_block(
     )
     sign_bit = (block < 0).to(torch.int64) << 3
     mag = block.abs()
-    # Nearest-magnitude index among the 8 e2m1 values. CUDA rounds exact
-    # midpoints to the even index, so do not let argmin choose the lower one.
     diffs = (mag.unsqueeze(-1) - values).abs()
-    idx = diffs.argmin(dim=-1)
-    min_diff = diffs.amin(dim=-1, keepdim=True)
-    even = torch.arange(8, device=block.device) % 2 == 0
-    even_ties = (diffs == min_diff) & even
-    has_even_min = even_ties.any(dim=-1)
-    even_idx = even_ties.to(torch.int64).argmax(dim=-1)
-    idx = torch.where(has_even_min, even_idx, idx)
+    if ties_to_even:
+        # Prefer the even E2M1 code at exact midpoints in the KV kernel.
+        nearest = diffs == diffs.amin(dim=-1, keepdim=True)
+        parity = torch.arange(8, device=block.device) % 2
+        idx = torch.where(nearest, parity, 2).argmin(dim=-1)
+    else:
+        idx = diffs.argmin(dim=-1)
     return (idx | sign_bit) & 0x0F
 
 
@@ -91,6 +89,8 @@ def _quantize_fp4_block_scale(
     block_size: int,
     use_ue8m0: bool,
     global_scale: Optional[torch.Tensor] = None,
+    *,
+    ties_to_even: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Reference FP4 block-scale quantization.
 
@@ -138,7 +138,7 @@ def _quantize_fp4_block_scale(
         )
     else:
         scaled = blocks / actual_scale.unsqueeze(-1)
-    nibbles = _fp4_e2m1_quantize_block(scaled, amax)
+    nibbles = _fp4_e2m1_quantize_block(scaled, amax, ties_to_even=ties_to_even)
     nibbles = nibbles.reshape(M, K)
     packed = _pack_fp4_pairs(nibbles)
     return packed, scales_raw
@@ -181,6 +181,8 @@ def _fp4_quantize_reference(
     is_sf_8x4_layout: bool = False,
     enable_pdl: Optional[bool] = None,
     backend: str = "cuda",
+    *,
+    ties_to_even: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Reference FP4 quantize. Produces packed uint8 + scales in LINEAR layout.
 
@@ -192,6 +194,7 @@ def _fp4_quantize_reference(
         block_size=int(sf_vec_size),
         use_ue8m0=bool(sf_use_ue8m0),
         global_scale=global_scale,
+        ties_to_even=ties_to_even,
     )
     packed = packed.reshape(*input.shape[:-1], input.shape[-1] // 2)
     scales = scales.reshape(*input.shape[:-1], input.shape[-1] // int(sf_vec_size))
@@ -639,6 +642,7 @@ def _nvfp4_kv_quantize_reference(
         global_scale=global_scale.float().reciprocal(),
         sf_vec_size=16,
         sf_use_ue8m0=False,
+        ties_to_even=True,
     )
     # Preserve -0.0 sign bits dropped by _fp4_quantize_reference.
     negative_zero = (input == 0) & torch.signbit(input)

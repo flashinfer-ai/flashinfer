@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from flashinfer import nvfp4_kv_quantize
-from flashinfer.trace.templates.quantize import nvfp4_kv_quantize_trace
+from flashinfer.trace.templates.quantize import (
+    fp4_quantize_trace,
+    nvfp4_kv_quantize_trace,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -39,21 +42,24 @@ def test_nvfp4_kv_quantize_reference_exact_bytes(
     assert scales.dtype == torch.uint8
 
 
-def test_nvfp4_kv_quantize_reference_rounds_midpoints_to_even():
-    inputs = torch.tensor(
-        [[6.0, 0.75, 2.5, 3.5, 5.0, 0.0, 0.0, 0.0] * 2],
-        dtype=torch.float32,
-    )
-    packed, _ = nvfp4_kv_quantize_trace.reference(
-        inputs, torch.tensor([1.0], dtype=torch.float32)
-    )
-
-    # 0.75, 2.5, 3.5, and 5.0 are exact E2M1 midpoints. CUDA chooses the
-    # even index for each tie, producing 0x27, 0x64, and 0x00 pairs.
+@pytest.mark.parametrize("global_scale", [0.5, 1.0])
+def test_nvfp4_kv_quantize_reference_rounds_midpoints_to_even(global_scale):
+    # Amax 6 keeps all seven E2M1 midpoints exact after scaling.
+    row = torch.tensor([6.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+    inputs = torch.cat((row, -row)).unsqueeze(0)
+    packed, _ = nvfp4_kv_quantize_trace.reference(inputs, torch.tensor([global_scale]))
     torch.testing.assert_close(
         packed,
-        torch.tensor([[0x27, 0x64, 0x06, 0x00] * 2], dtype=torch.uint8),
+        torch.tensor(
+            [[0x07, 0x22, 0x44, 0x66, 0x8F, 0xAA, 0xCC, 0xEE]], dtype=torch.uint8
+        ),
     )
+
+
+def test_fp4_quantize_reference_keeps_default_midpoint_rounding():
+    inputs = torch.tensor([[6.0, 0.75] * 8])
+    packed, _ = fp4_quantize_trace.reference(inputs)
+    torch.testing.assert_close(packed, torch.full_like(packed, 0x17))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
