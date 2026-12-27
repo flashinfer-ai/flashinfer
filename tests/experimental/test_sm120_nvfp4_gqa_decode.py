@@ -258,6 +258,31 @@ def test_one_long_request(t):
 
 
 @sm120_only
+@pytest.mark.parametrize("t", [1, 6])
+def test_longest_request(t):
+    """The widest table the backend takes: one request of 2**31 - 64 tokens over two pages."""
+    pages = 2**25 - 1
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 2**30:
+        pytest.skip("needs 1 GB of free GPU memory")
+    pool = torch.zeros(2, PAGE_BYTES, dtype=torch.uint8, device="cuda")
+    (_, v), scales = page_pool_views(pool)
+    for scale in scales:
+        scale.fill_(1.0)
+    v[0] = 0x22  # 1.0 in both nibbles; the values of page 1 stay 0
+    tables = torch.ones(1, pages, dtype=torch.int32, device="cuda")
+    tables[:, : pages // 4] = 0
+    case = dict(
+        query=torch.zeros(t, HEADS, DIM, dtype=torch.bfloat16, device="cuda"),
+        pool=pool,
+        block_tables=tables,
+        seq_lens=torch.tensor([pages * PAGE], dtype=torch.uint32, device="cuda"),
+    )
+    # All scores are equal, so the output is the share of tokens in page 0.
+    assert (call(case, t) == 0.25).all()
+
+
+@sm120_only
 @pytest.mark.parametrize("t", [1, 6, 16])
 def test_merge_waits_for_the_split_kernel(t):
     """The merge kernel launches early. It must not read partial states before they are written."""
@@ -492,6 +517,14 @@ def test_calls_outside_the_contract_raise():
         block_tables=case["block_tables"][:1].repeat(257, 1),
         seq_lens=case["seq_lens"][:1].repeat(257),
     )
+    # Tables of one repeated entry, too wide for one request and too large in total.
+    entry = case["block_tables"][:1, :1]
+    large = dict(
+        query=query[:1].repeat(64, 1, 1),
+        q_len_per_req=1,
+        block_tables=entry.expand(64, 2**23),
+        seq_lens=case["seq_lens"][:1].repeat(64),
+    )
     small = torch.empty(64, dtype=torch.uint8, device="cuda")
     size = workspace_size(t, "cuda")
     gaps = torch.empty(size, 2, dtype=torch.uint8, device="cuda")[:, 0]
@@ -527,6 +560,8 @@ def test_calls_outside_the_contract_raise():
         ("out_dtype", dict(out_dtype=torch.float16)),
         ("aligned page pool", dict(kv_cache=odd_kv, kv_cache_sf=odd_sf)),
         ("requests", many),
+        ("pages per request", dict(block_tables=entry.expand(2, 2**25))),
+        ("entries in total", large),
         ("32-bit integer", dict(seq_lens=case["seq_lens"].long())),
     ):
         with pytest.raises(ValueError, match="sm120_cute.*" + match):

@@ -17,6 +17,9 @@ from flashinfer.utils import get_compute_capability
 _BACKEND = "backend='sm120_cute'"
 _NUM_HEADS, _NUM_KV_HEADS, _HEAD_DIM, _PAGE_SIZE = 32, 2, 128, 64
 _MAX_Q_LEN, _MAX_BATCH = 16, 256
+# The kernels use signed 32-bit integers for the tokens of a request and for the shares of a call, which
+# reach at most four times its pages.
+_MAX_PAGES, _MAX_ENTRIES = 2**25 - 1, 2**29 - 1
 _GROUP = _NUM_HEADS // _NUM_KV_HEADS
 
 PAGE_BYTES = 18432
@@ -206,6 +209,11 @@ def run(
     )
     batch, max_pages = block_tables.shape
     _require(max_pages >= 1, "needs block_tables with at least one page per request")
+    _require(
+        max_pages <= _MAX_PAGES and batch * max_pages <= _MAX_ENTRIES,
+        f"supports block_tables of up to {_MAX_PAGES} pages per request and {_MAX_ENTRIES} "
+        f"entries in total, got {tuple(block_tables.shape)}",
+    )
     t = _query_length(1 if q_len_per_req is None else q_len_per_req)
     _require(
         1 <= batch <= _MAX_BATCH, f"supports 1 to {_MAX_BATCH} requests, got {batch}"

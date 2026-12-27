@@ -36,7 +36,7 @@ A runnable version is `examples/experimental/sm120_nvfp4_gqa_decode.py`. The bac
 | Heads | 32 query heads, 2 KV heads, head size 128 |
 | Query | BF16 `[batch * q_len, 32, 128]`, `q_len` 1 to 16 (the same for every request), batch 1 to 256 |
 | KV cache | NHD NVFP4 with E4M3 scales, pages of 64 tokens, in the layout below, 16-byte aligned |
-| `block_tables` | 32-bit integers `[batch, max_pages]`; entries past a request's last page are not used |
+| `block_tables` | 32-bit integers `[batch, max_pages]`, `max_pages` below 2^25 and fewer than 2^29 entries in total; entries past a request's last page are not used |
 | `seq_lens` | 32-bit integers `[batch]`, counting the block's own `q_len` tokens; 0 skips the request |
 | `max_seq_len`, `enable_pdl`, `length_aware_schedule`, `multi_ctas_kv_counter_buffer` | accepted and not used |
 | Mask | causal inside the block, built in: query token `j` sees keys `0 .. seq_len - q_len + j`. Pass `mask=None` |
@@ -122,9 +122,9 @@ RTX PRO 6000 Blackwell Server Edition (driver 620.85.02, CUDA 13.2, `nvidia-cutl
 clock locked at 2,250 MHz (it read 2,212 to 2,242 MHz during the runs), 100 calls timed with CUPTI
 (`cupti-python` 13.2.0). Each number is the mean of the medians of two runs, except for one request of
 8,192 tokens, where it is the median of ten. "NHD" and "HND" are the cache layouts given to XQA; FA2
-and `sm120_cute` read the NHD pages. The L2 cache is flushed before each call. FA2 has two advantages: it applies no mask inside the block of query tokens,
-and its planning on the host is not timed. "Best existing / this" above 1 means this backend is faster
-than the fastest of the other three.
+and `sm120_cute` read the NHD pages. The L2 cache is flushed before each call. All four apply the causal
+mask inside the block of query tokens. FA2's planning on the host is not timed, which favors it. "Best
+existing / this" above 1 means this backend is faster than the fastest of the other three.
 
 51 requests of 190,000 tokens:
 

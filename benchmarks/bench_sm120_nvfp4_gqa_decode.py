@@ -4,8 +4,8 @@
 # Time the experimental SM120 NVFP4 decode backend against the XQA backend, which
 # backend="auto" selects on SM120, and against the paged FA2 wrapper. All read one shared page
 # pool in the NHD layout; "xqa_hnd" gives XQA its own copy of the cache in the HND layout.
-# FA2 differs in two ways, both in its favor: its wrapper has no mask for the draft block, so every
-# query token sees the whole block, and its plan() on the host is not timed.
+# All of them apply the causal mask inside the draft block. FA2's plan() on the host is not timed,
+# which favors it.
 # To lock the SM clock: sudo nvidia-smi -i <gpu> -lgc 2250,2250
 #   python benchmarks/bench_sm120_nvfp4_gqa_decode.py --tokens 4 6 8
 
