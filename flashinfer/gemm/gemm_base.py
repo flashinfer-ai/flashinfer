@@ -3212,19 +3212,25 @@ def get_gemm_sm120_module_cutlass_fp8():
     """Get CUTLASS FP8 runner for SM120/SM121 using the groupwise scaling kernel."""
     module = get_gemm_sm120_module()
 
+    @functools.cache
+    def _decode_for_device(device: torch.device):
+        # Older AOT providers may lack fp8_decode. A mixed-GPU wrapper can
+        # expose it for a different GPU, so resolve the input's provider first.
+        resolve = getattr(module, "_resolve_for_current_device", None)
+        if resolve is None:
+            return getattr(module, "fp8_decode", None)
+        with torch.cuda.device(device):
+            return getattr(resolve(), "fp8_decode", None)
+
     def cutlass_fp8_gemm_runner():
         class CutlassFp8GemmRunner(TunableRunner):
-            def validate_tactic(self, inputs: List[torch.Tensor], tactic: int) -> bool:
-                if tactic == -1:
-                    return True
-                if tactic != 0:
-                    return False
+            def _decode_kernel(self, inputs: List[torch.Tensor]):
                 a, b, _, _, out, _ = inputs
                 if a.ndim != 3 or b.ndim != 3:
-                    return False
+                    return None
                 batch, m, k = a.shape
                 n = b.shape[-1]
-                return (
+                if not (
                     batch == 1
                     and 0 < m <= 8
                     and 0 < n < 2**31
@@ -3240,6 +3246,13 @@ def get_gemm_sm120_module_cutlass_fp8():
                     and out.is_contiguous()
                     and a.data_ptr() % 4 == 0
                     and b.data_ptr() % 16 == 0
+                ):
+                    return None
+                return _decode_for_device(a.device)
+
+            def validate_tactic(self, inputs: List[torch.Tensor], tactic: int) -> bool:
+                return tactic == -1 or (
+                    tactic == 0 and self._decode_kernel(inputs) is not None
                 )
 
             def get_valid_tactics(
@@ -3261,8 +3274,9 @@ def get_gemm_sm120_module_cutlass_fp8():
 
                 # A profile can cover other row counts or storage offsets. The
                 # default groupwise path remains valid for the whole bucket.
-                if tactic == 0 and self.validate_tactic(inputs, tactic):
-                    module.fp8_decode(a, b.mT, scale_a, scale_b, out)
+                decode = self._decode_kernel(inputs) if tactic == 0 else None
+                if decode is not None:
+                    decode(a, b.mT, scale_a, scale_b, out)
                     return out
 
                 # Handle both 2D (MM) and 3D (BMM) cases

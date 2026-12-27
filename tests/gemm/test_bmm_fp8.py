@@ -339,6 +339,7 @@ def test_bmm_fp8_sm12x_decode_replay(m, n, k, dtype):
         torch.testing.assert_close(out, ref.to(dtype), rtol=0, atol=0)
 
     runner.forward(inputs, tactic=0)
+    # Check scale visibility in stream order. The decode launch does not enable PDL.
     late_store(sa, 0.25)
     runner.forward(inputs, tactic=0)
     check()
