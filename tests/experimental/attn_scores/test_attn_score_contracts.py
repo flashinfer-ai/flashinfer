@@ -430,7 +430,7 @@ def envelope_cells():
         for top_k in (512, 1024, 2048):
             for next_n in (1, 5, 8):
                 cell = (batches[i % 4], keys[i % 4], pages[i % 3])
-                cells.append(("decode", heads, top_k, next_n, *cell))
+                cells.append(("decode", heads, top_k, next_n, *cell, "relu_fast"))
                 i += 1
             # Causal prefill rows never exceed the keys they attend to.
             for rows, k in (
@@ -438,8 +438,17 @@ def envelope_cells():
                 (256, 8192),
                 (8192, max(8192, keys[(i + 1) % 4])),
             ):
-                cells.append(("prefill", heads, top_k, None, rows, k, None))
+                cells.append(
+                    ("prefill", heads, top_k, None, rows, k, None, "relu_fast")
+                )
                 i += 1
+    cells.extend(
+        [
+            ("decode", 4, 512, 5, 1, 131072, 64, "native_fp16"),
+            ("decode", 32, 512, 5, 1, 131072, 64, "native_fp16"),
+            ("prefill", 4, 512, None, 8192, 32768, None, "native_fp16"),
+        ]
+    )
     return cells
 
 
@@ -448,29 +457,32 @@ def preview(path, *, page_size=64, top_k=512, compression_ratio=1, **cell):
         preview_cell,
     )
 
-    cell = dict(next_n=None, autotune=False) | cell
+    cell = (
+        dict(next_n=None, autotune=False, math_mode="relu_fast", out_dtype="fp32")
+        | cell
+    )
     return preview_cell(
         path,
         arch_name=ARCH,
         dim=128,
         page_size=page_size,
         top_k=top_k,
-        math_mode="relu_fast",
         compression_ratio=compression_ratio,
         in_dtype="fp8",
-        out_dtype="fp32",
         **cell,
     )
 
 
 @pytest.mark.parametrize(
-    ("phase", "heads", "top_k", "next_n", "size", "keys", "page"), envelope_cells()
+    ("phase", "heads", "top_k", "next_n", "size", "keys", "page", "math_mode"),
+    envelope_cells(),
 )
 def test_every_envelope_shape_binds_every_offer(
-    phase, heads, top_k, next_n, size, keys, page
+    phase, heads, top_k, next_n, size, keys, page, math_mode
 ):
     """No miss path: every envelope shape has a legal plan, and a binder bug in
     any offer fails instead of hiding as an ineligible offer."""
+    fp16 = math_mode == "native_fp16"
     result = preview(
         PACKAGED,
         rows=size * next_n if phase == "decode" else size,
@@ -479,6 +491,10 @@ def test_every_envelope_shape_binds_every_offer(
         next_n=next_n,
         page_size=page or 64,
         top_k=top_k,
+        math_mode=math_mode,
+        out_dtype="fp16" if fp16 else "fp32",
+        compression_ratio=4 if fp16 and heads == 4 else 1,
+        uniform_query_weight=fp16 and heads == 4,
         autotune=True,
     )
     assert result["cpu_preview"] and result["candidates"], result["rejected"]

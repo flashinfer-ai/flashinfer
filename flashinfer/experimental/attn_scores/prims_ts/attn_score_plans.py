@@ -511,7 +511,18 @@ def _decode_base_shortlist(shape):
     return shortlist(shape.band(next_n=shape.next_n, allow_outside=True))
 
 
-def decode_shortlist(shape, *, max_tile_q=None, base=None):
+def _score_complete_pdl_tactic(tactic):
+    k1 = dict(tactic.get("k1_sample", {}))
+    if (
+        k1.get("pdl_trigger") is not None
+        or k1.get("implementation") == "pipeline"
+        or k1.get("proposal") == "parallel_histogram"
+    ):
+        return None
+    return {**tactic, "k1_sample": {**k1, "pdl_trigger": "score_complete"}}
+
+
+def _decode_fp32_shortlist(shape, *, max_tile_q=None, base=None):
     """Shortlist tactics, then a one-wave variant of each distinct stored offer."""
     from .attn_score_shortlists import append_variants
 
@@ -535,6 +546,35 @@ def decode_shortlist(shape, *, max_tile_q=None, base=None):
     return append_variants(base, base, one_wave)
 
 
+def decode_shortlist_with_one_wave(shape, *, max_tile_q=None, base=None):
+    """Shortlist tactics plus generated offers and the indices of one-wave offers."""
+    native = shape.math_mode == "native_fp16"
+    source = replace(shape, math_mode="relu_fast") if native else shape
+    base_choices = _decode_base_shortlist(source) if base is None else tuple(base)
+    choices = _decode_fp32_shortlist(source, max_tile_q=max_tile_q, base=base_choices)
+    one_wave = set(range(len(base_choices), len(choices)))
+    # SASS/NCU: in native_fp16 decode, K1 and K2 both saturate the FP16 tcgen05
+    # MMA, packed TMEM load, and HFMA2/HADD2 pipes, so overlapping K1 under early
+    # PDL dilates both stages; score_complete drains K1's FP16 pipes before K2
+    # starts. FP32 K1 uses FP32 MMA, unpacked TMEM loads, and FADD2 and overlaps
+    # cleanly without it.
+    if not native or not choices:
+        return choices, frozenset(one_wave)
+    combined = list(choices)
+    for idx, tactic in enumerate(choices):
+        late = _score_complete_pdl_tactic(tactic)
+        if late is not None:
+            if idx in one_wave:
+                one_wave.add(len(combined))
+            combined.append(late)
+    return tuple(combined), frozenset(one_wave)
+
+
+def decode_shortlist(shape, *, max_tile_q=None, base=None):
+    """Shortlist tactics plus the generated offers that decode autotuning appends."""
+    return decode_shortlist_with_one_wave(shape, max_tile_q=max_tile_q, base=base)[0]
+
+
 def one_wave_fits(shape, plan):
     """An appended one-wave offer is served only if it fills at most one wave."""
     kv_items = (shape.keys + plan.kv_per_work_item - 1) // plan.kv_per_work_item
@@ -554,6 +594,7 @@ def table_decode_offers(
     native = shape.math_mode == "native_fp16"
     source = replace(shape, math_mode="relu_fast") if native else shape
     found = set()
+    early_offers = []
     for index, offer, plan in _fp32_decode_offers(
         source,
         num_pages=num_pages,
@@ -568,14 +609,57 @@ def table_decode_offers(
             offer, plan = _fit_decode_offer(source, offer, plan, cfg, num_pages)
             if offer in found:
                 continue
+            resolved = None
             if native or plan.kernel.cfg is not cfg:
-                resolve_shape_decode(source, plan, num_pages=num_pages, spec=spec)
+                resolved = resolve_shape_decode(
+                    source, plan, num_pages=num_pages, spec=spec
+                )
         except TacticRejected:
             continue
         found.add(offer)
         yield index, offer, plan
         if not alternates:
             return
+        if native:
+            early_offers.append((index, offer, resolved))
+    # Native FP16 only (see decode_shortlist_with_one_wave): K1 and K2 share the
+    # FP16 tcgen05 MMA, packed TMEM, and HFMA2 pipes, whereas FP32 K1 overlaps cleanly.
+    if native and early_offers:
+        fp32_choices = _decode_fp32_shortlist(
+            source, max_tile_q=early_offers[0][1].k2.tile_q
+        )
+        late_indices = {}
+        next_index = len(fp32_choices)
+        for base_index, tactic in enumerate(fp32_choices):
+            if _score_complete_pdl_tactic(tactic) is not None:
+                late_indices[base_index] = next_index
+                next_index += 1
+        for base_index, offer, resolved in early_offers:
+            late_index = late_indices.get(base_index)
+            sampler = offer.sampler
+            if (
+                late_index is None
+                or resolved is None
+                or resolved.sampler is None
+                or sampler.implementation != "max_ctas"
+                or sampler.proposal != "reference"
+                or sampler.pdl_trigger not in (None, "early")
+                or resolved.sampler[0].cfg.pdl_trigger != "early"
+            ):
+                continue
+            try:
+                late_offer = replace(
+                    offer,
+                    sampler=replace(sampler, pdl_trigger="score_complete"),
+                )
+                if late_offer in found:
+                    continue
+                late_plan = bind_decode_offer(source, late_offer, num_pages=num_pages)
+                resolve_shape_decode(source, late_plan, num_pages=num_pages, spec=spec)
+            except TacticRejected:
+                continue
+            found.add(late_offer)
+            yield late_index, late_offer, late_plan
     if native and not found:
         raise TacticRejected("no FP16 twin binds this paged shortlist")
 
@@ -776,11 +860,16 @@ def resolve_shape_decode(shape, plan, *, num_pages, spec=None):
     )
 
 
-def resolve_decode_plan(shape, record, incumbent, *, num_pages):
+def resolve_decode_plan(shape, record, incumbent, *, num_pages, unit_scale=False):
     """Bind a shortlist record through K2, METADATA and K1 on the CPU."""
-    offer, plan = bind_decode_cell_tactic(shape, record, incumbent, num_pages=num_pages)
-    _, plan = _fit_decode_offer(shape, offer, plan, offer.k2, num_pages)
-    return resolve_shape_decode(shape, plan, num_pages=num_pages)
+    native = shape.math_mode == "native_fp16"
+    source = replace(shape, math_mode="relu_fast") if native else shape
+    offer, plan = bind_decode_cell_tactic(
+        source, record, incumbent, num_pages=num_pages
+    )
+    cfg = offer.k2.fp16_twin(unit_scale=unit_scale) if native else offer.k2
+    _, plan = _fit_decode_offer(source, offer, plan, cfg, num_pages)
+    return resolve_shape_decode(source, plan, num_pages=num_pages)
 
 
 @dataclass(frozen=True)

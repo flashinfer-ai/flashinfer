@@ -746,12 +746,7 @@ class PagedSelectiveTopK:
         indices, offers, plans = zip(*entries, strict=True)
         context, tactic_keys = (), ()
         if len(offers) > 1:
-            lookup = (
-                replace(shape, math_mode="relu_fast")
-                if self.acc_dtype == torch.float16
-                else shape
-            )
-            choices = decode_shortlist(lookup, max_tile_q=offers[0].k2.tile_q)
+            choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
             context = (shape.tuning_key(), decode_winner_source_digest(), "layer_cupti")
             if self.acc_dtype == torch.float16:

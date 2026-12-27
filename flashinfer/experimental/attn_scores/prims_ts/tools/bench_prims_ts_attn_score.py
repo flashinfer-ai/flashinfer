@@ -143,7 +143,7 @@ import string
 import sys
 import time
 import typing
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import torch
@@ -333,7 +333,7 @@ def preview_cell(
     """Preview the CPU binder and list the offers eligible for live autotuning."""
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
         decode_shape,
-        decode_shortlist,
+        decode_shortlist_with_one_wave,
         one_wave_fits,
         pool_pages,
         prefill_binding_for,
@@ -343,6 +343,8 @@ def preview_cell(
         resolve_prefill_plan,
     )
 
+    native = math_mode == "native_fp16"
+    table_mode = "relu_fast" if native else math_mode
     arch = AttnScoreArchitectures.targets.get(arch_name, AttnScoreArchitectures.default)
     key = serving_key(
         arch_name,
@@ -352,10 +354,10 @@ def preview_cell(
         rows=rows,
         sms=arch.num_sms,
         top_k=top_k,
-        math_mode=math_mode,
+        math_mode=table_mode,
         next_n=next_n,
         qkv_dtype=in_dtype,
-        logits_dtype=out_dtype,
+        logits_dtype="fp32" if native else out_dtype,
         uniform_query_weight=uniform_query_weight,
     )
     raw_table = Path(path).read_bytes()
@@ -377,10 +379,12 @@ def preview_cell(
             uniform_query_weight=uniform_query_weight,
         )
         pages = pool_pages(shape)
-        incumbent_offer = resolve_decode_offer(shape, num_pages=pages)
+        incumbent_offer = resolve_decode_offer(
+            replace(shape, math_mode=table_mode) if native else shape,
+            num_pages=pages,
+        )
         # Live autotuning also offers a one-wave variant after the table rows.
-        table_count = len(tactics)
-        tactics = decode_shortlist(
+        tactics, one_wave_indices = decode_shortlist_with_one_wave(
             shape, max_tile_q=incumbent_offer.k2.tile_q, base=tactics
         )
     else:
@@ -391,7 +395,7 @@ def preview_cell(
                 rows=rows,
                 keys=keys,
                 top_k=top_k,
-                math_mode=math_mode,
+                math_mode=table_mode,
                 compression_ratio=compression_ratio,
                 uniform_query_weight=uniform_query_weight,
             )
@@ -407,12 +411,16 @@ def preview_cell(
         try:
             if next_n is not None:
                 resolved = resolve_decode_plan(
-                    shape, tactic, incumbent_offer, num_pages=pages
+                    shape,
+                    tactic,
+                    incumbent_offer,
+                    num_pages=pages,
+                    unit_scale=uniform_query_weight and heads == 4,
                 )
                 plan = resolved.plan
                 if (
                     index is not None
-                    and index >= table_count
+                    and index in one_wave_indices
                     and not one_wave_fits(shape, plan)
                 ):
                     raise TacticRejected("one-wave offer exceeds one wave")
@@ -435,12 +443,21 @@ def preview_cell(
             else:
                 resolved = resolve_prefill_plan(binding, records=(tactic,))
                 plan = resolved.plan
+                k2 = (
+                    prefill_binding.fp16_prefill_offer(
+                        resolved.k2,
+                        unit_scale=uniform_query_weight and heads == 4,
+                        resident=True,
+                    )[0]
+                    if native
+                    else resolved.k2
+                )
                 record["k1_tactic"] = (
                     asdict(plan.sampler) if plan.sampler is not None else None
                 )
-                record["kernel_names"] = resolved.kernel_names
+                record["kernel_names"] = resolved_kernel_names(k2=k2)
             if overrides and (values := overrides.get("k2")):
-                cfg = plan.kernel.cfg if next_n is not None else resolved.k2
+                cfg = plan.kernel.cfg if next_n is not None else k2
                 ConfigResolver._checked_config(
                     cfg,
                     {
