@@ -1710,7 +1710,8 @@ def backend_requirement(
     ---------------------------------------------
     skip_check : bool
         (Defaults to False)
-        If True, the function will not be validated. This is useful for performance-critical code paths.
+        If True, the function will not be validated. For performance-critical code
+        paths, name an explicit backend: only then is the selection cost skipped.
         For a function with a ``heuristic_func``, a ``backend="auto"`` call that ``bypass``
         does not claim still selects its backends, whether ``backend`` is passed by keyword,
         by position or left at its default. The
