@@ -651,7 +651,10 @@ def top_k_from_candidates(
         ``[tiles]`` each 128-row tile's request, as in
         :func:`indexer_threshold_select`. With them, key ``k`` of a row of
         request ``q`` is written as its cache slot
-        ``block_table[q, k // 64] * 64 + k % 64``; -1 stays -1.
+        ``block_table[q, k // 64] * 64 + k % 64``. Padding stays -1.
+        Each ``tile_requests`` entry must index a row in ``block_table``.
+        The table must cover all selected keys. Each page ID must be
+        nonnegative and ``page_id * 64 + 63`` must fit in int32.
     """
     if not is_cute_dsl_experimental_available():
         raise RuntimeError("top_k_from_candidates needs CuTe DSL 4.7 or newer")
