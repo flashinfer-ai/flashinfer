@@ -326,6 +326,7 @@ def recurrent_kda(
             152-SM GB200 Cake calls additionally cache persistent worker task
             bins.
         ssm_state_indices (Optional[torch.Tensor]):
+            Indexed decode during CUDA graph capture requires a preallocated ``initial_state``.
             State cache indices. Shape ``[N]`` int32 for standard decode, or
             ``[N, 1+S]`` int32 for spec decode (``num_spec_tokens`` must also
             be set). Eligible frozen packed prefill and ``backend="small-bh"``

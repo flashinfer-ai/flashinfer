@@ -1195,7 +1195,13 @@ def recurrent_kda_launch(
 # PUBLIC API
 # ==============================================================================
 
-_dummy_cache = {}  # device -> dict of pre-allocated dummy tensors
+_dummy_cache: dict[torch.device, dict[str, torch.Tensor]] = {}
+
+
+def _cache_for_write(cache):
+    # Captured initializers only run at replay. Keep new tensors private
+    # to this call, and avoid querying capture status on warm cache hits.
+    return cache.copy() if torch.cuda.is_current_stream_capturing() else cache
 
 
 def _make_compile_inputs(HEAD_DIM, USE_CU_SEQLENS, state_dtype=cute.BFloat16):
@@ -2071,6 +2077,7 @@ def run_recurrent_kda(
             frozen schedule as the dense ``[B, 1, ...]`` form, while ``"auto"``
             keeps it on CuTe.
         ssm_state_indices (Optional[torch.Tensor]):
+            Indexed CUDA graph capture requires a preallocated ``initial_state``.
             State cache indices. Shape ``[N]`` int32 for standard decode, or
             ``[N, 1+S]`` int32 for spec decode (``num_spec_tokens`` must also be
             set). The wrapper flattens 2D indices to ``[N*(1+S)]`` before
@@ -2339,6 +2346,15 @@ def run_recurrent_kda(
         # CuTe's host path is the cheaper one.
         and cu_seqlens is None
     )
+    if (
+        initial_state is None
+        and ssm_state_indices is not None
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        raise ValueError(
+            "Provide initial_state for indexed CUDA graph capture: "
+            "the pool size depends on device-side ssm_state_indices"
+        )
     if cu_seqlens is not None:
         if B != 1:
             raise ValueError(f"Batch size must be 1 with cu_seqlens, got B={B}")
@@ -2532,12 +2548,14 @@ def run_recurrent_kda(
 
     # Dummy tensors for unused optional args (TVM FFI requires all args present)
     global _dummy_cache
-    if device not in _dummy_cache:
-        _dummy_cache[device] = {
+    dc = _dummy_cache.get(device)
+    if dc is None:
+        dc = {
             "f32_1": torch.zeros(1, device=device, dtype=torch.float32),
             "i32_1": torch.zeros(1, device=device, dtype=torch.int32),
         }
-    dc = _dummy_cache[device]
+        if not torch.cuda.is_current_stream_capturing():
+            _dummy_cache[device] = dc
 
     if num_accepted_tokens is not None:
         num_accepted_tokens_i32 = (
@@ -2548,6 +2566,7 @@ def run_recurrent_kda(
     elif cu_seqlens_i32 is not None and NUM_TOKENS > 1:
         nat_key = f"i32_ones_{cu_seqlens_i32.shape[0] - 1}"
         if nat_key not in dc:
+            dc = _cache_for_write(dc)
             dc[nat_key] = torch.ones(
                 cu_seqlens_i32.shape[0] - 1, device=device, dtype=torch.int32
             )
@@ -2643,6 +2662,7 @@ def run_recurrent_kda(
         else:
             cu_key = f"flashkda_t1_cu_seqlens_{grid_seqs}"
             if cu_key not in dc:
+                dc = _cache_for_write(dc)
                 dc[cu_key] = torch.arange(
                     grid_seqs + 1,
                     dtype=torch.int32,
@@ -2651,6 +2671,7 @@ def run_recurrent_kda(
             if frozen_ssi is None:
                 ssi_key = f"flashkda_t1_state_indices_{grid_seqs}"
                 if ssi_key not in dc:
+                    dc = _cache_for_write(dc)
                     dc[ssi_key] = torch.arange(
                         grid_seqs,
                         dtype=torch.int32,
@@ -2659,6 +2680,7 @@ def run_recurrent_kda(
                 frozen_ssi = dc[ssi_key].view(-1)
             nat_key = f"flashkda_t1_num_accepted_tokens_{grid_seqs}"
             if nat_key not in dc:
+                dc = _cache_for_write(dc)
                 dc[nat_key] = torch.ones(
                     grid_seqs,
                     dtype=torch.int32,
@@ -2678,6 +2700,7 @@ def run_recurrent_kda(
         # of the one-element placeholder the CuTe path ignores.
         nat_key = f"flashkda_t1_num_accepted_tokens_{grid_seqs}"
         if nat_key not in dc:
+            dc = _cache_for_write(dc)
             dc[nat_key] = torch.ones(grid_seqs, dtype=torch.int32, device=device)
         frozen_num_accepted_tokens = dc[nat_key]
 
@@ -2760,6 +2783,7 @@ def run_recurrent_kda(
                 # path to avoid host gather/scatter of the selected state rows (#6560).
                 cu_key = f"batched_t1_cu_seqlens_{B}"
                 if cu_key not in dc:
+                    dc = _cache_for_write(dc)
                     dc[cu_key] = torch.arange(B + 1, dtype=torch.int32, device=device)
                 cu_seqlens_i32 = dc[cu_key]
                 q_kern = (
@@ -2809,8 +2833,10 @@ def run_recurrent_kda(
         else:
             # Non-16-aligned outer stride can arrive via the auto fallback for
             # Cake; keep gather/scatter because state_fake requires div-16 stride.
-            state = initial_state[ssm_state_indices].contiguous()
-            copy_back_indices = ssm_state_indices
+            # Gather by flattened slot, keeping a dense row per request.
+            # Padding must neither alias the last pool row nor be written back.
+            copy_back_indices = ssi
+            state = initial_state.index_select(0, ssi.clamp_min(0))
             ssi = None
 
     if dt_bias is not None and dt_bias.ndim != 1:
@@ -2881,6 +2907,7 @@ def run_recurrent_kda(
         if ssi is None:
             state_indices_key = f"grouped_state_indices_{grid_seqs}_{NUM_TOKENS}"
             if state_indices_key not in dc:
+                dc = _cache_for_write(dc)
                 dc[state_indices_key] = torch.arange(
                     grid_seqs * NUM_TOKENS,
                     dtype=torch.int32,
@@ -2892,6 +2919,7 @@ def run_recurrent_kda(
 
         row_indices_key = f"grouped_row_indices_{grid_seqs}"
         if row_indices_key not in dc:
+            dc = _cache_for_write(dc)
             dc[row_indices_key] = torch.zeros(
                 grid_seqs, dtype=torch.int32, device=device
             )
@@ -2904,6 +2932,7 @@ def run_recurrent_kda(
         if cu_seqlens_i32 is None:
             cu_key = f"grouped_cu_seqlens_{grid_seqs}"
             if cu_key not in dc:
+                dc = _cache_for_write(dc)
                 dc[cu_key] = torch.arange(
                     grid_seqs + 1, dtype=torch.int32, device=device
                 )
@@ -2913,6 +2942,7 @@ def run_recurrent_kda(
 
         a_log_key = f"grouped_a_log_{H}"
         if a_log_key not in dc:
+            dc = _cache_for_write(dc)
             dc[a_log_key] = torch.empty(H, dtype=torch.float32, device=device)
         gate_mode = 0 if not use_gate_in_kernel else (2 if USE_LB else 1)
         a_log_grouped = A_log if A_log is not None else dc[a_log_key]
@@ -2987,7 +3017,10 @@ def run_recurrent_kda(
         out_buf.copy_(out_kern.view(B, 1, HV, V))
 
     if cu_seqlens_i32 is None and copy_back_indices is not None:
-        initial_state[copy_back_indices] = state
+        from ._scatter_state import scatter_state
+
+        scatter_state(state, initial_state, copy_back_indices)
+        out_buf.masked_fill_(copy_back_indices[:, None, None, None] < 0, 0)
         returned_state = initial_state
     else:
         returned_state = state

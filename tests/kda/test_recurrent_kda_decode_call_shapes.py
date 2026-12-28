@@ -116,7 +116,7 @@ def _inputs(B, layout, state_dtype, indexed=True, seed=0):
     return p
 
 
-def _call(p):
+def _call(p, *, lower_bound=LOWER_BOUND, backend="auto"):
     kw = dict(
         q=p["q"],
         k=p["k"],
@@ -131,9 +131,9 @@ def _call(p):
         use_qk_l2norm_in_kernel=True,
         use_gate_in_kernel=True,
         beta_is_logit=True,
-        lower_bound=LOWER_BOUND,
+        lower_bound=lower_bound,
         output=p["out"],
-        backend="auto",
+        backend=backend,
     )
     if p["pass_idx"]:
         kw["ssm_state_indices"] = p["idx"]
@@ -236,3 +236,92 @@ def test_batched_indexed_decode_is_one_launch(B):
     """Batched [B, 1] + ssm_state_indices routes onto the packed kernel path
     (one-warp at B=8, grouped at B=1): one launch per call (#6560)."""
     _assert_single_launch(B, "batched", indexed=True)
+
+
+@pytest.mark.parametrize("B", [1, 8])
+def test_cold_capture_does_not_publish_offsets(B, monkeypatch):
+    import importlib
+
+    mod = importlib.import_module("flashinfer.kda_kernels.recurrent_kda")
+    ref = _inputs(B, "packed", torch.bfloat16)
+    _call(ref)
+    a, b = [_inputs(B, "batched", torch.bfloat16) for _ in range(2)]
+    # Keep the compiled kernel warm but the batched offsets cold.
+    device = a["q"].device
+    dc = mod._dummy_cache[device].copy()
+    monkeypatch.setitem(mod._dummy_cache, device, dc)
+    for prefix in ("grouped_cu_seqlens", "batched_t1_cu_seqlens"):
+        dc.pop(f"{prefix}_{B}", None)
+    first = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(first):
+        _call(a)
+    second = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(second):
+        _call(b)
+    assert f"batched_t1_cu_seqlens_{B}" not in dc
+    assert f"grouped_cu_seqlens_{B}" not in dc
+    second.replay()
+    first.replay()
+    for p in (b, a):
+        assert torch.equal(p["out"], ref["out"].view_as(p["out"]))
+        assert torch.equal(p["state"], ref["state"])
+
+
+@pytest.mark.parametrize("column", [False, True])
+@pytest.mark.parametrize("B", [1, 8])
+def test_indexed_unaligned_pool(B, column):
+    p = _inputs(B, "batched", torch.bfloat16)
+    p["idx"][0] = -1
+    if B > 1:
+        p["idx"][1:] = torch.arange(B - 1, device="cuda")
+        p["idx"][-1] = p["state"].size(0) - 1
+    if column:
+        p["idx"] = p["idx"][:, None]
+    ref = dict(p, state=p["state"].clone(), out=torch.empty_like(p["out"]))
+    _call(ref, lower_bound=None, backend="cute-dsl")
+    stride = HV * V * K + 1
+    raw = torch.zeros(p["state"].size(0), stride, device="cuda", dtype=torch.bfloat16)
+    p["state"] = raw[:, :-1].view_as(p["state"])
+    p["state"].copy_(p["base_pool"])
+    out, state = _call(p, lower_bound=None)
+    assert state is p["state"]
+    assert torch.equal(out, ref["out"])
+    assert torch.equal(state, ref["state"])
+    assert not raw[:, -1].any()
+
+    # Replay with a different padding pattern and the same device addresses.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _call(p, lower_bound=None)
+    p["idx"].fill_(-1)
+    p["idx"][0] = 0
+    _call(ref, lower_bound=None, backend="cute-dsl")
+    graph.replay()
+    assert torch.equal(out, ref["out"])
+    assert torch.equal(state, ref["state"])
+    assert not raw[:, -1].any()
+
+
+def test_capture_without_indexed_pool():
+    p = _inputs(8, "batched", torch.bfloat16)
+    p["idx"] = torch.arange(8, device="cuda", dtype=torch.int32)
+    p["state"] = None
+    _call(p)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with pytest.raises(ValueError, match="Provide initial_state"):
+            _call(p)
+        p["out"].zero_()
+
+
+@pytest.mark.parametrize("slots", [[-1, -1], [0, 7]])
+def test_indexed_alloc_without_capture(slots):
+    p = _inputs(len(slots), "batched", torch.bfloat16)
+    p["idx"] = torch.tensor(slots, dtype=torch.int32, device="cuda")[:, None]
+    p["state"] = None
+    out, state = _call(p)
+    assert state.size(0) == max(1, max(slots) + 1)
+    ref = dict(p, state=torch.zeros_like(state), out=torch.empty_like(out))
+    _call(ref)
+    assert torch.equal(out, ref["out"])
+    assert torch.equal(state, ref["state"])
