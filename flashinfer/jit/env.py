@@ -271,14 +271,31 @@ def _stale_shim_fix_hint() -> str:
         return ""
     versions = sorted({version for _, version in matching})
     names = ", ".join(f"{name} {version}" for name, version in matching)
+    unused = f" Installed providers {names} match but are unused."
     if len(versions) != 1 or "+" not in versions[0]:
-        return f" Installed providers {names} match but are unused."
+        return unused
     version = versions[0]
     cuda = version.split("+", 1)[1]
+    # Only the published CUDA labels have an index on flashinfer.ai.
+    if not re.fullmatch(r"cu\d+", cuda):
+        return unused
+    import shlex
+    import sys
+
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        nightly = Version(version).is_prerelease
+    except InvalidVersion:
+        return unused
+    index = f"https://flashinfer.ai/whl/{'nightly/' if nightly else ''}{cuda}"
+    # --no-deps replaces only the shim: the providers are already installed, and
+    # the shim's dependencies would add every architecture to a minimal install.
+    # sys.executable targets the environment that reported the mismatch.
     return (
-        f" Installed providers {names} match but are unused. Fix: pip install "
-        f"'flashinfer-jit-cache=={version}' --index-url "
-        f"https://flashinfer.ai/whl/{cuda}"
+        f"{unused} Fix: {shlex.quote(sys.executable)} -m pip install --no-deps "
+        f"{'--pre ' if nightly else ''}'flashinfer-jit-cache=={version}' "
+        f"--index-url {index}"
     )
 
 
