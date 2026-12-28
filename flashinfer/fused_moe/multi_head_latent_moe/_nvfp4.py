@@ -278,7 +278,7 @@ def _first(A, AS, B, BS, owners, valid, H, HS, gain, start):
 
 @triton.jit
 def _second(A, AS, B, BS, owners, valid, Y, gain, start):
-    row_tile = tl.program_id(0)
+    row_tile = tl.program_id(1)
     global_tile = start + row_tile
     if global_tile >= tl.load(valid):
         return
@@ -286,7 +286,7 @@ def _second(A, AS, B, BS, owners, valid, Y, gain, start):
     row = tl.arange(0, 128)
     scale = tl.load(gain + 1) * 0.000030517578125
     for half in tl.static_range(2):
-        panel = (tl.program_id(1) + 2 * half + row_tile) & 3
+        panel = (tl.program_id(0) + 2 * half + row_tile) & 3
         product = _dot(A, AS, B, BS, row_tile, expert * 4 + panel, 2048)
         col = panel * 128 + tl.arange(0, 128)
         dst = global_tile.to(tl.int64) * 65536 + row[:, None] * 512 + col[None, :]
@@ -449,7 +449,7 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
             num_warps=4,
             num_stages=3,
         )
-        _second[(tiles, 2)](
+        _second[(2, tiles)](
             read,
             hidden_scales,
             second_w,
