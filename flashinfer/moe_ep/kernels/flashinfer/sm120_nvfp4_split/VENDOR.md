@@ -3,8 +3,9 @@
 ## Source
 
 `moe_sm120_nvfp4_split/` comes from `bangyus/cutedsl_megamoe`, branch
-`hanyueh/sm120-nvfp4-split`, commit `9ff486ec`. The FlashInfer delivery uses
-kernel cache ABI `2814542101119` (standalone `281454210`). It is not a
+`hanyueh/sm120-nvfp4-split`, commit `8b158f8b` (updated from `9ff486ec`). The
+FlashInfer delivery uses kernel cache ABI `2814542311119` (standalone
+`281454231`). It is not a
 byte-identical drop: the FlashInfer deviations are listed below, and the
 standalone `tools/sm120_nvfp4_tuning` scripts are not vendored.
 
@@ -14,6 +15,27 @@ the `flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl` adapter; backend code
 does not import benchmark runners. See [DECODE_DEFAULTS.md](DECODE_DEFAULTS.md)
 for activation ranges and validation limits, and `moe_sm120_nvfp4_split/README.md`,
 `SELECTOR.md` and `TUNING.md` for the standalone selector and anchor table.
+
+## 2026-12-29 Sync — Full NVFP4 Drop (`9ff486ec` -> `8b158f8b`) + Tuner / Knob Cache
+
+- Synced standalone `hanyueh/sm120-nvfp4-split` through `8b158f8b` (`ABI 2814542311119`)
+  while preserving all FlashInfer multi-bucket, multi-layer, outer-graph-capture, and GIN
+  fallback adaptations:
+  - **M=128 prefill tiles, B3 fused single-kernel decode, K2 head prefetch, & 12-warp K2 /
+    RLC on `p2p_split`** (`kernel_fc12.py`, `kernel_fc2_combine.py`,
+    `kernel_fc2_combine_n16_dual.py`, `megamoe_kernel.py`, `k2_head_prefetch.py`, `api.py`,
+    `heuristic.py`, `tuned_table.py`, `tuned_table.json`).
+  - **128-bit landed-chunk mask, `xnuma` streaming return (`STREAM_RET`), Bridge P2P,
+    chunk pacing, compact records, tile forward, direct return, & fused scatter+K3**
+    (`token_comm.py`, `transport/xnuma_layout.py`, `transport/xnuma.py`,
+    `transport/xnuma_bridge.py`, `transport/gin_bridge.py`, `transport/gin_runtime/gin_device.bc`,
+    `runtime/green_context.py`).
+  - **Generic untabulated prefill default & shared `tuning_space.py`**: added
+    `backends/mega/kernel/sm120/nvfp4_nvfp4_bf16_cutedsl/{knob_cache.py,tuner.py}`, registered
+    `sm120_nvfp4_nvfp4_cutedsl` in `flashinfer/moe_ep/tune.py`, and upgraded
+    `shims/sm120/nvfp4_split_cutedsl/runtime.py` (`_cached_knobs` precedence, B3 fused
+    single-kernel graph capture, `p2p_split` RLC/12-warp K2, `xnuma_fused_k3_out_addr`,
+    `xnuma_t0_pf`, and `early_forwarder`/`overlap_sender`/`pack_fwd_sm`).
 
 ## Numerical contract
 

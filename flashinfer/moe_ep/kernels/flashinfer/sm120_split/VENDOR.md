@@ -8,6 +8,20 @@ contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
 The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
+## 2026-12-29 Sync — Generic Prefill Defaults & Shared Tuning Space (`abc9b3fd` W4A8 / `cfc6d86b` W8A8)
+
+- Synced `heuristic.py` and `tuning_space.py` for W4A8 (`hanyueh/sm120-mxfp4mxfp8-split`
+  `abc9b3fd`) and W8A8 (`hanyueh/sm120-mxfp8-split` `cfc6d86b`):
+  - **Generic untabulated prefill default (`heuristic.py`)**: selects `M=128` tiles with
+    `rank_local_combine=True` (when `owner_bf16` permits) and topology-aware dispatch/chunk
+    defaults for unseen prefill shapes.
+  - **Expanded shared `tuning_space.py`**: adds `M=128`, `rank_local_combine`, `fused_tile_n`,
+    `xnuma_chunks`, and `dispatch_warps` candidates to `flashinfer_candidates`.
+  - **W4A8 `p2p_split` RLC parity (`shims/sm120/split_cutedsl/runtime.py`)**: ported W8A8's
+    8-warp non-fused `p2p_split + rank_local_combine=True` wiring (`_split_compatible`,
+    `any_rlc` on `_xnuma_region`, `kernel.xnuma_rlc`, `transport.set_rlc_counts`, and fused
+    scatter+K3 with RLC).
+
 ## 2026-12-26 Sync — EP16 Decode/Prefill & General xnuma Optimizations (`b86c34de` W4A8)
 
 - Synced standalone `hanyueh/sm120-mxfp4mxfp8-split` through `b86c34de` (`b1465f69` + `b86c34de`,

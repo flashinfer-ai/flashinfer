@@ -31,7 +31,13 @@ from .config import (
 from . import phase_stamps as _ps
 from .moe_utils import spin_wait
 from .split_timestamp import read_globaltimer as _gt
-from .sm120_ptx_helpers import atomic_cas_gpu_i32_raw, lds_b32_raw, red_add_relaxed_sys_v2_bf16x2_raw
+from .sm120_ptx_helpers import (
+    atomic_cas_gpu_i32_raw,
+    b32_as_f32,
+    ld_relaxed_sys_b64_raw,
+    lds_b32_raw,
+    red_add_relaxed_sys_v2_bf16x2_raw,
+)
 from moe_sm120_nvfp4_split.support.src.flag_batch import GpuReleaseFlagBatchTracker
 from moe_sm120_nvfp4_split.support.src.grid_sync import software_grid_sync
 from moe_sm120_nvfp4_split.support.src.ptx_helpers import (
@@ -51,28 +57,15 @@ from moe_sm120_nvfp4_split.support.src.token_comm import CombineFormat, TokenInP
 # publish a K1 ready tile with the one GPU fence that precedes it and relaxed
 # stores / counter adds (fence + relaxed RMW is the release pattern; the last
 # producer's fence before the ready stores is its acquire pattern).
-_FENCED_PUBLISH = os.environ.get("MEGA_SPLIT_FENCED_PUBLISH", "1") == "1"
-_PUBLISH_SEM = "relaxed" if _FENCED_PUBLISH else "release"
-_PUBLISH_RMW_SEM = "relaxed" if _FENCED_PUBLISH else "acq_rel"
-# Diagnostics only: per-call pseudo-random delays (0..N us) in K1, CTA 0 before
-# the reset barrier (late producer) and every dispatch warp before its pull
-# (late consumer), to exercise cross-rank buffer reuse.
-_DIAG_JITTER_US = int(os.environ.get("MEGA_SPLIT_DIAG_JITTER_US", "0"))
-# Default on (MEGA_SPLIT_ELIDE_RESET_BARRIER=0 keeps the barrier): drop K1's
-# replay-entry (reset) peer barrier where the K2 finalizer's end-of-call
-# barrier already gives every guarantee it provides (``reset_barrier_elided``).
-_ELIDE_RESET_BARRIER = os.environ.get("MEGA_SPLIT_ELIDE_RESET_BARRIER", "1") == "1"
-# Diagnostic (MEGA_SPLIT_K1_STATIC_ORDER=1): static K1 ready-queue positions
-# without the t=0 weight prefetch (see ``k1_static_order``).
-_K1_STATIC_ORDER_ENV = os.environ.get("MEGA_SPLIT_K1_STATIC_ORDER", "0") == "1"
-# mainloop_opt bit 64 publishes the K1 tiles of an expert's token tiles in
-# aligned groups of this many, the trailing partial group merged into the
-# previous one (sizes G..2G-1). Diagnostic override, not in the JIT cache key.
-K1_EXPERT_GROUP_TILES = int(os.environ.get("MEGA_SPLIT_K1_EXPERT_GROUP", "4"))
-# Diagnostic (MEGA_SPLIT_K1_EXPERT_NMAJOR=1): with mainloop_opt bit 64, order a
-# group's tiles token-tile major (all M tiles of its first token tile first)
-# instead of M-tile major. Not part of the JIT cache key.
-_K1_EXPERT_NMAJOR_ENV = os.environ.get("MEGA_SPLIT_K1_EXPERT_NMAJOR", "0") == "1"
+# Frozen SM120 NVFP4 split-MegaMoE defaults (proven winners).
+_FENCED_PUBLISH = True
+_PUBLISH_SEM = "relaxed"
+_DIAG_JITTER_US = 0
+_ELIDE_RESET_BARRIER = True
+_XNUMA_DEDICATED_XWAIT_CTA = True
+_K1_STATIC_ORDER_ENV = False
+K1_EXPERT_GROUP_TILES = 4
+_K1_EXPERT_NMAJOR_ENV = False
 
 
 @dataclass(frozen=True)
@@ -134,13 +127,16 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
         barrier (token-back rows, combine flags) are ordered after every
         owner's reset by that barrier. p2p_split/xnuma and gin keep their
         own protocols and the barrier."""
+        _allow_xnuma_elide = self.xnuma is not None
         return (
             _ELIDE_RESET_BARRIER
             and self.call_end_barrier
             and self.comm_backend == "p2p_direct"
-            and self.xnuma is None
             and not self.rank_local_combine
-            and self.barrier_peer_mask == (1 << self.world_size) - 1
+            and (
+                (self.xnuma is None and self.barrier_peer_mask == (1 << self.world_size) - 1)
+                or _allow_xnuma_elide
+            )
         )
 
     @property
@@ -305,76 +301,101 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
 
     @cute.jit
     def xnuma_wait_unpack(self, expert_recv_count, src_token_topk_idx, warp_idx, lane_idx,
-                          rank_counts=None):
-        """p2p_split, K1 CTA 0, before the dispatch barrier: wait for every
-        cross-NUMA source's dispatch commit (value = epoch) and install its
-        record (per-expert counts + ``token * topk + slot`` lists) locally.
+                          rank_counts=None, cta_linear_id=None, num_sms=None,
+                          grid_sync_counter=None):
+        """p2p_split, before the dispatch barrier: wait for every cross-NUMA
+        source's dispatch commit (value = epoch) and install its record
+        (per-expert counts + ``token * topk + slot`` lists) locally.
 
-        Rank-local combine (``rank_counts`` = the per-(source, token)
-        contributor counts K2 waits for, followed by the source epochs and,
-        with the vector reduce, the contributor plans): a cross source cannot
-        peer-store them, so they are derived here from the record. Each
-        route ORs its slot bit into the (source, token) count word (zeroed by
-        the xnuma bump); after a CTA barrier the word becomes the count
-        (popcount) and, with plans, the plan (slots in ascending order |
-        count << RANK_COMBINE_PLAN_COUNT_SHIFT), identical to what the source
-        would have stored. The xnuma forwarder derives the number of partials
-        per source from these counts."""
-
+        When ``cta_linear_id``, ``num_sms``, and ``grid_sync_counter`` are
+        provided, all K1 CTAs unpack experts and reduce RLC slot masks in
+        parallel (warp-coalesced across 32 lanes per expert)."""
         x = self.xnuma
         nthreads = self.num_dispatch_threads
         bar_id = self.dispatch_intra_cta_bar_id
         gmem = cute.AddressSpace.gmem
+        _parallel = (
+            cta_linear_id is not None
+            and num_sms is not None
+            and grid_sync_counter is not None
+        )
         epoch = cute.arch.load(
             cute.make_ptr(Int64, Int64(x.epoch_addr), gmem, assumed_align=8),
             Int64, sem="acquire", scope="gpu",
         )
-        if warp_idx == Int32(0):
-            if lane_idx < Int32(len(x.cross_sources)):
-                sig = cute.make_ptr(
-                    Int64, Int64(x.dsig_addr) + Int64(lane_idx) * Int64(8),
-                    gmem, assumed_align=8,
-                )
-                v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
-                while v < epoch:
-                    v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
-        if cutlass.const_expr(getattr(x, "chunk_wait_all", False)):
-            if warp_idx == Int32(0):
-                if lane_idx < Int32(len(x.cross_sources)):
-                    base = Int64(x.inbox_addr) + Int64(lane_idx) * Int64(x.record_stride) + Int64(x.map_off)
-                    for c in cutlass.range_constexpr(x.chunks):
-                        n_c = ldg_b32_raw(base + Int64(x.tokens_per_rank * 4 + c * 4))
-                        if n_c > Int32(0):
-                            sig = cute.make_ptr(
-                                Int64, Int64(x.csig_addr) + (Int64(lane_idx) * Int64(x.chunks) + Int64(c)) * Int64(8),
-                                cute.AddressSpace.gmem, assumed_align=8,
-                            )
-                            v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
-                            while v < epoch:
-                                v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
-            cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
-        cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+        if cutlass.const_expr(_ps.ENABLED):
+            if (not _parallel or cta_linear_id == Int32(0)) and warp_idx == Int32(0) and lane_idx == Int32(0):
+                _ps.stamp("k1_xwait_in", _gt())
+        _cr = bool(getattr(x, "compact_rec", False))
+        _rec_len = (
+            2 * x.experts_per_rank + x.tokens_per_rank * min(self.num_topk, x.experts_per_rank)
+            if _cr
+            else x.experts_per_rank * (1 + x.tokens_per_rank)
+        )
         tid = warp_idx * Int32(32) + lane_idx
-        for j in cutlass.range_constexpr(len(x.cross_sources)):
-            source = x.cross_sources[j]
-            rec = cute.make_tensor(
-                cute.make_ptr(Int32, Int64(x.inbox_addr + j * (x.record_stride or x.record_bytes)),
-                              gmem, assumed_align=4),
-                cute.make_layout(x.experts_per_rank * (1 + x.tokens_per_rank)),
-            )
-            e = tid
-            while e < Int32(x.experts_per_rank):
+        nwarps = self.num_dispatch_warps
+        if cutlass.const_expr(_parallel):
+            # Stripe (source_j, local_expert) pairs across ALL K1 CTAs and
+            # dispatch warps!  For EP16 (12 cross sources x 24 experts = 288
+            # pairs across 256 warps), every source of a power-law hot expert
+            # unpacks concurrently on its own warp as soon as its own dsig[j]
+            # arrives, eliminating head-of-line blocking and hot-expert serial
+            # unpack.
+            _n_cross: cutlass.Constexpr[int] = len(x.cross_sources)
+            _E: cutlass.Constexpr[int] = x.experts_per_rank
+            _total_pairs: cutlass.Constexpr[int] = _n_cross * _E
+            _rec_stride: cutlass.Constexpr[int] = x.record_stride or x.record_bytes
+            pair = cta_linear_id * Int32(nwarps) + warp_idx
+            pair_stride = num_sms * Int32(nwarps)
+            # CTA 0 warp 0 still records exact x_arrive_first / x_arrive_last
+            # across all cross sources when phase stamps are enabled.
+            if cutlass.const_expr(_ps.ENABLED):
+                if cta_linear_id == Int32(0) and warp_idx == Int32(0):
+                    if lane_idx < Int32(_n_cross):
+                        sig0 = cute.make_ptr(
+                            Int64, Int64(x.dsig_addr) + Int64(lane_idx) * Int64(8),
+                            gmem, assumed_align=8,
+                        )
+                        v0 = cute.arch.load(sig0, Int64, sem="acquire", scope="sys")
+                        while v0 < epoch:
+                            v0 = cute.arch.load(sig0, Int64, sem="acquire", scope="sys")
+                        t_arr = _gt()
+                        _ps.stamp("x_arrive_first", t_arr)
+                        _ps.stamp("x_arrive_last", t_arr)
+            while pair < Int32(_total_pairs):
+                j_dyn = pair // Int32(_E)
+                e = pair - j_dyn * Int32(_E)
+                if lane_idx == Int32(0):
+                    sig = cute.make_ptr(
+                        Int64, Int64(x.dsig_addr) + Int64(j_dyn) * Int64(8),
+                        gmem, assumed_align=8,
+                    )
+                    v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                    while v < epoch:
+                        v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                cute.arch.sync_warp()
+                source = Int32(0)
+                for q in cutlass.range_constexpr(_n_cross):
+                    if j_dyn == Int32(q):
+                        source = Int32(x.cross_sources[q])
+                rec = cute.make_tensor(
+                    cute.make_ptr(Int32, Int64(x.inbox_addr) + Int64(j_dyn) * Int64(_rec_stride),
+                                  gmem, assumed_align=4),
+                    cute.make_layout(_rec_len),
+                )
                 n = rec[e]
-                expert_recv_count[source, e] = Int64(n)
-                pos = Int32(0)
+                if lane_idx == Int32(0):
+                    expert_recv_count[source, e] = Int64(n)
+                base_off = (
+                    Int32(2 * _E) + rec[Int32(_E) + e]
+                    if cutlass.const_expr(_cr)
+                    else Int32(_E) + e * Int32(x.tokens_per_rank)
+                )
+                pos = lane_idx
                 while pos < n:
-                    entry = rec[
-                        Int32(x.experts_per_rank) + e * Int32(x.tokens_per_rank) + pos
-                    ]
+                    entry = rec[base_off + pos]
                     src_token_topk_idx[e, source, pos] = entry
                     if cutlass.const_expr(rank_counts is not None):
-                        # Result unused (RED): a hot expert's list must not
-                        # serialize on returning atomics.
                         cute.arch.atomic_or(
                             rank_counts.iterator
                             + Int32(source * self.max_tokens_per_rank)
@@ -383,15 +404,87 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                             sem="relaxed",
                             scope="gpu",
                         )
-                    pos = pos + Int32(1)
-                e = e + Int32(nthreads)
+                    pos = pos + Int32(32)
+                pair = pair + pair_stride
+            if cutlass.const_expr(getattr(x, "chunk_wait_all", False)):
+                if cta_linear_id == Int32(0) and warp_idx == Int32(0):
+                    if lane_idx < Int32(_n_cross):
+                        base = Int64(x.inbox_addr) + Int64(lane_idx) * Int64(x.record_stride) + Int64(x.map_off)
+                        for c in cutlass.range_constexpr(x.chunks):
+                            n_c = ldg_b32_raw(base + Int64(x.tokens_per_rank * 4 + c * 4))
+                            if n_c > Int32(0):
+                                csig = cute.make_ptr(
+                                    Int64, Int64(x.csig_addr) + (Int64(lane_idx) * Int64(x.chunks) + Int64(c)) * Int64(8),
+                                    cute.AddressSpace.gmem, assumed_align=8,
+                                )
+                                cv = cute.arch.load(csig, Int64, sem="acquire", scope="sys")
+                                while cv < epoch:
+                                    cv = cute.arch.load(csig, Int64, sem="acquire", scope="sys")
+        else:
+            for j in cutlass.range_constexpr(len(x.cross_sources)):
+                if lane_idx == Int32(0):
+                    sig = cute.make_ptr(
+                        Int64, Int64(x.dsig_addr) + Int64(j) * Int64(8),
+                        gmem, assumed_align=8,
+                    )
+                    v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                    while v < epoch:
+                        v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                    if cutlass.const_expr(_ps.ENABLED):
+                        if warp_idx == Int32(0):
+                            t_arr = _gt()
+                            _ps.stamp("x_arrive_first", t_arr)
+                            _ps.stamp("x_arrive_last", t_arr)
+                cute.arch.sync_warp()
+                source = x.cross_sources[j]
+                rec = cute.make_tensor(
+                    cute.make_ptr(Int32, Int64(x.inbox_addr + j * (x.record_stride or x.record_bytes)),
+                                  gmem, assumed_align=4),
+                    cute.make_layout(_rec_len),
+                )
+                e = warp_idx
+                while e < Int32(x.experts_per_rank):
+                    n = rec[e]
+                    if lane_idx == Int32(0):
+                        expert_recv_count[source, e] = Int64(n)
+                    base_off = (
+                        Int32(2 * x.experts_per_rank) + rec[Int32(x.experts_per_rank) + e]
+                        if cutlass.const_expr(_cr)
+                        else Int32(x.experts_per_rank) + e * Int32(x.tokens_per_rank)
+                    )
+                    pos = lane_idx
+                    while pos < n:
+                        entry = rec[base_off + pos]
+                        src_token_topk_idx[e, source, pos] = entry
+                        if cutlass.const_expr(rank_counts is not None):
+                            cute.arch.atomic_or(
+                                rank_counts.iterator
+                                + Int32(source * self.max_tokens_per_rank)
+                                + entry // Int32(self.num_topk),
+                                Int32(1) << (entry % Int32(self.num_topk)),
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                        pos = pos + Int32(32)
+                    e = e + Int32(nwarps)
         cute.arch.fence_acq_rel_gpu()
-        cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+        if cutlass.const_expr(_parallel):
+            software_grid_sync(
+                grid_sync_counter, cta_linear_id, num_sms, tid,
+                num_threads=nthreads,
+            )
+        else:
+            cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
         if cutlass.const_expr(rank_counts is not None):
-            # Slot masks -> contributor counts (and plans).
+            # Slot masks -> contributor counts (and plans), parallel across CTAs.
             ntok: cutlass.Constexpr[int] = len(x.cross_sources) * self.max_tokens_per_rank
             source_tokens: cutlass.Constexpr[int] = self.world_size * self.max_tokens_per_rank
-            i = tid
+            if cutlass.const_expr(_parallel):
+                i = cta_linear_id * Int32(nthreads) + tid
+                i_stride = num_sms * Int32(nthreads)
+            else:
+                i = tid
+                i_stride = Int32(nthreads)
             while i < Int32(ntok):
                 jj = i // Int32(self.max_tokens_per_rank)
                 tt = i - jj * Int32(self.max_tokens_per_rank)
@@ -413,9 +506,136 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                     rank_counts[Int32(source_tokens + self.world_size) + key] = (
                         plan | (count << Int32(RANK_COMBINE_PLAN_COUNT_SHIFT))
                     )
-                i = i + Int32(nthreads)
+                i = i + i_stride
             cute.arch.fence_acq_rel_gpu()
-            cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+            if cutlass.const_expr(not _parallel):
+                cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+
+    @cute.jit
+    def xflag_spin(self, addr, tag):
+        """Flagged xnuma record word at ``addr``: poll until its high half is
+        ``tag`` (the epoch's low 32 bits); returns the whole word."""
+        v = ld_relaxed_sys_b64_raw(addr)
+        while (v >> Int64(32)) & Int64(0xFFFFFFFF) != tag:
+            v = ld_relaxed_sys_b64_raw(addr)
+        return v
+
+    @cute.jit
+    def xnuma_install_flagged(self, expert_recv_count, src_token_topk_idx, warp_idx, lane_idx,
+                              rank_counts=None):
+        """``xnuma_wait_unpack`` for flagged records (``XnumaK1Config.rflags``):
+        no commit to wait for; each source's record words carry the epoch.
+        Threads split by source (``tid % N``); per source they poll offs[E]
+        (= R), their experts' offs (counts) and the lists entries
+        (``entry | local expert << 24``, ``UNROLL`` loads in flight), install
+        them and write the plain record (counts + lists) into the inbox for
+        the forwarder. Chunked dispatch: map and aux words are polled by the
+        pull. Span dispatch: the span put carries the dispatch commit, which
+        the first thread of each source waits for here (the pull reads the
+        span as with unflagged records)."""
+
+        x = self.xnuma
+        nthreads = self.num_dispatch_threads
+        bar_id = self.dispatch_intra_cta_bar_id
+        N = len(x.cross_sources)
+        E = x.experts_per_rank
+        T = x.tokens_per_rank
+        GS = nthreads // N  # threads per source (n_cross <= 31 < 32 <= nthreads)
+        UNROLL = 4
+        epoch = cute.arch.load(
+            cute.make_ptr(Int64, Int64(x.epoch_addr), cute.AddressSpace.gmem, assumed_align=8),
+            Int64, sem="acquire", scope="gpu",
+        )
+        tag = epoch & Int64(0xFFFFFFFF)
+        tid = warp_idx * Int32(32) + lane_idx
+        jj = tid % Int32(N)
+        lane_in = tid // Int32(N)
+        if lane_in < Int32(GS):
+            source = Int32(0)
+            for q in cutlass.range_constexpr(N):
+                if jj == Int32(q):
+                    source = Int32(x.cross_sources[q])
+            fb = Int64(x.frx_addr) + Int64(jj) * Int64(x.fstride)
+            plain = cute.make_tensor(
+                cute.make_ptr(Int32, Int64(x.inbox_addr) + Int64(jj) * Int64(x.record_stride),
+                              cute.AddressSpace.gmem, assumed_align=4),
+                cute.make_layout(E * (1 + T)),
+            )
+            if cutlass.const_expr(_ps.ENABLED):
+                if lane_in == Int32(0):
+                    _ps.stamp("k1_xwait_in", _gt())
+            R = Int32(self.xflag_spin(fb + Int64(E * 8), tag) & Int64(0xFFFFFFFF))
+            if cutlass.const_expr(_ps.ENABLED):
+                if lane_in == Int32(0):
+                    t_arr = _gt()
+                    _ps.stamp("x_arrive_first", t_arr)
+                    _ps.stamp("x_arrive_last", t_arr)
+            e = lane_in
+            while e < Int32(E):
+                o0 = self.xflag_spin(fb + Int64(e) * Int64(8), tag)
+                o1 = self.xflag_spin(fb + Int64(e + Int32(1)) * Int64(8), tag)
+                n = Int32((o1 - o0) & Int64(0xFFFFFFFF))
+                expert_recv_count[source, e] = Int64(n)
+                plain[e] = n
+                e = e + Int32(GS)
+            k = lane_in
+            while k < R:
+                # UNROLL list words in flight (past R: re-read word E, known landed).
+                words = []
+                for u in cutlass.range_constexpr(UNROLL):
+                    kk = k + Int32(u * GS)
+                    wi = Int64(E)
+                    if kk < R:
+                        wi = Int64(E + 1) + Int64(kk)
+                    words.append(ld_relaxed_sys_b64_raw(fb + wi * Int64(8)))
+                offs = []
+                ents = []
+                for u in cutlass.range_constexpr(UNROLL):
+                    kk = k + Int32(u * GS)
+                    wa = fb + (Int64(E + 1) + Int64(kk)) * Int64(8)
+                    if kk >= R:
+                        wa = fb + Int64(E * 8)
+                    v = words[u]
+                    while (v >> Int64(32)) & Int64(0xFFFFFFFF) != tag:
+                        v = ld_relaxed_sys_b64_raw(wa)
+                    w = Int32(v & Int64(0xFFFFFFFF))
+                    le = (w >> Int32(24)) & Int32(0xFF)
+                    if kk >= R:
+                        le = Int32(0)
+                    ents.append(w)
+                    offs.append(ld_relaxed_sys_b64_raw(fb + Int64(le) * Int64(8)))
+                for u in cutlass.range_constexpr(UNROLL):
+                    kk = k + Int32(u * GS)
+                    if kk < R:
+                        w = ents[u]
+                        le = (w >> Int32(24)) & Int32(0xFF)
+                        ov = offs[u]
+                        oa = fb + Int64(le) * Int64(8)
+                        while (ov >> Int64(32)) & Int64(0xFFFFFFFF) != tag:
+                            ov = ld_relaxed_sys_b64_raw(oa)
+                        pos = kk - Int32(ov & Int64(0xFFFFFFFF))
+                        entry = w & Int32(0xFFFFFF)
+                        src_token_topk_idx[le, source, pos] = entry
+                        plain[Int32(E) + le * Int32(T) + pos] = entry
+                        if cutlass.const_expr(rank_counts is not None):
+                            cute.arch.atomic_add(
+                                rank_counts.iterator
+                                + Int32(source * self.max_tokens_per_rank)
+                                + entry // Int32(self.num_topk),
+                                Int32(1),
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                k = k + Int32(UNROLL * GS)
+            if cutlass.const_expr(x.chunks == 0):
+                if lane_in == Int32(0):
+                    sig = cute.make_ptr(Int64, Int64(x.dsig_addr) + Int64(jj) * Int64(8),
+                                        cute.AddressSpace.gmem, assumed_align=8)
+                    v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                    while v < epoch:
+                        v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+        cute.arch.fence_acq_rel_gpu()
+        cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
 
     @cute.jit
     def xnuma_snapshot(self, expert_recv_count_sum, warp_idx, lane_idx):
@@ -481,22 +701,26 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                 expert_id = Int32(offset + warp_idx * self.warp_threads + lane_idx)
                 if expert_id < Int32(self.num_total_experts):
                     dst_rank = expert_id // Int32(self.num_experts_per_rank)
-                    dst_local_expert = expert_id % Int32(self.num_experts_per_rank)
-                    status_u64 = cute.arch.load(
-                        expert_send_count.iterator + expert_id,
-                        Int64,
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                    token_count_u32 = Int32(status_u64 & Int64(0xFFFFFFFF))
-                    erc_local_base = expert_recv_count.iterator.toint()
-                    erc_elem_off = (
-                        Int32(self.local_rank) * Int32(self.num_experts_per_rank) + dst_local_expert
-                    ) * Int32(8)
-                    erc_peer_addr = peer_rank_ptr_mapper.map(
-                        erc_local_base, dst_rank, Int64(erc_elem_off),
-                    )
-                    stg_b64_raw(erc_peer_addr, Int64(token_count_u32))
+                    _do_peer_erc = Int32(1)
+                    if cutlass.const_expr(self.xnuma is not None):
+                        _do_peer_erc = (Int32(self.barrier_peer_mask) >> dst_rank) & Int32(1)
+                    if _do_peer_erc != Int32(0):
+                        dst_local_expert = expert_id % Int32(self.num_experts_per_rank)
+                        status_u64 = cute.arch.load(
+                            expert_send_count.iterator + expert_id,
+                            Int64,
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                        token_count_u32 = Int32(status_u64 & Int64(0xFFFFFFFF))
+                        erc_local_base = expert_recv_count.iterator.toint()
+                        erc_elem_off = (
+                            Int32(self.local_rank) * Int32(self.num_experts_per_rank) + dst_local_expert
+                        ) * Int32(8)
+                        erc_peer_addr = peer_rank_ptr_mapper.map(
+                            erc_local_base, dst_rank, Int64(erc_elem_off),
+                        )
+                        stg_b64_raw(erc_peer_addr, Int64(token_count_u32))
             cute.arch.fence_acq_rel_sys()
         cute.arch.barrier(
             barrier_id=self.dispatch_intra_cta_bar_id,
@@ -871,13 +1095,21 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
         # Chunked cross-NUMA dispatch (XnumaK1Config.chunks): bit j*chunks+c
         # is set once this warp saw chunk c of cross source j land.
         _xchunk = self.xnuma is not None and getattr(self.xnuma, "chunks", 0) > 0
+        _xchunk_wide = _xchunk and (
+            len(self.xnuma.cross_sources) * int(self.xnuma.chunks) > 64
+        )
         xready = Int64(0)
+        xready_hi = Int64(0)
         xepoch = Int64(0)
         if cutlass.const_expr(_xchunk):
             xepoch = cute.arch.load(
                 cute.make_ptr(Int64, Int64(self.xnuma.epoch_addr), cute.AddressSpace.gmem, assumed_align=8),
                 Int64, sem="acquire", scope="gpu",
             )
+        # Flagged records (XnumaK1Config.rflags): map / aux words of a cross
+        # source are polled for this epoch's tag.
+        _xflag = _xchunk and getattr(self.xnuma, "rflags", False)
+        xtag = xepoch & Int64(0xFFFFFFFF)
 
         current_expert_idx = Int32(-1)
         expert_start_idx = Int32(0)
@@ -1242,6 +1474,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                         # scales / weight from the inbox aux rows.
                         xc = self.xnuma
                         row_tok = src_token
+                        xflagrow = Int32(0)
                         sf_row_addr = (
                             inp_sf_local_base
                             + cur_peer_offset
@@ -1258,10 +1491,28 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                 if current_rank_in_expert_idx == Int32(xc.cross_sources[q]):
                                     xj = Int32(q)
                             rec_base = Int64(xc.inbox_addr) + Int64(xj) * Int64(xc.record_stride)
-                            mv = ldg_b32_raw(rec_base + Int64(xc.map_off) + Int64(src_token * Int32(4)))
+                            xmw = Int64(0)
+                            if cutlass.const_expr(_xflag):
+                                # offs[E] (R) was polled by CTA 0 before the
+                                # dispatch barrier; map at word E + 1 + R.
+                                rec_base = Int64(xc.frx_addr) + Int64(xj) * Int64(xc.fstride)
+                                xmw = Int64(xc.experts_per_rank + 1) + (
+                                    ld_relaxed_sys_b64_raw(rec_base + Int64(xc.experts_per_rank * 8)) & Int64(0xFFFFFFFF))
+                                mv = Int32(self.xflag_spin(rec_base + (xmw + Int64(src_token)) * Int64(8), xtag)
+                                           & Int64(0xFFFFFFFF))
+                                xflagrow = Int32(1)
+                            else:
+                                mv = ldg_b32_raw(rec_base + Int64(xc.map_off) + Int64(src_token * Int32(4)))
                             row_tok = mv & Int32(0xFFFFFF)
                             xbit = xj * Int32(xc.chunks) + (mv >> Int32(24))
-                            if (xready >> Int64(xbit)) & Int64(1) == Int64(0):
+                            if cutlass.const_expr(_xchunk_wide):
+                                _xr_word = xready
+                                if xbit >= Int32(64):
+                                    _xr_word = xready_hi
+                                _xr_seen = (_xr_word >> Int64(xbit & Int32(63))) & Int64(1)
+                            else:
+                                _xr_seen = (xready >> Int64(xbit)) & Int64(1)
+                            if _xr_seen == Int64(0):
                                 if lane_idx == Int32(0):
                                     csig = cute.make_ptr(
                                         Int64, Int64(xc.csig_addr) + Int64(xbit) * Int64(8),
@@ -1272,14 +1523,27 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                         cv = cute.arch.load(csig, Int64, sem="acquire", scope="sys")
                                 cute.arch.sync_warp()
                                 cute.arch.fence_acq_rel_sys()
-                                xready = xready | (Int64(1) << Int64(xbit))
+                                # NIC-written chunk rows feed TMA loads; fence once per chunk arrival.
+                                cute.arch.fence_proxy("async.global")
+                                if cutlass.const_expr(_xchunk_wide):
+                                    _xr_bit = Int64(1) << Int64(xbit & Int32(63))
+                                    if xbit >= Int32(64):
+                                        xready_hi = xready_hi | _xr_bit
+                                    else:
+                                        xready = xready | _xr_bit
+                                else:
+                                    xready = xready | (Int64(1) << Int64(xbit))
                                 if cutlass.const_expr(_ps.ENABLED):
                                     if lane_idx == Int32(0):
                                         _ps.stamp("k1_xchunk_last", _gt())
-                            sf_row_addr = rec_base + Int64(xc.aux_off) + Int64(row_tok * Int32(xc.aux_row_bytes))
-                            w_row_addr = sf_row_addr + Int64(self.sf_uint32_per_token * 4)
-                            # NIC-written rows feed a TMA load.
-                            cute.arch.fence_proxy("async.global")
+                            if cutlass.const_expr(_xflag):
+                                sf_row_addr = rec_base + (
+                                    xmw + Int64(xc.tokens_per_rank + xc.chunks)
+                                    + Int64(row_tok) * Int64(xc.aux_words)) * Int64(8)
+                                w_row_addr = sf_row_addr + Int64(self.sf_uint32_per_token * 8)
+                            else:
+                                sf_row_addr = rec_base + Int64(xc.aux_off) + Int64(row_tok * Int32(xc.aux_row_bytes))
+                                w_row_addr = sf_row_addr + Int64(self.sf_uint32_per_token * 4)
                         tma_src_addr = (
                             inp_tok_local_base
                             + cur_peer_offset
@@ -1355,7 +1619,11 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                 )
                                 sf_value = fc1_input_sf_buffer[cached_sf_pos]
                             else:
-                                if cutlass.const_expr(_xpack or _xchunk):
+                                if cutlass.const_expr(_xflag):
+                                    sf_addr = sf_row_addr + Int64(j * Int32(4))
+                                    if xflagrow == Int32(1):
+                                        sf_addr = sf_row_addr + Int64(j * Int32(8))
+                                elif cutlass.const_expr(_xpack or _xchunk):
                                     sf_addr = sf_row_addr + Int64(j * Int32(4))
                                 else:
                                     sf_addr = (
@@ -1370,10 +1638,20 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                             * Int32(4)
                                         )
                                     )
-                                sf_value = ldg_b32_raw(sf_addr)
+                                if cutlass.const_expr(_xflag):
+                                    if xflagrow == Int32(1):
+                                        sf_value = Int32(self.xflag_spin(sf_addr, xtag) & Int64(0xFFFFFFFF))
+                                    else:
+                                        sf_value = ldg_b32_raw(sf_addr)
+                                else:
+                                    sf_value = ldg_b32_raw(sf_addr)
                             sf_vals[i] = sf_value
                     if lane_idx == Int32(0):
-                        if cutlass.const_expr(_xpack or _xchunk):
+                        if cutlass.const_expr(_xflag):
+                            weight_addr = w_row_addr + Int64(src_topk * Int32(4))
+                            if xflagrow == Int32(1):
+                                weight_addr = w_row_addr + Int64(src_topk * Int32(8))
+                        elif cutlass.const_expr(_xpack or _xchunk):
                             weight_addr = w_row_addr + Int64(src_topk * Int32(4))
                         else:
                             weight_addr = (
@@ -1387,7 +1665,13 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                     * Int32(4)
                                 )
                             )
-                        weight = ldg_f32_raw(weight_addr)
+                        if cutlass.const_expr(_xflag):
+                            if xflagrow == Int32(1):
+                                weight = b32_as_f32(Int32(self.xflag_spin(weight_addr, xtag) & Int64(0xFFFFFFFF)))
+                            else:
+                                weight = ldg_f32_raw(weight_addr)
+                        else:
+                            weight = ldg_f32_raw(weight_addr)
 
                 for i in cutlass.range_constexpr(0, sf_passes, 1):
                     j = Int32(i * self.warp_threads) + lane_idx
@@ -1499,7 +1783,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                             # (fenced publish: the fence_acq_rel_gpu above is
                             # this add's release, the one before the ready
                             # stores in _push_k1_ready_work_tiles its acquire).
-                            sem=_PUBLISH_RMW_SEM,
+                            sem="release",
                             scope="gpu",
                         )
                         if old_count + Int32(1) == valid_tokens_in_tile:
@@ -1974,16 +2258,17 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
 
                 nbs_local_base = nvlink_barrier_signal.iterator.toint()
                 if lane_idx < Int32(self.world_size):
-                    signal_slot = (
-                        Int32(signal_slot_base * self.world_size)
-                        + signal_phase * Int32(self.world_size)
-                        + Int32(self.local_rank)
-                    )
-                    lane_peer_addr = peer_rank_ptr_mapper.map(
-                        nbs_local_base, lane_idx,
-                        Int64(signal_slot * Int32(4)),
-                    )
-                    stg_b32_raw(lane_peer_addr, target)
+                    if ((Int32(self.barrier_peer_mask) >> lane_idx) & Int32(1)) != Int32(0):
+                        signal_slot = (
+                            Int32(signal_slot_base * self.world_size)
+                            + signal_phase * Int32(self.world_size)
+                            + Int32(self.local_rank)
+                        )
+                        lane_peer_addr = peer_rank_ptr_mapper.map(
+                            nbs_local_base, lane_idx,
+                            Int64(signal_slot * Int32(4)),
+                        )
+                        stg_b32_raw(lane_peer_addr, target)
                 cute.arch.fence_acq_rel_sys()
                 cute.arch.sync_warp()
 
@@ -2043,7 +2328,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                         _ps.stamp(name, _gt())
 
     @cute.jit
-    def push_inputs(self, token_comm_args, sm_idx, warp_idx, lane_idx):
+    def push_inputs(self, token_comm_args, sm_idx, warp_idx, lane_idx, *, num_sms=None):
         """Push dispatch, after the reset barrier: copy each token's activation,
         scale and top-k weight rows into the shadow-of-this-rank of every
         same-NUMA peer that one of its experts lives on. One warp per
@@ -2064,7 +2349,8 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
         )
         my_shadow = Int64((self.local_rank + 1) * c.stride)
         task = sm_idx * Int32(self.num_dispatch_warps) + warp_idx
-        stride = token_comm_args.sm_count * Int32(self.num_dispatch_warps)
+        _pi_sms = token_comm_args.sm_count if num_sms is None else num_sms
+        stride = _pi_sms * Int32(self.num_dispatch_warps)
         n_tasks = Int32(n_peers) * tokens
         while task < n_tasks:
             pi = task // tokens
@@ -2170,165 +2456,369 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                     epilogue_grid_sync=True,
                 )
             self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_bar0")
-            if cutlass.const_expr(self.push is not None):
-                self.push_inputs(token_comm_args, cta_linear_id, local_warp_idx, lane_idx)
-                self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_push")
-
-            self.dispatch_prep(
-                token_comm_storage,
-                token_comm_args.topk_idx,
-                token_comm_args.expert_send_count,
-                token_comm_args.src_token_topk_idx,
-                token_comm_args.peer_rank_ptr_mapper,
-                cta_linear_id,
-                local_warp_idx,
-                lane_idx,
-                local_rank=self.local_rank,
-                num_tokens=token_comm_args.input_token_buffer.shape[0],
-                num_sms=token_comm_args.sm_count,
+            _use_dedicated_xwait = (
+                _XNUMA_DEDICATED_XWAIT_CTA
+                and self.xnuma is not None
+                and self.comm_backend != "gin"
+                and not self.rank_local_combine
+                and not getattr(self.xnuma, "rflags", False)
+                and not getattr(self.xnuma, "chunk_wait_all", False)
+                and getattr(self.xnuma, "xwait_done_addr", 0) != 0
             )
-
-            if cutlass.const_expr(self.rank_local_combine):
-                # Publish one immutable contributor count for every
-                # (source rank, source token, destination owner).  The
-                # existing dispatch admission protocol orders these remote
-                # stores before K2 can consume them.  Publish the source
-                # epoch through the same device-side path: K2 may finish a
-                # small tile before the terminal dispatch barrier, so reading
-                # the source GPU's host-written footer directly is not a
-                # valid cross-rank happens-before edge.
-                source_tokens = Int32(
-                    self.world_size * self.max_tokens_per_rank
+            if cutlass.const_expr(_use_dedicated_xwait):
+                x = self.xnuma
+                nthreads = self.num_dispatch_threads
+                bar_id = self.dispatch_intra_cta_bar_id
+                tid_in_group = local_warp_idx * Int32(self.warp_threads) + lane_idx
+                xwait_cta = token_comm_args.sm_count - Int32(1)
+                work_sms = token_comm_args.sm_count - Int32(1)
+                gmem = cute.AddressSpace.gmem
+                epoch = cute.arch.load(
+                    cute.make_ptr(Int64, Int64(x.epoch_addr), gmem, assumed_align=8),
+                    Int64, sem="acquire", scope="gpu",
                 )
-                if (
-                    cta_linear_id == Int32(0)
-                    and local_warp_idx == Int32(0)
-                    and lane_idx == Int32(0)
-                ):
-                    epoch = cute.arch.load(
-                        combine_ready_flags.iterator
-                        + Int32(self.max_tokens_per_rank * self.world_size),
-                        Int32,
-                        sem="acquire",
-                        scope="gpu",
+                if cta_linear_id == xwait_cta:
+                    if cutlass.const_expr(_ps.ENABLED):
+                        if local_warp_idx == Int32(0) and lane_idx == Int32(0):
+                            _ps.stamp("k1_xwait_in", _gt())
+                    for j in cutlass.range_constexpr(len(x.cross_sources)):
+                        if local_warp_idx == Int32(j % self.num_dispatch_warps):
+                            if lane_idx == Int32(0):
+                                sig = cute.make_ptr(
+                                    Int64, Int64(x.dsig_addr) + Int64(j) * Int64(8),
+                                    gmem, assumed_align=8,
+                                )
+                                v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                                while v < epoch:
+                                    v = cute.arch.load(sig, Int64, sem="acquire", scope="sys")
+                                if cutlass.const_expr(_ps.ENABLED):
+                                    t_arr = _gt()
+                                    _ps.stamp("x_arrive_first", t_arr)
+                                    _ps.stamp("x_arrive_last", t_arr)
+                            cute.arch.sync_warp()
+                            source = x.cross_sources[j]
+                            rec = cute.make_tensor(
+                                cute.make_ptr(
+                                    Int32, Int64(x.inbox_addr + j * (x.record_stride or x.record_bytes)),
+                                    gmem, assumed_align=4,
+                                ),
+                                cute.make_layout(x.experts_per_rank * (1 + x.tokens_per_rank)),
+                            )
+                            e = lane_idx
+                            while e < Int32(x.experts_per_rank):
+                                n = rec[e]
+                                token_comm_args.expert_recv_count[source, e] = Int64(n)
+                                pos = Int32(0)
+                                while pos < n:
+                                    entry = rec[
+                                        Int32(x.experts_per_rank) + e * Int32(x.tokens_per_rank) + pos
+                                    ]
+                                    token_comm_args.src_token_topk_idx[e, source, pos] = entry
+                                    pos = pos + Int32(1)
+                                e = e + Int32(32)
+                    cute.arch.fence_acq_rel_gpu()
+                    cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+                    if tid_in_group == Int32(0):
+                        cute.arch.store(
+                            cute.make_ptr(Int64, Int64(x.xwait_done_addr), gmem, assumed_align=8),
+                            epoch, sem="release", scope="gpu",
+                        )
+                        if cutlass.const_expr(_ps.ENABLED):
+                            _ps.stamp("k1_xwait", _gt())
+                else:
+                    if cutlass.const_expr(self.push is not None):
+                        self.push_inputs(token_comm_args, cta_linear_id, local_warp_idx, lane_idx, num_sms=work_sms)
+                        self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_push")
+                    self.dispatch_prep(
+                        token_comm_storage,
+                        token_comm_args.topk_idx,
+                        token_comm_args.expert_send_count,
+                        token_comm_args.src_token_topk_idx,
+                        token_comm_args.peer_rank_ptr_mapper,
+                        cta_linear_id,
+                        local_warp_idx,
+                        lane_idx,
+                        local_rank=self.local_rank,
+                        num_tokens=token_comm_args.input_token_buffer.shape[0],
+                        num_sms=work_sms,
                     )
-                    for dst in cutlass.range_constexpr(self.world_size):
-                        # p2p_split: a cross-NUMA owner installs this rank's
-                        # counts from the xnuma record (xnuma_wait_unpack) and
-                        # returns partials through the transport, not a flag;
-                        # a peer store to it would land in the local shadow.
-                        if cutlass.const_expr(not self._xnuma_cross(dst)):
-                            peer_epoch = (
-                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                    token_comm_args.fc2_done_counter.iterator
-                                    + source_tokens
-                                    + Int32(self.local_rank),
-                                    Int32(dst),
+                    self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_prep")
+                    sn_gsync = cute.make_tensor(
+                        cute.make_ptr(Int32, Int64(x.same_numa_gsync_addr), gmem, assumed_align=4),
+                        cute.make_layout(1),
+                    )
+                    software_grid_sync(sn_gsync, cta_linear_id, work_sms, tid_in_group, num_threads=nthreads)
+                    if cta_linear_id == Int32(0):
+                        for offset in cutlass.range_constexpr(0, self.num_total_experts, self.experts_per_dispatch_pass):
+                            expert_id = Int32(offset + local_warp_idx * self.warp_threads + lane_idx)
+                            if expert_id < Int32(self.num_total_experts):
+                                dst_rank = expert_id // Int32(self.num_experts_per_rank)
+                                if ((Int32(self.barrier_peer_mask) >> dst_rank) & Int32(1)) != Int32(0):
+                                    dst_local_expert = expert_id % Int32(self.num_experts_per_rank)
+                                    status_u64 = cute.arch.load(
+                                        token_comm_args.expert_send_count.iterator + expert_id,
+                                        Int64, sem="relaxed", scope="gpu",
+                                    )
+                                    token_count_u32 = Int32(status_u64 & Int64(0xFFFFFFFF))
+                                    erc_local_base = token_comm_args.expert_recv_count.iterator.toint()
+                                    erc_elem_off = (
+                                        Int32(self.local_rank) * Int32(self.num_experts_per_rank) + dst_local_expert
+                                    ) * Int32(8)
+                                    erc_peer_addr = token_comm_args.peer_rank_ptr_mapper.map(
+                                        erc_local_base, dst_rank, Int64(erc_elem_off),
+                                    )
+                                    stg_b64_raw(erc_peer_addr, Int64(token_count_u32))
+                        cute.arch.fence_acq_rel_sys()
+                        cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+                        self.nvlink_barrier(
+                            token_comm_args.nvlink_barrier_signal,
+                            token_comm_args.nvlink_barrier_counter,
+                            token_comm_args.grid_sync_counter,
+                            token_comm_args.peer_rank_ptr_mapper,
+                            cta_linear_id,
+                            local_warp_idx,
+                            lane_idx,
+                            slot=0,
+                            num_sms=token_comm_args.sm_count,
+                            prologue_grid_sync=False,
+                            epilogue_grid_sync=False,
+                        )
+                        if tid_in_group == Int32(0):
+                            xd_ptr = cute.make_ptr(Int64, Int64(x.xwait_done_addr), gmem, assumed_align=8)
+                            xv = cute.arch.load(xd_ptr, Int64, sem="acquire", scope="gpu")
+                            while xv < epoch:
+                                xv = cute.arch.load(xd_ptr, Int64, sem="acquire", scope="gpu")
+                        cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+                        for offset in cutlass.range_constexpr(0, self.num_experts_per_rank, self.experts_per_dispatch_pass):
+                            local_expert = Int32(offset + local_warp_idx * self.warp_threads + lane_idx)
+                            if local_expert < Int32(self.num_experts_per_rank):
+                                total_count = Int32(0)
+                                for rank in cutlass.range_constexpr(0, self.world_size, 1):
+                                    packed = token_comm_args.expert_recv_count[rank, local_expert]
+                                    total_count = total_count + Int32(packed & Int64(0xFFFFFFFF))
+                                publishers = Int64(self.world_size) * Int64(token_comm_args.sm_count)
+                                token_comm_args.expert_recv_count_sum[local_expert] = (
+                                    (publishers << Int64(32)) | (Int64(total_count) & Int64(0xFFFFFFFF))
                                 )
-                            )
-                            cute.arch.store(
-                                peer_epoch,
-                                epoch,
-                                sem="release",
-                                scope="sys",
-                            )
-                token = (
-                    cta_linear_id * Int32(self.num_dispatch_threads)
-                    + local_warp_idx * Int32(32)
-                    + lane_idx
-                )
-                stride = Int32(
-                    token_comm_args.sm_count * self.num_dispatch_threads
-                )
-                while token < Int32(self.max_tokens_per_rank):
-                    key = Int32(
-                        self.local_rank * self.max_tokens_per_rank
-                    ) + token
-                    for dst in cutlass.range_constexpr(self.world_size):
-                        if cutlass.const_expr(not self._xnuma_cross(dst)):
-                            count = Int32(0)
-                            plan = Int32(0)
-                            for slot in cutlass.range_constexpr(self.num_topk):
-                                expert = Int32(
-                                    token_comm_args.topk_idx[token, slot]
-                                )
-                                if (
-                                    expert >= Int32(dst * self.num_experts_per_rank)
-                                    and expert
-                                    < Int32((dst + 1) * self.num_experts_per_rank)
-                                ):
-                                    if cutlass.const_expr(self.rank_local_vector_reduce):
-                                        plan |= Int32(slot) << (
-                                            count * Int32(RANK_COMBINE_PLAN_SLOT_BITS)
-                                        )
-                                    count += Int32(1)
-                            if cutlass.const_expr(self.rank_local_vector_reduce):
-                                peer_plan = token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                    token_comm_args.fc2_done_counter.iterator
-                                    + source_tokens + Int32(self.world_size) + key,
-                                    Int32(dst),
-                                )
-                                # Original slot order; fresh on every replay, including
-                                # count zero. The existing count release/admission
-                                # orders this payload before its K2 consumer.
                                 cute.arch.store(
-                                    peer_plan,
-                                    plan | (count << Int32(RANK_COMBINE_PLAN_COUNT_SHIFT)),
+                                    cute.make_ptr(Int32, Int64(x.k2tot_addr) + Int64(local_expert) * Int64(4), gmem, assumed_align=4),
+                                    total_count, sem="relaxed", scope="gpu",
                                 )
-                            peer_count = (
-                                token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
-                                    token_comm_args.fc2_done_counter.iterator + key,
-                                    Int32(dst),
-                                )
-                            )
+                        cute.arch.fence_acq_rel_gpu()
+                        cute.arch.barrier(barrier_id=bar_id, number_of_threads=nthreads)
+                        if tid_in_group == Int32(0):
                             cute.arch.store(
-                                peer_count,
-                                count,
-                                sem="release",
-                                scope="sys",
+                                cute.make_ptr(Int64, Int64(x.k2meta_addr), gmem, assumed_align=8),
+                                epoch, sem="release", scope="gpu",
                             )
-                    token += stride
+                software_grid_sync(
+                    token_comm_args.grid_sync_counter,
+                    cta_linear_id,
+                    token_comm_args.sm_count,
+                    tid_in_group,
+                    num_threads=nthreads,
+                )
+                self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_dbar")
+            else:
+                if cutlass.const_expr(self.push is not None):
+                    self.push_inputs(token_comm_args, cta_linear_id, local_warp_idx, lane_idx)
+                    self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_push")
 
-        self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_prep")
-        if iket_active:
-            _iket.range_pop()
-            _iket.range_push("Dispatch_Barrier")
-
-        if cutlass.const_expr(self.xnuma is not None):
-            if cta_linear_id == Int32(0):
-                self.xnuma_wait_unpack(
-                    token_comm_args.expert_recv_count,
+                self.dispatch_prep(
+                    token_comm_storage,
+                    token_comm_args.topk_idx,
+                    token_comm_args.expert_send_count,
                     token_comm_args.src_token_topk_idx,
+                    token_comm_args.peer_rank_ptr_mapper,
+                    cta_linear_id,
                     local_warp_idx,
                     lane_idx,
-                    rank_counts=(
-                        token_comm_args.fc2_done_counter
-                        if self.rank_local_combine
-                        else None
-                    ),
+                    local_rank=self.local_rank,
+                    num_tokens=token_comm_args.input_token_buffer.shape[0],
+                    num_sms=token_comm_args.sm_count,
                 )
-            self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_xwait")
 
-        if cutlass.const_expr(self.comm_backend != "gin"):
-            self.dispatch_barrier(
-                token_comm_args.expert_send_count,
-                token_comm_args.expert_recv_count,
-                token_comm_args.expert_recv_count_sum,
-                token_comm_args.nvlink_barrier_signal,
-                token_comm_args.grid_sync_counter,
-                token_comm_args.peer_rank_ptr_mapper,
-                cta_linear_id,
-                local_warp_idx,
-                lane_idx,
-                num_sms=token_comm_args.sm_count,
-                nvlink_barrier_counter=token_comm_args.nvlink_barrier_counter,
-            )
-        self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_dbar")
-        if cutlass.const_expr(self.xnuma is not None):
-            if cta_linear_id == Int32(0):
-                self.xnuma_snapshot(
-                    token_comm_args.expert_recv_count_sum, local_warp_idx, lane_idx
+                if cutlass.const_expr(self.rank_local_combine):
+                    # Publish one immutable contributor count for every
+                    # (source rank, source token, destination owner).  The
+                    # existing dispatch admission protocol orders these remote
+                    # stores before K2 can consume them.  Publish the source
+                    # epoch through the same device-side path: K2 may finish a
+                    # small tile before the terminal dispatch barrier, so reading
+                    # the source GPU's host-written footer directly is not a
+                    # valid cross-rank happens-before edge.
+                    source_tokens = Int32(
+                        self.world_size * self.max_tokens_per_rank
+                    )
+                    epoch = Int32(0)
+                    if (
+                        cta_linear_id == Int32(0)
+                        and local_warp_idx == Int32(0)
+                        and lane_idx == Int32(0)
+                    ):
+                        epoch = cute.arch.load(
+                            combine_ready_flags.iterator
+                            + Int32(self.max_tokens_per_rank * self.world_size),
+                            Int32,
+                            sem="acquire",
+                            scope="gpu",
+                        )
+                        for dst in cutlass.range_constexpr(self.world_size):
+                            # p2p_split: a cross-NUMA owner installs this rank's
+                            # counts from the xnuma record (xnuma_wait_unpack) and
+                            # returns partials through the transport, not a flag;
+                            # a peer store to it would land in the local shadow.
+                            if cutlass.const_expr(not self._xnuma_cross(dst)):
+                                peer_epoch = (
+                                    token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
+                                        token_comm_args.fc2_done_counter.iterator
+                                        + source_tokens
+                                        + Int32(self.local_rank),
+                                        Int32(dst),
+                                    )
+                                )
+                                cute.arch.store(
+                                    peer_epoch,
+                                    epoch,
+                                    sem="release",
+                                    scope="sys",
+                                )
+                    token = (
+                        cta_linear_id * Int32(self.num_dispatch_threads)
+                        + local_warp_idx * Int32(32)
+                        + lane_idx
+                    )
+                    stride = Int32(
+                        token_comm_args.sm_count * self.num_dispatch_threads
+                    )
+                    while token < Int32(self.max_tokens_per_rank):
+                        key = Int32(
+                            self.local_rank * self.max_tokens_per_rank
+                        ) + token
+                        for dst in cutlass.range_constexpr(self.world_size):
+                            if cutlass.const_expr(not self._xnuma_cross(dst)):
+                                count = Int32(0)
+                                plan = Int32(0)
+                                for slot in cutlass.range_constexpr(self.num_topk):
+                                    expert = Int32(
+                                        token_comm_args.topk_idx[token, slot]
+                                    )
+                                    if (
+                                        expert >= Int32(dst * self.num_experts_per_rank)
+                                        and expert
+                                        < Int32((dst + 1) * self.num_experts_per_rank)
+                                    ):
+                                        if cutlass.const_expr(self.rank_local_vector_reduce):
+                                            plan |= Int32(slot) << (
+                                                count * Int32(RANK_COMBINE_PLAN_SLOT_BITS)
+                                            )
+                                        count += Int32(1)
+                                if cutlass.const_expr(self.rank_local_vector_reduce):
+                                    peer_plan = token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
+                                        token_comm_args.fc2_done_counter.iterator
+                                        + source_tokens + Int32(self.world_size) + key,
+                                        Int32(dst),
+                                    )
+                                    # Original slot order; fresh on every replay, including
+                                    # count zero. The existing count release/admission
+                                    # orders this payload before its K2 consumer.
+                                    cute.arch.store(
+                                        peer_plan,
+                                        plan | (count << Int32(RANK_COMBINE_PLAN_COUNT_SHIFT)),
+                                    )
+                                peer_count = (
+                                    token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
+                                        token_comm_args.fc2_done_counter.iterator + key,
+                                        Int32(dst),
+                                    )
+                                )
+                                cute.arch.store(
+                                    peer_count,
+                                    count,
+                                    sem="release",
+                                    scope="sys",
+                                )
+                        token += stride
+
+        _skip_post_dedicated = (
+            _XNUMA_DEDICATED_XWAIT_CTA
+            and self.xnuma is not None
+            and self.comm_backend != "gin"
+            and not self.rank_local_combine
+            and not getattr(self.xnuma, "rflags", False)
+            and not getattr(self.xnuma, "chunk_wait_all", False)
+            and getattr(self.xnuma, "xwait_done_addr", 0) != 0
+        )
+        if cutlass.const_expr(not _skip_post_dedicated):
+            self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_prep")
+            if iket_active:
+                _iket.range_pop()
+                _iket.range_push("Dispatch_Barrier")
+
+            if cutlass.const_expr(self.xnuma is not None):
+                if cutlass.const_expr(getattr(self.xnuma, "rflags", False)):
+                    if cta_linear_id == Int32(0):
+                        self.xnuma_install_flagged(
+                            token_comm_args.expert_recv_count,
+                            token_comm_args.src_token_topk_idx,
+                            local_warp_idx,
+                            lane_idx,
+                            rank_counts=(
+                                token_comm_args.fc2_done_counter
+                                if self.rank_local_combine
+                                else None
+                            ),
+                        )
+                elif cutlass.const_expr(self.comm_backend != "gin"):
+                    self.xnuma_wait_unpack(
+                        token_comm_args.expert_recv_count,
+                        token_comm_args.src_token_topk_idx,
+                        local_warp_idx,
+                        lane_idx,
+                        rank_counts=(
+                            token_comm_args.fc2_done_counter
+                            if self.rank_local_combine
+                            else None
+                        ),
+                        cta_linear_id=cta_linear_id,
+                        num_sms=token_comm_args.sm_count,
+                        grid_sync_counter=token_comm_args.grid_sync_counter,
+                    )
+                else:
+                    if cta_linear_id == Int32(0):
+                        self.xnuma_wait_unpack(
+                            token_comm_args.expert_recv_count,
+                            token_comm_args.src_token_topk_idx,
+                            local_warp_idx,
+                            lane_idx,
+                            rank_counts=(
+                                token_comm_args.fc2_done_counter
+                                if self.rank_local_combine
+                                else None
+                            ),
+                        )
+                self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_xwait")
+
+            if cutlass.const_expr(self.comm_backend != "gin"):
+                self.dispatch_barrier(
+                    token_comm_args.expert_send_count,
+                    token_comm_args.expert_recv_count,
+                    token_comm_args.expert_recv_count_sum,
+                    token_comm_args.nvlink_barrier_signal,
+                    token_comm_args.grid_sync_counter,
+                    token_comm_args.peer_rank_ptr_mapper,
+                    cta_linear_id,
+                    local_warp_idx,
+                    lane_idx,
+                    num_sms=token_comm_args.sm_count,
+                    nvlink_barrier_counter=token_comm_args.nvlink_barrier_counter,
                 )
+            self._ps_cta0(cta_linear_id, local_warp_idx, lane_idx, "k1_dbar")
+            if cutlass.const_expr(self.xnuma is not None):
+                if cta_linear_id == Int32(0):
+                    self.xnuma_snapshot(
+                        token_comm_args.expert_recv_count_sum, local_warp_idx, lane_idx
+                    )
 
         nb_dispatch_to_sched = pipeline.NamedBarrier(
             barrier_id=self.dispatch_to_sched_named_barrier_id,
@@ -2379,6 +2869,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                 _ps.stamp("k1_pull_done", _ps_now)
                 _ps.stamp("k1_pull_exit_min", _ps_now)
         if cutlass.const_expr(self.k1_ready_queue):
+            is_last_producer = Int32(0)
             if lane_idx == Int32(0):
                 old_done = cute.arch.atomic_add(
                     k1_ready_queue_state.iterator + Int32(6),
@@ -2390,21 +2881,59 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                     token_comm_args.sm_count * self.num_dispatch_warps
                 )
                 if old_done + Int32(1) == expected_producers:
-                    for _ in cutlass.range(
-                        0, token_comm_args.sm_count, 1, unroll=1
-                    ):
-                        self._push_k1_ready_queue(
-                            k1_ready_queue_desc,
-                            k1_ready_queue_ready,
-                            k1_ready_queue_state,
-                            expert_idx=Int32(-1),
-                            tile_m_idx=Int32(0),
-                            tile_n_idx=Int32(0),
-                            cumulative_data=Int32(0),
-                            cumulative_sf=Int32(0),
-                            cumulative_token_block=Int32(0),
-                            valid_tokens=Int32(0),
-                        )
+                    is_last_producer = Int32(1)
+            is_last_producer = cute.arch.shuffle_sync(
+                is_last_producer,
+                offset=0,
+                mask=0xFFFFFFFF,
+                mask_and_clamp=31,
+            )
+            if is_last_producer != Int32(0):
+                sentinel_base = Int32(0)
+                if lane_idx == Int32(0):
+                    sentinel_base = cute.arch.atomic_add(
+                        k1_ready_queue_state.iterator + Int32(4),
+                        Int32(token_comm_args.sm_count),
+                        scope="gpu",
+                    )
+                sentinel_base = cute.arch.shuffle_sync(
+                    sentinel_base,
+                    offset=0,
+                    mask=0xFFFFFFFF,
+                    mask_and_clamp=31,
+                )
+                sentinel_idx = lane_idx
+                while sentinel_idx < Int32(token_comm_args.sm_count):
+                    queue_pos = (
+                        Int32(self.k1_ready_queue_base)
+                        + sentinel_base
+                        + sentinel_idx
+                    )
+                    desc_base = queue_pos * Int32(7)
+                    k1_ready_queue_desc[desc_base + Int32(0)] = Int32(-1)
+                    k1_ready_queue_desc[desc_base + Int32(1)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(2)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(3)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(4)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(5)] = Int32(0)
+                    k1_ready_queue_desc[desc_base + Int32(6)] = Int32(0)
+                    sentinel_idx = sentinel_idx + Int32(32)
+                cute.arch.sync_warp()
+                cute.arch.fence_acq_rel_gpu()
+                sentinel_idx = lane_idx
+                while sentinel_idx < Int32(token_comm_args.sm_count):
+                    queue_pos = (
+                        Int32(self.k1_ready_queue_base)
+                        + sentinel_base
+                        + sentinel_idx
+                    )
+                    cute.arch.store(
+                        k1_ready_queue_ready.iterator + queue_pos,
+                        Int32(1),
+                        sem=_PUBLISH_SEM,
+                        scope="gpu",
+                    )
+                    sentinel_idx = sentinel_idx + Int32(32)
 
         if cutlass.const_expr(not self.dispatch_compute_overlap):
             # A/B reference path: preserve the same pull algorithm and all
@@ -2567,6 +3096,88 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
             _iket.range_pop()
 
     @cute.jit
+    def kernel_tail_fused_single(
+        self,
+        token_comm_args,
+        *,
+        warp_idx,
+        lane_idx,
+        tidx,
+    ):
+        """Single-barrier cleanup for fused single-kernel p2p_split."""
+        nb_kernel_tail = pipeline.NamedBarrier(
+            barrier_id=self.kernel_tail_named_barrier_id,
+            num_threads=self.kernel_tail_threads,
+        )
+        _iket.range_push("kernel_tail_cta_rendezvous")
+        nb_kernel_tail.arrive_and_wait()
+        _iket.range_pop()
+
+        if (warp_idx >= self.dispatch_warp_start) and (
+            warp_idx < self.dispatch_warp_start + self.num_dispatch_warps
+        ):
+            bidx, bidy, bidz = cute.arch.block_idx()
+            cta_linear_id = (
+                Int32(bidx)
+                + Int32(self.cluster_shape_mn[1]) * Int32(bidy)
+                + Int32(self.cluster_shape_mn[1] * self.cluster_shape_mn[0])
+                * Int32(bidz)
+            )
+            local_warp_idx = Int32(warp_idx) - Int32(self.dispatch_warp_start)
+            tid_in_group = local_warp_idx * Int32(self.warp_threads) + lane_idx
+            dispatch_threads: cutlass.Constexpr[int] = (
+                self.num_dispatch_warps * self.warp_threads
+            )
+            software_grid_sync(
+                token_comm_args.grid_sync_counter,
+                cta_linear_id,
+                token_comm_args.sm_count,
+                tid_in_group,
+                num_threads=dispatch_threads,
+            )
+            if cta_linear_id == Int32(0):
+                thread_linear = tid_in_group
+                stride = Int32(dispatch_threads)
+                recv_total: cutlass.Constexpr[int] = (
+                    self.world_size * self.num_experts_per_rank
+                )
+                i = thread_linear
+                while i < Int32(recv_total):
+                    rank_idx = i // Int32(self.num_experts_per_rank)
+                    expert_idx = i % Int32(self.num_experts_per_rank)
+                    token_comm_args.expert_recv_count[rank_idx, expert_idx] = Int64(0)
+                    i = i + stride
+
+                i = thread_linear
+                while i < Int32(self.num_experts_per_rank):
+                    token_comm_args.expert_recv_count_sum[i] = Int64(0)
+                    i = i + stride
+
+                if cutlass.const_expr(dispatch_threads > 32):
+                    cute.arch.barrier(
+                        barrier_id=0, number_of_threads=dispatch_threads
+                    )
+                else:
+                    cute.arch.sync_warp()
+                cute.arch.fence_acq_rel_sys()
+
+                self.nvlink_barrier(
+                    token_comm_args.nvlink_barrier_signal,
+                    token_comm_args.nvlink_barrier_counter,
+                    token_comm_args.grid_sync_counter,
+                    token_comm_args.peer_rank_ptr_mapper,
+                    Int32(0),
+                    local_warp_idx,
+                    lane_idx,
+                    slot=1,
+                    num_sms=1,
+                    prologue_grid_sync=False,
+                    epilogue_grid_sync=False,
+                    signal_slot_base=32,
+                    counter_index=1,
+                )
+
+    @cute.jit
     def kernel_tail_after_grid_drain_epoch(
         self,
         token_comm_args,
@@ -2645,23 +3256,73 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
             self._ps_cta0(Int32(0), local_warp_idx, lane_idx, "fin_b")
 
     @cute.jit
-    def kernel_tail_ibgda(
+    def kernel_tail_after_grid_drain_single(
         self,
         token_comm_args,
         *,
         warp_idx,
         lane_idx,
-        tidx,
     ):
-        """Rendezvous K1 threads for the externally staged transport path.
+        """Single-barrier finalizer for non-rank-local-combine p2p_split.
 
-        Cross-rank dispatch/combine completion is enforced by stream-ordered
-        communication barriers in the host launcher.  Persistent K1 therefore only
-        needs its ordinary CTA-local tail rendezvous; replay counters are
-        reset by the launcher before the next invocation.
+        Both K1 and K2 on this rank have finished before this CTA launches, and
+        all same-NUMA writes to this rank's expert_recv_count happened before
+        this call's K1 dispatch barrier. Zeroing local expert_recv_count /
+        expert_recv_count_sum BEFORE the single same-NUMA nvlink_barrier
+        guarantees both: (1) all same-NUMA K2 combine writes have landed, and
+        (2) all same-NUMA peers have zeroed their counts before any peer can
+        begin the next call's K1 (even with reset_barrier_elided).
         """
-        nb_kernel_tail = pipeline.NamedBarrier(
-            barrier_id=self.kernel_tail_named_barrier_id,
-            num_threads=self.kernel_tail_threads,
-        )
-        nb_kernel_tail.arrive_and_wait()
+        if (warp_idx >= self.dispatch_warp_start) and (
+            warp_idx < self.dispatch_warp_start + self.num_dispatch_warps
+        ):
+            local_warp_idx = Int32(warp_idx) - Int32(
+                self.dispatch_warp_start
+            )
+            self._ps_cta0(Int32(0), local_warp_idx, lane_idx, "fin_in")
+            thread_linear = (
+                local_warp_idx * Int32(self.warp_threads) + lane_idx
+            )
+            stride = Int32(self.kernel_tail_threads)
+            recv_total: cutlass.Constexpr[int] = (
+                self.world_size * self.num_experts_per_rank
+            )
+            i = thread_linear
+            while i < Int32(recv_total):
+                rank_idx = i // Int32(self.num_experts_per_rank)
+                expert_idx = i % Int32(self.num_experts_per_rank)
+                token_comm_args.expert_recv_count[
+                    rank_idx, expert_idx
+                ] = Int64(0)
+                i = i + stride
+
+            i = thread_linear
+            while i < Int32(self.num_experts_per_rank):
+                token_comm_args.expert_recv_count_sum[i] = Int64(0)
+                i = i + stride
+
+            if cutlass.const_expr(self.kernel_tail_threads > 32):
+                cute.arch.barrier(
+                    barrier_id=0, number_of_threads=self.kernel_tail_threads
+                )
+            else:
+                cute.arch.sync_warp()
+            cute.arch.fence_acq_rel_sys()
+
+            self.nvlink_barrier(
+                token_comm_args.nvlink_barrier_signal,
+                token_comm_args.nvlink_barrier_counter,
+                token_comm_args.grid_sync_counter,
+                token_comm_args.peer_rank_ptr_mapper,
+                Int32(0),
+                local_warp_idx,
+                lane_idx,
+                slot=1,
+                num_sms=1,
+                prologue_grid_sync=False,
+                epilogue_grid_sync=False,
+                signal_slot_base=32,
+                counter_index=1,
+            )
+            self._ps_cta0(Int32(0), local_warp_idx, lane_idx, "fin_b")
+

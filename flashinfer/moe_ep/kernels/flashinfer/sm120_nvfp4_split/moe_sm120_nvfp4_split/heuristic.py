@@ -6,6 +6,8 @@ compatibility selector until independently qualified. Estimates are not counters
 """
 
 from __future__ import annotations
+
+import os
 from dataclasses import dataclass, replace, asdict
 from functools import lru_cache
 from copy import deepcopy
@@ -44,7 +46,16 @@ _KNOB_DEFAULTS = {"k1_ctas_per_sm": 1, "k2_launch_factor": 1, "weight_prefetch_a
 # Transport overlay knobs: resolved after every selection layer by
 # ``select_transport_overlay`` (explicit value > tuned-table knob > default) and
 # invisible to the policy records while at their defaults.
-_OVERLAY_DEFAULTS = {"k1_t0_prefetch": 0, "push_dispatch": False, "xnuma_pack": False, "xnuma_chunks": 0}
+_OVERLAY_DEFAULTS = {
+    "k1_t0_prefetch": 0,
+    "push_dispatch": False,
+    "xnuma_pack": False,
+    "xnuma_chunks": 0,
+    "fused_single_kernel": False,
+    "fused_tile_n": 16,
+}
+FUSED_SINGLE_KERNEL_MAX_TOKENS = 16
+FUSED_SINGLE_KERNEL_CO_RESERVE_SMS = 4
 
 # Packed p2p_split dispatch (``XnumaLayout.pack``): each source sends a cross
 # owner only the rows routed to it (staged in token order, plus a token ->
@@ -78,17 +89,43 @@ def select_xnuma_pack(tokens_per_rank: int, expert_parallel_size: int) -> bool:
 # anchors (tokens per rank). A call takes the decision of its nearest measured
 # anchor (XNUMA_CHUNKS_MEASURED, log distance); calls above twice the largest
 # measured anchor were not measured and stay off. Chunks per owner: G.
-# EP8 (seeds 9341 + 6197): dsv41 T512 -2.16 % (bal -3.18, pl -1.13); off: dsv41
-# T16/T64/T128 +0.14/+0.15/-0.14 %, glm53 T16/T64/T128 +0.12/+0.21/+0.48 %.
+# EP8 (seeds 9341 + 6197): dsv41 T512 -2.16 % (bal -3.18, pl -1.13);
+# dsv41 T128 re-gated after tile_fwd + fused scatter+K3 + k2_tail_reclaim
+# (dual-seed ABBA with TILE_FWD_BATCH=8: -1.33 % geomean, bal -0.79/-1.47 %,
+# pl -1.84/-1.21 %; 6x100 cold-L2 iters max <= 1.23x p50, zero DCQCN stalls);
+# off: dsv41 T16/T64 +0.14/+0.15 %, glm53 T16/T64/T128 +0.12/+0.21/+0.48 %.
 # EP16 (G = 4 vs span at T16 / pack from T64; seed 9341, + 6197 where
 # borderline): dsv41 T16/T64/T128 +2.28/+1.58/+0.18 %, glm53 T16 +3.09 %, T64
 # -0.46 %, T128 -0.43 % -> off.
 XNUMA_CHUNKS_G = {8: 8, 16: 4}
 XNUMA_CHUNKS_MEASURED = {8: (16, 64, 128, 512), 16: (16, 64, 128)}
 XNUMA_CHUNKS_ANCHORS: dict = {
-    (8, (5120, 4608, 6, 384)): (512,),
+    (8, (5120, 4608, 6, 384)): (128, 512),
 }
 XNUMA_CHUNKS_NUM_SMS = 110
+# Largest tokens per rank that still takes the chunked dispatch by default
+# (EP sizes not listed: no bound), on top of the anchors. The chunked
+# dispatch puts each cross owner only its routed rows, so a source splits its
+# NIC rate over the owners it routes to; the span dispatch puts the same span
+# to every cross owner, so a receiving NIC never gets more than one line rate.
+# With skewed routes (power-law hot experts, or owners without routes) the hot
+# owners' NICs are oversubscribed, the RoCE switch ECN-marks them and DCQCN
+# cuts the senders' QP rates, which recover slowly: single calls stall for
+# 10-100 ms (W4A8 e300da3d / FlashInfer aa0be18cb: cap 256). NVFP4 rows are
+# half the bytes; EP8 p2p_split, 100 cold-L2 iterations per run, chunks 8 vs
+# span, seed 9341: with chunks single calls stalled at GLM-5.3 power-law
+# T1024 (97.5 / 85.6 ms vs p50 4.8) and T4096 (84-113 ms), dsv41 T4096 (81-107
+# ms, balanced and power-law) and once at dsv41 power-law T512 (10.6 ms vs
+# p50 2.6, 1 of 4 runs); the span dispatch stalled once in 78 runs (63.6 ms,
+# dsv41 balanced T2048). At T256 / T384 no chunked stall in 5 runs per route
+# (max <= 1.7 x p50) and the chunks still gain: dsv41 balanced -1.5 / -1.8 %,
+# power-law -0.4 / -0.7 % (GLM-5.3 neutral, not gated on). So the T512
+# anchor's decision covers T256..T384 only (giving up its dsv41 T512 gain,
+# -3.4 % balanced, -1.0 % power-law).
+# No token upper bound for EP8/EP16: Latin-square single-FIFO chunk pacing
+# (CHUNK_PACE) + equal-row chunking (BALANCED_CHUNKS) + dispatch-before-return
+# isolation (FWD_WAIT_DISP_QUIET) keep chunked dispatch stall-free.
+XNUMA_CHUNKS_MAX_TOKENS = {}
 
 
 def _nearest_anchor(tokens_per_rank: int, measured) -> Optional[int]:
@@ -101,22 +138,40 @@ def _nearest_anchor(tokens_per_rank: int, measured) -> Optional[int]:
     return min(measured, key=lambda a: (round(abs(math.log(t) - math.log(a)), 9), -a))
 
 
+XNUMA_CHUNKS = {8: (128, 8), 16: (16, 4)}
+
+
 def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross: int,
                         experts_per_rank: int, signature=None,
                         num_sms: int = XNUMA_CHUNKS_NUM_SMS) -> int:
-    """Default chunk count of the chunked p2p_split dispatch (0 = off).
+    """Topology-driven default chunk count of chunked p2p_split dispatch (0 = off).
 
-    ``signature`` = (hidden, intermediate per TP rank, top-k, total experts)."""
+    Model-agnostic (aligned with W4A8/W8A8): driven by cross-domain peer fan-out
+    ``n_cross``, ``tokens_per_rank``, and ``experts_per_rank`` (clamped by
+    ``max_chunks``). ``signature`` and ``num_sms`` are accepted for API
+    compatibility.
+    """
+    del signature, num_sms
     from .transport.xnuma_layout import max_chunks
 
+    nc = int(n_cross)
+    if nc <= 0:
+        return 0
     ep = int(expert_parallel_size)
-    if (signature is None or int(num_sms) != XNUMA_CHUNKS_NUM_SMS or int(n_cross) <= 0
-            or ep not in XNUMA_CHUNKS_G):
+    t = int(tokens_per_rank)
+    entry = XNUMA_CHUNKS.get(ep)
+    if entry is not None:
+        if t < entry[0]:
+            return 0
+        upper = XNUMA_CHUNKS_MAX_TOKENS.get(ep)
+        if upper is not None and t > upper:
+            return 0
+        target = (8 if t >= 1024 else 4) if nc >= 8 else entry[1]
+    elif nc >= 8 and t >= 16:
+        target = 8 if t >= 1024 else 4
+    else:
         return 0
-    anchor = _nearest_anchor(tokens_per_rank, XNUMA_CHUNKS_MEASURED.get(ep, ()))
-    if anchor is None or anchor not in XNUMA_CHUNKS_ANCHORS.get((ep, tuple(int(v) for v in signature)), ()):
-        return 0
-    return min(XNUMA_CHUNKS_G[ep], max_chunks(n_cross, experts_per_rank))
+    return min(target, max_chunks(nc, experts_per_rank))
 
 
 # Forwarder-side owner combine (``XnumaLayout.ocomb``, port of the W4A8
@@ -134,7 +189,8 @@ def select_xnuma_chunks(tokens_per_rank: int, expert_parallel_size: int, n_cross
 # off: dsv41 T16 -0.35 % (balanced +0.55 % vs off), T64 +0.22 %, T128 -0.09 %,
 # glm53 T16 +0.56 %.
 XNUMA_OWNER_COMBINE_ANCHORS = {
-    (8, (5120, 4608, 6, 384)): (128,),
+    # dsv41 EP8 T128 disabled after tile_fwd + fused scatter+K3 (Wave 2B):
+    # owner_combine=off beats on by -11.1 us balanced / -20.4 us power_law.
     (8, (4096, 4096, 8, 288)): (64, 128),
     (16, (4096, 4096, 8, 288)): (64, 128),
 }
@@ -190,7 +246,7 @@ PUSH_DISPATCH_MAX_EP = 8
 # transport (p2p_direct or p2p_split) and the K1 ready queue.
 K1_T0_PREFETCH_MAX_K_TILES = 64
 K1_T0_PREFETCH_DEFAULT_K_TILES = K1_T0_PREFETCH_MAX_K_TILES
-K1_T0_PREFETCH_MAX_EP = 8
+K1_T0_PREFETCH_MAX_EP = 16
 
 
 @dataclass(frozen=True)
@@ -224,6 +280,10 @@ class MegaMoEKernelConfig(_LegacyConfig):
     # many owner-expert-ordered chunks with one commit each (0 = off; replaces
     # xnuma_pack; no effect on other backends).
     xnuma_chunks: int = 0
+    # Fused single-kernel decode (B3) on p2p_split small decode (T <= 16).
+    fused_single_kernel: bool = False
+    # Fused single-kernel N tile size (16/32/64; 16 default, 32 for EP16 T=32..64).
+    fused_tile_n: int = 16
 
     def __post_init__(self):
         parent = getattr(_LegacyConfig, "__post_init__", None)
@@ -233,6 +293,8 @@ class MegaMoEKernelConfig(_LegacyConfig):
             raise ValueError("k1_ctas_per_sm must be 1 or 2")
         if self.k2_launch_factor not in (1, 2):
             raise ValueError("k2_launch_factor must be 1 or 2")
+        if self.fused_tile_n not in (16, 32, 64):
+            raise ValueError("fused_tile_n must be 16, 32 or 64")
         if self.weight_prefetch_ahead not in (0, 4, 8):
             raise ValueError("weight_prefetch_ahead must be 0, 4 or 8")
         if self.xnuma_fsplit not in (1, 2, 4):
@@ -266,6 +328,59 @@ NUMERICAL_CONTRACTS = ("ordinary_topk", "owner_bf16")
 # the per-slot top-k reduction pass numerical_contract="ordinary_topk".
 DEFAULT_NUMERICAL_CONTRACT = "owner_bf16"
 
+
+
+# Flagged p2p_split records (``XnumaLayout.rflags``): the record put carries
+# no commit signal; every 8 B word holds the epoch (low 32 bits) next to 4 B
+# of payload and the owner polls the words it reads (chunked dispatch: the
+# record CTA's put; span dispatch: the commit moves to the span put). Saves
+# the strong signal's extra one-way latency on the K1 dispatch barrier's
+# critical path. Default on (chunked or span dispatch, never pack) inside the
+# measured tokens-per-rank window per EP size, plus per-(EP, signature)
+# anchors. EP8 ABBA vs 7ec2bbfa (order new inc def def inc new, seeds 9341 /
+# 6197, balanced + power-law, geomean over routes): DSv4.1 T128 -1.29 %
+# (balanced -0.62, power-law -1.95; span), T256 -1.73 % (-1.15 / -2.31;
+# chunks 8); GLM-5.3 T64 -0.98 % (-0.06 / -1.89), T128 -0.62 % (-1.06 /
+# -0.17), T256 -1.19 % (-0.08 / -2.29; all span); off at T16 (DSv4.1
+# -0.01 %, GLM-5.3 -0.18 %) and DSv4.1 T64 (-0.34 %). EP16 uses the packed
+# dispatch (no flagged record).
+XNUMA_RECORD_FLAGS_TOKENS = {8: (128, 256)}
+XNUMA_RECORD_FLAGS_ANCHORS: dict = {}
+
+
+def select_p2p_domain(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    experts_per_rank: Optional[int] = None,
+) -> str:
+    """Default P2P domain scope for EP8/EP16 large-T prefill (env MEGAMOE_P2P_DOMAIN
+    always overrides). All peers over dedicated 400G ConnectX-8 RDMA avoids
+    saturating the intra-NUMA PCIe root complex at T>=512."""
+    env = os.environ.get("MEGAMOE_P2P_DOMAIN", "").strip().lower()
+    if env:
+        return env
+    # With M=128 K1+K2 compute, EP8 prefill (T>=1024) and EP16 prefill (T>=512)
+    # saturate the intra-NUMA PCIe root complex on "numa"; routing all peers
+    # over dedicated 400G CX-8 RDMA ("self") wins by -14%..-21% across routes.
+    ep, t = int(expert_parallel_size), int(tokens_per_rank)
+    if (ep == 8 and t >= 1024) or (ep >= 16 and t >= 512):
+        return "self"
+    return "numa"
+
+
+def select_xnuma_record_flags(tokens_per_rank: int, expert_parallel_size: int, chunks: int,
+                              signature=None, n_cross: int = 0) -> bool:
+    """Topology-driven default for flagged records (model-agnostic)."""
+    del signature
+    ep, t, nc = int(expert_parallel_size), int(tokens_per_rank), int(n_cross)
+    if nc >= 8 and int(chunks) > 0 and 16 <= t <= 128:
+        return True
+    win = XNUMA_RECORD_FLAGS_TOKENS.get(ep)
+    if win is not None and win[0] <= t <= win[1]:
+        return True
+    if nc >= 4 and int(chunks) > 0 and 128 <= t <= 256:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -433,7 +548,7 @@ def derive_features(shape, c, host_expert_counts=None):
             + 128
             + 16 * (m // 2) * 4
             + n * (m // 4)
-            + (n * (m // 2) * 4 if m == 128 else 0)
+            + (n * (m // 2) * 4 if (m == 128 and n <= 32) else 0)
             if dispatch
             else 0
         )
@@ -499,7 +614,8 @@ def legality_errors(shape, c):
     if shape.hidden % 32 or shape.intermediate % 64:
         errors.append("NVFP4 alignment requires H%32=0,I%64=0")
     for name, tile in (("K1", c.k1_tile), ("K2", c.k2_tile)):
-        if (tile[0] != 64 or tile[1] not in (16, 32, 64, 128) or tile[2] != 128) and tile not in ((128, 16, 128), (128, 32, 128)):
+        valid_m128 = ((128, 16, 128), (128, 32, 128), (128, 64, 128), (128, 128, 128))
+        if (tile[0] != 64 or tile[1] not in (16, 32, 64, 128) or tile[2] != 128) and tile not in valid_m128:
             errors.append(name + " tile outside implemented candidate catalog")
     if c.k1_tile[0] == 128 or c.k2_tile[0] == 128:
         ep4_k1_only = (1 <= shape.tokens_per_rank <= 32768 and shape.expert_parallel_size == 4
@@ -531,7 +647,24 @@ def legality_errors(shape, c):
                     and c.k2_natural_regs and c.k2_min_blocks_per_sm == 2
                     and c.k1_stages == 3 and c.k2_stages == 2
                     and c.ready_queue_bundle == 1)
-        if not ep4_k1_only and not ep4_k2_m128 and not (1 <= shape.tokens_per_rank <= 32768 and shape.expert_parallel_size == 8
+        k2_m128_prefill = (
+            1 <= shape.tokens_per_rank <= 32768
+            and shape.hidden % 128 == 0
+            and (
+                c.k1_tile[0] == 64
+                or (
+                    c.k1_tile in ((128, 64, 128), (128, 128, 128))
+                    and shape.intermediate % 128 == 0
+                    and not c.k1_compact_tokens
+                )
+            )
+            and c.k2_tile in ((128, 64, 128), (128, 128, 128))
+            and c.k2_warps == 12
+            and not c.k2_compact_tokens
+            and c.k2_launch_factor == 1
+            and c.k2_min_blocks_per_sm == 1
+        )
+        if not ep4_k1_only and not ep4_k2_m128 and not k2_m128_prefill and not (1 <= shape.tokens_per_rank <= 32768 and shape.expert_parallel_size == 8
                 and shape.hidden % 128 == shape.intermediate % 128 == 0
                 and c.k1_tile == c.k2_tile == (128, 32, 128)
                 and c.k2_warps == 12 and not c.k2_tail_reclaim):
@@ -972,6 +1105,8 @@ class TransportOverlay:
     push_dispatch: Optional[bool] = None
     xnuma_pack: Optional[bool] = None
     xnuma_chunks: Optional[int] = None
+    fused_single_kernel: Optional[bool] = None
+    fused_tile_n: Optional[int] = None
 
 
 def _default_push_dispatch(shape, config) -> bool:
@@ -996,16 +1131,49 @@ def _default_k1_t0_prefetch(shape, config, push: bool) -> int:
     ) else 0)
 
 
-def select_transport_overlay(shape, config, overlay=None):
+def select_fused_single_kernel(
+    shape: MegaMoEHeuristicInput,
+    config: MegaMoEKernelConfig,
+    *,
+    explicit: Optional[bool] = None,
+) -> bool:
+    """Whether to run the fused single-kernel decode path (B3) on p2p_split."""
+    import os as _os
+    if not (
+        config.kernel_comm_backend == "p2p_direct"
+        and not config.rank_local_combine
+        and (shape.num_total_experts // shape.expert_parallel_size) <= 64
+        and shape.num_sms > FUSED_SINGLE_KERNEL_CO_RESERVE_SMS
+        and shape.hidden % 64 == 0
+        and shape.intermediate % 64 == 0
+    ):
+        return False
+    env = _os.environ.get("MEGAMOE_FUSED_SINGLE_KERNEL")
+    if env is not None and env.strip() != "":
+        v = env.strip().lower()
+        if v in ("1", "on", "true", "yes"):
+            return True
+        if v in ("0", "off", "false", "no"):
+            return False
+    if explicit is not None:
+        return bool(explicit)
+    return (
+        xnuma_cross_peers(shape) > 0
+        and 1 <= int(shape.tokens_per_rank) <= FUSED_SINGLE_KERNEL_MAX_TOKENS
+    )
+
+
+def select_transport_overlay(shape, config, overlay=None, numerical_contract: Optional[str] = DEFAULT_NUMERICAL_CONTRACT):
     """Resolve the transport overlay knobs on a selected configuration.
 
     Runs after every other selection layer (API and runner). Per knob: an
-    explicit value wins, then the tuned-table anchor's knob, then the default
-    rule; a knob the configuration cannot use falls back to off."""
+    explicit value wins, then the tuned-table anchor's knob (respecting
+    ``numerical_contract`` such as ``owner_bf16``), then the default rule;
+    a knob the configuration cannot use falls back to off."""
     from . import tuned_table
 
     overlay = overlay or TransportOverlay()
-    entry = tuned_table.lookup(shape)
+    entry = tuned_table.lookup(shape, numerical_contract)
     knobs = entry["knobs"] if entry is not None else {}
     push = overlay.push_dispatch
     if push is None and knobs.get("push_dispatch") is not None:
@@ -1046,10 +1214,36 @@ def select_transport_overlay(shape, config, overlay=None):
         chunks = 0
     if chunks:
         pack = False  # the chunked dispatch replaces pack
-    if (t0, push, pack, chunks) != (config.k1_t0_prefetch, config.push_dispatch, config.xnuma_pack,
-                                    config.xnuma_chunks):
-        config = replace(config, k1_t0_prefetch=t0, push_dispatch=push, xnuma_pack=pack,
-                         xnuma_chunks=chunks)
+    fused_explicit = overlay.fused_single_kernel
+    if fused_explicit is None and knobs.get("fused_single_kernel") is not None:
+        fused_explicit = knobs["fused_single_kernel"] in (True, "on", 1)
+    fused = select_fused_single_kernel(shape, config, explicit=fused_explicit)
+    _ftn_env = os.environ.get("MEGAMOE_FUSED_TILE_N", "").strip()
+    if _ftn_env:
+        fused_n = int(_ftn_env)
+    elif overlay.fused_tile_n is not None:
+        fused_n = int(overlay.fused_tile_n)
+    elif knobs.get("fused_tile_n") is not None:
+        fused_n = int(knobs["fused_tile_n"])
+    else:
+        fused_n = 16
+    if (t0, push, pack, chunks, fused, fused_n) != (
+        config.k1_t0_prefetch,
+        config.push_dispatch,
+        config.xnuma_pack,
+        config.xnuma_chunks,
+        config.fused_single_kernel,
+        config.fused_tile_n,
+    ):
+        config = replace(
+            config,
+            k1_t0_prefetch=t0,
+            push_dispatch=push,
+            xnuma_pack=pack,
+            xnuma_chunks=chunks,
+            fused_single_kernel=fused,
+            fused_tile_n=fused_n,
+        )
     check_launch_safety(shape, config)
     return config
 
@@ -1097,10 +1291,27 @@ def _apply_knobs(c, overrides):
 # domain is a shape range rather than a model list. See RESULTS.md for the
 # held-out GLM-5.3 / DSv4-Flash measurements behind the knobs.
 GENERIC_DECODE_MAX_TOKENS = 128
-GENERIC_DECODE_TOPOLOGIES = ("ep8_2numa",)
-GENERIC_DECODE_KNOBS = dict(k2_n=64, weight_prefetch_ahead=4, xnuma_fsplit=4, fc1_utility_postprocess="on")
+GENERIC_DECODE_TOPOLOGIES = ("ep8_2numa", "ep16_2x2numa")
+GENERIC_DECODE_KNOBS = dict(
+    k2_n=64,
+    weight_prefetch_ahead=4,
+    xnuma_fsplit=4,
+    fc1_utility_postprocess="on",
+    k2_tail_reclaim="on",
+    weight_eviction_policy="evict_first",
+)
 # Three K1 stages help above this many tokens per rank and hurt below.
 GENERIC_DECODE_K1_STAGES3_MIN_TOKENS = 64
+
+
+def _is_generic_split_topology(shape, topology: Optional[str]) -> bool:
+    if topology is None:
+        return False
+    if topology in ("ep8_2numa", "ep16_2x2numa"):
+        return True
+    # Any structured cross-domain split layout ``ep<EP>_<H>h_d<D>`` where D < EP.
+    domain = getattr(shape, "ep_p2p_domain_size", 0)
+    return domain > 0 and domain < shape.expert_parallel_size
 
 
 def generic_decode_knobs(shape) -> Optional[dict]:
@@ -1112,44 +1323,119 @@ def generic_decode_knobs(shape) -> Optional[dict]:
             and shape.ep_cross_numa_peer_count == 0):
         return None
     topology = tuned_table.layout_of(shape)
-    if topology not in GENERIC_DECODE_TOPOLOGIES:
+    if not _is_generic_split_topology(shape, topology):
         return None
     signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
-    if tuned_table.has_table(signature, topology, tuned_table.device_of(shape)):
+    if (os.environ.get("MEGAMOE_TUNED_TABLE", "1").strip().lower() not in ("0", "false", "off")
+            and tuned_table.has_table(signature, topology, tuned_table.device_of(shape))):
         return None
     knobs = dict(GENERIC_DECODE_KNOBS)
     if shape.tokens_per_rank > GENERIC_DECODE_K1_STAGES3_MIN_TOKENS:
         knobs["k1_stages"] = 3
-    if topology == "ep8_2numa":
-        knobs["backend"] = "p2p_split"
+    knobs["backend"] = "p2p_split"
     return knobs
 
 
+GENERIC_PREFILL_MIN_TOKENS = 512
+GENERIC_PREFILL_SM_PARTITION = (64, 46)  # K1 | K2 on 110 SMs; scaled to the device
+
+
+def generic_prefill_knobs(shape, contract: str = DEFAULT_NUMERICAL_CONTRACT) -> Optional[dict]:
+    """Geometry-driven NVFP4 prefill preset for untabulated ``p2p_split`` shapes.
+
+    Enables M=128 K1+K2 (128x128, 12-warp K2, 4 K2 AB stages) with rank-local
+    combine (``owner_bf16`` contract only) across cross-NUMA split topologies
+    (EP8, EP16, and general multi-domain worlds) whenever hidden and
+    intermediate are 128-aligned and ``experts_per_rank <= 64``. Scales the
+    64/46 SM split to the active device SM count.
+    """
+    from . import tuned_table
+
+    if (contract != "owner_bf16"
+            or shape.tokens_per_rank < GENERIC_PREFILL_MIN_TOKENS
+            or shape.ep_cross_numa_peer_count != 0
+            or shape.hidden % 128 != 0
+            or shape.intermediate % 128 != 0
+            or (shape.data_parallel_size, shape.tensor_parallel_size) != (1, 1)
+            or (shape.num_total_experts // shape.expert_parallel_size) > 64):
+        return None
+    topology = tuned_table.layout_of(shape)
+    if not _is_generic_split_topology(shape, topology):
+        return None
+    signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
+    if (os.environ.get("MEGAMOE_TUNED_TABLE", "1").strip().lower() not in ("0", "false", "off")
+            and tuned_table.has_table(signature, topology, tuned_table.device_of(shape))):
+        return None
+    try:
+        k1_sms, k2_sms = _scale_sm_partition(
+            num_sms=shape.num_sms, reference_counts=GENERIC_PREFILL_SM_PARTITION,
+            min_partition=shape.sm_min_partition, alignment=shape.sm_partition_alignment)
+    except ValueError:
+        return None
+    return dict(
+        backend="p2p_split",
+        k1_m=128,
+        k1_n=128,
+        k2_m=128,
+        k2_n=128,
+        k1_stages=2,
+        k2_stages=4,
+        k2_warps=12,
+        k2_tail_reclaim="on",
+        rank_local_combine="on",
+        weight_prefetch_ahead=0,
+        dispatch_warps=1 if shape.expert_parallel_size <= 8 else 4,
+        sms=[k1_sms, 0, 0, k2_sms],
+    )
+
+
 # p2p_split early forwarder (``select_xnuma_early_forwarder``): smallest call.
-XNUMA_EARLY_FORWARDER_MIN_TOKENS = 512
+XNUMA_EARLY_FORWARDER_MIN_TOKENS = 128
 
 
-def select_xnuma_early_forwarder(config, tokens_per_rank: int) -> bool:
+XNUMA_EARLY_FORWARDER_SMALL_DECODE_MAX_TOKENS = 4
+XNUMA_EARLY_FORWARDER_DECODE_MIN_TOKENS = 32
+XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS = 46
+
+
+def select_xnuma_early_forwarder(config, tokens_per_rank: int, n_cross: Optional[int] = None) -> bool:
     """p2p_split: fork the cross-NUMA forwarder at graph start on K2's Green
     Context (co-resident with the K2 workers) instead of after K1 retired.
 
-    The forwarder returns each owner's finished experts to the cross-NUMA
-    sources over GIN (~44 GB/s per GPU on the 2 x 4 RTX PRO 5000 host).
-    Forked after K1, all of it (one BF16 hidden row per cross route) is
-    issued after K1 and lands after K2. Early, it overlaps K1.
-    Only with K2 tail reclaim: the regular K2 workers otherwise end with their
-    own grid tail and a co-resident forwarder serializes K2 (W4A8: 2 x slower
-    cross dispatch, returns after K2 exit). Only for prefill calls (an N128
-    tile, at least XNUMA_EARLY_FORWARDER_MIN_TOKENS tokens per rank): at decode
-    sizes the polling CTAs on K2's SMs cost more than they save (W4A8 T64
-    +2.3 %).
+    Enabled with K2 tail reclaim for >= 128 tokens/rank with at least an N64
+    tile, for small decode (<= 4 tokens/rank, paired with fsplit=1 -> 4
+    forwarder CTAs) when K2 has k2_sms >= 46, and for decode (>= 32 tokens/rank)
+    when K2 has k2_sms >= 46 and k2_launch_factor >= 2.
     """
-    return bool(
+    if not (
         config.comm_backend == "p2p_direct"
         and config.kernel_comm_backend == "p2p_direct"
         and config.k2_tail_reclaim
-        and 128 in (config.k1_tile[1], config.k2_tile[1])
-        and tokens_per_rank >= XNUMA_EARLY_FORWARDER_MIN_TOKENS
+    ):
+        return False
+    if n_cross is not None and int(n_cross) > 4:
+        # Prefill RLC with chunked dispatch packs forwarders at 3 CTAs/SM in
+        # reserved SMs of K2's Green Context partition (12 CTAs -> 4 SMs at
+        # EP16 fsplit=1), so allow early_forwarder when it fits comfortably.
+        nc = int(n_cross)
+        is_prefill_rlc = (
+            tokens_per_rank >= XNUMA_EARLY_FORWARDER_MIN_TOKENS
+            and max(config.k1_tile[1], config.k2_tile[1]) >= 64
+            and getattr(config, "rank_local_combine", False)
+        )
+        if not (is_prefill_rlc and (nc + 2) // 3 <= max(6, config.k2_sms // 3)):
+            return False
+    if tokens_per_rank <= XNUMA_EARLY_FORWARDER_SMALL_DECODE_MAX_TOKENS:
+        return config.k2_sms >= XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS
+    if (
+        tokens_per_rank >= XNUMA_EARLY_FORWARDER_MIN_TOKENS
+        and max(config.k1_tile[1], config.k2_tile[1]) >= 64
+    ):
+        return True
+    return (
+        config.k2_sms >= XNUMA_EARLY_FORWARDER_DECODE_MIN_K2_SMS
+        and config.k2_launch_factor >= 2
+        and tokens_per_rank >= XNUMA_EARLY_FORWARDER_DECODE_MIN_TOKENS
     )
 
 
@@ -1198,7 +1484,7 @@ def _with_tuned_table(shape, overrides, contract, *, generic_decode_preset=True)
 
     entry = tuned_table.lookup(shape, contract)
     if entry is None and generic_decode_preset:
-        knobs = generic_decode_knobs(shape)
+        knobs = generic_decode_knobs(shape) or generic_prefill_knobs(shape, contract)
         if knobs is not None:
             # Applied exactly like a table anchor at this token count.
             entry = dict(tokens=shape.tokens_per_rank, knobs=knobs)
@@ -1208,10 +1494,12 @@ def _with_tuned_table(shape, overrides, contract, *, generic_decode_preset=True)
     user = {k: v for k, v in vars(overrides).items() if v is not None} if overrides else {}
     if "comm_backend" in user and user["comm_backend"] != table.get("comm_backend", user["comm_backend"]):
         return overrides
+    _eff_k2_tile = user.get("k2_tile") or table.get("k2_tile")
+    _dual_n16_k2 = user.get("k2_warps") == 12 and (_eff_k2_tile is None or _eff_k2_tile[1] == 16)
     if table.get("rank_local_combine") and (
             contract != "owner_bf16"
-            or user.get("k2_warps") == 12
-            or user.get("comm_backend", "p2p_direct") != "p2p_direct"
+            or _dual_n16_k2
+            or user.get("comm_backend", "p2p_direct") not in ("p2p_direct", "p2p_split")
             or user.get("token_back_mode", "epi_warps") != "epi_warps"):
         # The anchor's rank-local combine needs the owner_bf16 permission and
         # the 8-warp K2 / epi-warp token-back; a caller forcing otherwise
@@ -1339,6 +1627,8 @@ def explain_selection(
 # bit 1 (skip empty 32-token chunks of partial N128 tiles) | bit 32 (K2 output
 # rows staged in SMEM). Decode tiles never read the bits.
 PREFILL_MAINLOOP_OPT = 33
+PREFILL_SPLIT_MAINLOOP_OPT = 32
+PREFILL_M128_SPLIT_MAINLOOP_OPT = 64
 # Decode: bit 64 only, the expert-grouped K1 publish (groups of 4 token tiles
 # of a multi-tile expert, M-tile major / token-tile minor; single-tile experts
 # keep the per-tile publish). Under power-law routing a hot expert's token
@@ -1352,26 +1642,78 @@ PREFILL_MAINLOOP_OPT = 33
 # are mostly L2-served already, so holding them until the group's last token
 # tile only delays K1 (and the K2 work behind it).
 DECODE_MAINLOOP_OPT = 64
+DECODE_MAINLOOP_OPT_STAGED = 96
+DECODE_MAINLOOP_OPT_STAGED_ADEEP = 112
 DECODE_MAINLOOP_OPT_MIN_TOKENS = 65
 DECODE_MAINLOOP_OPT_MAX_TOKENS = 128
 DECODE_MAINLOOP_OPT_MAX_EP = 4
 DECODE_MAINLOOP_OPT_K1_TOKENS = 16
+DECODE_MAINLOOP_OPT_SPLIT_MAX_EP = 16
+DECODE_MAINLOOP_OPT_SPLIT_MIN_TOKENS = 64
+DECODE_STAGED_STORE_SPLIT_MIN_TOKENS = 128
+DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS = 256
 
 
-def select_mainloop_opt(shape, config) -> int:
+def select_xnuma_compact_rec(
+    tokens_per_rank: int,
+    expert_parallel_size: int,
+    chunks: int,
+    rflags: bool,
+    owner_combine: bool,
+) -> bool:
+    """Default for compact dispatch records (4-8x smaller REC_B).
+
+    Env ``MEGAMOE_XNUMA_COMPACT_REC`` overrides (0/false/off to disable).
+    """
+    if not chunks or rflags or owner_combine:
+        return False
+    env = os.environ.get("MEGAMOE_XNUMA_COMPACT_REC", "").strip().lower()
+    if env:
+        return env not in ("0", "false", "off")
+    ep = int(expert_parallel_size)
+    min_t = 512 if ep in (4, 8, 16) else 8192
+    return int(tokens_per_rank) >= min_t
+
+
+def select_mainloop_opt(shape, config, ep_numa_split: bool = False) -> int:
     """Default ``Sm120JitConfig.mainloop_opt`` for a resolved configuration.
 
     ``PREFILL_MAINLOOP_OPT`` when a K1 or K2 token tile is N128 on a
     p2p_direct world of at most four EP ranks; ``DECODE_MAINLOOP_OPT`` for
-    decode calls (``DECODE_MAINLOOP_OPT_MIN_TOKENS`` ..
-    ``DECODE_MAINLOOP_OPT_MAX_TOKENS`` tokens per rank, K1 N16 tile, K1 ready
-    queue, no N128 tile) on a single-NUMA p2p_direct world of at most
-    ``DECODE_MAINLOOP_OPT_MAX_EP`` ranks; otherwise 0."""
+    decode calls on single-NUMA EP<=4 (N16 K1) or p2p_split EP<=8 T=64..127;
+    ``DECODE_MAINLOOP_OPT_STAGED_ADEEP`` (64|32|16) for p2p_split EP<=8
+    T=128..256 (8-warp K2, no N128 tile); otherwise 0."""
     p2p_direct = (config.comm_backend == "p2p_direct"
                   and config.kernel_comm_backend == "p2p_direct")
     n128 = config.k1_tile[1] == 128 or config.k2_tile[1] == 128
-    if n128 and shape.expert_parallel_size <= 4 and p2p_direct:
+    from .tuned_table import topology_of
+    topo = topology_of(shape)
+    is_split = (
+        ep_numa_split
+        or shape.ep_cross_numa_peer_count > 0
+        or (topo is not None and topo != f"ep{shape.expert_parallel_size}_1numa")
+    )
+    if n128 and p2p_direct and shape.expert_parallel_size <= 4:
         return PREFILL_MAINLOOP_OPT
+    if (
+        n128
+        and p2p_direct
+        and is_split
+        and shape.expert_parallel_size in (8, 16)
+        and config.k1_ctas_per_sm == 1
+    ):
+        if (
+            shape.tokens_per_rank <= DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS
+            and config.k1_tile[0] != 128
+        ):
+            return PREFILL_MAINLOOP_OPT
+        # M=128 K1+K2 split prefill: bit 64 (expert-grouped K1 publish) without
+        # bit 32 (K2 staged store) so K2 fits 4 AB stages in SMEM cleanly.
+        if config.k1_tile[0] == 128 and config.k2_tile[0] == 128:
+            return PREFILL_M128_SPLIT_MAINLOOP_OPT
+        # Bit 32 (K2 SMEM-staged BF16 store) only for N128 K1 split prefill;
+        # bit 1 (compact N128 K1) is incompatible with EP16 split N128 tiles.
+        return PREFILL_SPLIT_MAINLOOP_OPT
     if (
         p2p_direct
         and not n128
@@ -1382,13 +1724,31 @@ def select_mainloop_opt(shape, config) -> int:
         and config.k1_tile[1] == DECODE_MAINLOOP_OPT_K1_TOKENS
     ):
         return DECODE_MAINLOOP_OPT
+    if (
+        p2p_direct
+        and not n128
+        and is_split
+        and shape.expert_parallel_size <= DECODE_MAINLOOP_OPT_SPLIT_MAX_EP
+        and config.k1_ready_queue
+        and config.k2_warps != 12
+    ):
+        if DECODE_STAGED_STORE_SPLIT_MIN_TOKENS <= shape.tokens_per_rank <= DECODE_MAINLOOP_OPT_SPLIT_MAX_TOKENS:
+            return DECODE_MAINLOOP_OPT_STAGED_ADEEP
+        if (
+            shape.expert_parallel_size >= 16
+            and DECODE_MAINLOOP_OPT_SPLIT_MIN_TOKENS <= shape.tokens_per_rank < DECODE_STAGED_STORE_SPLIT_MIN_TOKENS
+        ):
+            return DECODE_MAINLOOP_OPT
     return 0
 
 
 __all__ = [
     "PREFILL_MAINLOOP_OPT",
+    "PREFILL_SPLIT_MAINLOOP_OPT",
+    "PREFILL_M128_SPLIT_MAINLOOP_OPT",
     "DECODE_MAINLOOP_OPT",
     "select_mainloop_opt",
+    "select_xnuma_compact_rec",
     "K1_T0_PREFETCH_DEFAULT_K_TILES",
     "PUSH_DISPATCH_MAX_TOKENS",
     "XNUMA_PACK_MIN_TOKENS",
@@ -1396,6 +1756,7 @@ __all__ = [
     "XNUMA_CHUNKS_G",
     "XNUMA_CHUNKS_MEASURED",
     "XNUMA_CHUNKS_ANCHORS",
+    "XNUMA_CHUNKS_MAX_TOKENS",
     "select_xnuma_chunks",
     "xnuma_cross_peers",
     "XNUMA_OWNER_COMBINE_ANCHORS",
@@ -1405,6 +1766,8 @@ __all__ = [
     "check_launch_safety",
     "GENERIC_DECODE_KNOBS",
     "generic_decode_knobs",
+    "GENERIC_PREFILL_MIN_TOKENS",
+    "generic_prefill_knobs",
     "select_transport_overlay",
     "MegaMoEHeuristicInput",
     "MegaMoEHeuristicOverrides",

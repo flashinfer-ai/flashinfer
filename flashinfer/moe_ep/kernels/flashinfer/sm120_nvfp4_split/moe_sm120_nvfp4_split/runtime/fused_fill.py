@@ -27,7 +27,7 @@ def enabled() -> bool:
     """Default on (MEGA_SPLIT_FUSED_RESET=0 restores the fill-node chain): the
     graph-owned reset is one kernel node in front of K1 instead of a chain of
     fill nodes (port of the W4A8 decode front-path set)."""
-    return os.environ.get("MEGA_SPLIT_FUSED_RESET", "1") == "1"
+    return True
 
 
 def _pattern(t: torch.Tensor, value: int):

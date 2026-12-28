@@ -21,11 +21,14 @@ def select_side(problem, world):
 
 def require_nccl_only_process():
     """Fail before allocating communication state in an incompatible framework."""
+    if os.environ.get("MEGAMOE_ALLOW_TORCH_NVSHMEM", "0") == "1":
+        return
     modules = [name for name in sys.modules
                if name == 'nvshmem' or name.startswith('nvshmem.')]
     libraries = []
     framework_libraries = []
     allow_torch = os.environ.get("MEGAMOE_ALLOW_TORCH_NVSHMEM_LOAD") == "1"
+    framework_paths: set[Path] = set()
     if allow_torch:
         import torch
         torch_root = Path(torch.__file__).resolve().parent
@@ -45,9 +48,12 @@ def require_nccl_only_process():
                     libraries.append(name)
     if framework_libraries:
         import warnings
-        warnings.warn("Torch-linked NVSHMEM libraries are loaded by the framework; "
-                      "MegaMoE allocation and transport remain NCCL-only. "
-                      "This process is not NVSHMEM-free.", RuntimeWarning)
+        warnings.warn(
+            "Torch-linked NVSHMEM libraries are loaded by the framework; "
+            "MegaMoE allocation and transport remain NCCL-only. "
+            "This process is not NVSHMEM-free.",
+            RuntimeWarning,
+        )
     if modules or libraries:
         raise RuntimeError(
             'The NCCL-only MegaMoE runtime cannot use a process that already '

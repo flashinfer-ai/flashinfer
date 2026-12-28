@@ -61,7 +61,15 @@ def rank_local_staging_report(tester) -> dict:
     spec = kernel._shared_region_by_name["rank_combine_route_count"]
     offset = kernel._shared_offsets["rank_combine_route_count"]
     sideband = t.shared_workspace[offset:offset + spec.nbytes].view(torch.int32)
-    errors["route_counts"] = int((sideband[:total] != expected_count).sum())
+    xnuma_pre = getattr(t, "_xnuma", None)
+    expected_sideband = expected_count
+    if xnuma_pre is not None and xnuma_pre.fused_k3_enabled:
+        # Fused scatter+K3 (and STREAM_RET) reclaims cross-NUMA route counts at
+        # the end of K3 so the next replay does not have to clear them in bump.
+        expected_sideband = expected_count.clone()
+        for peer in xnuma_pre.cross:
+            expected_sideband[peer * tokens:(peer + 1) * tokens] = 0
+    errors["route_counts"] = int((sideband[:total] != expected_sideband).sum())
     if sideband.numel() > total + t.world_size:
         plan = torch.zeros(total, dtype=torch.int32, device=routes.device)
         count = torch.zeros_like(plan)
@@ -99,6 +107,26 @@ def rank_local_staging_report(tester) -> dict:
         ready = ready.clone()
         for peer in xnuma.cross:
             ready[:, peer] = torch.where(active[:, peer], epoch, 0)
+        if xnuma.fused_k3_enabled and getattr(xnuma, "ret_ptrs", None) is not None:
+            # Zero-copy fused scatter+K3 (including STREAM_RET) reads cross-NUMA
+            # partials directly from xnuma's return buffer via ret_ptrs[tok*TOPK+slot]
+            # instead of copying them into combine_output.
+            actual = actual.clone()
+            H = t.problem.hidden
+            row_bytes = H * 2
+            res_base = int(xnuma.reserved)
+            res_bf16 = xnuma.session.reserved_view(0, xnuma.layout.reserved_bytes).view(torch.bfloat16)
+            ret_ptrs_2d = xnuma.ret_ptrs.view(tokens, t.problem.num_topk)
+            for peer in xnuma.cross:
+                mask = active[:, peer]
+                if not bool(mask.any()):
+                    continue
+                tok_idx = torch.nonzero(mask, as_tuple=False).flatten()
+                slots = first[tok_idx, peer]
+                addrs = ret_ptrs_2d[tok_idx, slots]
+                elem_off = (addrs - res_base) // 2
+                rows = res_bf16[elem_off[:, None] + torch.arange(H, device=res_bf16.device)[None, :]]
+                actual[tok_idx, peer] = rows
     errors.update(check_staging_delivery(
         expected, actual, t.output_tensor, ready, active=active, epoch=epoch,
     ))

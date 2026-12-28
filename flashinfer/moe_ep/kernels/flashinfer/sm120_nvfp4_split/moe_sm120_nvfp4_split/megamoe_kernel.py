@@ -205,7 +205,7 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         fc2_channel_tile: Optional[int] = None,
         k2_token_tile_tokens: Optional[int] = None,
         k2_ready_tile_tokens: Optional[int] = None,
-        split_role: Literal["k1", "k2"],
+        split_role: Literal["k1", "k2", "fused"],
         producer_sm_count: Optional[int] = None,
         compact_k2: bool = True,
         k2_tail_reclaim: bool = False,
@@ -248,9 +248,9 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
                 f"hidden ({hidden}) must equal "
                 f"static_expert_shape[2] ({static_expert_shape[2]})."
             )
-        if split_role not in ("k1", "k2"):
+        if split_role not in ("k1", "k2", "fused"):
             raise ValueError(
-                "split_role must be 'k1' or 'k2', got "
+                "split_role must be 'k1', 'k2', or 'fused', got "
                 f"{split_role!r}."
             )
         if split_role == "k2" and producer_sm_count is None:
@@ -278,6 +278,10 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             and not (
                 split_role == "k2"
                 and k2_tail_reclaim
+                and load_balance_mode == "atomic_counter"
+            )
+            and not (
+                split_role == "fused"
                 and load_balance_mode == "atomic_counter"
             )
         ):
@@ -337,16 +341,16 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         self.k2_tail_reclaim = k2_tail_reclaim
         self.skip_global_tail = skip_global_tail
         self.k2_ready_queue = (
-            split_role in ("k1", "k2")
+            split_role in ("k1", "k2", "fused")
             and k2_ready_queue
         )
         self.diag_inputs_ready = False
         self.k1_ready_queue_workspace = (
-            split_role in ("k1", "k2")
+            split_role in ("k1", "k2", "fused")
             and k1_ready_queue_workspace
         )
         self.k1_ready_queue = (
-            split_role == "k1" and self.k1_ready_queue_workspace
+            split_role in ("k1", "fused") and self.k1_ready_queue_workspace
         )
         self.k2_ready_queue_bundle = k2_ready_queue_bundle
         if self.k2_ready_queue_bundle <= 0:
@@ -466,6 +470,17 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             self.sched_warp_id = 10
             self.epi_reg_cnt = 216
             self.task_reg_cnt = 72
+        if (
+            split_role == "k2"
+            and compact_k2
+            and not self.k2_n16_dual_group
+            and mma_tiler_mnk[0] == 128
+            and mma_tiler_mnk[1] in (64, 128)
+        ):
+            # M128 12-warp K2: 8 compute warps (2 warpgroups) + 4 task warps
+            # (1 warpgroup) = 384 threads; 256*216 + 128*72 = 64,512 <= 65,536 regs.
+            self.epi_reg_cnt = 216
+            self.task_reg_cnt = 72
         default_natural_regs = (
             split_role == "k2"
             and compact_k2
@@ -485,7 +500,7 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             self.occupancy = k2_min_blocks_per_sm
         self.scheduler_phase_mode = (
             "fc1" if split_role == "k1"
-            else "fc2"
+            else ("fused" if split_role == "fused" else "fc2")
         )
         self.scheduler_generation_mode = self.scheduler_phase_mode
         self.fc2_ready_wait_enabled = not (
@@ -575,7 +590,8 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         self.k2_staged_store = (
             split_role == "k2"
             and (self.mainloop_opt & 32) != 0
-            and tuple(mma_tiler_mnk[:2]) == (64, 128)
+            and mma_tiler_mnk[0] in (64, 128)
+            and mma_tiler_mnk[1] in (16, 32, 64, 128)
             and not self.ibgda_k2_direct_staging
             and fc2_output_dtype is cutlass.BFloat16
         )
@@ -604,10 +620,15 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             self.k2_ready_tile_tokens // self.k2_token_tile_tokens
         )
         self.k2_ready_queue_capacity = (
-            fc1_done_slots
-            * queue_bundles_per_token_block
-            * k2_token_tiles_per_ready_block
-        ) + 256
+            (
+                fc1_done_slots
+                * queue_bundles_per_token_block
+                * k2_token_tiles_per_ready_block
+            )
+            + 256
+            if self.k2_ready_queue
+            else 0
+        )
         self.k1_ready_queue_m_tiles = (
             self.intermediate_gateup + self.fc1_channel_tile - 1
         ) // self.fc1_channel_tile
@@ -1087,7 +1108,7 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
                     16,
                 )
             )
-        if self.k2_ready_queue:
+        if self.k2_ready_queue or self.k1_ready_queue_workspace:
             specs.extend(
                 [
                     _RegionSpec(
@@ -1437,7 +1458,7 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         fc1_done_counter = self._view_local(
             local_workspace, "fc1_done_counter",
         )
-        if cutlass.const_expr(self.k2_ready_queue):
+        if cutlass.const_expr(self.k2_ready_queue or self.k1_ready_queue_workspace):
             k2_ready_queue_desc = self._view_local(
                 local_workspace, "k2_ready_queue_desc",
             )
@@ -1765,6 +1786,16 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
             # completion barrier because its peer stores are the final
             # cross-rank writes consumed by K3.
             pass
+        elif cutlass.const_expr(
+            self.split_role == "fused"
+            and getattr(self, "fused_single_barrier_tail", False)
+        ):
+            self.token_comm.kernel_tail_fused_single(
+                token_comm_args,
+                warp_idx=warp_idx,
+                lane_idx=lane_idx,
+                tidx=tidx,
+            )
         else:
             self.token_comm.kernel_tail(
                 token_comm_args,

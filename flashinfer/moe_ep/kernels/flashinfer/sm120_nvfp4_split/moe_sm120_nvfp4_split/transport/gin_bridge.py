@@ -13,20 +13,37 @@ NET_ARENA=None;NET_CURSOR=0;NET_EXPECTED=[];NET_INDEX=0
 # control region [LIMIT, SEGMENT0); segment k >= 1 mirrors the k-th
 # cross-NUMA peer's segment 0 buffers (SEGMENT bytes each).
 SHADOW=None;LIMIT=0;SEGMENT0=0;SEGMENT=0;RESERVED_BYTES=0
+BRIDGE_P2P=False;BRIDGE_AVAILABLE=False;BRIDGE_OFFSETS=None;NETWORK=False
+BRIDGE_SAME_RANKS=();BRIDGE_CROSS_RANKS=();BRIDGE_LOCAL_IDX=0
+BRIDGE_PARTNER=-1;BRIDGE_PARTNER_BASE=0;BRIDGE_SAME_BASES=()
 _ALIGN=2*1024**2
 
 def check(rc):
  if rc: raise RuntimeError(HOST.eq_error().decode())
 
-def initialize(context, arena_bytes, shadow=None, reserved_bytes=0):
+def initialize(context, arena_bytes, shadow=None, reserved_bytes=0, bridge_p2p=False, bridge_probe=False):
  global STATE,HANDLE,HOST,POOL,ARENA,CONTEXT,OFFSETS,SIDE,ALLOCATOR,SHADOW,LIMIT,SEGMENT0,SEGMENT,RESERVED_BYTES
+ global BRIDGE_P2P,BRIDGE_AVAILABLE,BRIDGE_OFFSETS,NETWORK,BRIDGE_SAME_RANKS,BRIDGE_CROSS_RANKS,BRIDGE_LOCAL_IDX,BRIDGE_PARTNER,BRIDGE_PARTNER_BASE,BRIDGE_SAME_BASES
  if CONTEXT is not None:raise RuntimeError('One NCCL memory session per process')
- CONTEXT=context;network=context.ep_transport_topology.cross_numa_peer_count>0
+ CONTEXT=context
+ BRIDGE_P2P=bool(bridge_p2p)
+ _bridge_probe=bool(bridge_probe) and not BRIDGE_P2P
+ BRIDGE_AVAILABLE=False;BRIDGE_OFFSETS=None
+ network=False if BRIDGE_P2P else (context.ep_transport_topology.cross_numa_peer_count>0)
+ NETWORK=bool(network)
  SIDE='both' if network else 'none'
  rank=context.ep_rank;world=context.ep_size
  out=Path(os.environ.get('AUDIT_OUT',str(Path.home()/'.cache/megamoe/gin_logs'/str(os.getpid()))));out.mkdir(parents=True,exist_ok=True)
- hcas=os.environ.get('MEGAMOE_GIN_HCA_MAP','mlx5_3,mlx5_2,mlx5_1,mlx5_0,mlx5_7,mlx5_6,mlx5_5,mlx5_4').split(',')
- os.environ.update(NCCL_IB_HCA='='+hcas[context.local_rank]+':1',NCCL_GIN_TYPE='3',NCCL_GIN_ENABLE='1' if network else '0',NCCL_IB_MERGE_NICS='0',NCCL_GIN_GDAKI_NIC_HANDLER=os.environ.get('MEGAMOE_GIN_NIC_HANDLER','2'),NCCL_GIN_GDAKI_QP_DEPTH='1024',NCCL_P2P_DISABLE='0',NCCL_NVLS_ENABLE='0',NCCL_DEBUG='INFO',NCCL_DEBUG_SUBSYS='INIT,NET,REG',NCCL_DEBUG_FILE=str(out/f'gin_rank{rank}.log'))
+ env_updates=dict(NCCL_GIN_TYPE='3',NCCL_GIN_ENABLE='1' if network else '0',NCCL_IB_MERGE_NICS='0',NCCL_GIN_GDAKI_NIC_HANDLER=os.environ.get('MEGAMOE_GIN_NIC_HANDLER',os.environ.get('NCCL_GIN_GDAKI_NIC_HANDLER','2')),NCCL_GIN_GDAKI_QP_DEPTH='1024',NCCL_P2P_DISABLE='0',NCCL_NVLS_ENABLE='0')
+ if BRIDGE_P2P or _bridge_probe:
+  env_updates['NCCL_P2P_LEVEL']='SYS'
+  env_updates['NCCL_NET_DISABLE_INTRA']='1' 
+ if 'NCCL_IB_HCA' not in os.environ:
+  hcas=os.environ.get('MEGAMOE_GIN_HCA_MAP','mlx5_3,mlx5_2,mlx5_1,mlx5_0,mlx5_7,mlx5_6,mlx5_5,mlx5_4').split(',')
+  env_updates['NCCL_IB_HCA']='='+hcas[context.local_rank]+':1'
+ if 'NCCL_DEBUG' not in os.environ and os.environ.get('MEGAMOE_GIN_DEBUG_LOG','0')=='1':
+  env_updates.update(NCCL_DEBUG='INFO',NCCL_DEBUG_SUBSYS='INIT,NET,REG',NCCL_DEBUG_FILE=str(out/f'gin_rank{rank}.log'))
+ os.environ.update(env_updates)
  library=validate_artifacts();HOST=C.CDLL(str(ROOT/'gin_host.so'));V=C.c_void_p;I=C.c_int;U=C.c_ulonglong
  HOST.eq_set_library.argtypes=[C.c_char_p];HOST.eq_set_library.restype=I;check(HOST.eq_set_library(str(library).encode()))
  HOST.eq_error.restype=C.c_char_p;HOST.eq_version.argtypes=[C.POINTER(I)];HOST.eq_unique_id.argtypes=[V]
@@ -45,23 +62,59 @@ def initialize(context, arena_bytes, shadow=None, reserved_bytes=0):
  capacity=(capacity+_ALIGN-1)//_ALIGN*_ALIGN
  LIMIT=capacity;SEGMENT0=capacity;SEGMENT=capacity;RESERVED_BYTES=0;total=capacity
  if shadow is not None:
-  if not network:raise ValueError('shadow segments need the GIN network session')
+  if not network and not BRIDGE_P2P:raise ValueError('shadow segments need the GIN network session')
   if shadow.world!=world or shadow.rank!=rank:raise ValueError('shadow layout does not match the EP world')
-  SHADOW=shadow;SEGMENT0=(capacity+int(reserved_bytes)+_ALIGN-1)//_ALIGN*_ALIGN
-  RESERVED_BYTES=SEGMENT0-capacity;total=SEGMENT0+capacity*shadow.num_cross
+  SHADOW=shadow
+  SEGMENT0=(capacity+int(reserved_bytes)+4095)//4096*4096
+  RESERVED_BYTES=SEGMENT0-capacity
+  n_shadow_segs=1 if BRIDGE_P2P else shadow.num_cross
+  total=((SEGMENT0+capacity*n_shadow_segs)+_ALIGN-1)//_ALIGN*_ALIGN
  with torch.cuda.use_mem_pool(POOL):ARENA=torch.empty((total,),dtype=torch.uint8,device='cuda')
  assert ARENA.data_ptr()%4096==0
  check(HOST.eq_register(HANDLE,ARENA.data_ptr(),ARENA.numel()))
- peers=[]
+ peers=[];raw_addrs=[]
  for peer in range(world):
   address=U();check(HOST.eq_peer(HANDLE,0,peer,C.byref(address)))
-  if not address.value and not (context.ep_transport_topology.force_ibgda_peer_mask & (1<<peer)):
+  if not address.value and (BRIDGE_P2P or not (context.ep_transport_topology.force_ibgda_peer_mask & (1<<peer))):
    raise RuntimeError(f'Required local P2P peer {peer} is not LSA accessible')
+  raw_addrs.append(int(address.value))
   peers.append(address.value-ARENA.data_ptr() if address.value else 0)
- if SHADOW is not None:
+ if SHADOW is not None and (BRIDGE_P2P or _bridge_probe):
+  same_ranks=tuple(sorted(p for p in range(world) if not ((SHADOW.cross_mask>>p)&1)))
+  cross_ranks=tuple(sorted(p for p in range(world) if (SHADOW.cross_mask>>p)&1))
+  sym_ok=(len(same_ranks)==len(cross_ranks) and len(same_ranks)>0)
+  if BRIDGE_P2P and not sym_ok:
+   raise ValueError(f'bridge_p2p requires symmetric 2-NUMA split, got same={same_ranks} cross={cross_ranks}')
+  all_lsa_local=bool(sym_ok and all(raw_addrs[p]!=0 for p in range(world)))
+  if _bridge_probe:
+   ok_t=torch.tensor([1 if all_lsa_local else 0],dtype=torch.int32,device='cuda')
+   dist.all_reduce(ok_t,op=dist.ReduceOp.MIN,group=context.ep_control_group)
+   all_lsa=bool(int(ok_t.item())==1)
+  else:
+   all_lsa=all_lsa_local
+  if all_lsa:
+   local_idx=same_ranks.index(rank)
+   partner=cross_ranks[local_idx]
+   BRIDGE_AVAILABLE=True
+   BRIDGE_SAME_RANKS=same_ranks;BRIDGE_CROSS_RANKS=cross_ranks
+   BRIDGE_LOCAL_IDX=local_idx;BRIDGE_PARTNER=partner
+   BRIDGE_PARTNER_BASE=raw_addrs[partner]
+   BRIDGE_SAME_BASES=tuple(raw_addrs[p] for p in same_ranks)
+   seg1_off=segment_offset(1)
+   b_offsets=list(peers)
+   for c_idx,peer in enumerate(cross_ranks):
+    proxy=same_ranks[c_idx]
+    b_offsets[peer]=(raw_addrs[proxy]+seg1_off)-ARENA.data_ptr()
+   BRIDGE_OFFSETS=tuple(b_offsets)
+ if SHADOW is not None and BRIDGE_P2P:
+  assert BRIDGE_OFFSETS is not None
+  OFFSETS=BRIDGE_OFFSETS
+ elif SHADOW is not None:
   # Cross-NUMA peers resolve to this rank's local shadow segment of that peer.
   for peer,segment in SHADOW.local_segments().items():peers[peer]=segment_offset(segment)
- OFFSETS=tuple(peers)
+  OFFSETS=tuple(peers)
+ else:
+  OFFSETS=tuple(peers)
  (out/f'nccl_memory_rank{rank}.json').write_text(json.dumps(dict(info=list(info),capacity=capacity,base=ARENA.data_ptr(),peer_offsets=OFFSETS,network=network,library=str(library))))
 
 def arena_zeros(shape,dtype):
@@ -95,6 +148,24 @@ class ShadowSession:
  def reserved_offset(self):return LIMIT
  @property
  def reserved_bytes(self):return RESERVED_BYTES
+ @property
+ def network(self):return NETWORK
+ @property
+ def bridge_p2p(self):return BRIDGE_P2P
+ @property
+ def bridge_available(self):return BRIDGE_AVAILABLE
+ @property
+ def bridge_same_ranks(self):return BRIDGE_SAME_RANKS
+ @property
+ def bridge_cross_ranks(self):return BRIDGE_CROSS_RANKS
+ @property
+ def bridge_local_idx(self):return BRIDGE_LOCAL_IDX
+ @property
+ def bridge_partner(self):return BRIDGE_PARTNER
+ @property
+ def bridge_partner_base(self):return BRIDGE_PARTNER_BASE
+ @property
+ def bridge_same_bases(self):return BRIDGE_SAME_BASES
  segment_offset=staticmethod(segment_offset)
  reserved_view=staticmethod(reserved_view)
 
@@ -177,9 +248,13 @@ def sym_zeros(shape, dtype):
     BUFFERS.append((NET_ARENA, span, view))
     return view
 
-def peer_offsets(tensor,world):
- if len(OFFSETS)!=world:raise ValueError('EP world mismatch')
+def peer_offsets(tensor,world,*,bridge=False):
  if not ARENA.data_ptr()<=tensor.data_ptr()<ARENA.data_ptr()+CURSOR:raise ValueError('Tensor outside symmetric arena')
+ if bridge:
+  if not BRIDGE_AVAILABLE or BRIDGE_OFFSETS is None:raise RuntimeError('bridge peer offsets requested without bridge_available')
+  if len(BRIDGE_OFFSETS)!=world:raise ValueError('EP world mismatch')
+  return tensor.data_ptr(),BRIDGE_OFFSETS
+ if len(OFFSETS)!=world:raise ValueError('EP world mismatch')
  return tensor.data_ptr(),OFFSETS
 
 def configure(tester):
@@ -229,7 +304,22 @@ def put_block(obj,dst,src,peer):put(obj,dst,src,peer,blocking=True)
 @cute.jit
 def put_nbi_block(obj,dst,src,peer):put(obj,dst,src,peer,blocking=False)
 
+@cute.jit
+def put_nbi_thread0(obj,dst,src,peer):
+ if cute.arch.thread_idx()[0]==Int32(0):
+  put_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1],peer,dst.iterator.toint(),src.iterator.toint(),Int64(cute.size(src))*Int64(src.element_type.width//8),Int32(0))
+
 fused_ffi=cute.ffi(name='megamoe_gin_put_commit',params_types=[Int64,Int32,Int32,Int32,Int64,Int64,Int64,Int64,Int64])
+@cute.jit
+def put_fused_thread0(obj,dst,src,signal_dst,signal_src,peer):
+ if cute.arch.thread_idx()[0]==Int32(0):
+  fused_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1],peer,dst.iterator.toint(),src.iterator.toint(),Int64(cute.size(src))*Int64(src.element_type.width//8),signal_dst.iterator.toint(),signal_src.iterator.toint())
+
+@cute.jit
+def quiet_thread0(obj):
+ if cutlass.const_expr(obj.gin_enabled):
+  if cute.arch.thread_idx()[0]==Int32(0):flush_ffi(Int64(obj.gin_state_ptr),Int32(obj.gin_context_base)+cute.arch.block_idx()[0]%Int32(8),Int32(obj.gin_context_base//8*512)+cute.arch.block_idx()[0]+cute.arch.grid_dim()[0]*cute.arch.block_idx()[1])
+
 @cute.jit
 def put_fused(obj,dst,src,signal_dst,signal_src,peer):
  cute.arch.barrier(barrier_id=0,number_of_threads=128)
@@ -238,7 +328,7 @@ def put_fused(obj,dst,src,signal_dst,signal_src,peer):
  cute.arch.barrier(barrier_id=0,number_of_threads=128)
 
 
-from ..sm120_ptx_helpers import spin_wait_i32_ge_cv_raw, ldg_b32_cv_raw
+from ..sm120_ptx_helpers import spin_wait_i32_ge_cv_raw, ldg_b32_cv_raw, ld_relaxed_sys_b64_raw
 from ..moe_utils import spin_wait
 wait_signal_ffi=cute.ffi(name='megamoe_gin_wait_signal',params_types=[Int64,Int64,Int64,Int32])
 read_signal_ffi=cute.ffi(name='megamoe_gin_read_signal',params_types=[Int64,Int64],return_type=Int64)
@@ -268,4 +358,14 @@ def read_commit_chunk(obj,peer,addr):
    value=Int32(whole>>Int64(32))
   else:value=ldg_b32_cv_raw(Int64(addr)+Int64(4))
  else:value=ldg_b32_cv_raw(Int64(addr)+Int64(4))
+ return value
+
+@cute.jit
+def read_signal64(obj,peer,addr):
+ value=Int64(0)
+ if cutlass.const_expr(obj.gin_enabled):
+  if (Int32(obj.hybrid_force_ibgda_mask)&(Int32(1)<<peer))!=Int32(0):
+   value=read_signal_ffi(Int64(obj.gin_state_ptr),Int64(addr))
+  else:value=ld_relaxed_sys_b64_raw(Int64(addr))
+ else:value=ld_relaxed_sys_b64_raw(Int64(addr))
  return value

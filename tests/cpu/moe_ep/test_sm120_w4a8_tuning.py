@@ -278,3 +278,17 @@ def test_w4a8_tune_cli_dispatch_and_validation(monkeypatch) -> None:
         ["--dtype", "sm120_mxfp4_mxfp8_cutedsl", "--timed-iters", "0"],
     ):
         assert tune.main([*_GEOMETRY, *bad_opts]) == 2
+
+
+def test_w4a8_tuner_prefill_includes_m128_and_rlc_candidates() -> None:
+    cands = tuner.candidate_configs(
+        tokens=1024,
+        world_size=8,
+        n_cross=4,
+        experts_per_rank=16,
+        num_sms=110,
+    )
+    names = [name for name, _ in cands]
+    assert names[0] == "default"
+    assert any("m128" in name for name in names), names
+    assert any(knobs.get("rank_local_combine") is True for _, knobs in cands), cands

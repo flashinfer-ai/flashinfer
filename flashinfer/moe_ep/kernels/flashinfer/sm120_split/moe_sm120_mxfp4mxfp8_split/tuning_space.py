@@ -94,13 +94,19 @@ def known_invalid(knobs: dict[str, Any], *, tokens: Optional[int] = None) -> boo
     # p2p_split with K2 tail reclaim off and K2 launch factor 2 hangs at first launch.
     if backend == "p2p_split" and k2_reclaim in ("off", False) and k2_lf == 2:
         return True
-    # p2p_split forwarder scatters into per-slot combine output (rank_local_combine must be off).
-    if backend == "p2p_split" and rlc in ("on", True):
+    # rank_local_combine is unsupported on hybrid or fused single-kernel decode.
+    if rlc in ("on", True) and (backend == "hybrid" or fused in ("on", True)):
         return True
     # Two co-resident K2 CTAs per SM require 8-warp K2 with N <= 32 and M == 64.
     if k2_lf == 2:
         if k2_warps == 12 or (k2_n is not None and int(k2_n) > 32) or k2_m == 128:
             return True
+    # K1 and K2 share k2_ready_queue workspace layout, so M must match when M=128 is used.
+    if (k1_m == 128) != (k2_m == 128) and (k1_m is not None and k2_m is not None):
+        return True
+    # 12-warp dual-N8 K2 is only valid for M=64, N=16.
+    if k2_warps == 12 and (k2_m == 128 or (k2_n is not None and int(k2_n) != 16)):
+        return True
     # M=128 tiles are prefill-only (N in {64, 128}); M128xN128 fits at most 2 AB stages in SM120 SMEM.
     if k1_m == 128:
         if k1_n is not None and int(k1_n) not in (64, 128):
@@ -114,15 +120,22 @@ def known_invalid(knobs: dict[str, Any], *, tokens: Optional[int] = None) -> boo
             return True
         if k2_n == 128 and k2_stages is not None and int(k2_stages) > 2:
             return True
+    # Deep K2 pipelines (>3 stages) only fit SM120 SMEM on small 8-warp M=64 N<=32 decode tiles.
+    if k2_stages is not None and int(k2_stages) > 3:
+        if k2_m == 128 or k2_warps == 12 or (k2_n is not None and int(k2_n) > 32):
+            return True
     # FC1 utility postprocess requires K1 M=64 and N in {16, 32}.
     if fc1_util in ("on", True):
         if k1_m == 128 or (k1_n is not None and int(k1_n) not in (16, 32)):
             return True
-    # Fused single-kernel decode (B3) is only valid for small decode (T <= 16) and non-hybrid.
+    # Fused single-kernel decode (B3) is valid up to T <= 64 (tile_n in {16, 32, 64}) and non-hybrid.
+    fused_tile_n = knobs.get("fused_tile_n")
+    if fused_tile_n is not None and int(fused_tile_n) not in (16, 32, 64):
+        return True
     if fused in ("on", True):
         if backend == "hybrid" or k1_m == 128 or k2_m == 128:
             return True
-        if tokens is not None and tokens > 16:
+        if tokens is not None and tokens > 64:
             return True
     return False
 
@@ -165,7 +178,7 @@ def starting_presets(
         if sms is not None:
             preset["sms"] = list(sms)
         out["generic_decode"] = preset
-    if support_m128 and tokens >= 512 and backend != "hybrid":
+    if support_m128 and tokens >= 256 and backend != "hybrid":
         out["prefill_m128_n64_s3"] = {
             "backend": backend,
             "k1_m": 128,
@@ -176,8 +189,10 @@ def starting_presets(
             "k2_stages": 3,
             "k2_warps": 8,
             "k2_ready_queue_bundle": 2,
+            "k2_tail_reclaim": "on",
+            "rank_local_combine": "on",
         }
-        if tokens >= 1024:
+        if tokens >= 512:
             out["prefill_m128_n128_s2"] = {
                 "backend": backend,
                 "k1_m": 128,
@@ -188,6 +203,8 @@ def starting_presets(
                 "k2_stages": 2,
                 "k2_warps": 8,
                 "k2_ready_queue_bundle": 2,
+                "k2_tail_reclaim": "on",
+                "rank_local_combine": "on",
             }
     return out
 
@@ -209,12 +226,14 @@ def coordinate_dimensions(
     dims: list[tuple[str, list[Any]]] = []
     if ep == 8 and hybrid and backend is not None:
         dims.append(("backend", ["p2p_split", "hybrid"] if tokens <= split_max else ["hybrid"]))
-    if support_m128 and tokens >= 512 and backend != "hybrid":
+    if support_m128 and tokens >= 256 and backend != "hybrid":
         dims.append(("k1_m", [64, 128]))
-    dims.append(("k1_n", [16, 32] + ([64, 128] if tokens >= 512 else [])))
-    if support_m128 and tokens >= 512 and backend != "hybrid":
+    k1_n_vals = [16, 32] + ([64] if tokens >= 128 else []) + ([128] if tokens >= 256 else [])
+    dims.append(("k1_n", k1_n_vals))
+    if support_m128 and tokens >= 256 and backend != "hybrid":
         dims.append(("k2_m", [64, 128]))
-    dims.append(("k2_n", [16, 32] + ([64, 128] if tokens >= 512 else [])))
+    k2_n_vals = [16, 32] + ([64] if tokens >= 128 else []) + ([128] if tokens >= 256 else [])
+    dims.append(("k2_n", k2_n_vals))
     dims += [
         ("k2_warps", [8, 12]),
         ("k1_ctas_per_sm", [1, 2]),
@@ -226,7 +245,7 @@ def coordinate_dimensions(
     dims += [
         ("weight_prefetch_ahead", [0, 4, 8]),
         ("k1_stages", [None, 2, 3]),
-        ("k2_stages", [None, 2, 3]),
+        ("k2_stages", [None, 2, 3, 4] if tokens <= 64 else [None, 2, 3]),
     ]
     if tokens <= 128:
         dims.append(("k2_ready_queue_bundle", [1, 2]))
@@ -252,13 +271,17 @@ def coordinate_dimensions(
         ("weight_eviction_policy", ["evict_first", "default"]),
         ("activation_eviction_policy", ["evict_last", "default"]),
     ]
-    if backend != "p2p_split" and backend != "hybrid":
-        dims.append(("rank_local_combine", ["on", "off"]))
+    if backend != "hybrid":
+        if backend != "p2p_split" or tokens >= 256:
+            dims.append(("rank_local_combine", ["on", "off"]))
+        if tokens >= 256 or ep >= 16:
+            dims.append(("dispatch_warps", [1, 2, 4]))
     if backend == "p2p_split":
-        if tokens <= 16:
+        if tokens <= 64:
             dims.append(("fused_single_kernel", ["on", "off"]))
-        if tokens <= 512:
-            dims.append(("xnuma_chunks", [0, 2, 4]))
+            dims.append(("fused_tile_n", [16, 32]))
+        if tokens >= 16:
+            dims.append(("xnuma_chunks", [0, 2, 4, 8]))
         if ep >= 16:
             dims.append(("xnuma_pack", ["on", "off"]))
     return dims
@@ -291,6 +314,9 @@ def table_knobs_to_shim_knobs(
         "weight_prefetch_ahead",
         "dispatch_chunk_tokens",
         "k1_t0_prefetch",
+        "fused_tile_n",
+        "xnuma_chunks",
+        "dispatch_warps",
     ):
         if knobs.get(key) is not None:
             out[key] = int(knobs[key])
@@ -353,6 +379,9 @@ def shim_knobs_to_table_knobs(
         "weight_prefetch_ahead",
         "dispatch_chunk_tokens",
         "k1_t0_prefetch",
+        "fused_tile_n",
+        "xnuma_chunks",
+        "dispatch_warps",
     ):
         if knobs.get(key) is not None:
             out[key] = int(knobs[key])
@@ -412,6 +441,28 @@ def flashinfer_candidates(
         if is_split and tokens <= 16:
             raw.append(("fused_b3_on", {**base_backend, "fused_single_kernel": "on"}))
             raw.append(("fused_b3_off", {**base_backend, "fused_single_kernel": "off"}))
+        elif is_split and tokens <= 64:
+            raw.append(("fused_b3_n32", {**base_backend, "fused_single_kernel": "on", "fused_tile_n": 32}))
+        if tokens <= 32:
+            raw.append((
+                "decode_n16_n32_s4",
+                {
+                    **base_backend,
+                    "k1_n": 16,
+                    "k2_n": 32,
+                    "k2_warps": 8,
+                    "k1_ctas_per_sm": 2,
+                    "k2_launch_factor": 2,
+                    "k1_stages": 2,
+                    "k2_stages": 4,
+                    "weight_prefetch_ahead": 4,
+                    "fc1_utility_postprocess": "on",
+                    "weight_eviction_policy": "evict_first",
+                    "k2_tail_reclaim": "on",
+                    "k2_ready_queue_bundle": 2,
+                    **({"sms": list(sms_80)} if sms_80 else {}),
+                },
+            ))
         raw.append((
             "decode_generic_80_30",
             {
@@ -645,6 +696,42 @@ def flashinfer_candidates(
                     "k2_ready_queue_bundle": 4,
                     "k2_tail_reclaim": "on",
                     **({"sms": list(sms_64)} if sms_64 else {}),
+                },
+            ))
+            raw.append((
+                "prefill_m128_n128_s2_rlc_on",
+                {
+                    **base_backend,
+                    "k1_m": 128,
+                    "k1_n": 128,
+                    "k2_m": 128,
+                    "k2_n": 128,
+                    "k1_stages": 2,
+                    "k2_stages": 2,
+                    "k2_warps": 8,
+                    "k2_ready_queue_bundle": 2,
+                    "k2_tail_reclaim": "on",
+                    "rank_local_combine": "on",
+                    "dispatch_warps": 1,
+                    **({"sms": list(sms_72)} if sms_72 else {}),
+                },
+            ))
+            raw.append((
+                "prefill_m128_n64_s3_rlc_on",
+                {
+                    **base_backend,
+                    "k1_m": 128,
+                    "k1_n": 64,
+                    "k2_m": 128,
+                    "k2_n": 64,
+                    "k1_stages": 3,
+                    "k2_stages": 3,
+                    "k2_warps": 8,
+                    "k2_ready_queue_bundle": 2,
+                    "k2_tail_reclaim": "on",
+                    "rank_local_combine": "on",
+                    "dispatch_warps": 1,
+                    **({"sms": list(sms_72)} if sms_72 else {}),
                 },
             ))
         if not is_split:

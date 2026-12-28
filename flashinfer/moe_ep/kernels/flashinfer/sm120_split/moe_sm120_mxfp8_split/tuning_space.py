@@ -1,8 +1,8 @@
-"""Shared pure-Python tuning search space for SM120 W4A8 Split-MegaMoE.
+"""Shared pure-Python tuning search space for SM120 W8A8 Split-MegaMoE.
 
 Zero torch / CUDA / FlashInfer dependencies: imported both by the standalone
 ``tools/sm120_w8a8_tuning/tune_table.py`` anchor tuner and by the FlashInfer
-offline tuner ``flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.tuner``
+offline tuner ``flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.tuner``
 so candidate legality and search dimensions never drift.
 """
 
@@ -121,15 +121,22 @@ def known_invalid(knobs: dict[str, Any], *, tokens: Optional[int] = None) -> boo
             return True
         if k2_n == 128 and k2_stages is not None and int(k2_stages) > 2:
             return True
+    # Deep K2 pipelines (>3 stages) only fit SM120 SMEM on small 8-warp M=64 N<=32 decode tiles.
+    if k2_stages is not None and int(k2_stages) > 3:
+        if k2_m == 128 or k2_warps == 12 or (k2_n is not None and int(k2_n) > 32):
+            return True
     # FC1 utility postprocess requires K1 M=64 and N in {16, 32}.
     if fc1_util in ("on", True):
         if k1_m == 128 or (k1_n is not None and int(k1_n) not in (16, 32)):
             return True
-    # Fused single-kernel decode (B3) is only valid for small decode (T <= 16) and non-hybrid.
+    # Fused single-kernel decode (B3) is valid up to T <= 64 (tile_n in {16, 32, 64}) and non-hybrid.
+    fused_tile_n = knobs.get("fused_tile_n")
+    if fused_tile_n is not None and int(fused_tile_n) not in (16, 32, 64):
+        return True
     if fused in ("on", True):
         if backend == "hybrid" or k1_m == 128 or k2_m == 128:
             return True
-        if tokens is not None and tokens > 16:
+        if tokens is not None and tokens > 64:
             return True
     return False
 
@@ -239,7 +246,7 @@ def coordinate_dimensions(
     dims += [
         ("weight_prefetch_ahead", [0, 4, 8]),
         ("k1_stages", [None, 2, 3]),
-        ("k2_stages", [None, 2, 3]),
+        ("k2_stages", [None, 2, 3, 4] if tokens <= 64 else [None, 2, 3]),
     ]
     if tokens <= 128:
         dims.append(("k2_ready_queue_bundle", [1, 2]))
@@ -266,14 +273,15 @@ def coordinate_dimensions(
         ("activation_eviction_policy", ["evict_last", "default"]),
     ]
     if backend != "hybrid":
-        if backend != "p2p_split" or tokens >= 512:
+        if backend != "p2p_split" or tokens >= 256:
             dims.append(("rank_local_combine", ["on", "off"]))
-    if tokens >= 512 and backend != "hybrid":
-        dims.append(("dispatch_warps", [1, 2, 4]))
+        if tokens >= 256 or ep >= 16:
+            dims.append(("dispatch_warps", [1, 2, 4]))
     if backend == "p2p_split":
-        if tokens <= 16:
+        if tokens <= 64:
             dims.append(("fused_single_kernel", ["on", "off"]))
-        if tokens <= 512:
+            dims.append(("fused_tile_n", [16, 32]))
+        if tokens >= 16:
             dims.append(("xnuma_chunks", [0, 2, 4, 8]))
         if ep >= 16:
             dims.append(("xnuma_pack", ["on", "off"]))
@@ -307,6 +315,9 @@ def table_knobs_to_shim_knobs(
         "weight_prefetch_ahead",
         "dispatch_chunk_tokens",
         "k1_t0_prefetch",
+        "fused_tile_n",
+        "xnuma_chunks",
+        "dispatch_warps",
     ):
         if knobs.get(key) is not None:
             out[key] = int(knobs[key])
@@ -369,6 +380,9 @@ def shim_knobs_to_table_knobs(
         "weight_prefetch_ahead",
         "dispatch_chunk_tokens",
         "k1_t0_prefetch",
+        "fused_tile_n",
+        "xnuma_chunks",
+        "dispatch_warps",
     ):
         if knobs.get(key) is not None:
             out[key] = int(knobs[key])
@@ -428,6 +442,28 @@ def flashinfer_candidates(
         if is_split and tokens <= 16:
             raw.append(("fused_b3_on", {**base_backend, "fused_single_kernel": "on"}))
             raw.append(("fused_b3_off", {**base_backend, "fused_single_kernel": "off"}))
+        elif is_split and tokens <= 64:
+            raw.append(("fused_b3_n32", {**base_backend, "fused_single_kernel": "on", "fused_tile_n": 32}))
+        if tokens <= 32:
+            raw.append((
+                "decode_n16_n32_s4",
+                {
+                    **base_backend,
+                    "k1_n": 16,
+                    "k2_n": 32,
+                    "k2_warps": 8,
+                    "k1_ctas_per_sm": 2,
+                    "k2_launch_factor": 2,
+                    "k1_stages": 2,
+                    "k2_stages": 4,
+                    "weight_prefetch_ahead": 4,
+                    "fc1_utility_postprocess": "on",
+                    "weight_eviction_policy": "evict_first",
+                    "k2_tail_reclaim": "on",
+                    "k2_ready_queue_bundle": 2,
+                    **({"sms": list(sms_80)} if sms_80 else {}),
+                },
+            ))
         raw.append((
             "decode_generic_80_30",
             {
@@ -663,393 +699,8 @@ def flashinfer_candidates(
                     **({"sms": list(sms_64)} if sms_64 else {}),
                 },
             ))
-        if not is_split:
             raw.append((
-                "prefill_m64_n128_rlc_on",
-                {
-                    "k1_n": 128,
-                    "k2_n": 128,
-                    "k1_stages": 2,
-                    "k2_stages": 2,
-                    "k2_warps": 8,
-                    "k2_ready_queue_bundle": 4,
-                    "k2_tail_reclaim": "on",
-                    "rank_local_combine": "on",
-                    **({"sms": list(sms_72)} if sms_72 else {}),
-                },
-            ))
-
-    # Deduplicate after converting to shim knobs and dropping any invalid combos.
-    out: list[tuple[str, dict[str, Any]]] = []
-    seen: set[tuple[tuple[str, Any], ...]] = set()
-    for name, table_knobs in raw:
-        if table_knobs and known_invalid(table_knobs, tokens=tokens):
-            continue
-        shim = table_knobs_to_shim_knobs(table_knobs, allowed_fields=allowed_fields)
-        key = tuple(sorted(shim.items()))
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append((name, shim))
-    return out
-
-
-
-def table_knobs_to_shim_knobs(
-    knobs: dict[str, Any],
-    *,
-    allowed_fields: Optional[set[str]] = None,
-) -> dict[str, Any]:
-    """Translate ``tuned_table.json`` knob names to FlashInfer shim ``config.knobs``."""
-    out: dict[str, Any] = {}
-    backend = knobs.get("backend") or knobs.get("comm_backend")
-    if backend in ("p2p_direct", "p2p_split"):
-        out["comm_backend"] = backend
-    if knobs.get("k1_tile") is not None:
-        out["k1_tile"] = tuple(int(v) for v in knobs["k1_tile"])
-    elif knobs.get("k1_n") is not None:
-        out["k1_tile"] = (int(knobs.get("k1_m", 64)), int(knobs["k1_n"]), 128)
-    if knobs.get("k2_tile") is not None:
-        out["k2_tile"] = tuple(int(v) for v in knobs["k2_tile"])
-    elif knobs.get("k2_n") is not None:
-        out["k2_tile"] = (int(knobs.get("k2_m", 64)), int(knobs["k2_n"]), 128)
-    for key in (
-        "k1_ctas_per_sm",
-        "k2_launch_factor",
-        "k1_stages",
-        "k2_stages",
-        "k2_warps",
-        "weight_prefetch_ahead",
-        "dispatch_chunk_tokens",
-        "k1_t0_prefetch",
-    ):
-        if knobs.get(key) is not None:
-            out[key] = int(knobs[key])
-    bundle = knobs.get("ready_queue_bundle", knobs.get("k2_ready_queue_bundle"))
-    if bundle is not None:
-        out["ready_queue_bundle"] = int(bundle)
-    for key in (
-        "k2_tail_reclaim",
-        "fc1_utility_postprocess",
-        "push_dispatch",
-        "rank_local_combine",
-        "fused_single_kernel",
-    ):
-        val = knobs.get(key)
-        if val is not None:
-            out[key] = val if isinstance(val, bool) else (val == "on")
-    for key in ("weight_eviction_policy", "activation_eviction_policy"):
-        if knobs.get(key) is not None:
-            out[key] = str(knobs[key])
-    sms = knobs.get("sms")
-    if sms is not None:
-        if len(sms) == 2:
-            sms = (sms[0], 0, 0, sms[1])
-        for name, value in zip(("k1_sms", "tx_sms", "rx_sms", "k2_sms"), sms):
-            out[name] = int(value)
-    else:
-        for name in ("k1_sms", "tx_sms", "rx_sms", "k2_sms"):
-            if knobs.get(name) is not None:
-                out[name] = int(knobs[name])
-    if allowed_fields is not None:
-        out = {k: v for k, v in out.items() if k in allowed_fields}
-    return out
-
-
-def shim_knobs_to_table_knobs(
-    knobs: dict[str, Any],
-    *,
-    include_backend: bool = False,
-) -> dict[str, Any]:
-    """Translate FlashInfer shim ``config.knobs`` back to ``tuned_table.json`` format."""
-    out: dict[str, Any] = {}
-    if include_backend and knobs.get("comm_backend") is not None:
-        out["backend"] = str(knobs["comm_backend"])
-    if knobs.get("k1_tile") is not None:
-        m, n, _ = knobs["k1_tile"]
-        if int(m) != 64:
-            out["k1_m"] = int(m)
-        out["k1_n"] = int(n)
-    if knobs.get("k2_tile") is not None:
-        m, n, _ = knobs["k2_tile"]
-        if int(m) != 64:
-            out["k2_m"] = int(m)
-        out["k2_n"] = int(n)
-    for key in (
-        "k1_ctas_per_sm",
-        "k2_launch_factor",
-        "k1_stages",
-        "k2_stages",
-        "k2_warps",
-        "weight_prefetch_ahead",
-        "dispatch_chunk_tokens",
-        "k1_t0_prefetch",
-    ):
-        if knobs.get(key) is not None:
-            out[key] = int(knobs[key])
-    if knobs.get("ready_queue_bundle") is not None:
-        out["k2_ready_queue_bundle"] = int(knobs["ready_queue_bundle"])
-    for key in (
-        "k2_tail_reclaim",
-        "fc1_utility_postprocess",
-        "push_dispatch",
-        "rank_local_combine",
-        "fused_single_kernel",
-    ):
-        if knobs.get(key) is not None:
-            out[key] = "on" if bool(knobs[key]) else "off"
-    for key in ("weight_eviction_policy", "activation_eviction_policy"):
-        if knobs.get(key) is not None:
-            out[key] = str(knobs[key])
-    if knobs.get("k1_sms") is not None and knobs.get("k2_sms") is not None:
-        out["sms"] = [
-            int(knobs["k1_sms"]),
-            int(knobs.get("tx_sms", 0)),
-            int(knobs.get("rx_sms", 0)),
-            int(knobs["k2_sms"]),
-        ]
-    return out
-
-
-def flashinfer_candidates(
-    *,
-    tokens: int,
-    ep: int,
-    n_cross: int,
-    experts_per_rank: int,
-    num_sms: int = REFERENCE_SMS,
-    sm_min_partition: int = 8,
-    sm_partition_alignment: int = 8,
-    support_m128: bool = False,
-    allowed_fields: Optional[set[str]] = None,
-) -> list[tuple[str, dict[str, Any]]]:
-    """Generate compact, legal ``(name, shim_knobs)`` candidates for FlashInfer offline tuning.
-
-    Always starts with ``("default", {})`` (the built-in tuned_table / heuristic
-    baseline) so the tuner can compare every candidate against the shipped rule.
-    """
-    is_split = n_cross > 0
-    backend = "p2p_split" if is_split else "p2p_direct"
-    base_backend: dict[str, Any] = {"backend": backend} if is_split else {}
-
-    sms_80 = scale_sms((80, 0, 0, 30), num_sms, sm_min_partition, sm_partition_alignment)
-    sms_72 = scale_sms((72, 0, 0, 38), num_sms, sm_min_partition, sm_partition_alignment)
-    sms_64 = scale_sms((64, 0, 0, 46), num_sms, sm_min_partition, sm_partition_alignment)
-
-    raw: list[tuple[str, dict[str, Any]]] = [("default", {})]
-
-    if tokens <= 256:
-        # Decode regime: N16/N32 tiles, residency doubling, L2 eviction & prefetch, B3 fused.
-        if is_split and tokens <= 16:
-            raw.append(("fused_b3_on", {**base_backend, "fused_single_kernel": "on"}))
-            raw.append(("fused_b3_off", {**base_backend, "fused_single_kernel": "off"}))
-        raw.append((
-            "decode_generic_80_30",
-            {
-                **base_backend,
-                **GENERIC_DECODE_KNOBS,
-                **({"sms": list(sms_80)} if sms_80 else {}),
-            },
-        ))
-        raw.append((
-            "decode_n16_n32_dual",
-            {
-                **base_backend,
-                "k1_n": 16,
-                "k2_n": 32,
-                "k2_warps": 8,
-                "k1_ctas_per_sm": 2,
-                "k2_launch_factor": 2,
-                "k1_stages": 2,
-                "weight_prefetch_ahead": 4,
-                "fc1_utility_postprocess": "on",
-                "weight_eviction_policy": "evict_first",
-                "k2_tail_reclaim": "on",
-                "k2_ready_queue_bundle": 2,
-                **({"sms": list(sms_80)} if sms_80 else {}),
-            },
-        ))
-        raw.append((
-            "decode_n16_n16_s3",
-            {
-                **base_backend,
-                "k1_n": 16,
-                "k2_n": 16,
-                "k2_warps": 8,
-                "k1_stages": 3,
-                "k2_stages": 3,
-                "k1_ctas_per_sm": 2,
-                "k2_launch_factor": 2,
-                "weight_prefetch_ahead": 4,
-                "fc1_utility_postprocess": "on",
-                "weight_eviction_policy": "evict_first",
-                "k2_tail_reclaim": "on",
-                "k2_ready_queue_bundle": 1,
-                **({"sms": list(sms_80)} if sms_80 else {}),
-            },
-        ))
-        raw.append((
-            "decode_n32_n32_s3_80_30",
-            {
-                **base_backend,
-                "k1_n": 32,
-                "k2_n": 32,
-                "k2_warps": 8,
-                "k1_stages": 3,
-                "k2_stages": 3,
-                "k1_ctas_per_sm": 1,
-                "k2_launch_factor": 1,
-                "fc1_utility_postprocess": "on",
-                "weight_eviction_policy": "evict_first",
-                "k2_tail_reclaim": "on",
-                "k2_ready_queue_bundle": 2,
-                **({"sms": list(sms_80)} if sms_80 else {}),
-            },
-        ))
-        raw.append((
-            "decode_n32_n32_s3_72_38",
-            {
-                **base_backend,
-                "k1_n": 32,
-                "k2_n": 32,
-                "k2_warps": 8,
-                "k1_stages": 3,
-                "k2_stages": 3,
-                "k1_ctas_per_sm": 1,
-                "k2_launch_factor": 1,
-                "weight_prefetch_ahead": 4,
-                "fc1_utility_postprocess": "on",
-                "weight_eviction_policy": "evict_first",
-                "k2_tail_reclaim": "on",
-                "k2_ready_queue_bundle": 2,
-                **({"sms": list(sms_72)} if sms_72 else {}),
-            },
-        ))
-        raw.append((
-            "decode_n32_n32_w12_64_46",
-            {
-                **base_backend,
-                "k1_n": 32,
-                "k2_n": 32,
-                "k2_warps": 12,
-                "k1_stages": 3,
-                "k2_stages": 2,
-                "weight_prefetch_ahead": 8,
-                "fc1_utility_postprocess": "on",
-                "weight_eviction_policy": "evict_first",
-                "k2_tail_reclaim": "on",
-                "k2_ready_queue_bundle": 2,
-                **({"sms": list(sms_64)} if sms_64 else {}),
-            },
-        ))
-        if not is_split:
-            raw.append((
-                "decode_n32_rlc_on",
-                {
-                    "k1_n": 32,
-                    "k2_n": 32,
-                    "k2_warps": 8,
-                    "k1_stages": 3,
-                    "weight_eviction_policy": "evict_first",
-                    "k2_tail_reclaim": "on",
-                    "rank_local_combine": "on",
-                    **({"sms": list(sms_80)} if sms_80 else {}),
-                },
-            ))
-        if tokens >= 64:
-            raw.append((
-                "decode_n32_n64_s2",
-                {
-                    **base_backend,
-                    "k1_n": 32,
-                    "k2_n": 64,
-                    "k2_warps": 8,
-                    "k1_stages": 2,
-                    "k2_stages": 2,
-                    "weight_prefetch_ahead": 4,
-                    "weight_eviction_policy": "evict_first",
-                    "k2_tail_reclaim": "on",
-                    "k2_ready_queue_bundle": 2,
-                    **({"sms": list(sms_72)} if sms_72 else {}),
-                },
-            ))
-    else:
-        # Prefill regime (T > 256): N64/N128 tiles, optional M128 tiles, SM splits, bundle sizes.
-        raw.append((
-            "prefill_m64_n64_s3_72_38",
-            {
-                **base_backend,
-                "k1_n": 64,
-                "k2_n": 64,
-                "k1_stages": 3,
-                "k2_stages": 3,
-                "k2_warps": 8,
-                "k2_ready_queue_bundle": 2,
-                "k2_tail_reclaim": "on",
-                **({"sms": list(sms_72)} if sms_72 else {}),
-            },
-        ))
-        raw.append((
-            "prefill_m64_n64_s2_w12",
-            {
-                **base_backend,
-                "k1_n": 64,
-                "k2_n": 64,
-                "k1_stages": 2,
-                "k2_stages": 2,
-                "k2_warps": 12,
-                "k2_ready_queue_bundle": 4,
-                "k2_tail_reclaim": "on",
-                **({"sms": list(sms_64)} if sms_64 else {}),
-            },
-        ))
-        raw.append((
-            "prefill_m64_n128_s2_72_38",
-            {
-                **base_backend,
-                "k1_n": 128,
-                "k2_n": 128,
-                "k1_stages": 2,
-                "k2_stages": 2,
-                "k2_warps": 8,
-                "k2_ready_queue_bundle": 4,
-                "k2_tail_reclaim": "on",
-                **({"sms": list(sms_72)} if sms_72 else {}),
-            },
-        ))
-        raw.append((
-            "prefill_m64_n128_s2_80_30",
-            {
-                **base_backend,
-                "k1_n": 128,
-                "k2_n": 128,
-                "k1_stages": 2,
-                "k2_stages": 2,
-                "k2_warps": 8,
-                "k2_ready_queue_bundle": 2,
-                "k2_tail_reclaim": "on",
-                **({"sms": list(sms_80)} if sms_80 else {}),
-            },
-        ))
-        raw.append((
-            "prefill_m64_n128_s2_evict",
-            {
-                **base_backend,
-                "k1_n": 128,
-                "k2_n": 128,
-                "k1_stages": 2,
-                "k2_stages": 2,
-                "k2_warps": 8,
-                "weight_prefetch_ahead": 4,
-                "weight_eviction_policy": "evict_first",
-                "k2_ready_queue_bundle": 4,
-                "k2_tail_reclaim": "on",
-                **({"sms": list(sms_72)} if sms_72 else {}),
-            },
-        ))
-        if support_m128:
-            raw.append((
-                "prefill_m128_k1n128_k2n64_s2_80_30_rlc",
+                "prefill_m128_n128_n64_s2_rlc_on",
                 {
                     **base_backend,
                     "k1_m": 128,
@@ -1062,29 +713,12 @@ def flashinfer_candidates(
                     "k2_ready_queue_bundle": 2,
                     "k2_tail_reclaim": "on",
                     "rank_local_combine": "on",
-                    "weight_eviction_policy": "evict_first",
-                    **({"sms": list(sms_80)} if sms_80 else {}),
+                    "dispatch_warps": 1,
+                    **({"sms": list(sms_72)} if sms_72 else {}),
                 },
             ))
             raw.append((
-                "prefill_m128_k1n128_k2n64_s2_80_30",
-                {
-                    **base_backend,
-                    "k1_m": 128,
-                    "k1_n": 128,
-                    "k2_m": 128,
-                    "k2_n": 64,
-                    "k1_stages": 2,
-                    "k2_stages": 2,
-                    "k2_warps": 8,
-                    "k2_ready_queue_bundle": 2,
-                    "k2_tail_reclaim": "on",
-                    "weight_eviction_policy": "evict_first",
-                    **({"sms": list(sms_80)} if sms_80 else {}),
-                },
-            ))
-            raw.append((
-                "prefill_m128_n128_s2_80_30_rlc",
+                "prefill_m128_n128_s2_rlc_on",
                 {
                     **base_backend,
                     "k1_m": 128,
@@ -1094,59 +728,11 @@ def flashinfer_candidates(
                     "k1_stages": 2,
                     "k2_stages": 2,
                     "k2_warps": 8,
-                    "k2_ready_queue_bundle": 4,
+                    "k2_ready_queue_bundle": 2,
                     "k2_tail_reclaim": "on",
                     "rank_local_combine": "on",
-                    "weight_eviction_policy": "evict_first",
-                    **({"sms": list(sms_80)} if sms_80 else {}),
-                },
-            ))
-            raw.append((
-                "prefill_m128_n64_s3_72_38",
-                {
-                    **base_backend,
-                    "k1_m": 128,
-                    "k1_n": 64,
-                    "k2_m": 128,
-                    "k2_n": 64,
-                    "k1_stages": 3,
-                    "k2_stages": 3,
-                    "k2_warps": 8,
-                    "k2_ready_queue_bundle": 2,
-                    "k2_tail_reclaim": "on",
+                    "dispatch_warps": 1,
                     **({"sms": list(sms_72)} if sms_72 else {}),
-                },
-            ))
-            raw.append((
-                "prefill_m128_n128_s2_72_38",
-                {
-                    **base_backend,
-                    "k1_m": 128,
-                    "k1_n": 128,
-                    "k2_m": 128,
-                    "k2_n": 128,
-                    "k1_stages": 2,
-                    "k2_stages": 2,
-                    "k2_warps": 8,
-                    "k2_ready_queue_bundle": 2,
-                    "k2_tail_reclaim": "on",
-                    **({"sms": list(sms_72)} if sms_72 else {}),
-                },
-            ))
-            raw.append((
-                "prefill_m128_n128_s2_64_46",
-                {
-                    **base_backend,
-                    "k1_m": 128,
-                    "k1_n": 128,
-                    "k2_m": 128,
-                    "k2_n": 128,
-                    "k1_stages": 2,
-                    "k2_stages": 2,
-                    "k2_warps": 8,
-                    "k2_ready_queue_bundle": 4,
-                    "k2_tail_reclaim": "on",
-                    **({"sms": list(sms_64)} if sms_64 else {}),
                 },
             ))
         if not is_split:

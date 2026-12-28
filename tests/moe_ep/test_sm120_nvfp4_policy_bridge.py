@@ -265,11 +265,12 @@ def test_ep8_p2p_split_bucket_uses_folded_selection(monkeypatch):
     frontend.workspace._topology = _ep8_topology()
     frontend.workspace._bucket_backends = {32: "p2p_split"}
     split = frontend._select_spec(32).kernel
-    # DSV4.1-Flash EP8 T32 anchor (dual-route retune 4800ae57): p2p_split,
-    # K1 N32, K2 N16, 8-warp K2 with tail reclaim.
+    # DSV4.1-Flash EP8 T32 anchor (B3 fused decode retune): p2p_split,
+    # fused single-kernel with K1 N16, K2 N32, 8-warp K2.
     assert split.comm_backend == "p2p_direct"
     assert not split.rank_local_combine
-    assert (split.k1_tile[1], split.k2_tile[1], split.k2_warps) == (32, 16, 8)
+    assert (split.k1_tile[1], split.k2_tile[1], split.k2_warps) == (16, 32, 8)
+    assert split.fused_single_kernel
     assert split.k2_tail_reclaim
     assert (split.tx_sms, split.rx_sms) == (0, 0)
     gin = frontend._select_spec(1024).kernel
@@ -295,8 +296,8 @@ def test_uniform_xnuma_modes_fit_one_control_region():
     # Chunked and span buckets share a region; owner combine composes with both.
     modes = {16: (False, 0, False), 128: (False, 0, True), 384: (False, 8, False)}
     assert uniform(modes, 4, 48) == modes
-    # The chunk count is clamped to the landed-chunk mask (64 // n_cross).
-    assert uniform({384: (False, 16, False)}, 12, 24)[384] == (False, 5, False)
+    # The chunk count is clamped to the 128-bit landed-chunk mask (128 // n_cross).
+    assert uniform({384: (False, 16, False)}, 12, 24)[384] == (False, 10, False)
     # Packed and chunked dispatch cannot share a region: chunks are dropped.
     mixed = uniform({64: (True, 0, False), 384: (False, 8, True)}, 4, 48)
     assert mixed == {64: (True, 0, False), 384: (False, 0, True)}

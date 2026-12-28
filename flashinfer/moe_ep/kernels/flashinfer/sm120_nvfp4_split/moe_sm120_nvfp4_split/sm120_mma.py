@@ -278,6 +278,137 @@ def _arch_mma_m16n8k64_nvfp4_packed_sfb(
     acc[3] = acc_dtype(res[3])
 
 
+@dsl_user_op
+def _arch_mma_m16n8k64_nvfp4_packed_sf(
+    acc: cute.Tensor,
+    a_reg: cute.Tensor,
+    b_reg: cute.Tensor,
+    sfa_packed,
+    sfb_packed,
+    *,
+    a_dtype: Type[cutlass.Numeric],
+    b_dtype: Type[cutlass.Numeric],
+    acc_dtype: Type[cutlass.Numeric],
+    sf_dtype: Type[cutlass.Numeric],
+    byte_id_a: int = 0,
+    byte_id_b: int = 0,
+    thread_id_a: int = 0,
+    thread_id_b: int = 0,
+    loc=None,
+    ip=None,
+) -> None:
+    """Issue native-NVFP4 QMMA from preloaded packed SFA and SFB words."""
+
+    a_i32 = a_reg.load(loc=loc, ip=ip).bitcast(cutlass.Int32, loc=loc, ip=ip)
+    b_i32 = b_reg.load(loc=loc, ip=ip).bitcast(cutlass.Int32, loc=loc, ip=ip)
+
+    shape_attr = _pack_shape((MMA_M, MMA_N, MMA_K), loc=loc, ip=ip).type.attribute
+    res = _cute_nvgpu_ir.arch_mma_SM120_block_scaled(
+        [acc_dtype.mlir_type] * 4,
+        shape_attr,
+        NVFP4_BLOCK,
+        ir.TypeAttr.get(a_dtype.mlir_type),
+        ir.TypeAttr.get(b_dtype.mlir_type),
+        ir.TypeAttr.get(sf_dtype.mlir_type),
+        [
+            a_i32[0].ir_value(loc=loc, ip=ip),
+            a_i32[1].ir_value(loc=loc, ip=ip),
+            a_i32[2].ir_value(loc=loc, ip=ip),
+            a_i32[3].ir_value(loc=loc, ip=ip),
+        ],
+        [
+            b_i32[0].ir_value(loc=loc, ip=ip),
+            b_i32[1].ir_value(loc=loc, ip=ip),
+        ],
+        [
+            acc[0].ir_value(loc=loc, ip=ip),
+            acc[1].ir_value(loc=loc, ip=ip),
+            acc[2].ir_value(loc=loc, ip=ip),
+            acc[3].ir_value(loc=loc, ip=ip),
+        ],
+        sfa_packed.ir_value(loc=loc, ip=ip),
+        sfb_packed.ir_value(loc=loc, ip=ip),
+        thread_id_a=thread_id_a,
+        thread_id_b=thread_id_b,
+        byte_id_a=cutlass.Int16(byte_id_a).ir_value(loc=loc, ip=ip),
+        byte_id_b=cutlass.Int16(byte_id_b).ir_value(loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+
+    acc[0] = acc_dtype(res[0])
+    acc[1] = acc_dtype(res[1])
+    acc[2] = acc_dtype(res[2])
+    acc[3] = acc_dtype(res[3])
+
+
+@dsl_user_op
+def _arch_mma_m16n8k64_nvfp4_packed_sfa(
+    acc: cute.Tensor,
+    a_reg: cute.Tensor,
+    b_reg: cute.Tensor,
+    sfa_packed,
+    sfb_reg: cute.Tensor,
+    *,
+    a_dtype: Type[cutlass.Numeric],
+    b_dtype: Type[cutlass.Numeric],
+    acc_dtype: Type[cutlass.Numeric],
+    sf_dtype: Type[cutlass.Numeric],
+    byte_id_a: int = 0,
+    byte_id_b: int = 0,
+    thread_id_a: int = 0,
+    thread_id_b: int = 0,
+    loc=None,
+    ip=None,
+) -> None:
+    """Issue native-NVFP4 QMMA from a preloaded packed SFA word."""
+
+    a_i32 = a_reg.load(loc=loc, ip=ip).bitcast(cutlass.Int32, loc=loc, ip=ip)
+    b_i32 = b_reg.load(loc=loc, ip=ip).bitcast(cutlass.Int32, loc=loc, ip=ip)
+    sfb_i32 = sfb_reg.load(loc=loc, ip=ip).bitcast(
+        cutlass.Int32, loc=loc, ip=ip
+    )
+
+    shape_attr = _pack_shape((MMA_M, MMA_N, MMA_K), loc=loc, ip=ip).type.attribute
+    res = _cute_nvgpu_ir.arch_mma_SM120_block_scaled(
+        [acc_dtype.mlir_type] * 4,
+        shape_attr,
+        NVFP4_BLOCK,
+        ir.TypeAttr.get(a_dtype.mlir_type),
+        ir.TypeAttr.get(b_dtype.mlir_type),
+        ir.TypeAttr.get(sf_dtype.mlir_type),
+        [
+            a_i32[0].ir_value(loc=loc, ip=ip),
+            a_i32[1].ir_value(loc=loc, ip=ip),
+            a_i32[2].ir_value(loc=loc, ip=ip),
+            a_i32[3].ir_value(loc=loc, ip=ip),
+        ],
+        [
+            b_i32[0].ir_value(loc=loc, ip=ip),
+            b_i32[1].ir_value(loc=loc, ip=ip),
+        ],
+        [
+            acc[0].ir_value(loc=loc, ip=ip),
+            acc[1].ir_value(loc=loc, ip=ip),
+            acc[2].ir_value(loc=loc, ip=ip),
+            acc[3].ir_value(loc=loc, ip=ip),
+        ],
+        sfa_packed.ir_value(loc=loc, ip=ip),
+        sfb_i32[0].ir_value(loc=loc, ip=ip),
+        thread_id_a=thread_id_a,
+        thread_id_b=thread_id_b,
+        byte_id_a=cutlass.Int16(byte_id_a).ir_value(loc=loc, ip=ip),
+        byte_id_b=cutlass.Int16(byte_id_b).ir_value(loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+
+    acc[0] = acc_dtype(res[0])
+    acc[1] = acc_dtype(res[1])
+    acc[2] = acc_dtype(res[2])
+    acc[3] = acc_dtype(res[3])
+
+
 def _thrfrg_sfa(scale_layout: cute.Layout, tiled_mma: cute.TiledMma):
     """Build the public SM120 NVFP4 SFA thread-fragment layout."""
     t_tensor = cute.logical_divide(
@@ -489,6 +620,84 @@ def issue_m64n8k64_nvfp4_packed_sfb(
             cute.make_layout(4),
         ),
         sfb_packed[n_group * 2 + k_inner],
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        acc_dtype=cutlass.Float32,
+        sf_dtype=sf_dtype,
+    )
+
+
+@cute.jit
+def issue_m64n8k64_nvfp4_packed_sf(
+    tiled_mma: cute.TiledMma,
+    acc: cute.Tensor,
+    a_frag,
+    b_frag,
+    sfa_packed_word,
+    sfb_packed,
+    *,
+    n_group: int,
+    active_n_groups: int,
+    k_inner: int,
+    a_dtype: Type[cutlass.Numeric],
+    b_dtype: Type[cutlass.Numeric],
+    sf_dtype: Type[cutlass.Numeric],
+) -> None:
+    """Issue one K64 QMMA from preloaded packed SFA and SFB 32-bit words."""
+
+    if cutlass.const_expr(n_group >= active_n_groups):
+        return
+    _arch_mma_m16n8k64_nvfp4_packed_sf(
+        acc,
+        a_frag[None, 0, k_inner],
+        b_frag[None, n_group, k_inner],
+        sfa_packed_word,
+        sfb_packed[n_group * 2 + k_inner],
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        acc_dtype=cutlass.Float32,
+        sf_dtype=sf_dtype,
+    )
+
+
+@cute.jit
+def issue_m64n8k64_nvfp4_packed_sfa(
+    tiled_mma: cute.TiledMma,
+    acc: cute.Tensor,
+    a_frag,
+    b_frag,
+    sfa_packed_word,
+    sfb_frag,
+    *,
+    n_group: int,
+    active_n_groups: int,
+    sfb_n_group: int = -1,
+    k_inner: int,
+    a_dtype: Type[cutlass.Numeric],
+    b_dtype: Type[cutlass.Numeric],
+    sf_dtype: Type[cutlass.Numeric],
+) -> None:
+    """Issue one K64 QMMA from a preloaded packed SFA 32-bit word."""
+
+    if cutlass.const_expr(n_group >= active_n_groups):
+        return
+    if cutlass.const_expr(sfb_n_group < 0):
+        sfb_n_group = n_group
+    sfb_reg = cute.make_tensor(
+        sfb_frag[
+            None,
+            (sfb_n_group % 2, (sfb_n_group // 2) % 2),
+            sfb_n_group // 4,
+            k_inner,
+        ].iterator,
+        cute.make_layout(4),
+    )
+    _arch_mma_m16n8k64_nvfp4_packed_sfa(
+        acc,
+        a_frag[None, 0, k_inner],
+        b_frag[None, n_group, k_inner],
+        sfa_packed_word,
+        sfb_reg,
         a_dtype=a_dtype,
         b_dtype=b_dtype,
         acc_dtype=cutlass.Float32,

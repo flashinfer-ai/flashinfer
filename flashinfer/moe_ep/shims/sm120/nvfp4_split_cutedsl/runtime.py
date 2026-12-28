@@ -110,11 +110,27 @@ def plan_p2p_split_buckets(config, topology, buckets) -> set[int]:
 
 def _p2p_split_plan_supported(spec, bundle) -> bool:
     from moe_sm120_nvfp4_split.kernel_fc2_combine import Sm120Fc2CombineKernel
+    from moe_sm120_nvfp4_split.kernel_fc2_combine_n16_dual import (
+        Sm120Fc2CombineN16DualGroupKernel,
+    )
+    from moe_sm120_nvfp4_split.megamoe_kernel import Sm120MegaMoENvfp4SwapABKernel
 
-    return (
-        spec.kernel.comm_backend == "p2p_direct"
-        and not spec.kernel.rank_local_combine
-        and type(bundle.k2) is Sm120Fc2CombineKernel
+    if spec.kernel.comm_backend != "p2p_direct":
+        return False
+    if spec.kernel.fused_single_kernel:
+        return (
+            not spec.kernel.rank_local_combine
+            and bundle.k2 is None
+            and type(bundle.k1) is Sm120MegaMoENvfp4SwapABKernel
+        )
+    if spec.kernel.rank_local_combine:
+        return (
+            spec.kernel.k2_warps == 8
+            and type(bundle.k2) is Sm120Fc2CombineKernel
+        )
+    return type(bundle.k2) in (
+        Sm120Fc2CombineKernel,
+        Sm120Fc2CombineN16DualGroupKernel,
     )
 
 
@@ -311,6 +327,9 @@ class MegaMoESm120Nvfp4Workspace:
     _xnuma_fsplit: int = 2
     # p2p_split bucket -> (pack, chunks, owner combine) of its xnuma layout.
     _xnuma_modes: dict[int, tuple[bool, int, bool]] = field(default_factory=dict)
+    # p2p_split bucket -> dict of extra xnuma layout flags (rlc, rflags, compact_rec, tile_fwd, direct_ret).
+    _xnuma_extra_modes: dict[int, dict[str, bool]] = field(default_factory=dict)
+    _cached_knobs: dict[int, dict[str, Any]] = field(default_factory=dict)
     _destroyed: bool = False
 
     def _has_prepared_frontend(self, transformed_weights, output: torch.Tensor) -> bool:
@@ -417,14 +436,38 @@ class MegaMoESm120Nvfp4Frontend:
         backends = getattr(self.workspace, "_bucket_backends", None) or {}
         return backends.get(bucket) == "p2p_split"
 
-    def _heuristic_overrides(self, *, p2p_split: bool = False):
+    def _heuristic_overrides(
+        self, *, p2p_split: bool = False, tokens_per_rank: int | None = None
+    ):
         from moe_sm120_nvfp4_split.heuristic import MegaMoEHeuristicOverrides
 
         fields = {field.name for field in dataclasses.fields(MegaMoEHeuristicOverrides)}
-        values = dict(self.config.knobs or {})
-        unknown = sorted(set(values) - fields)
+        explicit = dict(self.config.knobs or {})
+        unknown = sorted(set(explicit) - fields)
         if unknown:
             raise ValueError(f"unknown SM120 NVFP4 tuning knobs: {unknown}")
+
+        # Precedence: explicit config.knobs > FLASHINFER_MOE_EP_KNOB_CACHE > tuned_table > heuristic.
+        bucket = (
+            self.compile_bucket if tokens_per_rank is None else int(tokens_per_rank)
+        )
+        cached_raw = (getattr(self.workspace, "_cached_knobs", None) or {}).get(bucket)
+        values: dict[str, Any] = {}
+        if cached_raw:
+            stale = sorted(set(cached_raw) - fields)
+            if stale:
+                warnings.warn(
+                    f"Ignoring unknown cached SM120 NVFP4 tuning knobs for bucket {bucket}: {stale}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            for k, v in cached_raw.items():
+                if k in fields:
+                    values[k] = v
+            if self.config.numerical_contract == "ordinary_topk":
+                values.pop("rank_local_combine", None)
+        values.update(explicit)
+
         cross = self.workspace._topology.cross_numa_peer_count
         backend = "gin" if cross else "p2p_direct"
         allowed = {backend, "p2p_split"} if cross else {backend}
@@ -434,9 +477,8 @@ class MegaMoESm120Nvfp4Frontend:
             )
         if p2p_split:
             # Kernels see one P2P group; cross-NUMA peers are shadowed.
-            if values.get("rank_local_combine"):
-                raise ValueError("p2p_split requires rank_local_combine off")
-            values["rank_local_combine"] = False
+            if self.config.numerical_contract == "ordinary_topk":
+                values["rank_local_combine"] = False
             backend = "p2p_direct"
         values["comm_backend"] = backend
         return MegaMoEHeuristicOverrides(**values)
@@ -478,7 +520,9 @@ class MegaMoESm120Nvfp4Frontend:
         # The native policy calls local P2P + cross-NUMA GIN gin_hybrid;
         # FlashInfer's topology-owned transport calls the same mode gin.
         p2p_split = self._is_p2p_split(tokens_per_rank)
-        overrides = self._heuristic_overrides(p2p_split=p2p_split)
+        overrides = self._heuristic_overrides(
+            p2p_split=p2p_split, tokens_per_rank=tokens_per_rank
+        )
         if overrides.comm_backend == "gin":
             overrides = dataclasses.replace(overrides, comm_backend="gin_hybrid")
         same_numa = self.workspace._topology.same_numa_peer_count
@@ -504,14 +548,20 @@ class MegaMoESm120Nvfp4Frontend:
             spec = dataclasses.replace(
                 spec, kernel=dataclasses.replace(spec.kernel, comm_backend="gin")
             )
-        if spec.kernel.comm_backend == "gin":
+        fused_single = bool(getattr(spec.kernel, "fused_single_kernel", False))
+        if fused_single:
+            actual_k1, actual_k2 = spec.kernel.k1_sms, spec.kernel.k2_sms
+        elif spec.kernel.comm_backend == "gin":
             resources = self._green_resources_for(spec)
             actual_k1, actual_k2 = resources.k1_sm_count, resources.k2_sm_count
         else:
             actual_k1, actual_k2 = query_green_context_sm_counts(
                 k1_sm_count=spec.kernel.k1_sms
             )
-        if (actual_k1, actual_k2) != (spec.kernel.k1_sms, spec.kernel.k2_sms):
+        if not fused_single and (actual_k1, actual_k2) != (
+            spec.kernel.k1_sms,
+            spec.kernel.k2_sms,
+        ):
             raise RuntimeError(
                 "Green Context partition differs from the heuristic: "
                 f"actual={(actual_k1, actual_k2)}, "
@@ -679,7 +729,14 @@ class MegaMoESm120Nvfp4Frontend:
         modes = self.workspace._xnuma_modes.get(self.compile_bucket)
         return bool(modes and modes[2])
 
-    def _create_xnuma(self, bundle, combine_output):
+    def _create_xnuma(
+        self,
+        spec,
+        bundle,
+        combine_output,
+        local_workspace=None,
+        rank_combine_ready=None,
+    ):
         from types import SimpleNamespace
 
         from moe_sm120_nvfp4_split.transport.xnuma import XnumaTransport
@@ -688,6 +745,8 @@ class MegaMoESm120Nvfp4Frontend:
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
         region = workspace._xnuma_region
         pack, chunks, ocomb = workspace._xnuma_modes[bucket]
+        extra = (getattr(workspace, "_xnuma_extra_modes", None) or {}).get(bucket, {})
+        rlc = bool(extra.get("rlc", spec.kernel.rank_local_combine))
         layout = XnumaLayout(
             fsplit=workspace._xnuma_fsplit,
             world=cfg.world_size,
@@ -699,6 +758,11 @@ class MegaMoESm120Nvfp4Frontend:
             pack=pack,
             chunks=chunks,
             ocomb=ocomb,
+            rlc=rlc,
+            rflags=bool(extra.get("rflags", False)),
+            compact_rec=bool(extra.get("compact_rec", False)),
+            tile_fwd=bool(extra.get("tile_fwd", False)),
+            direct_ret=bool(extra.get("direct_ret", False)),
         )
         inputs = (
             workspace.x[:bucket],
@@ -706,9 +770,10 @@ class MegaMoESm120Nvfp4Frontend:
             workspace.topk_ids[:bucket],
             workspace.topk_weights[:bucket],
         )
+        k2_target = bundle.k1 if bundle.k2 is None else bundle.k2
         view = SimpleNamespace(
             rank=cfg.rank,
-            _kernel_k2=bundle.k2,
+            _kernel_k2=k2_target,
             my_activation=inputs[0],
             my_activation_sf=inputs[1],
             my_topk_idx=inputs[2],
@@ -726,9 +791,28 @@ class MegaMoESm120Nvfp4Frontend:
         )
         # Compile-time hooks; set before K1/K2 are compiled for this bucket.
         bundle.k1.token_comm.xnuma = transport.k1_config()
-        for kernel in (bundle.k2, getattr(bundle, "k2_drain", None)):
+        tile_fwd_cfg = transport.k2_tile_fwd_config()
+        rlc_cfg = transport.k2_rlc_config()
+        for kernel in (k2_target, getattr(bundle, "k2_drain", None)):
             if kernel is not None:
-                kernel.xnuma_progress_addr = transport.k2_progress_addr
+                kernel.xnuma_tile_fwd = tile_fwd_cfg
+                kernel.xnuma_progress_addr = (
+                    None
+                    if (tile_fwd_cfg is not None or layout.rlc)
+                    else transport.k2_progress_addr
+                )
+                kernel.xnuma_rlc = rlc_cfg
+        if layout.rlc:
+            if (
+                local_workspace is not None
+                and "rank_combine_route_count" in bundle.k1._local_offsets
+            ):
+                transport.set_rlc_counts(
+                    int(local_workspace.data_ptr())
+                    + int(bundle.k1._local_offsets["rank_combine_route_count"])
+                )
+            if rank_combine_ready is not None:
+                transport.set_rlc_ready(int(rank_combine_ready.data_ptr()))
         return transport
 
     def _ensure_execution(self) -> _ExecutionBuffers:
@@ -764,7 +848,16 @@ class MegaMoESm120Nvfp4Frontend:
                 )
                 shared_workspace = split_shared
                 rank_combine_ready = None
-                xnuma = self._create_xnuma(bundle, combine_output)
+                if spec.kernel.rank_local_combine:
+                    rank_combine_ready = sym_zeros(
+                        (self.compile_bucket + 1, self.config.world_size),
+                        torch.int32,
+                        session=self.workspace._comm_session,
+                    )
+                    self.workspace._sym_roots.append(rank_combine_ready)
+                xnuma = self._create_xnuma(
+                    spec, bundle, combine_output, local_workspace, rank_combine_ready
+                )
             elif spec.kernel.comm_backend == "gin":
                 from .network_runtime import create_network_runtime
 
@@ -892,29 +985,41 @@ class MegaMoESm120Nvfp4Frontend:
             green_trace,
             root_cuda,
         )
+        is_fused = bool(
+            spec.kernel.fused_single_kernel
+            and bundle.k2 is None
+            and getattr(bundle, "fused_launch_ctas", None) is not None
+        )
         runtime_k1 = dict(base_runtime, stream=k1_cuda)
-        runtime_k2 = dict(base_runtime, stream=k2_cuda)
+        runtime_k2 = dict(base_runtime, stream=k2_cuda) if not is_fused else {}
         # Residency knobs multiply the launch grids on unchanged physical
         # Green partitions (k1_ctas_per_sm: two K1 CTAs per K1 SM;
         # k2_launch_factor: two 8-warp K2 CTAs per K2 SM).
-        k1_launch_clusters = spec.kernel.k1_sms * spec.kernel.k1_ctas_per_sm
+        if is_fused:
+            k1_launch_clusters = int(bundle.fused_launch_ctas)
+            k2_launch_clusters = 0
+        else:
+            k1_launch_clusters = spec.kernel.k1_sms * spec.kernel.k1_ctas_per_sm
+            k2_ctas_per_sm = (
+                2 if (spec.kernel.k2_warps == 12 and spec.kernel.k2_tile[1] == 16) else 1
+            )
+            k2_launch_clusters = (
+                spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
+            )
         compile_k1 = dict(runtime_k1, max_active_clusters=k1_launch_clusters)
-        k2_ctas_per_sm = (
-            2 if (spec.kernel.k2_warps == 12 and spec.kernel.k2_tile[1] == 16) else 1
-        )
-        k2_launch_clusters = (
-            spec.kernel.k2_sms * k2_ctas_per_sm * spec.kernel.k2_launch_factor
-        )
-        compile_k2 = dict(
-            runtime_k2,
-            max_active_clusters=k2_launch_clusters,
-        )
         compiled_pair = self.workspace._compiled_k12.get(self.compile_bucket)
         if compiled_pair is None:
-            compiled_pair = (
-                cute.compile(bundle.k1, **compile_k1),
-                cute.compile(bundle.k2, **compile_k2),
-            )
+            if is_fused:
+                compiled_pair = (cute.compile(bundle.k1, **compile_k1), None)
+            else:
+                compile_k2 = dict(
+                    runtime_k2,
+                    max_active_clusters=k2_launch_clusters,
+                )
+                compiled_pair = (
+                    cute.compile(bundle.k1, **compile_k1),
+                    cute.compile(bundle.k2, **compile_k2),
+                )
             self.workspace._compiled_k12[self.compile_bucket] = compiled_pair
         compiled_k1, compiled_k2 = compiled_pair
         kernels_compiled = time.monotonic()
@@ -1017,14 +1122,14 @@ class MegaMoESm120Nvfp4Frontend:
             )
 
         k1_executor = compiled_k1.to(None)
-        k2_executor = compiled_k2.to(None)
+        k2_executor = compiled_k2.to(None) if compiled_k2 is not None else None
         drain_executor = compiled_drain.to(None) if compiled_drain else None
         finalizer_executor = compiled_finalizer.to(None) if compiled_finalizer else None
         k3_executor = compiled_k3.to(None)
         all_kernels_ready = time.monotonic()
         # Preserve per-layer graph/weight bindings; only the device/SM partition
         # is shared by sequential calls on this pooled workspace.
-        green_resources = self._green_resources_for(spec)
+        green_resources = None if is_fused else self._green_resources_for(spec)
         network = execution.network
         transport_roles = network.compiled_roles() if network is not None else {}
         transport_kernels = tuple(
@@ -1032,8 +1137,68 @@ class MegaMoESm120Nvfp4Frontend:
         )
         if network is not None:
             transport_kernels += (network._transport.compiled_dispatch_route_builder,)
+
+        xnuma = execution.xnuma
+        early_fwd_on = False
+        overlap_sender = False
+        pack_fwd_sm = False
+        xnuma_fused_k3 = False
+        xnuma_fused_k3_out_addr = 0
+        xnuma_t0_pf = None
+        xnuma_extra_role1: list[Any] = []
+        if xnuma is not None:
+            from moe_sm120_nvfp4_split.heuristic import select_xnuma_early_forwarder
+
+            env_fwd = os.environ.get("MEGAMOE_XNUMA_FWD_CTX", "").strip()
+            if env_fwd in ("k2", "after_k1"):
+                early_fwd_on = env_fwd == "k2"
+            else:
+                early_fwd_on = select_xnuma_early_forwarder(
+                    spec.kernel, self.compile_bucket, n_cross=xnuma.layout.n_cross
+                )
+            if early_fwd_on and not is_fused:
+                xnuma_extra_role1.append(xnuma.compiled_forwarder)
+            has_split = bool(getattr(xnuma, "has_split_sender", False))
+            pack_env = os.environ.get("MEGAMOE_XNUMA_PACK_FWD_SM", "").strip().lower()
+            pack_default = bool(has_split)
+            pack_fwd_sm = (
+                pack_default
+                if not pack_env
+                else (pack_env not in ("0", "false", "no", "off"))
+            )
+            ovl_env = os.environ.get("MEGAMOE_XNUMA_OVERLAP_SENDER", "").strip().lower()
+            ovl_default = bool(has_split and pack_fwd_sm and early_fwd_on)
+            overlap_sender = (
+                xnuma.layout.chunks > 0
+                and not is_fused
+                and (
+                    ovl_default
+                    if not ovl_env
+                    else (ovl_env not in ("0", "false", "no", "off"))
+                )
+            )
+            if overlap_sender:
+                xnuma_extra_role1.append(xnuma.compiled_sender)
+                if has_split:
+                    xnuma_extra_role1.append(xnuma.compiled_sender_stage)
+                    xnuma_extra_role1.append(xnuma.compiled_sender_pace)
+            if (
+                xnuma.can_fuse_k3
+                and output_bucket.dtype == torch.bfloat16
+                and self.config.tensor_parallel_size <= 1
+            ):
+                xnuma_fused_k3 = True
+                xnuma_fused_k3_out_addr = int(output_bucket.data_ptr())
+            xnuma_t0_pf = (
+                int(inputs.fc1_weight.data_ptr()),
+                int(inputs.fc1_weight.numel() * inputs.fc1_weight.element_size()),
+            )
+
+        role1_owners = tuple(
+            k for k in (compiled_k2, *xnuma_extra_role1) if k is not None
+        )
         graph = NativeGreenContextGraph.capture(
-            xnuma=execution.xnuma,
+            xnuma=xnuma,
             green_resources=green_resources,
             root_stream=root_stream,
             k1_stream=k1_stream,
@@ -1042,7 +1207,7 @@ class MegaMoESm120Nvfp4Frontend:
             k2_executor=k2_executor,
             k2_drain_executor=drain_executor,
             k2_finalizer_executor=finalizer_executor,
-            k3_executor=k3_executor,
+            k3_executor=None if xnuma_fused_k3 else k3_executor,
             compiled_kernels=transport_kernels
             + tuple(
                 k
@@ -1051,19 +1216,22 @@ class MegaMoESm120Nvfp4Frontend:
                     compiled_k2,
                     compiled_drain,
                     compiled_finalizer,
-                    compiled_k3,
+                    None if xnuma_fused_k3 else compiled_k3,
+                    *xnuma_extra_role1,
                 )
                 if k is not None
             ),
             compiled_role_owners={
-                0: (compiled_k1, compiled_drain),
-                1: (compiled_k2,),
+                0: tuple(k for k in (compiled_k1, compiled_drain) if k is not None),
+                1: role1_owners,
                 **transport_roles,
             },
             launch_reset=network.begin if network is not None else None,
             launch_transport_end=network.end if network is not None else None,
             launch_k1=lambda: k1_executor(**runtime_k1),
-            launch_k2=lambda: k2_executor(**runtime_k2),
+            launch_k2=(
+                (lambda: k2_executor(**runtime_k2)) if k2_executor is not None else None
+            ),
             launch_k2_drain=(
                 (lambda: drain_executor(**runtime_drain))
                 if drain_executor is not None
@@ -1084,10 +1252,18 @@ class MegaMoESm120Nvfp4Frontend:
                 else None
             ),
             # Used both for normal replay and insertion into an outer graph.
-            launch_k3=lambda: k3_executor(
-                **dict(
-                    runtime_k3,
-                    stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            launch_k3=(
+                None
+                if xnuma_fused_k3
+                else (
+                    lambda: k3_executor(
+                        **dict(
+                            runtime_k3,
+                            stream=cuda.CUstream(
+                                torch.cuda.current_stream().cuda_stream
+                            ),
+                        )
+                    )
                 )
             ),
             k1_sm_count=spec.kernel.k1_sms,
@@ -1096,6 +1272,12 @@ class MegaMoESm120Nvfp4Frontend:
             k2_drain_grid_clusters=(
                 k2_drain_launch_clusters if k2_drain_launch_clusters > 0 else None
             ),
+            early_forwarder=early_fwd_on and not is_fused,
+            skip_green_binding=is_fused,
+            overlap_sender=overlap_sender,
+            pack_fwd_sm=pack_fwd_sm,
+            xnuma_t0_pf=xnuma_t0_pf,
+            xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
         )
         graph_captured = time.monotonic()
         if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
@@ -1232,6 +1414,22 @@ def allocate_workspace(
             ),
         }
     )
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.nvfp4_nvfp4_bf16_cutedsl.knob_cache import (
+        resolve_bucket_knobs,
+    )
+
+    cached_knobs = resolve_bucket_knobs(
+        buckets=buckets,
+        hidden=config.hidden,
+        intermediate=2 * config.intermediate,
+        num_topk=config.num_topk,
+        num_total_experts=config.num_total_experts,
+        world_size=config.world_size,
+        tp_size=config.tensor_parallel_size,
+        dp_size=config.data_parallel_size,
+        same_numa_peers=int(getattr(topology, "same_numa_peer_count", 0)),
+        cross_numa_peers=int(getattr(topology, "cross_numa_peer_count", 0)),
+    )
     split_buckets = plan_p2p_split_buckets(config, topology, buckets)
     planned = SimpleNamespace(
         config=config,
@@ -1239,6 +1437,7 @@ def allocate_workspace(
         _topology=topology,
         _green_resources={},
         _bucket_backends={bucket: "p2p_split" for bucket in split_buckets},
+        _cached_knobs=cached_knobs,
     )
     size = config.max_tokens_per_rank
     scale_columns = round_up(ceil_div(config.hidden, 16), 4)
@@ -1302,9 +1501,18 @@ def allocate_workspace(
     capacity = sum(page(n) for n in sizes)
     shadow = region = None
     shadow_bytes = reserved_bytes = 0
+    split_extra_modes: dict[int, dict[str, bool]] = {}
     if split_buckets:
+        from moe_sm120_nvfp4_split.heuristic import (
+            select_xnuma_compact_rec,
+            select_xnuma_record_flags,
+        )
         from moe_sm120_nvfp4_split.transport.shadow import ShadowLayout
-        from moe_sm120_nvfp4_split.transport.xnuma_layout import XnumaLayout
+        from moe_sm120_nvfp4_split.transport.xnuma_layout import (
+            XnumaLayout,
+            select_xnuma_direct_ret,
+            select_xnuma_tile_fwd,
+        )
 
         shadow = ShadowLayout.from_topology(topology, config.rank)
         xnuma_fsplit = _uniform_xnuma_fsplit(split_fsplits)
@@ -1315,6 +1523,48 @@ def allocate_workspace(
             shadow.num_cross,
             config.local_experts,
         )
+        sig = (
+            config.hidden,
+            2 * config.intermediate // max(1, config.tensor_parallel_size),
+            config.num_topk,
+            config.num_total_experts,
+        )
+        for b in sorted(split_buckets):
+            b_spec = planned._execution_plans[b][0]
+            b_pack, b_chunks, b_ocomb = split_modes[b]
+            b_rlc = bool(b_spec.kernel.rank_local_combine)
+            b_rflags = select_xnuma_record_flags(
+                b, config.world_size, b_chunks, pack=b_pack, signature=sig
+            )
+            b_compact = select_xnuma_compact_rec(
+                b,
+                config.world_size,
+                b_chunks,
+                pack=b_pack,
+                signature=sig,
+                n_cross=shadow.num_cross,
+            )
+            b_tile_fwd = select_xnuma_tile_fwd(
+                b,
+                config.world_size,
+                rlc=b_rlc,
+                ocomb=b_ocomb,
+                n_cross=shadow.num_cross,
+            )
+            b_direct_ret = select_xnuma_direct_ret(
+                b,
+                config.world_size,
+                rlc=b_rlc,
+                ocomb=b_ocomb,
+                n_cross=shadow.num_cross,
+            )
+            split_extra_modes[b] = {
+                "rlc": b_rlc,
+                "rflags": b_rflags,
+                "compact_rec": b_compact,
+                "tile_fwd": b_tile_fwd,
+                "direct_ret": b_direct_ret,
+            }
         region = XnumaLayout(
             fsplit=xnuma_fsplit,
             world=config.world_size,
@@ -1326,6 +1576,11 @@ def allocate_workspace(
             pack=any(mode[0] for mode in split_modes.values()),
             chunks=max(mode[1] for mode in split_modes.values()),
             ocomb=any(mode[2] for mode in split_modes.values()),
+            rlc=any(m["rlc"] for m in split_extra_modes.values()),
+            rflags=any(m["rflags"] for m in split_extra_modes.values()),
+            compact_rec=any(m["compact_rec"] for m in split_extra_modes.values()),
+            tile_fwd=any(m["tile_fwd"] for m in split_extra_modes.values()),
+            direct_ret=any(m["direct_ret"] for m in split_extra_modes.values()),
         )
         reserved_bytes = region.reserved_bytes
         # Shadows cover the inputs and output, then each p2p_split bucket's
@@ -1430,12 +1685,19 @@ def allocate_workspace(
         _split_buffers=split_buffers,
         _xnuma_region=region,
         _xnuma_epoch=(
-            torch.zeros((1,), dtype=torch.int64, device="cuda")
+            torch.full(
+                (1,),
+                1 if os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1").strip() != "0" else 0,
+                dtype=torch.int64,
+                device="cuda",
+            )
             if split_buckets
             else None
         ),
         _xnuma_fsplit=xnuma_fsplit if split_buckets else 2,
         _xnuma_modes=dict(split_modes) if split_buckets else {},
+        _xnuma_extra_modes=dict(split_extra_modes) if split_buckets else {},
+        _cached_knobs=cached_knobs,
     )
     return workspace
 

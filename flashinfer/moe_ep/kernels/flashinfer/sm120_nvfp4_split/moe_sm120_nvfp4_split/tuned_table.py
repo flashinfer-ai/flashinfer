@@ -266,9 +266,9 @@ def overrides_for(knobs: dict) -> dict:
     if knobs.get("backend") == "gin_hybrid":
         out["comm_backend"] = "gin_hybrid"
     if knobs.get("k1_n") is not None:
-        out["k1_tile"] = (64, int(knobs["k1_n"]), 128)
+        out["k1_tile"] = (int(knobs.get("k1_m", 64)), int(knobs["k1_n"]), 128)
     if knobs.get("k2_n") is not None:
-        out["k2_tile"] = (64, int(knobs["k2_n"]), 128)
+        out["k2_tile"] = (int(knobs.get("k2_m", 64)), int(knobs["k2_n"]), 128)
     for key in ("k1_ctas_per_sm", "k2_launch_factor", "weight_prefetch_ahead", "xnuma_fsplit", "k1_stages", "k2_stages", "k2_warps",
                 "dispatch_warps"):
         if knobs.get(key) is not None:
@@ -305,6 +305,21 @@ def utility_for(shape, generic_decode_preset: bool = True, config=None,
     return knobs["fc1_utility_postprocess"] == "on"
 
 
-__all__ = ["for_contract", "LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
+def eviction_for(shape, contract: Optional[str] = None,
+                 generic_decode_preset: bool = True) -> tuple[Optional[str], Optional[str]]:
+    """Return (weight_eviction_policy, activation_eviction_policy) from the
+    matched tuned_table entry (or generic decode preset), or (None, None)."""
+    entry = lookup(shape, contract)
+    knobs = entry["knobs"] if entry is not None else None
+    if knobs is None and generic_decode_preset:
+        from .heuristic import generic_decode_knobs
+
+        knobs = generic_decode_knobs(shape)
+    if knobs is None:
+        return (None, None)
+    return (knobs.get("weight_eviction_policy"), knobs.get("activation_eviction_policy"))
+
+
+__all__ = ["eviction_for", "for_contract", "LEGACY_TOPOLOGIES", "SPLIT_RULE_MAX_TOKENS", "TABLE_DEVICE", "device_of", "ep_layout_name",
            "hybrid_available", "layout_of", "lookup", "nearest_entry", "overrides_for", "preferred_ep8_backend",
            "rule_backend", "table_device", "table_key", "topology_of", "utility_for", "with_ep_layout"]

@@ -75,6 +75,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "sm120_mxfp4_mxfp8",
             "sm120_mxfp4_mxfp8_cutedsl",
             "sm120_mxfp8_mxfp8_cutedsl",
+            "sm120_nvfp4_nvfp4_cutedsl",
             "sm90_fp8_e4m3",
             "sm90_fp8_e5m2",
             "sm90_bf16",
@@ -392,7 +393,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_tuner", __package__
         )
         return tuner.run_tuning(args)
-    if args.dtype in ("sm120_mxfp4_mxfp8_cutedsl", "sm120_mxfp8_mxfp8_cutedsl"):
+    if args.dtype in (
+        "sm120_mxfp4_mxfp8_cutedsl",
+        "sm120_mxfp8_mxfp8_cutedsl",
+        "sm120_nvfp4_nvfp4_cutedsl",
+    ):
         if args.implementation != "default":
             print(
                 f"--implementation {args.implementation} requires SM100",
@@ -423,11 +428,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.max_candidates is not None and args.max_candidates < 1:
             print("--max-candidates must be positive", file=sys.stderr)
             return 2
-        pkg_name = (
-            ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.tuner"
-            if args.dtype == "sm120_mxfp4_mxfp8_cutedsl"
-            else ".backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.tuner"
-        )
+        pkg_name = {
+            "sm120_mxfp4_mxfp8_cutedsl": ".backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cutedsl.tuner",
+            "sm120_mxfp8_mxfp8_cutedsl": ".backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.tuner",
+            "sm120_nvfp4_nvfp4_cutedsl": ".backends.mega.kernel.sm120.nvfp4_nvfp4_bf16_cutedsl.tuner",
+        }[args.dtype]
         tuner = importlib.import_module(pkg_name, __package__)
         return tuner.run_tuning(args)
     if args.shared_expert:

@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence, Tuple
+
+
+P2P_DOMAIN_ENV = "MEGAMOE_P2P_DOMAIN"
+P2P_SCOPES = ("numa", "host", "self")
+
+
+def p2p_scope_from_env() -> str:
+    scope = os.environ.get(P2P_DOMAIN_ENV, "numa").strip().lower() or "numa"
+    if scope not in P2P_SCOPES:
+        raise ValueError(f"{P2P_DOMAIN_ENV}={scope!r}: expected one of {P2P_SCOPES}")
+    return scope
 
 
 @dataclass(frozen=True)
@@ -14,11 +26,17 @@ class GpuTopologyEntry:
     pci_bus_id: str
     numa_node: int
     # Host identity: PCI bus IDs and NUMA node numbers repeat across hosts, so
-    # a GPU is (host, pci_bus_id) and a P2P domain is (host, numa_node).
+    # a GPU is (host, pci_bus_id) and a P2P domain is (host, numa_node), or
+    # (host, pci_bus_id) with p2p_scope="self" (all peers via GIN RDMA).
     host: str = ""
+    p2p_scope: str = "numa"
 
     @property
-    def p2p_domain(self) -> Tuple[str, int]:
+    def p2p_domain(self) -> Tuple:
+        if self.p2p_scope == "host":
+            return (self.host,)
+        if self.p2p_scope == "self":
+            return (self.host, self.pci_bus_id)
         return (self.host, self.numa_node)
 
 
@@ -28,6 +46,7 @@ class EpTransportTopology:
     same_numa_peer_count: int
     cross_numa_peer_count: int
     force_ibgda_peer_mask: int
+    p2p_scope: str = "numa"
 
 
 def _check_cuda(result, operation: str, cuda_driver):
@@ -73,6 +92,7 @@ def discover_gpu_topology(local_rank: int, global_rank: int) -> GpuTopologyEntry
         pci_bus_id=pci_bus_id,
         numa_node=numa_node,
         host=socket.gethostname(),
+        p2p_scope=p2p_scope_from_env(),
     )
 
 
@@ -120,11 +140,15 @@ def derive_ep_transport_topology(
         else:
             cross_numa += 1
             force_mask |= 1 << peer_rank
+    scopes = {peer.p2p_scope for peer in peers}
+    if len(scopes) != 1:
+        raise RuntimeError(f"EP ranks disagree on {P2P_DOMAIN_ENV}: {sorted(scopes)}")
     return EpTransportTopology(
         peers=peers,
         same_numa_peer_count=same_numa,
         cross_numa_peer_count=cross_numa,
         force_ibgda_peer_mask=force_mask,
+        p2p_scope=scopes.pop(),
     )
 
 
@@ -137,6 +161,7 @@ def format_ep_topology(topology: EpTransportTopology) -> str:
         f"{devices}; same={topology.same_numa_peer_count}, "
         f"cross={topology.cross_numa_peer_count}, "
         f"force_ibgda_mask=0x{topology.force_ibgda_peer_mask:x}"
+        + ("" if topology.p2p_scope == "numa" else f", p2p_domain={topology.p2p_scope}")
     )
 
 
@@ -147,4 +172,6 @@ __all__ = [
     "derive_ep_transport_topology",
     "format_ep_topology",
     "gather_ep_transport_topology",
+    "P2P_DOMAIN_ENV",
+    "p2p_scope_from_env",
 ]

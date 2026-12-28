@@ -645,15 +645,20 @@ class MegaMoESm120W4A8Frontend:
         # cross-NUMA peers into one P2P group of shadow segments.
         values["comm_backend"] = "p2p_direct"
         if split_compatible:
-            # The cross-NUMA forwarder scatters into the per-slot combine output.
+            # Fall back to standard combine when rank_local_combine cannot pair
+            # with the resolved K2 kernel (e.g. 12-warp dual-N8 or fused B3).
             if explicit.get("rank_local_combine"):
-                raise ValueError("p2p_split requires rank_local_combine=False")
+                raise ValueError(
+                    "p2p_split rank_local_combine requires 8-warp K2 and non-fused execution"
+                )
             values["rank_local_combine"] = False
         return MegaMoEHeuristicOverrides(**values)
 
     @staticmethod
     def _split_compatible(spec) -> bool:
-        return not spec.kernel.rank_local_combine
+        if not spec.kernel.rank_local_combine:
+            return True
+        return (not spec.kernel.fused_single_kernel) and spec.kernel.k2_warps == 8
 
     def _select_spec(self, tokens_per_rank: int):
         from moe_sm120_mxfp4mxfp8_split.api import (
@@ -880,7 +885,14 @@ class MegaMoESm120W4A8Frontend:
         self.workspace._execution_plans[bucket] = plan
         return plan
 
-    def _create_xnuma(self, spec, bundle, combine_output: torch.Tensor):
+    def _create_xnuma(
+        self,
+        spec,
+        bundle,
+        combine_output: torch.Tensor,
+        shared_workspace: torch.Tensor,
+        rank_combine_ready: torch.Tensor | None,
+    ):
         """Cross-NUMA transport of this bucket (shared by its layers)."""
 
         workspace, cfg, bucket = self.workspace, self.config, self.compile_bucket
@@ -949,12 +961,15 @@ class MegaMoESm120W4A8Frontend:
         )
         region = workspace._xnuma_region
         chunks, owner_combine = workspace._xnuma_options.get(bucket, (0, False))
+        rlc = bool(spec.kernel.rank_local_combine)
+        if rlc:
+            owner_combine = False
         rflags = workspace._xnuma_rflags.get(bucket, False)
         tile_fwd = select_xnuma_tile_fwd(
-            cfg.world_size, bucket, rlc=False, ocomb=owner_combine
+            cfg.world_size, bucket, rlc=rlc, ocomb=owner_combine
         )
         direct_ret = select_xnuma_direct_ret(
-            tile_fwd=tile_fwd, rlc=False, ocomb=owner_combine, pack=False
+            tile_fwd=tile_fwd, rlc=rlc, ocomb=owner_combine, pack=False
         )
         compact_rec = select_xnuma_compact_rec(
             bucket, cfg.world_size, chunks, rflags, owner_combine
@@ -968,6 +983,7 @@ class MegaMoESm120W4A8Frontend:
             hidden=cfg.hidden,
             fsplit=region.fsplit,
             chunks=chunks,
+            rlc=rlc,
             ocomb=owner_combine,
             rflags=rflags,
             compact_rec=compact_rec,
@@ -990,6 +1006,7 @@ class MegaMoESm120W4A8Frontend:
             my_topk_idx=inputs[2],
             my_topk_weights=inputs[3],
             combine_output=combine_output,
+            rank_combine_ready=rank_combine_ready,
         )
         # The session zeroed the control region once at creation; signal and
         # commit words are cumulative across buckets and must not be cleared.
@@ -1006,6 +1023,7 @@ class MegaMoESm120W4A8Frontend:
         # this bucket (the K1 pull waits for chunk commits when chunked).
         bundle.k1.token_comm.xnuma = transport.k1_config()
         tile_fwd_cfg = transport.k2_tile_fwd_config()
+        rlc_cfg = transport.k2_rlc_config()
         for kernel in (k2_target, bundle.k2_drain):
             if kernel is not None:
                 kernel.xnuma_tile_fwd = tile_fwd_cfg
@@ -1014,6 +1032,12 @@ class MegaMoESm120W4A8Frontend:
                     if (tile_fwd_cfg is not None or layout.rlc)
                     else transport.k2_progress_addr
                 )
+                kernel.xnuma_rlc = rlc_cfg
+        if rlc:
+            transport.set_rlc_counts(
+                int(shared_workspace.data_ptr())
+                + bundle.k1._shared_offsets["rank_combine_route_count"]
+            )
         return transport
 
     def _ensure_execution(self) -> _ExecutionBuffers:
@@ -1043,7 +1067,9 @@ class MegaMoESm120W4A8Frontend:
                 self.workspace._symmetric_buffers[self.compile_bucket] = symmetric
             combine_output, shared_workspace, rank_combine_ready = symmetric
             xnuma = (
-                self._create_xnuma(spec, bundle, combine_output)
+                self._create_xnuma(
+                    spec, bundle, combine_output, shared_workspace, rank_combine_ready
+                )
                 if self._p2p_split
                 else None
             )
@@ -1302,7 +1328,20 @@ class MegaMoESm120W4A8Frontend:
         xnuma_fused_k3_out_addr = 0
         compiled_k3 = None
         runtime_k3 = None
-        if spec.kernel.rank_local_combine:
+        if (
+            xnuma is not None
+            and xnuma.can_fuse_k3
+            and output_bucket.is_contiguous()
+            and output_bucket.dtype == torch.bfloat16
+            and (not spec.kernel.rank_local_combine or rank_combine_ready is not None)
+        ):
+            # p2p_split zero-copy scatter_index + pure-CuTeDSL scatter_k3
+            # (Opt 2c): skips the ret -> combine_output BF16 copy and fuses the
+            # k2cnt reset + epoch bump into K3 epilogue (supports both standard
+            # and rank-local combine). Passes the per-graph output address
+            # without mutating the shared XnumaTransport.
+            xnuma_fused_k3_out_addr = int(output_bucket.data_ptr())
+        elif spec.kernel.rank_local_combine:
             if rank_combine_ready is None:
                 raise RuntimeError("rank-local combine ready storage is missing")
             compiled_k3, runtime_k3 = compile_rank_local_combine(
@@ -1313,6 +1352,9 @@ class MegaMoESm120W4A8Frontend:
                 world_size=self.config.world_size,
                 num_experts_per_rank=self.config.local_experts,
                 stream=root_cuda,
+                scattered_owner_mask=(
+                    sum(1 << p for p in xnuma.cross) if xnuma is not None else 0
+                ),
             )
         elif xnuma is not None and xnuma.layout.ocomb:
             # p2p_split forwarder-side owner combine: the scatter (stream
@@ -1333,17 +1375,6 @@ class MegaMoESm120W4A8Frontend:
                 local_partial_owner_mask=((1 << self.config.world_size) - 1)
                 & ~cross_mask,
             )
-        elif (
-            xnuma is not None
-            and xnuma.can_fuse_k3
-            and output_bucket.is_contiguous()
-            and output_bucket.dtype == torch.bfloat16
-        ):
-            # p2p_split zero-copy scatter_index + pure-CuTeDSL scatter_k3
-            # (Opt 2c): skips the ret -> combine_output BF16 copy and fuses the
-            # k2cnt reset + epoch bump into K3 epilogue. Passes the per-graph
-            # output address without mutating the shared XnumaTransport.
-            xnuma_fused_k3_out_addr = int(output_bucket.data_ptr())
         else:
             # Negative (unrouted or padded) top-k slots get no K2 row this
             # call; K3 skips them instead of summing stale combine rows.
@@ -1851,14 +1882,35 @@ def allocate_workspace(
                     else 2
                 )
             )
+            any_rlc = any(
+                bool(spec.kernel.rank_local_combine) for spec, _ in plans.values()
+            )
+            if any_rlc:
+                # XnumaLayout rlc and ocomb regions are mutually exclusive on
+                # one shared control region; suppress ocomb when any bucket
+                # selects K2-side rank_local_combine.
+                workspace._xnuma_options = {
+                    bucket: (chunks, False)
+                    for bucket, (chunks, _oc) in workspace._xnuma_options.items()
+                }
             tile_fwd_vals = [
-                select_xnuma_tile_fwd(config.world_size, bucket, rlc=False, ocomb=oc)
+                select_xnuma_tile_fwd(
+                    config.world_size,
+                    bucket,
+                    rlc=bool(plans[bucket][0].kernel.rank_local_combine),
+                    ocomb=oc,
+                )
                 for bucket, (_, oc) in workspace._xnuma_options.items()
             ]
             direct_ret_vals = [
-                select_xnuma_direct_ret(tile_fwd=tf, rlc=False, ocomb=oc, pack=False)
-                for tf, (_, oc) in zip(
-                    tile_fwd_vals, workspace._xnuma_options.values(), strict=True
+                select_xnuma_direct_ret(
+                    tile_fwd=tf,
+                    rlc=bool(plans[bucket][0].kernel.rank_local_combine),
+                    ocomb=oc,
+                    pack=False,
+                )
+                for tf, (bucket, (_, oc)) in zip(
+                    tile_fwd_vals, workspace._xnuma_options.items(), strict=True
                 )
             ]
             compact_rec_vals = [
@@ -1874,7 +1926,7 @@ def allocate_workspace(
             # One control-region placement for every bucket: commit words are
             # cumulative signal-adds keyed by address (done[j] expects a uniform
             # fsplit across every bucket sharing this epoch). It carries the
-            # chunk, owner-combine, and flagged-record regions if any bucket
+            # chunk, rlc/owner-combine, and flagged-record regions if any bucket
             # uses them.
             workspace._xnuma_region = XnumaLayout(
                 world=config.world_size,
@@ -1885,6 +1937,7 @@ def allocate_workspace(
                 hidden=config.hidden,
                 fsplit=fsplit,
                 chunks=max(chunk_counts, default=0),
+                rlc=any_rlc,
                 ocomb=any(oc for _, oc in workspace._xnuma_options.values()),
                 rflags=any(workspace._xnuma_rflags.values()),
                 compact_rec=bool(compact_rec_vals) and all(compact_rec_vals),

@@ -892,9 +892,9 @@ def select_megamoe_config(
             raise ValueError("rank_local_combine requires epi_warps token-back")
         if shape.tensor_parallel_size != 1:
             raise ValueError("rank_local_combine is currently validated only for TP1")
-        if config.k2_warps == 12:
+        if config.k2_warps == 12 and config.k2_tile[1] == 16:
             raise ValueError(
-                "rank_local_combine is not compatible with the 12-warp K2"
+                "rank_local_combine is not compatible with the N16 dual-group 12-warp K2"
             )
     if config.dispatch_local_handoff_windows <= 0:
         raise ValueError("dispatch_local_handoff_windows must be positive")

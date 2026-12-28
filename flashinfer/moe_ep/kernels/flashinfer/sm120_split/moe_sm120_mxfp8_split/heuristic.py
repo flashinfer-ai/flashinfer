@@ -1333,7 +1333,14 @@ def _in_calibrated_policy_scope(shape) -> bool:
 # expert; never where a table exists for the (signature, topology, device),
 # nor in the calibrated EP4 policy's scope.
 GENERIC_DECODE_MAX_TOKENS = 128
-GENERIC_DECODE_TOPOLOGIES = ("ep4_1numa", "ep8_2numa")
+GENERIC_DECODE_TOPOLOGIES = (
+    "ep4_1numa",
+    "ep4_4x1",
+    "ep8_2numa",
+    "ep8_1domain",
+    "ep16_2x2numa",
+    "ep16_2x1domain",
+)
 GENERIC_DECODE_KNOBS = dict(
     k1_stages=3, k2_tail_reclaim="on", fc1_utility_postprocess="on",
     weight_eviction_policy="evict_first",
@@ -1363,7 +1370,7 @@ def generic_decode_knobs(shape) -> Optional[dict]:
     except ValueError:
         return None
     knobs = dict(GENERIC_DECODE_KNOBS, sms=[k1_sms, 0, 0, k2_sms])
-    if topology == "ep8_2numa":
+    if topology in tuned_table._SPLIT_TOPOLOGIES:
         knobs["backend"] = "p2p_split"
     return knobs
 
@@ -1371,7 +1378,8 @@ def generic_decode_knobs(shape) -> Optional[dict]:
 GENERIC_PREFILL_MIN_TOKENS = 512
 GENERIC_PREFILL_RLC_MIN_TOKENS = 512
 GENERIC_PREFILL_REBALANCE_MIN_TOKENS = 2048
-GENERIC_PREFILL_MIN_INTERMEDIATE = 4096
+GENERIC_PREFILL_MIN_INTERMEDIATE = 2048
+GENERIC_PREFILL_SM_PARTITION = (72, 38)  # K1 | K2 on 110 SMs; scaled to the device
 
 
 def generic_prefill_knobs(shape) -> Optional[dict]:
@@ -1379,21 +1387,24 @@ def generic_prefill_knobs(shape) -> Optional[dict]:
 
     W8A8 FC1/FC2 weights are 2x larger than W4A8, so wide M=128 K1/K2 tiles
     (128x128 K1 + 128x64 K2, 2-stage) with K2 tail reclaim and rank-local
-    combine (paired with EP8 self + early_forwarder + pack_fwd_sm reserving
-    ceil(n_cross * fsplit / 3) SMs) dramatically cut weight-load bandwidth
-    and cross-NUMA return traffic from T >= 512. At T >= 2048 on 110-SM GPUs,
-    72/38 SMs balances K1:K2 (~2:1 after reserving 3 forwarder SMs).
+    combine dramatically cut weight-load bandwidth and cross-NUMA return
+    traffic across split cross-NUMA topologies (EP4 4x1, EP8 2-NUMA, EP16
+    2x2-NUMA / 2x1-domain) from T >= 512. Scales the 72/38 SM split to any
+    device SM count at T >= 2048 (and on EP16+) and sets dispatch_warps=1 on
+    EP16+.
     """
     from . import tuned_table
 
     if not (shape.tokens_per_rank >= GENERIC_PREFILL_MIN_TOKENS
+            and getattr(shape, "ep_numa_split", False)
             and shape.ep_cross_numa_peer_count == 0
             and shape.hidden % 128 == 0
             and (shape.intermediate // 2) % 128 == 0
-            and shape.intermediate >= GENERIC_PREFILL_MIN_INTERMEDIATE):
+            and shape.intermediate >= GENERIC_PREFILL_MIN_INTERMEDIATE
+            and (shape.num_total_experts // shape.expert_parallel_size) <= tuned_table.SPLIT_MAX_EXPERTS_PER_RANK):
         return None
     topology = tuned_table.topology_of(shape)
-    if topology != "ep8_2numa":
+    if topology not in tuned_table._SPLIT_TOPOLOGIES:
         return None
     signature = (shape.hidden, shape.intermediate, shape.num_topk, shape.num_total_experts)
     if os.environ.get("MEGAMOE_TUNED_TABLE", "1").strip().lower() not in ("0", "false", "off") and tuned_table.has_table(
@@ -1412,8 +1423,16 @@ def generic_prefill_knobs(shape) -> Optional[dict]:
         k2_tail_reclaim="on",
         rank_local_combine="on",
     )
-    if shape.tokens_per_rank >= GENERIC_PREFILL_REBALANCE_MIN_TOKENS and int(shape.num_sms) == 110:
-        knobs["sms"] = [72, 0, 0, 38]
+    if shape.expert_parallel_size >= 16:
+        knobs["dispatch_warps"] = 1
+    if shape.tokens_per_rank >= GENERIC_PREFILL_REBALANCE_MIN_TOKENS or shape.expert_parallel_size >= 16:
+        try:
+            k1_sms, k2_sms = _scale_sm_partition(
+                num_sms=shape.num_sms, reference_counts=GENERIC_PREFILL_SM_PARTITION,
+                min_partition=shape.sm_min_partition, alignment=shape.sm_partition_alignment)
+            knobs["sms"] = [k1_sms, 0, 0, k2_sms]
+        except ValueError:
+            pass
     return knobs
 
 
@@ -1732,7 +1751,12 @@ def _tuned_table_dispatch_warps(shape, overrides) -> Optional[int]:
     """
     from . import tuned_table
 
+    preset_switch = overrides.generic_decode_preset if overrides is not None else None
     entry = tuned_table.lookup(shape)
+    if entry is None and preset_switch is not False:
+        knobs = generic_decode_knobs(shape) or generic_prefill_knobs(shape)
+        if knobs is not None:
+            entry = dict(tokens=shape.tokens_per_rank, knobs=knobs)
     if entry is None or entry["knobs"].get("dispatch_warps") is None:
         return None
     forced = overrides.comm_backend if overrides is not None else None
