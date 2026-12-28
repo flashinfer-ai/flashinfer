@@ -24,7 +24,10 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from flashinfer.cute_dsl.utils import is_cute_dsl_arch_supported, is_cute_dsl_available
+from flashinfer.cute_dsl.availability import (
+    is_cute_dsl_arch_supported,
+    is_cute_dsl_available,
+)
 
 
 def _fp4_norms_supported():
