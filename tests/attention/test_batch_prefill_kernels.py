@@ -1337,42 +1337,86 @@ def test_batch_prefill_with_ragged_kv_cache_custom_mask(
     assert_close_chunked(o_custom, o_causal, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype):
-    """plan() must convert the multi-item tensors to the types the kernel reads."""
+def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype, use_cuda_graph):
+    """plan() must convert the item tensors to uint16, the type the kernel reads."""
     kv_len, qo_len, num_heads, head_dim, page_size = 54, 37, 4, 128, 16
     batch_size, items_len = 2, 100
-    # Each prompt has a prefix of 17 tokens and one item of 18.
-    token_pos = list(range(17)) + list(range(19)) + [0]
-    token_pos = (token_pos + [0] * (items_len - len(token_pos))) * batch_size
+    # Each prompt has a prefix of 17 tokens, then one item of 18 or items of 8 and 9.
+    prefix = list(range(17))
+    layouts = [
+        (prefix + list(range(19)) + [0], 18),
+        (prefix + list(range(9)) + list(range(10)) + [0], 9),
+    ]
 
     num_pages = (kv_len + page_size - 1) // page_size
     total_pages = batch_size * num_pages
     q = torch.randn(batch_size * qo_len, num_heads, head_dim).to(0).half()
     kv = torch.randn(total_pages, 2, page_size, num_heads, head_dim).to(0).half()
+    q_indptr = torch.arange(0, batch_size + 1).int().to(0) * qo_len
+    kv_indptr = torch.arange(0, batch_size + 1).int().to(0) * num_pages
+    kv_indices = torch.arange(0, total_pages).int().to(0)
+    last_page_len = torch.full((batch_size,), (kv_len - 1) % page_size + 1).int().to(0)
 
-    def run(prefix_dtype, item_dtype):
-        wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
-            torch.empty(32 * 1024 * 1024, dtype=torch.int8, device="cuda:0"), "NHD"
+    def make_wrapper(use_cuda_graph=False):
+        bufs = {}
+        if use_cuda_graph:
+            bufs = dict(
+                use_cuda_graph=True,
+                qo_indptr_buf=torch.empty_like(q_indptr),
+                paged_kv_indptr_buf=torch.empty_like(kv_indptr),
+                paged_kv_indices_buf=torch.empty_like(kv_indices),
+                paged_kv_last_page_len_buf=torch.empty_like(last_page_len),
+            )
+        return flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+            torch.empty(32 * 1024 * 1024, dtype=torch.int8, device="cuda:0"),
+            "NHD",
+            **bufs,
         )
+
+    def plan(wrapper, layout, dtype):
+        token_pos, max_item_len = layout
+        token_pos = (token_pos + [0] * (items_len - len(token_pos))) * batch_size
         wrapper.plan(
-            torch.arange(0, batch_size + 1).int().to(0) * qo_len,
-            torch.arange(0, batch_size + 1).int().to(0) * num_pages,
-            torch.arange(0, total_pages).int().to(0),
-            torch.full((batch_size,), (kv_len - 1) % page_size + 1).int().to(0),
+            q_indptr,
+            kv_indptr,
+            kv_indices,
+            last_page_len,
             num_heads,
             num_heads,
             head_dim,
             page_size,
             causal=True,
-            prefix_len_ptr=torch.tensor([17] * batch_size).to(prefix_dtype).to(0),
-            token_pos_in_items_ptr=torch.tensor(token_pos).to(item_dtype).to(0),
+            prefix_len_ptr=torch.tensor([17] * batch_size).to(torch.uint32).to(0),
+            token_pos_in_items_ptr=torch.tensor(token_pos).to(dtype).to(0),
             token_pos_in_items_len=items_len,
-            max_item_len_ptr=torch.tensor([18] * batch_size).to(item_dtype).to(0),
+            max_item_len_ptr=torch.tensor([max_item_len] * batch_size).to(dtype).to(0),
         )
-        return wrapper.run(q, kv)
 
-    torch.testing.assert_close(run(dtype, dtype), run(torch.uint32, torch.uint16))
+    expected = []
+    for layout in layouts:
+        wrapper = make_wrapper()
+        plan(wrapper, layout, torch.uint16)
+        expected.append(wrapper.run(q, kv))
+    assert not torch.allclose(expected[0], expected[1], rtol=1e-3, atol=1e-3)
+
+    wrapper = make_wrapper(use_cuda_graph)
+    plan(wrapper, layouts[0], dtype)
+    if not use_cuda_graph:
+        torch.testing.assert_close(
+            wrapper.run(q, kv), expected[0], rtol=1e-3, atol=1e-3
+        )
+        return
+
+    wrapper.run(q, kv)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = wrapper.run(q, kv)
+    for layout, ref in zip(layouts[::-1], expected[::-1], strict=True):
+        plan(wrapper, layout, dtype)
+        graph.replay()
+        torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("batch_size", [1])

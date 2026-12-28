@@ -4316,6 +4316,25 @@ def _blackwell_ragged_auto_upgrade(
     return None
 
 
+def _multi_item_as_uint16(wrapper, name, tensor):
+    """Return ``tensor`` as uint16, the type the kernels read it as.
+
+    A captured CUDA graph keeps the address of the first plan, so in graph mode
+    later plans copy into the same converted buffer.
+    """
+    if tensor is None or tensor.dtype == torch.uint16:
+        return tensor
+    if not wrapper.is_cuda_graph_enabled:
+        return tensor.to(torch.uint16)
+    buffers = wrapper.__dict__.setdefault("_multi_item_uint16_bufs", {})
+    buf = buffers.get(name)
+    if buf is None or buf.shape != tensor.shape:
+        buf = buffers[name] = tensor.to(torch.uint16)
+    else:
+        buf.copy_(tensor)
+    return buf
+
+
 class BatchPrefillWithPagedKVCacheWrapper:
     r"""Wrapper class for prefill/append attention with a paged KV cache for a batch of
     requests.
@@ -6235,17 +6254,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 "MaskMode.MULTIITEMSCORING, which overrides the MaskMode.CUSTOM "
                 "required by variant_owns_mask; the two are incompatible."
             )
-        # The kernels read these through raw uint32/uint16 pointers.
-        if prefix_len_ptr is not None:
-            prefix_len_ptr = prefix_len_ptr.to(torch.uint32)
-        if token_pos_in_items_ptr is not None:
-            token_pos_in_items_ptr = token_pos_in_items_ptr.to(torch.uint16)
-        if max_item_len_ptr is not None:
-            max_item_len_ptr = max_item_len_ptr.to(torch.uint16)
         self._prefix_len_ptr = prefix_len_ptr
-        self._token_pos_in_items_ptr = token_pos_in_items_ptr
+        self._token_pos_in_items_ptr = _multi_item_as_uint16(
+            self, "token_pos_in_items_ptr", token_pos_in_items_ptr
+        )
         self._token_pos_in_items_len = token_pos_in_items_len
-        self._max_item_len_ptr = max_item_len_ptr
+        self._max_item_len_ptr = _multi_item_as_uint16(
+            self, "max_item_len_ptr", max_item_len_ptr
+        )
 
         self._qo_indptr_last = total_num_rows
         self._max_q_len = max_q_len
@@ -9256,17 +9272,14 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 "MaskMode.MULTIITEMSCORING, which overrides the MaskMode.CUSTOM "
                 "required by variant_owns_mask; the two are incompatible."
             )
-        # The kernels read these through raw uint32/uint16 pointers.
-        if prefix_len_ptr is not None:
-            prefix_len_ptr = prefix_len_ptr.to(torch.uint32)
-        if token_pos_in_items_ptr is not None:
-            token_pos_in_items_ptr = token_pos_in_items_ptr.to(torch.uint16)
-        if max_item_len_ptr is not None:
-            max_item_len_ptr = max_item_len_ptr.to(torch.uint16)
         self._prefix_len_ptr = prefix_len_ptr
-        self._token_pos_in_items_ptr = token_pos_in_items_ptr
+        self._token_pos_in_items_ptr = _multi_item_as_uint16(
+            self, "token_pos_in_items_ptr", token_pos_in_items_ptr
+        )
         self._token_pos_in_items_len = token_pos_in_items_len
-        self._max_item_len_ptr = max_item_len_ptr
+        self._max_item_len_ptr = _multi_item_as_uint16(
+            self, "max_item_len_ptr", max_item_len_ptr
+        )
 
         self._seq_lens_q = seq_lens_q
         self._seq_lens_kv = seq_lens
