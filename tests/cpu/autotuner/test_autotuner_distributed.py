@@ -1017,7 +1017,7 @@ def test_split_deal_is_deterministic_balanced_and_sticky():
 
 
 _SPLIT_WORKER_SRC = r"""
-import datetime, os
+import datetime, os, sys
 import torch
 import torch.distributed as dist
 from flashinfer.autotuner import (AutoTuner, TunableRunner, TuningConfig, autotune,
@@ -1037,9 +1037,21 @@ PAIRS = sorted(TIMES)
 # The 8 fastest (the default finalists), in enumeration order.
 TOP8 = [("A", 0), ("A", 1)] + [("B", t) for t in range(6)]
 
+def identity(tactic):
+    return tactic[0] if isinstance(tactic, tuple) else tactic
+
 class A(TunableRunner):
     def get_valid_tactics(self, inputs, profile):
+        if case == "opaque":  # process-local descriptors, as cuBLASLt's
+            return [(t, os.getpid()) for t in range(6)]
         return [0] if case == "mismatch" and rank == 1 else list(range(6))
+    def get_tactic_identity(self, inputs, tactic):
+        return identity(tactic)
+    def precompile_tactics(self, inputs, tactics, profile, **kwargs):
+        # Preparing another rank's finalists runs out of memory.
+        if case == "prep_oom" and sys._getframe(1).f_code.co_name == "_merge_split_times":
+            raise MemoryError("simulated preparation OOM")
+        return False
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         return inputs[0]
 
@@ -1048,11 +1060,13 @@ class B(A):
 
 def profile(self, runner, inputs, tactic, config, **kwargs):
     # Mirrors _profile_single_kernel: a failure still joins the reduce.
-    pair = (type(runner).__name__, tactic)
+    pair = (type(runner).__name__, identity(tactic))
     reduced = get_autotune_process_group() is not None
     calls.append((*pair, reduced))
     fail = (case == "failure" and pair == ("A", 3)) or (
-        case == "failure" and pair == ("B", 0) and rank == world - 1)
+        case == "failure" and pair == ("B", 0) and rank == world - 1) or (
+        # Only B0 times, and only on its owner: re-timing fails on one rank.
+        case == "lone" and (pair != ("B", 0) or (reduced and rank == world - 1)))
     local = float("inf") if fail else TIMES[pair]
     if case == "bias" and pair == ("B", 0) and not reduced:
         local += 0.6  # this pair's owner measures it slow
@@ -1067,7 +1081,7 @@ def profile(self, runner, inputs, tactic, config, **kwargs):
 AutoTuner._profile_single_kernel = profile
 singles = [dist.new_group([r], backend="gloo") for r in range(world)]
 
-def tune(config=TuningConfig(), **group_kwargs):
+def tune(config=TuningConfig(), warm=True, **group_kwargs):
     group = group_kwargs.pop("group", dist.group.WORLD)
     AutoTuner._instance = AutoTuner()
     calls.clear()
@@ -1077,12 +1091,13 @@ def tune(config=TuningConfig(), **group_kwargs):
         with autotune(True):
             runner, tactic = AutoTuner.get().choose_one("test::split", runners, config, [torch.zeros(8, 8)])
             count = len(calls)
-            assert AutoTuner.get().choose_one("test::split", runners, config, [torch.zeros(8, 8)]) == (runner, tactic)
-            assert len(calls) == count, "a warm hit profiled again"
+            if warm:
+                assert AutoTuner.get().choose_one("test::split", runners, config, [torch.zeros(8, 8)]) == (runner, tactic)
+                assert len(calls) == count, "a warm hit profiled again"
     finally:
         set_autotune_process_group(None)
     winners = [None] * world
-    dist.all_gather_object(winners, (type(runner).__name__, tactic))
+    dist.all_gather_object(winners, (type(runner).__name__, identity(tactic)))
     assert len(set(winners)) == 1, winners
     return winners[0]
 
@@ -1098,11 +1113,14 @@ def check_split(finalists):
 
 try:
     for case in ("default", "lockstep", "lockstep_env", "config", "single", "no_group",
-                 "bias", "failure", "mismatch"):
+                 "bias", "failure", "mismatch", "lone", "opaque", "plan", "prep_oom"):
         os.environ.pop("FLASHINFER_AUTOTUNE_SPLIT", None)
         if case == "default":
             assert tune() == ("B", 0)
             check_split(TOP8)
+            # The audit record compares the re-timed finalists only.
+            (record,) = AutoTuner.get()._profiling_cache_selections.values()
+            assert record["candidates"] == len(TOP8), record
         elif case in ("lockstep", "lockstep_env", "config", "single"):
             kwargs = {"lockstep": {"split": False}, "config": {"config": TuningConfig(split_profiling=False)},
                       "single": {"group": singles[rank]}}.get(case, {})
@@ -1132,6 +1150,22 @@ try:
                 assert not calls
             else:
                 raise AssertionError("mismatched candidates must fail on every rank")
+        elif case in ("lone", "prep_oom"):
+            # No finalist survives, or one rank cannot prepare: every rank
+            # takes the fallback together.
+            assert tune(warm=False) == ("A", -1)
+        elif case == "opaque":
+            # Each agreed candidate still has exactly one owner.
+            assert tune() == ("B", 0)
+            check_split(TOP8)
+        elif case == "plan":
+            for kwargs in ({"split": rank != 0}, {"split_finalists": 1 + (rank == 0)}):
+                try:
+                    tune(**kwargs)
+                except _TuningGroupError:
+                    assert not calls
+                else:
+                    raise AssertionError("mismatched split settings must fail on every rank")
         dist.barrier()
         print("OK", rank, case, flush=True)
 finally:
@@ -1145,7 +1179,10 @@ finally:
 def test_split_profiling_agrees_and_opts_out(tmp_path, world_size):
     """Split mode (the default) times each pair on one rank and agrees on the
     winner; ``split=False``, ``FLASHINFER_AUTOTUNE_SPLIT=0``,
-    ``TuningConfig.split_profiling=False`` and one-rank groups stay lockstep."""
+    ``TuningConfig.split_profiling=False`` and one-rank groups stay lockstep.
+    Process-local descriptors are dealt by identity; mismatched split settings
+    fail the plan; a finalist that fails everywhere or an OOM preparing one
+    falls back on every rank."""
     outputs, diagnostic = run_rank_workers(
         tmp_path,
         [[sys.executable, "-c", _SPLIT_WORKER_SRC]] * world_size,
@@ -1156,4 +1193,4 @@ def test_split_profiling_agrees_and_opts_out(tmp_path, world_size):
         FLASHINFER_AUTOTUNE_SPLIT_FINALISTS="8",
     )
     for rank, output in enumerate(outputs):
-        assert f"OK {rank} mismatch" in output, diagnostic
+        assert f"OK {rank} prep_oom" in output, diagnostic

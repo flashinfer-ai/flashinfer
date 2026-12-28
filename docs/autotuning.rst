@@ -563,10 +563,11 @@ candidate's, and ``candidates`` the number of tactics that measured successfully
 ``margin`` is ``runner_up_ms / time_ms - 1``; one within the run-to-run noise of the
 measurement, like the 0.08% above, marks a near-tie that another tuning run may
 resolve differently. ``runner_up_ms`` and ``margin`` are ``null`` when only one
-tactic measured. These timing fields are for auditing. Multi-runner tuning
-checks the optional ``candidate_keys`` field, which records the compared
-runners. Entries without that field can still serve inference and compatible
-single-runner tuning.
+tactic measured. In split mode (``set_autotune_process_group``), the record
+compares only the finalists the group re-timed, and ``candidates`` counts those.
+These timing fields are for auditing. Multi-runner tuning checks the optional
+``candidate_keys`` field, which records the compared runners. Entries without
+that field can still serve inference and compatible single-runner tuning.
 
 To make near-tied picks more consistent across processes, set a tie tolerance:
 ``autotune(True, tie_tolerance=0.005)`` treats tactics measured within 0.5% of the

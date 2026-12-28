@@ -2024,7 +2024,8 @@ def set_autotune_process_group(
 
     All participants must enable tuning and enter the same operations in order,
     outside CUDA Graph capture. Startup gates check operation/runner order,
-    skip decisions, profile count, measurement policy and ordered candidates.
+    skip decisions, profile count, measurement policy, split settings and
+    ordered candidates.
     Rank-local shapes and cache roots may differ. A mismatch raises on every
     participating rank before tactic measurement. Cached selections must agree;
     any miss or disagreement makes every rank re-profile. At the final
@@ -2081,9 +2082,11 @@ def get_autotune_process_group() -> Optional["torch.distributed.ProcessGroup"]:
 def _deal_tactics(runner: "TunableRunner", tactics: list, load: list[int]) -> list:
     """Return the owner rank of each of ``runner``'s tactics in split mode.
 
-    A tactic prefers rank ``crc32(runner class, tactic) % world``, the same in
-    every shape and process. ``load`` counts each rank's pairs in this shape
-    so far; a rank holding ``ceil(pairs / world)`` passes the tactic on.
+    ``tactics`` are the identities the candidate gate agreed on
+    (``get_tactic_identity``), not rank-local descriptors. A tactic prefers
+    rank ``crc32(runner class, tactic) % world``, the same in every shape and
+    process. ``load`` counts each rank's pairs in this shape so far; a rank
+    holding ``ceil(pairs / world)`` passes the tactic on.
     """
     world = len(load)
     cap = -(-(sum(load) + len(tactics)) // world)
@@ -4732,11 +4735,24 @@ class AutoTuner:
                 if _tune_process_group is None:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
+            # Split mode (see set_autotune_process_group): ranks time shares.
+            split = (
+                _tune_split_finalists > 0
+                and tuning_config.split_profiling
+                and _tune_process_group is not None
+                and _tune_process_group.size() > 1
+            )
             # Use the existing plan reduction to avoid an extra collective
-            # when any rank cannot reuse every profile from memory.
+            # when any rank cannot reuse every profile from memory. The split
+            # settings choose the timing collectives, so they must agree too.
             batch_ready = _check_tuning_group_phase(
                 ("profiles", custom_op),
-                (len(profiles), self._profiling_policy(tuning_config), override_plan),
+                (
+                    len(profiles),
+                    self._profiling_policy(tuning_config),
+                    override_plan,
+                    _tune_split_finalists if split else 0,
+                ),
                 plan_error,
                 batch_ready=batch is not None,
             )
@@ -4747,14 +4763,6 @@ class AutoTuner:
             runner_parameters = [
                 inspect.signature(r.forward).parameters for r in runners
             ]
-
-            # Split mode (see set_autotune_process_group): ranks time shares.
-            split = (
-                _tune_split_finalists > 0
-                and tuning_config.split_profiling
-                and _tune_process_group is not None
-                and _tune_process_group.size() > 1
-            )
 
             incomplete_winner: tuple[int, Any] | None = None
             pbar = None
@@ -5037,7 +5045,14 @@ class AutoTuner:
                             mine = [True] * len(valid_tactics)
                             if split_load is not None:
                                 rank = _tune_process_group.rank()
-                                owners = _deal_tactics(r, valid_tactics, split_load)
+                                owners = _deal_tactics(
+                                    r,
+                                    [
+                                        r.get_tactic_identity(tensors, t)
+                                        for t in valid_tactics
+                                    ],
+                                    split_load,
+                                )
                                 mine = [owner == rank for owner in owners]
                             own_tactics = [
                                 t for t, m in zip(valid_tactics, mine, strict=True) if m
@@ -5321,7 +5336,8 @@ class AutoTuner:
                                 tuning_config,
                                 tactic,
                                 self._selection_record(
-                                    [t for t, _, _ in measured], winner
+                                    [measured[i][0] for i in finalists],
+                                    finalists.index(winner),
                                 ),
                                 profiling_candidates=profiling_candidates,
                             )
@@ -5537,6 +5553,7 @@ class AutoTuner:
 
         ``runner_up_ms`` is the fastest other candidate's time and ``margin``
         is ``runner_up_ms / time_ms - 1``, both from the first measurement.
+        In split mode ``times`` are the finalists' group re-timed times only.
         When ``tie_tolerance`` kept an earlier-enumerated tactic over a faster
         one, ``runner_up_ms`` is below ``time_ms`` and ``margin`` is negative.
         """
@@ -5628,23 +5645,31 @@ class AutoTuner:
             sorted(finite, key=lambda i: (measured[i][0], i))[:_tune_split_finalists]
         )
         prepared = {measured[i][1] for i in mine}
-        for r_id in sorted({measured[i][1] for i in finalists if i not in mine}):
-            if "do_preparation" not in runner_parameters[r_id]:
-                continue
-            tactics = [
-                measured[i][2]
-                for i in finalists
-                if i not in mine and measured[i][1] == r_id
-            ]
-            try:
+        oom, error = False, None
+        try:
+            for r_id in sorted({measured[i][1] for i in finalists if i not in mine}):
+                if "do_preparation" not in runner_parameters[r_id]:
+                    continue
+                tactics = [
+                    measured[i][2]
+                    for i in finalists
+                    if i not in mine and measured[i][1] == r_id
+                ]
                 handled = runners[r_id].precompile_tactics(
                     tensors, tactics, profile, **kwargs
                 )
                 if not handled and r_id not in prepared:
                     runners[r_id](tensors, tactic=-1, do_preparation=True, **kwargs)
-            except Exception as e:
-                # Re-timing then fails here, which disqualifies the pairs.
-                logger.debug(f"[Autotuner]: preparing {runners[r_id]} failed: {e}")
+        except (torch.cuda.OutOfMemoryError, MemoryError):
+            oom = True
+        except (_TuningGroupError, _StickyCudaError):
+            raise
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        # As in the first stage: an OOM anywhere falls back on every rank (the
+        # caller's OOM handler), and any other error raises on every rank.
+        if _sync_oom_across_tune_group(oom, phase="finalists_prepared", error=error):
+            raise MemoryError("a rank ran out of memory preparing the finalists")
         for i in finalists:
             _, r_id, tactic = measured[i]
             measured[i] = (retime(r_id, tactic), r_id, tactic)
