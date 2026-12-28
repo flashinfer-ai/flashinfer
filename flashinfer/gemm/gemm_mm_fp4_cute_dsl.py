@@ -349,6 +349,7 @@ def _mm_mxfp8_sm120_cache_key(
     use_tma_store,
     enable_pdl,
     out_dtype,
+    raster_along_m,
 ):
     """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
     return (
@@ -361,6 +362,7 @@ def _mm_mxfp8_sm120_cache_key(
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     )
 
 
@@ -376,6 +378,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     ) = cache_key
     tma = "x" if use_tma_store is None else int(use_tma_store)
     dtype = str(out_dtype).removeprefix("torch.")
@@ -384,6 +387,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
         f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
+        f"_rm{int(raster_along_m)}"
         f"_b{batch_size}_mac{max_active_clusters}"
     )
 
@@ -423,6 +427,18 @@ def _make_blockscaled_gemm_compile_fn(
     import cutlass.cute as cute
 
     from cutlass.cute.runtime import make_ptr
+
+    from .kernels.dense_blockscaled_gemm_sm103 import (
+        Sm103BlockScaledPersistentDenseGemmKernel,
+    )
+
+    c_assumed_align = (
+        32
+        if isinstance(gemm, Sm103BlockScaledPersistentDenseGemmKernel)
+        and not gemm.use_tma_store
+        and not swap_ab
+        else 16
+    )
 
     # The kernels type max_active_clusters as Constexpr (public classes, other
     # callers). Only the top-level annotation decides what becomes a launch
@@ -481,14 +497,14 @@ def _make_blockscaled_gemm_compile_fn(
                 c_cutlass_dtype,
                 (sym_n, sym_m),
                 stride_order=(0, 1),
-                assumed_align=16,
+                assumed_align=c_assumed_align,
             )
         else:
             c_fake = cute.runtime.make_fake_compact_tensor(
                 c_cutlass_dtype,
                 (sym_m, sym_n),
                 stride_order=(1, 0),
-                assumed_align=16,
+                assumed_align=c_assumed_align,
             )
 
         a_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)

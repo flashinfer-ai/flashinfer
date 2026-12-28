@@ -140,12 +140,11 @@ def test_benchmark_records_paired_execution_order(monkeypatch, tmp_path):
         },
     )
     monkeypatch.setattr(bench, "version", lambda name: "13.0.0")
-    data = {key: torch.ones(1) for key in ("q", "k", "v")}
-    expected = (torch.ones(1), torch.ones(1))
+    data = {key: torch.ones(1, 1, 1, dtype=torch.bfloat16) for key in ("q", "k", "v")}
     fixture = SimpleNamespace(
         _inputs=lambda **kwargs: data,
         _indices=lambda data: torch.zeros(1, dtype=torch.int32),
-        _reference=lambda data, scale: expected,
+        _allowed=lambda data: torch.ones(1, 1, dtype=torch.bool),
     )
     monkeypatch.setattr(bench, "fixtures", lambda: fixture)
     configs = [
@@ -157,7 +156,12 @@ def test_benchmark_records_paired_execution_order(monkeypatch, tmp_path):
 
     def forward(*args, backend, **kwargs):
         calls.append("baseline" if backend == "cudnn" else "candidate")
-        return expected
+        out = data["v"]
+        return (
+            out,
+            None if backend == "cudnn" else out.float(),
+            torch.full((1, 1), 1 / 16),
+        )
 
     monkeypatch.setattr(flashinfer, "qsa_forward", forward)
     monkeypatch.setattr(flashinfer, "qsa_indexed_forward", forward)
@@ -187,6 +191,12 @@ def test_benchmark_records_paired_execution_order(monkeypatch, tmp_path):
     assert "flashinfer_commit" not in report
     orders = []
     for index, row in enumerate(report["cases"]):
+        assert [error["field"] for error in row["baseline_errors"]] == ["out", "lse"]
+        assert [error["field"] for error in row["candidate_errors"]] == [
+            "out",
+            "out_fp32",
+            "lse",
+        ]
         order = [
             ["baseline", "candidate"]
             if (index + sample) % 2 == 0

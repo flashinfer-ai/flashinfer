@@ -79,6 +79,5 @@ def test_selection_metadata_variants(supported_gpu, lengths, heads, indexed):
             )
         else:
             actual = flashinfer.qsa_forward(**data, scale=-0.1)
-        expected = official._reference(data, -0.1)
-        for observed, reference in zip(actual, expected, strict=True):
-            torch.testing.assert_close(observed, reference, atol=0.02, rtol=0.02)
+        assert actual[1] is not None
+        official._check_forward(actual, data, -0.1)

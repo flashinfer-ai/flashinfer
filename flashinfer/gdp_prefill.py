@@ -361,13 +361,18 @@ def chunk_gated_delta_product(
         real-token rows, written in place.  Allocated internally when ``None``.
     output_state : torch.Tensor, optional
         Pre-allocated final-state buffer, written in place.  Allocated
-        internally when ``None`` and ``output_final_state`` is set.  It must
+        internally when ``None`` and ``output_final_state`` is set, except
+        with ``state_indices`` or a Cake float16 ``initial_state``, which
+        require an explicit buffer (float16 for a float16 state). It must
         not alias ``initial_state`` without ``state_indices``; the kernel splits one sequence across
         CTAs, so the CTA reading the incoming state would race the one writing
         the outgoing state.  Its dtype is the state dtype of the call: when
         ``initial_state`` is given too, both share it, except that a bfloat16
-        ``initial_state`` with a float32 ``output_state`` (or one allocated
-        internally, always float32) is accepted and converted.
+        ``initial_state`` with a float32 ``output_state`` is accepted and converted
+        only with ``backend="cake"`` and without ``state_indices``. Indexed input
+        and output pools must have matching dtypes.
+        Cake allocates the final state as float32. cuDNN uses the dtype of
+        ``initial_state`` if provided, otherwise float32.
     backend : Literal["auto", "cudnn", "cake"], optional
         ``"auto"`` (default) selects the Cake backend on SM100 (B200 / GB200)
         and SM103 (B300 / GB300) when ``cu_seqlens_cpu`` is provided and the
@@ -516,8 +521,8 @@ def chunk_gated_delta_product(
         checkpoints. With three updates per token, use 192 to save every
         64 real tokens. Cake supports dense FP32 recurrent state on SM100,
         SM103 and SM107. Long single-sequence, 40-head calls saving FP32
-        states after every 64 tokens can use a parallel prefix scan on SM103
-        and SM107. Other calls use the regular split kernel.
+        states after every 64 tokens can use a parallel prefix scan on SM100,
+        SM103 and SM107. Other calls use the regular split kernel.
     checkpoint_after_block : bool
         For a sequence of ``L`` expanded updates, save after each complete
         interval (positions ``C, 2*C, ..., floor(L/C)*C``) when true.

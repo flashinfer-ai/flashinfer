@@ -952,6 +952,30 @@ def test_mm_bf16_fi_trace():
     assert defn["outputs"]["C"]["shape"] == ["M", "N"]
 
 
+def test_mm_tf32_fi_trace_output_dtype_and_reference():
+    """C's dtype is the given ``out``'s, and fp32 without one whatever A's dtype. The reference takes a bf16 A (the result
+    of its fp32 copy) and reads both operands as TF32, rounding ties to even."""
+    from flashinfer.trace.templates.gemm import mm_tf32_trace
+
+    a, b = torch.randn(16, 256), torch.randn(64, 256).T
+    out16 = torch.empty(16, 64, dtype=torch.bfloat16)
+    for kwargs, dtype in (
+        (dict(a=a, b=b), "float32"),
+        (dict(a=a.bfloat16(), b=b, batch_invariant=True), "float32"),
+        (dict(a=a, b=b, out=out16, batch_invariant=True), "bfloat16"),
+    ):
+        defn = flashinfer.mm_tf32.fi_trace(**kwargs)
+        _check_defn(defn, "gemm_tf32", "mm_tf32")
+        assert defn["outputs"]["C"]["dtype"] == dtype
+    ref = mm_tf32_trace.reference(a.bfloat16(), b)
+    assert ref.dtype == torch.float32
+    assert torch.equal(ref, mm_tf32_trace.reference(a.bfloat16().float(), b))
+    u = 2.0**-11  # half a TF32 ulp at 1
+    ties = torch.tensor([[1 + u], [1 + 3 * u], [-(1 + 3 * u)]])
+    even = torch.tensor([[1.0], [1 + 4 * u], [-(1 + 4 * u)]])
+    assert torch.equal(mm_tf32_trace.reference(ties, torch.ones(1, 1)), even)
+
+
 def test_mxfp8_trace_uses_physical_scale_buffer_shapes():
     batch_size, m, n, k = 2, 3, 5, 32
     a_scale_size = _mxfp8_scale_buffer_size(m, k)

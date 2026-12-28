@@ -11,10 +11,9 @@ import flashinfer  # noqa: F401
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
-# FlashInfer is installed via pip before building docs
+# FlashInfer's docs environment already includes PyTorch and Triton. Use
+# the real modules so import-time decorators can load their submodules.
 autodoc_mock_imports = [
-    "torch",
-    "triton",
     "flashinfer._build_meta",
     "cuda",
     "quack",

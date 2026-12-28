@@ -4,11 +4,11 @@ Select `backend="qsa_cute"` on the existing qsa_forward or qsa_indexed_forward A
 This is explicit opt-in, warns once, and is qualified only on B300 SM103 with
 148 SMs. It is forward only and JIT only. Stable default dispatch is retained.
 
-The bitmap and indexed APIs accept packed BF16 Q/K/V with head dimension 256. Selection uses a uint8 bitmap with int32 metadata or existing int32 indices. The APIs return BF16 output and FP32 natural-log LSE in `[Hq, T]` layout. Empty selections return zero output and negative-infinity LSE. The backend consumes the supplied selections.
+The bitmap and indexed APIs accept packed BF16 Q/K/V with head dimension 256. Selection uses a uint8 bitmap with int32 metadata or existing int32 indices. Both return `(out, out_fp32, lse)`. CuTe provides the BF16 output, its FP32 value before casting and FP32 natural-log LSE in `[Hq, T]` layout. The cuDNN backend may return `None` for `out_fp32`. Empty selections return zero output and negative-infinity LSE. The backend consumes the supplied selections.
 
 ## Numerical scope and limitations
 
-The packed APIs support T=1..513 on B300, bitmap 12Q/1KV or 24Q/2KV, indexed 12Q/1KV, block size four. Metadata must describe a consistent packed partition. Indexed four-slot blocks must not overlap, may be reordered, and use -1 padding. These device-value rules remain the upstream caller contract. Softmax and accumulation use finite-precision Tensor Core operands and FP32 arithmetic. Both outputs meet the official atol=rtol=0.02 reference checks, including zero and negative scales. FP8, FP4, backward and other architectures are outside scope.
+The packed APIs support T=1..513 on B300, bitmap 12Q/1KV or 24Q/2KV, indexed 12Q/1KV, block size four. Metadata must describe a consistent packed partition. Indexed four-slot blocks must not overlap, may be reordered, and use -1 padding. These device-value rules remain the upstream caller contract. Softmax and accumulation use finite-precision Tensor Core operands and FP32 arithmetic. All three outputs meet the official atol=rtol=0.02 reference checks, including zero and negative scales. FP8, FP4, backward and other architectures are outside scope.
 
 ## Paged decode
 

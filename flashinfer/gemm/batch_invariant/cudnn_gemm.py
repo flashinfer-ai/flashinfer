@@ -13,6 +13,7 @@ from ..gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 from ...batch_invariant.support import BatchInvariantUnsupportedError
 from .api import (
     CLASS,
+    CLASS_TF32,
     _binding_layout,
     _check_plan_options,
     _require_disjoint,
@@ -117,6 +118,48 @@ def bf16_gemm(a, b, out, bias, config, chunks, workspace):
             raise
 
 
+def tf32_gemm(a, b, out, out_fresh, caller_a, workspace):
+    """Execute the fp32-weight (TF32) class on the entry's validated tensors: ``a`` (M, K) row-major, ``b`` (K, N)
+    K-major, ``out`` (M, N) row-major. The entry has already checked the installed cuDNN Frontend
+    (``api._require_cudnn``)."""
+    m, k = a.shape
+    if a.stride(0) < k:
+        # Expanded or overlapping rows: the same values with a complete row pitch.
+        a = a.as_strided((1, k), (k, 1)) if m == 1 else a.contiguous()
+    original_a = (
+        caller_a
+        if a is not caller_a and (not out_fresh or workspace is not None)
+        else None
+    )
+    to_cudnn = gemm_base._torch_data_type_to_cudnn_data_type
+    with gemm_base._batch_invariant_device(a.device):
+        try:
+            graph = gemm_base.build_cudnn_gemm_tf32_graph(
+                *_batched(a),
+                to_cudnn(a.dtype),
+                *_batched(b),
+                to_cudnn(out.dtype),
+                a.device,
+            )
+        except gemm_base.cudnn.cudnnGraphNotSupportedError as exc:
+            raise gemm_base._batch_invariant_plan_error(CLASS_TF32, exc) from exc
+        try:
+            return gemm_base._execute_cudnn_batch_invariant(
+                graph, (a, b, out), _BF16_UIDS, out, workspace, CLASS_TF32, original_a
+            )
+        except ValueError as exc:
+            if isinstance(exc, BatchInvariantUnsupportedError) or "disjoint" not in str(
+                exc
+            ):
+                raise
+            writes = [(out, "the output")]
+            if workspace is not None and graph._fi_bi_workspace_size:
+                used = gemm_base._used_workspace(workspace, graph)
+                writes.append((used, "the workspace"))
+            _require_disjoint(CLASS_TF32, writes, [(a, "A"), (b, "B")])
+            raise
+
+
 _PER_TENSOR_UIDS = (
     UIDs.A_UID.value,
     UIDs.B_UID.value,
@@ -159,11 +202,23 @@ def _swizzled_scale(rows, k, block_size, transpose):
     return shape, stride
 
 
-def _build_quantized_graph(a, b, out, block_size, enable_pdl):
+def _build_quantized_graph(a, b, sa, sb, out, block_size, enable_pdl, groupwise):
     to_cudnn = gemm_base._torch_data_type_to_cudnn_data_type
     a_shape, a_stride = _batched(a)
     b_shape, b_stride = _batched(b)
     o_type = to_cudnn(out.dtype)
+    if groupwise:
+        # FP32 scales bound with their own strides: they are part of the graph.
+        return gemm_base.build_cudnn_gemm_fp8_groupwise_graph(
+            a_shape,
+            a_stride,
+            b_shape,
+            b_stride,
+            *_batched(sa),
+            *_batched(sb),
+            o_type,
+            a.device,
+        )
     if not block_size:
         return gemm_base.build_cudnn_gemm_fp8_graph(
             a_shape,
@@ -226,8 +281,10 @@ def quantized_gemm(
     enable_pdl=False,
     workspace=None,
     oversized_scales=False,
+    groupwise=False,
 ):
-    """Execute the FE graph using the public entry's validated tensors."""
+    """Execute the FE graph using the public entry's validated tensors. ``groupwise`` selects the e4m3 class with
+    FP32 1 x 128 / 128 x 128 block scales (``sa`` (M, K / 128), ``sb`` (K / 128, ceil(N / 128)))."""
     gemm_base._require_cudnn_batch_invariant(cls)
 
     if a.stride(-2) < a.size(-1):
@@ -251,7 +308,9 @@ def quantized_gemm(
     )
     with gemm_base._batch_invariant_device(a.device):
         try:
-            graph = _build_quantized_graph(a, b, out, block_size, enable_pdl)
+            graph = _build_quantized_graph(
+                a, b, sa, sb, out, block_size, enable_pdl, groupwise
+            )
         except gemm_base.cudnn.cudnnGraphNotSupportedError as exc:
             raise gemm_base._batch_invariant_plan_error(cls, exc) from exc
         # The cuDNN tensor descriptors specify the FP4 pairs and scale format
@@ -259,6 +318,8 @@ def quantized_gemm(
         buffers = (a, b, sa, sb, out)
         if not block_size:
             uids = _PER_TENSOR_UIDS
+        elif groupwise:
+            uids = _BLOCK_SCALED_UIDS
         elif b.dtype in _PACKED_FP4:
             if alpha is None:
                 alpha = _prepare_alpha_for_launch(None, a.device)
@@ -290,7 +351,7 @@ def quantized_gemm(
             if workspace is not None and graph._fi_bi_workspace_size:
                 used = gemm_base._used_workspace(workspace, graph)
                 writes.append((used, "the workspace"))
-            if not block_size:
+            if not block_size or groupwise:
                 sa_name, sb_name = "a_scale", "b_scale"
             else:
                 sa_name, sb_name = "A's scales", "B's scales"

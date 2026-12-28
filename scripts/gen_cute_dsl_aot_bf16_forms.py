@@ -2,10 +2,11 @@
 
 Enumerates, without a GPU, the dense BF16 CuTe-DSL kernels that
 ``mm_bf16(backend="cute-dsl")`` compiles for the (N, K) shapes of the model
-table below: for every M the backend serves (1.._CUTE_DSL_BF16_MAX_M), the
-default tactic of each runner plus its autotune candidates, as the runners'
-``_compile_requests`` name them. Tactic pruning reads the SM count, so the
-lists are the union over the SM counts in ``SM_COUNTS``.
+table below: the default tactic of each runner for every M the backend serves
+(1.._CUTE_DSL_BF16_MAX_M), plus the autotune candidates at the tuning buckets,
+as the runners' ``_compile_requests`` name them. Direct and warp split-K take
+N at run time, so their forms are (K, tactic). Tactic pruning reads the SM
+count, so the lists are the union over the SM counts in ``SM_COUNTS``.
 
 usage: python scripts/gen_cute_dsl_aot_bf16_forms.py [--check]
 """
@@ -15,6 +16,7 @@ import contextlib
 import pprint
 import subprocess
 import sys
+import textwrap
 import types
 from dataclasses import astuple
 from pathlib import Path
@@ -67,6 +69,35 @@ MODEL_SHAPES = {
     "DeepSeek-V4.1-Flash": [(32, 5120)],
 }
 
+
+def _dense_tp(hidden, heads, kv_heads, head_dim, intermediate, tp):
+    """qkv, o, gate_up and down of a dense GQA decoder layer at ``tp``."""
+    kv = max(kv_heads // tp, 1)
+    return [
+        ((heads // tp + 2 * kv) * head_dim, hidden),
+        (hidden, heads * head_dim // tp),
+        (2 * intermediate // tp, hidden),
+        (hidden, intermediate // tp),
+    ]
+
+
+# Dense BF16 models served at TP 1-8 (hidden, heads, kv heads, head_dim,
+# intermediate). The kernels key on K only, so a model whose K values are all
+# listed here needs no compile whatever its N.
+_DENSE_MODELS = {
+    "Llama-3.1-8B": (4096, 32, 8, 128, 14336),
+    "Llama-3.1-70B": (8192, 64, 8, 128, 28672),
+    "Qwen3-4B": (2560, 32, 8, 128, 9728),
+    "Qwen3-8B": (4096, 32, 8, 128, 12288),
+    "Qwen3-14B": (5120, 40, 8, 128, 17408),
+    "Qwen3-32B": (5120, 64, 8, 128, 25600),
+    "Gemma-3-27B": (5376, 32, 16, 128, 21504),
+    "Mistral-Small-3.1-24B": (5120, 32, 8, 128, 32768),
+}
+for _name, _dims in _DENSE_MODELS.items():
+    for _tp in (1, 2, 4, 8):
+        MODEL_SHAPES[f"{_name}/tp{_tp}"] = _dense_tp(*_dims, _tp)
+
 #: Blackwell parts the provider targets; tactic pruning depends on the count.
 SM_COUNTS = (148, 152, 160)
 ARCHS = {"sm100a": (10, 0), "sm103a": (10, 3)}
@@ -94,7 +125,11 @@ def _fake_device(cc, sm_count):
 
 def _forms_for(cc, sm_count, shapes):
     _fake_device(cc, sm_count)
-    from flashinfer.gemm.gemm_base import _CUTE_DSL_BF16_MAX_M
+    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+    from flashinfer.gemm.gemm_base import (
+        _CUTE_DSL_BF16_MAX_M,
+        _deepest_stage_per_config,
+    )
     from flashinfer.gemm.kernels import dense_bf16_gemm_direct as kd
     from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as ks
     from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as kw
@@ -103,27 +138,46 @@ def _forms_for(cc, sm_count, shapes):
     arch = ks._arch(0)
     # Row-major A and out, column-major B (mm_bf16(a, w.t())).
     leading_dims = (2, 1, 1)
+    buckets = set(get_hybrid_num_tokens_buckets(_CUTE_DSL_BF16_MAX_M))
     forms = {"direct": set(), "warp_splitk": set(), "splitk": set()}
     for n, k in shapes:
         for m in range(1, _CUTE_DSL_BF16_MAX_M + 1):
+            # Autotune profiles the candidates at the tuning buckets only; any M
+            # can run a runner's default (untuned, or a bucket's tactic that
+            # does not fit this M).
+            tune = m in buckets
             if kd.is_direct_bf16_gemm_candidate_sm100(m, n):
                 try:
                     default = kd.default_tactic(m, n, k)
                 except ValueError:
                     default = None
                 if default is not None:
-                    for t in (*kd.autotune_tactics(m, n, k), default):
-                        forms["direct"].add((n, k, astuple(t)))
-            tactics = kw.autotune_tactics(m, n, k)
-            if tactics:
-                for t in (*tactics, kw.default_tactic(m, n, k)):
-                    forms["warp_splitk"].add((n, k, astuple(t)))
+                    tactics = kd.autotune_tactics(m, n, k) if tune else []
+                    for t in (*tactics, default):
+                        forms["direct"].add((k, astuple(t)))
+            try:
+                default = kw.default_tactic(m, n, k)
+            except ValueError:
+                default = None
+            if default is not None:
+                tactics = [astuple(t) for t in kw.autotune_tactics(m, n, k)]
+                tactics = _deepest_stage_per_config(tactics, 3) if tune else []
+                for t in (*tactics, astuple(default)):
+                    forms["warp_splitk"].add((k, t))
             try:
                 default = ks.default_tactic(m, n, k)
             except ValueError:
                 continue
-            for t in (default, *ks.autotune_tactics(m, n, k)):
-                forms["splitk"].add((astuple(t), leading_dims, arch))
+            tactics = []
+            if tune:
+                tactics = list(
+                    dict.fromkeys(
+                        astuple(t) for t in (default, *ks.autotune_tactics(m, n, k))
+                    )
+                )
+                tactics = _deepest_stage_per_config(tactics, 3)
+            for t in (*tactics, astuple(default)):
+                forms["splitk"].add((t, leading_dims, arch))
     return forms
 
 
@@ -143,9 +197,15 @@ def render(forms) -> str:
     header = (
         '"""Generated by scripts/gen_cute_dsl_aot_bf16_forms.py; do not edit.\n\n'
         "Dense BF16 CuTe-DSL kernels shipped in jit-cache providers, per target:\n"
-        "direct / warp_splitk as (N, K, tactic), splitk as\n"
+        "direct / warp_splitk as (K, tactic) (N is a runtime extent), splitk as\n"
         "(tactic, leading_dims, instruction arch). All use BF16, PDL on, no bias.\n"
-        "Models covered: " + ", ".join(sorted(MODEL_SHAPES)) + '.\n"""\n\n'
+        + textwrap.fill(
+            "Models covered: "
+            + ", ".join(sorted({name.split("/")[0] for name in MODEL_SHAPES})),
+            79,
+            break_on_hyphens=False,
+        )
+        + '.\n"""\n\n'
         "from typing import Any\n\n"
     )
     return (

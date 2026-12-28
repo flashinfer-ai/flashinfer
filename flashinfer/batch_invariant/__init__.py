@@ -47,26 +47,41 @@ def _dist_version(name: str) -> str:
         return "none"
 
 
-def _cudnn_gemm_receipt(op: str, cls: str, tag: str, N: int, K: int, arch) -> str:
+def _cudnn_gemm_receipt(
+    op: str, cls: str, tag: str, N: Optional[int], K: int, arch
+) -> str:
     """The receipt of cuDNN's batch-invariant GEMM plan, which serves these classes:
     ``gemm-cudnn-<tag>-sm<cc>-<digest>``. The digest covers the class, its numerical note and engine, the architecture,
     the formats, the weight shape, the cuDNN-FE version and the CuTe DSL version it compiles with; M and the plan cuDNN
-    picks do not enter it (they do not change the bits). The rule of the cuDNN attention class's receipt."""
+    picks do not enter it (they do not change the bits), nor does N where ``N`` is None (a class without a split
+    variant, whose bits never depend on it). The rule of the cuDNN attention class's receipt. Requires the
+    BATCH_INVARIANT note and, for a class of :data:`.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES` (``mm_tf32``,
+    ``bmm_fp8``, ``gemm_fp8_nt_groupwise``), ``nvidia-cudnn-frontend >= 1.36``, as the operators do."""
     import hashlib
 
+    from .support import (
+        CUDNN_FRONTEND_MIN_VERSION_CLASSES,
+        CUDNN_FRONTEND_REQUIREMENT,
+        require_cudnn_frontend,
+        unsupported,
+    )
+
+    versioned = cls in CUDNN_FRONTEND_MIN_VERSION_CLASSES
     try:
         import cudnn
     except ImportError:
         cudnn = None
     if not hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"):
-        from .support import unsupported
-
         raise unsupported(
             cls,
             "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
-            "nvidia-cudnn-frontend >= 1.34",
+            CUDNN_FRONTEND_REQUIREMENT
+            if versioned
+            else "nvidia-cudnn-frontend >= 1.34",
         )
-    family = _mx_family(arch, op)
+    if versioned:
+        require_cudnn_frontend(cls, cudnn)
+    family = _cudnn_family(arch, op)
     ident = "|".join(
         (
             cls,
@@ -74,7 +89,7 @@ def _cudnn_gemm_receipt(op: str, cls: str, tag: str, N: int, K: int, arch) -> st
             "batch_invariant_gemm",
             family,
             tag,
-            f"N={int(N)}",
+            *(() if N is None else (f"N={int(N)}",)),
             f"K={int(K)}",
             f"cudnn-frontend {cudnn.__version__}",
             f"nvidia-cutlass-dsl {_dist_version('nvidia-cutlass-dsl')}",
@@ -131,12 +146,39 @@ def _bmm_fp8_fingerprint(
 
 
 def _gemm_fp8_nt_groupwise_fingerprint(
-    K: int, out_dtype: Union[torch.dtype, str]
+    K: int, out_dtype: Union[torch.dtype, str], arch=None
 ) -> str:
-    from ..gemm.batch_invariant.spec import spec_fingerprint
+    if K <= 0 or K % 128:
+        raise ValueError(
+            f"fingerprint('gemm_fp8_nt_groupwise'): K {K} must be a positive multiple of 128"
+        )
+    tag = f"e4m3-kblock128-{_out_fmt(out_dtype, 'gemm_fp8_nt_groupwise')}"
+    return _cudnn_gemm_receipt(
+        "gemm_fp8_nt_groupwise", "gemm.e4m3.kblock128", tag, None, K, arch
+    )
 
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "gemm_fp8_nt_groupwise"), 1, "e4m3_bs"
+
+def _mm_tf32_fingerprint(
+    N: int, K: int, out_dtype: Union[torch.dtype, str] = torch.float32, arch=None
+) -> str:
+    names = {
+        torch.float32: "f32",
+        torch.bfloat16: "bf16",
+        "f32": "f32",
+        "fp32": "f32",
+        "bf16": "bf16",
+    }
+    if out_dtype not in names:
+        raise ValueError(
+            "fingerprint('mm_tf32') takes out_dtype torch.float32 or torch.bfloat16 (or 'f32' / 'bf16'), "
+            f"not {out_dtype!r}"
+        )
+    if N <= 0 or K <= 0 or N % 8 or K % 8:
+        raise ValueError(
+            f"fingerprint('mm_tf32'): N {N} and K {K} must be positive multiples of 8"
+        )
+    return _cudnn_gemm_receipt(
+        "mm_tf32", "gemm.tf32", f"tf32-{names[out_dtype]}", N, K, arch
     )
 
 
@@ -278,6 +320,28 @@ def _mx_family(arch, op: str = "mm_mxfp8") -> str:
             )
         return arch
     return family_of(tuple(arch))
+
+
+#: The ops whose cuDNN class also runs on SM90 (``arch="sm_90"``): bmm_fp8's per-tensor class, with a K-major weight.
+_CUDNN_SM90_OPS = frozenset({"bmm_fp8"})
+
+
+def _cudnn_family(arch, op: str) -> str:
+    """:func:`_mx_family`, and ``"sm_90"`` for an op of :data:`_CUDNN_SM90_OPS` on SM90 (``"sm_90"``, ``(9, 0)``, an
+    SM90 device, or None on an SM90 current device)."""
+    if op in _CUDNN_SM90_OPS:
+        cc = arch
+        if cc is None and torch.cuda.is_available():
+            cc = torch.device("cuda", torch.cuda.current_device())
+        if isinstance(cc, torch.device) and cc.type == "cuda":
+            from .support import compute_capability
+
+            if cc.index is None:
+                cc = torch.device("cuda", torch.cuda.current_device())
+            cc = compute_capability(cc)
+        if cc == "sm_90" or (isinstance(cc, (tuple, list)) and tuple(cc) == (9, 0)):
+            return "sm_90"
+    return _mx_family(arch, op)
 
 
 def _mm_mxfp8_fingerprint(
@@ -1085,13 +1149,20 @@ CLASSES: Dict[str, ClassInfo] = {
         )
         for kind in ("w4a16", "w8a16_e4m3", "w8a16_e5m2")
     },
-    # mm_bf16, bmm_fp8, mm_mxfp8, mm_fp4 and mm_mxfp8_mxfp4 run cuDNN's batch-invariant plan: their receipt is
-    # cuDNN's (`_cudnn_gemm_receipt`), named per architecture (`arch` defaults to the current CUDA device's)
+    # mm_bf16, mm_tf32, bmm_fp8, gemm_fp8_nt_groupwise, mm_mxfp8, mm_fp4 and mm_mxfp8_mxfp4 run cuDNN's batch-invariant
+    # plan: their receipt is cuDNN's (`_cudnn_gemm_receipt`), named per architecture (`arch` defaults to the current CUDA
+    # device's)
     "mm_bf16": ClassInfo(
         "gemm.bf16", ("N", "K"), _mm_bf16_fingerprint, ("bias", "arch")
     ),
+    # the fp32-weight class (an lm_head or router weight read as TF32): the weight shape fixes its chunk rule; the
+    # activation dtype is not a dimension (a bf16 activation gives the bits of its fp32 copy); the output dtype (fp32, the
+    # default, or bf16) is the final conversion
+    "mm_tf32": ClassInfo(
+        "gemm.tf32", ("N", "K"), _mm_tf32_fingerprint, ("out_dtype", "arch")
+    ),
     # the fp8 input dtype is a dimension (e4m3 and e5m2 are two classes of one API); the output dtype (bf16 / fp16) is
-    # the chain's conversion; the batch is not a dimension
+    # the chain's conversion; the batch is not a dimension; `arch` may also be "sm_90", whose bits are SM90's own
     "bmm_fp8": ClassInfo(
         "gemm.fp8",
         ("N", "K", "dtype", "out_dtype"),
@@ -1101,7 +1172,10 @@ CLASSES: Dict[str, ClassInfo] = {
     # the block-scale fp8 class (DeepSeek-style 1x128 / 128x128 fp32 scales applied once per 128-element K block): K and the
     # output dtype are its dimensions (N enters neither the fold nor a chunk rule: the class has no split variant)
     "gemm_fp8_nt_groupwise": ClassInfo(
-        "gemm.e4m3.kblock128", ("K", "out_dtype"), _gemm_fp8_nt_groupwise_fingerprint
+        "gemm.e4m3.kblock128",
+        ("K", "out_dtype"),
+        _gemm_fp8_nt_groupwise_fingerprint,
+        ("arch",),
     ),
     # the architecture is a dimension of the MXFP8 class: the sm_107 instruction folds 64 elements per step, the sm_100 /
     # sm_103 one 32 (gemm.mxfp8.*64 vs gemm.mxfp8.*); `arch` defaults to the current CUDA device's
@@ -1295,26 +1369,28 @@ def fingerprint(op: str, **dims) -> str:
     staging uses the normal-scale floor. Packed/scaled operands are the main
     boundary; input staging is a separate component.
 
-    The five cuDNN GEMMs return ``gemm-cudnn-<tag>-sm<cc>-<digest>``. Their receipts cover the weight shape
+    The seven cuDNN GEMMs return ``gemm-cudnn-<tag>-sm<cc>-<digest>``. Their receipts cover the weight shape
     ``N, K``, the class and formats, the architecture, and the cuDNN Frontend and CuTe DSL versions. The batch size,
     row count, scale values and selected execution plan do not enter the digest. The optional ``arch`` defaults to
-    the current CUDA device. Pass an architecture name (``"sm_100"``, ``"sm_103"`` or ``"sm_107"``), a compute
-    capability or a ``torch.device`` to select it explicitly.
+    the current CUDA device. Pass an architecture name (``"sm_100"``, ``"sm_103"`` or ``"sm_107"``; ``"sm_90"`` for
+    ``bmm_fp8``), a compute capability or a ``torch.device`` to select it explicitly. The receipts of ``mm_tf32``,
+    ``bmm_fp8`` and ``gemm_fp8_nt_groupwise`` require ``nvidia-cudnn-frontend >= 1.36``, as those operators do.
 
     * ``mm_bf16`` accepts ``bias=True`` for the biased epilogue.
+    * ``mm_tf32`` (the fp32-weight class ``gemm.tf32``) accepts ``out_dtype`` (fp32, the default, or bf16); the
+      activation dtype is not a dimension (a bf16 activation gives the bits of its fp32 copy).
     * ``bmm_fp8`` requires the input ``dtype`` (``torch.float8_e4m3fn`` or ``torch.float8_e5m2``) and ``out_dtype``
       (bf16 / fp16).
     * ``mm_mxfp8``, ``mm_fp4`` and ``mm_mxfp8_mxfp4`` require ``out_dtype`` (bf16 / fp16). For ``mm_fp4``,
       ``use_nvfp4=True`` (the default) selects NVFP4 and ``False`` selects MXFP4.
+    * ``gemm_fp8_nt_groupwise`` takes ``K`` and ``out_dtype`` (bf16 / fp16), not ``N``: the block-scale class
+      ``gemm.e4m3.kblock128`` (e4m3 operands, fp32 scales per 1x128 block of A and per 128x128 block of B) scales each
+      128-element K block's fp32 product before adding it to the sum, in block order, and has no split variant, so N
+      changes no bit.
 
     ``rmsnorm`` returns ``rmsnorm-cudnn-<dtype>-sm<cc>-<digest>`` under the same rule. It requires the ``hidden`` size and
     the input ``dtype`` (``torch.bfloat16``, ``torch.float16`` or ``torch.float32``), which name the cuDNN Frontend's
     class of a row; the row count and the weight and output dtypes do not enter the digest. ``arch`` is as above.
-
-    ``gemm_fp8_nt_groupwise`` takes ``K`` and ``out_dtype`` (bf16 / fp16): the block-scale class ``gemm.e4m3.kblock128``
-    (e4m3 operands, fp32 scales per 1x128 block of A and per 128x128 block of B) folds each 128-element K block with the
-    32-wide fp8 step from +0 and the block partials in block order with ``fma.rn(mul.rn(s_a, s_b), P, acc)``; the scales'
-    values, like the operands, are inputs, and N enters nothing (no split variant).
 
     ``chunk_gated_delta_rule`` takes no dimension: the class ``gdn.bf16.c64`` is the native SM100 / SM103 / SM107 chunked GDN
     prefill kernel without context parallelism (64-token chunks, fp32 state, log-domain gates and the Q / K l2-norm)
@@ -1402,8 +1478,10 @@ def fingerprint(op: str, **dims) -> str:
     'attn-bf16-d128-...'
     >>> fingerprint("bmm_fp8", N=4096, K=4096, dtype=torch.float8_e4m3fn, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
     'gemm-cudnn-e4m3-bf16-sm100-...'
-    >>> fingerprint("gemm_fp8_nt_groupwise", K=7168, out_dtype=torch.bfloat16)  # doctest: +SKIP
-    'gemm-e4m3-kblock128-...'
+    >>> fingerprint("gemm_fp8_nt_groupwise", K=7168, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
+    'gemm-cudnn-e4m3-kblock128-bf16-sm100-...'
+    >>> fingerprint("mm_tf32", N=4096, K=7168, arch="sm_100")  # doctest: +SKIP
+    'gemm-cudnn-tf32-f32-sm100-...'
     >>> fingerprint("mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_107")  # doctest: +SKIP
     'gemm-cudnn-mxfp8-bf16-sm107-...'
     >>> fingerprint("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
@@ -1454,7 +1532,8 @@ def fingerprint(op: str, **dims) -> str:
 
 
 def class_name(op: str) -> str:
-    """The consistency class (family) name behind the API ``op`` (``"gemm.bf16"``; ``"gemm.fp8"`` for the two fp8 classes
+    """The consistency class (family) name behind the API ``op`` (``"gemm.bf16"``; ``"gemm.tf32"`` behind ``mm_tf32``;
+    ``"gemm.fp8"`` for the two fp8 classes
     ``gemm.e4m3`` / ``gemm.e5m2`` behind ``bmm_fp8``; ``"gemm.e4m3.kblock128"`` behind ``gemm_fp8_nt_groupwise``;
     ``"gemm.mxfp8"`` for the two MXFP8 classes behind ``mm_mxfp8``;
     ``"gemm.fp4"`` for the NVFP4 and MXFP4 classes behind ``mm_fp4``; ``"gemm.mxfp4w8a"`` for the mixed MX classes behind

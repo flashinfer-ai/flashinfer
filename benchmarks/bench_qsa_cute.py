@@ -20,7 +20,7 @@ ROOT = Path(__file__).absolute().parents[1]
 SOURCE = ROOT / "tests/attention/test_qsa.py"
 
 
-REFERENCE_COMMIT = "9681b0d9b83e3d4d7eb5e3c0f67c036022a26f0c"
+REFERENCE_COMMIT = "9582765eddfe36fcbf605995e4d7137fef9d8588"
 
 
 def accelerator_mode(props):
@@ -121,9 +121,23 @@ def cases():
     return result
 
 
+def reference(data, allowed, scale):
+    """Retain the tensors from the official _check_forward math for error reporting."""
+    q, k, v = (data[name].float() for name in ("q", "k", "v"))
+    k, v = (x.repeat_interleave(q.shape[1] // k.shape[1], dim=1) for x in (k, v))
+    scores = torch.einsum("thd,shd->hts", q, k) * scale
+    scores.masked_fill_(~allowed[None, :, :], -torch.inf)
+    out32 = torch.einsum("hts,shd->thd", scores.softmax(-1).nan_to_num(), v)
+    return out32.to(data["q"].dtype), out32, scores.logsumexp(-1)
+
+
 def errors(actual, expected):
     result = []
-    for field, observed, target in zip(("out", "lse"), actual, expected, strict=True):
+    for field, observed, target in zip(
+        ("out", "out_fp32", "lse"), actual, expected, strict=True
+    ):
+        if field == "out_fp32" and observed is None:
+            continue
         assert observed.shape == target.shape and observed.dtype == target.dtype
         torch.testing.assert_close(observed, target, atol=0.02, rtol=0.02)
         finite = torch.isfinite(target)
@@ -194,7 +208,7 @@ def main():
                 "flashinfer/qsa.py"
             ],
         },
-        "fixture": "unmodified _inputs, _indices and _reference from the pinned official test module",
+        "fixture": "unmodified _inputs, _indices and _allowed from the pinned official test module",
         "baseline": "flashinfer.qsa_forward / qsa_indexed_forward, backend=cudnn",
         "cudnn_frontend": version("nvidia-cudnn-frontend"),
         "torch": torch.__version__,
@@ -203,7 +217,7 @@ def main():
         "cupti": version("cupti-python"),
         "gpu": props.name,
         "uuid": str(props.uuid),
-        "protocol": "Complete bitmap/indexed API, including selection processing, BF16 output and FP32 natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 paired samples with alternating order per round; compilation/input generation/reference excluded",
+        "protocol": "Complete bitmap/indexed API including selection processing, BF16 output, optional FP32 output and FP32 natural-log LSE. CUPTI full GPU span, CUDA graphs, cold L2, median of 7 paired samples with alternating order per round. Compilation, input generation and reference excluded.",
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -236,7 +250,7 @@ def main():
                     return flashinfer.qsa_forward(**data, scale=scale, backend=backend)
 
             baseline, candidate = lambda: call("cudnn"), lambda: call(args.backend)
-            expected = official._reference(data, config["scale"])
+            expected = reference(data, official._allowed(data), config["scale"])
             row["baseline_errors"] = errors(baseline(), expected)
             row["candidate_errors"] = errors(candidate(), expected)
             sides = [("baseline", baseline), ("candidate", candidate)]

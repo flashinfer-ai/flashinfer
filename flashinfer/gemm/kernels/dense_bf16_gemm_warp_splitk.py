@@ -37,11 +37,29 @@ _SUPPORTED_OUTPUT_TILES = (16, 32)
 _SUPPORTED_TOKEN_TILES = (8, 16, 32)
 _SUPPORTED_K_TILES = (128, 256)
 _SUPPORTED_B_LOADER_WARPS = (1, 2)
-_SMEM_CAPACITY = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
 # Per-SM shared memory is the per-CTA maximum plus the 1 KB the driver reserves
 # for every resident CTA; residency estimates must include that reservation.
 _CTA_RESERVED_SMEM = 1024
-_SM_SMEM_BYTES = _SMEM_CAPACITY + _CTA_RESERVED_SMEM
+
+
+@functools.cache
+def _smem_capacity_of(device_index: int) -> int:
+    # SM12x allows 99 KB per CTA; every other device keeps the SM100 bound.
+    major, _ = _torch.cuda.get_device_capability(device_index)
+    return cutlass.utils.get_smem_capacity_in_bytes(
+        "sm_120" if major == 12 else "sm_100"
+    )
+
+
+def _smem_capacity() -> int:
+    """Per-CTA SMEM capacity of the current device, which the tactics must fit."""
+    return _smem_capacity_of(_torch.cuda.current_device())
+
+
+def _sm_smem_bytes() -> int:
+    return _smem_capacity() + _CTA_RESERVED_SMEM
+
+
 _MAILBOX_GROUP_VALUES = 32
 _MAILBOX_PADDED_GROUP_VALUES = 34
 # Peer-store kernels keyed without addresses; functools.cache would key on the launch arguments.
@@ -248,13 +266,14 @@ def _legal_stages(
     k_tile_count = k // k_tile
     if k_tile_count > _MAX_K_TILES or not _k_tile_count_supported(k_tile, k_tile_count):
         return ()
+    capacity = _smem_capacity()
     return tuple(
         stages
         for stages in range(_min_stages(k, k_tile), min(_MAX_STAGES, k_tile_count) + 1)
         if _smem_bytes(
             WarpSplitKTactic(output_tile, token_tile, k_tile, stages, b_loader_warps)
         )
-        <= _SMEM_CAPACITY
+        <= capacity
     )
 
 
@@ -293,7 +312,7 @@ def validate_tactic(tactic: WarpSplitKTactic, m: int, n: int, k: int) -> None:
     ):
         raise ValueError(f"invalid stages={tactic.stages}")
     required_smem = _smem_bytes(tactic)
-    if required_smem > _SMEM_CAPACITY:
+    if required_smem > _smem_capacity():
         raise ValueError(f"tactic requires {required_smem} bytes of shared memory")
 
 
@@ -387,7 +406,7 @@ def default_tactic(m: int, n: int, k: int) -> WarpSplitKTactic:
             )
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     )
     stages = max(resident_stages or legal_stages)
     tactic = WarpSplitKTactic(output_tile, token_tile, k_tile, stages, b_loader_warps)
@@ -464,7 +483,7 @@ def _resident_ring(output_tile, token_tile, k_tile, stages, ctas_per_sm):
             _smem_bytes(WarpSplitKTactic(output_tile, token_tile, k_tile, s, 1))
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     ]
     return max(fit) if fit else min(stages)
 
@@ -1143,14 +1162,19 @@ class CpAsyncWarpSplitKKernel:
                 cute.arch.griddepcontrol_wait()
             output_base = output_tile_idx * self.output_tile
             token_base = token_tile_idx * self.token_tile
+            # Each lane stores one feature column; its tokens step by whole rows.
+            token_step = cute.arch.WARP_SIZE // self.output_tile
+            lane_token = token_base + lane_idx // self.output_tile
+            row_stride = output.layout.stride[0]
+            lane_out = output.iterator + (
+                lane_token * row_stride + output_base + lane_idx % self.output_tile
+            )
             for value in cutlass.range_constexpr(reduced_values):
-                linear = value * cute.arch.WARP_SIZE + lane_idx
-                feature = linear % self.output_tile
-                token = linear // self.output_tile
-                if token_base + token < cute.size(output, mode=[0]):
-                    output[token_base + token, output_base + feature] = final_acc[
-                        value
-                    ].to(output.element_type)
+                if lane_token + value * token_step < cute.size(output, mode=[0]):
+                    cute.make_tensor(
+                        lane_out + value * token_step * row_stride,
+                        cute.make_layout(1),
+                    )[0] = final_acc[value].to(output.element_type)
             if const_expr(self.peer_store is not None):
                 peer_store = bind_peer_store_args(self.peer_store, peer_args)
                 # Ordered after the prerequisite grids by the griddepcontrol_wait above
@@ -1205,12 +1229,17 @@ class CpAsyncWarpSplitKKernel:
                             )
 
 
-def _from_dlpack(tensor: _torch.Tensor, *, dynamic_m: bool = False):
-    tensor = from_dlpack(tensor.detach(), assumed_align=32)
-    if dynamic_m:
-        # Only M varies; the row stride and N/K extents stay static.
+def _from_dlpack(tensor: _torch.Tensor, *dynamic_modes: int):
+    """Row-major ``tensor`` with ``dynamic_modes`` as runtime extents.
+
+    K and the row stride of the operands stay static; a dynamic N also makes
+    the row stride of ``out`` dynamic.
+    """
+    stride_order = tuple(range(tensor.ndim))
+    tensor = from_dlpack(tensor.detach(), assumed_align=32, use_32bit_stride=True)
+    for mode in dynamic_modes:
         tensor = tensor.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1), divisibility=1
+            mode=mode, stride_order=stride_order, divisibility=1
         )
     return tensor
 
@@ -1220,11 +1249,11 @@ _DISK_MODULE = "bf16_gemm_warp_splitk"
 
 
 def _disk_kernel_name(
-    dtype, n: int, k: int, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool
+    dtype, k: int, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool
 ) -> str:
-    """On-disk name covering every compile parameter; M is dynamic."""
+    """On-disk name covering every compile parameter; M and N are dynamic."""
     return (
-        f"{str(dtype).removeprefix('torch.')}_n{n}_k{k}_ot{tactic.output_tile}"
+        f"{str(dtype).removeprefix('torch.')}_k{k}_ot{tactic.output_tile}"
         f"_tt{tactic.token_tile}_kt{tactic.k_tile}_st{tactic.stages}"
         f"_bl{tactic.b_loader_warps}_pdl{int(use_pdl)}_bias{int(has_bias)}"
     )
@@ -1235,7 +1264,6 @@ _CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Fl
 
 def _make_compile_fn(
     dtype,
-    n: int,
     k: int,
     tactic: WarpSplitKTactic,
     use_pdl: bool,
@@ -1243,21 +1271,25 @@ def _make_compile_fn(
 ):
     def compile_fn():
         # Fake operands with the layouts ``_from_dlpack`` gives the runtime
-        # tensors (row-major, 32-byte aligned, M dynamic): no device memory.
+        # tensors (row-major, 32-byte aligned, M and N dynamic): no device memory.
         def fake(shape):
             return make_fake_compact_tensor(
                 _CUTLASS_DTYPES[dtype],
                 shape,
                 stride_order=tuple(reversed(range(len(shape)))),
                 assumed_align=32,
+                use_32bit_stride=True,
             )
+
+        def sym():
+            return cute.sym_int(divisibility=1)
 
         return cute_ext.compile(
             CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
-            fake((n, k)),
-            fake((cute.sym_int(divisibility=1), k)),
-            fake((n,)),
-            fake((cute.sym_int(divisibility=1), n)),
+            fake((sym(), k)),
+            fake((sym(), k)),
+            fake((sym(),)),
+            fake((sym(), sym())),
             make_fake_stream(),
         )
 
@@ -1276,7 +1308,6 @@ def _cache_key_files() -> tuple[str, ...]:
 def _compile(
     device_index: int,
     dtype,
-    n: int,
     k: int,
     tactic: WarpSplitKTactic,
     use_pdl: bool,
@@ -1288,8 +1319,8 @@ def _compile(
     with _torch.cuda.device(device_index):
         return build_and_load_cute_dsl_kernel(
             _DISK_MODULE,
-            _disk_kernel_name(dtype, n, k, tactic, use_pdl, has_bias),
-            _make_compile_fn(dtype, n, k, tactic, use_pdl, has_bias),
+            _disk_kernel_name(dtype, k, tactic, use_pdl, has_bias),
+            _make_compile_fn(dtype, k, tactic, use_pdl, has_bias),
             extra_key_files=_cache_key_files(),
             enable_tvm_ffi=False,
         )
@@ -1297,18 +1328,19 @@ def _compile(
 
 def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=None):
     m, n, k = validate_inputs(a, b, out, bias)
-    validate_tactic(tactic, m, n, k)
     device_index = a.device.index
     assert device_index is not None
     with _torch.cuda.device(a.device):
-        compiled = _compile(device_index, a.dtype, n, k, tactic, pdl, bias is not None)
+        # The SMEM bound is the device's.
+        validate_tactic(tactic, m, n, k)
+        compiled = _compile(device_index, a.dtype, k, tactic, pdl, bias is not None)
         # Without bias the kernel never reads its bias argument; pass a row of
         # ``out`` so the launch signature stays fixed.
         compiled(
-            _from_dlpack(b.T),
-            _from_dlpack(a, dynamic_m=True),
-            _from_dlpack(bias if bias is not None else out[0]),
-            _from_dlpack(out, dynamic_m=True),
+            _from_dlpack(b.T, 0),
+            _from_dlpack(a, 0),
+            _from_dlpack(bias if bias is not None else out[0], 0),
+            _from_dlpack(out, 0, 1),
             _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream),
         )
     return out
@@ -1331,7 +1363,8 @@ def run_warp_splitk_dense_peer_store(
 ) -> None:
     """``run_warp_splitk_dense`` (no bias) storing into peer buffers (``LamportPeerStoreConfig``); ``out`` is not written."""
     m, n, k = validate_inputs(a, b, out)
-    validate_tactic(tactic, m, n, k)
+    with _torch.cuda.device(a.device):
+        validate_tactic(tactic, m, n, k)
     peer_store = make_lamport_peer_store_config(
         peer_ptrs=peer_ptrs,
         multicast_ptr=multicast_ptr,
@@ -1350,9 +1383,9 @@ def run_warp_splitk_dense_peer_store(
     with _torch.cuda.device(a.device):
         args = (
             _from_dlpack(b.T),
-            _from_dlpack(a, dynamic_m=True),
+            _from_dlpack(a, 0),
             _from_dlpack(out[0]),
-            _from_dlpack(out, dynamic_m=True),
+            _from_dlpack(out, 0),
             _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream),
             peer_args,
         )

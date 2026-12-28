@@ -12,6 +12,7 @@ from flashinfer import batch_invariant as bi
 from flashinfer.autotuner import autotune
 from flashinfer.gemm import gemm_base
 from flashinfer.gemm.batch_invariant.api import (
+    BMM_FP8_SM90,
     bmm_fp8_batch_invariant,
     mm_fp8_batch_invariant,
 )
@@ -27,9 +28,12 @@ from flashinfer.gemm.batch_invariant.schedule import (
     default_config,
     rank_topk,
 )
+from flashinfer.utils import get_compute_capability
 
 E4, E5 = torch.float8_e4m3fn, torch.float8_e5m2
-needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_device")
+needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_fe136_device")
+# SM90 runs the class too (a K-major weight only): the tests that use that layout run there as well
+needs_fp8_device = pytest.mark.usefixtures("cudnn_batch_invariant_fp8_device")
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
@@ -178,7 +182,7 @@ def test_matches_reference(M, N, K, dt):
         )  # the bf16 output's rounding bounds the norm-relative error of an fp32 accumulation
 
 
-@needs_device
+@needs_fp8_device
 @pytest.mark.parametrize("dt", [E4, E5], ids=["e4m3", "e5m2"])
 @pytest.mark.parametrize("od", [torch.bfloat16, torch.float16], ids=["bf16", "f16"])
 @pytest.mark.parametrize("b,M,N,K", [(3, 300, 4096, 4096), (2, 37, 128, 8192)])
@@ -208,7 +212,7 @@ def test_determinism_and_graph_replay(b, M, N, K, od, dt):
         assert torch.equal(bits(out), ref)
 
 
-@needs_device
+@needs_fp8_device
 def test_batch_invariance_along_rows_and_batch():
     """R2 along both axes: a row's bits do not depend on the number of rows, its position or the other rows; a batch
     element's bits do not depend on the batch size, its position in the batch or the other elements (one element alone,
@@ -239,7 +243,7 @@ def test_batch_invariance_along_rows_and_batch():
     )
 
 
-@needs_device
+@needs_fp8_device
 @pytest.mark.parametrize("N,K", [(2048, 4096), (128, 8192)])
 def test_permutation_and_subbatch_invariance(N, K):
     """R2 in both forms along the rows, for the unsplit (N = 2048) and the split (N = 128, C = 4) class."""
@@ -274,7 +278,7 @@ def test_weight_layouts_agree():
     )
 
 
-@needs_device
+@needs_fp8_device
 def test_scale_chain_is_exact():
     """Integer operands give exact partial sums, isolating both FP32 scale multiplies and the final conversion."""
     rng = torch.Generator(device="cuda").manual_seed(81)
@@ -299,6 +303,24 @@ def test_scale_chain_is_exact():
         )
 
 
+@needs_fp8_device
+def test_lazy_negative_views_are_refused():
+    """The plan reads a scale or the output through its data pointer, and a lazy negative view's storage holds the opposite
+    sign: such a tensor raises, after a warm call of the layout too, instead of negating the product."""
+    A, B = adv_fp8(2, 16, 4096, seed=191), weights(2, 256, 4096, 192)
+    sa, sb = scales()
+    out = bi_bmm(A, B, sa, sb)
+    for name, run in (
+        ("A's scale", lambda: bi_bmm(A, B, torch._neg_view(sa), sb)),
+        ("B's scale", lambda: bi_bmm(A, B, sa, torch._neg_view(sb))),
+        ("the output", lambda: bi_bmm(A, B, sa, sb, out=torch._neg_view(out))),
+    ):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match=f"{name} with the negative bit"
+        ):
+            run()
+
+
 @needs_device
 @pytest.mark.parametrize("b,N,K,layout", [(1, 4096, 4096, "k"), (4, 64, 8192, "n")])
 def test_public_rows_keep_their_bits_inside_autotune(b, N, K, layout):
@@ -314,6 +336,24 @@ def test_public_rows_keep_their_bits_inside_autotune(b, N, K, layout):
     for r, t, p in zip(ref, tuned, post, strict=True):
         assert torch.equal(r, t) and torch.equal(r, p)
     assert torch.equal(post[1], post[2][:, :16])
+
+
+@needs_fp8_device
+def test_sm90_takes_a_k_major_weight_only():
+    """SM90 runs the class on the transpose of a row-major (b, N, K) weight (wgmma reads 8-bit operands K-major): the
+    product meets the bf16 output's rounding bound there, and a row-major (b, K, N) weight raises instead of being copied,
+    through the batched and the one-product entries."""
+    if get_compute_capability(torch.device("cuda")) != BMM_FP8_SM90:
+        pytest.skip("the K-major requirement is SM90's")
+    A, B = adv_fp8(2, 300, 4096, seed=171), weights(2, 1024, 4096, 172)
+    sa, sb = scales()
+    out = bi_bmm(A, B, sa, sb)
+    for i in range(2):
+        assert norm_rel_err(out[i], A[i], B[i], sa, sb) <= 2.0**-8
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="SM90"):
+        bi_bmm(A, B.contiguous(), sa, sb)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="SM90"):
+        mm_fp8_batch_invariant(A[0], B[0].contiguous(), sa, sb)
 
 
 @needs_device
