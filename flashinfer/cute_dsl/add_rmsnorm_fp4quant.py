@@ -30,6 +30,7 @@ The residual tensor is modified in-place to contain the fused value (input + res
 """
 
 import functools
+import math
 from typing import Callable, Tuple, Union
 
 import cutlass
@@ -1516,6 +1517,7 @@ def add_rmsnorm_fp4quant(
         ``y = RMSNorm(input + residual) * (weight + weight_bias)``. ``1.0``
         gives Gemma-style ``(1 + weight)`` norms. Default ``0.0`` compiles the
         unchanged kernel; a nonzero value is a compile-time specialization.
+        Must be finite.
 
     Returns
     -------
@@ -1541,6 +1543,10 @@ def add_rmsnorm_fp4quant(
     - For block_size=32 (MXFP4): uses UE8M0 scale factors (power-of-2 scales).
     - FP4 E2M1 format has a max representable value of 6.0.
     """
+    # A NaN never hits the compiled-kernel cache, and NaN or inf only shows up
+    # as saturated block scales, so reject them here.
+    if not math.isfinite(weight_bias):
+        raise ValueError(f"weight_bias must be finite, got {weight_bias}")
     _require_cute_dsl_arch_for(input.device)
     # residual and caller-provided outputs are written in place with row-major
     # addressing; a strided view would be written through a temporary copy and
