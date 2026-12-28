@@ -408,9 +408,10 @@ __device__ __forceinline__ void role_update_state_horizontal(SramT& sram, int la
     arrive_and_wait_parity(sram.bar_out_ready, parity_out_ready);
 
     for (int step = compute_warp; step < NTOKENS; step += horiz::NUM_COMPUTE_WARPS_PER_GROUP) {
-      int const out_offset =
+      int64_t const out_offset =
           batch * params.out_stride_batch + step * params.out_stride_mtp + head * DIM;
-      int const z_offset = batch * params.z_stride_batch + step * params.z_stride_mtp + head * DIM;
+      int64_t const z_offset =
+          batch * params.z_stride_batch + step * params.z_stride_mtp + head * DIM;
 
       // The vectorized loop steps by whole vectors, so it needs each lane's elemsPerThreadEpilogue
       // elements to be a multiple of the vector size; otherwise its last vector runs past

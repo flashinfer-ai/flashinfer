@@ -5,12 +5,18 @@ These tests verify the selective_state_update kernel works correctly with
 multi-token inputs (batch, T, nheads, dim) for speculative decoding scenarios.
 """
 
+import math
+
 import numpy as np
 import pytest
 import torch
 
 import flashinfer
-from flashinfer.utils import is_cvt_rs_supported, is_sm100a_supported
+from flashinfer.utils import (
+    get_compute_capability,
+    is_cvt_rs_supported,
+    is_sm100a_supported,
+)
 
 _requires_sm100 = pytest.mark.skipif(
     not is_sm100a_supported(torch.device("cuda")),
@@ -1144,6 +1150,63 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
                 )
 
             assert states_match, f"Intermediate state at step {t} mismatch"
+
+
+@pytest.mark.parametrize("algorithm", ["simple", "vertical", "horizontal"])
+def test_out_and_z_offsets_past_int32(algorithm):
+    """out and z may be views whose element offsets do not fit in 32 bits."""
+    if algorithm != "simple" and get_compute_capability(torch.device("cuda"))[0] < 10:
+        pytest.skip(f"{algorithm} kernel requires SM100+")
+    batch, nheads, dim, dstate, cache_steps = 32, 64, 64, 128, 4
+    # The last request starts at element 31 * rows * 16384, just above 2**31.
+    rows = 4300
+    shape = (batch, rows, cache_steps, nheads, dim)
+    free_bytes = torch.cuda.mem_get_info()[0]
+    if free_bytes < 2 * math.prod(shape) + (2 << 30):
+        pytest.skip("needs about 7 GB of free GPU memory")
+    inputs = create_test_inputs(
+        batch,
+        nheads,
+        dim,
+        dstate,
+        8,
+        torch.bfloat16,
+        weight_dtype=torch.float32,
+        matrixA_dtype=torch.float32,
+        state_dtype=torch.bfloat16,
+        generate_z=True,
+        cache_steps=cache_steps,
+        seed=0,
+    )
+
+    def run(z, out):
+        return flashinfer.mamba.selective_state_update(
+            inputs["state_cache"].clone(),
+            inputs["x"],
+            inputs["dt"],
+            inputs["A"],
+            inputs["B"],
+            inputs["C"],
+            D=inputs["D"],
+            z=z,
+            dt_bias=inputs["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=inputs["slot_idx"],
+            pad_slot_id=-1,
+            out=out,
+            cache_steps=cache_steps,
+            algorithm=algorithm,
+        )
+
+    expected = run(inputs["z"], torch.empty_like(inputs["x"]))
+
+    # out and z are interleaved in one buffer, so both have the large batch stride.
+    buf = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    out, z = buf[:, 0], buf[:, 1]
+    out.zero_()
+    z.copy_(inputs["z"])
+    run(z, out)
+    assert torch.equal(out, expected)
 
 
 class TestSelectiveStateUpdateMTPIndicesDtypeMismatch:

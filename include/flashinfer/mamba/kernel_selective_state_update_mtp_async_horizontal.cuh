@@ -330,9 +330,9 @@ __device__ __forceinline__ void update_state_async_horizontal(SramT& sram, int l
     constexpr int elemsPerThreadEpilogue = DIM_PER_CTA / warpSize;
 
     for (int step = warp; step < NTOKENS; step += NUM_WARPS) {
-      int const out_offset =
+      int64_t const out_offset =
           batch * params.out_stride_batch + step * params.out_stride_mtp + head * DIM + dim_offset;
-      int const z_offset =
+      int64_t const z_offset =
           batch * params.z_stride_batch + step * params.z_stride_mtp + head * DIM + dim_offset;
 
       for (int ii = 0; ii < elemsPerThreadEpilogue; ii += load_output_t::count) {
@@ -360,11 +360,11 @@ __device__ __forceinline__ void update_state_async_horizontal(SramT& sram, int l
     // Narrow path: DIM_PER_CTA < warpSize, only first DIM_PER_CTA lanes participate
     for (int step = warp; step < NTOKENS; step += NUM_WARPS) {
       if (lane < DIM_PER_CTA) {
-        int const out_offset = batch * params.out_stride_batch + step * params.out_stride_mtp +
-                               head * DIM + dim_offset;
+        int64_t const out_offset = batch * params.out_stride_batch + step * params.out_stride_mtp +
+                                   head * DIM + dim_offset;
         float out_value = sram.out[step][lane];
         if (z_ptr) {
-          int const z_offset =
+          int64_t const z_offset =
               batch * params.z_stride_batch + step * params.z_stride_mtp + head * DIM + dim_offset;
           float z_value = toFloat(z_ptr[z_offset + lane]);
           float sig_z = __fdividef(1.f, (1.f + __expf(0.f - z_value)));
