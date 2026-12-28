@@ -55,14 +55,19 @@ struct state_t {
   __device__ __forceinline__ void merge(const vec_t<float, vec_size>& other_o, float other_m,
                                         float other_d) {
     float m_prev = m, d_prev = d;
+    bool prev_empty = (m_prev == -math::inf);
+    bool other_empty = (other_m == -math::inf);
     // Propagate NaN logsumexp; only treat empty states (-inf) as weight 0.
     m = (isnan(m_prev) || isnan(other_m)) ? (m_prev + other_m) : max(m_prev, other_m);
-    float f1 = isnan(m) ? m : ((m_prev == -math::inf) ? 0.f : math::ptx_exp2(m_prev - m));
-    float f2 = isnan(m) ? m : ((other_m == -math::inf) ? 0.f : math::ptx_exp2(other_m - m));
+    float f1 = isnan(m) ? m : (prev_empty ? 0.f : math::ptx_exp2(m_prev - m));
+    float f2 = isnan(m) ? m : (other_empty ? 0.f : math::ptx_exp2(other_m - m));
     d = d_prev * f1 + other_d * f2;
 #pragma unroll
     for (size_t i = 0; i < vec_size; ++i) {
-      o[i] = o[i] * f1 + other_o[i] * f2;
+      // Skip multiplying empty states (-inf) by 0 so NaN elements in unused V do not poison output.
+      float term1 = prev_empty ? 0.f : (o[i] * f1);
+      float term2 = other_empty ? 0.f : (other_o[i] * f2);
+      o[i] = term1 + term2;
     }
   }
 
