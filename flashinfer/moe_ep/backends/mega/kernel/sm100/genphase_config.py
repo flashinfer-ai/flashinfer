@@ -92,6 +92,7 @@ class GenphaseConfigMixin(BlackwellEpTuningMixin):
         )
 
         k = self._config
+        from .....shims.cutedsl_provider import provider_from_kernel_name
         from .common.block_scaled_batch_invariant import (
             block_scaled_batch_invariant_metadata,
         )
@@ -106,6 +107,7 @@ class GenphaseConfigMixin(BlackwellEpTuningMixin):
             world_size=self.ep_world_size,
             quant_kind=getattr(k, "kind", "nvfp4"),
             shared_expert=k.shared_expert,
+            provider=provider_from_kernel_name(k.kernel_name),
             gate_up_clamp=(
                 k.gate_up_clamp if k.gate_up_clamp is not None else k.activation_clamp
             ),

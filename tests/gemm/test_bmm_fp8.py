@@ -108,26 +108,30 @@ _SMOKE_CASES = [
 )
 def test_bmm_fp8(b, m, n, k, input_dtype, mat2_dtype, res_dtype, backend, auto_tuning):
     compute_capability = get_compute_capability(torch.device("cuda"))
-    if backend == "cutlass" and compute_capability[0] not in [10, 11, 12]:
+    if backend == "cutlass" and compute_capability[0] not in [8, 10, 11, 12]:
         pytest.skip(
             "bmm_fp8 with cutlass backend is only supported on SM100, SM110, and SM120/121 GPUs."
         )
     if backend == "cute-dsl":
-        if compute_capability != (10, 7):
+        if compute_capability != (10, 7) and compute_capability[0] != 8:
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend is only supported on SM107 GPUs."
             )
-        # Imported here, not at module scope: on this branch the device is
-        # SM107 and the cute-dsl backend was explicitly requested, so the DSL is
-        # expected present. cute_dsl.utils imports cutlass at module scope and
-        # re-exports this probe both before and after #4753.
-        from flashinfer.cute_dsl.utils import is_rubin_cute_dsl_available
+        # SM8x runs its own FP8 GEMM, needing only the DSL package; SM107 the
+        # Rubin helpers.
+        from flashinfer.cute_dsl import (
+            is_cute_dsl_available,
+            is_rubin_cute_dsl_available,
+        )
 
-        if not is_rubin_cute_dsl_available():
+        sm107 = compute_capability == (10, 7)
+        if sm107 and not is_rubin_cute_dsl_available():
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires CuTe DSL >= 4.8 "
                 "(cutlass.utils.rubin_helpers)."
             )
+        if not sm107 and not is_cute_dsl_available():
+            pytest.skip("bmm_fp8 with cute-dsl backend requires CuTe DSL.")
         if m % 16 != 0 or n % 16 != 0 or k % 16 != 0:
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires m, n, k to be multiples of 16."
@@ -136,7 +140,7 @@ def test_bmm_fp8(b, m, n, k, input_dtype, mat2_dtype, res_dtype, backend, auto_t
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires A and B to have the same dtype."
             )
-        if m < 256 or n < 128:
+        if sm107 and (m < 256 or n < 128):
             pytest.skip(
                 "bmm_fp8 with cute-dsl backend requires m >= 256 and n >= 128 "
                 "(2-CTA tile); smaller problems have no valid SM107 config."
@@ -269,9 +273,12 @@ def test_bmm_fp8_bias_rejected() -> None:
     misaligned = torch.empty(bias.numel() + 1, device="cuda", dtype=bias.dtype)[1:]
     with pytest.raises(ValueError, match="aligned"):
         bmm_fp8(*args, bias=misaligned)
-    # Under skip_check=True the binding refuses it.
-    with pytest.raises(RuntimeError, match="16-byte aligned"):
-        bmm_fp8(*args, bias=misaligned, skip_check=True)
+    # Under skip_check=True the binding refuses it. SM8x without FP8 MMA runs its
+    # own GEMM, which adds any bias.
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major != 8 or minor == 9:
+        with pytest.raises(RuntimeError, match="16-byte aligned"):
+            bmm_fp8(*args, bias=misaligned, skip_check=True)
 
 
 def test_bmm_fp8_bias_tuning_key() -> None:
@@ -311,8 +318,9 @@ def test_bmm_fp8_cutlass_pdl_waits_for_scale(m: int, api: str) -> None:
     op = bmm_fp8 if api == "bmm_fp8" else mm_fp8
     if not op.is_backend_supported("cutlass", major * 10 + minor):
         pytest.skip(f"{api} has no cutlass backend on this GPU.")
-    if major == 12:
-        # SM12x runs a different CUTLASS kernel, with copy kernels before it.
+    if major in (8, 12):
+        # SM12x runs a different CUTLASS kernel, with copy kernels before it, and
+        # SM8x runs its own dense GEMM; the helper kernel needs griddepcontrol.
         pytest.skip("Covers the SM100-family CUTLASS FP8 GEMM only.")
     torch.manual_seed(0)
     n = k = 4096

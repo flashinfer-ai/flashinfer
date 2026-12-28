@@ -93,7 +93,7 @@ def _st_global_b32(addr, a, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_global_v2_b32(addr, a, b, *, loc=None, ip=None):
+def _st_global_v2_b32(addr, a, b, streaming=False, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
         [
@@ -101,7 +101,7 @@ def _st_global_v2_b32(addr, a, b, *, loc=None, ip=None):
             cutlass.Int32(a).ir_value(loc=loc, ip=ip),
             cutlass.Int32(b).ir_value(loc=loc, ip=ip),
         ],
-        "st.global.v2.b32 [$0], {$1, $2};",
+        ("st.global.cs" if streaming else "st.global") + ".v2.b32 [$0], {$1, $2};",
         "l,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -112,13 +112,14 @@ def _st_global_v2_b32(addr, a, b, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _st_global_v4(addr, vals, *, loc=None, ip=None):
+def _st_global_v4(addr, vals, streaming=False, *, loc=None, ip=None):
     """16-byte global store of four 32-bit words."""
     llvm.inline_asm(
         None,
         [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
         + [cutlass.Int32(v).ir_value(loc=loc, ip=ip) for v in vals],
-        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        ("st.global.cs" if streaming else "st.global")
+        + ".v4.b32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r",
         has_side_effects=True,
         is_align_stack=False,
@@ -138,11 +139,11 @@ def _swiglu(gate, up, limit, half_alpha):
     return (hg * th + hg) * (u + cutlass.Float32(1.0))
 
 
-def _store_y8(y_base, off, acc, base):
+def _store_y8(y_base, off, acc, base, streaming=False):
     """Store 8 consecutive bf16 y columns of one row (element offset ``off``, 16-byte aligned) held in ``acc[base + 4j + t]``
     (j < 4, t < 2): with the W_down rows in ``sm90_w2_row_order``, accumulator group j column t is y column 2j + t."""
     words = [_pack_bf16x2(acc[base + 4 * j], acc[base + 4 * j + 1]) for j in range(4)]
-    _st_global_v4(y_base + off * 2, words)
+    _st_global_v4(y_base + off * 2, words, streaming)
 
 
 def _k_major_smem_layout(rows: int, bk: int, stages: int):
@@ -175,6 +176,7 @@ class Sm90UpSwigluKernel:
         b_stages: int = 0,
         gather_a: bool = True,
         h_vec: int = 4,
+        skip_upper: bool = False,
     ):
         self.bm, self.bn, self.bk = 128, bn, bk
         self.gather_a = gather_a  # True: cp.async row gather from x via src; False: TMA from a permuted A buffer
@@ -204,6 +206,19 @@ class Sm90UpSwigluKernel:
             raise ValueError(
                 f"K1 SMEM budget: a_bufs={self.a_bufs} b_stages={self.b_stages} max={max_stages}"
             )
+        # D512 gathers a 128 KiB activation block. Rolling its eight K
+        # panels avoids keeping unrolled TMA and WGMMA descriptors live.
+        self.fast_path = (
+            skip_upper
+            and dim == 512
+            and n2 == 4096
+            and bn == 128
+            and bk == 64
+            and h_vec == 4
+            and cluster_m in (1, 2)
+            and gather_a
+        )
+        self.skip_upper = skip_upper
         self.threads = 384  # producer warpgroup + 2 consumer warpgroups
 
     def _st_coord(self, i):
@@ -220,7 +235,91 @@ class Sm90UpSwigluKernel:
         if self.h_vec == 2:
             _st_global_b32(addr, hreg[0])
         else:
-            _st_global_v2_b32(addr, hreg[0], hreg[1])
+            _st_global_v2_b32(addr, hreg[0], hreg[1], self.fast_path)
+
+    def _gather_chunk(self, atom, x, target, slot, row, column, i):
+        for kb in range(self.kb):
+            # The flattened source array may exceed 2**31 elements.
+            offset = cute.assume(
+                cutlass.Int64(row) * self.dim + cutlass.Int64(column + kb * self.bk),
+                divby=8,
+            )
+            source = cute.make_tensor(x.iterator + offset, cute.make_layout((8,)))
+            cute.copy(atom, source, target[(None, i, 0, slot * self.kb + kb)])
+
+    def _write_h(self, h_base, off, i, hreg, acc, limit, half_alpha):
+        m, rh, blk = self._st_coord(i)
+        for p in range(self.h_vec // 2):
+            hp = [None, None]
+            for e in range(2):
+                idx = (self.bn // 2) * m + 2 * rh + 4 * (self.h_vec * blk + 2 * p + e)
+                hp[e] = _swiglu(acc[idx], acc[idx + 1], limit, half_alpha)
+            hreg[p] = _pack_bf16x2(hp[0], hp[1])
+        self._store_h(h_base, off, i, hreg)
+
+    @cute.jit
+    def _stage_weight(
+        self,
+        tma_atom_b,
+        tBgB,
+        tBsB,
+        tBgB_peer,
+        tBsB_peer,
+        n,
+        kb,
+        expert,
+        slot,
+        bar,
+        shared,
+        self_mask,
+    ):
+        if cutlass.const_expr(self.cluster_m == 1):
+            cute.copy(
+                tma_atom_b,
+                tBgB[(None, n, kb, expert)],
+                tBsB[(None, slot)],
+                tma_bar_ptr=bar,
+            )
+        else:
+            if shared:
+                cute.copy(
+                    tma_atom_b,
+                    tBgB[(None, n, kb, expert)],
+                    tBsB[(None, slot)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=cutlass.Int16(3),
+                )
+            else:
+                cute.copy(
+                    tma_atom_b,
+                    tBgB[(None, n, kb, expert)],
+                    tBsB[(None, slot)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=self_mask,
+                )
+                cute.copy(
+                    tma_atom_b,
+                    tBgB_peer[(None, n, kb, expert)],
+                    tBsB_peer[(None, slot)],
+                    tma_bar_ptr=bar,
+                    mcast_mask=self_mask,
+                )
+
+    @cute.jit
+    def _consume_panel(self, mma, acc, a, b, a_slot, b_slot, add: cutlass.Constexpr):
+        for k in cutlass.range_constexpr(self.bk // 16):
+            if cutlass.const_expr(k == 0 and not add):
+                mma.set(warpgroup.Field.ACCUMULATE, False)
+            cute.gemm(
+                mma,
+                acc,
+                a[(None, None, k, a_slot)],
+                b[(None, None, k, b_slot)],
+                acc,
+            )
+            if cutlass.const_expr(k == 0 and not add):
+                mma.set(warpgroup.Field.ACCUMULATE, True)
+        warpgroup.commit_group()
 
     @cute.jit
     def __call__(
@@ -462,42 +561,44 @@ class Sm90UpSwigluKernel:
                         a_pipe.producer_commit(a_state)
                         a_state.advance()
                     for n in cutlass.range(self.nt, unroll=1):
-                        for kb in cutlass.range_constexpr(self.kb):
-                            b_pipe.producer_acquire(b_state)
-                            bar = b_pipe.producer_get_barrier(b_state)
-                            if cutlass.const_expr(cm == 1):
-                                cute.copy(
+                        if cutlass.const_expr(self.fast_path):
+                            for kb in cutlass.range(self.kb, unroll=1):
+                                b_pipe.producer_acquire(b_state)
+                                self._stage_weight(
                                     tma_atom_b,
-                                    tBgB[(None, n, kb, expert)],
-                                    tBsB[(None, b_state.index)],
-                                    tma_bar_ptr=bar,
+                                    tBgB,
+                                    tBsB,
+                                    tBgB_peer,
+                                    tBsB_peer,
+                                    n,
+                                    kb,
+                                    expert,
+                                    b_state.index,
+                                    b_pipe.producer_get_barrier(b_state),
+                                    shared,
+                                    self_mask,
                                 )
-                            else:
-                                if shared:
-                                    cute.copy(
-                                        tma_atom_b,
-                                        tBgB[(None, n, kb, expert)],
-                                        tBsB[(None, b_state.index)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=cutlass.Int16(3),
-                                    )
-                                else:
-                                    cute.copy(
-                                        tma_atom_b,
-                                        tBgB[(None, n, kb, expert)],
-                                        tBsB[(None, b_state.index)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=self_mask,
-                                    )
-                                    cute.copy(
-                                        tma_atom_b,
-                                        tBgB_peer[(None, n, kb, expert)],
-                                        tBsB_peer[(None, b_state.index)],
-                                        tma_bar_ptr=bar,
-                                        mcast_mask=self_mask,
-                                    )
-                            b_pipe.producer_commit(b_state)
-                            b_state.advance()
+                                b_pipe.producer_commit(b_state)
+                                b_state.advance()
+                        else:
+                            for kb in cutlass.range_constexpr(self.kb):
+                                b_pipe.producer_acquire(b_state)
+                                self._stage_weight(
+                                    tma_atom_b,
+                                    tBgB,
+                                    tBsB,
+                                    tBgB_peer,
+                                    tBsB_peer,
+                                    n,
+                                    kb,
+                                    expert,
+                                    b_state.index,
+                                    b_pipe.producer_get_barrier(b_state),
+                                    shared,
+                                    self_mask,
+                                )
+                                b_pipe.producer_commit(b_state)
+                                b_state.advance()
                     pair += num_clusters
                 if cutlass.const_expr(not self.gather_a):
                     a_pipe.producer_tail(a_state)
@@ -531,23 +632,21 @@ class Sm90UpSwigluKernel:
                         if tile >= num_tiles:
                             tile = pair * cm
                         a_pipe.producer_acquire(a_state)
-                        for i in cutlass.range_constexpr(self.bm // 8):
-                            srow = cutlass.max(mSrc[tile * self.bm + g_row + 8 * i], 0)
-                            for kb in cutlass.range_constexpr(self.kb):
-                                off = (
-                                    cute.assume(  # 64-bit: x may exceed 2**31 elements
-                                        cutlass.Int64(srow) * self.dim
-                                        + cutlass.Int64(g_col + kb * self.bk),
-                                        divby=8,
-                                    )
+                        if cutlass.const_expr(self.fast_path):
+                            for i in cutlass.range(self.bm // 8, unroll=2):
+                                srow = cutlass.max(
+                                    mSrc[tile * self.bm + g_row + 8 * i], 0
                                 )
-                                src_view = cute.make_tensor(
-                                    mX.iterator + off, cute.make_layout((8,))
+                                self._gather_chunk(
+                                    g_atom, mX, tGsA, a_state.index, srow, g_col, i
                                 )
-                                cute.copy(
-                                    g_atom,
-                                    src_view,
-                                    tGsA[(None, i, 0, a_state.index * self.kb + kb)],
+                        else:
+                            for i in cutlass.range_constexpr(self.bm // 8):
+                                srow = cutlass.max(
+                                    mSrc[tile * self.bm + g_row + 8 * i], 0
+                                )
+                                self._gather_chunk(
+                                    g_atom, mX, tGsA, a_state.index, srow, g_col, i
                                 )
                         a_pipe.producer_commit(a_state)
                         a_state.advance()
@@ -567,13 +666,8 @@ class Sm90UpSwigluKernel:
             b_read = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.b_stages
             )
-            b_rel = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.b_stages
-            )
-            if mwg == 1:  # warpgroup 1 starts on the second N tile
-                for _i in cutlass.range_constexpr(self.kb):
-                    b_read.advance()
-                    b_rel.advance()
+            if mwg == 1:
+                b_read.advance(self.kb)
             pair = cluster_idx
             if mwg == 1:
                 if pair * cm < num_tiles:
@@ -593,6 +687,16 @@ class Sm90UpSwigluKernel:
             while pair * cm < num_tiles:
                 tile = pair * cm + cta_rank
                 valid = tile < num_tiles
+                if cutlass.const_expr(self.fast_path):
+                    row_base = cutlass.min(tile, num_tiles - 1) * self.bm
+                    full = mSrc[row_base + 64] >= 0
+                    first_row = row_base + 16 * warp_in_wg
+                    live = (
+                        mSrc[first_row] >= 0,
+                        mSrc[first_row + 8] >= 0,
+                        mSrc[first_row + 64] >= 0,
+                        mSrc[first_row + 72] >= 0,
+                    )
                 more_tiles = cutlass.Int32(0)
                 if (pair + num_clusters) * cm < num_tiles:
                     more_tiles = cutlass.Int32(1)
@@ -604,29 +708,52 @@ class Sm90UpSwigluKernel:
                 a_slot = a_state.index * self.kb
                 for j in cutlass.range(n_half, unroll=1):
                     n = 2 * j + mwg
+                    b_rel = b_read.clone()
                     cute.arch.barrier(
                         barrier_id=1 + mwg, number_of_threads=256
                     )  # my turn on the tensor cores
                     warpgroup.fence()
-                    for kb in cutlass.range_constexpr(self.kb):
+                    if cutlass.const_expr(self.fast_path):
                         b_pipe.consumer_wait(b_read)
-                        for k in cutlass.range_constexpr(self.bk // 16):
-                            if cutlass.const_expr(kb == 0 and k == 0):
-                                tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
-                            cute.gemm(
+                        self._consume_panel(
+                            tiled_mma, acc, tCrA, tCrB, a_slot, b_read.index, False
+                        )
+                        b_read.advance()
+                        for k_block in cutlass.range(1, self.kb, unroll=1):
+                            b_pipe.consumer_wait(b_read)
+                            self._consume_panel(
                                 tiled_mma,
                                 acc,
-                                tCrA[(None, None, k, a_slot + kb)],
-                                tCrB[(None, None, k, b_read.index)],
-                                acc,
+                                tCrA,
+                                tCrB,
+                                a_slot + k_block,
+                                b_read.index,
+                                True,
                             )
-                            tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
-                        warpgroup.commit_group()
-                        if cutlass.const_expr(kb > 0):
                             warpgroup.wait_group(1)
                             b_pipe.consumer_release(b_rel)
+                            b_read.advance()
                             b_rel.advance()
-                        b_read.advance()
+                    else:
+                        for kb in cutlass.range_constexpr(self.kb):
+                            b_pipe.consumer_wait(b_read)
+                            for k in cutlass.range_constexpr(self.bk // 16):
+                                if cutlass.const_expr(kb == 0 and k == 0):
+                                    tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
+                                cute.gemm(
+                                    tiled_mma,
+                                    acc,
+                                    tCrA[(None, None, k, a_slot + kb)],
+                                    tCrB[(None, None, k, b_read.index)],
+                                    acc,
+                                )
+                                tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+                            warpgroup.commit_group()
+                            if cutlass.const_expr(kb > 0):
+                                warpgroup.wait_group(1)
+                                b_pipe.consumer_release(b_rel)
+                                b_rel.advance()
+                            b_read.advance()
                     do_arrive = cutlass.Int32(
                         1
                     )  # the very last mainloop (warpgroup 1) has no partner turn to open
@@ -639,36 +766,60 @@ class Sm90UpSwigluKernel:
                             barrier_id=2 - mwg, number_of_threads=256
                         )  # partner's turn
                     warpgroup.wait_group(0)
+                    if cutlass.const_expr(self.fast_path):
+                        # Both consumers release their share after the final
+                        # WGMMA. The next gather can overlap the SwiGLU stores.
+                        if j == n_half - 1:
+                            a_pipe.consumer_release(a_state)
                     b_pipe.consumer_release(b_rel)
-                    b_rel.advance()
-                    for _i in cutlass.range_constexpr(
-                        self.kb
-                    ):  # skip the partner's stages
-                        b_read.advance()
-                        b_rel.advance()
+                    b_read.advance(self.kb)
                     # clamped SwiGLU on (gate, up) = (acc[2i], acc[2i+1]); h rounded once to bf16. acc flat index
                     # c + 2*rh + 4*g + (bn/2)*m <-> tile column 8g + 2q + c, row 64m + 16*warp + 8rh + lane/4; group
                     # g = hv*blk + s carries h column hv*(4*blk + q) + s of this tile (see sm90_w13_column_order).
                     off = cutlass.Int64(tile * self.bm + row_in) * self.inter + (
                         n * hcols + hv * q
                     )
-                    if valid:
-                        for i in cutlass.range_constexpr(n_st):
-                            m, rh, blk = self._st_coord(i)
-                            for p in cutlass.range_constexpr(hv // 2):
-                                hp = [None, None]
-                                for e in cutlass.range_constexpr(2):
-                                    idx = (
-                                        (self.bn // 2) * m
-                                        + 2 * rh
-                                        + 4 * (hv * blk + 2 * p + e)
-                                    )
-                                    hp[e] = _swiglu(
-                                        acc[idx], acc[idx + 1], limit, half_alpha
-                                    )
-                                hreg[p] = _pack_bf16x2(hp[0], hp[1])
-                            self._store_h(h_base, off, i, hreg)
-                a_pipe.consumer_release(a_state)
+                    if cutlass.const_expr(self.fast_path):
+                        if valid:
+                            # FC2 fetches the lower half and any partially occupied
+                            # upper half in full. Only skip the entire 64-row region
+                            # when both projections agree it has no live outputs.
+                            # Interleave independent row groups in pairs of
+                            # vector stores to overlap activation and writeback.
+                            for stripe in cutlass.range_constexpr(2):
+                                for group in cutlass.range_constexpr(4):
+                                    if live[group]:
+                                        for j_out in cutlass.range_constexpr(2):
+                                            i = group * (n_st // 4) + 2 * stripe + j_out
+                                            self._write_h(
+                                                h_base,
+                                                off,
+                                                i,
+                                                hreg,
+                                                acc,
+                                                limit,
+                                                half_alpha,
+                                            )
+                                    elif full | (group < 2) | (not self.skip_upper):
+                                        hreg[0] = cutlass.Int32(0)
+                                        hreg[1] = cutlass.Int32(0)
+                                        for j_out in cutlass.range_constexpr(2):
+                                            self._store_h(
+                                                h_base,
+                                                off,
+                                                j_out
+                                                + group * (n_st // 4)
+                                                + 2 * stripe,
+                                                hreg,
+                                            )
+                    else:
+                        if valid:
+                            for i in cutlass.range_constexpr(n_st):
+                                self._write_h(
+                                    h_base, off, i, hreg, acc, limit, half_alpha
+                                )
+                if cutlass.const_expr(not self.fast_path):
+                    a_pipe.consumer_release(a_state)
                 a_state.advance()
                 pair += num_clusters
         if cutlass.const_expr(cm > 1):
@@ -677,16 +828,25 @@ class Sm90UpSwigluKernel:
 
 
 class Sm90DownKernel:
-    """K2: y[r, :] = h[r, :] @ W_down[e(r)] (fp32 accumulation) for every row of every used 128-row block; y [m_max, D] bf16
-    (the fp32 accumulators rounded once).
+    """K2 computes h[r, :] @ W_down[e(r)] for routed rows.
+    Accumulate in fp32 and round once to bf16 when writing y [m_max, D].
 
     Weights: ``w2`` [G, D, I] (K-major, i.e. W_down transposed) with the rows in ``sm90_w2_row_order``.
     """
 
     def __init__(
-        self, dim: int, inter: int, *, bk: int = 64, cluster_m: int = 1, stages: int = 3
+        self,
+        dim: int,
+        inter: int,
+        *,
+        bk: int = 64,
+        cluster_m: int = 1,
+        stages: int = 3,
+        skip_upper: bool = False,
     ):
         self.bm, self.bk = 128, bk
+        self.skip_upper = skip_upper
+        self.load_m = 64 if skip_upper else self.bm
         self.bn = min(dim, 256)
         if dim % self.bn or inter % bk or self.bn % 32:
             raise ValueError(f"unsupported K2 shape dim={dim} inter={inter}")
@@ -709,6 +869,7 @@ class Sm90DownKernel:
         y_ptr: cute.Pointer,
         blk_e_ptr: cute.Pointer,
         nvb_ptr: cute.Pointer,
+        src_ptr: cute.Pointer,
         m_max: cutlass.Int32,
         groups: cutlass.Int32,
         num_ctas: cutlass.Constexpr,
@@ -729,6 +890,7 @@ class Sm90DownKernel:
         )
         mBlkE = cute.make_tensor(blk_e_ptr, cute.make_layout((m_max // self.bm,)))
         mNvb = cute.make_tensor(nvb_ptr, cute.make_layout((1,)))
+        mSrc = cute.make_tensor(src_ptr, cute.make_layout((m_max,)))
         tiled_mma = sm90_utils.make_trivial_tiled_mma(
             cutlass.BFloat16,
             cutlass.BFloat16,
@@ -740,11 +902,15 @@ class Sm90DownKernel:
         )
         a_smem_layout = _k_major_smem_layout(self.bm, self.bk, self.stages)
         b_smem_layout = _k_major_smem_layout(self.bn, self.bk, self.stages)
+        # Two consecutive 64x64 K-major loads alias one 128x64 MMA stage.
+        load_layout = _k_major_smem_layout(
+            self.load_m, self.bk, self.stages * (self.bm // self.load_m)
+        )
         tma_atom_a, tma_a = cpasync.make_tiled_tma_atom(
             cpasync.CopyBulkTensorTileG2SOp(),
             mA,
-            cute.slice_(a_smem_layout, (None, None, 0)),
-            (self.bm, self.bk),
+            cute.slice_(load_layout, (None, None, 0)),
+            (self.load_m, self.bk),
         )
         b_op = (
             cpasync.CopyBulkTensorTileG2SOp()
@@ -778,7 +944,9 @@ class Sm90DownKernel:
             mY,
             mBlkE,
             mNvb,
+            mSrc,
             tiled_mma,
+            load_layout,
             a_smem_layout,
             b_smem_layout,
         ).launch(
@@ -798,7 +966,9 @@ class Sm90DownKernel:
         mY: cute.Tensor,
         mBlkE: cute.Tensor,
         mNvb: cute.Tensor,
+        mSrc: cute.Tensor,
         tiled_mma: cute.TiledMma,
+        load_layout: cute.ComposedLayout,
         a_smem_layout: cute.ComposedLayout,
         b_smem_layout: cute.ComposedLayout,
     ):
@@ -832,8 +1002,9 @@ class Sm90DownKernel:
 
         sA = storage.sA.get_tensor(a_smem_layout.outer, swizzle=a_smem_layout.inner)
         sB = storage.sB.get_tensor(b_smem_layout.outer, swizzle=b_smem_layout.inner)
+        sLoad = storage.sA.get_tensor(load_layout.outer, swizzle=load_layout.inner)
         gA = cute.local_tile(
-            mA, (self.bm, self.bk), (None, None)
+            mA, (self.load_m, self.bk), (None, None)
         )  # (bm, bk, RestM, RestK)
         gB = cute.local_tile(
             mB, (self.bn, self.bk), (None, None, None)
@@ -842,7 +1013,7 @@ class Sm90DownKernel:
             tma_atom_a,
             0,
             cute.make_layout(1),
-            cute.group_modes(sA, 0, 2),
+            cute.group_modes(sLoad, 0, 2),
             cute.group_modes(gA, 0, 2),
         )
         b_cta_layout = cute.make_layout(cm)
@@ -864,7 +1035,11 @@ class Sm90DownKernel:
             )
         pipeline_init_wait(cluster_shape_mn=(cm, 1))
         num_tiles = mNvb[0]
-        num_work = num_tiles * self.nt  # (block, N tile) work units, N fastest
+        # Pair consecutive M tiles at a fixed N so both CTAs can read the
+        # same weight panel via multicast. The last cluster may have only
+        # one valid M tile. Its peer participates but never writes output.
+        num_pairs = ((num_tiles + cm - 1) // cm) * self.nt
+        unroll = 2 if cutlass.const_expr(self.skip_upper) else 1
 
         if wg_idx == 0:
             cute.arch.setmaxregister_decrease(40)
@@ -874,29 +1049,51 @@ class Sm90DownKernel:
                 )
                 self_mask = cutlass.Int16(1) << cta_rank
                 pair = cluster_idx
-                while pair * cm < num_work:
-                    w = pair * cm + cta_rank
-                    if w >= num_work:
-                        w = pair * cm
-                    tile = w // self.nt
-                    nidx = w % self.nt
+                while pair < num_pairs:
+                    first = pair // self.nt * cm
+                    tile = cutlass.min(first + cta_rank, num_tiles - 1)
+                    nidx = pair % self.nt
                     expert = mBlkE[tile]
                     shared = cutlass.Boolean(False)
                     if cutlass.const_expr(cm == 2):
-                        w1 = pair * 2 + 1
-                        if w1 < num_work:
-                            shared = (
-                                mBlkE[(pair * 2) // self.nt] == mBlkE[w1 // self.nt]
-                            ) & ((pair * 2) % self.nt == w1 % self.nt)
-                    for kt in cutlass.range(self.kt, unroll=1):
-                        pipe.producer_acquire(state)
-                        bar = pipe.producer_get_barrier(state)
-                        cute.copy(
-                            tma_atom_a,
-                            tAgA[(None, tile, kt)],
-                            tAsA[(None, state.index)],
-                            tma_bar_ptr=bar,
+                        shared = (
+                            mBlkE[first] == mBlkE[cutlass.min(first + 1, num_tiles - 1)]
                         )
+                    if cutlass.const_expr(self.skip_upper):
+                        upper = mSrc[tile * self.bm + 64] >= 0
+                        tx_bytes = cutlass.Int32(b_bytes + a_bytes // 2)
+                        if upper:
+                            tx_bytes += a_bytes // 2
+                    for kt in cutlass.range(self.kt, unroll=unroll):
+                        if cutlass.const_expr(self.skip_upper):
+                            # Arm the barrier for exactly the copies issued below.
+                            pipe.sync_object_empty.wait(state.index, state.phase)
+                            pipe.sync_object_full.arrive_and_expect_tx(
+                                state.index, tx_bytes
+                            )
+                            bar = pipe.producer_get_barrier(state)
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA[(None, tile * 2, kt)],
+                                tAsA[(None, state.index * 2)],
+                                tma_bar_ptr=bar,
+                            )
+                            if upper:
+                                cute.copy(
+                                    tma_atom_a,
+                                    tAgA[(None, tile * 2 + 1, kt)],
+                                    tAsA[(None, state.index * 2 + 1)],
+                                    tma_bar_ptr=bar,
+                                )
+                        else:
+                            pipe.producer_acquire(state)
+                            bar = pipe.producer_get_barrier(state)
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA[(None, tile, kt)],
+                                tAsA[(None, state.index)],
+                                tma_bar_ptr=bar,
+                            )
                         if cutlass.const_expr(cm == 1):
                             cute.copy(
                                 tma_atom_b,
@@ -960,31 +1157,22 @@ class Sm90DownKernel:
             )
             y_base = mY.iterator.toint()
             pair = cluster_idx
-            while pair * cm < num_work:
-                w = pair * cm + cta_rank
-                valid = w < num_work
-                tile = w // self.nt
-                nidx = w % self.nt
-                warpgroup.fence()
-                pipe.consumer_wait(
-                    read
-                )  # first k tile peeled: it zero-initialises the accumulators
-                for k in cutlass.range_constexpr(self.bk // 16):
-                    if cutlass.const_expr(k == 0):
-                        tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
-                    cute.gemm(
-                        tiled_mma,
-                        acc,
-                        tCrA[(None, None, k, read.index)],
-                        tCrB[(None, None, k, read.index)],
-                        acc,
-                    )
-                    tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
-                warpgroup.commit_group()
-                read.advance()
-                for _kt in cutlass.range(1, self.kt, unroll=1):
-                    pipe.consumer_wait(read)
+            while pair < num_pairs:
+                row_tile = pair // self.nt * cm + cta_rank
+                valid = row_tile < num_tiles
+                tile = cutlass.min(row_tile, num_tiles - 1)
+                nidx = pair % self.nt
+                compute = cutlass.Boolean(True)
+                if cutlass.const_expr(self.skip_upper):
+                    compute = (mwg == 0) | (mSrc[tile * self.bm + 64] >= 0)
+                if compute:
+                    warpgroup.fence()
+                    pipe.consumer_wait(
+                        read
+                    )  # first k tile peeled: it zero-initialises the accumulators
                     for k in cutlass.range_constexpr(self.bk // 16):
+                        if cutlass.const_expr(k == 0):
+                            tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
                         cute.gemm(
                             tiled_mma,
                             acc,
@@ -992,15 +1180,35 @@ class Sm90DownKernel:
                             tCrB[(None, None, k, read.index)],
                             acc,
                         )
+                        tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                     warpgroup.commit_group()
-                    warpgroup.wait_group(1)
+                    read.advance()
+                    for _kt in cutlass.range(1, self.kt, unroll=unroll):
+                        pipe.consumer_wait(read)
+                        for k in cutlass.range_constexpr(self.bk // 16):
+                            cute.gemm(
+                                tiled_mma,
+                                acc,
+                                tCrA[(None, None, k, read.index)],
+                                tCrB[(None, None, k, read.index)],
+                                acc,
+                            )
+                        warpgroup.commit_group()
+                        warpgroup.wait_group(1)
+                        pipe.consumer_release(rel)
+                        rel.advance()
+                        read.advance()
+                    warpgroup.wait_group(0)
                     pipe.consumer_release(rel)
                     rel.advance()
-                    read.advance()
-                warpgroup.wait_group(0)
-                pipe.consumer_release(rel)
-                rel.advance()
-                if valid:
+                else:
+                    # The skipped warpgroup still owes one release per stage.
+                    for _kt in cutlass.range(self.kt, unroll=1):
+                        pipe.consumer_wait(read)
+                        pipe.consumer_release(rel)
+                        rel.advance()
+                        read.advance()
+                if valid & compute:
                     row0 = cutlass.Int64(
                         tile * self.bm + 64 * mwg + 16 * warp_in_wg + lane // 4
                     )
@@ -1008,7 +1216,13 @@ class Sm90DownKernel:
                     for rh in cutlass.range_constexpr(2):
                         rowoff = (row0 + 8 * rh) * self.dim + col0
                         for b in cutlass.range_constexpr(self.bn // 32):
-                            _store_y8(y_base, rowoff + 32 * b, acc, 16 * b + 2 * rh)
+                            _store_y8(
+                                y_base,
+                                rowoff + 32 * b,
+                                acc,
+                                16 * b + 2 * rh,
+                                self.skip_upper,
+                            )
                 pair += num_clusters
         if cutlass.const_expr(cm > 1):
             cute.arch.cluster_arrive()

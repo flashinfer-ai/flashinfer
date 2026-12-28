@@ -390,12 +390,25 @@ class Sm90MegaMoEBf16Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluBf16
         if self.rank_dedup:
             if self.num_topk > 32 or self.world_size > 32:
                 raise ValueError("rank dedup requires topk and EP <= 32")
+            self.token_comm.rank_dedup = True
             self.token_comm.ragged_stripe_rows = 0
             self.token_comm.peer_stripe_rows = rank_source_stripe_rows
             self.token_comm.dedup_combine = self.dedup_combine
             self.token_comm.dedup_partial_dtype = self.dedup_partial_dtype
             self.token_comm.combine_min_copies = num_topk if direct_rank_rows else 1
             self.token_comm.dedup_score_in_fc1 = apply_topk_in_fc1 or rank_dedup == "local_partials"
+        elif (
+            self.world_size > 1
+            and not self.generate_c
+            and not self.deterministic
+            and not self.fc2_in_kernel_topk_reduce
+        ):
+            tc = self.token_comm
+            tc.single_barrier_tail = True
+            tc.pull_skip_empty_experts = True
+            tc.push_live_counts = True
+            self._sched_group_shortcut = True
+            self._bf16_fc2_row_store = True
 
         # Region layout (same call drives both get_workspace_sizes() and the
         # __call__ partition).

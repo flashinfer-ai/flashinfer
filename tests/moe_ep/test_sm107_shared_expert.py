@@ -106,7 +106,6 @@ def test_shared_config_reaches_native_and_isolates_workspaces(
         dict(fc2_use_bulk=False),
         dict(token_back_mode="epi_warps"),
         dict(reduce_topk_in_kernel=True),
-        dict(epilogue_warpgroups=2),
         dict(world_size=64, num_total_experts=128),
     ],
 )
@@ -116,6 +115,18 @@ def test_dedup_rejects_incompatible_execution(overrides):
     )
     with pytest.raises(ValueError, match="combine_dedup"):
         _native_config(**(options | overrides))
+
+
+def test_dedup_two_epilogue_warpgroups_require_nvfp4():
+    options = dict(
+        combine_dedup=True,
+        fc2_use_bulk=True,
+        token_back_mode="reuse_dispatch_warps",
+        epilogue_warpgroups=2,
+    )
+    with pytest.raises(ValueError, match="Two epilogue warpgroups require"):
+        _native_config(quant_kind="mxfp8_e4m3", **options)
+    assert _native_config(quant_kind="nvfp4", **options).epilogue_warpgroups == 2
 
 
 @pytest.mark.parametrize("prequantized", [False, True])
@@ -355,6 +366,7 @@ def _reference(workspace, weights, ids, scores, *, shared=False):
         else cfg.apply_routing_weights_before_fc2,
         num_tokens=ids.shape[0],
         weight_scales_are_swizzled=True,
+        combine_dtype="bf16" if shared else cfg.combine_dtype,
         return_fp32=True,
         situ_beta=cfg.situ_beta,
         situ_linear_beta=cfg.situ_linear_beta,
@@ -425,8 +437,16 @@ def test_public_shared_and_dedup_graph(
     reuse_routed_shared_input=False,
     raw_scales=False,
     schedule_policy=None,
+    num_tokens=None,
+    options=None,
+    opt_in=None,
 ):
-    """Compare captured public forwards after route and shared-weight changes."""
+    """Compare captured public forwards after route and shared-weight changes.
+
+    options overrides the public config. opt_in adds the overrides of an
+    opt-in path. With opt_in, each forward also runs eagerly and must return
+    the same values as a layer without those overrides.
+    """
     bootstrap = ep_runtime
     rank, world = bootstrap.rank, bootstrap.world_size
     hidden, intermediate, experts, capacity, topk, shared_intermediate = geometry
@@ -467,6 +487,7 @@ def test_public_shared_and_dedup_graph(
         kwargs = {"shared_expert": kwargs["shared_expert"]}
     if kind.startswith("mxfp8_"):
         kwargs["kind"] = kind
+    kwargs.update(options or {})
     torch.manual_seed(18927)
     w1 = (
         torch.randn(experts, 2 * intermediate, hidden, device="cuda") / hidden**0.5
@@ -488,18 +509,26 @@ def test_public_shared_and_dedup_graph(
     all_weights = pkg.preprocess_block_scaled_weights(
         w1, w2, quant_kind=kind, intermediate_size=intermediate
     )
-    layer = MoEEpLayer(
-        bootstrap,
-        FleetParams(
-            num_experts=experts, max_tokens_per_rank=capacity, token_hidden_size=hidden
-        ),
-        source,
-        backend=MegaConfig(
-            megakernel=config_cls(intermediate, topk, **kwargs),
-            quantize_input=not prequantized,
-        ),
-    )
-    count = 0 if zero_rank and rank == 0 else 9 + rank % 4
+
+    def build(**overrides):
+        return MoEEpLayer(
+            bootstrap,
+            FleetParams(
+                num_experts=experts,
+                max_tokens_per_rank=capacity,
+                token_hidden_size=hidden,
+            ),
+            source,
+            backend=MegaConfig(
+                megakernel=config_cls(intermediate, topk, **(kwargs | overrides)),
+                quantize_input=not prequantized,
+            ),
+        )
+
+    layer, default = build(**(opt_in or {})), None
+    count = 9 + rank % 4 if num_tokens is None else num_tokens
+    if zero_rank and rank == 0:
+        count = 0
     torch.manual_seed(18928 + rank)
     x = torch.randn(count, hidden, device="cuda", dtype=torch.bfloat16)
     # Several experts on one remote rank exercise combine deduplication.
@@ -539,6 +568,12 @@ def test_public_shared_and_dedup_graph(
         workspace = getattr(layer._workspace, "workspace", layer._workspace)
         if shared:
             assert isinstance(layer._transformed, Sm107SharedExpertWeights)
+        if opt_in:
+            # The overrides reached the native config.
+            for name, value in (opt_in | opt_in.get("knobs", {})).items():
+                assert name == "knobs" or getattr(workspace.config, name) == value
+            default = build()
+            default.warmup(tensors)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = layer(tensors)
@@ -584,17 +619,24 @@ def test_public_shared_and_dedup_graph(
                     torch.ones_like(shared_ids, dtype=torch.float32),
                     shared=True,
                 )
-            actual = output[:count].float()
-            relative_l2 = torch.linalg.vector_norm(
-                actual - expected
-            ) / torch.linalg.vector_norm(expected).clamp_min(1e-6)
+            results = [output[:count]]
+            if opt_in:
+                # The same forward outside the graph, then on the default path.
+                results += [layer(tensors), default(tensors)]
+            errors = [
+                torch.linalg.vector_norm(actual.float() - expected)
+                / torch.linalg.vector_norm(expected).clamp_min(1e-6)
+                for actual in results
+            ]
+            tolerance = 0.06 if kind in ("nvfp4", "mxfp4") else 0.02
             # Agree before raising so every rank can leave collective state.
             failures = torch.tensor(
                 [
                     int(
-                        not torch.isfinite(actual).all()
-                        or not relative_l2
-                        < (0.06 if kind in ("nvfp4", "mxfp4") else 0.02)
+                        not torch.isfinite(torch.stack(results)).all()
+                        or not all(error < tolerance for error in errors)
+                        # The opt-in path returns the values of the default path.
+                        or not all(torch.equal(results[1], r) for r in results[2:])
                     )
                 ],
                 device="cuda",
@@ -607,7 +649,7 @@ def test_public_shared_and_dedup_graph(
                 shared,
                 dedup,
                 mutation,
-                relative_l2.item(),
+                [error.item() for error in errors],
             )
         empty = dataclasses.replace(
             tensors,
@@ -626,6 +668,83 @@ def test_public_shared_and_dedup_graph(
         torch.cuda.synchronize()
     finally:
         layer.destroy()
+        if default is not None:
+            default.destroy()
+
+
+def _check_local_combine_opt_in(
+    ep_runtime, combine, mode, tokens, knobs=None, **opt_in
+):
+    """Run an opt-in path on combine dedup or on NVFP4 combine with TMA scales.
+
+    Each routed expert receives whole batches, so 256 tokens fill its
+    128-token tiles and 129 leave a partial tile.
+    """
+    dedup = combine == "dedup"
+    knobs = (knobs or {}) | ({} if dedup else {"fc2_scale_tma": True})
+    test_public_shared_and_dedup_graph(
+        ep_runtime,
+        "nvfp4",
+        "inference",
+        False,
+        dedup,
+        False,
+        False,
+        "mxfp8_e4m3",
+        "swiglu",
+        geometry=(512, 256, 8, 256, 4, 128),
+        return_mode=mode,
+        num_tokens=tokens,
+        options=None
+        if dedup
+        else dict(combine_dtype="nvfp4", apply_routing_weights_before_fc2=True),
+        opt_in=opt_in | ({"knobs": knobs} if knobs else {}),
+    )
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize("mode", ["reuse_dispatch_warps", "standalone_warps"])
+@pytest.mark.parametrize("tokens", [129, 256])
+def test_nvfp4_combine_scale_tma_graph(ep_runtime, mode, tokens):
+    """NVFP4 combine scales stored through TMA."""
+    _check_local_combine_opt_in(ep_runtime, "scale_tma", mode, tokens)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize(
+    "combine,mode",
+    [
+        ("dedup", "reuse_dispatch_warps"),
+        ("dedup", "standalone_warps"),
+        ("scale_tma", "standalone_warps"),
+    ],
+)
+@pytest.mark.parametrize("tokens", [129, 256])
+def test_token_tile_readiness_graph(ep_runtime, combine, mode, tokens):
+    """Token-tile readiness with combine dedup or NVFP4 TMA scale stores."""
+    _check_local_combine_opt_in(
+        ep_runtime,
+        combine,
+        mode,
+        tokens,
+        knobs=dict(
+            token_back_ready_granularity="token_tile", work_id_mode="atomic_counter"
+        ),
+    )
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize("combine", ["dedup", "scale_tma"])
+@pytest.mark.parametrize("mode", ["reuse_dispatch_warps", "standalone_warps"])
+@pytest.mark.parametrize("tokens", [129, 256])
+def test_two_epilogue_warpgroups_graph(ep_runtime, combine, mode, tokens):
+    """Two epilogue warpgroups with combine dedup or NVFP4 TMA scale stores."""
+    _check_local_combine_opt_in(
+        ep_runtime, combine, mode, tokens, epilogue_warpgroups=2
+    )
 
 
 @pytest.mark.arch_rubin

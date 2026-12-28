@@ -923,6 +923,8 @@ def autotune_v2(
     tuning_buckets: Optional[Tuple[int, ...]] = None,
     round_up: Optional[bool] = None,
     skip_ops: Optional[Union[str, Set[str]]] = None,
+    max_candidates: Optional[int] = None,
+    tactic_overrides: Any = None,
 ):
     """Autotune with FlashInfer-managed on-disk persistence (experimental v2).
 
@@ -994,8 +996,11 @@ def autotune_v2(
             non-skipped operation. Only supported for identified context scopes
             in single-rank replay, before or during capture-time lookup. Run
             all planned profiles through replay before capturing. A miss raises
-            without profiling or publishing replacement winners. Creates a report
-            if none was supplied; the context yields that report. Defaults to False.
+            without profiling or publishing replacement winners. A valid tactic
+            override satisfies strict replay as ``source="override"`` without a
+            stored measured winner (and does not establish measured cache
+            coverage). Creates a report if none was supplied; the context
+            yields that report. Defaults to False.
         tuning_buckets: Forwarded to :func:`flashinfer.autotune`.
         round_up: Forwarded to :func:`flashinfer.autotune`.  Context-
             scoped: post-context lookups use each op's default bucket
@@ -1004,6 +1009,12 @@ def autotune_v2(
         skip_ops: Forwarded to :func:`flashinfer.autotune`; quarantines
             specific ``custom_op`` names (e.g. an op whose tuning
             crashes) without losing autotune for everything else.
+        max_candidates: Forwarded to :func:`flashinfer.autotune`; per-bucket
+            candidate budget (``0`` requests full search).
+        tactic_overrides: Forwarded to :func:`flashinfer.autotune`; external
+            JSON file path or mapping pinning specific tactics. Valid overrides
+            also count as hits under ``strict_replay=True`` without a stored
+            measured winner.
         measurement_policy: Optional :class:`MeasurementPolicy` -- measure
             tactics the way the deployment runs:
             ``MeasurementPolicy(execution_mode="cuda_graph")`` or
@@ -1090,6 +1101,8 @@ def autotune_v2(
         tuning_buckets=tuning_buckets,
         round_up=round_up,
         skip_ops=skip_ops,
+        max_candidates=max_candidates,
+        tactic_overrides=tactic_overrides,
     ):
         if persistent_cache:
             manifest = _collect_metadata()

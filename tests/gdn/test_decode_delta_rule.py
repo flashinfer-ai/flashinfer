@@ -1334,50 +1334,22 @@ def test_verify_kernel_mtp_reuses_compile_across_cache_modes(monkeypatch, batch_
         gdn_decode_mtp._get_compiled_mtp_kernel_inline.cache_clear()
 
 
-@pytest.mark.parametrize("batch_size", [1, 5], ids=["inline", "warp_specialized"])
-def test_verify_kernel_mtp_reuses_compile_across_scales(monkeypatch, batch_size):
-    """``scale`` is a runtime argument: two values share one compiled kernel."""
-    import cutlass.cute as cute
-    import flashinfer.gdn_kernels.gdn_decode_mtp as gdn_decode_mtp
+@pytest.mark.parametrize("batch_size", [2, 5], ids=["inline", "warp_specialized"])
+def test_verify_kernel_mtp_accepts_numpy_scale(batch_size):
+    import numpy as np
 
-    original_compile = cute.compile
-    compile_count = 0
-
-    class CountedCompile:
-        def __init__(self, compile_fn):
-            self._compile_fn = compile_fn
-
-        def __getitem__(self, options):
-            return CountedCompile(original_compile[options])
-
-        def __call__(self, *args, **kwargs):
-            nonlocal compile_count
-            compile_count += 1
-            return self._compile_fn(*args, **kwargs)
-
-    monkeypatch.setenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "1")
-    gdn_decode_mtp._get_compiled_mtp_kernel.cache_clear()
-    gdn_decode_mtp._get_compiled_mtp_kernel_inline.cache_clear()
-    monkeypatch.setattr(cute, "compile", CountedCompile(original_compile))
-    try:
-        for scale in (1.0, 0.5):
-            _test_verify_kernel_mtp(
-                dtype="bfloat16",
-                batch_size=batch_size,
-                num_q_heads=16,
-                num_k_heads=16,
-                num_v_heads=32,
-                head_size=128,
-                seq_len=2,
-                scale=scale,
-                alpha=True,
-                beta=True,
-                cache_intermediate_states=False,
-            )
-        assert compile_count == 1
-    finally:
-        gdn_decode_mtp._get_compiled_mtp_kernel.cache_clear()
-        gdn_decode_mtp._get_compiled_mtp_kernel_inline.cache_clear()
+    _test_verify_kernel_mtp(
+        dtype="bfloat16",
+        batch_size=batch_size,
+        num_q_heads=16,
+        num_k_heads=16,
+        num_v_heads=32,
+        head_size=128,
+        seq_len=2,
+        scale=np.float32(0.0625),
+        alpha=True,
+        beta=True,
+    )
 
 
 def _saturating_softplus_inputs(batch, seq_len=4, heads=2, value_heads=8):

@@ -20,17 +20,23 @@ With `batch_invariant=True` an output's bits depend on the input values and the 
 `flashinfer.batch_invariant.fingerprint(op, **dims)` returns a **fingerprint** for the operator's consistency class.
 The reproducibility scope includes the fingerprint, FlashInfer version and GPU architecture.
 
-For `mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, the fingerprint is a cuDNN receipt
-of the form `gemm-cudnn-<tag>-sm<cc>-<digest>`. The tag identifies the formats and, for `mm_bf16`, whether a bias
-is present. The digest covers the class, numerical note, engine, tag, weight shape (`N`, `K`), architecture,
+For `mm_bf16`, `mm_tf32`, `bmm_fp8`, `gemm_fp8_nt_groupwise`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, the
+fingerprint is a cuDNN receipt of the form `gemm-cudnn-<tag>-sm<cc>-<digest>`. The tag identifies the formats and, for
+`mm_bf16`, whether a bias is present. The digest covers the class, numerical note, engine, tag, weight shape (`N`, `K`;
+`K` alone for `gemm_fp8_nt_groupwise`, whose class has no split variant), architecture,
 cuDNN Frontend version and CuTe DSL version. It excludes the row count and the particular plan cuDNN selects.
 The optional `arch` defaults to the current CUDA device. Pass it explicitly when querying without a GPU.
-`gemm_fp8_nt_groupwise` keeps FlashInfer's kernel and its specification fingerprint based on `K` and `out_dtype`.
+`bmm_fp8` also takes `arch="sm_90"`: its SM90 bits are not the SM100 family's.
+`mm_tf32`, `bmm_fp8` and `gemm_fp8_nt_groupwise` and their receipts require `nvidia-cudnn-frontend >= 1.36`; with an
+older release, or none, they raise `BatchInvariantUnsupportedError`.
+`rmsnorm`'s fingerprint is a cuDNN receipt of the same rule, `rmsnorm-cudnn-<dtype>-sm<cc>-<digest>`: the digest
+covers the cuDNN Frontend's class of a row (named by the hidden size and the input dtype), the numerical note, engine,
+architecture, cuDNN Frontend version and CuTe DSL version, and excludes the row count and the weight and output dtypes.
 
-Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
+Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_mm_tf32.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
 `tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant_bf16.py`,
 `tests/attention/test_batch_invariant_attention.py`, `tests/attention/test_batch_invariant_attention_lowbit_kv.py`,
-`tests/attention/test_batch_invariant_attention_token_head_sf.py`,
+`tests/attention/test_batch_invariant_attention_token_head_sf.py`, `tests/norm/test_batch_invariant_rmsnorm.py`,
 `tests/batch_invariant/test_lean.py`).
 
 The SM100/SM103/SM107 BF16 MegaMoE class additionally has an ordered arithmetic spec at
@@ -70,8 +76,9 @@ systems with 36 NVLink ports per GPU, before launching MegaMoE.
 | `MoEEpMegaLayer` with the SM100 or SM107 NVFP4 config | `batch_invariant=True` on the kernel config | `fingerprint("megamoe_nvfp4", hidden=, intermediate=, top_k=, num_experts=, arch=, implementation=, input_norm_const=, apply_routing_weights_before_fc2=, gate_up_clamp=)`; ordered native K64 (SM100/SM103) or K128 (SM107) folds, specified activation/block-16 quantization and ordered combine. Architecture, implementation (`legacy`, `standard`, `genphase`), routing-weight placement, activation/output recipe and clamp define separate classes. `layer.batch_invariant_fingerprint` returns the actual receipt. | NVFP4 packed inputs and weights, or aligned contiguous BF16 inputs through the pinned fused stager; SM100 / SM103 / SM107. Fixed geometry allowlist; custom SwiGLU/SiTU, quantized combine and deferred output have provider-specific limits. Fixed EP topology, weights/scales and expert placement. Public omitted per-expert scales resolve to ones. See the [NVFP4 mode contract](../../docs/design_docs/moe_ep_architecture.md#batch-invariant-nvfp4-megamoe). |
 | `MoEEpMegaLayer` with an MXFP4-weight config | `batch_invariant=True` on the kernel config | `fingerprint("megamoe_mxfp4", hidden=, intermediate=, top_k=, num_experts=, arch=, quant_kind=, implementation=, apply_routing_weights_before_fc2=, gate_up_clamp=)`; UE8M0/block32 quantization, specified activation, ordered native MMA and combine. Architecture, pure/mixed format, standard/GenPhase and early/late placement have separate receipts. | SM100/SM103: MXFP8 E4M3 activations with MXFP4 weights; SM107: also pure MXFP4. H/I multiples of 128, fixed geometry/flag allowlist. Custom SwiGLU/SiTU, quantized combine and deferred output have provider-specific limits. No global alpha/norm tensors. See the [MXFP4 mode contract](../../docs/design_docs/moe_ep_architecture.md#batch-invariant-mxfp4-megamoe). |
 | `mm_bf16` | `backend="auto", batch_invariant=True` | `gemm.bf16` with `fingerprint("mm_bf16", N=, K=, bias=, arch=)`. Set `bias=True` for a bf16 bias added in fp32 before the final conversion. | bf16 `a (M, K)` row-major and bf16 `b (K, N)` row-major or the transpose of a row-major `(N, K)` weight, `K` and `N` multiples of 8, any `M`; optional bf16 contiguous `bias (N,)`; bf16 output; `pdl` accepted (plain stream order). SM100 / SM103 / SM107 |
-| `bmm_fp8` | `backend="auto", batch_invariant=True` | `gemm.fp8` with `fingerprint("bmm_fp8", N=, K=, dtype=, out_dtype=, arch=)`. The fp32 product of the two per-tensor scales multiplies the accumulator before conversion. | `A (b, M, K)` and `B (b, K, N)` both e4m3 or both e5m2, `B` column-major (the transpose of a row-major `(b, N, K)` weight, the documented layout) or row-major, `K` a multiple of 16 and `N` of 8 (16 for row-major `B`), any `b` and `M`; the two per-tensor scales as 1-element fp32 tensors; bf16 or fp16 output. SM100 / SM103 / SM107 |
-| `gemm_fp8_nt_groupwise` | `backend="auto", batch_invariant=True` | `gemm.e4m3.kblock128`: the DeepSeek-style block-scale class -- each 128-element K block is one fp32 fold over its four 32-wide fp8 steps from +0 (the block partial), and the block partials are folded in block order from +0 with `fma.rn(mul.rn(a_scale[m, kb], b_scale[n // 128, kb]), P_kb, acc)` (the two fp32 block scales multiplied once on the device), then one `cvt.rn`; no split variant (the block fold already partitions K), so `N` is not a dimension; `fingerprint("gemm_fp8_nt_groupwise", K=, out_dtype=)` | e4m3 `a (M, K)` and e4m3 `b (N, K)` row-major (the operator's NT weight, K contiguous), `K` a multiple of 128 (whole scale blocks) and `N` of 8, any `M`; `scale_granularity_mnk = (1, 128, 128)`; the fp32 scales `a_scale (M, K / 128)` and `b_scale (ceil(N / 128), K / 128)` in the `K` layout or their transposes in the `MN` layout (`scale_major_mode`; two stagings of the `K` layout's scales, the same fold: up to 64 rows with 16-byte-aligned scale bases the kernel reads the tensors as they are, four blocks of a row's scales per copy; otherwise `a_scale` is copied once to the MN layout inside the API, a layout copy, no arithmetic); `mma_sm` accepted and ignored (a placement of the backends); bf16 or fp16 output. SM100 / SM103 / SM107 |
+| `mm_tf32` | `backend="auto", batch_invariant=True` | `gemm.tf32` with `fingerprint("mm_tf32", N=, K=, out_dtype=, arch=)`, for an fp32 lm_head or router weight. Both operands are read as TF32 and accumulated in fp32, then converted once: an fp32 output by default, bf16 through a bf16 `out`. | fp32 or bf16 `a (M, K)` row-major (a bf16 activation gives the bits of its fp32 copy) and the fp32 weight `b (K, N)` as the transpose of a contiguous row-major `(N, K)` tensor, `K` and `N` multiples of 8, any `M`; fp32 or bf16 output; `pdl` accepted (plain stream order), `tactic` refused. SM100 / SM103 / SM107 |
+| `bmm_fp8` | `backend="auto", batch_invariant=True` | `gemm.fp8` with `fingerprint("bmm_fp8", N=, K=, dtype=, out_dtype=, arch=)`. The fp32 product of the two per-tensor scales multiplies the accumulator before conversion. | `A (b, M, K)` and `B (b, K, N)` both e4m3 or both e5m2, `B` column-major (the transpose of a row-major `(b, N, K)` weight, the documented layout) or row-major, `K` a multiple of 16 and `N` of 8 (16 for row-major `B`), any `b` and `M`; the two per-tensor scales as 1-element fp32 tensors; bf16 or fp16 output. SM90 / SM100 / SM103 / SM107; on SM90 `B` must be column-major (wgmma reads 8-bit operands K-major) and the bits are SM90's own |
+| `gemm_fp8_nt_groupwise` | `backend="auto", batch_invariant=True` | `gemm.e4m3.kblock128`: the DeepSeek-style block-scale class -- each 128-element K block is one fp32 fold over its four 32-wide fp8 steps from +0 (the block partial), and the block partials are folded in block order from +0 with `fma.rn(mul.rn(a_scale[m, kb], b_scale[n // 128, kb]), P_kb, acc)` (the two fp32 block scales multiplied once on the device), then one `cvt.rn`; no split variant (the block fold already partitions K), so `N` is not a dimension; `fingerprint("gemm_fp8_nt_groupwise", K=, out_dtype=, arch=)` | e4m3 `a (M, K)` and e4m3 `b (N, K)` row-major (the operator's NT weight, K contiguous), `K` a multiple of 128 (whole scale blocks) and `N` of 8, any `M`; `scale_granularity_mnk = (1, 128, 128)`; the fp32 scales `a_scale (M, K / 128)` and `b_scale (ceil(N / 128), K / 128)` in the `K` layout or their transposes in the `MN` layout (`scale_major_mode`; cuDNN's plan reads either layout through the tensors' own strides, no copy, the same bits); `mma_sm` accepted and ignored (a placement of the backends); bf16 or fp16 output. SM100 / SM103 / SM107 |
 | `mm_mxfp8` | `backend="auto", batch_invariant=True` | `gemm.mxfp8` with `fingerprint("mm_mxfp8", N=, K=, out_dtype=, arch=)`. Both operands use one UE8M0 scale per 32 elements. | e4m3 `a (M, K)` row-major and e4m3 `b (K, N)` the transpose of a row-major `(N, K)` weight (the block-scaled instruction takes K-major operands only), `K` a multiple of 32 and `N` of 8 within the operator's own limits (`N, K >= 128`), any `M`; the scale factors as the 1-D uint8 buffers of `mxfp8_quantize(..., is_sf_swizzled_layout=True)` (the 128x4 swizzled layout; where K is not a multiple of the class's step the last step's scales are read from the buffers' padding, which must be finite, as the quantizers write it); bf16 or fp16 output. SM100 / SM103 / SM107 |
 | `mm_fp4` | `backend="auto", batch_invariant=True` | `gemm.fp4` with `fingerprint("mm_fp4", N=, K=, out_dtype=, use_nvfp4=, arch=)`. NVFP4 (`use_nvfp4=True`, the default) uses one e4m3 scale per 16 elements. MXFP4 uses one UE8M0 scale per 32 elements. Both apply `alpha` after the reduction. | packed-fp4 `a (M, K / 2)` row-major and `b (K / 2, N)` the transpose of a row-major `(N, K / 2)` weight (uint8 or `float4_e2m1fn_x2`; the block-scaled instruction takes K-major operands only), `K` a multiple of 32 and `N` of 8, any `M`; the scale factors as the 1-D swizzled buffers of `nvfp4_quantize(..., sfLayout=SfLayout.layout_128x4, do_shuffle=False)` / `mxfp4_quantize(...)` (the 128x4 layout; e4m3 or uint8 bytes); `alpha` a 1-element fp32 tensor or None (1.0; a per-token alpha is not a class of the mode); where K is not a multiple of the class's step (64; 128 on SM107) the last step's scales are read from the buffers' padding, which must be finite, as the quantizers write it; bf16 or fp16 output. SM100 / SM103 / SM107 |
 | `mm_mxfp8_mxfp4` | Both values of `batch_invariant` use the cuDNN batch-invariant plan. | `gemm.mxfp4w8a` with `fingerprint("mm_mxfp8_mxfp4", N=, K=, out_dtype=, arch=)`. The mixed step uses the packed e2m1 weight directly with e4m3 activations and one UE8M0 scale per 32 elements on each operand. The product is scaled by `alpha` before conversion. | e4m3 `a (M, K)` row-major (`mxfp8_quantize`'s output) and the packed-e2m1 weight `b (K / 2, N)` as the transpose of a row-major `(N, K / 2)` tensor (`mxfp4_quantize`'s output; uint8 or `float4_e2m1fn_x2`; the block-scaled instruction takes K-major operands only), `K` a multiple of 32 and `N` of 8, any `M`; **on SM100 / SM103 `K` must be a multiple of 128 and the weight address must be 32-byte aligned** (the TMA unpacks whole 64-byte runs of each row); SM107 requires a 16-byte-aligned weight address; the scale factors as the quantizers' 1-D swizzled uint8 buffers (the 128x4 layout; on SM107, where K is not a multiple of 64, the last step's scales are read from the buffers' padding, which must be finite); `alpha` a 1-element fp32 tensor or None (1.0); bf16 or fp16 output; `enable_pdl=None` follows the device (programmatic dependent launch, a placement: the same bits). SM100 / SM103 / SM107 |
@@ -92,6 +99,12 @@ systems with 36 NVLink ports per GPU, before launching MegaMoE.
 | `chunk_gated_delta_rule` | `backend="auto", batch_invariant=True` | `gdn.bf16.c64`: the native SM100 / SM103 / SM107 chunked GDN prefill kernel without context parallelism (64-token chunks, fp32 state, log-domain gates, the Q / K l2-norm); decode computes row `p` of that kernel from rows cached since the last chunk boundary (a step kernel that issues the same tensor-core folds as `mma.sync`), so decode row `p` is prefill row `p` and prefill, chunked prefill, decode and multi-token steps are one class; `fingerprint("chunk_gated_delta_rule")` (no dimension) | bf16 packed q / k `[T, HQ, 128]` and v `[T, HV, 128]` with `HV` a multiple of `HQ`, fp32 log gates `g` and fp32 `beta` `[T, HV]` (`gate_domain="log"`), `use_qk_l2norm_in_kernel=True`; the state an fp32 pool `[slots, HV, 128, 128]` addressed by int32 `state_indices` and updated in place (a slot holds the state at the last 64-token boundary; the rows since it live next to the pool); a call with one token per sequence is a decode step, a call with more tokens is a prefill from the slot's state as a chunk boundary, and `prefix_lens` continues an open chunk (multi-token steps, pieces cut anywhere); `cu_seqlens` / `cu_seqlens_cpu`, `output`, `output_final_state` (the pool). CUDA graphs: a decode step over fixed buffers is capturable once no slot of the pool is waiting for its rebuild, i.e. after one eager decode step (or call of fewer than 64 tokens per sequence) on every slot prefilled since (while a slot the pool addresses waits, capturing a step raises). Not: `use_cp`, checkpoints, `output_state_indices`, the fused gate (`A_log` / `dt_bias` / `beta_is_logit`), linear-domain gates, a bf16 or fp16 state, fp16 activations, other head sizes. SM100 / SM103 / SM107 |
 | `recurrent_kda` | `backend="auto", batch_invariant=True` | `kda.bf16.c16`: the native SM100 / SM103 / SM107 chunked KDA prefill kernel on its pinned persistent route (16-token chunks, fp32 state, in-kernel Q / K l2-norm, gate `lower_bound * sigmoid(exp(A_log) * (g + dt_bias))` and beta sigmoid); decode computes row `p` of that prefill in one launch of a step kernel (`flashinfer/batch_invariant/kda/step_kernel.py`, a CuTe-DSL kernel of pinned operations: the boundary state plus cached rows of the open chunk, every tensor-core product an `mma.sync` from registers), so decode row `p` is prefill row `p` and prefill, chunked prefill and decode are one class; `fingerprint("recurrent_kda")` (no dimension; it digests both kernels, the step's instruction set and the installed `nvidia-cutlass-dsl` version, so it differs between environments with different DSL builds) | bf16 q / k / v / g / beta of head dim 128, `HV == H` a multiple of 8, or 1 to 10 or 12 heads (what the pinned prefill route carries; `flashinfer.batch_invariant.kda.spec.heads_supported`); the state an fp32 pool `[slots, HV, 128, 128]` addressed by `ssm_state_indices` and updated in place (a slot holds the state at the last 16-token boundary; what the open chunk needs lives next to the pool, so a chunked prefill cuts at multiples of 16 tokens except for its last piece, and a call with one token per sequence is a decode step); `A_log` / `dt_bias` with `use_gate_in_kernel`, `use_qk_l2norm_in_kernel`, `beta_is_logit`, a finite negative `lower_bound`; `cu_seqlens` packed or `[B, T]` fixed layouts, `output`, `output_final_state` (the pool); without `initial_state` the stateless call (whole sequences from the zero state, the same rows, nothing kept, no `grad_fn`: a trainer's forward pass). CUDA graphs: a decode step over fixed buffers is capturable after one eager step of the same batch size. Finite inputs: with a non-finite value inside a 16-token chunk the prefill shows it from the chunk's first row and a decode step from its own row, so the two differ inside that chunk (the sequence's neighbours stay exact). Speculative decode: `num_spec_tokens=S` with `1 + S` tokens (at most 16) and one slot per sequence, `num_accepted_tokens` the count kept of each slot's previous verify (the class keeps the drafts next to the pool: `ssm_state_indices` `[N, 1 + S]` is refused). Host copies: `cu_seqlens_host` and `ssm_state_indices_host` (a 1-D int32 / int64 CPU tensor, or a list or tuple of Python ints) on a pool prefill or decode step are checked on the host and the call runs from them, so the device tensors of the same name are not read and the call reads nothing back; refused in a verify, without a pool and inside a graph capture. Not: checkpoints with a state pool or at another interval than 16 (the stateless call takes `checkpoint_every_n_tokens=16`), `checkpoint_state_indices`, `initial_state_source`, `seq_order`, `prefill_workspace`, the frozen-verify arguments, a bf16 state. SM100 / SM103 / SM107 |
 | `trtllm_batch_decode_with_kv_cache_mla` / `trtllm_prefill_with_kv_cache_mla` with `sparse_mla_top_k > 0`; `flashinfer.batch_invariant.mla.plan` for callers that plan once | `backend="auto", batch_invariant=True` on the functions; the plan object is the class | `mla.sparse.e4m3.d576`, `mla.sparse.e4m3.d512`, `mla.sparse.bf16.d576`, `mla.sparse.bf16.d512`: a two-CTA sparse MLA decode kernel on one pinned schedule (two CTAs per query row, the selected-key list never split, 128-key tiles in list order), so prefill, chunked prefill, decode and multi-token rows are one class. The classes own their kernel sources (`mla/kernel/`, a frozen copy of the `prims_ts` kernel), so changes to `flashinfer.attention.prims_ts` or its schedule policy do not reach them; `fingerprint(<API name>, dtype=, head_dim=)` digests the pinned schedule, those sources and the installed `nvidia-cutlass-dsl` version, so it differs between environments with different DSL builds | bf16 or e4m3 query and KV cache rows of width 576 (512 latent + 64 RoPE) or 512; 1 to 128 heads; any list width (2,048 to 2,052 and others), a live count per row (zero allowed), live entries before any `-1`; a softmax scale and an output scale, host or device (`bmm1_scale`, `bmm2_scale`); fixed and packed queries; natural-log LSE; CUDA graphs: run one call at that row count (and width, with default lengths) before capture. Not: attention sinks, the quantized or packed uint8 cache formats, skip-softmax, `use_fp16_softmax`, DCP and the cross-rank LSE merge, a `-1` hole inside the live part of a list, padded cache pages. SM100 / SM103 / SM107 |
+| `rmsnorm` | `backend="auto", batch_invariant=True` | `rmsnorm` with `fingerprint("rmsnorm", hidden=, dtype=, arch=)`: the cuDNN Frontend's `rmsnorm.bi.v1` class of a row of `hidden` elements of the input `dtype` (see [RMSNorm](#rmsnorm)) | bf16 / fp16 / fp32 `input (rows, hidden)` or `(tokens, heads, hidden)` with rows at one stride (slices of wider rows included), a contiguous `weight (hidden,)` of one of the three dtypes, an `out` of the input's shape and one of the three dtypes, disjoint from `input`; row strides of whole granules, operands aligned to their granule accesses; `enable_pdl` is accepted and has no effect (no PDL launch). The per-head views of a fused QKV projection, operands with the negative bit set (lazy negative views) and an `out` overlapping `input` raise `BatchInvariantUnsupportedError`. SM100 / SM103 / SM107 |
+
+**GEMMs: lazy negative views.** The cuDNN plans of `mm_bf16`, `mm_tf32`, `bmm_fp8`, `gemm_fp8_nt_groupwise`,
+`mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4` read each operand, scale and output through its data pointer. The storage of
+a tensor with the negative bit set (`is_neg()`, e.g. `x.conj().imag`) holds the opposite sign, so such a tensor raises
+`BatchInvariantUnsupportedError`; `.resolve_neg()` gives a tensor the plan can read.
 
 **Attention: the argument lists of serving engines.** vLLM and SGLang pass one argument list on every `plan()` /
 `run()` of the attention wrappers, with neutral values where a feature is off. Under `batch_invariant=True` the arguments
@@ -139,19 +152,16 @@ per-tensor scales needs another wrapper (`tests/attention/test_batch_invariant_a
 
 ## The dispatcher and the launch grid
 
-For `mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, FlashInfer requests the `BATCH_INVARIANT`
-numerical note from cuDNN Frontend (1.34.0 or newer) when `batch_invariant=True`.
+For `mm_bf16`, `mm_tf32`, `bmm_fp8`, `gemm_fp8_nt_groupwise`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, FlashInfer
+requests the `BATCH_INVARIANT` numerical note from cuDNN Frontend (1.34.0 or newer) when `batch_invariant=True`.
+`mm_tf32`, `bmm_fp8` and `gemm_fp8_nt_groupwise` need 1.36.0 or newer; with an older release they raise
+`BatchInvariantUnsupportedError` before any input is read.
 cuDNN owns plan selection for both rollout and training forward. The required
 Frontend build must support the requested operand and scale formats on the input device.
 Its CuTe DSL implementation requires `nvidia-cutlass-dsl>=4.8.0`.
 For matching training forward, request the same numerical note, operand and output types, scaling convention and
 epilogue in the cuDNN graph. The plan can change with the number of rows while preserving each row's reduction order.
 cuDNN selects the split. The internal `chunks` argument only checks compatibility with FlashInfer's earlier chunk rule.
-
-`gemm_fp8_nt_groupwise` (`gemm.e4m3.kblock128`) keeps FlashInfer's CuTe-DSL kernel
-(`gemm/batch_invariant/blocks/blockscale_fp8.py`). Its dispatcher ranks the class's configurations
-with `heuristic.rank`. FlashInfer's autotuner profiles the top configurations for the shape.
-Every configuration computes the same bits.
 
 The FlashInfer configuration model in `gemm/batch_invariant/` also describes the shared reductions used by the grouped MoE kernels and the nominal configurations used by the Lean proofs.
 
@@ -184,21 +194,26 @@ autotuner may profile.
 
 ## How to check the proofs
 
-`lean/` holds one Lean 4 project (no Mathlib). Per class it models the dataflow as terms over opaque, correctly rounded
-primitives (one opaque tensor-core step per operand format: `mma16` for bf16, `mma32` for the fp8 formats, so the fp8
-classes are different terms from the bf16 class even at equal K; the block-scale class folds `mma32` blocks under `fma` with its
-scale leaves, `kblock128`, a different term from the per-tensor fp8 fold at every K) and proves that every implementation of the class the
-kernels may run (for example a split reduction with its index-addressed workspace, or a pipelined loop with any stage
-count) is the class's term, including its epilogue chain, and the launch-model statements of R1 and R2; an elementwise
-postfix of the chain such as the bias lifts every identity by congruence, and the biased and the unbiased chain are proved
-to be different terms. R3 holds in the model for the enumerated configurations. On hardware, the result also depends
-on instruction variants computing the same per-element function, including when a block-scaled kernel exchanges
-its MMA operands. The MXFP8, FP4 and mixed MX suites compare rows bit for bit at M = 63, 64 and 65 through
+For standalone GEMMs that use cuDNN, see the [cuDNN Frontend GEMM proofs](https://github.com/NVIDIA/cudnn-frontend/tree/develop/test/python/gemm/batch_invariant/lean).
+They model the reduction order of plans satisfying `PlanOK` and check candidate records on a finite grid of shapes.
+
+FlashInfer's Lean 4 project in `lean/` models FlashInfer's native block-scale fp8 kernel. `gemm_fp8_nt_groupwise`
+runs cuDNN's block-scale class instead, which the cuDNN Frontend proofs above cover. Each 128-element K block starts a fresh fold of four opaque `mma32` steps. The epilogue
+multiplies the two block scales and accumulates the scaled partials in block order with
+`fma`, then converts the result once. The model proves that the tiled promotion loop
+computes this per-row term (`kblock128`) for every stage count and configuration.
+
+Attention and grouped MoE share the K folds in `BIKernels/GEMM.lean`. The MoE proofs
+also use the configuration predicates in `BIKernels/GEMMConfig.lean`, the MXFP8 and
+mixed MX reference spaces, and the NVFP4 instruction choice for each expert weight.
+The hardware assumption is that the selected MMA variants compute the same per-element
+function, including when a kernel exchanges its operands.
+
+The MXFP8, FP4 and mixed MX suites compare rows bit for bit at M = 63, 64 and 65 through
 the public API. The grouped MoE suites compare swapped and grouped records in
 `test_swapped_records_equal_the_grouped_records`. The MXFP8 and mixed MXFP4 × MXFP8 MoE suites also compare their swapped
-bodies with the dense instruction class per expert. The groupwise FP8 suite checks promotion against correctly
-rounded scalar FMA on device-computed 128-element block partials in both scale layouts. It does not
-verify the block products themselves.
+bodies with the dense instruction class per expert. The groupwise FP8 suite checks the promotion against correctly
+rounded scalar FMA in both scale layouts, on small-integer operands whose 128-element block partials are exact.
 
 The W4A16 MoE kernel converts e2m1 weights exactly to bf16, applies the block scale with `mul.rn.bf16x2`, and
 reads the decoded weights from TMEM as operand A of the `kind::f16` MMA. This assumes that the multiply rounds
@@ -229,13 +244,12 @@ theorems as the bf16 class's. The bf16, fp8, mixed MXFP4 x MXFP8 and W4A16 MoE c
 binary32 operation, reproduced bit for bit on the CPU); so do the fp4 classes' ReLU family and PowLU, whose chains have no
 SFU step.
 
-`Cases.lean` and the family modules it imports (`lean/BIKernels/Cases/GEMM.lean`, `Attention1.lean`, ...: one module per
-kernel family, a family larger than the generator's per-file budget as numbered parts chained by import) are generated
-from the Python specification and engine (`python -m flashinfer.batch_invariant.lean_cases`):
-the Lean model reproduces the Python S-expressions node for node, re-derives the dispatchers' shape rules and checks
-every record of a configuration space and every dispatcher pick against the class's constraints. The device-free test
-`tests/batch_invariant/test_lean.py` byte-compares the committed modules and fails on a stale or missing generated one; its `lake`
-steps run when the toolchain is installed.
+Run `python -m flashinfer.batch_invariant.lean_cases` to regenerate `BIKernels/Cases.lean` and
+the modules under `BIKernels/Cases/`. The GEMM cases check the block-scale FP8 terms,
+promotion loop, configuration space and dispatcher selections, along with the tables
+used by grouped MoE. The same command generates the attention cases.
+`tests/batch_invariant/test_lean.py` checks the files byte for byte and runs the Lean
+build, conformance and axiom checks when the toolchain is installed.
 
 The MoE classes have their own tier. `lean/BIKernels/MoE.lean` (and `MoEFp8.lean` for the fp8 per-tensor classes: the per-tile alpha from the multipliers' reciprocals, the fused e4m3 quantization of every chain as the standalone quantization term of the activation value, GEMM2's scaled chain) states the declared `exp`, sigmoid, tanh, erf and log
 chains, the GEMM1 chains of every activation the classes take as a parameter (the gated `GAct`: SwiGLU, GeGLU-tanh,
@@ -252,22 +266,23 @@ compares with the Python specification (`fused_moe/batch_invariant/spec.py`).
 `lean/BIKernels/MoENvfp4.lean` states the NVFP4 MoE classes on the same model: the W4A4 row scale, the GEMM1 chains of every gated and ungated activation on the scaled accumulators (`gluScaledT` / `actScaledT` on `MoE.gluHwT` / `MoE.actElemHwT`: the bf16 chains with the scale entering once per accumulator and the exponential and divisions as the opaque per-part `ex2Approx` / `rcpApprox`), GEMM2's scaled conversion, the instruction class per expert weight shape and the grouped block-scaled space as a subset of the dense NVFP4 space. `lake exe moenvfp4conformance` prints its terms for the generated cases (`lean/BIKernels/MoENvfp4Cases.lean`, rendered by `python -m flashinfer.fused_moe.batch_invariant.lean_cases_nvfp4`), which `tests/batch_invariant/test_moe_nvfp4_lean.py` compares with the Python specification (`fused_moe/batch_invariant/spec_nvfp4.py`).
 `lean/BIKernels/MoEMxfp4.lean` states the MXFP4 MoE classes on the same model: the GEMM1 chains of every gated and ungated activation on the raw accumulators (`mxGluT` / `mxActT` on `MoE.gluHwT` / `MoE.actElemHwT`: the bf16 chains as they are, no scale entering the epilogue), GEMM2's conversion, the instruction class as a function of the architecture family alone and the grouped record spaces as subsets of the dense MXFP4 space. `lake exe moemxfp4conformance` prints its terms for the generated cases (`lean/BIKernels/MoEMxfp4Cases.lean`, rendered by `python -m flashinfer.fused_moe.batch_invariant.lean_cases_mxfp4`), which `tests/batch_invariant/test_moe_mxfp4_lean.py` compares with the Python specification (`fused_moe/batch_invariant/spec_mxfp4.py`).
 
-Trust statement: **Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`), plus `Lean.ofReduceBool` for the
-named exhaustive checks listed in `lean/Axioms.lean`** (the configuration-space and dispatcher-membership checks over
-hundreds of records per format, decided by `native_decide`; every other generated case is kernel `decide`). `Lean.ofReduceBool` trusts the compiled evaluator for
-those closed Boolean terms; `lake exe axioms` enforces exactly this list and fails on any `sorry`.
+The axiom policy allows Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`) and
+`Lean.ofReduceBool` for the named checks in `lean/Axioms.lean`. These include configuration
+tables, block-scale FP8 dispatcher membership, attention terms and quantization checks decided
+by `native_decide`. For these closed Boolean terms, `Lean.ofReduceBool` trusts the compiled
+evaluator. `lake exe axioms` enforces this list and fails on any `sorry`.
 
 ```bash
 curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
 export PATH="$HOME/.elan/bin:$PATH"            # the pinned toolchain is lean/lean-toolchain (leanprover/lean4:v4.15.0)
 cd flashinfer/batch_invariant/lean
-lake build && lake build conformance axioms    # ~1 min cold
+lake build && lake build conformance axioms
 lake exe conformance                           # the Lean model's terms for the generated cases
 lake exe axioms                                # the axiom policy: 0 with sorry, 0 violations
 ```
 
-The Lean steps are not run in CI. The `lean/` directory is part of the repository only: it has no `__init__.py` and
-no package data entry, so no `.lean` file is in the wheel.
+Without `lake`, pytest still checks the generated files and skips the Lean build and executables.
+The `lean/` directory is included in the repository and excluded from the wheel.
 
 ## Sparse MLA
 
@@ -303,6 +318,51 @@ What is established and how. R1, R2 and R4 are tested bit for bit on the device 
 `lean/BIKernels/MlaSparse.lean` models the kernel as an opaque row term and states the structure: a call is its rows' terms (`call_nth`), a chunked call is the uncut call (`chunked_eq_call`), a decode call returns the prefill-sized call's row (`decode_eq_prefill_row`), multi-token rows are the flat call's rows (`grouped_eq_call`), and the row term has the shape of a fold over 128-key tiles in list order (`rowFold`). That the device kernel is such a row term is the hardware hypothesis the device tests check. `lake exe mlasparseconformance` prints the tile arithmetic for the generated cases (`lean/BIKernels/MlaSparseCases.lean`, rendered by `mla/lean_cases.py`; kernel `decide` only), which the test compares with the Python specification. There is no exact CPU model in the tree: the tensor-core step and the approximate `exp2` / `log2` / reciprocal are opaque to `fp_interface`, so the floating-point term above is documentation backed by device tests, not a checked specification.
 
 Status. The kernel sources were copied from an experimental backend, but the classes do not depend on that backend any more: they own the sources, their fingerprint and their recorded digests, so the flagged call does not emit `ExperimentalWarning`. `trtllm_prefill_with_kv_cache_mla` shares the function's implementation and takes the flag the same way.
+
+## RMSNorm
+
+`rmsnorm(..., batch_invariant=True)` runs the cuDNN Frontend's `batch_invariant_rmsnorm` engine, the graph engine
+behind its `BATCH_INVARIANT` numerical note (`nvidia-cudnn-frontend >= 1.34`). `flashinfer/norm/batch_invariant/api.py`
+holds the class's operand contract and its entry point, `cudnn_rmsnorm.py` the cuDNN graphs and the launch.
+The class of a row is a function of the hidden size and the input dtype: granules of `V` consecutive elements, `L`
+lanes folding their granules with `fma.rn` in order, butterflies over groups of 32 lanes and the group sums added in
+order; then `rstd = rcp(sqrt.rn(add.rn(ssq / H, eps)))` and `y = mul.rn(mul.rn(x, rstd), w)`, each operation correctly
+rounded. `flashinfer.norm.batch_invariant.cudnn_rmsnorm.class_name(hidden, dtype)` returns the frontend's class name
+(`rmsnorm.bi.v1[bf16,H=4096,V=8,L=128]`); the receipt digests it.
+
+FlashInfer builds one graph per device, dtypes, rank and hidden size, with `is_override_shape_enabled=True`: the first
+call of a layout compiles every placement the engine can pick for the class (the frontend's compiled-plan cache keeps
+them across processes), and every later call passes its row axes as shape overrides, so a new batch size builds and
+compiles nothing, inside a CUDA-graph capture too. As for the cuDNN GEMMs, the graphs are built without a cuDNN handle
+on the operands' device, a graph build inside a CUDA-graph capture is refused
+(`FLASHINFER_ALLOW_CUDNN_PLAN_BUILD_IN_CAPTURE=1` makes it a warning). The graphs are kept for the process (one per
+layout family, not per shape), so a graph a captured CUDA graph launches is never freed. The validated operand layouts
+are kept in a bounded cache that evicts the oldest entry first; pointers, alignment and overlaps are checked by the
+engine at every call. A call the class does not serve raises `BatchInvariantUnsupportedError` with the reason.
+
+What is established and how. Every step of the class is a correctly rounded binary32 operation (`fma.rn`, `add.rn`,
+`mul.rn`, `sqrt.rn`, `rcp.rn`; no approximate instruction), so its bits are a property of the specification, and the
+exact model in `tests/norm/test_batch_invariant_rmsnorm.py` reproduces them bit for bit: it computes each FP32
+operation in FP64 on the device and rounds it to FP32, with a correction where an FMA's FP64 sum lands on an FP32
+midpoint. The receipt still names the cuDNN Frontend and CuTe DSL versions: they choose the kernel that computes the
+class. In `tests/norm/test_batch_invariant_rmsnorm.py`, on adversarial rows (wide exponents, outliers, zeros of both
+signs, subnormals):
+
+- the class: BF16, FP16 and FP32 rows against the exact model, and an accuracy yardstick against the regular kernel;
+- R1: repeated calls, and CUDA-graph replay captured on a side stream or at a row count never run eagerly;
+- R2: prefixes of 1 to 8192 rows of an 8192-row batch (ten lengths), a row among other rows, permutations and
+  sub-batches;
+- R3: the row counts above span the engine's placements; for rows of 16384, 32768 and 131072 elements (a short launch of
+  wide rows, or a row of more than 65536 elements, spreads a row over a thread-block cluster), three rows match the exact
+  model and prefixes of 1, 2, 3 and 16 rows match the 64-row batch;
+- R4: 2-D rows, slices of wider rows and packed `[tokens, heads, hidden]` views; an FP32 `out` rounded to BF16 against
+  a BF16 `out`; a weight against its exact FP32 widening.
+
+`tests/trace/test_rmsnorm_reference_correctness.py` checks the class against the `rmsnorm` trace template's reference
+at the regular kernel's tolerance, and `benchmarks/flashinfer_benchmark.py --routine rmsnorm --backends
+batch_invariant --refcheck` checks it bit for bit against the same rows alone, in a sub-batch and under a permutation.
+`tests/norm/test_batch_invariant_rmsnorm_receipt.py` checks the receipt's dimensions without a device.
+`benchmarks/bench_batch_invariant_rmsnorm.py` measures the host time of an eager call against the regular kernel.
 
 ## Quantization
 

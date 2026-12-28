@@ -18,6 +18,8 @@ limitations under the License.
 
 The persistent and cluster split-K kernels key on the tactic only (M/N/K and
 the occupancy are launch arguments), so one set serves every model and SKU.
+Each persistent tactic ships in both tile-scheduler forms, static and cluster
+launch control (CLC), because the runner picks CLC at launch for large grids.
 Packaged: bf16 output with PDL, the form ``mm_mxfp8`` uses by default; fp16
 output and the warp split-K runner (N/K baked in) still compile on demand.
 """
@@ -110,10 +112,12 @@ def _configs(arch: str) -> dict:
 
     configs = {}
     for tile, cluster, swap, prefetch, slices in _tactics():
-        key = _mm_mxfp8_cache_key(
-            32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
-        )
-        configs[_mxfp8_blockscaled_kernel_disk_name(key, 1, None)] = key
+        # Large grids pick the CLC scheduler at launch; split-K never does.
+        for clc in (False, True) if slices == 1 else (False,):
+            key = _mm_mxfp8_cache_key(
+                32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices, clc
+            )
+            configs[_mxfp8_blockscaled_kernel_disk_name(key, 1, None)] = key
     return configs
 
 

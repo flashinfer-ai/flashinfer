@@ -67,15 +67,10 @@ def test_bmm_fp8_non_scalar_scale_rejected(scale_name, backend):
         bmm_fp8(A, B, A_scale, B_scale, torch.bfloat16, backend=backend)
 
 
+@pytest.mark.usefixtures("cudnn_batch_invariant_fp8_device")
 def test_bmm_fp8_batch_invariant_scale_rejected():
     """batch_invariant=True enforces the 1-element float32 scale contract too."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for bmm_fp8 test")
     from flashinfer import batch_invariant as bi
-    from flashinfer.gemm.batch_invariant.api import BMM_FP8_ARCHS
-
-    if get_compute_capability(torch.device("cuda")) not in BMM_FP8_ARCHS:
-        pytest.skip("batch_invariant bmm_fp8 requires SM100/SM103/SM107")
 
     A, B = _make_bmm_inputs()
     scalar = torch.tensor(1.0, dtype=torch.float32, device="cuda")

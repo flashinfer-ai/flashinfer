@@ -332,6 +332,7 @@ class NestedRunner(TunableRunner):
     _num_top_tactics_per_stage = 2
     backend_key = "cutlass"
     _device_arch = 90
+    _sm8x = None
 
     def __init__(self):
         self._inner = PreparationRunner()

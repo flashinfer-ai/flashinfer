@@ -14,7 +14,9 @@ _WORKER = r"""
 import datetime, os
 import torch
 import torch.distributed as dist
-from flashinfer.autotuner import AutoTuner, TunableRunner, TuningConfig, autotune, set_autotune_process_group
+import flashinfer.autotuner.autotuner as impl
+from flashinfer.autotune_cache import autotune_v2
+from flashinfer.autotuner import AutoTuner, DynamicTensorSpec, TunableRunner, TuningConfig, autotune, set_autotune_process_group
 from flashinfer.autotuner.autotuner import _TuningGroupError, is_in_profile_measurement
 
 _CANONICAL = {
@@ -169,6 +171,57 @@ try:
         # Every worker must reach the same next iteration after a rejected plan.
         dist.barrier()
         print("OK", rank, case, flush=True)
+
+    # Exercise a warm sweep with an interior bucket distinct from both the
+    # runtime shape and the last profile. Only the last rank changes its cache.
+    class BatchRunner(Inner):
+        def can_batch_cache_lookups(self):
+            return case != "opt_out" or rank != world - 1
+        def get_tactic_identity(self, inputs, tactic):
+            # A one-shot identity must not be consumed before agreement.
+            if case == "conflict":
+                return iter([tactic])
+            return 0 if tactic == 2 else tactic  # rank-local descriptor for 0
+        def validate_tactic_for_profile(self, inputs, tactic, profile):
+            return True
+        def validate_tactic(self, inputs, tactic):
+            return case != "runtime_rejection" or rank != world - 1
+
+    phases = []
+    agree = impl._tuning_group_agreement
+    def observe(phase, selection, status=0, *args, **kwargs):
+        phases.append(phase)
+        if case == "legacy" and rank == world - 1 and phase == ("profiles", "batch"):
+            status = 0  # A pre-batching rank reports an ordinary plan success.
+        return agree(phase, selection, status, *args, **kwargs)
+    impl._tuning_group_agreement = observe
+    tuner = AutoTuner._instance = AutoTuner()
+    runner = BatchRunner()
+    inputs = [torch.ones(2, 4)]
+    buckets = (2, 4, 8)
+    cfg = TuningConfig(use_cold_l2_cache=False, dynamic_tensor_specs=(
+        DynamicTensorSpec((0,), (0,), buckets, int),
+    ))
+    with autotune_v2(cache_root=os.environ["STORE"] + f"-{rank}", tuning_buckets=buckets):
+        case = "cold"
+        calls.clear()
+        assert tuner.choose_one("batch", [runner], cfg, inputs)[1] == 0
+        cold = len(calls)
+        key = next(k for k in tuner._winner_cache() if k.nearest_profile == ((4, 4),))
+        for case in ("remap", "conflict", "opt_out", "legacy", "memory_miss", "runtime_rejection"):
+            if rank == world - 1:
+                if case in ("remap", "conflict"):
+                    tuner._winner_cache()[key] = (2 if case == "remap" else 1, None)
+                if case == "memory_miss":
+                    del tuner._winner_cache()[key]  # disk still hits
+            calls.clear()
+            phases.clear()
+            _, tactic = tuner.choose_one("batch", [runner], cfg, inputs)
+            assert tactic == (-1 if case == "runtime_rejection" else 0), (case, tactic)
+            assert (("cache_batch", "batch") in phases) == (case not in ("opt_out", "legacy", "memory_miss"))
+            assert phases.count("cache") == (0 if case in ("remap", "runtime_rejection") else 3)
+            assert phases[-2:] == [("measured_selection", "batch"), ("final_selection", "batch")]
+            assert len(calls) == (cold // 3 if case == "conflict" else 0), (case, calls)
 finally:
     set_autotune_process_group(None)
     dist.destroy_process_group()

@@ -9,8 +9,9 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64
 
 
 # CUTLASS ``cute::TMA::CacheHintSm100`` policy descriptors
-# (`copy_sm90_desc.hpp:193-196`). Use cache hints to limit L2 pollution.
-# MegaMoE defaults TMA
+# (`copy_sm90_desc.hpp:193-196`). At large per-launch transfer sizes
+# (e.g. 1+ GB/launch for T=32k batches) the L2 (~128 MB on B200/GB200) is
+# heavily over-subscribed, so cache hints matter. mega_moe defaults TMA
 # loads to EVICT_FIRST (single-use peer data) and TMA stores to
 # EVICT_NORMAL (just-pulled data will be re-read shortly by the GEMM
 # consumer). cuTeDSL was passing hint=0 (undefined policy) on loads and

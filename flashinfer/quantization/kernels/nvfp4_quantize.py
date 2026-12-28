@@ -2067,10 +2067,16 @@ class NVFP4QuantizeTMAKernel:
 
 def _kernel_source_files() -> Tuple[str, ...]:
     """Source files whose content invalidates the on-disk kernel cache."""
-    from ...cute_dsl import fp4_common
+    from ...cute_dsl import fp4_common, narrow_cvt
     from .. import quantization_cute_dsl_utils
 
-    return (__file__, fp4_common.__file__, quantization_cute_dsl_utils.__file__)
+    # narrow_cvt rewrites the helpers' inline PTX on SM8x.
+    return (
+        __file__,
+        fp4_common.__file__,
+        narrow_cvt.__file__,
+        quantization_cute_dsl_utils.__file__,
+    )
 
 
 _CUTE_DSL_MODULE = "nvfp4_quantize"

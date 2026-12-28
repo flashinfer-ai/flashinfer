@@ -313,7 +313,7 @@ def cute_dsl_fused_moe_bf16(
           non-gated ``ActivationType.Relu2``.
         * Routing: pre-routed contract only — the caller runs the router and
           passes global expert ids plus **normalized** scales. ``top_k`` is a
-          compile-time constant of the kernels.
+          launch argument, so one compiled kernel serves every ``top_k``.
         * Parallelism: TP by weight shapes; EP via ``num_local_experts`` +
           ``local_expert_offset`` (tokens routed entirely outside the local
           shard contribute zeros).

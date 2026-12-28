@@ -161,15 +161,14 @@ from ..common.pipeline_timing import (
 IKET_MEGA_ENVELOPE_META = 1
 IKET_MEGA_ENVELOPE_DISPATCH_PUT = 2
 IKET_MEGA_ENVELOPE_RELAY_FANOUT = 3
-# No emitter since the staged Stage 3 path was removed (2026-09-21); the code
-# stays reserved so older traces decode unchanged.
+# This event has no emitter. Keep its code so older traces still decode.
 IKET_MEGA_ENVELOPE_RELAY_COPY = 4
 # Logical decoder code for the dedicated no-payload internode_combine event.
 IKET_MEGA_ENVELOPE_COMBINE_RETURN = 5
 
 IKET_MEGA_WORK_DISPATCH_MESSAGE = 1
 IKET_MEGA_WORK_FANOUT_MESSAGE = 2
-# No emitter since 2026-09-21 (staged Stage 3 path removed); reserved code.
+# Reserved for older traces.
 IKET_MEGA_WORK_RELAY_COPY_MESSAGE = 3
 IKET_MEGA_WORK_COMBINE_MESSAGE = 4
 IKET_MEGA_WORK_PULL_EXPERT_SCAN = 5
@@ -205,7 +204,7 @@ IKET_MEGA_GRID_SYNC_WAIT_RAIL_PROLOGUE = 6
 IKET_MEGA_GRID_SYNC_WAIT_RAIL_EPILOGUE = 7
 IKET_MEGA_GRID_SYNC_WAIT_DISPATCH_COALESCE = 8
 IKET_MEGA_GRID_SYNC_WAIT_COMBINE_COALESCE = 9
-# Early Stage 1 (field 60): relay-only publication of every CTA's reservations
+# Early Stage 1: relay-only publication of every CTA's reservations
 # and tokens_to_node entries before the flattened Stage 1 pack.
 IKET_MEGA_GRID_SYNC_WAIT_PACK_FLAT = 10
 # deterministic_slots (main, 2026-10): publication of the per-CTA expert
@@ -213,6 +212,8 @@ IKET_MEGA_GRID_SYNC_WAIT_PACK_FLAT = 10
 # warp bases are final.
 IKET_MEGA_GRID_SYNC_WAIT_DET_SLOTS_HIST = 11
 IKET_MEGA_GRID_SYNC_WAIT_DET_SLOTS_SCAN = 12
+IKET_MEGA_GRID_SYNC_WAIT_RANK_ROUTES_CLEAR = 13
+IKET_MEGA_GRID_SYNC_WAIT_RANK_ROUTES_BUILD = 14
 IKET_MEGA_GRID_SYNC_WAIT_SINGLE_BARRIER_TAIL = 15
 
 # IKET range emission is an instance property (``self.iket_enabled``,
@@ -222,12 +223,12 @@ IKET_MEGA_GRID_SYNC_WAIT_SINGLE_BARRIER_TAIL = 15
 # messages or pull iterations. Suppressing those ranges is a compile-time
 # choice and does not change the kernel data or sync paths.
 
-# The BF16 gather-reduce moves 16-byte vectors with b128 loads and stores.
-# Each combine worker serves one message.
+# The BF16 gather-reduce moves 16-byte vectors (b128 loads and stores); the
+# b64 form and the non-issue-first loop lost the fixed-allocation A/B
+# and were removed. Every combine worker serves one
+# message.
 _GIN_COMBINE_VECTOR_BYTES = 16
-# Stage 1 and the combine return are coalesced range puts whose credits ride
-# on bundled signals; the per-message put paths, the per-chunk reduce loop
-# and the separate strong-signal credits were removed 2026-09-21.
+# Stage 1 and the combine return coalesce ranges and bundle signal credits.
 # ncclGinSignalOp_t (nccl_device/gin/gin_device_host_common.h):
 # ncclGinSignalInc = 0, ncclGinSignalAdd = 1.
 _NCCL_GIN_SIGNAL_OP_ADD = 1
@@ -235,13 +236,13 @@ _NCCL_GIN_SIGNAL_OP_ADD = 1
 # this CTA's AB stage buffers once the GEMM warps have exited (scratch path
 # with one round in flight before that, upgraded mid-message when the flag
 # flips), and SM0 arrives at the tail rail barrier right after the last
-# return put (Invariant I8). The scratch-only reduce, the fixed path choice
-# and the arrive-and-wait tail barrier were removed 2026-09-21.
+# return put (Invariant I8).
 # Stage 3 bucket prefetch: every dispatch warp walks all expert x source-slot
 # buckets serially, and each bucket costs two dependent global loads (the
-# static expected count and the arrival counts) whether or not it serves the
-# bucket. Prefetch loads the static counts up front; only the warps serving a
-# bucket read its arrival counts.
+# static expected count and the arrival counts) whether or not the warp serves
+# it, about 2 us per bucket. With the prefetch the static expected counts are
+# loaded for all buckets up front, and the arrival counts are read only by the
+# warps that serve a bucket.
 # DIAGNOSTIC ONLY (results are wrong when != 0): skip parts of the direct-L1
 # fan-out hit so the busiest warp's copy/publish envelopes attribute the
 # per-message cost. 1 skips the swizzled scale-factor scatter (112 scalar
@@ -263,9 +264,8 @@ _RELAY_GRID_SYNC_SLOT = 1
 # ordered-commit protocol on the shared GDAKI QP that Stage 1, the fan-out
 # and the combine use. A THREAD-scoped handle can race that QP when early push
 # lets SM0's Stage 1 put overlap Step 3.
-# After the relay grid sync, lanes 0..slots-1 of SM0 relay warp 0 post the
-# coalesced combine return puts from one instruction stream (the serial
-# issuer was removed 2026-09-21).
+# After the relay grid sync, the active lanes of the relay warp issue
+# the coalesced return puts together.
 # Diagnostic only: publish the FC2 done counters with gpu-scope release reductions
 # even when NCCL GIN peers read them over NVLink. Measures the price of the
 # system-scope publication fence at the end of every CTA's tile loop; it is not
@@ -1098,9 +1098,8 @@ class TokenInPullTokenBackPush:
                 act_dtype=cutlass.BFloat16, scale_dtype=None, scale_block=None,
             )
         self.combine_format = combine_format
-        # Step 5c layout by the 32 lanes of SM0 warp 0 for every rank size: the
-        # experts are processed in chunks of 32 lanes with a warp-uniform carry
-        # (the single-thread form for > 32 experts was removed 2026-10-22).
+        # Warp 0 of SM0 lays out the experts in chunks of 32 lanes,
+        # carrying the offset between chunks.
         self.meta_layout_lane_parallel = True
         # Diagnostics are plain instance attributes so ``cutlass.const_expr``
         # folds every probe branch at trace time (a property would not fold).
@@ -1120,7 +1119,10 @@ class TokenInPullTokenBackPush:
         if int(token_back_atomic_batch) < 1:
             raise ValueError("token_back_atomic_batch must be positive")
         self.token_back_atomic_batch = int(token_back_atomic_batch)
-        # MegaMoEConfig.experimental opts into these dispatch paths.
+        # Dispatch candidates, opt-in through
+        # MegaMoEConfig.experimental (each alone measured negative;
+        # together -3.8 us median at N2R2, -6.4 us at N4R8; with staged
+        # scale factors on top -10.1 / -11.2 us; kept opt-in).
         # early_stage1 bundles three mechanisms: the relay warps
         # pack Stage 1 right after their own dispatch_prep and skip
         # dispatch_barrier, message m of slot s is packed by relay warp
@@ -1356,7 +1358,9 @@ class TokenInPullTokenBackPush:
         # on the owner and raises a per-row flag; the owner's dispatch warps
         # scatter the row into the swizzled atoms and release the same static
         # readiness credit at GPU scope (I1: the SF plane's writer becomes the
-        # owner; I7, I10 unchanged).
+        # owner; I7, I10 unchanged). Skip diagnostics
+        # attributed about 14 us of the busiest relay warp to the scalar SF
+        # stores at N4R8.
         if direct_l1_sf_staging and not enable_nccl_gin:
             raise ValueError("direct_l1_sf_staging requires enable_nccl_gin")
         self.direct_l1_sf_staging = bool(direct_l1_sf_staging)
@@ -4782,7 +4786,7 @@ class TokenInPullTokenBackPush:
                             pull_buffer_ptr
                             + (warp_idx * Int32(R) + Int32(r)) * Int32(self.hidden_bytes),
                             inp_tok_local_base + cur_peer_offset
-                            + Int64(src_token * Int32(self.hidden_bytes)),
+                            + Int64(src_token) * Int64(self.hidden_bytes),
                             pull_mbar_ptr + warp_idx * Int32(R) + Int32(r),
                             Int32(self.hidden_bytes),
                         )
@@ -6334,7 +6338,7 @@ class TokenInPullTokenBackPush:
                     * Int32(self.warp_threads) + lane_idx
                 )
                 if cutlass.const_expr(self.gin_pack_flat_assign):
-                    # Early Stage 1 (field 60): the flattened pack reads every CTA's
+                    # Early Stage 1: the flattened pack reads every CTA's
                     # reservations and tokens_to_node entries, which the
                     # skipped dispatch barrier no longer publishes; one
                     # relay-only grid sync (slot 1, barrier 11) does.
@@ -6357,7 +6361,7 @@ class TokenInPullTokenBackPush:
                             IKET_MEGA_GRID_SYNC_WAIT_PACK_FLAT,
                         )
                 else:
-                    # Field 60: without the dispatch barrier nothing else orders
+                    # Without the dispatch barrier nothing else orders
                     # one relay warp's tokens_to_node stores and slot bases before
                     # another relay warp of this CTA packs those slots. Relay-only
                     # id: the dispatch warps may already sit on barrier 10/12.
@@ -6445,7 +6449,7 @@ class TokenInPullTokenBackPush:
                     id=self.relay_flush_coop_id,
                 )
             if cutlass.const_expr(window_base is not None):
-                # Hoisted base (field 47): pure address arithmetic instead of
+                # Hoisted window base: pure address arithmetic instead of
                 # the out-of-line window lookup on every relay warp.
                 window_u8 = cute.make_tensor(
                     cute.make_ptr(
@@ -6474,7 +6478,7 @@ class TokenInPullTokenBackPush:
             # warp-pack path assigns one relay warp to a message, while lane 0
             # retains the same per-token thread-scope put (Invariant I4).
             if cutlass.const_expr(self.gin_pack_flat_assign):
-                # With field 60 the grid-wide publication of the other CTAs'
+                # With the flattened Stage 1 pack, the grid-wide publication of the other CTAs'
                 # reservations happens at the end of internode_dispatch_prep.
                 flat_global_warp = (
                     sm_idx * Int32(self.num_relay_warps) + relay_warp_idx
@@ -6542,7 +6546,7 @@ class TokenInPullTokenBackPush:
                         token_idx = Int32(0)
                         if lane_idx == Int32(0):
                             if cutlass.const_expr(self.gin_pack_flat_assign):
-                                # Early Stage 1 (field 60): the entry was written by another
+                                # Early Stage 1: the entry was written by another
                                 # CTA and published by a grid sync; read it
                                 # as a strong GPU-scope load (no L1 reuse).
                                 token_idx = cute.arch.load(
@@ -6590,7 +6594,7 @@ class TokenInPullTokenBackPush:
                         early_lane_off = Int64(lane_idx) * Int64(16)
                         early_data_src = (
                             input_token_base
-                            + Int64(token_idx * Int32(self.hidden_bytes))
+                            + Int64(token_idx) * Int64(self.hidden_bytes)
                             + early_lane_off
                         )
                         early_lo = []
@@ -6887,7 +6891,7 @@ class TokenInPullTokenBackPush:
                                 sm_idx, warp_idx, PIPELINE_STAGE_PUSH_SYNC, 1
                             ] = push_sync_end
             if cutlass.const_expr(self.step3_put_before_stage1):
-                # early Stage 1 (field 60): warp-uniform views for the metadata rows
+                # Early Stage 1: warp-uniform views for the metadata rows
                 # (built by every relay warp; only the SM0 issuer lanes
                 # below consume them, like the Step 3 lane form).
                 step3_row_layout = cute.make_layout(
@@ -6921,7 +6925,7 @@ class TokenInPullTokenBackPush:
                         if cutlass.const_expr(
                             self.relay_skip_dispatch_barrier or self.step3_put_before_stage1
                         ):
-                            # Early Stage 1 (field 60): the trailing window
+                            # Early Stage 1: the trailing window
                             # word is written by Step 3 on SM0's dispatch warp
                             # after the dispatch barrier the relay warps no
                             # longer wait for (or, in mode 3, by this lane
@@ -6950,7 +6954,7 @@ class TokenInPullTokenBackPush:
                         ):
                             device_trap()
                         if cutlass.const_expr(self.step3_put_before_stage1):
-                            # early Stage 1 (field 60): this destination's Step 3
+                            # Early Stage 1: this destination's Step 3
                             # metadata row (R*E counts landed by every CTA's
                             # atomics before the relay grid sync, trailing
                             # word = message count) goes out on the same
@@ -7073,7 +7077,7 @@ class TokenInPullTokenBackPush:
                                 sm_idx, warp_idx, PIPELINE_STAGE_PUSH_ISSUE, 1
                             ] = push_issue_end
                 if cutlass.const_expr(self.diag_stage1_flush):
-                    # Field 59 (diagnostic): SM0's relay warps wait for
+                    # Stage 1 completion diagnostic: SM0's relay warps wait for
                     # the completion entries of this rank's range puts,
                     # i.e. until the remote NICs acknowledged the landed
                     # bytes; push_flush = post-to-landed on one clock.
@@ -7406,7 +7410,7 @@ class TokenInPullTokenBackPush:
                             ] = fanout_sync_end
 
             if cutlass.const_expr(window_base is not None):
-                # Hoisted base (field 47): pure address arithmetic instead of
+                # Hoisted window base: pure address arithmetic instead of
                 # the out-of-line window lookup on every relay warp.
                 window_u8 = cute.make_tensor(
                     cute.make_ptr(
@@ -7444,7 +7448,7 @@ class TokenInPullTokenBackPush:
             global_relay_warp = (
                 sm_idx * Int32(self.num_relay_warps) + relay_warp_idx
             )
-            # Field 46 slot pointer, taken outside the message loop: a
+            # Message slot pointer, taken outside the message loop: a
             # cute.struct object cannot be captured by the dynamic while, only
             # the pointer derived from it can.
             fan_ready_smem = token_comm_storage.smem_fanout_ready.data_ptr()
@@ -7623,7 +7627,7 @@ class TokenInPullTokenBackPush:
     ):
         # software_grid_sync expects a dispatch-group-relative thread id.
         tid_in_group = warp_idx * Int32(self.warp_threads) + lane_idx
-        # Field 60: the relay warps skip this barrier, so the dispatch warps
+        # The relay warps skip this barrier, so the dispatch warps
         # synchronize as their own 128-thread group on a dedicated named
         # barrier id (the relay warps use barrier 11 at the same time).
         # With no relay warps every warp of the dispatch group is a dispatch warp (main's shape);
@@ -7764,7 +7768,7 @@ class TokenInPullTokenBackPush:
         self, args, message_addr, src_slot, message_slot, topk_slot,
         node_expert, node_base_rank, lane_idx, pool_slot, sf_slot,
     ):
-        """Field 61 form of ``_direct_fanout_hit``: DATA, weight and metadata
+        """Staged scale-factor form of ``_direct_fanout_hit``: DATA, weight and metadata
         go to their pool rows as before, the scale-factor row is copied
         contiguously (16-byte lanes) into the owner's per-row staging area and
         the returned publication address is the row's ready flag instead of
@@ -7843,7 +7847,7 @@ class TokenInPullTokenBackPush:
         num_sms,
         pipeline_timing=None,
     ):
-        """Owner side of field 61: scatter staged relay SF rows, release rows.
+        """Scatter the staged relay scale factors and publish row readiness.
 
         Every relay row of this rank (all experts x source slots, Step 5c
         bases and counts) is served by dispatch warp ``m mod W`` of its
@@ -7878,7 +7882,9 @@ class TokenInPullTokenBackPush:
             lane_vec_valid = Int32(lane_idx < Int32(sf_vectors))
             # Bucket table in lanes: lane l of round r holds bucket r*32 + l
             # (count, DATA base, SF base, exclusive row prefix). One load burst
-            # instead of a serial walk over every bucket.
+            # instead of a serial walk over every bucket (the staged-mode
+            # relay_copy paid about 1.2 us per bucket for that walk; a diagnostic
+            # run measured the same 45 us here at 36 buckets).
             bucket_rounds: cutlass.Constexpr[int] = (num_buckets + 31) // 32
             lane_cnt = []
             lane_db = []
@@ -8061,7 +8067,7 @@ class TokenInPullTokenBackPush:
                 thread_in_group = (
                     warp_idx * Int32(self.warp_threads) + lane_idx
                 )
-                # Field 60: only the dispatch warps passed the dispatch
+                # Only the dispatch warps passed the dispatch
                 # barrier acquire that publishes this table.
                 snapshot_threads: cutlass.Constexpr[int] = (
                     self.num_dispatch_threads if self.relay_skip_dispatch_barrier
@@ -8134,7 +8140,7 @@ class TokenInPullTokenBackPush:
                     # Step 3, lane-parallel form: lanes 0..slots-1 of SM0 warp 0
                     # each post one remote rail peer's metadata vector from the
                     # same instruction stream; lane 0 then waits in Step 5a.
-                    # (early Stage 1 (field 60) posts it from the Stage 1 issuer instead.)
+                    # (Early Stage 1 posts it from the Stage 1 issuer instead.)
                     if sm_idx == Int32(0) and warp_idx == Int32(0):
                         from nccl.core.device import cute as nccl_cute
 
@@ -8351,7 +8357,7 @@ class TokenInPullTokenBackPush:
                 # totals of the previous chunks are the warp-uniform base of the next
                 # one, so ranks with more than 32 experts (seed EP 16 x 640 experts =
                 # 40 per rank) get the same layout the single-thread form used to
-                # produce (2026-10-22; the single-thread form is gone).
+                # produce (the single-thread form is gone).
                 lay_invalid = Int32(0)
                 lay_total_data_i64 = Int64(0)
                 lay_total_sf_i64 = Int64(0)
@@ -9026,7 +9032,7 @@ class TokenInPullTokenBackPush:
                     tma_src_addr = (
                         inp_tok_local_base
                         + cur_peer_offset
-                        + Int64(src_token * Int32(self.hidden_bytes))
+                        + Int64(src_token) * Int64(self.hidden_bytes)
                     )
                     tma_load_1d_raw(
                         pull_buffer_warp_ptr,
@@ -9280,6 +9286,13 @@ class TokenInPullTokenBackPush:
                             _iket.range_push("Pull.Arrival_Atomic")
 
 
+                    if cutlass.const_expr(getattr(self, "dispatch_row_transform", None) is not None):
+                        cute.arch.sync_warp()
+                        self.dispatch_row_transform(
+                            pull_buffer_ptr + warp_idx * Int32(self.hidden_bytes),
+                            fc1_input_token_buffer, fc1_input_sf_buffer, pool_token_idx, lane_idx,
+                        )
+
                     # Accumulate this token's release target into the rotating-lane
                     # batch tracker.  task_tile_idx is warp-uniform (token_idx /
                     # expert offsets are warp-wide), so every lane runs the same
@@ -9443,6 +9456,11 @@ class TokenInPullTokenBackPush:
         # All lanes may publish a delayed flag; join after the elected
         # lane has observed completion of the global payload store.
         cute.arch.sync_warp()
+        if cutlass.const_expr(getattr(self, "dispatch_row_transform", None) is not None):
+            self.dispatch_row_transform(
+                pull_buffer_ptr + slot * Int32(self.hidden_bytes),
+                fc1_input_token_buffer, fc1_input_sf_buffer, pool_idx, lane_idx,
+            )
         target = (fc1_ready_counter.iterator + task_idx).toint()
         flag_tracker = flag_tracker.accumulate(Int32(0), self._flag_batch, target)
         cute.arch.sync_warp()
@@ -9488,6 +9506,15 @@ class TokenInPullTokenBackPush:
         with cute.arch.elect_one():
             cute.arch.cp_async_bulk_commit_group()
             cute.arch.cp_async_bulk_wait_group(0, read=False)
+        if cutlass.const_expr(getattr(self, "dispatch_row_transform", None) is not None):
+            cute.arch.sync_warp()
+            for stage in cutlass.range_constexpr(self.dispatch_pull_depth):
+                if Int32(stage) < count:
+                    pool_idx = cute.arch.shuffle_sync(queued_pool_idx, stage)
+                    self.dispatch_row_transform(
+                        pull_buffer_ptr + Int32(stage * self.hidden_bytes),
+                        fc1_input_token_buffer, fc1_input_sf_buffer, pool_idx, lane_idx,
+                    )
         # Every payload and auxiliary store precedes every ready release.
         # Lane s retains the ready target for slot s, including a partial tail.
         cute.arch.sync_warp()
@@ -11395,8 +11422,14 @@ class TokenInPullTokenBackPush:
             while index < groups * self.num_topk:
                 rank_routes[index, 0] = Int32(-1)
                 index += workers * 32
+            if cutlass.const_expr(self.iket_enabled):
+                rank_routes_sync_range = _iket.range_start(
+                    "megamoe_grid_sync_wait", IKET_MEGA_GRID_SYNC_WAIT_RANK_ROUTES_CLEAR
+                )
             software_grid_sync(grid_sync_counter, cta, sm_count, group_threads,
                                num_threads=self.active_dispatch_threads)
+            if cutlass.const_expr(self.iket_enabled):
+                _iket.range_end(rank_routes_sync_range, IKET_MEGA_GRID_SYNC_WAIT_RANK_ROUTES_CLEAR)
             if cutlass.const_expr(self.parallel_route_scatter and self.peer_stripe_rows == 0):
                 # Split scatter: every warp walks the experts with running
                 # bases and writes, of pair (expert, source), the 32-route
@@ -11548,8 +11581,14 @@ class TokenInPullTokenBackPush:
                         rank_routes[key, 2] = ready_base + rel // self.cluster_tile_tokens
                         pos += Int32(32)
                     pair += workers
+            if cutlass.const_expr(self.iket_enabled):
+                rank_routes_sync_range = _iket.range_start(
+                    "megamoe_grid_sync_wait", IKET_MEGA_GRID_SYNC_WAIT_RANK_ROUTES_BUILD
+                )
             software_grid_sync(grid_sync_counter, cta, sm_count, group_threads,
                                num_threads=self.active_dispatch_threads)
+            if cutlass.const_expr(self.iket_enabled):
+                _iket.range_end(rank_routes_sync_range, IKET_MEGA_GRID_SYNC_WAIT_RANK_ROUTES_BUILD)
         buf = storage.pull_buffer.data_ptr() + warp * self.hidden_bytes
         bar = storage.pull_mbar.data_ptr() + warp
         if lane == 0:
@@ -12024,7 +12063,7 @@ class TokenInPullTokenBackPush:
                     token_comm_args.nvlink_barrier_signal, token_comm_args.nvlink_barrier_counter,
                     token_comm_args.grid_sync_counter, token_comm_args.peer_rank_ptr_mapper,
                     cta_linear_id, local_warp_idx, lane_idx, num_sms=token_comm_args.sm_count,
-                    prologue_grid_sync=False, epilogue_grid_sync=True, sync_threads=self.active_dispatch_threads,
+                    prologue_grid_sync=False, epilogue_grid_sync=True, sync_num_threads=self.active_dispatch_threads,
                 )
             else:
                 # CTA 0 reads the overlap word before anything of this launch
@@ -12339,7 +12378,7 @@ class TokenInPullTokenBackPush:
                 nvlink_barrier_counter=token_comm_args.nvlink_barrier_counter,
                 mc_base=token_comm_args.nvlink_barrier_mc_base,
             )
-        # Field 60: the relay warps go straight from their own dispatch_prep
+        # The relay warps go straight from their own dispatch_prep
         # to the Stage 1 pack; the dispatch warps run dispatch_barrier alone.
 
         if cutlass.const_expr(self.pipeline_timing_enabled):
