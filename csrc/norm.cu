@@ -476,7 +476,6 @@ void fused_qk_rmsnorm_rope_run(TensorView qkv_in, TensorView q_weight, TensorVie
   TVM_FFI_ICHECK(is_aligned(v_out.data_ptr(), out_align))
       << "v_out must be " << out_align << "-byte aligned";
 
-
   ffi::CUDADeviceGuard device_guard(qkv_in.device().device_id);
   const cudaStream_t stream = get_stream(qkv_in.device());
 
