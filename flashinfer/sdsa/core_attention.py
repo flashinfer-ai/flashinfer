@@ -116,9 +116,11 @@ def core_attention_nvfp4(
         recommended), zero-filled before its first use and reserved for this
         function: its first :data:`ZEROED_WORKSPACE_BYTES` must stay zero, and
         every call leaves them zero. On compute capability 9.0 the prefill kernel
-        converts each request's whole block-table row to FP8 (32 KB per page), so
-        a request of ``max_pages`` pages needs ``max_pages * 32 KB`` of it; padded
-        calls (``top_k`` below 2048) use the last 64 MB for the padded rows.
+        needs ``max_pages * 32 KiB`` to convert one request's block-table row
+        to FP8. It also needs scratch space for the key union, row masks, tile
+        metadata, and alignment. Padded prefill (``top_k`` below 2048) needs
+        all of that scratch space in addition to the zeroed prefix and the
+        final 64 MiB padding buffer.
     bmm1_scale : float
         The score scale: softmax scale times the query, K and NVFP4 global
         scales; positive.
