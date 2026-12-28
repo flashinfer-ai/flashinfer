@@ -93,7 +93,24 @@ def _device():
 _SM_COUNT = {}
 
 
-_CLUSTERS = {}
+_DEV_CAPS = {}
+
+
+def _device_caps() -> tuple[int, tuple[int, int, int]]:
+    """``(_sm_count(), _cluster_capacity())`` of the CURRENT device from one
+    per-device entry: the eager launch-cache keys read both, and one
+    ``current_device()`` plus one dict lookup keeps the second probe off the
+    per-call path."""
+    d = torch.cuda.current_device()
+    v = _DEV_CAPS.get(d)
+    if v is None:
+        from ...cute_dsl.utils import get_max_active_clusters
+
+        v = _DEV_CAPS[d] = (
+            _sm_count_of(d),
+            tuple(get_max_active_clusters(cs, d) for cs in (2, 4, 8)),
+        )
+    return v
 
 
 def _cluster_capacity() -> tuple[int, int, int]:
@@ -102,12 +119,13 @@ def _cluster_capacity() -> tuple[int, int, int]:
     register path (``clusters``). Best effort: if the probe fails the helper
     falls back to SM count / cluster size, which overstates GPC packing and
     leaves the cap as loose as before."""
-    d = torch.cuda.current_device()
-    v = _CLUSTERS.get(d)
-    if v is None:
-        from ...cute_dsl.utils import get_max_active_clusters
+    return _device_caps()[1]
 
-        v = _CLUSTERS[d] = tuple(get_max_active_clusters(cs, d) for cs in (2, 4, 8))
+
+def _sm_count_of(d: int) -> int:
+    v = _SM_COUNT.get(d)
+    if v is None:
+        v = _SM_COUNT[d] = int(torch.cuda.get_device_properties(d).multi_processor_count)
     return v
 
 
@@ -115,11 +133,7 @@ def _sm_count() -> int:
     """SM count of the CURRENT device (per-device cache). FlashInfer-local
     knob of ``route()``'s register-resident band (``wide`` / one-wave tests);
     the streaming-path constants stay at upstream's 148 — see route()."""
-    d = torch.cuda.current_device()
-    v = _SM_COUNT.get(d)
-    if v is None:
-        v = _SM_COUNT[d] = int(torch.cuda.get_device_properties(d).multi_processor_count)
-    return v
+    return _sm_count_of(torch.cuda.current_device())
 
 
 def _arch_token() -> str:
@@ -1019,7 +1033,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     ``page_shift`` (log2 page size, hint-free only) selects the PAGED engines: the
     page table rides in the dead pre_idx slot and every emitted index leaves the
     kernel as a physical KV slot (see ``_pt_xf`` in the device module)."""
-    sms = _sm_count()
+    sms, clusters = _device_caps()
     hint_free = bool(hint_free)
     paged = page_shift is not None
     if paged and not hint_free:
@@ -1032,7 +1046,6 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    clusters = _cluster_capacity()
     key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms, clusters)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
@@ -2095,7 +2108,8 @@ _GVR_MAX_DEV = GVR_MAX_DEV
 # per-family launcher builders (cold path: once per distinct shape key)
 # ---------------------------------------------------------------------------
 def _build_launcher(b, n, npad, k):
-    rd = route(b, n, npad, k, sms=_sm_count(), clusters=_cluster_capacity())
+    sms, clusters = _device_caps()
+    rd = route(b, n, npad, k, sms=sms, clusters=clusters)
     fam = rd["kernel"]
     tpl = tuple(rd["tpl"])
     rt = rd["rt"]
@@ -2276,7 +2290,7 @@ def _run_impl(logits, pre_idx, n_valid, indices, ws, values=None):
                 values[:, n:] = torch.finfo(_F32).min  # -FLT_MAX pad
         return
 
-    key = (b, n, npad, k, _arch_token(), _sm_count(), _cluster_capacity())
+    key = (b, n, npad, k, _arch_token(), *_device_caps())
     lc = _LAUNCH_CACHE.get(key)
     if lc is None:
         lc = _build_launcher(b, n, npad, k)
@@ -2705,8 +2719,8 @@ def run_varlen(
                 vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
             return
         key = (
-            num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count(),
-            _cluster_capacity(),
+            num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(),
+            *_device_caps(),
         )
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
@@ -2905,8 +2919,7 @@ def warmup_varlen(
     rows_list = []
     r = nn
     r_max = req_rows[-1]
-    sms = _sm_count()
-    clusters = _cluster_capacity()
+    sms, clusters = _device_caps()
     while r <= r_max:
         plan_free = route(
             r,
