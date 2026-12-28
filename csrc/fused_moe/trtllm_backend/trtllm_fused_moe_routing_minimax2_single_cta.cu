@@ -18,6 +18,8 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 #include "flashinfer/trtllm/fused_moe/DevKernel.h"
 #include "flashinfer/trtllm/fused_moe/RoutingCustomPolicy.cuh"
@@ -178,6 +180,12 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
   }
 }
 
+bool isForceBlockPerTokenRequested() {
+  char const* raw = std::getenv("FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN");
+  return raw != nullptr &&
+         (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 || std::strcmp(raw, "ON") == 0);
+}
+
 // Query each call because a process can switch its current device.
 bool isSupportedDevice() {
   int device;
@@ -211,7 +219,8 @@ bool isSupportedCall(routingCustom::Data const& data, int32_t numFusedSharedExpe
 
 bool run(routingCustom::Data const& data, int32_t numFusedSharedExpert, int32_t nGroup,
          cudaStream_t stream) {
-  if (!isSupportedCall(data, numFusedSharedExpert, nGroup) || !isSupportedDevice()) {
+  if (isForceBlockPerTokenRequested() || !isSupportedCall(data, numFusedSharedExpert, nGroup) ||
+      !isSupportedDevice()) {
     return false;
   }
 

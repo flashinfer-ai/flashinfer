@@ -3384,9 +3384,11 @@ def test_mxfp8_block_scale_moe_routing_replay_out(routing_method_type, num_token
     )
 
 
-def test_minimax2_single_cta_routing_replay_and_gemm1_bias(cache_permute_indices):
+def test_minimax2_single_cta_routing_replay_and_inverse_map(cache_permute_indices):
     """MiniMax2 128-expert top-4 at 16 tokens exercises mPtrRoutingReplayOut and
-    mPtrPermutedIdxToExpandedIdx (via gemm1_bias) in routingMiniMax2SingleCtaKernel."""
+    mPtrPermutedIdxToExpandedIdx (via NVFP4 fused-finalize staged routing)."""
+    from flashinfer.jit.fused_moe import gen_trtllm_gen_fused_moe_sm100_module
+
     compute_capability = get_compute_capability(torch.device(device="cuda"))
     if compute_capability not in [(10, 0), (10, 3)]:
         pytest.skip("MiniMax2 single-CTA routing specialization targets SM100/SM103.")
@@ -3462,10 +3464,71 @@ def test_minimax2_single_cta_routing_replay_and_gemm1_bias(cache_permute_indices
         atol=0,
     )
 
-    # gemm1_bias allocates permuted_idx_to_expanded_idx and consumes it in FC1.
-    gemm1_bias = 0.05 * torch.randn(
-        (num_experts, 2 * intermediate_size), device=device, dtype=torch.float32
+    # Staged NVFP4 fused-finalize routing allocates permuted_idx_to_expanded_idx from logits
+    # and returns it as the final element of the routing output list.
+    packed_hs = torch.zeros(
+        (num_tokens, hidden_size // 2), device=device, dtype=torch.uint8
     )
+    hs_scale = torch.ones(
+        (num_tokens, hidden_size // 16), device=device, dtype=torch.float8_e4m3fn
+    )
+    empty_idx = torch.empty(0, device=device, dtype=torch.int32)
+    empty_w = torch.empty(0, device=device, dtype=torch.bfloat16)
+    one_scalar = torch.ones(num_experts, device=device, dtype=torch.float32)
+    staged_replay = torch.full(
+        (num_tokens, top_k), -1, device=device, dtype=torch.int16
+    )
+    staged = (
+        gen_trtllm_gen_fused_moe_sm100_module()
+        .build_and_load()
+        .trtllm_moe_run_routing_fp4_nvfp4_fused_finalize(
+            routing_logits,
+            routing_bias,
+            empty_idx,
+            empty_w,
+            packed_hs,
+            hs_scale,
+            None,
+            None,
+            None,
+            None,
+            one_scalar,
+            one_scalar,
+            one_scalar,
+            num_experts,
+            top_k,
+            None,
+            None,
+            intermediate_size,
+            0,
+            num_experts,
+            1.0,
+            RoutingMethodType.MiniMax2.value,
+            True,
+            [-1, -1],
+            WeightLayout.MajorK.value,
+            ActivationType.Swiglu.value,
+            True,
+            [],
+            staged_replay,
+        )
+    )
+    e2p = staged[1].flatten().long()
+    padded_count = int(staged[6].item())
+    p2e = staged[-1].long()
+    assert torch.equal(
+        p2e[e2p], torch.arange(num_tokens * top_k, device=device, dtype=torch.long)
+    )
+    unused = torch.ones(padded_count, device=device, dtype=torch.bool)
+    unused[e2p] = False
+    assert (p2e[:padded_count][unused] == -1).all()
+    torch.testing.assert_close(
+        staged_replay.long().sort(dim=-1).values,
+        planted.sort(dim=-1).values,
+        rtol=0,
+        atol=0,
+    )
+
     run_moe_test(
         num_tokens=num_tokens,
         hidden_size=1024,
@@ -3493,7 +3556,6 @@ def test_minimax2_single_cta_routing_replay_and_gemm1_bias(cache_permute_indices
         cache_permute_indices=cache_permute_indices,
         routing_logits_dtype=torch.float32,
         routing_bias_dtype=torch.float32,
-        gemm1_bias=gemm1_bias,
     )
 
 

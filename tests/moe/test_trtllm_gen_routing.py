@@ -1541,7 +1541,7 @@ def test_coop_block_bit_exact(
     ],
 )
 def test_minimax2_single_cta_routing(
-    num_tokens, tile_tokens_dim, hot_experts, enable_pdl
+    monkeypatch, num_tokens, tile_tokens_dim, hot_experts, enable_pdl
 ):
     """9..32 tokens with 128 local experts, top-4, and fp32 logits/bias dispatch to
     routingMiniMax2SingleCtaKernel on SM100/SM103; 8 and 33 tokens keep routingCustom."""
@@ -1595,3 +1595,17 @@ def test_minimax2_single_cta_routing(
         )
         check_selection(fallback, permute_info, ref_scores, top_k)
         check_permutation(fallback, permute_info, num_tokens, top_k)
+
+        # Operator override yields to routingCustom's block-per-token split path.
+        monkeypatch.setenv("FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN", "1")
+        forced = trtllm_gen_routing(
+            logits,
+            bias,
+            RoutingMethodType.MiniMax2,
+            top_k,
+            routed_scaling_factor=scale,
+            tile_tokens_dim=tile_tokens_dim,
+            enable_pdl=False,
+        )
+        check_selection(forced, permute_info, ref_scores, top_k)
+        check_permutation(forced, permute_info, num_tokens, top_k)
