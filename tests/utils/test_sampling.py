@@ -4818,3 +4818,111 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         else:
             # rows 0 and 2 keep their argmax alone, and row i's argmax is class i.
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
+
+
+def _strided_per_row(values, dtype, device):
+    """A 1D view with stride 2, like ``params[::2]``, that the kernels read by slot."""
+    backing = torch.zeros(len(values) * 2, dtype=dtype, device=device)
+    backing[::2] = torch.as_tensor(values, dtype=dtype, device=device)
+    view = backing[::2]
+    assert not view.is_contiguous()
+    return view
+
+
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+def test_sampling_strided_per_row_arguments(indices_dtype):
+    """Strided per-row arguments must sample exactly like their packed copies.
+
+    The kernels read ``indices``, ``top_k``, ``top_p`` and ``min_p`` through the
+    data pointer (``indices[bx]``, ``top_k_arr[row_idx]``), and the wrappers'
+    casts preserve strides, so a view such as ``params[::2]`` used to have row
+    ``i`` read storage slot ``i``. Both calls share the seed and offset, so the
+    RNG stream and therefore the sampled tokens have to match exactly.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(42)
+    batch_size, vocab_size = 8, 128
+    probs = torch.softmax(torch.randn(batch_size, vocab_size, device=device), dim=-1)
+    logits = torch.randn(batch_size, vocab_size, device=device)
+
+    indices = _strided_per_row([3, 1, 0, 2, 5, 4, 7, 6], indices_dtype, device)
+    top_k = _strided_per_row([1, 2, 3, 4, 5, 6, 7, 8], torch.int32, device)
+    top_p = _strided_per_row([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], torch.float32, device)
+    min_p = _strided_per_row(
+        [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4], torch.float32, device
+    )
+
+    threshold_cases = [
+        (
+            "top_k_sampling_from_probs",
+            lambda k: flashinfer.sampling.top_k_sampling_from_probs(
+                probs, k, seed=7, offset=0
+            ),
+            top_k,
+        ),
+        (
+            "top_p_sampling_from_probs",
+            lambda p: flashinfer.sampling.top_p_sampling_from_probs(
+                probs, p, seed=7, offset=0
+            ),
+            top_p,
+        ),
+        (
+            "min_p_sampling_from_probs",
+            lambda p: flashinfer.sampling.min_p_sampling_from_probs(
+                probs, p, seed=7, offset=0
+            ),
+            min_p,
+        ),
+        (
+            "top_k_top_p_sampling_from_probs/joint",
+            lambda k: flashinfer.sampling.top_k_top_p_sampling_from_probs(
+                probs, k, 0.9, filter_apply_order="joint", seed=7, offset=0
+            ),
+            top_k,
+        ),
+        (
+            "top_k_top_p_sampling_from_probs/top_k_first",
+            lambda k: flashinfer.sampling.top_k_top_p_sampling_from_probs(
+                probs, k, 0.9, filter_apply_order="top_k_first", seed=7, offset=0
+            ),
+            top_k,
+        ),
+    ]
+    for name, sample, strided in threshold_cases:
+        assert torch.equal(sample(strided), sample(strided.contiguous())), name
+
+    index_cases = [
+        lambda i: flashinfer.sampling.sampling_from_probs(
+            probs, i, seed=7, offset=0
+        ),
+        lambda i: flashinfer.sampling.top_k_sampling_from_probs(
+            probs, top_k, i, seed=7, offset=0
+        ),
+        lambda i: flashinfer.sampling.top_p_sampling_from_probs(
+            probs, top_p, i, seed=7, offset=0
+        ),
+        lambda i: flashinfer.sampling.min_p_sampling_from_probs(
+            probs, min_p, i, seed=7, offset=0
+        ),
+        lambda i: flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs, top_k, top_p, i, filter_apply_order="joint", seed=7, offset=0
+        ),
+    ]
+    for sample in index_cases:
+        assert torch.equal(sample(indices), sample(indices.contiguous()))
+
+    # The renorm / mask helpers are deterministic, so the packed and the strided
+    # threshold have to produce identical tensors.
+    assert torch.equal(
+        flashinfer.sampling.top_k_renorm_probs(probs, top_k),
+        flashinfer.sampling.top_k_renorm_probs(probs, top_k.contiguous()),
+    )
+    assert torch.equal(
+        flashinfer.sampling.top_k_mask_logits(logits, top_k),
+        flashinfer.sampling.top_k_mask_logits(logits, top_k.contiguous()),
+    )
+    assert torch.equal(
+        flashinfer.sampling.top_p_renorm_probs(probs, top_p),
+        flashinfer.sampling.top_p_renorm_probs(probs, top_p.contiguous()),
+    )

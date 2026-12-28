@@ -245,6 +245,21 @@ def _blackwell_softmax_launches_with_pdl(device_index: int) -> bool:
     return _blackwell_softmax_capability(device_index) in ((10, 3), (10, 7))
 
 
+def _as_contiguous(maybe_arr: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """Return a per-row sampling argument the kernels can read by linear index.
+
+    ``indices``, ``top_k``, ``top_p`` and ``min_p`` are read through the data
+    pointer (``indices[bx]``, ``top_k_arr[row_idx]``), so a non-contiguous view
+    such as ``params[:, 0]`` would make row ``i`` read storage slot ``i``. The
+    casts in the wrappers (``Tensor.to`` / ``Tensor.float`` / ``Tensor.int``)
+    preserve strides, so pack explicitly. Contiguous arguments are returned
+    unchanged.
+    """
+    if maybe_arr is None or maybe_arr.is_contiguous():
+        return maybe_arr
+    return maybe_arr.contiguous()
+
+
 @functools.cache
 def get_sampling_module():
     module = gen_sampling_module().build_and_load()
@@ -297,6 +312,7 @@ def get_sampling_module():
         # to float32
         logits = logits.float()
         batch_size = indices.size(0) if indices is not None else logits.size(0)
+        indices = _as_contiguous(indices)
         out_dtype = indices.dtype if indices is not None else torch.int32
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         if seed is None or offset is None:
@@ -346,6 +362,7 @@ def get_sampling_module():
         device = probs.device
         probs = probs.float()
         batch_size = indices.size(0) if indices is not None else probs.size(0)
+        indices = _as_contiguous(indices)
         out_dtype = indices.dtype if indices is not None else torch.int32
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
@@ -407,9 +424,12 @@ def get_sampling_module():
         device = probs.device
         probs = probs.float()
         maybe_top_p_arr = (
-            maybe_top_p_arr.float() if maybe_top_p_arr is not None else None
+            _as_contiguous(maybe_top_p_arr.float())
+            if maybe_top_p_arr is not None
+            else None
         )
         batch_size = indices.size(0) if indices is not None else probs.size(0)
+        indices = _as_contiguous(indices)
         out_dtype = indices.dtype if indices is not None else torch.int32
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
@@ -473,13 +493,16 @@ def get_sampling_module():
         device = probs.device
         probs = probs.float()
         batch_size = indices.size(0) if indices is not None else probs.size(0)
+        indices = _as_contiguous(indices)
         out_dtype = indices.dtype if indices is not None else torch.int32
         # The kernel reads top_k_arr with the element type it uses for indices and
         # output (IdType), so the threshold tensor has to carry that dtype. Casting
         # unconditionally to int32 makes an int64 indices path reinterpret two int32
         # entries as one int64 and read past the end of the array.
         maybe_top_k_arr = (
-            maybe_top_k_arr.to(out_dtype) if maybe_top_k_arr is not None else None
+            _as_contiguous(maybe_top_k_arr.to(out_dtype))
+            if maybe_top_k_arr is not None
+            else None
         )
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
@@ -543,9 +566,12 @@ def get_sampling_module():
         device = probs.device
         probs = probs.float()
         maybe_min_p_arr = (
-            maybe_min_p_arr.float() if maybe_min_p_arr is not None else None
+            _as_contiguous(maybe_min_p_arr.float())
+            if maybe_min_p_arr is not None
+            else None
         )
         batch_size = indices.size(0) if indices is not None else probs.size(0)
+        indices = _as_contiguous(indices)
         out_dtype = indices.dtype if indices is not None else torch.int32
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
@@ -610,13 +636,18 @@ def get_sampling_module():
         device = probs.device
         probs = probs.float()
         maybe_top_p_arr = (
-            maybe_top_p_arr.float() if maybe_top_p_arr is not None else None
+            _as_contiguous(maybe_top_p_arr.float())
+            if maybe_top_p_arr is not None
+            else None
         )
         batch_size = indices.size(0) if indices is not None else probs.size(0)
+        indices = _as_contiguous(indices)
         out_dtype = indices.dtype if indices is not None else torch.int32
         # See top_k_sampling_from_probs: top_k_arr is read as IdType by the kernel.
         maybe_top_k_arr = (
-            maybe_top_k_arr.to(out_dtype) if maybe_top_k_arr is not None else None
+            _as_contiguous(maybe_top_k_arr.to(out_dtype))
+            if maybe_top_k_arr is not None
+            else None
         )
         samples = torch.empty(batch_size, dtype=out_dtype, device=device)
         valid = torch.empty(batch_size, dtype=torch.bool, device=device)
@@ -679,7 +710,9 @@ def get_sampling_module():
     ) -> torch.Tensor:
         probs = probs.float()
         maybe_top_p_arr = (
-            maybe_top_p_arr.float() if maybe_top_p_arr is not None else None
+            _as_contiguous(maybe_top_p_arr.float())
+            if maybe_top_p_arr is not None
+            else None
         )
         renorm_probs = torch.empty_like(probs)
         module.top_p_renorm_probs(
@@ -718,7 +751,11 @@ def get_sampling_module():
         assert probs.dtype in [torch.float32, torch.float16, torch.bfloat16], (
             f"Unsupported dtype {probs.dtype}, expected float32, float16, or bfloat16"
         )
-        maybe_top_k_arr = maybe_top_k_arr.int() if maybe_top_k_arr is not None else None
+        maybe_top_k_arr = (
+            _as_contiguous(maybe_top_k_arr.int())
+            if maybe_top_k_arr is not None
+            else None
+        )
         renorm_probs = torch.empty_like(probs)
         module.top_k_renorm_probs(
             probs,
@@ -755,7 +792,11 @@ def get_sampling_module():
         assert logits.dtype in [torch.float32, torch.float16, torch.bfloat16], (
             f"Unsupported dtype {logits.dtype}, expected float32, float16, or bfloat16"
         )
-        maybe_top_k_arr = maybe_top_k_arr.int() if maybe_top_k_arr is not None else None
+        maybe_top_k_arr = (
+            _as_contiguous(maybe_top_k_arr.int())
+            if maybe_top_k_arr is not None
+            else None
+        )
         mask_logits = torch.empty_like(logits)
 
         module.top_k_mask_logits(
