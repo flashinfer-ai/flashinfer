@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Trace schemas for the native BF16 multi-head latent MoE weight layouts."""
+"""Trace schemas for the native multi-head latent MoE weight layouts."""
 
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
@@ -51,7 +51,42 @@ def _make_trace(backend, return_routing):
         "expert_groups == num_heads * num_experts",
         "1 <= top_k <= num_experts",
     ]
-    if backend == "sm120":
+    if backend.endswith(("_nvfp4", "_mxfp8")) or "_fp8" in backend:
+        # Packed D512 banks always have two heads of 256 experts.
+        axes["expert_groups"] = Const(value=512, abbrev="")
+        if backend.endswith("_mxfp8"):
+            layout = [
+                ("gate_up_codes", (2097152, 512), "float8_e4m3fn"),
+                ("gate_up_scales", (16384, 4, 32, 4, 4), "uint8"),
+                ("down_codes", (262144, 2048), "float8_e4m3fn"),
+                ("down_scales", (2048, 16, 32, 4, 4), "uint8"),
+            ]
+        elif backend.endswith("_nvfp4"):
+            layout = [
+                ("gate_up_codes", (2097152, 256), "uint8"),
+                ("gate_up_scales", (16384, 8, 32, 4, 4), "float8_e4m3fn"),
+                ("down_codes", (262144, 1024), "uint8"),
+                ("down_scales", (2048, 32, 32, 4, 4), "float8_e4m3fn"),
+                ("gate_bound", (), "float32"),
+            ]
+        else:
+            scalar = backend == "sm100_fp8"
+            layout = [
+                ("gate_up", (512, 4096, 512), "float8_e4m3fn"),
+                ("down", (512, 512, 2048), "float8_e4m3fn"),
+                ("gate_up_scales", (512,) if scalar else (512, 4096), "float32"),
+                ("down_scales", (512,) if scalar else (512, 512), "float32"),
+            ]
+            if backend == "sm120_fp8_bound":
+                layout.append(("gate_bound", (512,), "float32"))
+        for index, (name, shape, dtype) in enumerate(layout, 1):
+            dims = []
+            for size in shape:
+                key = f"packed_{size}"
+                axes[key] = Const(value=size, abbrev="")
+                dims.append(key)
+            inputs[name] = Tensor(dims, param="weights", tuple_idx=index, dtype=dtype)
+    elif backend == "sm120":
         axes["expert_chunks"] = Const(abbrev="c")
         axes["packed_width"] = Const(value=12288, abbrev="")
         inputs["packed_experts"] = Tensor(
@@ -96,14 +131,31 @@ def _make_trace(backend, return_routing):
 
 _TRACES = {
     (backend, return_routing): _make_trace(backend, return_routing)
-    for backend in ("sm90", "sm100", "sm120", "sm120_d512")
+    for backend in (
+        "sm90",
+        "sm100",
+        "sm120",
+        "sm120_d512",
+        "sm90_fp8",
+        "sm100_fp8",
+        "sm120_fp8",
+        "sm120_fp8_bound",
+        "sm100_mxfp8",
+        "sm100_nvfp4",
+        "sm120_nvfp4",
+    )
     for return_routing in (False, True)
 }
 
 
 def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
     backend = weights.backend
-    if backend == "sm120" and weights.router3.shape[-1] == 512:
+    precision = getattr(weights, "quantization", "bf16")
+    if precision != "bf16":
+        backend = f"{backend}_{precision}"
+        if backend == "sm120_fp8" and len(weights.experts) == 5:
+            backend += "_bound"
+    elif backend == "sm120" and weights.router3.shape[-1] == 512:
         backend = "sm120_d512"
     return _TRACES.get((backend, bool(return_routing)))
 

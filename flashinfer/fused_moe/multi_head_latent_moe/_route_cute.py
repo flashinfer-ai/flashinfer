@@ -126,6 +126,7 @@ class _RouterCute:
         passes=1,
         min_blocks=1,
         agg_rank=True,
+        cache_scores=False,
     ):
         self.row_unroll, self.agg_rank = row_unroll, agg_rank
         self.D, self.E, self.K = dim, experts, top_k
@@ -145,6 +146,9 @@ class _RouterCute:
         )  # one x buffer: the next chunk lands after this chunk's first term
         self.passes = passes if (self.EP // 32) % passes == 0 else 1
         self.EPH = self.EP // self.passes
+        # A whole, unpadded expert tile fits in shared memory. Preserve the
+        # original scores so selected lanes can read them without re-staging.
+        self.cache_scores = cache_scores and self.passes == 1 and experts == self.EP
         self.units = (
             3 * (dim // CHUNK_D) * self.subs
         )  # (d chunk, term, sub) weight units
@@ -412,17 +416,26 @@ class _RouterCute:
             for i in cutlass.range_constexpr(cute.size(acc)):
                 r, col = tCcC[i]
                 if col >= lo and col < lo + self.EPH:
-                    key = cutlass.Int32(_I32_MIN)
-                    if col < E:
-                        bits = _f32_bits(acc[i] + sBias[col])
-                        key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
-                    sK[r, col - lo] = key
+                    if cutlass.const_expr(self.cache_scores):
+                        sK[r, col] = _f32_bits(acc[i])
+                    else:
+                        key = cutlass.Int32(_I32_MIN)
+                        if col < E:
+                            bits = _f32_bits(acc[i] + sBias[col])
+                            key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+                        sK[r, col - lo] = key
             cute.arch.sync_threads()
             car_k = [cutlass.Int32(0)] * RI
             car_e = [cutlass.Int32(0)] * RI
             for i in cutlass.range_constexpr(RI):
                 for j in cutlass.range_constexpr(NJ):
-                    keys[i, j] = sK[r0 + i, lane + 32 * j]
+                    col = lane + 32 * j
+                    raw = sK[r0 + i, col]
+                    if cutlass.const_expr(self.cache_scores):
+                        bits = _f32_bits(_bits_f32(raw) + sBias[col])
+                        keys[i, j] = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+                    else:
+                        keys[i, j] = raw
                 if cutlass.const_expr(
                     p > 0
                 ):  # the picks so far (lane k: pick k) compete with the new slice
@@ -463,20 +476,24 @@ class _RouterCute:
         # Reuse the key tile to gather the original sigmoid scores of the
         # selected experts. Bias affects selection only.
         my_score = cute.make_rmem_tensor((RI,), f32)
-        for i in cutlass.range_constexpr(RI):
-            my_score[i] = f32(0.0)
-        for p in cutlass.range_constexpr(self.passes):
-            lo = p * self.EPH
-            cute.arch.sync_threads()
-            for i in cutlass.range_constexpr(cute.size(acc)):
-                r, col = tCcC[i]
-                if col >= lo and col < lo + self.EPH:
-                    sK[r, col - lo] = _f32_bits(acc[i])
-            cute.arch.sync_threads()
+        if cutlass.const_expr(self.cache_scores):
             for i in cutlass.range_constexpr(RI):
-                e = my_e[i]
-                if lane < K and e >= lo and e < lo + self.EPH:
-                    my_score[i] = _bits_f32(sK[r0 + i, e - lo])
+                my_score[i] = _bits_f32(sK[r0 + i, my_e[i]])
+        else:
+            for i in cutlass.range_constexpr(RI):
+                my_score[i] = f32(0.0)
+            for p in cutlass.range_constexpr(self.passes):
+                lo = p * self.EPH
+                cute.arch.sync_threads()
+                for i in cutlass.range_constexpr(cute.size(acc)):
+                    r, col = tCcC[i]
+                    if col >= lo and col < lo + self.EPH:
+                        sK[r, col - lo] = _f32_bits(acc[i])
+                cute.arch.sync_threads()
+                for i in cutlass.range_constexpr(RI):
+                    e = my_e[i]
+                    if lane < K and e >= lo and e < lo + self.EPH:
+                        my_score[i] = _bits_f32(sK[r0 + i, e - lo])
         if cutlass.const_expr(self.rank):
             if cutlass.const_expr(self.agg_rank):
                 # ranks in two levels: the CTA's own count per expert (shared-memory atomics), then one global atomic per
@@ -669,6 +686,7 @@ def _route_launch(
     ranks=None,
     idx=None,
     probs=None,
+    paired=False,
 ):
     """Router launch. ``idx`` / ``probs``: optional preallocated flat outputs [T*H*K] (int32 / fp32); returned as [T*H, K]."""
     tokens, heads, dim = x.shape
@@ -718,6 +736,8 @@ def _route_launch(
         )
         return idx.view(-1, top_k), probs.view(-1, top_k)
     cfg = dict(_PORTABLE_CFG.get(major, _PORTABLE_CFG[12]))
+    if paired and major == 9 and rank and (dim, experts, top_k) == (512, 256, 8):
+        cfg.update(passes=1, cache_scores=True)
     # The D512, top-8 router spills at the two-CTA register limit. With
     # one CTA per SM all expert keys fit in a single shared-memory pass.
     if major == 12 and rank and (dim, experts, top_k) == (512, 256, 8):
@@ -741,7 +761,15 @@ def route(x, router3, expert_bias, top_k, route_scale, norm_eps=1e-12, normalize
 
 
 def route_plan(
-    x, router3, expert_bias, top_k, route_scale, bm, norm_eps=1e-12, units=False
+    x,
+    router3,
+    expert_bias,
+    top_k,
+    route_scale,
+    bm,
+    norm_eps=1e-12,
+    units=False,
+    paired=False,
 ):
     """:func:`route` with the slot ranks taken by the router (atomics on the per-(head, expert) counts), then the CuTe DSL plan
     from those counts and ranks, all in one :class:`._plan_cute.Workspace` allocation. Returns idx, probs, pos, blk_e, m_max,
@@ -767,6 +795,7 @@ def route_plan(
         ws.ranks,
         ws.idx,
         ws.probs,
+        paired=paired,
     )
     _plan_cute.plan_into(ws, top_k, heads, experts, bm)
     out = (idx, probs, ws.pos, ws.blk_e, m_max, ws.nvb, ws.src)

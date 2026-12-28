@@ -30,6 +30,8 @@ class MultiHeadLatentMoEWeights:
     router3: torch.Tensor
     experts: Tuple[torch.Tensor, ...]
     inter: int
+    paired: bool = False
+    quantization: str = "bf16"
 
 
 @functools.cache
@@ -86,14 +88,45 @@ def _resolve_backend(backend: str, dim: int, inter: int, experts: int, device) -
     return arch
 
 
+def _quantized_module(precision, device):
+    cc = torch.cuda.get_device_capability(device)
+    if precision == "fp8" and cc in ((10, 0), (10, 3)):
+        from . import _fp8_2cta
+
+        return _fp8_2cta
+    if precision == "fp8" and cc in ((9, 0), (12, 0)):
+        from . import _fp8
+
+        return _fp8
+    if precision == "mxfp8" and cc in ((10, 0), (10, 3)):
+        from . import _mxfp8
+
+        return _mxfp8
+    if precision == "nvfp4" and cc in ((10, 0), (10, 3), (12, 0)):
+        from . import _nvfp4
+
+        return _nvfp4
+    raise ValueError(
+        f"unsupported quantization {precision!r} for compute capability {cc}"
+    )
+
+
 def prepare_weights(
     w_gate: torch.Tensor,
     w_up: torch.Tensor,
     w_down: torch.Tensor,
     router_weight: torch.Tensor,
     backend: str = "auto",
+    *,
+    paired: bool = False,
+    quantization: str = "bf16",
 ) -> MultiHeadLatentMoEWeights:
     """Checkpoint layout -> kernel layout, once at load time.
+    Quantization defaults to "bf16". For two local heads, D512/I2048, E256
+    and top-8, "fp8" selects E4M3 on SM90/100/103/120 and "mxfp8" selects
+    block-scaled E4M3 on SM100/103. "nvfp4" selects
+    block-scaled E2M1 on SM100/103/120. Pack finite weights before graph capture.
+    Use paired=True for the optional SM90 D512/I2048 cluster and half-tile schedule.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
     ``backend``: ``"auto"`` (the backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
@@ -108,12 +141,31 @@ def prepare_weights(
         )
     inter = w_gate.shape[-1]
     backend = _resolve_backend(backend, dim, inter, experts, w_gate.device)
+    if paired and (backend, dim, inter) != ("sm90", 512, 2048):
+        raise ValueError("paired requires SM90 D512/I2048")
+    if quantization != "bf16":
+        if paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
+            raise ValueError(
+                "quantized experts require H2 E256 D512 I2048 without paired"
+            )
+        module = _quantized_module(quantization, w_gate.device)
+        with torch.cuda.device(w_gate.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("prepare weights before CUDA graph capture")
+            packed = module.prepare_weights(w_gate, w_up, w_down, router_weight)
+        return MultiHeadLatentMoEWeights(
+            backend, packed.router, packed.experts, inter, quantization=quantization
+        )
     prepared = getattr(_load(backend, dim), f"prepare_{backend}_weights")(
         w_gate, w_up, w_down
     )
     expert_weights = prepared if isinstance(prepared, tuple) else (prepared,)
     return MultiHeadLatentMoEWeights(
-        backend, _route_cute.split_router_weight(router_weight), expert_weights, inter
+        backend,
+        _route_cute.split_router_weight(router_weight),
+        expert_weights,
+        inter,
+        paired,
     )
 
 
@@ -152,13 +204,50 @@ def _check_weights(
         )
     if arch == "sm120" and dim == 512 and inter != 2048:
         raise ValueError("SM120 D=512 requires I=2048")
+    if weights.quantization != "bf16":
+        if weights.paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
+            raise ValueError("invalid quantized weight configuration")
+        _quantized_module(weights.quantization, device)
+        fp8 = torch.float8_e4m3fn
+        if weights.quantization == "mxfp8":
+            layout = [
+                ((2097152, 512), fp8),
+                ((16384, 4, 32, 4, 4), torch.uint8),
+                ((262144, 2048), fp8),
+                ((2048, 16, 32, 4, 4), torch.uint8),
+            ]
+        elif weights.quantization == "nvfp4":
+            layout = [
+                ((2097152, 256), torch.uint8),
+                ((16384, 8, 32, 4, 4), fp8),
+                ((262144, 1024), torch.uint8),
+                ((2048, 32, 32, 4, 4), fp8),
+                ((), torch.float32),
+            ]
+        else:
+            layout = [((512, 4096, 512), fp8), ((512, 512, 2048), fp8)]
+            layout.extend(
+                [
+                    ((512,) if arch == "sm100" else (512, n), torch.float32)
+                    for n in (4096, 512)
+                ]
+            )
+            if arch == "sm120" and len(weights.experts) == 5:
+                layout.append(((512,), torch.float32))
+        if len(weights.experts) != len(layout) or any(
+            t.shape != shape or t.dtype != dtype or t.data_ptr() % 16
+            for t, (shape, dtype) in zip(weights.experts, layout, strict=True)
+        ):
+            raise ValueError("invalid quantized expert tensors")
     shapes: Tuple[Tuple[int, int, int], ...]
     if arch == "sm120" and dim != 512:
         shapes = ((groups, inter // 16, 12288),)
     else:
         shapes = ((groups, 2 * inter, dim), (groups, dim, inter))
     got = tuple(tuple(w.shape) for w in weights.experts)
-    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+    if weights.quantization == "bf16" and (
+        got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts)
+    ):
         raise ValueError(
             f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
         )
@@ -188,7 +277,9 @@ def multi_head_latent_moe(
     applies ``g * sigmoid(swiglu_alpha * g) * (u + 1)`` to the clamped gate
     and up projections and stores its output in bfloat16. The final weighted
     sum accumulates in float32 in a fixed order and rounds once to bfloat16.
-    The output is bitwise deterministic and batch invariant.
+    BF16 output is bitwise deterministic and batch invariant. Low precision
+    requires the default normalization and activation constants, positive
+    route scale and top-8. NVFP4 uses a batch-dependent input gain.
 
     Parameters
     ----------
@@ -252,6 +343,36 @@ def multi_head_latent_moe(
         raise ValueError(f"route_scale must be finite, got {route_scale}")
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
+    if weights.quantization != "bf16":
+        if (top_k, norm_eps, swiglu_alpha, swiglu_limit) != (
+            8,
+            1e-12,
+            1.702,
+            7.0,
+        ) or route_scale <= 0:
+            raise ValueError(
+                "quantized experts require top-8, positive scaling and default activation and normalization"
+            )
+        if not tokens:
+            if not return_routing:
+                return torch.empty_like(x)
+            return (
+                torch.empty_like(x),
+                x.new_empty((0, 2, 8), dtype=torch.int32),
+                x.new_empty((0, 2, 8), dtype=torch.float32),
+            )
+        module = _quantized_module(weights.quantization, device)
+        x = x.contiguous()
+        if x.data_ptr() % 16:
+            x = x.clone()
+        return module.multi_head_latent_moe(
+            x,
+            module._Weights(weights.router3, weights.experts),
+            expert_bias,
+            top_k=top_k,
+            route_scale=route_scale,
+            return_routing=return_routing,
+        )
     backend = _load(weights.backend, dim)
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
@@ -274,9 +395,14 @@ def multi_head_latent_moe(
         block_m,
         norm_eps,
         units,
+        paired=weights.paired,
     )
     x_rows = x.view(tokens * heads, dim)
     run_experts = getattr(backend, f"run_experts_{weights.backend}")
+    if weights.paired:
+        if (weights.backend, dim, weights.inter) != ("sm90", 512, 2048):
+            raise ValueError("paired requires SM90 D512/I2048")
+        expert_kwargs["cluster_up"] = 2
     if units:
         expert_kwargs["units"] = pair[0]
     y = run_experts(

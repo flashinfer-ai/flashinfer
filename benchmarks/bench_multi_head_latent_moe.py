@@ -34,7 +34,9 @@ from flashinfer.fused_moe import (
 from flashinfer.testing import bench_gpu_time
 
 
-def make_inputs(tokens, heads, dim, inter, experts, seed=0):
+def make_inputs(
+    tokens, heads, dim, inter, experts, seed=0, *, quantization="bf16", paired=False
+):
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def randn(*shape, scale=1.0, dtype=torch.float32):
@@ -47,7 +49,9 @@ def make_inputs(tokens, heads, dim, inter, experts, seed=0):
     w_gate = randn(groups, dim, inter, scale=dim**-0.5, dtype=torch.bfloat16)
     w_up = randn(groups, dim, inter, scale=dim**-0.5, dtype=torch.bfloat16)
     w_down = randn(groups, inter, dim, scale=inter**-0.5, dtype=torch.bfloat16)
-    weights = prepare_multi_head_latent_moe_weights(w_gate, w_up, w_down, router)
+    weights = prepare_multi_head_latent_moe_weights(
+        w_gate, w_up, w_down, router, quantization=quantization, paired=paired
+    )
     del w_gate, w_up, w_down
     return x, weights, bias
 
@@ -137,6 +141,12 @@ def main():
         nargs="+",
         default=[1, 16, 128, 1024, 4096, 16384, 28906, 115600],
     )
+    parser.add_argument(
+        "--quantization", choices=("bf16", "fp8", "mxfp8", "nvfp4"), default="bf16"
+    )
+    parser.add_argument(
+        "--paired", action="store_true", help="SM90 D512 paired BF16 schedule"
+    )
     parser.add_argument("--heads", type=int, nargs="+", default=[3])
     parser.add_argument("--dim", type=int, default=256)
     parser.add_argument("--inter", type=int, default=1280)
@@ -165,7 +175,13 @@ def main():
     for heads in args.heads:
         for tokens in args.tokens:
             x, weights, bias = make_inputs(
-                tokens, heads, args.dim, args.inter, args.experts
+                tokens,
+                heads,
+                args.dim,
+                args.inter,
+                args.experts,
+                quantization=args.quantization,
+                paired=args.paired,
             )
 
             def op():

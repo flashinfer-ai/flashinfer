@@ -154,7 +154,7 @@ def _compiled(
         dtypes = (bf16, bf16, bf16, i32, i32, i32)
     elif kind == "down":
         kern = Sm90DownKernel(dim, inter, **opts)
-        dtypes = (bf16, bf16, bf16, i32, i32)
+        dtypes = (bf16, bf16, bf16, i32, i32, i32)
     else:
         kern = Sm90FusedMlpKernel(dim, inter, **opts)
         dtypes = (bf16, bf16, bf16, bf16, i32, i32, i32)
@@ -209,6 +209,7 @@ def run_up_sm90(
     limit=7.0,
     *,
     h_vec=None,
+    skip_upper=False,
     gather_a=True,
     cluster_m=1,
     stages=0,
@@ -217,6 +218,8 @@ def run_up_sm90(
 ):
     """K1 -> h bf16 [m_max, I]. ``gather_a``: ``a_rows`` are the x rows [T*H, D] gathered through ``src`` inside the kernel;
     otherwise ``a_rows`` is a permuted A buffer [m_max, D] (row r = sorted row r) loaded by TMA."""
+    if skip_upper and (cluster_m not in (1, 2) or not gather_a):
+        raise ValueError("Skipping padded halves requires a gathered input")
     groups, n2, dim = w13.shape
     inter = n2 // 2
     h_vec = default_h_vec(dim, inter) if h_vec is None else h_vec
@@ -251,6 +254,7 @@ def run_up_sm90(
         alpha=float(alpha),
         limit=float(limit),
         b_stages=stages,
+        skip_upper=skip_upper,
         gather_a=gather_a,
         h_vec=h_vec,
     )
@@ -259,14 +263,33 @@ def run_up_sm90(
 
 
 def run_down_sm90(
-    h, blk_e, nvb, w2, m_max, *, cluster_m=1, stages=3, num_ctas=None, out=None
+    h,
+    blk_e,
+    nvb,
+    w2,
+    m_max,
+    *,
+    src=None,
+    cluster_m=1,
+    stages=3,
+    num_ctas=None,
+    out=None,
 ):
     """K2: y [m_max, D] bf16 = h @ W_down per 128-row expert block, fp32 accumulation."""
     groups, dim, inter = w2.shape
+    if src is not None and cluster_m != 1:
+        raise ValueError("Skipping padded halves requires single-CTA FC2")
     y = _slot_rows(m_max, dim, h.device, out)
     num_ctas = num_ctas or _max_ctas(cluster_m, _device_index(h))
     stream = torch._C._cuda_getCurrentRawStream(_device_index(h))
-    ptrs = (h.data_ptr(), w2.data_ptr(), y.data_ptr(), blk_e.data_ptr(), nvb.data_ptr())
+    ptrs = (
+        h.data_ptr(),
+        w2.data_ptr(),
+        y.data_ptr(),
+        blk_e.data_ptr(),
+        nvb.data_ptr(),
+        (blk_e if src is None else src).data_ptr(),
+    )
     fn = _compiled(
         "down",
         dim,
@@ -277,6 +300,7 @@ def run_down_sm90(
         stream,
         cluster_m=cluster_m,
         stages=stages,
+        skip_upper=src is not None,
     )
     fn(*ptrs, m_max, groups, stream)
     return y
@@ -374,6 +398,16 @@ def run_experts_sm90(
             raise ValueError("the fused kernel needs weights prepared with h_vec=2")
         return run_fused_sm90(x_rows, src, blk_e, nvb, w13, w2, m_max, alpha, limit)
     a_rows = x_rows if gather_a else gather_rows(x_rows, src)
+    # Keep the same 64-row validity boundary in both kernels. FC2 may
+    # consume a partially padded half, so FC1 always initializes that half.
+    skip_upper = (
+        gather_a
+        and cluster_up == 2
+        and cluster_down == 1
+        and dim == 512
+        and inter == 2048
+        and h_vec == 4
+    )
     h = run_up_sm90(
         a_rows,
         src,
@@ -386,5 +420,14 @@ def run_experts_sm90(
         h_vec=h_vec,
         gather_a=gather_a,
         cluster_m=cluster_up,
+        skip_upper=skip_upper,
     )
-    return run_down_sm90(h, blk_e, nvb, w2, m_max, cluster_m=cluster_down)
+    return run_down_sm90(
+        h,
+        blk_e,
+        nvb,
+        w2,
+        m_max,
+        src=src if skip_upper else None,
+        cluster_m=cluster_down,
+    )

@@ -1,0 +1,80 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Sequence-to-head exchange for equal-length shards of a single request."""
+
+import torch
+import torch.distributed as dist
+
+from .api import multi_head_latent_moe
+
+
+def run_pipeline(
+    x, weights, bias, group, *, chunk_rows, top_k, route_scale, overlap=True
+):
+    """Exchange [local rows, all heads, D] for [all rows, local heads, D].
+
+    Each NCCL rank supplies the same number of rows and chunk size. Rank i
+    owns the i-th contiguous range of heads. Keep one dispatch in flight
+    while processing the previous chunk. The reverse exchange is enqueued
+    after its producer and joined only after launching the next projection.
+    Work.wait() inserts a stream dependency on CUDA. All ranks must issue
+    identical collective sequences. NVFP4 input gain is per chunk.
+    """
+    world = dist.get_world_size(group)
+    heads = weights.router3.shape[1]
+    dim = weights.router3.shape[-1]
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim != 3
+        or x.shape[1:] != (world * heads, dim)
+    ):
+        raise ValueError("expected BF16 CUDA [local tokens, world * local heads, D]")
+    if chunk_rows <= 0 or not len(x):
+        raise ValueError("chunk_rows and local tokens must be positive")
+    if dist.get_backend(group) != "nccl":
+        raise ValueError("the CUDA pipeline requires an NCCL process group")
+
+    def exchange(source):
+        target = torch.empty_like(source)
+        work = dist.all_to_all_single(target, source, group=group, async_op=True)
+        return work, target
+
+    def dispatch(rows):
+        send = rows.reshape(len(rows), world, heads, dim).transpose(0, 1).contiguous()
+        return exchange(send)
+
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+
+    def finish(pending):
+        start, work, received = pending
+        work.wait()
+        count = received.shape[1]
+        out[start : start + count].view(count, world, heads, dim).copy_(
+            received.transpose(0, 1)
+        )
+
+    chunks = x.split(chunk_rows)
+    pending = None
+    incoming = dispatch(chunks[0])
+    for i, rows in enumerate(chunks):
+        work, received = incoming
+        if overlap and i + 1 < len(chunks):
+            incoming = dispatch(chunks[i + 1])
+        work.wait()
+        local = received.view(-1, heads, dim)
+        result = multi_head_latent_moe(
+            local, weights, bias, top_k=top_k, route_scale=route_scale
+        )
+        returned = exchange(result.view(world, len(rows), heads, dim))
+        if pending is not None:
+            finish(pending)
+        pending = (i * chunk_rows, *returned)
+        if not overlap:
+            finish(pending)
+            pending = None
+            if i + 1 < len(chunks):
+                incoming = dispatch(chunks[i + 1])
+    if pending is not None:
+        finish(pending)
+    return out

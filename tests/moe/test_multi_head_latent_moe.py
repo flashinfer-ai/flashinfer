@@ -359,3 +359,79 @@ def _check_graph_replay(static_x, static_b, weights, top_k):
         eager = run(static_x.clone(), static_b.clone())
         for a, b in zip(static_out, eager, strict=True):
             assert torch.equal(a, b), seed
+
+
+@pytest.mark.skipif(ARCH != 9, reason="SM90 paired FC2 panels")
+def test_sm90_expert_panel_pairs():
+    """Exercise same-expert and cross-expert pairs with an idle final rank."""
+    problem = ref.make_problem_on("cuda", 1, 512, 512, 2048, 2, seed=87)
+    x, router, bias, gate, up, down = problem
+    router.zero_()
+    router[0, :, 0] = torch.tensor([1, -1], device="cuda")
+    bias.zero_()
+    weights = prepare_multi_head_latent_moe_weights(gate, up, down, router, paired=True)
+    x[:, 0, 0] = -1
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _op(x, weights, bias, 1)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _op(x, weights, bias, 1)
+
+    # A multiple of 128 yields four panels of rows. Other splits yield
+    # five, so a cluster must handle an odd final tile without storing it twice.
+    for split in (0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 511, 512, 64):
+        x[:, 0, 0] = -1
+        x[:split, 0, 0] = 1
+        graph.replay()
+        out, ids, probs = captured
+        assert (ids == 0).sum().item() == split
+        _check(problem, out, ids, probs, 1)
+        eager = _op(x, weights, bias, 1)
+        for got, expected in zip(captured, eager, strict=True):
+            assert torch.equal(got, expected), split
+
+
+@pytest.mark.parametrize("precision", ["fp8", "nvfp4", "mxfp8"])
+def test_quantized_d512(precision):
+    pytest.importorskip("triton")
+    cc = torch.cuda.get_device_capability()
+    if cc not in ((9, 0), (10, 0), (10, 3), (12, 0)):
+        pytest.skip("unsupported quantized architecture")
+    if precision == "mxfp8" and ARCH != 10:
+        pytest.skip("MXFP8 on SM100/103")
+    if precision == "nvfp4" and ARCH == 9:
+        with pytest.raises(ValueError, match="unsupported quantization"):
+            from flashinfer.fused_moe.multi_head_latent_moe.api import _quantized_module
+
+            _quantized_module(precision, torch.device("cuda"))
+        return
+    problem, reference = _prepared(512, 2048, 256, 2, 129, seed=73)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization=precision
+    )
+    for a in (x, x[:17] * 2**-16):
+        target, ids, probs = _op(a, reference, bias, 8)
+        result, indices, scores = _op(a, weights, bias, 8)
+        assert torch.equal(ids, indices)
+        assert torch.equal(probs, scores)
+        error = (result.float() - target.float()).norm() / target.float().norm()
+        assert error < (0.35 if precision == "nvfp4" else 0.12), error
+    with pytest.raises(ValueError, match="top-8"):
+        _op(x, weights, bias, 4)
+    assert _op(x[:0], weights, bias, 8)[0].shape == x[:0].shape
+    _check_graph_replay(x, bias, weights, 8)
+
+
+@pytest.mark.skipif(ARCH != 9, reason="SM90 paired router")
+def test_paired_routing():
+    problem, reference = _prepared(512, 2048, 256, 2, 129, seed=19)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(gate, up, down, router, paired=True)
+    for got, expected in zip(
+        _op(x, weights, bias, 8), _op(x, reference, bias, 8), strict=True
+    ):
+        assert torch.equal(got, expected)
