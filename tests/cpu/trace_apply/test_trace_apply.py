@@ -406,6 +406,28 @@ def test_dps_preserves_source_layout_for_matching_or_unknown_shape(axes):
 
 
 @pytest.mark.cpu_only
+def test_rmsnorm_dps_preserves_live_rank():
+    # The trace describes a 2D input, but rmsnorm also accepts [B, H, D].
+    template = _live_template(FI_API)
+    x = torch.randn(3, 4, 8)
+    namespace = {"input": x, "weight": torch.ones(8)}
+
+    def solution(hidden_states, weight, output):
+        output.copy_(hidden_states)
+
+    out = adapt.adapt_and_call(
+        template=template,
+        fn=solution,
+        namespace=namespace,
+        dps=True,
+        is_inplace=False,
+        dests=adapt.output_dests(template),
+        axes=extract_axes(build_extractor_maps([template]), namespace),
+    )
+    torch.testing.assert_close(out, x)
+
+
+@pytest.mark.cpu_only
 def test_output_adapt_dps_solution():
     tmpl = _live_template(FI_API)
     x = torch.randn(4, 8)

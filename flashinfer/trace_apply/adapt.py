@@ -177,7 +177,16 @@ def _alloc_like(
         # GDN prefill, for example, can have more value heads than queries.
         if all(dim in axes for dim in desc.dim_names):
             shape = tuple(axes[dim] for dim in desc.dim_names)
-            if shape != src.shape:
+            # Only override a source layout when the trace describes the
+            # live rank and declares a different set of output axes. RMSNorm
+            # also accepts [B, H, D] despite its [B, D] trace.
+            if shape != src.shape and any(
+                isinstance(inp, Tensor)
+                and (inp.param or key) == desc.dtype_from
+                and len(inp.dim_names) == src.ndim
+                and inp.dim_names != desc.dim_names
+                for key, inp in template.inputs.items()
+            ):
                 return src.new_empty(shape)
         return torch.empty_like(src)
 
