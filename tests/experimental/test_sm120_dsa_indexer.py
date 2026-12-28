@@ -680,6 +680,107 @@ def test_ragged_top_k(top_k):
         q0, k0 = q0 + lq, k0 + lk
 
 
+@pytest.mark.parametrize(
+    "where,fp4",
+    [("k_scale", False), ("w", False), ("w", True)],
+    ids=["k_scale-fp8", "w-fp8", "w-mxfp4"],
+)
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")], ids=["nan", "inf"])
+@pytest.mark.parametrize("heads,top_k", [(64, 512), (32, 2048)])
+@pytest.mark.parametrize(
+    "lq,lk",
+    [
+        (40, 9000),  # resident, a split rest only
+        (1536, 9000),  # resident, whole waves (up to 192 SMs)
+        (40, 40000),  # resident, long rows
+        (40, 70000),  # sampled-threshold scan
+    ],
+)
+def test_ragged_nonfinite_order(where, fp4, bad, heads, top_k, lq, lk):
+    """One non-finite key scale or head weight: a NaN score ranks last, as
+    -inf, and every other score keeps its place."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(lq + lk + heads)
+    q = _queries(fp4, (lq, heads), gen, dev)
+    k = _keys(fp4, (lk,), gen, dev)
+    w = _weights((lq, heads), gen, dev)
+    full = _scores(q.value, w, k.value)
+    key, row = 5, lq // 2
+    if where == "k_scale":
+        k.scale[key] = bad
+    else:
+        w[row, 3] = bad
+    # Zeroed: a slot the kernels leave unwritten then reads as key 0.
+    idx, sc = dsa_indexer_det_topk(
+        q.data,
+        k.data,
+        w,
+        torch.tensor([0, lq], dtype=torch.int32, device=dev),
+        torch.tensor([0, lk], dtype=torch.int32, device=dev),
+        top_k=top_k,
+        indices=torch.zeros(lq, top_k, dtype=torch.int32, device=dev),
+        backend="sm120",
+        k_scale=k.scale,
+        q_scale=q.scale,
+    )
+    assert not bool(sc.isnan().any())
+    for u in range(lq):
+        n = _visible(lq, lk, u, None, 1)
+        ref = full[u, :n]
+        if where == "k_scale":
+            # inf times the head sums is +-inf, or NaN (inf - inf, 0 * inf).
+            first = bad == float("inf") and bool((idx[u] == key).any())
+            ref[key] = torch.inf if first else -torch.inf
+        elif u == row and bad != bad:
+            ref[:] = -torch.inf  # every key's score is NaN
+        elif u == row:
+            # Every key's score is +-inf or NaN: only the ids' form is fixed.
+            assert bool((idx[u, 1:] > idx[u, :-1]).all()), f"row {u}: ids"
+            assert int(idx[u, 0]) >= 0 and int(idx[u, -1]) < n, f"row {u}: ids"
+            continue
+        _check_row(idx[u], sc[u], ref, top_k, True, f"row {u}")
+
+
+@pytest.mark.parametrize("bs", [8, 16])
+@pytest.mark.parametrize(
+    "lq,lk",
+    [
+        (40, 9000),  # resident, a split rest only
+        (1536, 9000),  # resident, whole waves (up to 192 SMs)
+        (40, 70000),  # sampled-threshold scan
+    ],
+)
+def test_ragged_candidate_out_nan_blocks(bs, lq, lk):
+    """Every visible block with a NaN score is listed in candidate_out, though
+    the row's own top-k ranks that score last."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(lq + lk + bs)
+    q = _queries(False, (lq, 32), gen, dev)
+    k = _keys(False, (lk,), gen, dev)
+    w = _weights((lq, 32), gen, dev)
+    bad = torch.arange(20, device=dev) * (lk // bs // 21) + 3  # blocks
+    k.scale[bad * bs + 5] = torch.nan
+    out = torch.full((lq, 64), -7, dtype=torch.int32, device=dev)
+    dsa_indexer_det_topk(
+        q.data,
+        k.data,
+        w,
+        torch.tensor([0, lq], dtype=torch.int32, device=dev),
+        torch.tensor([0, lk], dtype=torch.int32, device=dev),
+        top_k=2048,
+        backend="sm120",
+        k_scale=k.scale,
+        q_scale=q.scale,
+        candidate_out=out,
+        candidate_block_size=bs,
+    )
+    visible = torch.tensor([_visible(lq, lk, u, None, 1) for u in range(lq)])
+    seen = visible.to(dev)[:, None] > bad * bs + 5
+    listed = (out[:, :, None] == bad).any(dim=1)
+    assert bool(seen.any())
+    assert bool((listed | ~seen).all())
+
+
 def test_ragged_max_seqlen_k():
     """A bound on the segments' keys changes the launches, not the result; a
     bound of 0 (or no keys at all) leaves every row padding."""
