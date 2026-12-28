@@ -621,7 +621,10 @@ class PagedSelectiveTopK:
                 # of the same history. Use CUPTI to isolate one cold graph
                 # call without including the flush or warming those pages.
                 tuning_config=TuningConfig(
-                    use_cuda_graph=True, use_cold_l2_cache=True, prefer_cupti=True
+                    use_cuda_graph=True,
+                    use_cold_l2_cache=True,
+                    prefer_cupti=True,
+                    profiling_repeat=40,
                 ),
             )
             index = runner.choose_index(tuner, self.device)
