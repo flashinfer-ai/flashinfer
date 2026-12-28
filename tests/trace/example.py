@@ -14,6 +14,8 @@ Requires a CUDA-capable GPU.
 
 Results:
 - single_prefill_h32_kv8_d128.json
+- single_prefill_hnd_h32_kv8_d128.json
+- single_prefill_custom_mask_asym_h32_kv8_d128_dv64.json
 - single_prefill_custom_mask_h32_kv8_d128.json
 - single_prefill_custom_mask_hnd_h32_kv8_d128.json
 - ulysses_exchange_chunks_ws1_c256.json
@@ -848,11 +850,23 @@ sa_v_pf = torch.randn(sa_KV, sa_Hk, sa_D, dtype=torch.bfloat16, device=device)
 with contextlib.suppress(Exception):
     flashinfer.single_prefill_with_kv_cache(sa_q_pf, sa_k_pf, sa_v_pf, causal=True)
 with contextlib.suppress(Exception):
+    flashinfer.single_prefill_with_kv_cache(
+        sa_q_pf,
+        sa_k_pf.transpose(0, 1).contiguous(),
+        sa_v_pf.transpose(0, 1).contiguous(),
+        kv_layout="HND",
+        causal=True,
+    )
+with contextlib.suppress(Exception):
     sa_mask = torch.ones(sa_Q, sa_KV, dtype=torch.bool, device=device).tril(
         sa_KV - sa_Q
     )
     flashinfer.single_prefill_with_kv_cache(
         sa_q_pf, sa_k_pf, sa_v_pf, custom_mask=sa_mask
+    )
+with contextlib.suppress(Exception):
+    flashinfer.single_prefill_with_kv_cache(
+        sa_q_pf, sa_k_pf, sa_v_pf[..., :64].contiguous(), custom_mask=sa_mask
     )
 with contextlib.suppress(Exception):
     flashinfer.single_prefill_with_kv_cache(
