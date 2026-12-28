@@ -4065,6 +4065,8 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
     class CuteDSLWarpSplitKBf16Runner(_CuteDSLBf16Runner):
         def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
             a, b, bias, _, out, *_ = inputs
+            if out.dtype != torch.bfloat16:
+                return False
             try:
                 validate_inputs(a, b, out, bias)
             except ValueError:
