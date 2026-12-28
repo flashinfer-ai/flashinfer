@@ -392,13 +392,13 @@ def core_attention_fp8(
     target = _cake.target_of(query.device)
     if (
         target != "sm90"
-        or num_heads > _CAKE_HEADS
+        or not 1 <= num_heads <= _CAKE_HEADS
         or top_k > _CAKE_TOP_K
         or _cake.module(target) is None
     ):
         raise ValueError(
-            "core_attention_fp8 runs on compute capability 9.0, with at most "
-            f"{_CAKE_HEADS} heads and top_k {_CAKE_TOP_K}, on kernels that must build "
+            "core_attention_fp8 runs on compute capability 9.0, with "
+            f"1 to {_CAKE_HEADS} heads and top_k at most {_CAKE_TOP_K}, on kernels that must build "
             f"(see the error flashinfer.cake_sdsa_nvfp4 logged): got target {target}, "
             f"{num_heads} heads and top_k {top_k}"
         )

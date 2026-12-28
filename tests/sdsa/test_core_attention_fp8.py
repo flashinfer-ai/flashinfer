@@ -140,6 +140,25 @@ def _call(a, workspace=None, out=None):
     )
 
 
+@pytest.mark.parametrize("heads", [0, 1])
+def test_fp8_empty_call_heads(heads, monkeypatch):
+    monkeypatch.setattr(cake, "module", lambda target: object())
+    inputs = dict(
+        query=torch.empty(0, heads, HEAD_DIM, device="cuda", dtype=torch.float8_e4m3fn),
+        kv_cache=torch.empty(
+            1, PAGE, 2 * HEAD_DIM, device="cuda", dtype=torch.float8_e4m3fn
+        ),
+        positions=torch.empty(0, TOP_K, device="cuda", dtype=torch.int32),
+        block_table=torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+    )
+    out = torch.empty_like(inputs["query"], dtype=torch.bfloat16)
+    if heads == 0:
+        with pytest.raises(ValueError, match="1 to 32 heads"):
+            _call(inputs, out=out)
+    else:
+        assert _call(inputs, out=out) is out
+
+
 def test_fp8_sliced_positions():
     _module()
     inputs = make_fp8_inputs(decode(32, 2, 512), heads=8)
