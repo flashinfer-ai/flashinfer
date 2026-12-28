@@ -26,9 +26,18 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64._shared.constants import DEFAULT_RANK, HEAD_DIM, QK_CHANNELS, key_tiles
+from flashinfer.experimental.deco_bsa_q64._shared.constants import (
+    DEFAULT_RANK,
+    HEAD_DIM,
+    QK_CHANNELS,
+    key_tiles,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.inputs import hadamard
-from flashinfer.experimental.deco_bsa_q64._shared.runtime import current_stream, num_sms, token_pitches
+from flashinfer.experimental.deco_bsa_q64._shared.runtime import (
+    current_stream,
+    num_sms,
+    token_pitches,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import EIG_THREADS
 from .basis_stacked import eig_only
 from .gram_shards import GRAM_THREADS, gram_tiles
@@ -56,7 +65,12 @@ def _compile(
 
 
 def make_host(
-    basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None), compact_k64=False
+    basis_kernel,
+    v_kernel,
+    v_threads: int,
+    n_vout: int,
+    k_image=(0, 0, None),
+    compact_k64=False,
 ) -> Callable:
     """Return the host function of the chain of a kernel package; every launch takes the shape at run time, so each of
     its two forms (FUSED: the V pass in the basis launch) compiles once per device and presence of lengths.
@@ -125,11 +139,48 @@ def make_host(
         vout = (vo0_p, vo1_p, vo2_p, vo3_p)[:n_vout]
         k_codes, k_scales, k_pitch = k_image
         if cutlass.const_expr(FUSED):
-            gram_tiles(q_p, k_p, rows_p, gram_p, done_p, vo3_p, BH, T, S, H, QP, KP, QH, KH, NQK, lens_p, rows_mode).launch(
-                grid=(BH * 32, 1, 1), block=(GRAM_THREADS, 1, 1), stream=stream,
+            gram_tiles(
+                q_p,
+                k_p,
+                rows_p,
+                gram_p,
+                done_p,
+                vo3_p,
+                BH,
+                T,
+                S,
+                H,
+                QP,
+                KP,
+                QH,
+                KH,
+                NQK,
+                lens_p,
+                rows_mode,
+            ).launch(
+                grid=(BH * 32, 1, 1),
+                block=(GRAM_THREADS, 1, 1),
+                stream=stream,
             )
-            eig_only(q_p, k_p, rows_p, basis_p, gram_p, S, H, QP, KP, QH, KH, NQK, lens_p, rows_mode).launch(
-                grid=(BH, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream,
+            eig_only(
+                q_p,
+                k_p,
+                rows_p,
+                basis_p,
+                gram_p,
+                S,
+                H,
+                QP,
+                KP,
+                QH,
+                KH,
+                NQK,
+                lens_p,
+                rows_mode,
+            ).launch(
+                grid=(BH, 1, 1),
+                block=(EIG_THREADS, 1, 1),
+                stream=stream,
             )
         basis_kernel(
             q_p,
@@ -158,12 +209,19 @@ def make_host(
             lens_p,
             rows_mode,
             FUSED,
-        ).launch(grid=(nspare if FUSED else BH + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream, use_pdl=FUSED)
+        ).launch(
+            grid=(nspare if FUSED else BH + nspare, 1, 1),
+            block=(EIG_THREADS, 1, 1),
+            stream=stream,
+            use_pdl=FUSED,
+        )
         if cutlass.const_expr(not FUSED):
-            v_kernel(v_p, vmax_p, *vout, S, H, VP, VH, T, nspare, nv_items, nv_cta, lens_p).launch(
-                grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream
-            )
-        finish_basis(had_p, basis_p, ut_p).launch(grid=(BH * 32, 1, 1), block=(FINISH_THREADS, 1, 1), stream=stream)
+            v_kernel(
+                v_p, vmax_p, *vout, S, H, VP, VH, T, nspare, nv_items, nv_cta, lens_p
+            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
+        finish_basis(had_p, basis_p, ut_p).launch(
+            grid=(BH * 32, 1, 1), block=(FINISH_THREADS, 1, 1), stream=stream
+        )
         qmap = make_input_map(q_p, B, S, H, QP, QH)
         kmap = make_input_map(k_p, B, S, H, KP, KH)
         qk_kernel(
@@ -184,7 +242,9 @@ def make_host(
             tile_pitch=k_pitch,
             compact_k64=compact_k64,
             wait_for_basis=FUSED,
-        ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream, use_pdl=FUSED)
+        ).launch(
+            grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream, use_pdl=FUSED
+        )
         encode_kernel(
             prov_p,
             gmax_p,
@@ -213,17 +273,22 @@ def _grids(B: int, S: int, H: int, nsm: int) -> tuple[int, int, int, int, int, i
     nqk_items = 2 * BH * T
     # Increase or decrease Q/K concurrency for long, low-head-count single-document inputs.
     # Preserve the established grid at other shapes.
-    grid_budget = (nsm * 7) // 2 if B == 1 and H == 3 and S == 57600 and nsm == 110 else 2 * nsm
+    grid_budget = (
+        (nsm * 7) // 2 if B == 1 and H == 3 and S == 57600 and nsm == 110 else 2 * nsm
+    )
     nqk_cta = 2 * BH * min(2 * T, max(1, grid_budget // (2 * BH)))
     nv_items = BH * T
     nv_cta = min(nv_items, 2 * nsm)
     nenc_cta = min(
-        max((2 * BH * T * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 1), 2 * nsm
+        max((2 * BH * T * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 1),
+        2 * nsm,
     )
     return nspare, nqk_items, nqk_cta, nv_items, nv_cta, nenc_cta
 
 
-def scratch(B: int, S: int, H: int, nsm: int) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
+def scratch(
+    B: int, S: int, H: int, nsm: int
+) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
     """Return the scratch of a chain at this shape on a device of nsm SMs, name -> (dtype, shape).
 
     * ut, vmax, gmax, prov: the bases U^T, the V-scan slots, the group maxima, the provisional block scales.
@@ -277,7 +342,7 @@ def run(
     # the V pass shares the basis launch when the eigenproblems take at most a quarter of the SMs and the grid of the
     # launch has at most as many CTAs as the device has SMs (its scan claims tiles from a counter and waits for
     # tiles, not for CTAs, so the form is correct for any residency; the limit keeps the pass on free SMs)
-    fused = 4 * B * H <= nsm and B * H + nspare <= nsm
+    fused = nsm >= 4 * B * H and B * H + nspare <= nsm
     if not fused:
         buffers["done"].zero_()
         buffers["v_flags"].zero_()

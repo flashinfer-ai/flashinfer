@@ -35,9 +35,25 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import cuda as tma_cuda, primitives as prims
 
 from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import asm
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import bf16x2, f2u, round_m3
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
-from flashinfer.experimental.deco_bsa_q64._shared.constants import E2M1_MAX, QK_CHANNELS, QK_SCALE_ATOMS, QPRE
+from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+    bf16x2,
+    f2u,
+    round_m3,
+)
+from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+    gptr,
+    load_invariant,
+    load_vector,
+    mbar_wait,
+    sptr,
+    store_vector,
+)
+from flashinfer.experimental.deco_bsa_q64._shared.constants import (
+    E2M1_MAX,
+    QK_CHANNELS,
+    QK_SCALE_ATOMS,
+    QPRE,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
     e2m1x2_to_f32x2,
     f32x4_to_e2m1x4,
@@ -77,7 +93,9 @@ def _quant_block(x0: Float32, x1: Float32, x2: Float32, x3: Float32):
     am = cute.arch.fmax(am, cute.arch.shuffle_sync_bfly(am, offset=1))
     am = cute.arch.fmax(am, cute.arch.shuffle_sync_bfly(am, offset=2))
     sc = round_m3(am * Float32(1.0 / E2M1_MAX))
-    inv = Float32(cutlass.select_(sc > Float32(1e-30), cute.arch.rcp_approx(sc), Float32(0.0)))
+    inv = Float32(
+        cutlass.select_(sc > Float32(1e-30), cute.arch.rcp_approx(sc), Float32(0.0))
+    )
     cw = f32x4_to_e2m1x4(x0 * inv, x1 * inv, x2 * inv, x3 * inv)
     d0, d1 = e2m1x2_to_f32x2(cw & Uint32(0xFF))
     d2, d3 = e2m1x2_to_f32x2(cw >> Uint32(8))
@@ -98,15 +116,21 @@ def _emit(
 ):
     """codes of rows g / g+8 for block blk (bytes 8 blk + t, 8 blk + 4 + t), scales by thread blk % 4."""
     cute.arch.store(sptr(Uint8, stg + g * STG_ROW + 8 * blk + t), cw0.to(Uint8))
-    cute.arch.store(sptr(Uint8, stg + g * STG_ROW + 8 * blk + 4 + t), (cw0 >> Uint32(8)).to(Uint8))
+    cute.arch.store(
+        sptr(Uint8, stg + g * STG_ROW + 8 * blk + 4 + t), (cw0 >> Uint32(8)).to(Uint8)
+    )
     cute.arch.store(sptr(Uint8, stg + (g + 8) * STG_ROW + 8 * blk + t), cw1.to(Uint8))
     cute.arch.store(
-        sptr(Uint8, stg + (g + 8) * STG_ROW + 8 * blk + 4 + t), (cw1 >> Uint32(8)).to(Uint8)
+        sptr(Uint8, stg + (g + 8) * STG_ROW + 8 * blk + 4 + t),
+        (cw1 >> Uint32(8)).to(Uint8),
     )
     if t == (blk & 3):
-        cute.arch.store(sptr(Uint16, sst + (g * 12 + blk) * 2), (f2u(sc0) >> Uint32(16)).to(Uint16))
         cute.arch.store(
-            sptr(Uint16, sst + ((g + 8) * 12 + blk) * 2), (f2u(sc1) >> Uint32(16)).to(Uint16)
+            sptr(Uint16, sst + (g * 12 + blk) * 2), (f2u(sc0) >> Uint32(16)).to(Uint16)
+        )
+        cute.arch.store(
+            sptr(Uint16, sst + ((g + 8) * 12 + blk) * 2),
+            (f2u(sc1) >> Uint32(16)).to(Uint16),
         )
 
 
@@ -143,7 +167,12 @@ def make_input_map(base, B, S, H, token_pitch, head_pitch):
         base,
         cutlass.BFloat16,
         (64, 2, H, S, B),
-        (8, Int64(head_pitch) // 16, Int64(token_pitch) // 16, Int64(S) * Int64(token_pitch) // 16),
+        (
+            8,
+            Int64(head_pitch) // 16,
+            Int64(token_pitch) // 16,
+            Int64(S) * Int64(token_pitch) // 16,
+        ),
         (64, 2, 1, QK_WARPS * 16, 1),
         swizzle=tma_cuda.TensorMapSwizzle.s128b,
     )
@@ -152,8 +181,12 @@ def make_input_map(base, B, S, H, token_pitch, head_pitch):
 @dsl_user_op
 def _input_cache_policy(*, loc=None, ip=None):
     return asm(
-        "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;", (), Int64,
-        side_effects=False, loc=loc, ip=ip,
+        "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+        (),
+        Int64,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -164,9 +197,13 @@ def _stage_input(qmap, kmap, side, dst, mbar, head, token, batch):
     cute.arch.mbarrier_arrive_and_expect_tx(mbar, QK_WARPS * 16 * 256)
     policy = _input_cache_policy()
     if side == 0:
-        prims.cp_async_bulk_tensor_shared_cta_global(dst, qmap.get_ptr(), coords, mbar, l2_cache_hint=policy)
+        prims.cp_async_bulk_tensor_shared_cta_global(
+            dst, qmap.get_ptr(), coords, mbar, l2_cache_hint=policy
+        )
     else:
-        prims.cp_async_bulk_tensor_shared_cta_global(dst, kmap.get_ptr(), coords, mbar, l2_cache_hint=policy)
+        prims.cp_async_bulk_tensor_shared_cta_global(
+            dst, kmap.get_ptr(), coords, mbar, l2_cache_hint=policy
+        )
 
 
 def _read_input(af, base, g, t, row0, nv):
@@ -202,7 +239,11 @@ def _store_rows(stg, lane, tok0, dst, bb, hh, S, H):
 
 def ntile_row(r):
     rp = r & 31
-    return 8 * (8 * (r >> 6) + 4 * ((r >> 5) & 1) + ((rp & 7) >> 1)) + 2 * (rp >> 3) + (rp & 1)
+    return (
+        8 * (8 * (r >> 6) + 4 * ((r >> 5) & 1) + ((rp & 7) >> 1))
+        + 2 * (rp >> 3)
+        + (rp & 1)
+    )
 
 
 def _store_tile(stg, lane, warp, tok0, kimg, S):
@@ -343,11 +384,14 @@ def qk_kernel(
             for a in cutlass.range_constexpr(8):
                 s0 = masks[2 * a]
                 s1 = masks[2 * a + 1]
-                aa = [af[4 * a] ^ s0, af[4 * a + 2] ^ s0, af[4 * a + 1] ^ s1, af[4 * a + 3] ^ s1]
+                aa = [
+                    af[4 * a] ^ s0,
+                    af[4 * a + 2] ^ s0,
+                    af[4 * a + 1] ^ s1,
+                    af[4 * a + 3] ^ s1,
+                ]
                 for n in cutlass.range_constexpr(2):
-                    r = mma_bf16(
-                        [Float32(0.0)] * 4, aa, [h16[n * 2], h16[n * 2 + 1]]
-                    )
+                    r = mma_bf16([Float32(0.0)] * 4, aa, [h16[n * 2], h16[n * 2 + 1]])
                     for e in cutlass.range_constexpr(4):
                         yv[a * 8 + n * 4 + e] = r[e]
             # stage 2: 8-point FWHT across the blocks, per in-block position
@@ -368,9 +412,13 @@ def qk_kernel(
                     idx = i * QK_THREADS + tid
                     basis_row = idx >> 4
                     cc = idx & 15
-                    addr = ut_p + (Int64(bh) * 4096 + Int64(basis_row * 128 + cc * 8)) * 2
+                    addr = (
+                        ut_p + (Int64(bh) * 4096 + Int64(basis_row * 128 + cc * 8)) * 2
+                    )
                     basis_vals = load_vector(gptr(Uint32, addr, 16), 4, cop="cg")
-                    store_vector(sptr(Uint32, uts + basis_row * 272 + cc * 16, 16), basis_vals)
+                    store_vector(
+                        sptr(Uint32, uts + basis_row * 272 + cc * 16, 16), basis_vals
+                    )
                 cute.arch.sync_threads()
             for bo in cutlass.range_constexpr(8):
                 x = [yv[bo * 8 + i] * pre for i in range(8)]
@@ -412,7 +460,14 @@ def qk_kernel(
             elif side == 0:
                 _store_rows(stg, lane, tok0, q4_p, bb, hh, S, H)
             else:
-                _store_tile(stg, lane, warp_in_tile, tok0, k4_p + Int64(bh * T + tile) * tile_pitch, S)
+                _store_tile(
+                    stg,
+                    lane,
+                    warp_in_tile,
+                    tok0,
+                    k4_p + Int64(bh * T + tile) * tile_pitch,
+                    S,
+                )
             # provisional scales: 16 rows x 3 atoms x 8 B
             for m in cutlass.range_constexpr(2):
                 idx = lane + 32 * m
@@ -431,7 +486,10 @@ def qk_kernel(
         else:
             # The encode pass reads both halves, even for fully masked tiles.
             for i in cutlass.range(tid, TILE_SCALES // 8, QK_THREADS, unroll=1):
-                store_vector(gptr(Uint32, pbase + Int64(i * 16 + half * 8), 8), (Uint32(0), Uint32(0)))
+                store_vector(
+                    gptr(Uint32, pbase + Int64(i * 16 + half * 8), 8),
+                    (Uint32(0), Uint32(0)),
+                )
     for i in cutlass.range_constexpr(3):
         # All group scales are nonnegative and therefore ordered by their FP32 bits.
         mv = cute.arch.warp_redux_sync(f2u(gm[i]), "max")
@@ -441,7 +499,9 @@ def qk_kernel(
     if tid < 3:
         mv = Uint32(0)
         for wi in cutlass.range_constexpr(QK_WARPS):
-            mv = cutlass.max(mv, cute.arch.load(sptr(Uint32, red + (wi * 4 + tid) * 4), Uint32))
+            mv = cutlass.max(
+                mv, cute.arch.load(sptr(Uint32, red + (wi * 4 + tid) * 4), Uint32)
+            )
         side_ctas = ncta // 2
         cta_in_side = cta - side * side_ctas
         group = side * 3 + tid

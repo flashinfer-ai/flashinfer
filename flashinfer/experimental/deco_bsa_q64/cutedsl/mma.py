@@ -35,9 +35,20 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import warp
 from cutlass.cute.typing import BFloat16, Float8E4M3FN, Float32, Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import load_invariant, load_vector, mbar_wait, sptr
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.fp8pv import ldsm_b8_x2_trans, mma_means_branch
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import ldsm_b16_x4, ldsm_b16_x4_trans, mma_bf16, mma_nvf4
+from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+    load_invariant,
+    load_vector,
+    mbar_wait,
+    sptr,
+)
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.fp8pv import (
+    ldsm_b8_x2_trans,
+)
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+    ldsm_b16_x4,
+    ldsm_b16_x4_trans,
+    mma_nvf4,
+)
 from .layout import K_STEPS, KA_BYTES, QT, SF_BYTES
 
 DIST = 3  # ldmatrix lookahead in MMA steps (tuning constant)
@@ -103,7 +114,9 @@ def mean_b(P, vmoff, paired):
     if not paired:
         return P[16], P[17]
     return tuple(
-        cutlass.select_(vmoff[2], cute.arch.shuffle_sync_bfly(P[16 + h], offset=2), P[18 + h])
+        cutlass.select_(
+            vmoff[2], cute.arch.shuffle_sync_bfly(P[16 + h], offset=2), P[18 + h]
+        )
         for h in range(2)
     )
 
@@ -112,8 +125,10 @@ def mean_mma(O, frag, weights, channel):
     for half in range(2):
         start = 8 * (2 * channel + half)
         out = mma_output_pair(
-            frag[2 * half:2 * half + 2], weights,
-            [O[start + k] for k in range(8)], False,
+            frag[2 * half : 2 * half + 2],
+            weights,
+            [O[start + k] for k in range(8)],
+            False,
         )
         for k in range(8):
             O[start + k] = out[k]
@@ -174,15 +189,19 @@ def mma_phase(
         if step[0] == "m8":
             return paired_mean_frag(means[0], vmoff, step[1], means[1])
         koff = koff_o if step[2] % 2 == 1 else koff_e
-        return ldsm_b16_x4(kst + koff + ((step[2] // 2) % 2) * 32 * 32 + step[1] * KA_BYTES)
+        return ldsm_b16_x4(
+            kst + koff + ((step[2] // 2) % 2) * 32 * 32 + step[1] * KA_BYTES
+        )
 
     def k_ready():
         # the next tile's K' and scales have landed (its full barrier); then its scale words
         if kwait is not None:
             mbar_wait(kwait[0], kwait[1])
         row = sfoff // 16
-        return [load_vector(sptr(Int32, sfst + a * 256 + row * 8, 8), 2) for a in range(K_STEPS)]
-
+        return [
+            load_vector(sptr(Int32, sfst + a * 256 + row * 8, 8), 2)
+            for a in range(K_STEPS)
+        ]
 
     frags = [None] * len(steps)
     if swait is not None:
@@ -206,8 +225,12 @@ def mma_phase(
         if step[0] == "pv":
             # A = V^T of channels 16 ct .. + 15 (the ldmatrix.trans quad in order), B = P^T of queries 8 h .. + 7
             i, ct = step[1], step[2]
-            out = mma_output_pair(b, [P[4 * i + j] for j in range(4)],
-                                  [O[8 * ct + j] for j in range(8)], True)
+            out = mma_output_pair(
+                b,
+                [P[4 * i + j] for j in range(4)],
+                [O[8 * ct + j] for j in range(8)],
+                True,
+            )
             for j in range(8):
                 O[8 * ct + j] = out[j]
         elif step[0] == "m8":
@@ -217,7 +240,12 @@ def mma_phase(
             for h in range(2):
                 nt = 2 * p + h
                 acc[nt] = mma_nvf4(
-                    acc[nt], qa[a], [b[2 * h], b[2 * h + 1]], sfq[a], w[a][nt // 4], nt % 4
+                    acc[nt],
+                    qa[a],
+                    [b[2 * h], b[2 * h + 1]],
+                    sfq[a],
+                    w[a][nt // 4],
+                    nt % 4,
                 )
     return acc
 
@@ -230,7 +258,9 @@ def pv_sparse_quarters(P, O, vst, voff, mask):
     """Run the PV of the 32-key quarters whose bit is set in mask (the tiles with zero and nonzero quarters)."""
     vrow = vst + voff
     vaddrs = [vrow ^ (ct * 16) for ct in range(8)]
-    out = mma_pv_two_quarters([O[j] for j in range(64)], [P[j] for j in range(8)], vaddrs, mask)
+    out = mma_pv_two_quarters(
+        [O[j] for j in range(64)], [P[j] for j in range(8)], vaddrs, mask
+    )
     for j in cutlass.range_constexpr(64):
         O[j] = out[j]
 

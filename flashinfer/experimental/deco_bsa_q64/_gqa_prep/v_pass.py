@@ -29,8 +29,18 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.cute_dsl.attention.deco_attention.common.expmath import RN, bf16x2, e4m3x4, pow2_ceil_448, u2f
-from flashinfer.cute_dsl.attention.deco_attention.common.mem import gptr, load_invariant, store_vector
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
+    RN,
+    bf16x2,
+    e4m3x4,
+    pow2_ceil_448,
+    u2f,
+)
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
+    gptr,
+    load_invariant,
+    store_vector,
+)
 from flashinfer.cute_dsl.attention.deco_attention.constants import V_MEAN_HEADROOM
 from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import (
     EIG_THREADS,
@@ -42,10 +52,19 @@ from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import (
     store_slot,
     SM_RED,
 )
-from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import st_global_cs_b32_pred, st_global_cs_b32_v2_pred
-from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import ld_global_nc_b32_hint_pred
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
+    st_global_cs_b32_pred,
+    st_global_cs_b32_v2_pred,
+)
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
+    ld_global_nc_b32_hint_pred,
+)
 from flashinfer.cute_dsl.attention.deco_attention.sm120.valid_len import valid_len
-from flashinfer.cute_dsl.attention.deco_attention.sm120.fp8pv.scan import bf16_nonfinite, e4m3_nan, flag_tile
+from flashinfer.cute_dsl.attention.deco_attention.sm120.fp8pv.scan import (
+    bf16_nonfinite,
+    e4m3_nan,
+    flag_tile,
+)
 
 from .layout import V_BYTES, V_PAYLOAD_BYTES
 
@@ -65,7 +84,6 @@ def value_offset(row, byte_column):
 def mean_offset(group, byte_column):
     row = (group & 3) + (byte_column >> 7) * 4
     return V_BYTES + value_offset(row, byte_column & 127)
-
 
 
 def sum8(xs, n):
@@ -97,7 +115,9 @@ def _tile_fold(sums, vmx, vmn, cnt, mx):
     fc = cute.arch.fmax(nf, Float32(1.0))
     any_ = Int32(cnt > 0)
     for c in range(8):
-        mb = u2f(bf16x2(cute.math.div(sums[c], fc, rounding=RN), Float32(0.0)) << Uint32(16))
+        mb = u2f(
+            bf16x2(cute.math.div(sums[c], fc, rounding=RN), Float32(0.0)) << Uint32(16)
+        )
         # the deviation, or |mean| times the headroom that keeps the scaled mean finite
         d = cute.arch.fmax(
             cute.arch.fmax(vmx[c] - mb, mb - vmn[c]),
@@ -129,7 +149,9 @@ def _vscan_gs(
     T = (S + 127) >> 7
     nitems = B * T * H * 128
     mx = Float32(0.0)
-    for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
+    for it in cutlass.range(
+        cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1
+    ):
         grp = it & 7
         cc = (it >> 3) & 15
         rest = it >> 7
@@ -141,7 +163,9 @@ def _vscan_gs(
         nk = valid_len(lens_p, bb, S)
         if cutlass.const_expr(block_sizes is not None):
             block = k0 // 64
-            valid = load_invariant(Int32, block_sizes.toint() + Int64(bb * 2 * T + block) * 4)
+            valid = load_invariant(
+                Int32, block_sizes.toint() + Int64(bb * 2 * T + block) * 4
+            )
             nk = block * 64 + valid
         cnt = key_count(k0, nk)
         base = tok_addr(v_p, bb, cutlass.min(k0, S - 1), hh, S, VP, VH) + Int64(cc * 16)
@@ -153,7 +177,9 @@ def _vscan_gs(
     store_slot(mx, tid, sb, vmax_p, cta)
 
 
-def _encode_tile(v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h):
+def _encode_tile(
+    v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h
+):
     """Encode one tile of the V pass in the basis launch (vpass_tiles) for the thread (group tid_h % 8, quad tid_h / 8).
 
     * v_mean = vbar / v8_scale (exact) in the row of the thread's group, the E4M3 (V - vbar) / v8_scale of its 16 keys
@@ -163,7 +189,7 @@ def _encode_tile(v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0
     """
     grp = tid_h & 7
     cq = tid_h >> 3
-    bb = bh // H
+    bh // H
     cnt_s = key_count(k0, S)
     cnt = cnt_s if lens_p is None else cnt
     mf = tile_mean([sv[e] for e in range(4)], cnt)
@@ -286,13 +312,42 @@ def basis_kernel(
         nspare,
         FUSED,
         V_ONLY,
-        lambda cta, tid, sb: _vscan_gs(v_p, vmax_p, B, S, H, VP, VH, cta, nspare, tid, sb, lens_p),
+        lambda cta, tid, sb: _vscan_gs(
+            v_p, vmax_p, B, S, H, VP, VH, cta, nspare, tid, sb, lens_p
+        ),
         # thread = (8-channel chunk, 16-key group), the groups of a chunk in lanes 8 j .. 8 j + 7
         lambda ntiles, tid, sb: vscan_tiles(
-            v_p, done_p, S, H, VP, VH, T, ntiles, tid, sb, lens_p, lambda u: (u & 7, u >> 3), _tile_fold
+            v_p,
+            done_p,
+            S,
+            H,
+            VP,
+            VH,
+            T,
+            ntiles,
+            tid,
+            sb,
+            lens_p,
+            lambda u: (u & 7, u >> 3),
+            _tile_fold,
         ),
         lambda ntiles, pid, tid, sb: _vpass(
-            v_p, v8_p, vmean_p, v8s_p, flags_p, done_p, S, H, VP, VH, T, ntiles, pid, tid, sb, lens_p
+            v_p,
+            v8_p,
+            vmean_p,
+            v8s_p,
+            flags_p,
+            done_p,
+            S,
+            H,
+            VP,
+            VH,
+            T,
+            ntiles,
+            pid,
+            tid,
+            sb,
+            lens_p,
         ),
         lens_p,
         rows_mode,
@@ -348,7 +403,9 @@ def v_kernel(
         cnt = cnt_s if cutlass.const_expr(lens_p is None) else key_count(k0, nk)
         if cutlass.const_expr(block_sizes is not None):
             block = k0 // 64
-            valid = load_invariant(Int32, block_sizes.toint() + Int64(bb * 2 * T + block) * 4)
+            valid = load_invariant(
+                Int32, block_sizes.toint() + Int64(bb * 2 * T + block) * 4
+            )
             cnt = key_count(k0, block * 64 + valid)
         kb = cutlass.min(k0, S - 1)
         base = tok_addr(v_p, bb, kb, hh, S, VP, VH) + Int64(cc * 16)
@@ -400,12 +457,34 @@ def v_kernel(
 
 
 @cute.kernel
-def scan_blocked_v(v_p: Int64, vmax_p: Int64, B: Int32, S: Int32, H: Int32,
-                   VP: Int32, VH: Int32, ncta: Int32, block_sizes):
+def scan_blocked_v(
+    v_p: Int64,
+    vmax_p: Int64,
+    B: Int32,
+    S: Int32,
+    H: Int32,
+    VP: Int32,
+    VH: Int32,
+    ncta: Int32,
+    block_sizes,
+):
     """Reduce the V centering range while excluding padding within every K64."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     allocator = SmemAllocator()
     scratch = allocator.allocate_array(Uint32, (SM_RED + 128) // 4, byte_alignment=128)
-    _vscan_gs(v_p, vmax_p, B, S, H, VP, VH, cta, ncta, tid, Int32(scratch.toint()),
-              None, block_sizes)
+    _vscan_gs(
+        v_p,
+        vmax_p,
+        B,
+        S,
+        H,
+        VP,
+        VH,
+        cta,
+        ncta,
+        tid,
+        Int32(scratch.toint()),
+        None,
+        block_sizes,
+    )

@@ -32,11 +32,10 @@ Key order:
       fragments become PV fragments without shuffles.
 """
 
-import cutlass
-import cutlass.cute as cute
-from cutlass.cute.nvgpu import cpasync
-
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import HEAD_DIM, QK_CHANNELS
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
+    HEAD_DIM,
+    QK_CHANNELS,
+)
 
 KT = 128  # keys per tile
 QT = 64  # query rows per CTA
@@ -48,7 +47,9 @@ V_BYTES = (KT // 2) * HEAD_DIM
 SF_BYTES = K_STEPS * 512
 EP = 272  # epilogue row pitch (bf16 rows of 128 channels + 16 bytes)
 
-KA_BYTES = (KT // 2) * 32  # one 32-byte K' atom column (64 channels) of a tile, 32-byte swizzle
+KA_BYTES = (
+    KT // 2
+) * 32  # one 32-byte K' atom column (64 channels) of a tile, 32-byte swizzle
 K_CODE_BYTES = K_STEPS * KA_BYTES
 K_SCALE_BYTES = K_STEPS * 32 * 8
 K_BYTES = K_CODE_BYTES + K_SCALE_BYTES
@@ -62,11 +63,15 @@ V_PAYLOAD_BYTES = V_BYTES + VM_BYTES
 # slot. For the last phase, which reads no K', the v_mean rows of an unpaired last step go to the K' region of stage 1.
 VM_OFF = V_OFF + V_BYTES  # the v_mean slot of a stage
 STAGE_BYTES = V_OFF + V_PAYLOAD_BYTES
-VM_PREV_OFF = STAGE_BYTES + VM_OFF  # from the shared-memory base: stage 1's slot, the first step of the pair
+VM_PREV_OFF = (
+    STAGE_BYTES + VM_OFF
+)  # from the shared-memory base: stage 1's slot, the first step of the pair
 BAR_OFF = 2 * STAGE_BYTES  # the stages' full mbarriers, behind the stages
 # per-stage release counters: one increment per warp and use of the stage
 CNT_OFF = BAR_OFF + 8 * STAGES
-SMEM_BYTES = BAR_OFF + 32  # the stages, their barriers and release counters: three CTAs fit an SM
+SMEM_BYTES = (
+    BAR_OFF + 32
+)  # the stages, their barriers and release counters: three CTAs fit an SM
 # with lengths, behind them: the valid tokens of the unit's batch element (one word), which the threads read there
 IDX_LIMIT = 256
 INDEX_BYTES = IDX_LIMIT * 4
@@ -113,5 +118,7 @@ def lane_offsets(lane):
     vmoff = (vm0, vm0 ^ 64, (lane & 2) != 0)
     # the paired means MMA: block rows 0-3 (lanes with bit 2 clear) from the v_mean rows of the first step of the pair,
     # rows 4-7 from those of the second, so that one ldmatrix.trans gives every lane the rows of its blocks
-    vm_pair = VM_OFF + (VM_PREV_OFF - VM_OFF) * (((lane >> 2) & 1) ^ 1)  # from stage 0's base, the shared-memory base
+    vm_pair = VM_OFF + (VM_PREV_OFF - VM_OFF) * (
+        ((lane >> 2) & 1) ^ 1
+    )  # from stage 0's base, the shared-memory base
     return koff_e, koff_o, sfoff, voff, vmoff, vm_pair

@@ -96,7 +96,9 @@ def bf16x2(lo, hi):
 def e4m3x4(a, b, c, d):
     """Return one word of four E4M3 bytes (RNE, satfinite) from four FP32; a in the low byte."""
     lo, hi = (
-        cvt_f32x2_to_f8x2(y, x, Float8E4M3FN, rnd=FPRoundingMode.RN, sat=SaturationMode.SATFINITE)
+        cvt_f32x2_to_f8x2(
+            y, x, Float8E4M3FN, rnd=FPRoundingMode.RN, sat=SaturationMode.SATFINITE
+        )
         for x, y in ((a, b), (c, d))
     )
     return cutlass.Vector.from_elements((lo, hi), Int16).bitcast(Uint32)[0]
@@ -104,7 +106,9 @@ def e4m3x4(a, b, c, d):
 
 def rcp_or_zero(x):
     """Return the approximate reciprocal of the f32 x (rcp.approx.f32) when x > 0, else 0."""
-    return Float32(cutlass.select_(x > Float32(0.0), cute.math.rcp(x, approx=True), Float32(0.0)))
+    return Float32(
+        cutlass.select_(x > Float32(0.0), cute.math.rcp(x, approx=True), Float32(0.0))
+    )
 
 
 def tree_sum(vals):
@@ -125,13 +129,17 @@ def tree_sum(vals):
 @dsl_user_op
 def f2u(x, *, loc=None, ip=None):
     """Return the bit pattern of the f32 x as a Uint32."""
-    return Uint32(llvm.bitcast(T.i32(), Float32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
+    return Uint32(
+        llvm.bitcast(T.i32(), Float32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    )
 
 
 @dsl_user_op
 def u2f(x, *, loc=None, ip=None):
     """Return the f32 with the bit pattern of the Uint32 x."""
-    return Float32(llvm.bitcast(T.f32(), Uint32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
+    return Float32(
+        llvm.bitcast(T.f32(), Uint32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    )
 
 
 def pow2_ceil(x):

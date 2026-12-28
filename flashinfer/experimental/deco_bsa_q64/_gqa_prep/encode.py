@@ -21,8 +21,18 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.cute_dsl.attention.deco_attention.common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f
-from flashinfer.cute_dsl.attention.deco_attention.common.mem import gptr, load_vector, sptr, store_vector
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
+    e4m3x4,
+    f2u,
+    pow2_ceil_448,
+    u2f,
+)
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
+    gptr,
+    load_vector,
+    sptr,
+    store_vector,
+)
 from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import bf16_f32
 from .qk_pass import TILE_SCALES
 from .layout import K_BYTES, K_CODE_BYTES
@@ -65,11 +75,15 @@ def encode_kernel(
             q_ctas, k_ctas, _, _ = gqa
             is_k = warp >= 3
             side_ctas = Int32(cutlass.select_(is_k, k_ctas, q_ctas))
-            offset = Int32(cutlass.select_(is_k, 3 * q_ctas + (warp - 3) * k_ctas, warp * q_ctas))
+            offset = Int32(
+                cutlass.select_(is_k, 3 * q_ctas + (warp - 3) * k_ctas, warp * q_ctas)
+            )
             base = gmax_p + Int64(offset) * 4
         bits = Uint32(0)
         for i in cutlass.range(lane, side_ctas, 32, unroll=1):
-            bits = cutlass.max(bits, cute.arch.load(gptr(Uint32, base + Int64(i) * 4), Uint32))
+            bits = cutlass.max(
+                bits, cute.arch.load(gptr(Uint32, base + Int64(i) * 4), Uint32)
+            )
         bits = cute.arch.warp_redux_sync(bits, "max")
         if lane == 0:
             cute.arch.store(sptr(Uint32, red + warp * 4), bits)
@@ -99,7 +113,9 @@ def encode_kernel(
     else:
         _, _, per_side, k_chunks = gqa
         nch = per_side + k_chunks
-    for i in cutlass.range(cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1):
+    for i in cutlass.range(
+        cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1
+    ):
         side = Int32(i >= per_side)
         li = i - side * per_side
         atom = (li % TILE_CHUNKS) >> 6

@@ -97,10 +97,14 @@ def sample_rows(
             return rows
     tags = token_tags.to(device).reshape(-1)
     if tags.numel() != s:
-        raise ValueError(f"token_tags must hold {s} tags, got {tuple(token_tags.shape)}")
+        raise ValueError(
+            f"token_tags must hold {s} tags, got {tuple(token_tags.shape)}"
+        )
     if tokens is not None:
         if tokens.dim() != 2 or tokens.shape[1] != s:
-            raise ValueError(f"tokens must have shape [B, {s}], got {tuple(tokens.shape)}")
+            raise ValueError(
+                f"tokens must have shape [B, {s}], got {tuple(tokens.shape)}"
+            )
         tags = torch.where(tokens.to(device), tags, -1)
     m = sample_count(s, rank)
     k = min(m, s)
@@ -123,7 +127,11 @@ def sample_rows(
     rows = torch.cat([video_rows, other_rows], dim=-1).gather(-1, index)
     rows = rows.masked_fill(num_drawn == 0, 0).to(torch.int32)
     if not capturing:
-        drawn = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+        drawn = (
+            torch.cuda.current_stream(device).record_event()
+            if device.type == "cuda"
+            else None
+        )
         _last_tagged_draw = (key, rows, drawn)
     return rows
 
@@ -142,11 +150,15 @@ def _priorities(device: torch.device, capacity: int) -> torch.Tensor:
 
 
 @functools.cache
-def _sample_rows(s: int, device: torch.device, rank: int) -> tuple[torch.Tensor, torch.cuda.Event]:
+def _sample_rows(
+    s: int, device: torch.device, rank: int
+) -> tuple[torch.Tensor, torch.cuda.Event]:
     """Return the cached default draw and the event of its completion on the stream that drew it, which the streams
     of later callers wait on."""
     not_under_capture(device, f"sampled rows of sequence length {s}")
-    perm = torch.randperm(s, device=device, generator=torch.Generator(device=device).manual_seed(0))
+    perm = torch.randperm(
+        s, device=device, generator=torch.Generator(device=device).manual_seed(0)
+    )
     rows = perm[: sample_count(s, rank)].to(torch.int32).contiguous()
     return rows, torch.cuda.current_stream(device).record_event()
 

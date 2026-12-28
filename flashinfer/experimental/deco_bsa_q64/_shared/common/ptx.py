@@ -110,7 +110,7 @@ def asm(text, operands=(), results=None, *, side_effects, loc=None, ip=None):
     if several:
         return [
             dtype(llvm.extractvalue(t, value, [i], loc=loc, ip=ip))
-            for i, ((dtype, _), t) in enumerate(zip(outs, types))
+            for i, ((dtype, _), t) in enumerate(zip(outs, types, strict=False))
         ]
     return outs[0][0](value) if outs else None
 

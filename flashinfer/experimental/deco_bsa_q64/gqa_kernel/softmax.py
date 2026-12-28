@@ -49,9 +49,17 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.expmath import RN, scale_bf16x2
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import RESCALE_THRESHOLD
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import compare, expcast_guard, land_finish, land_pack, landed_flags
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.expmath import (
+    RN,
+    scale_bf16x2,
+)
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
+    RESCALE_THRESHOLD,
+)
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
+    compare,
+    expcast_guard,
+)
 from .layout import KT, key_grp, key_rot
 from .narrow_ptx import pack64, flags64, finish64
 
@@ -66,10 +74,19 @@ def mask_tile(acc, q, lim, half):
         group = nt % 4
         quarter = nt // 4
         for e in range(2):
-            key = half * 64 + 32 * quarter + 8 * key_grp(group) + ((2*q+e) ^ key_rot(group))
+            key = (
+                half * 64
+                + 32 * quarter
+                + 8 * key_grp(group)
+                + ((2 * q + e) ^ key_rot(group))
+            )
             ok = compare(key, Int32(lim), "lt", Int32)
-            acc[nt][e] = Float32(cutlass.select_(ok != 0, acc[nt][e], Float32(-math.inf)))
-            acc[nt][e+2] = Float32(cutlass.select_(ok != 0, acc[nt][e+2], Float32(-math.inf)))
+            acc[nt][e] = Float32(
+                cutlass.select_(ok != 0, acc[nt][e], Float32(-math.inf))
+            )
+            acc[nt][e + 2] = Float32(
+                cutlass.select_(ok != 0, acc[nt][e + 2], Float32(-math.inf))
+            )
 
 
 def tile_max(acc, sc):
@@ -176,8 +193,12 @@ def softmax_tile(
         na0 = Float32(cutlass.select_(mv0 != 0, m0, anc0))
         na1 = Float32(cutlass.select_(mv1 != 0, m1, anc1))
         exp_path = expcast_guard(sc, na0, na1)
-        al0 = Float32(cutlass.select_(mv0 != 0, cute.arch.exp2(anc0 - na0), Float32(1.0)))
-        al1 = Float32(cutlass.select_(mv1 != 0, cute.arch.exp2(anc1 - na1), Float32(1.0)))
+        al0 = Float32(
+            cutlass.select_(mv0 != 0, cute.arch.exp2(anc0 - na0), Float32(1.0))
+        )
+        al1 = Float32(
+            cutlass.select_(mv1 != 0, cute.arch.exp2(anc1 - na1), Float32(1.0))
+        )
         l0 = l0 * al0
         l1 = l1 * al1
         rescale_o(O, al0, al1, q)

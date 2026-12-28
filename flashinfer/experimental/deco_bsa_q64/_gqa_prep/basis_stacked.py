@@ -28,14 +28,34 @@
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
+from cutlass import Float32, Int16, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.cute_dsl.attention.deco_attention.common.dsl import MMALayout, ldmatrix, nanosleep
-from flashinfer.cute_dsl.attention.deco_attention.common.expmath import bf16x2, f2u, hash01, u2f, warp_max, warp_sum
-from flashinfer.cute_dsl.attention.deco_attention.common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from flashinfer.cute_dsl.attention.deco_attention.common.dsl import (
+    MMALayout,
+    ldmatrix,
+    nanosleep,
+)
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
+    f2u,
+    hash01,
+    u2f,
+    warp_max,
+    warp_sum,
+)
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
+    cp_async16,
+    gptr,
+    load_invariant,
+    load_vector,
+    sptr,
+    store_vector,
+)
 from flashinfer.cute_dsl.attention.deco_attention.common.state import State
-from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import ld_global_nc_b32_hint_pred, mma_bf16
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
+    ld_global_nc_b32_hint_pred,
+    mma_bf16,
+)
 from flashinfer.cute_dsl.attention.deco_attention.sm120.valid_len import valid_len
 
 EIG_THREADS = 512
@@ -86,7 +106,9 @@ def load_gram_rows(st, A, gram_p, bh):
     """Use the frozen diagonal reduction order to normalize separately tiled Gram matrices."""
     base = gram_p + Int64(bh) * (2 * 128 * 128 * 4)
     r = 16 * (st.warp & 7) + (st.lane >> 2)
-    owner = ((st.warp >> 3) == ((st.warp & 7) >> 2)) & ((st.lane & 3) == ((st.lane >> 3) & 3))
+    owner = ((st.warp >> 3) == ((st.warp & 7) >> 2)) & (
+        (st.lane & 3) == ((st.lane >> 3) & 3)
+    )
     trq, trk = Float32(0.0), Float32(0.0)
     if owner:
         q0 = load_invariant(Float32, base + r * 129 * 4)
@@ -204,7 +226,9 @@ def gram_round(st, acc, buf):
         for side in cutlass.range_constexpr(2):
             xb = buf + side * 48 * 272
             a = ldsm_x4_t(
-                xb + (16 * ks + (st.jm >> 1) * 8 + st.r8) * 272 + (16 * st.mi + (st.jm & 1) * 8) * 2
+                xb
+                + (16 * ks + (st.jm >> 1) * 8 + st.r8) * 272
+                + (16 * st.mi + (st.jm & 1) * 8) * 2
             )
             for np2 in cutlass.range_constexpr(4):
                 bq = ldsm_x4_t(
@@ -257,12 +281,16 @@ def publish_traces(st, acc):
     for n in cutlass.range_constexpr(8):
         for hh2 in cutlass.range_constexpr(2):
             for e in cutlass.range_constexpr(2):
-                on = Int32(16 * st.mi + st.g + 8 * hh2 == 8 * (st.nb + n) + 2 * st.t + e)
+                on = Int32(
+                    16 * st.mi + st.g + 8 * hh2 == 8 * (st.nb + n) + 2 * st.t + e
+                )
                 trq = trq + Float32(
                     cutlass.select_(on != 0, acc[n * 4 + 2 * hh2 + e], Float32(0.0))
                 )
                 trk = trk + Float32(
-                    cutlass.select_(on != 0, acc[32 + n * 4 + 2 * hh2 + e], Float32(0.0))
+                    cutlass.select_(
+                        on != 0, acc[32 + n * 4 + 2 * hh2 + e], Float32(0.0)
+                    )
                 )
     trq = warp_sum(trq)
     trk = warp_sum(trk)
@@ -307,7 +335,12 @@ def load_rows(st, A, half: cutlass.Constexpr):
     if (st.rr >> 6) == half:
         for m in cutlass.range_constexpr(8):
             v4 = load_vector(
-                sptr(Float32, st.work + ((st.rr - 64 * half) * 128 + 16 * m + 4 * st.qq) * 4, 16), 4
+                sptr(
+                    Float32,
+                    st.work + ((st.rr - 64 * half) * 128 + 16 * m + 4 * st.qq) * 4,
+                    16,
+                ),
+                4,
             )
             for e in cutlass.range_constexpr(4):
                 A[4 * m + e] = v4[e]
@@ -315,7 +348,9 @@ def load_rows(st, A, half: cutlass.Constexpr):
 
 def _column_in_quad(A, local_col, chunk):
     low = Float32(cutlass.select_((local_col & 1) != 0, A[4 * chunk + 1], A[4 * chunk]))
-    high = Float32(cutlass.select_((local_col & 1) != 0, A[4 * chunk + 3], A[4 * chunk + 2]))
+    high = Float32(
+        cutlass.select_((local_col & 1) != 0, A[4 * chunk + 3], A[4 * chunk + 2])
+    )
     return Float32(cutlass.select_((local_col & 2) != 0, high, low))
 
 
@@ -451,7 +486,9 @@ def reflector_products(st, A, uu, k, ko: cutlass.Constexpr):
 
 
 @cute.jit
-def rank2_update(st, A, uu, p, ur, ko: cutlass.Constexpr, k, publish_next: cutlass.Constexpr):
+def rank2_update(
+    st, A, uu, p, ur, ko: cutlass.Constexpr, k, publish_next: cutlass.Constexpr
+):
     kk = Float32(0.0)
     for wi in cutlass.range_constexpr(2 * ko, 16):
         kk = kk + st.sRed[wi]
@@ -524,8 +561,12 @@ def publish_bounds(st):
 def spectrum_bounds(st):
     """(lo, hi): the Gershgorin bounds of the spectrum, from those of warps 0..3 (publish_bounds, barrier)."""
     sRed = st.sRed
-    lo0 = cute.arch.fmin(cute.arch.fmin(sRed[0], sRed[1]), cute.arch.fmin(sRed[2], sRed[3]))
-    hi0 = cute.arch.fmax(cute.arch.fmax(sRed[4], sRed[5]), cute.arch.fmax(sRed[6], sRed[7]))
+    lo0 = cute.arch.fmin(
+        cute.arch.fmin(sRed[0], sRed[1]), cute.arch.fmin(sRed[2], sRed[3])
+    )
+    hi0 = cute.arch.fmax(
+        cute.arch.fmax(sRed[4], sRed[5]), cute.arch.fmax(sRed[6], sRed[7])
+    )
     return lo0, hi0
 
 
@@ -573,7 +614,9 @@ def multisect(st, lo0, hi0, span):
     lo = lo0 - span * Float32(1e-6) - Float32(1e-30)
     hi = hi0 + span * Float32(1e-6) + Float32(1e-30)
     wdt = (hi - lo) * Float32(1.0 / 17.0)
-    points = cute.make_tensor(sptr(Uint32, st.sb + SM_IDX2), cute.make_layout(16 + 17 * 16))
+    points = cute.make_tensor(
+        sptr(Uint32, st.sb + SM_IDX2), cute.make_layout(16 + 17 * 16)
+    )
     if st.tid < 18 * 16:
         # Slots 0..15 are the initial bracket. Each following group contains
         # the sixteen probes of one of its seventeen possible sub-brackets.
@@ -618,8 +661,19 @@ def floored_pivot(piv, pfl):
 
 
 @cute.jit
-def _inverse_forward_tile(st, tile, c, lam, pfl, scale, rp, em, y,
-                          factor: cutlass.Constexpr, first: cutlass.Constexpr):
+def _inverse_forward_tile(
+    st,
+    tile,
+    c,
+    lam,
+    pfl,
+    scale,
+    rp,
+    em,
+    y,
+    factor: cutlass.Constexpr,
+    first: cutlass.Constexpr,
+):
     """Four adjacent rows of one eigenvector, maintaining the serial recurrence."""
     offset = (tile * 128 + c * 4) * 4
     zb = st.work + offset
@@ -693,14 +747,32 @@ def inverse_iteration(st, span):
         scale = Float32(1.0)
         for iteration in cutlass.range_constexpr(NIT_INV):
             rp, em, y = _inverse_forward_tile(
-                st, Int32(0), c, lam, pfl, scale, Float32(0.0), Float32(0.0), Float32(0.0), iteration == 0, True,
+                st,
+                Int32(0),
+                c,
+                lam,
+                pfl,
+                scale,
+                Float32(0.0),
+                Float32(0.0),
+                Float32(0.0),
+                iteration == 0,
+                True,
             )
             for tile in cutlass.range(1, 32, unroll=1):
-                rp, em, y = _inverse_forward_tile(st, tile, c, lam, pfl, scale, rp, em, y, iteration == 0, False)
-            xx, amax = _inverse_backward_tile(st, Int32(31), c, Float32(0.0), Float32(0.0), True)
+                rp, em, y = _inverse_forward_tile(
+                    st, tile, c, lam, pfl, scale, rp, em, y, iteration == 0, False
+                )
+            xx, amax = _inverse_backward_tile(
+                st, Int32(31), c, Float32(0.0), Float32(0.0), True
+            )
             for j in cutlass.range(31, unroll=1):
                 xx, amax = _inverse_backward_tile(st, 30 - j, c, xx, amax, False)
-            scale = Float32(cutlass.select_(amax > Float32(0.0), cute.arch.rcp_approx(amax), Float32(1.0)))
+            scale = Float32(
+                cutlass.select_(
+                    amax > Float32(0.0), cute.arch.rcp_approx(amax), Float32(1.0)
+                )
+            )
         ss[c] = scale
 
 
@@ -730,7 +802,9 @@ def publish_column(st, za, zbv, c, buf):
             cv[e] = cv[e] * inv
             za[e] = Float32(cutlass.select_(odd != 0, za[e], cv[e]))
             zbv[e] = Float32(cutlass.select_(odd != 0, cv[e], zbv[e]))
-        store_vector(sptr(Float32, buf + st.lane * 16, 16), (cv[0], cv[1], cv[2], cv[3]))
+        store_vector(
+            sptr(Float32, buf + st.lane * 16, 16), (cv[0], cv[1], cv[2], cv[3])
+        )
 
 
 @cute.jit
@@ -755,8 +829,14 @@ from cutlass.cutlass_dsl import dsl_user_op as _hh_user_op
 def _householder_active_sync(thread_count: int, *, loc=None, ip=None):
     """Synchronize just the active warps, which can differ across segments."""
     _hh_llvm.inline_asm(
-        None, [], f"barrier.cta.sync 1, {thread_count};", "~{memory}",
-        has_side_effects=True, asm_dialect=_hh_llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        None,
+        [],
+        f"barrier.cta.sync 1, {thread_count};",
+        "~{memory}",
+        has_side_effects=True,
+        asm_dialect=_hh_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -772,7 +852,11 @@ def _orthogonalize(st, za, zbv):
     """
     good = cutlass.Boolean(True)
     for j in cutlass.range_constexpr(4):
-        good = good & (cute.math.abs(za[j]) <= Float32(2.0)) & (cute.math.abs(zbv[j]) <= Float32(2.0))
+        good = (
+            good
+            & (cute.math.abs(za[j]) <= Float32(2.0))
+            & (cute.math.abs(zbv[j]) <= Float32(2.0))
+        )
     any_bad = cute.arch.vote_any_sync(not good)
     red = st.sRed
     if st.lane == 0:
@@ -835,7 +919,18 @@ def _eig(
       the sampled tokens then lie in the valid prefix of the batch element.
     """
     st = State(
-        tid=tid, sb=sb, NQK=NQK, H=H, QP=QP, KP=KP, QH=QH, KH=KH, q_p=q_p, k_p=k_p, rows_p=rows_p, lens_p=lens_p
+        tid=tid,
+        sb=sb,
+        NQK=NQK,
+        H=H,
+        QP=QP,
+        KP=KP,
+        QH=QH,
+        KH=KH,
+        q_p=q_p,
+        k_p=k_p,
+        rows_p=rows_p,
+        lens_p=lens_p,
     )
     st.rows_mode = rows_mode
     st.lane = tid & 31
@@ -892,7 +987,9 @@ def _eig(
 
         # ------------------------------------------------ redistribute G (thread: row rr, columns 16m + 4qq + e)
         # the staged half of G, f32 [64][128] in SM_WORK
-        st.sG = cute.make_tensor(sptr(Float32, st.work), cute.make_layout((64, 128), stride=(128, 1)))
+        st.sG = cute.make_tensor(
+            sptr(Float32, st.work), cute.make_layout((64, 128), stride=(128, 1))
+        )
         A.fill(0.0)
         for half in cutlass.range_constexpr(2):
             # every thread is done with what SM_WORK held (for half 1: half 0)
@@ -922,12 +1019,16 @@ def _eig(
                 if cutlass.const_expr(ko == 0):
                     cute.arch.sync_threads()
                 else:
-                    _householder_active_sync(EIG_THREADS - 64 * ko)  # publishes u, d_k, e_k
+                    _householder_active_sync(
+                        EIG_THREADS - 64 * ko
+                    )  # publishes u, d_k, e_k
                 p, ur = reflector_products(st, A, uu, k, ko)
                 if cutlass.const_expr(ko == 0):
                     cute.arch.sync_threads()
                 else:
-                    _householder_active_sync(EIG_THREADS - 64 * ko)  # publishes p and u . p
+                    _householder_active_sync(
+                        EIG_THREADS - 64 * ko
+                    )  # publishes p and u . p
                 next_k = k + 1
                 if (st.warp == (next_k >> 3)) and next_k < end:
                     rank2_update(st, A, uu, p, ur, ko, next_k, True)
@@ -980,17 +1081,48 @@ def _eig(
 
 @cute.kernel
 def eig_only(
-    q_p: Int64, k_p: Int64, rows_p: Int64, basis_p: Int64, gram_p: Int64,
-    S: Int32, H: Int32, QP: Int32, KP: Int32, QH: Int32, KH: Int32, NQK: Int32,
-    lens_p, rows_mode,
+    q_p: Int64,
+    k_p: Int64,
+    rows_p: Int64,
+    basis_p: Int64,
+    gram_p: Int64,
+    S: Int32,
+    H: Int32,
+    QP: Int32,
+    KP: Int32,
+    QH: Int32,
+    KH: Int32,
+    NQK: Int32,
+    lens_p,
+    rows_mode,
 ):
     # The V path reads disjoint inputs and outputs, so it can start during this solve.
     cute.arch.griddepcontrol_launch_dependents()
     tid, _, _ = cute.arch.thread_idx()
     bh, _, _ = cute.arch.block_idx()
     smem = SmemAllocator()
-    sm = Int32(smem.allocate_array(Uint32, (SM_IDX2 + 2048) // 4, byte_alignment=128).toint())
-    _eig(q_p, k_p, rows_p, basis_p, bh, S, H, QP, KP, QH, KH, NQK, tid, sm, lens_p, rows_mode, gram_p)
+    sm = Int32(
+        smem.allocate_array(Uint32, (SM_IDX2 + 2048) // 4, byte_alignment=128).toint()
+    )
+    _eig(
+        q_p,
+        k_p,
+        rows_p,
+        basis_p,
+        bh,
+        S,
+        H,
+        QP,
+        KP,
+        QH,
+        KH,
+        NQK,
+        tid,
+        sm,
+        lens_p,
+        rows_mode,
+        gram_p,
+    )
 
 
 # ------------------------------------------------------------------------------------------------ V helpers
@@ -1066,7 +1198,9 @@ def publish_scan(mx: Float32, scanned: Int32, tid: Int32, sb: Int32, done_p: Int
     if tid == 0:
         c2 = Float32(0.0)
         for wi in cutlass.range_constexpr(EIG_THREADS // 32):
-            c2 = cute.arch.fmax(c2, cute.arch.load(sptr(Float32, red + wi * 4), Float32))
+            c2 = cute.arch.fmax(
+                c2, cute.arch.load(sptr(Float32, red + wi * 4), Float32)
+            )
         cute.arch.red(
             gptr(Uint32, done_p + DONE_MAX),
             f2u(c2),
@@ -1077,14 +1211,21 @@ def publish_scan(mx: Float32, scanned: Int32, tid: Int32, sb: Int32, done_p: Int
         )
         cute.arch.fence_acq_rel_gpu()
         cute.arch.atomic_add(
-            gptr(Uint32, done_p + DONE_SCAN), Uint32(scanned), sem="release", scope="gpu"
+            gptr(Uint32, done_p + DONE_SCAN),
+            Uint32(scanned),
+            sem="release",
+            scope="gpu",
         )
 
 
 @cute.jit
 def scan_max_word(done_p: Int64):
     """Return the maximum of a fused scan, after the wait of basis_cta."""
-    return u2f(cute.arch.load(gptr(Uint32, done_p + DONE_MAX), Uint32, sem="acquire", scope="gpu"))
+    return u2f(
+        cute.arch.load(
+            gptr(Uint32, done_p + DONE_MAX), Uint32, sem="acquire", scope="gpu"
+        )
+    )
 
 
 @cute.jit
@@ -1098,7 +1239,9 @@ def store_slot(mx: Float32, tid: Int32, sb: Int32, vmax_p: Int64, slot: Int32):
     if tid == 0:
         c2 = Float32(0.0)
         for wi in cutlass.range_constexpr(EIG_THREADS // 32):
-            c2 = cute.arch.fmax(c2, cute.arch.load(sptr(Float32, red + wi * 4), Float32))
+            c2 = cute.arch.fmax(
+                c2, cute.arch.load(sptr(Float32, red + wi * 4), Float32)
+            )
         cute.arch.store(gptr(Float32, vmax_p + Int64(slot) * 4), c2)
 
 
@@ -1108,7 +1251,9 @@ def next_tile(word, ctr, tid_h, half):
     if tid_h == 0:
         cute.arch.store(
             sptr(Uint32, word),
-            cute.arch.atomic_add(gptr(Uint32, ctr), Uint32(1), sem="relaxed", scope="gpu"),
+            cute.arch.atomic_add(
+                gptr(Uint32, ctr), Uint32(1), sem="relaxed", scope="gpu"
+            ),
         )
     cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
     return Int32(cute.arch.load(sptr(Uint32, word), Uint32))
@@ -1130,7 +1275,11 @@ def tile_live(tl, S, H, T, lens_p):
 def tok_addr(p, bb, row, hh, S, pitch, head_pitch):
     """Global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, H, 128] BF16 tensor at p whose
     token rows and heads are `pitch` and `head_pitch` bytes apart."""
-    return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * Int64(head_pitch)
+    return (
+        p
+        + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch)
+        + Int64(hh) * Int64(head_pitch)
+    )
 
 
 def row_addr(p, bb, row, hh, S, H, pitch):
@@ -1187,7 +1336,9 @@ def stage_rows(v_p, vin, tid_h, tl, S, H, VP, VH, T, lens_p=None):
         key = c >> 4
         part = c & 15
         kg = tt * 128 + key
-        src = tok_addr(v_p, bb, cutlass.min(kg, S - 1), hh, S, VP, VH) + Int64(part * 16)
+        src = tok_addr(v_p, bb, cutlass.min(kg, S - 1), hh, S, VP, VH) + Int64(
+            part * 16
+        )
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
@@ -1241,7 +1392,9 @@ def vpass_tiles(v_p, done_p, S, H, VP, VH, T, ntiles, tid, sb, lens_p, encode):
     tid_h = tid & 255
     grp = tid_h & 7
     cq = tid_h >> 3
-    vin = sb + half * VIN_BYTES  # next-tile input, rows of 256 B, 16-byte part ^ (row >> 4)
+    vin = (
+        sb + half * VIN_BYTES
+    )  # next-tile input, rows of 256 B, 16-byte part ^ (row >> 4)
     word = sb + SM_RED + RED_TILE + half * 4
     ctr = done_p + DONE_TILES
     tix = next_tile(word, ctr, tid_h, half)
@@ -1270,7 +1423,10 @@ def vpass_tiles(v_p, done_p, S, H, VP, VH, T, ntiles, tid, sb, lens_p, encode):
                 w = load_vector(
                     sptr(
                         Uint32,
-                        vin + (16 * grp + kk) * 256 + (((cq >> 1) ^ grp) * 16) + (cq & 1) * 8,
+                        vin
+                        + (16 * grp + kk) * 256
+                        + (((cq >> 1) ^ grp) * 16)
+                        + (cq & 1) * 8,
                         8,
                     ),
                     2,
@@ -1335,7 +1491,25 @@ def basis_cta(
     if cutlass.const_expr(V_ONLY):
         vscan(ntiles, tid, sb)
     elif pid < BH:
-        _eig(q_p, k_p, rows_p, had_p, basis_p, pid, S, H, QP, KP, QH, KH, NQK, tid, sb, lens_p, rows_mode)
+        _eig(
+            q_p,
+            k_p,
+            rows_p,
+            had_p,
+            basis_p,
+            pid,
+            S,
+            H,
+            QP,
+            KP,
+            QH,
+            KH,
+            NQK,
+            tid,
+            sb,
+            lens_p,
+            rows_mode,
+        )
     elif cutlass.const_expr(not FUSED):
         vscan_gs(pid - BH, tid, sb)
     else:
@@ -1365,6 +1539,26 @@ def eig_gqa(gram_p: Int64, basis_p: Int64):
     tid, _, _ = cute.arch.thread_idx()
     bh, _, _ = cute.arch.block_idx()
     mem = SmemAllocator()
-    sm = Int32(mem.allocate_array(Uint32, (SM_IDX2 + 2048) // 4, byte_alignment=128).toint())
-    _eig(Int64(0), Int64(0), Int64(0), basis_p, bh, Int32(1), Int32(1),
-         Int32(0), Int32(0), Int32(0), Int32(0), Int32(0), tid, sm, None, None, gram_p, True)
+    sm = Int32(
+        mem.allocate_array(Uint32, (SM_IDX2 + 2048) // 4, byte_alignment=128).toint()
+    )
+    _eig(
+        Int64(0),
+        Int64(0),
+        Int64(0),
+        basis_p,
+        bh,
+        Int32(1),
+        Int32(1),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        tid,
+        sm,
+        None,
+        None,
+        gram_p,
+        True,
+    )

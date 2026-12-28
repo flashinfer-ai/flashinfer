@@ -3,7 +3,13 @@
 
 import torch
 
-from flashinfer.experimental.deco_bsa_q64._shared.constants import HEAD_DIM, QK_CHANNELS, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
+from flashinfer.experimental.deco_bsa_q64._shared.constants import (
+    HEAD_DIM,
+    QK_CHANNELS,
+    QK_ROW_BYTES,
+    QK_SCALE_ATOMS,
+    key_tiles,
+)
 
 
 K_STEPS = QK_CHANNELS // 64
@@ -31,20 +37,21 @@ HOST_BUFFERS = (
     "done",
 )
 
+
 def fp8_layout(b, s, h, nsm):
     from .chain import scratch
 
     t = key_tiles(s)
     return dict(
-        q4=(torch.uint8, (b,s,h,QK_ROW_BYTES)),
-        k4=(torch.uint8, (b,s,h,QK_ROW_BYTES)),
-        q_sf=(torch.uint8, (b,h,t,QK_SCALE_ATOMS,512)),
-        k_sf=(torch.uint8, (b,h,t,QK_SCALE_ATOMS,512)),
-        v8=(torch.float8_e4m3fn, (b,s,h,HEAD_DIM)),
-        v_mean=(torch.bfloat16, (b,h,t*8,HEAD_DIM)),
+        q4=(torch.uint8, (b, s, h, QK_ROW_BYTES)),
+        k4=(torch.uint8, (b, s, h, QK_ROW_BYTES)),
+        q_sf=(torch.uint8, (b, h, t, QK_SCALE_ATOMS, 512)),
+        k_sf=(torch.uint8, (b, h, t, QK_SCALE_ATOMS, 512)),
+        v8=(torch.float8_e4m3fn, (b, s, h, HEAD_DIM)),
+        v_mean=(torch.bfloat16, (b, h, t * 8, HEAD_DIM)),
         score_scale=(torch.float32, (1,)),
         v8_scale=(torch.float32, (1,)),
-        v_flags=(torch.int32, (b,h,t)),
+        v_flags=(torch.int32, (b, h, t)),
         partial=(torch.float32, (1,)),
-        **scratch(b,s,h,nsm),
+        **scratch(b, s, h, nsm),
     )

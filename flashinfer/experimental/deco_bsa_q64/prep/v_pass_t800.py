@@ -19,9 +19,13 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import RN, bf16x2, e4m3x4, pow2_ceil_448, u2f
+from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+    RN,
+    bf16x2,
+    e4m3x4,
+    pow2_ceil_448,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.common.mem import gptr, store_vector
-from flashinfer.experimental.deco_bsa_q64._shared.constants import V_MEAN_HEADROOM
 from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import (
     EIG_THREADS,
     bf16_f32,
@@ -31,10 +35,19 @@ from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import (
     scan_max_word,
     store_slot,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.fp8pv import st_global_cs_b32_pred, st_global_cs_b32_v2_pred
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import ld_global_nc_b32_hint_pred
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.fp8pv import (
+    st_global_cs_b32_pred,
+    st_global_cs_b32_v2_pred,
+)
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+    ld_global_nc_b32_hint_pred,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.sm120.valid_len import valid_len
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.fp8pv.scan import bf16_nonfinite, e4m3_nan, flag_tile
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.fp8pv.scan import (
+    bf16_nonfinite,
+    e4m3_nan,
+    flag_tile,
+)
 
 from .layout import V_BYTES, V_PAYLOAD_BYTES
 
@@ -54,7 +67,6 @@ def value_offset(row, byte_column):
 def mean_offset(group, byte_column):
     row = (group & 3) + (byte_column >> 7) * 4
     return V_BYTES + value_offset(row, byte_column & 127)
-
 
 
 def sum8(xs, n):
@@ -110,7 +122,9 @@ def _vscan_gs(
     T = (S + 127) >> 7
     nitems = B * T * H * 128
     mx = Float32(0.0)
-    for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
+    for it in cutlass.range(
+        cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1
+    ):
         grp = it & 7
         cc = (it >> 3) & 15
         rest = it >> 7
@@ -130,7 +144,9 @@ def _vscan_gs(
     store_slot(mx, tid, sb, vmax_p, cta)
 
 
-def _encode_tile(v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h):
+def _encode_tile(
+    v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h
+):
     """Encode one tile of the V pass in the basis launch (vpass_tiles) for the thread (group tid_h % 8, quad tid_h / 8).
 
     * v_mean = vbar / v8_scale (exact) in the row of the thread's group, the E4M3 (V - vbar) / v8_scale of its 16 keys
@@ -140,7 +156,7 @@ def _encode_tile(v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0
     """
     grp = tid_h & 7
     cq = tid_h >> 3
-    bb = bh // H
+    bh // H
     cnt_s = key_count(k0, S)
     cnt = cnt_s if lens_p is None else cnt
     mf = [Float32(0.0)] * 4
@@ -263,13 +279,42 @@ def basis_kernel(
         nspare,
         FUSED,
         V_ONLY,
-        lambda cta, tid, sb: _vscan_gs(v_p, vmax_p, B, S, H, VP, VH, cta, nspare, tid, sb, lens_p),
+        lambda cta, tid, sb: _vscan_gs(
+            v_p, vmax_p, B, S, H, VP, VH, cta, nspare, tid, sb, lens_p
+        ),
         # thread = (8-channel chunk, 16-key group), the groups of a chunk in lanes 8 j .. 8 j + 7
         lambda ntiles, tid, sb: vscan_tiles(
-            v_p, done_p, S, H, VP, VH, T, ntiles, tid, sb, lens_p, lambda u: (u & 7, u >> 3), _tile_fold
+            v_p,
+            done_p,
+            S,
+            H,
+            VP,
+            VH,
+            T,
+            ntiles,
+            tid,
+            sb,
+            lens_p,
+            lambda u: (u & 7, u >> 3),
+            _tile_fold,
         ),
         lambda ntiles, pid, tid, sb: _vpass(
-            v_p, v8_p, vmean_p, v8s_p, flags_p, done_p, S, H, VP, VH, T, ntiles, pid, tid, sb, lens_p
+            v_p,
+            v8_p,
+            vmean_p,
+            v8s_p,
+            flags_p,
+            done_p,
+            S,
+            H,
+            VP,
+            VH,
+            T,
+            ntiles,
+            pid,
+            tid,
+            sb,
+            lens_p,
         ),
         lens_p,
         rows_mode,

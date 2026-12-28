@@ -32,10 +32,6 @@ Key order:
       fragments become PV fragments without shuffles.
 """
 
-import cutlass
-import cutlass.cute as cute
-from cutlass.cute.nvgpu import cpasync
-
 from flashinfer.experimental.deco_bsa_q64._shared.constants import HEAD_DIM, QK_CHANNELS
 
 KT = 128  # keys per tile
@@ -48,11 +44,15 @@ V_BYTES = (KT // 2) * HEAD_DIM
 SF_BYTES = K_STEPS * 512
 EP = 272  # epilogue row pitch (bf16 rows of 128 channels + 16 bytes)
 
-KA_BYTES = (KT // 2) * 32  # one 32-byte K' atom column (64 channels) of a tile, 32-byte swizzle
+KA_BYTES = (
+    KT // 2
+) * 32  # one 32-byte K' atom column (64 channels) of a tile, 32-byte swizzle
 K_CODE_BYTES = K_STEPS * KA_BYTES
 K_SCALE_BYTES = K_STEPS * 32 * 8
 K_BYTES = K_CODE_BYTES + K_SCALE_BYTES
-V_OFF = (K_BYTES + 1023) // 1024 * 1024  # V: 128 keys x 128 bytes, 128-byte swizzle (1 KB aligned)
+V_OFF = (
+    (K_BYTES + 1023) // 1024 * 1024
+)  # V: 128 keys x 128 bytes, 128-byte swizzle (1 KB aligned)
 SF_OFF = K_CODE_BYTES  # the extra K column stores the scale
 VM_BYTES = 4 * 256  # each K64 selects four 16-key block means
 V_PAYLOAD_BYTES = V_BYTES + VM_BYTES

@@ -60,7 +60,7 @@ def carve(workspace: torch.Tensor, layout: Layout) -> dict[str, torch.Tensor]:
     whole = workspace[:total]
     start = whole.storage_offset()
     typed, views, offset = {}, {}, 0
-    for (name, (dtype, shape)), size in zip(layout.items(), sizes):
+    for (name, (dtype, shape)), size in zip(layout.items(), sizes, strict=False):
         base = typed.get(dtype)
         if base is None:
             base = typed[dtype] = whole.view(dtype)
@@ -69,7 +69,9 @@ def carve(workspace: torch.Tensor, layout: Layout) -> dict[str, torch.Tensor]:
             strides.append(step)
             step *= n
         strides.reverse()
-        views[name] = base.as_strided(shape, strides, (start + offset) // dtype.itemsize)
+        views[name] = base.as_strided(
+            shape, strides, (start + offset) // dtype.itemsize
+        )
         offset += size
     return views
 
@@ -118,7 +120,9 @@ def compiled(
         not_under_capture(torch.device("cuda"), f"kernel {key}")
         start = time.perf_counter()
         fn = cache[key] = cute.compile(make(), *args, **kwargs)
-        logger.info(f"Compiled DeCo-Attention kernel {key} in {time.perf_counter() - start:.1f} s")
+        logger.info(
+            f"Compiled DeCo-Attention kernel {key} in {time.perf_counter() - start:.1f} s"
+        )
     return fn
 
 

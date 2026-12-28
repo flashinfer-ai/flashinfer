@@ -6,9 +6,21 @@ from ...api_logging import flashinfer_experimental_api
 
 @flashinfer_experimental_api
 def bsa_attn_sm120_blk64_deco_fwd(
-    q, k, v, indices, counts, *, out=None, valid_tokens=None, sinks=None,
-    sorted_unique=False, backend="cute_dsl", pv_mass_skip=False,
-    skip_v_mean_compensation=False, q_block_sizes=None, kv_block_sizes=None,
+    q,
+    k,
+    v,
+    indices,
+    counts,
+    *,
+    out=None,
+    valid_tokens=None,
+    sinks=None,
+    sorted_unique=False,
+    backend="cute_dsl",
+    pv_mass_skip=False,
+    skip_v_mean_compensation=False,
+    q_block_sizes=None,
+    kv_block_sizes=None,
     softmax_scale=None,
 ):
     """Run NVFP4 QK and FP8 PV with BF16 BSHD inputs on SM120.
@@ -16,30 +28,45 @@ def bsa_attn_sm120_blk64_deco_fwd(
     Hq == Hkv selects MHA. Otherwise Hq must be a multiple of Hkv and each
     consecutive group of Hq // Hkv query heads shares one KV head.
 
-    Pass int32 indices [B, Hq, ceil(Sq/64), capacity] and counts with the
-    same leading dimensions. Active entries must be in bounds and refer
-    to nonempty KV blocks. Each row lists the selected blocks in traversal
-    order. The return shape equals Q. The contents of masked GQA query
-    rows are unspecified.
+    Pass int32 indices [B, Hq, ceil(Sq/64), capacity] and counts
+    [B, Hq, ceil(Sq/64)] on the Q device. Each count must be in
+    [0, capacity]. Each active index must be in [0, ceil(Sk/64)) and
+    refer to a nonempty KV block. The kernels trust these metadata values.
+    Each row lists the selected blocks in traversal order. The result has
+    the same shape as Q. Masked GQA query rows have unspecified contents.
+    GQA can return a strided view when it pads Q internally. Pass a
+    contiguous BF16 out tensor to write into a contiguous result.
 
     MHA uses a common sequence length already padded to a multiple of 128.
     valid_tokens can mask its last block or padded rows. It supports
     optional sinks and the independently opt-in pv_mass_skip and
-    skip_v_mean_compensation flags. sorted_unique is an MHA optimization.
+    skip_v_mean_compensation flags. Enable sorted_unique only when every
+    active index row is strictly increasing. It applies to MHA.
 
     GQA pads separate Q and KV lengths internally. For partial blocks supply
-    the optional int32 per-block valid prefix sizes, shared across heads,
-    or use valid_tokens for a common prefix. GQA supports an optional custom
-    softmax_scale. Its end-to-end basis calculation takes place in eager mode.
+    the optional device int32 per-block valid prefix sizes [blocks] or
+    [B, blocks], shared across heads. Each length must be within its
+    physical block. Alternatively use valid_tokens for a common prefix.
+    GQA accepts a finite positive softmax_scale. The full GQA API with
+    quantization requires eager execution.
     """
     if backend != "cute_dsl":
         raise ValueError("DeCo blk64 supports backend='cute_dsl'")
     from ...experimental.deco_bsa_q64 import run
 
     return run(
-        q, k, v, indices, counts, out=out, valid_tokens=valid_tokens,
-        sinks=sinks, sorted_unique=sorted_unique, pv_mass_skip=pv_mass_skip,
+        q,
+        k,
+        v,
+        indices,
+        counts,
+        out=out,
+        valid_tokens=valid_tokens,
+        sinks=sinks,
+        sorted_unique=sorted_unique,
+        pv_mass_skip=pv_mass_skip,
         skip_v_mean_compensation=skip_v_mean_compensation,
-        q_block_sizes=q_block_sizes, kv_block_sizes=kv_block_sizes,
+        q_block_sizes=q_block_sizes,
+        kv_block_sizes=kv_block_sizes,
         softmax_scale=softmax_scale,
     )

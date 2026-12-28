@@ -1,15 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
 """Apply the original sequence of Householder reflectors to each column independently."""
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.cute_dsl.attention.deco_attention.common.expmath import bf16x2, u2f, warp_sum
-from flashinfer.cute_dsl.attention.deco_attention.common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
+    bf16x2,
+    u2f,
+    warp_sum,
+)
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
+    cp_async16,
+    gptr,
+    load_invariant,
+    load_vector,
+    sptr,
+    store_vector,
+)
 from flashinfer.cute_dsl.attention.deco_attention.constants import INV_SQRT_HEAD_DIM
-from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import ld_shared_f32_v4_pred
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
+    ld_shared_f32_v4_pred,
+)
 
-from .basis_stacked import SM_UHH, SM_WORK, _uhh_off
+from .basis_stacked import SM_WORK, _uhh_off
 
 FINISH_THREADS = 128
 REFLECTOR_FLOATS = 8440
@@ -24,7 +39,10 @@ def _apply_block(sm, z, lane, block, count: cutlass.Constexpr):
     base = sm + (_uhh_off(start) + row - start) * 4
     pitch = (128 - start) * 4
     active = Int32(row >= start)
-    vectors = [ld_shared_f32_v4_pred(base + (count - 1 - i) * pitch, active) for i in range(count)]
+    vectors = [
+        ld_shared_f32_v4_pred(base + (count - 1 - i) * pitch, active)
+        for i in range(count)
+    ]
     for i in cutlass.range_constexpr(count):
         u = vectors[i]
         dot = warp_sum(u[0] * z[0] + u[1] * z[1] + u[2] * z[2] + u[3] * z[3])
@@ -39,7 +57,9 @@ def finish_basis(had_p: Int64, basis_p: Int64, ut_p: Int64):
     pid, _, _ = cute.arch.block_idx()
     bh, col = pid >> 5, pid & 31
     mem = SmemAllocator()
-    sm = Int32(mem.allocate_array(Uint32, (SM_WORK + 1024) // 4, byte_alignment=128).toint())
+    sm = Int32(
+        mem.allocate_array(Uint32, (SM_WORK + 1024) // 4, byte_alignment=128).toint()
+    )
     basis = basis_p + Int64(bh) * BASIS_STRIDE
     for it in cutlass.range_constexpr(17):
         i = tid + it * FINISH_THREADS
@@ -74,4 +94,6 @@ def finish_basis(had_p: Int64, basis_p: Int64, ut_p: Int64):
             hv = u2f(s4[j] ^ (parity_sign ^ channel_signs[j]))
             acc = acc + hv * z4[j]
     packed = bf16x2(acc * Float32(INV_SQRT_HEAD_DIM), Float32(0.0))
-    cute.arch.store(gptr(Uint16, ut_p + (Int64(pid) * 128 + tid) * 2), packed.to(Uint16))
+    cute.arch.store(
+        gptr(Uint16, ut_p + (Int64(pid) * 128 + tid) * 2), packed.to(Uint16)
+    )

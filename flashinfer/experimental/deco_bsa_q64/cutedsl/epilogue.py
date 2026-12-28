@@ -30,11 +30,19 @@ from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
 from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import RN
 from flashinfer.experimental.deco_bsa_q64._shared.constants import RESCALE_THRESHOLD
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+    gptr,
+    load_invariant,
+    load_vector,
+    sptr,
+    store_vector,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.sm120.valid_len import valid_len
 from .layout import EP, KT, NTHR, QT
 
-PART_N = 68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
+PART_N = (
+    68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
+)
 
 
 def inv_row_sums(l0, l1, q, anchors=None, sink_log2=None):
@@ -88,7 +96,9 @@ def store_rows(
                 sptr(BFloat16, ch + (2 * q + (0, 1, 8, 9)[r]) * EP).store(
                     cute.math.mul(
                         cute.math.mul(
-                            O[8 * ct + 4 * (r >> 1) + 2 * h + (r & 1)], f[r], rounding=RN
+                            O[8 * ct + 4 * (r >> 1) + 2 * h + (r & 1)],
+                            f[r],
+                            rounding=RN,
                         ),
                         vsc,
                         rounding=RN,
@@ -103,7 +113,9 @@ def store_rows(
         if cutlass.const_expr(nv is not None):
             w = [Int32(cutlass.select_(oq < nv, x, Int32(0))) for x in w]
         if oq < S:
-            store_vector(gptr(Int32, ob + Int64((bb * S + oq) * H + hh) * 256 + c16 * 16, 16), w)
+            store_vector(
+                gptr(Int32, ob + Int64((bb * S + oq) * H + hh) * 256 + c16 * 16, 16), w
+            )
 
 
 @cute.jit
@@ -128,7 +140,9 @@ def store_partials(part_ptr, bid, tidx, O, anc0, anc1, l0, l1):
 
 
 @cute.jit
-def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv):
+def _merge_rows(
+    part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv
+):
     """Merge the `split` pieces of one unit (merge_partial_kernel) and store its rows, those from nv on as zeros."""
     pb0 = part_ptr.toint() + Int64(bid * split * PART_N) * (NTHR * 4) + tidx * 4
     m0 = load_invariant(Float32, pb0 + 64 * (NTHR * 4))
@@ -150,8 +164,12 @@ def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, s
         # the anchors are in log2 units already: the score scale is not applied again
         a0 = cute.arch.exp2(load_invariant(Float32, pb + 64 * (NTHR * 4)) - m0)
         a1 = cute.arch.exp2(load_invariant(Float32, pb + 65 * (NTHR * 4)) - m1)
-        l0 = cute.math.fma(load_invariant(Float32, pb + 66 * (NTHR * 4)), a0, l0, rounding=RN)
-        l1 = cute.math.fma(load_invariant(Float32, pb + 67 * (NTHR * 4)), a1, l1, rounding=RN)
+        l0 = cute.math.fma(
+            load_invariant(Float32, pb + 66 * (NTHR * 4)), a0, l0, rounding=RN
+        )
+        l1 = cute.math.fma(
+            load_invariant(Float32, pb + 67 * (NTHR * 4)), a1, l1, rounding=RN
+        )
         # the factors of rows g, g + 8 go to the queries 2q, 2q + 1, 8 + 2q, 9 + 2q of the transposed O
         fa = cute.arch.shuffle_sync(a0, 8 * q)
         fb = cute.arch.shuffle_sync(a0, 8 * q + 4)
@@ -168,7 +186,9 @@ def _merge_rows(part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, s
     f = inv_row_sums(l0, l1, q)
     vsc = load_invariant(Float32, vs_ptr.toint())
     smem = Int32(cute.arch.get_dyn_smem(cutlass.Uint8, alignment=16).toint())
-    store_rows(O, f, vsc, smem + warp * (16 * EP), g, q, lane, warp, qt, ob, bb, hh, S, H, nv)
+    store_rows(
+        O, f, vsc, smem + warp * (16 * EP), g, q, lane, warp, qt, ob, bb, hh, S, H, nv
+    )
 
 
 @cute.kernel
@@ -203,7 +223,22 @@ def merge_partial_kernel(
     ob = o_ptr.toint()
     if cutlass.const_expr(lens_ptr is None):
         _merge_rows(
-            part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, None
+            part_ptr,
+            vs_ptr,
+            ob,
+            bid,
+            tidx,
+            warp,
+            lane,
+            g,
+            q,
+            qt,
+            bb,
+            hh,
+            split,
+            S,
+            H,
+            None,
         )
     else:
         nv = valid_len(lens_ptr.toint(), bb, S)
@@ -212,5 +247,20 @@ def merge_partial_kernel(
             store_zero_rows(lane, warp, qt, ob, bb, hh, S, H)
         else:
             _merge_rows(
-                part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv
+                part_ptr,
+                vs_ptr,
+                ob,
+                bid,
+                tidx,
+                warp,
+                lane,
+                g,
+                q,
+                qt,
+                bb,
+                hh,
+                split,
+                S,
+                H,
+                nv,
             )

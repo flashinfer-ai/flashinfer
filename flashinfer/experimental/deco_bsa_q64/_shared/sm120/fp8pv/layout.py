@@ -48,12 +48,16 @@ V_BYTES = KT * HEAD_DIM
 SF_BYTES = K_STEPS * 512
 EP = 272  # epilogue row pitch (bf16 rows of 128 channels + 16 bytes)
 
-KA_BYTES = KT * 32  # one 32-byte K' atom column (64 channels) of a tile, 32-byte swizzle
+KA_BYTES = (
+    KT * 32
+)  # one 32-byte K' atom column (64 channels) of a tile, 32-byte swizzle
 K_BYTES = K_STEPS * KA_BYTES
 V_OFF = K_BYTES  # V: 128 keys x 128 bytes, 128-byte swizzle (1 KB aligned)
 SF_OFF = V_OFF + V_BYTES  # the K' scale atoms
 STAGE_BYTES = (SF_OFF + SF_BYTES + 1023) // 1024 * 1024  # 1 KB aligned for the swizzles
-VM_BYTES = 8 * 256  # a tile's 8 v_mean rows: two 128-byte halves of 8 rows, 128-byte swizzle
+VM_BYTES = (
+    8 * 256
+)  # a tile's 8 v_mean rows: two 128-byte halves of 8 rows, 128-byte swizzle
 # two buffers of a step pair's v_mean rows (slot 0: the pair's first step)
 VMP_OFF = STAGES * STAGE_BYTES
 VMP_BYTES = 2 * 2 * VM_BYTES
@@ -111,7 +115,17 @@ def lane_offsets(lane):
 
 
 def make_tma_views(
-    sp, tma_atom_k, tma_k, tma_atom_v, tma_v, tma_atom_s, tma_s, tma_atom_m, tma_m, hh, bb
+    sp,
+    tma_atom_k,
+    tma_k,
+    tma_atom_v,
+    tma_v,
+    tma_atom_s,
+    tma_s,
+    tma_atom_m,
+    tma_m,
+    hh,
+    bb,
 ):
     """Return the tma tuple of the ring copies: per operand its atom, global and shared views; then the barriers."""
     sK = cute.make_tensor(
@@ -119,12 +133,20 @@ def make_tma_views(
         cute.make_composed_layout(
             cute.make_swizzle(1, 4, 3),
             0,
-            cute.make_layout((32, KT, K_STEPS, STAGES), stride=(1, 32, KA_BYTES, STAGE_BYTES)),
+            cute.make_layout(
+                (32, KT, K_STEPS, STAGES), stride=(1, 32, KA_BYTES, STAGE_BYTES)
+            ),
         ),
     )
-    gK = cute.local_tile(tma_k[None, None, None, hh, bb], (32, KT, K_STEPS), (0, None, 0))
+    gK = cute.local_tile(
+        tma_k[None, None, None, hh, bb], (32, KT, K_STEPS), (0, None, 0)
+    )
     tKsK, tKgK = cpasync.tma_partition(
-        tma_atom_k, 0, cute.make_layout(1), cute.group_modes(sK, 0, 3), cute.group_modes(gK, 0, 3)
+        tma_atom_k,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(sK, 0, 3),
+        cute.group_modes(gK, 0, 3),
     )
     sV = cute.make_tensor(
         sp + V_OFF,
@@ -136,26 +158,41 @@ def make_tma_views(
     )
     gV = cute.local_tile(tma_v[None, None, hh, bb], (KT, 128), (None, 0))
     tVsV, tVgV = cpasync.tma_partition(
-        tma_atom_v, 0, cute.make_layout(1), cute.group_modes(sV, 0, 2), cute.group_modes(gV, 0, 2)
+        tma_atom_v,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(sV, 0, 2),
+        cute.group_modes(gV, 0, 2),
     )
     sS = cute.make_tensor(
-        sp + SF_OFF, cute.make_layout((32 * K_STEPS, 16, STAGES), stride=(16, 1, STAGE_BYTES))
+        sp + SF_OFF,
+        cute.make_layout((32 * K_STEPS, 16, STAGES), stride=(16, 1, STAGE_BYTES)),
     )
     gS = cute.local_tile(tma_s[None, None, hh, bb], (32 * K_STEPS, 16), (None, 0))
     tSsS, tSgS = cpasync.tma_partition(
-        tma_atom_s, 0, cute.make_layout(1), cute.group_modes(sS, 0, 2), cute.group_modes(gS, 0, 2)
+        tma_atom_s,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(sS, 0, 2),
+        cute.group_modes(gS, 0, 2),
     )
     sM = cute.make_tensor(
         sp + VMP_OFF,
         cute.make_composed_layout(
             cute.make_swizzle(3, 4, 3),
             0,
-            cute.make_layout((128, 8, 2, 2, 2), stride=(1, 128, 1024, VM_BYTES, 2 * VM_BYTES)),
+            cute.make_layout(
+                (128, 8, 2, 2, 2), stride=(1, 128, 1024, VM_BYTES, 2 * VM_BYTES)
+            ),
         ),
     )
     gM = cute.local_tile(tma_m[None, None, None, hh, bb], (128, 8, 2), (0, None, 0))
     tMsM, tMgM = cpasync.tma_partition(
-        tma_atom_m, 0, cute.make_layout(1), cute.group_modes(sM, 0, 3), cute.group_modes(gM, 0, 3)
+        tma_atom_m,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(sM, 0, 3),
+        cute.group_modes(gM, 0, 3),
     )
     sM1 = cute.make_tensor(
         sp,
@@ -166,7 +203,11 @@ def make_tma_views(
         ),
     )
     tM1sM, _ = cpasync.tma_partition(
-        tma_atom_m, 0, cute.make_layout(1), cute.group_modes(sM1, 0, 3), cute.group_modes(gM, 0, 3)
+        tma_atom_m,
+        0,
+        cute.make_layout(1),
+        cute.group_modes(sM1, 0, 3),
+        cute.group_modes(gM, 0, 3),
     )
     return (
         tma_atom_k,

@@ -15,13 +15,30 @@
 from cutlass.cute.typing import Float32, Int32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import asm, early, f32, i32, i64, operand, tied, u32
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import RESCALE_THRESHOLD, SUBNORMAL_ULPS
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.shared import f32_literal, ldsm
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
+    asm,
+    early,
+    f32,
+    i32,
+    tied,
+)
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
+    RESCALE_THRESHOLD,
+)
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.shared import (
+    f32_literal,
+)
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import TO_GRID, ULP, _block_sums_decl, _block_sums_ptx, _block_sums_ptx_gather, _landed_bits
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
+    TO_GRID,
+    ULP,
+    _block_sums_decl,
+    _block_sums_ptx_gather,
+    _landed_bits,
+)
+
 
 @dsl_user_op
 def pack64(acc, sc, anchor0, anchor1, path, *, loc=None, ip=None):
@@ -94,6 +111,7 @@ def pack64(acc, sc, anchor0, anchor1, path, *, loc=None, ip=None):
         ip=ip,
     )
 
+
 @dsl_user_op
 def flags64(xs, *, loc=None, ip=None):
     """Classify the landed values of the selected K64 block."""
@@ -118,7 +136,10 @@ def flags64(xs, *, loc=None, ip=None):
         "selp.s32 $0, 1, 0, wp;",
         "}",
     ]
-    return asm("\n".join(body), [i32(x) for x in xs], Int32, side_effects=True, loc=loc, ip=ip)
+    return asm(
+        "\n".join(body), [i32(x) for x in xs], Int32, side_effects=True, loc=loc, ip=ip
+    )
+
 
 @dsl_user_op
 def finish64(xs, l0, l1, qsel, half, *, loc=None, ip=None):
@@ -154,7 +175,11 @@ def finish64(xs, l0, l1, qsel, half, *, loc=None, ip=None):
             f"vote.sync.any.pred vq{i}, mq{i}, 0xffffffff;",
         ]
     # the quarter mask: bit i set when some lane holds a nonzero P byte of quarter i (as the OR reduction gave)
-    body += ["selp.u32 mm, 1, 0, vq0;", "selp.u32 mb, 2, 0, vq1;", f"or.b32 ${maski}, mm, mb;"]
+    body += [
+        "selp.u32 mm, 1, 0, vq0;",
+        "selp.u32 mb, 2, 0, vq1;",
+        f"or.b32 ${maski}, mm, mb;",
+    ]
     for row in range(2):
         for i in range(2):
             b = 8 * i + 4 * row
@@ -173,12 +198,14 @@ def finish64(xs, l0, l1, qsel, half, *, loc=None, ip=None):
 
     body += _block_sums_ptx_gather(
         ["y0", "y1", "0", "0", "y2", "y3", "0", "0"],
-        [f"${bsi}", f"${bsi + 1}"], f"${qseli}"
+        [f"${bsi}", f"${bsi + 1}"],
+        f"${qseli}",
     )
     body.append("}")
     r = asm(
         "\n".join(body),
-        [i32(x) for x in xs] + [tied(li, f32(l0)), tied(li + 1, f32(l1)), i32(qsel), i32(half)],
+        [i32(x) for x in xs]
+        + [tied(li, f32(l0)), tied(li + 1, f32(l1)), i32(qsel), i32(half)],
         [early(Int32)] * 8 + [Float32] * 2 + [early(Int32)] * 3,
         side_effects=True,
         loc=loc,
@@ -240,8 +267,11 @@ def mma_pv_two_quarters(c, p, vaddrs, mask, *, loc=None, ip=None):
 def mma_output_pair(a, b, accum, fp8: bool, *, loc=None, ip=None):
     """Consume one V fragment for both independent query halves."""
     count_b = 2 if fp8 else 1
-    form = ("kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32"
-            if fp8 else "m16n8k8.row.col.f32.bf16.bf16.f32")
+    form = (
+        "kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32"
+        if fp8
+        else "m16n8k8.row.col.f32.bf16.bf16.f32"
+    )
     av = ", ".join(f"${8 + k}" for k in range(len(a)))
     lines = ["{"]
     for part in range(2):
@@ -251,7 +281,8 @@ def mma_output_pair(a, b, accum, fp8: bool, *, loc=None, ip=None):
     lines.append("}")
     return asm(
         "\n".join(lines),
-        [i32(word) for word in (*a, *b)] + [tied(k, f32(word)) for k, word in enumerate(accum)],
+        [i32(word) for word in (*a, *b)]
+        + [tied(k, f32(word)) for k, word in enumerate(accum)],
         [early(Float32)] * 8,
         side_effects=False,
         loc=loc,

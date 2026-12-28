@@ -23,7 +23,9 @@ ALIGN = 256
 SAMPLE_FRAC = 256
 
 HEAD_DIM = 128  # channels of q, k, v and o per head
-KEY_TILE = 128  # keys of a KV tile of the attention, and of a block of the preparation passes
+KEY_TILE = (
+    128  # keys of a KV tile of the attention, and of a block of the preparation passes
+)
 INV_SQRT_HEAD_DIM = HEAD_DIM**-0.5
 # The ranks of the compensation basis a kernel may be built for; a family's ranks() names those a target offers. Q'
 # and K' carry 2 x rank compensation channels after the rotated head channels

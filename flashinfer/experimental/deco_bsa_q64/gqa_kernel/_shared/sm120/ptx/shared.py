@@ -55,7 +55,10 @@ def mma_nvf4(c, a, b, sfa, sfb, tidb: int, *, loc=None, ip=None):
         "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
         "{$0, $1, $2, $3}, {$8, $9, $10, $11}, {$12, $13}, {$4, $5, $6, $7}, $14, {0, 0}, $15, {0, %d};"
         % tidb,
-        [f32(x) for x in c] + [i32(x) for x in a] + [i32(x) for x in b] + [i32(sfa), i32(sfb)],
+        [f32(x) for x in c]
+        + [i32(x) for x in a]
+        + [i32(x) for x in b]
+        + [i32(sfa), i32(sfb)],
         [Float32] * 4,
         side_effects=False,
         loc=loc,

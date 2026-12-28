@@ -47,7 +47,9 @@ def load_vector(ptr, n, cop=None):
 
 def store_vector(ptr, values, cop=None):
     """Write the values at ptr by one vector store, as elements of ptr's type; cop: cache modifier ("cs": streaming)."""
-    cute.arch.store(ptr, cutlass.Vector.from_elements(tuple(values), ptr.dtype), cop=cop)
+    cute.arch.store(
+        ptr, cutlass.Vector.from_elements(tuple(values), ptr.dtype), cop=cop
+    )
 
 
 def load_invariant(dtype, addr, n=None):

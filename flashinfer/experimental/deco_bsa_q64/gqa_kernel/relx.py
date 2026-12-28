@@ -1,6 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
 from cutlass.cute.typing import Int32
 from cutlass.cutlass_dsl import dsl_user_op
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import asm, early, i32, i64
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
+    asm,
+    early,
+    i32,
+    i64,
+)
 
 
 @dsl_user_op
@@ -25,8 +31,6 @@ def fence_acq_rel_cta(*, loc=None, ip=None):
     asm("fence.acq_rel.cta;", [], side_effects=True, loc=loc, ip=ip)
 
 
-
-
 @dsl_user_op
 def ld_shared_u16_keep(addr, *, loc=None, ip=None):
     """Return the u16 at the shared address addr, zero-extended. Declared with side effects, so the compiler issues the
@@ -45,7 +49,14 @@ def ld_shared_u16_keep(addr, *, loc=None, ip=None):
 def ld_global_nc_u32_keep(addr, *, loc=None, ip=None):
     """Return the u32 at the global address addr of data no thread writes (ld.global.nc), issued where the kernel
     places it (declared with side effects, so it is not sunk to its use)."""
-    return asm("ld.global.nc.u32 $0, [$1];", [i64(addr)], Int32, side_effects=True, loc=loc, ip=ip)
+    return asm(
+        "ld.global.nc.u32 $0, [$1];",
+        [i64(addr)],
+        Int32,
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op

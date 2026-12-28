@@ -117,7 +117,9 @@ def mma_means_branch(o, b, addr, idx, *, loc=None, ip=None):
     body += ["MF_SKIP:", "}"]
     return asm(
         "\n".join(body),
-        [i32(x) for x in b] + [i32(addr), i32(idx)] + [tied(i, f32(x)) for i, x in enumerate(o)],
+        [i32(x) for x in b]
+        + [i32(addr), i32(idx)]
+        + [tied(i, f32(x)) for i, x in enumerate(o)],
         [early(Float32)] * 64,
         side_effects=True,
         loc=loc,
@@ -319,7 +321,9 @@ def landed_flags(xs, *, loc=None, ip=None):
         "or.b32 $0, t, u;",
         "}",
     ]
-    return asm("\n".join(body), [i32(x) for x in xs], Int32, side_effects=True, loc=loc, ip=ip)
+    return asm(
+        "\n".join(body), [i32(x) for x in xs], Int32, side_effects=True, loc=loc, ip=ip
+    )
 
 
 def _block_sums_decl():
@@ -460,7 +464,9 @@ def land_finish(xs, l0, l1, qsel, *, loc=None, ip=None):
             f"add.rn.f32.f16 ${li + row}, hl, ${li + row};",
             f"add.rn.f32.f16 ${li + row}, hh, ${li + row};",
         ]
-    body += _block_sums_ptx([f"y{k}" for k in range(8)], [f"${bsi}", f"${bsi + 1}"], f"${qseli}")
+    body += _block_sums_ptx(
+        [f"y{k}" for k in range(8)], [f"${bsi}", f"${bsi + 1}"], f"${qseli}"
+    )
     body.append("}")
     r = asm(
         "\n".join(body),
@@ -483,7 +489,9 @@ def packed_pv_needed(P, v_nan, *, loc=None, ip=None):
     pi, vnani = 1, 17
     body = ["{", ".reg .b32 u<8>;", ".reg .pred p, wp;"]
     for i in range(5):
-        body.append(f"lop3.b32 u{i}, ${pi + 3 * i}, ${pi + 3 * i + 1}, ${pi + 3 * i + 2}, 0xfe;")
+        body.append(
+            f"lop3.b32 u{i}, ${pi + 3 * i}, ${pi + 3 * i + 1}, ${pi + 3 * i + 2}, 0xfe;"
+        )
     body += [
         "lop3.b32 u5, u0, u1, u2, 0xfe;",
         f"lop3.b32 u6, u3, u4, ${pi + 15}, 0xfe;",

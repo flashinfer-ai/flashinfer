@@ -39,7 +39,9 @@ def bf16_nonfinite(w):
 
 def flag_tile(flags_p, bh, tile, T, bad):
     """Set the flag of key tile `tile` of (batch, head) bh (T tiles each) when the word bad is nonzero."""
-    st_global_cs_b32_pred(flags_p + Int64(bh * T + tile) * 4, Uint32(1), Int32(bad != Uint32(0)))
+    st_global_cs_b32_pred(
+        flags_p + Int64(bh * T + tile) * 4, Uint32(1), Int32(bad != Uint32(0))
+    )
 
 
 @cute.jit

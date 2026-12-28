@@ -55,26 +55,36 @@ import math
 import cutlass
 import cutlass.cute as cute
 from cutlass import dsl_user_op
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import asm, i32, i64
-from cutlass.cute.typing import Float32, Int32, Int64, Uint32
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
+    asm,
+    i32,
+    i64,
+)
+from cutlass.cute.typing import Float32, Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.dsl import BarrierRedux, barrier_cta_red, barrier_cta_sync
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.mem import gptr, load_invariant, mbar_wait, sptr
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.dsl import (
+    barrier_cta_sync,
+)
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.mem import (
+    gptr,
+    load_invariant,
+    mbar_wait,
+    sptr,
+)
 from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.state import State
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import atom_add_shared_u32_lane0, lane_zero, packed_pv_needed, stage_next
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.valid_len import valid_len
+from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
+    lane_zero,
+    stage_next,
+)
 from .epilogue import inv_row_sums, store_partials, store_rows, store_zero_rows
 from .layout import (
     BAR_OFF,
     CNT_OFF,
     EP,
     K_BYTES,
-    K_STEPS,
     KT,
     LEN_OFF,
     NTHR,
-    QT,
-    SF_BYTES,
     SF_OFF,
     SMEM_BYTES,
     STAGE_BYTES,
@@ -95,7 +105,6 @@ from .mma import (
     pv_sparse_quarters,
     store32,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.fp8pv.scan import head_v_nan
 from .softmax import softmax_tile
 from .relx import fence_acq_rel_cta, release_issue, last_release_vote
 
@@ -107,6 +116,7 @@ EARLY = 4  # MMA steps before the end of a phase at which the warp hands the tur
 
 def pass_turn(st):
     pass
+
 
 def take_turn(st, sw):
     mbar_wait(sw[0], sw[1])
@@ -135,8 +145,19 @@ def cta_state(tidx, qt, hh, bb, dist):
     g = lane >> 2
     q = lane & 3
     grp = warp >> 2  # 0: warps 0-3 (rows 0-63), 1: warps 4-7 (rows 64-127)
-    pair = warp & 3  # warps w and w + 4 form a pair and alternate in issuing MMAs
-    st = State(tidx=tidx, qt=qt, hh=hh, bb=bb, warp=warp, lane=lane, g=g, q=q, grp=grp, dist=dist)
+    warp & 3  # warps w and w + 4 form a pair and alternate in issuing MMAs
+    st = State(
+        tidx=tidx,
+        qt=qt,
+        hh=hh,
+        bb=bb,
+        warp=warp,
+        lane=lane,
+        g=g,
+        q=q,
+        grp=grp,
+        dist=dist,
+    )
     st.turn = None
     st.turn_held = None
     st.sp = cute.arch.get_dyn_smem(cutlass.Uint8, alignment=1024)
@@ -151,6 +172,7 @@ def head_v_nan_128(vflags, tidx, nT):
     for tile in cutlass.range(tidx, nT, 128, unroll=1):
         bad = bad | load_invariant(Int32, vflags + Int64(tile) * 4)
     return bad
+
 
 @cute.jit
 def start_ring(st, ops, H, nT, kv_head=None):
@@ -204,7 +226,18 @@ def load_operands(st, ops, S, H, nT):
         qa, sfq = st.pre_q
     else:
         qa, sfq = load_q(
-            q_ptr.toint(), qsf_ptr, st.qt, st.warp, st.lane, st.g, st.q, st.bb, st.hh, S, H, nT
+            q_ptr.toint(),
+            qsf_ptr,
+            st.qt,
+            st.warp,
+            st.lane,
+            st.g,
+            st.q,
+            st.bb,
+            st.hh,
+            S,
+            H,
+            nT,
         )
     st.sc = load_invariant(Float32, ss_ptr.toint())
     st.lz = lane_zero(st.sc, st.lane)
@@ -224,7 +257,9 @@ def release_count(st, stage):
     """Count the release of `stage` by this warp (its last read is behind it); return 1 on every lane when this warp
     counted last (the fourth release of the use), 0 otherwise."""
     cute.arch.sync_warp()
-    return last_release_vote(release_issue(st.smem + CNT_OFF + stage * 4 + st.lz * 4, st.lane))
+    return last_release_vote(
+        release_issue(st.smem + CNT_OFF + stage * 4 + st.lz * 4, st.lane)
+    )
 
 
 @cute.jit
@@ -240,7 +275,10 @@ def rot_tile(k, rot, nm1):
 def copy_k_bulk(dst, src, barrier, *, loc=None, ip=None):
     asm(
         f"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [${0}], [${1}], {K_BYTES}, [${2}];",
-        [i32(dst), i64(src), i32(barrier)], side_effects=True, loc=loc, ip=ip,
+        [i32(dst), i64(src), i32(barrier)],
+        side_effects=True,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -249,8 +287,12 @@ def copy_bulk(nbytes):
     def copy(dst, src, barrier, *, loc=None, ip=None):
         asm(
             f"cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [${0}], [${1}], {nbytes}, [${2}];",
-            [i32(dst), i64(src), i32(barrier)], side_effects=True, loc=loc, ip=ip,
+            [i32(dst), i64(src), i32(barrier)],
+            side_effects=True,
+            loc=loc,
+            ip=ip,
         )
+
     return copy
 
 
@@ -281,16 +323,22 @@ def _issue_tile_body(st, stage, ktile, vtile, has_k, has_v, ptile):
         vsrc = st.v_base + Int64(vtile) * V_PAYLOAD_BYTES
         if stage == 0:
             cute.arch.mbarrier_arrive_and_expect_tx(
-                sptr(Int64, barrier), has_k * K_BYTES + has_v * (V_PAYLOAD_BYTES + VM_BYTES),
+                sptr(Int64, barrier),
+                has_k * K_BYTES + has_v * (V_PAYLOAD_BYTES + VM_BYTES),
             )
             if has_k != 0:
                 copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
             if has_v != 0:
                 copy_v_bulk(dst + V_OFF, vsrc, barrier)
-                copy_vm_bulk(st.smem + VM_PREV_OFF, st.v_base + Int64(ptile) * V_PAYLOAD_BYTES + V_BYTES, barrier)
+                copy_vm_bulk(
+                    st.smem + VM_PREV_OFF,
+                    st.v_base + Int64(ptile) * V_PAYLOAD_BYTES + V_BYTES,
+                    barrier,
+                )
         else:
             cute.arch.mbarrier_arrive_and_expect_tx(
-                sptr(Int64, barrier), has_k * K_BYTES + has_v * (V_BYTES + (1 - has_k) * VM_BYTES),
+                sptr(Int64, barrier),
+                has_k * K_BYTES + has_v * (V_BYTES + (1 - has_k) * VM_BYTES),
             )
             if has_k != 0:
                 copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
@@ -346,8 +394,15 @@ def refill_loop(st, old, k, stage, rng, tiles=None):
 
 def qk_phase(st, base, kwait, turn, allowed):
     return mma_phase(
-        st.P, st.O, None, base, base + SF_OFF, *st.mma,
-        kwait=kwait, turn=turn, half=Int32(allowed == 2),
+        st.P,
+        st.O,
+        None,
+        base,
+        base + SF_OFF,
+        *st.mma,
+        kwait=kwait,
+        turn=turn,
+        half=Int32(allowed == 2),
     )
 
 
@@ -356,18 +411,41 @@ def softmax_init():
     return Float32(-math.inf), Float32(-math.inf), Float32(0.0), Float32(0.0), Int32(1)
 
 
-def softmax_step(st, acc, sm, lim, tile, stage=None, refill=None, tail_tile=None, after_release=None):
+def softmax_step(
+    st, acc, sm, lim, tile, stage=None, refill=None, tail_tile=None, after_release=None
+):
     release = (lambda: release_count(st, stage)) if stage is not None else None
     allowed = Int32(1) << (tile & 1)
     mask_if = None if tail_tile is None else tile == tail_tile
-    return softmax_tile(acc, st.O, st.P, *sm, st.sc, st.q, lim, release, refill, allowed, mask_if, after_release)
+    return softmax_tile(
+        acc,
+        st.O,
+        st.P,
+        *sm,
+        st.sc,
+        st.q,
+        lim,
+        release,
+        refill,
+        allowed,
+        mask_if,
+        after_release,
+    )
 
 
 def pv_qk_two_quarters(st, dst, base, ready, allowed, means=None):
     # Keep the fragment lookahead across PV, means, and QK.
     acc = mma_phase(
-        st.P, st.O, base + V_OFF, base, base + SF_OFF, *st.mma,
-        swait=ready, vmoff=st.vmoff, means=means, half=Int32(allowed == 2),
+        st.P,
+        st.O,
+        base + V_OFF,
+        base,
+        base + SF_OFF,
+        *st.mma,
+        swait=ready,
+        vmoff=st.vmoff,
+        means=means,
+        half=Int32(allowed == 2),
     )
     store32(dst, acc)
 
@@ -411,7 +489,9 @@ def loop_phase(st, k, stage, ph, nzp, sm, refill, tile, lim, kv_len=None):
     acc2 = [[A2[4 * n + e] for e in range(4)] for n in range(8)]
     if cutlass.const_expr(kv_len is not None):
         # the valid keys of the next step's tile, read behind the release (used in the loop tail)
-        sm, length = softmax_step(st, acc2, sm, lim, tile, stage=stage, refill=refill, after_release=kv_len)
+        sm, length = softmax_step(
+            st, acc2, sm, lim, tile, stage=stage, refill=refill, after_release=kv_len
+        )
         return nz, sm, length
     sm = softmax_step(st, acc2, sm, lim, tile, stage=stage, refill=refill)
     return nz, sm
@@ -495,8 +575,17 @@ def run_phases(st, ops, rng, S, H, tail_tile, kv=None, prologue=None):
         # the first copies go out before the row is cached; the operand loads overlap both
         kv_heads, kv_head, kv_tiles = kv
         row, cache = prologue[0], prologue[1]
-        start_ring_early(st, ops, kv_heads, kv_tiles, kv_head, n, row, cache,
-                         prologue[2] if len(prologue) > 2 else None)
+        start_ring_early(
+            st,
+            ops,
+            kv_heads,
+            kv_tiles,
+            kv_head,
+            n,
+            row,
+            cache,
+            prologue[2] if len(prologue) > 2 else None,
+        )
         load_operands(st, ops, S, H, nT)
         cache()
         # the barrier before any warp waits on a stage barrier or reads the cached row
@@ -511,7 +600,9 @@ def run_phases(st, ops, rng, S, H, tail_tile, kv=None, prologue=None):
             first_stages(st, rng)
         load_operands(st, ops, S, H, nT)
     sm = softmax_init()
-    nzp = Int32(0)  # step k - 2's P had a nonzero byte (or V / v_mean a non-finite value)
+    nzp = Int32(
+        0
+    )  # step k - 2's P had a nonzero byte (or V / v_mean a non-finite value)
     # ---- phase 0: QK(0)
     first = rng[4](0)
     acc = qk_phase(st, st.smem, (st.fbar, Int32(0)), st.turn, Int32(1) << (first & 1))
@@ -521,11 +612,25 @@ def run_phases(st, ops, rng, S, H, tail_tile, kv=None, prologue=None):
         # a full K64 takes the softmax traced without the key mask (as in the loop); a partial one the masked one
         lim0 = full_phase_limit(rng, first, tail_tile)
         if lim0 == KT:
-            sm = softmax_step(st, acc, sm, KT, first, stage=0,
-                              refill=lambda old: refill_loop(st, old, 0, 0, rng))
+            sm = softmax_step(
+                st,
+                acc,
+                sm,
+                KT,
+                first,
+                stage=0,
+                refill=lambda old: refill_loop(st, old, 0, 0, rng),
+            )
         else:
-            sm = softmax_step(st, acc, sm, lim0, first, stage=0,
-                              refill=lambda old: refill_loop(st, old, 0, 0, rng))
+            sm = softmax_step(
+                st,
+                acc,
+                sm,
+                lim0,
+                first,
+                stage=0,
+                refill=lambda old: refill_loop(st, old, 0, 0, rng),
+            )
     sk_i = Int32(1)  # stage of step k (loop-carried: no modulo in the loop)
     ph = Int32(0)  # its full-barrier parity, (k // STAGES) & 1
     # ---- phases k = 1 .. n - 2
@@ -544,11 +649,15 @@ def run_phases(st, ops, rng, S, H, tail_tile, kv=None, prologue=None):
                 entry_nx = rng[6](k + 1)
                 tile_nx = entry_nx & 0x7FFF
                 full_nx = entry_nx >> 15
-                refill_k = lambda old: refill_loop(st, old, k, sk_i, rng, (tile_nx, tile))  # noqa: E731
+                refill_k = lambda old: refill_loop(
+                    st, old, k, sk_i, rng, (tile_nx, tile)
+                )  # noqa: E731
                 if full != 0:
                     nzp, sm = loop_phase(st, k, sk_i, ph, nzp, sm, refill_k, tile, KT)
                 else:
-                    nzp, sm = loop_phase(st, k, sk_i, ph, nzp, sm, refill_k, tile, rng[3](tile))
+                    nzp, sm = loop_phase(
+                        st, k, sk_i, ph, nzp, sm, refill_k, tile, rng[3](tile)
+                    )
                 sk_i, ph = stage_next(sk_i, ph, STAGES)
         else:
             for k in cutlass.range(1, n - 1, unroll=1):
@@ -560,20 +669,42 @@ def run_phases(st, ops, rng, S, H, tail_tile, kv=None, prologue=None):
                 kv_len = lambda: rng[5](tile_nx)  # noqa: E731
                 len_nx = Int32(64)
                 if lim == KT:
-                    nzp, sm, len_nx = loop_phase(st, k, sk_i, ph, nzp, sm,
-                                                 lambda old: refill_loop(st, old, k, sk_i, rng, (tile_nx, tile)), tile,
-                                                 KT, kv_len)
+                    nzp, sm, len_nx = loop_phase(
+                        st,
+                        k,
+                        sk_i,
+                        ph,
+                        nzp,
+                        sm,
+                        lambda old: refill_loop(st, old, k, sk_i, rng, (tile_nx, tile)),
+                        tile,
+                        KT,
+                        kv_len,
+                    )
                 else:
-                    nzp, sm, len_nx = loop_phase(st, k, sk_i, ph, nzp, sm,
-                                                 lambda old: refill_loop(st, old, k, sk_i, rng, (tile_nx, tile)), tile,
-                                                 lim, kv_len)
-                lim_nx = Int32(cutlass.select_(len_nx == 64, KT, 64 * (tile_nx & 1) + len_nx))
+                    nzp, sm, len_nx = loop_phase(
+                        st,
+                        k,
+                        sk_i,
+                        ph,
+                        nzp,
+                        sm,
+                        lambda old: refill_loop(st, old, k, sk_i, rng, (tile_nx, tile)),
+                        tile,
+                        lim,
+                        kv_len,
+                    )
+                lim_nx = Int32(
+                    cutlass.select_(len_nx == 64, KT, 64 * (tile_nx & 1) + len_nx)
+                )
                 sk_i, ph = stage_next(sk_i, ph, STAGES)
     else:
         for k in cutlass.range(1, n - 1, unroll=1):
             tile = rng[4](k)
             lim = full_phase_limit(rng, tile, tail_tile)
-            nzp, sm = loop_phase(st, k, sk_i, ph, nzp, sm, lambda old: refill(old, k, sk_i), tile, lim)
+            nzp, sm = loop_phase(
+                st, k, sk_i, ph, nzp, sm, lambda old: refill(old, k, sk_i), tile, lim
+            )
             sk_i, ph = stage_next(sk_i, ph, STAGES)
     # ---- phase n - 1 of n >= 2: PV(n - 2), means(n - 2), QK(n - 1) with the last tile's mask
     if n >= 2:
@@ -595,7 +726,21 @@ def run_phases(st, ops, rng, S, H, tail_tile, kv=None, prologue=None):
 
 @cute.jit
 def run_unit(
-    st, ops, rng, whole, vs_ptr, o_ptr, part_ptr, slot, S, H, valid_tokens, tail_tile, sink_ptr, kv=None, prologue=None
+    st,
+    ops,
+    rng,
+    whole,
+    vs_ptr,
+    o_ptr,
+    part_ptr,
+    slot,
+    S,
+    H,
+    valid_tokens,
+    tail_tile,
+    sink_ptr,
+    kv=None,
+    prologue=None,
 ):
     """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (those from the
     length on as zeros) or the FP32 partials of piece `slot` for the merge."""
@@ -605,7 +750,9 @@ def run_unit(
         if cutlass.const_expr(sink_ptr is not None):
             sink_addr = sink_ptr.toint() + Int64(st.hh) * (sink_ptr.dtype.width // 8)
             sink = Float32(load_invariant(sink_ptr.dtype, sink_addr))
-            f = inv_row_sums(l0, l1, st.q, (anc0, anc1), sink * Float32(math.log2(math.e)))
+            f = inv_row_sums(
+                l0, l1, st.q, (anc0, anc1), sink * Float32(math.log2(math.e))
+            )
         else:
             f = inv_row_sums(l0, l1, st.q)
         # the warp pairs run independently: every warp must be past its last stage read before the stages are reused
@@ -638,8 +785,23 @@ def key_limit(tile, valid_tokens):
 
 
 @cute.jit
-def unit_body(ops, vs_ptr, o_ptr, part_ptr, membership_ptr, tile_ptr, counts_ptr,
-              S, H, n_full, capacity, bid, valid_tokens, tail_tile, sink_ptr):
+def unit_body(
+    ops,
+    vs_ptr,
+    o_ptr,
+    part_ptr,
+    membership_ptr,
+    tile_ptr,
+    counts_ptr,
+    S,
+    H,
+    n_full,
+    capacity,
+    bid,
+    valid_tokens,
+    tail_tile,
+    sink_ptr,
+):
     nq = (S + 63) // 64
     tidx = Int32(cute.arch.thread_idx()[0])
     st = cta_state(tidx, bid % nq, (bid // nq) % H, bid // (nq * H), DIST)
@@ -650,10 +812,29 @@ def unit_body(ops, vs_ptr, o_ptr, part_ptr, membership_ptr, tile_ptr, counts_ptr
     for j in cutlass.range(tidx, n, NTHR, unroll=1):
         key = cute.arch.load(gptr(Int32, tilebase + Int64(j) * 4), Int32)
         cute.arch.store(sptr(Int32, cached_idx + j * 4), key)
-    rng = (lambda: Int32(0), lambda: n, lambda: Int32(0), lambda tile: key_limit(tile, valid_tokens),
-           lambda j: cute.arch.load(sptr(Int32, cached_idx + j * 4), Int32))
+    rng = (
+        lambda: Int32(0),
+        lambda: n,
+        lambda: Int32(0),
+        lambda tile: key_limit(tile, valid_tokens),
+        lambda j: cute.arch.load(sptr(Int32, cached_idx + j * 4), Int32),
+    )
     if n > 0:
-        run_unit(st, ops, rng, True, vs_ptr, o_ptr, part_ptr, Int32(0), S, H, valid_tokens, tail_tile, sink_ptr)
+        run_unit(
+            st,
+            ops,
+            rng,
+            True,
+            vs_ptr,
+            o_ptr,
+            part_ptr,
+            Int32(0),
+            S,
+            H,
+            valid_tokens,
+            tail_tile,
+            sink_ptr,
+        )
     else:
         store_zero_rows(st.lane, st.warp, st.qt, o_ptr.toint(), st.bb, st.hh, S, H)
 
@@ -690,9 +871,27 @@ def attn_kernel(
     * lens_ptr: None, or the valid prefix lengths, which the body then reads.
     """
     launch_slot, _, _ = cute.arch.block_idx()
-    bid_ = cute.arch.load(gptr(Int32, order_ptr.toint() + Int64(launch_slot) * 4), Int32)
+    bid_ = cute.arch.load(
+        gptr(Int32, order_ptr.toint() + Int64(launch_slot) * 4), Int32
+    )
     # what the body reads: Q', its scales, the score scale, the V flags, and the TMA atoms and tensors of K', V,
     # the K' scales and v_mean
     tiles = (k_ptr, v_ptr)
     ops = (q_ptr, qsf_ptr, ss_ptr, flags_ptr, tiles)
-    unit_body(ops, vs_ptr, o_ptr, part_ptr, membership_ptr, tile_ptr, counts_ptr, S, H, n_full, split, Int32(bid_), valid_tokens, tail_tile, sink_ptr)
+    unit_body(
+        ops,
+        vs_ptr,
+        o_ptr,
+        part_ptr,
+        membership_ptr,
+        tile_ptr,
+        counts_ptr,
+        S,
+        H,
+        n_full,
+        split,
+        Int32(bid_),
+        valid_tokens,
+        tail_tile,
+        sink_ptr,
+    )

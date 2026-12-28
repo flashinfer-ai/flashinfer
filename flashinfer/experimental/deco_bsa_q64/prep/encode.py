@@ -21,8 +21,18 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import gptr, load_vector, sptr, store_vector
+from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+    e4m3x4,
+    f2u,
+    pow2_ceil_448,
+    u2f,
+)
+from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+    gptr,
+    load_vector,
+    sptr,
+    store_vector,
+)
 from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import bf16_f32
 from .qk_pass import TILE_SCALES
 from .layout import K_BYTES, K_CODE_BYTES
@@ -61,7 +71,9 @@ def encode_kernel(
         base = gmax_p + Int64(warp) * Int64(side_ctas) * 4
         bits = Uint32(0)
         for i in cutlass.range(lane, side_ctas, 32, unroll=1):
-            bits = cutlass.max(bits, cute.arch.load(gptr(Uint32, base + Int64(i) * 4), Uint32))
+            bits = cutlass.max(
+                bits, cute.arch.load(gptr(Uint32, base + Int64(i) * 4), Uint32)
+            )
         bits = cute.arch.warp_redux_sync(bits, "max")
         if lane == 0:
             cute.arch.store(sptr(Uint32, red + warp * 4), bits)
@@ -87,7 +99,9 @@ def encode_kernel(
     # provisional BF16 scales -> UE4M3 bytes, 8 per thread-iteration (tile_pitch: the pitch of the K' tiles from ksf_p)
     per_side = B * H * T * TILE_CHUNKS
     nch = 2 * per_side
-    for i in cutlass.range(cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1):
+    for i in cutlass.range(
+        cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1
+    ):
         side = Int32(i >= per_side)
         li = i - side * per_side
         atom = (li % TILE_CHUNKS) >> 6

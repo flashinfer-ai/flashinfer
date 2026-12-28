@@ -6,17 +6,23 @@ import math
 from functools import cache
 
 import cuda.bindings.driver as cuda
-import cutlass
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
 import torch
 from cutlass import Int32, Int64
 from torch.nn.functional import pad
 
-from flashinfer.cute_dsl.attention.deco_attention.common.mem import gptr, load_invariant, sptr
-from flashinfer.cute_dsl.attention.deco_attention.constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
+    HEAD_DIM,
+    QK_ROW_BYTES,
+    QK_SCALE_ATOMS,
+)
 from flashinfer.cute_dsl.attention.deco_attention.inputs import hadamard, sample_rows
-from flashinfer.cute_dsl.attention.deco_attention.runtime import current_stream, gmem_ptr, num_sms
+from flashinfer.cute_dsl.attention.deco_attention.runtime import (
+    current_stream,
+    gmem_ptr,
+    num_sms,
+)
 
 from ._gqa_prep.encode import ENCODE_THREADS, TILE_CHUNKS, encode_kernel
 from ._gqa_prep.gqa_basis import GQANativeBasis
@@ -26,40 +32,140 @@ from ._gqa_prep.v_pass import EIG_THREADS, V_THREADS, scan_blocked_v, v_kernel
 
 
 @cute.jit
-def _pack(q: Int64, k: Int64, v: Int64, rotation: Int64, basis: Int64,
-          q4: Int64, k4: Int64, q_sf: Int64, score: Int64, v8: Int64,
-          v_scale: Int64, flags: Int64, prov: Int64, maxima: Int64,
-          v_maxima: Int64, q_sizes: cute.Pointer, kv_sizes: cute.Pointer,
-          batch: Int32, sq: Int32, sk: Int32, hq: Int32, hkv: Int32,
-          q_ctas: Int32, k_ctas: Int32, v_ctas: Int32, enc_ctas: Int32,
-          stream: cuda.CUstream):
+def _pack(
+    q: Int64,
+    k: Int64,
+    v: Int64,
+    rotation: Int64,
+    basis: Int64,
+    q4: Int64,
+    k4: Int64,
+    q_sf: Int64,
+    score: Int64,
+    v8: Int64,
+    v_scale: Int64,
+    flags: Int64,
+    prov: Int64,
+    maxima: Int64,
+    v_maxima: Int64,
+    q_sizes: cute.Pointer,
+    kv_sizes: cute.Pointer,
+    batch: Int32,
+    sq: Int32,
+    sk: Int32,
+    hq: Int32,
+    hkv: Int32,
+    q_ctas: Int32,
+    k_ctas: Int32,
+    v_ctas: Int32,
+    enc_ctas: Int32,
+    stream: cuda.CUstream,
+):
     tq, tk = sq // 128, sk // 128
     group = hq // hkv
     qmap = make_input_map(q, batch, sq, hq, 256 * hq, 256)
     kmap = make_input_map(k, batch, sk, hkv, 256 * hkv, 256)
-    scan_blocked_v(v, v_maxima, batch, sk, hkv, 256 * hkv, 256, v_ctas, kv_sizes).launch(
-        grid=(v_ctas, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream,
+    scan_blocked_v(
+        v, v_maxima, batch, sk, hkv, 256 * hkv, 256, v_ctas, kv_sizes
+    ).launch(
+        grid=(v_ctas, 1, 1),
+        block=(EIG_THREADS, 1, 1),
+        stream=stream,
     )
-    v_kernel(v, v_maxima, v8, v8, v_scale, flags, sk, hkv,
-             256 * hkv, 256, tk, v_ctas, batch * hkv * tk, v_ctas, None, kv_sizes).launch(
-        grid=(v_ctas, 1, 1), block=(V_THREADS, 1, 1), stream=stream,
+    v_kernel(
+        v,
+        v_maxima,
+        v8,
+        v8,
+        v_scale,
+        flags,
+        sk,
+        hkv,
+        256 * hkv,
+        256,
+        tk,
+        v_ctas,
+        batch * hkv * tk,
+        v_ctas,
+        None,
+        kv_sizes,
+    ).launch(
+        grid=(v_ctas, 1, 1),
+        block=(V_THREADS, 1, 1),
+        stream=stream,
     )
-    qk_kernel(qmap, kmap, rotation, basis, q4, k4, prov, maxima,
-              batch, sq, hq, tq, q_ctas, None, compact_k64=True,
-              single_side=0, gqa=(hkv, group, q_sizes)).launch(
-        grid=(q_ctas, 1, 1), block=(QK_THREADS, 1, 1), stream=stream,
+    qk_kernel(
+        qmap,
+        kmap,
+        rotation,
+        basis,
+        q4,
+        k4,
+        prov,
+        maxima,
+        batch,
+        sq,
+        hq,
+        tq,
+        q_ctas,
+        None,
+        compact_k64=True,
+        single_side=0,
+        gqa=(hkv, group, q_sizes),
+    ).launch(
+        grid=(q_ctas, 1, 1),
+        block=(QK_THREADS, 1, 1),
+        stream=stream,
     )
     q_prov_bytes = Int64(batch * hq * tq) * (2 * TILE_SCALES)
     q_max_bytes = Int64(q_ctas) * 12
-    qk_kernel(qmap, kmap, rotation, basis, q4, k4, prov + q_prov_bytes, maxima + q_max_bytes,
-              batch, sk, hkv, tk, k_ctas, None, compact_k64=True,
-              single_side=1, gqa=(hkv, group, kv_sizes)).launch(
-        grid=(k_ctas, 1, 1), block=(QK_THREADS, 1, 1), stream=stream,
+    qk_kernel(
+        qmap,
+        kmap,
+        rotation,
+        basis,
+        q4,
+        k4,
+        prov + q_prov_bytes,
+        maxima + q_max_bytes,
+        batch,
+        sk,
+        hkv,
+        tk,
+        k_ctas,
+        None,
+        compact_k64=True,
+        single_side=1,
+        gqa=(hkv, group, kv_sizes),
+    ).launch(
+        grid=(k_ctas, 1, 1),
+        block=(QK_THREADS, 1, 1),
+        stream=stream,
     )
-    shape = (q_ctas, k_ctas, batch * hq * tq * TILE_CHUNKS, batch * hkv * tk * TILE_CHUNKS)
-    encode_kernel(prov, maxima, q_sf, k4, score, batch, hq, tq, q_ctas + k_ctas,
-                  Int32(MIN_SCORE_LOG2), enc_ctas, compact_k64=True, gqa=shape).launch(
-        grid=(enc_ctas, 1, 1), block=(ENCODE_THREADS, 1, 1), stream=stream,
+    shape = (
+        q_ctas,
+        k_ctas,
+        batch * hq * tq * TILE_CHUNKS,
+        batch * hkv * tk * TILE_CHUNKS,
+    )
+    encode_kernel(
+        prov,
+        maxima,
+        q_sf,
+        k4,
+        score,
+        batch,
+        hq,
+        tq,
+        q_ctas + k_ctas,
+        Int32(MIN_SCORE_LOG2),
+        enc_ctas,
+        compact_k64=True,
+        gqa=shape,
+    ).launch(
+        grid=(enc_ctas, 1, 1),
+        block=(ENCODE_THREADS, 1, 1),
+        stream=stream,
     )
 
 
@@ -88,25 +194,63 @@ def _pad_rows(x, sizes):
     else:
         if sizes.ndim == 1:
             sizes = sizes.unsqueeze(0).expand(batch, -1)
-        if sizes.shape != (batch, blocks) or sizes.dtype != torch.int32 or sizes.device != x.device:
+        if (
+            sizes.shape != (batch, blocks)
+            or sizes.dtype != torch.int32
+            or sizes.device != x.device
+        ):
             raise ValueError("block sizes must be device int32 [K64] or [B, K64]")
         sizes = sizes.contiguous()
-    return pad(x, (0, 0, 0, 0, 0, padded - seq)).contiguous() if padded != seq else x.contiguous(), \
-        pad(sizes, (0, padded // 64 - blocks)) if padded // 64 != blocks else sizes
+    return pad(
+        x, (0, 0, 0, 0, 0, padded - seq)
+    ).contiguous() if padded != seq else x.contiguous(), pad(
+        sizes, (0, padded // 64 - blocks)
+    ) if padded // 64 != blocks else sizes
 
 
-def _sample_valid(sizes):
+def _sampling_lengths(q_sizes, kv_sizes, sq, sk, validate_q, validate_kv):
+    specs = ((q_sizes, sq, validate_q), (kv_sizes, sk, validate_kv))
+    supplied = [sizes.flatten() for sizes, _, validate in specs if validate]
+    if not supplied:
+        return [[sq] * q_sizes.shape[0], [sk] * kv_sizes.shape[0]]
+
+    packed = supplied[0] if len(supplied) == 1 else torch.cat(supplied)
+    # Basis sampling already needs CPU-visible lengths. Read both sides
+    # together and check the compact block metadata without GPU reductions.
+    host_sizes = packed.cpu()
+    lengths = []
+    offset = 0
+    for sizes, sequence_length, validate in specs:
+        if not validate:
+            lengths.append([sequence_length] * sizes.shape[0])
+            continue
+
+        numel = sizes.numel()
+        blocks = host_sizes[offset : offset + numel].view_as(sizes)
+        offset += numel
+        low, high = torch.aminmax(blocks)
+        if int(low) < 0 or int(high) > 64:
+            raise ValueError("block sizes must be within [0, physical block length]")
+        tail = sequence_length % 64
+        if tail and (blocks[:, sequence_length // 64] > tail).any():
+            raise ValueError("block sizes must be within [0, physical block length]")
+        lengths.append(blocks.sum(-1, dtype=torch.int32).tolist())
+    return lengths
+
+
+def _sample_valid(sizes, lengths):
     """Map sampled dense row numbers back to the valid prefixes of blocked rows."""
+    endpoints = sizes.cumsum(-1, dtype=torch.int32)
     rows = []
-    for counts in sizes.unbind():
-        endpoints = counts.cumsum(0, dtype=torch.int32)
-        length = int(endpoints[-1].item())
-        if length <= 0:
+    for counts, ends, length in zip(
+        sizes.unbind(), endpoints.unbind(), lengths, strict=True
+    ):
+        if length == 0:
             rows.append(torch.empty(0, dtype=torch.long, device=sizes.device))
             continue
         sample = sample_rows(length, sizes.device).to(torch.int32)
-        tile = torch.searchsorted(endpoints, sample, right=True)
-        rows.append((tile * 64 + sample - (endpoints[tile] - counts[tile])).long())
+        tile = torch.searchsorted(ends, sample, right=True)
+        rows.append((tile * 64 + sample - (ends[tile] - counts[tile])).long())
     return rows
 
 
@@ -126,14 +270,26 @@ class GQAPrep:
     native rank-32 solver, so its quantized output can differ from torch.linalg.eigh.
     """
 
-    def __init__(self, q, k, v, *, q_block_sizes=None, kv_block_sizes=None, native_basis=False):
+    def __init__(
+        self, q, k, v, *, q_block_sizes=None, kv_block_sizes=None, native_basis=False
+    ):
         if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
             raise ValueError("expected Q [B,Sq,Hq,128] and K/V [B,Sk,Hkv,128]")
         b, sq, hq, d = q.shape
         bk, sk, hkv, dk = k.shape
-        if b != bk or d != HEAD_DIM or dk != d or not min(b, sq, sk, hq, hkv) or hq % hkv:
-            raise ValueError("positive lengths, D=128 and Hq divisible by Hkv are required")
-        if not q.is_cuda or any(x.device != q.device or x.dtype != torch.bfloat16 for x in (q, k, v)):
+        if (
+            b != bk
+            or d != HEAD_DIM
+            or dk != d
+            or not min(b, sq, sk, hq, hkv)
+            or hq % hkv
+        ):
+            raise ValueError(
+                "positive lengths, D=128 and Hq divisible by Hkv are required"
+            )
+        if not q.is_cuda or any(
+            x.device != q.device or x.dtype != torch.bfloat16 for x in (q, k, v)
+        ):
             raise ValueError("Q/K/V must be BF16 tensors on the same CUDA device")
 
         self.sq, self.sk = sq, sk
@@ -143,8 +299,16 @@ class GQAPrep:
         spk = k.shape[1]
         v = (pad(v, (0, 0, 0, 0, 0, spk - sk)) if spk != sk else v).contiguous()
         self.q, self.k, self.v = q, k, v
-        self.q_rows = _sample_valid(self.q_sizes)
-        self.k_rows = _sample_valid(self.kv_sizes)
+        q_lengths, kv_lengths = _sampling_lengths(
+            self.q_sizes,
+            self.kv_sizes,
+            sq,
+            sk,
+            q_block_sizes is not None,
+            kv_block_sizes is not None,
+        )
+        self.q_rows = _sample_valid(self.q_sizes, q_lengths)
+        self.k_rows = _sample_valid(self.kv_sizes, kv_lengths)
         self._native_basis = GQANativeBasis(b, hkv, q.device) if native_basis else None
 
         sqp = q.shape[1]
@@ -153,8 +317,11 @@ class GQAPrep:
         self.q_ctas = b * hq * min(sqp // 64, max(1, 2 * sms // (b * hq)))
         self.k_ctas = b * hkv * min(spk // 64, max(1, 2 * sms // (b * hkv)))
         self.v_ctas = min(b * hkv * tk, sms)
-        self.enc_ctas = min(2 * sms, max(1, (b * (hq*tq + hkv*tk) * 192 + 255) // 256))
-        def space(shape,dtype=torch.uint8):
+        self.enc_ctas = min(
+            2 * sms, max(1, (b * (hq * tq + hkv * tk) * 192 + 255) // 256)
+        )
+
+        def space(shape, dtype=torch.uint8):
             return torch.empty(shape, device=q.device, dtype=dtype)
 
         self.buffers = {
@@ -176,7 +343,11 @@ class GQAPrep:
         for b, (qrows, krows) in enumerate(zip(self.q_rows, self.k_rows, strict=True)):
             q = self.q[b].index_select(0, qrows).float().permute(1, 0, 2)
             k = self.k[b].index_select(0, krows).float().permute(1, 0, 2)
-            gq = _normalized_gram(q, HEAD_DIM).reshape(hkv, hq // hkv, HEAD_DIM, HEAD_DIM).mean(1)
+            gq = (
+                _normalized_gram(q, HEAD_DIM)
+                .reshape(hkv, hq // hkv, HEAD_DIM, HEAD_DIM)
+                .mean(1)
+            )
             gk = _normalized_gram(k, HEAD_DIM)
             matrices.append(gq + gk)
         return torch.stack(matrices)
@@ -186,8 +357,15 @@ class GQAPrep:
         if self._native_basis is not None:
             return self._native_basis(gram)
         _, vectors = torch.linalg.eigh(gram)
-        rotation = hadamard(self.q.device).float().transpose(-1, -2) / math.sqrt(HEAD_DIM)
-        return (rotation @ vectors[..., -32:]).transpose(-1, -2).to(torch.bfloat16).contiguous()
+        rotation = hadamard(self.q.device).float().transpose(-1, -2) / math.sqrt(
+            HEAD_DIM
+        )
+        return (
+            (rotation @ vectors[..., -32:])
+            .transpose(-1, -2)
+            .to(torch.bfloat16)
+            .contiguous()
+        )
 
     def run(self, softmax_scale=HEAD_DIM**-0.5):
         q, k, v = self.q, self.k, self.v
@@ -195,33 +373,74 @@ class GQAPrep:
         _, sk, hkv, _ = k.shape
         bf = self.buffers
         basis = self._basis()
-        arrays = [q, k, v, hadamard(q.device), basis,
-                  *(bf[key] for key in ("q4", "k4", "q_sf", "score_scale", "v8", "v8_scale", "v_flags")),
-                  self.prov, self.maxima, self.v_maxima]
+        arrays = [
+            q,
+            k,
+            v,
+            hadamard(q.device),
+            basis,
+            *(
+                bf[key]
+                for key in (
+                    "q4",
+                    "k4",
+                    "q_sf",
+                    "score_scale",
+                    "v8",
+                    "v8_scale",
+                    "v_flags",
+                )
+            ),
+            self.prov,
+            self.maxima,
+            self.v_maxima,
+        ]
         _compile_pack(q.device.index)(
-            *(x.data_ptr() for x in arrays), gmem_ptr(Int32, self.q_sizes, 4),
-            gmem_ptr(Int32, self.kv_sizes, 4), batch, sq, sk, hq, hkv,
-            self.q_ctas, self.k_ctas, self.v_ctas, self.enc_ctas, current_stream(q.device),
+            *(x.data_ptr() for x in arrays),
+            gmem_ptr(Int32, self.q_sizes, 4),
+            gmem_ptr(Int32, self.kv_sizes, 4),
+            batch,
+            sq,
+            sk,
+            hq,
+            hkv,
+            self.q_ctas,
+            self.k_ctas,
+            self.v_ctas,
+            self.enc_ctas,
+            current_stream(q.device),
         )
         if softmax_scale != HEAD_DIM**-0.5:
             bf["score_scale"].mul_(softmax_scale / (HEAD_DIM**-0.5))
         return bf
 
+
 def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scale, out):
     batch, q_len, q_heads, _ = q.shape
     k_blocks = (k.shape[1] + 63) // 64
     q_blocks = (q_len + 63) // 64
-    if (indices.ndim != 4 or indices.shape[:3] != (batch, q_heads, q_blocks)
-            or counts.shape != (batch, q_heads, q_blocks)):
-        raise ValueError("GQA indices/counts require [B, Hq, ceil(Sq/64)] leading dimensions")
+    if (
+        indices.ndim != 4
+        or indices.shape[:3] != (batch, q_heads, q_blocks)
+        or counts.shape != (batch, q_heads, q_blocks)
+    ):
+        raise ValueError(
+            "GQA indices/counts require [B, Hq, ceil(Sq/64)] leading dimensions"
+        )
     if any(x.dtype != torch.int32 or x.device != q.device for x in (indices, counts)):
         raise ValueError("indices/counts must be int32 on the Q device")
     cap = indices.shape[-1]
     if not 1 <= cap <= min(4096, k_blocks):
-        raise ValueError("GQA index capacity must fit in the KV grid and be at most 4096")
+        raise ValueError(
+            "GQA index capacity must fit in the KV grid and be at most 4096"
+        )
 
     prep = GQAPrep(
-        q, k, v, q_block_sizes=q_block_sizes, kv_block_sizes=kv_block_sizes,
+        q,
+        k,
+        v,
+        q_block_sizes=q_block_sizes,
+        kv_block_sizes=kv_block_sizes,
         native_basis=True,
     )
     b = prep.run(softmax_scale)
@@ -231,7 +450,14 @@ def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scal
         indices = pad(indices, (0, 0, 0, pad_blocks))
         counts = pad(counts, (0, pad_blocks))
     storage = out if out is not None and q_len == sq else torch.empty_like(prep.q)
-    _launch_prepared(b, storage, indices.contiguous(), counts.contiguous(), prep.q_sizes, prep.kv_sizes)
+    _launch_prepared(
+        b,
+        storage,
+        indices.contiguous(),
+        counts.contiguous(),
+        prep.q_sizes,
+        prep.kv_sizes,
+    )
     if storage is out:
         return out
     result = storage[:, :q_len]
@@ -243,20 +469,45 @@ def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scal
 
 def _launch_prepared(buffers, out, indices, counts, q_sizes, kv_sizes):
     from .gqa_kernel._shared.runtime import gmem_ptr as kernel_ptr
-    from .gqa_kernel.gqa_core import CACHE_CAP, CACHE_TILES, _compile_attention, _pointer_types
+    from .gqa_kernel.gqa_core import (
+        CACHE_CAP,
+        CACHE_TILES,
+        _compile_attention,
+        _pointer_types,
+    )
 
     q4, k4 = buffers["q4"], buffers["k4"]
     batch, sq, q_heads, _ = q4.shape
     _, kv_heads, k_tiles, _ = k4.shape
     cap = indices.shape[-1]
     arrays = (
-        q4, buffers["q_sf"], buffers["score_scale"], buffers["v8_scale"], out, buffers["v_flags"],
-        k4, buffers["v8"], indices, counts, q_sizes, kv_sizes,
+        q4,
+        buffers["q_sf"],
+        buffers["score_scale"],
+        buffers["v8_scale"],
+        out,
+        buffers["v_flags"],
+        k4,
+        buffers["v8"],
+        indices,
+        counts,
+        q_sizes,
+        kv_sizes,
     )
     pointers = [
         kernel_ptr(kind, tensor, 4 if i >= 8 else 16)
         for i, (kind, tensor) in enumerate(zip(_pointer_types, arrays, strict=True))
     ]
-    launch = _compile_attention(q4.device.index, cap <= CACHE_CAP and k_tiles <= CACHE_TILES)
-    launch(*pointers, sq, k_tiles * 64, q_heads, kv_heads, cap,
-           batch * q_heads * (sq // 64), current_stream(q4.device))
+    launch = _compile_attention(
+        q4.device.index, cap <= CACHE_CAP and k_tiles <= CACHE_TILES
+    )
+    launch(
+        *pointers,
+        sq,
+        k_tiles * 64,
+        q_heads,
+        kv_heads,
+        cap,
+        batch * q_heads * (sq // 64),
+        current_stream(q4.device),
+    )
