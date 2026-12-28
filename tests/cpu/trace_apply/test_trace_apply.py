@@ -361,6 +361,51 @@ def test_output_adapt_inplace_writeback():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("precomputed_axes", [False, True])
+def test_gdn_prefill_dps_output_uses_value_heads(precomputed_axes):
+    from flashinfer.trace.templates.gdn import gdn_prefill_trace
+
+    template = gdn_prefill_trace()
+    q = torch.zeros(3, 4, 128, dtype=torch.float16)
+    v = q.new_ones((3, 8, 128))
+    state = torch.zeros(1, 8, 128, 128)
+    namespace = dict(
+        q=q, k=q, v=v, initial_state=state, cu_seqlens=torch.tensor([0, 3])
+    )
+    axes = (
+        extract_axes(build_extractor_maps([template]), namespace)
+        if precomputed_axes
+        else None
+    )
+
+    def solution(output, new_state, **kwargs):
+        output.copy_(kwargs["v"])
+        new_state.zero_()
+
+    out, final = adapt.adapt_and_call(
+        template=template,
+        fn=solution,
+        namespace=namespace,
+        dps=True,
+        is_inplace=False,
+        dests=adapt.output_dests(template),
+        axes=axes,
+    )
+    torch.testing.assert_close(out, v)
+    torch.testing.assert_close(final, state)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("axes", [None, {}])
+def test_dps_preserves_source_layout_for_matching_or_unknown_shape(axes):
+    template = _live_template(FI_API)
+    x = torch.empty(8, 4).t()
+    out = adapt._alloc_like(template, "output", {"input": x}, axes)
+    assert out.shape == x.shape
+    assert out.stride() == x.stride()
+
+
+@pytest.mark.cpu_only
 def test_output_adapt_dps_solution():
     tmpl = _live_template(FI_API)
     x = torch.randn(4, 8)
