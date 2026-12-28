@@ -2458,13 +2458,23 @@ _MAIN_CLUS_SHAPES = [
 ]
 
 
+def _require_cluster_plan(clus):
+    """The cluster size of a SPLIT plan (``_main_engine``'s cluster kwargs), or a
+    skip: a part whose planner makes no cluster plan (no cluster occupancy, or
+    the occupancy query failed) never runs the clustered paths these tests cover,
+    and its non-cluster launches are covered by the other tests."""
+    if not clus.get("clus_cs"):
+        pytest.skip("no SPLIT cluster plan on this device")
+    return clus["clus_cs"]
+
+
 def _main_clus_caps(rows, msl_c, top_k):
     """(register-path cap, cluster size, cluster-path cap) in columns of the
     SPLIT engine the launcher builds for this envelope."""
     tpl, r, clus, _ = _host._main_engine(
         rows, max(msl_c, top_k + 1), msl_c, top_k, False
     )
-    cs = clus.get("clus_cs", 0)
+    cs = _require_cluster_plan(clus)
     assert tpl[5] and r % max(cs, 1) == 0
     return tpl[0] * _host._main_reg_vpt(tpl[0], tpl[5], msl_c) * 4, cs, cs * tpl[0] * 16
 
@@ -2723,7 +2733,7 @@ def test_gvr2_main_cluster_plan():
     ]:
         plan = _host.route_streaming(rows, msl_c, msl_c, top_k, force_main=True)
         tpl, r, clus, _ = _host._main_engine(rows, msl_c, msl_c, top_k, False)
-        cs = clus["clus_cs"]
+        cs = _require_cluster_plan(clus)
         assert r % cs == 0 and cs <= r <= plan["rt"]["R"]
         assert (r // cs) * rows <= _host._max_clusters(cs)
         assert tpl[:1] + tpl[2:] == tuple(plan["tpl"][:1] + plan["tpl"][2:])
@@ -2841,7 +2851,7 @@ def test_gvr2_main_slab_hot_part(rows, msl_c, top_k):
     nearly every candidate and tends to arrive last, so the part (and cluster)
     that ranks the row moves across rows and calls. Exact every time."""
     tpl, r_parts, clus, _ = _host._main_engine(rows, msl_c, msl_c, top_k, False)
-    cap = clus["clus_cs"] * tpl[0] * 16
+    cap = _require_cluster_plan(clus) * tpl[0] * 16
     n = max(cap + 4, (3 * msl_c // 4) & ~3)
     q4 = (n // 4 + r_parts - 1) // r_parts  # float4s per part (the kernel's Q)
     gen = torch.Generator(device=_DEV).manual_seed(rows + top_k)

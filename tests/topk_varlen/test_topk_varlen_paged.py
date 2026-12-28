@@ -83,6 +83,16 @@ def _expected(local, pt, next_n, page_size):
     return torch.where(local >= 0, phys.to(torch.int32), local)
 
 
+def _require_cluster_plan(clus):
+    """The cluster size of a SPLIT plan (``_main_engine``'s cluster kwargs), or a
+    skip: a part whose planner makes no cluster plan (no cluster occupancy, or
+    the occupancy query failed) never runs the clustered paths these tests cover,
+    and its non-cluster launches are covered by the other tests."""
+    if not clus.get("clus_cs"):
+        pytest.skip("no SPLIT cluster plan on this device")
+    return clus["clus_cs"]
+
+
 def _same_rows(a, b):
     return torch.equal(torch.sort(a, dim=1).values, torch.sort(b, dim=1).values)
 
@@ -370,7 +380,7 @@ def test_paged_main_cluster_rows(rows, ncols, top_k, page_size):
     its winners through the request's row like the other paths, from rank 0's
     staged epilogue or (K = 2048 below 16 rows) every rank's own emit."""
     tpl, _, clus, _ = _host._main_engine(rows, ncols, ncols, top_k, True)
-    reg_cap, cap = tpl[0] * 16, clus["clus_cs"] * tpl[0] * 16
+    reg_cap, cap = tpl[0] * 16, _require_cluster_plan(clus) * tpl[0] * 16
     lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
     gen = torch.Generator(device=_DEV).manual_seed(rows + page_size)
     lens = torch.randint(reg_cap + 1, cap + 1, (rows,), generator=gen, device=_DEV)
@@ -412,7 +422,7 @@ def test_paged_main_slab_rows(rows, ncols, top_k, page_size):
     slab's last arrival maps its winners and its crossing-bin refinement through
     the request's page-table row like the other paths."""
     tpl, _, clus, _ = _host._main_engine(rows, ncols, ncols, top_k, True)
-    cap = clus["clus_cs"] * tpl[0] * 16
+    cap = _require_cluster_plan(clus) * tpl[0] * 16
     lg = torch.randn((rows, ncols), dtype=torch.float32, device=_DEV)
     gen = torch.Generator(device=_DEV).manual_seed(rows + page_size + 5)
     lens = torch.randint(cap + 1, ncols + 1, (rows,), generator=gen, device=_DEV)
