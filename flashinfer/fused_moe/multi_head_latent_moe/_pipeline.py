@@ -8,12 +8,53 @@ import torch.distributed as dist
 from .api import multi_head_latent_moe
 
 
+def check_pipeline(x, weights, group, *, chunk_rows, top_k, route_scale, overlap):
+    """Check a new layout collectively before warmup, outside graph capture.
+
+    All ranks must call this once when the layout or scheduling policy changes.
+    Compare a fixed length header before issuing variable sized transfers.
+    """
+    if dist.get_backend(group) != "nccl" or not x.is_cuda:
+        raise ValueError("expected CUDA activations and an NCCL group")
+    world = dist.get_world_size(group)
+    heads, experts, dim = weights.router3.shape[1:]
+    valid = (
+        x.ndim == 3
+        and x.dtype == torch.bfloat16
+        and x.shape[1:] == (world * heads, dim)
+        and len(x) > 0
+        and chunk_rows > 0
+    )
+    header = torch.tensor(
+        [
+            int(valid),
+            x.size(0) if x.ndim else 0,
+            heads,
+            experts,
+            dim,
+            weights.inter,
+            chunk_rows,
+            top_k,
+            route_scale,
+            int(overlap),
+        ],
+        dtype=torch.float64,
+        device=x.device,
+    )
+    gathered = header.new_empty((world, header.numel()))
+    dist.all_gather_into_tensor(gathered.view(-1), header, group=group)
+    if not torch.equal(gathered, header.expand_as(gathered)) or not valid:
+        raise ValueError(
+            "invalid or inconsistent multi-head MoE pipeline configuration"
+        )
+
+
 def run_pipeline(
     x, weights, bias, group, *, chunk_rows, top_k, route_scale, overlap=True
 ):
     """Exchange [local rows, all heads, D] for [all rows, local heads, D].
 
-    Each NCCL rank supplies the same number of rows and chunk size. Rank i
+    Call check_pipeline once before use. Each NCCL rank supplies the same number of rows and chunk size. Rank i
     owns the i-th contiguous range of heads. Keep one dispatch in flight
     while processing the previous chunk. The reverse exchange is enqueued
     after its producer and joined only after launching the next projection.

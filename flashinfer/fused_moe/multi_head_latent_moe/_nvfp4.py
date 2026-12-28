@@ -2,15 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blackwell NVFP4 projections. Weight scale search follows FlashInfer PR #11229."""
 
-import math
-from dataclasses import dataclass
-
 import torch
 import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
-
-from . import _combine_cute, _route_cute
 
 
 @triton.jit
@@ -165,52 +160,16 @@ def _matrix(parts, *, weight, gain=None):
     return q, s
 
 
-@dataclass(frozen=True)
-class _Weights:
-    router: torch.Tensor
-    experts: tuple[torch.Tensor, ...]
-    backend: str = "nvfp4"
+BLOCK_M = 128
 
 
-def _check_device(device):
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in (
-        (10, 0),
-        (10, 3),
-        (12, 0),
-    ):
-        raise ValueError("nvfp4 requires SM100, SM103 or SM120")
-
-
-def prepare_weights(gate, up, down, router, *, backend="nvfp4"):
-    if backend != "nvfp4":
-        raise ValueError("expected backend='nvfp4'")
-    if (
-        gate.shape != (512, 512, 2048)
-        or up.shape != gate.shape
-        or down.shape != (512, 2048, 512)
-    ):
-        raise ValueError("expected the two-head MAGI-2 Base expert checkpoint layout")
-    if any(
-        t.device != gate.device or t.dtype != torch.bfloat16 for t in (gate, up, down)
-    ):
-        raise ValueError("expert weights must be BF16 on one GPU")
-    if (
-        router.shape != (2, 256, 512)
-        or router.dtype != torch.float32
-        or router.device != gate.device
-    ):
-        raise ValueError("expected an FP32 router [2,256,512] on the same device")
-    _check_device(gate.device)
-    with torch.cuda.device(gate.device):
-        paired = _matrix((gate.mT, up.mT), weight=True)
-        output = _matrix((down.mT,), weight=True)
-        # Each E2M1 value is at most 6 times its block scale. Reduce
-        # K-blocks, preserving the 128 interleaved output rows in each tile.
-        bound = paired[1].float().sum((1, 4)).amax() * (16 * 6 / 1024)
-        return _Weights(
-            _route_cute.split_router_weight(router),
-            paired + output + (bound.reshape(1),),
-        )
+def prepare_weights(gate, up, down):
+    paired = _matrix((gate.mT, up.mT), weight=True)
+    output = _matrix((down.mT,), weight=True)
+    # Each E2M1 value is at most 6 times its block scale. Reduce
+    # K-blocks, preserving the 128 interleaved output rows in each tile.
+    bound = paired[1].float().sum((1, 4)).amax() * (16 * 6 / 1024)
+    return paired + output + (bound.reshape(1),)
 
 
 @triton.jit
@@ -226,10 +185,10 @@ def _choose_gain(peak, fc1_bound, gain):
     tl.store(gain + 1, ((127 - shift) << 23).to(tl.float32, bitcast=True))
 
 
-def _range(x, w):
+def _range(x, bound):
     peak = torch.linalg.vector_norm(x, ord=float("inf"))
     gain = torch.empty(2, device=x.device, dtype=torch.float32)
-    _choose_gain[(1,)](peak, w.experts[-1], gain, num_warps=1)
+    _choose_gain[(1,)](peak, bound, gain, num_warps=1)
     return gain
 
 
@@ -419,112 +378,32 @@ def _sm120_descriptor(tensor, height=128, width=64):
     return TensorDescriptor.from_tensor(tensor, [height, width])
 
 
-def _check_layout(w):
-    expected = (
-        ((3, 2, 256, 512), torch.bfloat16),
-        ((512 * 4096, 256), torch.uint8),
-        ((16384, 8, 32, 4, 4), torch.float8_e4m3fn),
-        ((512 * 512, 1024), torch.uint8),
-        ((2048, 32, 32, 4, 4), torch.float8_e4m3fn),
-    )
-    tensors = (w.router, *w.experts[:-1])
-    if len(tensors) != len(expected) or any(
-        t.shape != shape or t.dtype != dtype or not t.is_contiguous()
-        for t, (shape, dtype) in zip(tensors, expected, strict=True)
-    ):
-        raise ValueError("invalid nvfp4 tensor layout")
-
-
-def multi_head_latent_moe(x, w, bias, *, top_k, route_scale, return_routing):
-    if (
-        x.ndim != 3
-        or x.shape[1:] != (2, 512)
-        or not len(x)
-        or not x.is_contiguous()
-        or x.dtype != torch.bfloat16
-    ):
-        raise ValueError("expected contiguous BF16 activations [T,2,512] with T > 0")
-    if top_k != 8 or not math.isfinite(route_scale) or route_scale <= 0:
-        raise ValueError("expected top_k=8 and finite positive route_scale")
-    if (
-        bias.shape != (2, 256)
-        or bias.dtype != torch.float32
-        or not bias.is_contiguous()
-    ):
-        raise ValueError("expected contiguous FP32 bias [2,256]")
-    if w.backend != "nvfp4" or any(
-        t.device != x.device for t in (bias, w.router, w.experts[-1], *w.experts)
-    ):
-        raise ValueError("invalid weight bank or device")
-    _check_layout(w)
-    _check_device(x.device)
-    with torch.cuda.device(x.device):
-        idx, probs, positions, experts, capacity, valid, mapping = (
-            _route_cute.route_plan(
-                x,
-                w.router,
-                bias,
-                top_k,
-                route_scale,
-                128,
-            )
+def run_experts(x, mapping, experts, valid, weights, capacity):
+    flat = x.view(-1, 512)
+    gain = _range(flat, weights[-1])
+    aq, scales = _matrix((flat.unsqueeze(0),), weight=False, gain=gain)
+    gate_up, gate_scales, down, down_scales, _ = weights
+    sm120 = torch.cuda.get_device_capability(x.device) == (12, 0)
+    descriptor = _sm120_descriptor if sm120 else _descriptor
+    first_w = descriptor(gate_up)
+    second_w = descriptor(down)
+    slots = flat.new_empty((capacity, 512))
+    chunk = min(capacity, 524288)
+    ordered = aq.new_empty((chunk, 256))
+    ordered_scales = scales.new_empty((chunk, 32))
+    hidden = aq.new_empty((chunk, 1024))
+    hidden_scales = scales.new_empty((chunk, 128))
+    inputs = descriptor(ordered)
+    write = descriptor(hidden, width=32)
+    read = descriptor(hidden)
+    for begin in range(0, capacity, chunk):
+        tiles = min(chunk, capacity - begin) // 128
+        start = begin // 128
+        _dispatch[(tiles,)](
+            aq, scales, mapping, valid, ordered, ordered_scales, start, num_warps=8
         )
-        flat = x.view(-1, 512)
-        gain = _range(flat, w)
-        aq, scales = _matrix((flat.unsqueeze(0),), weight=False, gain=gain)
-        gate_up, gate_scales, down, down_scales, _ = w.experts
-        sm120 = torch.cuda.get_device_capability(x.device) == (12, 0)
-        descriptor = _sm120_descriptor if sm120 else _descriptor
-        first_w = descriptor(gate_up)
-        second_w = descriptor(down)
-        slots = flat.new_empty((capacity, 512))
-        chunk = min(capacity, 524288)
-        ordered = aq.new_empty((chunk, 256))
-        ordered_scales = scales.new_empty((chunk, 32))
-        hidden = aq.new_empty((chunk, 1024))
-        hidden_scales = scales.new_empty((chunk, 128))
-        inputs = descriptor(ordered)
-        write = descriptor(hidden, width=32)
-        read = descriptor(hidden)
-        for begin in range(0, capacity, chunk):
-            tiles = min(chunk, capacity - begin) // 128
-            start = begin // 128
-            _dispatch[(tiles,)](
-                aq, scales, mapping, valid, ordered, ordered_scales, start, num_warps=8
-            )
-            if sm120:
-                _sm120_first[(8, tiles)](
-                    inputs,
-                    ordered_scales,
-                    first_w,
-                    gate_scales,
-                    experts,
-                    valid,
-                    write,
-                    hidden_scales,
-                    gain,
-                    start,
-                    128,
-                    4,
-                    num_warps=4,
-                    num_stages=3,
-                )
-                _sm120_second[(tiles, 4)](
-                    read,
-                    hidden_scales,
-                    second_w,
-                    down_scales,
-                    experts,
-                    valid,
-                    slots,
-                    gain,
-                    start,
-                    128,
-                    num_warps=4,
-                    num_stages=3,
-                )
-                continue
-            _first[(2, tiles)](
+        if sm120:
+            _sm120_first[(8, tiles)](
                 inputs,
                 ordered_scales,
                 first_w,
@@ -535,10 +414,12 @@ def multi_head_latent_moe(x, w, bias, *, top_k, route_scale, return_routing):
                 hidden_scales,
                 gain,
                 start,
+                128,
+                4,
                 num_warps=4,
                 num_stages=3,
             )
-            _second[(tiles, 2)](
+            _sm120_second[(tiles, 4)](
                 read,
                 hidden_scales,
                 second_w,
@@ -548,12 +429,36 @@ def multi_head_latent_moe(x, w, bias, *, top_k, route_scale, return_routing):
                 slots,
                 gain,
                 start,
+                128,
                 num_warps=4,
                 num_stages=3,
             )
-        result = torch.empty_like(flat)
-        _combine_cute.combine(slots, positions, probs, result)
-        y = result.view_as(x)
-        if not return_routing:
-            return y
-        return y, idx.view(len(x), 2, top_k), probs.view(len(x), 2, top_k)
+            continue
+        _first[(2, tiles)](
+            inputs,
+            ordered_scales,
+            first_w,
+            gate_scales,
+            experts,
+            valid,
+            write,
+            hidden_scales,
+            gain,
+            start,
+            num_warps=4,
+            num_stages=3,
+        )
+        _second[(tiles, 2)](
+            read,
+            hidden_scales,
+            second_w,
+            down_scales,
+            experts,
+            valid,
+            slots,
+            gain,
+            start,
+            num_warps=4,
+            num_stages=3,
+        )
+    return slots

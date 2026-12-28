@@ -8,15 +8,10 @@ layout. Keep the MAGI-2 combine after FC2, with no routing weights folded
 into the intermediate quantization.
 """
 
-import math
-from dataclasses import dataclass
-
 import torch
 import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
-
-from . import _combine_cute, _route_cute
 
 
 @triton.jit
@@ -100,45 +95,13 @@ def _matrix(parts, *, weight):
     return q, s
 
 
-@dataclass(frozen=True)
-class _Weights:
-    router: torch.Tensor
-    experts: tuple[torch.Tensor, ...]
-    backend: str = "mxfp8"
+BLOCK_M = 128
 
 
-def _check_device(device):
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in (
-        (10, 0),
-        (10, 3),
-    ):
-        raise ValueError("mxfp8 requires SM100 or SM103")
-
-
-def prepare_weights(gate, up, down, router, *, backend="mxfp8"):
-    if backend != "mxfp8":
-        raise ValueError("expected backend='mxfp8'")
-    if (
-        gate.shape != (512, 512, 2048)
-        or up.shape != gate.shape
-        or down.shape != (512, 2048, 512)
-    ):
-        raise ValueError("expected the two-head MAGI-2 Base expert checkpoint layout")
-    if any(
-        t.device != gate.device or t.dtype != torch.bfloat16 for t in (gate, up, down)
-    ):
-        raise ValueError("expert weights must be BF16 on one GPU")
-    if (
-        router.shape != (2, 256, 512)
-        or router.dtype != torch.float32
-        or router.device != gate.device
-    ):
-        raise ValueError("expected an FP32 router [2,256,512] on the same device")
-    _check_device(gate.device)
-    with torch.cuda.device(gate.device):
-        paired = _matrix((gate.mT, up.mT), weight=True)
-        output = _matrix((down.mT,), weight=True)
-        return _Weights(_route_cute.split_router_weight(router), paired + output)
+def prepare_weights(gate, up, down):
+    paired = _matrix((gate.mT, up.mT), weight=True)
+    output = _matrix((down.mT,), weight=True)
+    return paired + output
 
 
 @triton.jit
@@ -243,111 +206,55 @@ def _descriptor(tensor, width=128):
     return TensorDescriptor.from_tensor(tensor, [128, width])
 
 
-def _check_layout(w):
-    expected = (
-        ((3, 2, 256, 512), torch.bfloat16),
-        ((512 * 4096, 512), torch.float8_e4m3fn),
-        ((16384, 4, 32, 4, 4), torch.uint8),
-        ((512 * 512, 2048), torch.float8_e4m3fn),
-        ((2048, 16, 32, 4, 4), torch.uint8),
-    )
-    tensors = (w.router, *w.experts)
-    if len(tensors) != len(expected) or any(
-        t.shape != shape or t.dtype != dtype or not t.is_contiguous()
-        for t, (shape, dtype) in zip(tensors, expected, strict=True)
-    ):
-        raise ValueError("invalid mxfp8 tensor layout")
-
-
-def multi_head_latent_moe(
-    x, w, bias, *, top_k, route_scale, return_routing, config=(128, 8, 4, 256, 2, 3)
-):
-    n, p, u, d, v, z = config
-    if (
-        x.ndim != 3
-        or x.shape[1:] != (2, 512)
-        or not len(x)
-        or not x.is_contiguous()
-        or x.dtype != torch.bfloat16
-    ):
-        raise ValueError("expected contiguous BF16 activations [T,2,512] with T > 0")
-    if top_k != 8 or not math.isfinite(route_scale) or route_scale <= 0:
-        raise ValueError("expected top_k=8 and finite positive route_scale")
-    if (
-        bias.shape != (2, 256)
-        or bias.dtype != torch.float32
-        or not bias.is_contiguous()
-    ):
-        raise ValueError("expected contiguous FP32 bias [2,256]")
-    if w.backend != "mxfp8" or any(
-        t.device != x.device for t in (bias, w.router, *w.experts)
-    ):
-        raise ValueError("invalid weight bank or device")
-    _check_layout(w)
-    _check_device(x.device)
-    with torch.cuda.device(x.device):
-        idx, probs, positions, experts, capacity, valid, mapping = (
-            _route_cute.route_plan(
-                x,
-                w.router,
-                bias,
-                top_k,
-                route_scale,
-                128,
-            )
+def run_experts(x, mapping, experts, valid, weights, capacity):
+    n, p, u, d, v, z = 128, 8, 4, 256, 2, 3
+    flat = x.view(-1, 512)
+    aq, scales = _matrix((flat.unsqueeze(0),), weight=False)
+    gate_up, gate_scales, down, down_scales = weights
+    first_w = TensorDescriptor.from_tensor(gate_up, [n, 128])
+    second_w = TensorDescriptor.from_tensor(down, [d, 128])
+    slots = flat.new_empty((capacity, 512))
+    chunk = min(capacity, 524288)
+    ordered = aq.new_empty((chunk, 512))
+    ordered_scales = scales.new_empty((chunk, 16))
+    hidden = aq.new_empty((chunk, 2048))
+    hidden_scales = scales.new_empty((chunk, 64))
+    inputs = _descriptor(ordered)
+    write = _descriptor(hidden, n // 2)
+    read = _descriptor(hidden)
+    for begin in range(0, capacity, chunk):
+        tiles = min(chunk, capacity - begin) // 128
+        start = begin // 128
+        _dispatch[(tiles,)](
+            aq, scales, mapping, valid, ordered, ordered_scales, start, num_warps=8
         )
-        flat = x.view(-1, 512)
-        aq, scales = _matrix((flat.unsqueeze(0),), weight=False)
-        gate_up, gate_scales, down, down_scales = w.experts
-        first_w = TensorDescriptor.from_tensor(gate_up, [n, 128])
-        second_w = TensorDescriptor.from_tensor(down, [d, 128])
-        slots = flat.new_empty((capacity, 512))
-        chunk = min(capacity, 524288)
-        ordered = aq.new_empty((chunk, 512))
-        ordered_scales = scales.new_empty((chunk, 16))
-        hidden = aq.new_empty((chunk, 2048))
-        hidden_scales = scales.new_empty((chunk, 64))
-        inputs = _descriptor(ordered)
-        write = _descriptor(hidden, n // 2)
-        read = _descriptor(hidden)
-        for begin in range(0, capacity, chunk):
-            tiles = min(chunk, capacity - begin) // 128
-            start = begin // 128
-            _dispatch[(tiles,)](
-                aq, scales, mapping, valid, ordered, ordered_scales, start, num_warps=8
-            )
-            _first[(4096 // n // p, tiles)](
-                inputs,
-                ordered_scales,
-                first_w,
-                gate_scales,
-                experts,
-                valid,
-                write,
-                hidden_scales,
-                start,
-                n,
-                p,
-                num_warps=4,
-                num_stages=u,
-            )
-            _second[(tiles, 512 // d // v)](
-                read,
-                hidden_scales,
-                second_w,
-                down_scales,
-                experts,
-                valid,
-                slots,
-                start,
-                d,
-                v,
-                num_warps=4,
-                num_stages=z,
-            )
-        result = torch.empty_like(flat)
-        _combine_cute.combine(slots, positions, probs, result)
-        y = result.view_as(x)
-        if not return_routing:
-            return y
-        return y, idx.view(len(x), 2, top_k), probs.view(len(x), 2, top_k)
+        _first[(4096 // n // p, tiles)](
+            inputs,
+            ordered_scales,
+            first_w,
+            gate_scales,
+            experts,
+            valid,
+            write,
+            hidden_scales,
+            start,
+            n,
+            p,
+            num_warps=4,
+            num_stages=u,
+        )
+        _second[(tiles, 512 // d // v)](
+            read,
+            hidden_scales,
+            second_w,
+            down_scales,
+            experts,
+            valid,
+            slots,
+            start,
+            d,
+            v,
+            num_warps=4,
+            num_stages=z,
+        )
+    return slots

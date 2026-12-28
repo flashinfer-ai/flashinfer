@@ -12,24 +12,17 @@ except (ImportError, OSError):
     TensorDescriptor = None
 
 
-from dataclasses import dataclass
-
-from . import _combine_cute, _route_cute
-
 _DTYPE = torch.float8_e4m3fn
 
 
-@dataclass(frozen=True)
-class _Weights:
-    router: torch.Tensor
-    experts: tuple[torch.Tensor, ...]
+def block_size(tokens, top_k, experts):
+    return 64 if tokens * top_k <= 128 * experts else 128
 
 
-@torch.no_grad()
-def _pack(inputs, device):
-    """Interleave gate and up rows and their scales. Limit FP32 work to a tile."""
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("prepare FP8 weights before CUDA graph capture")
+def prepare_weights(gate, up, down):
+    """Interleave gate and up rows with per-output-channel scales."""
+    inputs = gate, up, down
+    device = gate.device
     groups, dim, inter = inputs[0].shape
     gate_up = torch.empty((groups, 2 * inter, dim), device=device, dtype=_DTYPE)
     down = torch.empty((groups, dim, inter), device=device, dtype=_DTYPE)
@@ -69,32 +62,6 @@ def _pack(inputs, device):
         norms = gate_up[part, ::2].float().abs_().sum(-1) * sg[part, ::2]
         bounds[part].copy_(norms.amax(1) * 1.01)
     return gate_up, down, sg, sd, bounds
-
-
-def prepare_weights(gate, up, down, router, *, backend="fp8"):
-    if backend != "fp8":
-        raise ValueError("Only W8A8 E4M3 is supported")
-    d = gate.device
-    if not gate.is_cuda or torch.cuda.get_device_capability(d)[0] not in (9, 10, 12):
-        raise ValueError("Requires SM90, SM100/103 or SM120")
-    if (
-        gate.shape != (512, 512, 2048)
-        or up.shape != gate.shape
-        or down.shape != (512, 2048, 512)
-    ):
-        raise ValueError("Expected two heads, D512 I2048 E256")
-    if any(t.dtype != torch.bfloat16 or t.device != d for t in (gate, up, down)):
-        raise ValueError("Expected BF16 projections on a single GPU")
-    if (
-        router.shape != (2, 256, 512)
-        or router.device != d
-        or router.dtype != torch.float32
-    ):
-        raise ValueError("Expected FP32 router on the same GPU")
-    with torch.cuda.device(d):
-        return _Weights(
-            _route_cute.split_router_weight(router), _pack((gate, up, down), d)
-        )
 
 
 @triton.jit
@@ -362,7 +329,7 @@ def _sm120_project(
 
 
 def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
-    w1, w2, s1, s2, gx = weights.experts
+    w1, w2, s1, s2, gx = weights
     y = x.new_empty((m_max, 512))
     if not m_max:
         return y
@@ -431,10 +398,11 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
     return y
 
 
-def _run(x, src, blocks, nvb, weights, m_max, bm):
-    if len(weights.experts) == 5:
+def run_experts(x, src, blocks, nvb, weights, m_max, *, block_m):
+    bm = block_m
+    if len(weights) == 5:
         return _sm120_run(x, src, blocks, nvb, weights, m_max, bm)
-    w1, w2, s1, s2 = weights.experts
+    w1, w2, s1, s2 = weights
     y = x.new_empty((m_max, 512))
     if not m_max:
         return y
@@ -483,35 +451,3 @@ def _run(x, src, blocks, nvb, weights, m_max, bm):
                 num_stages=3,
             )
     return y
-
-
-def multi_head_latent_moe(
-    x, w, bias, *, top_k=8, route_scale=5.16, return_routing=False
-):
-    if (
-        x.ndim != 3
-        or x.shape[1:] != (2, 512)
-        or not x.is_cuda
-        or x.dtype != torch.bfloat16
-        or not x.is_contiguous()
-    ):
-        raise ValueError("Expected contiguous CUDA BF16 [T,2,512]")
-    if (
-        top_k != 8
-        or bias.shape != (2, 256)
-        or bias.dtype != torch.float32
-        or any(t.device != x.device for t in (w.router, bias, *w.experts))
-    ):
-        raise ValueError("Expected local weights and FP32 expert bias for Top-8")
-    bm = 64 if len(x) * top_k <= 128 * 256 else 128
-    with torch.cuda.device(x.device):
-        idx, p, pos, owners, capacity, nvb, src = _route_cute.route_plan(
-            x, w.router, bias, top_k, route_scale, bm
-        )
-        y = _run(x.view(-1, 512), src, owners, nvb, w, capacity, bm)
-        out = torch.empty_like(x)
-        if len(x):
-            _combine_cute.combine(y, pos, p, out.view(-1, 512))
-        if return_routing:
-            return out, idx.view(len(x), 2, 8), p.view(len(x), 2, 8)
-        return out

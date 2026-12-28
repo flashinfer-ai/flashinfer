@@ -10,7 +10,11 @@ import torch
 import torch.distributed as dist
 
 from bench_multi_head_latent_moe import make_inputs
-from flashinfer.fused_moe.multi_head_latent_moe._pipeline import run_pipeline
+from flashinfer.fused_moe import multi_head_latent_moe
+from flashinfer.fused_moe.multi_head_latent_moe._pipeline import (
+    check_pipeline,
+    run_pipeline,
+)
 
 
 def main():
@@ -58,14 +62,39 @@ def main():
             )
 
         modes = [(args.rows, False), (args.chunk_rows, False), (args.chunk_rows, True)]
+        for chunk, overlap in modes:
+            check_pipeline(
+                x,
+                weights,
+                group,
+                chunk_rows=chunk,
+                top_k=8,
+                route_scale=5.16,
+                overlap=overlap,
+            )
+
+        # Use all-gather as an independent reference for head and rank order.
+        all_rows = x.new_empty((world * len(x), *x.shape[1:]))
+        dist.all_gather_into_tensor(all_rows, x, group=group)
+        local = multi_head_latent_moe(
+            all_rows.chunk(world, dim=1)[rank], weights, bias, top_k=8, route_scale=5.16
+        )
+        parts = [torch.empty_like(local) for _ in range(world)]
+        dist.all_gather(parts, local, group=group)
+        reference = torch.cat([part.chunk(world)[rank] for part in parts], dim=1)
+        del parts, all_rows, local
         whole, serial, pipelined = [run(*m) for m in modes]
         mismatch = torch.tensor(
-            [not torch.equal(serial, pipelined), not torch.equal(whole, serial)],
+            [
+                not torch.equal(serial, pipelined),
+                not torch.equal(whole, serial),
+                not torch.equal(whole, reference),
+            ],
             device=x.device,
             dtype=torch.int32,
         )
         dist.all_reduce(mismatch, op=dist.ReduceOp.MAX)
-        if mismatch[0] or (args.quantization != "nvfp4" and mismatch[1]):
+        if mismatch[0] or mismatch[2] or (args.quantization != "nvfp4" and mismatch[1]):
             raise RuntimeError(f"distributed output mismatch {mismatch.tolist()}")
         timings = []
         for step in range(args.repeat):

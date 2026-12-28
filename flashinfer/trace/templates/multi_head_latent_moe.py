@@ -54,38 +54,22 @@ def _make_trace(backend, return_routing):
     if backend.endswith(("_nvfp4", "_mxfp8")) or "_fp8" in backend:
         # Packed D512 banks always have two heads of 256 experts.
         axes["expert_groups"] = Const(value=512, abbrev="")
-        if backend.endswith("_mxfp8"):
-            layout = [
-                ("gate_up_codes", (2097152, 512), "float8_e4m3fn"),
-                ("gate_up_scales", (16384, 4, 32, 4, 4), "uint8"),
-                ("down_codes", (262144, 2048), "float8_e4m3fn"),
-                ("down_scales", (2048, 16, 32, 4, 4), "uint8"),
-            ]
-        elif backend.endswith("_nvfp4"):
-            layout = [
-                ("gate_up_codes", (2097152, 256), "uint8"),
-                ("gate_up_scales", (16384, 8, 32, 4, 4), "float8_e4m3fn"),
-                ("down_codes", (262144, 1024), "uint8"),
-                ("down_scales", (2048, 32, 32, 4, 4), "float8_e4m3fn"),
-                ("gate_bound", (1,), "float32"),
-            ]
-        else:
-            scalar = backend == "sm100_fp8"
-            layout = [
-                ("gate_up", (512, 4096, 512), "float8_e4m3fn"),
-                ("down", (512, 512, 2048), "float8_e4m3fn"),
-                ("gate_up_scales", (512,) if scalar else (512, 4096), "float32"),
-                ("down_scales", (512,) if scalar else (512, 512), "float32"),
-            ]
-            if backend == "sm120_fp8_bound":
-                layout.append(("gate_bound", (512,), "float32"))
+        from ...fused_moe.multi_head_latent_moe._layout import quantized_layout
+
+        arch, precision, *suffixes = backend.split("_")
+        layout = quantized_layout(arch, precision, gate_bound="bound" in suffixes)
         for index, (name, shape, dtype) in enumerate(layout, 1):
             dims = []
             for size in shape:
                 key = f"packed_{size}"
                 axes[key] = Const(value=size, abbrev="")
                 dims.append(key)
-            inputs[name] = Tensor(dims, param="weights", tuple_idx=index, dtype=dtype)
+            inputs[name] = Tensor(
+                dims,
+                param="weights",
+                tuple_idx=index,
+                dtype=str(dtype).removeprefix("torch."),
+            )
     elif backend == "sm120":
         axes["expert_chunks"] = Const(abbrev="c")
         axes["packed_width"] = Const(value=12288, abbrev="")
