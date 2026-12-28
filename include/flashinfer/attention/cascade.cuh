@@ -47,7 +47,7 @@ __global__ void MergeStateKernel(DTypeIn* __restrict__ v_a, float* __restrict__ 
                                  DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                  uint32_t num_heads, uint32_t head_dim) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  size_t pos = blockIdx.x;  // 64-bit, so that the element offsets below do not wrap
   uint32_t head_idx = blockIdx.y * blockDim.y + ty;
   if (head_idx >= num_heads) return;
 
@@ -92,7 +92,7 @@ __global__ void MergeStateInPlaceKernel(DType* __restrict__ v, float* __restrict
                                         DType* __restrict__ v_other, float* __restrict__ s_other,
                                         uint8_t* __restrict__ mask, uint32_t num_heads,
                                         uint32_t head_dim) {
-  uint32_t pos = blockIdx.x;
+  size_t pos = blockIdx.x;  // 64-bit, so that the element offsets below do not wrap
 
   if (mask != nullptr && mask[pos] == 0) return;
 
@@ -189,7 +189,7 @@ template <uint32_t vec_size, typename DTypeIn, typename DTypeO>
 __global__ void AttentionSumKernel(DTypeIn* __restrict__ V, DTypeO* __restrict__ v_sum,
                                    uint32_t num_index_sets, uint32_t num_heads, uint32_t head_dim) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  size_t pos = blockIdx.x;  // 64-bit, so that the element offsets below do not wrap
   uint32_t head_idx = blockIdx.y * blockDim.y + ty;
   if (head_idx >= num_heads) return;
 
@@ -209,11 +209,12 @@ __global__ void AttentionSumKernel(DTypeIn* __restrict__ V, DTypeO* __restrict__
 
   vec_t<float, vec_size> v_sum_vec;
   v_sum_vec.fill(0.f);
+  const size_t v_stride = static_cast<size_t>(num_heads) * head_dim;
+  DTypeIn* v_ptr = V + pos * num_index_sets * v_stride + head_idx * head_dim + tx * vec_size;
 #pragma unroll 2
   for (uint32_t iter = 0; iter < num_index_sets; ++iter) {
     vec_t<float, vec_size> v;
-    v.cast_load(V + ((pos * num_index_sets + iter) * num_heads + head_idx) * head_dim +
-                tx * vec_size);
+    v.cast_load(v_ptr + iter * v_stride);
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
       v_sum_vec[i] += v[i];
@@ -228,7 +229,7 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
                                   DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                   uint32_t num_index_sets, uint32_t num_heads, uint32_t head_dim) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  size_t pos = blockIdx.x;  // 64-bit, so that the element offsets below do not wrap
   uint32_t head_idx = blockIdx.y * blockDim.y + ty;
   if (head_idx >= num_heads) return;
 
@@ -253,12 +254,14 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
   }
 
   state_t<vec_size> st;
+  const size_t v_stride = static_cast<size_t>(num_heads) * head_dim;
+  DTypeIn* v_ptr = V + pos * num_index_sets * v_stride + head_idx * head_dim + tx * vec_size;
+  float* s_ptr = S + pos * num_index_sets * num_heads + head_idx;
 #pragma unroll 2
   for (uint32_t iter = 0; iter < num_index_sets; ++iter) {
-    float s = S[(pos * num_index_sets + iter) * num_heads + head_idx];
+    float s = s_ptr[iter * num_heads];
     vec_t<float, vec_size> v;
-    v.cast_load(V + ((pos * num_index_sets + iter) * num_heads + head_idx) * head_dim +
-                tx * vec_size);
+    v.cast_load(v_ptr + iter * v_stride);
     st.merge(v, s, 1);
   }
 
@@ -293,7 +296,7 @@ __global__ void MergeStatesLargeNumIndexSetsKernel(DTypeIn* __restrict__ V, floa
                                                    float* __restrict__ s_merged,
                                                    uint32_t num_index_sets, uint32_t num_heads) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t pos = blockIdx.x;
+  size_t pos = blockIdx.x;  // 64-bit, so that the element offsets below do not wrap
   uint32_t head_idx = blockIdx.y;
   state_t<vec_size> st;
   constexpr uint32_t vec_bits = sizeof(DTypeIn) * vec_size * 8;

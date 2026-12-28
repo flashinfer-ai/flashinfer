@@ -350,6 +350,24 @@ def test_merge_state_many_heads(num_heads, head_dim, dtype):
     torch.testing.assert_close(s_out, s_ref, **tol)
 
 
+def test_merge_state_in_place_large_offset():
+    """The last row starts at element 2**32, which wraps to row 0 in 32 bits."""
+    num_heads, head_dim = 32, 512
+    seq_len = 2**32 // (num_heads * head_dim) + 1
+    shape = (seq_len, num_heads)
+    if torch.cuda.mem_get_info(0)[0] < 4.5 * seq_len * num_heads * head_dim:
+        pytest.skip("Not enough free GPU memory for the large-offset case")
+    v = torch.zeros(*shape, head_dim, device="cuda:0", dtype=torch.float16)
+    v_other = torch.ones_like(v)
+    s = torch.zeros(shape, device="cuda:0")
+    mask = torch.zeros(seq_len, device="cuda:0", dtype=torch.bool)
+    mask[-1] = True
+    flashinfer.merge_state_in_place(v, s, v_other, torch.zeros_like(s), mask=mask)
+    # Two states with equal weights merge to their mean.
+    assert torch.all(v[-1] == 0.5)
+    assert torch.all(v[0] == 0)
+
+
 if __name__ == "__main__":
     test_batch_attention_with_shared_prefix_paged_kv_cache(
         "decode", 12, 37, 128, 8, False, 128, 16
