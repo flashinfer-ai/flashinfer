@@ -400,8 +400,6 @@ def test_quantized_d512(precision):
     cc = torch.cuda.get_device_capability()
     if cc not in ((9, 0), (10, 0), (10, 3), (12, 0)):
         pytest.skip("unsupported quantized architecture")
-    if precision == "mxfp8" and ARCH != 10:
-        pytest.skip("MXFP8 on SM100/103")
     if precision == "nvfp4" and ARCH == 9:
         with pytest.raises(ValueError, match="unsupported quantization"):
             from flashinfer.fused_moe.multi_head_latent_moe.api import _quantized_module

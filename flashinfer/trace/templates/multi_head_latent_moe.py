@@ -124,7 +124,9 @@ _TRACES = {
         "sm100_fp8",
         "sm120_fp8",
         "sm120_fp8_bound",
+        "sm90_mxfp8",
         "sm100_mxfp8",
+        "sm120_mxfp8",
         "sm100_nvfp4",
         "sm120_nvfp4",
     )

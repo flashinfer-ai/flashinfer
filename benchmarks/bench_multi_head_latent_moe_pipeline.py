@@ -61,11 +61,34 @@ def main():
                 overlap=overlap,
             )
 
+        if world > 1:
+            for activation, offset in (
+                (x.cpu() if rank == 0 else x, bias),
+                (x, bias.bfloat16() if rank == 0 else bias),
+            ):
+                try:
+                    check_pipeline(
+                        activation,
+                        weights,
+                        offset,
+                        group,
+                        chunk_rows=args.chunk_rows,
+                        top_k=8,
+                        route_scale=5.16,
+                        overlap=True,
+                    )
+                except ValueError as exc:
+                    if "invalid or inconsistent" not in str(exc):
+                        raise
+                else:
+                    raise AssertionError("an invalid rank passed collective validation")
+
         modes = [(args.rows, False), (args.chunk_rows, False), (args.chunk_rows, True)]
         for chunk, overlap in modes:
             check_pipeline(
                 x,
                 weights,
+                bias,
                 group,
                 chunk_rows=chunk,
                 top_k=8,

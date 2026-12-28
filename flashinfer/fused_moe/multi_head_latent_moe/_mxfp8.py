@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""SM100/103 MAGI-2 MXFP8 projections.
+"""SM90/100/103 MAGI-2 MXFP8 projections.
 
 Each 32-value block has an E8M0 scale. The first projection performs
 SwiGLU and emits FP8 and its scales directly into the second projection's
@@ -208,6 +208,8 @@ def _descriptor(tensor, width=128):
 
 def run_experts(x, mapping, experts, valid, weights, capacity):
     n, p, u, d, v, z = 128, 8, 4, 256, 2, 3
+    if torch.cuda.get_device_capability(x.device)[0] == 12:
+        u, d, z = 2, 128, 2
     flat = x.view(-1, 512)
     aq, scales = _matrix((flat.unsqueeze(0),), weight=False)
     gate_up, gate_scales, down, down_scales = weights

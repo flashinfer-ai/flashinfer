@@ -99,7 +99,7 @@ def _quantized_module(precision, device):
         from . import _fp8
 
         return _fp8
-    if precision == "mxfp8" and cc in ((10, 0), (10, 3)):
+    if precision == "mxfp8" and cc in ((9, 0), (10, 0), (10, 3), (12, 0)):
         from . import _mxfp8
 
         return _mxfp8
@@ -126,7 +126,7 @@ def prepare_weights(
     """Checkpoint layout -> kernel layout, once at load time.
     Quantization defaults to "bf16". For two local heads, D512/I2048, E256
     and top-8, "fp8" selects E4M3 on SM90/100/103/120 and "mxfp8" selects
-    block-scaled E4M3 on SM100/103. "nvfp4" selects
+    block-scaled E4M3 on SM90/100/103/120 (software scaling on SM90). "nvfp4" selects
     block-scaled E2M1 on SM100/103/120. Pack finite weights before graph capture.
     Use paired=True for the optional SM90 D512/I2048 cluster and half-tile schedule.
 
@@ -255,6 +255,16 @@ def _check_weights(
     object.__setattr__(weights, "_checked", key)
 
 
+def _valid_bias(bias, heads, experts, device):
+    return (
+        isinstance(bias, torch.Tensor)
+        and bias.dtype == torch.float32
+        and bias.shape == (heads, experts)
+        and bias.device == device
+        and bias.is_contiguous()
+    )
+
+
 @flashinfer_api(trace=multi_head_latent_moe_trace)
 def multi_head_latent_moe(
     x: torch.Tensor,
@@ -319,12 +329,9 @@ def multi_head_latent_moe(
     device = x.device
     _check_weights(weights, heads, dim, device)
     experts = weights.router3.shape[2]
-    if (
-        expert_bias.dtype != torch.float32
-        or expert_bias.shape != (heads, experts)
-        or expert_bias.device != device
-        or not expert_bias.is_contiguous()
-    ):
+    if not _valid_bias(expert_bias, heads, experts, device):
+        if not isinstance(expert_bias, torch.Tensor):
+            raise ValueError("expert_bias must be a tensor")
         raise ValueError(
             f"expert_bias must be a contiguous fp32 [H={heads}, E={experts}] tensor on {device}, got "
             f"{expert_bias.dtype} {tuple(expert_bias.shape)} on {expert_bias.device}"

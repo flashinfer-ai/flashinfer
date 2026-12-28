@@ -5,21 +5,25 @@
 import torch
 import torch.distributed as dist
 
-from .api import multi_head_latent_moe
+from .api import _valid_bias, multi_head_latent_moe
 
 
-def check_pipeline(x, weights, group, *, chunk_rows, top_k, route_scale, overlap):
+def check_pipeline(x, weights, bias, group, *, chunk_rows, top_k, route_scale, overlap):
     """Check a new layout collectively before warmup, outside graph capture.
 
     All ranks must call this once when the layout or scheduling policy changes.
     Compare a fixed length header before issuing variable sized transfers.
     """
-    if dist.get_backend(group) != "nccl" or not x.is_cuda:
-        raise ValueError("expected CUDA activations and an NCCL group")
+    if dist.get_backend(group) != "nccl":
+        raise ValueError("expected an NCCL group")
     world = dist.get_world_size(group)
     heads, experts, dim = weights.router3.shape[1:]
+    device = torch.device("cuda", torch.cuda.current_device())
     valid = (
-        x.ndim == 3
+        x.device == device
+        and weights.router3.device == device
+        and _valid_bias(bias, heads, experts, device)
+        and x.ndim == 3
         and x.dtype == torch.bfloat16
         and x.shape[1:] == (world * heads, dim)
         and len(x) > 0
@@ -39,7 +43,7 @@ def check_pipeline(x, weights, group, *, chunk_rows, top_k, route_scale, overlap
             int(overlap),
         ],
         dtype=torch.float64,
-        device=x.device,
+        device=device,
     )
     gathered = header.new_empty((world, header.numel()))
     dist.all_gather_into_tensor(gathered.view(-1), header, group=group)
