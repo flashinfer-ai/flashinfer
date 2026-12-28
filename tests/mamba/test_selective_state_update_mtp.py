@@ -580,13 +580,14 @@ class TestSelectiveStateUpdateMTPWithIntermediateStates(TestSelectiveStateUpdate
 
             assert states_match, f"Intermediate state at step {t} mismatch"
 
+    @pytest.mark.parametrize("batch", [4, 64])
     @pytest.mark.parametrize(
         "state_dtype",
         [torch.bfloat16, torch.float16, torch.float32],
     )
-    def test_updates_state_when_disable_state_update_false(self, state_dtype):
+    def test_updates_state_when_disable_state_update_false(self, batch, state_dtype):
         """Passing intermediate_states_buffer with disable_state_update=False must update both."""
-        batch, nheads, dim, dstate, cache_steps = 4, 64, 64, 128, 4
+        nheads, dim, dstate, cache_steps = 64, 64, 128, 4
         inputs = self.make_inputs(
             batch, nheads, dim, dstate, cache_steps, state_dtype, torch.float32
         )
@@ -1214,10 +1215,11 @@ class TestSelectiveStateUpdateMTPInt16IntermediateStates(
 
             assert states_match, f"Intermediate state at step {t} mismatch"
 
+    @pytest.mark.parametrize("batch", [4, 64])
     @pytest.mark.parametrize("state_dtype", [torch.int16])
-    def test_updates_state_when_disable_state_update_false(self, state_dtype):
+    def test_updates_state_when_disable_state_update_false(self, batch, state_dtype):
         """Passing intermediate_states_buffer with disable_state_update=False updates int16 state and scale."""
-        batch, nheads, dim, dstate, cache_steps = 4, 64, 64, 128, 4
+        nheads, dim, dstate, cache_steps = 64, 64, 128, 4
         inputs = self.make_inputs(
             batch, nheads, dim, dstate, cache_steps, state_dtype, torch.float32
         )
@@ -1639,7 +1641,8 @@ class TestSelectiveStateUpdateMTPStochasticRoundingWithIntermediateStates(
 
             assert states_match, f"Intermediate state at step {t} mismatch"
 
+    @pytest.mark.parametrize("batch", [4, 64])
     @pytest.mark.parametrize("state_dtype", [torch.float16])
-    def test_updates_state_when_disable_state_update_false(self, state_dtype):
+    def test_updates_state_when_disable_state_update_false(self, batch, state_dtype):
         """Passing intermediate_states_buffer with SR and disable_state_update=False updates both identically."""
-        super().test_updates_state_when_disable_state_update_false(state_dtype)
+        super().test_updates_state_when_disable_state_update_false(batch, state_dtype)

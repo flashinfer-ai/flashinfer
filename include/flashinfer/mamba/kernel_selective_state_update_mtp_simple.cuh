@@ -229,10 +229,10 @@ __device__ __forceinline__ void load_simple(SramT& sram, int lane, int warp,
     }
   }
 
-  // Precompute per-step destination slot indices for the primary state write path:
+  // Precompute per-step destination slot indices for state writes.
+  // Three mutually exclusive modes:
   //   1. dst_state_batch_indices → varlen: prefetch per-step indices (or -1 for pad_slot_id)
   //   2. intermediate_states    → MTP cache: consecutive slots within icache entry
-  //                               (final state is also updated when update_state is true)
   //   3. neither                → only write final state at last step
   if (flat_tid < NTOKENS) {
     int const step = flat_tid;
@@ -436,15 +436,9 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
       dt_step += 1;
       out_step += DIM_PER_CTA;
 
-      // Unified state write: use precomputed slot index from sram.
-      // When intermediate_states is provided with update_state enabled, also write
-      // the final step back to state (matching horizontal, vertical, and Triton).
+      // Unified state write: use precomputed slot index from sram
       {
-        bool const write_dst = (dst_slot != simple_horiz::SKIP_WRITE_STATE);
-        bool const write_final_state = !IS_PAD && params.intermediate_states &&
-                                       !params.dst_state_batch_indices && params.update_state &&
-                                       (step == seq_len - 1);
-        if (write_dst || write_final_state) {
+        if (dst_slot != simple_horiz::SKIP_WRITE_STATE) {
           [[maybe_unused]] float encode_scale = 1.f;
           if constexpr (scaleState) {
             encode_scale =
@@ -454,7 +448,6 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
           }
           auto const dst_base =
               dst_slot * write_state_stride + (int64_t)head * DIM * DSTATE + (int64_t)dd * DSTATE;
-          auto const final_base = state_ptr_offset + (int64_t)dd * DSTATE;
 #pragma unroll
           for (int t = 0; t < numTiles; t++) {
             int const col0 = baseCol(t, 0);
@@ -472,25 +465,12 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
                   rOut.val[e], rOut.val[e + 1], s2.x, s2.y, rand_seed, state_ptr_offset, dd, col0,
                   e, rand_ints);
             }
-            if (write_dst) {
-              *reinterpret_cast<packed_tile_t*>(&write_state_ptr[dst_base + col0]) = rOut;
-            }
-            if (write_final_state) {
-              *reinterpret_cast<packed_tile_t*>(&state_ptr[final_base + col0]) = rOut;
-            }
+            *reinterpret_cast<packed_tile_t*>(&write_state_ptr[dst_base + col0]) = rOut;
           }
           // Write decode scale
           if constexpr (scaleState) {
             if (member == 0) {
-              float const decode_scale = 1.f / encode_scale;
-              if (write_dst) {
-                write_scale_ptr[dst_slot * write_scale_stride + head * DIM + dd] = decode_scale;
-              }
-              if (write_final_state) {
-                reinterpret_cast<float*>(
-                    params.state_scale)[state_batch * params.state_scale_stride_batch + head * DIM +
-                                        dd] = decode_scale;
-              }
+              write_scale_ptr[dst_slot * write_scale_stride + head * DIM + dd] = 1.f / encode_scale;
             }
           }
         }
@@ -581,6 +561,81 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
         }
         convertAndStore(&output[out_offset + d], out_value);
       }
+    }
+  }
+}
+
+// Copy final intermediate step back to state/state_scale out-of-line so unchanged paths keep
+// identical register allocation and scheduling. update_state_simple ends with __syncthreads()
+// after all intermediate stores, ensuring CTA-scope visibility before these loads.
+template <typename state_t, typename stateIndex_t, typename state_scale_t, int NTOKENS, int DIM,
+          int DSTATE, int DIM_PER_CTA, int NUM_WARPS>
+__device__ __noinline__ void copy_final_intermediate_state_simple(
+    void* state_void, void const* intermediate_states_void, void* state_scale_void,
+    void const* intermediate_state_scales_void, void const* state_batch_indices_void,
+    void const* intermediate_state_indices_void, void const* cu_seqlens_void,
+    void const* num_accepted_tokens_void, int64_t state_stride_batch,
+    int64_t state_scale_stride_batch, int64_t state_batch_indices_stride_batch,
+    int64_t state_batch_indices_stride_T, int nheads, int cache_steps) {
+  constexpr bool scaleState = !std::is_same_v<state_scale_t, void>;
+  int const seq_idx = blockIdx.x;
+  int const head = blockIdx.y;
+  int const dim_offset = blockIdx.z * DIM_PER_CTA;
+  int const flat_tid = threadIdx.y * warpSize + threadIdx.x;
+  constexpr int num_threads = NUM_WARPS * warpSize;
+
+  int seq_len = NTOKENS;
+  auto const* __restrict__ cu_seqlens = reinterpret_cast<cuSeqlensIndex_t const*>(cu_seqlens_void);
+  if (cu_seqlens) {
+    seq_len = static_cast<int>(__ldg(&cu_seqlens[seq_idx + 1]) - __ldg(&cu_seqlens[seq_idx]));
+    if (seq_len <= 0) return;
+  }
+
+  auto const* __restrict__ num_accepted_tokens =
+      reinterpret_cast<numAcceptedIndex_t const*>(num_accepted_tokens_void);
+  int init_token_idx = 0;
+  if (num_accepted_tokens) {
+    int const num_accepted = static_cast<int>(__ldg(&num_accepted_tokens[seq_idx]));
+    init_token_idx = max(num_accepted - 1, 0);
+  }
+
+  auto const* __restrict__ state_batch_indices =
+      reinterpret_cast<stateIndex_t const*>(state_batch_indices_void);
+  int64_t const state_batch =
+      state_batch_indices
+          ? static_cast<int64_t>(state_batch_indices[seq_idx * state_batch_indices_stride_batch +
+                                                     init_token_idx * state_batch_indices_stride_T])
+          : static_cast<int64_t>(seq_idx);
+
+  auto const* __restrict__ intermediate_state_indices =
+      reinterpret_cast<stateIndex_t const*>(intermediate_state_indices_void);
+  int64_t const icache_idx = intermediate_state_indices
+                                 ? static_cast<int64_t>(intermediate_state_indices[seq_idx])
+                                 : state_batch;
+  int64_t const last_slot = icache_idx * cache_steps + (seq_len - 1);
+
+  auto const* __restrict__ src_state = reinterpret_cast<state_t const*>(intermediate_states_void) +
+                                       last_slot * ((int64_t)nheads * DIM * DSTATE) +
+                                       (int64_t)head * DIM * DSTATE + (int64_t)dim_offset * DSTATE;
+  auto* __restrict__ dst_state = reinterpret_cast<state_t*>(state_void) +
+                                 state_batch * state_stride_batch + (int64_t)head * DIM * DSTATE +
+                                 (int64_t)dim_offset * DSTATE;
+
+  constexpr int COPY_PACK = 16 / sizeof(state_t);
+  constexpr int total_packs = (DIM_PER_CTA * DSTATE) / COPY_PACK;
+  auto const* __restrict__ src_v = reinterpret_cast<int4 const*>(src_state);
+  auto* __restrict__ dst_v = reinterpret_cast<int4*>(dst_state);
+  for (int i = flat_tid; i < total_packs; i += num_threads) {
+    dst_v[i] = src_v[i];
+  }
+  if constexpr (scaleState) {
+    auto const* __restrict__ src_scale =
+        reinterpret_cast<float const*>(intermediate_state_scales_void) +
+        last_slot * ((int64_t)nheads * DIM) + head * DIM + dim_offset;
+    auto* __restrict__ dst_scale = reinterpret_cast<float*>(state_scale_void) +
+                                   state_batch * state_scale_stride_batch + head * DIM + dim_offset;
+    for (int d = flat_tid; d < DIM_PER_CTA; d += num_threads) {
+      dst_scale[d] = src_scale[d];
     }
   }
 }
@@ -680,10 +735,21 @@ __global__ void __launch_bounds__(NUM_WARPS * 32)
         D_val);
   };
 
-  if (is_pad)
+  if (is_pad) {
     run.template operator()<true>();
-  else
+  } else {
     run.template operator()<false>();
+    if (params.intermediate_states && params.update_state) {
+      copy_final_intermediate_state_simple<state_t, stateIndex_t, state_scale_t, NTOKENS, DIM,
+                                           DSTATE, DIM_PER_CTA, NUM_WARPS>(
+          params.state, params.intermediate_states, params.state_scale,
+          params.intermediate_state_scales, params.state_batch_indices,
+          params.intermediate_state_indices, params.cu_seqlens, params.num_accepted_tokens,
+          params.state_stride_batch, params.state_scale_stride_batch,
+          params.state_batch_indices_stride_batch, params.state_batch_indices_stride_T,
+          params.nheads, params.cache_steps);
+    }
+  }
 }
 
 }  // namespace flashinfer::mamba::mtp
