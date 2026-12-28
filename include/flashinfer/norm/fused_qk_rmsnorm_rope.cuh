@@ -327,8 +327,8 @@ __global__ void fusedQKNormRopeKernel(
     __nv_bfloat16 const* __restrict__ k_weight, float const* __restrict__ freq_table,
     int64_t const num_tokens, IntFastDiv const seq_len, IntFastDiv const ppw,
     IntFastDiv const pphppw, int const num_frame_channels, int const num_height_channels,
-    int const num_width_channels, float attention_factor, bool is_qk_norm,
-    float output_quant_scale, float v_quant_scale) {
+    int const num_width_channels, float attention_factor, bool is_qk_norm, float output_quant_scale, 
+    float v_quant_scale) {
   static_assert((head_dim & (head_dim - 1)) == 0,
                 "head_dim must be a power of 2 (required for bitwise modulo in NeoX RoPE path)");
   static_assert(head_dim == 64 || head_dim == 128 || head_dim == 256,
@@ -738,7 +738,6 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
   FLASHINFER_FUSED_CHECK(warpsPerBlock <= 32);
   int const blockSize = warpsPerBlock * THREADS_PER_WARP;
 
- 
   FLASHINFER_FUSED_CHECK(num_tokens > 0);
   FLASHINFER_FUSED_CHECK(num_tokens <= static_cast<int64_t>(INT32_MAX));
   dim3 gridDim(static_cast<unsigned int>(num_tokens), 3);
