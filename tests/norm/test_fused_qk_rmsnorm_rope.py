@@ -1098,6 +1098,8 @@ def test_error_wrong_output_dtype():
             head_dim=128,
             q_out=bad_q_out,
         )
+
+
 @pytest.mark.parametrize("head_dim", [64, 128])
 @pytest.mark.parametrize("is_qk_norm", [True, False])
 @pytest.mark.parametrize("output_fp8", [False, True])
