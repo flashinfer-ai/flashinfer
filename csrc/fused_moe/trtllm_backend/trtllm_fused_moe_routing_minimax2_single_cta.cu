@@ -180,10 +180,17 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
   }
 }
 
-bool isForceBlockPerTokenRequested() {
-  char const* raw = std::getenv("FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN");
-  return raw != nullptr &&
-         (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 || std::strcmp(raw, "ON") == 0);
+// Match routingCustom::run's process-static FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN parsing
+// so both force-on ("1"/"on"/"ON") and force-off ("0"/"off"/"OFF") take routingCustom::run.
+bool hasExplicitBlockPerTokenOverride() {
+  static bool const overrideSet = []() {
+    char const* raw = std::getenv("FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN");
+    if (raw == nullptr) return false;
+    return std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 ||
+           std::strcmp(raw, "ON") == 0 || std::strcmp(raw, "0") == 0 ||
+           std::strcmp(raw, "off") == 0 || std::strcmp(raw, "OFF") == 0;
+  }();
+  return overrideSet;
 }
 
 // Query each call because a process can switch its current device.
@@ -219,7 +226,7 @@ bool isSupportedCall(routingCustom::Data const& data, int32_t numFusedSharedExpe
 
 bool run(routingCustom::Data const& data, int32_t numFusedSharedExpert, int32_t nGroup,
          cudaStream_t stream) {
-  if (isForceBlockPerTokenRequested() || !isSupportedCall(data, numFusedSharedExpert, nGroup) ||
+  if (hasExplicitBlockPerTokenOverride() || !isSupportedCall(data, numFusedSharedExpert, nGroup) ||
       !isSupportedDevice()) {
     return false;
   }
