@@ -255,6 +255,29 @@ class TestSelectiveStateUpdateVarlen:
     NGROUPS = 8
     STATE_CACHE_SIZE = 512
 
+    @pytest.mark.parametrize("name", ["dt", "B", "C", "z", "out"])
+    @pytest.mark.parametrize("delta", [-1, 1])
+    def test_varlen_token_count_mismatch(self, name, delta):
+        total_tokens = 10
+        cu_seqlens = torch.tensor([0, 1, 3, 6, 10], device="cuda", dtype=torch.int32)
+        # Keep backing storage large enough even if the shape check regresses.
+        tensors = _make_base_tensors(
+            total_tokens + 1, self.NHEADS, self.DIM, self.DSTATE, self.NGROUPS, 4
+        )
+        tensors["z"] = torch.randn_like(tensors["x"])
+        tensors["out"] = torch.empty_like(tensors["x"])
+        for key in ("x", "dt", "B", "C", "z", "out"):
+            rows = total_tokens + delta if key == name else total_tokens
+            tensors[key] = tensors[key][:rows]
+
+        with pytest.raises(
+            (RuntimeError, ValueError),
+            match=rf"{name}\.size\(0\) must equal x\.size\(0\)",
+        ):
+            flashinfer.mamba.selective_state_update(
+                **tensors, cu_seqlens=cu_seqlens, cache_steps=4, algorithm="simple"
+            )
+
     @pytest.mark.parametrize("algorithm", ["simple"])
     @pytest.mark.parametrize(
         "n_seqs,max_seqlen",

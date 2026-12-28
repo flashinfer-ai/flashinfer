@@ -385,6 +385,7 @@ void run_selective_state_update_mtp(
   CHECK_CUDA(dt);
   if (is_varlen) {
     CHECK_DIM(3, dt);  // dt: {total_tokens, nheads, dim}
+    FLASHINFER_CHECK(dt.size(0) == x.size(0), "dt.size(0) must equal x.size(0)");
     FLASHINFER_CHECK(dt.size(1) == nheads, "dt.size(1) must equal nheads");
     FLASHINFER_CHECK(dt.stride(1) == 1, "dt.stride(1) must be 1");
     FLASHINFER_CHECK(dt.stride(2) == 0, "dt.stride(2) must be 0 (broadcasted)");
@@ -409,6 +410,7 @@ void run_selective_state_update_mtp(
   CHECK_CUDA(B);
   if (is_varlen) {
     CHECK_DIM(3, B);  // B: {total_tokens, ngroups, dstate}
+    FLASHINFER_CHECK(B.size(0) == x.size(0), "B.size(0) must equal x.size(0)");
     FLASHINFER_CHECK(B.size(1) == ngroups, "B.size(1) must equal ngroups");
     FLASHINFER_CHECK(B.size(2) == dstate, "B.size(2) must equal dstate");
   } else {
@@ -424,6 +426,7 @@ void run_selective_state_update_mtp(
   CHECK_CUDA(C);
   if (is_varlen) {
     CHECK_DIM(3, C);  // C: {total_tokens, ngroups, dstate}
+    FLASHINFER_CHECK(C.size(0) == x.size(0), "C.size(0) must equal x.size(0)");
     FLASHINFER_CHECK(C.size(1) == ngroups, "C.size(1) must equal ngroups");
     FLASHINFER_CHECK(C.size(2) == dstate, "C.size(2) must equal dstate");
   } else {
@@ -441,6 +444,7 @@ void run_selective_state_update_mtp(
     CHECK_CUDA(z_tensor);
     if (is_varlen) {
       CHECK_DIM(3, z_tensor);  // z: {total_tokens, nheads, dim}
+      FLASHINFER_CHECK(z_tensor.size(0) == x.size(0), "z.size(0) must equal x.size(0)");
       FLASHINFER_CHECK(z_tensor.size(1) == nheads, "z.size(1) must equal nheads");
       FLASHINFER_CHECK(z_tensor.size(2) == dim, "z.size(2) must equal dim");
     } else {
@@ -460,6 +464,7 @@ void run_selective_state_update_mtp(
     CHECK_LAST_DIM_CONTIGUOUS(output);
     if (is_varlen) {
       CHECK_DIM(3, output);  // out: {total_tokens, nheads, dim}
+      FLASHINFER_CHECK(output.size(0) == x.size(0), "out.size(0) must equal x.size(0)");
       FLASHINFER_CHECK(output.size(1) == nheads, "out.size(1) must equal nheads");
       FLASHINFER_CHECK(output.size(2) == dim, "out.size(2) must equal dim");
     } else {
