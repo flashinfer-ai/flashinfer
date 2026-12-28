@@ -1343,6 +1343,58 @@ class TestSelectiveStateUpdateMTPIndicesDtypeMismatch:
             )
 
 
+class TestSelectiveStateUpdateMTPIntermediateBufferValidation:
+    """Test host validation of cache_steps and intermediate_states_buffer dimensions."""
+
+    @pytest.mark.parametrize(
+        "cache_steps,buf_steps,match",
+        [
+            (0, 4, "cache_steps"),
+            (2, 4, "cache_steps"),
+            (4, 2, "intermediate_states_buffer"),
+        ],
+    )
+    def test_rejects_undersized_cache_steps_or_buffer(
+        self, cache_steps, buf_steps, match
+    ):
+        batch, nheads, dim, dstate, ngroups, ntokens = 4, 64, 64, 128, 8, 4
+        inputs = create_test_inputs(
+            batch,
+            nheads,
+            dim,
+            dstate,
+            ngroups,
+            input_dtype=torch.bfloat16,
+            weight_dtype=torch.float32,
+            matrixA_dtype=torch.float32,
+            state_dtype=torch.bfloat16,
+            generate_z=False,
+            generate_intermediate_states_buffer=True,
+            cache_steps=ntokens,
+            seed=0,
+        )
+        buf = inputs["intermediate_states_buffer"][:, :buf_steps].contiguous()
+        with pytest.raises((RuntimeError, ValueError), match=match):
+            flashinfer.mamba.selective_state_update(
+                inputs["state_cache"],
+                inputs["x"],
+                inputs["dt"],
+                inputs["A"],
+                inputs["B"],
+                inputs["C"],
+                D=inputs["D"],
+                dt_bias=inputs["dt_bias"],
+                dt_softplus=True,
+                state_batch_indices=inputs["slot_idx"],
+                pad_slot_id=-1,
+                disable_state_update=False,
+                intermediate_states_buffer=buf,
+                intermediate_state_indices=inputs["intermediate_slot_idx"],
+                cache_steps=cache_steps,
+                algorithm="simple",
+            )
+
+
 class TestSelectiveStateUpdateMTPStochasticRounding(TestSelectiveStateUpdateMTP):
     """Test fp16 state with stochastic rounding vs Triton reference."""
 

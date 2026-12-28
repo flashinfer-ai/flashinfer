@@ -184,7 +184,8 @@ def selective_state_update(
         in place.
     intermediate_state_indices : Optional[torch.Tensor]
         Optional indices mapping batch elements to intermediate state buffer positions
-        with shape (batch,)
+        with shape (batch,). Indices must be unique across non-padded rows when
+        ``disable_state_update=False``.
     intermediate_state_scales : Optional[torch.Tensor]
         Optional per-block float32 scale tensor matching ``intermediate_states_buffer``.
         When provided alongside an int16 ``intermediate_states_buffer``, the kernel

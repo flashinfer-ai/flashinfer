@@ -565,9 +565,7 @@ __device__ __forceinline__ void update_state_simple(SramT& sram, int lane, int w
   }
 }
 
-// Copy final intermediate step back to state/state_scale out-of-line so unchanged paths keep
-// identical register allocation and scheduling. update_state_simple ends with __syncthreads()
-// after all intermediate stores, ensuring CTA-scope visibility before these loads.
+// Relies on the __syncthreads() at the end of update_state_simple.
 template <typename state_t, typename stateIndex_t, typename state_scale_t, int NTOKENS, int DIM,
           int DSTATE, int DIM_PER_CTA, int NUM_WARPS>
 __device__ __noinline__ void copy_final_intermediate_state_simple(

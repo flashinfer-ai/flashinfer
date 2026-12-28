@@ -98,10 +98,18 @@ inline void validate_intermediate_state_indices(
 }
 
 inline void validate_intermediate_states_buffer(
-    Optional<TensorView> const& intermediate_states_buffer) {
+    Optional<TensorView> const& intermediate_states_buffer, int64_t cache_steps,
+    int64_t ntokens_mtp) {
   if (!intermediate_states_buffer.has_value()) return;
-  CHECK_CUDA(intermediate_states_buffer.value());
-  CHECK_CONTIGUOUS(intermediate_states_buffer.value());
+  auto const& buf = intermediate_states_buffer.value();
+  CHECK_CUDA(buf);
+  CHECK_CONTIGUOUS(buf);
+  CHECK_DIM(5, buf);  // (icache_size, cache_steps, nheads, dim, dstate)
+  FLASHINFER_CHECK(cache_steps >= ntokens_mtp, "cache_steps (", cache_steps,
+                   ") must be >= ntokens_mtp (", ntokens_mtp,
+                   ") when intermediate_states_buffer is provided");
+  FLASHINFER_CHECK(buf.size(1) >= cache_steps, "intermediate_states_buffer.size(1) (", buf.size(1),
+                   ") must be >= cache_steps (", cache_steps, ")");
 }
 
 inline void validate_state_scale(Optional<TensorView> const& state_scale, int64_t state_cache_size,
@@ -471,10 +479,13 @@ void run_selective_state_update_mtp(
     }
   }
 
+  // Validate cache_steps is non-negative
+  FLASHINFER_CHECK(cache_steps >= 0, "cache_steps must be non-negative, got ", cache_steps);
+
   // Validate dtype consistency
   validate_dtype_consistency(state, dt, D, x, B, C, dt_bias, z, out, intermediate_states_buffer);
   validate_intermediate_state_indices(intermediate_state_indices, batch);
-  validate_intermediate_states_buffer(intermediate_states_buffer);
+  validate_intermediate_states_buffer(intermediate_states_buffer, cache_steps, ntokens_mtp);
   validate_state_scale(state_scale, state_cache_size, nheads, dim);
 
   // Validate that index tensors have consistent dtypes
@@ -492,9 +503,6 @@ void run_selective_state_update_mtp(
                          state_batch_idx_dtype.bits == dst_state_batch_idx_dtype.bits,
                      "state_batch_indices and dst_state_batch_indices must have the same dtype");
   }
-
-  // Validate cache_steps is non-negative
-  FLASHINFER_CHECK(cache_steps >= 0, "cache_steps must be non-negative, got ", cache_steps);
 
   // Initialize MTP params struct
   mtp::SelectiveStateMTPParams p;
