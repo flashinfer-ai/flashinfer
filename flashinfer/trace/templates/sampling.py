@@ -658,7 +658,8 @@ def _sampling_from_logits_with_logprob_reference(logits, indices=None, **_unused
     rows = logits.to(torch.float32)
     if indices is not None:
         rows = rows[indices.long()]
-    samples = rows.softmax(-1).argmax(dim=-1).to(torch.int32)
+    dtype = indices.dtype if indices is not None else torch.int32
+    samples = rows.softmax(-1).argmax(dim=-1).to(dtype)
     logprobs = rows.log_softmax(-1).gather(1, samples.long()[:, None]).squeeze(1)
     return samples, logprobs
 
@@ -683,17 +684,29 @@ def _sampling_from_logits_with_logprob_init(
     batch_size: int,
     vocab_size: int = 32000,
     num_indices: int = 0,
+    index_bits: int = 0,
     device: str = "cuda",
     seed: int = 0,
     return_logprob: bool = True,
 ):
     """Replay the scored API even when the caller supplies only the axes."""
-    del num_indices
     torch.manual_seed(seed)
-    return {
+    inputs = {
         "logits": make_logits(batch_size, vocab_size, device=device),
         "return_logprob": return_logprob,
     }
+    if index_bits or num_indices:
+        dtype = torch.int64 if index_bits == 64 else torch.int32
+        inputs["indices"] = torch.randint(
+            batch_size, (num_indices,), device=device, dtype=dtype
+        )
+    return inputs
+
+
+_sampling_from_logits_with_logprob_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "vocab_size",
+    "index_bits",
+)
 
 
 sampling_from_logits_trace = TraceTemplate(
@@ -723,8 +736,8 @@ sampling_from_logits_with_logprob_trace = TraceTemplate(
     op_type="sampling",
     name_prefix="sampling_from_logits_with_logprob",
     description="Sample from logits and return the selected tokens and their log-probabilities.",
-    axes=dict(_sampling_common_axes),
-    inputs=dict(sampling_from_logits_trace.inputs),
+    axes={"batch_size": Var(), "vocab_size": Const(abbrev="v")},
+    inputs={"logits": Tensor(["batch_size", "vocab_size"])},
     outputs={
         "samples": Tensor(["batch_size"], dtype="int32"),
         "logprobs": Tensor(["batch_size"], dtype="float32"),
@@ -735,15 +748,46 @@ sampling_from_logits_with_logprob_trace = TraceTemplate(
 )
 
 
+_indexed_sampling_with_logprob_trace = TraceTemplate(
+    op_type="sampling",
+    name_prefix="sampling_from_logits_with_logprob_indexed",
+    description="Return one sample and log-probability per index, including repeated rows.",
+    axes={
+        **_sampling_common_axes,
+        "index_bits": Const(
+            abbrev="i", extract=lambda kw: kw["indices"].element_size() * 8
+        ),
+    },
+    inputs={
+        "logits": Tensor(["batch_size", "vocab_size"]),
+        "indices": Tensor(["num_indices"]),
+    },
+    outputs={
+        "samples": Tensor(["num_indices"], dtype_from="indices"),
+        "logprobs": Tensor(["num_indices"], dtype="float32"),
+    },
+    tags=["status:verified"],
+    reference=_sampling_from_logits_with_logprob_reference,
+    init=_sampling_from_logits_with_logprob_init,
+)
+
+
 def sampling_from_logits_trace_dispatch(**kwargs):
-    if kwargs.get("return_logprob"):
-        return sampling_from_logits_with_logprob_trace
-    return sampling_from_logits_trace
+    if not kwargs.get("return_logprob"):
+        return sampling_from_logits_trace
+    if (
+        kwargs.get("indices") is not None
+        or kwargs.get("num_indices")
+        or kwargs.get("index_bits")
+    ):
+        return _indexed_sampling_with_logprob_trace
+    return sampling_from_logits_with_logprob_trace
 
 
 sampling_from_logits_trace_dispatch.templates = (  # type: ignore[attr-defined]
     sampling_from_logits_trace,
     sampling_from_logits_with_logprob_trace,
+    _indexed_sampling_with_logprob_trace,
 )
 
 

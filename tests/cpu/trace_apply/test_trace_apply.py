@@ -1146,7 +1146,7 @@ def test_plan_stash_weakref_cleanup():
 
 
 @pytest.mark.cpu_only
-def test_sampling_from_logits_separates_scored_calls(tmp_path):
+def test_sampling_from_logits_separates_scored_calls(tmp_path, monkeypatch):
     logits = torch.randn(2, 17)
     indices = torch.tensor([1, 0], dtype=torch.int32)
     sample = flashinfer.sampling_from_logits
@@ -1163,16 +1163,32 @@ def test_sampling_from_logits_separates_scored_calls(tmp_path):
     def legacy(logits, indices):
         return indices
 
-    def with_scores(logits, indices):
+    def replacement(*args, **kwargs):
+        pytest.fail("the scored trace cannot represent the sampling RNG")
+
+    def stock(logits, indices, deterministic, generator, seed, offset):
+        assert (generator, seed, offset) == (None, 42, 17)
         return indices, logits[:, 0]
 
-    ta.enable_apply({plain["name"]: legacy, scored["name"]: with_scores})
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        flashinfer.sampling,
+        "get_sampling_module",
+        lambda: SimpleNamespace(sampling_from_logits_with_logprob=stock),
+    )
+    ta.enable_apply({plain["name"]: legacy, scored["name"]: replacement})
     assert flashinfer.sampling_from_logits(logits, indices) is indices
     tokens, scores = flashinfer.sampling_from_logits(
-        logits, indices, return_logprob=True
+        logits, indices, seed=42, offset=17, return_logprob=True
     )
     assert tokens is indices
     torch.testing.assert_close(scores, logits[:, 0])
+    logits[0, 0] = torch.nan
+    with pytest.raises(ValueError, match="NaN"):
+        flashinfer.sampling_from_logits(
+            logits, indices, check_nan=True, return_logprob=True
+        )
 
 
 @pytest.mark.cpu_only

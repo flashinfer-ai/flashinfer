@@ -184,6 +184,27 @@ def test_sampling_rng_tensor_ffi_rejects_invalid_length(name, size):
         module.sampling_from_logits(logits, output, indices, True, seed, 0, offset, 0)
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("scored", [False, True])
+def test_sampling_from_logits_ffi_rejects_mismatched_rows(indexed, scored):
+    module = sampling.gen_sampling_module().build_and_load()
+    logits = torch.zeros(3, 257, device="cuda")
+    indices = (
+        torch.tensor([2, 0, 2, 1], dtype=torch.int32, device="cuda")
+        if indexed
+        else None
+    )
+    output = torch.empty(3 if indexed else 2, dtype=torch.int32, device="cuda")
+    args = (logits, output, indices, True, None, 42, None, 0)
+    with pytest.raises(RuntimeError, match="output row count"):
+        if scored:
+            module.sampling_from_logits_with_logprob(
+                *args, torch.empty_like(output, dtype=torch.float32)
+            )
+        else:
+            module.sampling_from_logits(*args)
+
+
 @pytest.mark.parametrize("use_default_generator", [False, True])
 @pytest.mark.parametrize("seed", [0, 1234, (1 << 63) - 1, 1 << 63, (1 << 64) - 1])
 @pytest.mark.parametrize(

@@ -1487,13 +1487,16 @@ def sampling_from_logits(
         temperature enters the scale is a dimension of the fingerprint, as for :func:`softmax`.
     return_logprob : bool
         Also return the drawn token's natural log-probability under the full
-        distribution (float32, shape ``(batch_size,)``). The default path fuses
+        distribution (float32, one value per index or, without ``indices``,
+        per logits row). The default path fuses
         log-sum-exp and the selected-token result into Gumbel sampling, without
         materializing a probability matrix. It preserves the sample and RNG
         consumption of ``return_logprob=False``. Values agree numerically with
         ``log_softmax(logits.float())``; no batch-invariant guarantee is made.
         Rows containing NaN or positive infinity, and all-negative-infinity
-        rows, produce NaN log-probabilities.
+        rows, produce NaN log-probabilities. These calls can be traced, but
+        Trace Apply keeps the original sampler to preserve RNG behavior and
+        input validation.
 
         With ``batch_invariant=True``, the result is at the given temperature
         and agrees bit for bit with :func:`log_probs` ``(logits, samples, temperature)``.

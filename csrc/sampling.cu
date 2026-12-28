@@ -94,6 +94,13 @@ void sampling_from_logits_with_logprob(TensorView logits, TensorView output,
   CHECK_INPUT(logits);
   CHECK_MAYBE_INPUT_TYPES(maybe_indices, dl_int32, dl_int64);
   CHECK_MAYBE_SAME_DTYPE(maybe_indices, output);
+  CHECK_DIM(1, output);
+  if (maybe_indices.has_value()) {
+    CHECK_DIM(1, maybe_indices.value());
+  }
+  TVM_FFI_ICHECK_EQ(output.size(0),
+                    maybe_indices.has_value() ? maybe_indices.value().size(0) : logits.size(0))
+      << "output row count must match indices or, without indices, logits";
   const auto rng_strides =
       validate_seed_offset_tensors(maybe_seed_arr, maybe_offset_arr, logits, output.size(0));
 
