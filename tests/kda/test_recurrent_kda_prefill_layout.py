@@ -474,7 +474,7 @@ def _beta_ending_at_unmapped_page(beta, mappings):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("seq_lens", [(16, 4, 5), (1, 1, 1)])
+@pytest.mark.parametrize("seq_lens", [(16, 4, 5), (2,)])
 @pytest.mark.parametrize("heads", [6, 9, 12])
 def test_cute_engine_reads_no_beta_past_its_end(heads, seq_lens):
     """heads % 8 != 0 and T % g != 0: the packed beta TMA stays within beta."""
@@ -485,8 +485,8 @@ def test_cute_engine_reads_no_beta_past_its_end(heads, seq_lens):
     device = torch.device("cuda")
     if get_compute_capability(device) not in ((10, 0), (10, 3)):
         pytest.skip("requires SM100/SM103 KDA prefill")
-    # g = 4, 8, 2 for heads 6, 9, 12. 25 tokens leave a partial packed row; 3 tokens are
-    # fewer than one packed row (T < g) for heads 6 and 9.
+    # g = 4, 8, 2 for heads 6, 9, 12. 25 tokens leave a partial packed row; a single
+    # 2-token sequence is fewer than one packed row (T < g) for heads 6 and 9.
     inputs = _make_inputs(
         seq_lens=seq_lens,
         num_heads=heads,

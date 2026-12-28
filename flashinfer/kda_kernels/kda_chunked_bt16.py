@@ -1377,10 +1377,11 @@ def tma_stage_load_inputs(
                 beta_logit_f32 = beta_tile_stage[b_idx].to(cutlass.Float32)
                 # Tail tokens past the last whole packed row are outside the
                 # descriptor (zero-filled in the tile): read them directly.
-                if global_chunk_start + lane >= beta_tma_tokens:
-                    beta_logit_f32 = beta[0, global_chunk_start + lane, head_idx].to(
-                        cutlass.Float32
-                    )
+                if beta_g > cutlass.Int32(1):
+                    if global_chunk_start + lane >= beta_tma_tokens:
+                        beta_logit_f32 = beta[
+                            0, global_chunk_start + lane, head_idx
+                        ].to(cutlass.Float32)
             half = cutlass.Float32(0.5)
             beta_value = (
                 cute.math.tanh(beta_logit_f32 * half, approx=True) * half + half
