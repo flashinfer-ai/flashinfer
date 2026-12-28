@@ -1718,3 +1718,52 @@ def test_paged_nonfinite_scores(kind, C, lens):
         assert (
             sorted(out[b].tolist(), reverse=True) == sorted(pinned[b], reverse=True)[:C]
         )
+
+
+@pytest.mark.parametrize("kind", ["scale_nan", "scale_inf", "scale_max", "w_nan"])
+@pytest.mark.parametrize(
+    "rows,top_k",
+    [(40, 2048), (1504, 512)],
+    ids=["small_t", "many_rows"],
+)
+def test_ragged_nonfinite_scores(kind, rows, top_k):
+    """Non-finite k_scale or w in the ragged form must keep every row valid
+    (K distinct ascending ids), emit no NaN scores, and never write past
+    indices (issue #11429)."""
+    dev = torch.device("cuda")
+    num_keys = 9000
+    gen = torch.Generator(device=dev).manual_seed(0)
+    q = torch.randn(rows, 32, _D, generator=gen, device=dev).to(torch.float8_e4m3fn)
+    k = torch.randn(num_keys, _D, generator=gen, device=dev).to(torch.float8_e4m3fn)
+    w = torch.randn(rows, 32, generator=gen, device=dev)
+    k_scale = torch.rand(num_keys, generator=gen, device=dev) + 0.5
+    if kind == "scale_nan":
+        k_scale[5] = float("nan")
+    elif kind == "scale_inf":
+        k_scale[5] = float("inf")
+    elif kind == "scale_max":
+        k_scale[5] = 3.4e38
+    else:
+        w[0, 0] = float("nan")
+    cu_q = torch.tensor([0, rows], dtype=torch.int32, device=dev)
+    cu_k = torch.tensor([0, num_keys], dtype=torch.int32, device=dev)
+
+    guard = torch.full((rows * top_k + 64,), -7, dtype=torch.int32, device=dev)
+    indices = guard[: rows * top_k].view(rows, top_k)
+    ids, scores = dsa_indexer_det_topk(
+        q=q,
+        k=k,
+        w=w,
+        k_scale=k_scale,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=cu_k,
+        top_k=top_k,
+        indices=indices,
+        return_scores=True,
+        backend="sm120",
+    )
+    torch.cuda.synchronize()
+    assert int((guard[rows * top_k :] != -7).sum()) == 0
+    assert bool((ids >= 0).all() & (ids < num_keys).all())
+    assert bool((ids[:, 1:] > ids[:, :-1]).all())
+    assert not bool(torch.isnan(scores).any())

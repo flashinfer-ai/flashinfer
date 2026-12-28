@@ -3097,6 +3097,12 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
           v_1 = __fadd_rn(v_1, __shfl_xor_sync(0xffffffffu, v_1, 1));
           v_0 = __fadd_rn(v_0, __shfl_xor_sync(0xffffffffu, v_0, 2));
           v_1 = __fadd_rn(v_1, __shfl_xor_sync(0xffffffffu, v_1, 2));
+          // A NaN score (only from non-finite inputs) ranks last, as -inf: the
+          // selection's bins, range tracking, and compares then agree on every key.
+          // fmaxf(x, -inf) lowers to a single FMNMX/max.f32: returns -inf for NaN
+          // and preserves every non-NaN float (including -0.0f) bit-for-bit.
+          v_0 = fmaxf(v_0, -__int_as_float(0x7f800000));
+          v_1 = fmaxf(v_1, -__int_as_float(0x7f800000));
         };
 
         // SCAN stages each warp's candidates per row in its own shared-memory
