@@ -788,6 +788,40 @@ def _make_optional_bias_inputs(batch_size, seq_len, device):
     return input_tensor, residual, gate, scale, shift, gamma, beta
 
 
+def test_optional_bias_across_streams():
+    """An eager call must not depend on a pending bias fill in another stream's graph."""
+    device = torch.device("cuda")
+    x, residual, gate, scale, shift, gate_bias, shift_bias = _make_optional_bias_inputs(
+        1, 128, device
+    )
+
+    def run(scale_bias=None):
+        return fused_dit_gate_residual_layernorm_scale_shift(
+            x,
+            residual,
+            gate,
+            scale,
+            shift,
+            gate_bias=gate_bias,
+            scale_bias=scale_bias,
+            shift_bias=shift_bias,
+        )
+
+    # Warm up with explicit biases so the first omission happens during capture.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        expected = run(torch.zeros_like(gate_bias))
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+    torch.testing.assert_close(run(), expected, atol=0, rtol=0)
+    graph.replay()
+    torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("batch_size,seq_len", [(1, 128), (2, 256)])
 def test_gate_residual_gamma_beta_optional_gate_bias(batch_size, seq_len):
     """Omitting ``gate_bias`` must equal passing an explicit zero bias."""
@@ -865,17 +899,3 @@ def test_residual_scale_shift_optional_biases(batch_size, seq_len):
 
     torch.testing.assert_close(default_residual, zero_residual, atol=0, rtol=0)
     torch.testing.assert_close(default_norm, zero_norm, atol=0, rtol=0)
-
-
-def test_optional_bias_helper_returns_zero_vector():
-    """The ``bias=None`` helper must hand the kernel a readable zero vector."""
-    from flashinfer.norm import _dit_ln_bias_or_zeros
-
-    zeros = _dit_ln_bias_or_zeros(None, torch.device("cpu"), HIDDEN_DIM)
-    assert zeros.shape == (HIDDEN_DIM,)
-    assert zeros.dtype == torch.float32
-    assert torch.count_nonzero(zeros) == 0
-    assert zeros.data_ptr() != 0
-
-    provided = torch.ones(HIDDEN_DIM, dtype=torch.float32)
-    assert _dit_ln_bias_or_zeros(provided, torch.device("cpu"), HIDDEN_DIM) is provided

@@ -573,7 +573,8 @@ __global__ void meta_fused_layernorm(FwdParam<T> param) {
   }
 
   if constexpr (kUseGate) {
-    float2_4 tmp_gate_bias = reinterpret_cast<const float2_4*>(&gate_bias_ptr[i])[0];
+    float2_4 tmp_gate_bias =
+        gate_bias_ptr ? reinterpret_cast<const float2_4*>(&gate_bias_ptr[i])[0] : float2_4{};
 #pragma unroll
     for (int k = 0; k < 4; k++) {
       gate_bias[k] = tmp_gate_bias.data[k];
@@ -581,8 +582,10 @@ __global__ void meta_fused_layernorm(FwdParam<T> param) {
   }
 
   if constexpr (kUseScaleShift) {
-    float2_4 tmp_scale_bias = reinterpret_cast<const float2_4*>(&scale_bias_ptr[i])[0];
-    float2_4 tmp_shift_bias = reinterpret_cast<const float2_4*>(&shift_bias_ptr[i])[0];
+    float2_4 tmp_scale_bias =
+        scale_bias_ptr ? reinterpret_cast<const float2_4*>(&scale_bias_ptr[i])[0] : float2_4{};
+    float2_4 tmp_shift_bias =
+        shift_bias_ptr ? reinterpret_cast<const float2_4*>(&shift_bias_ptr[i])[0] : float2_4{};
 #pragma unroll
     for (int k = 0; k < 4; k++) {
       scale_bias[k] = tmp_scale_bias.data[k];
