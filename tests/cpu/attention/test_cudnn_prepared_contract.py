@@ -1097,3 +1097,45 @@ def test_bundle_builder_compiles_what_an_installed_bundle_would_serve(
         assert roots == []
     finally:
         aot_bundle.seed_cudnn_frontend_bundles.cache_clear()
+
+
+def test_bundle_seeding_skips_inaccessible_roots(monkeypatch, tmp_path):
+    """A bundle root whose probe or registration raises OSError is skipped; the others are registered."""
+    import pathlib
+    import sys
+
+    from flashinfer import utils
+    from flashinfer.cudnn import aot_bundle
+    from flashinfer.jit import env
+
+    dirs = [tmp_path / name for name in ("denied", "broken", "ok")]
+    for d in dirs:
+        (d / aot_bundle.BUNDLE_DIR_NAME).mkdir(parents=True)
+    denied, broken, ok = (d / aot_bundle.BUNDLE_DIR_NAME for d in dirs)
+    registered = []
+
+    def add_lookup_root(root):
+        if root == broken:
+            raise PermissionError(13, "Permission denied", str(root))
+        registered.append(root)
+
+    fake = SimpleNamespace(
+        read_entry=None, seed_entry=None, add_lookup_root=add_lookup_root
+    )
+    monkeypatch.setitem(sys.modules, "cudnn.frost.compiled_cache", fake)
+    monkeypatch.setitem(
+        sys.modules, "cudnn.frost", SimpleNamespace(compiled_cache=fake)
+    )
+    monkeypatch.delenv("FLASHINFER_CUDNN_BUNDLE_BUILD", raising=False)
+    monkeypatch.setattr(env, "FLASHINFER_AOT_DIRS", [str(d) for d in dirs])
+    monkeypatch.setattr(utils, "_configure_cudnn_compiled_cache", lambda: None)
+    is_dir = pathlib.Path.is_dir
+
+    def probe(self, *args, **kwargs):
+        if self == denied:
+            raise PermissionError(13, "Permission denied", str(self))
+        return is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "is_dir", probe)
+    assert aot_bundle.seed_cudnn_frontend_bundles() == 1
+    assert registered == [ok]

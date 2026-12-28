@@ -127,12 +127,23 @@ def seed_cudnn_frontend_bundles(device: Optional[int] = None) -> int:
 
     # Seeding writes into the cache directory; it must be the one the handles will use.
     _configure_cudnn_compiled_cache()
-    roots = [Path(d) / BUNDLE_DIR_NAME for d in FLASHINFER_AOT_DIRS]
-    roots = [r for r in roots if r.is_dir()]
+    roots = []
+    for d in FLASHINFER_AOT_DIRS:
+        root = Path(d) / BUNDLE_DIR_NAME
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError as e:  # an unreadable parent: skip the root, compile as usual
+            logger.warning("cuDNN-FE bundle root %s skipped: %s", root, e)
     if hasattr(compiled_cache, "add_lookup_root"):
+        registered = 0
         for root in roots:
-            compiled_cache.add_lookup_root(root)
-        return len(roots)
+            try:
+                compiled_cache.add_lookup_root(root)
+                registered += 1
+            except OSError as e:
+                logger.warning("cuDNN-FE bundle root %s skipped: %s", root, e)
+        return registered
     accepted = 0
     for root in roots:
         for record in root.rglob("entry.json"):
