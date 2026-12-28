@@ -819,3 +819,56 @@ def test_inline_prefill_matches_reference(topk, inline, sm12x):
         atol=0.002,
         rtol=0,
     )
+
+
+# --- Fixed-budget staging example --------------------------------------------
+
+
+@pytest.fixture
+def staged_decode():
+    pytest.importorskip("triton")
+    from examples.deepseek_v41 import staged_decode_sm120
+
+    return staged_decode_sm120
+
+
+@pytest.mark.parametrize("hot", [0, 512])
+def test_staged_decode_graph_replay(sm12x, staged_decode, monkeypatch, hot):
+    # The example checks both layers' output and LSE against resident attention
+    # after every replay. A cold-only pool cannot supply a zero-miss selection.
+    monkeypatch.setattr(staged_decode, "HOT", hot)
+    staged_decode.main()
+
+
+@pytest.mark.parametrize("hot", [0, 512])
+def test_staged_decode_rank_misses_at_page_limit(staged_decode, hot):
+    # Ranking only needs CUDA and Triton. No SM12x attention or KV pool is needed.
+    if not torch.cuda.is_available():
+        pytest.skip("Ranking host misses requires CUDA")
+
+    n = staged_decode.T * staged_decode.K
+    host_rows = 16_383 * staged_decode.PAGE
+    last = hot + host_rows - 1
+    # Mix duplicate misses with hot rows, padding and the first out-of-range ID.
+    rows = [last, hot - 1, hot, last - 1, last + 1, last, hot, -1]
+    repeats = n // len(rows)
+    ids = torch.tensor(rows * repeats, dtype=torch.int32, device="cuda")
+    ranks = torch.empty_like(ids)
+    order = torch.empty_like(ids)
+    count = ids.new_empty(())
+    staged_decode._rank_misses[(1,)](ids, ranks, order, count, hot, host_rows, n)
+
+    assert count.item() == 3
+    assert order[:3].tolist() == [0, host_rows - 2, host_rows - 1]
+    assert ranks.tolist() == [2, -1, 0, 1, -1, 2, 0, -1] * repeats
+
+
+def test_staged_decode_rejects_sort_key_overflow(staged_decode):
+    # At 2,048 positions, the sentinel for 16,384 pages no longer fits in int32.
+    pool = torch.empty(staged_decode.SLOTS // staged_decode.PAGE, device="meta")
+    host = torch.empty(16_384, device="meta")
+    ids = torch.empty(
+        (staged_decode.T, staged_decode.K), dtype=torch.int32, device="meta"
+    )
+    with pytest.raises(ValueError, match="int32 sort key"):
+        staged_decode.prepare(pool, host, ids)
