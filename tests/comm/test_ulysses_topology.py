@@ -548,16 +548,26 @@ def test_explicit_pcie_route_rdma_falls_back_without_nics():
 
 
 @pytest.mark.parametrize(
-    "allow_shared_nics, transport, reason",
-    [(False, "p2p", "distinct NIC per rank"), (True, "rdma", "all-RDMA route planned")],
+    "route, world_size, allow_shared_nics, transport, reason",
+    [
+        ("rdma", 4, False, "p2p", "distinct NIC per rank"),
+        ("rdma", 4, True, "rdma", "all-RDMA route planned"),
+        ("hybrid", 8, False, "p2p", "distinct NIC per rank"),
+        ("hybrid", 8, True, "hybrid", "4+4 NUMA hybrid route planned"),
+    ],
 )
-def test_explicit_pcie_route_rdma_duplicate_nics(allow_shared_nics, transport, reason):
-    topos = _rdma_mesh(4)
+def test_explicit_pcie_route_duplicate_nics(
+    route, world_size, allow_shared_nics, transport, reason
+):
+    topos = _pcie_mesh(world_size=world_size)
     topos[1].nic_name = topos[0].nic_name
     for topo in topos:
+        topo.route = route
         topo.allow_shared_nics = allow_shared_nics
     decision = decide_ulysses_backend("pcie", topos)
+    assert decision.pcie_plan is not None
     assert decision.pcie_plan.transport == transport
+    assert decision.pcie_plan.requested_route == route
     assert decision.pcie_plan.nic_names == tuple(t.nic_name for t in topos)
     assert reason in decision.reason
 
