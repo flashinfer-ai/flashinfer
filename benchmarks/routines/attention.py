@@ -2213,11 +2213,11 @@ def testBatchPrefillWithPagedKVCacheWrapper(args):
     if "trtllm-fmha-v2" in backends and (
         kv_dtype != q_dtype or page_size & (page_size - 1)
     ):
-        print(
-            "[INFO] trtllm-fmha-v2 backend needs kv_dtype == q_dtype and a "
-            "power-of-two page_size. Skipping."
+        _drop_backend(
+            backends,
+            "trtllm-fmha-v2",
+            "needs kv_dtype == q_dtype and a power-of-two page_size",
         )
-        backends.remove("trtllm-fmha-v2")
     if "cake" in backends:
         reason = _cake_super_nvfp4_unsupported_reason(
             q_dtype,
