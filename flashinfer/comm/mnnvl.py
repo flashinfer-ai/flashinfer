@@ -382,25 +382,26 @@ class MnnvlMemory:  # type: ignore[no-redef]
         mapped = []
         error = None
         try:
-            madesc = cuda.CUmemAccessDesc()
-            prop = MnnvlMemory.get_allocation_prop(dev_id, handle_type)
-            madesc.location = prop.location
-            madesc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-            for i, handle in enumerate(mem_handles):
-                ptr = start_address + rank_stride * i + address_offset
-                checkCudaErrors(cuda.cuMemMap(ptr, aligned_size, 0, handle, 0))
-                mapped.append(ptr)
-                checkCudaErrors(cuda.cuMemSetAccess(ptr, aligned_size, [madesc], 1))
-        except Exception as exc:
-            error = repr(exc)
+            try:
+                madesc = cuda.CUmemAccessDesc()
+                prop = MnnvlMemory.get_allocation_prop(dev_id, handle_type)
+                madesc.location = prop.location
+                madesc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+                for i, handle in enumerate(mem_handles):
+                    ptr = start_address + rank_stride * i + address_offset
+                    checkCudaErrors(cuda.cuMemMap(ptr, aligned_size, 0, handle, 0))
+                    mapped.append(ptr)
+                    checkCudaErrors(cuda.cuMemSetAccess(ptr, aligned_size, [madesc], 1))
+            except Exception as exc:
+                error = repr(exc)
 
-        try:
             errors = comm.allgather(error)
             if any(errors):
                 raise RuntimeError(
                     "MNNVL mapping failed:\n" + _format_rank_errors(errors)
                 )
-        except Exception:
+        except BaseException:
+            # Unmap before the outer rollback releases the VA, even on interruption.
             with MnnvlMemory._arena_lock:
                 for i, handle in enumerate(mem_handles):
                     if i < len(mapped):
@@ -538,7 +539,7 @@ class MnnvlMemory:  # type: ignore[no-redef]
             mem_handles, handle_type = MnnvlMemory._create_and_map_handles(
                 comm, aligned_size, start, stride, offset
             )
-        except Exception:
+        except BaseException:
             with MnnvlMemory._arena_lock:
                 if reserved:
                     MnnvlMemory._release_reservation(
