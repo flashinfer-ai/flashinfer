@@ -249,8 +249,22 @@ gated_delta_rule_decode_trace = TraceTemplate(
 
 
 @torch.no_grad()
-def _gdn_prefill_reference(q, k, v, state, A_log, a, dt_bias, b, cu_seqlens, scale):
+def _gdn_prefill_reference(
+    q,
+    k,
+    v,
+    state=None,
+    A_log=None,
+    a=None,
+    dt_bias=None,
+    b=None,
+    cu_seqlens=None,
+    scale=None,
+):
     """Replay the default trace's precomputed linear gates and return both outputs."""
+    # Keep the positional order of existing traces while allowing sparse kwargs.
+    if cu_seqlens is None:
+        raise ValueError("cu_seqlens is required for GDN prefill")
     # The default trace always returns its final state in fp32.
     if state is not None:
         state = state.float()
