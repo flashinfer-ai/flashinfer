@@ -4881,6 +4881,10 @@ single_prefill_with_kv_cache_trace = _SINGLE_PREFILL_TRACES[False, False, False]
 
 
 def single_prefill_trace_dispatch(**kwargs):
+    # Dense templates cannot carry NVFP4 or per-token FP8 scale factors.
+    # For NVFP4, the stored V width also counts bytes rather than elements.
+    if kwargs.get("kv_cache_sf") is not None:
+        return None
     masked = (
         kwargs.get("custom_mask") is not None
         or kwargs.get("packed_custom_mask") is not None

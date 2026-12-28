@@ -1834,3 +1834,41 @@ def test_single_prefill_apply_preserves_causal(layout, vo_dim):
         prefill(q, k, v, kv_layout=layout, causal=True),
         torch.tensor([1.5, 2.0])[:, None, None].expand(shape),
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("packed", [True, False], ids=["nvfp4", "fp8"])
+def test_single_prefill_scaled_kv_bypasses_dense_solution(monkeypatch, packed):
+    q = torch.zeros(2, 2, 128, dtype=torch.bfloat16)
+    layout = "NHD" if packed else "HND"
+    shape = (5, 1) if packed else (1, 5)
+    width = 64 if packed else 128
+    kv = torch.zeros(
+        *shape, width, dtype=torch.uint8 if packed else torch.float8_e4m3fn
+    )
+    sf = (
+        torch.zeros(*shape, 8, dtype=torch.float8_e4m3fn)
+        if packed
+        else torch.ones(*shape)
+    )
+    scales = (sf, sf)
+
+    # Warm the dense solution that a raw storage-width comparison would select.
+    k = q.new_zeros(*shape, 128)
+    v = q.new_zeros(*shape, width)
+    api = flashinfer.prefill.single_prefill_with_kv_cache
+    name = api.fi_trace(q=q, k=k, v=v, kv_layout=layout)["name"]
+
+    def original(q, k, v, **kwargs):
+        assert kwargs["kv_cache_sf"] is scales
+        return q
+
+    def dense(q, k, v, causal=False):
+        return v
+
+    monkeypatch.setattr(flashinfer.prefill, "single_prefill_with_kv_cache", original)
+    ta.enable_apply({name: dense})
+    prefill = flashinfer.prefill.single_prefill_with_kv_cache
+    assert prefill(q, k, v, kv_layout=layout) is v
+    assert prefill(q, kv, kv, kv_layout=layout, kv_cache_sf=scales) is q
+    assert not api.fi_trace(q=q, k=kv, v=kv, kv_layout=layout, kv_cache_sf=scales)
