@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <regex>
@@ -470,6 +471,14 @@ class Compiler {
       CHECK_NVRTC(nvrtcDestroyProgram(&prog));
     }
 
+    std::ifstream tmpCubinFile(tmpCubinPath, std::ios::binary);
+    std::vector<char> cubin((std::istreambuf_iterator<char>(tmpCubinFile)),
+                            std::istreambuf_iterator<char>());
+    tmpCubinFile.close();
+    if (cubin.empty()) {
+      throw std::runtime_error("DeepGEMM JIT cubin is missing or empty: " + tmpCubinPath.string());
+    }
+
     // Copy the source and compiled files to the cache directory
     try {
       // Rename (atomic operation) to final locations
@@ -490,7 +499,7 @@ class Compiler {
     }
 
     // Create runtime and cache it
-    auto runtime = std::make_unique<Runtime>(path.string(), std::vector<char>(), gemm_type);
+    auto runtime = std::make_unique<Runtime>(path.string(), cubin, gemm_type);
     Runtime* result = runtime.get();
     runtimeCache.set(path.string(), std::move(runtime));
     return result;
