@@ -312,6 +312,44 @@ def test_merge_state_in_place_with_mask(seed, num_tries):
         )
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "num_heads, head_dim", [(32, 128), (65, 128), (128, 128), (33, 256), (70, 512)]
+)
+def test_merge_state_many_heads(num_heads, head_dim, dtype):
+    """Merging must work when num_heads needs more than one 1024-thread block."""
+    seq_len, num_states = 5, 3
+    shape = (seq_len, num_states, num_heads)
+    v = torch.randn(*shape, head_dim, device="cuda:0", dtype=dtype)
+    s = torch.randn(shape, device="cuda:0")
+    (v_a, v_b), (s_a, s_b) = ([x[:, i].contiguous() for i in range(2)] for x in (v, s))
+
+    def reference(n):
+        weight = torch.exp2(s[:, :n].double())
+        total = weight.sum(dim=1)
+        merged = (weight.unsqueeze(-1) * v[:, :n].double()).sum(dim=1)
+        return (merged / total.unsqueeze(-1)).to(dtype), torch.log2(total).float()
+
+    tol = dict(rtol=1e-2, atol=1e-2)
+    v_ref, s_ref = reference(2)
+    v_out, s_out = flashinfer.merge_state(v_a, s_a, v_b, s_b)
+    torch.testing.assert_close(v_out, v_ref, **tol)
+    torch.testing.assert_close(s_out, s_ref, **tol)
+
+    v_out, s_out = v_a.clone(), s_a.clone()
+    mask = torch.tensor([1, 0, 1, 1, 0], device="cuda:0", dtype=torch.bool)
+    flashinfer.merge_state_in_place(v_out, s_out, v_b, s_b, mask=mask)
+    torch.testing.assert_close(v_out[mask], v_ref[mask], **tol)
+    torch.testing.assert_close(s_out[mask], s_ref[mask], **tol)
+    assert torch.equal(v_out[~mask], v_a[~mask])
+    assert torch.equal(s_out[~mask], s_a[~mask])
+
+    v_ref, s_ref = reference(num_states)
+    v_out, s_out = flashinfer.merge_states(v, s)
+    torch.testing.assert_close(v_out, v_ref, **tol)
+    torch.testing.assert_close(s_out, s_ref, **tol)
+
+
 if __name__ == "__main__":
     test_batch_attention_with_shared_prefix_paged_kv_cache(
         "decode", 12, 37, 128, 8, False, 128, 16
