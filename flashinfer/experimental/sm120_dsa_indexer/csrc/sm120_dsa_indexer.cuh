@@ -157,6 +157,20 @@ __device__ __forceinline__ uint32_t score_order(float s) {
   return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+// A NaN score (only from non-finite inputs) ranks last, as -inf: the
+// selection's bins, ranges and compares then agree on every key.
+__device__ __forceinline__ float nan_last(float s) { return s == s ? s : -INFINITY; }
+
+// score_order(+inf). Arithmetic makes positive NaNs, whose keys are larger.
+constexpr uint32_t kInfOrder = 0xff800000u;
+
+// The larger of a and b, or NaN if either is (fmaxf drops it).
+__device__ __forceinline__ float fmax_nan(float a, float b) {
+  float m;
+  asm("max.NaN.f32 %0, %1, %2;" : "=f"(m) : "f"(a), "f"(b));
+  return m;
+}
+
 // The score of an order key (score_order's inverse; -0.0 comes back +0.0).
 __device__ __forceinline__ float order_value(uint32_t o) {
   return __uint_as_float((o & 0x80000000u) ? (o & 0x7fffffffu) : ~o);
@@ -2115,6 +2129,24 @@ __device__ __forceinline__ void sel_sweep(const float* sc, int b0, int b1, F&& f
   for (; i < b1; ++i) f(i, sc[i]);
 }
 
+// A row whose scores include a NaN: the scan stores it as it is, and its order
+// key, above +inf's, ends the row's range. Rewrites each NaN of sc[0, n) as
+// -inf (nan_last) and [lo, hi] as the range of the result. Off the scan's
+// per-score path, which it would slow.
+__device__ __forceinline__ void sel_repair_nan(float* sc, int n, int t, uint32_t& lo,
+                                               uint32_t& hi) {
+  uint32_t a = 0xffffffffu, b = 0u;
+  for (int i = t; i < n; i += 32) {
+    const float v = sc[i], u = nan_last(v);
+    if (v != v) sc[i] = u;
+    a = min(a, score_order(u));
+    b = max(b, score_order(u));
+  }
+  lo = __reduce_min_sync(0xffffffffu, a);
+  hi = __reduce_max_sync(0xffffffffu, b);
+  __syncwarp();  // the row's scores are read by other lanes
+}
+
 // One warp's exact top-k of row r from its scores sc[0, n) (ids are
 // positions); [lo, hi] spans their order keys.
 //  1. The cut bin: a histogram of hb bins, by value over [lo, hi] for a row
@@ -2146,6 +2178,7 @@ __device__ __forceinline__ void sel_row(const ScoreParams& p, int r, const float
   int32_t* out_i = p.fin_p.indices + static_cast<int64_t>(r) * K;
   float* out_s = score_row(p.fin_p.scores, static_cast<int64_t>(r) * K);
   const int want = min(K, max(n, 0));
+  if (hi > kInfOrder) sel_repair_nan(const_cast<float*>(sc), n, t, lo, hi);
   // Multiples of 32: each lane owns whole words of the kept bitmap.
   const int per = ((n + kT - 1) / kT + 31) & ~31;
   const int b0 = min(n, t * per), b1 = min(n, b0 + per);
@@ -3097,12 +3130,6 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
           v_1 = __fadd_rn(v_1, __shfl_xor_sync(0xffffffffu, v_1, 1));
           v_0 = __fadd_rn(v_0, __shfl_xor_sync(0xffffffffu, v_0, 2));
           v_1 = __fadd_rn(v_1, __shfl_xor_sync(0xffffffffu, v_1, 2));
-          // A NaN score (only from non-finite inputs) ranks last, as -inf: the
-          // selection's bins, range tracking, and compares then agree on every key.
-          // fmaxf(x, -inf) lowers to a single FMNMX/max.f32: returns -inf for NaN
-          // and preserves every non-NaN float (including -0.0f) bit-for-bit.
-          v_0 = fmaxf(v_0, -__int_as_float(0x7f800000));
-          v_1 = fmaxf(v_1, -__int_as_float(0x7f800000));
         };
 
         // SCAN stages each warp's candidates per row in its own shared-memory
@@ -3233,7 +3260,8 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
               }
               if constexpr (kFloatRange) {
                 rlo[qi] = fminf(rlo[qi], fminf(in_0 ? v_0 : INFINITY, in_1 ? v_1 : INFINITY));
-                rhi[qi] = fmaxf(rhi[qi], fmaxf(in_0 ? v_0 : -INFINITY, in_1 ? v_1 : -INFINITY));
+                rhi[qi] =
+                    fmax_nan(rhi[qi], fmax_nan(in_0 ? v_0 : -INFINITY, in_1 ? v_1 : -INFINITY));
               } else {
                 const uint32_t o_0 = score_order(v_0), o_1 = score_order(v_1);
                 if (in_0) {
@@ -3256,6 +3284,8 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
             exact_scores(kf, qi, scale_0, scale_1, ksf, v_0, v_1);
             const int key_0 = key_base + g, key_1 = key_base + g + 8;
             if constexpr (kMask) mask_unlisted(p, row0 + qi, rks[qi], rke[qi], key_0, v_0, v_1);
+            v_0 = nan_last(v_0);
+            v_1 = nan_last(v_1);
             const bool in_0 = t4 == 0 && key_0 >= rks[qi] && key_0 < rke[qi];
             const bool in_1 = t4 == 0 && key_1 >= rks[qi] && key_1 < rke[qi];
             const uint32_t o_0 = score_order(v_0), o_1 = score_order(v_1);
