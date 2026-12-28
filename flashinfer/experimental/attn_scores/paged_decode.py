@@ -73,13 +73,17 @@ class _BindingCache:
         self._pinned.clear()
 
 
-def _is_contiguous_tensor(tensor, device, dtype):
-    return (
+def _check_tensor(name, tensor, device, dtype):
+    if not (
         isinstance(tensor, torch.Tensor)
         and tensor.device == device
         and tensor.dtype == dtype
         and tensor.is_contiguous()
-    )
+    ):
+        raise ValueError(f"{name} must be contiguous {dtype} on {device}")
+    # Launch views are rebuilt from storage, which carries no negation bit.
+    if tensor.is_neg():
+        raise ValueError(f"{name} must not be a negative view")
 
 
 def _capacity_tuning_inputs(inputs, max_keys):
@@ -307,15 +311,10 @@ class PagedSelectiveTopK:
             block_table, torch.Tensor
         ):
             raise TypeError("seq_lens and block_table must be tensors")
-        if (
-            not _is_contiguous_tensor(seq_lens, self.device, torch.int32)
-            or not _is_contiguous_tensor(block_table, self.device, torch.int32)
-            or seq_lens.ndim != 1
-            or block_table.ndim != 2
-        ):
-            raise ValueError(
-                "seq_lens and block_table must be contiguous CUDA int32 tensors"
-            )
+        _check_tensor("seq_lens", seq_lens, self.device, torch.int32)
+        _check_tensor("block_table", block_table, self.device, torch.int32)
+        if seq_lens.ndim != 1 or block_table.ndim != 2:
+            raise ValueError("seq_lens must be 1D and block_table must be 2D")
         if seq_lens.data_ptr() % 16 or block_table.data_ptr() % 16:
             raise ValueError("seq_lens and block_table must be 16-byte aligned")
         batch = seq_lens.numel()
@@ -350,17 +349,15 @@ class PagedSelectiveTopK:
             raise RuntimeError("plan must be called before run")
         seq_lens, block_table, next_n = self._plan
         batch = seq_lens.numel()
-        if not _is_contiguous_tensor(q, self.device, torch.float8_e4m3fn) or tuple(
-            q.shape
-        ) != (batch, next_n, self.num_heads, 128):
+        _check_tensor("q", q, self.device, torch.float8_e4m3fn)
+        if tuple(q.shape) != (batch, next_n, self.num_heads, 128):
             raise ValueError("q must be contiguous FP8 [B,next_n,H,128]")
-        if not _is_contiguous_tensor(weights, self.device, torch.float32) or tuple(
-            weights.shape
-        ) != (batch, next_n, self.num_heads):
+        _check_tensor("weights", weights, self.device, torch.float32)
+        if tuple(weights.shape) != (batch, next_n, self.num_heads):
             raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
+        _check_tensor("kv_fused", kv_fused, self.device, torch.uint8)
         if (
-            not _is_contiguous_tensor(kv_fused, self.device, torch.uint8)
-            or kv_fused.ndim != 4
+            kv_fused.ndim != 4
             or kv_fused.shape[0] < 1
             or tuple(kv_fused.shape[1:]) != (self.page_size, 1, 132)
         ):
@@ -377,9 +374,8 @@ class PagedSelectiveTopK:
             block_table=block_table,
         )
         if out is not None:
-            if not _is_contiguous_tensor(out, self.device, torch.int32) or tuple(
-                out.shape
-            ) != (batch * next_n, self.top_k):
+            _check_tensor("out", out, self.device, torch.int32)
+            if tuple(out.shape) != (batch * next_n, self.top_k):
                 raise ValueError("out must be contiguous int32 [B*next_n,top_k]")
         tensors = tuple(t for _, t in inputs.named_tensors())
         if out is not None:

@@ -1534,6 +1534,8 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
                 buffered_store=tactic.buffered_store if tactic is not None else None,
                 tmem_ld_width=tiling.tmem_ld_width,
             )
+        if math_registers is None and tactic is not None:
+            math_registers = tactic.math_registers
         if math_registers is None:
             math_registers = default_registers[0]
             if global_pooled and direct and requested_store is not True:
@@ -1593,6 +1595,11 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
             # Cycle the full KV ring for dedicated query-row epilogues.
             unroll_blocks = max(
                 unroll_blocks, 1 << (tiling.num_kv_stages.bit_length() - 1)
+            )
+        weight_in_smem = tactic.weight_in_smem if tactic is not None else None
+        if weight_in_smem is None and requested_store is True and epi_wg_kv == 1:
+            weight_in_smem = (
+                tiling.tile_q * num_heads // epi_wg_q + num_heads >= math_registers
             )
         self.num_sms = num_sms
         self.cfg = AttnScoreConfig(
@@ -1712,11 +1719,7 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
                 else AttnScoreConfig.k_scale_load_role
             ),
             num_scale_stages=(tactic.num_scale_stages if tactic is not None else None),
-            weight_in_smem=(
-                tiling.tile_q * num_heads // epi_wg_q + num_heads >= math_registers
-                if requested_store is True and epi_wg_kv == 1
-                else None
-            ),
+            weight_in_smem=weight_in_smem,
             store_warpgroup=(
                 tactic.store_warpgroup
                 if tactic is not None and tactic.store_warpgroup is not None

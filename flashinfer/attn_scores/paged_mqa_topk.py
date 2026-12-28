@@ -40,6 +40,9 @@ class FP8PagedMQATopKWrapper:
 
     Construct outside capture, plan once per step, and run once per layer,
     as with ``FP8MQATopKWrapper``.
+    Both ``plan`` and ``run`` use raw tensor storage and reject tensors with
+    the negative bit set. Resolve these views with ``torch.resolve_neg``
+    before passing them to the wrapper.
 
     Kernel scheduling is selected internally from prepared capacity and device
     resources and stays fixed across shorter graph replays. The scorer, selector

@@ -263,6 +263,22 @@ def test_out_overlapping_workspace_scores_is_rejected():
     check_returned_scores(returned, returned_scores, case)
 
 
+def test_negative_weights_rejected_before_launch():
+    case = decode_case([5000], 1, 8, page_size=64, max_keys=8192)
+    wrapper = make_wrapper(case, heads=8, max_keys=8192)
+    wrapper.plan(case.seq_lens, case.block_table)
+    # The imaginary part of a conjugate is a lazy negative view.
+    storage = torch.empty_like(case.weights, dtype=torch.complex64)
+    weights = storage.conj().imag.as_strided(
+        case.weights.shape, case.weights.stride(), 0
+    )
+    weights.copy_(case.weights)
+    assert weights.is_contiguous() and weights.is_neg()
+    with pytest.raises(ValueError, match="weights must not be a negative view"):
+        wrapper.run(case.q, weights, case.pool)
+    check_decode(wrapper.run(case.q, case.weights, case.pool), case, 512)
+
+
 def test_out_view_as_returns_caller_tensor():
     max_keys = 8192
     case = decode_case([5000, 100, 8192], 1, 8, page_size=64, max_keys=max_keys)

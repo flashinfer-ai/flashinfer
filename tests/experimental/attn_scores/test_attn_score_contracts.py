@@ -336,23 +336,44 @@ def test_mixed_relu_mask_keeps_packed_head_pairs():
             validate_relu_alu_mask(count, period, 2)
 
 
-def test_mixed_relu_bench_preserves_decode_work_item():
-    flags = shlex.split(
-        "--preset decode --num-heads 4 --query-rows 5 --batch 1 --page-size 64 "
-        "--kv-len 131072 --math-mode relu_fast "
-        "--kv-per-work-item 512 --config k2.tile_kv=128 "
-        "--config k2.relu_alu_count=2 --config k2.relu_alu_period=4 --list-config"
-    )
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        pytest.param(
+            "--preset prefill --num-heads 8 --query-rows 256 --kv-len 8192 "
+            "--config k2.math_registers=96 --config k2.weight_in_smem=true",
+            {
+                "k2.math_registers": ["112", "96", "*"],
+                "k2.weight_in_smem": ["false", "true", "*"],
+            },
+            id="prefill-register-and-weight-overrides",
+        ),
+        pytest.param(
+            "--preset decode --num-heads 4 --query-rows 5 --batch 1 --page-size 64 "
+            "--kv-len 131072 --math-mode relu_fast --kv-per-work-item 512 "
+            "--config k2.tile_kv=128 --config k2.relu_alu_count=2 "
+            "--config k2.relu_alu_period=4",
+            {
+                "schedule.kv_per_work_item": ["512", "512"],
+                "k2.tile_kv": ["128", "128"],
+                "k2.relu_alu_count": ["0", "2", "*"],
+                "k2.relu_alu_period": ["0", "4", "*"],
+            },
+            id="decode-mixed-relu-work-item",
+        ),
+    ],
+)
+def test_bench_list_config_honors_overrides(flags, expected):
     stdout = run_tool(
-        "bench_prims_ts_attn_score.py", *flags, env={"CUDA_VISIBLE_DEVICES": ""}
+        "bench_prims_ts_attn_score.py",
+        *shlex.split(flags),
+        "--list-config",
+        env={"CUDA_VISIBLE_DEVICES": ""},
     )
     fields = {
         parts[0]: parts[2:] for parts in map(str.split, stdout.splitlines()) if parts
     }
-    assert fields["schedule.kv_per_work_item"] == ["512", "512"]
-    assert fields["k2.tile_kv"] == ["128", "128"]
-    assert fields["k2.relu_alu_count"] == ["0", "2", "*"]
-    assert fields["k2.relu_alu_period"] == ["0", "4", "*"]
+    assert {name: fields[name] for name in expected} == expected
 
 
 @pytest.mark.parametrize(

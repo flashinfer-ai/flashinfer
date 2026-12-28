@@ -289,14 +289,15 @@ def _kernel_source_sha256() -> str | None:
     from flashinfer.jit._cute_dsl_source import (
         _hash_source_files,
         _initializer_digest,
+        _source_label,
     )
     from flashinfer.jit.core import logger
 
     try:
         sha = hashlib.sha256(_hash_source_files(_kernel_source_files()).encode())
         initializers = _kernel_closure().initializers
-        for path in sorted(initializers):
-            sha.update(f"{path} (initializer)".encode())
+        for path in sorted(initializers, key=_source_label):
+            sha.update(f"{_source_label(path)} (initializer)".encode())
             sha.update(_initializer_digest(Path(path), initializers[path]).encode())
         return sha.hexdigest()
     except (OSError, SyntaxError, ValueError) as exc:
@@ -445,6 +446,24 @@ def _decode_source_sha256() -> str | None:
         return None
 
 
+def _ordered_config(value):
+    """Keep decode cache keys independent of dataclass field declaration order."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = sorted(dataclasses.fields(value), key=lambda field: field.name)
+        return (
+            type(value).__module__,
+            type(value).__qualname__,
+            tuple(
+                (field.name, _ordered_config(getattr(value, field.name)))
+                for field in fields
+                if field.compare
+            ),
+        )
+    if isinstance(value, (tuple, list)):
+        return tuple(_ordered_config(item) for item in value)
+    return value
+
+
 def _decode_compile_spec(kernel: Any, arguments: tuple) -> tuple:
     """Static entry, configuration and tensor layouts without device addresses.
 
@@ -510,14 +529,13 @@ def compile_decode_stage(
     if kind is None:
         kind = owner.cfg.variant_name if hasattr(owner, "cfg") else "stage"
     key = _compile_cache_key(
-        _decode_compile_spec(kernel, arguments),
+        _ordered_config(_decode_compile_spec(kernel, arguments)),
         options,
         (
             arch,
             os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
             iket_compiler_opt(),
         ),
-        sort_fields=True,
     )
     if key is None:
         return _compile_with_cache(compile_fn)
