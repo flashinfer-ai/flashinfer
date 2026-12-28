@@ -5275,6 +5275,11 @@ class AutoTuner:
                                 ),
                                 None,
                             )
+                            if runner_id is None:
+                                # No finalist survived re-timing: drop this
+                                # rank's local pick too, so every rank takes
+                                # the coordinated fallback.
+                                tactic = None
 
                         if skipped_count > 0:
                             logger.info(
