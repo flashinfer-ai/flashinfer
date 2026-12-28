@@ -24,10 +24,17 @@ BLOCK_T = 256
 
 @triton.jit
 def _var_block_sparse_tile_lengths_kernel(
-    mask_ptr, col_sz_ptr, tile_lengths_ptr, num_rows, num_cols, BLOCK_C: tl.constexpr
+    mask_ptr,
+    col_sz_ptr,
+    tile_lengths_ptr,
+    num_rows,
+    num_cols,
+    num_c_tiles,
+    BLOCK_C: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
-    c_tile = tl.program_id(1)
+    tile_id = tl.program_id(0)
+    row_id = tile_id // num_c_tiles
+    c_tile = tile_id % num_c_tiles
     row_start = row_id.to(tl.int64) * num_cols
     head_start = (row_id // num_rows).to(tl.int64) * num_cols
     cols = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -35,7 +42,7 @@ def _var_block_sparse_tile_lengths_kernel(
     m = tl.load(mask_ptr + row_start + cols, valid, other=0) != 0
     sz = tl.load(col_sz_ptr + head_start + cols, valid, other=0)
     length = tl.sum(tl.where(valid & m, sz, 0))
-    tl.store(tile_lengths_ptr + row_id * tl.num_programs(1) + c_tile, length)
+    tl.store(tile_lengths_ptr + tile_id, length)
 
 
 @triton.jit
@@ -47,17 +54,18 @@ def _var_block_sparse_expand_indices_kernel(
     kv_indices_ptr,
     num_rows,
     num_cols,
+    num_c_tiles,
     BLOCK_C: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
-    c_tile = tl.program_id(1)
-    tile_id = row_id * tl.num_programs(1) + c_tile
+    tile_id = tl.program_id(0)
     tile_start = tl.load(tile_starts_ptr + tile_id)
     tile_end = tl.load(tile_starts_ptr + tile_id + 1)
     if tile_start == tile_end:
         return
 
+    row_id = tile_id // num_c_tiles
+    c_tile = tile_id % num_c_tiles
     out_pos = tile_start.to(tl.int64)
     row_start = row_id.to(tl.int64) * num_cols
     head_start = (row_id // num_rows).to(tl.int64) * num_cols
@@ -75,17 +83,18 @@ def _var_block_sparse_expand_indices_kernel(
 def _var_block_sparse_tile_offsets(mask: torch.Tensor, col_sz: torch.Tensor):
     heads, rows, cols = mask.shape
     device = mask.device
-    grid = (heads * rows, triton.cdiv(cols, BLOCK_C))
-    lengths = torch.empty(grid, device=device, dtype=torch.int32)
+    num_c_tiles = triton.cdiv(cols, BLOCK_C)
+    num_tiles = heads * rows * num_c_tiles
+    lengths = torch.empty(num_tiles, device=device, dtype=torch.int32)
     with torch.cuda.device(device):
-        _var_block_sparse_tile_lengths_kernel[grid](
-            mask, col_sz, lengths, rows, cols, BLOCK_C, num_warps=1
+        _var_block_sparse_tile_lengths_kernel[(num_tiles,)](
+            mask, col_sz, lengths, rows, cols, num_c_tiles, BLOCK_C, num_warps=1
         )
     # One scan gives both tile offsets and CSR row boundaries.
-    starts = torch.empty(lengths.numel() + 1, device=device, dtype=torch.int32)
+    starts = torch.empty(num_tiles + 1, device=device, dtype=torch.int32)
     starts[0].zero_()
-    torch.cumsum(lengths.view(-1), 0, dtype=torch.int32, out=starts[1:])
-    indptr = starts[:: grid[1]].contiguous()
+    torch.cumsum(lengths, 0, dtype=torch.int32, out=starts[1:])
+    indptr = starts[::num_c_tiles].contiguous()
     return indptr, starts
 
 
@@ -100,9 +109,10 @@ def _var_block_sparse_expand_indices(
     indices = torch.empty(total_tokens, device=device, dtype=torch.int32)
     if total_tokens:
         heads, rows, cols = mask.shape
-        grid = (heads * rows, triton.cdiv(cols, BLOCK_C))
+        num_c_tiles = triton.cdiv(cols, BLOCK_C)
+        num_tiles = heads * rows * num_c_tiles
         with torch.cuda.device(device):
-            _var_block_sparse_expand_indices_kernel[grid](
+            _var_block_sparse_expand_indices_kernel[(num_tiles,)](
                 mask,
                 col_sz,
                 col_base,
@@ -110,6 +120,7 @@ def _var_block_sparse_expand_indices(
                 indices,
                 rows,
                 cols,
+                num_c_tiles,
                 BLOCK_C,
                 BLOCK_T,
                 num_warps=1,

@@ -1961,6 +1961,25 @@ class VariableBlockSparseAttentionWrapper:
         num_blocks_row = block_row_sz.shape[-1]
         num_blocks_col = block_col_sz.shape[-1]
 
+        assert num_qo_heads % num_kv_heads == 0, (
+            "num_qo_heads must be a multiple of num_kv_heads"
+        )
+        assert (
+            block_mask_map.ndim == 3
+            and block_row_sz.ndim == 2
+            and block_col_sz.ndim == 2
+        )
+        assert (
+            num_kv_heads
+            == block_mask_map.shape[0]
+            == block_row_sz.shape[0]
+            == block_col_sz.shape[0]
+        )
+        assert (
+            num_blocks_row == block_mask_map.shape[1]
+            and num_blocks_col == block_mask_map.shape[2]
+        )
+
         # q layout: [seq_len, num_kv_heads, gqa_group_size, head_dim]
         # padded into: [seq_len * num_kv_heads, 1, gqa_group_size, head_dim]
         qo_indptr = torch.cat(
@@ -2025,17 +2044,8 @@ class VariableBlockSparseAttentionWrapper:
         )
         self._mask_mode = MaskMode.CAUSAL.value if causal else MaskMode.NON_CAUSAL.value
 
-        # Sanity check
-        assert num_qo_heads % num_kv_heads == 0, (
-            "num_qo_heads must be a multiple of num_kv_heads"
-        )
         assert num_blocks_row * num_kv_heads + 1 == kv_indptr_host.shape[0]
         assert kv_indptr_host[-1].item() == kv_indices.shape[0]
-        assert num_kv_heads == block_mask_map.shape[0]
-        assert num_kv_heads == block_row_sz.shape[0]
-        assert num_kv_heads == block_col_sz.shape[0]
-        assert num_blocks_row == block_mask_map.shape[1]
-        assert num_blocks_col == block_mask_map.shape[2]
 
         if self._backend == "auto":
             self._backend = determine_attention_backend(
