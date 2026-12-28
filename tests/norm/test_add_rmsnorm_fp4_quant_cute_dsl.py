@@ -367,11 +367,12 @@ class TestAddRMSNormFP4QuantCuteDSL:
         )
         if y_out is not None:
             torch.testing.assert_close(y_out.float(), ref.float(), rtol=1e-2, atol=1e-2)
-            if dtype == torch.bfloat16:
-                # The 1e-2 tolerance cannot tell an fp32 bias add from a
-                # bf16-rounded one (~73% exact); the fp32 add gives ~99%.
-                exact = (y_out == ref.to(dtype)).float().mean().item()
-                assert exact > 0.97, f"only {exact * 100:.1f}% of y_out exact"
+            # The 1e-2 tolerance cannot tell an fp32 bias add from one rounded
+            # to dtype: both stay within 1 ulp of ref. Over 100 seeds at these
+            # shapes the fp32 add is 99.3% exact on average (min 96.4%), a
+            # rounded (1 + w) 73.0% (max 75.2%); fp16 shows the same gap.
+            exact = (y_out == ref.to(dtype)).float().mean().item()
+            assert exact > 0.95, f"only {exact * 100:.1f}% of y_out exact"
 
     @pytest.mark.parametrize("batch_size", [1, 16, 128])
     @pytest.mark.parametrize("hidden_size", [256, 2048, 5120, 8192])
