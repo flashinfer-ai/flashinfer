@@ -19,7 +19,7 @@ _ARCH_BACKENDS = {
     9: "sm90",
     10: "sm100",
     12: "sm120",
-}  # compute capability major -> CuTe DSL backend
+}  # compute capability major -> backend
 
 
 @dataclass(frozen=True)
@@ -33,22 +33,24 @@ class MultiHeadLatentMoEWeights:
 
 
 @functools.cache
-def _load(backend: str):
-    """The CuTe DSL backend modules (``_sm90``, ``_sm100``, ``_sm120``) are imported only when used."""
+def _load(backend: str, dim: int):
+    """Load only the expert implementation needed for this architecture and head dimension."""
+    if backend == "sm120" and dim == 512:
+        backend = "sm120_d512"
     return importlib.import_module(f"._{backend}", __package__)
 
 
 def _supports(backend: str, dim: int, inter: int, experts: int, device) -> bool:
     try:
-        return getattr(_load(backend), f"supports_{backend}")(
+        return getattr(_load(backend, dim), f"supports_{backend}")(
             dim, inter, experts, device
         )
-    except ImportError:  # no nvidia-cutlass-dsl
+    except ImportError:  # no nvidia-cutlass-dsl or Triton
         return False
 
 
 def _device_backend(device) -> str:
-    """The CuTe DSL backend of ``device``'s architecture; raises for any other GPU."""
+    """The backend of ``device``'s architecture; raises for any other GPU."""
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError(f"multi_head_latent_moe needs a CUDA device, got {device}")
@@ -94,14 +96,19 @@ def prepare_weights(
     """Checkpoint layout -> kernel layout, once at load time.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
-    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
-    architecture's backend or an unsupported shape (SM120: D = 256; SM100: D % 128 == 0, I % 128 == 0; SM90: see
+    ``backend``: ``"auto"`` (the backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
+    architecture's backend or an unsupported shape (SM120: D = 256 or D = 512 with I = 2048 and Triton; SM100: D % 128 == 0, I % 128 == 0; SM90: see
     ``_sm90.supports_sm90``) raises ``ValueError``, an unsupported GPU ``NotImplementedError``.
     """
-    _, experts, dim = router_weight.shape
+    heads, experts, dim = router_weight.shape
+    # Reject a global router paired with a local expert shard before packing it.
+    if heads == 0 or w_gate.shape[:2] != (heads * experts, dim):
+        raise ValueError(
+            f"expected H > 0 and w_gate [H*E, D, I] for router [H={heads}, E={experts}, D={dim}], got {tuple(w_gate.shape)}"
+        )
     inter = w_gate.shape[-1]
     backend = _resolve_backend(backend, dim, inter, experts, w_gate.device)
-    prepared = getattr(_load(backend), f"prepare_{backend}_weights")(
+    prepared = getattr(_load(backend, dim), f"prepare_{backend}_weights")(
         w_gate, w_up, w_down
     )
     expert_weights = prepared if isinstance(prepared, tuple) else (prepared,)
@@ -143,11 +150,13 @@ def _check_weights(
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {device} runs {arch!r}"
         )
-    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
-        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm120": ((groups, inter // 16, 12288),),
-    }[weights.backend]
+    if arch == "sm120" and dim == 512 and inter != 2048:
+        raise ValueError("SM120 D=512 requires I=2048")
+    shapes: Tuple[Tuple[int, int, int], ...]
+    if arch == "sm120" and dim != 512:
+        shapes = ((groups, inter // 16, 12288),)
+    else:
+        shapes = ((groups, 2 * inter, dim), (groups, dim, inter))
     got = tuple(tuple(w.shape) for w in weights.experts)
     if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
         raise ValueError(
@@ -201,8 +210,7 @@ def multi_head_latent_moe(
         Positive finite lower bound for the sum of selected scores used as the
         normalization denominator. Defaults to 1e-12.
     swiglu_alpha : float, optional
-        Finite multiplier for the clamped gate in the SwiGLU sigmoid, evaluated
-        with ``tanh.approx``. Defaults to 1.702.
+        Finite multiplier for the clamped gate in the SwiGLU sigmoid. Defaults to 1.702.
     swiglu_limit : float, optional
         Positive upper bound on the gate and on the absolute value of the up
         projection. Positive infinity disables clamping. Defaults to 7.0.
@@ -244,9 +252,15 @@ def multi_head_latent_moe(
         raise ValueError(f"route_scale must be finite, got {route_scale}")
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
-    backend = _load(weights.backend)
+    backend = _load(weights.backend, dim)
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
+    if hasattr(backend, "block_size"):
+        block_m = backend.block_size(tokens, top_k, experts)
+        expert_kwargs = {"block_m": block_m}
+    else:
+        block_m = backend.BLOCK_M
+        expert_kwargs = {}
     # Both routing and expert gathers use 16-byte vector copies.
     x = x.contiguous()
     if x.data_ptr() % 16:
@@ -257,12 +271,14 @@ def multi_head_latent_moe(
         expert_bias,
         top_k,
         route_scale,
-        backend.BLOCK_M,
+        block_m,
         norm_eps,
         units,
     )
     x_rows = x.view(tokens * heads, dim)
     run_experts = getattr(backend, f"run_experts_{weights.backend}")
+    if units:
+        expert_kwargs["units"] = pair[0]
     y = run_experts(
         x_rows,
         src,
@@ -272,7 +288,7 @@ def multi_head_latent_moe(
         m_max,
         swiglu_alpha,
         swiglu_limit,
-        **({"units": pair[0]} if units else {}),
+        **expert_kwargs,
     )
     out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
     _combine_cute.combine(y, pos, probs, out)

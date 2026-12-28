@@ -718,6 +718,10 @@ def _route_launch(
         )
         return idx.view(-1, top_k), probs.view(-1, top_k)
     cfg = dict(_PORTABLE_CFG.get(major, _PORTABLE_CFG[12]))
+    # The D512, top-8 router spills at the two-CTA register limit. With
+    # one CTA per SM all expert keys fit in a single shared-memory pass.
+    if major == 12 and rank and (dim, experts, top_k) == (512, 256, 8):
+        cfg.update(stages=3, passes=1, min_blocks=1)
     cfg.update(
         (k, v)
         for k, v in _KNOBS.items()

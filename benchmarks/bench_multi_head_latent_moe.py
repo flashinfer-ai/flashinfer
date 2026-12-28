@@ -1,15 +1,17 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Benchmark of flashinfer.fused_moe.multi_head_latent_moe (route + plan + fused experts + combine).
+"""Benchmark of flashinfer.fused_moe.multi_head_latent_moe (route + plan + experts + combine).
 
 Timing: ``flashinfer.testing.bench_gpu_time(enable_cupti=True, use_cuda_graph=True, cold_l2_cache=False)``, median over the
-repeat window (warm L2: the weights of the MAGI-2 shape are 1.5 GB, far larger than L2, so only the activations stay warm).
+repeat window (warm caches, with expert weights larger than L2 for the MAGI-2 shapes).
 TFLOPS = slots * 6 * D * I / t (two GEMMs of 2*D*2I and 2*I*D FLOPs per slot; routing and combine are not counted).
 ``--sustained`` adds back-to-back blocks (CUDA events) with NVML SM clock and board power sampled every 10 ms, for
-power-capped clocks.
+power-capped clocks. ``peak_allocated_mib`` is the additional peak PyTorch allocation of one warm eager
+call, including the output but excluding the inputs and prepared weights.
 
 Examples::
 
+    python benchmarks/bench_multi_head_latent_moe.py --heads 2 --dim 512 --inter 2048 --experts 256 --top-k 8 --route-scale 5.16 --tokens 25312 58000
     python benchmarks/bench_multi_head_latent_moe.py                                  # T sweep at H=3 (MAGI-2 per-GPU shape)
     python benchmarks/bench_multi_head_latent_moe.py --heads 1 2 3 6 --tokens 115600 --sustained --csv out.csv
 """
@@ -173,6 +175,11 @@ def main():
 
             op()  # compile outside the measured window
             torch.cuda.synchronize()
+            base = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            op()
+            torch.cuda.synchronize()
+            peak_bytes = torch.cuda.max_memory_allocated() - base
             ms = time_graph(op, args.repeat_ms)
             slots = tokens * heads * args.top_k
             flop = slots * 6 * args.dim * args.inter
@@ -187,6 +194,7 @@ def main():
                 slots=slots,
                 op_ms=round(ms, 4),
                 op_tflops=round(flop / ms / 1e9, 1),
+                peak_allocated_mib=round(peak_bytes / 2**20, 2),
             )
             if sampler is not None:
                 s_ms, mhz, watts = time_sustained(op, ms, sampler)

@@ -96,13 +96,16 @@ def _make_trace(backend, return_routing):
 
 _TRACES = {
     (backend, return_routing): _make_trace(backend, return_routing)
-    for backend in ("sm90", "sm100", "sm120")
+    for backend in ("sm90", "sm100", "sm120", "sm120_d512")
     for return_routing in (False, True)
 }
 
 
 def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
-    return _TRACES.get((weights.backend, bool(return_routing)))
+    backend = weights.backend
+    if backend == "sm120" and weights.router3.shape[-1] == 512:
+        backend = "sm120_d512"
+    return _TRACES.get((backend, bool(return_routing)))
 
 
 multi_head_latent_moe_trace.templates = tuple(_TRACES.values())  # type: ignore[attr-defined]
