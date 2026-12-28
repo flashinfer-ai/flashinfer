@@ -1543,8 +1543,8 @@ def add_rmsnorm_fp4quant(
     - For block_size=32 (MXFP4): uses UE8M0 scale factors (power-of-2 scales).
     - FP4 E2M1 format has a max representable value of 6.0.
     """
-    # A NaN never hits the compiled-kernel cache, and NaN or inf only shows up
-    # as saturated block scales, so reject them here.
+    # A freshly computed NaN never hits the compiled-kernel cache, and nothing
+    # in the output signals a NaN or inf, so reject them here.
     if not math.isfinite(weight_bias):
         raise ValueError(f"weight_bias must be finite, got {weight_bias}")
     _require_cute_dsl_arch_for(input.device)

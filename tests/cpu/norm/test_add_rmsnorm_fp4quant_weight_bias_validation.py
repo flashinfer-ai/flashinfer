@@ -5,6 +5,8 @@
 import pytest
 import torch
 
+pytest.importorskip("cutlass", reason="requires nvidia-cutlass-dsl")
+
 from flashinfer.cute_dsl.add_rmsnorm_fp4quant import add_rmsnorm_fp4quant
 
 

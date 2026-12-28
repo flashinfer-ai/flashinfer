@@ -163,6 +163,7 @@ output_column_dict = {
         "scale",
         "eps",
         "use_global_scale",
+        "weight_bias",
         "dit_mode",
         "ppf",
         "pph",

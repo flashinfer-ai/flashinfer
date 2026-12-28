@@ -367,10 +367,15 @@ class TestAddRMSNormFP4QuantCuteDSL:
         )
         if y_out is not None:
             torch.testing.assert_close(y_out.float(), ref.float(), rtol=1e-2, atol=1e-2)
-            # The 1e-2 tolerance cannot tell an fp32 bias add from one rounded
-            # to dtype: both stay within 1 ulp of ref. Over 100 seeds at these
-            # shapes the fp32 add is 99.3% exact on average (min 96.4%), a
-            # rounded (1 + w) 73.0% (max 75.2%); fp16 shows the same gap.
+            # The 1e-2 tolerance can't tell an fp32 bias add from one rounded to
+            # dtype, since both land within 1 ulp of ref, so count exact matches.
+            # Across 100 seeds at these shapes the kernel matches ref on 99.3%
+            # of elements on average (median 99.6%), while a rounded (1 + w)
+            # gets about 73% (75.2% at best). fp16 looks the same. The worst
+            # seed came in at 96.4% (batch 1, hidden 2048), so 0.97 would fail
+            # on some seeds and the limit is 0.95. Loosening it is only fine
+            # because the mean and median are this high: the low seeds are
+            # outliers, not lost precision.
             exact = (y_out == ref.to(dtype)).float().mean().item()
             assert exact > 0.95, f"only {exact * 100:.1f}% of y_out exact"
 
