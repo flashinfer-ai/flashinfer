@@ -389,21 +389,28 @@ __global__ void AirTopPRenormRadixKernel(Counter<T>* counters, HisT<IsDeterminis
     __syncthreads();
     if (pass == 0) currentSum = blockSum * counter->p;
     if (threadIdx.x == 0) {
+      // prev is the mass above the target. Rounding can leave the full sum just below currentSum,
+      // so the scans may end without reaching it; the last non-empty entry is the target then, and
+      // its own mass must stay out of prev.
       AccT prev = 0;
+      AccT next = 0;
       int targetStep = 0;
       for (int i = 0; i < WARP_COUNT; i++) {
         if (warpSum[i]) {
           targetStep = i;
-          if ((prev + warpSum[i]) >= currentSum) break;
-          prev += warpSum[i];
+          prev = next;
+          next = prev + warpSum[i];
+          if (next >= currentSum) break;
         }
       }
+      next = prev;
       int targetIdx = 0;
       for (int i = targetStep * WARP_SIZE; i < NUM_BUCKETS; i++) {
         if (countHistogram[i]) {
           targetIdx = i;
-          if ((prev + histPtr[i]) >= currentSum) break;
-          prev += histPtr[i];
+          prev = next;
+          next = prev + histPtr[i];
+          if (next >= currentSum) break;
         }
       }
       counter->sum = currentSum - prev;

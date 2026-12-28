@@ -2403,6 +2403,31 @@ def test_top_p_renorm_probs(batch_size, vocab_size, p, is_deterministic):
         assert torch.equal(renorm_prob, again)
 
 
+@pytest.mark.parametrize("p", [1.0, 0.85])
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_probs_sum_rounds_below_target(p, is_deterministic):
+    # One value per histogram group plus 1501 small ones in the last group. The
+    # group sums round to just below the requested mass, so the radix scan ends
+    # without reaching it and must still pick the last non-empty bucket.
+    def value(bucket, low):
+        bits = 0x3A000000 | ((2047 - bucket) << 10) | low
+        return torch.tensor(bits, dtype=torch.int32).view(torch.float32).item()
+
+    tail = [value(w * 32 + b, w * c) for w in range(63) for b, c in ((15, 7), (16, 13))]
+    tail += [value(63 * 32, 512)]
+    tail += [value(63 * 32 + 31, j & 0x3FF) for j in range(1500)]
+    tail = torch.tensor(tail, dtype=torch.float32, device="cuda:0")
+    probs = torch.zeros(1, 2048, dtype=torch.float32, device="cuda:0")
+    probs[0, 0] = 1.0 - tail.sum()
+    probs[0, 1 : 1 + tail.numel()] = tail
+    probs /= probs.sum()
+
+    renorm_prob = flashinfer.sampling.top_p_renorm_probs(
+        probs, p, is_deterministic=is_deterministic
+    )
+    assert probs[renorm_prob > 0].sum().item() >= p - 1e-3
+
+
 @pytest.mark.parametrize("vocab_size", [(1 << 20) - 1, 1 << 20])
 def test_top_p_renorm_probs_deterministic_wide_rows(vocab_size):
     # Rows below 2^20 elements accumulate split 32-bit histogram words; wider
