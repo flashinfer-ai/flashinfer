@@ -120,7 +120,9 @@ def core_attention_nvfp4(
         to FP8. It also needs scratch space for the key union, row masks, tile
         metadata, and alignment. Padded prefill (``top_k`` below 2048) needs
         all of that scratch space in addition to the zeroed prefix and the
-        final 64 MiB padding buffer.
+        final 64 MiB padding buffer. If padding splits a request into several
+        chunks, each native prefill call converts the request's block-table
+        row again.
     bmm1_scale : float
         The score scale: softmax scale times the query, K and NVFP4 global
         scales; positive.
