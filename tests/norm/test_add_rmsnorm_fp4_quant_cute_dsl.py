@@ -367,12 +367,18 @@ class TestAddRMSNormFP4QuantCuteDSL:
         )
         if y_out is not None:
             torch.testing.assert_close(y_out.float(), ref.float(), rtol=1e-2, atol=1e-2)
+            if dtype == torch.bfloat16:
+                # The 1e-2 tolerance cannot tell an fp32 bias add from a
+                # bf16-rounded one (~73% exact); the fp32 add gives ~99%.
+                exact = (y_out == ref.to(dtype)).float().mean().item()
+                assert exact > 0.97, f"only {exact * 100:.1f}% of y_out exact"
 
     @pytest.mark.parametrize("batch_size", [1, 16, 128])
     @pytest.mark.parametrize("hidden_size", [256, 2048, 5120, 8192])
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("is_sf_swizzled_layout", [False, True])
     def test_nvfp4_weight_bias_matches_gemma_separate(
-        self, batch_size, hidden_size, dtype
+        self, batch_size, hidden_size, dtype, is_sf_swizzled_layout
     ):
         """weight_bias=1.0 matches gemma_fused_add_rmsnorm + fp4_quantize."""
         from flashinfer import fp4_quantize
@@ -396,18 +402,24 @@ class TestAddRMSNormFP4QuantCuteDSL:
             global_scale,
             sf_vec_size=block_size,
             sf_use_ue8m0=False,
-            is_sf_swizzled_layout=False,
+            is_sf_swizzled_layout=is_sf_swizzled_layout,
         )
 
         y_fp4 = torch.empty(
             batch_size, hidden_size // 2, device="cuda", dtype=torch.float4_e2m1fn_x2
         )
-        block_scale = torch.empty(
-            batch_size,
-            hidden_size // block_size,
-            device="cuda",
-            dtype=torch.float8_e4m3fn,
-        )
+        if is_sf_swizzled_layout:
+            # Padded 128x4-tile buffer, same size fp4_quantize returns.
+            block_scale = torch.empty(
+                block_scale_sep.numel(), device="cuda", dtype=torch.float8_e4m3fn
+            )
+        else:
+            block_scale = torch.empty(
+                batch_size,
+                hidden_size // block_size,
+                device="cuda",
+                dtype=torch.float8_e4m3fn,
+            )
         add_rmsnorm_fp4quant(
             x,
             r,
@@ -417,9 +429,17 @@ class TestAddRMSNormFP4QuantCuteDSL:
             global_scale=global_scale,
             eps=eps,
             block_size=block_size,
-            is_sf_swizzled_layout=False,
+            is_sf_swizzled_layout=is_sf_swizzled_layout,
             weight_bias=1.0,
         )
+        if is_sf_swizzled_layout:
+            # Compare row-major scales, so the padding bytes do not count.
+            block_scale = unswizzle_sf(
+                block_scale.view(torch.uint8), batch_size, hidden_size, block_size
+            ).view(torch.float8_e4m3fn)
+            block_scale_sep = unswizzle_sf(
+                block_scale_sep.view(torch.uint8), batch_size, hidden_size, block_size
+            )
 
         assert torch.equal(r, r_sep), "residual (input + residual) differs"
         # The separate path rounds the normed values to dtype before quantizing,
