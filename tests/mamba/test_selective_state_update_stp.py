@@ -700,18 +700,20 @@ def test_int16_pad_slot_does_not_read_state_scale(dim, algorithm):
     zeroed[1] = 0
     y_ref = run(slots, zeroed, scale.clone())
 
-    # Slot -1 of the view is the NaN row in front of it.
+    # Slot -1 of each view is the extra row in front of it.
     padded_scale = torch.full(
         (scale.shape[0] + 1, nheads, dim), float("nan"), device="cuda"
     )
     padded_scale[1:] = scale
-    test_state = state.clone()
+    padded_state = torch.full(
+        (state.shape[0] + 1, *state.shape[1:]), 123, dtype=state.dtype, device="cuda"
+    )
+    padded_state[1:] = state
     slots[1] = -1
-    y_test = run(slots, test_state, padded_scale[1:])
+    y_test = run(slots, padded_state[1:], padded_scale[1:])
 
     torch.testing.assert_close(y_test, y_ref)
-    assert torch.equal(test_state[1], state[1])
-    assert torch.equal(padded_scale[2], scale[1])
+    assert (padded_state[0] == 123).all()
     assert torch.isnan(padded_scale[0]).all()
 
 
