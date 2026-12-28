@@ -2263,9 +2263,11 @@ def _top_k_first_fast_path(
         )
         row_k = torch.where(k < 0, select_k, k.clamp(min=1)).unsqueeze(-1)
         cols = torch.arange(select_k, device=x.device)
-        values = values.masked_fill(
-            cols >= row_k, float("-inf") if from_logits else 0.0
-        )
+        mask = cols >= row_k
+        # For k == 0 (greedy), retain all entries tied with the row maximum
+        # (column 0 of the descending top-k values), matching the fallback kernels.
+        mask = mask & ~((k == 0).unsqueeze(-1) & (values >= values[:, :1]))
+        values = values.masked_fill(mask, float("-inf") if from_logits else 0.0)
     if from_logits:
         # softmax over the k retained logits == top-k-masked softmax over the full vocab.
         probs_k = torch.softmax(values, dim=-1)

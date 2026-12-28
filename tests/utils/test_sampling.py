@@ -4905,22 +4905,52 @@ def test_top_k_first_fast_path_zero_and_large_int64(filter_op, k_dtype):
     assert out[0].item() == 3
     assert out[1].item() in (2, 9)
 
+    # Row 1 has tied maxima at indices 2 and 9; k == 0 must preserve both ties.
+    tied_indices = torch.ones(64, device="cuda:0", dtype=torch.int32)
+    out_tied = fn(
+        x,
+        k_zero,
+        0.9,
+        indices=tied_indices,
+        filter_apply_order="top_k_first",
+        top_k_max=64,
+        seed=7,
+        offset=0,
+    )
+    assert set(out_tied.tolist()) == {2, 9}
+
     if k_dtype == torch.int64:
         # 2**32 must not wrap to 0 when narrowed to int32 on the fast path or fallback.
         k_huge = torch.tensor([2**32, 2**32], device="cuda:0", dtype=torch.int64)
+        k_ref_64 = torch.full((2,), 64, device="cuda:0", dtype=torch.int32)
+        torch.manual_seed(17)
+        logits_flat = torch.randn(2, vocab_size, device="cuda:0") * 0.1
+        x_flat = (
+            logits_flat if filter_op == "logits" else torch.softmax(logits_flat, dim=-1)
+        )
+        draw_indices = torch.zeros(64, device="cuda:0", dtype=torch.int32)
         out_fast = fn(
-            x,
+            x_flat,
             k_huge,
-            0.9,
+            1.0,
+            indices=draw_indices,
             filter_apply_order="top_k_first",
             top_k_max=64,
             seed=7,
             offset=0,
         )
-        sorted_vals, _ = torch.sort(x, dim=-1, descending=True)
-        pivots = sorted_vals[:, 63]
-        assert bool(x[0, out_fast[0]] >= pivots[0])
-        assert bool(x[1, out_fast[1]] >= pivots[1])
+        out_fast_ref = fn(
+            x_flat,
+            k_ref_64,
+            1.0,
+            indices=draw_indices,
+            filter_apply_order="top_k_first",
+            top_k_max=64,
+            seed=7,
+            offset=0,
+        )
+        assert torch.equal(out_fast, out_fast_ref)
+        assert torch.unique(out_fast).numel() > 1
 
         out_samp, valid_samp = flashinfer.sampling.top_k_sampling_from_probs(
             probs, k_huge, seed=7, offset=0, return_valid=True
@@ -4999,6 +5029,13 @@ def test_top_k_zero_and_negative_renorm_and_mask(vocab_size, dtype, is_determini
     assert torch.equal(r_mixed[3], ref_renorm_2[3])
 
     if not is_deterministic:
+        if (
+            vocab_size >= 65536
+            and torch.cuda.get_device_properties(0).multi_processor_count <= 16
+        ):
+            pytest.skip(
+                "Multi-CTA top_k_mask_logits requires a GPU with more than 16 SMs"
+            )
         ref_mask_1 = flashinfer.sampling.top_k_mask_logits(logits, 1)
         ref_mask_2 = flashinfer.sampling.top_k_mask_logits(logits, 2)
         for k_val in (
@@ -5224,6 +5261,27 @@ def test_top_p_renorm_non_positive_and_mixed(vocab_size, is_deterministic):
     assert (rm[1] > 0).nonzero().squeeze(-1).tolist() == [1]
     assert (rm[2] > 0).nonzero().squeeze(-1).tolist() == [4, 7]
     assert rm[3].abs().max().item() == 0.0
+
+    # top_p >= 1.0 must bypass filtering even when float32 cumsum rounds to total before the tail entry.
+    tail_probs = torch.zeros(3, vocab_size, device="cuda:0", dtype=torch.float32)
+    tail_probs[:, 0] = 1.0
+    tail_probs[:, vocab_size - 1] = 1e-9
+    tail_probs[1, 3] = 0.25
+    expected_full = tail_probs / tail_probs.sum(dim=-1, keepdim=True)
+    for p_full in (1.0, 1.5):
+        rf = flashinfer.sampling.top_p_renorm_probs(
+            tail_probs, p_full, is_deterministic=is_deterministic
+        )
+        assert bool((rf[:, vocab_size - 1] > 0).all())
+        torch.testing.assert_close(rf, expected_full, atol=1e-6, rtol=1e-5)
+    tp_tail_mixed = torch.tensor([1.0, 0.0, 1.5], device="cuda:0", dtype=torch.float32)
+    rf_mixed = flashinfer.sampling.top_p_renorm_probs(
+        tail_probs, tp_tail_mixed, is_deterministic=is_deterministic
+    )
+    torch.testing.assert_close(rf_mixed[0], expected_full[0], atol=1e-6, rtol=1e-5)
+    assert (rf_mixed[1] > 0).nonzero().squeeze(-1).tolist() == [0]
+    assert rf_mixed[1, 0].item() == pytest.approx(1.0)
+    torch.testing.assert_close(rf_mixed[2], expected_full[2], atol=1e-6, rtol=1e-5)
 
 
 def test_sampling_degenerate_cuda_graph_capture_and_replay():

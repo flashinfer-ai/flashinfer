@@ -435,11 +435,12 @@ __global__ void AirTopPRenormInitKernel(Counter<T>* counters, int len, T const* 
   Counter<T>* counter = counters + batchIdx;
   if (threadIdx.x == 0) {
     counter->in = in + batchIdx * len;
-    counter->len = len;
     counter->oriLen = len;
     counter->previousLen = len;
     float p = top_p_arr ? top_p_arr[batchIdx] : top_p_val;
     counter->p = (p > 0.0f) ? p : 0.0f;
+    // Skip radix passes when filtering is disabled (p >= 1.0f).
+    counter->len = (p >= 1.0f) ? 0 : len;
     counter->sum = 0;
     counter->kthValueBits = 0;
     counter->finishedBlockCnt = 0;
@@ -460,11 +461,13 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
                                          int vocabSize) {
   int const batchId = blockIdx.x;
   int const tid = threadIdx.x;
-  T const threshold = twiddleOut<T>(counters[batchId].kthValueBits, false);
+  bool const bypass = (counters[batchId].p >= 1.0f);
+  T const threshold =
+      bypass ? static_cast<T>(0) : twiddleOut<T>(counters[batchId].kthValueBits, false);
   float threadSum = 0.0f;
   for (int i = tid; i < vocabSize; i += blockDim.x) {
     T val = probs[batchId * vocabSize + i];
-    if (val >= threshold) threadSum += static_cast<float>(val);
+    if (bypass || val >= threshold) threadSum += static_cast<float>(val);
   }
   typedef cub::BlockReduce<float, 1024> BlockReduce;
   __shared__ typename BlockReduce::TempStorage temp;
@@ -476,7 +479,8 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   for (int i = tid; i < vocabSize; i += blockDim.x) {
     T val = probs[batchId * vocabSize + i];
     renormedProbs[batchId * vocabSize + i] =
-        (val >= threshold) ? static_cast<T>(static_cast<float>(val) * norm) : static_cast<T>(0);
+        (bypass || val >= threshold) ? static_cast<T>(static_cast<float>(val) * norm)
+                                     : static_cast<T>(0);
   }
 }
 
