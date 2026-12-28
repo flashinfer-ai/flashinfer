@@ -132,7 +132,13 @@ class NVSHMEMAllReduce:
         # Broadcast uid._data across ranks via torch.distributed
         uid_bytes = np.frombuffer(uid._data.tobytes(), dtype=np.uint8)
         uid_tensor = torch.from_numpy(uid_bytes.copy()).to(dtype=torch.uint8)
-        torch.distributed.broadcast(uid_tensor, src=0, group=self.group)
+        # The UID comes from group rank zero, but broadcast's src is global.
+        src = (
+            torch.distributed.get_global_rank(self.group, 0)
+            if self.group is not None
+            else 0
+        )
+        torch.distributed.broadcast(uid_tensor, src=src, group=self.group)
 
         # Reconstruct uid from broadcasted bytes
         uid._data[:] = np.frombuffer(
