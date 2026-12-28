@@ -11,6 +11,7 @@ the profiling cache and verify serialization behavior.
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -1221,6 +1222,73 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._saved(path) == {self._key("op1"): 1, self._key("op2"): 2}
 
     @pytest.mark.cpu_only
+    @pytest.mark.skipif(fcntl is None, reason="needs flock")
+    def test_save_holds_the_lock_where_flock_needs_a_writable_file(
+        self, tmp_path, monkeypatch
+    ):
+        """NFS turns flock into a byte-range lock, as lockf is, which gives an
+        exclusive lock only on a file that is open for writing."""
+        monkeypatch.setattr(fcntl, "flock", fcntl.lockf)
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        self._save(tuner, path, "op1", 1)
+        assert self._saved(path) == {self._key("op1"): 1}
+        assert not tuner._unlocked_save_paths
+
+    @pytest.mark.cpu_only
+    @pytest.mark.skipif(fcntl is None, reason="needs flock")
+    def test_save_does_not_hold_the_file_lock_while_it_waits_for_the_tuner(
+        self, tmp_path, monkeypatch
+    ):
+        """choose_one holds the tuner's lock while it profiles. Whenever a save
+        may wait for that, another process can still save the same file."""
+        monkeypatch.setattr(autotune_cache, "_LOCK_TIMEOUT_S", 0.05)
+        path = str(tmp_path / "cache.json")
+        saver, other = self._process(), self._process()
+        _populate_cache(saver, FakeRunnerA(), "op1", self.PROFILE, 1)
+        lock, saves = saver._lock, []
+
+        class WaitedForLock:
+            def __enter__(_):
+                saves.append(f"other{len(saves)}")
+                self._save(other, path, saves[-1], 2)
+                return lock.__enter__()
+
+            def __exit__(_, *exc_info):
+                return lock.__exit__(*exc_info)
+
+        monkeypatch.setattr(saver, "_lock", WaitedForLock())
+        saver.save_configs(path)
+        assert len(saves) >= 2  # before and after the locked part
+        assert not other._unlocked_save_paths
+        assert self._saved(path) == {
+            self._key("op1"): 1,
+            **{self._key(op): 2 for op in saves},
+        }
+
+    @pytest.mark.cpu_only
+    def test_waiting_save_does_not_overwrite_a_newer_one_of_this_process(
+        self, tmp_path, monkeypatch
+    ):
+        """A save that waits for the file has its snapshot already. A winner
+        that another thread tunes and saves meanwhile must stay in the file."""
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        newer = threading.Thread(target=self._save, args=(tuner, path, "op1", 2))
+        file_lock = autotuner_module._file_lock
+
+        def slow_file_lock(*args):
+            if threading.current_thread() is not newer:
+                newer.start()
+                newer.join(timeout=0.5)
+            return file_lock(*args)
+
+        monkeypatch.setattr(autotuner_module, "_file_lock", slow_file_lock)
+        self._save(tuner, path, "op1", 1)
+        newer.join(timeout=30)
+        assert self._saved(path) == {self._key("op1"): 2}
+
+    @pytest.mark.cpu_only
     def test_unlocked_save_restores_an_entry_a_concurrent_save_dropped(
         self, tmp_path, monkeypatch
     ):
@@ -1253,6 +1321,23 @@ class TestSaveKeepsAnotherWritersEntry:
             self._key("op2"): 2,
             self._key("op3"): 3,
         }
+
+    @pytest.mark.cpu_only
+    def test_first_unlocked_save_writes_a_missing_entry(self, tmp_path, monkeypatch):
+        """A save without the lock cannot tell a removed entry from one that a
+        concurrent save dropped, so it writes the entry."""
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        self._save(tuner, path, "op1", 1)
+        with open(path, "w") as f:
+            json.dump({}, f)
+
+        def no_lock(fd):
+            raise OSError("no locks here")
+
+        monkeypatch.setattr(autotune_cache, "_lock_exclusive", no_lock)
+        self._save(tuner, path, "op2", 2)
+        assert self._saved(path) == {self._key("op1"): 1, self._key("op2"): 2}
 
     @pytest.mark.cpu_only
     def test_retired_winner_keeps_a_live_instances_saved_entry(self, tmp_path):
@@ -1481,9 +1566,7 @@ class TestAutotuneCache:
             entry = list(configs.values())[0]
             assert entry == ["FakeRunnerA", 5]
         finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            os.rmdir(tmp_dir)
+            shutil.rmtree(tmp_dir)
 
     @pytest.mark.cpu_only
     def test_autotune_cache_no_save_when_not_tuning(self):
@@ -1509,9 +1592,7 @@ class TestAutotuneCache:
                 data = json.load(f)
             assert data == marker_data
         finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            os.rmdir(tmp_dir)
+            shutil.rmtree(tmp_dir)
 
     @pytest.mark.cpu_only
     def test_autotune_cache_nonexistent_file_creates_on_exit(self):
@@ -1535,9 +1616,7 @@ class TestAutotuneCache:
                 data = json.load(f)
             assert len(_config_entries(data)) == 1
         finally:
-            if os.path.exists(cache_path):
-                os.unlink(cache_path)
-            os.rmdir(tmp_dir)
+            shutil.rmtree(tmp_dir)
 
     @pytest.mark.cpu_only
     def test_autotune_cold_cache_hint(self, tmp_path, monkeypatch):
@@ -1616,9 +1695,7 @@ class TestAutotuneCache:
                 assert is_hit
                 assert tactic == 13
         finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            os.rmdir(tmp_dir)
+            shutil.rmtree(tmp_dir)
 
     @pytest.mark.cpu_only
     def test_incremental_cache_across_blocks(self):
@@ -1650,9 +1727,7 @@ class TestAutotuneCache:
             # Should have both op1 (from loaded file) and op2 (from profiling)
             assert len(_config_entries(data)) == 2
         finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            os.rmdir(tmp_dir)
+            shutil.rmtree(tmp_dir)
 
     @pytest.mark.cpu_only
     def test_cache_hit_skips_profiling_during_tune(self):
@@ -1717,9 +1792,9 @@ class TestAtomicWrite:
                 data = json.load(f)
             assert len(_config_entries(data)) == 1
 
-            # No temp files should remain in the directory
-            files = os.listdir(tmp_dir)
-            assert files == ["configs.json"], f"Unexpected files: {files}"
+            # No temp files should remain in the directory, only the lock file
+            files = set(os.listdir(tmp_dir)) - {"configs.json.lock"}
+            assert files == {"configs.json"}, f"Unexpected files: {files}"
 
     @pytest.mark.cpu_only
     def test_save_creates_parent_directories(self):

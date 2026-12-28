@@ -113,7 +113,10 @@ def _lock_exclusive(fd: int) -> None:
 
 @contextlib.contextmanager
 def _file_lock(path: pathlib.Path, writers: str) -> Iterator[bool]:
-    """Lock *path*, a lock file or an existing directory, for one block.
+    """Hold the lock file *path* for one block.
+
+    It is opened for writing: NFS turns ``flock`` into a byte-range lock,
+    which needs that for an exclusive lock.
 
     Yields whether the lock is held. Without ``fcntl``, on a filesystem
     without ``flock``, or after waiting ``_LOCK_TIMEOUT_S`` for a stuck
@@ -126,12 +129,9 @@ def _file_lock(path: pathlib.Path, writers: str) -> Iterator[bool]:
     try:
         if fcntl is not None:
             try:
-                flags = os.O_RDONLY
-                if not path.is_dir():
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    flags = os.O_RDWR | os.O_CREAT
+                path.parent.mkdir(parents=True, exist_ok=True)
                 with _fd_registry_lock:
-                    fd = os.open(path, flags, 0o644)
+                    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
                     _held_lock_fds.add(fd)
                 _lock_exclusive(fd)
                 locked = True

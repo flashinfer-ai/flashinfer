@@ -13,8 +13,8 @@ one thread at a time and switches only around a step on a shared file:
   ``os.link``, ``os.unlink`` or ``os.remove`` of an entry file, which every
   pathlib and ``os.path`` spelling of these goes through;
 - after an entry file is opened for writing, before anything is written;
-- before ``flock`` of an entry's lock file, or of the cache file's
-  directory. A thread waiting for a held lock does not run. Its first attempt fails, so the store's waiting path runs.
+- before ``flock`` of an entry's lock file, or of the cache file's. A thread
+  waiting for a held lock does not run. Its first attempt fails, so the store's waiting path runs.
 
 Every schedule of a scenario is run, and each must be linearizable: some
 order of the operations that keeps each process's program order, and the
@@ -30,7 +30,7 @@ be stale by design and are not checked.
 
 The v1 cache file (``load_configs``/``save_configs``) is checked the same
 way, with one AutoTuner per process. ``save_configs`` holds the lock of the
-file's directory from its read to its replace, so no save may be lost.
+file's lock file from its read to its replace, so no save may be lost.
 
 To check a new operation, give it a serial meaning like the operation classes
 below and add it to a scenario.
@@ -325,15 +325,19 @@ class Interleaver:
             path = pathlib.Path(os.fspath(path))
         except TypeError:
             return False
-        return path.parent == self.entries_dir and not path.name.startswith(".")
+        return (
+            path.parent == self.entries_dir
+            and not path.name.startswith(".")
+            and path.suffix != ".lock"
+        )
 
     def _lock_of(self, fd):
         try:
             path = pathlib.Path(_fd_path(fd))
         except (OSError, ValueError, AttributeError):
             return None
-        locks = self.entries_dir.parent / "locks"
-        return path if path.parent == locks or path == self.entries_dir else None
+        dirs = self.entries_dir, self.entries_dir.parent / "locks"
+        return path if path.suffix == ".lock" and path.parent in dirs else None
 
     def _flock(self, fd, operation):
         mode = operation & (fcntl.LOCK_SH | fcntl.LOCK_EX)
@@ -357,7 +361,7 @@ class Interleaver:
                 pass
 
     def _free(self, lock, mode):
-        fd = self._real_open(lock, os.O_RDONLY if lock.is_dir() else os.O_RDWR)
+        fd = self._real_open(lock, os.O_RDWR)
         try:
             self._real_flock(fd, mode | fcntl.LOCK_NB)
             return True
@@ -832,7 +836,8 @@ def _cache_file_on_disk(path):
     record = frozenset(
         (CACHE_FILE_KEYS[k], v[1]) for k, v in entries.items() if not k.startswith("_")
     )
-    return record, sorted(n for n in os.listdir(path.parent) if n != path.name)
+    others = set(os.listdir(path.parent)) - {path.name, f"{path.name}.lock"}
+    return record, sorted(others)
 
 
 def _process():

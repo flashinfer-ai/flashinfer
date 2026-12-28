@@ -738,11 +738,12 @@ in-memory state is fully isolated.  The only shared resource is the cache
   a partial one.
 - **Saves take turns where file locks work.**  Before writing,
   ``save_configs`` re-reads the file from disk and merges any new entries from
-  other processes.  It holds an ``flock`` lock on the file's directory from
-  the read to the write, so simultaneous writers do not lose each other's new
-  entries.
+  other processes.  From the read to the write it holds an ``flock`` lock on
+  ``<path>.lock``, so simultaneous writers do not lose each other's new
+  entries.  The empty lock file stays next to the cache file; do not delete it
+  while processes are tuning.
 - **Other concurrent writes are best-effort.**  Without ``flock`` (Windows, or
-  a filesystem that does not support it, such as some network filesystems),
+  a network filesystem mounted without lock support),
   or after waiting 10 seconds for the lock, a save goes ahead unlocked and
   logs a warning.  Two simultaneous writers can then still race::
 

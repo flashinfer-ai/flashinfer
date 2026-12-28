@@ -2826,6 +2826,9 @@ class AutoTuner:
         # Reentrant lock protecting all mutable state on this instance.
         # RLock is used because choose_one() calls search_cache() internally.
         self._lock = threading.RLock()
+        # Held through a whole save_configs(), outside the cache file's lock
+        # and ``_lock``.
+        self._save_lock = threading.RLock()
 
         # Add statistics tracking
         self.stats = AutoTunerStatistics()
@@ -6806,17 +6809,16 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
-        # Processes that save this file at the same time take turns, or each
-        # could replace it without the entries the other has just added.
-        # The lock is on the directory, so that no lock file is left behind.
-        directory = pathlib.Path(os.path.abspath(path)).parent
-        directory.mkdir(parents=True, exist_ok=True)
-        with _file_lock(directory, f"Autotuner cache writers in {directory}") as locked:
-            self._save_configs(path, locked)
+        # Saves of one AutoTuner take turns, so a save that waits for the
+        # file's lock cannot write its snapshot over a newer one.
+        with self._save_lock, contextlib.ExitStack() as file_lock:
+            self._save_configs(path, file_lock)
 
-    def _save_configs(self, path: str, locked: bool) -> None:
-        """save_configs() while this process holds the file's lock, if
-        ``locked``."""
+    def _save_configs(self, path: str, file_lock: contextlib.ExitStack) -> None:
+        """save_configs() with ``_save_lock`` held. ``file_lock`` holds the
+        file's lock from the read to the replace. Do not take ``_lock`` in
+        between: ``choose_one`` holds it while it profiles, and other
+        processes would wait for that."""
         # A blocklist loaded after load_configs() must drop listed entries
         # even if save_configs() runs before any search_cache() lookup.
         self._drop_blocklisted_file_configs("previously loaded cache files")
@@ -6836,10 +6838,8 @@ class AutoTuner:
             }
             unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
             loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
-            if not locked:
-                self._unlocked_save_paths.add(abs_path)
-            # An entry that a concurrent save dropped looks like a removed one.
-            keep_removed = abs_path not in self._unlocked_save_paths
+            always_locked = abs_path not in self._unlocked_save_paths
+            observed_generation = self._observed_cache_generations.get(abs_path)
             blocklisted_file_keys = set(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
@@ -6915,6 +6915,14 @@ class AutoTuner:
 
         current_meta = _collect_metadata()
 
+        # Processes that save this file at the same time take turns, or each
+        # could replace it without the entries the other has just added.
+        locked = file_lock.enter_context(
+            _file_lock(pathlib.Path(f"{abs_path}.lock"), f"Writers of {abs_path}")
+        )
+        # An entry that a concurrent save dropped looks like a removed one.
+        keep_removed = locked and always_locked
+
         # Re-read the file from disk and merge to reduce lost updates when
         # multiple processes save to the same path.  Entries from this
         # process take priority over on-disk entries, except an entry it
@@ -6936,14 +6944,11 @@ class AutoTuner:
             disk_meta = disk_configs.pop(_METADATA_KEY, None)
             disk_generation = disk_configs.pop(_CACHE_GENERATION_KEY, None)
             disk_namespaced_records = disk_configs.pop(_NAMESPACED_RECORDS_KEY, {})
-            if dirty_namespaces:
-                with self._lock:
-                    observed = self._observed_cache_generations.get(abs_path)
-                if disk_generation != observed:
-                    raise RuntimeError(
-                        "Autotuner cache changed after it was loaded; namespaced "
-                        "records require one writer per cache path"
-                    )
+            if dirty_namespaces and disk_generation != observed_generation:
+                raise RuntimeError(
+                    "Autotuner cache changed after it was loaded; namespaced "
+                    "records require one writer per cache path"
+                )
             hard, soft = (
                 _classify_metadata_mismatches(disk_meta, current_meta)
                 if disk_meta is not None
@@ -6963,6 +6968,7 @@ class AutoTuner:
                     f"cache path for the current environment, or delete "
                     f"the file to re-prime it."
                 )
+                file_lock.close()
                 with self._lock:
                     if "hard" in self._warned_cache_mismatch:
                         logger.debug(message)
@@ -7025,14 +7031,11 @@ class AutoTuner:
             # poisoned by e.g. cudnn_version="unknown", which would
             # otherwise be ignored by every future load_configs() forever.
         except FileNotFoundError:
-            if dirty_namespaces:
-                with self._lock:
-                    observed = self._observed_cache_generations.get(abs_path)
-                if observed is not None:
-                    raise RuntimeError(
-                        "Autotuner cache disappeared after it was loaded; namespaced "
-                        "records require one writer per cache path"
-                    ) from None
+            if dirty_namespaces and observed_generation is not None:
+                raise RuntimeError(
+                    "Autotuner cache disappeared after it was loaded; namespaced "
+                    "records require one writer per cache path"
+                ) from None
         except json.JSONDecodeError:
             if dirty_namespaces:
                 raise RuntimeError(
@@ -7076,9 +7079,12 @@ class AutoTuner:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
             raise
+        file_lock.close()
 
         normalized_written = json.loads(json.dumps(written_entries))
         with self._lock:
+            if not locked:
+                self._unlocked_save_paths.add(abs_path)
             saved_here = self._loaded_file_entries.setdefault(abs_path, {})
             saved_here.update(normalized_written)
             # This file now holds these winners; other files still need them.
