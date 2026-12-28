@@ -88,7 +88,7 @@ def qsa_forward(
     block_last: torch.Tensor,
     scale: float = 1 / 16,
     block_size: int = 4,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Compute packed query sparse attention from a block-selection bitmap.
 
     Requires cuDNN Frontend 1.32+, BF16, head dimension 256, 12Q/1KV or
@@ -118,6 +118,9 @@ def qsa_forward(
     -------
     out : torch.Tensor
         BF16 attention output, shape ``[T, Hq, 256]``.
+    out_fp32 : Optional[torch.Tensor]
+        FP32 output before the BF16 cast, same shape as ``out``, or ``None``
+        if cuDNN Frontend does not provide it.
     lse : torch.Tensor
         FP32 natural-log softmax normalizer, shape ``[Hq, T]``.
 
@@ -147,7 +150,7 @@ def qsa_forward(
         scale,
         block_size,
     )
-    return result["out"], result["lse"]
+    return result["out"], result.get("out_fp32"), result["lse"]
 
 
 @flashinfer_api(trace=qsa_indexed_forward_trace)
@@ -157,7 +160,7 @@ def qsa_indexed_forward(
     v: torch.Tensor,
     indices: torch.Tensor,
     scale: float = 1 / 16,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Compute packed query sparse attention from selected token indices.
 
     Requires cuDNN Frontend 1.32+, SM100/SM103, BF16 12Q/1KV and dimension
@@ -182,13 +185,17 @@ def qsa_indexed_forward(
 
     Returns
     -------
-    out, lse : tuple[torch.Tensor, torch.Tensor]
-        BF16 output (``[T, 12, 256]``) and
-        FP32 natural-log LSE (``[12, T]``). Empty rows produce zero outputs
-        and negative-infinity LSE.
+    out : torch.Tensor
+        BF16 attention output, shape ``[T, 12, 256]``.
+    out_fp32 : Optional[torch.Tensor]
+        FP32 output before the BF16 cast, same shape as ``out``, or ``None``
+        if cuDNN Frontend does not provide it.
+    lse : torch.Tensor
+        FP32 natural-log softmax normalizer, shape ``[12, T]``.
 
     Notes
     -----
+    Empty rows produce zero outputs and negative-infinity LSE.
     Consumes existing indices; no scoring or top-k selection is performed.
     Outputs and scratch are allocated by cuDNN on the input device's current
     CUDA stream. Warm up before capture; replay rereads the indices.
@@ -199,7 +206,7 @@ def qsa_indexed_forward(
     caller indices does not remove this internal ordering variation.
     """
     result = _cudnn_ops().qsa_indexed_forward(q, k, v, indices, scale)
-    return result["out"], result["lse"]
+    return result["out"], result.get("out_fp32"), result["lse"]
 
 
 def _check_qsa_topk_indexer_inputs(

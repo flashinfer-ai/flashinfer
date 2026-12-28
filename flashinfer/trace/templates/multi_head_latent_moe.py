@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Trace schemas for the native BF16 multi-head latent MoE weight layouts."""
+"""Trace schemas for the native multi-head latent MoE weight layouts."""
 
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
@@ -51,7 +51,26 @@ def _make_trace(backend, return_routing):
         "expert_groups == num_heads * num_experts",
         "1 <= top_k <= num_experts",
     ]
-    if backend == "sm120":
+    if backend.endswith(("_nvfp4", "_mxfp8")) or "_fp8" in backend:
+        # Packed D512 banks always have two heads of 256 experts.
+        axes["expert_groups"] = Const(value=512, abbrev="")
+        from ...fused_moe.multi_head_latent_moe._layout import quantized_layout
+
+        arch, precision, *suffixes = backend.split("_")
+        layout = quantized_layout(arch, precision, gate_bound="bound" in suffixes)
+        for index, (name, shape, dtype) in enumerate(layout, 1):
+            dims = []
+            for size in shape:
+                key = f"packed_{size}"
+                axes[key] = Const(value=size, abbrev="")
+                dims.append(key)
+            inputs[name] = Tensor(
+                dims,
+                param="weights",
+                tuple_idx=index,
+                dtype=str(dtype).removeprefix("torch."),
+            )
+    elif backend == "sm120":
         axes["expert_chunks"] = Const(abbrev="c")
         axes["packed_width"] = Const(value=12288, abbrev="")
         inputs["packed_experts"] = Tensor(
@@ -96,13 +115,35 @@ def _make_trace(backend, return_routing):
 
 _TRACES = {
     (backend, return_routing): _make_trace(backend, return_routing)
-    for backend in ("sm90", "sm100", "sm120")
+    for backend in (
+        "sm90",
+        "sm100",
+        "sm120",
+        "sm120_d512",
+        "sm90_fp8",
+        "sm100_fp8",
+        "sm120_fp8",
+        "sm120_fp8_bound",
+        "sm90_mxfp8",
+        "sm100_mxfp8",
+        "sm120_mxfp8",
+        "sm100_nvfp4",
+        "sm120_nvfp4",
+    )
     for return_routing in (False, True)
 }
 
 
 def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
-    return _TRACES.get((weights.backend, bool(return_routing)))
+    backend = weights.backend
+    precision = getattr(weights, "quantization", "bf16")
+    if precision != "bf16":
+        backend = f"{backend}_{precision}"
+        if backend == "sm120_fp8" and len(weights.experts) == 5:
+            backend += "_bound"
+    elif backend == "sm120" and weights.router3.shape[-1] == 512:
+        backend = "sm120_d512"
+    return _TRACES.get((backend, bool(return_routing)))
 
 
 multi_head_latent_moe_trace.templates = tuple(_TRACES.values())  # type: ignore[attr-defined]

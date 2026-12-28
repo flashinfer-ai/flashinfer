@@ -11,7 +11,19 @@ import torch
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 
-qsa_forward_trace = TraceTemplate(
+class _QSAForwardTraceTemplate(TraceTemplate):
+    return_outputs = ("out", "out_fp32", "lse")
+
+
+_qsa_forward_outputs: dict[str, Tensor | Scalar] = {
+    "out": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="bfloat16"),
+    "out_fp32": Tensor(
+        ["num_tokens", "num_q_heads", "head_dim"], dtype="float32", optional=True
+    ),
+    "lse": Tensor(["num_q_heads", "num_tokens"], dtype="float32"),
+}
+
+qsa_forward_trace = _QSAForwardTraceTemplate(
     op_type="qsa_forward",
     description="Packed BF16 QSA forward with four-token block selection.",
     axes={
@@ -35,13 +47,10 @@ qsa_forward_trace = TraceTemplate(
         "scale": Scalar("float32"),
         "block_size": Scalar("int32"),
     },
-    outputs={
-        "out": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="bfloat16"),
-        "lse": Tensor(["num_q_heads", "num_tokens"], dtype="float32"),
-    },
+    outputs=_qsa_forward_outputs,
 )
 
-qsa_indexed_forward_trace = TraceTemplate(
+qsa_indexed_forward_trace = _QSAForwardTraceTemplate(
     op_type="qsa_indexed_forward",
     description="Packed BF16 QSA forward with caller-selected causal token IDs.",
     axes={
@@ -58,10 +67,7 @@ qsa_indexed_forward_trace = TraceTemplate(
         "indices": Tensor(["num_tokens", "selection_width"], dtype="int32"),
         "scale": Scalar("float32"),
     },
-    outputs={
-        "out": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="bfloat16"),
-        "lse": Tensor(["num_q_heads", "num_tokens"], dtype="float32"),
-    },
+    outputs=_qsa_forward_outputs,
 )
 
 _qsa_sparse_paged_attention_nvfp4_trace = TraceTemplate(

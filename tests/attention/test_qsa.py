@@ -3,6 +3,8 @@
 
 """Packed QSA numerics, validation and changed-selection graph replay."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -71,7 +73,7 @@ def _indices(data):
     return torch.where(valid, tokens, -1).flatten(1).contiguous()
 
 
-def _reference(data, scale):
+def _check_forward(actual, data, scale):
     q, k, v = (data[name].float() for name in ("q", "k", "v"))
     k, v = (x.repeat_interleave(q.shape[1] // k.shape[1], dim=1) for x in (k, v))
     scores = torch.einsum("thd,shd->hts", q, k) * scale
@@ -79,7 +81,12 @@ def _reference(data, scale):
     lse = scores.logsumexp(-1)
     probs = scores.softmax(-1).nan_to_num()
     out32 = torch.einsum("hts,shd->thd", probs, v)
-    return out32.to(data["q"].dtype), lse
+    expected = (
+        out32.to(data["q"].dtype),
+        out32 if actual[1] is not None else None,
+        lse,
+    )
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
 @pytest.fixture
@@ -97,8 +104,7 @@ def supported_gpu():
 def test_bitmap_forward(supported_gpu, heads, scale, lengths):
     data = _inputs(lengths=lengths, heads=heads)
     actual = flashinfer.qsa_forward(**data, scale=scale)
-    for result, expected in zip(actual, _reference(data, scale), strict=True):
-        torch.testing.assert_close(result, expected, atol=0.02, rtol=0.02)
+    _check_forward(actual, data, scale)
 
 
 @pytest.mark.parametrize("lengths", [(3, 5, 9), (65, 129)])
@@ -109,8 +115,7 @@ def test_indexed_forward(supported_gpu, lengths):
     actual = flashinfer.qsa_indexed_forward(
         data["q"], data["k"], data["v"], _indices(data)
     )
-    for result, expected in zip(actual, _reference(data, 1 / 16), strict=True):
-        torch.testing.assert_close(result, expected, atol=0.02, rtol=0.02)
+    _check_forward(actual, data, 1 / 16)
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -136,15 +141,17 @@ def test_changed_selection_replay(supported_gpu, indexed):
     with torch.cuda.graph(graph, stream=stream):
         captured = run()
     graph.replay()
-    for actual, reference in zip(captured, expected, strict=True):
-        torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(captured, expected)
     if indexed:
         indices.fill_(-1)
     else:
         data["sel_blocks"].zero_()
     graph.replay()
-    assert torch.count_nonzero(captured[0]) == 0
-    assert torch.isneginf(captured[1]).all()
+    out, out_fp32, lse = captured
+    assert torch.count_nonzero(out) == 0
+    if out_fp32 is not None:
+        assert torch.count_nonzero(out_fp32) == 0
+    assert torch.isneginf(lse).all()
 
 
 def test_invalid_inputs(supported_gpu):
@@ -157,6 +164,26 @@ def test_invalid_inputs(supported_gpu):
         flashinfer.qsa_forward(**{**data, "q": data["q"].float()})
 
 
+@pytest.mark.parametrize("has_fp32", [False, True])
+def test_forward_return_contract(has_fp32):
+    data = _inputs(device="cpu")
+    tokens, heads, _ = data["q"].shape
+    result = {"out": data["q"], "lse": torch.empty(heads, tokens)}
+    if has_fp32:
+        result["out_fp32"] = data["q"].float()
+    with patch("flashinfer.qsa._cudnn_ops") as ops:
+        ops.return_value.qsa_forward.return_value = result
+        ops.return_value.qsa_indexed_forward.return_value = result
+        bitmap = flashinfer.qsa_forward(**data)
+        indexed = flashinfer.qsa_indexed_forward(
+            data["q"], data["k"], data["v"], _indices(data)
+        )
+    for out, out_fp32, lse in (bitmap, indexed):
+        assert out is result["out"]
+        assert out_fp32 is result.get("out_fp32")
+        assert lse is result["lse"]
+
+
 def test_trace_contracts():
     data = _inputs(device="cpu")
     bitmap = flashinfer.qsa_forward.fi_trace(**data)
@@ -165,7 +192,9 @@ def test_trace_contracts():
     )
     for trace in (bitmap, indexed):
         assert trace["outputs"]["lse"]["shape"] == ["num_q_heads", "num_tokens"]
-        assert tuple(trace["outputs"]) == ("out", "lse")
+        assert tuple(trace["outputs"]) == ("out", "out_fp32", "lse")
+        assert trace["outputs"]["out_fp32"]["optional"] is True
+        assert trace["outputs"]["out_fp32"]["dtype"] == "float32"
         assert trace["outputs"]["out"]["dtype"] == "bfloat16"
         assert trace["outputs"]["lse"]["dtype"] == "float32"
         assert trace["axes"]["head_dim"]["value"] == 256
