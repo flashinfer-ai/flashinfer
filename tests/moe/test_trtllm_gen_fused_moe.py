@@ -3384,6 +3384,119 @@ def test_mxfp8_block_scale_moe_routing_replay_out(routing_method_type, num_token
     )
 
 
+def test_minimax2_single_cta_routing_replay_and_gemm1_bias(cache_permute_indices):
+    """MiniMax2 128-expert top-4 at 16 tokens exercises mPtrRoutingReplayOut and
+    mPtrPermutedIdxToExpandedIdx (via gemm1_bias) in routingMiniMax2SingleCtaKernel."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability not in [(10, 0), (10, 3)]:
+        pytest.skip("MiniMax2 single-CTA routing specialization targets SM100/SM103.")
+
+    torch.manual_seed(0)
+    device = torch.device("cuda:0")
+    num_tokens, hidden_size, intermediate_size = 16, 512, 512
+    num_experts, top_k = 128, 4
+
+    planted = torch.rand((num_tokens, num_experts), device=device).argsort(dim=-1)[
+        :, :top_k
+    ]
+    routing_logits = -6.0 * torch.ones(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    routing_logits.scatter_(
+        -1, planted, torch.full(planted.shape, 6.0, device=device, dtype=torch.float32)
+    )
+    routing_bias = torch.zeros(num_experts, device=device, dtype=torch.float32)
+
+    hidden_states = torch.randn(
+        (num_tokens, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    gemm1_weights = torch.randn(
+        (num_experts, intermediate_size, hidden_size),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    gemm2_weights = torch.randn(
+        (num_experts, hidden_size, intermediate_size),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    quant_impl = FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8)
+    quant_weights = quant_impl.quantize_weights(
+        gemm1_weights, gemm2_weights, hidden_states
+    )
+    quant_inputs = quant_impl.quantize_inputs(hidden_states)
+
+    routing_replay_out = torch.full(
+        (num_tokens, top_k), -1, device=device, dtype=torch.int16
+    )
+    output = trtllm_fp8_block_scale_moe(
+        routing_logits=routing_logits,
+        routing_bias=routing_bias,
+        hidden_states=quant_inputs["hidden_states"],
+        hidden_states_scale=quant_inputs["hidden_states_scale"],
+        gemm1_weights=quant_weights["gemm1_weights"],
+        gemm1_weights_scale=quant_weights["gemm1_scales"],
+        gemm2_weights=quant_weights["gemm2_weights"],
+        gemm2_weights_scale=quant_weights["gemm2_scales"],
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=0,
+        local_num_experts=num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.MiniMax2.value,
+        use_shuffled_weight=True,
+        weight_layout=WeightLayout.MajorK.value,
+        enable_pdl=True,
+        fp8_quantization_type=Fp8QuantizationType.MxFp8,
+        activation_type=ActivationType.Relu2.value,
+        routing_replay_out=routing_replay_out,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(
+        routing_replay_out.long().sort(dim=-1).values,
+        planted.sort(dim=-1).values,
+        rtol=0,
+        atol=0,
+    )
+
+    # gemm1_bias allocates permuted_idx_to_expanded_idx and consumes it in FC1.
+    gemm1_bias = 0.05 * torch.randn(
+        (num_experts, 2 * intermediate_size), device=device, dtype=torch.float32
+    )
+    run_moe_test(
+        num_tokens=num_tokens,
+        hidden_size=1024,
+        intermediate_size=intermediate_size,
+        moe_impl=FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
+        routing_config={
+            "num_experts": num_experts,
+            "top_k": top_k,
+            "padding": 8,
+            "n_groups": None,
+            "top_k_groups": None,
+            "routed_scaling": 1.0,
+            "has_routing_bias": True,
+            "routing_method_type": RoutingMethodType.MiniMax2,
+            "compatible_moe_impls": [FP4Moe],
+            "compatible_intermediate_size": [intermediate_size],
+            "enable_autotune": False,
+        },
+        weight_processing={
+            "use_shuffled_weight": True,
+            "layout": WeightLayout.MajorK,
+            "compatible_moe_impls": [FP4Moe],
+        },
+        activation_type=ActivationType.Swiglu,
+        cache_permute_indices=cache_permute_indices,
+        routing_logits_dtype=torch.float32,
+        routing_bias_dtype=torch.float32,
+        gemm1_bias=gemm1_bias,
+    )
+
+
 def test_fp8_block_scale_moe_swiglu_oa_activation_param_validation():
     """FP8 block-scale OA params are scoped to the block-scale recipes with SwiGLU.
 

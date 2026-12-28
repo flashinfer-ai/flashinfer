@@ -44,14 +44,12 @@ static_assert(kTopK <= kTierMaxNumTopExperts);
 static_assert(kNumExperts <= kMaxNumThreads);
 
 __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel(Params params) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
   // Expert e, token t: bit (t & 31) of word e * kMaskWords + (t >> 5).
   __shared__ uint32_t smemTokenMask[kNumExperts * kMaskWords];
   __shared__ uint8_t smemExpertOfPair[kMaxNumTokens * kTopK];
   // Exclusive scan of the tile-padded row counts over experts.
   __shared__ int32_t smemRowOffset[kNumExperts];
   __shared__ int32_t smemWarpNumCtas[kNumExpertWarps];
-  __shared__ int32_t smemWarpNumRows[kNumExpertWarps];
 
   int32_t const tid = threadIdx.x;
   int32_t const numThreads = blockDim.x;
@@ -67,9 +65,14 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
   }
   __syncthreads();
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   if (params.mUsePdl) {
     cudaGridDependencySynchronize();
+    // Downstream GEMMs guard every routing-dependent load with a grid dependency wait,
+    // so they can launch and run their prologue while this CTA computes the routing.
+    cudaTriggerProgrammaticLaunchCompletion();
   }
+#endif
 
   // Reuse the routingCustom expert selection, one warp per token.
   auto block = cg::this_thread_block();
@@ -95,54 +98,46 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
   }
   __syncthreads();
 
-  // One thread per expert computes counts and offsets within its warp.
+  // One thread per expert computes counts and CTA offsets within its warp.
   int32_t count = 0;
   int32_t numCta = 0;
   int32_t ctaOffsetInWarp = 0;
-  int32_t rowOffsetInWarp = 0;
   if (tid < kNumExperts) {
     for (int w = 0; w < numTokenWords; ++w) {
       count += __popc(smemTokenMask[tid * kMaskWords + w]);
     }
     numCta = divUpLog2<int32_t>(count, paddingLog2);
-    int32_t const numRows = mulLog2<int32_t>(numCta, paddingLog2);
     int32_t inclCtas = numCta;
-    int32_t inclRows = numRows;
 #pragma unroll
     for (int o = 1; o < WarpSize; o <<= 1) {
       int32_t const c = __shfl_up_sync(0xffffffffu, inclCtas, o);
-      int32_t const r = __shfl_up_sync(0xffffffffu, inclRows, o);
       if (laneIdx >= o) {
         inclCtas += c;
-        inclRows += r;
       }
     }
     if (laneIdx == WarpSize - 1) {
       smemWarpNumCtas[warpIdx] = inclCtas;
-      smemWarpNumRows[warpIdx] = inclRows;
     }
     ctaOffsetInWarp = inclCtas - numCta;
-    rowOffsetInWarp = inclRows - numRows;
   }
   __syncthreads();
 
   if (tid < kNumExperts) {
     int32_t ctaOffset = ctaOffsetInWarp;
-    int32_t rowOffset = rowOffsetInWarp;
     int32_t numNonExitingCtas = 0;
 #pragma unroll
     for (int w = 0; w < kNumExpertWarps; ++w) {
       int32_t const c = smemWarpNumCtas[w];
       if (w < warpIdx) {
         ctaOffset += c;
-        rowOffset += smemWarpNumRows[w];
       }
       numNonExitingCtas += c;
     }
+    int32_t const rowOffset = mulLog2<int32_t>(ctaOffset, paddingLog2);
     smemRowOffset[tid] = rowOffset;
 
     // All experts are local, so the local expert index is the expert index.
-    int32_t const mnLimit2 = mulLog2<int32_t>(ctaOffset, paddingLog2) + count;
+    int32_t const mnLimit2 = rowOffset + count;
     for (int cta = 0; cta < numCta; ++cta) {
       params.mPtrCtaIdxXyToBatchIdx[ctaOffset + cta] = tid;
       int32_t const mnLimit1 = mulLog2<int32_t>(ctaOffset + cta + 1, paddingLog2);
@@ -181,11 +176,6 @@ __global__ void __launch_bounds__(kMaxNumThreads) routingMiniMax2SingleCtaKernel
       params.mPtrPermutedIdxToTokenIdx[permutedIdx] = tokenIdx;
     }
   }
-
-  if (params.mUsePdl) {
-    cudaTriggerProgrammaticLaunchCompletion();
-  }
-#endif
 }
 
 // Query each call because a process can switch its current device.
@@ -206,8 +196,8 @@ bool isSupportedCall(routingCustom::Data const& data, int32_t numFusedSharedExpe
          data.mPostprocessType == RoutingPostprocessType::ScaledSumNormalize &&
          data.mDtypeInput == tg::Dtype::Fp32 && data.mDtypeBias == tg::Dtype::Fp32 &&
          data.mDtypeOutput == tg::Dtype::Bfloat16 && data.mNumExperts == kNumExperts &&
-         data.mTopK == kTopK && numFusedSharedExpert == 0 && nGroup <= 1 &&
-         data.mLocalExpertsStartIdx == 0 && data.mLocalExpertsStrideLog2 == 0 &&
+         data.mTopK == kTopK && numFusedSharedExpert == 0 && data.mNumFusedSharedExperts == 0 &&
+         nGroup <= 1 && data.mLocalExpertsStartIdx == 0 && data.mLocalExpertsStrideLog2 == 0 &&
          data.mNumLocalExperts == kNumExperts && data.mPtrTopKIds == nullptr &&
          data.mPtrScores != nullptr && data.mPtrRoutingBias != nullptr &&
          data.mPtrNumActiveTokens == nullptr && data.mPtrNumTokensPerExpert == nullptr &&
