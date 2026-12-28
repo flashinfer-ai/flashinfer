@@ -655,6 +655,66 @@ class TestSelectiveStateUpdateInt16(TestSelectiveStateUpdate):
         )
 
 
+@pytest.mark.parametrize(
+    "algorithm", [a for a in _get_algorithms() if a != "horizontal"]
+)
+@pytest.mark.parametrize("dim", [64, 80])
+def test_int16_pad_slot_does_not_read_state_scale(dim, algorithm):
+    """A padding row must behave like a zero state, whatever precedes state_scale."""
+    batch, nheads, dstate = 4, 8, 128
+    inputs = create_test_inputs(
+        batch,
+        nheads,
+        dim,
+        dstate,
+        2,
+        torch.bfloat16,
+        weight_dtype=torch.float32,
+        matrixA_dtype=torch.float32,
+        state_dtype=torch.int16,
+        generate_z=False,
+        seed=0,
+    )
+    state = inputs["state_cache"]
+    scale = inputs["state_scale"].reshape(state.shape[0], nheads, dim)
+
+    def run(slots, state, scale):
+        return flashinfer.mamba.selective_state_update(
+            state,
+            inputs["x"],
+            inputs["dt"],
+            inputs["A"],
+            inputs["B"],
+            inputs["C"],
+            D=inputs["D"],
+            dt_bias=inputs["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=slots,
+            pad_slot_id=-1,
+            state_scale=scale,
+            algorithm=algorithm,
+        )
+
+    slots = torch.arange(batch, dtype=torch.int64, device="cuda")
+    zeroed = state.clone()
+    zeroed[1] = 0
+    y_ref = run(slots, zeroed, scale.clone())
+
+    # Slot -1 of the view is the NaN row in front of it.
+    padded_scale = torch.full(
+        (scale.shape[0] + 1, nheads, dim), float("nan"), device="cuda"
+    )
+    padded_scale[1:] = scale
+    test_state = state.clone()
+    slots[1] = -1
+    y_test = run(slots, test_state, padded_scale[1:])
+
+    torch.testing.assert_close(y_test, y_ref)
+    assert torch.equal(test_state[1], state[1])
+    assert torch.equal(padded_scale[2], scale[1])
+    assert torch.isnan(padded_scale[0]).all()
+
+
 def _get_algorithms_no_horizontal():
     """Return algorithms that support stochastic rounding (no horizontal)."""
     major, _ = get_compute_capability(torch.device("cuda"))
