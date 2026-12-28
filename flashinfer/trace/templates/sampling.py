@@ -825,6 +825,10 @@ def _top_k_renorm_probs_reference(probs, top_k, **_unused):
     return (p_masked / (p_masked.sum(dim=-1, keepdim=True) + 1e-20)).to(probs.dtype)
 
 
+# Inlined into the dumped JSON so the rendered reference is runnable standalone.
+_top_k_renorm_probs_reference._trace_reference_dependencies = (_top_k_keep_mask,)
+
+
 def _top_k_renorm_probs_init(
     *,
     batch_size: int,
@@ -864,6 +868,10 @@ def _top_k_mask_logits_reference(logits, top_k, **_unused):
     x = logits.to(torch.float32)
     mask = _top_k_keep_mask(x, top_k)
     return torch.where(mask, x, torch.full_like(x, float("-inf"))).to(logits.dtype)
+
+
+# Inlined into the dumped JSON so the rendered reference is runnable standalone.
+_top_k_mask_logits_reference._trace_reference_dependencies = (_top_k_keep_mask,)
 
 
 def _top_k_mask_logits_init(
@@ -916,6 +924,15 @@ def _top_k_top_p_sampling_from_logits_reference(
     if indices is not None:
         probs = probs[indices.to(torch.long)]
     return probs.argmax(dim=-1).to(torch.int32)
+
+
+# Inlined into the dumped JSON so the rendered reference is runnable standalone.
+_top_k_top_p_sampling_from_logits_reference._trace_reference_dependencies = (
+    _top_k_keep_mask,
+    _top_k_mask_logits_reference,
+    _top_k_renorm_probs_reference,
+    _top_p_renorm_probs_reference,
+)
 
 
 def _top_k_top_p_sampling_from_logits_init(
