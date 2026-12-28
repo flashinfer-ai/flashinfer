@@ -56,7 +56,10 @@ def cute_dsl_stack_issues(recorded: str, expected: Mapping[str, str]) -> list[st
         name, sep, version = item.partition("==")
         if not sep:
             return [f"malformed entry {item!r}"]
-        versions[canonicalize_distribution(name)] = version
+        name = canonicalize_distribution(name)
+        if name in versions:
+            return [f"duplicate entry {name}"]
+        versions[name] = version
     issues = []
     for package, version in expected.items():
         package = canonicalize_distribution(package)

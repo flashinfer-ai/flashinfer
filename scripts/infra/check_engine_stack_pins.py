@@ -3,14 +3,16 @@
 
 CuTe-DSL provider objects load only on the exact apache-tvm-ffi /
 nvidia-cutlass-dsl versions they were built with, so a stack no serving engine
-installs ships objects nobody loads. Exits 1 when the configured stack matches
-neither engine, and warns when it matches only one. A fetch failure is a
-warning: the check guards the release, it is not a dependency of it.
+installs ships objects nobody loads. Exits 1 only when every engine's pins were
+read and none matches; a partial match, or a mismatch while some engine's pins
+could not be read, is a warning: the check guards the release, it is not a
+dependency of it.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import sys
@@ -52,6 +54,28 @@ def compare(
     return matching, differences
 
 
+def verdict(
+    matching: list[str], differences: list[str], unread: list[str]
+) -> tuple[str | None, str]:
+    """GitHub annotation level (None, "warning" or "error") and its message."""
+    if not matching and not unread:
+        return "error", (
+            "provider_runtime_stack matches no serving engine, so no CuTe-DSL "
+            "provider object would load there:\n  " + "\n  ".join(differences)
+        )
+    if not matching:
+        return "warning", (
+            "provider_runtime_stack matches none of the engine pins read; "
+            f"could not read {', '.join(unread)}:\n  " + "\n  ".join(differences)
+        )
+    if differences:
+        return "warning", (
+            "provider_runtime_stack differs from some engine pins:\n  "
+            + "\n  ".join(differences)
+        )
+    return None, ""
+
+
 def _fetch(url: str) -> str:
     with urllib.request.urlopen(url, timeout=30) as response:
         return response.read().decode("utf-8")
@@ -68,12 +92,13 @@ def main() -> int:
         "provider_runtime_stack"
     ]
 
-    engine_pins = {}
+    engine_pins, unread = {}, []
     for engine, url in ENGINE_PIN_SOURCES.items():
         try:
             engine_pins[engine] = parse_engine_pins(_fetch(url))
-        except OSError as error:
+        except (OSError, http.client.HTTPException, UnicodeDecodeError) as error:
             print(f"::warning::could not read {engine} pins from {url}: {error}")
+            unread.append(engine)
     if not engine_pins:
         return 0
 
@@ -81,18 +106,10 @@ def main() -> int:
     print(f"provider_runtime_stack: {stack}")
     for engine, pins in engine_pins.items():
         print(f"{engine} pins: {pins}")
-    if not matching:
-        print(
-            "::error::provider_runtime_stack matches no serving engine, so no "
-            "CuTe-DSL provider object would load there:\n  " + "\n  ".join(differences)
-        )
-        return 1
-    if differences:
-        print(
-            "::warning::provider_runtime_stack differs from some engine pins:\n  "
-            + "\n  ".join(differences)
-        )
-    return 0
+    level, message = verdict(matching, differences, unread)
+    if level:
+        print(f"::{level}::{message}")
+    return 1 if level == "error" else 0
 
 
 if __name__ == "__main__":

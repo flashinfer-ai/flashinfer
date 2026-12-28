@@ -502,17 +502,38 @@ def test_install_provider_runtime_stack_pins_tvm_ffi_and_dsl(tmp_path):
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "PYTHONPATH": str(stub.parent),
     }
-    env.pop("TVM_FFI_REF", None)
-    env.pop("PIP_CONSTRAINT", None)
+    for name in ("TVM_FFI_REF", "CUTLASS_DSL_VERSION", "PIP_CONSTRAINT"):
+        env.pop(name, None)
     script = (
         f'set -euo pipefail\nsource "{common_script}"\ninstall_provider_runtime_stack\n'
     )
-
-    subprocess.run(["bash", "-c", script], check=True, env=env, capture_output=True)
-
     stack = json.loads((repo_root / "ci" / "cuda-versions.json").read_text())[
         "provider_runtime_stack"
     ]
+
+    # ci/setup_python.env overrides that would build on another stack fail
+    # before anything is installed; the pinned DSL version is accepted.
+    for override, error in (
+        ({"TVM_FFI_REF": "main"}, "TVM_FFI_REF=main"),
+        ({"CUTLASS_DSL_VERSION": "4.9.0"}, "CUTLASS_DSL_VERSION=4.9.0 conflicts"),
+    ):
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env={**env, **override},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert not log.exists()
+
+    subprocess.run(
+        ["bash", "-c", script],
+        check=True,
+        env={**env, "CUTLASS_DSL_VERSION": stack["nvidia-cutlass-dsl"]},
+        capture_output=True,
+    )
+
     constraints = ",".join(f"{p}=={v}" for p, v in stack.items())
     installs = log.read_text().splitlines()
     assert installs[0] == f"apache-tvm-ffi|{constraints}"
@@ -1741,6 +1762,10 @@ def test_provider_runtime_stack_issues(provider_validation_module):
     ]
     assert validation.cute_dsl_stack_issues("nvidia-cutlass-dsl==4.8.0", stack) == [
         "apache-tvm-ffi missing"
+    ]
+    duplicate = _stack_string(stack) + ";apache_tvm_ffi==0.1.16"
+    assert validation.cute_dsl_stack_issues(duplicate, stack) == [
+        "duplicate entry apache-tvm-ffi"
     ]
 
 

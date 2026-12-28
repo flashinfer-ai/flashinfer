@@ -189,11 +189,27 @@ def test_engine_stack_pins_compare(engine_pins_module):
 
 
 @pytest.mark.cpu_only
+def test_engine_stack_pins_verdict(engine_pins_module):
+    verdict = engine_pins_module.verdict
+    diff = ["vLLM: nvidia-cutlass-dsl pinned 4.9.0, provider stack 4.8.0"]
+
+    assert verdict(["vLLM", "SGLang"], [], []) == (None, "")
+    assert verdict(["SGLang"], diff, [])[0] == "warning"
+    assert verdict([], diff, [])[0] == "error"
+    # SGLang unread: a vLLM mismatch alone does not prove no engine can load.
+    level, message = verdict([], diff, ["SGLang"])
+    assert level == "warning"
+    assert "could not read SGLang" in message
+
+
+@pytest.mark.cpu_only
 def test_release_build_checks_engine_stack_pins():
     workflow = (REPO_ROOT / ".github" / "workflows" / "release-build.yml").read_text(
         encoding="utf-8"
     )
     assert "python3 scripts/infra/check_engine_stack_pins.py" in workflow
+    # Re-running an older release tag must not fail on the missing script.
+    assert "if [ -f scripts/infra/check_engine_stack_pins.py ]" in workflow
 
 
 @pytest.mark.cpu_only

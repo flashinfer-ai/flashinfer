@@ -250,12 +250,19 @@ provider_runtime_stack_constraints() {
 # use the environment as is (--no-isolation, e.g. the PR AOT lane), where the
 # constraints of setup_jit_cache_python_build never apply. The DSL goes through
 # install_cutlass_dsl.sh so its CUDA extra and libs packages stay consistent.
-# Skipped when TVM_FFI_REF overrides TVM-FFI on purpose; provider validation then
-# rejects the CuTe-DSL objects as built on another stack.
+# Fails before installing when a ci/setup_python.env override asks for another
+# stack: the objects built on it would load in no serving engine.
 install_provider_runtime_stack() {
+  local pinned_dsl
+  pinned_dsl=$(PYTHONPATH="${_JIT_CACHE_COMMON_DIR}/../.." python3 -c \
+    'from build_utils import get_provider_runtime_stack as s; print(s()["nvidia-cutlass-dsl"])') || return 1
   if [ -n "${TVM_FFI_REF:-}" ]; then
-    echo "TVM_FFI_REF=${TVM_FFI_REF}: not installing provider_runtime_stack"
-    return 0
+    echo "ERROR: TVM_FFI_REF=${TVM_FFI_REF} overrides apache-tvm-ffi, but CuTe-DSL provider objects must be built on provider_runtime_stack in ci/cuda-versions.json; unset TVM_FFI_REF or change provider_runtime_stack" >&2
+    return 1
+  fi
+  if [ -n "${CUTLASS_DSL_VERSION:-}" ] && [ "${CUTLASS_DSL_VERSION}" != "${pinned_dsl}" ]; then
+    echo "ERROR: CUTLASS_DSL_VERSION=${CUTLASS_DSL_VERSION} conflicts with nvidia-cutlass-dsl==${pinned_dsl} in provider_runtime_stack (ci/cuda-versions.json); unset CUTLASS_DSL_VERSION or change provider_runtime_stack" >&2
+    return 1
   fi
   local constraint
   constraint=$(mktemp) || return 1

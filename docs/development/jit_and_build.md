@@ -102,7 +102,9 @@ on `provider_runtime_stack` in `ci/cuda-versions.json`, the `apache-tvm-ffi` and
 releases. The build adds them to its pip constraints, provider validation
 rejects a CuTe-DSL `meta.json` recorded on any other stack, and the release
 build runs `scripts/infra/check_engine_stack_pins.py` against both engines'
-main branches. Bump the stack together with the engines.
+main branches. The PR AOT lane installs the same stack and fails on a
+`TVM_FFI_REF` or `CUTLASS_DSL_VERSION` override from `ci/setup_python.env`
+that names another one. Bump the stack together with the engines.
 
 Operations register in `flashinfer/jit/cute_dsl_aot.py`
 (`CuteDslAOTOperation`: module name, architectures, kernel configs, spec factory).
