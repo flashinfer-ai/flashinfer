@@ -1,6 +1,8 @@
 """CuTe-DSL kernels served from jit-cache providers (no GPU, no CuTe compile)."""
 
 import json
+import os
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,59 @@ class _ExportedKernel:
 
     def export_to_c(self, path, function_name):
         Path(path).write_bytes(self.payload)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("omitted", [(), ("k1",), ("k0", "k1")])
+@pytest.mark.parametrize("scheme", ["", "purelib", "platlib"])
+def test_wheel_requires_each_registered_gdn_object(
+    tmp_path, monkeypatch, omitted, scheme
+):
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90a")
+    monkeypatch.delenv("CUTE_EXPERIMENTAL_DSL_ARCH", raising=False)
+
+    def configs(target):
+        assert target == "sm120a"
+        assert os.environ["CUTE_DSL_ARCH"] == "sm_120a"
+        assert os.environ["CUTE_EXPERIMENTAL_DSL_ARCH"] == "sm_120a"
+        return {"k0": (), "k1": ()}
+
+    operation = cute_dsl_aot.CuteDslAOTOperation(
+        "gdn_delta_rule_dsl", frozenset({"sm120a"}), configs, _unused_spec_factory
+    )
+    package = "flashinfer_jit_cache.providers.sm120f"
+    module = "gdn_delta_rule_dsl_sm120a_cute_dsl"
+    prefix = "flashinfer_jit_cache/providers/sm120f"
+    if scheme:
+        prefix = f"provider-0.0.data/{scheme}/{prefix}"
+    wheel = tmp_path / "provider.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(f"{prefix}/jit_cache/sampling/sampling.so", b"")
+        modules = ["sampling"]
+        for name in ("k0", "k1"):
+            if name not in omitted:
+                archive.writestr(f"{prefix}/jit_cache/{module}/{name}.o", b"")
+        if len(omitted) < 2:
+            modules.append(module)
+        archive.writestr(f"{prefix}/manifest.json", json.dumps({"modules": modules}))
+
+    if omitted:
+        with pytest.raises(
+            RuntimeError, match=rf"missing {len(omitted)} .*{omitted[0]}"
+        ):
+            cute_dsl_aot.verify_cute_dsl_wheel_objects(
+                wheel, package, "sm120f", (operation,)
+            )
+    else:
+        cute_dsl_aot.verify_cute_dsl_wheel_objects(
+            wheel, package, "sm120f", (operation,)
+        )
+    assert os.environ["CUTE_DSL_ARCH"] == "sm_90a"
+    assert "CUTE_EXPERIMENTAL_DSL_ARCH" not in os.environ
+
+
+def _unused_spec_factory(_):
+    pytest.fail("wheel validation must not compile or construct a kernel spec")
 
 
 @pytest.fixture

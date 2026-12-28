@@ -26,7 +26,9 @@ the same :class:`JitSpecCuteDsl` the runtime builds. Exported objects land in
 import json
 import os
 import shutil
+import zipfile
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing import get_context
 from pathlib import Path
@@ -100,6 +102,58 @@ def _set_target(arch: str) -> None:
         os.environ[variable] = _cute_dsl_arch(arch)
 
 
+@contextmanager
+def _use_target(arch: str):
+    previous = {variable: os.environ.get(variable) for variable in _ARCH_VARIABLES}
+    _set_target(arch)
+    try:
+        yield
+    finally:
+        for variable, value in previous.items():
+            if value is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = value
+
+
+def verify_cute_dsl_wheel_objects(
+    wheel_path: Path,
+    package: str,
+    arch: str,
+    operations: Sequence[CuteDslAOTOperation],
+) -> None:
+    """Check the finished wheel against the registered kernel names."""
+    packaged = set()
+    with zipfile.ZipFile(wheel_path) as archive:
+        for member in archive.namelist():
+            root, _, rest = member.partition("/")
+            if root.endswith(".data"):
+                # Platform wheels may install the provider from a wheel scheme.
+                scheme, _, path = rest.partition("/")
+                if scheme in ("purelib", "platlib"):
+                    packaged.add(path)
+            else:
+                packaged.add(member)
+    prefix = package.replace(".", "/") + "/jit_cache"
+    missing = []
+    for target in provider_cute_dsl_targets(arch):
+        with _use_target(target):
+            for operation in operations:
+                if target not in operation.architectures:
+                    continue
+                module = f"{operation.module_name}_{target}_cute_dsl"
+                expected = {
+                    f"{prefix}/{module}/{name}.o" for name in operation.configs(target)
+                }
+                missing.extend(sorted(expected - packaged))
+    if missing:
+        examples = ", ".join(missing[:5])
+        raise RuntimeError(
+            f"{wheel_path.name} is missing {len(missing)} registered CuTe-DSL "
+            f"objects: {examples}"
+        )
+
+
 def _export_kernel(operation, name, config, arch, jit_dir):
     """Compile and export one kernel into ``jit_dir``; never touches a GPU."""
     _set_target(arch)
@@ -152,9 +206,7 @@ def _compile_and_package_target(arch, out_dir, operations, workers):
         workers = int(os.environ.get("FLASHINFER_CUTE_DSL_AOT_WORKERS", "8"))
     workers = max(1, cap_cute_dsl_compile_workers(workers))
     summary = {}
-    previous = {variable: os.environ.get(variable) for variable in _ARCH_VARIABLES}
-    _set_target(arch)
-    try:
+    with _use_target(arch):
         for operation in selected:
             configs = operation.configs(arch)
             if not configs:
@@ -202,12 +254,6 @@ def _compile_and_package_target(arch, out_dir, operations, workers):
             (destination / _META_FILENAME).write_text(
                 json.dumps(results[0][1], indent=2, sort_keys=True) + "\n"
             )
-    finally:
-        for variable, value in previous.items():
-            if value is None:
-                os.environ.pop(variable, None)
-            else:
-                os.environ[variable] = value
     return summary
 
 
