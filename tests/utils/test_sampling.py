@@ -3164,7 +3164,7 @@ def test_sampling_from_logits_seed_offset_reproducibility(batch_size, vocab_size
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("deterministic", [True, False])
 @pytest.mark.parametrize("batch_size", [1, 99])
-@pytest.mark.parametrize("vocab_size", [1, 3, 111, 32000, 32001, 128256])
+@pytest.mark.parametrize("vocab_size", [1, 3, 111, 32000, 32001, 32002, 128256])
 def test_sampling_from_logits_half_precision_matches_float32(
     batch_size, vocab_size, deterministic, dtype
 ):
@@ -3179,14 +3179,16 @@ def test_sampling_from_logits_half_precision_matches_float32(
     strided = logits.repeat_interleave(2, dim=1)[:, ::2]
     assert not strided.is_contiguous() or vocab_size == 1
 
-    # contiguous views that start 1, 2 and 3 elements into a buffer, so that the data
-    # pointer is not aligned for the kernel's widest half-precision load
+    # contiguous views that start inside a buffer: shifts of 1, 2 and 3 elements are not
+    # aligned for the kernel's widest half-precision load and are copied to float32, a
+    # shift of 4 elements is 8-byte aligned and is read in place
     shifted = []
-    for shift in (1, 2, 3):
+    for shift in (1, 2, 3, 4):
         buffer = torch.empty(shift + logits.numel(), device="cuda:0", dtype=dtype)
         buffer[shift:] = logits.flatten()
         shifted.append(buffer[shift:].view(batch_size, vocab_size))
         assert shifted[-1].is_contiguous()
+        assert (shifted[-1].data_ptr() % 8 == 0) == (shift == 4)
 
     for half, kwargs in [
         (logits, {}),
