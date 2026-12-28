@@ -3037,10 +3037,7 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
 
 @requires_gvr2
 def test_gvr2_cutoff_tie_breaks_by_original_column_index():
-    """Equal-score cutoff ties in GVR2 quadratic refinement must break by
-    original logical column index (``ci[j] < ci[i]`` / ``s_ci[j] < s_ci[i]``)
-    rather than atomically assigned scratch-buffer slot order (``j < i``),
-    which depends on warp scheduling and makes repeated prefills non-deterministic."""
+    """Register prefill quadratic refinement favors the larger column on ties."""
     rows = 4096
     scores = torch.zeros(rows, 3072, device=_DEV, dtype=torch.float32)
     scores[:, :511] = torch.arange(512, 1, -1, device=_DEV, dtype=torch.float32)
@@ -3055,5 +3052,23 @@ def test_gvr2_cutoff_tie_breaks_by_original_column_index():
         backend="gvr_2",
     )
     expected = torch.arange(512, device=_DEV, dtype=torch.int32)
-    expected[-1] = 830
+    expected[-1] = 919
+    assert torch.equal(indices.sort(dim=-1).values, expected.expand_as(indices))
+
+
+@requires_gvr2
+def test_gvr2_reg_clus_cutoff_tie_breaks_by_original_column_index():
+    """Clustered register decode favors the largest tied column in quadratic refinement."""
+    rows, n, top_k = 8, 32768, 2048
+    scores = torch.full((rows, n), -1.0, device=_DEV, dtype=torch.float32)
+    # Keep both bracket endpoints in the first 1024 sampled columns.
+    scores[:, 1:top_k] = 2.0
+    scores[:, n // 2 :: 256] = 0.0  # 64 ties across CTAs for the last slot
+    # Same bin, smaller unsigned key. Also exercise an odd candidate count.
+    scores[::2, -1] = -1e-5
+    lengths = torch.full((rows,), n, device=_DEV, dtype=torch.int32)
+    indices, _ = _run_gvr2(scores, lengths, top_k, None)
+    _assert_family(rows, n, top_k, 1, 1, "reg_clus", hint_free=True)
+    expected = torch.arange(1, top_k + 1, device=_DEV, dtype=torch.int32)
+    expected[-1] = n - 256
     assert torch.equal(indices.sort(dim=-1).values, expected.expand_as(indices))
