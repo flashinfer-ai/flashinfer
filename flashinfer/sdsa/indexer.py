@@ -62,7 +62,8 @@ def indexer_scores(
         int32 ``[requests, blocks]``: each request's pages of 64 keys. Only pages
         below a group's length are read.
     context_lengths : torch.Tensor
-        int32 ``[groups]``: each group's number of keys.
+        int32 ``[groups]``: each group's number of keys. On Triton and SM90
+        CUDA, lengths above the score width are clamped to that width.
     requests : torch.Tensor
         int32 ``[groups]``: each group's request, a row of ``block_table``. A
         group of length 0 reads nothing, so its entry can hold any value.
@@ -165,6 +166,7 @@ def indexer_scores(
                 requests,
                 scores,
                 scores.stride(0),
+                max_context,
                 ROWS=rows,
                 FMT=fmt,
                 PAGES=pages,

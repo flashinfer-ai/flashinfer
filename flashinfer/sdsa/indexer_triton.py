@@ -104,6 +104,7 @@ def sdsa_scorer_kernel(
     requests_ptr,
     scores_ptr,
     scores_stride,
+    max_context,
     ROWS: tl.constexpr,
     FMT: tl.constexpr,
     PAGES: tl.constexpr,
@@ -111,7 +112,7 @@ def sdsa_scorer_kernel(
     """Score PAGES 64-key pages of a group's request against the group's ROWS
     query rows, padded to 16 rows for the MMA."""
     group, run = tl.program_id(0), tl.program_id(1)
-    length = tl.load(context_lengths_ptr + group)
+    length = tl.minimum(tl.load(context_lengths_ptr + group), max_context)
     first = run * PAGES
     if first * PAGE >= length:
         return

@@ -142,7 +142,8 @@ def test_indexer_scores_match_reference_and_replay(
 
     def prepare(lengths: list[int]) -> None:
         context.copy_(torch.tensor(lengths, dtype=torch.int32))
-        ends = (context[:, None] + 63) // 64  # group j's, for request requests[j]
+        # The table covers the score width even if a replay supplies more keys.
+        ends = (context[:, None].clamp(max=capacity) + 63) // 64
         shuffled = torch.randperm(pages, device="cuda")[: table.numel()].int()
         past = torch.arange(width, device="cuda") >= ends
         table[requests.long()] = shuffled.view_as(table).masked_fill(past, 2**31 - 1)
@@ -150,6 +151,7 @@ def test_indexer_scores_match_reference_and_replay(
 
     def check(lengths: list[int]) -> None:
         for group, length in enumerate(lengths):
+            length = min(length, capacity)
             mine = slice(group * rows, group * rows + rows)
             assert bool((scores[mine, length:] == -7).all())
             if not length:
@@ -185,6 +187,8 @@ def test_indexer_scores_match_reference_and_replay(
     with torch.cuda.graph(graph):
         run()
     replayed = [max(n - 61, 0) for n in reversed(lengths)]
+    if indexer.get_compute_capability(query.device)[0] != 10:
+        replayed[0] = capacity + 16385
     prepare(replayed)
     graph.replay()
     check(replayed)
@@ -1126,7 +1130,18 @@ def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> 
         boundary = 48 * 1024
         cases = [
             [n]
-            for n in (0, 1, 17, 63, 65, boundary - 1, boundary, boundary + 1, capacity)
+            for n in (
+                0,
+                1,
+                17,
+                63,
+                65,
+                boundary - 1,
+                boundary,
+                boundary + 1,
+                capacity,
+                capacity + 65,
+            )
         ]
     else:
         cases = [

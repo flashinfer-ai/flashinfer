@@ -968,6 +968,7 @@ struct ScoreParams {
   const int32_t* requests;
   float* scores;
   int64_t scores_stride;
+  int32_t max_context;
   int32_t rows;
 };
 
@@ -1018,7 +1019,7 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const ScorePara
   // long request can use the whole grid of its panel even if its neighbors are empty.
   const int base = kScoreGroups * blockIdx.x;
   const bool valid = lane < kScoreGroups && base + lane < p.groups;
-  const int n = valid ? p.lengths[base + lane] : 0;
+  const int n = valid ? min(p.lengths[base + lane], p.max_context) : 0;
   const int request_id = n > 0 ? p.requests[base + lane] : 0;
   const int steps = n > 0 ? 1 + (n - 1) / kScoreStep : 0;
   const int total = __reduce_add_sync(0xffffffff, steps);
@@ -1073,7 +1074,7 @@ template <bool Streaming>
 __global__ void __launch_bounds__(32 * kScoreWarps) score_one_kernel(const ScoreParams p) {
   constexpr int kShortKeys = 48 * 1024;
   constexpr int kQuarter = kPage / kScoreWarps;
-  const int length = p.lengths[0];
+  const int length = min(p.lengths[0], p.max_context);
   if (length <= 0) return;
   const int last = 1 + (length - 1) / kPage;
   const int warp = threadIdx.x / 32;
@@ -1295,6 +1296,7 @@ void sdsa_score_nvfp4(TensorView query, TensorView query_scales, TensorView key_
   p.requests = static_cast<const int32_t*>(requests.data_ptr());
   p.scores = static_cast<float*>(scores.data_ptr());
   p.scores_stride = scores.stride(0);
+  p.max_context = static_cast<int32_t>(std::min<int64_t>(scores.size(1), INT32_MAX));
   p.groups = static_cast<int32_t>(requests.size(0));
   p.rows = static_cast<int32_t>(scores.size(0) / p.groups);
   if (p.groups == 1 && block_table.size(0) == 1) {
