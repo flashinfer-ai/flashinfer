@@ -637,6 +637,8 @@ class AttnScoreConfig:
                 "banked_candidates and global_pooled are mutually exclusive"
             )
         if self.banked_raster:
+            # Limits of the balanced scorer itself. TMEM budget, MMA shape and
+            # weight placement are checked with every other layout below.
             if not (
                 self.contiguous_kv
                 and self.next_n is None
@@ -652,15 +654,11 @@ class AttnScoreConfig:
                 and not self.has_store_wg
                 and not self.publish_pipeline
                 and self.math_mode == "relu_fast"
-                and self.weight_in_smem is not False
                 and self.k_scale_load_role == "mma"
                 and not self.interleave_mma_scales
                 and self.cta_shards is None
                 and not self.split_qw_pipelines
-                and self.num_q_stages == 1
                 and self.stage_unroll == self.num_umma_stages == 1
-                and self.tmem_ld_wait == "stage"
-                and self.tmem_ld_width == 16
             ):
                 raise TacticRejected(
                     "balanced banked publication requires the two-stream prefill layout"
@@ -734,7 +732,8 @@ class AttnScoreConfig:
             object.__setattr__(
                 self,
                 "weight_in_smem",
-                self.banked_raster
+                # The ALU ReLU mask reads weights from registers.
+                (self.banked_raster and not self.relu_alu_count)
                 or bool(
                     not interleave
                     and self.epi_wg_kv > 2

@@ -68,6 +68,51 @@ def banked_raster_config(
     return cfg if tactic is None else tactic.apply_to_config(cfg)
 
 
+# The planned raster owns tile shape, writer layout, schedule and publication.
+# A stored scorer promoted to it keeps every other tuned field.
+BALANCED_RASTER_FIELDS = frozenset(
+    {
+        "cluster_q",
+        "cta_shards",
+        "ctas_per_sm",
+        "epi_wg_kv",
+        "epi_wg_q",
+        "kv_per_work_item",
+        "num_epi_wg",
+        "sched_mode",
+        "sched_reverse_q",
+        "skip_popc",
+        "store_warpgroup",
+        "store_warps_kv",
+        "store_warps_q",
+        "tile_kv",
+        "tile_q",
+    }
+)
+
+
+def balanced_scorer(k2_candidate):
+    """Promote a stored K2 block to the balanced schedule."""
+    kept = {
+        name: value
+        for name, value in k2_candidate.items()
+        if name not in BALANCED_RASTER_FIELDS
+    }
+    return {**kept, "sched_mode": "balanced"}
+
+
+def raster_geometry(cfg):
+    """What one wrapper's raster table, offsets and arena are built from."""
+    return (
+        cfg.tile_q,
+        cfg.tile_kv,
+        cfg.num_count_segments,
+        cfg.selector_kv_parts,
+        cfg.capacity_multiple,
+        cfg.candidate_header_words,
+    )
+
+
 def _banked_raster(
     cfg, rows, keys, ctas, compression_ratio, *, max_partitions=None, max_num_banks=None
 ):

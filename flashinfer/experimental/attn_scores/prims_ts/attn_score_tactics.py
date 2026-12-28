@@ -388,6 +388,13 @@ class AttnScoreTactic:
             if self.query_interleaved:
                 # This drain consumes lane-specific register weights.
                 changes["weight_in_smem"] = False
+        if (
+            cfg.banked_raster
+            and self.weight_in_smem is None
+            and changes.get("relu_alu_count", cfg.relu_alu_count)
+        ):
+            # Re-derive the balanced weight placement for the ALU ReLU mask.
+            changes["weight_in_smem"] = None
 
         def value(name):
             return changes.get(name, getattr(cfg, name))

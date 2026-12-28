@@ -510,21 +510,29 @@ def _decode_base_shortlist(shape):
 
 
 def decode_shortlist(shape, *, max_tile_q=None, base=None):
-    """Shortlist tactics plus the one-wave offer that decode autotuning appends."""
+    """Shortlist tactics, then a one-wave variant of each distinct stored offer."""
+    from .attn_score_shortlists import offer_key
+
     if base is None:
         base = _decode_base_shortlist(shape)
     if not base or not (
         geometry := _decode_one_wave_geometry(shape, max_tile_q=max_tile_q)
     ):
         return base
-    offer = dict(base[0])
-    offer.pop("inline_meta", None)
-    k2 = dict(offer.get("k2_candidate", {}))
-    k2.pop("tile_q", None)
-    if geometry.get("tile_q") == 1:
-        k2.pop("tile_kv", None)
-    offer["k2_candidate"] = {**k2, **geometry}
-    return (*base, offer)
+    seen = {offer_key(record) for record in base}
+    one_wave = []
+    for record in base:
+        offer = dict(record)
+        offer.pop("inline_meta", None)
+        k2 = dict(offer.get("k2_candidate", {}))
+        k2.pop("tile_q", None)
+        if geometry.get("tile_q") == 1:
+            k2.pop("tile_kv", None)
+        offer["k2_candidate"] = {**k2, **geometry}
+        if (key := offer_key(offer)) not in seen:
+            seen.add(key)
+            one_wave.append(offer)
+    return (*base, *one_wave)
 
 
 def one_wave_fits(shape, plan):
@@ -995,8 +1003,14 @@ def _prefill_table(
         if fields.get("sched_mode") == "balanced":
             if raster is None or base.packed_kv_origin or qkv_dtype != "fp8":
                 raise TacticRejected("no balanced raster for this prefill binding")
-            tactic = AttnScoreTactic(**fields)
+            # The ALU ReLU ratio decides the balanced weight placement.
+            tactic = AttnScoreTactic(**fields, **ratio)
             cfg = tactic.apply_to_config(raster)
+            if prefill_binding.raster_geometry(cfg) != prefill_binding.raster_geometry(
+                raster
+            ):
+                # One wrapper serves every balanced offer from one raster table.
+                raise TacticRejected("this scorer changes the planned raster")
             choice = CandidatePlan(
                 split_kv=cfg.split_kv,
                 tactic=tactic,
@@ -1032,9 +1046,21 @@ def _prefill_table(
         return replace(choice, sampler=sampler), cfg
 
     if records is None and not base.packed_kv_origin and raster is not None:
-        # Pair the geometry-derived scorer with the band's existing samplers.
-        balanced = dict(tactics[0], k2_candidate={"sched_mode": "balanced"})
-        tactics = chain_product(tactics, fallback=(balanced,))
+        # Like uniform-weight promotion, every stored scorer is also offered on
+        # the balanced schedule. The generic raster scorer stays first.
+        balanced = (
+            dict(tactics[0], k2_candidate={"sched_mode": "balanced"}),
+            *(
+                dict(
+                    record,
+                    k2_candidate=prefill_binding.balanced_scorer(
+                        record.get("k2_candidate", {})
+                    ),
+                )
+                for record in tactics
+            ),
+        )
+        tactics = chain_product(tactics, fallback=balanced)
     return tactics, bind
 
 

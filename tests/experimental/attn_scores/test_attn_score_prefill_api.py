@@ -918,6 +918,31 @@ def balanced_replay_probe():
         assert torch.equal(scores, ref[expected]), live
 
 
+@pytest.mark.parametrize(
+    "scorer",
+    [
+        dict(
+            tmem_ld_width=32,
+            tmem_ld_wait="chunk",
+            num_q_stages=2,
+            weight_in_smem=False,
+        ),
+        dict(relu_alu_count=2, relu_alu_period=8),
+    ],
+    ids=["tmem_ld", "alu_relu"],
+)
+def test_balanced_scorer_layouts_match_reference(scorer):
+    """Balanced prefill runs stored TMEM-load, weight and ALU ReLU choices."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(8192, 131072, 8, seed=5, compression_ratio=4)
+    tactic = AttnScoreTactic(sched_mode="balanced", **scorer)
+    with use_tactic(tactic):
+        wrapper = make_wrapper("primsts", case, math_mode="relu_fast")
+        indices = run_eager(wrapper, case)
+    check_result(wrapper, indices, case)
+
+
 def test_uniform_cutoff_is_schedule_independent():
     """A one-ULP difference at rank 512 must not depend on K2 or recovery."""
     from flashinfer import ThrowawayTopKSpec
@@ -935,9 +960,19 @@ def test_uniform_cutoff_is_schedule_independent():
     ids = torch.arange(0, 2048, 4, dtype=torch.int32, device="cuda")
     weight = 128**-0.5
     scores = 1536 * (case.key_scales[ids] * weight)
-    for schedule in ("grid_stride", "balanced"):
+    for tactic in (
+        AttnScoreTactic(sched_mode="grid_stride"),
+        AttnScoreTactic(sched_mode="balanced"),
+        AttnScoreTactic(
+            sched_mode="balanced",
+            tmem_ld_width=32,
+            tmem_ld_wait="chunk",
+            num_q_stages=2,
+        ),
+    ):
+        schedule = tactic.sched_mode
         for capacity in (16384, 512):
-            with use_tactic(AttnScoreTactic(sched_mode=schedule)):
+            with use_tactic(tactic):
                 wrapper = make_wrapper(
                     "primsts",
                     case,
