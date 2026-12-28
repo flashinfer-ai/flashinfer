@@ -71,6 +71,10 @@ class SmemGatheredSfKResource(SmemSfKResource):
         for quarter in cutlass.range_constexpr(self.cfg.tile_kv // WARP_SIZE):
             row = Int32(quarter * WARP_SIZE) + lane
             physical = self.positions[group, page + row]
+            if cutlass.const_expr(self.cfg.sample_limit is not None):
+                # Capped draws publish -1 past the row's count. Copy key 0's
+                # scale there; the proposal masks those draws.
+                physical = cutlass.max(physical, Int32(0))
             prims.cp_async_shared_global(
                 stage.data_ptr(row), self.scales.iterator + physical, 4, "ca"
             )

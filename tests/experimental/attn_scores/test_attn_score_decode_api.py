@@ -174,6 +174,20 @@ def test_decode_sampling_and_bank_limits():
         run_eager(wrapper(max_samples=512, max_num_banks=1), case)
 
 
+def test_capped_samples_on_l0_shape_match_reference():
+    """A sample cap below the plane sized from the context capacity still runs."""
+    from flashinfer import ThrowawayTopKSpec
+
+    max_keys = 32768
+    case = decode_case(
+        ragged_lengths(128, max_keys, seed=4), 1, 4, page_size=64, max_keys=max_keys
+    )
+    wrapper = make_wrapper(
+        case, heads=4, max_keys=max_keys, spec=ThrowawayTopKSpec(max_samples=512)
+    )
+    check_decode(run_eager(wrapper, case), case, 512)
+
+
 def test_fast_relu_sampler_mask_matches_reference():
     from flashinfer.experimental.attn_scores.prims_ts import use_tactic
     from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (

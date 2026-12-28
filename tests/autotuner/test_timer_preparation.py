@@ -119,3 +119,35 @@ def test_delay_helper_failure_still_reaches_group_reduction(monkeypatch):
             object(), inputs, 0, TuningConfig(), input_tensor_batches=[inputs]
         )
     assert len(reduced) == 1 and math.isinf(reduced[0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("prefer_cupti", [False, True])
+def test_timer_preference_keeps_sampling_budget(prefer_cupti):
+    from flashinfer.autotuner import is_in_profile_measurement
+
+    class Runner(TunableRunner):
+        def __init__(self):
+            self.calls = {0: 0, 1: 0}
+
+        def get_valid_tactics(self, inputs, profile):
+            return [0, 1]
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            if not do_preparation and is_in_profile_measurement():
+                self.calls[tactic] += 1
+            return inputs[0].add_(1)
+
+    runner = Runner()
+    config = TuningConfig(
+        profile_warmup=0, profiling_repeat=3, prefer_cupti=prefer_cupti
+    )
+    with autotune_v2(persistent_cache=False):
+        AutoTuner.get().choose_one(
+            f"test_sampling_budget_{prefer_cupti}",
+            [runner],
+            config,
+            [torch.zeros(1024, device="cuda")],
+        )
+    # No warmup and three samples per candidate, whichever timer measures.
+    assert runner.calls == {0: 3, 1: 3}
