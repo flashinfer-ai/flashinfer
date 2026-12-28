@@ -207,7 +207,7 @@ flashinfer module-status
 flashinfer download-kernels      # flashinfer-cubin + flashinfer-jit-cache wheels
 flashinfer install-cubin-wheel
 flashinfer install-jit-cache-wheel
-flashinfer download-cubin
+flashinfer download-cubin        # raw artifacts into the cache, incl. host cute-dsl .so
 flashinfer clear-cache
 
 # For developers: generate compile_commands.json for IDE integration

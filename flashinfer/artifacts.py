@@ -382,12 +382,17 @@ def download_artifacts(include_shared_objects: bool = True) -> None:
             return session
 
         def download_within_retry_window(
-            source_path: str, destination_path: str, artifact_name: str
+            source_path: str, destination_path: str, artifact_name: str, sha256: str
         ) -> bool:
             backoff_cap = _RETRY_BACKOFF_BASE_SECONDS
             while True:
+                # Verified before it replaces the cached file: a running process
+                # may load native .so files from this cache (#11074).
                 if download_file(
-                    source_path, destination_path, session=thread_session()
+                    source_path,
+                    destination_path,
+                    session=thread_session(),
+                    expected_sha256=sha256,
                 ):
                     return True
                 remaining = retry_deadline - time.monotonic()
@@ -414,13 +419,17 @@ def download_artifacts(include_shared_objects: bool = True) -> None:
         try:
             with ThreadPoolExecutor(num_threads) as pool:
                 future_to_name = {}
-                for name, _ in files_to_download:
+                for name, checksum in files_to_download:
                     source = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, name)
                     local_path = FLASHINFER_CUBIN_DIR / name
                     # Ensure parent directory exists
                     local_path.parent.mkdir(parents=True, exist_ok=True)
                     fut = pool.submit(
-                        download_within_retry_window, source, str(local_path), name
+                        download_within_retry_window,
+                        source,
+                        str(local_path),
+                        name,
+                        checksum,
                     )
                     fut.add_done_callback(update_pbar_cb)
                     future_to_name[fut] = name

@@ -496,6 +496,69 @@ def test_download_file_logs_error_response_only_at_debug(
     assert (body in caplog.text) == dumped
 
 
+@pytest.mark.parametrize("source_kind", ["url", "local"])
+def test_download_file_publishes_only_verified_bytes(tmp_path, source_kind):
+    """With expected_sha256, a mismatching download never replaces the cache."""
+    from flashinfer.jit import cubin_loader
+
+    good, bad = b"verified kernel", b"tampered kernel"
+    destination = tmp_path / "kernel.so"
+    destination.write_bytes(good)
+    expected = hashlib.sha256(b"published kernel").hexdigest()
+
+    if source_kind == "local":
+        source = tmp_path / "source.so"
+        source.write_bytes(bad)
+        assert not cubin_loader.download_file(
+            str(source), str(destination), expected_sha256=expected
+        )
+    else:
+        url = "https://example.test/artifacts/kernel.so"
+        with responses.RequestsMock() as rsps:
+            rsps.add(responses.GET, url, body=bad, status=200)
+            rsps.add(responses.GET, url, body=bad, status=200)
+            assert not cubin_loader.download_file(
+                url, str(destination), retries=2, delay=0, expected_sha256=expected
+            )
+            assert len(rsps.calls) == 2  # a mismatch is retried like a failure
+
+    # The previous file stays in place and no temporary file is left behind.
+    assert destination.read_bytes() == good
+    assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".tmp") == []
+
+    url = "https://example.test/artifacts/kernel.so"
+    with responses.RequestsMock() as rsps:
+        rsps.add(responses.GET, url, body=b"published kernel", status=200)
+        assert cubin_loader.download_file(
+            url, str(destination), delay=0, expected_sha256=expected
+        )
+    assert destination.read_bytes() == b"published kernel"
+
+
+def test_download_artifacts_passes_checksums_to_download_file(monkeypatch, tmp_path):
+    """Bulk prefetch verifies each file before it becomes visible (#11074)."""
+    from flashinfer import artifacts
+
+    cubin_dir = tmp_path / "cubins"
+    monkeypatch.setattr(artifacts, "FLASHINFER_CUBIN_DIR", cubin_dir)
+    monkeypatch.setattr(artifacts, "FLASHINFER_CUBINS_REPOSITORY", "https://example/")
+    payload = b"native kernel"
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        artifacts, "get_subdir_file_list", lambda *_: iter([("pin/k.so", digest)])
+    )
+    seen = []
+
+    def fake_download(source, destination, **kwargs):
+        seen.append(kwargs.get("expected_sha256"))
+        Path(destination).write_bytes(payload)
+        return True
+
+    monkeypatch.setattr(artifacts, "download_file", fake_download)
+    artifacts.download_artifacts()
+    assert seen == [digest]
+
+
 def test_get_checksums_unreachable_pin_raises(monkeypatch, tmp_path):
     """An artifact pin whose checksums.txt cannot be fetched must fail loudly.
 
@@ -616,6 +679,27 @@ f9a0b1c2d3e4 kernel.fp8_m_grouped_gemm.0457375eb02f.cubin
             safe_urljoin(test_cubin_repository, safe_urljoin(subdir, "checksums.txt")),
             body=checksums_dsl_fmha,
             status=200,
+        )
+
+    # Pin each mocked manifest: get_checksums() verifies a manifest against
+    # its pin before publishing it to the cache.
+    bodies = {
+        artifact_paths.TRTLLM_GEN_FMHA: checksums_fmha,
+        artifact_paths.TRTLLM_GEN_GEMM: checksums_gemm,
+        artifact_paths.TRTLLM_GEN_BMM: checksums_bmm,
+        artifact_paths.DEEPGEMM: checksums_deepgemm,
+        **{
+            safe_urljoin(artifact_paths.DSL_FMHA, f"x86_64/{sm_arch}/"): (
+                checksums_dsl_fmha
+            )
+            for sm_arch in artifact_paths.DSL_FMHA_ARCHS
+        },
+    }
+    for subdir, body in bodies.items():
+        monkeypatch.setitem(
+            artifacts.CheckSumHash.map_checksums,
+            safe_urljoin(subdir, "checksums.txt"),
+            hashlib.sha256(body.encode()).hexdigest(),
         )
 
     cubin_files = list(get_subdir_file_list())

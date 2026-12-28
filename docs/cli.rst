@@ -85,7 +85,9 @@ Manage pre-compiled CUDA binaries:
 
 .. code-block:: bash
 
-   # Download raw pre-compiled cubin artifacts to the local cache
+   # Download raw pre-compiled artifacts (cubins, headers, and the host CPU's
+   # cute-dsl FMHA .so kernels) to the local cache, e.g. for offline use.
+   # Each file is checksum-verified before it appears in the cache.
    flashinfer download-cubin
 
    # List downloaded cubins

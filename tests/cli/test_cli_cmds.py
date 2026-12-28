@@ -382,7 +382,8 @@ def test_download_cubin_cmd_mocked(monkeypatch, tmp_path):
     )
     fmha_cubin = "fmhaSm100aKernel_QE4m3KvE2m1OE4m3H128PagedKvCausalP32VarSeqQ128Kv128PersistentContext.cubin"
 
-    def mock_get_subdir_file_list():
+    def mock_get_subdir_file_list(include_shared_objects=True):
+        assert include_shared_objects
         return [(f"{ArtifactPath.TRTLLM_GEN_FMHA}/{fmha_cubin}", "fake_checksum_12345")]
 
     monkeypatch.setattr(
