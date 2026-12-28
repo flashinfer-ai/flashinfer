@@ -456,7 +456,7 @@ void fused_qk_rmsnorm_rope_run(TensorView qkv_in, TensorView q_weight, TensorVie
   CHECK_INPUT_TYPE(qkv_in, dl_bfloat16);
   CHECK_INPUT_TYPE(q_weight, dl_bfloat16);
   CHECK_INPUT_TYPE(k_weight, dl_bfloat16);
-  
+
   auto is_aligned = [](void const* p, uintptr_t a) {
     return reinterpret_cast<uintptr_t>(p) % a == 0;
   };
