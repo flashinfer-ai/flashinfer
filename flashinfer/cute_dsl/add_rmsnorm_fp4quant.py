@@ -51,6 +51,8 @@ from .fp4_common import (
     COPY_BITS,
     # Architecture detection
     get_sm_version,
+    # Default global scale
+    unit_global_scale,
     # PTX intrinsics - basic ops
     st_global_u64,
     get_ptr_as_int64,
@@ -1573,9 +1575,10 @@ def add_rmsnorm_fp4quant(
         block_scale_2d = block_scale
         block_scale_unswizzled_2d = block_scale_unswizzled
 
-    # Create global_scale tensor if not provided (1.0 = no scaling)
+    # No global scale means 1.0. Use a cached tensor: a new one per call
+    # would launch a fill kernel that breaks the PDL overlap.
     if global_scale is None:
-        global_scale = torch.ones(1, dtype=torch.float32, device=input.device)
+        global_scale = unit_global_scale(input.device)
 
     # Optional normed (bf16/fp16) output — compile-time specialization
     output_norm = y_out is not None

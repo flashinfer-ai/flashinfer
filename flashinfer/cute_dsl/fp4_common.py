@@ -71,6 +71,36 @@ def get_sm_version(device: int | torch.device | str | None = None) -> int:
 
 
 # =============================================================================
+# Default Global Scale
+# =============================================================================
+
+# One float32 1.0 per device for calls that pass no global scale. A published
+# entry is never replaced: captured graphs hold its pointer.
+_unit_global_scales: dict = {}
+
+
+def unit_global_scale(device: torch.device) -> torch.Tensor:
+    """A cached ``(1,)`` float32 tensor holding 1.0 on ``device``.
+
+    The kernels read the global scale from device memory. A new tensor per call
+    would launch a fill kernel ahead of the PDL kernel, which then could not
+    overlap the previous kernel.
+    """
+    t = _unit_global_scales.get(device)
+    if t is not None:
+        return t
+    t = torch.ones(1, dtype=torch.float32, device=device)
+    # A fill issued during capture only runs on replay; keep it out of the cache.
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing:
+        # Wait for the fill once, so that every stream can read the entry.
+        torch.cuda.current_stream(device).synchronize()
+        t = _unit_global_scales.setdefault(device, t)
+    return t
+
+
+# =============================================================================
 # PTX Intrinsics - Cluster Operations
 # =============================================================================
 
