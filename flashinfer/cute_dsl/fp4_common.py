@@ -95,6 +95,11 @@ def unit_global_scale(device: torch.device) -> torch.Tensor:
         capturing = torch.cuda.is_current_stream_capturing()
     if not capturing:
         # Wait for the fill once, so that every stream can read the entry.
+        # CUDA refuses this wait while another thread holds a global-mode graph
+        # capture (the torch.cuda.graph default), and the refusal invalidates
+        # that capture too. Once an eager call has cached the entry, calls no
+        # longer wait, so one such call per device before other threads start
+        # capturing avoids the conflict.
         torch.cuda.current_stream(device).synchronize()
         t = _unit_global_scales.setdefault(device, t)
     return t
