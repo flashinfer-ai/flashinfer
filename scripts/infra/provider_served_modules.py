@@ -51,13 +51,11 @@ SERVED_MODULES: tuple[ServedModule, ...] = (
         SM10X,
         "trtllm-gen attention launcher; decode/prefill/MLA default on SM10x "
         "(trtllm_batch_decode_with_kv_cache backend='auto')",
-        {"sm107a": "flashinfer-ai/flashinfer#11070"},
     ),
     ServedModule(
         "trtllm_utils",
         ALL_PROVIDERS,
         "autotuner delay kernel, loaded by every event-timed tuning run",
-        {p: TRACKER for p in ("sm80", "sm89", "sm110a", "sm120f", "sm121a")},
     ),
     ServedModule("sampling", ALL_PROVIDERS, "vLLM and SGLang samplers"),
     ServedModule("topk", ALL_PROVIDERS, "SGLang top-k sampling"),
@@ -76,9 +74,16 @@ SERVED_MODULES: tuple[ServedModule, ...] = (
     ServedModule("trtllm_gen_routing", SM10X, "trtllm-gen MoE routing"),
     ServedModule("fused_moe_90", frozenset({"sm90a"}), "CUTLASS fused MoE on SM90"),
     ServedModule(
-        r"fp4_quantization_\d+f?",
-        SM10X | SM12X,
+        r"fp4_quantization_10\d",
+        SM10X,
         "FP4 weight/activation quantization (MoE weight shuffles, NVFP4 linears)",
+    ),
+    # get_fp4_quantization_module opens the family module on CUDA >= 12.9;
+    # the provider also builds fp4_quantization_120, which nothing loads there.
+    ServedModule(
+        "fp4_quantization_120f",
+        frozenset({"sm120f"}),
+        "FP4 quantization on SM12x (family module)",
     ),
 )
 
@@ -123,8 +128,8 @@ def head_group_ratios(model: AttentionModel) -> set[int]:
 
 # XQA serves trtllm_batch_decode_with_kv_cache(backend="auto") on non-SM10x
 # parts; vLLM boots on SM120 compile it per (head_dim, head_group_ratio).
-XQA_PROVIDERS = SM12X
-XQA_KNOWN_GAP_RATIOS = {3: TRACKER, 6: TRACKER, 16: TRACKER}
+XQA_PROVIDERS = SM12X | {"sm90a"}
+XQA_KNOWN_GAP_RATIOS: dict[int, str] = {}
 
 
 def xqa_variants() -> dict[tuple[int, int, bool], list[str]]:

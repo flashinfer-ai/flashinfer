@@ -253,7 +253,8 @@ The same lint compares each provider's spec names with
 architecture, and the XQA variants that public model configs need at TP 1-8. CPU
 tests do the same for CuTe-DSL
 (`tests/cpu/jit/test_cute_dsl_provider_coverage.py`: every `cute-dsl` backend ships
-for each architecture its `is_backend_supported` accepts) and reject compile keys
+the modules of the runners it dispatches to on each architecture its
+`is_backend_supported` accepts) and reject compile keys
 built from memory-sized values such as KV pages or state-pool rows
 (`tests/cpu/jit/test_compile_key_hygiene.py`). Known gaps are listed with a tracking
 issue; shipping one fails until its entry is removed.

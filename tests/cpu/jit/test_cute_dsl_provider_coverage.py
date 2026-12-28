@@ -38,9 +38,20 @@ SHIPS = {
     "mm_mxfp8": ("mm_mxfp8",),
     "mm_fp4": ("mm_fp4",),
 }
+# (API, provider) -> modules where dispatch picks other runners than SHIPS says.
+# An empty tuple means the cute-dsl spelling runs a non-DSL runner there.
+RUNNERS = {
+    # Cluster split-K needs tcgen05, which SM120 lacks.
+    ("mm_bf16", "sm120f"): ("bf16_gemm_direct", "bf16_gemm_warp_splitk"),
+    # SM8x has no FP8/FP4 MMA: every backend runs the dense SM8x GEMM.
+    ("mm_fp4", "sm80"): (),
+    ("mm_fp4", "sm89"): (),
+    ("mm_mxfp8", "sm80"): (),
+    ("mm_mxfp8", "sm89"): (),
+}
 # API -> {provider: tracking reference}, or {ALL: reference} when it ships nowhere.
 NOT_SHIPPED = {
-    "mm_bf16": {"sm107a": TRACKER},
+    "mm_bf16": {"sm107a": TRACKER, "sm120f": TRACKER},
     "mm_mxfp8": {"sm107a": TRACKER},
     "mm_fp4": {
         "sm107a": "flashinfer-ai/flashinfer#11073",
@@ -67,12 +78,9 @@ SERVED_MODULES = {
     "cute_dsl_mla_decode_monolithic": ({"sm100a", "sm103a"}, {}),
     "cute_dsl_hca_decode": ({"sm100a", "sm103a"}, {}),
     # SGLang Qwen3-Next / Qwen3.5 MTP verify with an fp32 state on SM90.
-    "gdn_decode_mtp": ({"sm90a"}, {"sm90a": "flashinfer-ai/flashinfer#11022"}),
+    "gdn_decode_mtp": ({"sm90a"}, {}),
     # GDN chunked prefill, compiled on every cold start of vLLM Qwen3.8 on SM107.
-    "gdn_blackwell_prefill": (
-        {"sm100a", "sm103a", "sm107a"},
-        {"sm100a": TRACKER, "sm103a": TRACKER, "sm107a": TRACKER},
-    ),
+    "gdn_blackwell_prefill": ({"sm100a", "sm103a", "sm107a"}, {}),
 }
 
 
@@ -111,12 +119,18 @@ def test_every_cute_dsl_backend_is_listed():
 def test_cute_dsl_backend_ships_where_dispatch_reaches(api_name):
     api = _cute_dsl_apis()[api_name]
     registered = _registered()
-    modules = SHIPS.get(api_name, ())
     gaps = NOT_SHIPPED.get(api_name, {})
     supported = _supported(api)
     assert supported, f"{api_name}: cute-dsl supports no provider architecture"
-    problems = []
+    problems = [
+        f"RUNNERS lists {provider}, where {name} has no cute-dsl backend"
+        for name, provider in RUNNERS
+        if name == api_name and provider not in supported
+    ]
     for provider in sorted(supported):
+        modules = RUNNERS.get((api_name, provider), SHIPS.get(api_name, ()))
+        if (api_name, provider) in RUNNERS and not modules:
+            continue
         shipped = bool(modules) and all(
             provider in registered.get(module, ()) for module in modules
         )

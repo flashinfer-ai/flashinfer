@@ -148,3 +148,12 @@ def test_spec_lint_runs_the_coverage_check():
     text = (REPO_ROOT / "scripts/infra/check_jit_spec_gencodes.py").read_text()
     assert "provider_served_modules.py" in text
     assert "coverage_problems(provider_tag" in text
+
+
+def test_sm120f_requires_the_family_fp4_module(served):
+    def problems(names):
+        found = served.coverage_problems("sm120f", names, variants=lambda _: [])
+        return [p for p in found if p.startswith("fp4_quantization")]
+
+    assert problems(["fp4_quantization_120"])
+    assert not problems(["fp4_quantization_120", "fp4_quantization_120f"])
