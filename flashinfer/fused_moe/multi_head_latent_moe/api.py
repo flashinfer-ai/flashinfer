@@ -13,13 +13,14 @@ import torch
 from ...api_logging import flashinfer_api
 from ...trace.templates.multi_head_latent_moe import multi_head_latent_moe_trace
 from . import _combine_cute, _route_cute
+from ._layout import quantized_layout
 
 BACKENDS = ("auto", "sm90", "sm100", "sm120")
 _ARCH_BACKENDS = {
     9: "sm90",
     10: "sm100",
     12: "sm120",
-}  # compute capability major -> CuTe DSL backend
+}  # compute capability major -> backend
 
 
 @dataclass(frozen=True)
@@ -30,25 +31,29 @@ class MultiHeadLatentMoEWeights:
     router3: torch.Tensor
     experts: Tuple[torch.Tensor, ...]
     inter: int
+    paired: bool = False
+    quantization: str = "bf16"
 
 
 @functools.cache
-def _load(backend: str):
-    """The CuTe DSL backend modules (``_sm90``, ``_sm100``, ``_sm120``) are imported only when used."""
+def _load(backend: str, dim: int):
+    """Load only the expert implementation needed for this architecture and head dimension."""
+    if backend == "sm120" and dim == 512:
+        backend = "sm120_d512"
     return importlib.import_module(f"._{backend}", __package__)
 
 
 def _supports(backend: str, dim: int, inter: int, experts: int, device) -> bool:
     try:
-        return getattr(_load(backend), f"supports_{backend}")(
+        return getattr(_load(backend, dim), f"supports_{backend}")(
             dim, inter, experts, device
         )
-    except ImportError:  # no nvidia-cutlass-dsl
+    except ImportError:  # no nvidia-cutlass-dsl or Triton
         return False
 
 
 def _device_backend(device) -> str:
-    """The CuTe DSL backend of ``device``'s architecture; raises for any other GPU."""
+    """The backend of ``device``'s architecture; raises for any other GPU."""
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError(f"multi_head_latent_moe needs a CUDA device, got {device}")
@@ -84,29 +89,103 @@ def _resolve_backend(backend: str, dim: int, inter: int, experts: int, device) -
     return arch
 
 
+def _quantized_module(precision, device):
+    cc = torch.cuda.get_device_capability(device)
+    if precision == "fp8" and cc in ((10, 0), (10, 3)):
+        from . import _fp8_2cta
+
+        return _fp8_2cta
+    if precision == "fp8" and cc in ((9, 0), (12, 0)):
+        from . import _fp8
+
+        return _fp8
+    if precision == "mxfp8" and cc in ((9, 0), (10, 0), (10, 3), (12, 0)):
+        from . import _mxfp8
+
+        return _mxfp8
+    if precision == "nvfp4" and cc in ((10, 0), (10, 3), (12, 0)):
+        from . import _nvfp4
+
+        return _nvfp4
+    raise ValueError(
+        f"unsupported quantization {precision!r} for compute capability {cc}"
+    )
+
+
+@torch.no_grad()
 def prepare_weights(
     w_gate: torch.Tensor,
     w_up: torch.Tensor,
     w_down: torch.Tensor,
     router_weight: torch.Tensor,
     backend: str = "auto",
+    *,
+    paired: bool = False,
+    quantization: str = "bf16",
 ) -> MultiHeadLatentMoEWeights:
     """Checkpoint layout -> kernel layout, once at load time.
+    Quantization defaults to "bf16". For two local heads, D512/I2048, E256
+    and top-8, "fp8" selects E4M3 on SM90/100/103/120 and "mxfp8" selects
+    block-scaled E4M3 on SM90/100/103/120 (software scaling on SM90). "nvfp4" selects
+    block-scaled E2M1 on SM100/103/120. Pack finite weights before graph capture.
+    Use paired=True for the optional SM90 D512/I2048 cluster and half-tile schedule.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
-    ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
-    architecture's backend or an unsupported shape (SM120: D = 256; SM100: D % 128 == 0, I % 128 == 0; SM90: see
+    ``backend``: ``"auto"`` (the backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
+    architecture's backend or an unsupported shape (SM120: D = 256 or D = 512 with I = 2048 and Triton; SM100: D % 128 == 0, I % 128 == 0; SM90: see
     ``_sm90.supports_sm90``) raises ``ValueError``, an unsupported GPU ``NotImplementedError``.
     """
-    _, experts, dim = router_weight.shape
+    heads, experts, dim = router_weight.shape
+    # Reject a global router paired with a local expert shard before packing it.
+    if heads == 0 or w_gate.shape[:2] != (heads * experts, dim):
+        raise ValueError(
+            f"expected H > 0 and w_gate [H*E, D, I] for router [H={heads}, E={experts}, D={dim}], got {tuple(w_gate.shape)}"
+        )
     inter = w_gate.shape[-1]
     backend = _resolve_backend(backend, dim, inter, experts, w_gate.device)
-    prepared = getattr(_load(backend), f"prepare_{backend}_weights")(
+    if paired and (backend, dim, inter) != ("sm90", 512, 2048):
+        raise ValueError("paired requires SM90 D512/I2048")
+    if quantization != "bf16":
+        if paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
+            raise ValueError(
+                "quantized experts require H2 E256 D512 I2048 without paired"
+            )
+        if (
+            w_gate.shape != (heads * experts, dim, inter)
+            or w_up.shape != w_gate.shape
+            or w_down.shape != (heads * experts, inter, dim)
+            or any(
+                t.dtype != torch.bfloat16 or t.device != w_gate.device
+                for t in (w_gate, w_up, w_down)
+            )
+            or router_weight.dtype != torch.float32
+            or router_weight.device != w_gate.device
+        ):
+            raise ValueError(
+                "expected BF16 expert projections and an FP32 router on the same GPU"
+            )
+        module = _quantized_module(quantization, w_gate.device)
+        with torch.cuda.device(w_gate.device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("prepare weights before CUDA graph capture")
+            packed = module.prepare_weights(w_gate, w_up, w_down)
+        return MultiHeadLatentMoEWeights(
+            backend,
+            _route_cute.split_router_weight(router_weight),
+            packed,
+            inter,
+            quantization=quantization,
+        )
+    prepared = getattr(_load(backend, dim), f"prepare_{backend}_weights")(
         w_gate, w_up, w_down
     )
     expert_weights = prepared if isinstance(prepared, tuple) else (prepared,)
     return MultiHeadLatentMoEWeights(
-        backend, _route_cute.split_router_weight(router_weight), expert_weights, inter
+        backend,
+        _route_cute.split_router_weight(router_weight),
+        expert_weights,
+        inter,
+        paired,
     )
 
 
@@ -143,20 +222,47 @@ def _check_weights(
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {device} runs {arch!r}"
         )
-    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
-        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm120": ((groups, inter // 16, 12288),),
-    }[weights.backend]
-    got = tuple(tuple(w.shape) for w in weights.experts)
-    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
-        raise ValueError(
-            f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+    if arch == "sm120" and dim == 512 and inter != 2048:
+        raise ValueError("SM120 D=512 requires I=2048")
+    if weights.quantization != "bf16":
+        if weights.paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
+            raise ValueError("invalid quantized weight configuration")
+        _quantized_module(weights.quantization, device)
+        layout = tuple(
+            quantized_layout(
+                arch, weights.quantization, gate_bound=len(weights.experts) == 5
+            )
         )
+        if len(weights.experts) != len(layout) or any(
+            t.shape != shape or t.dtype != dtype or t.data_ptr() % 16
+            for t, (_, shape, dtype) in zip(weights.experts, layout, strict=True)
+        ):
+            raise ValueError("invalid quantized expert tensors")
+    else:
+        shapes: Tuple[Tuple[int, int, int], ...]
+        if arch == "sm120" and dim != 512:
+            shapes = ((groups, inter // 16, 12288),)
+        else:
+            shapes = ((groups, 2 * inter, dim), (groups, dim, inter))
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+            raise ValueError(
+                f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+            )
     for name, t in (("router3", router3), *(("experts", w) for w in weights.experts)):
         if t.device != device or not t.is_contiguous():
             raise ValueError(f"{name} must be a contiguous tensor on {device}")
     object.__setattr__(weights, "_checked", key)
+
+
+def _valid_bias(bias, heads, experts, device):
+    return (
+        isinstance(bias, torch.Tensor)
+        and bias.dtype == torch.float32
+        and bias.shape == (heads, experts)
+        and bias.device == device
+        and bias.is_contiguous()
+    )
 
 
 @flashinfer_api(trace=multi_head_latent_moe_trace)
@@ -179,7 +285,9 @@ def multi_head_latent_moe(
     applies ``g * sigmoid(swiglu_alpha * g) * (u + 1)`` to the clamped gate
     and up projections and stores its output in bfloat16. The final weighted
     sum accumulates in float32 in a fixed order and rounds once to bfloat16.
-    The output is bitwise deterministic and batch invariant.
+    BF16 output is bitwise deterministic and batch invariant. Low precision
+    requires the default normalization and activation constants, positive
+    route scale and top-8. NVFP4 uses a batch-dependent input gain.
 
     Parameters
     ----------
@@ -201,8 +309,7 @@ def multi_head_latent_moe(
         Positive finite lower bound for the sum of selected scores used as the
         normalization denominator. Defaults to 1e-12.
     swiglu_alpha : float, optional
-        Finite multiplier for the clamped gate in the SwiGLU sigmoid, evaluated
-        with ``tanh.approx``. Defaults to 1.702.
+        Finite multiplier for the clamped gate in the SwiGLU sigmoid. Defaults to 1.702.
     swiglu_limit : float, optional
         Positive upper bound on the gate and on the absolute value of the up
         projection. Positive infinity disables clamping. Defaults to 7.0.
@@ -222,12 +329,9 @@ def multi_head_latent_moe(
     device = x.device
     _check_weights(weights, heads, dim, device)
     experts = weights.router3.shape[2]
-    if (
-        expert_bias.dtype != torch.float32
-        or expert_bias.shape != (heads, experts)
-        or expert_bias.device != device
-        or not expert_bias.is_contiguous()
-    ):
+    if not _valid_bias(expert_bias, heads, experts, device):
+        if not isinstance(expert_bias, torch.Tensor):
+            raise ValueError("expert_bias must be a tensor")
         raise ValueError(
             f"expert_bias must be a contiguous fp32 [H={heads}, E={experts}] tensor on {device}, got "
             f"{expert_bias.dtype} {tuple(expert_bias.shape)} on {expert_bias.device}"
@@ -244,9 +348,35 @@ def multi_head_latent_moe(
         raise ValueError(f"route_scale must be finite, got {route_scale}")
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
-    backend = _load(weights.backend)
+    if weights.quantization != "bf16":
+        if (top_k, norm_eps, swiglu_alpha, swiglu_limit) != (
+            8,
+            1e-12,
+            1.702,
+            7.0,
+        ) or route_scale <= 0:
+            raise ValueError(
+                "quantized experts require top-8, positive scaling and default activation and normalization"
+            )
+        if not tokens:
+            if not return_routing:
+                return torch.empty_like(x)
+            return (
+                torch.empty_like(x),
+                x.new_empty((0, 2, 8), dtype=torch.int32),
+                x.new_empty((0, 2, 8), dtype=torch.float32),
+            )
+        backend = _quantized_module(weights.quantization, device)
+    else:
+        backend = _load(weights.backend, dim)
     units = getattr(backend, "needs_units", None)
     units = units is not None and units(dim, weights.inter)
+    if hasattr(backend, "block_size"):
+        block_m = backend.block_size(tokens, top_k, experts)
+        expert_kwargs = {"block_m": block_m}
+    else:
+        block_m = backend.BLOCK_M
+        expert_kwargs = {}
     # Both routing and expert gathers use 16-byte vector copies.
     x = x.contiguous()
     if x.data_ptr() % 16:
@@ -257,23 +387,37 @@ def multi_head_latent_moe(
         expert_bias,
         top_k,
         route_scale,
-        backend.BLOCK_M,
+        block_m,
         norm_eps,
         units,
+        paired=weights.paired,
     )
     x_rows = x.view(tokens * heads, dim)
-    run_experts = getattr(backend, f"run_experts_{weights.backend}")
-    y = run_experts(
-        x_rows,
-        src,
-        blk_e,
-        nvb,
-        *weights.experts,
-        m_max,
-        swiglu_alpha,
-        swiglu_limit,
-        **({"units": pair[0]} if units else {}),
-    )
+    if weights.paired:
+        if (weights.backend, dim, weights.inter) != ("sm90", 512, 2048):
+            raise ValueError("paired requires SM90 D512/I2048")
+        expert_kwargs["cluster_up"] = 2
+        expert_kwargs["cluster_down"] = 2
+    if units:
+        expert_kwargs["units"] = pair[0]
+    if weights.quantization != "bf16":
+        with torch.cuda.device(device):
+            y = backend.run_experts(
+                x_rows, src, blk_e, nvb, weights.experts, m_max, **expert_kwargs
+            )
+    else:
+        run_experts = getattr(backend, f"run_experts_{weights.backend}")
+        y = run_experts(
+            x_rows,
+            src,
+            blk_e,
+            nvb,
+            *weights.experts,
+            m_max,
+            swiglu_alpha,
+            swiglu_limit,
+            **expert_kwargs,
+        )
     out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
     _combine_cute.combine(y, pos, probs, out)
     out = out.view(tokens, heads, dim)
