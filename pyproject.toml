@@ -200,6 +200,7 @@ exclude = [
   "README.md",
   "LICENSE.FlashQLA",
 ]
+"flashinfer.experimental.dsa_indexer_sm120_cute" = ["README.md"]
 "flashinfer.experimental.gdn_sm120_cute.autocp" = [
   "coefs/*.csv",
 ]
