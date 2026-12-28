@@ -6718,6 +6718,8 @@ def fast_decode_plan(
             except Exception as e:
                 raise RuntimeError(f"Error in standard plan: {e}") from e
 
+    self._num_qo_heads = num_qo_heads
+    self._num_kv_heads = num_kv_heads
     self._pos_encoding_mode = pos_encoding_mode
     self._window_left = window_left
     self._logits_soft_cap = logits_soft_cap
