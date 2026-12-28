@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#include "flashinfer/cp_async.cuh"
+
 #define FULLM 0xffffffffu
 
 __device__ __forceinline__ void unpack4(uint32_t v, __half2& a, __half2& b) {
@@ -19,7 +21,7 @@ __device__ __forceinline__ void unpack4(uint32_t v, __half2& a, __half2& b) {
 // the fp32 block scale only once per chunk. Staging the bf16 activation
 // row prescaled by 1/16 increases headroom, but eight aligned peaks
 // at X=300 still sum to 67200 per lane. The launched kernels recompute
-// nonfinite chunks before applying the block scale. The exact power of
+// nonfinite chunks before reapplying the block scale. The exact power of
 // two is restored in fp32 (FC1_XS_UNSCALE on accU/accG) before the
 // nonlinearity, so in-range results are unchanged up to half rounding.
 #define FC1_XS_PRESCALE 0.0625f
@@ -32,10 +34,11 @@ __device__ __forceinline__ __half2 bf2_to_h2_prescaled(__nv_bfloat162 v) {
 
 // Keep the original half result when finite. On overflow read the original
 // bf16 chunk, independent of the kernel's shared-memory staging layout.
+template <bool Check = true>
 __device__ __forceinline__ float fc1_chunk_sum(__half2 lanes, uint4 w, const __nv_bfloat16* x) {
   const float2 f = __half22float2(lanes);
   const float sum = f.x + f.y;
-  if (isfinite(sum)) return sum;
+  if (!Check || isfinite(sum)) return sum;
   float s = 0.f;
 #pragma unroll
   for (int q = 0; q < 4; ++q) {
@@ -63,9 +66,9 @@ __device__ __forceinline__ float fc1_chunk_sum(__half2 lanes, uint4 w, const __n
 // bit-for-bit the pre-existing arithmetic for every in-range input — and
 // when (and only when) that chain leaves finite half range, which IEEE
 // makes sticky (inf/nan cannot come back), the chunk is recomputed with
-// fp32 products, which are exact for these operand widths. The check is
-// two instructions per 16-element chunk; the fp32 path is dead code until
-// a chunk actually overflows.
+// fp32 products, which are exact for these operand widths. The decode
+// kernel initially checks the accumulated lane result. On retry it uses
+// the same per-chunk checks as the other small-T kernels.
 __device__ __forceinline__ float fc2_dot16_f32(const uint4 w, const __half2* hp) {
   float s = 0.f;
   const uint32_t* wp = (const uint32_t*)&w;
@@ -83,8 +86,8 @@ __device__ __forceinline__ float fc2_dot16_f32(const uint4 w, const __half2* hp)
   return s;
 }
 
-// 16-element raw-mantissa dot product: half fast path, fp32 on overflow.
-__device__ __forceinline__ float fc2_dot16(const uint4 w, const __half2* hp) {
+// Only callers that check and retry the entire lane may defer recovery.
+__device__ __forceinline__ float fc2_dot16(const uint4 w, const __half2* hp, bool check = true) {
   __half2 lh = __float2half2_rn(0.f), a, b;
   unpack4(w.x, a, b);
   lh = __hfma2(a, hp[0], lh);
@@ -100,7 +103,7 @@ __device__ __forceinline__ float fc2_dot16(const uint4 w, const __half2* hp) {
   lh = __hfma2(b, hp[7], lh);
   const float2 f = __half22float2(lh);
   const float s = f.x + f.y;
-  if (isfinite(s)) return s;
+  if (!check || isfinite(s)) return s;
   return fc2_dot16_f32(w, hp);
 }
 
@@ -228,153 +231,127 @@ extern "C" __global__ void fc1_small(const __nv_bfloat16* __restrict__ X,
 }
 
 // ------------------------------------------------------------------
-template <int UNR, int NT = 384, int MINB = 2>
-__global__ __launch_bounds__(NT, MINB) void fc1_t1_u4(const __nv_bfloat16* __restrict__ X,
-                                                      const uint8_t* __restrict__ W13,
-                                                      const float* __restrict__ W13S,
-                                                      const int* __restrict__ topk_ids,
-                                                      __half* __restrict__ Hb, int H, int I, int Sh,
-                                                      int Sn1, int KTOP) {
-  extern __shared__ __half xs[];
-  const int tid = threadIdx.x;
-  const int s = blockIdx.x;
-  const int t = s / KTOP;
-  const int e = topk_ids[s];
+// Each lane reads two 16-byte vectors. Swap neighbors on alternate
+// 128-byte segments so each group of eight lanes uses all shared banks.
+__device__ __forceinline__ int decode_vector(int v) { return v ^ ((v >> 3) & 1); }
 
-  const uint4* xg = (const uint4*)(X + (size_t)t * H);
-  __half2* xd = (__half2*)xs;
-  for (int i = tid; i < (H >> 3); i += blockDim.x) {
-    uint4 v = xg[i];
-    const __nv_bfloat162* bp = (const __nv_bfloat162*)&v;
-    __half2 h0 = bf2_to_h2_prescaled(bp[0]);
-    __half2 h1 = bf2_to_h2_prescaled(bp[1]);
-    __half2 h2 = bf2_to_h2_prescaled(bp[2]);
-    __half2 h3 = bf2_to_h2_prescaled(bp[3]);
-    const int k = i << 3;
-    const int chunk = k >> 9;
-    const int owner = (k >> 4) & 31;
-    const int pair = (k >> 1) & 7;
-    __half2* xdst = xd + chunk * 256 + pair * 32 + owner;
-    xdst[0 * 32] = h0;
-    xdst[1 * 32] = h1;
-    xdst[2 * 32] = h2;
-    xdst[3 * 32] = h3;
-  }
-  __syncthreads();
-
-  const int warp = tid >> 5, lane = tid & 31;
-  const int j = blockIdx.y * (blockDim.x >> 5) + warp;
-  if (j < I) {
-    const uint8_t* Wu = W13 + ((size_t)e * (2 * I) + j) * H;
-    const uint8_t* Wg = W13 + ((size_t)e * (2 * I) + I + j) * H;
-    const float* Su = W13S + ((size_t)e * Sn1 + (j >> 7)) * Sh;
-    const float* Sg = W13S + ((size_t)e * Sn1 + ((I + j) >> 7)) * Sh;
-
-    const int STEP = 512;
-    float accU = 0.f, accG = 0.f;
-    int k0 = lane * 16;
-    // main pipelined body: UNR independent (up,gate) 16B loads in flight
-    for (; k0 + STEP * (UNR - 1) < H; k0 += STEP * UNR) {
-      uint4 wu[UNR], wg[UNR];
+// The fast pass checks the two scaled lane totals once. A nonfinite
+// FP16 chunk cannot become finite under IEEE multiply-add (even 0 * inf
+// is NaN). Retry that lane in the original order with per-chunk checks.
+template <int UNR, bool Check>
+__device__ __forceinline__ float2 fc1_lane(const uint4* staged_x, const __nv_bfloat16* x_row,
+                                           const uint8_t* up, const uint8_t* gate, const float* su,
+                                           const float* sg, int H) {
+  const unsigned lane = threadIdx.x % 32;
+  constexpr int kStep = 512;
+  float accU = 0.f, accG = 0.f;
+  // Each lane owns 16 columns in every 512-column tile. Keep several
+  // weight loads in flight before accumulating in column order.
+  for (int k0 = 0; k0 < H; k0 += kStep * UNR) {
+    float up_scale[UNR], gate_scale[UNR];
 #pragma unroll
-      for (int u = 0; u < UNR; ++u) {
-        wu[u] = *(const uint4*)(Wu + k0 + u * STEP);
-        wg[u] = *(const uint4*)(Wg + k0 + u * STEP);
-      }
+    for (int u = 0; u < UNR; ++u) {
+      const int block = k0 / 128 + u * (kStep / 128) + lane / 8;
+      up_scale[u] = su[block];
+      gate_scale[u] = sg[block];
+    }
+    uint4 wu[UNR], wg[UNR];
 #pragma unroll
-      for (int u = 0; u < UNR; ++u) {
-        const int kk = k0 + u * STEP;
-        const __half2* xp = (const __half2*)xs + (kk >> 9) * 256 + lane;
-        __half2 x0 = xp[0 * 32], x1 = xp[1 * 32];
-        __half2 x2 = xp[2 * 32], x3 = xp[3 * 32];
-        __half2 x4 = xp[4 * 32], x5 = xp[5 * 32];
-        __half2 x6 = xp[6 * 32], x7 = xp[7 * 32];
-        __half2 zero = __float2half2_rn(0.f);
-        __half2 lu = zero, lg = zero, a, b;
-        unpack4(wu[u].x, a, b);
+    for (int u = 0; u < UNR; ++u) {
+      const int k = k0 + u * kStep;
+      wu[u] = __ldcs(reinterpret_cast<const uint4*>(up + k + lane * 16));
+      wg[u] = __ldcs(reinterpret_cast<const uint4*>(gate + k + lane * 16));
+    }
+    // All threads issue the first tile's loads before waiting for x.
+    // Only the initial pass is uniform. Retrying lanes must skip the barrier.
+    if (!Check && k0 == 0) __syncthreads();
+#pragma unroll
+    for (int u = 0; u < UNR; ++u) {
+      const int k = k0 + u * kStep;
+      const int v = decode_vector(k / 8 + lane * 2);
+      const uint4 hv[2] = {staged_x[v], staged_x[v ^ 1]};
+      const auto* xp = reinterpret_cast<const __half2*>(hv);
+      __half2 lu = __float2half2_rn(0.f), lg = lu;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const __half2 x0 = xp[2 * q];
+        const __half2 x1 = xp[2 * q + 1];
+        __half2 a, b;
+        unpack4(reinterpret_cast<const uint32_t*>(&wu[u])[q], a, b);
         lu = __hfma2(a, x0, lu);
         lu = __hfma2(b, x1, lu);
-        unpack4(wu[u].y, a, b);
-        lu = __hfma2(a, x2, lu);
-        lu = __hfma2(b, x3, lu);
-        unpack4(wu[u].z, a, b);
-        lu = __hfma2(a, x4, lu);
-        lu = __hfma2(b, x5, lu);
-        unpack4(wu[u].w, a, b);
-        lu = __hfma2(a, x6, lu);
-        lu = __hfma2(b, x7, lu);
-        unpack4(wg[u].x, a, b);
+        unpack4(reinterpret_cast<const uint32_t*>(&wg[u])[q], a, b);
         lg = __hfma2(a, x0, lg);
         lg = __hfma2(b, x1, lg);
-        unpack4(wg[u].y, a, b);
-        lg = __hfma2(a, x2, lg);
-        lg = __hfma2(b, x3, lg);
-        unpack4(wg[u].z, a, b);
-        lg = __hfma2(a, x4, lg);
-        lg = __hfma2(b, x5, lg);
-        unpack4(wg[u].w, a, b);
-        lg = __hfma2(a, x6, lg);
-        lg = __hfma2(b, x7, lg);
-        const int kb = kk >> 7;
-        const auto* x = X + (size_t)t * H + kk;
-        accU = fmaf(Su[kb], fc1_chunk_sum(lu, wu[u], x), accU);
-        accG = fmaf(Sg[kb], fc1_chunk_sum(lg, wg[u], x), accG);
       }
-    }
-    for (; k0 < H; k0 += STEP) {
-      uint4 wu = *(const uint4*)(Wu + k0);
-      uint4 wg = *(const uint4*)(Wg + k0);
-      const __half2* xp = (const __half2*)xs + (k0 >> 9) * 256 + lane;
-      __half2 x0 = xp[0 * 32], x1 = xp[1 * 32];
-      __half2 x2 = xp[2 * 32], x3 = xp[3 * 32];
-      __half2 x4 = xp[4 * 32], x5 = xp[5 * 32];
-      __half2 x6 = xp[6 * 32], x7 = xp[7 * 32];
-      __half2 zero = __float2half2_rn(0.f);
-      __half2 lu = zero, lg = zero, a, b;
-      unpack4(wu.x, a, b);
-      lu = __hfma2(a, x0, lu);
-      lu = __hfma2(b, x1, lu);
-      unpack4(wu.y, a, b);
-      lu = __hfma2(a, x2, lu);
-      lu = __hfma2(b, x3, lu);
-      unpack4(wu.z, a, b);
-      lu = __hfma2(a, x4, lu);
-      lu = __hfma2(b, x5, lu);
-      unpack4(wu.w, a, b);
-      lu = __hfma2(a, x6, lu);
-      lu = __hfma2(b, x7, lu);
-      unpack4(wg.x, a, b);
-      lg = __hfma2(a, x0, lg);
-      lg = __hfma2(b, x1, lg);
-      unpack4(wg.y, a, b);
-      lg = __hfma2(a, x2, lg);
-      lg = __hfma2(b, x3, lg);
-      unpack4(wg.z, a, b);
-      lg = __hfma2(a, x4, lg);
-      lg = __hfma2(b, x5, lg);
-      unpack4(wg.w, a, b);
-      lg = __hfma2(a, x6, lg);
-      lg = __hfma2(b, x7, lg);
-      const int kb = k0 >> 7;
-      const auto* x = X + (size_t)t * H + k0;
-      accU = fmaf(Su[kb], fc1_chunk_sum(lu, wu, x), accU);
-      accG = fmaf(Sg[kb], fc1_chunk_sum(lg, wg, x), accG);
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      accU += __shfl_xor_sync(FULLM, accU, o);
-      accG += __shfl_xor_sync(FULLM, accG, o);
-    }
-    if (lane == 0) {
-      const float g = accG * FC1_XS_UNSCALE;
-      const float u = accU * FC1_XS_UNSCALE;
-      Hb[(size_t)s * I + j] = __float2half_rn(((g / (1.f + __expf(-g))) * u) * (1.f / 256.f));
+      const int col = k + lane * 16;
+      accU = fmaf(up_scale[u], fc1_chunk_sum<Check>(lu, wu[u], x_row + col), accU);
+      accG = fmaf(gate_scale[u], fc1_chunk_sum<Check>(lg, wg[u], x_row + col), accG);
     }
   }
-  // every warp's Hb store must be visible before this CTA declares its
-  // portion of the dependent (fc2) launch ready.
-  __syncthreads();
+  return make_float2(accU, accG);
+}
+
+// Each CTA stages one token, then computes one row per warp for one routing slot.
+// The launcher ensures H is a multiple of UNR swizzled 512-column tiles.
+template <int UNR, int FIXED_H = 0>
+__global__ __launch_bounds__(512, 2) void fc1_decode(const __nv_bfloat16* __restrict__ X,
+                                                     const uint8_t* __restrict__ W13,
+                                                     const float* __restrict__ W13S,
+                                                     const int* __restrict__ topk_ids,
+                                                     __half* __restrict__ Hb, int runtime_h, int I,
+                                                     int Sh, uint32_t experts) {
+  extern __shared__ uint4 staged_x[];
+  const int H = FIXED_H ? FIXED_H : runtime_h;
+  const int tid = threadIdx.x;
+  const int s = blockIdx.y * gridDim.x + blockIdx.x;
+  const auto* x_row = X + static_cast<size_t>(blockIdx.y) * H;
+  // FC2 can prefetch weights and routing while FC1 runs. Its dependency
+  // wait still precedes every read of the intermediate.
   if (tid == 0) cudaTriggerProgrammaticLaunchCompletion();
+  const int lane = tid % 32;
+  const int j = blockIdx.z * (blockDim.x / 32) + tid / 32;
+  const uint32_t e = topk_ids[s];
+  if (e >= experts) {
+    // Do not leave stale values in the shared workspace on a padded slot.
+    if (lane == 0) Hb[static_cast<size_t>(s) * I + j] = __float2half_rn(0.f);
+    return;
+  }
+
+  const auto* xg = reinterpret_cast<const uint4*>(x_row);
+  for (int i = tid; i < (H >> 3); i += blockDim.x) {
+    const uint4 v = xg[i];
+    const auto* bp = reinterpret_cast<const __nv_bfloat162*>(&v);
+    uint4 h;
+    auto* hp = reinterpret_cast<__half2*>(&h);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) hp[q] = bf2_to_h2_prescaled(bp[q]);
+    staged_x[decode_vector(i)] = h;
+  }
+
+  const int plane = I * H;
+  const int blocks = (I / 128) * Sh;
+  const auto* up = W13 + static_cast<size_t>(e) * (2 * plane) + j * H;
+  const auto* gate = up + plane;
+  const auto* su = W13S + static_cast<size_t>(e) * (2 * blocks) + (j / 128) * Sh;
+  const auto* sg = su + blocks;
+
+  float2 acc = fc1_lane<UNR, false>(staged_x, x_row, up, gate, su, sg, H);
+  if (!isfinite(acc.x) || !isfinite(acc.y)) {
+    acc = fc1_lane<1, true>(staged_x, x_row, up, gate, su, sg, H);
+  }
+  float accU = acc.x, accG = acc.y;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    accU += __shfl_xor_sync(FULLM, accU, o);
+    accG += __shfl_xor_sync(FULLM, accG, o);
+  }
+  if (lane == 0) {
+    const float g = accG * FC1_XS_UNSCALE;
+    const float u = accU * FC1_XS_UNSCALE;
+    Hb[static_cast<size_t>(s) * I + j] =
+        __float2half_rn(((g / (1.f + __expf(-g))) * u) * (1.f / 256.f));
+  }
 }
 
 // fc1 specialised for T==1: a flat (slot,column) work list spread over
@@ -510,56 +487,112 @@ __global__ __launch_bounds__(512, 3) void fc2_t1_w32(
   if (lane == 0) out[d] = __float2bfloat16(acc * 256.f);
 }
 
-// fc2 T=1, paired rows: each warp owns two adjacent hidden columns, so a
-// single LDG.128 per lane fetches a whole 256B W2 row (16 lanes/row) and the
-// two half-warps reduce independently.  Halves the load instruction count
-// versus the one-row/32-lane LDG.64 form at identical bytes in flight.
-// ------------------------------------------------------------------
-template <int KT>
-__global__ __launch_bounds__(256, 3) void fc2_t1_pr(
-    const __half* __restrict__ Hb, const uint8_t* __restrict__ W2, const float* __restrict__ W2S,
+constexpr int kFc2Threads = 128;
+
+// Keep only the common dot product in the unrolled loop. Re-read
+// weights on the rare retry to avoid keeping them live across the loop.
+template <int KT, int I>
+__device__ __forceinline__ float fc2_retry(const uint4* staged, const uint8_t* W2, const float* W2S,
+                                           const int* ids, const float* tw, int H,
+                                           uint32_t experts) {
+  constexpr int lanes = I / 16;
+  const int d = (blockIdx.y * kFc2Threads + threadIdx.x) / lanes;
+  const int col = (threadIdx.x % lanes) * 16;
+  float acc = 0.f;
+#pragma unroll 1
+  for (int j = 0; j < KT; ++j) {
+    const uint32_t id = ids[j];
+    if (id >= experts) continue;
+    const size_t e = id;
+    const uint4 w = *reinterpret_cast<const uint4*>(W2 + (e * H + d) * I + col);
+    const float scale = tw[j] * W2S[(e * (H / 128) + d / 128) * (I / 128) + col / 128];
+    const int v = decode_vector((j * I + col) / 8);
+    const uint4 hv[2] = {staged[v], staged[v ^ 1]};
+    acc = fmaf(scale, fc2_dot16(w, reinterpret_cast<const __half2*>(hv)), acc);
+  }
+  return acc;
+}
+
+// Each lane fetches 16 consecutive FP8 weights. A warp covers 4, 2 or 1
+// complete rows, with one independent reduction per power-of-two subgroup.
+template <int KT, int I>
+__global__ __launch_bounds__(kFc2Threads, 7) void fc2_decode(
+    const __half* Hb, const uint8_t* __restrict__ W2, const float* __restrict__ W2S,
     const int* __restrict__ topk_ids, const float* __restrict__ topk_w,
-    __nv_bfloat16* __restrict__ out, int H, int I, int Si) {
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5, lane = tid & 31;
-  const int sl = lane & 15, hf = lane >> 4;
-  const int d = ((blockIdx.x * (blockDim.x >> 5)) + warp) * 2 + hf;
-  if (d >= H) return;
-  const int Sh = (H + 127) >> 7;
+    __nv_bfloat16* __restrict__ out, int H, uint32_t experts) {
+  namespace cp = flashinfer::cp_async;
+  static_assert(I == 128 || I == 256 || I == 512);
+  constexpr int kLanes = I / 16;
+  constexpr int Si = I / 128;
+  const int token = blockIdx.x;
+  topk_ids += token * KT;
+  topk_w += token * KT;
+  Hb += static_cast<size_t>(token) * KT * I;
+  out += static_cast<size_t>(token) * H;
+  const int sl = threadIdx.x % kLanes;
+  const int d = (blockIdx.y * blockDim.x + threadIdx.x) / kLanes;
+  const int Sh = H / 128;
   const int j0 = sl * 16;
 
+  // FC1 zeroes padded slots. Keep speculative reads in range, even
+  // for negative IDs. A non-finite weight or scale triggers the retry,
+  // which skips padded slots before reading their weights.
   int eid[KT];
   float tws[KT];
 #pragma unroll
   for (int kk = 0; kk < KT; ++kk) {
-    eid[kk] = topk_ids[kk];
+    const uint32_t id = topk_ids[kk];
+    eid[kk] = min(id, experts - 1);
     tws[kk] = topk_w[kk];
   }
 
   uint4 w[KT];
 #pragma unroll
-  for (int kk = 0; kk < KT; ++kk) w[kk] = *(const uint4*)(W2 + ((size_t)eid[kk] * H + d) * I + j0);
+  for (int kk = 0; kk < KT; ++kk)
+    w[kk] = __ldcs(
+        reinterpret_cast<const uint4*>(W2 + (static_cast<size_t>(eid[kk]) * H + d) * I + j0));
 
-  // Scale data is independent of FC1.  Fetch it with W2 so these nine
-  // cache misses can overlap the producer instead of extending the wait.
+  // Precompute each scale while waiting for the FC1 intermediate.
   float wsc[KT];
 #pragma unroll
-  for (int kk = 0; kk < KT; ++kk) wsc[kk] = W2S[((size_t)eid[kk] * Sh + (d >> 7)) * Si + (j0 >> 7)];
+  for (int kk = 0; kk < KT; ++kk)
+    wsc[kk] = tws[kk] * W2S[(static_cast<size_t>(eid[kk]) * Sh + d / 128) * Si + j0 / 128];
 
+  // Share this token's intermediate across all rows of the CTA.
+  constexpr int kVectors = KT * I / 8;
+  __shared__ uint4 staged[kVectors];
+  // No intermediate read may precede the PDL wait.
   cudaGridDependencySynchronize();
+#pragma unroll
+  for (int v = threadIdx.x; v < kVectors; v += kFc2Threads) {
+    cp::load_128b<cp::PrefetchMode::kNoPrefetch>(staged + decode_vector(v),
+                                                 reinterpret_cast<const uint4*>(Hb) + v);
+  }
+  cp::commit_group();
+  cp::wait_group<0>();
+  __syncthreads();
+
   float acc = 0.f;
 #pragma unroll
   for (int kk = 0; kk < KT; ++kk) {
-    const __half* hbp = Hb + kk * I + j0;
-    uint4 hv[2];
-    hv[0] = *(const uint4*)(hbp);
-    hv[1] = *(const uint4*)(hbp + 8);
-    const float sc = wsc[kk];
-    acc = fmaf(tws[kk] * sc, fc2_dot16(w[kk], (const __half2*)hv), acc);
+    const int v = decode_vector((kk * I + j0) / 8);
+    const uint4 hv[2] = {staged[v], staged[v ^ 1]};
+    acc = fmaf(wsc[kk], fc2_dot16(w[kk], reinterpret_cast<const __half2*>(hv), false), acc);
   }
+  if (!isfinite(acc)) acc = fc2_retry<KT, I>(staged, W2, W2S, topk_ids, topk_w, H, experts);
 #pragma unroll
-  for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor_sync(FULLM, acc, o);
+  for (int o = kLanes / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(FULLM, acc, o);
   if (sl == 0) out[d] = __float2bfloat16(acc * 256.f);
+}
+
+inline auto select_decode_fc2(int top_k, int intermediate) -> decltype(&fc2_decode<9, 256>) {
+  if (top_k == 8 && intermediate == 256) return fc2_decode<8, 256>;
+  if (top_k == 8 && intermediate == 512) return fc2_decode<8, 512>;
+  if (top_k == 9 && intermediate == 256) return fc2_decode<9, 256>;
+  if (top_k == 10 && intermediate == 128) return fc2_decode<10, 128>;
+  if (top_k == 10 && intermediate == 256) return fc2_decode<10, 256>;
+  if (top_k == 10 && intermediate == 512) return fc2_decode<10, 512>;
+  return nullptr;
 }
 
 // fc2 for small T: one block row per token, loops the token's KTOP
@@ -663,37 +696,41 @@ void launch_moe_small(const void* X, const void* W13, const float* W13S, const v
   const int Si = (I + 127) >> 7;
   const int Sn1 = (2 * I + 127) >> 7;
   const int S = T * KTOP;
-  if (T == 1) {
-    dim3 grid(S, (I + 11) / 12);
-    fc1_t1_u4<6, 384, 2><<<grid, 384, (size_t)H * sizeof(__half), st>>>(
-        (const __nv_bfloat16*)X, (const uint8_t*)W13, W13S, ids, (__half*)Hb, H, I, Sh, Sn1, KTOP);
-  } else {
-    dim3 grid(S, T == 4 ? 16 : (I + 11) / 12);
-    fc1_small<<<grid, 384, (size_t)H * sizeof(__half) + (size_t)Sn1 * Sh * sizeof(float), st>>>(
-        (const __nv_bfloat16*)X, (const uint8_t*)W13, W13S, ids, (__half*)Hb, H, I, Sh, Sn1, KTOP);
-  }
-  if (T == 1) {
+  const auto fc2 = T <= 16 && H % 512 == 0 ? select_decode_fc2(KTOP, I) : nullptr;
+  if (fc2) {
+    // Keep the same output rows of different tokens close in launch
+    // order so repeated experts can reuse their weights in L2.
+    const int threads = H <= 2048 ? 256 : 512;
+    dim3 grid(KTOP, T, I / (threads / 32));
+    const auto fc1 =
+        H == 2048 ? fc1_decode<4, 2048> : (H % 1024 == 0 ? fc1_decode<2> : fc1_decode<1>);
+    fc1<<<grid, threads, (size_t)H * sizeof(__half), st>>>(
+        (const __nv_bfloat16*)X, (const uint8_t*)W13, W13S, ids, (__half*)Hb, H, I, Sh, E);
+
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr.val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3((H + 15) / 16);
-    cfg.blockDim = dim3(256);
+    // H is 512-aligned, so the grid has no partial warp.
+    cfg.blockDim = dim3(kFc2Threads);
+    cfg.gridDim = dim3(T, H / (cfg.blockDim.x * 16 / I));
     cfg.dynamicSmemBytes = 0;
     cfg.stream = st;
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
-    cudaLaunchKernelEx(&cfg, fc2_t1_pr<9>, (const __half*)Hb, (const uint8_t*)W2, W2S, ids, tw,
-                       (__nv_bfloat16*)out, H, I, Si);
-  } else if (T == 4) {
-    dim3 grid(T, (H + 63) / 64);
-    fc2_l8<<<grid, 512, (size_t)KTOP * I * sizeof(__half), st>>>(
-        (const __half*)Hb, (const uint8_t*)W2, W2S, ids, tw, (__nv_bfloat16*)out, H, I, Si, KTOP);
-  } else {
-    dim3 grid(T, (H + 15) / 16);
-    fc2_l8<<<grid, 128, (size_t)KTOP * I * sizeof(__half), st>>>(
-        (const __half*)Hb, (const uint8_t*)W2, W2S, ids, tw, (__nv_bfloat16*)out, H, I, Si, KTOP);
+    cudaLaunchKernelEx(&cfg, fc2, (const __half*)Hb, (const uint8_t*)W2, W2S, ids, tw,
+                       (__nv_bfloat16*)out, H, E);
+    return;
   }
+
+  // Other multi-token shapes keep the generic kernels.
+  dim3 grid(S, T == 4 ? 16 : (I + 11) / 12);
+  fc1_small<<<grid, 384, (size_t)H * sizeof(__half) + (size_t)Sn1 * Sh * sizeof(float), st>>>(
+      (const __nv_bfloat16*)X, (const uint8_t*)W13, W13S, ids, (__half*)Hb, H, I, Sh, Sn1, KTOP);
+  const int threads = T == 4 ? 512 : 128;
+  const int rows = threads / 8;
+  fc2_l8<<<dim3(T, (H + rows - 1) / rows), threads, (size_t)KTOP * I * sizeof(__half), st>>>(
+      (const __half*)Hb, (const uint8_t*)W2, W2S, ids, tw, (__nv_bfloat16*)out, H, I, Si, KTOP);
 }
 
 // ==================================================================

@@ -250,12 +250,7 @@ def test_allowlist_rejects_large_batches_and_flags():
 
 
 def test_allowlist_rejects_off_contract_kernel_geometry():
-    # T == 1 runs the 512-half-swizzled fc1 staging and the fixed
-    # 256-column / 9-slot fc2 pair; the grouped band runs the 288-thread
-    # prefix scan, 256-column fp16 fc2 tiles, the 2x128-block fp8 fc2 and
-    # the 9-slot reductions. Off-contract geometry must be rejected by the
-    # Python guard (GPU-free: all of these reject before the device check);
-    # the native validation in the .cu mirrors every one of them.
+    # CPU tensors exercise all geometry guards before the device check.
     def one(T, e=E, k=K, h=H, i=I):
         return _eligibility(
             input=torch.zeros((T, h), dtype=torch.bfloat16),
@@ -273,9 +268,10 @@ def test_allowlist_rejects_off_contract_kernel_geometry():
         )
 
     assert "512-aligned" in one(1, h=384)
-    assert "I=512 != 256" in one(1, i=512)
-    assert "top_k=8" in one(1, k=8)
-    assert one(1) == "device cpu"  # the contract geometry passes every guard
+    for k, i in [(8, 256), (8, 512), (9, 256), (10, 128), (10, 256), (10, 512)]:
+        assert one(1, k=k, i=i) == "device cpu"
+    for k, i in [(7, 256), (8, 128), (9, 128), (9, 512), (10, 384), (11, 512)]:
+        assert f"top_k={k}, I={i}" in one(1, k=k, i=i)
     assert "top_k=8" in one(256, k=8)
     assert "num_experts=512" in one(256, e=512)
     assert "256-aligned" in one(256, h=384)
@@ -472,12 +468,16 @@ def test_fc1_half_chunk_headroom_with_activation_outliers(T):
     assert ts <= TOKEN_SUM_REL and l2 <= TOKEN_L2_REL, (ts, l2)
 
 
-@pytest.mark.parametrize("T", [1, 4, 16, 256, 2048])
+@pytest.mark.parametrize(
+    "T,k,i",
+    [(t, K, I) for t in (1, 4, 16, 256, 2048)]
+    + [(1, 10, 128), (3, 10, 512), (16, 8, 512)],
+)
 @pytest.mark.parametrize(
     "w2_value,expected",
     [(2.0**-12, 1024.0), (2.0**-18, 16.0), (0.125, 524288.0)],
 )
-def test_block_peak_uniform_weights_match_analytic(T, w2_value, expected):
+def test_block_peak_uniform_weights_match_analytic(T, k, i, w2_value, expected):
     # Regression (Codex, H100-reproduced): uniform BF16 weights through the
     # PUBLIC preparer put every e4m3 mantissa at the block peak (448) with an
     # ordinary fp32 block scale, and three fp16-range defects then produced
@@ -489,20 +489,22 @@ def test_block_peak_uniform_weights_match_analytic(T, w2_value, expected):
     # (3) the grouped per-slot partial buffer was half, overflowing at
     # 65504 while the BF16 output range is far larger.
     # With x = 1, W13 = 0.25 (H=512): up = gate = 128, h = silu(128)*128 =
-    # 16384, out = 16384 * w2 * I. All three expectations are exact BF16.
+    # 16384, out = 16384 * w2 * i. The expectations above use i=256.
+    # The extra cases exercise both ends of the FC2 tile range, including
+    # an incomplete final batch of 16-byte copies at i=128, k=10.
     _sm90_or_skip()
     from flashinfer.fused_moe.prepare import prepare_cutlass_fp8_block_weights
 
     device = torch.device("cuda:0")
-    w13 = torch.full((E, 2 * I, H), 0.25, dtype=torch.bfloat16, device=device)
-    w2 = torch.full((E, H, I), w2_value, dtype=torch.bfloat16, device=device)
+    w13 = torch.full((E, 2 * i, H), 0.25, dtype=torch.bfloat16, device=device)
+    w2 = torch.full((E, H, i), w2_value, dtype=torch.bfloat16, device=device)
     view = prepare_cutlass_fp8_block_weights(
-        w13, w2, num_local_experts=E, hidden_size=H, intermediate_size=I
+        w13, w2, num_local_experts=E, hidden_size=H, intermediate_size=i
     )
     g = torch.Generator(device=device)
     g.manual_seed(0)
     ids = torch.stack(
-        [torch.randperm(E, generator=g, device=device)[:K] for _ in range(T)]
+        [torch.randperm(E, generator=g, device=device)[:k] for _ in range(T)]
     ).to(torch.int32)
     b = dict(
         x=torch.ones((T, H), dtype=torch.bfloat16, device=device),
@@ -511,7 +513,7 @@ def test_block_peak_uniform_weights_match_analytic(T, w2_value, expected):
         w2=view["fc2_expert_weights"],
         s2=view["fc2_block_scale"],
         ids=ids,
-        tw=torch.full((T, K), 1.0 / K, dtype=torch.float32, device=device),
+        tw=torch.full((T, k), 1.0 / k, dtype=torch.float32, device=device),
     )
     out = _dispatch(b)
     assert out is not None
@@ -519,7 +521,7 @@ def test_block_peak_uniform_weights_match_analytic(T, w2_value, expected):
         float(out.float().min()),
         float(out.float().max()),
     )
-    exp = torch.full((T, H), expected, dtype=torch.bfloat16, device=device)
+    exp = torch.full((T, H), expected * i / I, dtype=torch.bfloat16, device=device)
     assert torch.equal(out, exp), (
         float(out.float().min()),
         float(out.float().max()),
@@ -528,11 +530,12 @@ def test_block_peak_uniform_weights_match_analytic(T, w2_value, expected):
 
 
 @pytest.mark.parametrize("T", [1, 4])
-def test_fc1_overflow_before_block_scale(T):
+@pytest.mark.parametrize("h", [2048, 3072, 3584])
+def test_fc1_overflow_before_block_scale(T, h):
     _sm90_or_skip()
-    # Six 512-column steps plus a tail in fc1_t1_u4. Put the up peak
-    # in the unrolled loop and the gate peak in the tail, then swap.
-    b = _make(T, torch.device("cuda"), h=3584, e=K)
+    # Cover each unroll factor. Swap peaks in the first and last chunks
+    # to exercise overflow recovery for both gate and up.
+    b = _make(T, torch.device("cuda"), h=h, e=K)
     b["x"].zero_()
     b["x"][:, :16] = 300
     b["x"][:, -16:] = 300
@@ -551,6 +554,52 @@ def test_fc1_overflow_before_block_scale(T):
         ref = _reference(b)
         assert (ref > 1).all() and torch.isfinite(out).all()
         torch.testing.assert_close(out.float(), ref, atol=0, rtol=0.01)
+
+
+def test_decode_overflow_in_middle_chunk():
+    _sm90_or_skip()
+    # Only the middle up chunk overflows FP16. Recover it in FP32 without
+    # losing either neighboring contribution from the same lane.
+    b = _make(1, torch.device("cuda"), h=2048, e=K)
+    b["x"].fill_(300)
+    b["w13"].zero_()
+    b["w13"][:, :, :16] = 4
+    b["w13"][:, :I, 512:528] = 448
+    b["w13"][:, :, 1024:1040] = 2
+    b["s13"].fill_(2.0**-14)
+    b["s13"][:, :I, 512 // 128] = 2.0**-20
+    b["w2"].fill_(1)
+    b["s2"].fill_(1.0 / I)
+    out = _dispatch(b)
+    assert out is not None
+    torch.testing.assert_close(out.float(), _reference(b), atol=0, rtol=0.01)
+
+
+@pytest.mark.parametrize("k,i", [(8, 512), (9, 256), (10, 128)])
+def test_decode_skips_padded_slots_on_replay(k, i):
+    _sm90_or_skip()
+    e = k + 2
+    b = _make(3, torch.device("cuda"), e=e, k=k, i=i)
+    b["ids"].copy_(torch.arange(1, k + 1, device="cuda"))
+    # A clamped ID must not contribute even if the boundary expert is NaN.
+    for w in (b["w13"], b["w2"]):
+        w[0].view(torch.uint8).fill_(0x7F)
+        w[-1].view(torch.uint8).fill_(0x7F)
+    b["tw"][:, :2] = 0
+    expected = _dispatch(b)
+    assert expected is not None and torch.isfinite(expected).all()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _dispatch(b)
+
+    b["ids"][:, 0] = -1
+    b["ids"][:, 1] = e
+    b["tw"][:, :2] = float("nan")
+    graph.replay()
+    assert torch.equal(out, expected)
+    b["ids"].fill_(-1)
+    graph.replay()
+    assert torch.count_nonzero(out) == 0
 
 
 @pytest.mark.parametrize("first_scale", [2.0**-19, 2.0**110])
@@ -1050,14 +1099,94 @@ def test_unified_layer_dispatches_specialized_kernel(T):
     assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
 
 
-def test_unified_autotune_reaches_both_backends():
+@pytest.mark.parametrize(
+    "h,k,i",
+    [
+        (2048, 8, 256),
+        (2048, 8, 512),
+        (3072, 8, 512),
+        (4096, 10, 128),
+        (4096, 10, 256),
+        (2048, 10, 512),
+    ],
+)
+@pytest.mark.parametrize("T", [1, 3, 4, 16])
+def test_decode_shapes(T, h, k, i):
+    _sm90_or_skip()
+    layer, act, weights, b = _unified_layer(T, k=k, i=i, h=h)
+    out = layer(act, weights)
+    assert layer.winner_backend == "specialized_fp8_block_smallt"
+    ts, l2 = _gate(out, _reference(b))
+    assert ts < TOKEN_SUM_REL and l2 < 0.01, (ts, l2)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = layer(act, weights)
+    # The specialized kernel must reload all routing slots on every replay.
+    for _ in range(3):
+        b["x"].neg_()
+        b["ids"].add_(1).remainder_(E)
+        b["tw"].copy_(b["tw"].flip(1))
+        graph.replay()
+        assert torch.equal(captured, layer(act, weights))
+    ts, l2 = _gate(captured, _reference(b))
+    assert ts < TOKEN_SUM_REL and l2 < 0.01, (ts, l2)
+
+
+@pytest.mark.parametrize(
+    "h,k,i,reason",
+    [
+        (512, 8, 128, "no fc2 kernel"),
+        (512, 10, 384, "no fc2 kernel"),
+        (384, 8, 256, "fc1 staging"),
+    ],
+)
+def test_decode_shape_falls_back_only_for_multi_token(h, k, i, reason):
+    _sm90_or_skip()
+    from flashinfer.fused_moe.smallt_sm90 import _load_module
+
+    b = _make(1, "cuda", k=k, i=i, h=h)
+    assert _dispatch(b) is None
+    # The native entry point must also reject unsupported single-token launches.
+    mod = _load_module()
+    workspace = torch.empty(
+        mod.plan_workspace_bytes(1, k, i, h, E), dtype=torch.uint8, device="cuda"
+    )
+    with pytest.raises(RuntimeError, match=reason):
+        mod.run(
+            b["x"],
+            b["w13"],
+            b["s13"],
+            b["w2"],
+            b["s2"],
+            b["ids"],
+            b["tw"],
+            torch.empty_like(b["x"]),
+            workspace,
+        )
+
+    # For T > 1 the same geometry is valid on the generic small-batch path.
+    b = _make(2, "cuda", k=k, i=i, h=h)
+    out = _dispatch(b)
+    assert out is not None
+    ts, l2 = _gate(out, _reference(b))
+    assert ts < TOKEN_SUM_REL and l2 < TOKEN_L2_REL, (ts, l2)
+
+
+@pytest.mark.parametrize(
+    "T,h,k,i", [(4, H, K, I), (1, 2048, 8, 512), (1, 4096, 10, 128)]
+)
+def test_unified_autotune_reaches_both_backends(T, h, k, i):
     """Cross-backend shootout: the specialized runner is a first-class timed
     candidate next to the stock dsfp8 runner, not an allowlist hook inside
     it."""
     _sm90_or_skip()
     layer, act, weights, b = _unified_layer(
-        4,
+        T,
         (SpecializedFp8BlockSmallTConfig(), CutlassFp8BlockConfig()),
+        h=h,
+        k=k,
+        i=i,
     )
     keys = [r.backend_key for r in layer.runners]
     assert keys == ["specialized_fp8_block_smallt", "cutlass_fp8_block"]
