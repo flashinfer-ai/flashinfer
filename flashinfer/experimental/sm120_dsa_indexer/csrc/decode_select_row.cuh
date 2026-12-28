@@ -302,8 +302,9 @@ template <int kVecs, bool kNan>
 __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, int len, int top_k,
                                            int32_t* out_i, float* out_s) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  // Keys past the row read as -inf, below every cut (the row has more than
-  // top_k keys), so no loop masks them.
+  // Keys past the row read as -inf for register safety, and every histogram
+  // and emit/list pass guards id < len so padded slots cannot collide with
+  // real -inf (or normalized-NaN) keys in bin 0.
   float x[kVecs][4];
 #pragma unroll
   for (int v = 0; v < kVecs; ++v) {
@@ -324,7 +325,9 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
 #pragma unroll
   for (int v = 0; v < kVecs; ++v)
 #pragma unroll
-    for (int j = 0; j < 4; ++j) atomicAdd(&sh.hist[rowsel_bin(x[v][j])], 1u);
+    for (int j = 0; j < 4; ++j) {
+      if ((tid + v * kSelThreads) * 4 + j < len) atomicAdd(&sh.hist[rowsel_bin(x[v][j])], 1u);
+    }
   __syncthreads();
   rowsel_cut(&sh, 4096, top_k);
   const uint32_t cut = sh.cut[0], above = sh.cut[1], in_cut = sh.cut[2];
@@ -340,8 +343,9 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
     for (int v = 0; v < kVecs; ++v)
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float xv = x[v][j];
         const int id = (tid + v * kSelThreads) * 4 + j;
+        if (id >= len) continue;
+        const float xv = x[v][j];
         if (xv >= top) {
           const uint32_t at = atomicAdd(&sh.out_n, 1u);
           out_i[at] = id;
@@ -359,8 +363,10 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
 #pragma unroll
     for (int v = 0; v < kVecs; ++v)
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        cls += x[v][j] >= top ? 1u : listed && x[v][j] >= lo ? 0x10000u : 0u;
+      for (int j = 0; j < 4; ++j) {
+        if ((tid + v * kSelThreads) * 4 + j < len)
+          cls += x[v][j] >= top ? 1u : listed && x[v][j] >= lo ? 0x10000u : 0u;
+      }
     uint32_t inc = cls;
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
@@ -388,8 +394,9 @@ __device__ __forceinline__ void rowsel_row(RowSelShared& sh, const float* src, i
       for (int v = 0; v < kVecs; ++v)
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const float xv = x[v][j];
           const int id = (tid + v * kSelThreads) * 4 + j;
+          if (id >= len) continue;
+          const float xv = x[v][j];
           if (xv >= top) {
             if (stage) {
               st_i[a0] = id;

@@ -706,6 +706,7 @@ def test_ragged_nonfinite_order(where, fp4, bad, heads, top_k, lq, lk):
     w = _weights((lq, heads), gen, dev)
     full = _scores(q.value, w, k.value)
     key, row = 5, lq // 2
+    key_terms = (q.value @ k.value[key]).clamp_min(0) * w.double()
     if where == "k_scale":
         k.scale[key] = bad
     else:
@@ -728,9 +729,17 @@ def test_ragged_nonfinite_order(where, fp4, bad, heads, top_k, lq, lk):
         n = _visible(lq, lk, u, None, 1)
         ref = full[u, :n]
         if where == "k_scale":
-            # inf times the head sums is +-inf, or NaN (inf - inf, 0 * inf).
-            first = bad == float("inf") and bool((idx[u] == key).any())
-            ref[key] = torch.inf if first else -torch.inf
+            if bad != bad:
+                ref[key] = -torch.inf
+            elif bool((key_terms[u] > 0).all()):
+                ref[key] = torch.inf
+            elif bool((key_terms[u] <= 0).all()):
+                ref[key] = -torch.inf
+            else:
+                # Mixed-sign head terms: partial * +inf can yield +inf, -inf,
+                # or NaN depending on lane reduction grouping.
+                first = bool((idx[u] == key).any())
+                ref[key] = torch.inf if first else -torch.inf
         elif u == row and bad != bad:
             ref[:] = -torch.inf  # every key's score is NaN
         elif u == row:
@@ -779,6 +788,120 @@ def test_ragged_candidate_out_nan_blocks(bs, lq, lk):
     listed = (out[:, :, None] == bad).any(dim=1)
     assert bool(seen.any())
     assert bool((listed | ~seen).all())
+
+
+@pytest.mark.parametrize("heads,top_k", [(64, 512), (32, 2048)])
+@pytest.mark.parametrize(
+    "lq,lk",
+    [
+        (40, 9000),  # resident, a split rest only
+        (1536, 9000),  # resident, whole waves (up to 192 SMs)
+        (40, 40000),  # resident, long rows
+        (40, 70000),  # sampled-threshold scan
+    ],
+)
+def test_ragged_inf_scale_positive_selected(heads, top_k, lq, lk):
+    """Deterministic positive inputs with +inf k_scale must select key 5 with
+    +inf score independently of the returned indices."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(lq + lk + heads)
+    q = _fp8((lq, heads), gen, dev, with_scale=False, crowd=True)
+    k = _fp8((lk,), gen, dev, with_scale=True, crowd=True)
+    w = torch.ones((lq, heads), device=dev)
+    full = _scores(q.value, w, k.value)
+    key = 5
+    k.scale[key] = float("inf")
+    idx, sc = dsa_indexer_det_topk(
+        q.data,
+        k.data,
+        w,
+        torch.tensor([0, lq], dtype=torch.int32, device=dev),
+        torch.tensor([0, lk], dtype=torch.int32, device=dev),
+        top_k=top_k,
+        indices=torch.zeros(lq, top_k, dtype=torch.int32, device=dev),
+        backend="sm120",
+        k_scale=k.scale,
+        q_scale=q.scale,
+    )
+    assert not bool(sc.isnan().any())
+    assert bool((idx == key).any(dim=1).all())
+    for u in range(lq):
+        n = _visible(lq, lk, u, None, 1)
+        ref = full[u, :n].clone()
+        ref[key] = torch.inf
+        _check_row(idx[u], sc[u], ref, top_k, True, f"row {u}")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("-inf")], ids=["nan", "ninf"])
+@pytest.mark.parametrize(
+    "lk,top_k,n_finite",
+    [
+        (3000, 2500, 2048),  # rowsel_row<1, true>
+        (5000, 4096, 3500),  # rowsel_row<2, true>
+        (9000, 2048, 1500),  # rowsel_row<4, true>
+    ],
+)
+def test_ragged_split_rowsel_nan_no_padded_ids(bad, lk, top_k, n_finite):
+    """Split rows whose real -inf / NaN tail ties with padded slots past len
+    must never emit padded IDs >= len."""
+    dev = torch.device("cuda")
+    lq, heads = 16, 32
+    gen = torch.Generator(device=dev).manual_seed(lk + top_k)
+    q = _fp8((lq, heads), gen, dev, with_scale=False, crowd=True)
+    k = _fp8((lk,), gen, dev, with_scale=True, crowd=True)
+    w = torch.ones((lq, heads), device=dev)
+    full = _scores(q.value, w, k.value)
+    k.scale[n_finite:] = bad
+    idx, sc = dsa_indexer_det_topk(
+        q.data,
+        k.data,
+        w,
+        torch.tensor([0, lq], dtype=torch.int32, device=dev),
+        torch.tensor([0, lk], dtype=torch.int32, device=dev),
+        top_k=top_k,
+        backend="sm120",
+        k_scale=k.scale,
+        q_scale=q.scale,
+    )
+    assert not bool(sc.isnan().any())
+    for u in range(lq):
+        n = _visible(lq, lk, u, None, 1)
+        ref = full[u, :n].clone()
+        ref[n_finite:] = -torch.inf
+        _check_row(idx[u], sc[u], ref, top_k, True, f"row {u}")
+
+
+def test_ragged_scan_nan_tie_wins_larger_id():
+    """A short row scanned alongside a long segment (tau == -inf, no exact
+    fallback) must normalize NaN after store_block_max so a larger-ID NaN wins
+    the -inf tie while its block remains prioritized in candidate_out."""
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(2999)
+    q = _fp8((41, 32), gen, dev, with_scale=False, crowd=True)
+    k = _fp8((73000,), gen, dev, with_scale=True, crowd=True)
+    w = torch.ones((41, 32), device=dev)
+    full0 = _scores(q.value[0:1], w[0:1], k.value[0:3000])
+    k.scale[2000:2999] = float("-inf")
+    k.scale[2999] = float("nan")
+    out = torch.full((41, 64), -7, dtype=torch.int32, device=dev)
+    idx, sc = dsa_indexer_det_topk(
+        q.data,
+        k.data,
+        w,
+        torch.tensor([0, 1, 41], dtype=torch.int32, device=dev),
+        torch.tensor([0, 3000, 73000], dtype=torch.int32, device=dev),
+        top_k=2048,
+        backend="sm120",
+        k_scale=k.scale,
+        q_scale=q.scale,
+        candidate_out=out,
+        candidate_block_size=8,
+    )
+    assert not bool(sc.isnan().any())
+    ref = full0[0, :3000].clone()
+    ref[2000:] = -torch.inf
+    _check_row(idx[0], sc[0], ref, 2048, True, "row 0")
+    assert bool((out[0] == (2999 // 8)).any())
 
 
 def test_ragged_max_seqlen_k():

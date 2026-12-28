@@ -3005,6 +3005,7 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
                     ((res_it / kSlots) & 1) ^ 1u);  // its selection done
         int rks[kBlockQ], rke[kBlockQ];
         float rtau[kBlockQ];
+        uint32_t ninf_tau = 0u;
 #pragma unroll
         for (int qi = 0; qi < kBlockQ; ++qi) {
           const int r = row0 + qi;
@@ -3012,6 +3013,9 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
           rks[qi] = ok ? __ldg(p.row_ks + r) : 0;
           rke[qi] = ok ? __ldg(p.row_ke + r) : 0;
           rtau[qi] = kMode == Mode::kScan && ok ? __ldg(p.tau + r) : INFINITY;
+          if constexpr (kMode == Mode::kScan && !kMask) {
+            if (rtau[qi] == -INFINITY) ninf_tau |= 1u << qi;
+          }
         }
         // EXACT: this phase's view of the listed row's state (stable during the
         // launch; the previous launch's last pick wrote it).
@@ -3350,11 +3354,12 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
             uint32_t m0[kBlockQ], m1[kBlockQ];
 #pragma unroll
             for (int qi = 0; qi < kBlockQ; ++qi) {
+              const bool all_in = !kMask && ((ninf_tau >> qi) & 1u);
               m0[qi] = __ballot_sync(0xffffffffu, t4 == 0 && key_0 >= rks[qi] && key_0 < rke[qi] &&
-                                                      v_0[qi] >= rtau[qi] &&
+                                                      (all_in || v_0[qi] >= rtau[qi]) &&
                                                       !(kMask && v_0[qi] == -INFINITY));
               m1[qi] = __ballot_sync(0xffffffffu, t4 == 0 && key_1 >= rks[qi] && key_1 < rke[qi] &&
-                                                      v_1[qi] >= rtau[qi] &&
+                                                      (all_in || v_1[qi] >= rtau[qi]) &&
                                                       !(kMask && v_1[qi] == -INFINITY));
             }
             // Most tiles add nothing: one uniform test of every row's masks.
@@ -3370,12 +3375,12 @@ __global__ void __launch_bounds__(kNumWsThreads, 1)
               int32_t* id = ws_id + qi * kWarpCap + ws_n[qi];
               if ((m0[qi] >> lane) & 1u) {
                 const int at = __popc(m0[qi] & below);
-                sc[at] = v_0[qi];
+                sc[at] = nan_last(v_0[qi]);
                 id[at] = key_0 - rks[qi];
               }
               if ((m1[qi] >> lane) & 1u) {
                 const int at = n0 + __popc(m1[qi] & below);
-                sc[at] = v_1[qi];
+                sc[at] = nan_last(v_1[qi]);
                 id[at] = key_1 - rks[qi];
               }
               ws_n[qi] += n;
