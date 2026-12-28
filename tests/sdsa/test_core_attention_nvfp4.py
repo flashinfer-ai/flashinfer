@@ -987,6 +987,41 @@ def _sm90():
     return target
 
 
+@pytest.mark.parametrize(
+    "heads,top_k,with_lse,error",
+    [
+        (8, TOP_K, False, None),
+        (0, TOP_K, False, "compute capability 9.0"),
+        (40, TOP_K, False, "compute capability 9.0"),
+        (8, 2 * TOP_K, False, "compute capability 9.0"),
+        (8, TOP_K, True, "does not support lse on Hopper"),
+    ],
+    ids=["valid", "zero-heads", "too-many-heads", "top-k", "lse"],
+)
+def test_sm90_empty_call_limits(heads, top_k, with_lse, error, monkeypatch):
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("the Hopper limits are tested on compute capability 9.0")
+
+    def unexpected_module(target):
+        pytest.fail(f"empty call tried to load {target}")
+
+    monkeypatch.setattr(cake, "module", unexpected_module)
+    query = torch.empty((0, heads, HEAD_DIM), device="cuda", dtype=torch.float8_e4m3fn)
+    cache = torch.empty((1, 2, PAGE, 144), device="cuda", dtype=torch.uint8)
+    positions = torch.empty((0, top_k), device="cuda", dtype=torch.int32)
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    workspace = _workspace(torch.cuda.current_device())
+    out = torch.empty_like(query, dtype=torch.bfloat16)
+    lse = torch.empty((0, heads), device="cuda") if with_lse else None
+    args = (query, cache, positions, table, workspace)
+
+    if error is None:
+        assert core_attention_nvfp4(*args, bmm1_scale=BMM1, out=out, lse=lse) is out
+    else:
+        with pytest.raises(ValueError, match=error):
+            core_attention_nvfp4(*args, bmm1_scale=BMM1, out=out, lse=lse)
+
+
 @pytest.mark.parametrize("offset", [1, 2, 3])
 def test_sm90_sliced_block_table(offset):
     """A short prefill uses the decode kernel with one row of a wider table."""

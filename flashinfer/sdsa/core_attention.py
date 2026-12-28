@@ -174,8 +174,6 @@ def core_attention_nvfp4(
         out = torch.empty(
             rows, num_heads, HEAD_DIM, dtype=torch.bfloat16, device=query.device
         )
-    if rows == 0:
-        return out
     target = _cake.target_of(query.device)
     kernel = _route(
         target,
@@ -187,6 +185,8 @@ def core_attention_nvfp4(
         shared_block_table,
         pages=kv_cache.shape[0],
     )
+    if rows == 0:
+        return out
     # The kernels' module is loaded (built on first use) only for a call routed to one.
     if shared_block_table and (
         block_table.shape[0] != 1 or lse is None or _cake.module(target) is None
@@ -245,17 +245,10 @@ def core_attention_nvfp4(
         return out
     if target == "sm90":
         # No trtllm-gen on Hopper: fewer heads or keys run padded on the kernels.
-        if (
-            num_heads > _CAKE_HEADS
-            or positions.shape[1] > _CAKE_TOP_K
-            or kernel != _cake.TRTLLM_GEN
-            or _cake.module(target) is None
-        ):
+        if kernel != _cake.TRTLLM_GEN or _cake.module(target) is None:
             raise ValueError(
-                "core_attention_nvfp4 on compute capability 9.0 takes calls of at most "
-                f"{_CAKE_HEADS} heads and top_k {_CAKE_TOP_K} on its kernels, which "
-                "must build (see the error flashinfer.cake_sdsa_nvfp4 logged): got "
-                f"{num_heads} heads and top_k {positions.shape[1]}"
+                "core_attention_nvfp4 on compute capability 9.0 requires its kernels to build "
+                "(see the error flashinfer.cake_sdsa_nvfp4 logged)"
             )
         _run_cake_padded(
             target,
@@ -296,8 +289,17 @@ def _route(
 ) -> str:
     """The kernel a call runs on. Raises for a ``shared_block_table`` call that is not the
     sm103/sm107 Cake ``mtp0`` decode kernel (the one that reads the shared table)."""
-    if target == "sm90" and with_lse:
-        raise ValueError("core_attention_nvfp4 does not support lse on Hopper")
+    if target == "sm90":
+        if with_lse:
+            raise ValueError("core_attention_nvfp4 does not support lse on Hopper")
+        if not 1 <= num_heads <= _CAKE_HEADS or top_k > _CAKE_TOP_K:
+            raise ValueError(
+                "core_attention_nvfp4 on compute capability 9.0 takes calls with "
+                f"1 to {_CAKE_HEADS} heads and top_k at most {_CAKE_TOP_K}, got "
+                f"{num_heads} heads and top_k {top_k}"
+            )
+    if rows == 0:
+        return _cake.TRTLLM_GEN
     kernel = _cake.TRTLLM_GEN
     if (
         target is not None
