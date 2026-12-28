@@ -100,11 +100,15 @@ has one query head and no head weights.
 SDSA Core Attention
 -------------------
 
-Attend each query row to its selected keys in an NVFP4 KV cache, computing in
-FP8, on Cake kernels tuned for nemotron-shortcut on SM90, SM100 and SM103 (CUDA
-13.4 or newer on SM100 and SM103); other calls convert the selected keys to FP8
-once per request, then run trtllm-gen token-sparse attention (on SM90, calls
-of fewer heads or keys run on its kernels, padded).
+SDSA core attention computes in FP8 over the selected keys in an NVFP4 KV
+cache. Cake kernels support SM90, SM100, SM103, and SM107. The SM100, SM103,
+and SM107 kernels require CUDA 13.4 or newer. Outside SM90, calls that fall
+back to TRTLLM-GEN convert the selected keys to FP8 once per request.
+
+On SM90, NVFP4 core attention supports up to 32 query heads. Top-K must be a
+power of two between 4 and 2048. The kernels pad smaller Top-K values to
+2048 without requiring 32 query heads. Calls outside these limits or with
+``lse`` raise ``ValueError``.
 
 On SM90, ``core_attention_fp8`` reads an FP8 E4M3 KV cache directly for
 decode and prefill.
