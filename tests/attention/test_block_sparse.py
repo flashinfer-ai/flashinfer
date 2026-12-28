@@ -338,6 +338,39 @@ def _ref_attention(
     return o
 
 
+@pytest.mark.parametrize("nb", [0, 1, 17, 65, 130])
+@pytest.mark.parametrize("density", [0.0, 0.3, 1.0])
+def test_variable_block_sparse_indices(nb, density):
+    pytest.importorskip("triton")
+    gen = torch.Generator().manual_seed(330)
+    mask = torch.rand(2, 3, nb * 2, generator=gen) < density
+    sizes = torch.tensor([1, 7, 255, 256, 257, 600], dtype=torch.int32)
+    cols = sizes.repeat((nb + 5) // 6)[:nb]
+    cols = torch.stack((cols, cols.flip(0))).repeat_interleave(2, dim=1)
+    rows = torch.full((2, 3), 8, dtype=torch.int32)
+    wrapper = flashinfer.sparse.VariableBlockSparseAttentionWrapper(
+        torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+    )
+
+    def plan(device, dtype):
+        wrapper.plan(
+            mask.to(device=device, dtype=dtype)[:, :, ::2],
+            rows.to(device),
+            cols.to(device)[:, ::2],
+            2,
+            2,
+            128,
+        )
+        return wrapper._paged_kv_indptr_buf, wrapper._paged_kv_indices_buf
+
+    expected = plan("cpu", torch.bool)
+    for dtype in (torch.bool, torch.int32):
+        actual = plan("cuda", dtype)
+        for ref, out in zip(expected, actual, strict=True):
+            assert out.dtype == torch.int32
+            assert torch.equal(ref, out)
+
+
 @parametrize_product(
     {
         "num_qo_heads": [1, 4, 16],
