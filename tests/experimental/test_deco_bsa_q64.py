@@ -266,3 +266,144 @@ def test_deco_blk64_mha_flags(pv_mass_skip, skip_v_mean):
         skip_v_mean_compensation=skip_v_mean,
     )
     torch.testing.assert_close(o, torch.full_like(o, 0.125), atol=0.012, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="DeCo Q64 requires SM120",
+)
+@pytest.mark.parametrize(
+    ("pv_mass_skip", "skip_v_mean", "nonfused"),
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (False, False, True),
+    ],
+)
+def test_deco_blk64_mha_multiblock_reference(
+    pv_mass_skip, skip_v_mean, nonfused, monkeypatch
+):
+    from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
+    from flashinfer.experimental.deco_bsa_q64.prep import chain
+
+    if nonfused:
+        # At B=H=1 the minimum 16 spare CTAs exceed this budget.
+        monkeypatch.setattr(chain, "num_sms", lambda device: 16)
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(61)
+    shape = (1, 256, 1, 128)
+    q = torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng) * 0.125
+    k = torch.randn(shape, device=device, dtype=q.dtype, generator=rng) * 0.125
+    v = torch.randn(shape, device=device, dtype=q.dtype, generator=rng) * 0.125
+    q[0, :, 0, 0] = torch.linspace(-3, 3, 64, device=device).repeat(4)
+    key_signals = torch.tensor([-4.0, -3.0, 4.0, 3.0], device=device, dtype=q.dtype)
+    k[0, :, 0, 0] = key_signals.repeat_interleave(64)
+    value_offsets = torch.tensor([0.8, 0.5, -0.6, -0.3], device=device, dtype=q.dtype)
+    v += value_offsets.repeat_interleave(64).view(1, -1, 1, 1)
+
+    routes = torch.tensor([[0, 2], [1, 3], [2, 0], [3, 1]], device=device)
+    indices = routes.to(torch.int32).view(1, 1, 4, 2)
+    counts = torch.full((1, 1, 4), 2, device=device, dtype=torch.int32)
+    sinks = torch.tensor([2.0], device=device)
+    out = bsa_attn_sm120_blk64_deco_fwd(
+        q,
+        k,
+        v,
+        indices,
+        counts,
+        sinks=sinks,
+        pv_mass_skip=pv_mass_skip,
+        skip_v_mean_compensation=skip_v_mean,
+    )
+
+    key_rows = (routes[..., None] * 64 + torch.arange(64, device=device)).flatten(1)
+    query = q[0, :, 0].float().view(4, 64, 128)
+    keys = k[0, key_rows, 0].float()
+    values = v[0, key_rows, 0].float()
+    logits = (query @ keys.transpose(-2, -1)) * (128**-0.5)
+    logits = torch.cat((logits, sinks.expand(4, 64, 1)), dim=-1)
+    expected = torch.softmax(logits, dim=-1)[..., :-1] @ values
+    actual = out[0, :, 0].float().view_as(expected)
+    assert torch.isfinite(actual).all()
+    relative_l2 = torch.linalg.vector_norm(
+        actual - expected
+    ) / torch.linalg.vector_norm(expected)
+    assert relative_l2 < 0.16
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="DeCo Q64 requires SM120",
+)
+@pytest.mark.parametrize("sink", [88.0, 102.0])
+def test_deco_blk64_mha_large_sink(sink):
+    from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
+
+    q = torch.zeros((1, 128, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.full_like(q, 4096)
+    indices = torch.tensor([0, 1], device=q.device, dtype=torch.int32).expand(
+        1, 1, 2, 2
+    )
+    counts = torch.full((1, 1, 2), 2, device=q.device, dtype=torch.int32)
+    sinks = torch.tensor([sink], device=q.device)
+    out = bsa_attn_sm120_blk64_deco_fwd(
+        q, q, v, indices.contiguous(), counts, sinks=sinks
+    )
+    logits = torch.cat((torch.zeros(128, device=q.device), sinks))
+    expected = (torch.softmax(logits.double(), dim=-1)[:-1].sum() * 4096).float()
+    torch.testing.assert_close(out.float(), expected.expand_as(out), rtol=0.08, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="DeCo Q64 requires SM120",
+)
+def test_deco_blk64_mha_rejects_index_cache_beyond_device_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    from flashinfer.experimental.deco_bsa_q64.cutedsl.launch import run
+    from flashinfer.experimental.deco_bsa_q64.cutedsl.layout import (
+        INDEX_BYTES,
+        SMEM_BYTES,
+    )
+
+    q4 = torch.empty((1, 128, 1, 128), device="cuda", dtype=torch.uint8)
+    indices = torch.zeros((1, 1, 2, 1), device=q4.device, dtype=torch.int32)
+    counts = torch.ones((1, 1, 2), device=q4.device, dtype=torch.int32)
+    properties = SimpleNamespace(
+        shared_memory_per_block_optin=SMEM_BYTES + INDEX_BYTES - 1
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+    with pytest.raises(ValueError, match="per-block shared memory"):
+        run({"q4": q4}, None, indices, counts)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="DeCo Q64 requires SM120",
+)
+def test_deco_blk64_gqa_contiguous_qk_with_unaligned_storage_offset():
+    from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(63)
+
+    def input_view(heads):
+        storage = torch.randn(
+            1 + 128 * heads * 128, device=device, dtype=torch.bfloat16, generator=rng
+        )
+        view = storage[1:].view(1, 128, heads, 128)
+        assert view.is_contiguous() and view.data_ptr() % 16 == 2
+        return view
+
+    q, k = input_view(4), input_view(1)
+    v = torch.randn(k.shape, device=device, dtype=k.dtype, generator=rng)
+    indices = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    indices = indices.expand(1, 4, 2, 2).contiguous()
+    counts = torch.full((1, 4, 2), 2, device=device, dtype=torch.int32)
+    expected = bsa_attn_sm120_blk64_deco_fwd(q.clone(), k.clone(), v, indices, counts)
+    out = bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices, counts)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

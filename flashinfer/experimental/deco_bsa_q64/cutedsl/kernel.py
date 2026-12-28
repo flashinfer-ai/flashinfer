@@ -581,11 +581,11 @@ def run_unit(
         if cutlass.const_expr(sink_ptr is not None):
             sink_addr = sink_ptr.toint() + Int64(st.hh) * (sink_ptr.dtype.width // 8)
             sink = Float32(load_invariant(sink_ptr.dtype, sink_addr))
-            f = inv_row_sums(
+            f, sink_scale = inv_row_sums(
                 l0, l1, st.q, (anc0, anc1), sink * Float32(math.log2(math.e))
             )
         else:
-            f = inv_row_sums(l0, l1, st.q)
+            f, sink_scale = inv_row_sums(l0, l1, st.q)
         # the warp pairs run independently: every warp must be past its last stage read before the stages are reused
         barrier_cta_sync(Int32(0), thread_count=NTHR)
         store_rows(
@@ -604,6 +604,7 @@ def run_unit(
             S,
             H,
             valid_tokens,
+            sink_scale,
         )
     else:
         store_partials(part_ptr, slot, st.tidx, st.O, anc0, anc1, l0, l1)

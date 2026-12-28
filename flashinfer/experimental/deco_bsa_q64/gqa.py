@@ -201,11 +201,15 @@ def _pad_rows(x, sizes):
         ):
             raise ValueError("block sizes must be device int32 [K64] or [B, K64]")
         sizes = sizes.contiguous()
-    return pad(
-        x, (0, 0, 0, 0, 0, padded - seq)
-    ).contiguous() if padded != seq else x.contiguous(), pad(
-        sizes, (0, padded // 64 - blocks)
-    ) if padded // 64 != blocks else sizes
+    if padded != seq:
+        x = pad(x, (0, 0, 0, 0, 0, padded - seq))
+    x = x.contiguous()
+    # A contiguous view can still have a storage offset that TMA cannot use.
+    if x.data_ptr() % 16:
+        x = x.clone()
+    if padded // 64 != blocks:
+        sizes = pad(sizes, (0, padded // 64 - blocks))
+    return x, sizes
 
 
 def _sampling_lengths(q_sizes, kv_sizes, sq, sk, validate_q, validate_kv):

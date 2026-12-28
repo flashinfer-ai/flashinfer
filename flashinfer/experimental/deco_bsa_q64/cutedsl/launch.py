@@ -240,6 +240,13 @@ def run(
         )
     if index.shape[-1] > max(IDX_LIMIT, nq):
         raise ValueError("index capacity exceeds the allocated per-query limit")
+    smem_bytes = SMEM_BYTES + max(INDEX_BYTES, index.shape[-1] * 4)
+    smem_limit = torch.cuda.get_device_properties(dev).shared_memory_per_block_optin
+    if smem_bytes > smem_limit:
+        raise ValueError(
+            f"index capacity requires {smem_bytes} bytes of per-block shared memory "
+            f"but the device limit is {smem_limit} bytes"
+        )
     if (
         not isinstance(counts, torch.Tensor)
         or counts.shape != (B, H, nq)

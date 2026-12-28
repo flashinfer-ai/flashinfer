@@ -1482,7 +1482,6 @@ def basis_cta(
             q_p,
             k_p,
             rows_p,
-            had_p,
             basis_p,
             pid,
             S,

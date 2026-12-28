@@ -45,6 +45,25 @@ PART_N = (
 )
 
 
+def _inv_row_sum_with_sink(row_sum, sink_exponent):
+    # Keep the sink term finite by scaling both the denominator and the
+    # output numerator by the same power of two. Ordinary logits keep scale 1.
+    limit = Float32(120.0)
+    scale = cute.arch.exp2(cute.arch.fmin(limit - sink_exponent, Float32(0.0)))
+    weight = cute.arch.exp2(cute.arch.fmin(sink_exponent, limit))
+    denominator = cute.arch.fmax(row_sum * scale + weight, Float32(1e-30))
+    return Float32(1.0) / denominator, scale
+
+
+def _output_row_order(r0, r1, q):
+    return (
+        cute.arch.shuffle_sync(r0, 8 * q),
+        cute.arch.shuffle_sync(r0, 8 * q + 4),
+        cute.arch.shuffle_sync(r1, 8 * q),
+        cute.arch.shuffle_sync(r1, 8 * q + 4),
+    )
+
+
 def inv_row_sums(l0, l1, q, anchors=None, sink_log2=None):
     """Return 1 / l of the O^T columns of the lane from the partial row sums l0, l1 of the quad (module docstring)."""
     l0 = l0 + cute.arch.shuffle_sync_bfly(l0, offset=1)
@@ -54,16 +73,16 @@ def inv_row_sums(l0, l1, q, anchors=None, sink_log2=None):
     if sink_log2 is not None:
         # l is the sum of weights in units of 2**(RESCALE_THRESHOLD - anchor).
         # The sink has value zero, so its unquantized weight only changes l.
-        l0 = l0 + cute.arch.exp2(sink_log2 - anchors[0] + RESCALE_THRESHOLD)
-        l1 = l1 + cute.arch.exp2(sink_log2 - anchors[1] + RESCALE_THRESHOLD)
+        r0, scale0 = _inv_row_sum_with_sink(
+            l0, sink_log2 - anchors[0] + RESCALE_THRESHOLD
+        )
+        r1, scale1 = _inv_row_sum_with_sink(
+            l1, sink_log2 - anchors[1] + RESCALE_THRESHOLD
+        )
+        return _output_row_order(r0, r1, q), _output_row_order(scale0, scale1, q)
     r0 = Float32(1.0) / cute.arch.fmax(l0, Float32(1e-30))
     r1 = Float32(1.0) / cute.arch.fmax(l1, Float32(1e-30))
-    return (
-        cute.arch.shuffle_sync(r0, 8 * q),
-        cute.arch.shuffle_sync(r0, 8 * q + 4),
-        cute.arch.shuffle_sync(r1, 8 * q),
-        cute.arch.shuffle_sync(r1, 8 * q + 4),
-    )
+    return _output_row_order(r0, r1, q), None
 
 
 @cute.jit
@@ -83,12 +102,20 @@ def store_rows(
     S,
     H,
     nv=None,
+    sink_scale=None,
 ):
     """Store the 16 output rows of the warp, o = O f v8_scale as BF16, staged in shared memory at ep (EP bytes apart).
 
     * f = inv_row_sums: O is normalized first, as v8_scale / l may underflow where (O / l) v8_scale does not.
     * 16-byte global stores of the rows below S (query QT qt + 16 warp + row), as zeros from nv on (with lengths).
     """
+    v_scales = (vsc, vsc, vsc, vsc)
+    if cutlass.const_expr(sink_scale is not None):
+        # Keep the shift separate from 1 / l so a subnormal reciprocal
+        # cannot flush to zero before multiplying back the V scale.
+        v_scales = tuple(
+            cute.math.mul(vsc, sink_scale[r], rounding=RN) for r in range(4)
+        )
     for ct in cutlass.range_constexpr(8):
         for h in cutlass.range_constexpr(2):
             ch = ep + (16 * ct + 8 * h + g) * 2
@@ -100,7 +127,7 @@ def store_rows(
                             f[r],
                             rounding=RN,
                         ),
-                        vsc,
+                        v_scales[r],
                         rounding=RN,
                     ).to(BFloat16)
                 )
@@ -183,7 +210,7 @@ def _merge_rows(
             O[i] = cute.math.fma(
                 load_invariant(Float32, pb + i * (NTHR * 4)), factor, O[i], rounding=RN
             )
-    f = inv_row_sums(l0, l1, q)
+    f, _ = inv_row_sums(l0, l1, q)
     vsc = load_invariant(Float32, vs_ptr.toint())
     smem = Int32(cute.arch.get_dyn_smem(cutlass.Uint8, alignment=16).toint())
     store_rows(
