@@ -1470,15 +1470,16 @@ def test_sm90_wide_pair_collisions(batch, rows):
 
 
 def test_sm90_padded_cuda_graph():
-    """A call of 8 heads after calls of other head counts and top_k on one
-    workspace, captured and replayed with new inputs, gives the eager bits."""
+    """Padded graph replay gives the eager bits after mixed workspace use."""
     _sm90()
-    for heads, top_k in ((16, TOP_K), (HEADS, TOP_K), (4, 512)):
+    padded_top_k = 512
+    for heads, top_k in ((16, TOP_K), (HEADS, TOP_K), (4, padded_top_k)):
         a = make_inputs(decode(4, 2, 400), heads=heads)
         a["positions"] = a["positions"][:, :top_k].contiguous()
         _run(a)
     case = decode(6, 2, 20000)
     a = make_inputs(case, heads=8, seed=1)
+    a["positions"] = a["positions"][:, :padded_top_k].contiguous()
     out = torch.empty(a["query"].shape, dtype=torch.bfloat16, device="cuda")
     workspace = _workspace(torch.cuda.current_device())
 
@@ -1499,6 +1500,7 @@ def test_sm90_padded_cuda_graph():
     with torch.cuda.graph(graph):
         call()
     b = make_inputs(case, heads=8, seed=2)
+    b["positions"] = b["positions"][:, :padded_top_k].contiguous()
     for name in ("query", "kv_cache", "positions", "block_table"):
         a[name].copy_(b[name])
     graph.replay()
