@@ -3381,6 +3381,36 @@ def test_top_p_renorm_probs_specialized_nan_entries_are_never_kept(
     assert not torch.isnan(stock).any()
 
 
+def test_top_p_renorm_probs_specialized_top_p_ge_one_preserves_tail(
+    top_p_specialized_enabled,
+):
+    _skip_unless_sm103()
+    batch_size, vocab_size = 4, 248320
+    probs = torch.zeros(batch_size, vocab_size, device="cuda:0", dtype=torch.float32)
+    probs[:, 0] = 1.0
+    probs[:, -1] = 1e-20
+    probs[2, 3] = 0.25
+    probs[3, 5] = float("nan")
+    tp = torch.tensor([1.0, 1.5, 0.0, 1.0], device="cuda:0", dtype=torch.float32)
+
+    before = _top_p_specialized_stats()["dispatch_count"]
+    out = flashinfer.sampling.top_p_renorm_probs(probs, tp)
+    assert _top_p_specialized_stats()["dispatch_count"] == before + 1
+    assert not torch.isnan(out).any()
+    assert out[3, 5].item() == 0.0
+    for r in (0, 1, 3):
+        assert out[r, -1].item() > 0
+        assert out[r, 0].item() == pytest.approx(1.0)
+    torch.testing.assert_close(
+        out[[0, 1, 3], -1],
+        torch.full((3,), 1e-20, device="cuda:0"),
+        atol=0.0,
+        rtol=1e-5,
+    )
+    assert (out[2] > 0).nonzero().squeeze(-1).tolist() == [0]
+    assert out[2, 0].item() == pytest.approx(1.0)
+
+
 def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
     top_p_specialized_enabled, monkeypatch
 ):
@@ -5217,6 +5247,62 @@ def test_top_k_first_fast_path_top_p_non_positive(filter_op, p_val):
         )
         assert out[0].item() == 3
         assert out[1].item() in (2, 9)
+
+
+def test_top_p_ge_one_preserves_tail_when_gt_mass_reaches_one():
+    # Drawing index 0 gives aggregate_gt_pivot_0 == 1.0f; top_p >= 1.0 must still accept it
+    # (same boundary that otherwise drops positive tail tokens when strictly-greater mass rounds to 1).
+    probs = torch.zeros(2, 32, device="cuda:0", dtype=torch.float32)
+    probs[:, 0] = 0.2
+    probs[:, 1] = 0.5
+    probs[:, 2] = 0.5
+    indices = torch.zeros(64, device="cuda:0", dtype=torch.int32)
+    p_tensor = torch.tensor([1.0, 1.5], device="cuda:0", dtype=torch.float32)
+    k_unfiltered = torch.tensor([-1, -1], device="cuda:0", dtype=torch.int32)
+
+    for out, valid in (
+        flashinfer.sampling.top_p_sampling_from_probs(
+            probs, 1.0, indices=indices, seed=42, offset=0, return_valid=True
+        ),
+        flashinfer.sampling.top_p_sampling_from_probs(
+            probs, p_tensor, indices=indices, seed=42, offset=0, return_valid=True
+        ),
+        flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            -1,
+            1.0,
+            indices=indices,
+            filter_apply_order="joint",
+            seed=42,
+            offset=0,
+            return_valid=True,
+        ),
+        flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            k_unfiltered,
+            p_tensor,
+            indices=indices,
+            filter_apply_order="joint",
+            seed=42,
+            offset=0,
+            return_valid=True,
+        ),
+    ):
+        assert bool(valid.all())
+        assert 0 in set(out.tolist())
+
+    out_k2, valid_k2 = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+        probs,
+        2,
+        1.0,
+        indices=torch.ones(64, device="cuda:0", dtype=torch.int32),
+        filter_apply_order="joint",
+        seed=42,
+        offset=0,
+        return_valid=True,
+    )
+    assert bool(valid_k2.all())
+    assert set(out_k2.tolist()).issubset({1, 2})
 
 
 @pytest.mark.parametrize("vocab_size", [16, 4096])

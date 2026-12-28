@@ -1103,11 +1103,11 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
     __syncthreads();
     aggregate_gt_pivot_1 = temp_storage.block_aggregate.value;
 
-    if (aggregate_gt_pivot_0 == 0.f || aggregate_gt_pivot_0 < top_p) {
+    if (top_p >= 1.f || aggregate_gt_pivot_0 == 0.f || aggregate_gt_pivot_0 < top_p) {
       // case 1: pivot_0 accepted
       break;
     }
-    if (aggregate_gt_pivot_1 == 0.f || aggregate_gt_pivot_1 < top_p) {
+    if (top_p >= 1.f || aggregate_gt_pivot_1 == 0.f || aggregate_gt_pivot_1 < top_p) {
       // case 2: pivot_0 rejected, pivot_1 accepted
       low = pivot_0;
       high = pivot_1;
@@ -1339,12 +1339,12 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
     __syncthreads();
     aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
     if (aggregate_gt_pivot_0.count < k &&
-        (aggregate_gt_pivot_0.value == 0.f || aggregate_gt_pivot_0.value < p)) {
+        (p >= 1.f || aggregate_gt_pivot_0.value == 0.f || aggregate_gt_pivot_0.value < p)) {
       // case 1: pivot_0 accepted
       break;
     }
     if (aggregate_gt_pivot_1.count < k &&
-        (aggregate_gt_pivot_1.value == 0.f || aggregate_gt_pivot_1.value < p)) {
+        (p >= 1.f || aggregate_gt_pivot_1.value == 0.f || aggregate_gt_pivot_1.value < p)) {
       // case 2: pivot_0 rejected, pivot_1 accepted
       low = pivot_0;
       high = pivot_1;
@@ -1623,14 +1623,14 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
     const ValueCount<float> agg1 = WarpReduceValueCount(r1);
     bool accept_0, accept_1;
     if constexpr (MODE == SplitRowSamplingMode::kTopP) {
-      accept_0 = agg0.value == 0.f || agg0.value < p;
-      accept_1 = agg1.value == 0.f || agg1.value < p;
+      accept_0 = p >= 1.f || agg0.value == 0.f || agg0.value < p;
+      accept_1 = p >= 1.f || agg1.value == 0.f || agg1.value < p;
     } else if constexpr (MODE == SplitRowSamplingMode::kTopK) {
       accept_0 = agg0.count < k;
       accept_1 = agg1.count < k;
     } else {
-      accept_0 = agg0.count < k && (agg0.value == 0.f || agg0.value < p);
-      accept_1 = agg1.count < k && (agg1.value == 0.f || agg1.value < p);
+      accept_0 = agg0.count < k && (p >= 1.f || agg0.value == 0.f || agg0.value < p);
+      accept_1 = agg1.count < k && (p >= 1.f || agg1.value == 0.f || agg1.value < p);
     }
     if (accept_0) {
       // case 1: pivot_0 accepted

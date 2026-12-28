@@ -2905,7 +2905,8 @@ def top_p_renorm_probs(
     ``vocab_size``; below ``2**-41`` of the row's mass for ``V <= 2**18``). The kept set is what
     exact arithmetic keeps unless a prefix mass lies within that bound of the target; AIR's
     float32 sums may keep different entries where a prefix mass lies within float32 rounding of
-    the target. A NaN entry is never kept. Every other call takes the AIR top-p kernels;
+    the target. For ``top_p >= 1``, filtering is bypassed directly so all finite positive entries are
+    preserved. A NaN entry is never kept. Every other call takes the AIR top-p kernels;
     ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read on every call) forces them.
 
     See Also
