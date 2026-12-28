@@ -1718,3 +1718,82 @@ def test_paged_nonfinite_scores(kind, C, lens):
         assert (
             sorted(out[b].tolist(), reverse=True) == sorted(pinned[b], reverse=True)[:C]
         )
+
+
+def _second_gpu():
+    dev = torch.device("cuda:1")
+    if torch.cuda.device_count() < 2 or not is_sm120f_supported(dev):
+        pytest.skip("needs a second GPU that supports backend='sm120'")
+    return dev
+
+
+def _check_other_current_device(call):
+    """``call``'s inputs are on the second GPU: its outputs are the same with
+    the first GPU current, which stays current."""
+
+    def by_id(ids, scores):  # the paged form's ids come in no particular order
+        assert ids.device == scores.device == torch.device("cuda:1")
+        ids, order = ids.sort(dim=1)
+        return ids, scores.gather(1, order)
+
+    with torch.cuda.device(1):
+        want = by_id(*call())
+    with torch.cuda.device(0):
+        got = by_id(*call())
+        assert torch.cuda.current_device() == 0
+    assert torch.equal(got[0], want[0])
+    assert torch.equal(got[1], want[1])
+
+
+@pytest.mark.parametrize("fp4", [False, True], ids=["fp8", "mxfp4"])
+@pytest.mark.parametrize(
+    "lq,lk",
+    [
+        (40, 9000),  # resident, a split rest only
+        (1536, 9000),  # resident, whole waves (up to 192 SMs)
+        (40, 70000),  # sampled-threshold scan
+    ],
+)
+def test_ragged_other_current_device(fp4, lq, lk):
+    dev = _second_gpu()
+    gen = torch.Generator(device=dev).manual_seed(lq + lk)
+    q = _queries(fp4, (lq, 32), gen, dev)
+    k = _keys(fp4, (lk,), gen, dev)
+    w = _weights((lq, 32), gen, dev)
+    cu_q, cu_k = (torch.tensor([0, n], dtype=torch.int32, device=dev) for n in (lq, lk))
+    _check_other_current_device(
+        lambda: dsa_indexer_det_topk(
+            q.data,
+            k.data,
+            w,
+            cu_q,
+            cu_k,
+            top_k=2048,
+            # Preset: a row the kernels leave unwritten then differs.
+            indices=torch.full((lq, 2048), -7, dtype=torch.int32, device=dev),
+            backend="sm120",
+            k_scale=k.scale,
+            q_scale=q.scale,
+        )
+    )
+
+
+@pytest.mark.parametrize("fp4", [False, True], ids=["fp8", "mxfp4"])
+@pytest.mark.parametrize("lens", [[9000, 3000], [70000]], ids=["short", "long"])
+def test_paged_other_current_device(fp4, lens):
+    dev = _second_gpu()
+    gen = torch.Generator(device=dev).manual_seed(len(lens))
+    paged = _Paged(fp4, len(lens), max(lens), 64, gen, dev)
+    q, w, ctx = _decode_inputs(fp4, len(lens), 2, 32, lens, gen, dev)
+    _check_other_current_device(
+        lambda: _run_decode(
+            q,
+            w,
+            ctx,
+            paged,
+            2048,
+            indices=torch.full(
+                (2 * len(lens), 2048), -7, dtype=torch.int32, device=dev
+            ),
+        )
+    )

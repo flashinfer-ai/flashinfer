@@ -80,6 +80,21 @@ def _check_device(dev: torch.device) -> None:
         raise RuntimeError("backend='sm120' needs an SM12x GPU and CUDA 12.9 or newer")
 
 
+def _on_device_of_q(fn):
+    """Runs ``fn(q, ...)`` with q's GPU current. The kernels launch on the
+    current GPU: PyTorch's default stream is handle 0 on every GPU."""
+
+    @functools.wraps(fn)
+    def wrapper(q, *args, **kwargs):
+        # A q on the CPU is left to fn, which raises.
+        if q.device.type != "cuda" or q.device.index == torch.cuda.current_device():
+            return fn(q, *args, **kwargs)
+        with torch.cuda.device(q.device):
+            return fn(q, *args, **kwargs)
+
+    return wrapper
+
+
 def _check_common(num_heads: int, top_k: int) -> None:
     if num_heads not in (32, 64):
         raise ValueError("backend='sm120' supports 32 or 64 indexer heads")
@@ -346,6 +361,7 @@ def _rest_leaves(q_blocks: int, ctas: int, bound: int = 0, top_k: int = 0) -> bo
     return q_blocks < ctas or 2 * rest <= ctas
 
 
+@_on_device_of_q
 def dsa_indexer_det_topk(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -559,6 +575,7 @@ def dsa_indexer_det_topk(
     return indices, scores
 
 
+@_on_device_of_q
 def dsa_indexer_det_topk_paged(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
