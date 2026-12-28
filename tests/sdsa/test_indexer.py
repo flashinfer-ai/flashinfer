@@ -283,6 +283,7 @@ def test_indexer_threshold_select_matches_reference_and_replay(
             top_k=top_k,
             query_scales=query_scales,
             key_scales=key_scales,
+            skip_dense_rows=repair and sm90,
             **repairs,
         )
         if repair:
@@ -1191,6 +1192,48 @@ def test_sm90_nvfp4_ragged_score_replay(groups, capacity, rows, monkeypatch) -> 
         assert torch.equal(scores.view(torch.int32), expected.view(torch.int32))
 
 
+@sm90_or_sm10x
+@pytest.mark.parametrize("fmt", ["bf16", "nvfp4"])
+@torch.inference_mode()
+def test_indexer_select_dense_row_can_return_narrower_top_k(fmt):
+    rows, valid, select_k, output_k = 128, 50, 64, 32
+    query, query_scales = rows_of(fmt, rows)
+    key, key_scales = rows_of(fmt, 64)
+    query[:] = 0x22 if fmt == "nvfp4" else 1
+    key.copy_(query[:64])
+    key[: valid - output_k] = 0
+    if fmt == "nvfp4":
+        query_scales.fill_(1)
+        key_scales.fill_(1)
+        key_scales = key_scales.view(1, 64, 8)
+    table = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    ends = torch.full((rows,), valid, dtype=torch.int32, device="cuda")
+    counters = torch.zeros((rows, 2), dtype=torch.int32, device="cuda")
+    # Leave 130 pairs for the cooperative NVFP4 repair's histogram and state.
+    candidates = torch.empty((rows, 130, 2), dtype=torch.int32, device="cuda")
+    ranges = torch.empty((2, rows), dtype=torch.int32, device="cuda")
+    top_keys = torch.empty((rows, output_k), dtype=torch.int32, device="cuda")
+    indexer_threshold_select(
+        query,
+        key.view(1, 64, -1),
+        ends,
+        table.view(1),
+        table,
+        thresholds=torch.full((rows,), torch.inf, device="cuda"),
+        counters=counters,
+        candidates=candidates,
+        max_context=64,
+        top_k=select_k,
+        query_scales=query_scales,
+        key_scales=key_scales,
+        arrivals=torch.zeros(1, dtype=torch.int32, device="cuda"),
+        ranges=ranges,
+    )
+    top_k_from_candidates(candidates, ranges, top_keys=top_keys)
+    expected = torch.arange(valid - output_k, valid, dtype=torch.int32, device="cuda")
+    assert torch.equal(top_keys.sort(dim=1).values, expected.expand_as(top_keys))
+
+
 @pytest.mark.skipif(MAJOR != 9, reason="the SM90 CUDA kernels")
 @pytest.mark.parametrize("repair", [False, True])
 @torch.inference_mode()
@@ -1261,6 +1304,7 @@ def test_sm90_select_repairs_nan_threshold(padding) -> None:
         key_scales=scales,
         arrivals=arrivals,
         ranges=ranges,
+        skip_dense_rows=True,
     )
     top_k_from_candidates(candidates, ranges, top_keys=top_keys)
     assert ranges[:, 0].tolist() == [-1, 1]

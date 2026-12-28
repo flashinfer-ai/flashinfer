@@ -159,6 +159,11 @@
       ],
       "dtype": "int32",
       "optional": true
+    },
+    "skip_dense_rows": {
+      "shape": null,
+      "dtype": "bool",
+      "optional": true
     }
   },
   "outputs": {

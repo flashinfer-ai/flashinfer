@@ -79,6 +79,7 @@ indexer_threshold_select_trace = TraceTemplate(
         "key_scales": Tensor(["pages", "page_size", "scales"], optional=True),
         "arrivals": Tensor(["tiles"], optional=True),
         "ranges": Tensor(["range", "rows"], optional=True),
+        "skip_dense_rows": Scalar("bool", optional=True),
     },
     outputs={
         "thresholds": Tensor(["rows"], dtype="float32", param="thresholds"),

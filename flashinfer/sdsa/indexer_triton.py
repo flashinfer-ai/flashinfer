@@ -292,19 +292,20 @@ def sdsa_repair_kernel(
     slots_per_row,
     key_rows,
     ties,
+    dense_limit,
     FMT: tl.constexpr,
 ):
     """After sweep 0, one CTA per query tile: a row misses if its threshold is
     NaN, its candidates overflow, or its slots fall short of min(end, ties). Its
     min(end, ties)-th largest score is radix-selected over all of its keys, 4
     bits per sweep, and the row is selected again at that cutoff. Then every
-    row's range of written slots is stored: (-1, end) for a row of at most
-    `ties` keys, which the sweep skips, since all its keys are its Top-K."""
+    row's range of written slots is stored. A skipped row with at most
+    `dense_limit` keys gets (-1, end)."""
     job = tl.program_id(0)
     rows = job.to(tl.int64) * 128 + tl.arange(0, 128)
     capacity = slots_per_row - ties
     ends = tl.minimum(tl.load(row_ends_ptr + rows), key_rows)
-    row_ends, dense = ends, ends <= ties
+    row_ends, dense = ends, ends <= dense_limit
     above = tl.load(counters_ptr + rows * 2)
     tied = tl.load(counters_ptr + rows * 2 + 1)
     thresholds = tl.load(thresholds_ptr + rows)

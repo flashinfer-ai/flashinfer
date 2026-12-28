@@ -314,6 +314,7 @@ def indexer_threshold_select(
     key_scales: Optional[torch.Tensor] = None,
     arrivals: Optional[torch.Tensor] = None,
     ranges: Optional[torch.Tensor] = None,
+    skip_dense_rows: bool = False,
 ) -> None:
     """Select the keys that score above each query row's threshold, in one pass
     over the row's paged keys and without writing its scores.
@@ -337,7 +338,7 @@ def indexer_threshold_select(
     captured in a CUDA graph (run it once before capture to compile it). On SM90
     the sweep uses CUDA wgmma for NVFP4 with packed query rows, 16-byte
     aligned values, and 8-byte aligned scales. Other layouts use Triton.
-    With ``ranges``, a second launch repairs sparse rows that miss. NVFP4
+    With ``ranges``, a second launch repairs rows that miss. NVFP4
     uses a cooperative CUDA launch if the stream can host the grid.
     Other cases use one Triton CTA per query tile.
 
@@ -374,11 +375,14 @@ def indexer_threshold_select(
         int32 ``[tiles]``: zeroed once, and left zeroed by every call.
     ranges : torch.Tensor, optional
         int32 ``[2, rows]``, output: the range of slots holding each row's
-        candidates and ties. On SM90, with both ``arrivals`` and ``ranges``, a row
-        with at most ``top_k`` valid keys returns ``(-1, end)``, where ``end``
-        is its number of valid keys.
-        The sweep skips that row and leaves its threshold and counters unchanged.
-        Other slots are unspecified.
+        candidates and ties. If a row has at most ``top_k`` valid keys, its
+        counters and the range encoding are unspecified across architectures.
+        Pass the ranges to :func:`top_k_from_candidates`. Other slots are
+        unspecified.
+    skip_dense_rows : bool
+        With ``arrivals`` and ``ranges`` on SM90, skip scoring rows with at most
+        ``top_k`` valid keys. For this option, ``top_keys`` in
+        :func:`top_k_from_candidates` must have at least ``top_k`` columns.
     """
     from .shapes import COUNTERS, PAGE, TILE
 
@@ -423,7 +427,7 @@ def indexer_threshold_select(
     if get_compute_capability(query.device)[0] == 9:
         # Use the inputs' device and its current stream.
         with torch.cuda.device(query.device):
-            _select_sm90(keys, tables, outputs, max_context, top_k)
+            _select_sm90(keys, tables, outputs, max_context, top_k, skip_dense_rows)
         return
     if not is_cute_dsl_experimental_available():
         raise RuntimeError("Threshold select needs CuTe DSL 4.7 or newer")
@@ -448,7 +452,12 @@ def indexer_threshold_select(
 
 
 def _select_sm90(
-    keys: tuple, tables: tuple, outputs: tuple, max_context: int, top_k: int
+    keys: tuple,
+    tables: tuple,
+    outputs: tuple,
+    max_context: int,
+    top_k: int,
+    skip_dense_rows: bool,
 ) -> None:
     """indexer_threshold_select on SM90: a sweep in which the CTAs of each query
     tile share its key tiles and reserve slots by atomic adds (CUDA for NVFP4,
@@ -480,9 +489,8 @@ def _select_sm90(
     cuda = fmt == "nvfp4" and _sm90_cuda_fits(
         query, query_scales, key_cache, key_scales
     )
-    # With the repair, rows of at most top_k keys skip the sweep (the repair
-    # stores their ranges as (-1, end)).
-    dense = top_k if ranges is not None else 0
+    # Skipping scores is safe only if the downstream output fits all these keys.
+    dense = top_k if ranges is not None and skip_dense_rows else 0
     slots = candidates.shape[1]
     cuda_repair = False
     if cuda:
@@ -570,6 +578,7 @@ def _select_sm90(
             slots,
             max_context,
             top_k,
+            dense,
             FMT=fmt,
             num_warps=8,
         )
@@ -630,8 +639,8 @@ def top_k_from_candidates(
     ranges : torch.Tensor
         int32 ``[2, rows]``: the select's ranges, the first and past-last slot
         of each row's pairs. A first slot below 0 marks a row whose
-        ``ranges[1, r] <= top_k`` keys are all its Top-K (the select skips such
-        rows on SM90): it gets keys 0 to ``ranges[1, r] - 1``.
+        scores were omitted by the SM90 select. It gets keys 0 to
+        ``ranges[1, r] - 1``, which must fit in ``top_keys``.
     top_keys : torch.Tensor
         int32 ``[rows, top_k]``, output: the keys of the row's ``top_k``
         largest scores, in no set order, and any of those equal to the
