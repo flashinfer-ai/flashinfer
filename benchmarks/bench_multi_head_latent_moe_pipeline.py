@@ -62,19 +62,29 @@ def main():
             )
 
         if world > 1:
-            for activation, offset in (
-                (x.cpu() if rank == 0 else x, bias),
-                (x, bias.bfloat16() if rank == 0 else bias),
-            ):
+            invalid = [
+                (x.cpu() if rank == 0 else x, bias, args.chunk_rows, 8, 5.16),
+                (x, bias.bfloat16() if rank == 0 else bias, args.chunk_rows, 8, 5.16),
+                (x, bias, None if rank == 0 else args.chunk_rows, 8, 5.16),
+                (x, bias, args.chunk_rows, 8, float("inf") if rank == 0 else 5.16),
+            ]
+            if args.quantization != "bf16":
+                invalid.extend(
+                    [
+                        (x, bias, args.chunk_rows, 4, 5.16),
+                        (x, bias, args.chunk_rows, 8, 0.0),
+                    ]
+                )
+            for activation, offset, chunk, k, scale in invalid:
                 try:
                     check_pipeline(
                         activation,
                         weights,
                         offset,
                         group,
-                        chunk_rows=args.chunk_rows,
-                        top_k=8,
-                        route_scale=5.16,
+                        chunk_rows=chunk,
+                        top_k=k,
+                        route_scale=scale,
                         overlap=True,
                     )
                 except ValueError as exc:

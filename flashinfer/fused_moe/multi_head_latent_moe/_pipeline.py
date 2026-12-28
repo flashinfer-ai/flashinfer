@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sequence-to-head exchange for equal-length shards of a single request."""
 
+import math
+
 import torch
 import torch.distributed as dist
 
-from .api import _valid_bias, multi_head_latent_moe
+from .api import _check_weights, _valid_bias, multi_head_latent_moe
 
 
 def check_pipeline(x, weights, bias, group, *, chunk_rows, top_k, route_scale, overlap):
@@ -17,22 +19,36 @@ def check_pipeline(x, weights, bias, group, *, chunk_rows, top_k, route_scale, o
     if dist.get_backend(group) != "nccl":
         raise ValueError("expected an NCCL group")
     world = dist.get_world_size(group)
-    heads, experts, dim = weights.router3.shape[1:]
     device = torch.device("cuda", torch.cuda.current_device())
-    valid = (
-        x.device == device
-        and weights.router3.device == device
-        and _valid_bias(bias, heads, experts, device)
-        and x.ndim == 3
-        and x.dtype == torch.bfloat16
-        and x.shape[1:] == (world * heads, dim)
-        and len(x) > 0
-        and chunk_rows > 0
-    )
+    # Keep the collective reachable even if only one rank has invalid arguments.
+    # Use exactly representable integers for the float64 configuration header.
+    formats = ("bf16", "fp8", "mxfp8", "nvfp4")
+    try:
+        heads, experts, dim = weights.router3.shape[1:]
+        _check_weights(weights, heads, dim, device)
+        precision = formats.index(weights.quantization)
+        valid = (
+            x.device == device
+            and _valid_bias(bias, heads, experts, device)
+            and x.ndim == 3
+            and x.dtype == torch.bfloat16
+            and x.shape[1:] == (world * heads, dim)
+            and len(x) > 0
+            and type(chunk_rows) is int
+            and 0 < chunk_rows <= 2**53
+            and type(top_k) is int
+            and 1 <= top_k <= min(experts, 32)
+            and isinstance(route_scale, (float, int))
+            and math.isfinite(route_scale)
+            and isinstance(overlap, bool)
+            and (weights.quantization == "bf16" or (top_k == 8 and route_scale > 0))
+        )
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        valid = False
     header = torch.tensor(
         [
-            int(valid),
-            x.size(0) if x.ndim else 0,
+            precision,
+            x.size(0),
             heads,
             experts,
             dim,
@@ -41,7 +57,9 @@ def check_pipeline(x, weights, bias, group, *, chunk_rows, top_k, route_scale, o
             top_k,
             route_scale,
             int(overlap),
-        ],
+        ]
+        if valid
+        else [-1] * 10,
         dtype=torch.float64,
         device=device,
     )
