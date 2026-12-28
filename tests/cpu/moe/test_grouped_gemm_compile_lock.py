@@ -22,6 +22,8 @@ def _grouped_getter(monkeypatch, stage, module_name, kernel_name):
         if param.default is param.empty
     }
     args["mma_tiler_mn"] = (128, 128)
+    # Direct getter calls must supply the key normally built by the dispatcher.
+    args["cache_key"] = (stage, "ffi")
     return module, getter, args
 
 
@@ -65,7 +67,8 @@ def test_grouped_gemm_compile_lock(monkeypatch, stage, module_name, kernel_name)
         ffi = getter(**args)
         assert compiler.call_args.kwargs["options"] == "--enable-tvm-ffi"
         if stage == "gather":
-            native = getter(**args, zero_out_ptr=object())
+            native_args = dict(args, cache_key=(stage, "native"), zero_out_ptr=object())
+            native = getter(**native_args)
             assert native is not ffi
             assert "options" not in compiler.call_args.kwargs
         assert worker.submit(can_compile).result(timeout=5)
@@ -74,7 +77,61 @@ def test_grouped_gemm_compile_lock(monkeypatch, stage, module_name, kernel_name)
     monkeypatch.setattr(cute_dsl_core, "_compile_lock", None)
     compiler.reset_mock()
     assert getter(**args) is ffi
+    if stage == "gather":
+        assert getter(**native_args) is native
     compiler.assert_not_called()
+
+
+def test_gather_dispatch_separates_fused_zeroing(monkeypatch):
+    """Specialize on the presence of zero_output, never its address."""
+    pytest.importorskip("cutlass")
+    import torch
+
+    module = import_module(
+        "flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion"
+    )
+    monkeypatch.setattr(module, "_gather_kernel_cache", {})
+    monkeypatch.setattr(module, "get_compute_capability", lambda _: (10, 0))
+    monkeypatch.setattr(module, "get_num_sm", lambda _: 128)
+    monkeypatch.setattr(module, "get_max_active_clusters", lambda _: 128)
+    ffi, native = Mock(), Mock()
+    compiler = Mock(side_effect=[ffi, native])
+    monkeypatch.setattr(module.cute, "compile", compiler)
+
+    def tensor(*shape):
+        t = Mock(shape=shape, device=torch.device("cuda:0"))
+        t.data_ptr.return_value = 32
+        return t
+
+    args = dict(
+        a=tensor(16, 128),
+        b=tensor(8, 256, 128),
+        a_scale=tensor(),
+        b_scale=tensor(),
+        alpha=tensor(8),
+        tile_idx_to_expert_idx=tensor(1),
+        tile_idx_to_mn_limit=tensor(1),
+        token_id_mapping=tensor(128),
+        num_non_exiting_tiles=tensor(1),
+        out=tensor(128, 128),
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        _main_stream=Mock(cuda_stream=0),
+    )
+    zero_output = tensor(16, 256)
+    zero_output.dtype = torch.bfloat16
+    zero_output.is_contiguous.return_value = True
+    zero_output.numel.return_value = 16 * 256
+
+    dispatch = module.blockscaled_contiguous_gather_grouped_gemm_act_fusion
+    for address in (64, 96):
+        zero_output.data_ptr.return_value = address
+        dispatch(**args)
+        dispatch(**args, zero_output=zero_output)
+        assert compiler.call_count == 2
+        assert "zero_out_ptr" not in ffi.call_args.kwargs
+        assert native.call_args.kwargs["zero_out_ptr"].address == address
+    assert ffi.call_count == native.call_count == 2
 
 
 def _native_call(monkeypatch, module):
