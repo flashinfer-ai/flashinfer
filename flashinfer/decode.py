@@ -2782,6 +2782,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
             * self._float_workspace_buffer.element_size()
         )
 
+        if q_data_type is None and data_type is None:
+            q_data_type = "float16"
+
         if self._batch_invariant is not None:
             # the class's own checks run in the delegate; the arguments it does not take are refused there, before the plan
             # (seq_lens / block_tables are accepted when they restate the page table)
@@ -2835,8 +2838,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 q_data_type = data_type
             if kv_data_type is None:
                 kv_data_type = data_type
-        elif q_data_type is None:
-            q_data_type = "float16"
 
         q_data_type = canonicalize_torch_dtype(q_data_type)
         if kv_data_type is None:

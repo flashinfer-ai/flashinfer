@@ -21,6 +21,8 @@ import torch
 import flashinfer
 import flashinfer.decode as decode_mod
 import flashinfer.pod as pod_mod
+from flashinfer.attention.batch_invariant import wrappers as batch_invariant_wrappers
+from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
 
 class _StubPlanModule:
@@ -150,7 +152,7 @@ def test_shared_prefix_decode_begin_forward_propagates_data_type(monkeypatch):
             torch.bfloat16,
             torch.float8_e4m3fn,
         ),
-        ({}, None, None),
+        ({}, "float16", None),
     ],
 )
 def test_batch_decode_plan_batch_invariant_resolves_data_type(
@@ -175,6 +177,27 @@ def test_batch_decode_plan_batch_invariant_resolves_data_type(
     assert captured == {"q_data_type": expected_q, "kv_data_type": expected_kv}
     assert wrapper._cached_q_data_type == expected_q
     assert wrapper._cached_kv_data_type == expected_kv
+
+
+@pytest.mark.cpu_only
+def test_batch_invariant_decode_rejects_default_float16_at_plan(monkeypatch):
+    _patch_cpu_empty(monkeypatch, decode_mod)
+    monkeypatch.setattr(batch_invariant_wrappers, "check_device", lambda *_: None)
+
+    ws, indptr, indices, last_page_len = _decode_inputs()
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws, "NHD", batch_invariant=True
+    )
+    monkeypatch.setattr(
+        batch_invariant_wrappers.engine,
+        "plan_attention",
+        lambda *args, **kwargs: pytest.fail("dtype validation did not reject the plan"),
+    )
+
+    with pytest.raises(
+        BatchInvariantUnsupportedError, match=r"q_data_type torch\.float16"
+    ):
+        wrapper.plan(indptr, indices, last_page_len, 8, 8, 128, 16)
 
 
 @pytest.mark.cpu_only
