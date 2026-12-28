@@ -122,6 +122,9 @@ def _check(
         pytest.param((256, 128, 65, 6), 3, 129, (9, 10, 12), id="odd-experts"),
         pytest.param((128, 256, 8, 2), 1, 1, (9, 10), id="narrow-head"),
         pytest.param((512, 3072, 128, 8), 1, 65, (9, 10), id="large-head"),
+        # Every expert gets 257 rows, then 256 in the sliced repeat below.
+        # This changes both the last unpaired block and the up-GEMM tail split.
+        pytest.param((512, 2048, 8, 8), 1, 257, (10,), id="sm100-d512"),
         pytest.param((256, 80, 32, 4), 2, 65, (12,), id="sm120-intermediate"),
     ],
 )
@@ -207,10 +210,21 @@ def test_large_token_batch():
     assert torch.all(probs == 1)
 
 
-def test_cuda_graph_replay():
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param(PRODUCTION, id="production"),
+        pytest.param(
+            (512, 2048, 8, 2),
+            marks=pytest.mark.skipif(ARCH != 10, reason="SM100 D512 schedule"),
+            id="sm100-d512",
+        ),
+    ],
+)
+def test_cuda_graph_replay(shape):
     """No host synchronisation: capture once, replay with 3 new inputs and biases (hence new routing and new plans), each
     bitwise equal to eager."""
-    dim, inter, experts, top_k = PRODUCTION
+    dim, inter, experts, top_k = shape
     (x, _, bias, *_), weights = _prepared(dim, inter, experts, 2, 257, seed=10)
     static_x, static_b = x.clone(), bias.clone()
     run = lambda t, b: multi_head_latent_moe(
