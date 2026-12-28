@@ -342,11 +342,12 @@ def _sm120_first(
     if owner_tile >= tl.load(valid):
         return
     expert = tl.load(owners + owner_tile)
+    boost, restore = tl.load(gain), tl.load(gain + 1)
     base = tl.program_id(0) * PANELS
-    for i in tl.range(PANELS, loop_unroll_factor=1):
+    for i in tl.range(PANELS, loop_unroll_factor=2):
         panel = (base + i + tile) & 31
         prod = _sm120_dot(A, AS, B, BS, tile, expert * 32 + panel, 512, ROWS)
-        act = _swiglu_scaled(prod * tl.load(gain + 1)) * tl.load(gain)
+        act = _swiglu_scaled(prod * restore) * boost
         codes, scales = _encode_blocks(act, ROWS * 4, False, True)
         H.store([ROWS * tile, 32 * panel], tl.reshape(codes, (ROWS, 32)))
         r = tile * ROWS + tl.arange(0, ROWS)
@@ -357,13 +358,13 @@ def _sm120_first(
 
 @triton.jit
 def _sm120_second(A, AS, B, BS, owners, valid, Y, gain, start, ROWS: tl.constexpr):
-    tile = tl.program_id(0)
+    tile = tl.program_id(1)
     owner_tile = start + tile // (128 // ROWS)
     if owner_tile >= tl.load(valid):
         return
     expert = tl.load(owners + owner_tile)
     row = tl.arange(0, ROWS)
-    panel = (tl.program_id(1) + tile) & 3
+    panel = (tl.program_id(0) + tile) & 3
     prod = _sm120_dot(A, AS, B, BS, tile, expert * 4 + panel, 2048, ROWS)
     col = panel * 128 + tl.arange(0, 128)
     dst = (
@@ -419,7 +420,7 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
                 num_warps=4,
                 num_stages=3,
             )
-            _sm120_second[(tiles, 4)](
+            _sm120_second[(4, tiles)](
                 read,
                 hidden_scales,
                 second_w,
