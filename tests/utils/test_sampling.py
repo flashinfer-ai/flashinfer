@@ -4895,6 +4895,7 @@ def test_sampling_strided_per_row_arguments(indices_dtype):
         assert torch.equal(sample(strided), sample(strided.contiguous())), name
 
     index_cases = [
+        lambda i: flashinfer.sampling.sampling_from_logits(logits, i, seed=7, offset=0),
         lambda i: flashinfer.sampling.sampling_from_probs(probs, i, seed=7, offset=0),
         lambda i: flashinfer.sampling.top_k_sampling_from_probs(
             probs, top_k, i, seed=7, offset=0
