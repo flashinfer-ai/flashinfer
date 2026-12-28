@@ -2403,7 +2403,7 @@ def test_top_p_renorm_probs(batch_size, vocab_size, p, is_deterministic):
         assert torch.equal(renorm_prob, again)
 
 
-@pytest.mark.parametrize("p", [1.0, 0.85])
+@pytest.mark.parametrize("p", [1.0, 1.0 - 2**-24, 0.85])
 @pytest.mark.parametrize("is_deterministic", [False, True])
 def test_top_p_renorm_probs_sum_rounds_below_target(p, is_deterministic):
     # One value per histogram group plus 1501 small ones in the last group. The
@@ -2426,6 +2426,23 @@ def test_top_p_renorm_probs_sum_rounds_below_target(p, is_deterministic):
         probs, p, is_deterministic=is_deterministic
     )
     assert probs[renorm_prob > 0].sum().item() >= p - 1e-3
+
+
+@pytest.mark.parametrize("vocab_size", [4096, 151936])
+@pytest.mark.parametrize("p", [1.0, 1.0 - 2**-24])
+def test_top_p_renorm_probs_flat_rows_keep_mass(vocab_size, p):
+    torch.manual_seed(42)
+    logits = torch.randn(256, vocab_size, device="cuda:0") * 0.4
+    probs = torch.softmax(logits, dim=-1)
+    renorm_prob = flashinfer.sampling.top_p_renorm_probs(
+        probs, p, is_deterministic=True
+    )
+    kept = renorm_prob > 0
+    if p == 1.0:
+        assert torch.equal(kept, probs > 0)
+    prob64 = probs.double()
+    kept_mass = (prob64 * kept).sum(dim=-1) / prob64.sum(dim=-1)
+    assert kept_mass.min().item() >= p * (1 - 1e-6)
 
 
 @pytest.mark.parametrize("vocab_size", [(1 << 20) - 1, 1 << 20])

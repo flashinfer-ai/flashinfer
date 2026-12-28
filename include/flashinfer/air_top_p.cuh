@@ -450,6 +450,11 @@ __global__ void AirTopPRenormInitKernel(Counter<T>* counters, int len, T const* 
     counter->kthValueBits = 0;
     counter->finishedBlockCnt = 0;
     counter->filterCnt = 0;
+    if (counter->p >= 1.0f) {
+      // Every positive entry is kept. A threshold of 0 and no candidates skip the radix passes.
+      counter->len = 0;
+      counter->kthValueBits = twiddleIn<T>(static_cast<T>(0), false);
+    }
   }
   HisT_* hist = histograms + batchIdx * NUM_BUCKETS;
   IdxT* cntHist = countHistograms + batchIdx * NUM_BUCKETS;
