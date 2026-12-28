@@ -4319,20 +4319,21 @@ def _blackwell_ragged_auto_upgrade(
 def _multi_item_as_uint16(wrapper, name, tensor):
     """Return ``tensor`` as uint16, the type the kernels read it as.
 
-    A captured CUDA graph keeps the address of the first plan, so in graph mode
-    later plans copy into the same converted buffer.
+    A captured CUDA graph keeps the address of the first plan. In graph mode,
+    once a plan has made a converted buffer, later plans copy into it.
     """
-    if tensor is None or tensor.dtype == torch.uint16:
-        return tensor
-    if not wrapper.is_cuda_graph_enabled:
-        return tensor.to(torch.uint16)
+    if tensor is None:
+        return None
     buffers = wrapper.__dict__.setdefault("_multi_item_uint16_bufs", {})
     buf = buffers.get(name)
-    if buf is None or buf.shape != tensor.shape:
-        buf = buffers[name] = tensor.to(torch.uint16)
-    else:
-        buf.copy_(tensor)
-    return buf
+    if buf is not None and buf.shape == tensor.shape:
+        return buf.copy_(tensor)
+    if tensor.dtype == torch.uint16:
+        return tensor
+    tensor = tensor.to(torch.uint16)
+    if wrapper.is_cuda_graph_enabled:
+        buffers[name] = tensor
+    return tensor
 
 
 class BatchPrefillWithPagedKVCacheWrapper:

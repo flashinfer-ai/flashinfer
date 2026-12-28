@@ -1413,10 +1413,11 @@ def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype, use_cuda_graph)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = wrapper.run(q, kv)
-    for layout, ref in zip(layouts[::-1], expected[::-1], strict=True):
-        plan(wrapper, layout, dtype)
+    # The captured graph must see every later plan, whatever type it is given.
+    for i, replan_dtype in ((1, dtype), (0, torch.uint16)):
+        plan(wrapper, layouts[i], replan_dtype)
         graph.replay()
-        torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(out, expected[i], rtol=1e-3, atol=1e-3)
 
 
 @pytest.mark.parametrize("batch_size", [1])
