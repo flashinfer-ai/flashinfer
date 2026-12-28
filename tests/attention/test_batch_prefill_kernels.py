@@ -1395,6 +1395,10 @@ def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype, use_cuda_graph)
             token_pos_in_items_len=items_len,
             max_item_len_ptr=torch.tensor([max_item_len] * batch_size).to(dtype).to(0),
         )
+        # A misread max_item_len does not always change the output, so check it here.
+        assert wrapper._token_pos_in_items_ptr.dtype == torch.uint16
+        assert wrapper._max_item_len_ptr.dtype == torch.uint16
+        assert wrapper._max_item_len_ptr.tolist() == [max_item_len] * batch_size
 
     expected = []
     for layout in layouts:
