@@ -2198,6 +2198,14 @@ def _top_k_first_fast_path_applicable(
     # them as well.
     if torch.compiler.is_dynamo_compiling():
         return False
+    # This suits the loads of every top-k backend, so the common input skips the backend
+    # query below, which would add to the cost of each call.
+    if (
+        x.data_ptr() % _TOP_K_VECTOR_LOAD_BYTES == 0
+        and x.stride(0) % _TOP_K_CLUSTERS_VEC_SIZE == 0
+        and x.stride(-1) == 1
+    ):
+        return True
     from .topk import TopKTieBreak, can_use_clusters_topk
 
     if can_use_clusters_topk(
@@ -2209,10 +2217,13 @@ def _top_k_first_fast_path_applicable(
     ):
         # A non-deterministic call on SM100 goes to the clusters kernel only. It reads
         # _TOP_K_CLUSTERS_VEC_SIZE elements at once from every row, so its base and its
-        # row stride must both suit that width.
+        # row stride must both suit that width. It ignores the stride within a row, so a
+        # view such as x[:, ::2] is left to the original kernels, which refuse it.
         clusters_load_bytes = _TOP_K_CLUSTERS_VEC_SIZE * x.element_size()
-        return x.data_ptr() % clusters_load_bytes == 0 and not (
-            x.size(0) > 1 and x.stride(0) % _TOP_K_CLUSTERS_VEC_SIZE != 0
+        return (
+            x.stride(-1) == 1
+            and x.data_ptr() % clusters_load_bytes == 0
+            and not (x.size(0) > 1 and x.stride(0) % _TOP_K_CLUSTERS_VEC_SIZE != 0)
         )
     # The radix kernel reads each row with vector loads of up to 16 bytes from the base.
     load_bytes = (

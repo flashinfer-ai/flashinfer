@@ -4923,7 +4923,12 @@ def test_sampling_accepts_offset_view_aligned_for_its_loads(api, shift, vocab_si
     actual = call(_storage_offset_view(aligned, shift))
     if isinstance(expected, tuple):
         expected, actual = expected[0], actual[0]
-    assert torch.equal(actual, expected)
+    if api == "softmax":
+        # On SM100/SM103 a base that is not 32-byte aligned takes the OnlineSoftmax
+        # fallback and the aligned copy a Blackwell route, which round differently.
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=0)
+    else:
+        assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -5013,6 +5018,23 @@ def test_top_k_first_routes_only_aligned_rows_to_clusters_top_k(
     torch.cuda.synchronize()
     assert samples.shape == (rows,)
     assert len(calls) == int(reaches_clusters)
+
+
+@pytest.mark.parametrize(
+    "api", ["top_k_top_p_sampling_from_logits", "top_k_top_p_sampling_from_probs"]
+)
+def test_top_k_first_keeps_strided_rows_off_clusters_top_k(monkeypatch, api):
+    """The clusters top-k ignores the stride within a row, so x[:, ::2] is refused."""
+
+    def clusters_top_k(*args, **kwargs):
+        pytest.fail("a strided view reached the clusters top-k")
+
+    monkeypatch.setattr(flashinfer.topk, "can_use_clusters_topk", lambda *_: True)
+    monkeypatch.setattr(flashinfer.topk, "topk_clusters_exact", clusters_top_k)
+    call = getattr(flashinfer.sampling, api)
+    x = torch.rand(2, 2 * 65536, device="cuda:0")[:, ::2]
+    with pytest.raises(RuntimeError, match="must be contiguous"):
+        call(x, 32, 0.9, deterministic=False, seed=7, offset=0)
 
 
 @pytest.mark.parametrize(
