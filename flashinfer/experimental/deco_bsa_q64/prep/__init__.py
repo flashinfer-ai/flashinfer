@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM120 Q64 preparation that writes the validated compact K64 format directly."""
 
+from collections.abc import Callable
+
 import torch
 
 from flashinfer.experimental.deco_bsa_q64._shared.constants import TENSOR_ALIGNMENT
@@ -21,7 +23,7 @@ from . import chain
 from .finish_basis import BASIS_STRIDE
 
 _host = chain.make_host(basis_kernel, v_kernel, V_THREADS, 4, compact_k64=True)
-_compiled = {}
+_compiled: dict[tuple[int | None, bool, bool], Callable[..., object]] = {}
 _uncentered_host = chain.make_host(
     v_pass_t800.basis_kernel,
     v_pass_t800.v_kernel,
@@ -29,7 +31,7 @@ _uncentered_host = chain.make_host(
     4,
     compact_k64=True,
 )
-_uncentered_compiled = {}
+_uncentered_compiled: dict[tuple[int | None, bool, bool], Callable[..., object]] = {}
 
 
 def input_view(tensor):

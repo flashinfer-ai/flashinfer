@@ -21,6 +21,8 @@ Launches of a call, on the current stream; each compiles once per process, devic
 A call holds at least one key tile: deco_attention.api rejects a shorter sequence.
 """
 
+from collections.abc import Callable
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -188,7 +190,7 @@ def scratch(
     return {"partial": (torch.float32, (max(1, n_tail * parts * PART_N * NTHR),))}
 
 
-_compiled = {}
+_compiled: dict[tuple[object, ...], Callable[..., object]] = {}
 
 
 def run(

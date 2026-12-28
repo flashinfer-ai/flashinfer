@@ -31,7 +31,22 @@ _NOT_DRAWN = 1 << 30
 _MIN_PRIORITIES = 1 << 16
 # The last tagged draw outside a capture: its key (token_tags, tokens, their version counters, s, device, rank), its
 # rows and the event of their completion on the stream that drew them.
-_last_tagged_draw = None
+_last_tagged_draw: (
+    tuple[
+        tuple[
+            torch.Tensor,
+            torch.Tensor | None,
+            int | None,
+            int | None,
+            int,
+            torch.device,
+            int,
+        ],
+        torch.Tensor,
+        torch.cuda.Event | None,
+    ]
+    | None
+) = None
 
 
 def sample_count(s: int, rank: int = DEFAULT_RANK) -> int:

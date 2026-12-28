@@ -59,6 +59,7 @@ def carve(workspace: torch.Tensor, layout: Layout) -> dict[str, torch.Tensor]:
         )
     whole = workspace[:total]
     start = whole.storage_offset()
+    typed: dict[torch.dtype, torch.Tensor]
     typed, views, offset = {}, {}, 0
     for (name, (dtype, shape)), size in zip(layout.items(), sizes, strict=False):
         base = typed.get(dtype)
