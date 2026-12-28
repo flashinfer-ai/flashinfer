@@ -4847,7 +4847,9 @@ def test_sampling_strided_per_row_arguments(indices_dtype):
 
     indices = _strided_per_row([3, 1, 0, 2, 5, 4, 7, 6], indices_dtype, device)
     top_k = _strided_per_row([1, 2, 3, 4, 5, 6, 7, 8], torch.int32, device)
-    top_p = _strided_per_row([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], torch.float32, device)
+    top_p = _strided_per_row(
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], torch.float32, device
+    )
     min_p = _strided_per_row(
         [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4], torch.float32, device
     )
@@ -4893,9 +4895,7 @@ def test_sampling_strided_per_row_arguments(indices_dtype):
         assert torch.equal(sample(strided), sample(strided.contiguous())), name
 
     index_cases = [
-        lambda i: flashinfer.sampling.sampling_from_probs(
-            probs, i, seed=7, offset=0
-        ),
+        lambda i: flashinfer.sampling.sampling_from_probs(probs, i, seed=7, offset=0),
         lambda i: flashinfer.sampling.top_k_sampling_from_probs(
             probs, top_k, i, seed=7, offset=0
         ),
