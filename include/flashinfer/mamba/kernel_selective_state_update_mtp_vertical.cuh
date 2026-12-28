@@ -146,7 +146,7 @@ __device__ __forceinline__ void role_load(SramT& sram, int lane,
 template <typename state_t, int DSTATE, int stateValuesPerThread, int PHILOX_ROUNDS>
 __device__ __forceinline__ void convertAndStoreSRVertical(
     PackedAligned<state_t, stateValuesPerThread>& rStateOut, float const* rStateRow,
-    int64_t rand_seed, int state_ptr_offset, int dd, int lane) {
+    int64_t rand_seed, int64_t state_ptr_offset, int dd, int lane) {
   if constexpr (PHILOX_ROUNDS > 0) {
     constexpr int pairedEnd = (stateValuesPerThread / 2) * 2;
     [[maybe_unused]] uint32_t rand_ints[4];
