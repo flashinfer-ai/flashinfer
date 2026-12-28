@@ -766,28 +766,26 @@ def test_error_pre_allocated_wrong_shape():
         )
 
 
-@pytest.mark.parametrize(
-    "mode,pass_gate_bias,pass_scale_bias,pass_shift_bias",
-    [
-        ("gate_residual_gamma_beta", False, False, False),
-        ("residual_scale_shift", False, False, False),
-        ("residual_scale_shift", False, False, True),
-        ("residual_scale_shift", False, True, False),
-        ("gate_residual_scale_shift", False, False, False),
-        ("gate_residual_scale_shift", True, False, False),
-    ],
-)
-def test_fused_dit_layernorm_none_and_partial_biases(
-    mode, pass_gate_bias, pass_scale_bias, pass_shift_bias
+def _assert_none_biases_match_zero(
+    mode,
+    *,
+    pass_gate_bias=False,
+    pass_scale_bias=False,
+    pass_shift_bias=False,
+    use_residual=True,
+    use_input_scale=False,
+    output_format="bf16",
 ):
     device = torch.device("cuda")
     torch.manual_seed(0)
-    batch_size, seq_len = 2, 4
+    batch_size = 2
+    seq_len = 128 if output_format != "bf16" else 4
 
     input_tensor = torch.randn(
         batch_size, seq_len, HIDDEN_DIM, dtype=torch.bfloat16, device=device
     )
-    residual = torch.randn_like(input_tensor)
+    residual = torch.randn_like(input_tensor) if use_residual else None
+    residual_ref = residual if residual is not None else torch.zeros_like(input_tensor)
     wan = _make_wan_temb_inputs(batch_size, seq_len, HIDDEN_DIM, device)
     temb_chunks = wan["temb"].chunk(6, dim=2)
     shift = temb_chunks[0].squeeze(2)
@@ -801,18 +799,54 @@ def test_fused_dit_layernorm_none_and_partial_biases(
     sb = wan["scale_bias"] if pass_scale_bias else None
     shb = wan["shift_bias"] if pass_shift_bias else None
 
+    use_nvfp4 = output_format == "nvfp4"
+    use_mxfp8 = output_format == "mxfp8"
+    global_sf = (
+        torch.tensor([10.0], dtype=torch.float32, device=device) if use_nvfp4 else None
+    )
+    input_sf = (
+        torch.tensor([0.5], dtype=torch.float32, device=device)
+        if use_input_scale
+        else None
+    )
+
+    if output_format != "bf16":
+        k_tile_width = 64 if use_nvfp4 else 128
+        sf_shape = (batch_size, 1, HIDDEN_DIM // k_tile_width, 32, 4, 4)
+        sf_out = torch.zeros(sf_shape, dtype=torch.uint8, device=device)
+        sf_ref = torch.zeros_like(sf_out)
+    else:
+        sf_out = None
+        sf_ref = None
+
+    common_kwargs = {
+        "epsilon": EPSILON,
+        "use_nvfp4": use_nvfp4,
+        "use_mxfp8": use_mxfp8,
+        "global_scaling_factor": global_sf,
+        "input_global_scaling_factor": input_sf,
+    }
+
     if mode == "gate_residual_gamma_beta":
         res_out, norm_out = fused_dit_gate_residual_layernorm_gamma_beta(
-            input_tensor, residual, gate, gamma, beta, gate_bias=gb, epsilon=EPSILON
-        )
-        res_ref, norm_ref = fused_dit_gate_residual_layernorm_gamma_beta(
             input_tensor,
             residual,
             gate,
             gamma,
             beta,
+            gate_bias=gb,
+            sf_out=sf_out,
+            **common_kwargs,
+        )
+        res_ref, norm_ref = fused_dit_gate_residual_layernorm_gamma_beta(
+            input_tensor,
+            residual_ref,
+            gate,
+            gamma,
+            beta,
             gate_bias=gb if gb is not None else zero_bias,
-            epsilon=EPSILON,
+            sf_out=sf_ref,
+            **common_kwargs,
         )
     elif mode == "residual_scale_shift":
         res_out, norm_out = fused_dit_residual_layernorm_scale_shift(
@@ -822,18 +856,20 @@ def test_fused_dit_layernorm_none_and_partial_biases(
             residual=residual,
             scale_bias=sb,
             shift_bias=shb,
-            epsilon=EPSILON,
+            sf_out=sf_out,
+            **common_kwargs,
         )
         res_ref, norm_ref = fused_dit_residual_layernorm_scale_shift(
             input_tensor,
             scale,
             shift,
-            residual=residual,
+            residual=residual_ref,
             scale_bias=sb if sb is not None else zero_bias,
             shift_bias=shb if shb is not None else zero_bias,
-            epsilon=EPSILON,
+            sf_out=sf_ref,
+            **common_kwargs,
         )
-    else:
+    elif mode == "gate_residual_scale_shift":
         res_out, norm_out = fused_dit_gate_residual_layernorm_scale_shift(
             input_tensor,
             residual,
@@ -843,19 +879,89 @@ def test_fused_dit_layernorm_none_and_partial_biases(
             gate_bias=gb,
             scale_bias=sb,
             shift_bias=shb,
-            epsilon=EPSILON,
+            sf_out=sf_out,
+            **common_kwargs,
         )
         res_ref, norm_ref = fused_dit_gate_residual_layernorm_scale_shift(
             input_tensor,
-            residual,
+            residual_ref,
             gate,
             scale,
             shift,
             gate_bias=gb if gb is not None else zero_bias,
             scale_bias=sb if sb is not None else zero_bias,
             shift_bias=shb if shb is not None else zero_bias,
-            epsilon=EPSILON,
+            sf_out=sf_ref,
+            **common_kwargs,
         )
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
 
-    assert torch.equal(res_out, res_ref)
-    assert torch.equal(norm_out, norm_ref)
+    assert torch.equal(res_out.view(torch.int16), res_ref.view(torch.int16))
+    if output_format == "bf16":
+        assert torch.equal(norm_out.view(torch.int16), norm_ref.view(torch.int16))
+    else:
+        assert norm_out.any()
+        assert torch.equal(norm_out, norm_ref)
+        assert torch.equal(sf_out, sf_ref)
+
+
+@pytest.mark.parametrize(
+    "mode,pass_gate_bias,pass_scale_bias,pass_shift_bias",
+    [
+        ("gate_residual_gamma_beta", False, False, False),
+        ("residual_scale_shift", False, False, False),
+        ("residual_scale_shift", False, False, True),
+        ("residual_scale_shift", False, True, False),
+        ("gate_residual_scale_shift", False, False, False),
+        ("gate_residual_scale_shift", True, False, False),
+        ("gate_residual_scale_shift", True, True, False),
+        ("gate_residual_scale_shift", True, False, True),
+        ("gate_residual_scale_shift", False, True, False),
+        ("gate_residual_scale_shift", False, False, True),
+    ],
+)
+def test_fused_dit_layernorm_none_and_partial_biases(
+    mode, pass_gate_bias, pass_scale_bias, pass_shift_bias
+):
+    _assert_none_biases_match_zero(
+        mode,
+        pass_gate_bias=pass_gate_bias,
+        pass_scale_bias=pass_scale_bias,
+        pass_shift_bias=pass_shift_bias,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", ["gate_residual_gamma_beta", "gate_residual_scale_shift"]
+)
+def test_fused_dit_layernorm_none_gate_bias_with_input_scale(mode):
+    _assert_none_biases_match_zero(
+        mode,
+        pass_gate_bias=False,
+        pass_scale_bias=(mode == "gate_residual_scale_shift"),
+        pass_shift_bias=(mode == "gate_residual_scale_shift"),
+        use_input_scale=True,
+    )
+
+
+def test_fused_dit_layernorm_none_residual_and_biases():
+    _assert_none_biases_match_zero(
+        "residual_scale_shift",
+        use_residual=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "gate_residual_gamma_beta",
+        "residual_scale_shift",
+        "gate_residual_scale_shift",
+    ],
+)
+@pytest.mark.parametrize("output_format", ["nvfp4", "mxfp8"])
+def test_fused_dit_layernorm_none_biases_quantized(mode, output_format):
+    if _get_sm() < 100:
+        pytest.skip(f"{output_format.upper()} output requires SM100+ (Blackwell)")
+    _assert_none_biases_match_zero(mode, output_format=output_format)
