@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """CPU: the weight packer on both spellings (the indexer band appended to the merged weight, or a separate indexer projection) at the
-TP 1 / 2 / 4 shard geometries, the four (1 + w) norms, the typed refusals, and bitwise the vendored cuDNN Frontend loader where the
+TP 1 / 2 / 4 shard geometries, the four (1 + w) norms, the typed refusals, and bitwise cuDNN Frontend loader where the
 CuTe DSL is importable."""
 
 import pytest
@@ -159,11 +159,12 @@ def test_pack_weights_refusals_are_typed():
     assert got.w_q_norm is None and got.w_k_norm is None and got.w_iq_norm is not None
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_pack_weights_is_bitwise_the_vendored_loader():
-    """Where the CuTe DSL is importable (the vendored tree imports it), the pure-torch packer equals cuDNN Frontend's ``qkvg_from_vllm``
+    """Where the CuTe DSL is importable (cuDNN Frontend imports it), the pure-torch packer equals cuDNN Frontend's ``qkvg_from_vllm``
     on both spellings (the band appended; ``index_qk_proj_weight=``), and the indexer norms its ``(1 + w)`` rule."""
     pytest.importorskip("cutlass")
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         qkvg_from_vllm,
     )
     from flashinfer.qwen_3_8_block import qwen_3_8_block_pack_weights

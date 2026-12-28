@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """The DECODE form of the Qwen 3.8 Flash-Next block against the TWO-STAGE oracle: a torch reference prefill primes the pools, the ring and
-the paged compressed-key cache (through the vendored compress kernel), then one decode step at q_len 1 and 4 on the 24 / 2 shard (and
+the paged compressed-key cache (through cuDNN Frontend's compress kernel), then one decode step at q_len 1 and 4 on the 24 / 2 shard (and
 the TP 2 / 4 shards) -- (1) the kernel's selection vs the fp64 top-k of its own operands up to ties, the counts rule, the canonical
 list; (2) ``out`` within the block suite's budget of the fp32 oracle fed THAT list; the written pool rows / ring rows / completed cache
 rows vs the reference; padded entries exactly 0, the null page / ring block untouched; page 16 / 32 / 64 / 128; the UNIFIED cache spelling
@@ -10,6 +10,8 @@ arm vs the per-token arm bitwise; the declaration readbacks; the launch census b
 tile at batch 1 under the AUTO body knob, the tcgen05 core at batch 4 and under the explicit pin); the two bodies of the sparse core
 within the budget of each other at batch 1; three carried steps with a rejected draft re-stepped; the run-time typed declines; a
 cached step under ``set_sync_debug_mode("error")``; the compiled-plan cache's reload."""
+
+import re
 
 import pytest
 import torch
@@ -86,17 +88,17 @@ def _run(plan, case, *, ring_slots=False, per_token=False, **kw):
 
 
 def _qi(plan):
-    """The indexer queries the step left in the plan's workspace (the kernel's own scorer operand): read through the vendored stage."""
+    """The indexer queries the step left in the plan's workspace (the kernel's own scorer operand): read through cuDNN Frontend's stage."""
     blk = plan._block
     return blk._indexer_decode.views(plan._workspace, blk._ws)["qi"]
 
 
 def _raw_keys(plan, case):
     """The step's raw indexer keys as the block's own slab GEMM left them in the workspace (the fifth band's key head)."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         index_k_raw_view,
     )
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.api import (
+    from cudnn.gated_attention_block.api import (
         _view,
     )
 
@@ -175,7 +177,7 @@ def test_decode_matches_the_two_stage_oracle(name, q_len):
 @pytest.mark.parametrize("q_len", [1, 4])
 def test_decode_over_an_e4m3_compressed_key_cache(q_len):
     """The e4m3 compressed-key cache on the decode step (served since the 4c8e24355 re-vendor; ``Qwen38BlockGeometry.index_cache_dtype``):
-    the prefix primed through the vendored compress kernel's e4m3 store arm, the step's completed blocks bitwise that chain, the scorer's
+    the prefix primed through cuDNN Frontend's compress kernel's e4m3 store arm, the step's completed blocks bitwise that chain, the scorer's
     e4m3 read arm against the two-stage oracle over the kernel's own e4m3 operands; the plan key carries the dtype."""
     g = _geometry("24_2", index_cache_dtype=torch.float8_e4m3fn)
     case = Qsa38PagedCase(g, LENS, q_len, page_size=16, seed=41)
@@ -216,8 +218,8 @@ def test_decode_over_an_e4m3_compressed_key_cache(q_len):
 @pytest.mark.parametrize("name", SHARDS)
 def test_tp_shard_slabs_are_declined_by_name(name, monkeypatch):
     """The TP 2 / TP 4 shard geometries: the probe declines them under ``proj_slab_route`` (their slabs are off the capture-safe
-    small-M projection route on this part -- the vendored route's own arithmetic at the device's SM count), and ``prepare`` raises the
-    same typed ``NotImplementedError`` before any vendored declaration."""
+    small-M projection route on this part -- cuDNN Frontend's route's own arithmetic at the device's SM count), and ``prepare`` raises the
+    same typed ``NotImplementedError`` before any cuDNN Frontend declaration."""
     from flashinfer.experimental.qwen_3_8_block import api as impl
     from flashinfer.experimental.qwen_3_8_block import support
     from flashinfer.qwen_3_8_block import qwen_3_8_block_support
@@ -234,7 +236,7 @@ def test_tp_shard_slabs_are_declined_by_name(name, monkeypatch):
 
     def reached():
         raise AssertionError(
-            "the vendored declaration was reached for a shard the route gate declines"
+            "cuDNN Frontend's declaration was reached for a shard the route gate declines"
         )
 
     monkeypatch.setattr(impl, "_frost_block", reached)
@@ -249,7 +251,7 @@ def test_plan_time_decline_past_the_launch_grid_bound_is_typed_before_any_vendor
     """ONE decode run holds at most ``EXTEND_ROWS_GRID_MAX`` = 65,535 rows at this pin (the DECODE step's query compress shares the extend
     step's launch: the run's row count as a CUDA grid dimension): batch 4096 x ``q_len`` 16 = 65,536 rows is the typed ``NotImplementedError``
     naming the bound, the rows and the remedy through the public decode entry -- at ``prepare`` and at the workspace query -- BEFORE any
-    vendored code (host only: nothing declared, nothing compiled, the block table sample never read); 4095 x 16 passes the light gate.  The
+    cuDNN Frontend code (host only: nothing declared, nothing compiled, the block table sample never read); 4095 x 16 passes the light gate.  The
     probe carries the row on the decode record with the same text as the extend / prefill records."""
     from flashinfer.experimental.qwen_3_8_block import api as impl
     from flashinfer.experimental.qwen_3_8_block import support
@@ -271,7 +273,7 @@ def test_plan_time_decline_past_the_launch_grid_bound_is_typed_before_any_vendor
 
     def reached():
         raise AssertionError(
-            "the vendored declaration was reached past the launch-grid bound"
+            "cuDNN Frontend's declaration was reached past the launch-grid bound"
         )
 
     monkeypatch.setattr(impl, "_frost_block", reached)
@@ -461,7 +463,7 @@ def test_fused_prepare_is_bitwise_the_unfused_twin_and_the_table_arm_the_per_tok
             assert torch.equal(x, y), (
                 f"{tag}: the pools / ring / cache differ from the fused table arm"
             )
-    # the unfused twin with the table arm is the vendored decline, worded by the envelope
+    # the unfused twin with the table arm is cuDNN Frontend's decline, worded by the envelope
     case = Qsa38PagedCase(g, (303,), 1, page_size=16, seed=6)
     with pytest.raises(
         NotImplementedError, match="unfused query norm reads the per-token"
@@ -561,12 +563,17 @@ def test_launch_census_matches_the_declaration():
         pytest.skip(
             "torch.profiler recorded no CUDA event (CUPTI unavailable on this node)"
         )
-    has = lambda ns, tok: sum(tok in n for n in ns)  # noqa: E731
-    assert (
-        has(names, "cudnn_sparse_lean_kernel") == 1
-        and has(names, "cudnn_kernel__kernel") == 0
-    ), names
-    assert has(names, "cudnn_kernel__combine_decode_grid_kernel") == 1, names
+    # the DSL's mangled names carry an optional ``cutlass_`` segment after the ``cudnn_kernel_`` prefix, depending on its version
+    has = lambda ns, tok: sum(  # noqa: E731
+        bool(re.match(r"cudnn_kernel_(?:cutlass_)?" + tok, n))
+        if tok.startswith("_")
+        else tok in n
+        for n in ns
+    )
+    assert has(names, "cudnn_sparse_lean_kernel") == 1 and has(names, "_kernel") == 0, (
+        names
+    )
+    assert has(names, "_combine_decode_grid_kernel") == 1, names
     # the explicit tcgen05 pin on the same bucket: the core by name, no lean kernel, the same launch count
     core = _plan(case, g, sparse_tile_form="tcgen05")
     assert (
@@ -577,13 +584,13 @@ def test_launch_census_matches_the_declaration():
     _run(core, case)
     core_names = _kernel_names(core, case)
     assert (
-        has(core_names, "cudnn_kernel__kernel") == 1
+        has(core_names, "_kernel") == 1
         and has(core_names, "cudnn_sparse_lean_kernel") == 0
     ), core_names
     assert (
         len(core_names) == len(names) == core.declaration["launches_per_execute"] == 8
     ), (len(core_names), len(names))
-    assert has(core_names, "cudnn_kernel__combine_decode_grid_kernel") == 1, core_names
+    assert has(core_names, "_combine_decode_grid_kernel") == 1, core_names
 
 
 def test_the_two_bodies_of_the_sparse_core_agree_within_the_budget_at_batch_1():
@@ -943,7 +950,7 @@ def test_compiled_plan_cache_reloads_the_decode_form():
     (the serving process's next start-up) and computes the same bytes."""
     import pathlib
 
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.frost import compiled_cache
+    from cudnn.frost import compiled_cache
     from flashinfer.jit.env import FLASHINFER_CACHE_DIR
 
     g = _geometry("24_2")
@@ -953,7 +960,7 @@ def test_compiled_plan_cache_reloads_the_decode_form():
     caches = plan.declaration["caches"]
     assert (
         caches["compiled_plans"].startswith(
-            str(FLASHINFER_CACHE_DIR / "qwen_3_5_block")
+            str(FLASHINFER_CACHE_DIR / "cudnn_frontend")
         )
         or "CUDNN_FRONTEND_COMPILED_CACHE" in __import__("os").environ
     )

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """CPU: the geometry (the Qwen 3.5 fields first, the indexer appended), the support probe (never raises; the three forms served
-together), the version probe shared with the Qwen 3.5 package (one vendored tree, one manifest), the mirrored constants."""
+together), the version probe shared with the Qwen 3.5 package (one cuDNN Frontend), the mirrored constants."""
 
 import pytest
 import torch
@@ -35,7 +35,7 @@ def test_geometry_validation_and_derived_facts():
     assert "head_dim=256" in _flash_next(head_dim=128).unsupported_reason()
     assert "multiple of 256" in _flash_next(d_model=4000).unsupported_reason()
     assert "rope_dim=32" in _flash_next(rope_dim=32).unsupported_reason()
-    # the indexer rows (mirrored from the vendored tree: test_admission.py pins them against it)
+    # the indexer rows (mirrored from cuDNN Frontend: test_admission.py pins them against it)
     assert "index_head_dim=64" in _flash_next(index_head_dim=64).unsupported_reason()
     assert "index_kv_heads=2" in _flash_next(index_kv_heads=2).unsupported_reason()
     assert "block_size=8" in _flash_next(block_size=8).unsupported_reason()
@@ -86,7 +86,7 @@ def test_support_probe_on_cpu_never_raises_and_names_the_device():
     assert qwen_3_8_block_support.is_experimental is True
     assert sup.served is False and sup.forms == () and "SM107" in sup.reason
     assert sup.decode.reason == sup.reason and sup.decode.declines == {}
-    # the prefill / extend forms are ONE vendored form with the decode step's: not served here for the same (device) reason, no table
+    # the prefill / extend forms are ONE cuDNN Frontend form with the decode step's: not served here for the same (device) reason, no table
     assert (
         sup.prefill.served is False
         and sup.prefill.reason == sup.reason
@@ -97,7 +97,7 @@ def test_support_probe_on_cpu_never_raises_and_names_the_device():
         and sup.extend.reason == sup.reason
         and sup.extend.declines == {}
     )
-    # no FlashInfer-side rows bound on the extend forms since the 6b21be0e0 pin (the previous pin's field / constants are retired)
+    # no FlashInfer-side rows bound on the extend forms since cuDNN Frontend 1.36 (the previous pin's field / constants are retired)
     assert not hasattr(sup, "extend_rows_max") and not hasattr(
         support, "EXTEND_ROWS_MAX"
     )
@@ -112,7 +112,7 @@ def test_support_probe_on_cpu_never_raises_and_names_the_device():
     assert sup.decode_max_q_len == 16 and sup.decode_capture_rows_max == 128
     assert sup.dtypes == (torch.bfloat16,) and sup.cutedsl_required == "4.8.0"
     assert sup.rope_dims == (64, 128)
-    # the appended indexer fields are READ off the vendored envelope: empty where the tree was not read (a CPU probe)
+    # the appended indexer fields are READ off cuDNN Frontend's envelope: empty where the tree was not read (a CPU probe)
     assert (
         sup.index_sources == ()
         and sup.index_page_sizes == ()
@@ -154,7 +154,7 @@ def test_support_probe_on_cpu_never_raises_and_names_the_device():
 
 def test_support_probe_on_the_local_device():
     """Wherever this runs: the probe answers; served exactly on SM107 with a Rubin-capable DSL; the decode record then carries the
-    vendored envelope's indexer rows and decline table."""
+    cuDNN Frontend envelope's indexer rows and decline table."""
     from flashinfer.qwen_3_8_block import qwen_3_8_block_support
 
     if not torch.cuda.is_available():
@@ -224,7 +224,7 @@ def test_support_probe_on_the_local_device():
         assert (
             "indexer_e4m3_cache" not in sup.decode.declines
         )  # the e4m3 cache is served (the FlashInfer-side row retired)
-        # ONE decline table for the three forms: the vendored rows + the FlashInfer-side launch-grid row of one run on EVERY record (the
+        # ONE decline table for the three forms: cuDNN Frontend's rows + the FlashInfer-side launch-grid row of one run on EVERY record (the
         # DECODE step's query compress shares the extend step's launch; `indexer_extend_grid_rows`, 65,535 rows per run); the previous
         # pin's projection bound (`extend_proj_slab_rows`) stays retired
         grid = support.EXTEND_GRID_ROWS_KEY
@@ -240,7 +240,7 @@ def test_support_probe_on_the_local_device():
         assert qwen_3_8_block_support(
             torch.device("cuda", 0), _flash_next(index_cache_dtype=torch.float8_e4m3fn)
         ).served
-        # the e4m3 pool: declined by the vendored text through the probe's kv_cache_dtype
+        # the e4m3 pool: declined by cuDNN Frontend's text through the probe's kv_cache_dtype
         fp8 = qwen_3_8_block_support(
             torch.device("cuda", 0), g, kv_cache_dtype=torch.float8_e4m3fn
         )
@@ -250,8 +250,9 @@ def test_support_probe_on_the_local_device():
         )
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_mirrored_sparse_tile_vocabulary():
-    """The sparse core's body knob as this module mirrors it (``check_vendored_rules`` re-reads every value off the vendored rules module
+    """The sparse core's body knob as this module mirrors it (``check_vendored_rules`` re-reads every value off cuDNN Frontend's rules module
     ``sdpa.fwd.sparse_tile_rules``): the vocabulary, the two bodies' kernel_template names, the AUTO placement bound in CTAs per chunk and
     its unit as the rule's reading over (batch, q_len) cells; the light gate refuses another spelling by name."""
     from flashinfer.experimental.qwen_3_8_block import api, support
@@ -290,7 +291,7 @@ def test_mirrored_sparse_tile_vocabulary():
 
 
 def test_mirrored_extend_vocabulary():
-    """The extend step's rows as this module mirrors them (``check_vendored_rules`` re-reads every value off the vendored envelope and the
+    """The extend step's rows as this module mirrors them (``check_vendored_rules`` re-reads every value off cuDNN Frontend's envelope and the
     tree's DSL-free constants): the step forms, the ring floor (one spelling with the ring's extra rows), the select-window budget, the
     rounding conventions; the launch-grid bound of one run (the FlashInfer-side rows bound that remains at this pin) and its reason; the
     served forms."""
@@ -322,7 +323,7 @@ def test_mirrored_extend_vocabulary():
         support, "EXTEND_ROWS_KEY"
     )
     # the one rows bound that remains, on EVERY form: one run's rows (batch_size x q_len_per_req) at most 65,535 at this pin -- the
-    # vendored indexer's query compress (the decode step's and the extend step's share the launch) runs with the run's row count as a
+    # cuDNN Frontend indexer's query compress (the decode step's and the extend step's share the launch) runs with the run's row count as a
     # CUDA grid dimension; a FlashInfer-side row, not an envelope row (the tripwire reads DECLINE_KEYS off the envelope, so the key is
     # published beside them, never among them)
     assert support.EXTEND_ROWS_GRID_MAX == 65535
@@ -360,7 +361,7 @@ def test_mirrored_extend_vocabulary():
     assert (
         "65535" in text and "several uniform chunks" in text and "smaller batch" in text
     )
-    # the light gates of the extend forms: the page sizes, the launch-grid bound, the pool dtype, the types -- before any vendored code
+    # the light gates of the extend forms: the page sizes, the launch-grid bound, the pool dtype, the types -- before any cuDNN Frontend code
     api._light_extend_gates(
         g, "extend", 16, None, None, None, "auto", batch_size=1, q_len_per_req=16
     )
@@ -423,13 +424,27 @@ def test_mirrored_extend_vocabulary():
 
 
 def test_version_probe_is_the_qwen_3_5_tree():
-    """ONE vendored tree for both packages: the 3.8 source record equals the 3.5 one field for field, and names the pinned commit."""
+    """ONE cuDNN Frontend for both packages: the 3.8 source record equals the 3.5 one field for field and names the same requirement."""
     from flashinfer.experimental.qwen_3_5_block import support as s35
     from flashinfer.experimental.qwen_3_8_block import support as s38
     from flashinfer.qwen_3_8_block import Qwen38BlockSource, qwen_3_8_block_support
 
     a, b = s38.source(), s35.source()
     assert Qwen38BlockSource is type(b) and a == b
-    assert a.commit.startswith("6b21be0e0") and a.version == "1.33.0" and a.files == 161
+    assert a.cudnn_frontend_required == "1.36.0"
     assert a.validated_cutedsl == "4.8.0" and a.validated_compute_capability == "10.7"
     assert qwen_3_8_block_support.is_experimental is True
+
+
+def test_cudnn_frontend_below_the_requirement_is_declined_by_name(monkeypatch):
+    from flashinfer.experimental.qwen_3_5_block import support as s35
+    from flashinfer.experimental.qwen_3_8_block import support as s38
+
+    monkeypatch.setattr(s35, "cudnn_frontend_version", lambda: "1.35.1")
+    reason = s38.cudnn_frontend_reason()
+    assert (
+        "nvidia-cudnn-frontend 1.35.1 is below the 1.36.0" in reason
+        and "Qwen 3.8 block" in reason
+    ), reason
+    monkeypatch.setattr(s35, "cudnn_frontend_version", lambda: "1.36.0")
+    assert s38.cudnn_frontend_reason() is None

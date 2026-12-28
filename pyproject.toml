@@ -22,7 +22,7 @@ authors = [{ name = "FlashInfer team" }]
 license = "Apache-2.0"
 readme = "README.md"
 urls = { Homepage = "https://github.com/flashinfer-ai/flashinfer" }
-license-files = ["LICENSE", "NOTICE", "LICENSE*.txt", "licenses/LICENSE.kda-for-kda", "licenses/LICENSE.cudnn-frontend-MIT.txt", "licenses/LICENSE.batch-invariant-ops.txt"]
+license-files = ["LICENSE", "NOTICE", "LICENSE*.txt", "licenses/LICENSE.kda-for-kda", "licenses/LICENSE.batch-invariant-ops.txt"]
 
 [project.optional-dependencies]
 b12x = ["torch>=2.12.0", "nvidia-cutlass-dsl[cu13]>=4.8.0", "rich>=13", "safetensors>=0.6"]
@@ -232,7 +232,6 @@ exclude = [
 "flashinfer.experimental.sm110_xqa" = ["csrc/**", "build.json"]
 # The Qwen 3.5 gated attention block: the feature README and the vendored cuDNN Frontend tree's provenance files.
 "flashinfer.experimental.qwen_3_5_block" = ["README.md"]
-"flashinfer.experimental.qwen_3_5_block._cudnn_frost" = ["VENDOR.md", "VENDOR_MANIFEST.json"]
 "flashinfer.experimental.qwen_3_8_block" = ["README.md"]
 # Generated sources and build manifest (build.json) of the experimental Cake backend of
 # flashinfer.sparse.qsa_sparse_paged_attention.
@@ -325,8 +324,6 @@ exclude = [
   # Same class: a CuTe DSL kernel body, kept byte-faithful to the artifact its
   # kernel-level numbers were measured on.
   "flashinfer/msa_ops/cute_dsl/sparse_decode_nvfp4_sm100.py",
-  # The vendored cuDNN Frontend tree of the Qwen 3.5 gated attention block (see the ruff exclude note).
-  "flashinfer/experimental/qwen_3_5_block/_cudnn_frost/",
   # GDP conv replay CuTe DSL kernels: hand-formatted device code (see the ruff exclude note).
   "flashinfer/gdp_conv_replay_kernels/",
   "build/",
@@ -370,9 +367,6 @@ extend-exclude = [
   "flashinfer/gemm/kernels/dense_blockscaled_gemm_sm107.py",
   "flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion.py",
   "flashinfer/fused_moe/cute_dsl/rubin/blockscaled_contiguous_grouped_gemm_finalize_fusion.py",
-  # cuDNN Frontend sources vendored byte-faithfully for the Qwen 3.5 gated attention block (re-vendored as a clean
-  # drop; the digests in its VENDOR_MANIFEST.json cover the files as written). The adapter beside it stays linted.
-  "flashinfer/experimental/qwen_3_5_block/_cudnn_frost/",
   # Agent-generated QSA sparse-paged-attention Triton kernel kept faithful to
   # the validated artifact (dispatch-only integration edits); the backend
   # wrapper in flashinfer/sparse.py and its tests stay linted.

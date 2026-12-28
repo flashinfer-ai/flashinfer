@@ -1,10 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU: the geometry, the support probe (never raises), the version probe and the vendored manifest's digests."""
+"""CPU: the geometry, the support probe (never raises), the version probe and the cuDNN Frontend version gate."""
 
-import hashlib
-import json
-import pathlib
 import pytest
 import torch
 
@@ -95,7 +92,7 @@ def test_support_probe_on_cpu_never_raises_and_names_the_device():
     )
     assert sup.dtypes == (torch.bfloat16,) and sup.cutedsl_required == "4.8.0"
     assert sup.rope_dims == (64, 128)
-    # the packed K|V pool's spelling (appended): one tensor shape per layout, the UNIFIED row the vendored tree's unified layout
+    # the packed K|V pool's spelling (appended): one tensor shape per layout, the UNIFIED row cuDNN Frontend's unified layout
     assert set(sup.kv_layout_shapes) == set(sup.kv_layouts)
     assert sup.kv_layout_shapes["UNIFIED"] == "[num_pages, H_kv, page_size, 2 x D]"
     assert sup.kv_layout_shapes["NHD"] == "[num_pages, 2, page_size, H_kv, D]"
@@ -147,33 +144,47 @@ def test_support_probe_on_the_local_device():
         )
 
 
-def test_version_probe_and_vendored_manifest_digests():
+def test_version_probe_names_the_cudnn_frontend_requirement():
     from flashinfer.qwen_3_5_block import qwen_3_5_block_support
     from flashinfer.experimental.qwen_3_5_block import support
 
     src = support.source()
-    # the origin is the cuDNN Frontend repository the pin is reproducible from (vendor.py's ORIGIN; the root NOTICE names it)
-    assert src.origin == "https://github.com/NVIDIA/cudnn-frontend", src.origin
+    assert src.origin.startswith("https://github.com/NVIDIA/cudnn-frontend"), src.origin
+    assert src.cudnn_frontend_required == support.CUDNN_FRONTEND_REQUIRED == "1.36.0"
+    assert src.version == (support.cudnn_frontend_version() or "")
     assert (
-        src.commit.startswith("6b21be0e0")
-        and src.version == "1.33.0"
-        and src.files == 161
-    )
-    assert (
-        src.validated_cutedsl == "4.8.0"
-        and src.validated_compute_capability == "10.7"
-        and len(src.manifest_sha256) == 64
-    )
-    root = pathlib.Path(support.__file__).parent / "_cudnn_frost"
-    manifest = json.loads((root / "VENDOR_MANIFEST.json").read_text())
-    for rec in manifest["files"]:
-        assert (
-            hashlib.sha256((root / rec["path"]).read_bytes()).hexdigest()
-            == rec["vendored_sha256"]
-        ), rec["path"]
-        assert rec["license"] in ("MIT", "Apache-2.0", "Apache-2.0 AND MIT"), rec
-    assert (
-        manifest["binder_module"]
-        == "flashinfer.experimental.qwen_3_5_block._sdpa_binder"
+        src.validated_cutedsl == "4.8.0" and src.validated_compute_capability == "10.7"
     )
     assert qwen_3_5_block_support.is_experimental is True
+
+
+@pytest.mark.parametrize(
+    "installed, needle",
+    [
+        (None, "not installed"),
+        ("1.35.1", "1.35.1 is below the 1.36.0"),
+        ("1.36.0", None),
+        ("1.37.0.dev0", None),
+    ],
+)
+def test_cudnn_frontend_below_the_requirement_is_declined_by_name(
+    monkeypatch, installed, needle
+):
+    from flashinfer.experimental.qwen_3_5_block import support
+    from flashinfer.qwen_3_5_block import Qwen35BlockGeometry, qwen_3_5_block_support
+
+    monkeypatch.setattr(support, "cudnn_frontend_version", lambda: installed)
+    reason = support.cudnn_frontend_reason()
+    if needle is None:
+        assert reason is None, reason
+        return
+    assert needle in reason and "nvidia-cudnn-frontend" in reason, reason
+    # the probe never raises and every form carries the reason once the lighter gates pass
+    monkeypatch.setattr(support, "device_reason", lambda device: None)
+    monkeypatch.setattr(support, "cutedsl_reason", lambda: None)
+    g = Qwen35BlockGeometry(d_model=2560, num_qo_heads=24, num_kv_heads=2)
+    sup = qwen_3_5_block_support(torch.device("cpu"), g)
+    assert not sup.served and sup.reason == reason, sup
+    assert sup.prefill.reason == sup.extend.reason == sup.decode.reason == reason
+    with pytest.raises(NotImplementedError, match="nvidia-cudnn-frontend"):
+        support.require_served(torch.device("cpu"), g, torch.bfloat16, "decode")

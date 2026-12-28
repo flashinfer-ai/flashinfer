@@ -3,9 +3,9 @@
 """Load-time weight packing: a serving stack's merged QKV (+ indexer) linear -> the block's ``W_qkvg`` bands and the four norm weights.
 
 Pure torch, CPU-safe, a row PERMUTATION of the merged weight (same byte count: a layer may replace its merged weight in place).
-The arithmetic mirrors cuDNN Frontend's ``qkvg_from_vllm(..., index_qk_proj_weight=)`` exactly (the vendored
-``_cudnn_frost.gated_attention_block.api``) and the tests pin the five results bitwise; this twin exists so the loader never needs
-the CuTe DSL importable, which the vendored tree does at import time.
+The arithmetic mirrors cuDNN Frontend's ``qkvg_from_vllm(..., index_qk_proj_weight=)`` exactly
+(``cudnn.gated_attention_block.api``) and the tests pin the five results bitwise; this twin exists so the loader never needs
+the CuTe DSL importable, which cuDNN Frontend does at import time.
 """
 
 from __future__ import annotations

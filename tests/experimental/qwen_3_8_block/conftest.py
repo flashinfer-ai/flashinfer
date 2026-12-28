@@ -9,7 +9,7 @@ import torch
 @pytest.fixture
 def rubin():
     """Skip unless the device is SM107 (cc 10.7) and the installed CuTe DSL serves the decode form -- read off the API's own probe on the
-    24 / 2 Flash-Next geometry, so the skip names the exact reason (device, DSL version, missing Rubin target, the vendored envelope)."""
+    24 / 2 Flash-Next geometry, so the skip names the exact reason (device, DSL version, missing Rubin target, cuDNN Frontend's envelope)."""
     from flashinfer.qwen_3_8_block import Qwen38BlockGeometry, qwen_3_8_block_support
 
     if not torch.cuda.is_available():
@@ -23,3 +23,14 @@ def rubin():
     if not sup.served:
         pytest.skip(f"the Qwen 3.8 block is not served here: {sup.reason}")
     yield sup
+
+
+@pytest.fixture
+def cudnn_frontend():
+    """Skip unless the installed ``nvidia-cudnn-frontend`` serves the block (the support module's own version gate names the reason):
+    the host-only tests that read cuDNN Frontend's declarations need it as much as the GPU ones."""
+    from flashinfer.experimental.qwen_3_5_block import support
+
+    reason = support.cudnn_frontend_reason()
+    if reason is not None:
+        pytest.skip(reason)

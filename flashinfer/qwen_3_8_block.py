@@ -13,12 +13,12 @@ and the open tail, the sigmoid gate, the out projection.
 * ``prepare_qwen_3_8_block_bf16("decode" | "extend" | "prefill", ...)``: the plan behind a form (one per shape bucket; refused under
   capture) -- ``"extend"`` is a uniform ``[batch, T]`` chunk of every sequence behind its cached prefix (the indexer's EXTEND step: the
   block selects for the chunk's rows and writes the pools, the paged compressed-key cache and the ring), ``"prefill"`` the same plan
-  form at an empty prefix (one vendored form, two names);
+  form at an empty prefix (one cuDNN Frontend form, two names);
 * ``Qwen38BlockWrapper``: the same in FlashInfer's ``plan()`` / ``run()`` idiom over a caller-owned workspace.
 
-A sibling of :mod:`flashinfer.qwen_3_5_block` (the dense Qwen 3.5 block): the same vendored cuDNN Frontend tree, the same cache roots,
+A sibling of :mod:`flashinfer.qwen_3_5_block` (the dense Qwen 3.5 block): the same installed cuDNN Frontend, the same cache roots,
 the same capture rules; the geometry, the weights and the plan carry the indexer appended.  Every entry point is experimental (API and
-backend): calling one is the opt-in.  The kernels are CuTe DSL (Rubin, cc 10.7, ``nvidia-cutlass-dsl >= 4.8.0``) vendored from cuDNN
+backend): calling one is the opt-in.  The kernels are CuTe DSL (Rubin, cc 10.7, ``nvidia-cutlass-dsl >= 4.8.0``) from cuDNN
 Frontend; everything backend-specific lives under ``flashinfer.experimental.qwen_3_8_block`` (its ``README.md`` is the feature page).
 Nothing here imports the kernels or the DSL at import time.
 """
@@ -109,20 +109,20 @@ def qwen_3_8_block_support(
         The activation / weight / pool dtype (``torch.bfloat16`` is the only served value of the bf16 entry points).
     kv_cache_dtype : Optional[torch.dtype]
         The pools' dtype a stack intends to bind (``None`` = ``dtype``); a dtype the forms do not serve under the indexer
-        (``torch.float8_e4m3fn`` today) reads as ``decode.served=False`` with the vendored decline text.
+        (``torch.float8_e4m3fn`` today) reads as ``decode.served=False`` with cuDNN Frontend's decline text.
 
     Returns
     -------
     Qwen38BlockSupport
         ``served``, ``reason``, the device and CuTe DSL facts, the served ``forms`` (``("prefill", "extend", "decode")`` where the geometry
-        is served: the three forms are ONE vendored declaration form and are served together), one record per form with the typed
-        declines it can raise at plan time (one table for the three forms: the vendored rows, the five ``indexer_extend_*`` rows among
+        is served: the three forms are ONE cuDNN Frontend declaration form and are served together), one record per form with the typed
+        declines it can raise at plan time (one table for the three forms: cuDNN Frontend's rows, the five ``indexer_extend_*`` rows among
         them, plus the FlashInfer-side ``indexer_extend_grid_rows`` row -- one run's launch-grid bound at this pin), the
         validated page sizes and cache spellings, the decode envelope (``decode_max_q_len``, ``decode_capture_rows_max``), the rows one
-        run of any form may hold (``extend_rows_grid_max``, 65535 at this pin: the vendored indexer's query compress -- the decode step's
+        run of any form may hold (``extend_rows_grid_max``, 65535 at this pin: cuDNN Frontend's indexer's query compress -- the decode step's
         and the extend step's -- launches with the run's row count as a CUDA grid dimension), the served
         ``rope_dims``,
-        the indexer facts READ off the vendored envelope (``index_sources``, ``index_list_forms``, ``index_cache_dtypes``,
+        the indexer facts READ off cuDNN Frontend's envelope (``index_sources``, ``index_list_forms``, ``index_cache_dtypes``,
         ``index_head_dims``, ``index_kv_heads``, ``index_block_sizes``, ``index_top_k_range``, ``index_query_rows_max``,
         ``index_state_rows_extra``, ``index_page_sizes``, ``kv_cache_dtypes``, ``fuse_prepare_default``, ``pdl_default``, and -- the
         sparse core's two bodies -- ``sparse_tiles`` (the bodies this part serves by ``kernel_template``: ``"sparse_d256_f16"``, the tcgen05
@@ -131,7 +131,7 @@ def qwen_3_8_block_support(
         ``flashinfer.experimental.qwen_3_8_block.support.sparse_tile``), and -- the EXTEND step -- ``index_select_forms``,
         ``index_extend_ring_rows_min`` (3: the ring floor of the extend / prefill forms), ``index_extend_select_budget_bytes`` and
         ``index_compress_roundings`` (``("single", "hf")``: the values of ``Qwen38BlockGeometry.index_compress_rounding``)) and ``source``
-        (the vendored cuDNN Frontend commit / version the kernels come from).  The geometry verdict is the one
+        (cuDNN Frontend commit / version the kernels come from).  The geometry verdict is the one
         ``prepare_qwen_3_8_block_bf16`` applies (one shared gate).
     """
     from .experimental.qwen_3_8_block import support as _impl
@@ -285,7 +285,7 @@ def prepare_qwen_3_8_block_bf16(
 
     The plan compiles in: the form, ``batch_size``, ``q_len_per_req`` (decode: 1 .. 16 at four indexer heads; extend / prefill: the
     chunk's rows, any ``T`` with ``T <= max_pages x page_size``, at any batch; on every form within ``batch_size x q_len_per_req <= 65535``
-    rows per run at this pin -- the vendored indexer's query compress launches with the run's row count as a CUDA grid dimension; a
+    rows per run at this pin -- cuDNN Frontend's indexer's query compress launches with the run's row count as a CUDA grid dimension; a
     longer chunk is several runs, a wider decode step several steps or a smaller batch), ``page_size`` (16 / 32 / 64 / 128) and
     the pools' layout, page count and strides (read from ``kv_cache``), the block table's columns and row stride (from ``block_table``
     when given -- the sparse core binds the whole table, so ``max_pages`` must be its width), ``max_seq_len``, the split, the side caches'
@@ -295,7 +295,7 @@ def prepare_qwen_3_8_block_bf16(
     than 65,535 rows (any form) or pool dtype the kernels do not serve (named), ``ValueError`` for a malformed argument (named),
     ``RuntimeError`` under capture.
 
-    **The extend / prefill forms** (the in-block indexer's EXTEND step; one vendored form, two names): a UNIFORM chunk of
+    **The extend / prefill forms** (the in-block indexer's EXTEND step; one cuDNN Frontend form, two names): a UNIFORM chunk of
     ``q_len_per_req = T`` rows of every live sequence behind its cached prefix ``P = seq_lens[b] - T`` -- ``"prefill"`` is the same plan run
     at ``P = 0`` (``seq_lens[b] == T``) for every live sequence.  The block selects for the chunk's rows over the prefix's compressed
     keys plus the chunk's own complete blocks and WRITES the serving caches: the chunk's K / V rows into the pools (``slot_mapping``), its
@@ -303,17 +303,17 @@ def prepare_qwen_3_8_block_bf16(
     (``index_state_slot_mapping``: the stack's circular slots ``block x cap + pos % cap`` for the sequence's last ``cap`` tokens, ``-1``
     elsewhere) -- so a decode step reads what the chunk wrote, under ONE rounding convention (``Qwen38BlockGeometry.index_compress_rounding``).
     The form REQUIRES ``ring_slots=True`` and ``rope_position_tables_only=False`` (``None`` reads them; an explicit ``False`` / ``True`` is the
-    vendored typed decline ``indexer_extend_ring_slots`` / ``indexer_extend_rope_tables_only``) and ``fuse_prepare`` ``None`` / ``False``
+    cuDNN Frontend typed decline ``indexer_extend_ring_slots`` / ``indexer_extend_rope_tables_only``) and ``fuse_prepare`` ``None`` / ``False``
     (``True`` is ``indexer_extend_fuse_prepare``); ``rope_cos`` / ``rope_sin`` (per token) and ``index_state_slot_mapping`` are required at
     ``run``; ``seq_lens`` are the lengths AFTER the chunk.  Device-value contract (not checked on the host): ``seq_lens[b] in {0} u [T,
     max_pages x page_size]`` -- ``0`` is a dead / padding sequence (``out`` rows exactly 0, nothing written), a live sequence shorter than
     ``T`` and one past the table's reach are REPORTED in the plan's workspace (``-2`` / ``-3``) and never raised; the ring INPUT contract:
     positions ``4 floor(P / 4) .. P - 1`` already sit in the ring (the stack's own rule, or the block's previous chunk / step).  Mixed
     steps (decodes + prefills) are one decode plan and one extend plan per layer, run back to back; ragged chunks are several runs
-    grouped by their length.  One run holds any ``batch_size x q_len_per_req`` the vendored block serves up to 65,535 rows (the launch-grid
-    bound of this pin, ``support.EXTEND_ROWS_GRID_MAX``: the vendored indexer's query compress launches with the run's row count as a CUDA
-    grid dimension; a longer run is the typed decline ``indexer_extend_grid_rows`` before any vendored code): past 128 rows the indexer-band
-    slab's projection takes the GEMM engine's own baseline tile for its shape on the same JIT-only route (the 6b21be0e0 pin: capture-safe,
+    grouped by their length.  One run holds any ``batch_size x q_len_per_req`` cuDNN Frontend's block serves up to 65,535 rows (the launch-grid
+    bound of this pin, ``support.EXTEND_ROWS_GRID_MAX``: cuDNN Frontend's indexer's query compress launches with the run's row count as a CUDA
+    grid dimension; a longer run is the typed decline ``indexer_extend_grid_rows`` before any cuDNN Frontend code): past 128 rows the indexer-band
+    slab's projection takes the GEMM engine's own baseline tile for its shape on the same JIT-only route (cuDNN Frontend 1.36: capture-safe,
     no cuDNN handle; ``plan.declaration["proj_tile"]`` names it).  A CUDA-graph capture of these forms takes the run AFTER one eager warm-up
     on the capture stream (the first run uploads the select window plan's constants).
 
@@ -371,31 +371,31 @@ def prepare_qwen_3_8_block_bf16(
     rope_position_tables_only : Optional[bool]
         ``None`` (default) = the form's default.  Decode: ``True`` -- every rotation reads the position tables at the row's device-derived
         position and ``run`` takes ``rope_cos=None, rope_sin=None``; ``False`` -- the per-token tables are required at ``run`` (the unfused
-        arm's form; bitwise).  Extend / prefill: ``False`` is REQUIRED (the per-token tables at ``run``); an explicit ``True`` is the vendored
+        arm's form; bitwise).  Extend / prefill: ``False`` is REQUIRED (the per-token tables at ``run``); an explicit ``True`` is the cuDNN Frontend
         typed decline ``indexer_extend_rope_tables_only``.
     ring_slots : Optional[bool]
         ``None`` (default) = the form's default.  Decode: ``False`` -- the ring rows derive from the ring table and ``seq_lens`` in the
         kernel; ``True`` -- ``run(index_state_slot_mapping=)`` names the ring WRITE rows (a stack's own circular-buffer slots ``block x cap +
         pos % cap``, ``-1`` = no write); bitwise, a compile key.  Extend / prefill: ``True`` is REQUIRED (the chunk's last ``cap`` raw keys
-        land at the stack's slots); an explicit ``False`` is the vendored typed decline ``indexer_extend_ring_slots``.
+        land at the stack's slots); an explicit ``False`` is cuDNN Frontend's typed decline ``indexer_extend_ring_slots``.
     fuse_prepare : Optional[bool]
-        Decode: ``None`` = the vendored MEASURED default (one prepare launch on cc 10.7); ``False`` = the four-launch twin; both bitwise.
+        Decode: ``None`` = cuDNN Frontend's MEASURED default (one prepare launch on cc 10.7); ``False`` = the four-launch twin; both bitwise.
         ``False`` with ``rope_position_tables_only=True`` is a typed decline (the unfused query norm reads per-token rows).  Extend /
-        prefill: ``None`` (reads ``False``) or ``False``; ``True`` is the vendored typed decline ``indexer_extend_fuse_prepare``.
+        prefill: ``None`` (reads ``False``) or ``False``; ``True`` is cuDNN Frontend's typed decline ``indexer_extend_fuse_prepare``.
     use_pdl : Optional[bool]
-        ``None`` = the vendored default (off on the sparse chain today); ``True`` is a typed decline until the vendored tree serves it.
+        ``None`` = cuDNN Frontend's default (off on the sparse chain today); ``True`` is a typed decline until cuDNN Frontend serves it.
     kv_cache_dtype : Optional[torch.dtype]
         ``None`` = bf16 pools; ``torch.float8_e4m3fn`` is a typed decline until the sparse core's in-kernel dequant arm lands.
     sparse_tile_form : str
-        WHICH BODY of the sparse core serves the step: ``"auto"`` (default) = the vendored placement rule -- on cc 10.7 the LEAN decode
+        WHICH BODY of the sparse core serves the step: ``"auto"`` (default) = cuDNN Frontend's placement rule -- on cc 10.7 the LEAN decode
         tile (``mma.sync`` + ``cp.async``, one CTA of ``128 x N_MT`` threads, no TMEM / TMA / cluster) at ``batch_size x H_kv <= 4`` CTAs
         per chunk -- the bound's unit: the step's rows ride inside the CTA, so ``q_len_per_req`` is not in it -- at every served step width
         the body admits (under the in-block indexer the list is per row, which the lean tile serves at ``q_len_per_req == 1`` only:
         ``batch_size <= 2`` at ``q_len_per_req 1`` on two KV heads), the tcgen05 core
         everywhere else --, ``"lean"`` / ``"tcgen05"`` pin a body (an explicit body the step does not admit is a typed decline naming the
-        arm).  Performance-only: the same function under either body within the vendored tree's budget, never bitwise ACROSS the bodies
+        arm).  Performance-only: the same function under either body within cuDNN Frontend's budget, never bitwise ACROSS the bodies
         (bitwise within each); the body that compiled reads back in ``plan.sparse_tile`` (``"sparse_lean_d256_f16"`` / ``"sparse_d256_f16"``).
-        A vocabulary other than these three is a ``ValueError`` before any vendored code.
+        A vocabulary other than these three is a ``ValueError`` before any cuDNN Frontend code.
 
     Returns
     -------

@@ -1,13 +1,13 @@
 # Qwen 3.8 Flash-Next gated attention block (experimental)
 
 **Status: experimental API and experimental backend.** Everything here -- the names, the signatures, the three forms and the
-vendored kernels -- may change or be removed without deprecation. Calling an entry point of `flashinfer.qwen_3_8_block` is the
+cuDNN Frontend kernels -- may change or be removed without deprecation. Calling an entry point of `flashinfer.qwen_3_8_block` is the
 opt-in (it emits the standard `ExperimentalWarning` once); no environment variable is read, nothing is reachable from a stable
 API's `backend="auto"`, and nothing is registered for ahead-of-time compilation (JIT only, never in `flashinfer-jit-cache` /
 `flashinfer-cubin`).
 
-A SIBLING of the [Qwen 3.5 gated attention block](../qwen_3_5_block/README.md): the same vendored cuDNN Frontend tree
-(`../qwen_3_5_block/_cudnn_frost/`, ONE drop, ONE manifest, ONE re-vendor command), the same cache roots, the same capture rules; the
+A SIBLING of the [Qwen 3.5 gated attention block](../qwen_3_5_block/README.md): the same installed cuDNN Frontend
+(`nvidia-cudnn-frontend >= 1.36.0`, imported as `cudnn`), the same cache roots, the same capture rules; the
 geometry, the weights and the plan carry the sparse-attention indexer appended. The 3.5 package's dense block does not change.
 
 ## What it computes
@@ -50,9 +50,9 @@ the select window plan's constants, so a capture takes the SECOND run (one eager
 
 | form | entry point | step | what it reads and writes |
 |---|---|---|---|
-| decode | `qwen_3_8_block_bf16_decode`; `prepare_qwen_3_8_block_bf16("decode", ...)`; `Qwen38BlockWrapper` | a uniform `[batch, q_len]` step, `q_len = 1 + drafts` (up to 16 at four indexer heads; `batch x q_len` up to 65,535 rows per run at this pin, see Errors) | reads the pools, the ring and the compressed-key cache through the stack's block tables; writes the step's K / V rows, ring rows and completed cache rows in place |
-| extend | `prepare_qwen_3_8_block_bf16("extend", ...)`; `Qwen38BlockWrapper` | a uniform `[batch, T]` chunk of every sequence behind its cached prefix `P = seq_lens[b] - T` (`seq_lens` AFTER the chunk; any `batch x T` up to 65,535 rows per run at this pin -- the vendored indexer's query compress launches with the run's row count as a CUDA grid dimension, see Errors --, `T <= max_pages x page_size`) | reads the pools, the ring (the prefix's last `cap` positions) and the compressed-key cache through the stack's tables; writes the chunk's K / V rows, its complete compressed blocks (the straddling one included) and the chunk's last `cap` raw keys into the ring, in the position-indexed form the decode step reads |
-| prefill | `prepare_qwen_3_8_block_bf16("prefill", ...)`; `Qwen38BlockWrapper` | the SAME plan form as `extend`, run with `seq_lens[b] == T` for every live sequence (`P = 0`: the first chunk of a prompt) -- one vendored form, two names | as `extend`; the caches start empty (nothing is read from the ring) |
+| decode | `qwen_3_8_block_bf16_decode`; `prepare_qwen_3_8_block_bf16("decode", ...)`; `Qwen38BlockWrapper` | a uniform `[batch, q_len]` step, `q_len = 1 + drafts` (up to 16 at four indexer heads; `batch x q_len` up to 65,535 rows per run in cuDNN Frontend 1.36, see Errors) | reads the pools, the ring and the compressed-key cache through the stack's block tables; writes the step's K / V rows, ring rows and completed cache rows in place |
+| extend | `prepare_qwen_3_8_block_bf16("extend", ...)`; `Qwen38BlockWrapper` | a uniform `[batch, T]` chunk of every sequence behind its cached prefix `P = seq_lens[b] - T` (`seq_lens` AFTER the chunk; any `batch x T` up to 65,535 rows per run in cuDNN Frontend 1.36 -- cuDNN Frontend's indexer's query compress launches with the run's row count as a CUDA grid dimension, see Errors --, `T <= max_pages x page_size`) | reads the pools, the ring (the prefix's last `cap` positions) and the compressed-key cache through the stack's tables; writes the chunk's K / V rows, its complete compressed blocks (the straddling one included) and the chunk's last `cap` raw keys into the ring, in the position-indexed form the decode step reads |
+| prefill | `prepare_qwen_3_8_block_bf16("prefill", ...)`; `Qwen38BlockWrapper` | the SAME plan form as `extend`, run with `seq_lens[b] == T` for every live sequence (`P = 0`: the first chunk of a prompt) -- one cuDNN Frontend form, two names | as `extend`; the caches start empty (nothing is read from the ring) |
 
 `prepare_qwen_3_8_block_bf16(form, ...)` returns the plan behind a form (`Qwen38BlockPlan`: `run`, `workspace_size`,
 `declaration`, `supports`); `Qwen38BlockWrapper(workspace_buffer, kv_layout, geometry=...)` is the same thing in FlashInfer's
@@ -68,12 +68,12 @@ this version: a stack plans them (one plan per `(form, batch, T)` bucket) and ru
 **The decode step runs the cuDNN Frontend MEASURED defaults** (none of them passed by this block): the prepare fusion ON on cc 10.7
 (`fuse_prepare=None` -> True: one launch for the norm / RoPE / write-through / ring / compress, bitwise the four-launch twin;
 `fuse_prepare=False` is the twin), programmatic dependent launch OFF on the sparse chain (`use_pdl=None` -> False; `True` is a typed
-decline until the vendored tree serves it there), the sparse core's BODY by the tree's placement rule (`sparse_tile_form="auto"`: the
+decline until cuDNN Frontend serves it there), the sparse core's BODY by cuDNN Frontend's placement rule (`sparse_tile_form="auto"`: the
 LEAN decode tile -- `mma.sync` + `cp.async`, one CTA of `128 x N_MT` threads per (sequence, KV head, chunk), no TMEM / TMA / cluster -- on
 cc 10.7 at `batch x H_kv <= 4` CTAs per chunk (the bound's unit: the step's rows ride inside the CTA, so `q_len` is not in it) at every
 served step width the body admits -- under the in-block indexer the list is per row, which the lean body serves at one row only, i.e.
 `batch <= 2` at `q_len_per_req 1` on the 24 / 2 geometry --, the tcgen05 core everywhere else; `"lean"` / `"tcgen05"` pin a body;
-the same function under either body within the tree's budget, never bitwise ACROSS the bodies), the split-KV of the sparse tile by its
+the same function under either body within cuDNN Frontend's budget, never bitwise ACROSS the bodies), the split-KV of the sparse tile by its
 rule (the lean split, 65 at `top_k 512`, on the lean body; the fill rule on the core). Every one reads back in `plan.declaration`
 (`fuse_prepare`, `fuse_prepare_requested`, `use_pdl`, `use_pdl_requested`, `use_pdl_effective`, `pdl_stages`, `sparse_tile_form_requested`,
 `sparse_tile_form`, `sparse_tile` -- the body's `kernel_template`, `"sparse_lean_d256_f16"` / `"sparse_d256_f16"`, pinned against the compiled
@@ -124,7 +124,7 @@ out = w.run(hidden_states, None, None, weights, w_o,
 
 ```python
 # init: one plan per (form, batch, T) bucket -- the chunk's rows T are uniform over the batch, T up to the table's reach at any batch,
-# B x T <= 65,535 rows per run at this pin (a longer chunk is several runs);
+# B x T <= 65,535 rows per run in cuDNN Frontend 1.36 (a longer chunk is several runs);
 # the ring must hold cap >= 3 rows per block (vLLM's 4), and every run binds a ring of exactly that cap
 wx = Qwen38BlockWrapper(workspace, "UNIFIED", geometry=geometry)
 wx.plan("extend", weights=weights, w_o=w_o, kv_cache=layer.kv_cache, page_size=page_size, batch_size=B, q_len_per_req=T,
@@ -203,13 +203,13 @@ out = wx.run(hidden_states, cos, sin, weights, w_o,
   tile -- which ALWAYS splits), an int the explicit split (the combine as a second launch under a split, the gate riding it; on the lean
   body one of the lean splits, elsewhere a typed decline naming them); a performance knob -- the same function under every value.
 - **`sparse_tile_form`**: `"auto"` (default) / `"lean"` / `"tcgen05"` -- WHICH BODY of the index-list sparse core serves the step (the
-  paragraph above): `"auto"` follows the vendored placement rule (the lean tile on cc 10.7 at `batch x H_kv <= 4` CTAs per chunk -- the
+  paragraph above): `"auto"` follows cuDNN Frontend's placement rule (the lean tile on cc 10.7 at `batch x H_kv <= 4` CTAs per chunk -- the
   step width is not in the bound -- where the body admits the step: under the in-block indexer at `q_len_per_req 1`, the per-row list past
   one row being the core's --, the tcgen05 core everywhere else), an explicit body is honoured where it admits the step and a typed
   `NotImplementedError` naming the arm where it
-  does not; any other spelling is a `ValueError` before any vendored code. A performance knob (the same function under either body within
-  the tree's fixed-order-sum budget; bitwise within a body, never asserted bitwise across them) and a plan-cache key; the compiled body reads
-  back in `plan.sparse_tile`. The lean tile's `sparse_sub_tiles_per_cta` pin is not exposed here (the vendored default k = 1 is the measured
+  does not; any other spelling is a `ValueError` before any cuDNN Frontend code. A performance knob (the same function under either body within
+  cuDNN Frontend's fixed-order-sum budget; bitwise within a body, never asserted bitwise across them) and a plan-cache key; the compiled body reads
+  back in `plan.sparse_tile`. The lean tile's `sparse_sub_tiles_per_cta` pin is not exposed here (cuDNN Frontend's default k = 1 is the measured
   rendering). `qwen_3_8_block_workspace_size` takes the same knob: the carve is the body's (the lean split's partial slab is wider).
 - **`kv_cache_dtype`**: `None` = bf16 pools. `torch.float8_e4m3fn` (vLLM's `--kv-cache-dtype fp8`) is a typed decline until the sparse
   core's in-kernel dequant arm lands; `k_scale` / `v_scale` are then taken at `run`.
@@ -232,8 +232,8 @@ out = wx.run(hidden_states, cos, sin, weights, w_o,
    the SECOND run -- ONE eager warm-up ON THE CAPTURE STREAM first (`plan.capture_warm_up_required`); the captured run then launches only
    kernels and replays bitwise an eager run (tested, over a new chunk too, and past 128 rows). Every chunk's projections ride the
    capture-safe JIT route at every row count: the band slab's small-M tile up to 128 rows, the GEMM engine's own baseline tile for its
-   shape past them (the `6b21be0e0` pin; `plan.declaration["proj_tile"]` names it, `proj_capture_safe` / `out_proj_capture_safe` read the
-   vendored block's own flags).
+   shape past them (cuDNN Frontend 1.36; `plan.declaration["proj_tile"]` names it, `proj_capture_safe` / `out_proj_capture_safe` read the
+   cuDNN Frontend block's own flags).
 3. A captured graph replays over NEW values of `seq_lens`, `block_table`, `slot_mapping`, `index_state_slot_mapping`, the ring table,
    `hidden_states` and the caches' CONTENTS written in place into the SAME buffers (addresses are baked). The pad regime is the Qwen 3.5
    one: a padded entry is `seq_lens 0`, table row `0`, slot `-1`, ring block `0` (ring slot `-1`) -> `out` rows exactly 0, NO write to
@@ -265,10 +265,10 @@ extend run per layer; ragged chunks are several extend runs grouped by their len
 
 | condition | exception |
 |---|---|
-| a tensor-parallel shard whose fused slab or out projection is off the capture-safe small-M projection route on the device (the TP 2 / TP 4 slabs, N 7296 / 4224: 256 does not divide N and its 64-row weight tiles fit one wave; the vendored route's own arithmetic decides, at the part's SM count); the probe lists it as `proj_slab_route` -- a FlashInfer-side row, not an envelope row | `NotImplementedError` naming the projection, N, K and the SM count |
-| on EVERY form ONE run of more than 65,535 rows (`batch_size x q_len_per_req`: e.g. batch 32 x `T` 2048 on extend / prefill, batch 4096 x `q_len` 16 on decode): at this pin the vendored indexer's query compress -- the decode step's and the extend step's share the launch -- runs with the run's row count as a CUDA grid dimension, which CUDA caps at 65,535, so a longer run would pass every other gate and fail at launch; the probe lists it as `indexer_extend_grid_rows` on every form record (one table for the three forms) and reports the bound (`extend_rows_grid_max`, `support.EXTEND_ROWS_GRID_MAX`) -- a FlashInfer-side row, not an envelope row; lifted once the compressor's grid is flattened in cuDNN Frontend and re-vendored | `NotImplementedError` naming the bound, the rows and the remedy (several uniform chunks or decode steps of at most 65,535 rows per run, or a smaller batch), before any vendored code |
-| not cc 10.7; `nvidia-cutlass-dsl` absent, below 4.8.0 or without the Rubin target; f16 / fp8 activations on the bf16 entry; `head_dim != 256`, `d_model % 256`, `rope_dim` not 64 / 128; the indexer geometry off `index_head_dim 128` / `index_kv_heads 1` / `block_size 4` / `top_k` a multiple of 4 in [4, 512]; `index_list_form="shared"`; an `index_cache_dtype` other than bf16 / e4m3; `kv_cache_dtype=torch.float8_e4m3fn`; on the decode form `q_len_per_req x next_pow2(index_heads) > 64` (16 rows at four heads); a `page_size` the paged indexer does not address (not 16 / 32 / 64 / 128); `use_pdl=True` on the sparse chain; `fuse_prepare=False` with `rope_position_tables_only=True` (decode); on the extend / prefill forms `fuse_prepare=True`, an explicit `ring_slots=False` or `rope_position_tables_only=True` | `NotImplementedError` naming the fact (the vendored decline text where one exists; `qwen_3_8_block_support` reports it without raising, and its `decode.declines` table carries every vendored row by key: `indexer_f16`, `indexer_head_dim`, `indexer_thd`, `indexer_query_rows`, `indexer_page_size`, `indexer_e4m3_pool`, `indexer_shared_list`, `shared_list_rows`, `fuse_prepare_rope_tables_unfused`, the extend step's `indexer_extend_fuse_prepare`, `indexer_extend_ring_slots`, `indexer_extend_rope_tables_only`, `indexer_extend_ring_rows`, `indexer_extend_chunk_rows`, plus the FlashInfer-side rows `proj_slab_route` and `indexer_extend_grid_rows` (above); ONE table for the three forms) |
-| a malformed operand (dtype, rank, shape, strides, alignment, device); a ring with `cap < q_len + 3` on decode or `cap < 3` on extend / prefill (the bound named), or on extend / prefill a ring at `run` of another capacity than the plan's (both named); `q_len_per_req > max_pages x page_size` on extend / prefill (the vendored `indexer_extend_chunk_rows` row's class, both numbers named); position tables shorter than `max_pages x page_size`; `index_state_slot_mapping` given / missing against the plan's `ring_slots`, or of another dtype than `slot_mapping`; `rope_cos` / `rope_sin` given under the table arm or missing under the per-token arm; `query_start_loc` / `num_actual_tokens` (a uniform step or chunk); `k_scale` / `v_scale` on bf16 pools; `max_pages` narrower than the table; the CSR triple | `ValueError` naming the operand and the expected form |
+| a tensor-parallel shard whose fused slab or out projection is off the capture-safe small-M projection route on the device (the TP 2 / TP 4 slabs, N 7296 / 4224: 256 does not divide N and its 64-row weight tiles fit one wave; cuDNN Frontend's route's own arithmetic decides, at the part's SM count); the probe lists it as `proj_slab_route` -- a FlashInfer-side row, not an envelope row | `NotImplementedError` naming the projection, N, K and the SM count |
+| on EVERY form ONE run of more than 65,535 rows (`batch_size x q_len_per_req`: e.g. batch 32 x `T` 2048 on extend / prefill, batch 4096 x `q_len` 16 on decode): in cuDNN Frontend 1.36 cuDNN Frontend's indexer's query compress -- the decode step's and the extend step's share the launch -- runs with the run's row count as a CUDA grid dimension, which CUDA caps at 65,535, so a longer run would pass every other gate and fail at launch; the probe lists it as `indexer_extend_grid_rows` on every form record (one table for the three forms) and reports the bound (`extend_rows_grid_max`, `support.EXTEND_ROWS_GRID_MAX`) -- a FlashInfer-side row, not an envelope row; lifted once the compressor's grid is flattened in cuDNN Frontend and re-vendored | `NotImplementedError` naming the bound, the rows and the remedy (several uniform chunks or decode steps of at most 65,535 rows per run, or a smaller batch), before any cuDNN Frontend code |
+| not cc 10.7; `nvidia-cutlass-dsl` absent, below 4.8.0 or without the Rubin target; f16 / fp8 activations on the bf16 entry; `head_dim != 256`, `d_model % 256`, `rope_dim` not 64 / 128; the indexer geometry off `index_head_dim 128` / `index_kv_heads 1` / `block_size 4` / `top_k` a multiple of 4 in [4, 512]; `index_list_form="shared"`; an `index_cache_dtype` other than bf16 / e4m3; `kv_cache_dtype=torch.float8_e4m3fn`; on the decode form `q_len_per_req x next_pow2(index_heads) > 64` (16 rows at four heads); a `page_size` the paged indexer does not address (not 16 / 32 / 64 / 128); `use_pdl=True` on the sparse chain; `fuse_prepare=False` with `rope_position_tables_only=True` (decode); on the extend / prefill forms `fuse_prepare=True`, an explicit `ring_slots=False` or `rope_position_tables_only=True` | `NotImplementedError` naming the fact (cuDNN Frontend's decline text where one exists; `qwen_3_8_block_support` reports it without raising, and its `decode.declines` table carries every vendored row by key: `indexer_f16`, `indexer_head_dim`, `indexer_thd`, `indexer_query_rows`, `indexer_page_size`, `indexer_e4m3_pool`, `indexer_shared_list`, `shared_list_rows`, `fuse_prepare_rope_tables_unfused`, the extend step's `indexer_extend_fuse_prepare`, `indexer_extend_ring_slots`, `indexer_extend_rope_tables_only`, `indexer_extend_ring_rows`, `indexer_extend_chunk_rows`, plus the FlashInfer-side rows `proj_slab_route` and `indexer_extend_grid_rows` (above); ONE table for the three forms) |
+| a malformed operand (dtype, rank, shape, strides, alignment, device); a ring with `cap < q_len + 3` on decode or `cap < 3` on extend / prefill (the bound named), or on extend / prefill a ring at `run` of another capacity than the plan's (both named); `q_len_per_req > max_pages x page_size` on extend / prefill (cuDNN Frontend's `indexer_extend_chunk_rows` row's class, both numbers named); position tables shorter than `max_pages x page_size`; `index_state_slot_mapping` given / missing against the plan's `ring_slots`, or of another dtype than `slot_mapping`; `rope_cos` / `rope_sin` given under the table arm or missing under the per-token arm; `query_start_loc` / `num_actual_tokens` (a uniform step or chunk); `k_scale` / `v_scale` on bf16 pools; `max_pages` narrower than the table; the CSR triple | `ValueError` naming the operand and the expected form |
 | `prepare` / `plan` under capture; a cold functional bucket under capture; `clear_plan_cache()` under capture | `RuntimeError` naming the remedy |
 | a live sequence shorter than `T` (`0 < seq_lens[b] < T`), or one past the table's reach (`seq_lens[b] > max_pages x page_size`), on the extend / prefill forms | no exception: reported as `-2` / `-3` in the plan's workspace (device values; see the `seq_lens` argument) |
 
@@ -276,13 +276,13 @@ No silent fallback: an unserved case never runs a slower path.
 
 The probe and the plans share ONE geometry gate (`Qwen38BlockGeometry.unsupported_reason`: the Qwen 3.5 rows, then the indexer rows),
 so a geometry `qwen_3_8_block_support` advertises is one the forms' declaration admits, and a geometry it declines is the same typed
-`NotImplementedError` from `prepare_*` / `plan` before any vendored code runs; the three forms are one vendored declaration form and are
-served together (`forms == ("prefill", "extend", "decode")` on a served device). The indexer rows are MIRRORED from the vendored tree
+`NotImplementedError` from `prepare_*` / `plan` before any cuDNN Frontend code runs; the three forms are one cuDNN Frontend declaration form and are
+served together (`forms == ("prefill", "extend", "decode")` on a served device). The indexer rows are MIRRORED from cuDNN Frontend
 (`index_head_dims`, `index_kv_heads`, `index_block_sizes`, `index_top_k_range`, `index_query_rows_max`, `index_state_rows_extra`,
 `index_page_sizes`, the capture-safe row bound, and -- the extend step -- the `index_select_form` vocabulary `INDEX_SELECT_FORMS`, the ring
 floor `INDEX_EXTEND_RING_ROWS_MIN = 3` (one spelling with `index_state_rows_extra`), the select-window budget
 `INDEX_EXTEND_SELECT_BUDGET_BYTES = 512 MiB` and the rounding conventions `INDEX_COMPRESS_ROUNDINGS = ("single", "hf")`); the first probe
-on a served device and the first plan re-read every one of them off the vendored `DecodeEnvelope` and the tree's DSL-free constants and
+on a served device and the first plan re-read every one of them off cuDNN Frontend's `DecodeEnvelope` and cuDNN Frontend's DSL-free constants and
 refuse a drift loudly (`check_vendored_rules`), and `tests/experimental/qwen_3_8_block/test_admission.py` plants a drift per constant. The
 probe's appended fields (`index_sources`, `index_list_forms`, `index_cache_dtypes` -- bf16 and e4m3 --, `kv_cache_dtypes`,
 `fuse_prepare_default`, `pdl_default`, `sparse_tiles` -- the sparse core's bodies this part serves by `kernel_template`: the tcgen05 core
@@ -303,13 +303,13 @@ by the same tripwire.
   `indexer_kv_heads`, `indexer_compress_ratio` = `block_size`, `indexer_budget / compress_ratio` = `top_k`), `block_size` 4, `top_k` a
   multiple of 4 up to 512; text-only RoPE (the position tables are 1-D positions; mRoPE is the caller's to decline);
   decode `q_len_per_req <= 16` at four indexer heads (the paged scorer stages `q_len x next_pow2(index_heads) <= 64` query rows per
-  sequence) and `batch x q_len_per_req <= 65,535` rows per run (the launch-grid bound of this pin, shared with the extend / prefill forms:
+  sequence) and `batch x q_len_per_req <= 65,535` rows per run (the launch-grid bound of cuDNN Frontend 1.36, shared with the extend / prefill forms:
   `EXTEND_ROWS_GRID_MAX`); `batch x q_len <= 128` is the validated decode capture envelope (`DECODE_CAPTURE_ROWS_MAX`: the band slab GEMM's small-M
   128-row tile; `plan.declaration["capture_safe_rows"]` reads it on the decode form -- past 128 rows the slab takes the GEMM engine's own
-  baseline tile on the same JIT route since the `6b21be0e0` pin, served by the tree, not validated by this package's decode cells); on the
-  extend / prefill forms any `batch x q_len_per_req` up to 65,535 rows per run (`EXTEND_ROWS_GRID_MAX`, the launch-grid bound of this pin:
-  the vendored indexer's query compress launches with the run's row count as a CUDA grid dimension -- a longer chunk is several runs; the
-  band slab's projection itself names a JIT tile at every row count since the `6b21be0e0` pin: the small-M tile up to 128 rows, the
+  baseline tile on the same JIT route since cuDNN Frontend 1.36, served by cuDNN Frontend, not validated by this package's decode cells); on the
+  extend / prefill forms any `batch x q_len_per_req` up to 65,535 rows per run (`EXTEND_ROWS_GRID_MAX`, the launch-grid bound of cuDNN Frontend 1.36:
+  cuDNN Frontend's indexer's query compress launches with the run's row count as a CUDA grid dimension -- a longer chunk is several runs; the
+  band slab's projection itself names a JIT tile at every row count since cuDNN Frontend 1.36: the small-M tile up to 128 rows, the
   engine's baseline past them -- the previous pin's 128-row bound and its `extend_proj_slab_rows` decline are retired) with
   `q_len_per_req <= max_pages x page_size`; TP 1 (24 / 2) is the served and
   measured geometry; the TP 2 (12 / 1) and TP 4 (6 / 1) shards are declined by name (`proj_slab_route`: their slabs, N 7296 / 4224, are off
@@ -326,44 +326,26 @@ by the same tripwire.
 
 ## Caches and environment
 
-The same two on-disk caches as the Qwen 3.5 package, under the SAME root (`FLASHINFER_CACHE_DIR/qwen_3_5_block/{compiled_plans,
-gemm_sources}`: one vendored tree, one cache; both packages' plans share it), the same variables honoured
+The same two on-disk caches as the Qwen 3.5 package, under the SAME root (`FLASHINFER_CACHE_DIR/cudnn_frontend/{compiled_plans,
+gemm_sources}`: the installed `cudnn` package's caches, shared by both packages and every other FlashInfer path that runs cuDNN Frontend kernels), the same variables honoured
 (`CUDNN_FRONTEND_COMPILED_CACHE`, `CUDNN_FRONTEND_DISABLE_COMPILED_CACHE`, `CUDNN_FRONTEND_COMPILED_CACHE_MAX_BYTES`,
 `CUDNN_FRONTEND_GEMM_KERNEL_CACHE`); `plan.declaration["caches"]` reports the locations in use. See the Qwen 3.5 README, "Caches and
 environment", for the full table.
 
 ## Where the kernels come from
 
-The backend is the Qwen 3.5 package's vendored cuDNN Frontend subset (`../qwen_3_5_block/_cudnn_frost/`, 161 files at the pinned commit
-`6b21be0e0` of the cuDNN Frontend `develop` branch -- the block's forward with the in-block indexer's decode AND extend steps, the
-block-sparse d256 core with its two bodies (the tcgen05 core and the lean decode tile, plus the visible-set helper they share), its paged
-indexer kernels (the fused prepare, the compress step, the paged scorer, the decode top-k, the dense kbar gather, the canonical-order
-kernel) and their DSL-free hosts (the `QSA` selection package), the `deepseek_sparse_attention` indexer scorer + top-k subtree the extend
-step scores through (38 files), beside the dense forms' launches --, every file with its NVIDIA SPDX header, MIT or Apache-2.0; the import
-roots rewritten and the declared patches of `../qwen_3_5_block/_cudnn_frost/VENDOR.md`; per-file digests in `VENDOR_MANIFEST.json`). The
-pinned commit carries the in-block indexer's decode step (`QsaSpec(index_source="indexer")` over the pools: the paged compressed-key cache on
-the main block table, the raw-key ring, the paged scorer, the decode top-k, the measured `fuse_prepare` default), its EXTEND step over the
-pools (`index_select_form="extend"`: the chunk compress with the ring read-only, the dense kbar gather and the canonical-order kernel --
-the two kernel files this pin adds --, the compact-logits scorer + fused radix top-k per select window, the cache-write ring arm; the
-`QsaSpec.index_compress_rounding` attribute naming every indexer writer's rounding points, `"single"` / `"hf"`), the block-sparse decode
-schedule's split rule, the chain's programmatic-dependent-launch sites (served on the caller-list form; under the in-block indexer
-`use_pdl=True` stays a typed decline), the e4m3 compressed-key cache arms (served by the tree and, since this re-vendor, by this entry on
-every form), the LEAN decode tile of the sparse core behind the `sparse_tile_form` knob with its measured AUTO default on cc 10.7 (the bound
-counts the lean grid's own unit, `batch x H_kv <= 4` CTAs per chunk at every served step width; for this entry the batch 1 and 2 decode
-steps at `q_len_per_req 1`), the staged rounding mode of the fused split-combine store, the batch-1 gate-layout declaration fix and the
-FP8-projection mode of the dense serving forms (declared by the tree, not exposed here), and -- the `6b21be0e0` pin -- the projection GEMM
-driver's large-M rule: the indexer-band slab (N 13952 = 109 x 128, off the 256-column grid) takes the GEMM engine's own baseline tile for
-its shape past 128 rows on the same JIT-only route (capture-safe, no cuDNN handle; the rule reads the planner envelope the tile catalog
-publishes, so the graph-route planner stays out of the vendored tree), which is what lets the `extend` / `prefill` forms serve a chunk of
-any length. `qwen_3_8_block_support(...).source` reports the pin at runtime (the same record as the Qwen 3.5 package's). The deployed process never imports the `cudnn` package nor the cuDNN library.
-Re-vendoring: `../qwen_3_5_block/_vendoring/` (its README is the recipe; the tracer's `decode_qsa` and `extend_qsa` forms declare this
-package's routes: the lean kernel module is loaded by path on the batch-1 decode route and the extend step's kernels and the scorer
-subtree are imported on the extend route only, so the closure needs their traces).
+The kernels are cuDNN Frontend's, from the installed `nvidia-cudnn-frontend` package (`>= 1.36.0`, the same requirement and gate as the
+Qwen 3.5 package): the block's forward with the in-block indexer's decode AND extend steps (`QsaSpec(index_source="indexer")` over the pools,
+`index_select_form="extend"` for the chunk), the block-sparse d256 core with its two bodies (the tcgen05 core and the lean decode tile
+behind the `sparse_tile_form` knob), the paged indexer kernels and their DSL-free hosts (the `QSA` selection package), the
+`deepseek_sparse_attention` scorer + top-k subtree the extend step scores through, and the projection GEMM driver's large-M rule that lets
+the `extend` / `prefill` forms serve a chunk of any length. `qwen_3_8_block_support(...).source` reports the installed version (the same
+record as the Qwen 3.5 package's). The process imports `cudnn` at the first plan, never at FlashInfer import time.
 
 ## Validation
 
 `tests/experimental/qwen_3_8_block/`: the decode form against the TWO-STAGE oracle (a torch reference prefill primes the pools, the ring
-and the paged compressed-key cache through the vendored compress kernel; then (1) the block's selection == the fp64 top-k of its own
+and the paged compressed-key cache through cuDNN Frontend's compress kernel; then (1) the block's selection == the fp64 top-k of its own
 operands up to ties at the k-th boundary, the counts rule, the canonical list, (2) `out` within the block suite's bf16 OUTPUT bound of the
 fp32 oracle fed THAT list -- per element `|got - ref| <= 2^-7 max|ref| + 2^-6 |ref|` and cosine `>= 0.999`, the cuDNN Frontend suites'
 convention, the worst element printed as a fraction of the bound --; the written pool / ring / completed cache rows vs the reference) on the served 24 / 2 geometry at `q_len` 1 and 4
@@ -377,25 +359,25 @@ against the oracle, the workspace carve of each body), three carried steps with 
 re-stepped (the cache rows bitwise a from-scratch compress of the accepted stream), CUDA-graph capture of the FIRST run under
 `set_sync_debug_mode("error")` replayed bitwise and over a new step, the functional decode captured through the plan cache and replayed
 after its eviction, a cached step under the same mode, the typed declines at plan time (batch 4096 x `q_len` 16 -- 65,536 rows in one step -- declined by the
-launch-grid bound through the public decode entry at `prepare` and at the workspace query before any vendored code, 4095 x 16 passing the
+launch-grid bound through the public decode entry at `prepare` and at the workspace query before any cuDNN Frontend code, 4095 x 16 passing the
 gate) and at run time, the compiled-plan cache's reload,
 the functional entry binding each call's own position tables on a cache hit (another pair, a missing pair, a short pair; CPU),
 the weight packer on both spellings bitwise the cuDNN Frontend loader, the position tables bitwise the per-token rows, the plan cache's
 key and ownership contract on CPU (the body knob a key; an extend bucket and a `"hf"` geometry their own plans), the admission grid (the
-probe's verdict == the vendored declaration's on geometries x step widths x list forms x cache dtypes x page sizes, the extend form's
-cells included -- among them one run of 65,536 rows declined by the launch-grid bound, which the vendored declaration itself admits, and
-65,535 rows served, and the decode cell at batch 4096 x `q_len` 16 declined the same way while the vendored declaration admits it; a planted drift of every mirrored constant fires the tripwire, the sparse-tile vocabulary and the extend step's rows
+probe's verdict == cuDNN Frontend's declaration's on geometries x step widths x list forms x cache dtypes x page sizes, the extend form's
+cells included -- among them one run of 65,536 rows declined by the launch-grid bound, which cuDNN Frontend's declaration itself admits, and
+65,535 rows served, and the decode cell at batch 4096 x `q_len` 16 declined the same way while cuDNN Frontend's declaration admits it; a planted drift of every mirrored constant fires the tripwire, the sparse-tile vocabulary and the extend step's rows
 included), the body knob's device-free facts (the envelope's per-cell rule at cc 10.7: the lean tile at batch 1 / 2, the core past the
-bound and at `q_len 2`, the explicit bodies, no body over e4m3 pools; the host declaration's readbacks) and the import-isolation tests (the
-`cudnn` package blocked; the closure modules the routes added import alone, the lean kernel module, the extend step's two kernels and the
-scorer subtree included).
+bound and at `q_len 2`, the explicit bodies, no body over e4m3 pools; the host declaration's readbacks) and the import-isolation tests (no
+`cudnn` import on the core import or the CPU probe; the decode and extend forms declare on host tensors). The tests that read cuDNN
+Frontend's declarations skip by name below `nvidia-cudnn-frontend` 1.36.0.
 
 `test_extend.py` (the extend / prefill forms, on the GPU): the ladder against the two-stage oracle on the 24 / 2 geometry -- `T 128` at
 batch 1 behind `P 0` (the prefill), `6144`, `6145` and `6146` (the chunk start at every residue of the block grid), `T 64` at batch 2 with a
 dead entry, `T 20` at batch 4, one-row and two-row chunks that complete a block or carry the tail alone, cap 4 (a serving stack's) and
-cap 8, page 16 and 32, and PAST 128 rows (the `6b21be0e0` pin) the `T 512` and `T 2048` prefill chunks, `T 512` behind a 2048-token
+cap 8, page 16 and 32, and PAST 128 rows (cuDNN Frontend 1.36) the `T 512` and `T 2048` prefill chunks, `T 512` behind a 2048-token
 prefix, batch 4 x `T 512` with a dead entry and the e4m3 cache at `T 512`, each with the slab stage on the large-M tile and both
-projections capture-safe --, every complete block of the stream BITWISE the vendored compress kernel from scratch after the chunk (the
+projections capture-safe --, every complete block of the stream BITWISE cuDNN Frontend's compress kernel from scratch after the chunk (the
 primed prefix untouched, the straddling block written), the ring = the sequence's last `cap` raw keys, two runs bitwise with the side
 caches restored between them, `block_lens_out = min(top_k, n_vis)`; the e4m3 cache twin (the cache rows and the queries bitwise the e4m3
 compress); cache parity under both roundings (a `"hf"` geometry against the from-scratch compress compiled with `rounding="hf"`); a chunked
@@ -404,10 +386,10 @@ prefill `[125, 2, 1, 45, 128]` of a 301-token prompt through `prepare("prefill")
 and the cache's complete blocks are bitwise the from-scratch compress of the accepted stream; a padded sequence (`out` rows exactly 0, no
 cache / ring / pool row touched); the uniform-chunk contract's two device-value reports through `run`, beside a healthy and a dead
 sequence (a live sequence shorter than the chunk reported `-2`, one past the table's reach `-3`, read through the plan's workspace; nothing
-raised, `out` finite, the healthy sequence's rows, cache pages and ring block bitwise the contract-respecting run); the typed declines at plan time (the five vendored `indexer_extend_*` rows by text, the
+raised, `out` finite, the healthy sequence's rows, cache pages and ring block bitwise the contract-respecting run); the typed declines at plan time (the five cuDNN Frontend `indexer_extend_*` rows by text, the
 chunk bound, page 48, the e4m3 pool, `use_pdl=True`, the body vocabulary; 129 and 130 rows pass the light gates; batch 32 x `T` 2048 --
 65,536 rows in one run -- declined by the launch-grid bound through the public entry, at `prepare` and at the workspace query, before any
-vendored code, 65,535 rows passing the gate) and at run time (the
+cuDNN Frontend code, 65,535 rows passing the gate) and at run time (the
 missing ring slots or per-token tables, a ring of another cap than the plan's, int64 lengths, a short cache); CUDA-graph capture after ONE
 eager warm-up on the capture stream under `set_sync_debug_mode("error")` replayed bitwise and over a new chunk, and the same past 128
 rows (`T 512` behind a 2048-token prefix); the launch census by kernel NAME (the chunk compress, two compress launches, the gather, the
@@ -418,16 +400,13 @@ statement; a lowered select budget adds exactly the scorer pair per further wind
 honest for the extend buckets (bf16 and e4m3, cap 4 and 8) and three runs allocating nothing; `"prefill"` and `"extend"` plans equal in
 their declaration but the form, a prefill run bitwise an extend run on the same inputs.
 
-Validated on an SM107 (cc 10.7) GPU with `nvidia-cutlass-dsl` 4.8.0 and torch 2.14 in a Python environment without the cudnn-frontend
-package; the public and internal CI matrices have no SM107 runner, so the GPU tests skip there and the CPU tests run everywhere.
+Validated on an SM107 (cc 10.7) GPU with `nvidia-cutlass-dsl` 4.8.0, torch 2.14 and cuDNN Frontend 1.36; the public and internal CI matrices have no SM107 runner, so the GPU tests skip there and the CPU tests run everywhere.
 
 No performance number is claimed in this draft beyond the cuDNN Frontend side's own per-layer measurement of the same kernels; the
 FlashInfer entry adds host work only (invisible under CUDA-graph replay), to be confirmed through this entry on a 212-SM-class part
 before the PR leaves draft.
 
 Owner: @RomanAnders90. Tracking issue: #6805 (the Qwen 3.5 block's; the 3.8 sibling is its promised next step). Graduation intent:
-re-vendor at the cuDNN Frontend `develop` commit (the prefill / extend forms of the indexer landed with the `4c8e24355` pin; the 128-row
-bound of the extend / prefill forms was lifted with the `6b21be0e0` pin, where the vendored projection GEMM names a JIT tile for the
-indexer-band slab at every row count; the launch-grid bound of one run -- 65,535 rows at this pin -- is lifted once the indexer's query
-compress launches over a flattened grid in cuDNN Frontend and that commit is re-vendored), add a functional extend entry, finalise the
+follow cuDNN Frontend releases (the launch-grid bound of one run -- 65,535 rows -- is lifted once the indexer's query compress launches
+over a flattened grid in a cuDNN Frontend release the block requires), add a functional extend entry, finalise the
 signatures with the vLLM integration, then graduate with the Qwen 3.5 block to a stable attention namespace.

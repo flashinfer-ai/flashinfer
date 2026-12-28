@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The EXTEND / PREFILL forms of the Qwen 3.8 Flash-Next block (the in-block indexer's EXTEND step over the pools; the cuDNN Frontend
 4c8e24355 re-vendor) against the TWO-STAGE oracle: a uniform ``[batch, T]`` chunk of every sequence behind its cached prefix -- the
-prefix primed into the pools, the compressed-key cache (through the vendored compress kernel) and the ring (the last ``cap`` positions
+prefix primed into the pools, the compressed-key cache (through cuDNN Frontend's compress kernel) and the ring (the last ``cap`` positions
 below the chunk: the form's ring INPUT contract) by a torch reference prefill; then (1) the chunk rows' selection vs the fp64 top-k of
 the kernel's own operands up to ties, the counts rule, the canonical list, (2) ``out`` within the block suites' bf16 OUTPUT bound of the
-fp32 oracle fed THAT list; EVERY complete block of the stream bitwise the vendored compress from scratch after the chunk (the prefix
+fp32 oracle fed THAT list; EVERY complete block of the stream bitwise cuDNN Frontend's compress from scratch after the chunk (the prefix
 untouched, the chunk's blocks -- the straddling one included -- written), the ring = the sequence's last ``cap`` raw keys, the pools'
 chunk rows vs the reference.  The ladder on the 24 / 2 geometry: ``T 128`` at batch 1 behind ``P 0`` (the ``prefill`` form), 6144, 6145
 and 6146 (the chunk start at every residue of the block grid); batch 2 x ``T 64`` with a dead entry on page 32 / cap 8; batch 4 x ``T 20``;
@@ -13,18 +13,18 @@ one- and two-row chunks that complete a block or carry the tail alone; the e4m3 
 Then: a chunked prefill ``[125, 2, 1, 45, 128]`` of a 301-token prompt with the caches STARTING EMPTY (``prefill`` for the first chunk,
 ``extend`` for the rest; every chunk's own writes prime the next) followed by three carried decode steps with a rejected draft re-stepped
 -- after every chunk and step the oracle holds and the cache's complete blocks are bitwise the from-scratch compress of the accepted
-stream; the typed declines at plan time (the five vendored ``indexer_extend_*`` rows by text, the chunk bound, a page off the powers of
+stream; the typed declines at plan time (the five cuDNN Frontend ``indexer_extend_*`` rows by text, the chunk bound, a page off the powers of
 two, the e4m3 pool, the body vocabulary) and at run time; CUDA-graph capture after ONE eager warm-up on the capture stream under
 ``set_sync_debug_mode("error")``, replayed bitwise and over a new chunk; the launch census by kernel NAME (the chunk compress, the gather,
 the canonical kernel, two cache writes; + 2 per further select window at a lowered budget); the workspace query honest for the extend
 buckets and three runs allocating nothing; ``"prefill"`` == ``"extend"`` (equal declarations but the form, bitwise runs on the same inputs).
-PAST 128 ROWS (the cuDNN Frontend 6b21be0e0 re-vendor: the indexer band's slab takes the GEMM engine's own baseline tile on the same
+PAST 128 ROWS (cuDNN Frontend 1.36: the indexer band's slab takes the GEMM engine's own baseline tile on the same
 JIT-only route, so the 128-row bound of the previous pin is retired): the ladder's ``T 512`` prefill chunk, ``T 2048`` prefill chunk (the
 real prefill chunk), ``T 512`` behind a 2048-token prefix, batch 4 x ``T 512`` with a dead entry, the e4m3 cache at ``T 512`` -- each
 against the same two-stage oracle, the cache rows bitwise, two runs bitwise, the slab stage's tile the large-M rule's name and both
 projections capture-safe; capture after one warm-up at ``T 512``; the launch census at ``T 512``.  ONE run holds at most 65,535 rows at
-this pin (the vendored indexer's query compress launches with the run's row count as a CUDA grid dimension): batch 32 x ``T 2048`` is the
-typed decline through the public entry -- at ``prepare`` and at the workspace query, on both forms -- before any vendored code (host only)."""
+this pin (cuDNN Frontend's indexer's query compress launches with the run's row count as a CUDA grid dimension): batch 32 x ``T 2048`` is the
+typed decline through the public entry -- at ``prepare`` and at the workspace query, on both forms -- before any cuDNN Frontend code (host only)."""
 
 import pytest
 import torch
@@ -91,17 +91,17 @@ def _run(plan, case, **kw):
 
 
 def _qi(plan):
-    """The indexer queries the chunk left in the plan's workspace (the scorer's own operand): read through the vendored extend stage."""
+    """The indexer queries the chunk left in the plan's workspace (the scorer's own operand): read through cuDNN Frontend's extend stage."""
     blk = plan._block
     return blk._indexer_extend.views(plan._workspace, blk._ws)["qi"]
 
 
 def _raw_keys(plan, case):
     """The chunk's raw indexer keys as the block's own slab GEMM left them in the workspace (the fifth band's key head)."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         index_k_raw_view,
     )
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.api import (
+    from cudnn.gated_attention_block.api import (
         _view,
     )
 
@@ -170,12 +170,12 @@ def _check_declaration(plan, case, form):
     assert d["index_cache_dtype"] == plan.index_cache_dtype == case.cache_dtype
     assert d["n_blocks_max"] == case.block_table.shape[1] * (case.page_size // 4)
     assert d["proj_capture_safe"] is True and d["out_proj_capture_safe"] is True, (
-        "both projections ride the JIT-only route at every row count (the vendored block's own reading)"
+        "both projections ride the JIT-only route at every row count (cuDNN Frontend's block's own reading)"
     )
     assert d["capture_safe_rows"] is True
     # the slab stage's tile is the resolver's own name on this device: the small-M route's swap-AB tile up to 128 rows, the GEMM engine's
-    # baseline pick through the large-M rule past them (the 6b21be0e0 pin) -- never the graph route's "heuristic (graph engine)"
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.proj_gemm import (
+    # baseline pick through the large-M rule past them (cuDNN Frontend 1.36) -- never the graph route's "heuristic (graph engine)"
+    from cudnn.gated_attention_block.kernels.proj_gemm import (
         large_m_tile_config,
         small_m_tile_config,
     )
@@ -246,7 +246,7 @@ LADDER = [
         4,
         "extend",
     ),
-    # PAST 128 ROWS (the 6b21be0e0 pin: the band slab's projection takes the GEMM engine's own baseline tile on the JIT-only route)
+    # PAST 128 ROWS (cuDNN Frontend 1.36: the band slab's projection takes the GEMM engine's own baseline tile on the JIT-only route)
     ("T512-P0-prefill-p16-cap4", {}, (512,), 512, 16, 4, "prefill"),
     ("T2048-P0-prefill-p16-cap4", {}, (2048,), 2048, 16, 4, "prefill"),
     ("T512-P2048-res0-p16-cap4", {}, (2560,), 512, 16, 4, "extend"),
@@ -291,7 +291,7 @@ def test_extend_matches_the_two_stage_oracle(ident, over, kv_lens, t, page, cap,
 
 def test_prefill_is_the_extend_form_at_an_empty_prefix():
     """``"prefill"`` and ``"extend"`` at one bucket: equal declarations but the form; a prefill plan's run with ``seq_lens[b] == T`` for every
-    live sequence is BITWISE an extend plan's run on the same inputs (one vendored form, two names)."""
+    live sequence is BITWISE an extend plan's run on the same inputs (one cuDNN Frontend form, two names)."""
     g = _geometry()
     a = Qsa38ExtendCase(g, (32, 32, 0), 32, page_size=16, seed=111, cap=4)
     b = Qsa38ExtendCase(g, (32, 32, 0), 32, page_size=16, seed=111, cap=4)
@@ -543,11 +543,11 @@ def test_chunked_prefill_then_carried_decode_steps_are_one_chain():
 
 
 def test_plan_time_declines_are_typed_and_named(monkeypatch):
-    """The extend / prefill forms' typed declines at plan time: the light gates BEFORE any vendored code (a page off the powers of two, the
-    e4m3 pool, the body vocabulary, the chunk bound), then the vendored rows raised with the envelope's own text
+    """The extend / prefill forms' typed declines at plan time: the light gates BEFORE any cuDNN Frontend code (a page off the powers of two, the
+    e4m3 pool, the body vocabulary, the chunk bound), then cuDNN Frontend's rows raised with the envelope's own text
     (``indexer_extend_ring_slots`` / ``indexer_extend_rope_tables_only`` / ``indexer_extend_fuse_prepare`` on an explicit flag; the ring
-    floor ``cap >= 3`` -- a cap-2 ring --; ``use_pdl=True`` under the indexer).  No projection rows bound since the 6b21be0e0 pin: 129 rows at
-    batch 1 and 130 at batch 2 pass the light gates, and the vendored resolver names the large-M tile for the band slab there (the
+    floor ``cap >= 3`` -- a cap-2 ring --; ``use_pdl=True`` under the indexer).  No projection rows bound since cuDNN Frontend 1.36: 129 rows at
+    batch 1 and 130 at batch 2 pass the light gates, and cuDNN Frontend's resolver names the large-M tile for the band slab there (the
     launch-grid bound of one run is the next cell's)."""
     from flashinfer.experimental.qwen_3_8_block import api as impl
     from flashinfer.qwen_3_8_block import qwen_3_8_block_support
@@ -577,7 +577,7 @@ def test_plan_time_declines_are_typed_and_named(monkeypatch):
             _plan(case, g, form, index_state_cache=case.index_state_cache[:, :2])
         with pytest.raises(NotImplementedError, match="use_pdl=True"):
             _plan(case, g, form, use_pdl=True)
-        # q_len_per_req > max_pages x page_size: the chunk bound (the vendored indexer_extend_chunk_rows class), before any vendored code
+        # q_len_per_req > max_pages x page_size: the chunk bound (cuDNN Frontend's indexer_extend_chunk_rows class), before any cuDNN Frontend code
         short = Qsa38ExtendCase(g, (16,), 16, page_size=16, seed=142, cap=4)
         assert int(short.block_table.shape[1]) == 1
         with pytest.raises(ValueError, match="exceed the block table's reach"):
@@ -588,15 +588,15 @@ def test_plan_time_declines_are_typed_and_named(monkeypatch):
                 q_len_per_req=17,
                 index_state_cache=short.index_state_cache,
             )
-    # the light gates never reach the vendored tree
+    # the light gates never reach cuDNN Frontend
     monkeypatch.setattr(
         impl,
         "_frost_block",
         lambda: (_ for _ in ()).throw(
-            AssertionError("the vendored tree was reached by a light-gate decline")
+            AssertionError("cuDNN Frontend was reached by a light-gate decline")
         ),
     )
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.proj_gemm import (
+    from cudnn.gated_attention_block.kernels.proj_gemm import (
         large_m_tile_config,
     )
 
@@ -622,10 +622,10 @@ def test_plan_time_declines_are_typed_and_named(monkeypatch):
 def test_plan_time_decline_past_the_launch_grid_bound_is_typed_before_any_vendored_code(
     monkeypatch,
 ):
-    """ONE extend / prefill run holds at most ``EXTEND_ROWS_GRID_MAX`` = 65,535 rows at this pin (the vendored indexer's query compress
+    """ONE extend / prefill run holds at most ``EXTEND_ROWS_GRID_MAX`` = 65,535 rows at this pin (cuDNN Frontend's indexer's query compress
     launches with the run's row count as a CUDA grid dimension): batch 32 x ``T`` 2048 = 65,536 rows is the typed ``NotImplementedError``
     naming the bound, the rows and the remedy through the public entry -- at ``prepare`` and at the workspace query, on both forms -- BEFORE
-    any vendored code (host only: nothing declared, nothing compiled, the block table sample never read); 65,535 rows pass the light gate.
+    any cuDNN Frontend code (host only: nothing declared, nothing compiled, the block table sample never read); 65,535 rows pass the light gate.
     The probe publishes the row (``indexer_extend_grid_rows``) on every record (the decode step shares the launch; its own cell is in
     the decode module) and reports the bound."""
     from flashinfer.experimental.qwen_3_8_block import api as impl
@@ -645,7 +645,7 @@ def test_plan_time_decline_past_the_launch_grid_bound_is_typed_before_any_vendor
         impl,
         "_frost_block",
         lambda: (_ for _ in ()).throw(
-            AssertionError("the vendored tree was reached past the launch-grid bound")
+            AssertionError("cuDNN Frontend was reached past the launch-grid bound")
         ),
     )
     case = Qsa38ExtendCase(g, (300,), 16, page_size=16, seed=143, cap=4)
@@ -724,7 +724,7 @@ def test_extend_device_value_contract_reports_short_and_over_sequences_beside_he
     ``seq_lens[b] in {0} u [T, max_pages x page_size]``.  One batch of four at ``T 32`` (128 rows, the bound) on the table at its natural
     width (130 pages of 16: a 2080-token reach): a healthy sequence (321), a dead one, and -- in place of two healthy ones -- a LIVE sequence
     SHORTER than the chunk (``seq_lens 20``: ``0 < 20 < T``) and one PAST the table's reach (``2085 > 130 x 16``), through ``plan.run`` (the
-    only entry a stack has).  Nothing is raised; the indexer stage's per-sequence report, read through the vendored stage's workspace views
+    only entry a stack has).  Nothing is raised; the indexer stage's per-sequence report, read through cuDNN Frontend's stage's workspace views
     as the cuDNN Frontend cell reads it, says ``n_keys`` / ``-1`` / ``-2`` / ``-3`` (``SEQREP_SHORT`` / ``SEQREP_OVER``: the README's literals);
     ``out`` stays finite and the dead sequence exact; the short sequence's rows at negative positions count 0 visible blocks and its last row
     ``20 // 4``; the over sequence's counts are its true positions' clamped at ``n_blocks_max``, every id it selects lies inside the table, its
@@ -732,7 +732,7 @@ def test_extend_device_value_contract_reports_short_and_over_sequences_beside_he
     ``-2`` (the null page untouched); the HEALTHY sequence's rows -- ``out``, the list, the lengths --, its cache pages, its ring block and the
     pools are BITWISE the run of the same batch at the contract-respecting lengths from the restored caches (the ladder's two-runs
     comparison): a violating neighbour never reaches a healthy sequence."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.qsa_kbar_gather import (
+    from cudnn.gated_attention_block.kernels.qsa_kbar_gather import (
         SEQREP_DEAD,
         SEQREP_OVER,
         SEQREP_SHORT,
@@ -973,8 +973,8 @@ def test_capture_after_one_warm_up_replays_bitwise_and_takes_a_new_chunk():
 
 
 def test_capture_after_one_warm_up_past_128_rows_replays_bitwise():
-    """The extend form PAST 128 rows (B 1 x T 512 behind a 2048-token prefix: the band slab on the GEMM engine's baseline tile, the 6b21be0e0
-    pin) is capture-safe like the chunks below the previous bound: after ONE eager warm-up on the capture stream the capture under
+    """The extend form PAST 128 rows (B 1 x T 512 behind a 2048-token prefix: the band slab on the GEMM engine's baseline tile since cuDNN
+    Frontend 1.36) is capture-safe like the chunks below the previous bound: after ONE eager warm-up on the capture stream the capture under
     ``set_sync_debug_mode("error")`` launches nothing (no cuDNN handle, no backend plan on the slab's route), and the replay is BITWISE the
     eager run (``out``, the list, the cache, the ring) and passes the oracle."""
     g = _geometry()
@@ -1061,7 +1061,7 @@ def test_launch_census_by_kernel_name_matches_the_declaration():
     (the K / V write and the ring arm), no paged scorer / decode top-k / fused prepare, no memset / memcpy; the count equals the declaration's
     ``launches_per_execute``; a lowered select-window budget (two windows) adds exactly the scorer + top-k pair and computes the same bytes,
     and the two-window plan's declaration reports the lowered budget it was made under while the one-window plan's keeps the default."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         api as vend,
     )
 
@@ -1123,7 +1123,7 @@ def test_launch_census_by_kernel_name_matches_the_declaration():
         and two.declaration["window_rows"] == 40
         and two.declaration["indexer_launches"] == 8
     )
-    # the declaration reports the budget the window plan was MADE under -- the vendored module constant as it stood at prepare, not this
+    # the declaration reports the budget the window plan was MADE under -- cuDNN Frontend's module constant as it stood at prepare, not this
     # package's mirror: the lowered budget on the two-window plan, the default on the one-window plan
     assert two.declaration["select_budget_bytes"] == 40 * n_blocks_max * 4
     assert plan.declaration["select_budget_bytes"] == 512 << 20

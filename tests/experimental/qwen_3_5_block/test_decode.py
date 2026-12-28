@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """The DECODE form against the fp32 oracle: the two Qwen3.5 TP-1 shard geometries, q_len 1 and 4, a short / a long / a padded
-sequence, both FlashInfer cache layouts, the functional entry point and the wrapper; the routed cells of the vendored decode
+sequence, both FlashInfer cache layouts, the functional entry point and the wrapper; the routed cells of cuDNN Frontend's decode
 levers (the 64-column tile in one token unit at q_len 3 / 4, two token units at q_len 8, the unpacked tile at q_len 32, the paged
 prefill route of a part-filling batch), the lowered small-M decode chain against its fused-fork control arm, the ``(k, v)`` pair
 at page 64 / 128, the explicit split and the unsplit tile (the gate as its own launch), the separate cache-write launch (the
@@ -155,7 +155,7 @@ def test_wrapper_plan_run_and_the_declaration_facts():
         plan.workspace_size <= ws.numel()
         and plan.declaration["decode_route"]["tile"] == "decode_d256_f16"
     )
-    # the vendored decode levers' default chain at decode row counts (batch x q_len <= 128): stage (1) lowered to the small-M
+    # cuDNN Frontend's decode levers' default chain at decode row counts (batch x q_len <= 128): stage (1) lowered to the small-M
     # slab GEMM and the norm + RoPE pass, the paged write-through folded into that launch below 128 rows (no separate
     # cache-write stage; the cuDNN Frontend default since d8b0a7ed5), programmatic dependent launch on the decode tile's routes
     # on cc 10.7 (use_pdl=None resolves True); the sigmoid gate still rides the split combine
@@ -303,7 +303,7 @@ def _run(plan, case, **kw):
 )
 def test_decode_past_the_claimed_envelope_is_routed_and_declared(q_len, expect):
     """q_len 5..32 past the claimed envelope at 24 / 2: 8 rides two token units of the 64-column decode tile with the group
-    packed (the vendored width table), 32 the 32-column tile unpacked (one Q head per CTA, a KV stream per head); both routed
+    packed (cuDNN Frontend's width table), 32 the 32-column tile unpacked (one Q head per CTA, a KV stream per head); both routed
     and declared (``claimed`` False) with the kernel, width, token units and KV streams in the declaration; the oracle holds."""
     g = _geometry("24_2")
     case = PagedCase(g, (300, 77), (q_len, q_len), page_size=16, layout="NHD", seed=21)
@@ -344,7 +344,7 @@ def test_decode_64_column_tile_in_one_token_unit(name, q_len):
 
 
 def test_decode_lowered_chain_against_the_fused_fork_control_arm():
-    """At decode row counts the vendored declaration lowers stage (1) to the unfused chain (the small-M slab GEMM and the norm +
+    """At decode row counts cuDNN Frontend's declaration lowers stage (1) to the unfused chain (the small-M slab GEMM and the norm +
     RoPE pass with the paged write-through folded into it below 128 rows: the step measured faster on the cuDNN Frontend side);
     ``fuse_norm_rope_small_m=True`` (through the adapter's test hook) keeps the fused fork with the write-through folded into its
     epilogue -- the control arm.  Both hold the oracle, the two chains agree (two roundings of stage (1): not bitwise), and the
@@ -462,7 +462,7 @@ def test_decode_page_128_max_seq_len_and_the_explicit_split():
 
 def test_decode_unsplit_tile_runs_the_gate_as_its_own_launch():
     """``decode_split_kv=1``: the decode tile runs unsplit, so the sigmoid gate cannot ride the split combine and runs as the
-    separate elementwise launch (the vendored ``kernels/elementwise.py`` arm); the same function as the split plan."""
+    separate elementwise launch (the cuDNN Frontend ``kernels/elementwise.py`` arm); the same function as the split plan."""
     g = _geometry("24_2")
     case = PagedCase(
         g, (500, 130), (1, 1), page_size=16, layout="NHD", seed=31, table_width=40
@@ -487,9 +487,9 @@ def test_decode_unsplit_tile_runs_the_gate_as_its_own_launch():
 
 
 def test_decode_separate_cache_write_launch():
-    """The write-through as its own launch, by the explicit ``fuse_cache_write=False`` on the vendored declaration through the
+    """The write-through as its own launch, by the explicit ``fuse_cache_write=False`` on cuDNN Frontend's declaration through the
     adapter's test hook (the A/B control: since cuDNN Frontend d8b0a7ed5 the default folds it into the norm + RoPE launch below
-    128 rows, and the explicit False keeps the separate launch on every decode plan) -- the vendored ``kernels/cache_write.py``
+    128 rows, and the explicit False keeps the separate launch on every decode plan) -- the cuDNN Frontend ``kernels/cache_write.py``
     arm writes the pools the oracle predicts."""
     from flashinfer.experimental.qwen_3_5_block import api as _api
 
@@ -519,7 +519,7 @@ def test_decode_separate_cache_write_launch():
 
 
 def test_decode_default_chain_is_bitwise_the_plain_chain():
-    """The vendored defaults of the decode step on cc 10.7 (cuDNN Frontend d8b0a7ed5): programmatic dependent launch on the decode
+    """cuDNN Frontend's defaults of the decode step on cc 10.7 (cuDNN Frontend d8b0a7ed5): programmatic dependent launch on the decode
     tile's routes (``use_pdl=None`` resolves True) and the paged write-through folded into the norm + RoPE launch below 128 rows
     (``fuse_cache_write_small_m=None``: no separate cache-write stage, one launch fewer per step).  Both are performance-only: the
     default plan reads them back and is BITWISE the plain chain declared through the adapter's test hook (``use_pdl=False``,
@@ -582,15 +582,15 @@ def test_decode_default_chain_is_bitwise_the_plain_chain():
 
 
 def test_vendored_cache_write_launcher_pins_every_operand_to_one_device():
-    """The vendored ``kernels/cache_write.py`` launcher (the ``_CacheWrite`` stage's kernel; its one-device check was carried as
+    """The cuDNN Frontend ``kernels/cache_write.py`` launcher (the ``_CacheWrite`` stage's kernel; its one-device check was carried as
     patch P4 until cuDNN Frontend landed it -- byte-faithful since the ``d8b0a7ed5`` re-vendor): every operand on the
     sources' CUDA device, typed and named, before any launch -- a CPU ``slot_mapping`` used to pass the dtype / rank / length checks
     and reach the kernel as a host address.  The block's own execute preflight pins the pools and the slot mapping to ``h``'s device,
-    so the route was guarded; this is the launcher's standalone contract.  The well-formed launch still runs.  The vendored
+    so the route was guarded; this is the launcher's standalone contract.  The well-formed launch still runs.  The cuDNN Frontend
     recipe is compiled OUTSIDE a plan, so the adapter's cache redirection is applied first: the compiled-plan entry lands under
     FlashInfer's cache root like every plan's, never under the tree's own default (``XDG_CACHE_HOME``)."""
     from flashinfer.experimental.qwen_3_5_block import api as _api
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.cache_write import (
+    from cudnn.gated_attention_block.kernels.cache_write import (
         compile_cache_write,
         run_cache_write,
     )
@@ -683,13 +683,13 @@ def test_a_cached_decode_step_runs_without_a_host_sync():
 
 
 def test_compiled_plan_cache_lives_under_the_flashinfer_root_and_reloads():
-    """The vendored tree's compiled-plan cache and rendered GEMM sources sit under FlashInfer's cache root (unless the caller chose
+    """cuDNN Frontend's tree's compiled-plan cache and rendered GEMM sources sit under FlashInfer's cache root (unless the caller chose
     another through the tree's own variables), and a second plan of the same bucket reloads the exported kernels from the files
     once the in-process memo is cleared -- the reload path a serving process takes at its next start-up."""
     import pathlib
 
     from flashinfer.jit.env import FLASHINFER_CACHE_DIR
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.frost import compiled_cache
+    from cudnn.frost import compiled_cache
 
     g = _geometry("24_2")
     case = PagedCase(
@@ -699,7 +699,7 @@ def test_compiled_plan_cache_lives_under_the_flashinfer_root_and_reloads():
     caches = plan.declaration["caches"]
     import os
 
-    root = str(FLASHINFER_CACHE_DIR / "qwen_3_5_block")
+    root = str(FLASHINFER_CACHE_DIR / "cudnn_frontend")
     if not os.environ.get("CUDNN_FRONTEND_COMPILED_CACHE"):
         assert caches["compiled_plans"] == str(pathlib.Path(root) / "compiled_plans")
     if not os.environ.get("CUDNN_FRONTEND_GEMM_KERNEL_CACHE"):

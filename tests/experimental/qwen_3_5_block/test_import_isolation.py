@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The vendored cuDNN Frontend tree is self-contained: importing the API, probing support and declaring plans never imports the
-``cudnn`` package (blocked here), and ``import flashinfer.qwen_3_5_block`` loads neither the DSL nor the vendored tree."""
+"""``import flashinfer.qwen_3_5_block`` and the support probe on a CPU host load neither the DSL nor the ``cudnn`` package (blocked
+here); with ``nvidia-cudnn-frontend`` >= 1.36.0 installed the three forms declare on host tensors."""
 
 import os
 import pathlib
@@ -43,6 +43,15 @@ sys.modules["cudnn"] = None
 """
 
 
+def _require_cudnn_frontend():
+    pytest.importorskip("cutlass")
+    from flashinfer.experimental.qwen_3_5_block import support
+
+    reason = support.cudnn_frontend_reason()
+    if reason is not None:
+        pytest.skip(reason)
+
+
 def test_core_import_is_cheap_and_loads_no_backend():
     out = _run_isolated(
         _BLOCK_CUDNN
@@ -59,7 +68,7 @@ assert q.Qwen35BlockWrapper.is_experimental is True and q.Qwen35BlockWrapper.pla
 import torch
 g = q.Qwen35BlockGeometry(d_model=2560, num_qo_heads=24, num_kv_heads=2)
 sup = q.qwen_3_5_block_support(torch.device("cpu"), g)
-assert sup.served is False and sup.source.commit.startswith("6b21be0e0")
+assert sup.served is False and sup.source.cudnn_frontend_required == "1.36.0"
 assert "cudnn" not in sys.modules or sys.modules["cudnn"] is None
 print("OK", len([k for k in sys.modules if k.startswith("flashinfer.experimental.qwen_3_5_block")]))
 """
@@ -67,17 +76,14 @@ print("OK", len([k for k in sys.modules if k.startswith("flashinfer.experimental
     assert out.startswith("OK")
 
 
-def test_vendored_tree_declares_the_forms_without_cudnn():
-    """With the DSL importable (the vendored tree imports it at module level): the three forms DECLARE on host tensors with the
-    ``cudnn`` package blocked -- the vendored closure is complete.  The envelope's verdict follows the installed DSL: served with a
-    Rubin-capable DSL, a typed decline naming the missing ``sm_107a`` target without one (the CI images' DSL)."""
-    pytest.importorskip("cutlass")
+def test_the_forms_declare_on_host_tensors():
+    """The three forms DECLARE on host tensors through the installed cuDNN Frontend.  The envelope's verdict follows the installed
+    DSL: served with a Rubin-capable DSL, a typed decline naming the missing ``sm_107a`` target without one (the CI images' DSL)."""
+    _require_cudnn_frontend()
     out = _run_isolated(
-        _BLOCK_CUDNN
-        + """
+        """
 import torch
-from flashinfer.experimental.qwen_3_5_block._cudnn_frost import gated_attention_block as blk
-from flashinfer.experimental.qwen_3_5_block import _sdpa_binder  # the Python SDPA launch binder imports (no cudnn)
+from cudnn import gated_attention_block as blk
 G, Fwd = blk.GatedAttentionBlockGeometry, blk.GatedAttentionBlockFwd
 DT, D, ROPE, DM, HQ, HKV, P = torch.bfloat16, 256, 64, 512, 24, 2, 16
 g = G(d_model=DM, h_q=HQ, h_kv=HKV, d_head=D, rope_dim=ROPE, causal_bottom_right=True)
@@ -98,86 +104,6 @@ if is_rubin_cute_dsl_available():
 else:
     assert not env.cutedsl_ok and ("sm_107a" in env.cutedsl_reason or "nvidia-cutlass-dsl" in env.cutedsl_reason), env.cutedsl_reason
     assert env.extend.reason == env.decode.reason == env.cutedsl_reason, (env.extend.reason, env.decode.reason)
-leaked = sorted(k for k in sys.modules if (k == "cudnn" and sys.modules[k] is not None) or k.startswith("cudnn."))
-assert not leaked, leaked
-print("OK")
-"""
-    )
-    assert out.startswith("OK")
-
-
-def test_every_vendored_module_imports_without_cudnn_and_nothing_dangles():
-    """Every module of the vendored tree imports with the ``cudnn`` package blocked and no GPU -- a module-level import of a path
-    outside the closure would raise here.  The GEMM kernel templates (``kernel_templates/sm*.py``) are rendered by the compiler, never
-    imported (their geometry names are injected before the JIT), so they are the one documented exception.  What the exporter prunes
-    stays pruned: the ``gemm`` package exports nothing lazily (patch P5), and the arch-family facades are the sm100 tree on any device
-    (patch P6: one family vendored, no template of another one registered).  A kernel module that declines the installed DSL at
-    import (the sm_107a target missing from a build below 4.8.0: a typed ``NotImplementedError`` naming it, the kernels' own gate)
-    is counted apart from a dangling import: with the target present no module may decline, without it the decline must be that
-    gate and nothing else may fail."""
-    pytest.importorskip("cutlass")
-    out = _run_isolated(
-        _BLOCK_CUDNN
-        + """
-import importlib, pkgutil, re
-import flashinfer.experimental.qwen_3_5_block._cudnn_frost as v
-from flashinfer.experimental.qwen_3_5_block import support
-names = [v.__name__] + [m.name for m in pkgutil.walk_packages(v.__path__, v.__name__ + ".")]
-rendered = re.compile(r"\\.kernel_templates\\.sm\\d+_")
-failed, declined = [], []
-for name in names:
-    if rendered.search(name):
-        continue
-    try:
-        importlib.import_module(name)
-    except NotImplementedError as exc:  # a kernel module's own gate on the installed DSL: the sm_107a target is missing
-        (declined if "sm_107a" in str(exc) else failed).append(f"{name}: {type(exc).__name__}: {exc}")
-    except Exception as exc:  # noqa: BLE001
-        failed.append(f"{name}: {type(exc).__name__}: {exc}")
-assert not failed, "\\n".join(failed)
-if support.cutedsl_reason() is None:
-    assert not declined, "the installed DSL carries the sm_107a target, yet a module declined at import:\\n" + "\\n".join(declined)
-else:
-    assert declined, "the installed DSL lacks the sm_107a target, yet no kernel module declined at import"
-leaked = sorted(k for k in sys.modules if (k == "cudnn" and sys.modules[k] is not None) or k.startswith("cudnn."))
-assert not leaked, leaked
-gemm = importlib.import_module(v.__name__ + ".gemm")
-assert gemm.__all__ == [] and not gemm._LAZY_EXPORTS, gemm.__all__
-try:
-    gemm.swiglu_mlp
-except AttributeError:
-    pass
-else:
-    raise AssertionError("gemm.swiglu_mlp resolved to something")
-arch_family = importlib.import_module(v.__name__ + ".gemm.frost.arch_family")
-registry = importlib.import_module(v.__name__ + ".gemm.frost.kernel_registry")
-assert arch_family.FAMILIES == ("sm100",) and arch_family.family_for_arch(120) == "sm100" and arch_family.active_family() == "sm100"
-assert {t.family for t in registry.TEMPLATES} == {"sm100"} and not any(t.file.startswith("sm120_") for t in registry.TEMPLATES)
-compiler = importlib.import_module(v.__name__ + ".gemm.frost.compiler")
-codegen = importlib.import_module(v.__name__ + ".gemm.frost.epilogue_codegen")
-assert compiler.__name__ == v.__name__ + ".gemm.frost.sm100.compiler", compiler.__name__
-assert codegen.__name__ == v.__name__ + ".gemm.frost.sm100.epilogue_codegen", codegen.__name__
-print("OK", len(names), "declined", len(declined))
-"""
-    )
-    assert out.startswith("OK")
-
-
-def test_vendored_arch_family_pin_on_an_absent_family_is_refused_by_name():
-    """``CUDNN_FRONTEND_GEMM_ARCH_FAMILY`` names a family the vendored tree does not carry: the facade import is a ``ValueError``
-    naming the vendored family, never a ``ModuleNotFoundError`` for the missing package."""
-    pytest.importorskip("cutlass")
-    out = _run_isolated(
-        _BLOCK_CUDNN
-        + """
-import importlib, os
-os.environ["CUDNN_FRONTEND_GEMM_ARCH_FAMILY"] = "sm120"
-try:
-    importlib.import_module("flashinfer.experimental.qwen_3_5_block._cudnn_frost.gemm.frost.compiler")
-except ValueError as exc:
-    assert "sm120" in str(exc) and "sm100" in str(exc), exc
-else:
-    raise AssertionError("the sm120 pin was not refused")
 print("OK")
 """
     )

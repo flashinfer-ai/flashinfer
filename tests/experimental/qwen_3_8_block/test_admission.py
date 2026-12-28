@@ -4,9 +4,9 @@
 
 The probe and ``prepare`` share one geometry gate (``Qwen38BlockGeometry.unsupported_reason``) whose indexer rows are MIRRORED from the
 vendored tree; these tests pin the mirror against the tree (``check_vendored_rules`` passes and FIRES on a planted drift of every
-mirrored constant), the probe's verdict against the vendored declaration's checks on a grid of geometries x step widths x list forms x
+mirrored constant), the probe's verdict against cuDNN Frontend's declaration's checks on a grid of geometries x step widths x list forms x
 cache dtypes x page sizes (the device capability mocked to Rubin: the real declarations on host tensors, the real stage checks, no kernel
-compiled), the Errors table's keys against ``decode.declines``, and -- on the GPU -- that a declined geometry is typed BEFORE any vendored
+compiled), the Errors table's keys against ``decode.declines``, and -- on the GPU -- that a declined geometry is typed BEFORE any cuDNN Frontend
 code is reached."""
 
 import contextlib
@@ -89,7 +89,7 @@ EXTEND_GRID = [
         32,
         4,
         True,
-    ),  # past 128 rows: the band slab takes the GEMM engine's baseline tile on the JIT route (the 6b21be0e0 pin; no projection rows bound)
+    ),  # past 128 rows: the band slab takes the GEMM engine's baseline tile on the JIT route (cuDNN Frontend 1.36; no projection rows bound)
     (dict(), 2, 65, 16, 32, 4, True),  # 130 rows at batch 2: served the same way
     (dict(), 1, 512, 16, 32, 4, True),  # the T 512 prefill chunk
     (
@@ -110,7 +110,7 @@ EXTEND_GRID = [
         128,
         4,
         False,
-    ),  # 65,536 rows in ONE run: past the compressor's launch-grid bound at this pin (the FlashInfer-side `indexer_extend_grid_rows` row; the vendored declaration itself admits the shape)
+    ),  # 65,536 rows in ONE run: past the compressor's launch-grid bound at this pin (the FlashInfer-side `indexer_extend_grid_rows` row; cuDNN Frontend's declaration itself admits the shape)
     (
         dict(),
         1,
@@ -153,9 +153,9 @@ def _geometry(**over):
 
 
 def _declare(geometry, q_len, page, batch=2, **knobs):
-    """The vendored declaration ``api.prepare`` builds for the decode form (host tensors; no device, nothing compiled): the two side
+    """cuDNN Frontend's declaration ``api.prepare`` builds for the decode form (host tensors; no device, nothing compiled): the two side
     caches, the ring table, the position-table arm, the fused prepare; ``batch`` and ``knobs`` (``sparse_tile_form``, ...) appended."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd as Fwd,
     )
 
@@ -206,10 +206,10 @@ def _declare(geometry, q_len, page, batch=2, **knobs):
 
 
 def _declare_extend(geometry, q_len, page, batch=1, max_pages=32, cap=4, **knobs):
-    """The vendored declaration ``api.prepare`` builds for the extend / prefill forms (host tensors; no device, nothing compiled): the
+    """cuDNN Frontend's declaration ``api.prepare`` builds for the extend / prefill forms (host tensors; no device, nothing compiled): the
     ``"extend"`` pin, the stack's ring slots, the per-token tables, ``fuse_prepare`` None, the ring of ``cap`` rows, the cache in the
     geometry's dtype."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd as Fwd,
     )
 
@@ -260,13 +260,14 @@ def _declare_extend(geometry, q_len, page, batch=1, max_pages=32, cap=4, **knobs
     )
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_sparse_tile_form_facts_through_the_envelope_and_the_host_declaration():
-    """The sparse core's body knob, device-free: (1) the per-cell reading ``support.sparse_tile`` (the vendored envelope's own rule at the
+    """The sparse core's body knob, device-free: (1) the per-cell reading ``support.sparse_tile`` (cuDNN Frontend's envelope's own rule at the
     cc 10.7 part) -- ``"auto"`` is the LEAN tile at batch 1 x q_len 1 (2 CTAs per chunk) and batch 2 (4, the bound), the tcgen05 core at
     batch 3 and 4 (6 / 8 CTAs per chunk) and at q_len 2 (the in-block indexer's per-row list past one row is the core's: the list form, not
     the bound); the bound's UNIT read on the shared-list geometry the tree serves (B 1 / B 2 x q_len 3 / 4 the lean tile, B 4 the core at
     every step width -- the 7301fad21 pin counted B x H_kv x q_len and read those B 1 / B 2 cells as the core); the explicit bodies read
-    back as named; over e4m3 pools no body runs (None); on a CPU part (no cc) the form is not served, so no body (None) -- and (2) the vendored declaration
+    back as named; over e4m3 pools no body runs (None); on a CPU part (no cc) the form is not served, so no body (None) -- and (2) cuDNN Frontend's declaration
     ``api.prepare`` builds, with the explicit bodies: ``"lean"`` resolves the lean tile at its lean split (65 at top_k 512, k 1),
     ``"tcgen05"`` the core, and the requested form reads back; the facts of (1) and (2) are the same spelling (``kernel_template``)."""
     pytest.importorskip("cutlass")
@@ -291,14 +292,14 @@ def test_sparse_tile_form_facts_through_the_envelope_and_the_host_declaration():
     assert cell(1, 2) == core and cell(1, 4) == core, (
         "under the in-block indexer the per-row list past one row is the core's (the list form, not the bound)"
     )
-    # the bound's UNIT (the 977757763 pin): the vendored placement rule counts the CTAs per chunk, B x H_kv, not B x H_kv x q_len -- read
+    # the bound's UNIT (the 977757763 pin): cuDNN Frontend's placement rule counts the CTAs per chunk, B x H_kv, not B x H_kv x q_len -- read
     # through the envelope's own rule on the SHARED-list geometry the tree serves (one list per sequence, the step's rows inside one CTA):
     # B 1 x q_len 3 / 4 and B 2 x q_len 4 are the lean tile (2 / 4 CTAs per chunk; the 7301fad21 pin read them as 6 / 8 / 16 units, the
     # core), B 3 / B 4 the core at every step width (6 / 8 per chunk).  This entry declines the shared form by name (the in-block indexer
-    # selects per row), so the route a caller reaches is the per-row one above; the rule is what the vendored tree changed, pinned here.
+    # selects per row), so the route a caller reaches is the per-row one above; the rule is what cuDNN Frontend changed, pinned here.
     shared = _geometry(index_list_form="shared")
     assert "per row" in shared.unsupported_reason(), (
-        "the shared list is not a route of this entry: the cells below read the vendored rule, not a served step"
+        "the shared list is not a route of this entry: the cells below read cuDNN Frontend's rule, not a served step"
     )
     cs = lambda b, q, **kw: support.sparse_tile(
         torch.device("cpu"),
@@ -332,7 +333,7 @@ def test_sparse_tile_form_facts_through_the_envelope_and_the_host_declaration():
         support.sparse_tile(torch.device("cpu"), g, batch_size=1, q_len_per_req=1)
         is None
     ), "no cc on a CPU host: the form is not served there, so no body"
-    # the host declaration with the explicit bodies (the vendored block's own readbacks: the form, the kernel_template, the split)
+    # the host declaration with the explicit bodies (cuDNN Frontend's block's own readbacks: the form, the kernel_template, the split)
     blk = _declare(g, 1, 16, batch=1, sparse_tile_form="lean")
     assert (
         blk.sparse_tile_form_requested,
@@ -362,7 +363,7 @@ def test_sparse_tile_form_facts_through_the_envelope_and_the_host_declaration():
 
 
 def _rubin_mocks():
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.frost import (
+    from cudnn.frost import (
         device as frost_device,
     )
 
@@ -386,6 +387,7 @@ def _rubin():
         yield
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_vendored_rule_tripwire_passes_and_fires_on_a_drift_of_every_mirrored_constant():
     pytest.importorskip("cutlass")
     from flashinfer.experimental.qwen_3_8_block import support
@@ -527,10 +529,10 @@ def test_vendored_rule_tripwire_passes_and_fires_on_a_drift_of_every_mirrored_co
             setattr(support, name, keep)
             support.check_vendored_rules.cache_clear()
     assert support.check_vendored_rules()["index_query_rows_max"] == 64
-    # the lift's premise (the 6b21be0e0 pin): the band slab names a JIT tile past the small-M route at every served SM count -- a tree whose
+    # the lift's premise (cuDNN Frontend 1.36): the band slab names a JIT tile past the small-M route at every served SM count -- a tree whose
     # resolver loses the large-M rule (planted: the rule declines every shape) fires the tripwire by name instead of putting a chunk past
-    # 128 rows on the graph route the vendored root refuses
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels import (
+    # 128 rows on the graph route cuDNN Frontend's root refuses
+    from cudnn.gated_attention_block.kernels import (
         proj_gemm,
     )
 
@@ -549,22 +551,23 @@ def test_vendored_rule_tripwire_passes_and_fires_on_a_drift_of_every_mirrored_co
     )
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 @pytest.mark.parametrize("over, q_len, page, served", GRID)
 def test_probe_verdict_matches_the_vendored_declaration(over, q_len, page, served):
-    """On the grid: the probe (capability mocked to Rubin) AND the vendored declaration + ``_check_declaration`` + the DSL-free stage checks
+    """On the grid: the probe (capability mocked to Rubin) AND cuDNN Frontend's declaration + ``_check_declaration`` + the DSL-free stage checks
     agree on the verdict; a declined cell names its reason through the one gate or the envelope's decline row."""
     pytest.importorskip("cutlass")
     from flashinfer.experimental.qwen_3_8_block import api as impl
     from flashinfer.qwen_3_8_block import qwen_3_8_block_support
 
     g = _geometry(**over)
-    # the light gate of prepare (what runs before any vendored code; the declaration below is made at batch 2)
+    # the light gate of prepare (what runs before any cuDNN Frontend code; the declaration below is made at batch 2)
     light_ok, why = True, None
     try:
         impl._light_decode_gates(g, page, q_len, None, None, batch_size=2)
     except NotImplementedError as exc:
         light_ok, why = False, str(exc)
-    # the vendored declaration on host tensors (outside the mocks: the vendored device probe short-circuits on a CPU host); the typed
+    # cuDNN Frontend's declaration on host tensors (outside the mocks: cuDNN Frontend's device probe short-circuits on a CPU host); the typed
     # declines of the decode indexer are raised by the CONSTRUCTOR (the envelope's rows), then the declaration contract
     decl_ok = True
     if g.unsupported_reason() is None:
@@ -591,6 +594,7 @@ def test_probe_verdict_matches_the_vendored_declaration(over, q_len, page, serve
         )
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 @pytest.mark.parametrize(
     "over, batch, q_len, page, max_pages, cap, served", EXTEND_GRID
 )
@@ -598,9 +602,9 @@ def test_extend_probe_verdict_matches_the_vendored_declaration(
     over, batch, q_len, page, max_pages, cap, served
 ):
     """On the extend grid: the probe's extend record (capability mocked to Rubin) + the extend light gates (the page sizes; the launch-grid
-    bound of one run, 65,535 rows at this pin -- the only FlashInfer-side rows bound since the 6b21be0e0 pin, which the vendored declaration
-    does not know) + the vendored EXTEND declaration (``index_select_form="extend"``, the ring slots, the per-token tables, the ring of ``cap`` rows) agree
-    on the verdict; a declined cell names its reason through the gate, the light gates or the vendored row (``indexer_extend_ring_rows`` /
+    bound of one run, 65,535 rows at this pin -- the only FlashInfer-side rows bound since cuDNN Frontend 1.36, which cuDNN Frontend's declaration
+    does not know) + the cuDNN Frontend EXTEND declaration (``index_select_form="extend"``, the ring slots, the per-token tables, the ring of ``cap`` rows) agree
+    on the verdict; a declined cell names its reason through the gate, the light gates or cuDNN Frontend's row (``indexer_extend_ring_rows`` /
     ``indexer_extend_chunk_rows``)."""
     pytest.importorskip("cutlass")
     from flashinfer.experimental.qwen_3_8_block import api as impl
@@ -635,7 +639,7 @@ def test_extend_probe_verdict_matches_the_vendored_declaration(
         )
     geometry_ok = sup.extend.served and sup.prefill.served
     assert sup.extend.served == sup.decode.served == sup.prefill.served, (
-        "the three forms are one vendored form: served together"
+        "the three forms are one cuDNN Frontend form: served together"
     )
     if served:
         assert geometry_ok and light_ok and decl_ok, (sup.reason, why)
@@ -646,11 +650,12 @@ def test_extend_probe_verdict_matches_the_vendored_declaration(
         )
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_every_errors_table_key_is_a_decline_row_and_the_texts_are_the_envelope_s():
     """The README's Errors table keys are present in ``decode.declines`` (the tripwire checks them too), and the probe hands the FE texts
     through verbatim: the one spelling for the probe and the plan-time refusal."""
     pytest.importorskip("cutlass")
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd,
     )
     from flashinfer.experimental.qwen_3_8_block import support
@@ -677,7 +682,7 @@ def test_every_errors_table_key_is_a_decline_row_and_the_texts_are_the_envelope_
         "indexer_e4m3_cache" not in sup.decode.declines
     )  # the e4m3 cache is served: the FlashInfer-side row retired
     assert "in-kernel dequant arm" in sup.decode.declines["indexer_e4m3_pool"]
-    # the five extend rows verbatim off the envelope (one spelling: the vendored declaration raises these texts)
+    # the five extend rows verbatim off the envelope (one spelling: cuDNN Frontend's declaration raises these texts)
     for key, token in (
         (
             "indexer_extend_fuse_prepare",
@@ -695,8 +700,8 @@ def test_every_errors_table_key_is_a_decline_row_and_the_texts_are_the_envelope_
             token in sup.extend.declines[key]
             and sup.extend.declines[key] == env.declines[key]
         ), key
-    # ONE decline table for the three forms: the vendored rows + the FlashInfer-side launch-grid row of one run at this pin on EVERY
-    # record (`indexer_extend_grid_rows`: 65,535 rows -- the vendored indexer's query compress of the decode AND the extend step launches
+    # ONE decline table for the three forms: cuDNN Frontend's rows + the FlashInfer-side launch-grid row of one run at this pin on EVERY
+    # record (`indexer_extend_grid_rows`: 65,535 rows -- cuDNN Frontend's indexer's query compress of the decode AND the extend step launches
     # with the run's row count as a CUDA grid dimension; not an envelope row, so not among DECLINE_KEYS, which the tripwire reads off the
     # envelope); the previous pin's projection bound (`extend_proj_slab_rows` -- the band slab rides the JIT route at every row count)
     # stays retired with its vocabulary
@@ -735,10 +740,11 @@ def test_every_errors_table_key_is_a_decline_row_and_the_texts_are_the_envelope_
     )
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_decode_light_gate_declines_past_the_launch_grid_bound_the_vendored_declaration_admits():
     """The decode grid cell of the launch-grid bound: batch 4096 x ``q_len`` 16 = 65,536 rows in ONE decode run -- the DECODE step's query
     compress shares the extend step's launch (the run's row count as a CUDA grid dimension) -- is the light gate's typed decline
-    (``qwen_3_8_block (decode): ...`` naming the bound, the rows and the remedy), while the vendored declaration on host tensors admits the
+    (``qwen_3_8_block (decode): ...`` naming the bound, the rows and the remedy), while cuDNN Frontend's declaration on host tensors admits the
     shape (the bound is this entry's, not the tree's); 4095 x 16 passes the gate; the probe (capability mocked to Rubin) carries the row on
     the decode record too, with the same text as the extend / prefill records."""
     pytest.importorskip("cutlass")
@@ -777,7 +783,7 @@ def test_decode_light_gate_declines_past_the_launch_grid_bound_the_vendored_decl
 
 def test_probe_declines_up_front_on_every_device():
     """The gate's own rows (the indexer geometry, the list form, the cache dtype, d_model, rope_dim) are declined on any device, named,
-    before any vendored code; the prefill / extend forms are refused by the plan-time gate with the follow-up named."""
+    before any cuDNN Frontend code; the prefill / extend forms are refused by the plan-time gate with the follow-up named."""
     from flashinfer.experimental.qwen_3_8_block import support
     from flashinfer.qwen_3_8_block import qwen_3_8_block_support
 
@@ -815,7 +821,7 @@ def test_probe_declines_up_front_on_every_device():
 @pytest.mark.usefixtures("rubin")
 def test_declined_geometry_is_typed_before_any_vendored_code(monkeypatch):
     """A geometry the gate declines (the shared list form; the e4m3 indexer cache): the probe says so, and ``prepare`` raises the typed
-    ``NotImplementedError`` naming it before the vendored tree is touched -- no declaration, no compile; likewise a step wider than the
+    ``NotImplementedError`` naming it before cuDNN Frontend is touched -- no declaration, no compile; likewise a step wider than the
     scorer's envelope and a page the scorer does not address (the light gates)."""
     from flashinfer.experimental.qwen_3_8_block import api as impl
     from flashinfer.qwen_3_8_block import (
@@ -826,7 +832,7 @@ def test_declined_geometry_is_typed_before_any_vendored_code(monkeypatch):
 
     def reached():
         raise AssertionError(
-            "the vendored tree was reached for a geometry the gate declines"
+            "cuDNN Frontend was reached for a geometry the gate declines"
         )
 
     monkeypatch.setattr(impl, "_frost_block", reached)
@@ -878,7 +884,7 @@ def test_declined_geometry_is_typed_before_any_vendored_code(monkeypatch):
             **common,
             **case.plan_args(),
         )
-    # the decode form past the launch-grid bound of one run (batch 4096 x q_len 16 = 65,536 rows): typed, named, before any vendored code
+    # the decode form past the launch-grid bound of one run (batch 4096 x q_len 16 = 65,536 rows): typed, named, before any cuDNN Frontend code
     with pytest.raises(NotImplementedError, match="65535") as info:
         prepare_qwen_3_8_block_bf16(
             "decode",
@@ -890,11 +896,11 @@ def test_declined_geometry_is_typed_before_any_vendored_code(monkeypatch):
     assert str(info.value).startswith(
         "qwen_3_8_block (decode):"
     ) and "= 65536 rows" in str(info.value)
-    # the extend / prefill forms' light gates before any vendored code: the page sizes, the e4m3 pool (no projection rows bound: a chunk past
+    # the extend / prefill forms' light gates before any cuDNN Frontend code: the page sizes, the e4m3 pool (no projection rows bound: a chunk past
     # 128 rows is served through the band slab's large-M tile, test_extend.py's ladder), the launch-grid bound of one run
     past_grid = dict(common, batch_size=32)
     for form in ("prefill", "extend"):
-        # one run past the launch-grid bound (65,535 rows at this pin): typed, named, before any vendored code -- and before the block
+        # one run past the launch-grid bound (65,535 rows at this pin): typed, named, before any cuDNN Frontend code -- and before the block
         # table sample is read (its single row never speaks)
         with pytest.raises(NotImplementedError, match="65535") as info:
             prepare_qwen_3_8_block_bf16(

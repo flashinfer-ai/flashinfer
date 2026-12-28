@@ -1,8 +1,8 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The adapter: FlashInfer arguments -> vendored cuDNN Frontend block declarations; plans, workspaces and the three forms' runs.
+"""The adapter: FlashInfer arguments -> cuDNN Frontend block declarations; plans, workspaces and the three forms' runs.
 
-A :class:`Qwen35BlockPlan` is one compiled declaration of the vendored ``GatedAttentionBlockFwd`` for one shape bucket
+A :class:`Qwen35BlockPlan` is one compiled declaration of cuDNN Frontend's ``GatedAttentionBlockFwd`` for one shape bucket
 (the form, the batch / token capacities, the page size and the pools' layout, the block table's row stride, the decode
 query length); ``prepare`` builds it outside CUDA-graph capture (it JIT-compiles the kernels and allocates the
 workspace), ``run`` launches it -- the first ``run`` after ``prepare`` may already be captured.  The functional entry
@@ -55,18 +55,18 @@ __all__ = [
 
 
 def _frost_block():
-    from ._cudnn_frost.gated_attention_block import GatedAttentionBlockFwd
+    from cudnn.gated_attention_block import GatedAttentionBlockFwd
 
     return GatedAttentionBlockFwd
 
 
-# --------------------------------------------------------------------------- the vendored tree in a FlashInfer process
+# --------------------------------------------------------------------------- cuDNN Frontend in a FlashInfer process
 
-# The vendored tree's two on-disk caches and the variables it reads for them (documented in the README, "Caches and environment").
+# cuDNN Frontend's two on-disk caches and the variables it reads for them (documented in the README, "Caches and environment").
 _ENV_COMPILED_CACHE = "CUDNN_FRONTEND_COMPILED_CACHE"
 _ENV_GEMM_SOURCE_CACHE = "CUDNN_FRONTEND_GEMM_KERNEL_CACHE"
 _VENDORED_BANNER = "%s is an experimental API"
-# The vendored classes log their own experimental banner on a logger named after the class; FlashInfer's ExperimentalWarning
+# cuDNN Frontend's classes log their own experimental banner on a logger named after the class; FlashInfer's ExperimentalWarning
 # is the one opt-in signal of this API, so exactly that record is dropped.
 _VENDORED_BANNER_LOGGERS = ("GatedAttentionBlockFwd", "SdpaFwdDslSm100")
 
@@ -78,28 +78,36 @@ class _DropVendoredBanner(logging.Filter):
 
 @functools.lru_cache(maxsize=1)
 def configure_vendored_tree() -> Dict[str, Any]:
-    """Once per process, before the first plan: point the vendored cuDNN Frontend tree's two on-disk caches under FlashInfer's
-    cache root and drop its duplicate experimental banner.  Returns the cache facts a plan records in its ``declaration``.
+    """Once per process, before the first plan: put cuDNN Frontend's two on-disk caches under FlashInfer's cache root and drop
+    its duplicate experimental banner.  Returns the cache facts a plan records in its ``declaration``.
 
-    The compiled-plan cache (``compile_cached``: the exported kernel objects, reloaded in milliseconds at the next start-up) goes
-    to ``FLASHINFER_CACHE_DIR/qwen_3_5_block/compiled_plans`` and the rendered GEMM sources to ``.../gemm_sources`` -- unless the
-    caller already chose a location through the tree's own variables (``CUDNN_FRONTEND_COMPILED_CACHE``,
-    ``CUDNN_FRONTEND_GEMM_KERNEL_CACHE``), which win.  ``CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1`` turns the first cache off; the
+    Both caches belong to the installed ``cudnn`` package and so are process-wide, shared with every other FlashInfer path that
+    runs cuDNN Frontend kernels.  The compiled-plan cache (``compile_cached``: the exported kernel objects, reloaded in
+    milliseconds at the next start-up) takes FlashInfer's one location for it (``flashinfer.utils._configure_cudnn_compiled_cache``:
+    ``FLASHINFER_CACHE_DIR/cudnn_frontend/compiled_plans``) and the rendered GEMM sources go to ``.../cudnn_frontend/gemm_sources``
+    -- unless the caller already chose a location (``CUDNN_FRONTEND_COMPILED_CACHE`` or ``compiled_cache.set_cache_dir()``,
+    ``CUDNN_FRONTEND_GEMM_KERNEL_CACHE``), which wins.  ``CUDNN_FRONTEND_DISABLE_COMPILED_CACHE=1`` turns the first cache off; the
     second is where the JIT writes the source it imports and cannot be turned off.  Nothing is written here: the directories
     are created by the first compile.
     """
     from flashinfer.jit.env import FLASHINFER_CACHE_DIR
+    from flashinfer.utils import _configure_cudnn_compiled_cache
 
-    from ._cudnn_frost.frost import compiled_cache
+    from cudnn.frost import compiled_cache
 
-    root = FLASHINFER_CACHE_DIR / "qwen_3_5_block"
-    compiled_plans = os.environ.get(_ENV_COMPILED_CACHE)
-    if not compiled_plans:
-        compiled_plans = str(root / "compiled_plans")
-        compiled_cache.set_cache_dir(compiled_plans)
+    root = FLASHINFER_CACHE_DIR / "cudnn_frontend"
+    _configure_cudnn_compiled_cache()
+    override = getattr(
+        compiled_cache, "_dir_override", None
+    )  # set_cache_dir()'s storage; it wins over the variable
+    compiled_plans = (
+        str(override)
+        if override is not None
+        else os.environ.get(_ENV_COMPILED_CACHE, "")
+    )
     gemm_sources = os.environ.get(_ENV_GEMM_SOURCE_CACHE)
     if not gemm_sources:
-        # the tree reads the variable at every compile (no setter exists for this cache); set only when the caller left it unset
+        # cuDNN Frontend reads the variable at every compile (no setter exists for this cache); set only when the caller left it unset
         gemm_sources = str(root / "gemm_sources")
         os.environ[_ENV_GEMM_SOURCE_CACHE] = gemm_sources
     for name in _VENDORED_BANNER_LOGGERS:
@@ -322,12 +330,12 @@ def kv_views_unified(
     """The block's ``[num_pages, num_kv_heads, page_size, head_dim]`` K and V views of a serving stack's packed K|V pool -- strides only, no copy.
 
     ``kv_cache`` is the ONE ``[num_pages, H_kv, page_size, 2 x D]`` tensor a stack keeps per layer, K in columns ``[0, D)`` and V in
-    ``[D, 2D)`` of every row (the 24 / 4 model family's bf16 cache ``[pages, 4, 16 or 32, 512]``; the vendored tree's ``unified`` pool
+    ``[D, 2D)`` of every row (the 24 / 4 model family's bf16 cache ``[pages, 4, 16 or 32, 512]``; cuDNN Frontend's ``unified`` pool
     layout): the two views are ``kv_cache[..., :D]`` and ``kv_cache[..., D:]`` -- on a contiguous pool both with strides
     ``(H_kv x page_size x 2D, page_size x 2D, 2D, 1)``, the V base ``D`` elements past the K base -- and any strides the stack chose bind
     as long as ``D`` is contiguous and every other stride a 16-byte multiple.  Typed ``ValueError`` naming the operand on any other form
     (a 5-D ``[num_pages, 2, ...]`` buffer or a ``(k, v)`` pair under this spelling among them, each pointed at the spelling it binds
-    under); the pool contract the kernels bind is checked here and again by the vendored block."""
+    under); the pool contract the kernels bind is checked here and again by cuDNN Frontend's block."""
     spelled = KV_LAYOUT_SHAPES[KV_LAYOUT_UNIFIED]
     if isinstance(kv_cache, (tuple, list)):
         raise ValueError(
@@ -388,7 +396,7 @@ def kv_views(
     (``"HND"``) buffer, a ``(k_cache, v_cache)`` pair of 4-D tensors in the same layouts, or -- ``kv_layout="UNIFIED"`` -- the stack's
     packed K|V pool, ONE ``[num_pages, H_kv, page_size, 2 x D]`` tensor bound as its two halves (:func:`kv_views_unified`).  Typed
     ``ValueError`` naming the operand on any other form; the pool contract the kernels bind (``D`` contiguous, every other stride a
-    16-byte multiple, a 16-byte-aligned base) is checked here and again by the vendored block."""
+    16-byte multiple, a 16-byte-aligned base) is checked here and again by cuDNN Frontend's block."""
     layout = str(kv_layout).upper()
     if layout == KV_LAYOUT_UNIFIED:
         return kv_views_unified(
@@ -804,7 +812,7 @@ def prepare(
 ) -> Qwen35BlockPlan:
     """Declare, check and compile the block for one shape bucket; see :func:`flashinfer.qwen_3_5_block.prepare_qwen_3_5_block_bf16`.
 
-    ``_declaration_overrides`` is a test hook, not part of the API: extra keywords for the vendored declaration (for instance
+    ``_declaration_overrides`` is a test hook, not part of the API: extra keywords for cuDNN Frontend's declaration (for instance
     ``{"fuse_cache_write": False}`` to run the write-through as its own launch); the public entry points never pass it."""
     if form not in FORMS:
         raise ValueError(f"qwen_3_5_block: form must be one of {FORMS}, got {form!r}")
@@ -844,8 +852,8 @@ def prepare(
     g = geometry.frost()
     dm, rope = geometry.d_model, geometry.rope_dim
     Fwd = _frost_block()
-    # The geometry gate require_served ran mirrors the vendored tree's rules; with the tree imported, re-read them -- a re-vendor that
-    # moved a rule fails here, loudly, like the capture-safe hook below, never as a plan the gate and the tree read differently.
+    # The geometry gate require_served ran mirrors cuDNN Frontend's rules; with ``cudnn`` imported, re-read them -- a cuDNN Frontend release that
+    # moved a rule fails here, loudly, like the capture-safe hook below, never as a plan the gate and cuDNN Frontend read differently.
     _support.check_vendored_rules()
 
     def mk(*shape):
@@ -1016,13 +1024,13 @@ def prepare(
             **knobs,
         )
     # The projection GEMMs on the capture-safe JIT route by construction (the paged forms set it themselves; the dense prefill
-    # form does not yet -- a cuDNN Frontend follow-up -- and the vendored tree carries no cuDNN backend to query).  The hook
-    # reaches into the vendored block; a re-vendor that renames these attributes must fail here, loudly, not drop the route.
+    # form does not yet -- a cuDNN Frontend follow-up).  The hook
+    # reaches into cuDNN Frontend's block; a cuDNN Frontend release that renames these attributes must fail here, loudly, not drop the route.
     missing = [a for a in ("_proj", "_out_proj", "_stages") if not hasattr(blk, a)]
     if missing:
         raise RuntimeError(
-            f"qwen_3_5_block: the vendored GatedAttentionBlockFwd no longer carries {missing}; the adapter's capture-safe hook "
-            "(api.prepare) must be updated with the re-vendored tree"
+            f"qwen_3_5_block: cuDNN Frontend's GatedAttentionBlockFwd no longer carries {missing}; the adapter's capture-safe hook "
+            "(api.prepare) must be updated with the installed cuDNN Frontend"
         )
     for st in (blk._proj, blk._out_proj):
         if st is not None:
@@ -1034,7 +1042,7 @@ def prepare(
     if form == "extend":
         out_proj_tile, live_multiple = _out_projection_row_granularity(blk, dtype)
         # By construction the template picks the widest vector that divides the declared capacity, so this never fires; it is the
-        # tripwire for a re-vendor that changes the rule.
+        # tripwire for a cuDNN Frontend release that changes the rule.
         if rows % live_multiple:
             raise ValueError(
                 f"qwen_3_5_block: token_capacity={rows} must be a multiple of {live_multiple} on a plan of at most {SMALL_CAPACITY} tokens "
@@ -1075,14 +1083,14 @@ def prepare(
         gate_fused=bool(getattr(blk, "gate_fused", False)),
         cache_write_fused=bool(getattr(blk, "cache_write_fused", False)),
         # what runs for stage (1): the fused norm + RoPE projection fork, or -- at decode row counts (B x q_len <= 128), the
-        # vendored declaration's own lowering -- the small-M slab GEMM and the norm + RoPE pass, with the paged write-through
+        # cuDNN Frontend declaration's own lowering -- the small-M slab GEMM and the norm + RoPE pass, with the paged write-through
         # folded into that launch below 128 rows (`cache_write_in_norm_rope`) and the separate cache write past them
         fuse_norm_rope_effective=bool(
             getattr(
                 blk, "fuse_norm_rope_effective", getattr(blk, "fuse_norm_rope", False)
             )
         ),
-        # the vendored defaults of the decode step, read back (the block passes neither knob; both are performance-only: the
+        # cuDNN Frontend's defaults of the decode step, read back (the block passes neither knob; both are performance-only: the
         # same bytes land in `out` and in the pools either way) -- where the lowered chain's write-through runs, and programmatic
         # dependent launch: `use_pdl` the resolved switch (`None` resolves True on the decode tile's routes on cc 10.7, False
         # everywhere else), the declaration as given, the stages launching with the attribute, whether every switched stage does
@@ -1140,11 +1148,11 @@ def prepare(
     )
 
 
-# The token capacity up to which the vendored out projection takes the small-capacity (swap-AB) GEMM route; the vendored
-# ``kernels/proj_gemm.py`` ``SMALL_M_MAX``.  Read from the tree when available so the two cannot drift.
+# The token capacity up to which cuDNN Frontend's out projection takes the small-capacity (swap-AB) GEMM route; cuDNN Frontend's
+# ``kernels/proj_gemm.py`` ``SMALL_M_MAX``.  Read from cuDNN Frontend when available so the two cannot drift.
 def _small_capacity() -> int:
     try:
-        from ._cudnn_frost.gated_attention_block.kernels import proj_gemm
+        from cudnn.gated_attention_block.kernels import proj_gemm
 
         return int(proj_gemm.SMALL_M_MAX)
     except Exception:  # noqa: BLE001 - the number is informational in error messages
@@ -1172,10 +1180,10 @@ def _out_projection_row_granularity(
         return name, 1
     itemsize = torch.empty((), dtype=dtype).element_size()
     try:
-        from ._cudnn_frost.gemm.frost.sm100 import compiler as gemm_compiler
+        from cudnn.gemm.frost.sm100 import compiler as gemm_compiler
 
         vec_bytes = int(gemm_compiler._epi_vec_bytes(jit.chain, config))
-    except Exception:  # noqa: BLE001 - a re-vendored compiler without the helper: the catalog's widest half-precision vector
+    except Exception:  # noqa: BLE001 - a cuDNN Frontend compiler without the helper: the catalog's widest half-precision vector
         vec_bytes = 64
     return name, max(1, vec_bytes // itemsize)
 
