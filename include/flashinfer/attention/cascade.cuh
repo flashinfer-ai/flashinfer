@@ -227,6 +227,29 @@ __global__ void AttentionSumKernel(DTypeIn* __restrict__ V, DTypeO* __restrict__
 }
 
 template <uint32_t vec_size, typename DTypeIn, typename DTypeO>
+__device__ __forceinline__ void store_single_state(const DTypeIn* V, float s, DTypeO* v_merged,
+                                                   float* s_merged, uint32_t src_idx,
+                                                   uint32_t dst_idx, uint32_t head_dim, uint32_t tx,
+                                                   bool write_s) {
+  if (isnan(s)) {
+    vec_t<float, vec_size> v;
+    v.fill(s);
+    v.cast_store(v_merged + dst_idx * head_dim + tx * vec_size);
+  } else if (s == -math::inf) {
+    vec_t<DTypeO, vec_size> v;
+    v.fill(DTypeO(0.f));
+    v.store(v_merged + dst_idx * head_dim + tx * vec_size);
+  } else {
+    vec_t<DTypeO, vec_size> v;
+    v.cast_load(V + src_idx * head_dim + tx * vec_size);
+    v.store(v_merged + dst_idx * head_dim + tx * vec_size);
+  }
+  if (write_s && s_merged != nullptr) {
+    s_merged[dst_idx] = s;
+  }
+}
+
+template <uint32_t vec_size, typename DTypeIn, typename DTypeO>
 __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S,
                                   DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                   uint32_t num_index_sets, uint32_t num_heads, uint32_t head_dim) {
@@ -245,19 +268,8 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
   }
 
   if (num_index_sets == 1) {
-    float s = S[pos * num_heads + head_idx];
-    if (isnan(s)) {
-      vec_t<float, vec_size> v;
-      v.fill(s);
-      v.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-    } else {
-      vec_t<DTypeO, vec_size> v;
-      v.cast_load(V + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-      v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-    }
-    if (tx == 0 && s_merged != nullptr) {
-      s_merged[pos * num_heads + head_idx] = s;
-    }
+    const uint32_t idx = pos * num_heads + head_idx;
+    store_single_state<vec_size>(V, S[idx], v_merged, s_merged, idx, idx, head_dim, tx, tx == 0);
     return;
   }
 
@@ -428,19 +440,10 @@ __global__ void PersistentVariableLengthMergeStatesKernel(
     }
 
     if (num_index_sets == 1) {
-      float s = S[indptr[pos] * num_heads + head_idx];
-      if (isnan(s)) {
-        vec_t<float, vec_size> v;
-        v.fill(s);
-        v.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-      } else {
-        vec_t<DTypeO, vec_size> v;
-        v.cast_load(V + (indptr[pos] * num_heads + head_idx) * head_dim + tx * vec_size);
-        v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-      }
-      if (tx == 0 && ty == 0 && s_merged != nullptr) {
-        s_merged[pos * num_heads + head_idx] = s;
-      }
+      const uint32_t src_idx = indptr[pos] * num_heads + head_idx;
+      const uint32_t dst_idx = pos * num_heads + head_idx;
+      store_single_state<vec_size>(V, S[src_idx], v_merged, s_merged, src_idx, dst_idx, head_dim,
+                                   tx, tx == 0 && ty == 0);
       continue;
     }
 
