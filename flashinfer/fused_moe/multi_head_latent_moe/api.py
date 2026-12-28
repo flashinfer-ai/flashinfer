@@ -397,6 +397,7 @@ def multi_head_latent_moe(
         if (weights.backend, dim, weights.inter) != ("sm90", 512, 2048):
             raise ValueError("paired requires SM90 D512/I2048")
         expert_kwargs["cluster_up"] = 2
+        expert_kwargs["cluster_down"] = 2
     if units:
         expert_kwargs["units"] = pair[0]
     if weights.quantization != "bf16":

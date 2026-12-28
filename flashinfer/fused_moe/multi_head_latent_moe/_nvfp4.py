@@ -42,14 +42,21 @@ def _choose_weight_scale(block, seed, GROUPS: tl.constexpr):
 
 @triton.jit
 def _encode_blocks(
-    values, GROUPS: tl.constexpr, WEIGHT: tl.constexpr, HIDDEN: tl.constexpr
+    values,
+    GROUPS: tl.constexpr,
+    WEIGHT: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    restore=None,
 ):
     block = tl.reshape(values, (GROUPS, 16))
     # Inputs and weights are already multiplied by 32 and 1024 respectively.
     # FC1 multiplies two factors in 2^15 units. Retain 2^5 for the next GEMM.
     gain: tl.constexpr = 2.98023223876953125e-8 if HIDDEN else 1.0
+    # In the SM120 epilogue the extra power-of-two factor is common
+    # to every value. Undo it once on the two quantization coefficients.
+    unit = gain if restore is None else gain * restore
     peak = tl.max(tl.abs(block), axis=1)
-    initial = tl.clamp(peak * (gain / 6.0), 0.015625, 448.0).to(tl.float8e4nv)
+    initial = tl.clamp(peak * (unit / 6.0), 0.015625, 448.0).to(tl.float8e4nv)
     if WEIGHT:
         scale = _choose_weight_scale(block, initial, GROUPS)
     else:
@@ -63,7 +70,7 @@ def _encode_blocks(
             is_pure=True,
             pack=1,
         )
-        normalized = block * (inverse[:, None] * gain)
+        normalized = block * (inverse[:, None] * unit)
     else:
         normalized = block * (1.0 / scale[:, None])
     even, odd = tl.split(tl.reshape(normalized, (GROUPS * 8, 2)))
@@ -231,28 +238,29 @@ def _dot(A, AS, B, BS, left, right, K: tl.constexpr):
 
 
 @triton.jit
-def _swiglu_scaled(accum):
+def _swiglu_scaled(accum, boost=1.0, restore=1.0):
     gate, up = tl.split(tl.reshape(accum, (128, 64, 2)))
     # 7 * 32 * 1024 in accumulator units. Gate has an upper clamp only.
-    gate = tl.minimum(gate, 229376.0)
-    up = tl.clamp(up, -229376.0, 229376.0)
+    cap = 229376.0 * boost
+    gate = tl.minimum(gate, cap)
+    up = tl.clamp(up, -cap, cap)
     # Keep separate FP32 roundings for -1.702/32768 and log2(e).
     sigmoid = tl.inline_asm_elementwise(
         """{
            .reg .f32 z;
-           mul.rn.f32 z, $1, 0fb859db23;
+           mul.rn.f32 z, $1, $2;
            mul.rn.f32 z, z, 0f3fb8aa3b;
            ex2.approx.ftz.f32 z, z;
            add.rn.f32 z, z, 0f3f800000;
            rcp.approx.ftz.f32 $0, z;
         }""",
-        constraints="=f,f",
-        args=[gate],
+        constraints="=f,f,f",
+        args=[gate, tl.full((), -1.702 / 32768.0, tl.float32) * restore],
         dtype=tl.float32,
         is_pure=True,
         pack=1,
     )
-    return (gate * sigmoid) * (up + 32768.0)
+    return (gate * sigmoid) * (up + 32768.0 * boost)
 
 
 @triton.jit
@@ -305,7 +313,7 @@ def _sm120_scales(S, tile, k, K: tl.constexpr, ROWS: tl.constexpr):
     i = tl.arange(0, ROWS * 8)
     if ROWS == 64:
         i = (i // 8) * 16 + (tile & 1) * 8 + i % 8
-    data = tl.load(S + start + i)
+    data = tl.load(S + start + i, eviction_policy="evict_last")
     block = tl.reshape(data, (2, 32, ROWS // 32, 4))
     return tl.reshape(tl.permute(block, (2, 1, 0, 3)), (ROWS, 8))
 
@@ -345,10 +353,10 @@ def _sm120_first(
     boost, restore = tl.load(gain), tl.load(gain + 1)
     base = tl.program_id(0) * PANELS
     for i in tl.range(PANELS, loop_unroll_factor=2):
-        panel = (base + i + tile) & 31
+        panel = base + i
         prod = _sm120_dot(A, AS, B, BS, tile, expert * 32 + panel, 512, ROWS)
-        act = _swiglu_scaled(prod * restore) * boost
-        codes, scales = _encode_blocks(act, ROWS * 4, False, True)
+        act = _swiglu_scaled(prod, boost, restore)
+        codes, scales = _encode_blocks(act, ROWS * 4, False, True, restore)
         H.store([ROWS * tile, 32 * panel], tl.reshape(codes, (ROWS, 32)))
         r = tile * ROWS + tl.arange(0, ROWS)
         group = 4 * panel + tl.arange(0, 4)
@@ -364,7 +372,7 @@ def _sm120_second(A, AS, B, BS, owners, valid, Y, gain, start, ROWS: tl.constexp
         return
     expert = tl.load(owners + owner_tile)
     row = tl.arange(0, ROWS)
-    panel = (tl.program_id(0) + tile) & 3
+    panel = tl.program_id(0)
     prod = _sm120_dot(A, AS, B, BS, tile, expert * 4 + panel, 2048, ROWS)
     col = panel * 128 + tl.arange(0, 128)
     dst = (
@@ -404,7 +412,7 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
             aq, scales, mapping, valid, ordered, ordered_scales, start, num_warps=8
         )
         if sm120:
-            _sm120_first[(8, tiles)](
+            _sm120_first[(16, tiles)](
                 inputs,
                 ordered_scales,
                 first_w,
@@ -416,7 +424,7 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
                 gain,
                 start,
                 128,
-                4,
+                2,
                 num_warps=4,
                 num_stages=3,
             )

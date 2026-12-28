@@ -167,18 +167,35 @@ def _sm120_input(X, Q, S):
 
 
 @triton.jit
+def _sm120_gather(X, XS, Src, Count, A, AS, start, BM: tl.constexpr):
+    # One gathered 512-byte activation per routed slot for all 32 FC1 panels.
+    pid = tl.program_id(0)
+    if start + pid // (BM // 8) >= tl.load(Count):
+        return
+    row = pid * 8 + tl.arange(0, 8)
+    src = tl.load(Src + start * BM + row)
+    col = tl.arange(0, 512)
+    valid = src >= 0
+    x = tl.load(
+        X + src[:, None].to(tl.int64) * 512 + col[None, :], valid[:, None], other=0.0
+    )
+    sx = tl.load(XS + src, valid, other=0.0)
+    tl.store(A + row[:, None] * 512 + col[None, :], x, eviction_policy="evict_last")
+    tl.store(AS + row, sx)
+
+
+@triton.jit
 def _sm120_tile(
     X,
     XS,
     W,
     WS,
-    Src,
     Y,
     YS,
     GX,
     coords,
-    alpha,
-    limit,
+    alpha: tl.constexpr,
+    limit: tl.constexpr,
     FIRST: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -188,28 +205,16 @@ def _sm120_tile(
     DIM: tl.constexpr = 2048 if FIRST else 512
     RED: tl.constexpr = 512 if FIRST else 2048
     COLS: tl.constexpr = BN * 2 if FIRST else BN
-    expert, block, local, tile = coords
+    expert, local, tile = coords
     offsets = tl.arange(0, ROWS)
-    m = block * BM + offsets
     row = local * BM + offsets
-    if FIRST:
-        src = tl.load(Src + m)
-        valid = src >= 0
-        addr = src
-        ptr = X + addr[:, None].to(tl.int64) * RED + tl.arange(0, BK)[None, :]
     wrow = (expert * (DIM // BN) + tile) * COLS
     acc = tl.full((ROWS, COLS), 0.0, tl.float32)
     for i in range(RED // BK):
-        if FIRST:
-            a = tl.load(ptr + i * BK, valid[:, None], other=0.0)
-        else:
-            a = X.load([local * BM, i * BK])
+        a = X.load([local * BM, i * BK])
         w = W.load([wrow, i * BK])
         acc = tl.dot(a, tl.trans(w), acc, max_num_imprecise_acc=BK)
-    if FIRST:
-        sx = tl.load(XS + src, valid, other=0.0)
-    else:
-        sx = tl.load(XS + row)
+    sx = tl.load(XS + row)
     sw = tl.load(WS + wrow + tl.arange(0, COLS))
     acc *= sx[:, None]
     acc *= sw[None, :]
@@ -240,10 +245,9 @@ def _sm120_tile(
         values = q.to(tl.float8e4nv)
     else:
         values = acc.to(tl.bfloat16)
-    dst = row if FIRST else m
     n = tile * BN + tl.arange(0, BN)
-    out = Y + dst.to(tl.int64)[:, None] * DIM + n[None, :]
-    tl.store(out, values, eviction_policy="evict_last" if FIRST else "")
+    out = Y + row[:, None] * DIM + n[None, :]
+    tl.store(out, values, eviction_policy="evict_last" if FIRST else "evict_first")
 
 
 @triton.jit
@@ -261,35 +265,29 @@ def _sm120_project(
     YS,
     GX,
     start,
-    alpha,
-    limit,
+    alpha: tl.constexpr,
+    limit: tl.constexpr,
     FIRST: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    GROUP: tl.constexpr,
 ):
     DIM: tl.constexpr = 2048 if FIRST else 512
     COLS: tl.constexpr = DIM // BN
     pid = tl.program_id(0)
     local, tile = pid // COLS, pid % COLS
-    count = tl.num_programs(0) // COLS
-    if GROUP > 1:
-        local, tile = tl.swizzle2d(local, tile, count, COLS, GROUP)
     block = start + local
     if block >= tl.load(Count):
         return
-    coords = (tl.load(Blk + block), block, local, tile)
+    coords = (tl.load(Blk + block), local, tile)
     if BM == 128:
         if tl.load(Src + block * BM + 64) < 0:
             if tl.load(Src + block * BM + 32) < 0:
-                x32 = X if FIRST else X32
                 _sm120_tile(
-                    x32,
+                    X32,
                     XS,
                     W,
                     WS,
-                    Src,
                     Y,
                     YS,
                     GX,
@@ -303,13 +301,11 @@ def _sm120_project(
                     32,
                 )
             else:
-                x64 = X if FIRST else X64
                 _sm120_tile(
-                    x64,
+                    X64,
                     XS,
                     W,
                     WS,
-                    Src,
                     Y,
                     YS,
                     GX,
@@ -323,9 +319,7 @@ def _sm120_project(
                     64,
                 )
             return
-    _sm120_tile(
-        X, XS, W, WS, Src, Y, YS, GX, coords, alpha, limit, FIRST, BM, BN, BK, BM
-    )
+    _sm120_tile(X, XS, W, WS, Y, YS, GX, coords, alpha, limit, FIRST, BM, BN, BK, BM)
 
 
 def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
@@ -345,13 +339,21 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
     q = TensorDescriptor.from_tensor(hq, [bm, 64])
     q64 = TensorDescriptor.from_tensor(hq, [64, 64])
     q32 = TensorDescriptor.from_tensor(hq, [32, 64])
+    aq = x.new_empty((chunk, 512), dtype=_DTYPE)
+    asc = x.new_empty(chunk, dtype=torch.float32)
+    a = TensorDescriptor.from_tensor(aq, [bm, 64])
+    a64 = TensorDescriptor.from_tensor(aq, [64, 64])
+    a32 = TensorDescriptor.from_tensor(aq, [32, 64])
     for start in range(0, m_max, chunk):
         rows = min(m_max - start, chunk)
+        _sm120_gather[(rows // 8,)](
+            xq, xs, src, nvb, aq, asc, start // bm, bm, num_warps=4
+        )
         _sm120_project[(rows // bm * 32,)](
-            xq,
-            None,
-            None,
-            xs,
+            a,
+            a64,
+            a32,
+            asc,
             w1,
             s1,
             src,
@@ -367,7 +369,6 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
             bm,
             64,
             64,
-            64,
             num_warps=4,
             num_stages=3,
         )
@@ -381,7 +382,7 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
             src,
             blocks,
             nvb,
-            y,
+            y[start:],
             None,
             None,
             start // bm,
@@ -391,9 +392,8 @@ def _sm120_run(x, src, blocks, nvb, weights, m_max, bm):
             bm,
             128,
             64,
-            1,
             num_warps=4,
-            num_stages=4,
+            num_stages=3,
         )
     return y
 

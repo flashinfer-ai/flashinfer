@@ -277,8 +277,8 @@ def run_down_sm90(
 ):
     """K2: y [m_max, D] bf16 = h @ W_down per 128-row expert block, fp32 accumulation."""
     groups, dim, inter = w2.shape
-    if src is not None and cluster_m != 1:
-        raise ValueError("Skipping padded halves requires single-CTA FC2")
+    if src is not None and cluster_m not in (1, 2):
+        raise ValueError("Skipping padded halves supports one or two CTAs per cluster")
     y = _slot_rows(m_max, dim, h.device, out)
     num_ctas = num_ctas or _max_ctas(cluster_m, _device_index(h))
     stream = torch._C._cuda_getCurrentRawStream(_device_index(h))
@@ -403,7 +403,7 @@ def run_experts_sm90(
     skip_upper = (
         gather_a
         and cluster_up == 2
-        and cluster_down == 1
+        and cluster_down in (1, 2)
         and dim == 512
         and inter == 2048
         and h_vec == 4
@@ -430,4 +430,5 @@ def run_experts_sm90(
         m_max,
         src=src if skip_upper else None,
         cluster_m=cluster_down,
+        stages=4 if skip_upper else 3,
     )
