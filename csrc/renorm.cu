@@ -85,11 +85,14 @@ void top_k_renorm_probs(TensorView probs, TensorView renorm_probs,
     return true;
   });
 
-  if (status == cudaErrorNotSupported) {
+  if (status == cudaErrorCooperativeLaunchTooLarge) {
     TVM_FFI_ICHECK(false)
         << "top_k_renorm_probs cannot launch its multi-CTA kernel because a single row requires "
            "more CTAs than the GPU can keep resident concurrently (vocab_size="
-        << vocab_size << "), which would deadlock on the inter-CTA software barrier.";
+        << vocab_size
+        << "), which would deadlock on the inter-CTA software barrier. Use "
+           "top_k_top_p_sampling_from_probs(..., filter_apply_order=\"joint\") when joint "
+           "filtering semantics are acceptable, or top_k_sampling_from_probs.";
   }
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "TopKRenormProb failed with error code " << cudaGetErrorString(status);
@@ -123,7 +126,7 @@ void top_k_mask_logits(TensorView logits, TensorView mask_logits,
     return true;
   });
 
-  if (status == cudaErrorNotSupported) {
+  if (status == cudaErrorNotSupported || status == cudaErrorCooperativeLaunchTooLarge) {
     TVM_FFI_ICHECK(false)
         << "top_k_mask_logits cannot launch its multi-CTA kernel because the GPU cannot guarantee "
            "concurrent residency for all participating CTAs across the inter-CTA software barrier "

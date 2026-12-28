@@ -40,6 +40,19 @@ inline sampling::TopKTieBreak ParseTopKTieBreak(int64_t tie_break) {
   }
 }
 
+inline void CheckRadixTopKConcurrencyStatus(cudaError_t status, const char* op_name,
+                                            const char* dim_name, unsigned int dim_size,
+                                            const char* fallback_hint = nullptr) {
+  if (status == cudaErrorCooperativeLaunchTooLarge) {
+    TVM_FFI_ICHECK(false) << op_name
+                          << " cannot launch its multi-CTA kernel because a single row requires "
+                             "more CTAs than the GPU can keep resident concurrently ("
+                          << dim_name << "=" << dim_size
+                          << "), which would deadlock on the inter-CTA software barrier."
+                          << (fallback_hint ? fallback_hint : "");
+  }
+}
+
 void radix_topk(TensorView input, TensorView output_indices,
                 Optional<TensorView> maybe_output_values,
                 Optional<TensorView> maybe_row_states_buffer, int64_t top_k, bool sorted_output,
@@ -81,6 +94,10 @@ void radix_topk(TensorView input, TensorView output_indices,
     return true;
   });
 
+  CheckRadixTopKConcurrencyStatus(
+      status, "top_k", "vocab_size", d,
+      " If called via top_k_top_p_sampling_from_probs, use filter_apply_order=\"joint\" or "
+      "top_k_sampling_from_probs.");
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "TopK failed with error code " << cudaGetErrorString(status);
 }
@@ -171,6 +188,7 @@ void radix_topk_page_table_transform(TensorView input, TensorView output_page_ta
     dispatch_with_page_table_policy(sampling::DirectPageTableKernelPolicy<int32_t>{});
   }
 
+  CheckRadixTopKConcurrencyStatus(status, "top_k_page_table_transform", "max_len", max_len);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "TopKPageTableTransform failed with error code " << cudaGetErrorString(status);
 }
@@ -224,6 +242,7 @@ void radix_topk_ragged_transform(TensorView input, TensorView output_indices, Te
     return true;
   });
 
+  CheckRadixTopKConcurrencyStatus(status, "top_k_ragged_transform", "max_len", max_len);
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "TopKRaggedTransform failed with error code " << cudaGetErrorString(status);
 }

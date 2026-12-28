@@ -91,7 +91,7 @@ inline cudaError_t CheckRadixTopKMultiCTAConcurrency(const void* kernel, uint32_
   // device-side software barrier; if one group needs more CTAs than the GPU
   // can keep resident concurrently, the launch would deadlock permanently.
   if (ctas_per_group > max_concurrent_ctas) {
-    return cudaErrorNotSupported;
+    return cudaErrorCooperativeLaunchTooLarge;
   }
   return cudaSuccess;
 }
