@@ -132,6 +132,64 @@ def test_append_paged_kv_cache(contiguous):
     )
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("mla", [False, True])
+def test_append_paged_kv_cache_skips_padding_rows(mla, quantized):
+    if quantized:
+        _skip_if_fp8_e4m3_scale_unsupported()
+    fp8 = torch.float8_e4m3fn
+
+    def i32(x):
+        return torch.tensor(x, dtype=torch.int32, device="cuda:0")
+
+    def cache(*row_shape, dtype=torch.float16):
+        return torch.zeros(2, 16, *row_shape, dtype=dtype, device="cuda:0")
+
+    # kv_indptr is a view, so indptr[-1] is 1: a padding row that is not skipped
+    # writes to page 1, which this batch does not own.
+    paging = (i32([0, 1]), i32([1, 0, 1])[1:], i32([2]))
+    row_shapes = [(512,), (64,)] if mla else [(2, 64), (2, 64)]
+    rows = [
+        torch.randn(4, *shape, dtype=torch.float16, device="cuda:0")
+        for shape in row_shapes
+    ]
+
+    def append(nnz):
+        # Rows past the two real ones get batch index -1.
+        batch_indices, positions = flashinfer.get_batch_indices_positions(
+            i32([0, 2]), i32([2]), nnz=nnz
+        )
+        args = (*(row[:nnz] for row in rows), batch_indices, positions)
+        if mla and quantized:
+            caches = [cache(256, dtype=torch.uint8), cache(32, dtype=fp8)]
+            caches.append(cache(64, dtype=fp8))
+            flashinfer.nvfp4_quantize_append_paged_mla_kv_cache(
+                *args, *caches, *paging, ckv_scale=1.0, kpe_scale=1.0
+            )
+        elif mla:
+            caches = [cache(512), cache(64)]
+            flashinfer.append_paged_mla_kv_cache(*args, *caches, *paging)
+        elif quantized:
+            caches = [cache(2, 32, dtype=torch.uint8) for _ in range(2)]
+            caches += [cache(2, 4, dtype=fp8) for _ in range(2)]
+            flashinfer.nvfp4_quantize_append_paged_kv_cache(
+                *args,
+                tuple(caches[:2]),
+                tuple(caches[2:]),
+                *paging,
+                k_scale=1.0,
+                v_scale=1.0,
+            )
+        else:
+            caches = [cache(2, 64), cache(2, 64)]
+            flashinfer.append_paged_kv_cache(*args, tuple(caches), *paging)
+        return caches
+
+    for padded, expected in zip(append(4), append(2), strict=True):
+        assert expected[0, :2].float().any()
+        assert torch.equal(padded, expected)
+
+
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("head_dim", [128, 512])
