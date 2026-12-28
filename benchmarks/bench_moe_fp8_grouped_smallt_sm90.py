@@ -85,7 +85,7 @@ def _layer(args, backend):
             ),
             experts=ExpertConfig(intermediate_size=args.intermediate),
             activation=SwiGLU(),
-            execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=16),
+            execution=ExecutionConfig(enable_pdl=args.pdl, tune_max_num_tokens=16),
             **options,
         )
     )
@@ -129,6 +129,11 @@ def main():
         "--rounds", type=int, default=1, help="Independent routing samples"
     )
     parser.add_argument("--autotune", action="store_true", help="Tune before timing")
+    parser.add_argument(
+        "--pdl",
+        action=argparse.BooleanOptionalAction,
+        help="Enable or disable programmatic dependent launch (default: device auto)",
+    )
     parser.add_argument(
         "--backends",
         nargs="+",

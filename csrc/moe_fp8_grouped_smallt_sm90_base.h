@@ -294,7 +294,7 @@ __device__ __forceinline__ float2 fc1_lane(const uint4* staged_x, const __nv_bfl
 
 // Each CTA stages one token, then computes one row per warp for one routing slot.
 // The launcher ensures H is a multiple of UNR swizzled 512-column tiles.
-template <int UNR, int FIXED_H = 0>
+template <bool EnablePDL, int UNR, int FIXED_H = 0>
 __global__ __launch_bounds__(512, 2) void fc1_decode(const __nv_bfloat16* __restrict__ X,
                                                      const uint8_t* __restrict__ W13,
                                                      const float* __restrict__ W13S,
@@ -308,7 +308,7 @@ __global__ __launch_bounds__(512, 2) void fc1_decode(const __nv_bfloat16* __rest
   const auto* x_row = X + static_cast<size_t>(blockIdx.y) * H;
   // FC2 can prefetch weights and routing while FC1 runs. Its dependency
   // wait still precedes every read of the intermediate.
-  if (tid == 0) cudaTriggerProgrammaticLaunchCompletion();
+  if (EnablePDL && tid == 0) cudaTriggerProgrammaticLaunchCompletion();
   const int lane = tid % 32;
   const int j = blockIdx.z * (blockDim.x / 32) + tid / 32;
   const uint32_t e = topk_ids[s];
@@ -515,7 +515,7 @@ __device__ __forceinline__ float fc2_retry(const uint4* staged, const uint8_t* W
 
 // Each lane fetches 16 consecutive FP8 weights. A warp covers 4, 2 or 1
 // complete rows, with one independent reduction per power-of-two subgroup.
-template <int KT, int I>
+template <bool EnablePDL, int KT, int I>
 __global__ __launch_bounds__(kFc2Threads, 7) void fc2_decode(
     const __half* Hb, const uint8_t* __restrict__ W2, const float* __restrict__ W2S,
     const int* __restrict__ topk_ids, const float* __restrict__ topk_w,
@@ -561,8 +561,8 @@ __global__ __launch_bounds__(kFc2Threads, 7) void fc2_decode(
   // Share this token's intermediate across all rows of the CTA.
   constexpr int kVectors = KT * I / 8;
   __shared__ uint4 staged[kVectors];
-  // No intermediate read may precede the PDL wait.
-  cudaGridDependencySynchronize();
+  // Without PDL the stream already orders FC2 after all FC1 writes.
+  if constexpr (EnablePDL) cudaGridDependencySynchronize();
 #pragma unroll
   for (int v = threadIdx.x; v < kVectors; v += kFc2Threads) {
     cp::load_128b<cp::PrefetchMode::kNoPrefetch>(staged + decode_vector(v),
@@ -585,13 +585,15 @@ __global__ __launch_bounds__(kFc2Threads, 7) void fc2_decode(
   if (sl == 0) out[d] = __float2bfloat16(acc * 256.f);
 }
 
-inline auto select_decode_fc2(int top_k, int intermediate) -> decltype(&fc2_decode<9, 256>) {
-  if (top_k == 8 && intermediate == 256) return fc2_decode<8, 256>;
-  if (top_k == 8 && intermediate == 512) return fc2_decode<8, 512>;
-  if (top_k == 9 && intermediate == 256) return fc2_decode<9, 256>;
-  if (top_k == 10 && intermediate == 128) return fc2_decode<10, 128>;
-  if (top_k == 10 && intermediate == 256) return fc2_decode<10, 256>;
-  if (top_k == 10 && intermediate == 512) return fc2_decode<10, 512>;
+template <bool EnablePDL = true>
+inline auto select_decode_fc2(int top_k, int intermediate)
+    -> decltype(&fc2_decode<EnablePDL, 9, 256>) {
+  if (top_k == 8 && intermediate == 256) return fc2_decode<EnablePDL, 8, 256>;
+  if (top_k == 8 && intermediate == 512) return fc2_decode<EnablePDL, 8, 512>;
+  if (top_k == 9 && intermediate == 256) return fc2_decode<EnablePDL, 9, 256>;
+  if (top_k == 10 && intermediate == 128) return fc2_decode<EnablePDL, 10, 128>;
+  if (top_k == 10 && intermediate == 256) return fc2_decode<EnablePDL, 10, 256>;
+  if (top_k == 10 && intermediate == 512) return fc2_decode<EnablePDL, 10, 512>;
   return nullptr;
 }
 
@@ -689,6 +691,7 @@ extern "C" __global__ void fc2_l8(const __half* __restrict__ Hb, const uint8_t* 
   if (sub == 0) out[(size_t)t * H + d] = __float2bfloat16(acc * 256.f);
 }
 
+template <bool EnablePDL>
 void launch_moe_small(const void* X, const void* W13, const float* W13S, const void* W2,
                       const float* W2S, const int* ids, const float* tw, void* out, void* Hb, int T,
                       int H, int I, int E, int KTOP, cudaStream_t st) {
@@ -696,14 +699,15 @@ void launch_moe_small(const void* X, const void* W13, const float* W13S, const v
   const int Si = (I + 127) >> 7;
   const int Sn1 = (2 * I + 127) >> 7;
   const int S = T * KTOP;
-  const auto fc2 = T <= 16 && H % 512 == 0 ? select_decode_fc2(KTOP, I) : nullptr;
+  const auto fc2 = T <= 16 && H % 512 == 0 ? select_decode_fc2<EnablePDL>(KTOP, I) : nullptr;
   if (fc2) {
     // Keep the same output rows of different tokens close in launch
     // order so repeated experts can reuse their weights in L2.
     const int threads = H <= 2048 ? 256 : 512;
     dim3 grid(KTOP, T, I / (threads / 32));
-    const auto fc1 =
-        H == 2048 ? fc1_decode<4, 2048> : (H % 1024 == 0 ? fc1_decode<2> : fc1_decode<1>);
+    const auto fc1 = H == 2048
+                         ? fc1_decode<EnablePDL, 4, 2048>
+                         : (H % 1024 == 0 ? fc1_decode<EnablePDL, 2> : fc1_decode<EnablePDL, 1>);
     fc1<<<grid, threads, (size_t)H * sizeof(__half), st>>>(
         (const __nv_bfloat16*)X, (const uint8_t*)W13, W13S, ids, (__half*)Hb, H, I, Sh, E);
 
@@ -716,8 +720,10 @@ void launch_moe_small(const void* X, const void* W13, const float* W13S, const v
     cfg.gridDim = dim3(T, H / (cfg.blockDim.x * 16 / I));
     cfg.dynamicSmemBytes = 0;
     cfg.stream = st;
-    cfg.attrs = &attr;
-    cfg.numAttrs = 1;
+    if constexpr (EnablePDL) {
+      cfg.attrs = &attr;
+      cfg.numAttrs = 1;
+    }
     cudaLaunchKernelEx(&cfg, fc2, (const __half*)Hb, (const uint8_t*)W2, W2S, ids, tw,
                        (__nv_bfloat16*)out, H, E);
     return;

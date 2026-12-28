@@ -3141,6 +3141,7 @@ class SpecializedFp8BlockSmallTRunner(CutlassFp8BlockRunner):
             self._quant_scales(inputs),
             inputs[0],
             flags={},
+            enable_pdl=self._enable_pdl,
         )
         if out is None:
             # _accepts_shape admitted the call, so a decline here is a

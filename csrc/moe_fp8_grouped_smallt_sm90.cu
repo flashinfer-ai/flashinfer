@@ -27,7 +27,7 @@
 // in registers and writing the silu(gate) * up intermediate as fp16; fc2
 // consumes the fp16 intermediates per token with the per-slot combine
 // weights folded into the final bf16 reduction. For T <= 16, supported
-// decode shapes use a PDL pair. Other multi-token shapes keep the generic
+// decode shapes optionally use PDL. Other multi-token shapes keep the generic
 // small-batch tiling. No host round trips or atomics on either small path.
 //
 // The grouped (expert-binned wgmma) large-T path of the measured kernel IS
@@ -499,6 +499,7 @@ int64_t moe_fp8_grouped_smallt_sm90_plan_workspace_bytes(int64_t tokens, int64_t
       .total;
 }
 
+template <bool EnablePDL>
 void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_weights,
                                      TensorView fc1_scales, TensorView fc2_weights,
                                      TensorView fc2_scales, TensorView topk_ids,
@@ -624,12 +625,13 @@ void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_we
   const cudaStream_t stream = get_stream(hidden_states.device());
 
   if (T < 256) {
-    launch_moe_small(hidden_states.data_ptr(), fc1_weights.data_ptr(),
-                     static_cast<const float*>(fc1_scales.data_ptr()), fc2_weights.data_ptr(),
-                     static_cast<const float*>(fc2_scales.data_ptr()),
-                     static_cast<const int*>(topk_ids.data_ptr()),
-                     static_cast<const float*>(topk_weights.data_ptr()), out.data_ptr(),
-                     workspace.data_ptr(), T, H, I, E, KTOP, stream);
+    launch_moe_small<EnablePDL>(hidden_states.data_ptr(), fc1_weights.data_ptr(),
+                                static_cast<const float*>(fc1_scales.data_ptr()),
+                                fc2_weights.data_ptr(),
+                                static_cast<const float*>(fc2_scales.data_ptr()),
+                                static_cast<const int*>(topk_ids.data_ptr()),
+                                static_cast<const float*>(topk_weights.data_ptr()), out.data_ptr(),
+                                workspace.data_ptr(), T, H, I, E, KTOP, stream);
   } else {
     const MoeWsLayout L = moe_grouped_ws_layout(T, KTOP, I, H, E);
     char* wp = static_cast<char*>(workspace.data_ptr());
@@ -647,6 +649,7 @@ void moe_fp8_grouped_smallt_sm90_run(TensorView hidden_states, TensorView fc1_we
       << "moe_fp8_grouped_smallt_sm90 launch failed: " << cudaGetErrorString(status);
 }
 
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, moe_fp8_grouped_smallt_sm90_run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, moe_fp8_grouped_smallt_sm90_run<true>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_no_pdl, moe_fp8_grouped_smallt_sm90_run<false>);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(plan_workspace_bytes,
                               moe_fp8_grouped_smallt_sm90_plan_workspace_bytes);

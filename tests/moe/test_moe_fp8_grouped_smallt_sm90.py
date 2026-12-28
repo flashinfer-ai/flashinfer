@@ -674,14 +674,18 @@ def _trace_capture_scratch(monkeypatch):
     native = smallt._get_module()
     addresses = []
 
-    class Traced:
-        plan_workspace_bytes = staticmethod(native.plan_workspace_bytes)
-
-        @staticmethod
-        def run(*args):
+    def trace(run):
+        def traced(*args):
             if torch.cuda.is_current_stream_capturing():
                 addresses.append(args[-1].data_ptr())
-            return native.run(*args)
+            return run(*args)
+
+        return staticmethod(traced)
+
+    class Traced:
+        plan_workspace_bytes = staticmethod(native.plan_workspace_bytes)
+        run = trace(native.run)
+        run_no_pdl = trace(native.run_no_pdl)
 
     monkeypatch.setattr(smallt, "_module", Traced())
     return addresses
@@ -983,7 +987,9 @@ def test_sequential_grouped_calls_reuse_capture_scratch(monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def _unified_layer(T, backends=None, tune_max=64, seed=0, *, e=E, k=K, h=H, i=I):
+def _unified_layer(
+    T, backends=None, tune_max=64, seed=0, *, e=E, k=K, h=H, i=I, enable_pdl=False
+):
     """Build a dsfp8 MoELayer over the contract geometry plus matching packs."""
     if backends is None:
         backends = (SpecializedFp8BlockSmallTConfig(),)
@@ -998,7 +1004,7 @@ def _unified_layer(T, backends=None, tune_max=64, seed=0, *, e=E, k=K, h=H, i=I)
         experts=ExpertConfig(intermediate_size=i),
         activation=SwiGLU(),
         backend=BackendOptions(candidates=backends),
-        execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
+        execution=ExecutionConfig(enable_pdl=enable_pdl, tune_max_num_tokens=tune_max),
     )
     act = MoEActivationPack(b["x"], None, b["ids"], b["tw"])
     weights = MoEWeightPack()
@@ -1013,6 +1019,24 @@ def _unified_layer(T, backends=None, tune_max=64, seed=0, *, e=E, k=K, h=H, i=I)
         },
     )
     return MoELayer(config), act, weights, b
+
+
+@pytest.mark.parametrize("t", [1, 4])
+@pytest.mark.parametrize("enable_pdl", [None, True, False])
+def test_decode_honors_pdl(monkeypatch, t, enable_pdl):
+    from unittest.mock import Mock
+
+    import flashinfer.fused_moe.smallt_sm90 as smallt
+
+    _sm90_or_skip()
+    layer, act, weights, b = _unified_layer(t, k=8, enable_pdl=enable_pdl)
+    # Both schedules compute the same result. Check which entry point ran.
+    native = Mock(wraps=smallt._load_module())
+    monkeypatch.setattr(smallt, "_module", native)
+    out = layer(act, weights)
+    assert native.run.called == (enable_pdl is not False)
+    assert native.run_no_pdl.called == (enable_pdl is False)
+    assert torch.equal(out, _dispatch(b))
 
 
 def test_unified_config_gating_and_registration():
@@ -1111,9 +1135,10 @@ def test_unified_layer_dispatches_specialized_kernel(T):
     ],
 )
 @pytest.mark.parametrize("T", [1, 3, 4, 16])
-def test_decode_shapes(T, h, k, i):
+@pytest.mark.parametrize("enable_pdl", [True, False])
+def test_decode_shapes(T, h, k, i, enable_pdl):
     _sm90_or_skip()
-    layer, act, weights, b = _unified_layer(T, k=k, i=i, h=h)
+    layer, act, weights, b = _unified_layer(T, k=k, i=i, h=h, enable_pdl=enable_pdl)
     out = layer(act, weights)
     assert layer.winner_backend == "specialized_fp8_block_smallt"
     ts, l2 = _gate(out, _reference(b))
@@ -1532,7 +1557,7 @@ def test_warm_invocation_failure_propagates(monkeypatch):
             return 16
 
         @staticmethod
-        def run(*args):
+        def run_no_pdl(*args):
             raise RuntimeError("injected invocation failure")
 
     monkeypatch.setattr(smallt, "_module", BrokenLaunch())

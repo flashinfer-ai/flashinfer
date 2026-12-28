@@ -341,6 +341,8 @@ def _moe_smallt_sm90_dispatch(
     quant_scales: List[torch.Tensor],
     output: Optional[torch.Tensor],
     flags: Dict[str, Any],
+    *,
+    enable_pdl: bool = True,
 ) -> Optional[torch.Tensor]:
     """Serve the call with the specialized small-T kernel, or return None
     (nothing launched; the call is DECLINED and the reason recorded — the
@@ -429,7 +431,8 @@ def _moe_smallt_sm90_dispatch(
     # needed. In capture the allocator uses the capturing stream's pool.
     ws = torch.empty(need, dtype=torch.uint8, device=input.device)
     _counters["workspace_allocs"] += 1
-    module.run(
+    run = module.run if enable_pdl else module.run_no_pdl
+    run(
         input,
         fc1_expert_weights,
         quant_scales[0],
