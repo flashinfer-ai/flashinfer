@@ -876,7 +876,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKSamplingFro
   curand_init(philox_seed, bx, philox_offset, &state);
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // One entry per probs row: index by row_idx, not bx (#5340).
-  const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+  const uint32_t k = NormalizeTopK(top_k_arr == nullptr ? static_cast<int64_t>(top_k_val)
+                                                        : static_cast<int64_t>(top_k_arr[row_idx]),
+                                   d);
 
   extern __shared__ __align__(
       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
@@ -1101,11 +1103,11 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
     __syncthreads();
     aggregate_gt_pivot_1 = temp_storage.block_aggregate.value;
 
-    if (aggregate_gt_pivot_0 < top_p) {
+    if (aggregate_gt_pivot_0 == 0.f || aggregate_gt_pivot_0 < top_p) {
       // case 1: pivot_0 accepted
       break;
     }
-    if (aggregate_gt_pivot_1 < top_p) {
+    if (aggregate_gt_pivot_1 == 0.f || aggregate_gt_pivot_1 < top_p) {
       // case 2: pivot_0 rejected, pivot_1 accepted
       low = pivot_0;
       high = pivot_1;
@@ -1238,7 +1240,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
-  const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+  const uint32_t k = NormalizeTopK(top_k_arr == nullptr ? static_cast<int64_t>(top_k_val)
+                                                        : static_cast<int64_t>(top_k_arr[row_idx]),
+                                   d);
   const float p = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
 
   extern __shared__ __align__(
@@ -1334,11 +1338,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
     }
     __syncthreads();
     aggregate_gt_pivot_1 = temp_storage.block_aggregate.pair;
-    if (aggregate_gt_pivot_0.count < k && aggregate_gt_pivot_0.value < p) {
+    if (aggregate_gt_pivot_0.count < k &&
+        (aggregate_gt_pivot_0.value == 0.f || aggregate_gt_pivot_0.value < p)) {
       // case 1: pivot_0 accepted
       break;
     }
-    if (aggregate_gt_pivot_1.count < k && aggregate_gt_pivot_1.value < p) {
+    if (aggregate_gt_pivot_1.count < k &&
+        (aggregate_gt_pivot_1.value == 0.f || aggregate_gt_pivot_1.value < p)) {
       // case 2: pivot_0 rejected, pivot_1 accepted
       low = pivot_0;
       high = pivot_1;
@@ -1467,7 +1473,12 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
+  const uint32_t k =
+      MODE == SplitRowSamplingMode::kTopP
+          ? d
+          : NormalizeTopK(top_k_arr == nullptr ? static_cast<int64_t>(top_k_val)
+                                               : static_cast<int64_t>(top_k_arr[row_idx]),
+                          d);
   const float p = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
 
   // Warp segments are multiples of 4 elements so that lanes can read float4.
@@ -1612,14 +1623,14 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
     const ValueCount<float> agg1 = WarpReduceValueCount(r1);
     bool accept_0, accept_1;
     if constexpr (MODE == SplitRowSamplingMode::kTopP) {
-      accept_0 = agg0.value < p;
-      accept_1 = agg1.value < p;
+      accept_0 = agg0.value == 0.f || agg0.value < p;
+      accept_1 = agg1.value == 0.f || agg1.value < p;
     } else if constexpr (MODE == SplitRowSamplingMode::kTopK) {
       accept_0 = agg0.count < k;
       accept_1 = agg1.count < k;
     } else {
-      accept_0 = agg0.count < k && agg0.value < p;
-      accept_1 = agg1.count < k && agg1.value < p;
+      accept_0 = agg0.count < k && (agg0.value == 0.f || agg0.value < p);
+      accept_1 = agg1.count < k && (agg1.value == 0.f || agg1.value < p);
     }
     if (accept_0) {
       // case 1: pivot_0 accepted
@@ -2184,6 +2195,55 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
       }
     }
     return;  // Exit after fast-path processing
+  }
+
+  // Greedy fast-path: when p <= 0.0 (or NaN), keep only the row maximum (ties kept).
+  if (!(p > 0.0f)) {
+    if (tx == 0) temp_storage.max_val = 0;
+    float max_val = GetMaxValue<VEC_SIZE, BLOCK_THREADS, REDUCE_ALGORITHM,
+                                RenormTempStorage<BLOCK_THREADS, REDUCE_ALGORITHM>>(
+        probs, row_idx, d, temp_storage);
+    float thread_sum = 0.0f;
+    const uint32_t num_iters = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
+    if (max_val > 0.0f) {
+      for (uint32_t i = 0; i < num_iters; ++i) {
+        probs_vec.fill(0.0f);
+        const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+        if (base_idx < d) {
+          probs_vec.cast_load(probs + row_idx * d + base_idx);
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+          const uint32_t idx = base_idx + j;
+          if (idx < d && probs_vec[j] >= max_val) thread_sum += probs_vec[j];
+        }
+      }
+    }
+    float row_sum =
+        BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+            .Sum(thread_sum);
+    if (tx == 0) temp_storage.row_sum = row_sum;
+    __syncthreads();
+    row_sum = temp_storage.row_sum;
+    const float denom = (row_sum <= 1e-8f) ? 1.0f : row_sum;
+    const float normalizer = math::ptx_rcp(denom);
+    for (uint32_t i = 0; i < num_iters; ++i) {
+      probs_vec.fill(0.0f);
+      const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
+      if (base_idx < d) {
+        probs_vec.cast_load(probs + row_idx * d + base_idx);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        const uint32_t idx = base_idx + j;
+        const float v = probs_vec[j];
+        probs_vec[j] = (idx < d && max_val > 0.0f && v >= max_val) ? (v * normalizer) : 0.0f;
+      }
+      if (base_idx < d) {
+        probs_vec.cast_store(renormed_prob + row_idx * d + base_idx);
+      }
+    }
+    return;
   }
 
   // Original Top-P renormalization logic

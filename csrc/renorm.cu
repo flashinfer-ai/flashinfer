@@ -80,8 +80,9 @@ void top_k_renorm_probs(TensorView probs, TensorView renorm_probs,
     status = sampling::RadixTopKRenormProbMultiCTA<c_type, int>(
         static_cast<c_type*>(probs.data_ptr()), static_cast<c_type*>(renorm_probs.data_ptr()),
         has_top_k_arr ? static_cast<int*>(maybe_top_k_arr.value().data_ptr()) : nullptr, batch_size,
-        top_k_val, vocab_size, static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()),
-        is_deterministic, stream);
+        sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size,
+        static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()), is_deterministic,
+        stream);
     return true;
   });
 
@@ -112,8 +113,8 @@ void top_k_mask_logits(TensorView logits, TensorView mask_logits,
     status = sampling::RadixTopKMaskLogitsMultiCTA<c_type, int>(
         static_cast<c_type*>(logits.data_ptr()), static_cast<c_type*>(mask_logits.data_ptr()),
         has_top_k_arr ? static_cast<int*>(maybe_top_k_arr.value().data_ptr()) : nullptr, batch_size,
-        top_k_val, vocab_size, static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()),
-        stream);
+        sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size,
+        static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()), stream);
     return true;
   });
 

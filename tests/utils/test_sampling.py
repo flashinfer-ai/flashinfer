@@ -4818,3 +4818,568 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         else:
             # rows 0 and 2 keep their argmax alone, and row i's argmax is class i.
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
+
+
+def _make_degenerate_test_rows(vocab_size: int = 16, device: str = "cuda:0"):
+    logits = torch.full((2, vocab_size), -4.0, device=device, dtype=torch.float32)
+    # Row 0: unique maximum at index 3.
+    logits[0, 3] = 8.0
+    logits[0, 1] = 2.0
+    logits[0, 7] = 1.0
+    # Row 1: tied maximum at indices 2 and 9.
+    logits[1, 2] = 8.0
+    logits[1, 9] = 8.0
+    logits[1, 5] = 2.0
+    probs = torch.softmax(logits, dim=-1)
+    return logits, probs
+
+
+@pytest.mark.parametrize("top_k_kind", ["scalar", "int32", "int64"])
+@pytest.mark.parametrize("indices_dtype", [None, torch.int32, torch.int64])
+def test_top_k_zero_greedy_sampling(top_k_kind, indices_dtype):
+    logits, probs = _make_degenerate_test_rows(vocab_size=16)
+    indices = (
+        None
+        if indices_dtype is None
+        else torch.tensor([0, 1, 0, 1], device="cuda:0", dtype=indices_dtype)
+    )
+    if top_k_kind == "scalar":
+        top_k = 0
+    else:
+        dt = torch.int32 if top_k_kind == "int32" else torch.int64
+        top_k = torch.zeros(2, device="cuda:0", dtype=dt)
+
+    samples, valid = flashinfer.sampling.top_k_sampling_from_probs(
+        probs, top_k, indices=indices, seed=123, offset=0, return_valid=True
+    )
+    assert bool(valid.all())
+    row_map = [0, 1] if indices is None else [0, 1, 0, 1]
+    for out_i, row_i in enumerate(row_map):
+        if row_i == 0:
+            assert samples[out_i].item() == 3
+        else:
+            assert samples[out_i].item() in (2, 9)
+
+    for order in ("joint", "top_k_first"):
+        s_p, v_p = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            top_k,
+            0.9,
+            indices=indices,
+            filter_apply_order=order,
+            seed=123,
+            offset=0,
+            return_valid=True,
+        )
+        s_l = flashinfer.sampling.top_k_top_p_sampling_from_logits(
+            logits,
+            top_k,
+            0.9,
+            indices=indices,
+            filter_apply_order=order,
+            seed=123,
+            offset=0,
+        )
+        assert bool(v_p.all())
+        for out_i, row_i in enumerate(row_map):
+            expected = (3,) if row_i == 0 else (2, 9)
+            assert s_p[out_i].item() in expected
+            assert s_l[out_i].item() in expected
+
+
+@pytest.mark.parametrize("filter_op", ["probs", "logits"])
+@pytest.mark.parametrize("k_dtype", [torch.int32, torch.int64])
+def test_top_k_first_fast_path_zero_and_large_int64(filter_op, k_dtype):
+    vocab_size = 65536
+    logits, probs = _make_degenerate_test_rows(vocab_size=vocab_size)
+    x = logits if filter_op == "logits" else probs
+    fn = (
+        flashinfer.sampling.top_k_top_p_sampling_from_logits
+        if filter_op == "logits"
+        else flashinfer.sampling.top_k_top_p_sampling_from_probs
+    )
+    k_zero = torch.zeros(2, device="cuda:0", dtype=k_dtype)
+    out = fn(
+        x, k_zero, 0.9, filter_apply_order="top_k_first", top_k_max=64, seed=7, offset=0
+    )
+    assert out[0].item() == 3
+    assert out[1].item() in (2, 9)
+
+    if k_dtype == torch.int64:
+        # 2**32 must not wrap to 0 when narrowed to int32 on the fast path or fallback.
+        k_huge = torch.tensor([2**32, 2**32], device="cuda:0", dtype=torch.int64)
+        out_fast = fn(
+            x,
+            k_huge,
+            0.9,
+            filter_apply_order="top_k_first",
+            top_k_max=64,
+            seed=7,
+            offset=0,
+        )
+        sorted_vals, _ = torch.sort(x, dim=-1, descending=True)
+        pivots = sorted_vals[:, 63]
+        assert bool(x[0, out_fast[0]] >= pivots[0])
+        assert bool(x[1, out_fast[1]] >= pivots[1])
+
+        out_samp, valid_samp = flashinfer.sampling.top_k_sampling_from_probs(
+            probs, k_huge, seed=7, offset=0, return_valid=True
+        )
+        out_ref, valid_ref = flashinfer.sampling.top_k_sampling_from_probs(
+            probs, vocab_size, seed=7, offset=0, return_valid=True
+        )
+        assert bool(valid_samp.all())
+        assert torch.equal(out_samp, out_ref)
+        assert torch.equal(valid_samp, valid_ref)
+
+
+@pytest.mark.parametrize("vocab_size", [16, 128256])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_k_zero_and_negative_renorm_and_mask(vocab_size, dtype, is_deterministic):
+    torch.manual_seed(11)
+    logits = torch.randn(5, vocab_size, device="cuda:0", dtype=dtype)
+    logits[0, 3] = 20.0
+    logits[1, 2] = 20.0
+    logits[1, 9] = 20.0
+    probs = torch.softmax(logits.float(), dim=-1).to(dtype)
+
+    ref_renorm_1 = flashinfer.sampling.top_k_renorm_probs(
+        probs, 1, is_deterministic=is_deterministic
+    )
+    ref_renorm_all = flashinfer.sampling.top_k_renorm_probs(
+        probs, vocab_size, is_deterministic=is_deterministic
+    )
+    for k_val in (
+        0,
+        torch.zeros(5, device="cuda:0", dtype=torch.int32),
+        torch.zeros(5, device="cuda:0", dtype=torch.int64),
+    ):
+        r0 = flashinfer.sampling.top_k_renorm_probs(
+            probs, k_val, is_deterministic=is_deterministic
+        )
+        assert torch.equal(r0, ref_renorm_1)
+        torch.testing.assert_close(
+            r0.float().sum(dim=-1), torch.ones(5, device="cuda:0"), atol=1e-2, rtol=1e-2
+        )
+
+    for k_neg in (
+        -1,
+        -2,
+        torch.full((5,), -1, device="cuda:0", dtype=torch.int32),
+        torch.full((5,), -2, device="cuda:0", dtype=torch.int32),
+        torch.full((5,), 2**32, device="cuda:0", dtype=torch.int64),
+    ):
+        rn = flashinfer.sampling.top_k_renorm_probs(
+            probs, k_neg, is_deterministic=is_deterministic
+        )
+        if is_deterministic or vocab_size == 16:
+            assert torch.equal(rn, ref_renorm_all)
+        else:
+            torch.testing.assert_close(rn, ref_renorm_all, atol=1e-3, rtol=1e-3)
+
+    mixed_k = torch.tensor(
+        [0, -1, -2, 2, vocab_size], device="cuda:0", dtype=torch.int32
+    )
+    r_mixed = flashinfer.sampling.top_k_renorm_probs(
+        probs, mixed_k, is_deterministic=is_deterministic
+    )
+    ref_renorm_2 = flashinfer.sampling.top_k_renorm_probs(
+        probs, 2, is_deterministic=is_deterministic
+    )
+    assert torch.equal(r_mixed[0], ref_renorm_1[0])
+    if is_deterministic or vocab_size == 16:
+        assert torch.equal(r_mixed[1], ref_renorm_all[1])
+        assert torch.equal(r_mixed[2], ref_renorm_all[2])
+        assert torch.equal(r_mixed[4], ref_renorm_all[4])
+    else:
+        torch.testing.assert_close(r_mixed[1], ref_renorm_all[1], atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(r_mixed[2], ref_renorm_all[2], atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(r_mixed[4], ref_renorm_all[4], atol=1e-3, rtol=1e-3)
+    assert torch.equal(r_mixed[3], ref_renorm_2[3])
+
+    if not is_deterministic:
+        ref_mask_1 = flashinfer.sampling.top_k_mask_logits(logits, 1)
+        ref_mask_2 = flashinfer.sampling.top_k_mask_logits(logits, 2)
+        for k_val in (
+            0,
+            torch.zeros(5, device="cuda:0", dtype=torch.int32),
+            torch.zeros(5, device="cuda:0", dtype=torch.int64),
+        ):
+            m0 = flashinfer.sampling.top_k_mask_logits(logits, k_val)
+            assert torch.equal(m0, ref_mask_1)
+            assert torch.isfinite(m0[0]).sum().item() == 1
+            assert torch.isfinite(m0[1]).sum().item() == 2
+
+        for k_neg in (
+            -1,
+            -2,
+            torch.full((5,), -1, device="cuda:0", dtype=torch.int32),
+            torch.full((5,), -2, device="cuda:0", dtype=torch.int32),
+            torch.full((5,), 2**32, device="cuda:0", dtype=torch.int64),
+        ):
+            assert torch.equal(
+                flashinfer.sampling.top_k_mask_logits(logits, k_neg), logits
+            )
+
+        m_mixed = flashinfer.sampling.top_k_mask_logits(logits, mixed_k)
+        assert torch.equal(m_mixed[0], ref_mask_1[0])
+        assert torch.equal(m_mixed[1], logits[1])
+        assert torch.equal(m_mixed[2], logits[2])
+        assert torch.equal(m_mixed[3], ref_mask_2[3])
+        assert torch.equal(m_mixed[4], logits[4])
+
+
+@pytest.mark.parametrize("k_kind", ["scalar", "int32", "int64"])
+@pytest.mark.parametrize("k_val", [-1, -2])
+def test_top_k_negative_unfiltered_equivalence(k_kind, k_val):
+    torch.manual_seed(17)
+    vocab_size = 32
+    logits = torch.randn(4, vocab_size, device="cuda:0", dtype=torch.float32)
+    probs = torch.softmax(logits, dim=-1)
+    if k_kind == "scalar":
+        k_arg = k_val
+    else:
+        dt = torch.int32 if k_kind == "int32" else torch.int64
+        k_arg = torch.full((4,), k_val, device="cuda:0", dtype=dt)
+
+    ref_s, ref_v = flashinfer.sampling.top_k_sampling_from_probs(
+        probs, vocab_size, seed=99, offset=3, return_valid=True
+    )
+    got_s, got_v = flashinfer.sampling.top_k_sampling_from_probs(
+        probs, k_arg, seed=99, offset=3, return_valid=True
+    )
+    assert torch.equal(got_s, ref_s) and torch.equal(got_v, ref_v)
+
+    assert torch.equal(
+        flashinfer.sampling.top_k_renorm_probs(probs, k_arg, is_deterministic=True),
+        flashinfer.sampling.top_k_renorm_probs(
+            probs, vocab_size, is_deterministic=True
+        ),
+    )
+    assert torch.equal(
+        flashinfer.sampling.top_k_mask_logits(logits, k_arg),
+        flashinfer.sampling.top_k_mask_logits(logits, vocab_size),
+    )
+
+    for order in ("joint", "top_k_first"):
+        ref_tp, ref_tv = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            vocab_size,
+            0.85,
+            filter_apply_order=order,
+            seed=99,
+            offset=3,
+            return_valid=True,
+        )
+        got_tp, got_tv = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            k_arg,
+            0.85,
+            filter_apply_order=order,
+            seed=99,
+            offset=3,
+            return_valid=True,
+        )
+        assert torch.equal(got_tp, ref_tp) and torch.equal(got_tv, ref_tv)
+
+        ref_tl = flashinfer.sampling.top_k_top_p_sampling_from_logits(
+            logits, vocab_size, 0.85, filter_apply_order=order, seed=99, offset=3
+        )
+        got_tl = flashinfer.sampling.top_k_top_p_sampling_from_logits(
+            logits, k_arg, 0.85, filter_apply_order=order, seed=99, offset=3
+        )
+        assert torch.equal(got_tl, ref_tl)
+
+
+@pytest.mark.parametrize("p_val", [0.0, -0.5, float("nan")])
+@pytest.mark.parametrize("p_kind", ["scalar", "tensor"])
+@pytest.mark.parametrize("indices_dtype", [None, torch.int32, torch.int64])
+def test_top_p_non_positive_greedy_sampling(p_val, p_kind, indices_dtype):
+    logits, probs = _make_degenerate_test_rows(vocab_size=16)
+    indices = (
+        None
+        if indices_dtype is None
+        else torch.tensor([0, 1, 0, 1], device="cuda:0", dtype=indices_dtype)
+    )
+    p_arg = (
+        p_val
+        if p_kind == "scalar"
+        else torch.full((2,), p_val, device="cuda:0", dtype=torch.float32)
+    )
+    row_map = [0, 1] if indices is None else [0, 1, 0, 1]
+
+    s, v = flashinfer.sampling.top_p_sampling_from_probs(
+        probs, p_arg, indices=indices, seed=55, offset=0, return_valid=True
+    )
+    assert bool(v.all())
+    for out_i, row_i in enumerate(row_map):
+        assert s[out_i].item() in ((3,) if row_i == 0 else (2, 9))
+
+    for order in ("joint", "top_k_first"):
+        sp, vp = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            8,
+            p_arg,
+            indices=indices,
+            filter_apply_order=order,
+            seed=55,
+            offset=0,
+            return_valid=True,
+        )
+        sl = flashinfer.sampling.top_k_top_p_sampling_from_logits(
+            logits,
+            8,
+            p_arg,
+            indices=indices,
+            filter_apply_order=order,
+            seed=55,
+            offset=0,
+        )
+        assert bool(vp.all())
+        for out_i, row_i in enumerate(row_map):
+            expected = (3,) if row_i == 0 else (2, 9)
+            assert sp[out_i].item() in expected
+            assert sl[out_i].item() in expected
+
+
+@pytest.mark.parametrize("filter_op", ["probs", "logits"])
+@pytest.mark.parametrize("p_val", [0.0, -0.5])
+def test_top_k_first_fast_path_top_p_non_positive(filter_op, p_val):
+    logits, probs = _make_degenerate_test_rows(vocab_size=65536)
+    x = logits if filter_op == "logits" else probs
+    fn = (
+        flashinfer.sampling.top_k_top_p_sampling_from_logits
+        if filter_op == "logits"
+        else flashinfer.sampling.top_k_top_p_sampling_from_probs
+    )
+    for p_arg in (p_val, torch.full((2,), p_val, device="cuda:0", dtype=torch.float32)):
+        out = fn(
+            x,
+            16,
+            p_arg,
+            filter_apply_order="top_k_first",
+            top_k_max=64,
+            seed=7,
+            offset=0,
+        )
+        assert out[0].item() == 3
+        assert out[1].item() in (2, 9)
+
+
+@pytest.mark.parametrize("vocab_size", [16, 4096])
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_non_positive_and_mixed(vocab_size, is_deterministic):
+    torch.manual_seed(23)
+    probs = torch.zeros(4, vocab_size, device="cuda:0", dtype=torch.float32)
+    probs[0] = torch.softmax(torch.randn(vocab_size, device="cuda:0"), dim=-1)
+    probs[0, 3] = 2.0
+    probs[0] = probs[0] / probs[0].sum()
+    # Row 1: adjacent float32 below 0.5 must NOT tie with 0.5.
+    probs[1, 1] = 0.5
+    probs[1, 2] = torch.nextafter(
+        torch.tensor(0.5, dtype=torch.float32), torch.tensor(0.0, dtype=torch.float32)
+    )
+    # Row 2: tied maxes.
+    probs[2, 4] = 0.4
+    probs[2, 7] = 0.4
+    probs[2, 9] = 0.2
+    # Row 3: all zeros.
+
+    for p_arg in (
+        0.0,
+        -0.5,
+        float("nan"),
+        torch.zeros(4, device="cuda:0", dtype=torch.float32),
+        torch.full((4,), -0.5, device="cuda:0", dtype=torch.float32),
+    ):
+        r = flashinfer.sampling.top_p_renorm_probs(
+            probs, p_arg, is_deterministic=is_deterministic
+        )
+        assert torch.isfinite(r).all()
+        assert (r[0] > 0).nonzero().squeeze(-1).tolist() == [3]
+        assert r[0, 3].item() == pytest.approx(1.0)
+        assert (r[1] > 0).nonzero().squeeze(-1).tolist() == [1]
+        assert r[1, 1].item() == pytest.approx(1.0)
+        assert (r[2] > 0).nonzero().squeeze(-1).tolist() == [4, 7]
+        assert r[2, 4].item() == pytest.approx(0.5)
+        assert r[2, 7].item() == pytest.approx(0.5)
+        assert r[3].abs().max().item() == 0.0
+
+    # Vanishing row (kept mass <= 1e-8) left unnormalized.
+    vanish = torch.zeros(1, vocab_size, device="cuda:0", dtype=torch.float32)
+    vanish[0, 5] = 1e-10
+    rv = flashinfer.sampling.top_p_renorm_probs(
+        vanish, -0.5, is_deterministic=is_deterministic
+    )
+    assert rv[0, 5].item() == pytest.approx(1e-10)
+    assert rv.sum().item() == pytest.approx(1e-10)
+
+    # Mixed per-row thresholds including greedy (0.0, -0.5), partial (0.5), and unfiltered (1.0).
+    tp_mixed = torch.tensor([0.0, -0.5, 0.5, 1.0], device="cuda:0", dtype=torch.float32)
+    rm = flashinfer.sampling.top_p_renorm_probs(
+        probs, tp_mixed, is_deterministic=is_deterministic
+    )
+    assert (rm[0] > 0).nonzero().squeeze(-1).tolist() == [3]
+    assert (rm[1] > 0).nonzero().squeeze(-1).tolist() == [1]
+    assert (rm[2] > 0).nonzero().squeeze(-1).tolist() == [4, 7]
+    assert rm[3].abs().max().item() == 0.0
+
+
+def test_sampling_degenerate_cuda_graph_capture_and_replay():
+    vocab_size = 32
+    logits = torch.randn(4, vocab_size, device="cuda:0", dtype=torch.float32)
+    logits[:, 5] = 12.0
+    probs = torch.softmax(logits, dim=-1)
+    big_probs = torch.softmax(torch.randn(4, 4096, device="cuda:0"), dim=-1)
+    big_probs[:, 17] = 5.0
+    big_probs = big_probs / big_probs.sum(dim=-1, keepdim=True)
+
+    top_k = torch.zeros(4, device="cuda:0", dtype=torch.int32)
+    top_p = torch.zeros(4, device="cuda:0", dtype=torch.float32)
+    seed = torch.full((4,), 42, device="cuda:0", dtype=torch.int64)
+    offset = torch.zeros(4, device="cuda:0", dtype=torch.int64)
+
+    out_k = torch.empty(4, device="cuda:0", dtype=torch.int32)
+    val_k = torch.empty(4, device="cuda:0", dtype=torch.bool)
+    out_p = torch.empty(4, device="cuda:0", dtype=torch.int32)
+    val_p = torch.empty(4, device="cuda:0", dtype=torch.bool)
+    out_kp = torch.empty(4, device="cuda:0", dtype=torch.int32)
+    val_kp = torch.empty(4, device="cuda:0", dtype=torch.bool)
+    out_rk = torch.empty_like(probs)
+    out_rp_small = torch.empty_like(probs)
+    out_rp_big = torch.empty_like(big_probs)
+    out_mk = torch.empty_like(logits)
+
+    def _run():
+        sk, vk = flashinfer.sampling.top_k_sampling_from_probs(
+            probs, top_k, seed=seed, offset=offset, return_valid=True
+        )
+        sp, vp = flashinfer.sampling.top_p_sampling_from_probs(
+            probs, top_p, seed=seed, offset=offset, return_valid=True
+        )
+        skp, vkp = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            top_k,
+            top_p,
+            filter_apply_order="joint",
+            seed=seed,
+            offset=offset,
+            return_valid=True,
+        )
+        out_k.copy_(sk)
+        val_k.copy_(vk)
+        out_p.copy_(sp)
+        val_p.copy_(vp)
+        out_kp.copy_(skp)
+        val_kp.copy_(vkp)
+        out_rk.copy_(
+            flashinfer.sampling.top_k_renorm_probs(probs, top_k, is_deterministic=True)
+        )
+        out_rp_small.copy_(flashinfer.sampling.top_p_renorm_probs(probs, top_p))
+        out_rp_big.copy_(flashinfer.sampling.top_p_renorm_probs(big_probs, top_p))
+        out_mk.copy_(flashinfer.sampling.top_k_mask_logits(logits, top_k))
+
+    # Warmup before capture so JIT modules and row_states buffers are initialized.
+    _run()
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run()
+
+    # Replay 1: greedy thresholds (0 / 0.0).
+    graph.replay()
+    torch.cuda.synchronize()
+    assert bool(val_k.all()) and bool(val_p.all()) and bool(val_kp.all())
+    assert torch.equal(out_k, torch.full((4,), 5, device="cuda:0", dtype=torch.int32))
+    assert torch.equal(out_p, torch.full((4,), 5, device="cuda:0", dtype=torch.int32))
+    assert torch.equal(out_kp, torch.full((4,), 5, device="cuda:0", dtype=torch.int32))
+    assert torch.equal(
+        out_rk, flashinfer.sampling.top_k_renorm_probs(probs, 1, is_deterministic=True)
+    )
+    assert torch.equal(out_rp_small, flashinfer.sampling.top_p_renorm_probs(probs, 0.0))
+    assert torch.equal(
+        out_rp_big, flashinfer.sampling.top_p_renorm_probs(big_probs, 0.0)
+    )
+    assert torch.equal(out_mk, flashinfer.sampling.top_k_mask_logits(logits, 1))
+
+    # Replay 2: mutate thresholds in-place to unfiltered (-1 / 1.0) without re-capturing.
+    top_k.fill_(-1)
+    top_p.fill_(1.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_k, ref_vk = flashinfer.sampling.top_k_sampling_from_probs(
+        probs, vocab_size, seed=seed, offset=offset, return_valid=True
+    )
+    ref_p, ref_vp = flashinfer.sampling.top_p_sampling_from_probs(
+        probs, 1.0, seed=seed, offset=offset, return_valid=True
+    )
+    ref_kp, ref_vkp = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+        probs,
+        vocab_size,
+        1.0,
+        filter_apply_order="joint",
+        seed=seed,
+        offset=offset,
+        return_valid=True,
+    )
+    assert torch.equal(out_k, ref_k) and torch.equal(val_k, ref_vk)
+    assert torch.equal(out_p, ref_p) and torch.equal(val_p, ref_vp)
+    assert torch.equal(out_kp, ref_kp) and torch.equal(val_kp, ref_vkp)
+    assert torch.equal(
+        out_rk,
+        flashinfer.sampling.top_k_renorm_probs(
+            probs, vocab_size, is_deterministic=True
+        ),
+    )
+    assert torch.equal(out_rp_small, flashinfer.sampling.top_p_renorm_probs(probs, 1.0))
+    assert torch.equal(
+        out_rp_big, flashinfer.sampling.top_p_renorm_probs(big_probs, 1.0)
+    )
+    assert torch.equal(out_mk, logits)
+
+
+def test_sampling_batch_invariant_degenerate_contract():
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    from flashinfer.batch_invariant.sampling import draw_reference as DR
+    from flashinfer.batch_invariant.sampling.support_spec import Filters
+
+    _, probs = _make_degenerate_test_rows(vocab_size=16)
+    seed = torch.tensor([1, 2], device="cuda:0", dtype=torch.int64)
+    offset = torch.tensor([0, 0], device="cuda:0", dtype=torch.int64)
+    ks = torch.tensor([0, -1], device="cuda:0", dtype=torch.int32)
+    try:
+        tk, vk = flashinfer.sampling.top_k_sampling_from_probs(
+            probs, ks, seed=seed, offset=offset, return_valid=True, batch_invariant=True
+        )
+        tp, vp = flashinfer.sampling.top_p_sampling_from_probs(
+            probs,
+            0.0,
+            seed=seed,
+            offset=offset,
+            return_valid=True,
+            batch_invariant=True,
+        )
+    except BatchInvariantUnsupportedError:
+        # On pre-SM100 GPUs verify the support.row.v1 reference contract directly.
+        ref_k = DR.draw_support_reference(
+            probs, seed.tolist(), offset.tolist(), [Filters(top_k=0), Filters(top_k=-1)]
+        )
+        assert not bool(ref_k["valid"].any())
+        assert (ref_k["samples"] == -1).all()
+        ref_p = DR.draw_support_reference(
+            probs,
+            seed.tolist(),
+            offset.tolist(),
+            [Filters(top_p=0.0), Filters(top_p=0.0)],
+        )
+        assert bool(ref_p["valid"].all())
+        assert ref_p["samples"][0].item() == 3
+        assert ref_p["samples"][1].item() in (2, 9)
+    else:
+        assert not bool(vk.any())
+        assert (tk == -1).all()
+        assert bool(vp.all())
+        assert tp[0].item() == 3
+        assert tp[1].item() in (2, 9)

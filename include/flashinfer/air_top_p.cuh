@@ -438,7 +438,8 @@ __global__ void AirTopPRenormInitKernel(Counter<T>* counters, int len, T const* 
     counter->len = len;
     counter->oriLen = len;
     counter->previousLen = len;
-    counter->p = top_p_arr ? top_p_arr[batchIdx] : top_p_val;
+    float p = top_p_arr ? top_p_arr[batchIdx] : top_p_val;
+    counter->p = (p > 0.0f) ? p : 0.0f;
     counter->sum = 0;
     counter->kthValueBits = 0;
     counter->finishedBlockCnt = 0;
