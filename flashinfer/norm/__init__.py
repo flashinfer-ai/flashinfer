@@ -3162,7 +3162,7 @@ def fused_qk_rmsnorm_rope(
         if buf.device != qkv.device:
             raise ValueError(f"{name} device {buf.device} != qkv device {qkv.device}")
 
-        qkv_flat = qkv.view(num_tokens, -1)
+    qkv_flat = qkv.view(num_tokens, -1)
     q_out_flat = q_out.view(num_tokens, -1)
     k_out_flat = k_out.view(num_tokens, -1)
     v_out_flat = v_out.view(num_tokens, -1)
