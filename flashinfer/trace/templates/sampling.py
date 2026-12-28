@@ -802,7 +802,8 @@ def _top_k_keep_mask(x, top_k):
 
     ``top_k`` is a scalar or a per-row tensor of shape ``(batch_size,)``; each
     row keeps its own number of entries. A ``k`` of at least the vocabulary size
-    keeps the whole row.
+    keeps the whole row. A negative ``k`` is out of contract: this reference keeps
+    nothing for it, while the kernel keeps the whole row.
     """
     vocab_size = x.shape[-1]
     if isinstance(top_k, torch.Tensor):
