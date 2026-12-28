@@ -165,7 +165,9 @@ def selective_state_update(
         When provided, state is read from state_batch_indices and written to
         dst_state_batch_indices (enables separate read/write state slots).
     pad_slot_id : int
-        Sentinel value for padded entries in state_batch_indices
+        Sentinel value for padded entries in state_batch_indices and, on the
+        FlashInfer backend, intermediate_state_indices. Do not use it as a live
+        index in either.
     state_scale : Optional[torch.Tensor]
         Optional float32 scale tensor with shape (state_cache_size, nheads, dim)
         for int16 state quantization with block scaling. Listed in the custom
