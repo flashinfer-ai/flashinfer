@@ -679,12 +679,12 @@ def test_auto_declines_cutlass_on_output_dtype_mismatch(monkeypatch):
 
 @requires_cutlass_arch
 def test_auto_declines_cutlass_beyond_plan_work_capacity(monkeypatch):
-    """`fmha_varlen_plan`'s work-index buffers are a fixed 131072 entries.
+    """`auto` treats 131072 planned work items as CUTLASS's eligibility limit.
 
-    ``plan_kernel`` writes one entry per (qo_tile, head, batch) with no bounds
-    check, so `auto` must not route an oversized problem there. The pair below
-    straddles the limit on head count alone, which keeps the two cases identical
-    in every other respect.
+    ``plan_kernel`` emits one work item per (qo_tile, head, batch). The planner
+    sizes its buffers for larger problems, but `auto` keeps them on another
+    backend. The pair below straddles the limit on head count alone, which keeps
+    the two cases identical in every other respect.
     """
     monkeypatch.setenv("FLASHINFER_RAGGED_AUTO_BACKEND_ORDER", "cutlass")
     batch, s_q = 64, 8192  # ceil(8192/256) = 32 tiles per request
@@ -694,7 +694,7 @@ def test_auto_declines_cutlass_beyond_plan_work_capacity(monkeypatch):
         _plan_only_indptr("auto", batch, s_q, s_q, 16, 16, 128, 128, o_data_type=DTYPE)
         == "cutlass"
     )
-    # 32 * 64 * 128 = 262144 work items -- would overrun the buffers.
+    # 32 * 64 * 128 = 262144 work items -- above the limit.
     assert (
         _plan_only_indptr(
             "auto", batch, s_q, s_q, 128, 128, 128, 128, o_data_type=DTYPE
