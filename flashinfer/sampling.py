@@ -2242,7 +2242,9 @@ def _top_k_first_fast_path(
     of whether ``indices`` is provided, without expanding the compact rows.
 
     A ``top_k`` tensor selects ``top_k_max`` sorted entries, so masking each row past
-    its own k leaves exactly its top-k.
+    its own k leaves exactly its top-k (and for ``top_k == 0`` greedy rows, preserves
+    ties with the row maximum among those ``top_k_max`` entries without a host sync
+    or full-vocab fallback).
     """
     # Local import avoids a module-level cycle between sampling and topk.
     from .topk import top_k as _radix_top_k
@@ -2264,8 +2266,9 @@ def _top_k_first_fast_path(
         row_k = torch.where(k < 0, select_k, k.clamp(min=1)).unsqueeze(-1)
         cols = torch.arange(select_k, device=x.device)
         mask = cols >= row_k
-        # For k == 0 (greedy), retain all entries tied with the row maximum
-        # (column 0 of the descending top-k values), matching the fallback kernels.
+        # For k == 0 (greedy), retain entries within the top_k_max radix selection
+        # tied with the row maximum (column 0 of the descending values), avoiding a
+        # host sync or full-vocab fallback.
         mask = mask & ~((k == 0).unsqueeze(-1) & (values >= values[:, :1]))
         values = values.masked_fill(mask, float("-inf") if from_logits else 0.0)
     if from_logits:
@@ -2356,7 +2359,8 @@ def top_k_top_p_sampling_from_logits(
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of logits has its own threshold, and outputs that indices maps to the same row share it.
         Values ``< 0`` or ``>= num_classes`` disable filtering; ``0`` is greedy (equivalent to ``top_k = 1``,
-        ties kept). Applied identically to scalars and CUDA tensors.
+        ties kept; bounded to ``top_k_max`` entries when the ``"top_k_first"`` tensor fast path is active).
+        Applied identically to scalars and CUDA tensors.
         Under ``batch_invariant=True``, ``top_k <= 0`` instead keeps nothing (returns ``-1``).
     top_p: Union[torch.Tensor, float]
         Either a scalar or a tensor of shape ``(batch_size,)``, or ``(unique_batch_size,)`` when indices is
@@ -2412,8 +2416,9 @@ def top_k_top_p_sampling_from_logits(
     top_k_max: Optional[int]
         Unchecked upper bound on a ``top_k`` tensor; keep it tight. Used only with
         ``"top_k_first"``, ``top_k_max <= 256`` and ``num_classes >= 65536``,
-        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``.
-        Otherwise ignored. Default is ``None``.
+        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``,
+        and ``top_k == 0`` greedy rows preserve ties only within those ``top_k_max``
+        selected entries. Otherwise ignored. Default is ``None``.
     batch_invariant : bool
         ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 logits
         of shape ``(..., vocabulary)``; ``top_k`` / ``top_p`` scalars or tensors of one value or one per row, both orders; ``seed`` / ``offset`` one key per output row -- int64 / uint64
@@ -2632,7 +2637,8 @@ def top_k_top_p_sampling_from_probs(
         If a scalar, the same threshold is used for all requests.
         If a tensor, each row of probs has its own threshold, and outputs that indices maps to the same row share it.
         Values ``< 0`` or ``>= num_classes`` disable filtering; ``0`` is greedy (equivalent to ``top_k = 1``,
-        ties kept, ``valid=True`` for non-zero rows). Applied identically to scalars and CUDA tensors.
+        ties kept, ``valid=True`` for non-zero rows; ties are bounded to ``top_k_max`` entries when the
+        ``"top_k_first"`` tensor fast path is active). Applied identically to scalars and CUDA tensors.
         Under ``batch_invariant=True``, ``top_k <= 0`` instead keeps nothing (returns ``-1``, ``valid=False``).
     top_p: Union[torch.Tensor, float]
         Either a scalar or a tensor of shape ``(batch_size,)``, or ``(unique_batch_size,)`` when indices is
@@ -2692,8 +2698,9 @@ def top_k_top_p_sampling_from_probs(
     top_k_max: Optional[int]
         Unchecked upper bound on a ``top_k`` tensor; keep it tight. Used only with
         ``"top_k_first"``, ``top_k_max <= 256`` and ``num_classes >= 65536``,
-        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``.
-        Otherwise ignored. Default is ``None``.
+        where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``,
+        and ``top_k == 0`` greedy rows preserve ties only within those ``top_k_max``
+        selected entries. Otherwise ignored. Default is ``None``.
     batch_invariant : bool
         ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 probabilities or unnormalised weights ``>= 0``
         of shape ``(..., vocabulary)``; ``top_k`` / ``top_p`` scalars or tensors of one value or one per row, both orders; ``seed`` / ``offset`` one key per output row -- int64 / uint64

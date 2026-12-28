@@ -4919,6 +4919,21 @@ def test_top_k_first_fast_path_zero_and_large_int64(filter_op, k_dtype):
     )
     assert set(out_tied.tolist()) == {2, 9}
 
+    # When more maxima tie than top_k_max, the zero-sync fast path only inspects
+    # the top_k_max entries selected by _radix_top_k (here 1 of the 2 tied maxima).
+    out_tied_cap1 = fn(
+        x,
+        k_zero,
+        0.9,
+        indices=tied_indices,
+        filter_apply_order="top_k_first",
+        top_k_max=1,
+        seed=7,
+        offset=0,
+    )
+    assert set(out_tied_cap1.tolist()).issubset({2, 9})
+    assert torch.unique(out_tied_cap1).numel() == 1
+
     if k_dtype == torch.int64:
         # 2**32 must not wrap to 0 when narrowed to int32 on the fast path or fallback.
         k_huge = torch.tensor([2**32, 2**32], device="cuda:0", dtype=torch.int64)
@@ -5273,10 +5288,21 @@ def test_top_p_renorm_non_positive_and_mixed(vocab_size, is_deterministic):
             tail_probs, p_full, is_deterministic=is_deterministic
         )
         assert bool((rf[:, vocab_size - 1] > 0).all())
+        torch.testing.assert_close(
+            rf[:, vocab_size - 1], expected_full[:, vocab_size - 1], atol=0.0, rtol=1e-5
+        )
         torch.testing.assert_close(rf, expected_full, atol=1e-6, rtol=1e-5)
     tp_tail_mixed = torch.tensor([1.0, 0.0, 1.5], device="cuda:0", dtype=torch.float32)
     rf_mixed = flashinfer.sampling.top_p_renorm_probs(
         tail_probs, tp_tail_mixed, is_deterministic=is_deterministic
+    )
+    assert rf_mixed[0, vocab_size - 1].item() > 0
+    assert rf_mixed[2, vocab_size - 1].item() > 0
+    torch.testing.assert_close(
+        rf_mixed[[0, 2], vocab_size - 1],
+        expected_full[[0, 2], vocab_size - 1],
+        atol=0.0,
+        rtol=1e-5,
     )
     torch.testing.assert_close(rf_mixed[0], expected_full[0], atol=1e-6, rtol=1e-5)
     assert (rf_mixed[1] > 0).nonzero().squeeze(-1).tolist() == [0]
