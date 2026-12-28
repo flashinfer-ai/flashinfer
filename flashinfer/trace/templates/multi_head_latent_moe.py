@@ -67,7 +67,7 @@ def _make_trace(backend, return_routing):
                 ("gate_up_scales", (16384, 8, 32, 4, 4), "float8_e4m3fn"),
                 ("down_codes", (262144, 1024), "uint8"),
                 ("down_scales", (2048, 32, 32, 4, 4), "float8_e4m3fn"),
-                ("gate_bound", (), "float32"),
+                ("gate_bound", (1,), "float32"),
             ]
         else:
             scalar = backend == "sm100_fp8"

@@ -208,7 +208,8 @@ def prepare_weights(gate, up, down, router, *, backend="nvfp4"):
         # K-blocks, preserving the 128 interleaved output rows in each tile.
         bound = paired[1].float().sum((1, 4)).amax() * (16 * 6 / 1024)
         return _Weights(
-            _route_cute.split_router_weight(router), paired + output + (bound,)
+            _route_cute.split_router_weight(router),
+            paired + output + (bound.reshape(1),),
         )
 
 
