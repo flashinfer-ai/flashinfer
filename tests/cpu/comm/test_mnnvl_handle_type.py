@@ -666,6 +666,36 @@ def test_peer_reservation_failure_stops_before_handles(monkeypatch, workspace, r
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("stage", ["reservation", "access", "mapping"])
+def test_interrupt_during_open(monkeypatch, workspace, reuse, stage):
+    allocate, reserved, freed, released = workspace
+    live = allocate(2) if reuse else None
+    gather = _GroupComm.allgather
+
+    def interrupt(*args):
+        raise KeyboardInterrupt(stage)
+
+    def vote(comm, value):
+        if stage == ("reservation" if isinstance(value, tuple) else "mapping"):
+            interrupt()
+        return gather(comm, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_GroupComm, "allgather", vote)
+        if stage == "access":
+            patch.setattr(mnnvl.cuda, "cuMemSetAccess", interrupt)
+        with pytest.raises(KeyboardInterrupt, match=stage):
+            allocate(2)
+    assert released == ([] if stage == "reservation" else [0, 1])
+    if reuse:
+        assert not freed
+        assert live.as_torch_strided_tensor(torch.int64) == 2
+    del live
+    assert freed == list(reserved.items())
+
+
+@pytest.mark.cpu_only
 def test_local_reservation_failure_is_reported_to_peers(monkeypatch, workspace):
     allocate, reserved, _, _ = workspace
 
