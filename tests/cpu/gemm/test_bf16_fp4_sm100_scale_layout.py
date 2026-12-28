@@ -80,4 +80,4 @@ def test_sm100_reads_b_descale_in_128x4_order(launched, N, K, layout, accepted):
 @pytest.mark.cpu_only
 def test_sm100_expected_layout_cache_is_bounded():
     """The expected-layout cache has a size limit."""
-    assert mod._prepared_sm100_sf_layout.cache_info().maxsize is not None
+    assert mod._prepared_sm100_sf_layout.cache_info().maxsize == 1024
