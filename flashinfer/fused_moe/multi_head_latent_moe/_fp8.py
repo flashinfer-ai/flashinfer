@@ -209,19 +209,30 @@ def _sm120_tile(
     offsets = tl.arange(0, ROWS)
     row = local * BM + offsets
     wrow = (expert * (DIM // BN) + tile) * COLS
+    # Fetch independent scales ahead of the TMA loop.
+    if FIRST:
+        bound_g = tl.load(GX + expert)
+    sx = tl.load(XS + row)
+    sw = tl.load(WS + wrow + tl.arange(0, COLS))
     acc = tl.full((ROWS, COLS), 0.0, tl.float32)
     for i in range(RED // BK):
         a = X.load([local * BM, i * BK])
         w = W.load([wrow, i * BK])
         acc = tl.dot(a, tl.trans(w), acc, max_num_imprecise_acc=BK)
-    sx = tl.load(XS + row)
-    sw = tl.load(WS + wrow + tl.arange(0, COLS))
     acc *= sx[:, None]
     acc *= sw[None, :]
     if FIRST:
         g, u = tl.split(tl.reshape(acc, (ROWS, BN, 2)))
         g = tl.minimum(g, limit)
-        u = tl.maximum(-limit, tl.minimum(u, limit))
+        # The positive limit preserves the sign bit of u.
+        u = tl.inline_asm_elementwise(
+            "min.xorsign.abs.f32 $0, $1, $2;",
+            constraints="=f,f,f",
+            args=[u, tl.full((1,), limit, tl.float32)],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
         z = tl.inline_asm_elementwise(
             "tanh.approx.f32 $0, $1;",
             constraints="=f,f",
@@ -235,7 +246,6 @@ def _sm120_tile(
         # norm bounds the gate dot product at every output position.
         # With |up + 1| <= 8, all gate/up tiles can compute the same
         # scale locally, even if the input is far below unit magnitude.
-        bound_g = tl.load(GX + expert)
         scale = tl.minimum(0.125, sx * (bound_g * 8.0))
         scale = tl.maximum(1.0e-12 / 448.0, scale)
         if tile == 0:

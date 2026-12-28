@@ -135,7 +135,7 @@ def _encode_matrix(
         tl.store(S + dst * (K // 16) + group, scale)
 
 
-def _matrix(parts, *, weight, gain=None):
+def _matrix(parts, *, weight, gain=None, num_warps=4):
     """Pack [expert, out, in] views, optionally interleaving gate and up in place."""
     experts, rows, width = parts[0].shape
     count = experts * rows * len(parts)
@@ -160,7 +160,7 @@ def _matrix(parts, *, weight, gain=None):
             len(parts),
             lane,
             weight,
-            num_warps=4,
+            num_warps=num_warps,
         )
     if weight:
         s = s.view(count // 128, width // 64, 32, 4, 4)
@@ -192,8 +192,37 @@ def _choose_gain(peak, fc1_bound, gain):
     tl.store(gain + 1, ((127 - shift) << 23).to(tl.float32, bitcast=True))
 
 
-def _range(x, bound):
-    peak = torch.linalg.vector_norm(x, ord=float("inf"))
+@triton.jit
+def _sm120_probe(X, Bound, Peak):
+    # A single observed value can certify the unit gain for the entire tensor.
+    # Keep the certificate separate from the atomic reduction destination.
+    x = tl.load(X + tl.arange(0, 512)).to(tl.float32)
+    peak = tl.max(tl.where(x != x, float("inf"), tl.abs(x)), 0)
+    a = peak * tl.maximum(tl.load(Bound), 1.0)
+    tl.store(Peak, peak)
+    tl.store(Peak + 1, (a > 0.25).to(tl.float32))
+
+
+@triton.jit
+def _sm120_max(X, Peak, n):
+    if tl.load(Peak + 1) != 0.0:
+        return
+    peak = tl.full((), 0.0, tl.float32)
+    for i in range(tl.program_id(0), (n - 1) // 4096 + 1, tl.num_programs(0)):
+        off = i.to(tl.int64) * 4096 + tl.arange(0, 4096)
+        x = tl.load(X + off, off < n, other=0.0).to(tl.float32)
+        peak = tl.maximum(peak, tl.max(tl.where(x != x, float("inf"), tl.abs(x)), 0))
+    tl.atomic_max(Peak, peak, sem="relaxed")
+
+
+def _range(x, bound, sm120=False):
+    if sm120 and x.numel() >= 512:
+        peak = torch.empty(2, device=x.device, dtype=torch.float32)
+        _sm120_probe[(1,)](x, bound, peak, num_warps=4)
+        grid = min(1024, triton.cdiv(x.numel(), 4096))
+        _sm120_max[(grid,)](x, peak, x.numel(), num_warps=4)
+    else:
+        peak = torch.linalg.vector_norm(x, ord=float("inf"))
     gain = torch.empty(2, device=x.device, dtype=torch.float32)
     _choose_gain[(1,)](peak, bound, gain, num_warps=1)
     return gain
@@ -307,13 +336,10 @@ def _descriptor(tensor, width=128):
 
 @triton.jit
 def _sm120_scales(S, tile, k, K: tl.constexpr, ROWS: tl.constexpr):
-    # A 128x128 block has two scale slices of [32 lanes,4 warps,4 bytes].
-    # For M64, a CTA consumes the two matching rows per lane in each slice.
-    start = (tile // (128 // ROWS)) * (8 * K) + k * 1024
-    i = tl.arange(0, ROWS * 8)
-    if ROWS == 64:
-        i = (i // 8) * 16 + (tile & 1) * 8 + i % 8
-    data = tl.load(S + start + i, eviction_policy="evict_last")
+    # Each K128 slice is exactly 1024 contiguous bytes of packed scales.
+    tl.static_assert(ROWS == 128)
+    offset = (tile * (K // 128) + k) * 8
+    data = S.load([offset, 0])
     block = tl.reshape(data, (2, 32, ROWS // 32, 4))
     return tl.reshape(tl.permute(block, (2, 1, 0, 3)), (ROWS, 8))
 
@@ -353,7 +379,8 @@ def _sm120_first(
     boost, restore = tl.load(gain), tl.load(gain + 1)
     base = tl.program_id(0) * PANELS
     for i in tl.range(PANELS, loop_unroll_factor=2):
-        panel = base + i
+        # Rotate panels by M tile to spread simultaneous scale and weight reads.
+        panel = (base + i + tile) & 31
         prod = _sm120_dot(A, AS, B, BS, tile, expert * 32 + panel, 512, ROWS)
         act = _swiglu_scaled(prod, boost, restore)
         codes, scales = _encode_blocks(act, ROWS * 4, False, True, restore)
@@ -372,7 +399,7 @@ def _sm120_second(A, AS, B, BS, owners, valid, Y, gain, start, ROWS: tl.constexp
         return
     expert = tl.load(owners + owner_tile)
     row = tl.arange(0, ROWS)
-    panel = tl.program_id(0)
+    panel = (tl.program_id(0) + tile) & 3
     prod = _sm120_dot(A, AS, B, BS, tile, expert * 4 + panel, 2048, ROWS)
     col = panel * 128 + tl.arange(0, 128)
     dst = (
@@ -389,10 +416,12 @@ def _sm120_descriptor(tensor, height=128, width=64):
 
 def run_experts(x, mapping, experts, valid, weights, capacity):
     flat = x.view(-1, 512)
-    gain = _range(flat, weights[-1])
-    aq, scales = _matrix((flat.unsqueeze(0),), weight=False, gain=gain)
     gate_up, gate_scales, down, down_scales, _ = weights
     sm120 = torch.cuda.get_device_capability(x.device) == (12, 0)
+    gain = _range(flat, weights[-1], sm120)
+    aq, scales = _matrix(
+        (flat.unsqueeze(0),), weight=False, gain=gain, num_warps=1 if sm120 else 4
+    )
     descriptor = _sm120_descriptor if sm120 else _descriptor
     first_w = descriptor(gate_up)
     second_w = descriptor(down)
@@ -405,6 +434,17 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
     inputs = descriptor(ordered)
     write = descriptor(hidden, width=32)
     read = descriptor(hidden)
+
+    if sm120:
+
+        def sf_descriptor(t):
+            return _sm120_descriptor(t.view(-1, 128), height=8, width=128)
+
+        input_sf = sf_descriptor(ordered_scales)
+        first_sf = sf_descriptor(gate_scales)
+        second_sf = sf_descriptor(down_scales)
+        hidden_sf = sf_descriptor(hidden_scales)
+
     for begin in range(0, capacity, chunk):
         tiles = min(chunk, capacity - begin) // 128
         start = begin // 128
@@ -414,9 +454,9 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
         if sm120:
             _sm120_first[(16, tiles)](
                 inputs,
-                ordered_scales,
+                input_sf,
                 first_w,
-                gate_scales,
+                first_sf,
                 experts,
                 valid,
                 write,
@@ -430,9 +470,9 @@ def run_experts(x, mapping, experts, valid, weights, capacity):
             )
             _sm120_second[(4, tiles)](
                 read,
-                hidden_scales,
+                hidden_sf,
                 second_w,
-                down_scales,
+                second_sf,
                 experts,
                 valid,
                 slots,

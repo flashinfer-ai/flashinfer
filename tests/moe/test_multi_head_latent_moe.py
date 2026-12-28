@@ -424,6 +424,35 @@ def test_quantized_d512(precision):
     _check_graph_replay(x, bias, weights, 8)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="SM120 NVFP4 range selection",
+)
+def test_nvfp4_gain_replay():
+    from flashinfer.fused_moe.multi_head_latent_moe import _nvfp4
+
+    x = torch.zeros((257, 512), dtype=torch.bfloat16, device="cuda")
+    bound = torch.tensor([2.0], device=x.device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _nvfp4._range(x, bound, sm120=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            gain = _nvfp4._range(x, bound, sm120=True)
+        for first, last in [
+            (0.5, 0.0),
+            (0.0, 0.125),
+            (0.0, 0.126),
+            (1e-8, 0.0),
+            (0.0, 0.0),
+        ]:
+            x[0, 0] = first
+            x[-1, -1] = last
+            graph.replay()
+            assert torch.equal(gain, _nvfp4._range(x, bound))
+
+
 @pytest.mark.skipif(ARCH != 9, reason="SM90 paired router")
 def test_paired_routing():
     problem, reference = _prepared(512, 2048, 256, 2, 129, seed=19)
