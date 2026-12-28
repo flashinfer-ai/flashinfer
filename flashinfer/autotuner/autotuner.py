@@ -2052,7 +2052,10 @@ def set_autotune_process_group(
     ties included. Every rank has therefore run the winner. ``split=False``
     or ``FLASHINFER_AUTOTUNE_SPLIT=0`` keeps lockstep timing, as does
     ``TuningConfig.split_profiling=False`` for one op, and so does
-    ``rank_tactics`` with ``k > 1``. ``split_finalists`` defaults to
+    ``rank_tactics`` with ``k > 1``. An op whose runners support factorized
+    MoE search (``get_factorized_tactic_space``) also stays in lockstep while
+    that search is enabled (``FLASHINFER_MOE_SEARCH_STRATEGY``): it times far
+    fewer tactics than split mode deals. ``split_finalists`` defaults to
     ``FLASHINFER_AUTOTUNE_SPLIT_FINALISTS`` or 8 (at least 1). Both values are
     read here.
 
@@ -4736,11 +4739,20 @@ class AutoTuner:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
             # Split mode (see set_autotune_process_group): ranks time shares.
+            # An op that factorized MoE search covers stays in lockstep: the
+            # search follows the group's times and already skips most tactics.
             split = (
                 _tune_split_finalists > 0
                 and tuning_config.split_profiling
                 and _tune_process_group is not None
                 and _tune_process_group.size() > 1
+                and not (
+                    self._effective_moe_search_strategy == "factorized"
+                    and any(
+                        callable(getattr(r, "get_factorized_tactic_space", None))
+                        for r in runners
+                    )
+                )
             )
             # Use the existing plan reduction to avoid an extra collective
             # when any rank cannot reuse every profile from memory. The split
@@ -5194,8 +5206,6 @@ class AutoTuner:
 
                             # The capability check is rank-invariant, so non-MoE
                             # runners skip the admission all-gather on every rank.
-                            # Factorized search adapts to lockstep times, so
-                            # split mode deals every tactic instead.
                             if (
                                 self._effective_moe_search_strategy == "factorized"
                                 and not split

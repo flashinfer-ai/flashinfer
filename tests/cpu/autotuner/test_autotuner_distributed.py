@@ -1113,7 +1113,8 @@ def check_split(finalists):
 
 try:
     for case in ("default", "lockstep", "lockstep_env", "config", "single", "no_group",
-                 "bias", "failure", "mismatch", "lone", "opaque", "plan", "prep_oom"):
+                 "bias", "failure", "mismatch", "lone", "opaque", "plan", "factorized",
+                 "prep_oom"):
         os.environ.pop("FLASHINFER_AUTOTUNE_SPLIT", None)
         if case == "default":
             assert tune() == ("B", 0)
@@ -1150,6 +1151,16 @@ try:
                 assert not calls
             else:
                 raise AssertionError("mismatched candidates must fail on every rank")
+        elif case == "factorized":
+            # An op factorized MoE search covers stays in lockstep. These
+            # tactics have no factorization, so the search times them all.
+            os.environ["FLASHINFER_MOE_SEARCH_STRATEGY"] = "factorized"
+            A.get_factorized_tactic_space = lambda self, inputs: None
+            try:
+                assert tune() == ("B", 0)
+            finally:
+                del A.get_factorized_tactic_space
+            assert calls == [(*p, True) for p in PAIRS], calls
         elif case in ("lone", "prep_oom"):
             # No finalist survives, or one rank cannot prepare: every rank
             # takes the fallback together.
@@ -1181,8 +1192,8 @@ def test_split_profiling_agrees_and_opts_out(tmp_path, world_size):
     winner; ``split=False``, ``FLASHINFER_AUTOTUNE_SPLIT=0``,
     ``TuningConfig.split_profiling=False`` and one-rank groups stay lockstep.
     Process-local descriptors are dealt by identity; mismatched split settings
-    fail the plan; a finalist that fails everywhere or an OOM preparing one
-    falls back on every rank."""
+    fail the plan; ops factorized MoE search covers stay lockstep; a finalist
+    that fails everywhere or an OOM preparing one falls back on every rank."""
     outputs, diagnostic = run_rank_workers(
         tmp_path,
         [[sys.executable, "-c", _SPLIT_WORKER_SRC]] * world_size,
