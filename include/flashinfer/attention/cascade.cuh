@@ -245,11 +245,18 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
   }
 
   if (num_index_sets == 1) {
-    vec_t<DTypeO, vec_size> v;
-    v.cast_load(V + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-    v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+    float s = S[pos * num_heads + head_idx];
+    if (isnan(s)) {
+      vec_t<float, vec_size> v;
+      v.fill(s);
+      v.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+    } else {
+      vec_t<DTypeO, vec_size> v;
+      v.cast_load(V + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+      v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+    }
     if (tx == 0 && s_merged != nullptr) {
-      s_merged[pos * num_heads + head_idx] = S[pos * num_heads + head_idx];
+      s_merged[pos * num_heads + head_idx] = s;
     }
     return;
   }
@@ -421,11 +428,18 @@ __global__ void PersistentVariableLengthMergeStatesKernel(
     }
 
     if (num_index_sets == 1) {
-      vec_t<DTypeO, vec_size> v;
-      v.cast_load(V + (indptr[pos] * num_heads + head_idx) * head_dim + tx * vec_size);
-      v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+      float s = S[indptr[pos] * num_heads + head_idx];
+      if (isnan(s)) {
+        vec_t<float, vec_size> v;
+        v.fill(s);
+        v.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+      } else {
+        vec_t<DTypeO, vec_size> v;
+        v.cast_load(V + (indptr[pos] * num_heads + head_idx) * head_dim + tx * vec_size);
+        v.store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+      }
       if (tx == 0 && ty == 0 && s_merged != nullptr) {
-        s_merged[pos * num_heads + head_idx] = S[indptr[pos] * num_heads + head_idx];
+        s_merged[pos * num_heads + head_idx] = s;
       }
       continue;
     }

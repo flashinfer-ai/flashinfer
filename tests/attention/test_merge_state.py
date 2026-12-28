@@ -109,3 +109,41 @@ def test_merge_state_nan_and_empty_lse_semantics(dtype):
         vm_ninf, sm_ninf = flashinfer.merge_states(v_multi, s_all_ninf)
         assert torch.equal(vm_ninf, torch.zeros_like(vm_ninf))
         assert torch.isneginf(sm_ninf).all()
+
+    # 4. merge_states single-state path: both seq_len == 1 (large kernel) and
+    # seq_len > 1 (MergeStatesKernel num_index_sets == 1 fast path) must
+    # propagate NaN LSE to both values and LSE while preserving finite copies.
+    for single_seq_len in (1, seq_len):
+        v_single = torch.full(
+            (single_seq_len, 1, num_heads, head_dim), 3.0, dtype=dtype, device=device
+        )
+        s_single_nan = torch.full(
+            (single_seq_len, 1, num_heads),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        )
+        vm_s_nan, sm_s_nan = flashinfer.merge_states(v_single, s_single_nan)
+        assert torch.isnan(vm_s_nan).all()
+        assert torch.isnan(sm_s_nan).all()
+
+        s_single_fin = torch.full(
+            (single_seq_len, 1, num_heads), 1.5, dtype=torch.float32, device=device
+        )
+        vm_s_fin, sm_s_fin = flashinfer.merge_states(v_single, s_single_fin)
+        torch.testing.assert_close(vm_s_fin, v_single[:, 0])
+        torch.testing.assert_close(sm_s_fin, s_single_fin[:, 0])
+
+    # Mixed NaN and finite rows on the single-state fast path (seq_len > 1).
+    v_single_mix = torch.full(
+        (seq_len, 1, num_heads, head_dim), 3.0, dtype=dtype, device=device
+    )
+    s_single_mix = torch.full(
+        (seq_len, 1, num_heads), 1.5, dtype=torch.float32, device=device
+    )
+    s_single_mix[0::2, 0, :] = float("nan")
+    vm_s_mix, sm_s_mix = flashinfer.merge_states(v_single_mix, s_single_mix)
+    assert torch.isnan(vm_s_mix[0::2]).all()
+    assert torch.isnan(sm_s_mix[0::2]).all()
+    torch.testing.assert_close(vm_s_mix[1::2], v_single_mix[1::2, 0])
+    torch.testing.assert_close(sm_s_mix[1::2], s_single_mix[1::2, 0])
