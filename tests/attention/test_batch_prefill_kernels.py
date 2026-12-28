@@ -1337,6 +1337,44 @@ def test_batch_prefill_with_ragged_kv_cache_custom_mask(
     assert_close_chunked(o_custom, o_causal, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype):
+    """plan() must convert the multi-item tensors to the types the kernel reads."""
+    kv_len, qo_len, num_heads, head_dim, page_size = 54, 37, 4, 128, 16
+    batch_size, items_len = 2, 100
+    # Each prompt has a prefix of 17 tokens and one item of 18.
+    token_pos = list(range(17)) + list(range(19)) + [0]
+    token_pos = (token_pos + [0] * (items_len - len(token_pos))) * batch_size
+
+    num_pages = (kv_len + page_size - 1) // page_size
+    total_pages = batch_size * num_pages
+    q = torch.randn(batch_size * qo_len, num_heads, head_dim).to(0).half()
+    kv = torch.randn(total_pages, 2, page_size, num_heads, head_dim).to(0).half()
+
+    def run(prefix_dtype, item_dtype):
+        wrapper = flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper(
+            torch.empty(32 * 1024 * 1024, dtype=torch.int8, device="cuda:0"), "NHD"
+        )
+        wrapper.plan(
+            torch.arange(0, batch_size + 1).int().to(0) * qo_len,
+            torch.arange(0, batch_size + 1).int().to(0) * num_pages,
+            torch.arange(0, total_pages).int().to(0),
+            torch.full((batch_size,), (kv_len - 1) % page_size + 1).int().to(0),
+            num_heads,
+            num_heads,
+            head_dim,
+            page_size,
+            causal=True,
+            prefix_len_ptr=torch.tensor([17] * batch_size).to(prefix_dtype).to(0),
+            token_pos_in_items_ptr=torch.tensor(token_pos).to(item_dtype).to(0),
+            token_pos_in_items_len=items_len,
+            max_item_len_ptr=torch.tensor([18] * batch_size).to(item_dtype).to(0),
+        )
+        return wrapper.run(q, kv)
+
+    torch.testing.assert_close(run(dtype, dtype), run(torch.uint32, torch.uint16))
+
+
 @pytest.mark.parametrize("batch_size", [1])
 @pytest.mark.parametrize(
     "kv_len, qo_len, prefix_len_ptr, token_pos_in_items_ptr, token_pos_in_items_len, max_item_len_ptr",

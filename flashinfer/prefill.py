@@ -6235,6 +6235,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 "MaskMode.MULTIITEMSCORING, which overrides the MaskMode.CUSTOM "
                 "required by variant_owns_mask; the two are incompatible."
             )
+        # The kernels read these through raw uint32/uint16 pointers.
+        if prefix_len_ptr is not None:
+            prefix_len_ptr = prefix_len_ptr.to(torch.uint32)
+        if token_pos_in_items_ptr is not None:
+            token_pos_in_items_ptr = token_pos_in_items_ptr.to(torch.uint16)
+        if max_item_len_ptr is not None:
+            max_item_len_ptr = max_item_len_ptr.to(torch.uint16)
         self._prefix_len_ptr = prefix_len_ptr
         self._token_pos_in_items_ptr = token_pos_in_items_ptr
         self._token_pos_in_items_len = token_pos_in_items_len
@@ -9249,6 +9256,13 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 "MaskMode.MULTIITEMSCORING, which overrides the MaskMode.CUSTOM "
                 "required by variant_owns_mask; the two are incompatible."
             )
+        # The kernels read these through raw uint32/uint16 pointers.
+        if prefix_len_ptr is not None:
+            prefix_len_ptr = prefix_len_ptr.to(torch.uint32)
+        if token_pos_in_items_ptr is not None:
+            token_pos_in_items_ptr = token_pos_in_items_ptr.to(torch.uint16)
+        if max_item_len_ptr is not None:
+            max_item_len_ptr = max_item_len_ptr.to(torch.uint16)
         self._prefix_len_ptr = prefix_len_ptr
         self._token_pos_in_items_ptr = token_pos_in_items_ptr
         self._token_pos_in_items_len = token_pos_in_items_len
