@@ -1358,6 +1358,8 @@ def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype, use_cuda_graph)
     kv_indptr = torch.arange(0, batch_size + 1).int().to(0) * num_pages
     kv_indices = torch.arange(0, total_pages).int().to(0)
     last_page_len = torch.full((batch_size,), (kv_len - 1) % page_size + 1).int().to(0)
+    # Kept for the whole test, since a captured graph reads this tensor directly.
+    prefix_len = torch.tensor([len(prefix)] * batch_size).to(torch.uint32).to(0)
 
     def make_wrapper(use_cuda_graph=False):
         bufs = {}
@@ -1388,7 +1390,7 @@ def test_batch_prefill_multi_item_scoring_converts_dtypes(dtype, use_cuda_graph)
             head_dim,
             page_size,
             causal=True,
-            prefix_len_ptr=torch.tensor([17] * batch_size).to(torch.uint32).to(0),
+            prefix_len_ptr=prefix_len,
             token_pos_in_items_ptr=torch.tensor(token_pos).to(dtype).to(0),
             token_pos_in_items_len=items_len,
             max_item_len_ptr=torch.tensor([max_item_len] * batch_size).to(dtype).to(0),
