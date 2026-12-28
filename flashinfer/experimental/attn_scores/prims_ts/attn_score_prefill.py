@@ -333,15 +333,18 @@ def build_prefill_candidate(
         counts = torch.empty(buffers.counts, dtype=torch.int32, device=q.device)
         thresholds = engine.thresholds.view(torch.int32)
         k_scale = k_scale.view(1, -1)
+    raster_table, raster_offsets = (
+        engine._raster_plan(cfg) if raster else (starts, starts)
+    )
     filter_args = (
         k.view(torch.uint8),
         q.view(torch.uint8).reshape(-1, cfg.head_dim, 1),
         weights,
         values,
-        engine._candidate_offsets if raster else starts,
+        raster_offsets,
         counts,
         ends if score_ends is None else score_ends,
-        engine._candidate_raster if raster else starts,
+        raster_table,
         starts,
         thresholds,
         k_scale,

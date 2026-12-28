@@ -333,6 +333,14 @@ def _create_tasks(
     streams = cfg.epi_wg_kv
     banks = cfg.accumulator_banks
 
+    def unrolled(stage: int) -> dict:
+        """Raster loads address their unrolled stage; paged loads use the page."""
+        return {"stage": stage} if cfg.banked_raster else {}
+
+    def acc_index(stage: int, stream: int) -> int:
+        """Position of a stage's accumulator for one stream, banks outermost."""
+        return cfg.stage_accumulator_bank(stage) * cfg.accumulator_streams + stream
+
     def stream_accs(stream: int) -> list[TmemAccResource]:
         return [accs[bank * cfg.accumulator_streams + stream] for bank in range(banks)]
 
@@ -427,7 +435,7 @@ def _create_tasks(
                                 stream=stage * cfg.blocks_per_unit + block,
                                 prefetched=prefetch_pages,
                             )
-                            kv.load_kv(page=page, block=block)
+                            kv.load_kv(page=page, block=block, **unrolled(stage))
                         kv.commit()
                 if cfg.clc_queue:
                     with dl.last_iter():
@@ -446,22 +454,18 @@ def _create_tasks(
                     with stage_scope(queue, stage):
                         for stream in range(streams):
                             if cfg.stage_has_stream(stage, stream):
-                                scales[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].acquire()
+                                scales[acc_index(stage, stream)].acquire()
                         for block in range(cfg.blocks_per_unit):
                             page = gmem_meta.block_page(
                                 stream=stage * cfg.blocks_per_unit + block
                             )
                             stream = (stage * cfg.blocks_per_unit + block) % streams
-                            scales[
-                                cfg.stage_accumulator_bank(stage) * streams + stream
-                            ].load(page=page, block=block // streams)
+                            scales[acc_index(stage, stream)].load(
+                                page=page, block=block // streams
+                            )
                         for stream in range(streams):
                             if cfg.stage_has_stream(stage, stream):
-                                scales[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].commit()
+                                scales[acc_index(stage, stream)].commit()
             _work_queue_tail(queue)
 
     @schedule
@@ -487,9 +491,7 @@ def _create_tasks(
                         kv.try_wait()
                         for stream in range(streams):
                             if cfg.stage_has_stream(stage, stream):
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].try_acquire()
+                                acc[acc_index(stage, stream)].try_acquire()
                         if not cfg.scale_before_kv_wait:
                             kv.wait()
                         for block in range(cfg.blocks_per_unit):
@@ -501,15 +503,15 @@ def _create_tasks(
                                     stream=stage * cfg.blocks_per_unit + block
                                 )
                             if block < streams:
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].acquire()
+                                acc[acc_index(stage, stream)].acquire()
                             if not load_scales and (
                                 not interleave_scales or block < streams
                             ):
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].load_scale(page=page, block=block // streams)
+                                acc[acc_index(stage, stream)].load_scale(
+                                    page=page,
+                                    block=block // streams,
+                                    **unrolled(stage),
+                                )
                         if cfg.scale_before_kv_wait:
                             kv.wait()
                         for block in range(cfg.blocks_per_unit):
@@ -518,9 +520,11 @@ def _create_tasks(
                                 page = gmem_meta.block_page(
                                     stream=stage * cfg.blocks_per_unit + block
                                 )
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].load_scale(page=page, block=block // streams)
+                                acc[acc_index(stage, stream)].load_scale(
+                                    page=page,
+                                    block=block // streams,
+                                    **unrolled(stage),
+                                )
                             kv_desc = kv.mma_desc(block=block)
                             if (
                                 _reuse_q_collectors(cfg)
@@ -568,9 +572,7 @@ def _create_tasks(
                                         collector_op=prims.Tcgen05MMACollectorOp.USE,
                                     )
                             elif _reuse_q_collectors(cfg):
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].mma(
+                                acc[acc_index(stage, stream)].mma(
                                     q_desc=q_desc,
                                     block=block // streams,
                                     kv_desc=kv_desc,
@@ -581,25 +583,30 @@ def _create_tasks(
                                     last_block=block + 1 == cfg.blocks_per_unit,
                                 )
                             else:
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].mma(
+                                acc[acc_index(stage, stream)].mma(
                                     q_desc=q_desc,
                                     block=block // streams,
                                     kv_desc=kv_desc,
                                 )
                         for stream in range(streams):
                             if cfg.stage_has_stream(stage, stream):
-                                acc[
-                                    cfg.stage_accumulator_bank(stage) * streams + stream
-                                ].commit()
+                                acc[acc_index(stage, stream)].commit()
                         # Additional Q streams reuse this KV descriptor, but wait
                         # for and commit their own accumulator and scale stage.
                         for stream in range(1, cfg.epi_stream_q):
-                            acc[stream].acquire()
-                            acc[stream].load_scale(page=page, block=0)
-                            acc[stream].mma(q_desc=q_desc, kv_desc=kv_desc)
-                            acc[stream].commit()
+                            extra = acc[acc_index(stage, stream)]
+                            extra.acquire()
+                            for block in range(cfg.blocks_per_unit):
+                                extra.load_scale(
+                                    page=page, block=block, **unrolled(stage)
+                                )
+                            for block in range(cfg.blocks_per_unit):
+                                extra.mma(
+                                    q_desc=q_desc,
+                                    kv_desc=kv.mma_desc(block=block),
+                                    block=block,
+                                )
+                            extra.commit()
                         kv.release()
             q.release()
             _work_queue_tail(queue)
@@ -707,14 +714,21 @@ def _create_tasks(
                     if cutlass.const_expr(cfg.has_store_wg):
                         out.acquire()
                     if cutlass.const_expr(cfg.banked_raster):
-                        acc[0].wait()
-                        scores = acc[0].drain_scores(weights=weights, unit=unit)
-                        acc[0].fence_reads()
-                        acc[0].release()
                         exchange = resources[banks]
-                        exchange.transpose(scores=scores)
-                        out.publish_scores()
-                        exchange.finish_reads()
+                        for stage in range(cfg.stage_unroll):
+                            with stage_scope(queue, stage):
+                                bank = acc[cfg.stage_accumulator_bank(stage)]
+                                bank.wait()
+                                for block in range(cfg.blocks_per_epi_wg):
+                                    scores = bank.drain_scores(
+                                        weights=weights, unit=unit, block=block
+                                    )
+                                    if block + 1 == cfg.blocks_per_epi_wg:
+                                        bank.fence_reads()
+                                        bank.release()
+                                    exchange.transpose(scores=scores)
+                                    out.publish_scores(stage=stage, block=block)
+                                    exchange.finish_reads()
                     else:
                         for stage in range(cfg.stage_unroll):
                             if cutlass.const_expr(cfg.stage_has_stream(stage, stream)):

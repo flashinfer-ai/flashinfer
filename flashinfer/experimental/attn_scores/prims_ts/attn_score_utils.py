@@ -128,10 +128,20 @@ def smem_tensor(block, allocation, dtype, layout, swizzle=None):
 
 
 @cute.jit
-def _raster_stripe(stage_info, stripe):
-    """Map a writer's logical 32-key box to the same keys for TMA and publication."""
+def _raster_stripe(
+    stage_info,
+    stripe,
+    cfg,
+    unrolled: Constexpr[int] = 0,
+    block: Constexpr[int] = 0,
+):
+    """Map a writer's logical 32-key box to the same keys for TMA and publication.
+
+    ``unrolled`` is the stage within an unrolled iteration and ``block`` the
+    MMA block within a ``tile_kv`` stage.
+    """
     start = Int32(stage_info.work_tile.tile_idx[1])
-    stage = (start & 0xFFFF) + Int32(stage_info.loop_offset)
+    stage = (start & 0xFFFF) + Int32(stage_info.loop_offset) + unrolled
     live = start >> 16
     # SASS spills across the shuffle's conditional branches. For either
     # parity of live the second half starts at the first odd stage.
@@ -140,7 +150,7 @@ def _raster_stripe(stage_info, stripe):
     for _ in cutlass.range_constexpr(2):
         stage *= 2
         stage -= ((last - stage) >> 31) & odd
-    return stage * 128 + stripe * 32
+    return stage * cfg.tile_kv + (block * cfg.mma_m + stripe * WARP_SIZE)
 
 
 @cute.jit

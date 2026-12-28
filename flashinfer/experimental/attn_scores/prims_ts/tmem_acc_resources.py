@@ -361,8 +361,15 @@ class TmemAccResource(MemoryResource):
     @producer_work
     @cute.jit
     def load_scale(
-        self, stage_info: StageInfo, *, page, block: Constexpr[int] = 0
+        self,
+        stage_info: StageInfo,
+        *,
+        page,
+        block: Constexpr[int] = 0,
+        stage: Constexpr[int] = 0,
     ) -> None:
+        # Raster scales address the unrolled stage's keys; others use the page.
+        unrolled = dict(stage=stage) if self.cfg.banked_raster else {}
         # TMA bytes and the UMMA arrival complete the same full barrier.
         if cutlass.const_expr(_reuse_q_collectors(self.cfg)):
             barrier_addr = cute.arch.make_warp_uniform(
@@ -378,9 +385,8 @@ class TmemAccResource(MemoryResource):
                     barrier, dtype=cutlass.Int64, shape=(1,), addrspace=3
                 ),
             )
-            self.sf_k.load_scale(uniform_info, page=page, block=block)
-        else:
-            self.sf_k.load_scale(stage_info, page=page, block=block)
+            stage_info = uniform_info
+        self.sf_k.load_scale(stage_info, page=page, block=block, **unrolled)
 
     @consumer_work(returns=(scale,))
     @cute.jit
@@ -413,7 +419,14 @@ class TmemAccResource(MemoryResource):
                 for s in cutlass.range_constexpr(cfg.mma_slices_per_stream):
                     col = self.q_stream * cfg.stream_n + s * cfg.instruction_n
                     target = prims.make_tmem_ptr(
-                        self.tmem_base + Int32(s * cfg.instruction_n), Float32
+                        self.tmem_base
+                        + stage_info.stage_idx
+                        * Int32(cfg.tmem_stage_cols // cfg.epi_stream_q)
+                        + Int32(
+                            block * (cfg.tmem_slice_cols // cfg.epi_stream_q)
+                            + s * cfg.instruction_n
+                        ),
+                        Float32,
                     )
                     op = (
                         prims.Tcgen05MMACollectorOp.FILL
@@ -494,8 +507,12 @@ class TmemAccResource(MemoryResource):
 
     @cute.jit
     def _lanes(self, stage_info: StageInfo, block: Constexpr[int]) -> Int32:
-        col = self.tmem_base + stage_info.stage_idx * Int32(self.cfg.tmem_stage_cols)
-        col += Int32(block * self.cfg.tmem_slice_cols)
+        # Each Q stream owns its share of every stage and block.
+        streams = self.cfg.epi_stream_q
+        col = self.tmem_base + stage_info.stage_idx * Int32(
+            self.cfg.tmem_stage_cols // streams
+        )
+        col += Int32(block * (self.cfg.tmem_slice_cols // streams))
         if cutlass.const_expr(self.cfg.epi_wg_q > 1):
             group = _epi_wg_q(self.cfg)
             if cutlass.const_expr(self.cfg.epi_stream_q > 1):
@@ -523,9 +540,11 @@ class TmemAccResource(MemoryResource):
 
     @consumer_work(returns=(fragment,))
     @cute.jit
-    def drain_scores(self, stage_info: StageInfo, *, weights, unit):
+    def drain_scores(
+        self, stage_info: StageInfo, *, weights, unit, block: Constexpr[int] = 0
+    ):
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
-        scale = self.sf_k.read_scale(stage_info, block=0, acquire=True)
+        scale = self.sf_k.read_scale(stage_info, block=block, acquire=True)
         values = cute.make_rmem_tensor(self.cfg.queries_per_epi_wg, Float32)
 
         def collect(row, score):
@@ -533,7 +552,7 @@ class TmemAccResource(MemoryResource):
 
         if cutlass.const_expr(self.cfg.uniform_query_weight):
             _drain_row_chunks(
-                self.cfg, self._lanes(stage_info, 0), None, None, collect, False
+                self.cfg, self._lanes(stage_info, block), None, None, collect, False
             )
             # All queries in this lane share one key and the fast ReLU correction.
             scale_eff = Float32(scale) * _uniform_weight_scale(
@@ -545,7 +564,7 @@ class TmemAccResource(MemoryResource):
             # Checked unit tensors still halve the sum to preserve tiny key scales.
             _drain_row_chunks(
                 self.cfg,
-                self._lanes(stage_info, 0),
+                self._lanes(stage_info, block),
                 scale,
                 None,
                 collect,
@@ -554,7 +573,7 @@ class TmemAccResource(MemoryResource):
             )
         else:
             _drain_row_chunks(
-                self.cfg, self._lanes(stage_info, 0), scale, weights, collect, False
+                self.cfg, self._lanes(stage_info, block), scale, weights, collect, False
             )
         return cutlass.Vector.from_elements(
             tuple(values[j] for j in range(self.cfg.queries_per_epi_wg)), Float32

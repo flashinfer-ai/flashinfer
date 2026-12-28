@@ -1001,9 +1001,11 @@ class GmemThrowawayOutResource(MemoryResource):
         cfg = self.cfg
         q = Int32(stage_info.work_tile.tile_idx[0])
         cta = cute.arch.block_idx()[0]
+        # A CTA lists each query tile once, so the tile names its piece.
         piece = Int32(self.raster[(cta, 3)])
-        if q != Int32(self.raster[(cta, 0)]):
-            piece = Int32(self.raster[(cta, 7)])
+        for slot in cutlass.range_constexpr(1, self.raster.shape[1] // 4):
+            if q == Int32(self.raster[(cta, 4 * slot)]):
+                piece = Int32(self.raster[(cta, 4 * slot + 3)])
         # Lanes sharing a query read the same bounds but only one owns the header.
         rows = cfg.queries_per_epi_wg
         lane = cute.arch.lane_idx()
@@ -1033,19 +1035,25 @@ class GmemThrowawayOutResource(MemoryResource):
 
     @producer_work
     @cute.jit
-    def publish_scores(self, stage_info: StageInfo):
+    def publish_scores(
+        self,
+        stage_info: StageInfo,
+        *,
+        stage: Constexpr[int] = 0,
+        block: Constexpr[int] = 0,
+    ):
         lane = cute.arch.lane_idx()
         warp = cute.arch.warp_idx()
         rows = self.cfg.queries_per_epi_wg
-        lo = _raster_stripe(stage_info, warp % Int32(4))
+        lo = _raster_stripe(stage_info, warp % Int32(4), self.cfg, stage, block)
         row = lane
         group = lane & 7
         if cutlass.const_expr(rows < WARP_SIZE):
             row = lane % rows
-            # Each half-warp reads a disjoint half of the same swizzled rows.
+            # Lanes sharing a row read disjoint key groups of its swizzled words.
             first_key = lane - row
             lo += first_key
-            group = group ^ (first_key >> 2)
+            group = (row & 7) ^ (first_key >> 2)
         end = self.row_end[0]
         partial = cute.make_rmem_tensor(4, Uint32)
         for r in cutlass.range_constexpr(4):
@@ -1066,12 +1074,15 @@ class GmemThrowawayOutResource(MemoryResource):
             mask = mask & (Uint32(0xFFFFFFFF) << Uint32(first))
         cursor = self.cursors[0]
         if cutlass.const_expr(rows < WARP_SIZE):
-            # Both lanes advance by the combined count, even on a masked tail.
-            # The upper lane appends after its partner's records.
-            hits = Int32(cute.arch.popc(mask))
-            other = cute.arch.shuffle_sync_bfly(hits, rows)
-            self.cursors[0] = cursor + hits + other
-            cursor += Int32(lane >= rows) * other
+            # WARP_SIZE // rows lanes share a row, each with the next rows keys.
+            # A butterfly scan gives every lane the records of the lower key
+            # groups and all lanes the row total, even on a masked tail.
+            total = Int32(cute.arch.popc(mask))
+            for d in cutlass.range_constexpr(rows.bit_length() - 1, 5):
+                other = cute.arch.shuffle_sync_bfly(total, 1 << d)
+                cursor += Int32((lane >> d) & 1) * other
+                total += other
+            self.cursors[0] = self.cursors[0] + total
         dest = self.row_addr[0] + Int64(row) * Int64(
             self.values.layout.stride[0]
         ) * Int64(8)

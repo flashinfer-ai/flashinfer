@@ -667,6 +667,8 @@ class ThrowawayTopK:
             self.packed = False
         raster_cfg = None
         offered_raster = None
+        # Plans the raster table of a balanced config's tiles for this workload.
+        self._raster_planner = None
         raster_words = 0
         header_slots = 8
         if use_banked:
@@ -727,6 +729,23 @@ class ThrowawayTopK:
                 self._candidate_offsets = starts.new_tensor(
                     prefill_binding.raster_offsets(cfg, table, raster_cols)
                 )
+                # Balanced offers with other tiles get their own table and
+                # offsets, planned when their offer binds.
+                self._raster_planner = functools.partial(
+                    prefill_binding._banked_raster,
+                    rows=m,
+                    keys=n,
+                    ctas=sms,
+                    compression_ratio=compression_ratio,
+                    max_partitions=max_partitions,
+                    max_num_banks=max_num_banks,
+                )
+                self._raster_plans = {
+                    prefill_binding.raster_geometry(cfg): (
+                        self._candidate_raster,
+                        self._candidate_offsets,
+                    )
+                }
         candidate_width = candidate_cols + header_slots
         candidate_words = rows * candidate_width // (2 if self.packed else 1)
         arena_words = max(
@@ -1557,7 +1576,8 @@ class ThrowawayTopK:
 
                 if raster is not None:
                     # Deterministic selection does not use the sample plane.
-                    select_args = (*select_args[:6], self._candidate_offsets, *select_args[7:])
+                    offsets = self._raster_plan(raster)[1]
+                    select_args = (*select_args[:6], offsets, *select_args[7:])
                 selector = compile_call(
                     CandidateSelector,
                     select_args,
@@ -1648,7 +1668,7 @@ class ThrowawayTopK:
                 )
                 if raster is not None:
                     values, counts, *rest = select_args
-                    select_args = (values, (counts, self._candidate_offsets), *rest)
+                    select_args = (values, (counts, self._raster_plan(raster)[1]), *rest)
             return selector, select_args
 
         selector, select_args = make_selector(
@@ -1811,6 +1831,7 @@ class ThrowawayTopK:
                     pdl=self.pdl,
                     max_partitions=self.max_partitions,
                     raster=offered_raster,
+                    raster_planner=self._raster_planner,
                     num_sms=sms,
                     incumbent=(
                         cfg,
@@ -2077,6 +2098,26 @@ class ThrowawayTopK:
 
     def _append_output_sort(self, capacity, score_buffers):
         self.stages.append(self._output_sort_stage(capacity, score_buffers))
+
+    def _raster_plan(self, cfg):
+        """Raster table and writer offsets of a balanced config's tile geometry."""
+        from flashinfer.experimental.attn_scores.prims_ts import (
+            attn_score_prefill_binding as prefill_binding,
+        )
+
+        key = prefill_binding.raster_geometry(cfg)
+        plan = self._raster_plans.get(key)
+        if plan is None:
+            table = self._raster_planner(cfg)
+            capacity = prefill_binding.raster_capacity(
+                cfg, self.top_k, self._max_candidates
+            )
+            new = self._candidate_raster.new_tensor
+            plan = self._raster_plans[key] = (
+                new(table),
+                new(prefill_binding.raster_offsets(cfg, table, capacity)),
+            )
+        return plan
 
     def _output_sort_stage(self, capacity, score_buffers):
         from .deterministic import compile_output_sort

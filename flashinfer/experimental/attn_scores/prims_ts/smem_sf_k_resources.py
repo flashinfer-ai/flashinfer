@@ -141,16 +141,23 @@ class SmemSfKResource(MemoryResource):
         page,
         block: Constexpr[int] = 0,
         expect: Constexpr[bool] = True,
+        stage: Constexpr[int] = 0,
     ) -> None:
-        if cutlass.const_expr(self.cfg.banked_raster):
-            stage = self._stage(stage_info, Float32)
+        cfg = self.cfg
+        if cutlass.const_expr(cfg.banked_raster):
+            scales = self._stage(stage_info, Float32, block)
             if prims.elect_sync():
-                prims.mbarrier_expect_tx(stage_info.barrier, self.cfg.scale_stage_bytes)
-                for stripe in cutlass.range_constexpr(4):
+                # The first block expects every block's scales of the stage.
+                if cutlass.const_expr(block == 0 and expect):
+                    prims.mbarrier_expect_tx(stage_info.barrier, cfg.scale_stage_bytes)
+                for stripe in cutlass.range_constexpr(cfg.mma_m // WARP_SIZE):
                     prims.cp_async_bulk_tensor_shared_cta_global(
-                        stage.data_ptr(stripe * WARP_SIZE),
+                        scales.data_ptr(stripe * WARP_SIZE),
                         self.tma_desc,
-                        (_raster_stripe(stage_info, stripe), Int32(0)),
+                        (
+                            _raster_stripe(stage_info, stripe, cfg, stage, block),
+                            Int32(0),
+                        ),
                         stage_info.barrier,
                     )
         elif cutlass.const_expr(self.cfg.contiguous_kv):

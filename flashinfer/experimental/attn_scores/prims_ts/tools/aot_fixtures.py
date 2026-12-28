@@ -80,6 +80,7 @@ def compile_cell_fixture(fixture):
 
     from .. import attn_score_compile_cache as cache
     from .. import attn_score_prefill as prefill
+    from .. import attn_score_prefill_binding as prefill_binding
     from ..attn_score_plans import prefill_binding_for, prefill_mixed_incumbent
 
     target, index = fixture["target"], fixture["tactics"][0]
@@ -234,10 +235,15 @@ def compile_cell_fixture(fixture):
                 resolved = None
                 if cfg.banked_raster:
                     engine._candidate_arena = engine.candidates.flatten()
-                    engine._candidate_raster = tensor((arch.num_sms + 1, 8))
-                    engine._candidate_offsets = tensor(
-                        (rows // cfg.tile_q, cfg.num_count_segments + 1)
+                    # The kernel binds the table's width: plan it as serving does.
+                    table = prefill_binding._banked_raster(
+                        cfg, rows, keys, arch.num_sms, workload.compression_ratio
                     )
+                    plan_tensors = (
+                        tensor((len(table), len(table[0]))),
+                        tensor((rows // cfg.tile_q, cfg.num_count_segments + 1)),
+                    )
+                    engine._raster_plan = lambda _cfg: plan_tensors
                     resolved = cfg
                 elif cfg.relu_alu_count:
                     binding = prefill_binding_for(

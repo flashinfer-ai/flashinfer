@@ -919,23 +919,22 @@ def balanced_replay_probe():
 
 
 @pytest.mark.parametrize(
-    "scorer",
+    "rows, scorer",
     [
-        dict(
-            tmem_ld_width=32,
-            tmem_ld_wait="chunk",
-            num_q_stages=2,
-            weight_in_smem=False,
-        ),
-        dict(relu_alu_count=2, relu_alu_period=8),
+        (8192, dict(tmem_ld_width=32, tmem_ld_wait="chunk", num_q_stages=2)),
+        (8192, dict(relu_alu_count=2, relu_alu_period=8)),
+        (8192, dict(stage_unroll=2)),
+        # More query tiles than CTAs: a CTA runs three or more pieces.
+        (8192, dict(tile_q=32, num_umma_stages=2, tmem_ld_wait="chunk")),
+        (2048, dict(tile_q=16, tile_kv=256, num_umma_stages=2, tmem_ld_width=32)),
     ],
-    ids=["tmem_ld", "alu_relu"],
+    ids=["tmem_ld", "alu_relu", "unroll", "tile_q32_umma2", "tile_q16_kv256"],
 )
-def test_balanced_scorer_layouts_match_reference(scorer):
-    """Balanced prefill runs stored TMEM-load, weight and ALU ReLU choices."""
+def test_balanced_scorer_layouts_match_reference(rows, scorer):
+    """Balanced prefill runs stored scorer kernels unchanged."""
     from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
 
-    case = prefill_case(8192, 131072, 8, seed=5, compression_ratio=4)
+    case = prefill_case(rows, 131072, 8, seed=5, compression_ratio=4)
     tactic = AttnScoreTactic(sched_mode="balanced", **scorer)
     with use_tactic(tactic):
         wrapper = make_wrapper("primsts", case, math_mode="relu_fast")

@@ -1283,7 +1283,7 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
         raise NotImplementedError
 
     @cute.jit
-    def _raster_tile(self, col: Constexpr[int], valid) -> WorkTileInfo:
+    def _raster_tile(self, col, valid) -> WorkTileInfo:
         cta = cute.arch.block_idx()[0]
         q = Int32(self.schedule_meta[(cta, col)])
         begin = Int32(self.schedule_meta[(cta, col + 1)])
@@ -1293,8 +1293,13 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
         if valid:
             # Replans change live windows, never the owner of a header. Even
             # a fully clipped piece runs its prologue and publishes zero.
-            row = q * self.cfg.tile_q + cute.arch.lane_idx()
+            lane = cute.arch.lane_idx()
+            row = q * self.cfg.tile_q + lane
             limit = Int32(0)
+            if cutlass.const_expr(self.cfg.tile_q < WARP_SIZE):
+                # Lanes past a short tile would read the next tile's rows.
+                if lane < self.cfg.tile_q:
+                    limit = Int32(self.context_lens[row])
             for i in cutlass.range_constexpr(self.cfg.tile_q // WARP_SIZE):
                 limit = cutlass.max(limit, self.context_lens[row + i * WARP_SIZE])
             live = self._round_stages(
@@ -1382,9 +1387,20 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
     @cute.jit
     def _get_and_advance_work_tile_impl(self, stage_info: StageInfo) -> WorkTileInfo:
         if cutlass.const_expr(self.cfg.banked_raster):
-            first = self.cursor[0] == 0
-            self.cursor[0] = Int32(1)
-            return self._raster_tile(4, first)
+            slots = self.schedule_meta.shape[1] // 4
+            if cutlass.const_expr(slots == 2):
+                # A constant column reads the slot with one 128-bit global load; a
+                # runtime column takes three scalar loads in every role.
+                first = self.cursor[0] == 0
+                self.cursor[0] = Int32(1)
+                return self._raster_tile(4, first)
+            # Visit the CTA's later pieces in order. A past-the-end cursor
+            # rereads the last slot as an invalid tile.
+            slot = self.cursor[0] + Int32(1)
+            self.cursor[0] = slot
+            return self._raster_tile(
+                4 * cutlass.min(slot, Int32(slots - 1)), slot < Int32(slots)
+            )
         q = self.cursor[0]
         item = WorkTileInfo((q, Int32(0), Int32(0)), cutlass.Boolean(False))
         if cutlass.const_expr(self.cfg.cta_shards is not None):

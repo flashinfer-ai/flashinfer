@@ -68,41 +68,33 @@ def banked_raster_config(
     return cfg if tactic is None else tactic.apply_to_config(cfg)
 
 
-# The planned raster owns tile shape, writer layout, schedule and publication.
-# A stored scorer promoted to it keeps every other tuned field.
-BALANCED_RASTER_FIELDS = frozenset(
+# Fields of the schedule itself. Promoting a stored scorer to the balanced
+# schedule replaces only these; its tiles, stages and drain stay as tuned.
+SCHEDULE_FIELDS = frozenset(
     {
         "cluster_q",
         "cta_shards",
         "ctas_per_sm",
-        "epi_wg_kv",
-        "epi_wg_q",
         "kv_per_work_item",
-        "num_epi_wg",
         "sched_mode",
         "sched_reverse_q",
         "skip_popc",
-        "store_warpgroup",
-        "store_warps_kv",
-        "store_warps_q",
-        "tile_kv",
-        "tile_q",
     }
 )
 
 
 def balanced_scorer(k2_candidate):
-    """Promote a stored K2 block to the balanced schedule."""
+    """The same stored K2 scorer on the balanced schedule."""
     kept = {
         name: value
         for name, value in k2_candidate.items()
-        if name not in BALANCED_RASTER_FIELDS
+        if name not in SCHEDULE_FIELDS
     }
     return {**kept, "sched_mode": "balanced"}
 
 
 def raster_geometry(cfg):
-    """What one wrapper's raster table, offsets and arena are built from."""
+    """What a raster table and its writer offsets are built from."""
     return (
         cfg.tile_q,
         cfg.tile_kv,
@@ -118,9 +110,10 @@ def _banked_raster(
 ):
     """Balance nominal causal stages. The queue clips to live bounds on replay.
 
-    Each row has two (query tile, first stage, exclusive limit, bank group)
-    slots. Consecutive CTA rows determine the final owner, including at the
-    sentinel. Every CTA must therefore have a nonempty first slot.
+    Each row lists a CTA's (query tile, first stage, exclusive limit, bank
+    group) pieces, padded to the widest row. Consecutive CTA rows determine
+    the final owner, including at the sentinel. Every CTA must therefore have
+    a nonempty first slot.
     """
     if max_partitions is not None and cfg.num_count_segments > max_partitions:
         raise TacticRejected("banked raster exceeds max_partitions")
@@ -154,10 +147,8 @@ def _banked_raster(
         while start < end:
             if piece_limit is not None and part >= piece_limit:
                 raise TacticRejected("balanced raster exceeds max_num_banks")
-            if len(row) == 8 or part == cfg.selector_kv_parts:
-                raise TacticRejected(
-                    "banked raster exceeds CTA or query piece capacity"
-                )
+            if part == cfg.selector_kv_parts:
+                raise TacticRejected("banked raster exceeds query piece capacity")
             limit = min(end, prefix[q + 1])
             row.extend((q, start - prefix[q], limit - prefix[q], part))
             part += 1
@@ -165,10 +156,12 @@ def _banked_raster(
             if start == prefix[q + 1]:
                 q += 1
                 part = 0
-        if len(row) == 4:
-            row.extend((-1, 0, 0, 0))
         table.append(row)
-    table.append([q, 0, 0, 0, -1, 0, 0, 0])
+    table.append([q, 0, 0, 0])
+    # Rows list every piece a CTA runs; unused slots hold no query tile.
+    width = max(8, *(len(row) for row in table))
+    for row in table:
+        row.extend((-1, 0, 0, 0) * ((width - len(row)) // 4))
     return table
 
 
@@ -195,10 +188,10 @@ def raster_capacity(cfg, top_k, max_candidates=None):
 def raster_cuts(table):
     """Exclusive logical stage limits of each query tile's planned pieces."""
     cuts = [[] for _ in range(table[-1][0])]
-    for tile, _, end, _, next_tile, _, next_end, _ in table[:-1]:
-        cuts[tile].append(end)
-        if next_tile >= 0:
-            cuts[next_tile].append(next_end)
+    for row in table[:-1]:
+        for tile, _, end, _ in zip(*[iter(row)] * 4, strict=True):
+            if tile >= 0:
+                cuts[tile].append(end)
     return cuts
 
 
@@ -248,7 +241,7 @@ def raster_offer(
     *,
     max_num_banks=None,
 ):
-    """Offer a one-wave raster wherever it binds; autotune decides where it wins."""
+    """Offer a balanced raster wherever it binds; autotune decides where it wins."""
     if (
         not is_sm100_family(arch.name)
         or heads not in (4, 8)
@@ -258,8 +251,6 @@ def raster_offer(
         return None, None
     try:
         cfg = banked_raster_config(arch, heads, math_mode, pdl, uniform_query_weight)
-        if rows > sms * cfg.tile_q:
-            return None, None
         table = _banked_raster(
             cfg,
             rows,

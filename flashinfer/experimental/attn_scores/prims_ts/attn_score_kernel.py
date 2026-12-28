@@ -568,7 +568,8 @@ class _PrimsTSCandidateKernelBase:
             if cutlass.const_expr(
                 schedule_meta is None
                 or cute.rank(schedule_meta.shape) != 2
-                or schedule_meta.shape[1] != 8
+                # Each CTA row lists two or more four-word pieces.
+                or schedule_meta.shape[1] not in range(8, 1 << 16, 4)
                 or schedule_meta.element_type != Int32
             ):
                 raise TacticRejected(stream_layout_error)
@@ -612,7 +613,10 @@ class _PrimsTSCandidateKernelBase:
                     isinstance(schedule_meta.shape[0], int)
                     and schedule_meta.shape[0] != self.num_sms + 1
                 )
-                or schedule_meta.shape[1] not in (2, 8, raster_columns)
+                or (
+                    schedule_meta.shape[1] not in (2, 8, raster_columns)
+                    and not cfg.banked_raster
+                )
             ):
                 raise TacticRejected(
                     "initialized schedule requires ordinary or paired-query boundary columns"

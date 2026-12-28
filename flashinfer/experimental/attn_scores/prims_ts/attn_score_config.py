@@ -637,17 +637,18 @@ class AttnScoreConfig:
                 "banked_candidates and global_pooled are mutually exclusive"
             )
         if self.banked_raster:
-            # Limits of the balanced scorer itself. TMEM budget, MMA shape and
-            # weight placement are checked with every other layout below.
+            # Limits of the balanced scorer itself: two Q streams of two math
+            # warpgroups, each warp draining 32 lanes of an M128 block and
+            # publishing quads of its query rows. Tiles, UMMA stages, unroll,
+            # TMEM loads and weight placement are checked with every layout below.
             if not (
                 self.contiguous_kv
                 and self.next_n is None
                 and self.schedule_has_sentinel
                 and not self.inline_balanced
                 and not self.packed_kv_origin
-                and self.tile_kv == self.mma_m == 128
-                and self.queries_per_epi_wg in (WARP_SIZE // 2, WARP_SIZE)
-                and self.cols_per_epi_wg == 128
+                and self.mma_m == 128
+                and self.queries_per_epi_wg in (4, 8, WARP_SIZE // 2, WARP_SIZE)
                 and (self.epi_wg_q, self.epi_wg_kv) == (4, 1)
                 and not self.epi_qi
                 and not self.pad_q_collectors
@@ -658,7 +659,6 @@ class AttnScoreConfig:
                 and not self.interleave_mma_scales
                 and self.cta_shards is None
                 and not self.split_qw_pipelines
-                and self.stage_unroll == self.num_umma_stages == 1
             ):
                 raise TacticRejected(
                     "balanced banked publication requires the two-stream prefill layout"

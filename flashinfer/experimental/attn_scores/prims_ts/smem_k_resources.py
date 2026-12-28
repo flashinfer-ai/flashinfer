@@ -20,6 +20,7 @@ from typing import Any, Optional
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
+from cutlass.cute.arch import WARP_SIZE
 from cutlass.cutlass_dsl import Constexpr
 from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.memory import SmemAllocation
@@ -120,12 +121,18 @@ class SmemKResource(RuntimeClusterPipelineMixin, MemoryResource):
         # 128-byte swizzle row, so 8-row core matrices are 1024 bytes apart.
         return Int64(
             prims.Tcgen05SmemDesc.build(
-                self._box(stage_info, block * self.cfg.pages_per_block),
+                self._box(stage_info, block * self._boxes_per_block()),
                 leading_byte_offset=16,
                 stride_byte_offset=1024,
                 layout=prims.Tcgen05SmemSwizzle.SWIZZLE_128B,
             )
         )
+
+    def _boxes_per_block(self) -> int:
+        """TMA boxes of one MMA block: its pages, or 32-key raster stripes."""
+        if self.cfg.banked_raster:
+            return self.cfg.mma_m // self.cfg.kv_page_rows
+        return self.cfg.pages_per_block
 
     @cute.jit
     def _box(self, stage_info: StageInfo, box: Constexpr[int]):
@@ -169,15 +176,24 @@ class SmemKResource(RuntimeClusterPipelineMixin, MemoryResource):
     @producer_work
     @cute.jit
     def load_kv(
-        self, stage_info: StageInfo, *, page, block: Constexpr[int] = 0
+        self,
+        stage_info: StageInfo,
+        *,
+        page,
+        block: Constexpr[int] = 0,
+        stage: Constexpr[int] = 0,
     ) -> None:
-        if cutlass.const_expr(self.cfg.banked_raster):
+        cfg = self.cfg
+        if cutlass.const_expr(cfg.banked_raster):
             if prims.elect_sync():
-                for stripe in cutlass.range_constexpr(4):
+                for stripe in cutlass.range_constexpr(cfg.mma_m // WARP_SIZE):
                     prims.cp_async_bulk_tensor_shared_cta_global(
-                        self._box(stage_info, stripe),
+                        self._box(stage_info, block * self._boxes_per_block() + stripe),
                         self.tma_desc,
-                        (Int32(0), _raster_stripe(stage_info, stripe)),
+                        (
+                            Int32(0),
+                            _raster_stripe(stage_info, stripe, cfg, stage, block),
+                        ),
                         stage_info.barrier,
                     )
         elif cutlass.const_expr(self.cfg.contiguous_kv):

@@ -384,6 +384,24 @@ def offer_key(record):
     return json.dumps(record, sort_keys=True, separators=(",", ":"))
 
 
+# Offer fields of each chain stage: the K1 sampler with its route, and the K2
+# scorer with its METADATA choice.
+SAMPLER_FIELDS = ("route", "k1_sample")
+SCORER_FIELDS = ("k2_candidate", "inline_meta")
+
+
+def append_variants(offers, sources, variant):
+    """``offers``, then ``variant(source)`` for each source it does not list yet."""
+    seen = {offer_key(offer) for offer in offers}
+    added = []
+    for source in sources:
+        offer = variant(source)
+        if (key := offer_key(offer)) not in seen:
+            seen.add(key)
+            added.append(offer)
+    return (*offers, *added)
+
+
 def chain_product(tactics, *, fallback=()):
     """Return the stored tactics, then every K1 x K2 pairing they do not list.
 
@@ -392,13 +410,9 @@ def chain_product(tactics, *, fallback=()):
     order and duplicates so tactic indices into the table hold. Binding rejects
     pairings a shape cannot run.
     """
-    stages = {("route", "k1_sample"): {}, ("k2_candidate", "inline_meta"): {}}
-    offers = list(tactics)
-    seen = {offer_key(tactic) for tactic in tactics}
-    for tactic in fallback:
-        if (key := offer_key(tactic)) not in seen:
-            seen.add(key)
-            offers.append(tactic)
+    stages = {SAMPLER_FIELDS: {}, SCORER_FIELDS: {}}
+    offers = list(append_variants(tactics, fallback, lambda tactic: tactic))
+    seen = {offer_key(tactic) for tactic in offers}
     for tactic in offers:
         for names, pins in stages.items():
             block = {name: tactic[name] for name in names if name in tactic}
