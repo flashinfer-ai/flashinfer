@@ -66,6 +66,10 @@ class GroupedGemm2CtaSm100:
         self.mma_tiler = (2 * BM, bn, BK)
         self.num_k_tiles = k_dim // BK
         self.n_tiles = n_dim // bn
+        self.split_n = (
+            not swiglu and not gather_resident and (k_dim, n_dim) == (2048, 512)
+        )
+        self.n_tiles_per_unit = 1 if self.split_n else self.n_tiles
         self.c_dtype = (
             cutlass.BFloat16
         )  # h, or y rounded once from the fp32 accumulators
@@ -74,12 +78,22 @@ class GroupedGemm2CtaSm100:
         self.c_tile_n = bn // 2 if swiglu else bn
         self.num_subtiles = bn // self.epi_acc_n
         self.acc_stages = 2
-        self.epi_wgs = 2 if swiglu else 1
+        # D512/I2048 keeps all eight A tiles resident. A single SwiGLU
+        # warpgroup frees 16 KiB for a fifth stage of the B pipeline.
+        self.split_tma = gather_resident and swiglu and (k_dim, n_dim) == (512, 4096)
+        self.epi_wgs = 2 if swiglu and not self.split_tma else 1
         self.epi_stages = epi_stages
         self.epilogue_warps = tuple(range(4 * self.epi_wgs))
         self.mma_warp = 4 * self.epi_wgs
         self.tma_warp = self.mma_warp + 1
-        self.threads = 32 * (self.tma_warp + 1)
+        # Independently stream the weights while gather4 fetches the eight
+        # resident D512 activation tiles. Both pipelines already have their
+        # own barriers and the MMA warp waits for each operand separately.
+        self.a_warp = self.tma_warp + int(self.split_tma)
+        # For D512, two gather warps fill alternate resident K stages.
+        # The weight warp and each stage's single-producer protocol stay unchanged.
+        self.gather_warps = 2 if self.split_tma else 1
+        self.threads = 32 * (self.a_warp + self.gather_warps)
         c_bytes = _c_bytes(
             self.c_dtype.width // 8, self.epi_stages * self.epi_wgs, self.epi_n
         )
@@ -369,16 +383,48 @@ class GroupedGemm2CtaSm100:
             cute.arch.griddepcontrol_wait()  # inputs of the previous kernels (plan, units, h) are visible from here
 
         nvb = mNvb[0]
-        num_units = mNumUnits[0]
+        # The two 256-column output tiles of a D512 down projection
+        # read the same activation block. Give consecutive tile IDs to
+        # those two tiles so separate clusters can reuse A through L2.
+        num_units = mNumUnits[0] * (2 if self.split_n else 1)
 
-        if warp_idx == self.tma_warp:
+        if cutlass.const_expr(self.split_tma):
+            # Only split the final partial cluster wave. Each assignment
+            # owns an integral, disjoint range of 256-column tiles.
+            rem = num_units % num_clusters
+            tail = num_units - rem
+            # A cluster handles 16 N tiles in a full wave. Use up to
+            # eight clusters per remaining unit, with >=2 tiles per
+            # cluster to amortize gathering its copy of the activation.
+            shift = cutlass.select_(
+                2 * rem <= num_clusters, cutlass.Int32(1), cutlass.Int32(0)
+            )
+            shift = cutlass.select_(4 * rem <= num_clusters, cutlass.Int32(2), shift)
+            shift = cutlass.select_(8 * rem <= num_clusters, cutlass.Int32(3), shift)
+            num_units = tail + (rem << shift)
+            # The cluster ID is also the position within the last
+            # wave. All producers, MMA and epilogue use this assignment.
+            tail_block = tail + (cluster_id >> shift)
+            tail_width = cutlass.Int32(self.n_tiles) >> shift
+            tail_n = (cluster_id * tail_width) & (self.n_tiles - 1)
+
+        # Preserve the original producer predicate on other shapes.
+        load_a = (
+            warp_idx >= self.a_warp
+            if self.split_tma or self.split_n
+            else warp_idx == self.tma_warp
+        )
+        if load_a:
             if cutlass.const_expr(self.gather_resident):
                 gX = cute.local_tile(mA, (BM, BK), (0, None))
                 idx = cute.make_rmem_tensor(cute.make_layout((BM,)), cutlass.Int32)
                 u = cluster_id
                 nblk = cutlass.Int32(0)
                 while u < num_units:
-                    b0 = mUnits[u]
+                    unit = u
+                    if cutlass.const_expr(self.split_tma):
+                        unit = cutlass.select_(u >= tail, tail_block, u)
+                    b0 = mUnits[unit]
                     expert = mBlkE[b0]
                     my_blk = b0
                     if b0 + 1 < nvb:
@@ -398,8 +444,17 @@ class GroupedGemm2CtaSm100:
                         sA_plain,
                         [cute.group_modes(gX, 0, 2), cute.group_modes(gI, 0, 2)],
                     )
-                    for n in cutlass.range(self.n_tiles, unroll=1):
-                        for k in cutlass.range_constexpr(self.num_k_tiles):
+                    for n in cutlass.range(
+                        1 if self.split_tma else self.n_tiles, unroll=1
+                    ):
+                        for ki in cutlass.range_constexpr(
+                            self.num_k_tiles // self.gather_warps
+                        ):
+                            k = (
+                                ki * self.gather_warps + warp_idx - self.a_warp
+                                if self.split_tma
+                                else ki
+                            )
                             if n == 0:
                                 a_state = pipeline.PipelineState(
                                     self.a_stages,
@@ -414,13 +469,14 @@ class GroupedGemm2CtaSm100:
                                     tAsA[(None, k)],
                                     tma_bar_ptr=a_pipe.producer_get_barrier(a_state),
                                 )
-                            handle = ab_producer.acquire_and_advance()
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB[(None, 2 * n + v, k, expert)],
-                                tBsB[(None, handle.index)],
-                                tma_bar_ptr=handle.barrier,
-                            )
+                            if cutlass.const_expr(not self.split_tma):
+                                handle = ab_producer.acquire_and_advance()
+                                cute.copy(
+                                    tma_atom_b,
+                                    tBgB[(None, 2 * n + v, k, expert)],
+                                    tBsB[(None, handle.index)],
+                                    tma_bar_ptr=handle.barrier,
+                                )
                     nblk += 1
                     u += num_clusters
                 a_tail = pipeline.PipelineState(
@@ -429,7 +485,16 @@ class GroupedGemm2CtaSm100:
                     cutlass.Int32(0),
                     (nblk & 1) ^ 1,
                 )
-                a_pipe.producer_tail(a_tail)
+                if cutlass.const_expr(self.split_tma):
+                    # The tail drains the entire ring once all loads have issued.
+                    done = pipeline.NamedBarrier(
+                        barrier_id=8, num_threads=32 * self.gather_warps
+                    )
+                    done.arrive_and_wait()
+                    if warp_idx == self.a_warp:
+                        a_pipe.producer_tail(a_tail)
+                else:
+                    a_pipe.producer_tail(a_tail)
             else:
                 gA = cute.local_tile(
                     mA, (BM, BK), (None, None)
@@ -443,13 +508,14 @@ class GroupedGemm2CtaSm100:
                 )
                 u = cluster_id
                 while u < num_units:
-                    b0 = mUnits[u]
+                    b0 = mUnits[u // 2 if self.split_n else u]
                     expert = mBlkE[b0]
                     my_blk = b0
                     if b0 + 1 < nvb:
                         if mBlkE[b0 + 1] == expert:
                             my_blk = b0 + v
-                    for n in cutlass.range(self.n_tiles, unroll=1):
+                    for jn in cutlass.range(self.n_tiles_per_unit, unroll=1):
+                        n = (u % 2) if self.split_n else jn
                         for k in cutlass.range(self.num_k_tiles, unroll=1):
                             handle = ab_producer.acquire_and_advance()
                             cute.copy(
@@ -465,7 +531,32 @@ class GroupedGemm2CtaSm100:
                                 tma_bar_ptr=handle.barrier,
                             )
                     u += num_clusters
-            ab_producer.tail()
+            if cutlass.const_expr(not self.split_tma):
+                ab_producer.tail()
+
+        elif warp_idx == self.tma_warp:
+            # A dedicated weight producer exists only when a_warp differs.
+            if cutlass.const_expr(self.split_tma):
+                u = cluster_id
+                while u < num_units:
+                    unit = cutlass.select_(u >= tail, tail_block, u)
+                    width = cutlass.select_(
+                        u >= tail, tail_width, cutlass.Int32(self.n_tiles)
+                    )
+                    first_n = cutlass.select_(u >= tail, tail_n, cutlass.Int32(0))
+                    expert = mBlkE[mUnits[unit]]
+                    for jn in cutlass.range(width, unroll=1):
+                        n = jn + first_n
+                        for k in cutlass.range_constexpr(self.num_k_tiles):
+                            handle = ab_producer.acquire_and_advance()
+                            cute.copy(
+                                tma_atom_b,
+                                tBgB[(None, 2 * n + v, k, expert)],
+                                tBsB[(None, handle.index)],
+                                tma_bar_ptr=handle.barrier,
+                            )
+                    u += num_clusters
+                ab_producer.tail()
 
         elif warp_idx == self.mma_warp:
             tmem.wait_for_alloc()
@@ -476,7 +567,12 @@ class GroupedGemm2CtaSm100:
                 u = cluster_id
                 nblk = cutlass.Int32(0)
                 while u < num_units:
-                    for n in cutlass.range(self.n_tiles, unroll=1):
+                    width = self.n_tiles_per_unit
+                    if cutlass.const_expr(self.split_tma):
+                        width = cutlass.select_(
+                            u >= tail, tail_width, cutlass.Int32(width)
+                        )
+                    for n in cutlass.range(width, unroll=1):
                         acc_empty = acc_producer.acquire_and_advance()
                         tCtAcc = tCtAcc_base[(None, None, None, acc_empty.index)]
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -501,7 +597,7 @@ class GroupedGemm2CtaSm100:
                                     )
                                     tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                                 handle.release()
-                                if n == self.n_tiles - 1:
+                                if n == width - 1:
                                     a_pipe.consumer_release(a_state)
                         else:
                             for _k in cutlass.range(self.num_k_tiles, unroll=1):
@@ -578,7 +674,14 @@ class GroupedGemm2CtaSm100:
             n_local = self.num_subtiles // self.epi_wgs
             u = cluster_id
             while u < num_units:
-                b0 = mUnits[u]
+                unit = u // 2 if self.split_n else u
+                width = self.n_tiles_per_unit
+                first_n = 0
+                if cutlass.const_expr(self.split_tma):
+                    unit = cutlass.select_(u >= tail, tail_block, u)
+                    width = cutlass.select_(u >= tail, tail_width, cutlass.Int32(width))
+                    first_n = cutlass.select_(u >= tail, tail_n, cutlass.Int32(first_n))
+                b0 = mUnits[unit]
                 expert = mBlkE[b0]
                 my_blk = b0
                 store = v == 0
@@ -586,7 +689,8 @@ class GroupedGemm2CtaSm100:
                     if mBlkE[b0 + 1] == expert:
                         my_blk = b0 + v
                         store = True
-                for n in cutlass.range(self.n_tiles, unroll=1):
+                for jn in cutlass.range(width, unroll=1):
+                    n = (u % 2) if self.split_n else jn + first_n
                     acc_full = acc_consumer.wait_and_advance()
                     tAcc = tCtAcc_base[((None, None), 0, 0, acc_full.index)]
                     tAcc_epi = cute.flat_divide(tAcc, (BM, self.epi_acc_n))

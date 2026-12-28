@@ -122,6 +122,9 @@ def _check(
         pytest.param(PRODUCTION, 2, 257, (9, 10, 12), id="production"),
         pytest.param((256, 128, 1, 1), 1, 0, (9, 10, 12), id="empty"),
         pytest.param((256, 128, 65, 6), 3, 129, (9, 10, 12), id="odd-experts"),
+        # Every expert gets 257 rows, then 256 in the sliced repeat below.
+        # This changes both the last unpaired block and the up-GEMM tail split.
+        pytest.param((512, 2048, 8, 8), 1, 257, (10,), id="sm100-d512"),
         pytest.param((128, 256, 8, 2), 1, 1, (9, 10), id="narrow-head"),
         pytest.param((512, 3072, 128, 8), 1, 65, (9, 10), id="large-head"),
         pytest.param((512, 2048, 256, 8), 1, 65, (9, 10, 12), id="d512"),
@@ -322,6 +325,16 @@ def test_cuda_graph_replay(shape, tokens):
     dim, inter, experts, top_k = shape
     (x, _, bias, *_), weights = _prepared(dim, inter, experts, 2, tokens, seed=10)
     static_x, static_b = x.clone(), bias.clone()
+    _check_graph_replay(static_x, static_b, weights, top_k)
+
+
+@pytest.mark.skipif(ARCH != 10, reason="SM100 D512 schedule")
+def test_sm100_d512_graph_replay():
+    (x, _, bias, *_), weights = _prepared(512, 2048, 8, 2, 257, seed=10)
+    _check_graph_replay(x, bias, weights, 2)
+
+
+def _check_graph_replay(static_x, static_b, weights, top_k):
     run = lambda t, b: multi_head_latent_moe(
         t, weights, b, top_k=top_k, return_routing=True
     )
@@ -335,9 +348,11 @@ def test_cuda_graph_replay(shape, tokens):
         static_out = run(static_x, static_b)
     for seed in (11, 12, 13):
         g = torch.Generator("cuda").manual_seed(seed)
-        static_x.copy_(torch.randn(x.shape, generator=g, device="cuda").bfloat16())
+        static_x.copy_(
+            torch.randn(static_x.shape, generator=g, device="cuda").bfloat16()
+        )
         static_b.copy_(
-            torch.randn(bias.shape, generator=g, device="cuda")
+            torch.randn(static_b.shape, generator=g, device="cuda")
             * (0.01 if seed == 11 else 2.0)
         )
         graph.replay()
