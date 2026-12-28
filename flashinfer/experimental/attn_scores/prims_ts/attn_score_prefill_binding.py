@@ -24,7 +24,6 @@ from .attn_score_config import (
     is_sm100_family,
 )
 from .attn_score_math import ATTN_SCORE_TILING
-from .attn_score_shortlists import serving_key, shortlist
 from .attn_score_tactics import (
     AttnScoreTactic,
     CandidatePlan,
@@ -164,7 +163,9 @@ def raster_offsets(cfg, table, capacity):
     segments = cfg.num_count_segments
     writers = WARPS_PER_WARPGROUP
     equal_share = capacity // segments
-    floor = min(128, equal_share)
+    # Real loads peak both in long middle pieces and in the short tail beside the
+    # causal diagonal, so every piece keeps half the equal share before pro-rating.
+    floor = (equal_share // 2) & ~1
     offsets = []
     for ends in cuts:
         remaining = capacity // writers
@@ -202,7 +203,7 @@ def raster_offer(
     *,
     max_num_banks=None,
 ):
-    """Offer a one-wave raster only when its pieces amortize publication."""
+    """Offer a one-wave raster wherever it binds; autotune decides where it wins."""
     if (
         not is_sm100_family(arch.name)
         or heads not in (4, 8)
@@ -226,32 +227,6 @@ def raster_offer(
     except TacticRejected:
         # A serving band can include partial tiles and over-split schedules.
         return None, None
-    # Each CTA pays a Q prologue and four writer publications per piece.
-    # Count both slots but not the sentinel. A single short boundary piece
-    # need not disqualify a long raster, and replay cannot change admission.
-    pieces = stages = 0
-    for row in table[:-1]:
-        pieces += 1 + (row[4] >= 0)
-        stages += row[2] - row[1] + row[6] - row[5]
-    if stages < 160 * pieces or (heads == 8 and not uniform_query_weight):
-        # Tuning drafts can explicitly probe otherwise excluded rasters.
-        key = serving_key(
-            arch.name,
-            heads,
-            128,
-            keys,
-            rows=rows,
-            sms=sms,
-            top_k=top_k,
-            math_mode=math_mode,
-            uniform_query_weight=uniform_query_weight,
-            allow_outside=True,
-        )
-        if not any(
-            record.get("k2_candidate", {}).get("sched_mode") == "balanced"
-            for record in shortlist(key, stored=not uniform_query_weight)
-        ):
-            return None, None
     return cfg, table
 
 

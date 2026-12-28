@@ -229,6 +229,7 @@ def resolve_decode_offer(
     compression_ratio=None,
     tactic=None,
     cell_sampler=None,
+    spec=None,
 ):
     """Resolve the chosen overrides using exact caller geometry."""
     from flashinfer.experimental.attn_scores.selective_decode import (
@@ -291,6 +292,7 @@ def resolve_decode_offer(
                 arch=arch,
                 compression_ratio=ratio,
                 num_pages=num_pages,
+                spec=spec,
             )
 
         sampler = resolve_sampler()
@@ -426,10 +428,20 @@ def k2_matches_incumbent(cfg, fields):
 
 
 def bind_decode_cell_tactic(
-    shape, tactic, incumbent, *, num_pages, limits=None, compression_ratio=None
+    shape,
+    tactic,
+    incumbent,
+    *,
+    num_pages,
+    limits=None,
+    compression_ratio=None,
+    spec=None,
 ):
     options = dict(
-        num_pages=num_pages, limits=limits, compression_ratio=compression_ratio
+        num_pages=num_pages,
+        limits=limits,
+        compression_ratio=compression_ratio,
+        spec=spec,
     )
     fields = tactic.get("k2_candidate", {})
     if k2_matches_incumbent(incumbent.k2, fields):
@@ -535,7 +547,10 @@ def table_decode_offers(
         return
 
     options = dict(
-        num_pages=num_pages, limits=limits, compression_ratio=compression_ratio
+        num_pages=num_pages,
+        limits=limits,
+        compression_ratio=compression_ratio,
+        spec=spec,
     )
     # The incumbent only resolves sparse tactic fields; it is never served.
     incumbent = resolve_decode_offer(shape, **options)
@@ -815,7 +830,7 @@ def prefill_binding_for(
 
 
 def prefill_offers(binding, *, table=None):
-    """The band's packaged offers in rank order, plus eligible cluster offers."""
+    """The band's packaged offers in rank order, as autotune profiles them."""
     tactics, _ = _prefill_table(
         **vars(binding), pdl=True, allow_outside=True, table=table
     )
@@ -887,70 +902,6 @@ _PREFILL_RELU_RATIO_FIELDS = (
     "relu_alu_period",
     "relu_alu_slot_period",
 )
-
-_PREFILL_CLUSTER_Q_OFFER = 4
-
-
-def _prefill_cluster_offer_eligible(cfg, rows, num_sms):
-    """Structural eligibility for an appended preferred-4x1/fallback-2x1 prefill offer.
-
-    Mirrors the contiguous, non-pooled, single-stream, split_kv=1 contract of
-    cluster_q > 1 and requires at least one full SM wave of query tiles so
-    clusters fill resident SMs without under-filling a wave.
-    """
-    if not (
-        cfg.contiguous_kv
-        and cfg.tile_q > 1
-        and cfg.kv_splits == 1
-        and cfg.banked_candidates
-        and not cfg.global_pooled
-        and not cfg.has_store_wg
-        and not cfg.prepared_sample_ranges
-        and cfg.cta_shards is None
-        and not cfg.packed_kv_origin
-        and cfg.epi_wg_kv == 1
-        and cfg.cluster_q == 1
-    ):
-        return False
-    query_tiles = (rows + cfg.tile_q - 1) // cfg.tile_q
-    return query_tiles >= max(_PREFILL_CLUSTER_Q_OFFER, num_sms)
-
-
-def _append_prefill_cluster_offers(tactics, bind, rows, num_sms):
-    """Append structurally eligible preferred-4x1/fallback-2x1 grid_stride offers.
-
-    Existing offers and offer 0 (cold default) stay in place; each distinct K1
-    block in the band pairs with its first structurally eligible K2 offer with
-    cluster_q=4 and grid_stride scheduling.
-    """
-    from .attn_score_shortlists import offer_key
-
-    seen = {offer_key(record) for record in tactics}
-    seen_k1 = set()
-    appended = []
-    for index, record in enumerate(tactics):
-        k1 = {name: record[name] for name in ("route", "k1_sample") if name in record}
-        k1_key = offer_key(k1)
-        if k1_key in seen_k1:
-            continue
-        try:
-            _, cfg = bind(index)
-        except TacticRejected:
-            continue
-        if not _prefill_cluster_offer_eligible(cfg, rows, num_sms):
-            continue
-        seen_k1.add(k1_key)
-        k2_block = {
-            **record.get("k2_candidate", {}),
-            "cluster_q": _PREFILL_CLUSTER_Q_OFFER,
-            "sched_mode": "grid_stride",
-        }
-        candidate = {**k1, "k2_candidate": k2_block}
-        key = offer_key(candidate)
-        if key not in seen:
-            seen.add(key)
-            appended.append(candidate)
-    return (*tactics, *appended) if appended else tactics
 
 
 def prefill_mixed_incumbent(cfg, incumbent, work_item, incumbent_work_item):
@@ -1080,12 +1031,10 @@ def _prefill_table(
             choice = replace(choice, tactic=replace(choice.tactic, **ratio))
         return replace(choice, sampler=sampler), cfg
 
-    if records is None and not base.packed_kv_origin:
-        if raster is not None:
-            # Pair the geometry-derived scorer with the band's existing samplers.
-            balanced = dict(tactics[0], k2_candidate={"sched_mode": "balanced"})
-            tactics = chain_product(tactics, fallback=(balanced,))
-        tactics = _append_prefill_cluster_offers(tactics, bind, rows, num_sms)
+    if records is None and not base.packed_kv_origin and raster is not None:
+        # Pair the geometry-derived scorer with the band's existing samplers.
+        balanced = dict(tactics[0], k2_candidate={"sched_mode": "balanced"})
+        tactics = chain_product(tactics, fallback=(balanced,))
     return tactics, bind
 
 

@@ -618,6 +618,7 @@ def _resolve_decode_plan_sampler(
     arch,
     compression_ratio,
     num_pages=None,
+    spec=None,
 ):
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_decode_binding import (
         bind_decode_sampler_tactic,
@@ -643,6 +644,7 @@ def _resolve_decode_plan_sampler(
         balanced=plan.dispatch.balanced_kv or cfg.cta_shards is not None,
         next_n=next_n,
         num_sms=sms,
+        spec=spec,
     )
 
 
@@ -1311,6 +1313,7 @@ class DecodeSelectiveWorkspace:
                 arch=arch,
                 compression_ratio=compression_ratio,
                 num_pages=pages.shape[0],
+                spec=spec,
             )
         # K2, METADATA and K1 come from the resolver the tuner and AOT use.
         size = dict(rows=rows, next_n=next_n, keys=max_keys, arch=arch)

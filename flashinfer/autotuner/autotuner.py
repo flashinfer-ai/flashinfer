@@ -6292,14 +6292,9 @@ class AutoTuner:
                         if uses_profile_arena or not tuning_config.use_cold_l2_cache
                         else [inputs]
                     )
-                warmup = (
-                    self.warmup
-                    if tuning_config.profile_warmup is None
-                    else tuning_config.profile_warmup
-                )
                 with _profile_measurement_scope():
                     # warm up, no timing
-                    for _ in range(warmup):
+                    for _ in range(self._get_profile_warmup(tuning_config)):
                         runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
 
                     if tuning_config.use_cold_l2_cache:
@@ -6449,7 +6444,7 @@ class AutoTuner:
 
             def prepare():
                 nonlocal graph, l2_flush
-                for _ in range(self.warmup):
+                for _ in range(self._get_profile_warmup(tuning_config)):
                     runner(inputs, tactic=tactic, **kwargs)
 
                 if tuning_config.use_cold_l2_cache:
@@ -6480,7 +6475,7 @@ class AutoTuner:
 
             spans_ms = _cupti_measure_spans(
                 run_iteration,
-                self.repeat,
+                self._get_profiling_repeat(tuning_config),
                 prologue=prologue,
                 check_ready=check_ready,
                 prepare=prepare,
@@ -7432,6 +7427,11 @@ class AutoTuner:
         if profiling_repeat <= 0:
             raise ValueError("profiling_repeat must be positive")
         return profiling_repeat
+
+    def _get_profile_warmup(self, tuning_config: TuningConfig) -> int:
+        if tuning_config.profile_warmup is None:
+            return self.warmup
+        return tuning_config.profile_warmup
 
     def clear_cache(self) -> None:
         """Clear the profiling cache and user-loaded file configs."""

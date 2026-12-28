@@ -1393,7 +1393,7 @@ def _decode_proposal_fields(
     ):
         return fields
 
-    draws = decode_sample_capacity(keys, abi["top_k"])
+    draws = decode_sample_capacity(keys, abi["top_k"], abi.get("spec"))
     # Keep several draws per bin to amortize zeroing and merging each histogram.
     # A new split needs at least four CTAs per row to distribute enough of the
     # scan to pay for the extra merge launch.
