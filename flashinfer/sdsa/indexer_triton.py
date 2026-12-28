@@ -122,7 +122,9 @@ def sdsa_scorer_kernel(
     query = _values(
         query_ptr, rows * query_stride, query_scale_ptr, rows * 8, used, FMT
     )
-    for page in range(first, tl.minimum(first + PAGES, tl.cdiv(length, PAGE))):
+    count = 1 if PAGES == 1 else tl.minimum(PAGES, tl.cdiv(length, PAGE) - first)
+    for offset in range(count):
+        page = first + offset
         block = tl.load(block_table_ptr + request * block_table_stride + page)
         block = block.to(tl.int64)
         keys = _values(

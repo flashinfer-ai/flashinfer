@@ -146,7 +146,9 @@ def indexer_scores(
         query_scales, key_scales, key_scale_stride = _scale_args(
             query_scales, key_scales, key_cache
         )
-        pages = 8  # per program: one query load per 512 keys
+        # Keep BF16's page-level parallelism for short decode, including
+        # graph replays whose live lengths are much smaller than the capacity.
+        pages = 1 if fmt == "bf16" else 8
         with torch.cuda.device(query.device):
             sdsa_scorer_kernel[(batch, -(-max_context // (PAGE * pages)))](
                 query,
