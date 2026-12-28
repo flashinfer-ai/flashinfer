@@ -119,23 +119,24 @@ __device__ __forceinline__ void st_release(int* ptr, int val) {
 #endif
 }
 
-// Atomically add val to *ptr with release semantics, returning the old value
-__device__ __forceinline__ int atom_add_release(int* ptr, int val) {
+// Atomically add val to *ptr with acquire and release semantics, returning the old value
+__device__ __forceinline__ int atom_add_acq_rel(int* ptr, int val) {
   int old_val = 0;
 #if (__CUDA_ARCH__ >= 700)
   // SM70 and newer use memory consistency qualifiers
-  // Release pattern using acq_rel fence + relaxed modifier
+  // Release pattern using acq_rel fence, acquire using the atomic's acq_rel modifier
   // (The fence also releases data that was weakly-written by other threads prior to the last
   // syncthreads). The "memory" clobber keeps the compiler from moving memory accesses across
   // the fence/atomic pair.
   asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
-  asm volatile("atom.relaxed.gpu.global.add.s32 %0, [%1], %2;\n"
+  asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], %2;\n"
                : "=r"(old_val)
                : "l"(ptr), "r"(val)
                : "memory");
 #else
   __threadfence();
   old_val = atomicAdd(ptr, val);
+  __threadfence();
 #endif
   return old_val;
 }
@@ -240,15 +241,7 @@ __device__ __forceinline__ void RadixGroupResetStateLastCTA(
   __syncthreads();
   if (tx == 0) {
     const int exit_target = (barrier_phase + 1) * static_cast<int>(ctas_per_group);
-    s_is_last_cta = (atom_add_release(&state->arrival_counter, 1) + 1 == exit_target);
-    // Acquire: with the relaxed atom above, this fence forms an acquire pattern, so the last
-    // CTA's reset below is ordered after the other CTAs' final reads of the histograms and
-    // det_scratch (their exit marks are release patterns); __syncthreads() carries it to tx > 0.
-#if (__CUDA_ARCH__ >= 700)
-    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
-#else
-    __threadfence();
-#endif
+    s_is_last_cta = (atom_add_acq_rel(&state->arrival_counter, 1) + 1 == exit_target);
   }
   __syncthreads();
   if (s_is_last_cta) {
