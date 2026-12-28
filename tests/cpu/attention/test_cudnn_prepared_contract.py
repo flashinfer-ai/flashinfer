@@ -1108,14 +1108,14 @@ def test_bundle_seeding_skips_inaccessible_roots(monkeypatch, tmp_path):
     from flashinfer.cudnn import aot_bundle
     from flashinfer.jit import env
 
-    dirs = [tmp_path / name for name in ("denied", "broken", "ok")]
+    dirs = [tmp_path / name for name in ("denied", "refused", "ok")]
     for d in dirs:
         (d / aot_bundle.BUNDLE_DIR_NAME).mkdir(parents=True)
-    denied, broken, ok = (d / aot_bundle.BUNDLE_DIR_NAME for d in dirs)
+    denied, refused, ok = (d / aot_bundle.BUNDLE_DIR_NAME for d in dirs)
     registered = []
 
     def add_lookup_root(root):
-        if root == broken:
+        if root == refused:
             raise PermissionError(13, "Permission denied", str(root))
         registered.append(root)
 
