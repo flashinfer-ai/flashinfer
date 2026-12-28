@@ -12361,11 +12361,6 @@ def _cute_dsl_gemm_fp4_runner(
             Sm103Kernel = Sm103BlockScaledPersistentDenseGemmKernel
         except ImportError:
             pass
-    # The SM103 kernel's non-TMA epilogue needs CopyStgOp, which public CuTe
-    # DSL releases lack.
-    sm103_tma_store_options = (
-        (True, False) if hasattr(cutlass.cute.nvgpu, "CopyStgOp") else (True,)
-    )
 
     Sm107Kernel = None
     if sm_version == 107:
@@ -12508,7 +12503,7 @@ def _cute_dsl_gemm_fp4_runner(
                                 c_major = "n"
                                 kernel_m, kernel_n = m, n
 
-                            for use_tma_store in sm103_tma_store_options:
+                            for use_tma_store in (True, False):
                                 if not Sm103Kernel.can_implement(
                                     ab_dtype,
                                     sf_dtype,

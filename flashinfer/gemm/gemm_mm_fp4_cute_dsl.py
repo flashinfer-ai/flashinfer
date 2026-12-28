@@ -935,6 +935,8 @@ def precompile_mm_fp4_tactics(
         cute_dsl_cache_disabled,
     )
 
+    if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        return  # workers would compile and publish kernels
     if cute_dsl_cache_disabled():
         return  # workers hand kernels to the parent via the disk cache
     if _get_mm_fp4_cute_dsl_compile_workers() <= 1:

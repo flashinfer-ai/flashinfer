@@ -8,6 +8,10 @@ becomes the runner's cache key, with the L2 policy evaluated over the M range
 that maps to the bucket. Tactic pruning reads the SM count, so the lists are
 the union over the target's ``SM_COUNTS``.
 
+A tuning call at M also profiles M itself as a terminal bucket. Those are
+covered only for ``TERMINAL_MS``; at any other M the few tactics missing from
+the provider compile on demand.
+
 usage: python scripts/gen_cute_dsl_aot_fp4_forms.py [--check]
 """
 
@@ -84,6 +88,10 @@ ARCHS = {
 }
 #: Largest autotune bucket; larger M clamps to it.
 MAX_M = 8192
+#: Tuning extents off the fixed schedule whose terminal profile is shipped: the
+#: midpoints of the power-of-two phase, where the gaps are widest, and one
+#: extent above MAX_M.
+TERMINAL_MS = (3, 6, 12, 24, 48, 96, 192, 2 * MAX_M)
 
 OUT = (
     Path(__file__).resolve().parents[1]
@@ -127,9 +135,7 @@ def _forms_for(cc, sm_count, shapes):
         forms = set()
 
         def add(tactic, m):
-            mma_tiler_mn, _, swap_ab, _, kernel_type, use_tma_store = tactic
-            if kernel_type == "sm103" and use_tma_store is False:
-                return  # needs a CuTe DSL with CopyStgOp; compiles on demand
+            mma_tiler_mn, _, swap_ab, _, kernel_type, _ = tactic
             key = _mm_fp4_cache_key(
                 16,
                 tactic,
@@ -140,21 +146,33 @@ def _forms_for(cc, sm_count, shapes):
             )
             forms.add((*key[:8], "bfloat16", *key[9:]))
 
+        def profile(n, k, opt, ms):
+            a = torch.empty((opt, k // 2), dtype=torch.uint8, device="meta")
+            b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
+            out = torch.empty((opt, n), dtype=torch.bfloat16, device="meta")
+            alpha = torch.empty((1,), device="meta")
+            inputs = [a, b, None, None, alpha, None, out, None, None, None]
+            for tactic in runner.get_valid_tactics(inputs, None):
+                for m in ms:
+                    add(tactic, m)
+
         for n, k in shapes:
             low = 1
             for bucket in buckets:
-                a = torch.empty((bucket, k // 2), dtype=torch.uint8, device="meta")
-                b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
-                out = torch.empty((bucket, n), dtype=torch.bfloat16, device="meta")
-                alpha = torch.empty((1,), device="meta")
-                inputs = [a, b, None, None, alpha, None, out, None, None, None]
                 # Runtime M in (previous bucket, bucket] replays this bucket's
                 # pick; above the top bucket it clamps to it.
-                ms = (low, bucket) if bucket < MAX_M else (low, bucket, 1 << 20)
-                for tactic in runner.get_valid_tactics(inputs, None):
-                    for m in ms:
-                        add(tactic, m)
+                profile(
+                    n,
+                    k,
+                    bucket,
+                    (low, bucket) if bucket < MAX_M else (low, bucket, 1 << 20),
+                )
                 low = bucket + 1
+            for terminal in TERMINAL_MS:
+                # The terminal profile serves (previous bucket, terminal] and
+                # everything above it.
+                below = max((b for b in buckets if b < terminal), default=0)
+                profile(n, k, terminal, (below + 1, terminal, 1 << 20))
             for m in (*range(1, MAX_M + 1), 2 * MAX_M, 8 * MAX_M):
                 add(
                     gemm_base._select_mm_fp4_cute_dsl_untuned_tactic(

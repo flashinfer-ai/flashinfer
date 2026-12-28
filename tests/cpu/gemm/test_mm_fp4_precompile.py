@@ -60,6 +60,26 @@ def test_precompile_names_are_occupancy_free(cpu_cache, monkeypatch):
         assert "max_active_clusters" not in payload
 
 
+def test_precompile_starts_no_worker_without_jit(cpu_cache, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    monkeypatch.setattr(
+        fp4,
+        "_run_mm_fp4_precompile_pool",
+        lambda payloads: pytest.fail("precompile pool started without JIT"),
+    )
+    fp4.precompile_mm_fp4_tactics(
+        [PERSISTENT, DEEP_K, SM103, SM107],
+        8,
+        4096,
+        4096,
+        True,
+        True,
+        torch.bfloat16,
+        {},
+        torch.device("cuda:0"),
+    )
+
+
 @pytest.mark.parametrize("tactic", [PERSISTENT, DEEP_K, SPLITK])
 def test_compile_fn_takes_occupancy_at_launch(monkeypatch, tactic):
     calls = []

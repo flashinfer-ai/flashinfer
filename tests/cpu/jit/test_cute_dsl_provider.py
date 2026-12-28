@@ -325,8 +325,6 @@ def test_mm_fp4_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
     requested = set()
 
     def request(tactic, m):
-        if tactic[4] == "sm103" and tactic[5] is False:
-            return  # not shipped: needs a CuTe DSL with CopyStgOp
         key = _mm_fp4_cache_key(
             16,
             tactic,
@@ -339,9 +337,11 @@ def test_mm_fp4_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
 
     # Llama-3.1-70B TP8 and Qwen3-235B-A22B TP8 attention.
     for n, k in ((1280, 8192), (8192, 1024), (7168, 8192), (8192, 3584), (1280, 4096)):
-        for m in (1, 3, 8, 16, 17, 32, 64, 200, 1024, 4096):
-            # The autotuner enumerates tactics on inputs at the bucket's M.
-            if m in (1, 8, 16, 32, 64, 1024, 4096):
+        for m in (1, 3, 8, 16, 17, 32, 64, 192, 200, 1024, 4096):
+            # The autotuner enumerates tactics on inputs at the bucket's M: the
+            # fixed schedule, plus the tuning M itself as a terminal bucket,
+            # shipped for the generator's TERMINAL_MS (3 and 192 here).
+            if m in (1, 3, 8, 16, 32, 64, 192, 1024, 4096):
                 a = torch.empty((m, k // 2), dtype=torch.uint8, device="meta")
                 b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
                 out = torch.empty((m, n), dtype=torch.bfloat16, device="meta")
