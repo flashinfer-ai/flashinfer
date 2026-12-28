@@ -1754,7 +1754,7 @@ def test_single_prefill_custom_mask_keeps_legacy_signature():
         assert custom_mask is not None or packed_custom_mask is not None
         return torch.zeros_like(q)
 
-    def dense_hnd(q, k, v):
+    def dense_hnd(q, k, v, causal=False):
         assert k.shape == v.shape == (1, 5, 64)
         return torch.full_like(q, 3)
 
@@ -1802,4 +1802,35 @@ def test_single_prefill_custom_mask_keeps_legacy_signature():
             q, k, torch.zeros(5, 1, 128), custom_mask=torch.ones(2, 5, dtype=torch.bool)
         ),
         torch.full((2, 2, 128), 4.0),
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout,vo_dim", [("HND", 64), ("HND", 128), ("NHD", 128)])
+def test_single_prefill_apply_preserves_causal(layout, vo_dim):
+    q = torch.zeros(2, 2, 64)
+    k = torch.zeros(5, 1, 64)
+    v = torch.arange(5.0)[:, None, None].expand(5, 1, vo_dim).contiguous()
+    if layout == "HND":
+        k, v = k.transpose(0, 1), v.transpose(0, 1)
+
+    definition = flashinfer.single_prefill_with_kv_cache.fi_trace(
+        q=q, k=k, v=v, kv_layout=layout, causal=True
+    )
+    namespace = {}
+    exec(definition["reference"], namespace)
+    suffix = "_hnd" if layout == "HND" else ""
+    ta.enable_apply(
+        {definition["name"]: namespace[f"_single_prefill{suffix}_reference"]}
+    )
+
+    # The last query sees all five keys. The first sees four only in causal mode.
+    prefill = flashinfer.single_prefill_with_kv_cache
+    shape = (2, 2, vo_dim)
+    torch.testing.assert_close(
+        prefill(q, k, v, kv_layout=layout), torch.full(shape, 2.0)
+    )
+    torch.testing.assert_close(
+        prefill(q, k, v, kv_layout=layout, causal=True),
+        torch.tensor([1.5, 2.0])[:, None, None].expand(shape),
     )

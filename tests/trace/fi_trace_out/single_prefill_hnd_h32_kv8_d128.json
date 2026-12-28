@@ -53,6 +53,11 @@
         "head_dim"
       ],
       "dtype": "bfloat16"
+    },
+    "causal": {
+      "shape": null,
+      "dtype": "bool",
+      "optional": true
     }
   },
   "outputs": {

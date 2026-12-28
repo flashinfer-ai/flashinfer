@@ -4850,6 +4850,9 @@ def _make_single_prefill_trace(*, masked, hnd, asymmetric):
             else _single_prefill_custom_mask_init
         )
     else:
+        # Legacy equal-width NHD solutions accept exactly Q, K and V.
+        if hnd or asymmetric:
+            inputs["causal"] = Scalar("bool", optional=True)
         description += " Optional causal mask."
         init = _single_prefill_hnd_init if hnd else _single_prefill_init
     return TraceTemplate(
