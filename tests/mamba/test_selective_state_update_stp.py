@@ -655,6 +655,60 @@ class TestSelectiveStateUpdateInt16(TestSelectiveStateUpdate):
         )
 
 
+@pytest.mark.parametrize(
+    "algorithm", [a for a in _get_algorithms() if a != "horizontal"]
+)
+def test_int16_state_scale_propagates_nan(algorithm):
+    """NaN in an int16-state row must reach the block scale (issue #11445).
+
+    The absmax reduction used fmaxf, which drops a NaN operand in favour of
+    the finite one: an all-NaN row came out as the finite decode scale
+    -1.038e34 instead of NaN.
+    """
+    inputs = create_test_inputs(
+        1,
+        1,
+        64,
+        128,
+        1,
+        torch.bfloat16,
+        weight_dtype=torch.float32,
+        matrixA_dtype=torch.float32,
+        state_dtype=torch.int16,
+        generate_z=False,
+        seed=0,
+    )
+    inputs["x"][0, 0, 0] = float("nan")
+    slot = int(inputs["slot_idx"][0])
+    scale = inputs["state_scale"]
+    scale_before = scale.clone()
+
+    flashinfer.mamba.selective_state_update(
+        inputs["state_cache"],
+        inputs["x"],
+        inputs["dt"],
+        inputs["A"],
+        inputs["B"],
+        inputs["C"],
+        D=inputs["D"],
+        dt_bias=inputs["dt_bias"],
+        dt_softplus=True,
+        state_batch_indices=inputs["slot_idx"],
+        pad_slot_id=-1,
+        state_scale=scale,
+        algorithm=algorithm,
+    )
+
+    # dim 0 carried the NaN -> its decode scale is NaN; the other dims are
+    # finite inputs and keep finite scales.
+    assert torch.isnan(scale[slot, 0, 0]).all()
+    assert torch.isfinite(scale[slot, 0, 1:]).all()
+    # the other state slots are untouched
+    others = torch.ones_like(scale_before, dtype=torch.bool)
+    others[slot] = False
+    assert torch.equal(scale[others], scale_before[others])
+
+
 def _get_algorithms_no_horizontal():
     """Return algorithms that support stochastic rounding (no horizontal)."""
     major, _ = get_compute_capability(torch.device("cuda"))
