@@ -35,12 +35,15 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         epilogue_utils,
     )
 
+    kernels_dir = os.path.dirname(dense_blockscaled_gemm_sm100.__file__)
     return (
         __file__,
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
         dense_blockscaled_gemm_sm100_splitk.__file__,
         dense_blockscaled_gemm_sm103.__file__,
+        # By path: importing it needs a newer CuTe DSL than the other kernels.
+        os.path.join(kernels_dir, "dense_blockscaled_gemm_sm107.py"),
         epilogue_utils.__file__,
     )
 

@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 from flashinfer import autotune, mm_bf16
 from flashinfer.autotuner import AutoTuner
+from flashinfer.cute_dsl.availability import is_cute_dsl_available
 from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE
 from flashinfer.gemm import is_cuda_tile_available
 from flashinfer.utils import (
@@ -100,8 +101,6 @@ def test_mm_bf16(
                 "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
                 "CUDA 12.8+."
             )
-
-        from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
         if not is_cute_dsl_available():
             pytest.skip("nvidia-cutlass-dsl is not available.")
@@ -600,8 +599,6 @@ def test_mm_bf16_cute_dsl_direct_fallback(pdl: bool):
     ):
         pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
-    from flashinfer.cute_dsl.utils import is_cute_dsl_available
-
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available.")
 
@@ -624,8 +621,6 @@ def test_mm_bf16_cute_dsl_one_stage_splitk(enable_bias: bool):
         (12, 0),
     ):
         pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
-
-    from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available.")
@@ -650,8 +645,6 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
         (12, 0),
     ):
         pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
-
-    from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available.")
@@ -715,8 +708,6 @@ def test_warp_splitk_fp32_output(m, n, tactic, enable_bias):
     if tactic is not None and is_sm120a_supported(torch.device("cuda")):
         pytest.skip("The pinned tactics need more SMEM than SM120 has per CTA.")
 
-    from flashinfer.cute_dsl.utils import is_cute_dsl_available
-
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available.")
 
@@ -758,7 +749,6 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
     ):
         pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
-    from flashinfer.cute_dsl.utils import is_cute_dsl_available
     from flashinfer.gemm import gemm_base
 
     if not is_cute_dsl_available():
@@ -847,8 +837,6 @@ def _skip_unless_runnable(backend: str) -> None:
     if backend == "cutile" and not is_cuda_tile_available():
         pytest.skip("cuda-tile / tileiras compiler not available in this environment.")
     if backend in ("tgv", "cute-dsl"):
-        from flashinfer.cute_dsl.utils import is_cute_dsl_available
-
         if not is_cute_dsl_available():
             pytest.skip("nvidia-cutlass-dsl is not available.")
     device = torch.device("cuda")

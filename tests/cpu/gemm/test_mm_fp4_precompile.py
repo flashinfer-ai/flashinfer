@@ -2,6 +2,7 @@
 precompile and jit-cache export need no GPU and serve every SKU."""
 
 import contextlib
+from pathlib import Path
 
 import pytest
 import torch
@@ -86,10 +87,8 @@ def test_kernel_factory_rejects_other_kernel_types():
         fp4.make_mm_fp4_sm100_kernel(key)
 
 
-def test_source_fingerprint_covers_splitk_kernel():
-    from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100_splitk
-
-    assert (
-        dense_blockscaled_gemm_sm100_splitk.__file__
-        in fp4._blockscaled_gemm_cache_key_files()
-    )
+@pytest.mark.parametrize("kernel", ["sm100_splitk", "sm107"])
+def test_source_fingerprint_covers_kernel(kernel):
+    source = Path(fp4.__file__).parent / f"kernels/dense_blockscaled_gemm_{kernel}.py"
+    assert source.is_file()
+    assert str(source) in fp4._blockscaled_gemm_cache_key_files()
