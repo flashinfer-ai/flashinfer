@@ -504,7 +504,7 @@ def test_two_kernel_partial_head_tile():
     ring_len = max_window + T
     torch.manual_seed(0)
 
-    def run(heads_per_cta):
+    def run(heads_per_cta, prev_k):
         state = torch.randn(
             cache_size, nheads, head_dim, d_state, device=device, dtype=dtype
         )
@@ -526,8 +526,8 @@ def test_two_kernel_partial_head_tile():
             B_cache=B_cache,
             dt_cache=dt_cache,
             ring_start=torch.zeros(cache_size, dtype=torch.int32, device=device),
-            prev_num_accepted_tokens=torch.zeros(
-                cache_size, dtype=torch.int32, device=device
+            prev_num_accepted_tokens=torch.full(
+                (cache_size,), prev_k, dtype=torch.int32, device=device
             ),
             x=torch.randn(1, T, nheads, head_dim, device=device, dtype=dtype),
             dt=torch.rand(1, T, nheads, 1, device=device, dtype=dtype).expand(
@@ -547,14 +547,15 @@ def test_two_kernel_partial_head_tile():
         )
         return out, state, dt_cache, before
 
-    torch.manual_seed(0)
-    out_div, state_div, dt_div, _ = run(7)
-    torch.manual_seed(0)
-    out_part, state_part, dt_part, before = run(3)
-    assert torch.equal(dt_part[1], before)
-    torch.testing.assert_close(out_part, out_div, rtol=0, atol=0)
-    torch.testing.assert_close(state_part, state_div, rtol=0, atol=0)
-    torch.testing.assert_close(dt_part[0], dt_div[0], rtol=0, atol=0)
+    for prev_k in (0, 2):
+        torch.manual_seed(0)
+        out_div, state_div, dt_div, _ = run(7, prev_k)
+        torch.manual_seed(0)
+        out_part, state_part, dt_part, before = run(3, prev_k)
+        assert torch.equal(dt_part[1], before)
+        torch.testing.assert_close(out_part, out_div, rtol=0, atol=0)
+        torch.testing.assert_close(state_part, state_div, rtol=0, atol=0)
+        torch.testing.assert_close(dt_part[0], dt_div[0], rtol=0, atol=0)
 
 
 def test_two_kernel_matches_monolithic(tmp_path, request):
