@@ -46,6 +46,26 @@ __device__ __forceinline__ int8_t Quantize8Bit<int8_t>(float value) {
   return static_cast<int8_t>(__float2int_rd(value + 0.5f));
 }
 
+__device__ __forceinline__ bool IsNaN(float value) {
+  return (__float_as_uint(value) & 0x7fffffffu) > 0x7f800000u;
+}
+
+__device__ __forceinline__ bool IsInf(float value) {
+  return (__float_as_uint(value) & 0x7fffffffu) == 0x7f800000u;
+}
+
+// fmaxf drops NaN when the other operand is finite, and under -use_fast_math
+// std::isnan may be optimized away; propagate NaN explicitly via bit patterns.
+__device__ __forceinline__ float FMaxPropagateNaN(float a, float b) {
+  if (IsNaN(a)) {
+    return a;
+  }
+  if (IsNaN(b)) {
+    return b;
+  }
+  return fmaxf(a, b);
+}
+
 // Round a positive, normal float up to the next power of two. The quantizer
 // clamps the input to at least 1e-10 before calling this helper, so neither
 // zero nor subnormal handling is needed here.
@@ -99,13 +119,14 @@ __global__ void PerTokenGroupQuant8BitRegisterKernel(const DTypeIn* __restrict__
   float absmax = eps;
 #pragma unroll
   for (int i = 0; i < kValuesPerThread; ++i) {
-    absmax = fmaxf(absmax, fabsf(static_cast<float>(values[i])));
+    absmax = detail::FMaxPropagateNaN(absmax, fabsf(static_cast<float>(values[i])));
   }
 
   const unsigned subgroup_mask = 0xffffu << (threadIdx.x & 16);
 #pragma unroll
   for (int offset = kThreadsPerGroup / 2; offset > 0; offset >>= 1) {
-    absmax = fmaxf(absmax, __shfl_xor_sync(subgroup_mask, absmax, offset, kThreadsPerGroup));
+    absmax = detail::FMaxPropagateNaN(
+        absmax, __shfl_xor_sync(subgroup_mask, absmax, offset, kThreadsPerGroup));
   }
 
   // The module is compiled with -use_fast_math, under which `absmax / max_8bit`
@@ -114,7 +135,9 @@ __global__ void PerTokenGroupQuant8BitRegisterKernel(const DTypeIn* __restrict__
   // is bit-identical to the cuda.tile backend and to a float32 reference.
   float scale = __fdiv_rn(absmax, max_8bit);
   if constexpr (SCALE_UE8M0) {
-    scale = detail::RoundUpToPowerOfTwo(fmaxf(fabsf(scale), 1e-10f));
+    if (!detail::IsNaN(scale) && !detail::IsInf(scale)) {
+      scale = detail::RoundUpToPowerOfTwo(fmaxf(fabsf(scale), 1e-10f));
+    }
   }
 
   if (lane == 0) {
@@ -127,15 +150,24 @@ __global__ void PerTokenGroupQuant8BitRegisterKernel(const DTypeIn* __restrict__
     }
   }
 
+  const bool scale_is_nan = detail::IsNaN(scale);
+  const bool scale_is_inf = detail::IsInf(scale);
   const float inv_scale = 1.0f / scale;
   alignas(8) DTypeOut quantized[kValuesPerThread];
 #pragma unroll
   for (int i = 0; i < kValuesPerThread; ++i) {
     const float value = static_cast<float>(values[i]);
-    // Multiplication is bit-equivalent to division only for power-of-two
-    // scales. Keep division for ordinary FP32 scales to preserve boundaries.
-    const float scaled = SCALE_UE8M0 ? value * inv_scale : __fdiv_rn(value, scale);
-    const float clamped = fminf(fmaxf(scaled, min_8bit), max_8bit);
+    float clamped;
+    if (scale_is_nan) {
+      clamped = scale;
+    } else if (scale_is_inf && detail::IsInf(value)) {
+      clamped = (__float_as_uint(value) & 0x80000000u) ? min_8bit : max_8bit;
+    } else {
+      // Multiplication is bit-equivalent to division only for power-of-two
+      // scales. Keep division for ordinary FP32 scales to preserve boundaries.
+      const float scaled = SCALE_UE8M0 ? value * inv_scale : __fdiv_rn(value, scale);
+      clamped = fminf(fmaxf(scaled, min_8bit), max_8bit);
+    }
     quantized[i] = detail::Quantize8Bit<DTypeOut>(clamped);
   }
 
