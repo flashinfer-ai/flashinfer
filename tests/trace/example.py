@@ -141,6 +141,7 @@ mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_0163
 gemv_bf16_fp4_gather_r215552_k2048_K_packed1024_K_sf128_n248320.json
 mono_moe_topk8_h2048_i512.json
 multi_head_latent_moe_sm90_h8_e32_d256_k4_i128.json
+multi_head_latent_moe_sm120_d512_h2_e8_d512_k4_i2048.json
 moe_fp4_block_scale_default_routing_topk8_e32_h7168_i2048.json
 moe_fp4_block_scale_ds_routing_topk8_e32_h7168_i2048_ng8_kg4.json
 moe_fp4_block_scale_ds_shared_experts_s1_e33_topk8_h256_i128_act3_ng8_kg4.json
@@ -234,6 +235,7 @@ softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
 
 import contextlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -1855,13 +1857,17 @@ with contextlib.suppress(Exception):
     )
 
 # ── BF16 multi-head latent MoE ────────────────────────────────────────────
-if torch.cuda.get_device_capability(device) == (9, 0):
+_mh_arch = torch.cuda.get_device_capability(device)[0]
+if _mh_arch == 9 or (_mh_arch == 12 and importlib.util.find_spec("triton") is not None):
     from flashinfer.fused_moe.multi_head_latent_moe import (
         multi_head_latent_moe,
         prepare_multi_head_latent_moe_weights,
     )
 
-    _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
+    if _mh_arch == 12:
+        _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 2, 8, 512, 2048
+    else:
+        _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
     _mh_g = _mh_h * _mh_e
     _mh_weight = prepare_multi_head_latent_moe_weights(
         torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),

@@ -30,8 +30,10 @@ import functools
 import cutlass
 import cutlass.cute as cute
 import torch
+import cutlass.utils.hopper_helpers as sm90_utils
+from ._sm90_kernels import _k_major_smem_layout
 from cutlass._mlir.dialects import llvm
-from cutlass.cute.nvgpu import cpasync, warp
+from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 BLOCK_T = 64  # tokens per CTA
@@ -126,7 +128,10 @@ class _RouterCute:
         passes=1,
         min_blocks=1,
         agg_rank=True,
+        cache_scores=False,
+        use_wgmma=False,
     ):
+        self.use_wgmma = use_wgmma
         self.row_unroll, self.agg_rank = row_unroll, agg_rank
         self.D, self.E, self.K = dim, experts, top_k
         self.EP = (
@@ -145,6 +150,9 @@ class _RouterCute:
         )  # one x buffer: the next chunk lands after this chunk's first term
         self.passes = passes if (self.EP // 32) % passes == 0 else 1
         self.EPH = self.EP // self.passes
+        # A whole, unpadded expert tile fits in shared memory. Preserve the
+        # original scores so selected lanes can read them without re-staging.
+        self.cache_scores = cache_scores and self.passes == 1 and experts == self.EP
         self.units = (
             3 * (dim // CHUNK_D) * self.subs
         )  # (d chunk, term, sub) weight units
@@ -244,12 +252,22 @@ class _RouterCute:
 
         storage = cutlass.utils.SmemAllocator().allocate(self.shared_storage)
         base = storage.buf.data_ptr()
-        sX = cute.make_tensor(
-            base, self._smem_layout(BLOCK_T, CHUNK_D, self.x_bufs)
-        )  # (64 tokens, 64 d, x_bufs)
-        sW = cute.make_tensor(
-            base + self.x_bufs * BLOCK_T * CHUNK_D, self._smem_layout(EP, UD, S)
-        )  # (EP, unit_d, stages)
+        # WGMMA descriptors require the swizzle on the pointer.
+        if cutlass.const_expr(self.use_wgmma):
+            xl = _k_major_smem_layout(BLOCK_T, CHUNK_D, self.x_bufs)
+            wl = _k_major_smem_layout(EP, UD, S)
+            sX = cute.make_tensor(cute.recast_ptr(base, xl.inner), xl.outer)
+            sW = cute.make_tensor(
+                cute.recast_ptr(base + self.x_bufs * BLOCK_T * CHUNK_D, wl.inner),
+                wl.outer,
+            )
+        else:
+            sX = cute.make_tensor(
+                base, self._smem_layout(BLOCK_T, CHUNK_D, self.x_bufs)
+            )  # (64 tokens, 64 d, x_bufs)
+            sW = cute.make_tensor(
+                base + self.x_bufs * BLOCK_T * CHUNK_D, self._smem_layout(EP, UD, S)
+            )  # (EP, unit_d, stages)
         sK = cute.make_tensor(
             cute.recast_ptr(base, dtype=cutlass.Int32),
             cute.make_layout((BLOCK_T, self.EPH), stride=(self.kstride, 1)),
@@ -289,34 +307,54 @@ class _RouterCute:
         tWsW = thr_g2s_w.partition_D(sW)
         tWcW = thr_g2s_w.partition_S(cute.make_identity_tensor((EP, UD)))
 
-        # ---- MMA: 8 warps 2 (tokens) x 4 (experts), CTA tile 64 x EP ----
-        tiled_mma = cute.make_tiled_mma(
-            warp.MmaF16BF16Op(bf16, f32, (16, 8, 16)),
-            cute.make_layout((2, 4, 1)),
-            permutation_mnk=(32, 64, 16),
-        )
-        thr_mma = tiled_mma.get_slice(tidx)
-        tCrX = tiled_mma.make_fragment_A(
-            thr_mma.partition_A(sX)[None, None, None, 0]
-        )  # K mode: 4 k16 steps of the chunk
-        tCrW = tiled_mma.make_fragment_B(
-            thr_mma.partition_B(sW)[None, None, None, 0]
-        )  # K mode: unit_d / 16
-        acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((BLOCK_T, EP)), f32)
-        acc.fill(0.0)
-        s2r_a = cute.make_tiled_copy_A(
-            cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), bf16), tiled_mma
-        )
-        s2r_b = cute.make_tiled_copy_B(
-            cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), bf16), tiled_mma
-        )
-        thr_a = s2r_a.get_slice(tidx)
-        thr_b = s2r_b.get_slice(tidx)
-        tAsX = thr_a.partition_S(sX)
-        tArX = thr_a.retile(tCrX)
-        tBsW = thr_b.partition_S(sW)
-        tBrW = thr_b.retile(tCrW)
-
+        # Each warpgroup covers the same 64 tokens and 128 distinct experts.
+        if cutlass.const_expr(self.use_wgmma):
+            tiled_mma = sm90_utils.make_trivial_tiled_mma(
+                bf16,
+                bf16,
+                cute.nvgpu.OperandMajorMode.K,
+                cute.nvgpu.OperandMajorMode.K,
+                f32,
+                (1, 1, 1),
+                tiler_mn=(64, 128),
+            )
+            thr_mma = tiled_mma.get_slice(tidx % 128)
+            wgs = cute.local_tile(sW, (128, UD), (None, None, None))
+            wg = cute.arch.make_warp_uniform(tidx // 128)
+            tCrX = tiled_mma.make_fragment_A(thr_mma.partition_A(sX))
+            tCrW = tiled_mma.make_fragment_B(
+                thr_mma.partition_B(wgs[(None, None, wg, 0, None)])
+            )
+            acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((BLOCK_T, 128)), f32)
+            acc.fill(0.0)
+        else:
+            # ---- MMA: 8 warps 2 (tokens) x 4 (experts), CTA tile 64 x EP ----
+            tiled_mma = cute.make_tiled_mma(
+                warp.MmaF16BF16Op(bf16, f32, (16, 8, 16)),
+                cute.make_layout((2, 4, 1)),
+                permutation_mnk=(32, 64, 16),
+            )
+            thr_mma = tiled_mma.get_slice(tidx)
+            tCrX = tiled_mma.make_fragment_A(
+                thr_mma.partition_A(sX)[None, None, None, 0]
+            )  # K mode: 4 k16 steps of the chunk
+            tCrW = tiled_mma.make_fragment_B(
+                thr_mma.partition_B(sW)[None, None, None, 0]
+            )  # K mode: unit_d / 16
+            acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((BLOCK_T, EP)), f32)
+            acc.fill(0.0)
+            s2r_a = cute.make_tiled_copy_A(
+                cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), bf16), tiled_mma
+            )
+            s2r_b = cute.make_tiled_copy_B(
+                cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), bf16), tiled_mma
+            )
+            thr_a = s2r_a.get_slice(tidx)
+            thr_b = s2r_b.get_slice(tidx)
+            tAsX = thr_a.partition_S(sX)
+            tArX = thr_a.retile(tCrX)
+            tBsW = thr_b.partition_S(sW)
+            tBrW = thr_b.retile(tCrW)
         sBias = storage.bias.get_tensor(cute.make_layout(EP))
         sCnt = storage.ecount.get_tensor(cute.make_layout(EP))
         hE = h * E
@@ -373,27 +411,46 @@ class _RouterCute:
                         )
                     cute.arch.cp_async_commit_group()
                     st = u % S
-                    for kb in cutlass.range_constexpr(KB):
-                        ka = sub * KB + kb
-                        if cutlass.const_expr(
-                            term == 0
-                        ):  # x fragments of the chunk serve its three terms
-                            cute.copy(
-                                s2r_a,
-                                tAsX[None, None, ka, c % self.x_bufs],
-                                tArX[None, None, ka],
+                    # Retire both shared operands before reusing a pipeline stage.
+                    if cutlass.const_expr(self.use_wgmma):
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        warpgroup.fence()
+                        tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+                        for kb in cutlass.range_constexpr(KB):
+                            cute.gemm(
+                                tiled_mma,
+                                acc,
+                                tCrX[(None, None, kb, c % self.x_bufs)],
+                                tCrW[(None, None, kb, st)],
+                                acc,
                             )
-                        cute.copy(s2r_b, tBsW[None, None, kb, st], tBrW[None, None, kb])
-                        cute.gemm(
-                            tiled_mma,
-                            acc,
-                            tCrX[None, None, ka],
-                            tCrW[None, None, kb],
-                            acc,
-                        )
+                        warpgroup.commit_group()
+                        warpgroup.wait_group(0)
+                    else:
+                        for kb in cutlass.range_constexpr(KB):
+                            ka = sub * KB + kb
+                            if cutlass.const_expr(
+                                term == 0
+                            ):  # x fragments of the chunk serve its three terms
+                                cute.copy(
+                                    s2r_a,
+                                    tAsX[None, None, ka, c % self.x_bufs],
+                                    tArX[None, None, ka],
+                                )
+                            cute.copy(
+                                s2r_b, tBsW[None, None, kb, st], tBrW[None, None, kb]
+                            )
+                            cute.gemm(
+                                tiled_mma,
+                                acc,
+                                tCrX[None, None, ka],
+                                tCrW[None, None, kb],
+                                acc,
+                            )
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
-        tCcC = thr_mma.partition_C(cute.make_identity_tensor((BLOCK_T, EP)))
+        mma_n = 128 if cutlass.const_expr(self.use_wgmma) else EP
+        tCcC = thr_mma.partition_C(cute.make_identity_tensor((BLOCK_T, mma_n)))
         for i in cutlass.range_constexpr(cute.size(acc)):
             acc[i] = _div_full(1.0, 1.0 + _ex2(acc[i] * -1.4426950408889634))
 
@@ -411,18 +468,29 @@ class _RouterCute:
                 cute.arch.sync_threads()  # every warp has read the previous slice
             for i in cutlass.range_constexpr(cute.size(acc)):
                 r, col = tCcC[i]
+                if cutlass.const_expr(self.use_wgmma):
+                    col = col + wg * 128
                 if col >= lo and col < lo + self.EPH:
-                    key = cutlass.Int32(_I32_MIN)
-                    if col < E:
-                        bits = _f32_bits(acc[i] + sBias[col])
-                        key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
-                    sK[r, col - lo] = key
+                    if cutlass.const_expr(self.cache_scores):
+                        sK[r, col] = _f32_bits(acc[i])
+                    else:
+                        key = cutlass.Int32(_I32_MIN)
+                        if col < E:
+                            bits = _f32_bits(acc[i] + sBias[col])
+                            key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+                        sK[r, col - lo] = key
             cute.arch.sync_threads()
             car_k = [cutlass.Int32(0)] * RI
             car_e = [cutlass.Int32(0)] * RI
             for i in cutlass.range_constexpr(RI):
                 for j in cutlass.range_constexpr(NJ):
-                    keys[i, j] = sK[r0 + i, lane + 32 * j]
+                    col = lane + 32 * j
+                    raw = sK[r0 + i, col]
+                    if cutlass.const_expr(self.cache_scores):
+                        bits = _f32_bits(_bits_f32(raw) + sBias[col])
+                        keys[i, j] = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+                    else:
+                        keys[i, j] = raw
                 if cutlass.const_expr(
                     p > 0
                 ):  # the picks so far (lane k: pick k) compete with the new slice
@@ -463,20 +531,24 @@ class _RouterCute:
         # Reuse the key tile to gather the original sigmoid scores of the
         # selected experts. Bias affects selection only.
         my_score = cute.make_rmem_tensor((RI,), f32)
-        for i in cutlass.range_constexpr(RI):
-            my_score[i] = f32(0.0)
-        for p in cutlass.range_constexpr(self.passes):
-            lo = p * self.EPH
-            cute.arch.sync_threads()
-            for i in cutlass.range_constexpr(cute.size(acc)):
-                r, col = tCcC[i]
-                if col >= lo and col < lo + self.EPH:
-                    sK[r, col - lo] = _f32_bits(acc[i])
-            cute.arch.sync_threads()
+        if cutlass.const_expr(self.cache_scores):
             for i in cutlass.range_constexpr(RI):
-                e = my_e[i]
-                if lane < K and e >= lo and e < lo + self.EPH:
-                    my_score[i] = _bits_f32(sK[r0 + i, e - lo])
+                my_score[i] = _bits_f32(sK[r0 + i, my_e[i]])
+        else:
+            for i in cutlass.range_constexpr(RI):
+                my_score[i] = f32(0.0)
+            for p in cutlass.range_constexpr(self.passes):
+                lo = p * self.EPH
+                cute.arch.sync_threads()
+                for i in cutlass.range_constexpr(cute.size(acc)):
+                    r, col = tCcC[i]
+                    if col >= lo and col < lo + self.EPH:
+                        sK[r, col - lo] = _f32_bits(acc[i])
+                cute.arch.sync_threads()
+                for i in cutlass.range_constexpr(RI):
+                    e = my_e[i]
+                    if lane < K and e >= lo and e < lo + self.EPH:
+                        my_score[i] = _bits_f32(sK[r0 + i, e - lo])
         if cutlass.const_expr(self.rank):
             if cutlass.const_expr(self.agg_rank):
                 # ranks in two levels: the CTA's own count per expert (shared-memory atomics), then one global atomic per
@@ -669,6 +741,7 @@ def _route_launch(
     ranks=None,
     idx=None,
     probs=None,
+    paired=False,
 ):
     """Router launch. ``idx`` / ``probs``: optional preallocated flat outputs [T*H*K] (int32 / fp32); returned as [T*H, K]."""
     tokens, heads, dim = x.shape
@@ -718,6 +791,12 @@ def _route_launch(
         )
         return idx.view(-1, top_k), probs.view(-1, top_k)
     cfg = dict(_PORTABLE_CFG.get(major, _PORTABLE_CFG[12]))
+    if paired and major == 9 and rank and (dim, experts, top_k) == (512, 256, 8):
+        cfg.update(passes=1, cache_scores=True, x_bufs=2, use_wgmma=True)
+    # The D512, top-8 router spills at the two-CTA register limit. With
+    # one CTA per SM all expert keys fit in a single shared-memory pass.
+    if major == 12 and rank and (dim, experts, top_k) == (512, 256, 8):
+        cfg.update(stages=3, passes=1, min_blocks=1)
     cfg.update(
         (k, v)
         for k, v in _KNOBS.items()
@@ -737,7 +816,15 @@ def route(x, router3, expert_bias, top_k, route_scale, norm_eps=1e-12, normalize
 
 
 def route_plan(
-    x, router3, expert_bias, top_k, route_scale, bm, norm_eps=1e-12, units=False
+    x,
+    router3,
+    expert_bias,
+    top_k,
+    route_scale,
+    bm,
+    norm_eps=1e-12,
+    units=False,
+    paired=False,
 ):
     """:func:`route` with the slot ranks taken by the router (atomics on the per-(head, expert) counts), then the CuTe DSL plan
     from those counts and ranks, all in one :class:`._plan_cute.Workspace` allocation. Returns idx, probs, pos, blk_e, m_max,
@@ -763,6 +850,7 @@ def route_plan(
         ws.ranks,
         ws.idx,
         ws.probs,
+        paired=paired,
     )
     _plan_cute.plan_into(ws, top_k, heads, experts, bm)
     out = (idx, probs, ws.pos, ws.blk_e, m_max, ws.nvb, ws.src)
