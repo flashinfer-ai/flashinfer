@@ -236,10 +236,10 @@ def _validate_inputs(
         weight_global_scale.shape
     ) != (e,):
         raise TypeError("weight_global_scale must be float32[num_experts]")
-    if input_global_scale.dtype != torch.float32 or tuple(input_global_scale.shape) != (
-        1,
-    ):
-        raise TypeError("input_global_scale must be float32[1]")
+    if input_global_scale.dtype != torch.float32 or tuple(
+        input_global_scale.shape
+    ) not in ((1,), (e,)):
+        raise TypeError("input_global_scale must be float32[1] or float32[num_experts]")
     if packed_k != b_packed_k:
         raise ValueError("a_q and b_q K extents must match")
     if int(m_indptr.shape[0]) != e + 1:

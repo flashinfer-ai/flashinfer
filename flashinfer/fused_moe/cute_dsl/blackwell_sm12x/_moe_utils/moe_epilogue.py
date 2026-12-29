@@ -1205,12 +1205,22 @@ def store_wg_q1_before_r2s(
 
 
 @cute.jit
+def read_expert_scale(scale: cute.Tensor, expert: cutlass.Int32) -> cutlass.Float32:
+    idx = min(
+        cutlass.Int32(expert),
+        cutlass.Int32(cute.size(scale, mode=[0])) - cutlass.Int32(1),
+    )
+    return scale[idx].to(cutlass.Float32)
+
+
+@cute.jit
 def quantize_nvfp4_store(
     thr_s2r,
     sC,
     gQ_tile,
     gSF,
     global_scale,
+    expert,
     sf_row_base,
     sf_col_base,
     m_base,
@@ -1225,7 +1235,7 @@ def quantize_nvfp4_store(
     tS = thr_s2r.partition_S(sC)
     tD = thr_s2r.partition_D(gQ_tile)
     tC = thr_s2r.partition_S(coords)
-    scale = global_scale[0].to(f32)
+    scale = read_expert_scale(global_scale, expert)
     for mi in cutlass.range_constexpr(cute.size(tS, mode=[1])):
         for ni in cutlass.range_constexpr(cute.size(tS, mode=[2])):
             src = tS[None, mi, ni]
@@ -1297,6 +1307,7 @@ def store_wg_nvfp4_q1(
         gQ_tile,
         gSF,
         global_scale,
+        tile.group,
         sf_row_base,
         sf_col_base,
         m_base,
@@ -1347,6 +1358,7 @@ def store_wg_nvfp4_q1_swap(
             gQ_tile,
             gSF,
             global_scale,
+            tile.group,
             sf_row_base,
             sf_col_base,
             m_base,

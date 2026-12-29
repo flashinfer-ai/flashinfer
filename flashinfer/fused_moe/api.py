@@ -3157,15 +3157,16 @@ class SM12xNvfp4Config:
     cuTile NVFP4 weight view in place and quantizes BF16 hidden states to NVFP4
     inside the op, so one weight copy serves W4A4 and W4A16. Activation global
     scales are taken from the optional view keys ``"w1_input_global_scale"``
-    and ``"w2_input_global_scale"`` (FP32 scalars, the quantization multiplier
-    ``1 / input_scale``) and default to 1. Requires ``hidden_size % 128 == 0``
+    (FP32 scalar, the quantization multiplier ``1 / input_scale``) and
+    ``"w2_input_global_scale"`` (FP32 scalar or ``[num_local_experts]``) and
+    default to 1. Requires ``hidden_size % 128 == 0``
     and ``intermediate_size % 64 == 0``. Supports ``SwiGLU`` with default alpha
     and beta and a finite positive limit, ``SiTU`` with a finite linear
     scale and no clamp limit, and ``ReLU2``. On 188-SM devices, compatible
     calls select between the monolithic kernel and native modular operators
-    by shape. Non-default SwiGLU limits, SiTU and explicit PDL requests use
-    the modular operators; gated calls to those operators require
-    ``intermediate_size % 128 == 0``. Default SwiGLU retains the monolithic
+    by shape. Non-default SwiGLU limits, SiTU, explicit PDL requests and
+    per-expert ``w2_input_global_scale`` use the modular operators; gated calls
+    to those operators require ``intermediate_size % 128 == 0``. Default SwiGLU retains the monolithic
     path when only 64-column alignment is available. Expert parallelism and
     fused shared experts are not supported.
     """

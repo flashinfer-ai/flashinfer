@@ -464,12 +464,15 @@ def _validate_inputs(
         weight_global_scale.shape
     ) != (e,):
         raise TypeError("weight_global_scale must be float32[num_experts]")
-    for name, scale in (
-        ("input_global_scale", input_global_scale),
-        ("global_scale", global_scale),
+    if input_global_scale.dtype != torch.float32 or tuple(input_global_scale.shape) != (
+        1,
     ):
-        if scale.dtype != torch.float32 or tuple(scale.shape) != (1,):
-            raise TypeError(f"{name} must be float32[1]")
+        raise TypeError("input_global_scale must be float32[1]")
+    if global_scale.dtype != torch.float32 or tuple(global_scale.shape) not in (
+        (1,),
+        (e,),
+    ):
+        raise TypeError("global_scale must be float32[1] or float32[num_experts]")
     if int(m_indptr.shape[0]) != e + 1:
         raise ValueError("m_indptr length must equal num_experts + 1")
     if int(a_q.shape[1]) != int(b_q.shape[2]):

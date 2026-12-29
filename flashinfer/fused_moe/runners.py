@@ -10708,11 +10708,12 @@ class SM12xNvfp4Bf16Runner(MoERunner):
 class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
     """Shape-aware CuTe-DSL W4A4 over canonical weights shared with W4A16.
 
-    BF16 hidden states are quantized to NVFP4 inside the op with the per-layer
-    activation global scales of the weight view (default 1). Default SwiGLU
-    and ReLU2 select between the monolithic and modular implementations on
-    188-SM devices. Non-default SwiGLU limits, SiTU and explicit PDL requests
-    use the modular operators. Calls retain hybrid token-bucket padding with
+    BF16 hidden states are quantized to NVFP4 inside the op with the activation
+    global scales of the weight view (default 1; ``w2_input_global_scale`` also
+    accepts per-expert ``[E]``). Default SwiGLU and ReLU2 select between the
+    monolithic and modular implementations on 188-SM devices. Non-default
+    SwiGLU limits, SiTU, explicit PDL requests and per-expert
+    ``w2_input_global_scale`` use the modular operators. Calls retain hybrid token-bucket padding with
     expert id -1 rows, which the router drops.
     """
 
@@ -10789,8 +10790,13 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
             or (isinstance(activation, SwiGLU) and activation != SwiGLU())
         )
 
-    def _use_native(self, x: torch.Tensor, ids: torch.Tensor) -> bool:
-        if self._requires_native():
+    def _use_native(
+        self,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        a2: Optional[torch.Tensor] = None,
+    ) -> bool:
+        if self._requires_native() or (a2 is not None and a2.numel() > 1):
             return True
         activation = self.config.activation
         inter = self.config.experts.intermediate_size
@@ -10926,7 +10932,11 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
             )
 
     def _activation_global_scale(
-        self, view: dict[str, torch.Tensor], key: str
+        self,
+        view: dict[str, torch.Tensor],
+        key: str,
+        *,
+        allow_per_expert: bool = False,
     ) -> torch.Tensor:
         scale = view.get(key)
         if scale is None:
@@ -10935,14 +10945,25 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
                     1, dtype=torch.float32, device=self.device
                 )
             return self._unit_scale
-        if scale.numel() != 1 or scale.dtype is not torch.float32:
+        experts = self.config.routing.num_experts
+        valid_shape = scale.numel() == 1 or (
+            allow_per_expert and tuple(scale.shape) == (experts,)
+        )
+        if not valid_shape or scale.dtype is not torch.float32:
+            want = (
+                f"one-element or ({experts},) FP32 tensor"
+                if allow_per_expert
+                else "one-element FP32 tensor"
+            )
             raise ValueError(
-                f"{self.backend_key}: {key} must be a one-element FP32 tensor, got "
+                f"{self.backend_key}: {key} must be a {want}, got "
                 f"{scale.dtype} {tuple(scale.shape)}."
             )
         if scale.device != self.device:
             raise ValueError(f"{self.backend_key}: {key} must be on {self.device}.")
-        return scale.reshape(1)
+        if not scale.is_contiguous():
+            raise ValueError(f"{self.backend_key}: {key} must be contiguous.")
+        return scale.reshape(1) if scale.numel() == 1 else scale
 
     def pack_inputs(
         self, act: MoEActivationPack, weights: MoEWeightPack
@@ -10985,7 +11006,15 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
         view = self._weight_view(weights)
         w1, s1, g1, w2, s2, g2 = self._canonical_weights(view, hidden_size)
         a1 = self._activation_global_scale(view, "w1_input_global_scale")
-        a2 = self._activation_global_scale(view, "w2_input_global_scale")
+        a2 = self._activation_global_scale(
+            view, "w2_input_global_scale", allow_per_expert=True
+        )
+        inter = self.config.experts.intermediate_size
+        if a2.numel() > 1 and self.config.activation.is_gated and inter % 128:
+            raise NotImplementedError(
+                "SM12x NVFP4 per-expert w2_input_global_scale gated activations "
+                "require intermediate_size % 128 == 0."
+            )
         ids, topk_weights = act.topk_ids, act.topk_weights
         capacity = map_to_hybrid_bucket(num_tokens, ceiling)
         if capacity != num_tokens:
@@ -11012,7 +11041,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
         if tactic != -1:
             raise ValueError(f"{type(self).__name__} supports only tactic -1.")
         out, x, ids, topk_weights, w1, s1, g1, w2, s2, g2, a1, a2 = inputs
-        if self._use_native(x, ids):
+        if self._use_native(x, ids, a2):
             self._forward_native(inputs)
         else:
             workspace = self._workspace(x.shape[0], x.shape[1])

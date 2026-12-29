@@ -983,9 +983,10 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                 )
                 acc.store(
                     acc.load()
-                    * (weight_global_scale[tile.group] / input_global_scale[0]).to(
-                        cutlass.Float32
-                    )
+                    * (
+                        weight_global_scale[tile.group]
+                        / moe_epilogue.read_expert_scale(input_global_scale, tile.group)
+                    ).to(cutlass.Float32)
                 )
                 moe_epilogue.store_wg_scatter(
                     acc,
@@ -1213,9 +1214,10 @@ class CuteDslSm120MoeNvfp4Fc2FinalizeDecode:
             )
             acc.store(
                 acc.load()
-                * (weight_global_scale[group] / input_global_scale[0]).to(
-                    cutlass.Float32
-                )
+                * (
+                    weight_global_scale[group]
+                    / moe_epilogue.read_expert_scale(input_global_scale, group)
+                ).to(cutlass.Float32)
             )
             sC = storage.sC.get_tensor(epi_smem.outer, swizzle=epi_smem.inner)[
                 None, None, 0

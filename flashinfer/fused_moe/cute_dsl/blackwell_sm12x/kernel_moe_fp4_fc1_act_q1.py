@@ -2503,6 +2503,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1Decode:
                     gQ_tile,
                     gSF,
                     global_scale,
+                    expert,
                     sf_row_base,
                     ntile * (bm // 2 // self.cfg.load_sf.SF_VEC),
                     r0,
