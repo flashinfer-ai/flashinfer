@@ -32,6 +32,7 @@ from flashinfer.autotuner import (
 from .support import nvfp4_128x4_numel
 from .tactics import (
     config_from_tactic,
+    default_tactic,
     fallback_config,
     legal_tactics,
 )
@@ -198,14 +199,22 @@ class PrimsTsGemmRunner(TunableRunner):
 
     def precompile_tactics(self, inputs, tactics, profile, **kwargs) -> bool:
         del profile
-        for index, tactic in enumerate(tactics):
+        identity = self.identity
+        default = default_tactic(
+            identity.arch,
+            identity.operand_format,
+            identity.output_format,
+            identity.epilogue,
+        )
+        for tactic in tactics:
             try:
                 self.forward(inputs, tactic=tactic, **kwargs)
             except Exception:
-                # The default is first. If that kernel cannot launch, the
-                # failure is real. Other tactics are skipped and the profiler
-                # records them as unsuccessful.
-                if index == 0:
+                # If the default kernel cannot launch, the failure is real.
+                # Other tactics are skipped and the profiler records them as
+                # unsuccessful. Split tuning passes subsets, so the default
+                # need not be first.
+                if tactic == default:
                     raise
         return True
 

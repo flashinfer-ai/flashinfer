@@ -2033,9 +2033,12 @@ def set_autotune_process_group(
 
     Input/candidate/runner preparation OOMs keep coordinated fallback. Other
     caught Python preparation errors raise across the group. Matching nested
-    shortlist preparation is supported; mismatched nesting is rejected. These
-    checks do not recover missing ranks, failed CUDA contexts or arbitrary
-    runner-internal collectives. A rank that never reaches a gate still needs
+    shortlist preparation is supported; mismatched nesting is rejected. In
+    split mode only ranks that own a runner's tactics prepare it, so an op
+    whose preparation hook ranks a nested shortlist needs
+    ``TuningConfig(split_profiling=False)``. These checks do not recover
+    missing ranks, failed CUDA contexts or arbitrary runner-internal
+    collectives. A rank that never reaches a gate still needs
     the process-group timeout. Delegated protocols own their coordination.
     Serving with tuning disabled performs no collectives. Set the group before
     the first tuning call and clear it after the coordinated warmup.
@@ -2069,12 +2072,13 @@ def set_autotune_process_group(
             set_autotune_process_group(None)
     """
     global _tune_process_group, _tune_split_finalists
-    _tune_process_group = group
     if split is None:
         split = os.environ.get("FLASHINFER_AUTOTUNE_SPLIT", "1") != "0"
-    if split_finalists is None:
+    if split and split_finalists is None:
         split_finalists = int(os.environ.get("FLASHINFER_AUTOTUNE_SPLIT_FINALISTS", 8))
+    # Parse first, so a bad setting leaves the previous group installed.
     _tune_split_finalists = max(1, split_finalists) if split else 0
+    _tune_process_group = group
 
 
 def get_autotune_process_group() -> Optional["torch.distributed.ProcessGroup"]:
@@ -5656,9 +5660,11 @@ class AutoTuner:
         for i, t in enumerate(times.tolist()):
             measured[i] = (t, measured[i][1], measured[i][2])
         finite = [i for i, (t, _, _) in enumerate(measured) if t < inf]
-        finalists = sorted(
-            sorted(finite, key=lambda i: (measured[i][0], i))[:_tune_split_finalists]
-        )
+        fastest = sorted(finite, key=lambda i: (measured[i][0], i))
+        # The default (runners[0], -1), raced under autotune_v2, is always
+        # re-timed, so a persisted winner still beats it on the group's times.
+        default = {i for i in finite if measured[i][1] == 0 and measured[i][2] == -1}
+        finalists = sorted(set(fastest[:_tune_split_finalists]) | default)
         prepared = {measured[i][1] for i in mine}
         oom, error = False, None
         try:

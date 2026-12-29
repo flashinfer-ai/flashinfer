@@ -1017,9 +1017,10 @@ def test_split_deal_is_deterministic_balanced_and_sticky():
 
 
 _SPLIT_WORKER_SRC = r"""
-import datetime, os, sys
+import datetime, os, sys, tempfile
 import torch
 import torch.distributed as dist
+from flashinfer.autotune_cache import autotune_v2
 from flashinfer.autotuner import (AutoTuner, TunableRunner, TuningConfig, autotune,
                                   get_autotune_process_group, set_autotune_process_group)
 from flashinfer.autotuner.autotuner import _TuningGroupError
@@ -1049,7 +1050,8 @@ class A(TunableRunner):
         return identity(tactic)
     def precompile_tactics(self, inputs, tactics, profile, **kwargs):
         # Preparing another rank's finalists runs out of memory.
-        if case == "prep_oom" and sys._getframe(1).f_code.co_name == "_merge_split_times":
+        if (case == "prep_oom" and rank == world - 1
+                and sys._getframe(1).f_code.co_name == "_merge_split_times"):
             raise MemoryError("simulated preparation OOM")
         return False
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
@@ -1067,9 +1069,11 @@ def profile(self, runner, inputs, tactic, config, **kwargs):
         case == "failure" and pair == ("B", 0) and rank == world - 1) or (
         # Only B0 times, and only on its owner: re-timing fails on one rank.
         case == "lone" and (pair != ("B", 0) or (reduced and rank == world - 1)))
-    local = float("inf") if fail else TIMES[pair]
+    local = float("inf") if fail else TIMES.get(pair, 1.0)  # ("A", -1): v2's default
     if case == "bias" and pair == ("B", 0) and not reduced:
         local += 0.6  # this pair's owner measures it slow
+    if case == "v2" and pair == ("A", -1) and not reduced:
+        local += 9.0
     if reduced:
         t = torch.tensor([local], dtype=torch.float64)
         dist.all_reduce(t, group=get_autotune_process_group())
@@ -1081,14 +1085,14 @@ def profile(self, runner, inputs, tactic, config, **kwargs):
 AutoTuner._profile_single_kernel = profile
 singles = [dist.new_group([r], backend="gloo") for r in range(world)]
 
-def tune(config=TuningConfig(), warm=True, **group_kwargs):
+def tune(config=TuningConfig(), warm=True, context=None, **group_kwargs):
     group = group_kwargs.pop("group", dist.group.WORLD)
     AutoTuner._instance = AutoTuner()
     calls.clear()
     set_autotune_process_group(group, **group_kwargs)
     runners = [A(), B()]
     try:
-        with autotune(True):
+        with context or autotune(True):
             runner, tactic = AutoTuner.get().choose_one("test::split", runners, config, [torch.zeros(8, 8)])
             count = len(calls)
             if warm:
@@ -1114,7 +1118,7 @@ def check_split(finalists):
 try:
     for case in ("default", "lockstep", "lockstep_env", "config", "single", "no_group",
                  "bias", "failure", "mismatch", "lone", "opaque", "plan", "factorized",
-                 "prep_oom"):
+                 "prep_oom", "v2"):
         os.environ.pop("FLASHINFER_AUTOTUNE_SPLIT", None)
         if case == "default":
             assert tune() == ("B", 0)
@@ -1152,15 +1156,21 @@ try:
             else:
                 raise AssertionError("mismatched candidates must fail on every rank")
         elif case == "factorized":
-            # An op factorized MoE search covers stays in lockstep. These
-            # tactics have no factorization, so the search times them all.
-            os.environ["FLASHINFER_MOE_SEARCH_STRATEGY"] = "factorized"
+            # An op factorized MoE search covers stays in lockstep (these
+            # tactics have no factorization, so the search times them all);
+            # under exhaustive search it splits.
             A.get_factorized_tactic_space = lambda self, inputs: None
             try:
-                assert tune() == ("B", 0)
+                for strategy in ("factorized", "exhaustive"):
+                    os.environ["FLASHINFER_MOE_SEARCH_STRATEGY"] = strategy
+                    assert tune() == ("B", 0)
+                    if strategy == "factorized":
+                        assert calls == [(*p, True) for p in PAIRS], calls
+                    else:
+                        check_split(TOP8)
             finally:
                 del A.get_factorized_tactic_space
-            assert calls == [(*p, True) for p in PAIRS], calls
+                os.environ.pop("FLASHINFER_MOE_SEARCH_STRATEGY")
         elif case in ("lone", "prep_oom"):
             # No finalist survives, or one rank cannot prepare: every rank
             # takes the fallback together.
@@ -1169,6 +1179,12 @@ try:
             # Each agreed candidate still has exactly one owner.
             assert tune() == ("B", 0)
             check_split(TOP8)
+        elif case == "v2":
+            # The raced default's owner measures it slow, so it misses the one
+            # finalist slot, but it is always re-timed and wins on the group.
+            with tempfile.TemporaryDirectory() as root:
+                assert tune(warm=False, context=autotune_v2(cache_root=root),
+                            split_finalists=1) == ("A", -1)
         elif case == "plan":
             for kwargs in ({"split": rank != 0}, {"split_finalists": 1 + (rank == 0)}):
                 try:
