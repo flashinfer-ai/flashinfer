@@ -488,6 +488,59 @@ def test_k_v_in_one_row_matches_separate_planes(
     assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
 
 
+@pytest.mark.parametrize(
+    "kv_dtype,with_gate",
+    [
+        (torch.bfloat16, True),
+        (torch.bfloat16, False),
+        (torch.float8_e4m3fn, True),
+        pytest.param(torch.float8_e4m3fn, False, marks=requires_sm8x, id="fp8_row"),
+        (torch.uint8, True),
+    ],
+)
+@pytest.mark.parametrize("num_splits", [1, 2])
+def test_valid_count_masks_stale_indices(kv_dtype, with_gate, num_splits, monkeypatch):
+    monkeypatch.setattr(flashinfer.sparse, "_qsa_num_splits", lambda *args: num_splits)
+    tile = _QSA_FORMATS[kv_dtype][1]
+    topk = 10 * tile - 2
+    # With two splits, tile 1 is preloaded and tile 9 is fetched by split 1's lookahead.
+    partial = 35 if kv_dtype == torch.bfloat16 else 70
+    counts = torch.tensor(
+        [-1, 0, 1, partial, 9 * tile + 1, topk + 1], device="cuda", dtype=torch.int32
+    )
+    rows = counts.numel()
+    indices = torch.arange(topk + 1, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    indices[:, -1] = counts
+    table = torch.arange(10, device="cuda", dtype=torch.int32)[None, :]
+    token_to_req = torch.zeros(rows, device="cuda", dtype=torch.int32)
+
+    # Uniform attention. Only token 0 contributes, unless the count itself is read as
+    # a token ID: topk + 1 points to the last token, also set to 1.
+    q = torch.zeros(rows, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    gate = torch.full_like(q, 100.0) if with_gate else None
+    shape = (10, tile, 1)
+    packed = kv_dtype == torch.uint8
+    dim = HEAD_DIM // 2 if packed else HEAD_DIM
+    k = torch.zeros(*shape, dim, device="cuda", dtype=kv_dtype)
+    v = torch.zeros_like(k)
+    v[0, 0] = v[-1, -1] = 0x22 if packed else 1.0  # E2M1 pair of ones
+    sf = (
+        torch.ones(*shape, HEAD_DIM // 16, device="cuda").to(torch.float8_e4m3fn)
+        if packed
+        else None
+    )
+    row_scales = None
+    if kv_dtype == torch.float8_e4m3fn and not with_gate:
+        row_scales = torch.ones(*shape, 4, device="cuda")
+    cache = ((k, v), (sf, sf), (1.0, 1.0), None)
+    selection = (table, token_to_req, indices)
+    out = _run(q, cache, selection, gate, kv_row_scales=row_scales)
+    expected = torch.where(counts > 0, 1.0 / counts.clamp(1, topk), 0.0).bfloat16()
+    torch.testing.assert_close(
+        out, expected[:, None, None].expand_as(q), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("kv_dtype", FORMATS)
 def test_cuda_graph_replay(kv_dtype):
     q, cache, selection, gate = _inputs(8, 24, 2, "HND", 7, kv_dtype)
