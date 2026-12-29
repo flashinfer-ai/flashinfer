@@ -40,7 +40,6 @@ def test_ep8_frontend_native_policy_bridge(
         4096,
         2048,
         gate_up_clamp=10.0,
-        numerical_contract="owner_bf16",
         knobs=knobs,
     )
     frontend.workspace = SimpleNamespace(
@@ -86,7 +85,6 @@ def _frontend(monkeypatch, *, world, topk, experts, hidden, intermediate, same, 
         hidden,
         intermediate,
         gate_up_clamp=10.0,
-        numerical_contract="owner_bf16",
     )
     frontend.workspace = SimpleNamespace(
         _topology=SimpleNamespace(
@@ -265,12 +263,11 @@ def test_ep8_p2p_split_bucket_uses_folded_selection(monkeypatch):
     frontend.workspace._topology = _ep8_topology()
     frontend.workspace._bucket_backends = {32: "p2p_split"}
     split = frontend._select_spec(32).kernel
-    # DSV4.1-Flash EP8 T32 anchor (B3 fused decode retune): p2p_split,
-    # fused single-kernel with K1 N16, K2 N32, 8-warp K2.
+    # DSV4.1-Flash EP8 T32 anchor (dual-route 110-SM retune): p2p_split,
+    # K1 N16, K2 N32, 8-warp K2 with tail reclaim.
     assert split.comm_backend == "p2p_direct"
     assert not split.rank_local_combine
     assert (split.k1_tile[1], split.k2_tile[1], split.k2_warps) == (16, 32, 8)
-    assert split.fused_single_kernel
     assert split.k2_tail_reclaim
     assert (split.tx_sms, split.rx_sms) == (0, 0)
     gin = frontend._select_spec(1024).kernel
@@ -307,15 +304,14 @@ def test_uniform_xnuma_modes_fit_one_control_region():
 
 
 @pytest.mark.parametrize(
-    "contract,tp,rlc,expected",
+    "tp,rlc,expected",
     [
-        ("owner_bf16", 1, False, True),
-        ("ordinary_topk", 1, False, False),
-        ("owner_bf16", 2, False, False),
-        ("owner_bf16", 1, True, False),
+        (1, False, True),
+        (2, False, False),
+        (1, True, False),
     ],
 )
-def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected):
+def test_xnuma_owner_combine_selection(monkeypatch, tp, rlc, expected):
     bootstrap_paths()
     from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
     from moe_sm120_nvfp4_split.runtime import green_context
@@ -324,7 +320,6 @@ def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected)
     monkeypatch.delenv("MEGAMOE_XNUMA_OWNER_COMBINE", raising=False)
     # GLM5.3-Flash EP8 T128: a measured owner-combine anchor on the 110-SM device.
     config = SimpleNamespace(
-        numerical_contract=contract,
         tensor_parallel_size=tp,
         world_size=8,
         hidden=4096,
@@ -341,5 +336,74 @@ def test_xnuma_owner_combine_selection(monkeypatch, contract, tp, rlc, expected)
     if expected:
         assert runtime._xnuma_owner_combine(config, kernel, 16) is True
     else:
-        with pytest.raises(ValueError, match="owner_bf16"):
+        with pytest.raises(ValueError, match="TP1"):
             runtime._xnuma_owner_combine(config, kernel, 16)
+
+
+def test_ep8_p2p_split_fused_single_kernel_plan(monkeypatch):
+    bootstrap_paths()
+    from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
+
+    frontend = _frontend(
+        monkeypatch,
+        world=8,
+        topk=6,
+        experts=384,
+        hidden=5120,
+        intermediate=2304,
+        same=3,
+        cross=4,
+    )
+    topo = _ep8_topology()
+    topo.force_ibgda_peer_mask = 0xF0
+    frontend.workspace._topology = topo
+    frontend.workspace._execution_plans = {}
+    frontend.workspace._bucket_backends = {
+        16: "p2p_split",
+        32: "p2p_split",
+        128: "p2p_split",
+    }
+    spec16, bundle16 = frontend._ensure_plan(16)
+    assert spec16.kernel.fused_single_kernel is True
+    assert bundle16.k2 is None
+    assert bundle16.fused_launch_ctas == 106
+    assert runtime._p2p_split_plan_supported(spec16, bundle16) is True
+
+    # B3 fused single-kernel extends to T=32 (fused_tile_n=32); T=128 stays split.
+    spec32, bundle32 = frontend._ensure_plan(32)
+    assert spec32.kernel.fused_single_kernel is True
+    assert bundle32.k2 is None
+    assert runtime._p2p_split_plan_supported(spec32, bundle32) is True
+
+    spec128, bundle128 = frontend._ensure_plan(128)
+    assert spec128.kernel.fused_single_kernel is False
+    assert bundle128.k2 is not None
+    assert runtime._p2p_split_plan_supported(spec128, bundle128) is True
+
+
+def test_ep8_p2p_split_m128_rlc_prefill_plan(monkeypatch):
+    bootstrap_paths()
+    from flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl import runtime
+
+    frontend = _frontend(
+        monkeypatch,
+        world=8,
+        topk=6,
+        experts=384,
+        hidden=5120,
+        intermediate=2304,
+        same=3,
+        cross=4,
+    )
+    topo = _ep8_topology()
+    topo.force_ibgda_peer_mask = 0xF0
+    frontend.workspace._topology = topo
+    frontend.workspace._execution_plans = {}
+    frontend.workspace._bucket_backends = {1024: "p2p_split"}
+    spec1024, bundle1024 = frontend._ensure_plan(1024)
+    assert spec1024.kernel.comm_backend == "p2p_direct"
+    assert spec1024.kernel.rank_local_combine is True
+    assert spec1024.kernel.k1_tile[0] == 128
+    assert spec1024.kernel.k2_tile[0] == 128
+    assert spec1024.kernel.k2_warps == 12
+    assert runtime._p2p_split_plan_supported(spec1024, bundle1024) is True

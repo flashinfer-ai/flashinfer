@@ -169,7 +169,16 @@ class XnumaBridgeLayout:
 class XnumaBridgeTransport:
     """Drop-in replacement for XnumaTransport using 4-pair 1-to-1 P2P bridges."""
 
-    def __init__(self, tester, session, layout: XnumaBridgeLayout):
+    def __init__(
+        self,
+        tester,
+        session,
+        layout: XnumaBridgeLayout,
+        *,
+        reserved_base_offset: int = 0,
+        input_regions=None,
+        zero_reserved: bool = True,
+    ):
         if not getattr(session, "bridge_available", False):
             raise RuntimeError("XnumaBridgeTransport requires session.bridge_available=True")
         self.tester = tester
@@ -183,6 +192,7 @@ class XnumaBridgeTransport:
         self.partner = int(session.bridge_partner)
         self.partner_base = int(session.bridge_partner_base)
         self.stream_return = bool(layout.stream_return)
+        self.is_bridge = True
         self.is_bridge_stream = self.stream_return
 
         k2 = tester._kernel_k2
@@ -195,17 +205,23 @@ class XnumaBridgeTransport:
         arena = session.p2p.base
         self.arena = arena
         self.seg1_off = session.segment_offset(1)
-        self.res_off = session.reserved_offset
+        res_base_off = int(reserved_base_offset)
+        self.res_off = session.reserved_offset + res_base_off
         self.reserved = arena + self.res_off
-        session.reserved_view(0, layout.reserved_bytes).zero_()
+        if zero_reserved:
+            session.reserved_view(res_base_off, layout.reserved_bytes).zero_()
         self.off = layout.offsets
         self.addr = {name: self.reserved + val for name, val in self.off.items()}
 
         inputs = (
-            tester.my_activation,
-            tester.my_activation_sf,
-            tester.my_topk_idx,
-            tester.my_topk_weights,
+            tuple(input_regions)
+            if input_regions is not None
+            else (
+                tester.my_activation,
+                tester.my_activation_sf,
+                tester.my_topk_idx,
+                tester.my_topk_weights,
+            )
         )
         span_lo = min(int(t.data_ptr()) for t in inputs)
         span_hi = max(int(t.data_ptr()) + t.numel() * t.element_size() for t in inputs)
@@ -214,23 +230,30 @@ class XnumaBridgeTransport:
         co_hi = co_lo + combine.numel() * combine.element_size()
         if not (
             arena <= span_lo
-            and span_hi <= self.reserved
+            and span_hi <= arena + session.reserved_offset
             and (co_hi <= span_lo or co_lo >= span_hi)
         ):
             raise RuntimeError(
-                "xnuma_bridge needs input buffers contiguous in segment 0, disjoint from combine_output"
+                "xnuma_bridge needs input buffers in segment 0, disjoint from combine_output"
             )
         if (
             tuple(combine.shape) != (layout.tokens_per_rank, layout.topk, layout.hidden)
             or combine.dtype != torch.bfloat16
         ):
             raise RuntimeError("xnuma_bridge expects a per-slot BF16 combine_output")
-        if tester.my_topk_idx.dtype != torch.int64:
+        if inputs[2].dtype != torch.int64:
             raise RuntimeError("xnuma_bridge expects int64 my_topk_idx")
         self.span_lo = span_lo
         self.span_bytes = _round_up(span_hi - span_lo, 16)
+        self.input_spans = tuple(
+            (
+                int(t.data_ptr()),
+                _round_up(int(t.numel()) * int(t.element_size()), 16) // 16,
+            )
+            for t in inputs
+        )
         self.combine_addr = co_lo
-        self.topk_addr = int(tester.my_topk_idx.data_ptr())
+        self.topk_addr = int(inputs[2].data_ptr())
 
         self.same_mask = sum(1 << r for r in self.same_ranks)
         self.cross_mask = sum(1 << r for r in self.cross)
@@ -374,9 +397,11 @@ class XnumaBridgeTransport:
         SAME_MASK = self.same_mask
         ME_RANK = int(self.rank)
 
-        SPAN_LO = self.span_lo
-        SPAN_VEC16 = self.span_bytes // 16
-        PARTNER_SPAN_DST = PARTNER_BASE + SEG1_OFF + (SPAN_LO - ARENA)
+        IN_REGIONS = tuple(
+            (lo, PARTNER_BASE + SEG1_OFF + (lo - ARENA), vec16)
+            for lo, vec16 in self.input_spans
+        )
+        N_IN_REGIONS = len(IN_REGIONS)
 
         MY_TOPK_ADDR = self.topk_addr
         MY_PARTNER_TOPK_ADDR = ARENA + SEG1_OFF + (MY_TOPK_ADDR - ARENA)
@@ -562,15 +587,19 @@ class XnumaBridgeTransport:
                         )
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
 
-                # Step 1: 1-to-1 write-through push of contiguous input span to partner seg 1.
+                # Step 1: 1-to-1 write-through push of each exact input slice to partner seg 1.
                 g_tid = bid * Int32(128) + tid
                 g_stride = Int32(N * 128)
-                v = g_tid
-                while v < Int32(SPAN_VEC16):
-                    boff = Int64(v) * Int64(16)
-                    a, b, c, d = _load128_nc(Int64(SPAN_LO) + boff)
-                    _store128_wt(Int64(PARTNER_SPAN_DST) + boff, a, b, c, d)
-                    v = v + g_stride
+                for reg_i in cutlass.range_constexpr(N_IN_REGIONS):
+                    reg_src = IN_REGIONS[reg_i][0]
+                    reg_dst = IN_REGIONS[reg_i][1]
+                    reg_vec16 = IN_REGIONS[reg_i][2]
+                    v = g_tid
+                    while v < Int32(reg_vec16):
+                        boff = Int64(v) * Int64(16)
+                        a, b, c, d = _load128_nc(Int64(reg_src) + boff)
+                        _store128_wt(Int64(reg_dst) + boff, a, b, c, d)
+                        v = v + g_stride
 
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 cute.arch.fence_acq_rel_sys()
@@ -1390,10 +1419,13 @@ class XnumaBridgeTransport:
             raise TypeError("xnuma_bridge fused K3 expects a BF16 reduced_output")
         self._fused_k3_output_ptr = int(reduced_output.data_ptr())
 
-    def before_k3(self, stream: torch.cuda.Stream) -> None:
-        if self._fused_k3_output_ptr == 0:
-            raise RuntimeError("xnuma_bridge bind_fused_k3 must run before before_k3")
-        self._post_k3(self._raw(stream), Int64(self._fused_k3_output_ptr), Int32(self.layout.topk))
+    def before_k3(
+        self, stream: torch.cuda.Stream, *, fused_k3_out_addr: int = 0
+    ) -> None:
+        out_ptr = int(fused_k3_out_addr) if fused_k3_out_addr else self._fused_k3_output_ptr
+        if out_ptr == 0:
+            raise RuntimeError("xnuma_bridge bind_fused_k3 or fused_k3_out_addr is required")
+        self._post_k3(self._raw(stream), Int64(out_ptr), Int32(self.layout.topk))
 
 
 __all__ = ["XnumaBridgeLayout", "XnumaBridgeTransport"]

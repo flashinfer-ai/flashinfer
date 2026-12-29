@@ -185,3 +185,26 @@ def test_outer_capture_child_then_finalizer_then_k3(monkeypatch):
     monkeypatch.setattr(green.torch.cuda, "is_current_stream_capturing", lambda: True)
     graph.launch(caller)
     assert log == ["child", "dependency", "finalizer", "K3"]
+
+
+def test_pdl_toggle_parsing(monkeypatch):
+    monkeypatch.delenv("MEGAMOE_PDL_TEST_VAR", raising=False)
+    assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True) is True
+    assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", False) is False
+
+    for raw in ("", "auto", "AUTO"):
+        monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", raw)
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True) is True
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", False) is False
+
+    for raw in ("0", "false", "OFF"):
+        monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", raw)
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True) is False
+
+    for raw in ("1", "true", "ON"):
+        monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", raw)
+        assert green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", False) is True
+
+    monkeypatch.setenv("MEGAMOE_PDL_TEST_VAR", "maybe")
+    with pytest.raises(ValueError, match="MEGAMOE_PDL_TEST_VAR"):
+        green.pdl_toggle("MEGAMOE_PDL_TEST_VAR", True)

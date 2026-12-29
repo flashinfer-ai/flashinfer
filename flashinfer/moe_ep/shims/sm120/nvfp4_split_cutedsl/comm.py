@@ -94,6 +94,8 @@ class PeerMemorySession:
         shadow=None,
         shadow_bytes: int = 0,
         reserved_bytes: int = 0,
+        bridge_p2p: bool = False,
+        bridge_probe: bool = False,
     ):
         ensure_not_capturing("NCCL workspace initialization")
         import torch.distributed as dist
@@ -107,7 +109,18 @@ class PeerMemorySession:
                 raise ValueError("shadow layout does not match the EP world")
             if shadow.cross_mask != network_peer_mask:
                 raise ValueError("shadow peers must be exactly the network peers")
-        if network_peer_mask:
+        self.bridge_p2p = bool(bridge_p2p)
+        _bridge_probe = bool(bridge_probe) and not self.bridge_p2p
+        self.bridge_available = False
+        self.bridge_offsets = None
+        self.bridge_same_ranks = ()
+        self.bridge_cross_ranks = ()
+        self.bridge_local_idx = 0
+        self.bridge_partner = -1
+        self.bridge_partner_base = 0
+        self.bridge_same_bases = ()
+        use_network = bool(network_peer_mask) and not self.bridge_p2p
+        if use_network:
             # Optional deployment mapping is indexed by visible CUDA device,
             # never by EP rank (an EP subgroup need not start at device zero).
             hca_map = os.environ.get("MEGAMOE_GIN_HCA_MAP")
@@ -128,10 +141,17 @@ class PeerMemorySession:
                 "NCCL_NVLS_ENABLE": "0",
             }.items():
                 os.environ.setdefault(key, value)
+        if self.bridge_p2p:
+            os.environ["NCCL_GIN_ENABLE"] = "0"
+            os.environ["NCCL_NVLS_ENABLE"] = "0"
+        if self.bridge_p2p or _bridge_probe:
+            os.environ["NCCL_P2P_DISABLE"] = "0"
+            os.environ["NCCL_P2P_LEVEL"] = "SYS"
+            os.environ["NCCL_NET_DISABLE_INTRA"] = "1"
         self.host, self.allocator = _host_runtime()
         self.world = world
         self.network_peer_mask = network_peer_mask
-        self.network = bool(network_peer_mask)
+        self.network = use_network
         self.control_group = control_group
         self.cursor = 0
         self.handle = C.c_void_p()
@@ -147,7 +167,8 @@ class PeerMemorySession:
             self.reserved_offset = self.capacity
             self.segment0 = _align(self.capacity + int(reserved_bytes))
             self.reserved_bytes = self.segment0 - self.capacity
-            total = self.segment0 + self.shadow_limit * shadow.num_cross
+            n_shadow_segs = 1 if self.bridge_p2p else shadow.num_cross
+            total = self.segment0 + self.shadow_limit * n_shadow_segs
         else:
             self.shadow_limit = self.reserved_offset = self.capacity
             self.segment0 = self.capacity
@@ -161,6 +182,8 @@ class PeerMemorySession:
             total,
             self.shadow_limit,
             self.reserved_bytes,
+            self.bridge_p2p,
+            _bridge_probe,
         )
         dist.all_gather_object(signatures, signature, group=control_group)
         if any(value != signature for value in signatures):
@@ -202,21 +225,70 @@ class PeerMemorySession:
                 # Commit words are cumulative signal-adds; clear them once only.
                 self.reserved_view(0, self.reserved_bytes).zero_()
             offsets = []
+            raw_addrs = []
             for peer in range(world):
                 address = C.c_ulonglong()
                 self._check(self.host.eq_peer(self.handle, 0, peer, C.byref(address)))
-                if not address.value and not (network_peer_mask & (1 << peer)):
+                if not address.value and (
+                    self.bridge_p2p or not (network_peer_mask & (1 << peer))
+                ):
                     raise RuntimeError(f"EP peer {peer} is not P2P reachable")
+                raw_addrs.append(int(address.value))
                 # Network peers must be excluded by the compute kernel's
                 # transport mask. Zero is a placeholder, never a peer mapping.
                 offsets.append(
                     address.value - self.arena.data_ptr() if address.value else 0
                 )
-            if shadow is not None:
+            if shadow is not None and (self.bridge_p2p or _bridge_probe):
+                same_ranks = tuple(
+                    sorted(p for p in range(world) if not ((shadow.cross_mask >> p) & 1))
+                )
+                cross_ranks = tuple(
+                    sorted(p for p in range(world) if (shadow.cross_mask >> p) & 1)
+                )
+                sym_ok = len(same_ranks) == len(cross_ranks) and len(same_ranks) > 0
+                if self.bridge_p2p and not sym_ok:
+                    raise ValueError(
+                        f"bridge_p2p requires symmetric 2-NUMA split, "
+                        f"got same={same_ranks} cross={cross_ranks}"
+                    )
+                all_lsa_local = bool(sym_ok and all(raw_addrs[p] != 0 for p in range(world)))
+                if _bridge_probe:
+                    ok_t = torch.tensor(
+                        [1 if all_lsa_local else 0], dtype=torch.int32, device="cuda"
+                    )
+                    dist.all_reduce(ok_t, op=dist.ReduceOp.MIN, group=control_group)
+                    all_lsa = bool(int(ok_t.item()) == 1)
+                else:
+                    all_lsa = all_lsa_local
+                if all_lsa:
+                    local_idx = same_ranks.index(rank)
+                    partner = cross_ranks[local_idx]
+                    self.bridge_available = True
+                    self.bridge_same_ranks = same_ranks
+                    self.bridge_cross_ranks = cross_ranks
+                    self.bridge_local_idx = local_idx
+                    self.bridge_partner = partner
+                    self.bridge_partner_base = raw_addrs[partner]
+                    self.bridge_same_bases = tuple(raw_addrs[p] for p in same_ranks)
+                    seg1_off = self.segment_offset(1)
+                    b_offsets = list(offsets)
+                    for c_idx, peer in enumerate(cross_ranks):
+                        proxy = same_ranks[c_idx]
+                        b_offsets[peer] = (
+                            raw_addrs[proxy] + seg1_off
+                        ) - self.arena.data_ptr()
+                    self.bridge_offsets = tuple(b_offsets)
+            if shadow is not None and self.bridge_p2p:
+                assert self.bridge_offsets is not None
+                self.offsets = self.bridge_offsets
+            elif shadow is not None:
                 # Cross-NUMA peers resolve to this rank's local shadow of them.
                 for peer, segment in shadow.local_segments().items():
                     offsets[peer] = self.segment_offset(segment)
-            self.offsets = tuple(offsets)
+                self.offsets = tuple(offsets)
+            else:
+                self.offsets = tuple(offsets)
         except BaseException:
             self.close()
             raise
@@ -326,11 +398,15 @@ def free_sym_tensor(tensor):
     return None
 
 
-def compute_peer_offsets(symmetric_tensor, world_size):
+def compute_peer_offsets(symmetric_tensor, world_size, *, bridge: bool = False):
     local_base = int(symmetric_tensor.data_ptr())
     if _no_dist():
         return local_base, tuple(0 for _ in range(world_size))
     session = getattr(symmetric_tensor, "_mega_peer_session", None)
     if session is None or session.closed or session.world != world_size:
         raise ValueError("Tensor does not belong to the active EP workspace")
+    if bridge:
+        if not getattr(session, "bridge_available", False) or session.bridge_offsets is None:
+            raise RuntimeError("bridge peer offsets requested without bridge_available")
+        return local_base, session.bridge_offsets
     return local_base, session.offsets

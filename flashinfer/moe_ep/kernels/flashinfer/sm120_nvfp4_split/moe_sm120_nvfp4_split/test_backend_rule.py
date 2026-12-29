@@ -92,7 +92,7 @@ class GenericDecodePresetTests(unittest.TestCase):
         self.assertNotIn("k1_stages", knobs)
         self.assertEqual(generic_decode_knobs(shape(128, same=7, cross=0))["k1_stages"], 3)
         # Other devices: no table there, the preset applies.
-        self.assertIsNotNone(generic_decode_knobs(shape(16, same=7, cross=0, model="glm53", sms=156)))
+        self.assertIsNotNone(generic_decode_knobs(shape(16, same=7, cross=0, model="glm53", sms=188)))
 
     def test_out_of_scope(self):
         self.assertIsNone(generic_decode_knobs(shape(256, same=7, cross=0)))           # tokens
@@ -103,7 +103,7 @@ class GenericDecodePresetTests(unittest.TestCase):
             self.assertIsNotNone(generic_decode_knobs(shape(16, same=7, cross=0)))  # other signature
         self.assertIsNone(generic_decode_knobs(shape(16, ep=4, same=3, cross=0)))      # EP4: candidate selector
         self.assertIsNone(generic_decode_knobs(shape(16)))                              # unfolded (hybrid)
-        self.assertIsNone(generic_decode_knobs(shape(16, ep=16, same=15, cross=0)))    # EP16
+        self.assertIsNotNone(generic_decode_knobs(shape(16, ep=16, same=15, cross=0)))  # EP16 covered
 
     def test_switch_and_utility(self):
         s = shape(16, same=7, cross=0)
@@ -115,6 +115,36 @@ class GenericDecodePresetTests(unittest.TestCase):
         self.assertTrue(tuned_table.utility_for(s, True, on))
         self.assertIsNone(tuned_table.utility_for(s, False, on))
         self.assertIsNone(tuned_table.utility_for(s, True, None))
+
+
+    def test_generic_prefill_m128_owner_bf16_across_models_and_sms(self):
+        from .heuristic import generic_prefill_knobs
+
+        for sms in (110, 156, 188):
+            for ep in (8, 16):
+                s = shape(2048, ep=ep, same=ep - 1, cross=0, model="flash", sms=sms)
+                knobs = generic_prefill_knobs(s, contract="owner_bf16")
+                self.assertIsNotNone(knobs, (sms, ep))
+                self.assertEqual((knobs["k1_m"], knobs["k2_m"], knobs["k2_warps"], knobs["k2_stages"]), (128, 128, 12, 4))
+                self.assertEqual(knobs["rank_local_combine"], "on")
+                self.assertEqual(knobs["dispatch_warps"], 1 if ep <= 8 else 4)
+                cfg = select_megamoe_config(s, numerical_contract="owner_bf16")
+                self.assertEqual(cfg.k1_tile, (128, 128, 128))
+                self.assertEqual(cfg.k2_tile, (128, 128, 128))
+                self.assertEqual(cfg.k2_warps, 12)
+                self.assertEqual(cfg.k2_stages, 4)
+                self.assertTrue(cfg.rank_local_combine)
+                self.assertEqual(cfg.total_sms, sms)
+        # Ordinary topk contract must NOT trigger M128/RLC generic prefill.
+        self.assertIsNone(generic_prefill_knobs(shape(2048, ep=8, same=7, cross=0), contract="ordinary_topk"))
+        # Below min tokens or non-128-aligned hidden must return None.
+        self.assertIsNone(generic_prefill_knobs(shape(256, ep=8, same=7, cross=0), contract="owner_bf16"))
+        unaligned = MegaMoEHeuristicInput(
+            tokens_per_rank=2048, hidden=3008, intermediate=4096, num_topk=6, num_total_experts=256,
+            data_parallel_size=1, tensor_parallel_size=1, expert_parallel_size=8,
+            ep_same_numa_peer_count=7, ep_cross_numa_peer_count=0, num_sms=110,
+            sm_min_partition=8, sm_partition_alignment=8)
+        self.assertIsNone(generic_prefill_knobs(unaligned, contract="owner_bf16"))
 
 
 if __name__ == "__main__":

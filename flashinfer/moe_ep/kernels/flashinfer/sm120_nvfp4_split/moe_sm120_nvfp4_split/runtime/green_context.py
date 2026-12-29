@@ -11,15 +11,13 @@ import torch
 # Diagnostics only (p2p_split): emulate model work between dispatch and compute
 # (MEGAMOE_XNUMA_OVERLAP_US with MODE overlap|serial), or inject per-rank
 # delays before the dispatch and the forwarder (MEGAMOE_XNUMA_JITTER_US).
-_OVERLAP_US = float(os.environ.get("MEGAMOE_XNUMA_OVERLAP_US", "0"))
-_OVERLAP_MODE = os.environ.get("MEGAMOE_XNUMA_OVERLAP_MODE", "overlap")
-JITTER_US = float(os.environ.get("MEGAMOE_XNUMA_JITTER_US", "0"))
+_OVERLAP_US = 0.0
+_OVERLAP_MODE = "overlap"
+JITTER_US = 0.0
 # Diagnostics only: per-launch CUDA-event phase times, printed at close().
 _PHASES = os.environ.get("MEGAMOE_LAUNCH_PHASES", "0") == "1"
 # p2p_split, opt-in (MEGA_SPLIT_LATE_FORWARDER_JOIN=1): join the cross-NUMA
-# forwarder after the K2 finalizer instead of before it. Measured neutral on
-# NVFP4 (EP8 DSv4.1/GLM5.3 T16-64 within +-0.3 %, EP16 within the run-to-run
-# spread), so the default keeps the original order.
+# forwarder after the K2 finalizer instead of before it.
 # FlashInfer runs the K2 finalizer after this graph (primary context), so the
 # late join has no position to move to; the opt-in is not ported.
 _LATE_FORWARDER_JOIN = False
@@ -392,61 +390,61 @@ class NativeGreenContextPair:
         self._closed = True
 
 
-
 def pdl_toggle(env_name: str, default: bool) -> bool:
+    """Parse a boolean PDL env override (auto/empty -> default, 0/false/off -> False, 1/true/on -> True)."""
     raw = os.environ.get(env_name, "").strip().lower()
-    if not raw:
+    if not raw or raw == "auto":
         return default
-    return raw not in ("0", "false", "no", "off")
+    if raw in ("0", "false", "off"):
+        return False
+    if raw in ("1", "true", "on"):
+        return True
+    raise ValueError(f"{env_name}={raw!r}: expected auto, 0/1, false/true, or off/on")
 
 
 def has_pdl_graph_api() -> bool:
-    try:
-        from cuda.bindings import driver as cuda
+    from cuda.bindings import driver as cuda
 
-        return hasattr(cuda, "CUgraphEdgeData") and hasattr(
-            cuda, "CUgraphDependencyType"
-        )
-    except Exception:
-        return False
+    return (
+        hasattr(cuda, "CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC")
+        and hasattr(cuda.CUgraphDependencyType, "CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC")
+    )
 
 
 def upgrade_graph_edges_to_pdl(
     graph: Any,
+    nodes: Any,
     node_funcs: dict[int, int],
     src_funcs: set[int],
-    dst_funcs: set[int],
-    *,
-    tag: str = "",
+    dst_funcs: Optional[set[int]],
+    tag: str,
+    upgraded_pairs: Optional[set[tuple[int, int]]] = None,
 ) -> int:
-    """Upgrade every direct edge (src -> dst) in ``graph`` to PDL."""
-    from cuda.bindings import driver as cuda
-
+    """Upgrade direct KernelNode -> KernelNode graph edges matching src_funcs -> dst_funcs to PDL."""
     if not src_funcs or not has_pdl_graph_api():
         return 0
-    nodes, num_nodes = _check_cuda(
-        cuda.cuGraphGetNodes(graph, 0), f"pdl nodes count ({tag})"
-    )
-    nodes, _ = _check_cuda(
-        cuda.cuGraphGetNodes(graph, num_nodes), f"pdl nodes ({tag})"
-    )
+    from cuda.bindings import driver as cuda
+
+    if upgraded_pairs is None:
+        upgraded_pairs = set()
     edge = cuda.CUgraphEdgeData()
     edge.type = cuda.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
-    edge.from_port = 0
+    edge.from_port = cuda.CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
     edge.to_port = 0
     upgraded = 0
-    upgraded_pairs: set[tuple[int, int]] = set()
     for dst_node in nodes:
         df = node_funcs.get(int(dst_node))
-        if df is None or (dst_funcs and df not in dst_funcs):
+        if df is None:
             continue
-        _, dn = _check_cuda(
+        if dst_funcs is not None and df not in dst_funcs:
+            continue
+        _, _, dn = _check_cuda(
             cuda.cuGraphNodeGetDependencies(dst_node, 0),
             f"pdl dep count ({tag})",
         )
-        if not dn:
+        if dn == 0:
             continue
-        parents, _ = _check_cuda(
+        parents, _, _ = _check_cuda(
             cuda.cuGraphNodeGetDependencies(dst_node, dn),
             f"pdl deps ({tag})",
         )
@@ -568,14 +566,14 @@ class NativeGreenContextGraph:
         k1_stream: torch.cuda.Stream,
         k2_stream: torch.cuda.Stream,
         k1_executor: Any,
-        k2_executor: Optional[Any] = None,
-        k2_drain_executor: Optional[Any] = None,
-        k2_finalizer_executor: Optional[Any] = None,
-        k3_executor: Optional[Any] = None,
-        compiled_kernels: tuple[Any, ...] = (),
+        k2_executor: Optional[Any],
+        k2_drain_executor: Optional[Any],
+        k2_finalizer_executor: Optional[Any],
+        k3_executor: Optional[Any],
+        compiled_kernels: tuple[Any, ...],
         compiled_role_owners: Optional[dict] = None,
         launch_k1: Callable[[], None],
-        launch_k2: Optional[Callable[[], None]] = None,
+        launch_k2: Optional[Callable[[], None]],
         launch_k2_drain: Optional[Callable[[], None]],
         launch_k2_finalizer: Optional[Callable[[], None]],
         launch_k3: Optional[Callable[[], None]],
@@ -593,6 +591,7 @@ class NativeGreenContextGraph:
         early_forwarder: bool = False,
         xnuma_t0_pf: Optional[tuple[int, int]] = None,
         xnuma_fused_k3_out_addr: int = 0,
+        skip_green_binding: bool = False,
         overlap_sender: bool = False,
         pack_fwd_sm: bool = False,
     ) -> "NativeGreenContextGraph":
@@ -617,90 +616,95 @@ class NativeGreenContextGraph:
             ),
             "cudaStreamBeginCapture",
         )
+        pdl_sender_k1 = bool(
+            skip_green_binding
+            and launch_k2 is None
+            and xnuma is not None
+            and getattr(xnuma, "compiled_sender", None) is not None
+            and xnuma.layout.chunks > 0
+            and has_pdl_graph_api()
+            and pdl_toggle("MEGAMOE_PDL_SENDER_K1", default=True)
+        )
+        overlap_sender_active = bool(
+            overlap_sender
+            and not pdl_sender_k1
+            and xnuma is not None
+            and getattr(xnuma, "compiled_sender", None) is not None
+            and not skip_green_binding
+        )
         try:
+            if pdl_sender_k1 or overlap_sender_active:
+                xnuma.launch_bump(root_stream)
             if launch_reset is not None:
                 # Queue reset and publication belong to one replay DAG. This
                 # prevents replay N+1 from clearing state while replay N's
                 # Green-Context consumers are still retiring.
                 with torch.cuda.stream(root_stream):
                     launch_reset()
-            skip_green_binding = launch_k2 is None
-            pdl_sender_k1 = bool(
-                xnuma is not None
-                and getattr(xnuma, "compiled_sender", None) is not None
-                and (
-                    (not skip_green_binding and xnuma.layout.chunks > 0)
-                    or skip_green_binding
-                )
-                and has_pdl_graph_api()
-                and pdl_toggle("MEGAMOE_PDL_SENDER_K1", default=True)
-            )
-            overlap_sender_active = bool(
-                overlap_sender
-                and not pdl_sender_k1
-                and not skip_green_binding
-                and xnuma is not None
-                and getattr(xnuma, "compiled_sender", None) is not None
-            )
-            if pdl_sender_k1 or overlap_sender_active:
-                xnuma.launch_bump(root_stream)
             if pdl_sender_k1:
                 xnuma.launch_sender(root_stream, t0_pf=xnuma_t0_pf)
             capture_ready.record(root_stream)
             k1_stream.wait_event(capture_ready)
-            if not skip_green_binding:
-                k2_stream.wait_event(capture_ready)
-            split_sender = bool(
+            k2_stream.wait_event(capture_ready)
+            launch_k1()
+            sender_done = None
+            split_sender_active = bool(
                 overlap_sender_active
                 and pack_fwd_sm
                 and early_forwarder
                 and getattr(xnuma, "has_split_sender", False)
             )
             if overlap_sender_active:
-                if split_sender:
+                if split_sender_active:
+                    # Stage records + chunks on k2_stream (~50-80 us), then launch K2
+                    # immediately while 1-CTA sender_pace -> forwarder runs on
+                    # forward_stream on the reserved forwarder SMs.
                     xnuma.launch_sender_stage(k2_stream, t0_pf=xnuma_t0_pf)
                 else:
+                    # Overlap chunked cross-domain sender on K2's stream concurrently
+                    # with K1 (isolated GC1); K2 waits for K1's first tile anyway.
                     xnuma.launch_sender(k2_stream, t0_pf=xnuma_t0_pf)
-            launch_k1()
+                    if early_forwarder:
+                        sender_done = torch.cuda.Event()
+                        sender_done.record(k2_stream)
             forwarder_done = None
-            if (
-                pack_fwd_sm
-                and xnuma is not None
-                and early_forwarder
-                and getattr(xnuma, "compiled_forwarder", None) is not None
-            ):
-                if split_sender:
+            serialize_k2 = False
+            if pack_fwd_sm and xnuma is not None and early_forwarder and getattr(xnuma, "compiled_forwarder", None) is not None:
+                # Launch K2 FIRST (with k2_sms - reserve_fwd_sms CTAs) so K2 claims
+                # its SMs, then forwarder CTAs (and 1-CTA sender_pace) co-reside
+                # on the reserved SMs without starving behind persistent K2.
+                if launch_k2 is not None:
+                    launch_k2()
+                if split_sender_active:
                     forwarder_done = xnuma.launch_sender_pace_and_forwarder_from(
                         capture_ready
                     )
                 else:
-                    forwarder_done = xnuma.launch_forwarder_from(capture_ready)
-            elif xnuma is not None and getattr(xnuma, "compiled_forwarder", None) is not None:
-                if early_forwarder:
-                    forwarder_done = xnuma.launch_forwarder_from(capture_ready)
-                else:
-                    forwarder_done = xnuma.launch_forwarder_after(k1_stream)
-            serialize_k2 = os.environ.get("MEGA_DIAG_SERIALIZE_K2", "0") == "1"
-            if serialize_k2 and launch_k2_drain is not None:
-                raise RuntimeError(
-                    "MEGA_DIAG_SERIALIZE_K2 is incompatible with K2 tail "
-                    "reclaim because the drain shares the K2 work queue."
-                )
-            if not skip_green_binding:
-                if serialize_k2:
-                    k1_done.record(k1_stream)
-                    k2_stream.wait_event(k1_done)
-                launch_k2()
+                    forwarder_done = xnuma.launch_forwarder_from(
+                        sender_done if sender_done is not None else capture_ready
+                    )
+            else:
+                if xnuma is not None and getattr(xnuma, "compiled_forwarder", None) is not None:
+                    if early_forwarder:
+                        forwarder_done = xnuma.launch_forwarder_from(
+                            sender_done if sender_done is not None else capture_ready
+                        )
+                    else:
+                        forwarder_done = xnuma.launch_forwarder_after(k1_stream)
+                if launch_k2 is not None:
+                    launch_k2()
             if launch_k2_drain is not None:
+                # The drain runs on the K1 stream, so it starts only after K1
+                # releases that Green partition and then joins the main K2
+                # worker grid through the shared atomic queue.
                 launch_k2_drain()
             if forwarder_done is not None and not _LATE_FORWARDER_JOIN:
                 k1_stream.wait_event(forwarder_done)
             if not serialize_k2:
                 k1_done.record(k1_stream)
+            k2_done.record(k2_stream)
             root_stream.wait_event(k1_done)
-            if not skip_green_binding:
-                k2_done.record(k2_stream)
-                root_stream.wait_event(k2_done)
+            root_stream.wait_event(k2_done)
             if launch_transport_end is not None:
                 with torch.cuda.stream(root_stream):
                     launch_transport_end()
@@ -718,26 +722,23 @@ class NativeGreenContextGraph:
             cudart.cudaStreamEndCapture(raw_root)
             raise
 
-        skip_green_binding = launch_k2 is None
         k1_handles = cls._function_handles(k1_executor)
         if k2_drain_executor is not None:
             k1_handles.update(cls._function_handles(k2_drain_executor))
-        k2_handles = (
-            cls._function_handles(k2_executor) if k2_executor is not None else set()
-        )
+        k2_handles = cls._function_handles(k2_executor) if k2_executor is not None else set()
         if k1_handles and k2_handles and k1_handles & k2_handles:
             _check_cuda(cuda.cuGraphDestroy(graph), "cuGraphDestroy")
             raise RuntimeError("K1 and K2 CUfunction handle sets overlap.")
 
         _check_cuda(cuda.cuInit(0), "cuInit")
         (cuda_device,) = _check_cuda(cuda.cuDeviceGet(device), "cuDeviceGet")
-        owns_green_contexts = (not skip_green_binding) and (green_resources is None)
+        owns_green_contexts = green_resources is None
         if skip_green_binding:
             resources = None
-            k1_sm_count = int(k1_sm_count)
             k2_sm_count = 0
-            green_contexts = [None, None]
+            green_contexts = []
             execution_contexts = []
+            owns_green_contexts = False
         elif green_resources is None:
             (sm_resource,) = _check_cuda(
                 cuda.cuDeviceGetDevResource(
@@ -795,7 +796,7 @@ class NativeGreenContextGraph:
                         ):
                             raise RuntimeError("Compiled K1/K2 role identities overlap")
                         role_functions[function] = role
-            if (not skip_green_binding) and green_resources is None:
+            if not skip_green_binding and green_resources is None:
                 for index, resource in enumerate(resources):
                     (descriptor,) = _check_cuda(
                         cuda.cuDevResourceGenerateDesc([resource], 1),
@@ -816,43 +817,64 @@ class NativeGreenContextGraph:
                     )
                     execution_contexts.append(execution_context)
 
-            nodes, num_nodes = _check_cuda(
-                cuda.cuGraphGetNodes(graph, 0),
-                "cuGraphGetNodes(count)",
-            )
-            nodes, num_nodes = _check_cuda(
-                cuda.cuGraphGetNodes(graph, num_nodes),
-                "cuGraphGetNodes",
-            )
-            pdl_api = has_pdl_graph_api()
+            r0_owners = (compiled_role_owners or {}).get(0, ())
+            k1_comp = r0_owners[0] if len(r0_owners) > 0 else None
+            k2_drain_comp = r0_owners[1] if len(r0_owners) > 1 else None
+            pdl_api = (not skip_green_binding) and has_pdl_graph_api()
             pdl_k1_drain = (
-                (not skip_green_binding)
-                and pdl_api
-                and launch_k2_drain is not None
-                and k2_drain_executor is not None
-                and pdl_toggle("MEGAMOE_PDL_K1_DRAIN", default=True)
+                pdl_api
+                and k1_comp is not None
+                and k2_drain_comp is not None
+                and True
             )
             _xnuma_tokens = (
                 int(xnuma.layout.tokens_per_rank)
                 if xnuma is not None and hasattr(xnuma, "layout")
                 else 0
             )
+            _has_fwd = bool(
+                xnuma is not None
+                and getattr(xnuma, "compiled_forwarder", None) is not None
+            )
             _pdl_k1_fwd_default = bool(
-                not skip_green_binding
+                k1_comp is not None
+                and k2_drain_comp is not None
+                and _has_fwd
                 and not early_forwarder
-                and xnuma is not None
-                and getattr(xnuma, "_tile_fwd", False)
                 and _xnuma_tokens >= 128
             )
             pdl_k1_fwd = (
                 pdl_api
+                and k1_comp is not None
+                and _has_fwd
                 and not early_forwarder
-                and xnuma is not None
-                and getattr(xnuma, "_forwarder", None) is not None
-                and pdl_toggle("MEGAMOE_PDL_K1_FWD", default=_pdl_k1_fwd_default)
+                and _pdl_k1_fwd_default
             )
             any_pdl = pdl_k1_drain or pdl_k1_fwd or pdl_sender_k1
-            node_funcs: dict[int, int] = {}
+
+            nodes = ()
+            num_nodes = 0
+            orig_node_funcs: dict[int, int] = {}
+            if not skip_green_binding:
+                nodes, num_nodes = _check_cuda(
+                    cuda.cuGraphGetNodes(graph, 0),
+                    "cuGraphGetNodes(count)",
+                )
+                nodes, num_nodes = _check_cuda(
+                    cuda.cuGraphGetNodes(graph, num_nodes),
+                    "cuGraphGetNodes",
+                )
+                if any_pdl:
+                    for node in nodes:
+                        (nt,) = _check_cuda(
+                            cuda.cuGraphNodeGetType(node), "cuGraphNodeGetType"
+                        )
+                        if nt == cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+                            (kp,) = _check_cuda(
+                                cuda.cuGraphKernelNodeGetParams(node),
+                                "cuGraphKernelNodeGetParams",
+                            )
+                            orig_node_funcs[int(node)] = int(kp.func)
             rebound = [0] * len(execution_contexts)
             for node in nodes:
                 (node_type,) = _check_cuda(
@@ -866,10 +888,6 @@ class NativeGreenContextGraph:
                     "cuGraphKernelNodeGetParams",
                 )
                 function = int(params.func)
-                if any_pdl:
-                    node_funcs[int(node)] = function
-                if skip_green_binding:
-                    continue
                 grid_blocks = (
                     int(params.gridDimX) * int(params.gridDimY) * int(params.gridDimZ)
                 )
@@ -935,41 +953,59 @@ class NativeGreenContextGraph:
                 )
                 rebound[context_index] += 1
 
-            if (not skip_green_binding) and min(rebound) <= 0:
+            if not skip_green_binding and min(rebound) <= 0:
                 raise RuntimeError(
                     "Failed to identify both CuTeDSL K1/K2 graph nodes: "
                     f"rebound={tuple(rebound)}."
                 )
 
             if any_pdl:
-                k1_funcs = set(cls._library_kernels((k1_executor,)).keys())
+                k1_funcs = set(cls._library_kernels((k1_comp,)).keys())
+                upgraded_pairs: set[tuple[int, int]] = set()
+                pdl_counts: dict[str, int] = {}
                 if pdl_k1_drain:
-                    drain_funcs = set(cls._library_kernels((k2_drain_executor,)).keys())
-                    upgrade_graph_edges_to_pdl(
-                        graph, node_funcs, k1_funcs, drain_funcs, tag="k1->k2_drain"
+                    drain_funcs = set(cls._library_kernels((k2_drain_comp,)).keys())
+                    pdl_counts["k1->k2_drain"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        k1_funcs,
+                        drain_funcs,
+                        "k1->k2_drain",
+                        upgraded_pairs,
                     )
                 if pdl_k1_fwd:
                     fwd_funcs = set(cls._library_kernels((xnuma._forwarder,)).keys())
-                    upgrade_graph_edges_to_pdl(
-                        graph, node_funcs, k1_funcs, fwd_funcs, tag="k1->fwd"
+                    pdl_counts["k1->fwd"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        k1_funcs,
+                        fwd_funcs,
+                        "k1->fwd",
+                        upgraded_pairs,
                     )
                 if pdl_sender_k1:
-                    sender_funcs = set(
-                        cls._library_kernels((xnuma.compiled_sender,)).keys()
-                    )
-                    upgrade_graph_edges_to_pdl(
-                        graph, node_funcs, sender_funcs, k1_funcs, tag="sender->k1"
+                    sender_funcs = set(cls._library_kernels((xnuma.compiled_sender,)).keys())
+                    pdl_counts["sender->k1"] = upgrade_graph_edges_to_pdl(
+                        graph,
+                        nodes,
+                        orig_node_funcs,
+                        sender_funcs,
+                        k1_funcs,
+                        "sender->k1",
+                        upgraded_pairs,
                     )
                     if getattr(xnuma, "_forwarder", None) is not None:
-                        fwd_funcs = set(
-                            cls._library_kernels((xnuma._forwarder,)).keys()
-                        )
-                        upgrade_graph_edges_to_pdl(
+                        fwd_funcs = set(cls._library_kernels((xnuma._forwarder,)).keys())
+                        pdl_counts["sender->fwd"] = upgrade_graph_edges_to_pdl(
                             graph,
-                            node_funcs,
+                            nodes,
+                            orig_node_funcs,
                             sender_funcs,
                             fwd_funcs,
-                            tag="sender->fwd",
+                            "sender->fwd",
+                            upgraded_pairs,
                         )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
@@ -990,7 +1026,7 @@ class NativeGreenContextGraph:
             k2_sm_count=k2_sm_count,
             _graph=graph,
             _graph_exec=graph_exec,
-            _green_contexts=(green_contexts[0], green_contexts[1]),
+            _green_contexts=tuple(green_contexts),
             _owns_green_contexts=owns_green_contexts,
             _launch_ready=torch.cuda.Event(),
             _launch_done=torch.cuda.Event(),
@@ -999,7 +1035,7 @@ class NativeGreenContextGraph:
             _post_graph_finalizer=launch_k2_finalizer,
             _xnuma=xnuma,
             _xnuma_t0_pf=xnuma_t0_pf,
-            _xnuma_fused_k3_out_addr=int(xnuma_fused_k3_out_addr),
+            _xnuma_fused_k3_out_addr=xnuma_fused_k3_out_addr,
             _overlap_sender=bool(pdl_sender_k1 or overlap_sender_active),
         )
 
@@ -1011,11 +1047,14 @@ class NativeGreenContextGraph:
         if _PHASES and not torch.cuda.is_current_stream_capturing():
             self._phase_mark()
         if self._xnuma is not None:
-            # p2p_split: copy the returned cross-NUMA rows (or zero-copy fused K3).
-            self._xnuma.before_k3(
-                torch.cuda.current_stream(),
-                output_addr=self._xnuma_fused_k3_out_addr,
-            )
+            # p2p_split: copy the returned cross-NUMA rows (or run fused bridge K3).
+            if self._xnuma_fused_k3_out_addr and getattr(self._xnuma, "is_bridge", False):
+                self._xnuma.before_k3(
+                    torch.cuda.current_stream(),
+                    fused_k3_out_addr=self._xnuma_fused_k3_out_addr,
+                )
+            else:
+                self._xnuma.before_k3(torch.cuda.current_stream())
         if _PHASES and not torch.cuda.is_current_stream_capturing():
             self._phase_mark()
         if self._post_graph_k3 is not None:

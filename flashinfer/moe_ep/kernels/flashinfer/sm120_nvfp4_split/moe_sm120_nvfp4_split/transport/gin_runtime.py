@@ -28,7 +28,6 @@ def require_nccl_only_process():
     libraries = []
     framework_libraries = []
     allow_torch = os.environ.get("MEGAMOE_ALLOW_TORCH_NVSHMEM_LOAD") == "1"
-    framework_paths: set[Path] = set()
     if allow_torch:
         import torch
         torch_root = Path(torch.__file__).resolve().parent
@@ -48,12 +47,9 @@ def require_nccl_only_process():
                     libraries.append(name)
     if framework_libraries:
         import warnings
-        warnings.warn(
-            "Torch-linked NVSHMEM libraries are loaded by the framework; "
-            "MegaMoE allocation and transport remain NCCL-only. "
-            "This process is not NVSHMEM-free.",
-            RuntimeWarning,
-        )
+        warnings.warn("Torch-linked NVSHMEM libraries are loaded by the framework; "
+                      "MegaMoE allocation and transport remain NCCL-only. "
+                      "This process is not NVSHMEM-free.", RuntimeWarning)
     if modules or libraries:
         raise RuntimeError(
             'The NCCL-only MegaMoE runtime cannot use a process that already '

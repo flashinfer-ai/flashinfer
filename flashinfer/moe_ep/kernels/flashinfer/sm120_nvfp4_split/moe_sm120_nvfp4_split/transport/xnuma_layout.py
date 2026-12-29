@@ -278,10 +278,10 @@ class XnumaLayout:
         """Worst-case return rows owned by one forwarder CTA."""
         if self.direct_ret:
             return 0
-        if self.ocomb or self.rlc:
-            return (self.tokens_per_rank + self.fsplit - 1) // self.fsplit
         if self.tile_fwd:
             return (self.max_routes + self.fsplit - 1) // self.fsplit
+        if self.ocomb or self.rlc:
+            return (self.tokens_per_rank + self.fsplit - 1) // self.fsplit
         max_e_per_cta = (self.experts_per_rank + self.fsplit - 1) // self.fsplit
         return self.tokens_per_rank * min(self.topk, max_e_per_cta)
 

@@ -2497,22 +2497,32 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                                     _ps.stamp("x_arrive_last", t_arr)
                             cute.arch.sync_warp()
                             source = x.cross_sources[j]
+                            _cr = bool(getattr(x, "compact_rec", False))
+                            _rec_len = (
+                                2 * x.experts_per_rank
+                                + x.tokens_per_rank * min(self.num_topk, x.experts_per_rank)
+                                if _cr
+                                else x.experts_per_rank * (1 + x.tokens_per_rank)
+                            )
                             rec = cute.make_tensor(
                                 cute.make_ptr(
                                     Int32, Int64(x.inbox_addr + j * (x.record_stride or x.record_bytes)),
                                     gmem, assumed_align=4,
                                 ),
-                                cute.make_layout(x.experts_per_rank * (1 + x.tokens_per_rank)),
+                                cute.make_layout(_rec_len),
                             )
                             e = lane_idx
                             while e < Int32(x.experts_per_rank):
                                 n = rec[e]
                                 token_comm_args.expert_recv_count[source, e] = Int64(n)
+                                base_off = (
+                                    Int32(2 * x.experts_per_rank) + rec[Int32(x.experts_per_rank) + e]
+                                    if cutlass.const_expr(_cr)
+                                    else Int32(x.experts_per_rank) + e * Int32(x.tokens_per_rank)
+                                )
                                 pos = Int32(0)
                                 while pos < n:
-                                    entry = rec[
-                                        Int32(x.experts_per_rank) + e * Int32(x.tokens_per_rank) + pos
-                                    ]
+                                    entry = rec[base_off + pos]
                                     token_comm_args.src_token_topk_idx[e, source, pos] = entry
                                     pos = pos + Int32(1)
                                 e = e + Int32(32)
@@ -3326,3 +3336,24 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
             )
             self._ps_cta0(Int32(0), local_warp_idx, lane_idx, "fin_b")
 
+    @cute.jit
+    def kernel_tail_ibgda(
+        self,
+        token_comm_args,
+        *,
+        warp_idx,
+        lane_idx,
+        tidx,
+    ):
+        """Rendezvous K1 threads for the externally staged transport path.
+
+        Cross-rank dispatch/combine completion is enforced by stream-ordered
+        communication barriers in the host launcher.  Persistent K1 therefore only
+        needs its ordinary CTA-local tail rendezvous; replay counters are
+        reset by the launcher before the next invocation.
+        """
+        nb_kernel_tail = pipeline.NamedBarrier(
+            barrier_id=self.kernel_tail_named_barrier_id,
+            num_threads=self.kernel_tail_threads,
+        )
+        nb_kernel_tail.arrive_and_wait()

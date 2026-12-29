@@ -269,7 +269,8 @@ FLAG_REFRESH_LOG2 = 31
 
 class XnumaTransport:
     def __init__(self, tester, session, layout: XnumaLayout, *, region: XnumaLayout = None,
-                 epoch: torch.Tensor = None, input_regions=None, zero_reserved: bool = True):
+                 epoch: torch.Tensor = None, input_regions=None, zero_reserved: bool = True,
+                 allow_fused_k3: bool = True):
         """``layout`` is this call shape. Optional FlashInfer arguments:
 
         * ``region``: layout whose offsets/strides place the reserved control
@@ -282,6 +283,7 @@ class XnumaTransport:
         * ``input_regions``: input tensors sent as separate puts (default: one
           span from the first to the last input buffer).
         * ``zero_reserved``: clear the control region (only before first use).
+        * ``allow_fused_k3``: allow compiling zero-copy scatter+K3 kernels.
         """
         self.tester = tester
         self.session = session
@@ -293,11 +295,11 @@ class XnumaTransport:
                 region.tokens_per_rank < layout.tokens_per_rank):
             raise ValueError("xnuma region layout does not cover the call layout")
         if ((layout.pack and not region.pack) or (layout.chunks and layout.chunks != region.chunks)
-                or (layout.ocomb and not region.ocomb) or (layout.rlc and not region.rlc)
-                or (layout.rflags and not region.rflags)):
+                or (layout.ocomb and not region.ocomb) or (layout.rflags and not region.rflags)
+                or layout.rlc or region.rlc
+                or (layout.direct_ret != region.direct_ret)
+                or (region.ret_stride < layout.ret_stride)):
             raise ValueError("xnuma region layout does not cover the call's dispatch / combine mode")
-        if layout.rflags and not layout.chunks and "fsx" not in region.offsets:
-            raise ValueError("xnuma region layout lacks the span rflags scratch region (fsx)")
         self.region = region
         shadow = session.shadow
         me = tester.rank
@@ -389,15 +391,16 @@ class XnumaTransport:
                 arena + session.segment_offset(j + 1) + (co_lo - arena),  # local shadow of source peer
                 self.addr["ret"] + mine_on_peer * region.fsplit * stride,  # source's return region for me
                 self.addr["done"] + mine_on_peer * 8,
-                self.addr["csig"] + mine_on_peer * region.chunks * 8 if layout.chunks else 0,
-                self.addr["frx"] + mine_on_peer * region.fstride if layout.rflags else 0,
+                self.addr["csig"] + mine_on_peer * region.chunks * 8 if region.chunks else 0,
+                self.addr["frx"] + mine_on_peer * region.fstride if region.rflags else 0,
             ])
         self.table = torch.tensor([v for row in rows for v in row], dtype=torch.int64, device="cuda")
-        self._fuse_bump = os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1").strip() != "0"
-        if epoch is None:
-            self.epoch = torch.full((1,), 1 if self._fuse_bump else 0, dtype=torch.int64, device="cuda")
-        else:
-            self.epoch = epoch
+        self._fuse_bump = epoch is None
+        self.epoch = (
+            torch.full((1,), 1 if self._fuse_bump else 0, dtype=torch.int64, device="cuda")
+            if epoch is None
+            else epoch
+        )
         self.scatter_done_cnt = torch.zeros((1,), dtype=torch.int32, device="cuda")
         self.xwait_done = torch.zeros((1,), dtype=torch.int64, device="cuda")
         self.same_numa_gsync = torch.zeros((1,), dtype=torch.int32, device="cuda")
@@ -430,7 +433,7 @@ class XnumaTransport:
             _fuse_req = (not layout.ocomb) and (
                 layout.tokens_per_rank >= 128 or layout.world >= 16
             )
-        self._fuse_scatter_k3 = _fuse_req and layout.hidden % 8 == 0
+        self._fuse_scatter_k3 = bool(allow_fused_k3) and _fuse_req and layout.hidden % 8 == 0
         self._fused_k3_output_ptr = 0
         self.ret_ptrs = (
             torch.zeros((layout.max_routes,), dtype=torch.int64, device="cuda")
@@ -622,17 +625,17 @@ class XnumaTransport:
         N, FS = L.n_cross, L.fsplit
         REC_I32, REC_B = L.record_i32, L.record_bytes
         COMPACT_REC = bool(L.compact_rec)
-        REC_S = RG.record_stride  # inbox / txrec stride (record + map + aux if chunked)
+        REC_S = RG.record_stride  # inbox / txrec slot stride (shared-region placement)
         ROW, SLOT, MAXR = L.row_bytes, L.slot_bytes, L.max_routes
-        STRIDE = RG.ret_stride
+        STRIDE = RG.ret_stride  # return / stage slot stride (shared-region placement)
         DIRECT_RET = bool(L.direct_ret)
         REGIONS = self.input_regions
+        SPAN_LO, SPAN_B = self.span_lo, self.span_bytes
         SPAN_SEG_OFF = self.span_seg_off
         HTNW = self.hidden_tiles * self.compute_warps
         A = dict(self.addr)
         TABLE = int(self.table.data_ptr())
         EPOCH = int(self.epoch.data_ptr())
-        SPAN_LO, SPAN_B = self.span_lo, self.span_bytes
         QUIET_EVERY = 32
         FUSED_COMMIT = True
         WARP_SPEC_SENDER = (
@@ -731,9 +734,10 @@ class XnumaTransport:
             pass
 
         tx, fw, rx = _Obj(), _Obj(), _Obj()
+        bind = getattr(self.session, "bind_network_kernel", None) or gin.bind
         for obj, role in ((tx, "dispatch_tx"), (fw, "return_tx"), (rx, "return_rx")):
             obj.hybrid_force_ibgda_mask = cross_mask
-            gin.bind(obj, role)
+            bind(obj, role)
 
         def ptr(dtype, addr, align):
             return cute.make_ptr(dtype, addr, cute.AddressSpace.gmem, assumed_align=align)
@@ -1343,11 +1347,12 @@ class XnumaTransport:
                                     sem="release", scope="gpu")
                 if cutlass.const_expr(not CHUNK_PACE):
                     if tid == Int32(0):
-                        adp = ptr(Int32, Int64(A["cscr"]) + Int64(j) * Int64(CSCR_B) + Int64(24), 4)
-                        want_ad = Int32(G) * Int32(epoch)
-                        av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
-                        while av < want_ad:
-                            av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
+                        for gg in cutlass.range_constexpr(G):
+                            b_gg = Int32(N) + j * Int32(G) + Int32(gg)
+                            adp = ptr(Int64, Int64(A["cscr"]) + Int64(b_gg) * Int64(CSCR_B) + Int64(32), 8)
+                            av = cute.arch.load(adp, Int64, sem="acquire", scope="gpu")
+                            while av < epoch:
+                                av = cute.arch.load(adp, Int64, sem="acquire", scope="gpu")
                     cute.arch.barrier(barrier_id=0, number_of_threads=128)
                     cnt_r = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B + T * 4), 4), cute.make_layout(G))
                     n_tot_r = Int32(0)
@@ -1608,9 +1613,9 @@ class XnumaTransport:
                 cute.arch.fence_acq_rel_sys()
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 if tid == Int32(0):
-                    cute.arch.atomic_add(
-                        ptr(Int32, Int64(A["cscr"]) + Int64(j) * Int64(CSCR_B) + Int64(24), 4),
-                        Int32(1), sem="release", scope="gpu",
+                    cute.arch.store(
+                        ptr(Int64, Int64(A["cscr"]) + Int64(b) * Int64(CSCR_B) + Int64(32), 8),
+                        epoch, sem="release", scope="gpu",
                     )
             cst = Int64(A["cstage"]) + Int64(j) * Int64(CSTAGE)
             src = cute.make_tensor(ptr(Int64, Int64(SPAN_LO), 16), cute.make_layout(T * H8))
@@ -1811,11 +1816,12 @@ class XnumaTransport:
                                 v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
                                 while v < epoch:
                                     v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
-                                adp = ptr(Int32, Int64(A["cscr"]) + Int64(jp) * Int64(CSCR_B) + Int64(24), 4)
-                                want_ad = Int32(G) * Int32(epoch)
-                                av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
-                                while av < want_ad:
-                                    av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
+                                for gg in cutlass.range_constexpr(G):
+                                    b_gg = Int32(N) + jp * Int32(G) + Int32(gg)
+                                    adp = ptr(Int64, Int64(A["cscr"]) + Int64(b_gg) * Int64(CSCR_B) + Int64(32), 8)
+                                    av = cute.arch.load(adp, Int64, sem="acquire", scope="gpu")
+                                    while av < epoch:
+                                        av = cute.arch.load(adp, Int64, sem="acquire", scope="gpu")
                             cute.arch.barrier(barrier_id=0, number_of_threads=128)
                             rec_addr = Int64(A["txrec"]) + Int64(jp) * Int64(REC_S)
                             cnt_p = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B + T * 4), 4), cute.make_layout(G))
@@ -1859,7 +1865,7 @@ class XnumaTransport:
                                     off = Int64(n_lt) * Int64(HB)
                                     cbytes = n_eq * Int32(HB)
                                     gin.put_fused(
-                                        tx, u8(tbl(jp, 1) + off, cbytes), u8(cst + off, cbytes),
+                                        tx, u8(tbl(jp, 1) + Int64(SPAN_SEG_OFF) + off, cbytes), u8(cst + off, cbytes),
                                         cute.make_tensor(ptr(Int64, tbl(jp, 7) + Int64(cc) * Int64(8), 8), cute.make_layout(1)),
                                         cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
                                         owner,
@@ -1923,34 +1929,46 @@ class XnumaTransport:
                         cute.arch.store(ptr(Int64, word, 8), epoch, sem="relaxed", scope="gpu")
                     cute.arch.fence_acq_rel_sys()
                     cute.arch.barrier(barrier_id=0, number_of_threads=128)
-                    for r_idx in cutlass.range_constexpr(len(REGIONS)):
-                        src_lo, dst_off, r_bytes = REGIONS[r_idx]
-                        if cutlass.const_expr(r_idx + 1 < len(REGIONS)):
-                            gin.put_nbi_block(tx, u8(tbl(j, 1) + Int64(dst_off), r_bytes), u8(Int64(src_lo), r_bytes), owner)
-                        else:
-                            gin.put_fused(
-                                tx, u8(tbl(j, 1) + Int64(dst_off), r_bytes), u8(Int64(src_lo), r_bytes),
-                                cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
-                                cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
-                                owner,
-                            )
+                    for r in cutlass.range_constexpr(len(REGIONS) - 1):
+                        gin.put_nbi_block(
+                            tx,
+                            u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
+                            u8(Int64(REGIONS[r][0]), REGIONS[r][2]),
+                            owner,
+                        )
+                    gin.put_fused(
+                        tx,
+                        u8(tbl(j, 1) + Int64(REGIONS[-1][1]), REGIONS[-1][2]),
+                        u8(Int64(REGIONS[-1][0]), REGIONS[-1][2]),
+                        cute.make_tensor(ptr(Int64, tbl(j, 3), 8), cute.make_layout(1)),
+                        cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
+                        owner,
+                    )
                     flag_refresh(j, tid, epoch)
                 else:
                     if cutlass.const_expr(WARP_SPEC_SENDER):
                         # Warp 0 posts input regions over IBGDA while warps 1..3 build_record concurrently.
                         if tid < Int32(32):
-                            for r_idx in cutlass.range_constexpr(len(REGIONS)):
-                                src_lo, dst_off, r_bytes = REGIONS[r_idx]
-                                gin.put_nbi_thread0(tx, u8(tbl(j, 1) + Int64(dst_off), r_bytes), u8(Int64(src_lo), r_bytes), owner)
+                            for r in cutlass.range_constexpr(len(REGIONS)):
+                                gin.put_nbi_thread0(
+                                    tx,
+                                    u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
+                                    u8(Int64(REGIONS[r][0]), REGIONS[r][2]),
+                                    owner,
+                                )
                         else:
                             build_record_96(j, tid - Int32(32), owner, epoch, smem_scr=smem_scr)
                         cute.arch.barrier(barrier_id=0, number_of_threads=128)
                         rec_addr = Int64(A["txrec"]) + Int64(j) * Int64(REC_S)
                     else:
                         # Data first; the record build overlaps the transfer.
-                        for r_idx in cutlass.range_constexpr(len(REGIONS)):
-                            src_lo, dst_off, r_bytes = REGIONS[r_idx]
-                            gin.put_nbi_block(tx, u8(tbl(j, 1) + Int64(dst_off), r_bytes), u8(Int64(src_lo), r_bytes), owner)
+                        for r in cutlass.range_constexpr(len(REGIONS)):
+                            gin.put_nbi_block(
+                                tx,
+                                u8(tbl(j, 1) + Int64(REGIONS[r][1]), REGIONS[r][2]),
+                                u8(Int64(REGIONS[r][0]), REGIONS[r][2]),
+                                owner,
+                            )
                 smark(j, tid, 2)
                 if cutlass.const_expr(not WARP_SPEC_SENDER):
                     rec_addr = build_record(j, tid, owner, epoch, smem_scr=smem_scr)
@@ -2131,9 +2149,9 @@ class XnumaTransport:
                         cute.arch.fence_acq_rel_sys()
                         cute.arch.barrier(barrier_id=0, number_of_threads=128)
                         if tid == Int32(0):
-                            cute.arch.atomic_add(
-                                ptr(Int32, Int64(A["cscr"]) + Int64(j) * Int64(CSCR_B) + Int64(24), 4),
-                                Int32(1), sem="release", scope="gpu",
+                            cute.arch.store(
+                                ptr(Int64, Int64(A["cscr"]) + Int64(b_slot) * Int64(CSCR_B) + Int64(32), 8),
+                                epoch, sem="release", scope="gpu",
                             )
                         cc = cc + Int32(STAGE_G)
                     # Pass 2: stage NVFP4 hidden rows into cstage in chunk order (0..3 first, then 4..7)
@@ -2203,11 +2221,12 @@ class XnumaTransport:
                     v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
                     while v < epoch:
                         v = cute.arch.load(rf, Int64, sem="acquire", scope="gpu")
-                    adp = ptr(Int32, Int64(A["cscr"]) + Int64(jp_i) * Int64(CSCR_B) + Int64(24), 4)
-                    want_ad = Int32(G) * Int32(epoch)
-                    av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
-                    while av < want_ad:
-                        av = cute.arch.load(adp, Int32, sem="acquire", scope="gpu")
+                    for gg in cutlass.range_constexpr(G):
+                        b_gg = Int32(N) + jp_i * Int32(G) + Int32(gg)
+                        adp = ptr(Int64, Int64(A["cscr"]) + Int64(b_gg) * Int64(CSCR_B) + Int64(32), 8)
+                        av = cute.arch.load(adp, Int64, sem="acquire", scope="gpu")
+                        while av < epoch:
+                            av = cute.arch.load(adp, Int64, sem="acquire", scope="gpu")
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 rec_addr = Int64(A["txrec"]) + Int64(jp_i) * Int64(REC_S)
                 cnt_p = cute.make_tensor(ptr(Int32, rec_addr + Int64(REC_B + T * 4), 4), cute.make_layout(G))
@@ -4251,7 +4270,7 @@ class XnumaTransport:
         """Read the control region on a separate non-blocking stream (works
         while a transport wait is stuck): epoch, signals, per-expert K2
         progress versus the K1 totals the forwarder waits for."""
-        L = self.layout
+        L = self.region
         device = self.epoch.device
         # Copy-engine transfers only: a stuck transport keeps the SMs busy, so
         # nothing here may launch a kernel.
@@ -4433,17 +4452,16 @@ class XnumaTransport:
             raise TypeError("xnuma fused scatter+K3 expects a BF16 reduced_output")
         self._fused_k3_output_ptr = int(reduced_output.data_ptr())
 
-    def before_k3(self, stream: torch.cuda.Stream, output_addr: int = 0) -> None:
+    def before_k3(self, stream: torch.cuda.Stream) -> None:
         """Scatter returned rows into combine_output (or zero-copy index + K3)."""
-        out_ptr = int(output_addr) if output_addr else self._fused_k3_output_ptr
         if (
-            out_ptr != 0
+            self._fused_k3_output_ptr != 0
             and self._scatter_index is not None
             and self._scatter_k3 is not None
         ):
             raw = self._raw(stream)
             self._scatter_index(raw)
-            self._scatter_k3(raw, Int64(out_ptr))
+            self._scatter_k3(raw, Int64(self._fused_k3_output_ptr))
         else:
             self._scatter(self._raw(stream))
 

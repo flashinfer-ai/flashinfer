@@ -32,7 +32,7 @@ def tma_load_1d(dst_smem, src_gmem, mbar_smem, num_bytes, *, loc=None, ip=None):
             mbar_smem.toint(loc=loc, ip=ip).ir_value(),
             Int64(_TMA_CACHE_HINT_EVICT_FIRST).ir_value(),
         ],
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[$0], [$1], $2, [$3], $4;",
         "r,l,r,r,l",
         has_side_effects=True,
@@ -59,7 +59,7 @@ def tma_load_1d_raw(dst_smem, src_gmem_addr: Int64, mbar_smem, num_bytes, *, loc
             mbar_smem.toint(loc=loc, ip=ip).ir_value(),
             Int64(_TMA_CACHE_HINT_EVICT_FIRST).ir_value(),
         ],
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
         "[$0], [$1], $2, [$3], $4;",
         "r,l,r,r,l",
         has_side_effects=True,

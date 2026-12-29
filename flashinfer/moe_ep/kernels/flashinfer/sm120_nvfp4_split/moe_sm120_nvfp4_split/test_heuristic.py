@@ -76,9 +76,12 @@ def test_xnuma_early_forwarder_rule():
     from .heuristic import select_xnuma_early_forwarder
     c = select_megamoe_config(shape(2048), MegaMoEHeuristicOverrides(k2_tail_reclaim=True))
     assert c.k2_tile[1] == 128 and select_xnuma_early_forwarder(c, 2048)
-    assert not select_xnuma_early_forwarder(c, 256)  # decode sizes keep the late fork
+    assert select_xnuma_early_forwarder(c, 128)
+    assert not select_xnuma_early_forwarder(c, 64)  # small decode sizes keep the late fork
     assert not select_xnuma_early_forwarder(replace(c, k2_tail_reclaim=False), 2048)
-    small = replace(c, k1_tile=(64, 64, 128), k2_tile=(64, 64, 128))
+    n64 = replace(c, k1_tile=(64, 64, 128), k2_tile=(64, 64, 128))
+    assert select_xnuma_early_forwarder(n64, 128)
+    small = replace(c, k1_tile=(64, 32, 128), k2_tile=(64, 32, 128))
     assert not select_xnuma_early_forwarder(small, 2048)
     assert not select_xnuma_early_forwarder(replace(c, comm_backend="gin_hybrid"), 2048)
 
@@ -158,3 +161,22 @@ def test_partial_sm_override_and_unqualified_cross_numa_rejected():
     with pytest.raises(ValueError, match='cross-NUMA'):
         select_megamoe_config(s, MegaMoEHeuristicOverrides(
             comm_backend='p2p_direct', dispatch_warps=4, dispatch_rank_cache=False))
+
+
+def test_xnuma_record_flags_default():
+    from moe_sm120_nvfp4_split.heuristic import select_xnuma_record_flags
+
+    dsv41, glm53 = (5120, 4608, 6, 384), (4096, 4096, 8, 288)
+    for sig in (dsv41, glm53, None):
+        for t in (1, 16, 257, 384, 512, 4096):
+            assert not select_xnuma_record_flags(t, 8, 0, signature=sig), (sig, t)
+        for t in (128, 192, 256):
+            for g in (0, 8):  # span or chunked dispatch
+                assert select_xnuma_record_flags(t, 8, g, signature=sig), (sig, t, g)
+        assert not select_xnuma_record_flags(128, 16, 0, signature=sig)
+        assert not select_xnuma_record_flags(128, 4, 0, signature=sig)
+    # Model-agnostic: T=64 EP8 is off regardless of model signature; EP16 n_cross>=8 with chunks is on.
+    assert not select_xnuma_record_flags(64, 8, 0, signature=glm53)
+    assert not select_xnuma_record_flags(64, 8, 0, signature=dsv41)
+    assert not select_xnuma_record_flags(64, 8, 0)
+    assert select_xnuma_record_flags(64, 16, 4, n_cross=12)

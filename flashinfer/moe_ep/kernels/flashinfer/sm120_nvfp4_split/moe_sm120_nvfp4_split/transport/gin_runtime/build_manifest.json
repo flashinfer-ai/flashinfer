@@ -12,5 +12,5 @@
     "RUNTIME_CONTRACT.json": "d2a87b29d5d0ced8b653829d352278b339977f0380fdaa8d0535bea30c1c4af2"
   },
   "nccl_library_sha256": "651cf05af28976ca8d996f4e2750e69db1fa427667ee3405b9e576e9d2960eaf",
-  "purpose": "Serving dynamic window registration preserves live device signal shadow state; device bitcode synced to 8b158f8b (read_signal64)"
+  "purpose": "Serving dynamic window registration preserves live device signal shadow state; -DNDEBUG device bitcode"
 }

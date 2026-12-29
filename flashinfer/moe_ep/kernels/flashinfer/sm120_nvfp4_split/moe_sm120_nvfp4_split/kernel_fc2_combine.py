@@ -1646,6 +1646,12 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                             and self.pool_token_capacity * self.hidden >= (1 << 31)
                                         ):
                                             fc2_store_token0 = cutlass.Int64(pool_token0)
+                                        if cutlass.const_expr(self.ibgda_k2_direct_staging):
+                                            fc2_store_token0 = cutlass.Int64(
+                                                token_comm_args.combine_sf[
+                                                    cutlass.Int32(self.ibgda_direct_stage_map_offset_i32) + pool_token0
+                                                ]
+                                            )
                                         if cutlass.const_expr(self.fc2_packed_store):
                                             if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
                                                 iket.range_push('sm120_fc2_store_metadata_address')
@@ -1691,6 +1697,12 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                             and self.pool_token_capacity * self.hidden >= (1 << 31)
                                         ):
                                             fc2_store_token1 = cutlass.Int64(pool_token1)
+                                        if cutlass.const_expr(self.ibgda_k2_direct_staging):
+                                            fc2_store_token1 = cutlass.Int64(
+                                                token_comm_args.combine_sf[
+                                                    cutlass.Int32(self.ibgda_direct_stage_map_offset_i32) + pool_token1
+                                                ]
+                                            )
                                         if cutlass.const_expr(self.fc2_packed_store):
                                             if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
                                                 iket.range_push('sm120_fc2_store_metadata_address')
@@ -2072,6 +2084,12 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                     and self.pool_token_capacity * self.hidden >= (1 << 31)
                                 ):
                                     fc2_store_token0 = cutlass.Int64(pool_token0)
+                                if cutlass.const_expr(self.ibgda_k2_direct_staging):
+                                    fc2_store_token0 = cutlass.Int64(
+                                        token_comm_args.combine_sf[
+                                            cutlass.Int32(self.ibgda_direct_stage_map_offset_i32) + pool_token0
+                                        ]
+                                    )
                                 if cutlass.const_expr(self.fc2_packed_store):
                                     if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
                                         iket.range_push('sm120_fc2_store_metadata_address')
@@ -2117,6 +2135,12 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                     and self.pool_token_capacity * self.hidden >= (1 << 31)
                                 ):
                                     fc2_store_token1 = cutlass.Int64(pool_token1)
+                                if cutlass.const_expr(self.ibgda_k2_direct_staging):
+                                    fc2_store_token1 = cutlass.Int64(
+                                        token_comm_args.combine_sf[
+                                            cutlass.Int32(self.ibgda_direct_stage_map_offset_i32) + pool_token1
+                                        ]
+                                    )
                                 if cutlass.const_expr(self.fc2_packed_store):
                                     if lane_g & cutlass.Int32(1) == cutlass.Int32(0):
                                         iket.range_push('sm120_fc2_store_metadata_address')

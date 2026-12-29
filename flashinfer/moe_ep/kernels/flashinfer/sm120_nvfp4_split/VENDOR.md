@@ -3,9 +3,8 @@
 ## Source
 
 `moe_sm120_nvfp4_split/` comes from `bangyus/cutedsl_megamoe`, branch
-`hanyueh/sm120-nvfp4-split`, commit `8b158f8b` (updated from `9ff486ec`). The
-FlashInfer delivery uses kernel cache ABI `2814542311119` (standalone
-`281454231`). It is not a
+`hanyueh/sm120-nvfp4-split`, commit `8b38335e`. The FlashInfer delivery uses
+kernel cache ABI `2814542181120` (standalone `281454218`). It is not a
 byte-identical drop: the FlashInfer deviations are listed below, and the
 standalone `tools/sm120_nvfp4_tuning` scripts are not vendored.
 
@@ -15,27 +14,6 @@ the `flashinfer.moe_ep.shims.sm120.nvfp4_split_cutedsl` adapter; backend code
 does not import benchmark runners. See [DECODE_DEFAULTS.md](DECODE_DEFAULTS.md)
 for activation ranges and validation limits, and `moe_sm120_nvfp4_split/README.md`,
 `SELECTOR.md` and `TUNING.md` for the standalone selector and anchor table.
-
-## 2026-12-29 Sync — Full NVFP4 Drop (`9ff486ec` -> `8b158f8b`) + Tuner / Knob Cache
-
-- Synced standalone `hanyueh/sm120-nvfp4-split` through `8b158f8b` (`ABI 2814542311119`)
-  while preserving all FlashInfer multi-bucket, multi-layer, outer-graph-capture, and GIN
-  fallback adaptations:
-  - **M=128 prefill tiles, B3 fused single-kernel decode, K2 head prefetch, & 12-warp K2 /
-    RLC on `p2p_split`** (`kernel_fc12.py`, `kernel_fc2_combine.py`,
-    `kernel_fc2_combine_n16_dual.py`, `megamoe_kernel.py`, `k2_head_prefetch.py`, `api.py`,
-    `heuristic.py`, `tuned_table.py`, `tuned_table.json`).
-  - **128-bit landed-chunk mask, `xnuma` streaming return (`STREAM_RET`), Bridge P2P,
-    chunk pacing, compact records, tile forward, direct return, & fused scatter+K3**
-    (`token_comm.py`, `transport/xnuma_layout.py`, `transport/xnuma.py`,
-    `transport/xnuma_bridge.py`, `transport/gin_bridge.py`, `transport/gin_runtime/gin_device.bc`,
-    `runtime/green_context.py`).
-  - **Generic untabulated prefill default & shared `tuning_space.py`**: added
-    `backends/mega/kernel/sm120/nvfp4_nvfp4_bf16_cutedsl/{knob_cache.py,tuner.py}`, registered
-    `sm120_nvfp4_nvfp4_cutedsl` in `flashinfer/moe_ep/tune.py`, and upgraded
-    `shims/sm120/nvfp4_split_cutedsl/runtime.py` (`_cached_knobs` precedence, B3 fused
-    single-kernel graph capture, `p2p_split` RLC/12-warp K2, `xnuma_fused_k3_out_addr`,
-    `xnuma_t0_pf`, and `early_forwarder`/`overlap_sender`/`pack_fwd_sm`).
 
 ## Numerical contract
 
@@ -179,3 +157,56 @@ rule; `db07ca3` and `9ea1198` power-law-gated anchors, layout- and
 device-keyed tables, 8-warp K2 tail reclaim; `9ff486ec` K1 reset-barrier
 elision, hot-expert grouped K1 publish, RLC at EP > top-k, chunked p2p_split
 dispatch, owner combine, owner_bf16 default.
+
+### 2026-12-08 Sync (ABI 2814542101120)
+- Synced merged 156-SM (RTX PRO 6000D EP4/EP8 DSv4.1 + GLM-5.3) and 110-SM (RTX PRO 5000 EP8 GLM-5.3 + DSv4.1) tuned tables (`tuned_table.json`).
+- Wired per-entry `eviction_for` weight/activation eviction policies in `tuned_table.py` and `api.py`.
+- Added `XNUMA_CHUNKS_MAX_TOKENS = {8: 384}` DCQCN stall guard and `K1_T0_PREFETCH_MAX_EP = 16` in `heuristic.py`.
+
+### 2026-12-08 Sync — Standalone `9ff486ec..8b38335e` (ABI 2814542181120)
+- Synced standalone `hanyueh/sm120-nvfp4-split` through commit `8b38335e` (B3 fused single-kernel decode for `p2p_split` `T <= 16` with `s=8, c=1` and 10-stage SMEM cap lift; PDL graph edge upgrades `K1 -> K2_drain` and `K1 -> fwd`; per-tile streaming return `tile_fwd` enabled at `T >= 32` and fused `T <= 16`; `t=0` FC1 weight L2 prefetch in xnuma sender; flagged records `rflags` support; warp-specialized sender).
+- Updated `runtime.py` shim and `runtime/green_context.py` for fused single-kernel `p2p_split` execution (`skip_green_binding`, `early_forwarder`, `xnuma_t0_pf`, `tile_fwd` wiring) while preserving FlashInfer outer CUDA-graph child-node capture and shared-region `xnuma` deviations.
+
+### 2026-12-09 Sync — Standalone `8b38335e..5d1bfdb0` (ABI 2814542191120)
+- P0 VRAM fix: replaced `shared::cluster` with `shared::cta` in `support/src/ptx_helpers.py` and shipped `-DNDEBUG` `gin_device.bc` (`build_manifest.json`), eliminating `__cuda_syscall_cp_async_bulk_unicast` / `__assertfail` stack bloat.
+- P1 VRAM fix: compacted `XnumaLayout.ret_cta_slots` / `ret_stride` for `tile_fwd`, `ocomb`, and `rlc`, and 4 KiB page-aligned `gin_bridge.py` `SEGMENT0`.
+- Opt-in low-VRAM `MEGAMOE_XNUMA_DIRECT_RET=1` (`put_fused_thread0` / `quiet_thread0`, `ret_stride == 0` when all workspace buckets use `tile_fwd` without `ocomb`/`pack`).
+- Vendored shared pure-Python `tuning_space.py` for offline tuning parity with standalone `tune_table.py`.
+
+### 2026-12-18 Sync — Standalone `ba6ad1a2` (Single-Session Auto Bridge P2P)
+- Synced `transport/xnuma_bridge.py` (dense `counts[E] + lists[E][T]` record layout, adapted for FlashInfer exact `input_regions` slice copy, disjoint per-bucket `reserved_base_offset`, and runtime `fused_k3_out_addr`), `transport/gin_bridge.py`, `kernel_fc2_combine.py`, `runtime/parallelism.py`, `runtime/whole_graph.py`, `runtime/green_context.py`, and `transport/xnuma.py`.
+- Wired single-session automatic Bridge P2P (`MEGAMOE_XNUMA_BRIDGE_P2P=auto|1|0`, `MEGAMOE_XNUMA_BRIDGE_MAX_TOKENS=4`) into `flashinfer/moe_ep/shims/sm120/nvfp4_split_cutedsl/{comm.py, runtime.py}` so `T <= 4` buckets use Bridge P2P and `T >= 8` buckets use GIN within the same `PeerMemorySession`.
+
+### 2026-12-24 Sync — Standalone `0f3c8a1b` (Weight-Scale Eviction & Cleanup, ABI `2814542201120`)
+- Synced standalone `hanyueh/sm120-nvfp4-split` through `0f3c8a1b` (`25ecc5dc` + `02051a45` + `0f3c8a1b`):
+  - `25ecc5dc` (ABI `2814542201120`): apply `cache_policy=weight_cache_policy` to decode weight-scale TMA loads (`max_tokens_per_rank <= 64`) across `kernel_fc12.py`, `kernel_fc2_combine.py`, and `kernel_fc2_combine_n16_dual.py`, and update `ep8_2numa` DSv4.1-Flash `T=16/32/64` `tuned_table.json` entries to `weight_eviction_policy=evict_first`.
+  - `02051a45`: deduplicate 3x `compact_token_rows` copies in `kernel_fc12.py` and `kernel_fc2_combine.py`, clean dead `use_2cta_instrs`/`use_tma_store` branches, and harden proven SM120 runtime defaults across `token_comm.py`, `kernel_k2_finalizer.py`, `runtime/fused_fill.py`, `runtime/green_context.py`, `runtime/whole_graph.py`, and `transport/xnuma.py`.
+  - `0f3c8a1b`: harden the 9 remaining ablation env vars in `transport/xnuma_bridge.py` (`9 -> 0`).
+- Preserved all FlashInfer NVFP4 adaptations, including `comm_backend="gin"` (`gin_hybrid` / `ibgda_k2_direct_staging` / `network_runtime.py` / `gin_gpu_ring.py`), shared-region `XnumaTransport`, multi-bucket `XnumaBridgeTransport`, and child-node CUDA Graph capture.
+
+### 2026-12-27 Sync — Standalone `0f3c8a1b..e2dcff2a` (ABI `2814542291120`)
+- Synced standalone SM120 NVFP4 (`0f3c8a1b` -> `e2dcff2a`, 4 commits: `5e49228e`, `8c279204`, `3a60a828`, `e2dcff2a`) while preserving all FlashInfer multi-bucket, `gin_hybrid` (`comm_backend="gin"`), shared-region `XnumaTransport`, and serving `gin_runtime` adaptations:
+  - **Decode & transport (`5e49228e`, `8c279204`)**: `STREAM_RET` arrival-ordered `scatter_k3_stream_kernel` (guarded on `region is layout`), 128-bit K1 landed-chunk mask (`n_cross * chunks <= 128`), `sender->B3` PDL + B3 `fused_tile_n=32`, coalesced K2 progress fence, 2D `(source_j, local_expert)` warp-striped parallel cross-NUMA record unpack, `compact_rec`, and split prefill K2 staged store.
+  - **Prefill (`3a60a828`, `e2dcff2a`)**: ported `CHUNK_PACE`, `BALANCED_CHUNKS`, `SPLIT_SENDER_PACE`, `pack_fwd_sm`, and heterogeneous M=128 12-warp K2 (`k1_tile=(128, 128, 128)`, `k2_tile=(128, 64, 128)`, `k2_warps=12`) for EP8 T=512..1024 prefill (`tuned_table.json`).
+  - **Shim (`shims/sm120/nvfp4_split_cutedsl/runtime.py`)**: wired `select_xnuma_compact_rec` on per-bucket `XnumaLayout` and `overlap_sender` + `compiled_sender` / `compiled_sender_stage` / `compiled_sender_pace` into `NativeGreenContextGraph.capture`.
+  - **FlashInfer multi-bucket & non-RLC fixes**: updated `token_comm.py` dedicated xwait CTA (`_use_dedicated_xwait`, active when `rank_local_combine=False`) to decode `compact_rec` prefix-offset layout; added `+ Int64(SPAN_SEG_OFF)` to chunked `tbl(j, 1)` puts in `transport/xnuma.py` and replaced cumulative `G * epoch` waits with per-chunk monotonic `epoch` stores at `cscr[b] + 32`.
+
+### Standalone sync `e2dcff2a` -> `8b158f8b` (`KERNEL_CACHE_ABI = 2814542311120`)
+
+- Synced standalone `4bb83b10`, `0a934973`, `53a59e4e`, `8b158f8b` onto the FlashInfer
+  multi-bucket + single-session auto Bridge P2P integration (`76346c39e`):
+  - `kernel_fc12.py`, `api.py`, `tuned_table.py`: enable M=128 K1 tiles
+    (`128x64`, `128x128`) alongside M=128 K2 (`epi_reg_cnt=184`, `task_reg_cnt=72`).
+  - `rank_local_reduce.py`, `kernel_fc2_combine.py`: whole-warp 128-bit coalesced BF16
+    rank-local reducer (`reduce_whole_warp`) for `chunk_hidden % 256 == 0`.
+  - `transport/xnuma.py`: lift `CHUNK_PACE` / `BALANCED_CHUNKS` / `SPLIT_SENDER_PACE`
+    default to `T >= 512` and dynamic `FWD_WAIT_DISP_QUIET` for EP16 (`N >= 8`, `T == 1024`)
+    while preserving FlashInfer multi-bucket `SPAN_SEG_OFF`, `cscr[b] + 32` monotonic
+    epoch stores, and `region is layout` `STREAM_RET` guard.
+  - `heuristic.py`, `tuned_table.json`, `tuning_space.py`: EP8 `T=512..24576` & EP16
+    `T=128..8192` M=128 K1+K2 / RLC / decode retunes, generalized untabulated defaults
+    (decode `T <= 256` & prefill `T >= 512`), and aligned `tuning_space.py`.
+  - `shims/sm120/nvfp4_split_cutedsl/runtime.py`: enable `p2p_split` + `rank_local_combine=True`
+    (with shadowed `rank_combine_ready` buffer and `XnumaLayout(..., rlc=...)`) alongside
+    single-session auto Bridge P2P, VRAM P0 (`support/src/ptx_helpers.py` `shared::cta`),
+    and the shared `sm120_nvfp4_nvfp4_cutedsl` knob cache & offline tuner.
