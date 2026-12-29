@@ -1349,6 +1349,29 @@ def test_mm_fp4_cudnn_auto_declines_untransposed_b_descale(use_nvfp4):
     assert accepted(b_sf) is False
 
 
+def test_mm_fp4_auto_rejects_untransposed_b_descale_sm100():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    if get_compute_capability(torch.device("cuda")) != (10, 0):
+        pytest.skip("requires SM100 CUTLASS FP4 GEMM")
+
+    torch.manual_seed(42)
+    a_fp4, a_sf, b_fp4, b_sf = _quantized_fp4_operands(128, 256, 512, use_nvfp4=True)
+    alpha = torch.ones(1, device="cuda", dtype=torch.float32)
+
+    def run(backend, b_descale):
+        return mm_fp4(a_fp4, b_fp4.T, a_sf, b_descale, alpha=alpha, backend=backend)
+
+    reference = run("cutlass", b_sf.T)
+    torch.testing.assert_close(run("auto", b_sf.T), reference, atol=0.02, rtol=0.02)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        run("auto", b_sf)
+    with pytest.raises(
+        ValueError, match=r"requires contiguous a_descale and b_descale\.T"
+    ):
+        run("cutlass", b_sf)
+
+
 # The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the block-scale
 # bytes as given (the SM12x CuTe DSL path checks shape and stride itself). A
 # transposed copy of the A or B scales holds the same values in a different byte order
@@ -1499,8 +1522,9 @@ def _run_byte_order_case(case, backend, a_descale, b_descale):
 @pytest.mark.parametrize("backend, fp4_type", _BYTE_ORDER_BACKENDS)
 def test_mm_fp4_keeps_block_scale_views(backend, fp4_type, form):
     """A view over the quantizer's bytes gives the documented result, or the
-    backend's own error where it already refused it (the C++ contiguity checks on
-    SM100, the SM12x CuTe DSL check), never the transposed-copy or storage error."""
+    backend's own error where it already refused it (the SM10x/SM11x CUTLASS
+    contiguity check or the SM12x CuTe DSL check), never the transposed-copy or
+    storage error."""
     case = _byte_order_case(backend, fp4_type)
     reference = _run_byte_order_case(case, backend, case["a_sf"], case["b_sf"].T)
     a_descale, b_descale = _BLOCK_SCALE_VIEWS[form](case["a_sf"], case["b_sf"])

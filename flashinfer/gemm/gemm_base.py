@@ -11297,10 +11297,8 @@ def _fp4_scale_byte_order_problem(
 
     The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
     tensors' bytes from the data pointer in the order fp4 quantization writes
-    them. The SM12x CuTe DSL path checks shape and stride itself. For the others,
-    shape and strides do not change what they read. So any tensor over the
-    quantizer's bytes gives the documented result: A's scales as returned, the
-    transpose of B's, a view of either, or a reshape to another shape. A copy
+    them. Each backend may impose additional layout requirements. For an
+    accepted tensor, shape and strides do not change the bytes read. A copy
     that holds the same values in a different byte order gives a wrong result.
     Shape and strides identify two such copies of an ``(r, c)`` quantizer output
     when ``r != c``. One is a contiguous ``(c, r)`` tensor, a contiguous copy of
@@ -11594,6 +11592,18 @@ def _cutlass_gemm_fp4_requirement(
         if backend != "cutlass":
             return False
         raise ValueError(f"CUTLASS FP4 GEMM: {problem}")
+
+    # The SM10x/SM11x bindings require contiguous scale tensors. The runner
+    # reverses B's scale dimensions before handing it to the binding.
+    if get_compute_capability(a.device)[0] in (10, 11):
+        b_scale_for_binding = b_descale.permute(tuple(reversed(range(b_descale.ndim))))
+        if not a_descale.is_contiguous() or not b_scale_for_binding.is_contiguous():
+            if backend != "cutlass":
+                return False
+            raise ValueError(
+                "The CUTLASS FP4 GEMM backend on SM10x/SM11x requires contiguous "
+                "a_descale and b_descale.T."
+            )
     return True
 
 
