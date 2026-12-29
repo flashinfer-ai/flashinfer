@@ -120,6 +120,17 @@ inline void validate_state_scale(Optional<TensorView> const& state_scale, int64_
                    scale.stride(1));
 }
 
+// The MTP kernels step through the second to last dimension (groups or heads) in units of the last
+// one and only take the batch and token strides from the tensor.
+inline void validate_packed_rows(TensorView const& t, const char* name) {
+  int const row_dim = t.dim() - 2;
+  int64_t const row_size = t.size(row_dim + 1);
+  // FLASHINFER_CHECK puts a space between its arguments.
+  FLASHINFER_CHECK(t.size(row_dim) == 1 || t.stride(row_dim) == row_size, name,
+                   "must have packed rows: the stride of dimension", row_dim, "must equal",
+                   row_size, "but is", t.stride(row_dim));
+}
+
 // Validates dtype consistency across tensors
 inline void validate_dtype_consistency(
     TensorView const& state, TensorView const& dt, TensorView const& D, TensorView const& x,
@@ -419,6 +430,7 @@ void run_selective_state_update_mtp(
     FLASHINFER_CHECK(B.size(3) == dstate, "B.size(3) must equal dstate");
   }
   CHECK_LAST_DIM_CONTIGUOUS(B);
+  validate_packed_rows(B, "B");
 
   // Check C shape and strides
   CHECK_CUDA(C);
@@ -434,6 +446,7 @@ void run_selective_state_update_mtp(
     FLASHINFER_CHECK(C.size(3) == dstate, "C.size(3) must equal dstate");
   }
   CHECK_LAST_DIM_CONTIGUOUS(C);
+  validate_packed_rows(C, "C");
 
   // Optional z check
   if (z.has_value()) {
@@ -451,6 +464,7 @@ void run_selective_state_update_mtp(
       FLASHINFER_CHECK(z_tensor.size(3) == dim, "z.size(3) must equal dim");
     }
     CHECK_LAST_DIM_CONTIGUOUS(z_tensor);
+    validate_packed_rows(z_tensor, "z");
   }
 
   // Check output tensor if provided
@@ -469,6 +483,7 @@ void run_selective_state_update_mtp(
       FLASHINFER_CHECK(output.size(2) == nheads, "out.size(2) must equal nheads");
       FLASHINFER_CHECK(output.size(3) == dim, "out.size(3) must equal dim");
     }
+    validate_packed_rows(output, "out");
   }
 
   // Validate dtype consistency
