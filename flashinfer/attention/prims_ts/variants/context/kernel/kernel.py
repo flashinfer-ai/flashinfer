@@ -1251,11 +1251,13 @@ class FmhaTs:
         8. TMEM deallocation (with ``cfg.enable_pdl``, then the dependent release)
         """
         cfg = self.cfg
-        if cutlass.const_expr(dense_tail_capacity > 0):
+        if cutlass.const_expr(dense_tail_capacity > 0 or (vc_repair_tokens % 128) > 0):
             from copy import copy
 
             cfg = copy(cfg)
-            cfg.fixed_dense_k_tail = dense_tail_capacity
+            if cutlass.const_expr(dense_tail_capacity > 0):
+                cfg.fixed_dense_k_tail = dense_tail_capacity
+            cfg.vc_repair_tail_rows = vc_repair_tokens % 128
         cfg.num_seq_tiles = num_seq_tiles
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 

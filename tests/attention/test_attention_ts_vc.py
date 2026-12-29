@@ -26,8 +26,8 @@ import torch
 
 pytest.importorskip(
     "cutlass",
-    minversion="4.7.0a0",
-    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0a0",
+    minversion="4.8.0",
+    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.8.0",
 )
 
 from flashinfer.attention.prims_ts import (
@@ -292,6 +292,9 @@ _CASES = (
     _VCCase("qk8-partial-tile", 1, 2000, 2, qk_dtype=_FP8),
     # Exceeds one resident wave on SM90 and SM120 to exercise static_persistent.
     _VCCase("persistent-multi-wave", 2, 4096, 8, qk_dtype=_FP8),
+    # BF16 Q/K with tile means, >4096 K/V tokens (>32 tiles, SM90 o_acc flush +
+    # 2x loop unroll), partial K/V tail, and >1 work tile per CTA.
+    _VCCase("bf16-means-persistent-long-kv", 2, 4200, 8),
     # V repair. 2000 tokens place one repair tile before the masked partial tail,
     # 4096 two tiles with no tail, 35 a repair tile ahead of a tail whose zero
     # padding outnumbers the tokens.
@@ -1526,8 +1529,9 @@ def _common_packing_kernel(
         pair = Int32(idx) | (Int32((idx ^ 0x55) & 0xFF) << Int32(8))
         bf16_out[idx] = _packing.e4m3x2_to_bf16x2(pair)
     if idx < 65536:
-        w = Int32(idx) | (Int32(idx ^ 0x8000) << Int32(16))
-        pack_out[idx] = _expcast.pack_f16x2x2_to_fp8_e4m3(w, w)
+        w0 = Int32(idx) | (Int32(idx ^ 0x8000) << Int32(16))
+        w1 = Int32(idx ^ 0x0155) | (Int32(idx ^ 0x82AA) << Int32(16))
+        pack_out[idx] = _expcast.pack_f16x2x2_to_fp8_e4m3(w0, w1)
 
 
 @cute.jit
@@ -1638,19 +1642,17 @@ def test_vc_packing_and_expcast_helpers(monkeypatch):
     )
     assert got_bf16[~finite_mask].isnan().all()
 
-    # pack_f16x2x2_to_fp8_e4m3 across all 65536 FP16 bit patterns (satfinite).
-    f16_all = (
-        torch.arange(65536, dtype=torch.int32, device=device)
-        .to(torch.int16)
-        .view(torch.float16)
-    )
-    f16_sat = torch.where(f16_all.isnan(), f16_all, f16_all.clamp(-448.0, 448.0))
-    ref_e4 = f16_sat.to(torch.float8_e4m3fn).view(torch.uint8)
+    # pack_f16x2x2_to_fp8_e4m3 across all 65536 FP16 bit patterns (satfinite)
+    # with distinct w0 and w1 words verifying all four packed bytes.
+    idx_bits = torch.arange(65536, dtype=torch.int32, device=device)
     got_e4 = pack_out.view(torch.uint8).view(65536, 4)
-    non_nan = ~f16_all.isnan()
-    assert torch.equal(got_e4[non_nan, 0], ref_e4[non_nan])
-    assert torch.equal(got_e4[non_nan, 2], ref_e4[non_nan])
-    assert got_e4[~non_nan, 0].view(torch.float8_e4m3fn).isnan().all()
+    for byte_idx, xor_mask in enumerate((0x0000, 0x8000, 0x0155, 0x82AA)):
+        f16_lane = (idx_bits ^ xor_mask).to(torch.int16).view(torch.float16)
+        f16_sat = torch.where(f16_lane.isnan(), f16_lane, f16_lane.clamp(-448.0, 448.0))
+        ref_e4 = f16_sat.to(torch.float8_e4m3fn).view(torch.uint8)
+        non_nan = ~f16_lane.isnan()
+        assert torch.equal(got_e4[non_nan, byte_idx], ref_e4[non_nan])
+        assert got_e4[~non_nan, byte_idx].view(torch.float8_e4m3fn).isnan().all()
 
     # FP4 -> FP8 shared decode/MLA conversion helpers require Blackwell (SM100+).
     if cap < (10, 0):

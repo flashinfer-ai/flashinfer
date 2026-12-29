@@ -1029,68 +1029,118 @@ def create_softmax_task(
                     final_stats=True,
                 )
                 vec.commit()
-            elif tmem_sp.uses_fixed_dense_k_tail_mask:
-                # Dense tail: one more loop step with the zero-filled lanes masked out.
-                if use_sage:
-                    sage_k_words = start_sage_k_words(WorkStage.Tail)
-                sp.wait()
-                if vc_attention:
-                    old_row_max, row_max = sp.vc_fixed_dense_k_tail_masked_row_max(
-                        row_max=row_max,
-                        vc_row_scale=vc_row_scale,
-                        vc_k_scale_next=vc_state["k_next"],
+            elif tmem_sp.uses_fixed_dense_k_tail_mask or (
+                vc_repairs_v and tmem_sp.vc_repair_tail_rows > 0
+            ):
+                if vc_repairs_v and tmem_sp.vc_repair_tail_rows > 0:
+                    # Peeled partial last repair tile: mask unused slots outside the hot loop.
+                    sp.wait()
+                    old_row_max, row_max, vc_state["k_next"] = (
+                        sp.vc_repair_tail_masked_row_max(
+                            row_max=row_max,
+                            vc_row_scale=vc_row_scale,
+                            vc_k_scale_next=vc_state["k_next"],
+                        )
                     )
-                elif use_sage:
-                    old_row_max, row_max = sage_row_max(
-                        row_max, sage_k_words, WorkStage.Tail
-                    )
-                else:
-                    old_row_max, row_max = sp.fixed_dense_k_tail_masked_row_max(
-                        row_max=row_max,
-                        section=WorkStage.Tail,
-                    )
-                vec.store_vec(
-                    old_row_max=old_row_max,
-                    row_max=row_max,
-                    row_sum=row_sum,
-                )
-                vec.commit()
-                if p_in_smem:
-                    sp.release()
-                if s0s1_seq is None:
-                    pass
-                elif index == 0:
-                    seq.acquire()
-                else:
-                    seq.wait()
-                p_chunk = exp2_p(
-                    sp,
-                    row_max=row_max,
-                    scale_softmax_log2=scale_softmax_log2,
-                    old_row_max=old_row_max,
-                    is_tail=True,
-                    sage_q_scale=sage_q_scale,
-                    sage_k_words=sage_k_words,
-                )
-                if s0s1_seq is None:
-                    pass
-                elif index == 0:
-                    seq.commit()
-                else:
-                    seq.release()
-                if not p_in_smem:
-                    sp.release()
-                if vc_attention:
-                    row_sum = vc_state["row_sum"]
-                else:
-                    row_sum = sp.softmax_aux_reduce(
+                    vec.store_vec(
                         old_row_max=old_row_max,
                         row_max=row_max,
                         row_sum=row_sum,
-                        p_chunk=p_chunk,
-                        scale_softmax_log2=scale_softmax_log2,
                     )
-                vec.acquire()
+                    vec.commit()
+                    if p_in_smem:
+                        sp.release()
+                    if s0s1_seq is None:
+                        pass
+                    elif index == 0:
+                        seq.acquire()
+                    else:
+                        seq.wait()
+                    p_chunk = sp.exp2_p_smem(
+                        row_max=row_max, scale_softmax_log2=scale_softmax_log2
+                    )
+                    pb.acquire()
+                    out = sp.vc_store_p_repair_tail(
+                        old_row_max=old_row_max,
+                        row_max=row_max,
+                        row_sum=vc_state["row_sum"],
+                        vc_kept_row_sum=vc_state["kept"],
+                        p_chunk=p_chunk,
+                    )
+                    vc_state["kept"], vc_state["row_sum"] = out[0], out[1]
+                    pb.commit()
+                    if s0s1_seq is None:
+                        pass
+                    elif index == 0:
+                        seq.commit()
+                    else:
+                        seq.release()
+                    if not p_in_smem:
+                        sp.release()
+                    row_sum = vc_state["row_sum"]
+                    vec.acquire()
+                if tmem_sp.uses_fixed_dense_k_tail_mask:
+                    # Dense tail: one more loop step with the zero-filled lanes masked out.
+                    if use_sage:
+                        sage_k_words = start_sage_k_words(WorkStage.Tail)
+                    sp.wait()
+                    if vc_attention:
+                        old_row_max, row_max = sp.vc_fixed_dense_k_tail_masked_row_max(
+                            row_max=row_max,
+                            vc_row_scale=vc_row_scale,
+                            vc_k_scale_next=vc_state["k_next"],
+                        )
+                    elif use_sage:
+                        old_row_max, row_max = sage_row_max(
+                            row_max, sage_k_words, WorkStage.Tail
+                        )
+                    else:
+                        old_row_max, row_max = sp.fixed_dense_k_tail_masked_row_max(
+                            row_max=row_max,
+                            section=WorkStage.Tail,
+                        )
+                    vec.store_vec(
+                        old_row_max=old_row_max,
+                        row_max=row_max,
+                        row_sum=row_sum,
+                    )
+                    vec.commit()
+                    if p_in_smem:
+                        sp.release()
+                    if s0s1_seq is None:
+                        pass
+                    elif index == 0:
+                        seq.acquire()
+                    else:
+                        seq.wait()
+                    p_chunk = exp2_p(
+                        sp,
+                        row_max=row_max,
+                        scale_softmax_log2=scale_softmax_log2,
+                        old_row_max=old_row_max,
+                        is_tail=True,
+                        sage_q_scale=sage_q_scale,
+                        sage_k_words=sage_k_words,
+                    )
+                    if s0s1_seq is None:
+                        pass
+                    elif index == 0:
+                        seq.commit()
+                    else:
+                        seq.release()
+                    if not p_in_smem:
+                        sp.release()
+                    if vc_attention:
+                        row_sum = vc_state["row_sum"]
+                    else:
+                        row_sum = sp.softmax_aux_reduce(
+                            old_row_max=old_row_max,
+                            row_max=row_max,
+                            row_sum=row_sum,
+                            p_chunk=p_chunk,
+                            scale_softmax_log2=scale_softmax_log2,
+                        )
+                    vec.acquire()
                 publish_final_stats(row_max, row_sum)
             else:
                 # Non-causal tail: no more tiles, just publish the final stats.

@@ -272,6 +272,8 @@ class FmhaConfig:
     # means that the K/V extent is tile-aligned (or that this specialization
     # does not use the fixed dense-tail mask).
     fixed_dense_k_tail: int = 0
+    # Valid rows in the partial last VC-Attention repair tile (0 when whole or no repair).
+    vc_repair_tail_rows: int = 0
     # Packed-contiguous and paged dense attention normally mask scores past
     # each request's logical K length. Plans with uniform, tile-aligned K
     # lengths can compile that mask away because every K tile is fully valid.
