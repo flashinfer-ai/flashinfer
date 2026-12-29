@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Torch-facing entry points of the MX quantizer, delegating to ``cudnn.ops`` and ``cudnn.quantize.batch_invariant``.
 
+After a successful forward on a device, contiguous nonempty matrices that need no padding use the same cuDNN row API directly.
+
 :func:`mxfp8_quantize_batch_invariant` is what :func:`flashinfer.mxfp8_quantize` runs under ``batch_invariant=True``
 (``backend="auto"``): the class ``mxfp8.quant`` served by :func:`cudnn.ops.mxfp8_quantize_forward`.
 :func:`mxfp4_quantize_batch_invariant` is what :func:`flashinfer.mxfp4_quantize` runs under ``batch_invariant=True``:
@@ -11,12 +13,13 @@ the class ``mxfp4.quant`` served by :func:`cudnn.ops.mxfp4_quantize_forward`. Ev
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple
 
 import torch
 
 from ..support import check_device, unsupported
-from .layout import layout_name
+from .layout import layout_name, padded_sf_cols
 from .mx_schedule import BLOCK, MXQuantConfig
 from .mx_spec import DEFAULT_RULE, FORMATS, MXFormat, ScaleRule
 
@@ -71,6 +74,7 @@ def device_sm_count(device) -> int:
     return _sm_count_cache[key]
 
 
+@functools.cache
 def _pdl_default(device) -> bool:
     from ...utils import device_support_pdl
 
@@ -92,17 +96,33 @@ def _rows(t: torch.Tensor, K: int, name: str) -> torch.Tensor:
     return t2
 
 
-def _cudnn_mx_format(fmt: MXFormat):
-    from cudnn.quantize.batch_invariant import mx_spec as cudnn_mx_spec
+@functools.cache
+def _mx_api():
+    from cudnn.quantize.batch_invariant import api
 
-    return cudnn_mx_spec.FORMATS[fmt.name]
+    return api
+
+
+# A successful public forward validates the device and the provider's DSL / compiler.
+# Cache only that fact. Dynamic input checks still run on every call, and the row
+# functions still select the kernel, stream, scale buffers and PDL policy each time.
+_checked_devices: set[tuple[str, torch.device]] = set()
+
+
+def _ready_rows(x: torch.Tensor, cls: str) -> bool:
+    return (
+        x.dim() == 2
+        and x.is_contiguous()
+        and x.numel() > 0
+        and (cls, x.device) in _checked_devices
+    )
 
 
 def _cudnn_mx_rule(rule: ScaleRule):
+    if rule == DEFAULT_RULE:
+        return _mx_api().DEFAULT_RULE
     from cudnn.quantize.batch_invariant import mx_spec as cudnn_mx_spec
 
-    if rule == DEFAULT_RULE:
-        return cudnn_mx_spec.DEFAULT_RULE
     return cudnn_mx_spec.ScaleRule(
         norm=rule.norm,
         round=rule.round,
@@ -127,15 +147,6 @@ def _cudnn_mx_config(config: Optional[MXQuantConfig]):
         mode=config.mode,
         tile_warps=config.tile_warps,
         tile_bpt=config.tile_bpt,
-    )
-
-
-def _cudnn_supports_param(fn, param: str) -> bool:
-    import inspect
-
-    params = inspect.signature(fn).parameters
-    return param in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
 
 
@@ -165,32 +176,17 @@ def mx_quantize(
     swizzled = layout_name(swizzled)
     cls = CLASS_MXFP8 if fmt.name == "mxfp8" else CLASS_MXFP4
     try:
-        from cudnn.quantize.batch_invariant.api import mx_quantize as cudnn_mx_quantize
-    except (ImportError, NotImplementedError) as exc:
-        _raise_provider_unsupported(cls, exc)
-
-    kwargs = dict(
-        rule=_cudnn_mx_rule(rule),
-        out=out,
-        config=_cudnn_mx_config(config),
-        enable_pdl=enable_pdl,
-        sm_count=sm_count,
-    )
-    if valid is not None:
-        if not _cudnn_supports_param(cudnn_mx_quantize, "valid"):
-            raise unsupported(
-                cls,
-                "masked MX quantization on the installed nvidia-cudnn-frontend build",
-                "nvidia-cudnn-frontend>=1.36.0 with native masked MX quantization (valid=...)",
-            )
-        kwargs["valid"] = valid
-
-    try:
-        codes, sf = cudnn_mx_quantize(
+        api = _mx_api()
+        codes, sf = api.mx_quantize(
             x,
-            _cudnn_mx_format(fmt),
+            api.FORMATS[fmt.name],
             swizzled,
-            **kwargs,
+            rule=_cudnn_mx_rule(rule),
+            out=out,
+            config=_cudnn_mx_config(config),
+            enable_pdl=enable_pdl,
+            sm_count=sm_count,
+            valid=valid,
         )
     except (ImportError, NotImplementedError) as exc:
         _raise_provider_unsupported(cls, exc)
@@ -241,33 +237,33 @@ def mxfp8_quantize_batch_invariant(
             "SfLayout.layout_128x4, SfLayout.layout_8x4 or SfLayout.layout_linear",
         ) from None
     try:
+        cfg = _cudnn_mx_config(config)
+        if padded_k == K and _ready_rows(input, CLASS_MXFP8):
+            api = _mx_api()
+            codes, sf = api.mx_quantize(
+                input,
+                api.MXFP8,
+                layout,
+                config=cfg,
+                sm_count=sm_count,
+                enable_pdl=_pdl_default(input.device)
+                if enable_pdl is None
+                else enable_pdl,
+                valid=valid,
+            )
+            return codes.view(torch.float8_e4m3fn), sf
         import cudnn
 
-        fwd = cudnn.ops.mxfp8_quantize_forward
-    except (ImportError, NotImplementedError) as exc:
-        _raise_provider_unsupported(CLASS_MXFP8, exc)
-
-    kwargs = dict(
-        config=_cudnn_mx_config(config),
-        sm_count=sm_count,
-    )
-    if valid is not None:
-        if not _cudnn_supports_param(fwd, "valid"):
-            raise unsupported(
-                CLASS_MXFP8,
-                "masked MXFP8 quantization on the installed nvidia-cudnn-frontend build",
-                "nvidia-cudnn-frontend>=1.36.0 with native masked MX quantization (valid=...)",
-            )
-        kwargs["valid"] = valid
-
-    try:
-        out = fwd(
+        out = cudnn.ops.mxfp8_quantize_forward(
             input,
             layout,
             enable_pdl,
             alignment,
-            **kwargs,
+            config=cfg,
+            sm_count=sm_count,
+            valid=valid,
         )
+        _checked_devices.add((CLASS_MXFP8, input.device))
     except (ImportError, NotImplementedError) as exc:
         _raise_provider_unsupported(CLASS_MXFP8, exc)
     return out["x_q"], out["sf"]
@@ -310,15 +306,28 @@ def mxfp4_quantize_batch_invariant(
             "SfLayout.layout_128x4, SfLayout.layout_8x4 or SfLayout.layout_linear",
         ) from None
     try:
+        cfg = _cudnn_mx_config(config)
+        if _ready_rows(a, CLASS_MXFP4):
+            api = _mx_api()
+            codes, sf = api.mx_quantize(
+                a,
+                api.MXFP4,
+                layout,
+                config=cfg,
+                sm_count=sm_count,
+                enable_pdl=_pdl_default(a.device) if enable_pdl is None else enable_pdl,
+            )
+            return codes, sf.view(-1, padded_sf_cols(K, BLOCK, layout))
         import cudnn
 
         out = cudnn.ops.mxfp4_quantize_forward(
             a,
             layout,
             enable_pdl,
-            config=_cudnn_mx_config(config),
+            config=cfg,
             sm_count=sm_count,
         )
+        _checked_devices.add((CLASS_MXFP4, a.device))
     except (ImportError, NotImplementedError) as exc:
         _raise_provider_unsupported(CLASS_MXFP4, exc)
     return out["fp4"], out["sf"]

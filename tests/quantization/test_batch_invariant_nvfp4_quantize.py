@@ -212,7 +212,11 @@ def test_determinism_graph_replay_and_pdl(per_token):
             outs = flashinfer.nvfp4_quantize(
                 x, gs, per_token_activation=per_token, batch_invariant=True
             )
-    for _ in range(2):
+    for replay in range(2):
+        if replay:
+            x.copy_(x.flip(0))
+            gs.mul_(0.5)
+            ref = _quantize(x, gs, "128x4", per_token)
         for o in outs:
             o.view(torch.uint8).fill_(
                 0xA5
@@ -1401,7 +1405,10 @@ def test_public_entries_route_through_cudnn_ops(monkeypatch):
     import importlib.util
 
     import cudnn
+    from flashinfer.batch_invariant.quantization import mx_api
     from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+
+    monkeypatch.setattr(mx_api, "_checked_devices", set())
 
     assert (
         importlib.util.find_spec("flashinfer.batch_invariant.quantization.nvfp4_kernel")
@@ -1450,12 +1457,14 @@ def test_public_entries_route_through_cudnn_ops(monkeypatch):
         sf_use_ue8m0=False,
         batch_invariant=True,
     )
-    assert len(calls) == 5
+    # The plain alias uses the row API. A new scale is still validated.
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="global scale"):
+        flashinfer.nvfp4_quantize(x, x[0], batch_invariant=True)
+    assert len(calls) == 4
     assert calls[0] == ("128x4", None, False)
     assert calls[1][0] == "128x4" and calls[1][1] is not None and calls[1][2] is True
     assert calls[2][0] == "linear" and calls[2][1] is not None and calls[2][2] is False
     assert calls[3][0] == "linear" and calls[3][1] is not None and calls[3][2] is True
-    assert calls[4] == ("128x4", None, False)
     assert torch.equal(o_plain[0], o_alias[0]) and torch.equal(o_plain[1], o_alias[1])
     ref_pt46 = R.quantize_reference(
         x, 1.0 / (6.0 * 256), per_token=True, recipe=S.Recipe("mse", 256)
@@ -1504,13 +1513,13 @@ def test_public_entries_route_through_cudnn_ops(monkeypatch):
 
 
 @needs_device
-def test_nvfp4_provider_capability_and_legacy_signature_guards(monkeypatch):
-    """Provider capability ``ImportError`` / ``NotImplementedError`` refusals translate to ``BatchInvariantUnsupportedError``,
-    a pre-4over6 ``cudnn`` signature without ``nvfp4_4over6`` / ``recipe`` still serves plain NVFP4 and declines 4over6 with
-    ``BatchInvariantUnsupportedError``, and inconsistent host per-token 4over6 scales still raise ``ValueError``."""
+def test_nvfp4_provider_capability_and_scale_guards(monkeypatch):
+    """Translate provider errors and keep the host per-token 4over6 scale check."""
     import cudnn
-    from cudnn.quantize.batch_invariant import nvfp4_api as cudnn_nvfp4_api
+    from flashinfer.batch_invariant.quantization import mx_api
     from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+
+    monkeypatch.setattr(mx_api, "_checked_devices", set())
 
     x = adversarial_inputs(32, 64, torch.bfloat16, seed=41)
     cfg46 = NVFP44Over6Config(e4m3_max=448, err_mode="MAE", err_use_fast_math=False)
@@ -1524,75 +1533,6 @@ def test_nvfp4_provider_capability_and_legacy_signature_guards(monkeypatch):
             nvfp4_4over6=cfg46,
             batch_invariant=True,
         )
-
-    # Legacy pre-4over6 signature simulation: plain NVFP4 works, 4over6 raises BatchInvariantUnsupportedError.
-    orig_fwd = cudnn.ops.nvfp4_quantize_forward
-    orig_rows = cudnn_nvfp4_api.nvfp4_quantize_rows
-    seen_fwd_kwargs = []
-    seen_rows_kwargs = []
-
-    def legacy_fwd(
-        a,
-        global_scale,
-        sf_layout="128x4",
-        enable_pdl=None,
-        per_token=False,
-        *,
-        config=None,
-        sm_count=None,
-    ):
-        seen_fwd_kwargs.append((sf_layout, per_token))
-        return orig_fwd(
-            a,
-            global_scale,
-            sf_layout,
-            enable_pdl=enable_pdl,
-            per_token=per_token,
-            config=config,
-            sm_count=sm_count,
-        )
-
-    def legacy_rows(
-        a,
-        a_global_sf,
-        layout="128x4",
-        *,
-        per_token=False,
-        out=None,
-        config=None,
-        enable_pdl=False,
-        sm_count=None,
-    ):
-        seen_rows_kwargs.append((layout, per_token))
-        return orig_rows(
-            a,
-            a_global_sf,
-            layout,
-            per_token=per_token,
-            out=out,
-            config=config,
-            enable_pdl=enable_pdl,
-            sm_count=sm_count,
-        )
-
-    monkeypatch.setattr(cudnn.ops, "nvfp4_quantize_forward", legacy_fwd)
-    out_plain = flashinfer.nvfp4_quantize(x, 0.5, batch_invariant=True)
-    assert seen_fwd_kwargs == [("128x4", False)]
-    with pytest.raises(
-        bi.BatchInvariantUnsupportedError, match="nvfp4.quant.4over6.mae"
-    ):
-        flashinfer.nvfp4_quantize(x, 0.5, nvfp4_4over6=cfg46, batch_invariant=True)
-
-    monkeypatch.setattr(cudnn.ops, "nvfp4_quantize_forward", orig_fwd)
-    monkeypatch.setattr(cudnn_nvfp4_api, "nvfp4_quantize_rows", legacy_rows)
-    out_rows = nvfp4_quantize_rows(x, 0.5, "128x4")
-    assert seen_rows_kwargs == [("128x4", False)]
-    assert torch.equal(out_plain[0], out_rows[0])
-    with pytest.raises(
-        bi.BatchInvariantUnsupportedError, match="nvfp4.quant.4over6.mae"
-    ):
-        nvfp4_quantize_rows(x, 0.5, "128x4", recipe=S.Recipe("mae", 448))
-    monkeypatch.setattr(cudnn_nvfp4_api, "nvfp4_quantize_rows", orig_rows)
 
     # Provider ImportError translates to BatchInvariantUnsupportedError.
     def boom_import(*args, **kwargs):
@@ -1610,25 +1550,23 @@ def test_nvfp4_provider_capability_and_legacy_signature_guards(monkeypatch):
             batch_invariant=True,
         )
 
-    # Missing cudnn.quantize.batch_invariant in MoE quant_nvfp4 also translates to BatchInvariantUnsupportedError.
+
+@pytest.mark.parametrize("failure", ["missing_kernel", "unverified_version"])
+def test_moe_nvfp4_provider_guard(monkeypatch, failure):
     import importlib
     import sys
+    import cudnn
 
-    saved = {
-        k: sys.modules.pop(k)
-        for k in list(sys.modules)
-        if k == "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
-        or k.startswith("cudnn.quantize.batch_invariant")
-    }
-    sys.modules["cudnn.quantize.batch_invariant.nvfp4_kernel"] = None
-    try:
-        with pytest.raises(bi.BatchInvariantUnsupportedError, match="moe.nvfp4"):
-            importlib.import_module(
-                "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
-            )
-    finally:
-        sys.modules.pop("cudnn.quantize.batch_invariant.nvfp4_kernel", None)
-        sys.modules.update(saved)
+    module = "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    if failure == "missing_kernel":
+        monkeypatch.setitem(
+            sys.modules, "cudnn.quantize.batch_invariant.nvfp4_kernel", None
+        )
+    else:
+        monkeypatch.setattr(cudnn, "__version__", "1.37.0")
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="moe.nvfp4"):
+        importlib.import_module(module)
 
 
 @needs_device

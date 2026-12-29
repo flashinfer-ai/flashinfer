@@ -202,7 +202,10 @@ def test_determinism_graph_replay_and_pdl(fmt):
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, stream=s):
             outs = api(x, batch_invariant=True)
-    for _ in range(2):
+    for replay in range(2):
+        if replay:
+            x.copy_(x.flip(0))
+            ref = _quantize(x, fmt, "128x4")
         outs[0].view(torch.uint8).zero_()
         outs[1].zero_()
         g.replay()
@@ -405,10 +408,13 @@ def test_fp4_quantize_entry_point_runs_the_mxfp4_class():
 @needs_device
 def test_public_entries_route_through_cudnn_ops(monkeypatch):
     """``mxfp8_quantize``, ``mxfp4_quantize`` and ``fp4_quantize(..., sf_vec_size=32, sf_use_ue8m0=True)`` under
-    ``batch_invariant=True`` delegate to ``cudnn.ops.{mxfp8,mxfp4}_quantize_forward`` (no in-tree MX quantizer kernel)."""
+    ``batch_invariant=True`` use the provider forward on first use and for padding, and the same row kernel on warm calls."""
     import importlib.util
 
     import cudnn
+    from flashinfer.batch_invariant.quantization import mx_api
+
+    monkeypatch.setattr(mx_api, "_checked_devices", set())
 
     assert (
         importlib.util.find_spec("flashinfer.batch_invariant.quantization.mx_kernel")
@@ -435,7 +441,21 @@ def test_public_entries_route_through_cudnn_ops(monkeypatch):
     q4_alias, sf4_alias = flashinfer.fp4_quantize(
         x, None, 32, sf_use_ue8m0=True, batch_invariant=True
     )
-    assert calls == {"mxfp8": 1, "mxfp4": 2}
+    assert calls == {"mxfp8": 1, "mxfp4": 1}
+    valid = torch.arange(len(x), device=x.device, dtype=torch.int32)
+    valid[0] = -1
+    warm = mxfp8_quantize_batch_invariant(x, valid=valid, enable_pdl=False)
+    assert not warm[0][0].view(torch.uint8).any()
+    assert torch.equal(warm[0][1:].view(torch.uint8), q8[1:, :128].view(torch.uint8))
+    with pytest.raises(ValueError, match="valid"):
+        mxfp8_quantize_batch_invariant(x, valid=valid[:-1])
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="mxfp8.quant"):
+        mxfp8_quantize_batch_invariant(x[:, :31])
+    assert calls == {"mxfp8": 1, "mxfp4": 1}
+    # A previously checked device still needs the forward's padding and reshape.
+    mxfp8_quantize_batch_invariant(x, alignment=256)
+    mxfp4_quantize_batch_invariant(x[None])
+    assert calls == {"mxfp8": 2, "mxfp4": 2}
     assert torch.equal(q4, q4_alias) and torch.equal(sf4, sf4_alias)
     xp = torch.zeros(37, 256, dtype=x.dtype, device=x.device)
     xp[:, :128] = x
@@ -509,6 +529,9 @@ def test_provider_capability_errors_translate_to_batch_invariant_unsupported(
     """Provider ``ImportError`` / ``NotImplementedError`` refusals translate to ``BatchInvariantUnsupportedError`` naming
     the class across ``mxfp8_quantize``, ``mxfp4_quantize`` and ``fp4_quantize``."""
     import cudnn
+    from flashinfer.batch_invariant.quantization import mx_api
+
+    monkeypatch.setattr(mx_api, "_checked_devices", set())
 
     x = torch.zeros(4, 64, dtype=torch.bfloat16, device="cuda")
 

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """The NVFP4 MoE classes' per-token quantizations with destination maps (cache module ``batch_invariant_moe_nvfp4_quant``):
-the per-token NVFP4 quantization class (:mod:`flashinfer.batch_invariant.quantization.nvfp4_kernel`: the same engine plan,
+the per-token NVFP4 quantization class (:mod:`cudnn.quantize.batch_invariant.nvfp4_kernel`: the same engine plan,
 chains and primitives, term for term) with its stores redirected. :class:`RowMappedNvFP4QuantKernel` stores the scale
 factors and per-row scale of input row ``r`` at row ``map[r]`` (the 128-row-padded position of the dense packing) while the
 e2m1 codes stay at row ``r``: one launch in place of the quantizer plus the scale re-tiling of the intermediate.
@@ -19,14 +19,24 @@ from typing import Any
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint32
+from packaging.version import Version
 
-from ....batch_invariant import canon, jit
+from ....batch_invariant import jit
 from .. import pdl
-from ....batch_invariant.quantization.cute_ext import CuteF32
-from ....batch_invariant.quantization.layout import sanitize_symbol_name
 from ....batch_invariant.support import unsupported
 
 try:
+    from cudnn import __version__ as _cudnn_version
+
+    # These store variants subclass a private kernel. Revalidate its helpers and
+    # compare with the dense quantizer before admitting a new minor release.
+    if Version(_cudnn_version).release[:2] != (1, 36):
+        raise ImportError(f"unverified NVFP4 kernel helpers in {_cudnn_version}")
+
+    from cudnn.quantize.batch_invariant import canon
+    from cudnn.quantize.batch_invariant.cute_ext import CuteF32
+    from cudnn.quantize.batch_invariant.fp_interface.cute import get_cutlass_dtype
+    from cudnn.quantize.batch_invariant.layout import sanitize_symbol_name
     from cudnn.quantize.batch_invariant.nvfp4_kernel import (
         VEC_BYTES,
         NvFP4QuantKernel,
@@ -48,7 +58,7 @@ except (ImportError, NotImplementedError) as _exc:
     raise unsupported(
         "moe.nvfp4",
         f"the installed nvidia-cudnn-frontend runtime ({_exc})",
-        "nvidia-cudnn-frontend>=1.36.0 with cudnn.quantize.batch_invariant support",
+        "nvidia-cudnn-frontend>=1.36.0,<1.37 with cudnn.quantize.batch_invariant support",
     ) from _exc
 
 MODULE = "batch_invariant_moe_nvfp4_quant"
@@ -379,8 +389,6 @@ def get_compiled_rowmap_quant(
 
 @functools.cache
 def _compile_bucket(dtype_str: str, Kbp: int, cfg: QuantConfig, enable_pdl: bool):
-    from ....batch_invariant.fp_interface.cute import get_cutlass_dtype
-
     dtype = get_cutlass_dtype(dtype_str)
     name = sanitize_symbol_name(
         f"moe_quant_pertoken_rowmap_{dtype_str}_kbp{Kbp}_{cfg.describe()}_pdl{int(enable_pdl)}"
@@ -440,8 +448,6 @@ def get_compiled_scatter_quant(
 def _compile_scatter_bucket(
     dtype_str: str, Kbp: int, cfg: QuantConfig, k: int, enable_pdl: bool
 ):
-    from ....batch_invariant.fp_interface.cute import get_cutlass_dtype
-
     dtype = get_cutlass_dtype(dtype_str)
     name = sanitize_symbol_name(
         f"moe_quant_pertoken_scatter_{dtype_str}_kbp{Kbp}_k{k}_{cfg.describe()}_pdl{int(enable_pdl)}"

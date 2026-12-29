@@ -6,23 +6,25 @@
 :func:`nvfp4_quantize_batch_invariant` is what :func:`flashinfer.nvfp4_quantize` runs under ``batch_invariant=True``
 (``backend="auto"``): the per-tensor class ``nvfp4.quant``, the per-token class ``nvfp4.quant.pertoken``, or the
 explicit 4over6 classes ``nvfp4.quant.4over6.<mae|mse>`` / ``nvfp4.quant.4over6.<mae|mse>.pertoken.e4m3max<448|256>``,
-served by :func:`cudnn.ops.nvfp4_quantize_forward`. ``do_shuffle`` applies FlashInfer's host-side row shuffles to the
-linear-layout bytes. Every unsupported input raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`;
-nothing falls back.
+served by cuDNN. After the first successful forward, nonempty contiguous matrices without shuffling use cuDNN's
+row API directly. ``do_shuffle`` applies FlashInfer's host-side row shuffles to the linear-layout bytes.
+Every unsupported input raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import Optional, Tuple, Union
 
 import torch
 
 from ..support import check_device, unsupported
+from . import mx_api
 from .classes import err_mode_name
+from .layout import padded_sf_cols
 from .mx_api import (
     CLASS_MXFP4,
     MAX_ROW_BYTES,
-    _cudnn_supports_param,
     _pdl_default,
     _raise_provider_unsupported,
     layout_of,
@@ -121,6 +123,13 @@ def _cudnn_nvfp4_recipe(recipe: Optional[Recipe]):
     return CudnnRecipe(recipe.err_mode, recipe.e4m3_max)
 
 
+@functools.cache
+def _nvfp4_api():
+    from cudnn.quantize.batch_invariant import nvfp4_api
+
+    return nvfp4_api
+
+
 def nvfp4_quantize_rows(
     a: torch.Tensor,
     a_global_sf: Union[float, torch.Tensor],
@@ -140,36 +149,16 @@ def nvfp4_quantize_rows(
         else (CLASS_NVFP4 + (".pertoken" if per_token else ""))
     )
     try:
-        from cudnn.quantize.batch_invariant.nvfp4_api import (
-            nvfp4_quantize_rows as cudnn_nvfp4_quantize_rows,
-        )
-    except (ImportError, NotImplementedError) as exc:
-        _raise_provider_unsupported(cls, exc)
-
-    kwargs = dict(
-        per_token=per_token,
-        out=out,
-        config=_cudnn_nvfp4_config(config),
-        enable_pdl=enable_pdl,
-        sm_count=sm_count,
-    )
-    if recipe is not None:
-        if not _cudnn_supports_param(cudnn_nvfp4_quantize_rows, "recipe"):
-            raise unsupported(
-                cls,
-                "an NVFP4 4over6 recipe on the installed nvidia-cudnn-frontend build",
-                "nvidia-cudnn-frontend>=1.36.0 with NVFP4 4over6 support",
-            )
-        kwargs["recipe"] = _cudnn_nvfp4_recipe(recipe)
-    elif _cudnn_supports_param(cudnn_nvfp4_quantize_rows, "recipe"):
-        kwargs["recipe"] = None
-
-    try:
-        fp4, sf, pts = cudnn_nvfp4_quantize_rows(
+        fp4, sf, pts = _nvfp4_api().nvfp4_quantize_rows(
             a,
             a_global_sf,
             layout,
-            **kwargs,
+            per_token=per_token,
+            out=out,
+            config=_cudnn_nvfp4_config(config),
+            enable_pdl=enable_pdl,
+            sm_count=sm_count,
+            recipe=_cudnn_nvfp4_recipe(recipe),
         )
     except (ImportError, NotImplementedError) as exc:
         _raise_provider_unsupported(cls, exc)
@@ -281,36 +270,34 @@ def nvfp4_quantize_batch_invariant(
             f"{_SHUFFLE_ROWS}; its backends assert the same)",
         )
     try:
+        cfg = _cudnn_nvfp4_config(config)
+        provider_recipe = _cudnn_nvfp4_recipe(recipe)
+        if not do_shuffle and mx_api._ready_rows(a, cls):
+            fp4, sf, pts = _nvfp4_api().nvfp4_quantize_rows(
+                a,
+                a_global_sf,
+                layout,
+                per_token=per_token_activation,
+                config=cfg,
+                sm_count=sm_count,
+                enable_pdl=_pdl_default(a.device) if enable_pdl is None else enable_pdl,
+                recipe=provider_recipe,
+            )
+            sf = sf.view(-1, padded_sf_cols(K, BLOCK, layout))
+            return (fp4, sf, pts) if per_token_activation else (fp4, sf)
         import cudnn
 
-        fwd = cudnn.ops.nvfp4_quantize_forward
-    except (ImportError, NotImplementedError) as exc:
-        _raise_provider_unsupported(cls, exc)
-
-    kwargs = dict(
-        enable_pdl=enable_pdl,
-        per_token=per_token_activation,
-        config=_cudnn_nvfp4_config(config),
-        sm_count=sm_count,
-    )
-    if recipe is not None:
-        if not _cudnn_supports_param(fwd, "nvfp4_4over6"):
-            raise unsupported(
-                cls,
-                "an NVFP4 4over6 recipe on the installed nvidia-cudnn-frontend build",
-                "nvidia-cudnn-frontend>=1.36.0 with NVFP4 4over6 support",
-            )
-        kwargs["nvfp4_4over6"] = _cudnn_nvfp4_recipe(recipe)
-    elif _cudnn_supports_param(fwd, "nvfp4_4over6"):
-        kwargs["nvfp4_4over6"] = None
-
-    try:
-        out = fwd(
+        out = cudnn.ops.nvfp4_quantize_forward(
             a,
             a_global_sf,
             store_layout,
-            **kwargs,
+            enable_pdl=enable_pdl,
+            per_token=per_token_activation,
+            config=cfg,
+            sm_count=sm_count,
+            nvfp4_4over6=provider_recipe,
         )
+        mx_api._checked_devices.add((cls, a.device))
     except (ImportError, NotImplementedError) as exc:
         _raise_provider_unsupported(cls, exc)
     fp4, sf = out["fp4"], out["sf"]

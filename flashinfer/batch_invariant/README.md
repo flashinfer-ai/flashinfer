@@ -302,7 +302,9 @@ reference for the classes and nothing is promised relative to them: their numeri
 
 The quantizers delegate to cuDNN Frontend. Their Lean models, generated conformance cases and proof checks
 are maintained in [cuDNN Frontend's quantization suite](https://github.com/NVIDIA/cudnn-frontend/tree/develop/test/python/quantize/batch_invariant).
-FlashInfer retains its specifications, independent CPU references and integration tests:
+The [device-free fingerprint tests](../../tests/cpu/quantization/test_batch_invariant_provider_spec.py)
+compare FlashInfer's specifications with the cuDNN specifications checked by Lean.
+FlashInfer retains its independent CPU references and integration tests in
 `tests/quantization/test_batch_invariant_mx_quantize.py` and `test_batch_invariant_nvfp4_quantize.py`.
 The shared reduction engine, term exporter and support lemmas remain here for Sampling and block-scale FP8 MoE proofs.
 

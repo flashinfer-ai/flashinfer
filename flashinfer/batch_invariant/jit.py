@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import ast
 import functools
+import hashlib
+import importlib.metadata
 import inspect
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -116,9 +118,17 @@ MODULE_EXTRA_SOURCES: Dict[str, Tuple[str, ...]] = {
 #: ``importlib.util.find_spec`` without importing ``cudnn`` or ``torch``.
 MODULE_EXTERNAL_SOURCES: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "batch_invariant_moe_nvfp4_quant": (
+        ("cudnn", "__init__.py"),
         ("cudnn", "_cutlass_compat.py"),
+        ("cudnn", "_device.py"),
+        ("cudnn", "_env.py"),
+        ("cudnn", "_torch_stream.py"),
+        ("cudnn", "_tupledict.py"),
+        ("cudnn", "cpp_launcher.py"),
+        ("cudnn", "frost/buffers.py"),
         ("cudnn", "frost/compiled_cache.py"),
         ("cudnn", "frost/device.py"),
+        ("cudnn", "frost/pdl.py"),
         ("cudnn", "quantize/batch_invariant/blocks.py"),
         ("cudnn", "quantize/batch_invariant/canon.py"),
         ("cudnn", "quantize/batch_invariant/cute_ext.py"),
@@ -140,13 +150,13 @@ def _resolve_external_source(pkg: str, rel: str) -> Optional[Path]:
     import importlib.util
 
     spec = importlib.util.find_spec(pkg)
-    if spec is None or not spec.submodule_search_locations:
+    if spec is None:
         return None
-    for loc in spec.submodule_search_locations:
+    for loc in spec.submodule_search_locations or ():
         cand = (Path(loc) / rel).resolve()
         if cand.is_file():
             return cand
-    return None
+    raise FileNotFoundError(f"cache key source {pkg}/{rel} is missing")
 
 
 def _in_mode(path: Path) -> bool:
@@ -249,7 +259,16 @@ def relative_sources(module: str) -> list:
 def module_source_sha256(module: str) -> str:
     """The hash of the module's key files (:func:`module_sources`), computed once per process: every kernel of the module
     shares it, and an edit to a key file is seen by the next process."""
-    return _hash_source_files(tuple(str(p) for p in module_sources(module)))
+    digest = _hash_source_files(tuple(str(p) for p in module_sources(module)))
+    if module != "batch_invariant_moe_nvfp4_quant":
+        return digest
+    # Only this module compiles cuDNN code. Source checkouts without wheel
+    # metadata already include cudnn/__init__.py (and its version) in digest.
+    try:
+        version = importlib.metadata.version("nvidia-cudnn-frontend")
+    except importlib.metadata.PackageNotFoundError:
+        return digest
+    return hashlib.sha256(f"{digest}:{version}".encode()).hexdigest()
 
 
 def _export_compile_fn(
