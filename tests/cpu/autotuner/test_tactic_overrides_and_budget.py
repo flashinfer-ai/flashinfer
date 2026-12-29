@@ -194,7 +194,7 @@ def test_autotune_max_candidates_thread_isolation(tuner_env):
     assert autotune_max_candidates() == 16
 
 
-def test_autotune_max_candidates_applies_to_rank_tactics(tuner_env):
+def test_autotune_max_candidates_applies_to_rank_tactics(tuner_env, tmp_path):
     tuner, profiled = tuner_env
     runner = _RankedRunner(list(range(25)), ranked=list(range(24, -1, -1)))
     with autotune(True, max_candidates=5):
@@ -220,6 +220,45 @@ def test_autotune_max_candidates_applies_to_rank_tactics(tuner_env):
             "rank_budget_op", [runner], TuningConfig(), [torch.zeros(4, 8)], k=3
         )
     assert reused == [0, 1, 2]
+    assert profiled == []
+
+    # Loading a blocklist that blocks tactic 0 invalidates the cached ranking.
+    bl_path = str(tmp_path / "rank_blocklist.json")
+    TacticsBlocklist.save(
+        bl_path,
+        {"rank_budget_op::_RankedRunner": [0]},
+        metadata={"gpu": "TestGPU", "flashinfer_version": "0.0.test"},
+    )
+    assert tuner._blocklist.load(bl_path)
+    with autotune(True, max_candidates=5):
+        rebuilt = tuner.rank_tactics(
+            "rank_budget_op", [runner], TuningConfig(), [torch.zeros(4, 8)], k=3
+        )
+    assert 0 not in rebuilt
+    assert len(profiled) == 5
+
+    # A bounded rank_tactics(k>1) miss must not overwrite an existing exhaustive
+    # choose_one winner or downgrade its ("candidate_search", "full") provenance.
+    tuner.clear_cache()
+    profiled.clear()
+    with autotune(True, max_candidates=0):
+        assert tuner.choose_one(
+            "choose_then_rank_op", [runner], TuningConfig(), [torch.zeros(4, 8)]
+        ) == (runner, 0)
+    profiled.clear()
+    with autotune(True, max_candidates=5):
+        bounded_top3 = tuner.rank_tactics(
+            "choose_then_rank_op", [runner], TuningConfig(), [torch.zeros(4, 8)], k=3
+        )
+    assert bounded_top3 == [20, 21, 22]
+    assert tuner.choose_one(
+        "choose_then_rank_op", [runner], TuningConfig(), [torch.zeros(4, 8)]
+    ) == (runner, 0)
+    profiled.clear()
+    with autotune(True, max_candidates=0):
+        assert tuner.choose_one(
+            "choose_then_rank_op", [runner], TuningConfig(), [torch.zeros(4, 8)]
+        ) == (runner, 0)
     assert profiled == []
 
 

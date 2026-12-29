@@ -3660,6 +3660,7 @@ class AutoTuner:
         inputs: list[torch.Tensor] | None = None,
         *,
         require_profiling_policy: bool = False,
+        expected_policy: tuple | None = None,
         profiling_candidates: _ProfilingCandidates | None = None,
         validation_profile: OptimizationProfile | None = None,
     ) -> tuple[bool, int, Any, OptimizationProfile | None]:
@@ -3723,6 +3724,7 @@ class AutoTuner:
         inputs: list[torch.Tensor] | None = None,
         *,
         require_profiling_policy: bool = False,
+        expected_policy: tuple | None = None,
         profiling_candidates: _ProfilingCandidates | None = None,
         nearest_profile: tuple[tuple[int, ...], ...] | None = None,
         validation_profile: OptimizationProfile | None = None,
@@ -3761,7 +3763,11 @@ class AutoTuner:
             # later sources and the replay report do.
             policies_first = check_memory_policy or report is not None
             if policies_first:
-                requested_policy = self._profiling_policy(tuning_config)
+                requested_policy = (
+                    self._profiling_policy(tuning_config)
+                    if expected_policy is None
+                    else expected_policy
+                )
                 default_policy = self._default_profiling_policy(tuning_config)
             runner_keys: list[tuple[int, ProfilingCacheKey]] = []
             if self._has_active_tactic_overrides():
@@ -3899,7 +3905,11 @@ class AutoTuner:
                 return False, 0, -1, None
 
             if not policies_first:
-                requested_policy = self._profiling_policy(tuning_config)
+                requested_policy = (
+                    self._profiling_policy(tuning_config)
+                    if expected_policy is None
+                    else expected_policy
+                )
                 default_policy = self._default_profiling_policy(tuning_config)
 
             def persisted_keys():
@@ -5680,10 +5690,15 @@ class AutoTuner:
                 hit_shortlist: tuple[Any, ...] = (override_hit[2],)
             else:
                 cached = ranked_cache.get(cache_key)
+                runner_name = type(runner).__name__
                 local_hit = (
                     cached is not None
                     and cached[0][1] == tactic_key
                     and self._policy_satisfies(cached[0][0], requested_policy)
+                    and not any(
+                        self._blocklist.is_blocked(custom_op, runner_name, tac)
+                        for tac in cached[1]
+                    )
                 )
                 hit_shortlist = (
                     cached[1][:k] if local_hit and cached is not None else ()
@@ -5848,16 +5863,6 @@ class AutoTuner:
                 tuning_config,
                 runner.get_cache_key_extras(tensors),
             )
-            if _tune_process_group is None:
-                self._discard_profile_cache(
-                    custom_op,
-                    runners,
-                    profile.get_opt_shapes(),
-                    tuning_config,
-                    inputs,
-                    profile_inputs=tensors,
-                    republish_key=cache_key.file_key,
-                )
             # Publish coverage using the prepared runner's hash, the
             # tactic-pool signature read before enumeration (matching
             # choose_one), and whether default tactic -1 participated so
@@ -5869,14 +5874,41 @@ class AutoTuner:
                 [tactic_key],
                 race_default=-1 in valid_tactics,
             )
-            self._cache_profile_result(
-                cache_key,
-                profile,
-                tuning_config,
-                ranked[0],
-                self._selection_record([t for t, _ in scored], 0),
-                profiling_candidates=profiling_candidates,
-            )
+            keep_exhaustive_winner = False
+            if _tune_process_group is None and requested_policy[-2:] != (
+                "candidate_search",
+                "full",
+            ):
+                keep_exhaustive_winner, _, _, _ = self._search_cache_impl(
+                    custom_op,
+                    runners,
+                    profile.get_opt_shapes(),
+                    tuning_config,
+                    tensors,
+                    require_profiling_policy=True,
+                    expected_policy=(*requested_policy, "candidate_search", "full"),
+                    profiling_candidates=profiling_candidates,
+                    validation_profile=profile,
+                )
+            if not keep_exhaustive_winner:
+                if _tune_process_group is None:
+                    self._discard_profile_cache(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                        republish_key=cache_key.file_key,
+                    )
+                self._cache_profile_result(
+                    cache_key,
+                    profile,
+                    tuning_config,
+                    ranked[0],
+                    self._selection_record([t for t, _ in scored], 0),
+                    profiling_candidates=profiling_candidates,
+                )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
             _check_tuning_group_phase(
