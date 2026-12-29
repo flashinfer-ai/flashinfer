@@ -21,7 +21,7 @@ MTP-verification kernels behind :mod:`flashinfer.cake_gdp`
 (:func:`cake_gated_delta_product_mtp`; SM90 / SM100 / SM103 / SM107) and the chunked varlen
 prefill kernels behind
 ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``
-(:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103).  The stable,
+(:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103 / SM107).  The stable,
 ``@flashinfer_api``-decorated entry points and the full user-facing
 documentation live in those modules; import them.
 """
@@ -33,6 +33,7 @@ import collections
 import ctypes
 import functools
 import math
+import os
 import threading
 from typing import Any, NamedTuple, Optional, Union
 
@@ -1238,12 +1239,20 @@ def cake_chunk_gated_delta_product(
     output_state_indices: Optional[torch.Tensor] = None,
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
-) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_after_block: bool = False,
+    checkpoint_dtype: Optional[torch.dtype] = None,
+) -> Union[
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor],
+]:
     """Chunked varlen Gated DeltaProduct prefill on the Cake kernels.
 
     The body of ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``; see that function for
     the full documentation of the arguments and semantics.  Every check here reads shapes, dtypes, strides and
-    Python scalars only.  On SM100 / SM103 the call is one launch of the Blackwell body over the item table of
+    Python scalars only.  On SM100 / SM103 / SM107 the call uses the V6 programs over the item table of
     ``prefill_v6_plan`` (the candidate plan of least modeled time for the batch -- the plan of record unless
     another cut floor or row placement is modeled 3% faster -- cached per batch; short sequences' rows go to the
     least-loaded CTAs; ``num_householder=3``; ``g=None`` / ``beta=None`` filled with ones) on the program of the call's state
@@ -1501,6 +1510,31 @@ def cake_chunk_gated_delta_product(
                 )
         else:
             output_in = None
+    checkpoints = None
+    if (
+        type(checkpoint_every_n_tokens) is not int
+        or checkpoint_every_n_tokens != 0
+        or checkpoint_after_block is not False
+        or checkpoint_dtype is not None
+        or state_checkpoints is not None
+    ):
+        from ..gdp_checkpoint import check_disjoint, prepare_checkpoints
+
+        if not blackwell or v6_state is None or v6_state.pool:
+            raise NotImplementedError(
+                "Cake GDP checkpoints require dense FP32 state on SM100, SM103 or SM107"
+            )
+        checkpoints = prepare_checkpoints(
+            q,
+            v,
+            cu_seqlens,
+            n,
+            checkpoint_every_n_tokens,
+            checkpoint_after_block,
+            checkpoint_dtype,
+            state_checkpoints,
+        )
+        check_disjoint(checkpoints, k, g, beta, output, initial_state, output_state)
     if N == 0:
         # No sequence: nothing is read or written; the kernel wants at least one.
         out = (
@@ -1516,6 +1550,8 @@ def cake_chunk_gated_delta_product(
                 device=device,
                 dtypes=_PREFILL_IO_DTYPES,
             )
+        if checkpoints is not None:
+            return out, output_in, checkpoints
         if not output_final_state:
             return out
         return out, (
@@ -1557,6 +1593,7 @@ def cake_chunk_gated_delta_product(
         beta_in = torch.ones((n, H), dtype=torch.float32, device=device)
     else:
         kernel_out = out
+    host_offsets_provided = cu_seqlens_cpu is not None
     if cu_seqlens_cpu is None:
         # The host copy of the offsets for the split rule: one device-to-host synchronization (a graph-captured
         # caller passes ``cu_seqlens_cpu`` instead).
@@ -1579,6 +1616,46 @@ def cake_chunk_gated_delta_product(
     sm_count = _loader.sm_count(device_index)
     if blackwell:
         assert v6_state is not None
+        packed = None
+        if (
+            _PACKED_SCAN
+            and checkpoints is None
+            and arch == "sm_100a"
+            and sm_count == 152
+            and n == 3
+            and 8192 <= T <= 65536
+            and N <= 16
+            and io_dtype == _KERNEL_DTYPE
+            and host_offsets_provided
+            and _loader._ZX_ON
+            and _PREFILL_ROWS_HYBRID
+            and not (unit_gates or unit_beta or pool_mode or cu_int64)
+            and v6_state.dtype == "f32"
+            and initial_in is not None
+            and output_in is not None
+            and user_out is None
+            and all(
+                x.is_contiguous() and _aligned(x, 16)
+                for x in (q_in, k_in, v_in, kernel_out, initial_in, output_in)
+            )
+            and not _zx_shared(initial_in, output_in)
+        ):
+            from . import _packed_scan
+
+            offsets = tuple(cu_seqlens_cpu.tolist())
+            kind = _packed_scan.schedule(offsets, H, T)
+            if kind is not None:
+                # set_zx_route can replace the registered classes at runtime.
+                packed = _packed_scan.plan(
+                    offsets, H, kind, _loader._ZX_ROUTE_WORDS.get(arch)
+                )
+        # Fork at the last dependency of the one-token rows. Submit the
+        # latency-critical long scan first and join before returning buffers.
+        ready = None
+        if packed is not None and packed[1]:
+            prefix = _packed_scan.module().prefix
+            current = torch.cuda.current_stream(device)
+            ready = current.record_event()
         _run_blackwell_v6(
             arch,
             device,
@@ -1599,7 +1676,39 @@ def cake_chunk_gated_delta_product(
             H,
             n,
             cu_seqlens_cpu,
+            checkpoints,
+            checkpoint_every_n_tokens,
+            checkpoint_after_block,
+            packed=packed,
         )
+        if ready is not None:
+            # Borrow a pooled stream only for this launch. Never join two
+            # different graph captures, even when the pool wraps around.
+            aux = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(aux):
+                if torch.cuda.is_current_stream_capturing():
+                    aux = current
+            aux.wait_event(ready)
+            try:
+                prefix(
+                    q_in.data_ptr(),
+                    k_in.data_ptr(),
+                    v_in.data_ptr(),
+                    gate.data_ptr(),
+                    beta_in.data_ptr(),
+                    initial_in.data_ptr(),
+                    kernel_out.data_ptr(),
+                    output_in.data_ptr(),
+                    cu_in.data_ptr(),
+                    H,
+                    packed[1],
+                    T,
+                    scale_value or HEAD_SIZE_K**-0.5,
+                    device_index,
+                    aux.cuda_stream,
+                )
+            finally:
+                current.wait_stream(aux)
     elif v6_state is not None:
         _run_hopper_pool(
             arch,
@@ -1657,6 +1766,8 @@ def cake_chunk_gated_delta_product(
         result = out.to(io_dtype)
     else:
         result = out
+    if checkpoints is not None:
+        return result, output_in, checkpoints
     if not output_final_state:
         return result
     return result, output_in
@@ -2174,8 +2285,25 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
 # word once the graph and every executable graph of it are destroyed and their launches done; the next capture or
 # workspace growth then drops the buffers of released graphs (``_release_split_workspaces``).  Without the hook a
 # captured buffer is kept for the life of the process.
-_SPLIT_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
-_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
+class _SplitWs(tuple):
+    """A split workspace (buffer, zero words) and the views eager launches took of it, by (seed-done words, echo
+    words, probe words): a view is the same slice of the same buffer at every launch, so a launch that took it
+    before takes it again (no slice per call).  The views live and go with the buffer's entry."""
+
+    views: dict[tuple[int, int, int], torch.Tensor]
+
+    def __new__(cls, buf: torch.Tensor, zero: int):
+        entry = super().__new__(cls, (buf, zero))
+        entry.views = {}
+        return entry
+
+
+_SPLIT_WS_EAGER: dict[tuple[int, int], _SplitWs] = {}
+
+
+# the most views an entry keeps (distinct N x H, row count and probe words); past it they are dropped and taken again
+_SPLIT_WS_VIEWS_MAX = 64
+_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], _SplitWs] = {}
 # every buffer a capture took (a graph may read it at any replay) and the word its graph's release sets (None: kept)
 _SPLIT_WS_IN_GRAPHS: list[tuple[torch.Tensor, Optional[ctypes.c_int32]]] = []
 # the bytes of captured buffers kept for the life of the process with no release word, and their budget. The budget
@@ -2262,24 +2390,28 @@ def _split_workspace(
     echo_words: int,
     stream: torch.cuda.Stream,
     capturing: bool,
+    lead: int = 0,
 ) -> torch.Tensor:
     """The split workspace of a launch of ``flag_words`` (N x H) seed-done words, all zero, and ``echo_words`` echo
-    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer.  ``stream``
-    is the current stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
+    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer, with at least
+    ``lead`` more zero words before it (the alt program's probe words, SLOW-GATE PROBE).  ``stream`` is the current
+    stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
 
     def fits(entry):
         return (
             entry is not None
-            and entry[1] >= flag_words
+            and entry[1] >= flag_words + lead
             and entry[0].numel() >= 4 * (entry[1] + echo_words)
         )
 
     def fresh(old):
-        zero = max(flag_words, 2 * old[1] if old is not None else 0)
+        zero = max(flag_words + lead, 2 * old[1] if old is not None else 0)
         echo = max(
             echo_words, 2 * (old[0].numel() // 4 - old[1]) if old is not None else 0
         )
-        return torch.zeros((4 * (zero + echo),), dtype=torch.uint8, device=device), zero
+        return _SplitWs(
+            torch.zeros((4 * (zero + echo),), dtype=torch.uint8, device=device), zero
+        )
 
     index = device.index or 0
     raw = stream.cuda_stream
@@ -2300,22 +2432,71 @@ def _split_workspace(
             _SPLIT_WS_IN_GRAPHS.append((entry[0], word))
     else:
         entry = _SPLIT_WS_EAGER.get((index, raw))
+        if entry is not None:
+            view = entry.views.get((flag_words, echo_words, lead))
+            if view is not None:
+                return view
         if not fits(entry):
             _release_split_workspaces()
             entry = _SPLIT_WS_EAGER[(index, raw)] = fresh(entry)
+        buf, zero = entry
+        view = buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
+        views = entry.views
+        if len(views) >= _SPLIT_WS_VIEWS_MAX:
+            views.clear()
+        views[(flag_words, echo_words, lead)] = view
+        return view
     buf, zero = entry
     return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
+
+
+# The tensormap workspace of an eager prefill launch: its CTAs' tensormap slots, scratch each launch writes before it
+# reads (as the ZX route's C program slots), so one resident buffer per (device, stream) serves every eager launch on
+# that stream, stream-ordered like repeated calls, replaced by a larger one on demand (the caching allocator reuses the
+# old block only behind that stream's work); each launch takes the view of its grid's bytes, kept with the buffer (no
+# allocation or slice per call).  A capture allocates its own in the graph, as before.
+_TMAP_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, dict[int, torch.Tensor]]] = {}
+_TMAP_WS_MIN_BYTES = 256 * _loader.V6_TENSORMAP_BYTES
+
+
+def _tmap_workspace(
+    device: torch.device, nbytes: int, stream: torch.cuda.Stream
+) -> torch.Tensor:
+    """The ``nbytes`` tensormap workspace of an eager launch on ``stream`` (the current stream of ``device``)."""
+
+    key = (device.index or 0, stream.cuda_stream)
+    entry = _TMAP_WS_EAGER.get(key)
+    if entry is not None:
+        view = entry[1].get(nbytes)
+        if view is not None:
+            return view
+        if entry[0].numel() < nbytes:
+            entry = None
+    if entry is None:
+        size = max(nbytes, _TMAP_WS_MIN_BYTES)
+        if key in _TMAP_WS_EAGER:
+            size = max(size, 2 * _TMAP_WS_EAGER[key][0].numel())
+        entry = _TMAP_WS_EAGER[key] = (
+            torch.empty((size,), dtype=torch.uint8, device=device),
+            {},
+        )
+    view = entry[0][:nbytes]
+    if len(entry[1]) >= _SPLIT_WS_VIEWS_MAX:
+        entry[1].clear()
+    entry[1][nbytes] = view
+    return view
 
 
 # ZX ROUTE (see the registry): a routed call's route words (the ZX program's tensormap slots, the mode word after them
 # and the probe's copy of the C program's item table) and the ZX program's tile workspace and workspace. No buffer
 # needs zeros at the launch: the probe writes the route words and, on a slow call, zeroes the workspace's flag words;
-# every other word is scratch the launch writes before it reads, so no word lives from one call to the next. Eager
-# calls take the resident buffers of their (device, stream), replaced by larger ones on demand (stream-ordered). A
+# every other word is scratch the launch writes before it reads, so no word lives from one call to the next. Ordinary
+# eager calls take the resident buffers of their (device, stream), replaced by larger ones on demand. Packed calls
+# use temporary buffers on the launch stream to avoid retaining a large correction workspace on idle streams. A
 # routed call under CUDA graph capture takes buffers of its own, allocated in the capture as the C program's tensormap
 # workspace is: a capture through torch takes them from the graph's private memory pool, which keeps them as long as
 # the graph lives and gives them to no other work meanwhile, so the graph retains no user object (about 2 us at every
-# replay) for buffers of up to about 530 MiB.  The capture drops the stream's resident buffers (the next eager call on
+# replay) for the buffers. The capture drops the stream's resident buffers (the next ordinary eager call on
 # it takes new ones), so the capture and its warm-up hold one set of buffers between them, as before.
 _ZX_SLOT_WORDS = (
     _loader.ZX_TMAP_SLOT_BYTES // 4
@@ -2397,9 +2578,11 @@ def _zx_buffers(
     cws_bytes: int,
     stream: torch.cuda.Stream,
     capturing: bool,
+    *,
+    cache_eager: bool = True,
 ) -> _ZxBufs:
     """The buffers of a routed launch (at least ``ctab_words`` words of the C program's copy, ``slots`` tensormap slots
-    and the workspaces' bytes): the resident buffers of an eager call's stream, or a captured call's own.  ``stream``
+    and the workspaces' bytes): resident on the stream for cached eager calls, otherwise private to this call. ``stream``
     is the current stream of ``device`` and ``capturing`` whether it captures."""
 
     def fresh(old):
@@ -2429,6 +2612,10 @@ def _zx_buffers(
     if capturing:
         # the call's own buffers, allocated in the capture (the graph's memory): no user object, nothing kept here
         _ZX_BUFS_EAGER.pop((index, raw), None)
+        return fresh(None)
+    if not cache_eager:
+        # Both correction consumers use the allocating stream. PyTorch can
+        # safely recycle the storage as soon as their launches are enqueued.
         return fresh(None)
     bufs = _ZX_BUFS_EAGER.get((index, raw))
     if bufs is None or not bufs.fits(ctab_words, slots, tws_bytes, cws_bytes):
@@ -2582,6 +2769,8 @@ def _item_table(
 # Whether a Blackwell call whose state form has a prefill-rows program may leave its one-token sequences to it (the
 # registry's HYBRID ROWS rule decides per batch).
 _PREFILL_ROWS_HYBRID = True
+# At 64K, H40 correction reserves about 3.58 GiB per live graph.
+_PACKED_SCAN = os.environ.get("FLASHINFER_GDP_PACKED_SCAN", "0") == "1"
 
 
 def _run_blackwell_v6(
@@ -2604,6 +2793,11 @@ def _run_blackwell_v6(
     H,
     n,
     cu_cpu,
+    checkpoints=None,
+    checkpoint_interval=0,
+    checkpoint_after=False,
+    *,
+    packed=None,
 ) -> None:
     """One launch of the Blackwell prefill body over the item table of ``prefill_v6_launch`` (``cu_cpu``: the CPU
     offsets tensor): the split build over per-CTA row lists, or the block build (see the BLACKWELL V6 LAUNCH PLAN,
@@ -2628,17 +2822,37 @@ def _run_blackwell_v6(
         else:
             output_in.zero_()
         return
-    launch = _loader.prefill_v6_launch(
-        cu_cpu,
-        num_heads=H,
-        num_householder=n,
-        sm_count=sm_count,
-        arch=arch,
-        total_tokens=T,
-        state_dtype=state.dtype,
-        pool=state.pool,
-        hybrid=_PREFILL_ROWS_HYBRID,
-    )
+    finer = None
+    if checkpoints is not None:
+        from . import cake_checkpoints
+
+        checkpoint_cu = tuple(cu_cpu.tolist())
+        launch = cake_checkpoints.plan(
+            arch,
+            checkpoint_cu,
+            T,
+            H,
+            n,
+            sm_count,
+            checkpoint_interval,
+            checkpoint_after,
+        )
+    elif packed is not None:
+        from . import _packed_scan
+
+        launch, _, finer = packed
+    else:
+        launch = _loader.prefill_v6_launch(
+            cu_cpu,
+            num_heads=H,
+            num_householder=n,
+            sm_count=sm_count,
+            arch=arch,
+            total_tokens=T,
+            state_dtype=state.dtype,
+            pool=state.pool,
+            hybrid=_PREFILL_ROWS_HYBRID,
+        )
     name = launch.name
     if mask & _CU_SEQLENS_INT64:
         # the body reads int32 offsets: one small copy of the N + 1 entries
@@ -2688,19 +2902,29 @@ def _run_blackwell_v6(
         items = _item_table(
             None, device, key=launch.words, stream=stream, capturing=capturing
         )
+    alt = zx is None and name == _loader._E2_ALT_PROGRAMS.get(arch)
     if launch.split:
-        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream
+        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream; the alt
+        # program's slow-gate probe meets at E2_PROBE_WORDS zero words before them (SLOW-GATE PROBE)
         split_ws = _split_workspace(
-            device, N * H, 2 * launch.num_items, stream, capturing
+            device,
+            N * H,
+            2 * launch.num_items,
+            stream,
+            capturing,
+            _loader.E2_PROBE_WORDS if alt else 0,
         )
     else:
         split_ws = _split_placeholder(device)
-    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS)
+    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS; a dual table's probe:
+    # V6_FLAG_E2_PROBE, unless E2_PROBE is False)
     flags = (
         (_loader.V6_FLAG_INITIAL_STATE if initial_in is not None else 0)
         | (_loader.V6_FLAG_FINAL_STATE if output_in is not None else 0)
         | launch.flags
     )
+    if not _loader.E2_PROBE:
+        flags &= ~_loader.V6_FLAG_E2_PROBE
     placeholder = None
     if initial_in is None or output_in is None:
         # an absent state, which the flags keep the kernel from reading or writing: one element of the program's
@@ -2711,7 +2935,7 @@ def _run_blackwell_v6(
         placeholder = torch.empty((1,), dtype=dtype, device=device)
     if zx is not None:
         # ZX ROUTE: the route words, the C program's and the ZX program's tensormap slots and the ZX workspaces (the
-        # resident buffers of this stream or capture: no allocation per call)
+        # packed eager calls release these to the allocator after launch)
         bufs = _zx_buffers(
             device,
             len(launch.words) // 4,
@@ -2720,13 +2944,18 @@ def _run_blackwell_v6(
             zx.cws_bytes,
             stream,
             capturing,
+            cache_eager=packed is None,
         )
         tmap_ws = bufs.ctmap(launch.grid)
-    else:
+    elif capturing:
         tmap_ws = torch.empty(
             (launch.grid * _loader.V6_TENSORMAP_BYTES,),
             dtype=torch.uint8,
             device=device,
+        )
+    else:
+        tmap_ws = _tmap_workspace(
+            device, launch.grid * _loader.V6_TENSORMAP_BYTES, stream
         )
     values = {
         "q": q_in,
@@ -2759,6 +2988,21 @@ def _run_blackwell_v6(
         )
     if state.dtype != "f32":
         values.update(rand_seed=state.seed, philox_rounds=state.rounds)
+    if checkpoints is not None:
+        with torch.cuda.device(device):
+            cake_checkpoints.run(
+                arch,
+                launch,
+                values,
+                checkpoints,
+                checkpoint_interval,
+                checkpoint_after,
+                device_index,
+                stream.cuda_stream,
+                sm_count,
+                checkpoint_cu,
+            )
+        return
     if launch.num_rows:
         # a HYBRID ROWS launch: the prefill-rows launch, then this prefill launch, in one host call
         _launch_hybrid(
@@ -2780,17 +3024,57 @@ def _run_blackwell_v6(
         )
         return
     if zx is not None:
-        # ZX ROUTE: the probe, the C program on the probe's copy of its item table, then the ZX program (each
-        # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once);
-        # the C and ZX programs are programmatic dependents (their records' launches), each waiting for the launch
-        # before it ahead of its first read of the route words
+        # The probe selects the C or ZX program on the device. Separate launches
+        # wait for the preceding program before reading the route words. The
+        # combined SM107 launch branches on the same mode in stream order.
         ncw = len(launch.words) // 4
         raw = stream.cuda_stream
-        launcher = _loader.v6_zx_launcher(
-            name, zx.name, arch, _zx_probe.zx_probe_entry(arch)
-        )
+        if finer is not None:
+            # The split program waits for the probe before reading its table.
+            # The correction program follows in ordinary stream order.
+            safe_ptr = items.data_ptr() + 4 * zx.at
+            fine_ptr = safe_ptr
+            if finer is not launch.words:
+                fine_items = _item_table(
+                    None, device, key=finer, stream=stream, capturing=capturing
+                )
+                fine_ptr = fine_items.data_ptr()
+            _packed_scan.module().probe(
+                gate[zx.q_start :].data_ptr(),
+                beta_in[3 * zx.q_start :].data_ptr(),
+                zx.q_end - zx.q_start,
+                H,
+                zx.bound,
+                safe_ptr,
+                fine_ptr,
+                bufs.ctab_ptr,
+                ncw,
+                4 * launch.num_items,
+                launch.grid + 1,
+                bufs.mode,
+                bufs.cws_ptr + zx.flag_at,
+                zx.flag_bytes // 4,
+                device_index,
+                raw,
+            )
+            launcher = None
+        else:
+            launcher = _loader.v6_zx_launcher(
+                name,
+                zx.name,
+                arch,
+                _zx_probe.zx_probe_entry(arch),
+                combined=(
+                    arch == "sm_107a"
+                    and sm_count == 212
+                    and H == 40
+                    and N == 1
+                    and 14337 <= T <= 32768
+                    and launch.grid <= zx.grid
+                ),
+            )
         if launcher is not None:
-            # the three launches in one host call (the probe's arguments as ``zx_probe`` takes them, in its order)
+            # Submit the probe and its dependent work in one host call.
             values["@c_items"] = bufs.ctab  # the probe's copy
             values["@c_tmap"] = tmap_ws
             values["@c_num_items"] = launch.num_items
@@ -2825,10 +3109,11 @@ def _run_blackwell_v6(
                         T,
                         (_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
                         _loader.ZX_PROBE_WINDOWS,
-                        _loader.ZX_PROBE_BOUND,
+                        zx.bound,
                         bufs.mode,
                         4 * launch.num_items,
                         launch.grid + 1,
+                        int(bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS)),
                         device_index,
                         raw,
                     ),
@@ -2838,28 +3123,30 @@ def _run_blackwell_v6(
                 )
             return
         with torch.cuda.device(device):
-            _zx_probe.zx_probe(
-                gate.data_ptr(),
-                items.data_ptr() + 4 * zx.at,
-                ncw,
-                bufs.ctab_ptr,
-                bufs.ctab_words,
-                bufs.mode,
-                bufs.cws_ptr + zx.flag_at,
-                zx.flag_bytes // 4,
-                rs=zx.q_start,
-                re=zx.q_end,
-                heads=H,
-                total=T,
-                window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
-                windows=_loader.ZX_PROBE_WINDOWS,
-                bound=_loader.ZX_PROBE_BOUND,
-                csr_at=4 * launch.num_items,
-                csr_words=launch.grid + 1,
-                arch=arch,
-                device_index=device_index,
-                stream=raw,
-            )
+            if finer is None:
+                _zx_probe.zx_probe(
+                    gate.data_ptr(),
+                    items.data_ptr() + 4 * zx.at,
+                    ncw,
+                    bufs.ctab_ptr,
+                    bufs.ctab_words,
+                    bufs.mode,
+                    bufs.cws_ptr + zx.flag_at,
+                    zx.flag_bytes // 4,
+                    rs=zx.q_start,
+                    re=zx.q_end,
+                    heads=H,
+                    total=T,
+                    window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
+                    windows=_loader.ZX_PROBE_WINDOWS,
+                    bound=zx.bound,
+                    csr_at=4 * launch.num_items,
+                    csr_words=launch.grid + 1,
+                    record_cuts=bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS),
+                    arch=arch,
+                    device_index=device_index,
+                    stream=raw,
+                )
             values["items"] = bufs.ctab  # the probe's copy
             _loader.run_module(
                 name,

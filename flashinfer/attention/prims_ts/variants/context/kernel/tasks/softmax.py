@@ -139,7 +139,7 @@ def create_softmax_task(
                             mask,
                             lambda: sp.compute_row_max(row_max=row_max),
                         )
-                        if tmem_sp.cfg.corr_skip_threshold_log2 > 0:
+                        if tmem_sp.cfg.softmax_rescale_threshold_log2 > 0:
                             row_max = sp.freeze_row_max(
                                 old_row_max=old_row_max,
                                 row_max=row_max,
@@ -173,7 +173,7 @@ def create_softmax_task(
                         )
                         vec.acquire()
 
-                    if tmem_sp.uses_head_paired_causal_tail_mask:
+                    if tmem_sp.uses_same_q_tile_causal_tail_mask:
                         # Tail S: consume and mask the final head-paired score tile.
                         sp.wait()
                         old_row_max, row_max = sp.right_masked_row_max(
@@ -406,7 +406,7 @@ def create_softmax_task(
                     )
                     vec.acquire()
 
-                if tmem_sp.uses_head_paired_causal_tail_mask:
+                if tmem_sp.uses_same_q_tile_causal_tail_mask:
                     sp.wait()
                     old_row_max, row_max = sp.right_masked_row_max(
                         row_max=row_max,
@@ -751,7 +751,7 @@ def create_softmax_task(
                         lambda: sp.compute_row_max(row_max=row_max),
                         fixed_dense_k_tail_in_fallback=True,
                     )
-                if tmem_sp.cfg.corr_skip_threshold_log2 > 0:
+                if tmem_sp.cfg.softmax_rescale_threshold_log2 > 0:
                     row_max = sp.freeze_row_max(
                         old_row_max=old_row_max,
                         row_max=row_max,
@@ -841,7 +841,7 @@ def create_softmax_task(
                 )
                 vec.commit()
 
-            if tmem_sp.uses_head_paired_causal_tail_mask:
+            if tmem_sp.uses_same_q_tile_causal_tail_mask:
                 # Head-paired maps Q0/Q1 to adjacent Hq slices at the same S
                 # tile. Its tail mask uses right_masked_row_max(), which does
                 # not add the query-paired q_half * q_tile_m sequence advance.

@@ -2753,7 +2753,7 @@ def test_cake_public_decode_route_miss_canonicalizes_only_pinned_noop_skip(
     monkeypatch.setattr(cake_api, "select_cake_fmha_decode_route", select_route)
     monkeypatch.setattr(decode, "get_device_sm_count", lambda device: 1)
 
-    query = torch.empty((2, 4, 256), dtype=torch.bfloat16)
+    query = torch.empty((4, 2, 256), dtype=torch.bfloat16).transpose(0, 1)
     key = torch.empty((4, 2, 16, 256), dtype=torch.bfloat16)
     result = cake_api.cake_batch_decode_with_kv_cache(
         query,
@@ -2768,6 +2768,8 @@ def test_cake_public_decode_route_miss_canonicalizes_only_pinned_noop_skip(
     )
 
     assert result.shape == query.shape
+    assert result.stride() == query.stride()
+    assert observed["args"][0] is result
     assert observed["selector_skip"] == expected_ffi_value
     assert len(observed["args"]) == 33
     assert observed["args"][26] == expected_ffi_value
@@ -2794,7 +2796,7 @@ def test_cake_public_context_route_miss_canonicalizes_only_pinned_noop_skip(
     )
     monkeypatch.setattr(prefill, "get_device_sm_count", lambda device: 1)
 
-    query = torch.empty((4, 4, 256), dtype=torch.bfloat16)
+    query = torch.empty((4, 4, 256), dtype=torch.bfloat16).transpose(0, 1)
     key = torch.empty((4, 2, 16, 256), dtype=torch.bfloat16)
     result = cake_api.cake_batch_context_with_kv_cache(
         query,
@@ -2814,6 +2816,8 @@ def test_cake_public_context_route_miss_canonicalizes_only_pinned_noop_skip(
     )
 
     assert result.shape == query.shape
+    assert result.stride() == query.stride()
+    assert observed["args"][0] is result
     assert len(observed["args"]) == 34
     assert observed["args"][26] == expected_ffi_value
 

@@ -107,7 +107,10 @@ def complete_script(directory: Path, status: int) -> None:
                 if outcome["complete"] is not True:
                     complete = False
                     errors.append(f"pytest worker did not finish: {worker.name}")
-                    continue
+                    # Pending receipts have no observations; completed adapters
+                    # can retain real outcomes even when their rank group aborted.
+                    if "tests_executed" not in outcome:
+                        continue
                 expected_counts.add(outcome["worker_count"])
                 worker_ranks.append(outcome["worker_rank"])
                 worker_errors = outcome["infrastructure_errors"]
@@ -156,11 +159,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument(
-        "operation", choices=("begin", "start", "finish", "complete", "run")
+        "operation", choices=("begin", "start", "finish", "complete", "run", "native")
     )
     parser.add_argument("--status", type=int, default=0)
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--pytest-args", nargs=argparse.REMAINDER, default=[])
+    parser.add_argument("--summary", type=Path)
     args = parser.parse_args()
     args.directory.mkdir(parents=True, exist_ok=True)
     if args.operation == "begin":
@@ -178,6 +182,46 @@ def main() -> int:
         path = args.directory / f"pytest-{uuid.uuid4().hex}.json"
         write_report(path, {"complete": False})
         print(path)
+    elif args.operation == "native":
+        if (
+            args.receipt is None
+            or args.receipt.parent != args.directory
+            or args.summary is None
+        ):
+            parser.error("native requires a receipt and summary")
+        try:
+            report = json.loads(args.summary.read_text())
+            complete = report["complete"] is True
+            errors = list(report["infrastructure_errors"])
+            if report["synthetic"]:
+                errors.append("native run contains synthetic outcomes")
+            outcomes = report["outcomes"]
+            failures = report.get("failed_nodes", [])
+            if not isinstance(outcomes, dict) or not isinstance(failures, list):
+                raise ValueError("invalid outcome fields")
+            counts = [outcomes.get(name, 0) for name in ("passed", "failed")]
+            if any(type(count) is not int or count < 0 for count in counts):
+                raise ValueError("invalid outcome counts")
+            if any(not isinstance(failure, dict) for failure in failures):
+                raise ValueError("invalid failed nodes")
+            executed = sum(counts) - sum(
+                failure.get("synthetic", False) is True for failure in failures
+            )
+            if executed < 0:
+                raise ValueError("invalid synthetic failure count")
+        except (OSError, ValueError, KeyError, TypeError):
+            complete, errors, executed = False, ["missing or invalid native summary"], 0
+        write_report(
+            args.directory / args.receipt.stem / "worker-native.json",
+            dict(
+                complete=complete,
+                exit_code=args.status,
+                infrastructure_errors=errors,
+                tests_executed=executed,
+                worker_count=1,
+                worker_rank=0,
+            ),
+        )
     elif args.operation in ("finish", "run"):
         if args.receipt is None or args.receipt.parent != args.directory:
             parser.error("receipt must belong to the result directory")

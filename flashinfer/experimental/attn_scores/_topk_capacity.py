@@ -206,7 +206,6 @@ class _CapacityStepInputs:
             capacity.max_chunk_size,
             capacity.max_batch_size,
             capacity.compression_ratio,
-            num_keys,
             max_query_rows=max_query_rows,
         )
         self.score_windows = ()
@@ -376,6 +375,7 @@ class _CapacityStepInputs:
             cutlass.Int64(ranges[0].data_ptr()),
             cutlass.Int64(ranges[1].data_ptr()),
             *self._range_extents,
+            self.num_keys,
             _current_stream(self.device),
         )
         if self._ranges_compiled is None:
@@ -464,7 +464,12 @@ class _CapacityStepInputs:
 
         self.prepare()
         with torch.cuda.device(self.device):
-            args = (self._bound_args, self._next_n, _current_stream(self.device))
+            args = (
+                self._bound_args,
+                self._next_n,
+                self.num_keys,
+                _current_stream(self.device),
+            )
             assert self._compiled is not None
             self._compiled(*args)
             self._host_hint_validation.check(self)
@@ -491,6 +496,7 @@ class _CapacityStepInputs:
                     self._refresh_kernel,
                     tuple(self._args),
                     0,
+                    self.num_keys,
                     _current_stream(self.device),
                 )
             )

@@ -12,6 +12,7 @@
 """Reference-style coarse histogram, exact crossing-bin refinement, radix fallback."""
 
 from .. import memory as indexer_memory
+from ...._compile_cache import disk_cached_compile
 from ..pdl import pdl_prologue
 from .short_domain import candidate_bounds
 from .boundary_extremes import select_extreme
@@ -720,6 +721,7 @@ class Crossing:
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("selector_glmfull_short")
 def compile_selector(
     k,
     dtype,

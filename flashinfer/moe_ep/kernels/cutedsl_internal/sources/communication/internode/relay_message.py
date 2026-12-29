@@ -5,7 +5,8 @@ metadata slot (one :class:`TokenSrcMetadata` record plus zero padding, invariant
 route words (``node_expert | topk_slot << 16`` for every top-k route owned by the destination
 node, ``0xFFFF`` otherwise), the top-k weights (FP32 bits, zero where not routed), the FP4 token
 row and its scale factors. Every plane starts 16-byte aligned so the pack and the fan-out can
-move 16-byte vectors. The message stride rounds up to ``alignment``.
+move 16-byte vectors; the message stride rounds to ``alignment`` (4096 bytes at the production
+shape: hidden 7168, top-k 4).
 """
 
 from __future__ import annotations

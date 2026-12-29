@@ -26,6 +26,7 @@ import torch
 from torch.nn import functional as F
 
 import flashinfer.fused_moe as fused_moe
+from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from flashinfer.utils import (
     get_compute_capability,
@@ -62,8 +63,10 @@ _CUTLASS_MOE_ARCH_SKIP = pytest.mark.skipif(
 )
 
 # Peak host RSS 139-210 GiB on B200/GB200/GB300, 286 GiB on VR200 and up to
-# 119 GiB on H100 (flashinfer-ci nightlies, 2026-10).
-pytestmark = pytest.mark.node_exclusive
+# 119 GiB on H100 (flashinfer-ci nightlies, 2026-10), when compiling cold.
+# The host-heavy slot keeps that away from other host-heavy files without
+# idling the other GPUs, as for test_unified_moe_cutlass.py.
+pytestmark = pytest.mark.host_memory_heavy
 
 FLOAT4_E2M1_MAX = 6.0
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
@@ -2280,6 +2283,293 @@ def test_moe_fp8_block_scaling(
         torch.testing.assert_close(flash_output, ref_output, rtol=1e-1, atol=1e-1)
 
 
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 9 or not is_cuda_version_at_least("12.8"),
+    reason="DeepSeek FP8 block-scale MoE requires SM90 and CUDA 12.8+",
+)
+def test_moe_fp8_block_scaling_fused_quant_and_workspace():
+    """Verify SM90 fused pre-FC1/FC2 1x128 activation quantization (SwiGLU, non-gated
+    Relu2, empty local EP rank padding) and shrunk workspace sizing (no weight-shaped
+    internal runner workspace)."""
+    torch.manual_seed(321)
+    otype = torch.bfloat16
+    num_experts, top_k, hidden_size, intermediate_size = 8, 2, 256, 256
+
+    for activation_type in (ActivationType.Swiglu, ActivationType.Relu2):
+        is_gated = activation_type == ActivationType.Swiglu
+        fc1_rows = 2 * intermediate_size if is_gated else intermediate_size
+        w31_weight = (
+            torch.randn(num_experts, fc1_rows, hidden_size, dtype=otype, device="cuda")
+            / 10
+        )
+        # Differentiate the two 128-channel FC2 activation blocks so multi-column
+        # scale indexing is exercised without inflating Relu2 output magnitudes.
+        w31_weight[:, :128] *= 0.25
+        w2_weight = (
+            torch.randn(
+                num_experts, hidden_size, intermediate_size, dtype=otype, device="cuda"
+            )
+            / 10
+        )
+        w31_quant = torch.empty_like(w31_weight, dtype=torch.float8_e4m3fn)
+        w2_quant = torch.empty_like(w2_weight, dtype=torch.float8_e4m3fn)
+        w31_scales = torch.zeros(
+            num_experts,
+            ceil_div(fc1_rows, 128),
+            ceil_div(hidden_size, 128),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        w2_scales = torch.zeros(
+            num_experts,
+            ceil_div(hidden_size, 128),
+            ceil_div(intermediate_size, 128),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        for expert_id in range(num_experts):
+            w31, w31_s = per_block_cast_to_fp8(w31_weight[expert_id])
+            w2, w2_s = per_block_cast_to_fp8(w2_weight[expert_id])
+            w31_quant[expert_id].copy_(w31)
+            w31_scales[expert_id].copy_(w31_s)
+            w2_quant[expert_id].copy_(w2)
+            w2_scales[expert_id].copy_(w2_s)
+        w31_dequant = dequantize_block(w31_quant, w31_scales, otype, w31_weight.shape)
+        w2_dequant = dequantize_block(w2_quant, w2_scales, otype, w2_weight.shape)
+
+        # Start with a large batch (512) and step down to 1 on the same cached runner so
+        # TMA descriptor extents cannot silently rely on a retained high-water mark.
+        for batch_size in (512, 1, 19, 128):
+            x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.25
+            selected_experts = torch.stack(
+                [
+                    torch.randperm(num_experts, device="cuda")[:top_k]
+                    for _ in range(batch_size)
+                ]
+            ).to(torch.int32)
+            routing_weights = F.softmax(
+                torch.randn((batch_size, top_k), dtype=torch.float32, device="cuda"),
+                dim=1,
+            )
+            x_quant, x_scales = per_token_group_quant_fp8(x, group_size=128)
+            x_dequant = (
+                x_quant.to(otype).view(batch_size, -1, 128)
+                * x_scales.to(otype).unsqueeze(-1)
+            ).reshape_as(x)
+            ref_output = torch.zeros_like(x_dequant)
+            for eid in range(num_experts):
+                mask = selected_experts == eid
+                if mask.sum():
+                    tok_idx, k_idx = torch.where(mask)
+                    fc1 = x_dequant[tok_idx].float() @ w31_dequant[eid].float().T
+                    if is_gated:
+                        up, gate = fc1.chunk(2, dim=-1)
+                        h = (F.silu(gate) * up).to(otype)
+                    else:
+                        h = F.relu(fc1).square().to(otype)
+                    h_q, h_s = per_token_group_quant_fp8(h, group_size=128)
+                    h_dq = (
+                        h_q.to(otype).view(h.shape[0], -1, 128)
+                        * h_s.to(otype).unsqueeze(-1)
+                    ).reshape_as(h)
+                    out_e = h_dq @ w2_dequant[eid].T
+                    ref_output.index_add_(
+                        0,
+                        tok_idx,
+                        (out_e.float() * routing_weights[tok_idx, k_idx, None]).to(
+                            otype
+                        ),
+                    )
+
+            flash_output = torch.zeros_like(x)
+            fused_moe.cutlass_fused_moe(
+                x.contiguous(),
+                selected_experts,
+                routing_weights,
+                w31_quant.contiguous(),
+                w2_quant.contiguous(),
+                otype,
+                use_deepseek_fp8_block_scale=True,
+                quant_scales=[w31_scales.contiguous(), w2_scales.contiguous()],
+                activation_type=activation_type,
+                output=flash_output,
+            )
+            torch.testing.assert_close(flash_output, ref_output, rtol=1e-1, atol=1e-1)
+            cos = F.cosine_similarity(
+                flash_output.float().flatten(), ref_output.float().flatten(), dim=0
+            )
+            assert cos > 0.999, f"Cosine similarity too low: {cos}"
+
+        # Empty local EP rank (ep_size=2, ep_rank=1 with all tokens routed to rank 0):
+        # exercises padEmptyFp8BlockScaleMoeInput on the fused FP8 + scale layout.
+        if is_gated:
+            half_e = num_experts // 2
+            x_ep = torch.randn(7, hidden_size, dtype=otype, device="cuda")
+            sel_ep = torch.zeros((7, top_k), dtype=torch.int32, device="cuda")
+            sel_ep[:, 1] = (
+                1  # both experts in [0, half_e) -> 0 local tokens on ep_rank=1
+            )
+            rw_ep = torch.full((7, top_k), 0.5, dtype=torch.float32, device="cuda")
+            out_ep = torch.ones_like(x_ep)
+            fused_moe.cutlass_fused_moe(
+                x_ep,
+                sel_ep,
+                rw_ep,
+                w31_quant[half_e:].contiguous(),
+                w2_quant[half_e:].contiguous(),
+                otype,
+                ep_size=2,
+                ep_rank=1,
+                use_deepseek_fp8_block_scale=True,
+                quant_scales=[
+                    w31_scales[half_e:].contiguous(),
+                    w2_scales[half_e:].contiguous(),
+                ],
+                output=out_ep,
+            )
+            assert torch.equal(out_ep, torch.zeros_like(x_ep))
+
+    # Workspace size check: on SM90 prequantized runner, internal weight-shaped workspace is 0
+    # (for m=1, e=32, h=7168, inter=2048, unfused needed >220 MiB; fused needs <2 MiB).
+    mod = get_cutlass_fused_moe_module("90")
+    runner = mod.MoERunner(
+        x_dtype=otype,
+        weight_dtype=torch.float8_e4m3fn,
+        output_dtype=otype,
+        top_k=8,
+        tp_size=1,
+        tp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        cluster_size=1,
+        cluster_rank=0,
+        enable_alltoall=False,
+        use_deepseek_fp8_block_scale=True,
+        use_w4_group_scaling=False,
+        use_mxfp8_act_scaling=False,
+        min_latency_mode=False,
+        enable_pdl=False,
+        activation_type=ActivationType.Swiglu,
+        use_packed_weights=False,
+        use_fused_finalize=False,
+        use_wfp4afp8_humming=False,
+    )
+    ws_bytes = runner.fused_moe_runner.get_workspace_size(
+        1, 7168, 2048, 32, 8, 1, 0, 1, 0, False, int(ActivationType.Swiglu)
+    )
+    assert ws_bytes < 4 * 1024 * 1024, (
+        f"Expected shrunk fused workspace (<4 MiB), got {ws_bytes}"
+    )
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 9,
+    reason="DeepSeek FP8 block-scale MoE is only supported on SM90",
+)
+def test_moe_fp8_block_scaling_dynamic_expected_m():
+    """Verify FP8 block-scale MoE across batch sizes spanning the SwapAB threshold
+    (expected_tokens_per_expert < 32 vs >= 32) on a single cached runner instance,
+    including pre-allocated workspace reuse from large M down to small M."""
+    torch.manual_seed(123)
+    otype = torch.bfloat16
+    num_experts, top_k, hidden_size, intermediate_size = 32, 4, 256, 128
+
+    w31_weight = (
+        torch.randn(
+            num_experts, 2 * intermediate_size, hidden_size, dtype=otype, device="cuda"
+        )
+        / 10
+    )
+    w2_weight = (
+        torch.randn(
+            num_experts, hidden_size, intermediate_size, dtype=otype, device="cuda"
+        )
+        / 10
+    )
+    w31_quant = torch.empty_like(w31_weight, dtype=torch.float8_e4m3fn)
+    w2_quant = torch.empty_like(w2_weight, dtype=torch.float8_e4m3fn)
+    w31_scales = torch.zeros(
+        num_experts,
+        ceil_div(2 * intermediate_size, 128),
+        ceil_div(hidden_size, 128),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    w2_scales = torch.zeros(
+        num_experts,
+        ceil_div(hidden_size, 128),
+        ceil_div(intermediate_size, 128),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    for expert_id in range(num_experts):
+        w31, w31_s = per_block_cast_to_fp8(w31_weight[expert_id])
+        w2, w2_s = per_block_cast_to_fp8(w2_weight[expert_id])
+        w31_quant[expert_id].copy_(w31)
+        w31_scales[expert_id].copy_(w31_s)
+        w2_quant[expert_id].copy_(w2)
+        w2_scales[expert_id].copy_(w2_s)
+    w31_dequant = dequantize_block(w31_quant, w31_scales, otype, w31_weight.shape)
+    w2_dequant = dequantize_block(w2_quant, w2_scales, otype, w2_weight.shape)
+
+    # Run large M first (expected_m = 512 * 4 / 32 = 64 >= 32, normal tile), then
+    # small M (expected_m = 64 * 4 / 32 = 8 < 32 and 1 * 4 / 32 = 1, SwapAB tile).
+    for batch_size in (512, 64, 1, 256):
+        x = torch.randn(batch_size, hidden_size, dtype=otype, device="cuda") * 0.5
+        selected_experts = torch.stack(
+            [
+                torch.randperm(num_experts, device="cuda")[:top_k]
+                for _ in range(batch_size)
+            ]
+        ).to(torch.int32)
+        routing_weights = F.softmax(
+            torch.randn((batch_size, top_k), dtype=torch.float32, device="cuda"), dim=1
+        )
+        x_quant, x_scales = per_token_group_quant_fp8(x, group_size=128)
+        x_dequant = (
+            x_quant.to(otype).view(batch_size, -1, 128)
+            * x_scales.to(otype).unsqueeze(-1)
+        ).reshape_as(x)
+        ref_output = torch.zeros_like(x_dequant)
+        for eid in range(num_experts):
+            mask = selected_experts == eid
+            if mask.sum():
+                tok_idx, k_idx = torch.where(mask)
+                fc1 = x_dequant[tok_idx].float() @ w31_dequant[eid].float().T
+                up, gate = fc1.chunk(2, dim=-1)
+                h = (F.silu(gate) * up).to(otype)
+                h_q, h_s = per_token_group_quant_fp8(h, group_size=128)
+                h_dq = (
+                    h_q.to(otype).view(h.shape[0], -1, 128)
+                    * h_s.to(otype).unsqueeze(-1)
+                ).reshape_as(h)
+                out_e = h_dq @ w2_dequant[eid].T
+                ref_output.index_add_(
+                    0,
+                    tok_idx,
+                    (out_e.float() * routing_weights[tok_idx, k_idx, None]).to(otype),
+                )
+        flash_output = torch.zeros_like(x)
+        fused_moe.cutlass_fused_moe(
+            x.contiguous(),
+            selected_experts,
+            routing_weights,
+            w31_quant.contiguous(),
+            w2_quant.contiguous(),
+            otype,
+            use_deepseek_fp8_block_scale=True,
+            quant_scales=[w31_scales.contiguous(), w2_scales.contiguous()],
+            output=flash_output,
+        )
+        torch.testing.assert_close(flash_output, ref_output, rtol=1e-1, atol=1e-1)
+        cos = F.cosine_similarity(
+            flash_output.float().flatten(), ref_output.float().flatten(), dim=0
+        )
+        assert cos > 0.999, (
+            f"Cosine similarity too low for batch_size={batch_size}: {cos}"
+        )
+
+
 def quant_mxfp4_batches(a, num_experts):
     quant_a = []
     sfs = []
@@ -3510,9 +3800,14 @@ def test_moe_nvfp4_prequantized_partial_sf_group_empty_expert():
     reason="NVFP4 is only supported on SM100+",
 )
 @_CUTLASS_MOE_ARCH_SKIP
-@pytest.mark.parametrize("num_experts", [1, 2])
-def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
-    """Pre-quantized NVFP4 allows a [1] per-expert FC1 scale for 1 expert, and rejects >1 experts."""
+@pytest.mark.parametrize(
+    "swizzled_input_sf", [True, False], ids=["swizzled_sf", "linear_sf"]
+)
+@pytest.mark.parametrize("num_experts", [1, 4])
+def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(
+    num_experts, swizzled_input_sf
+):
+    """Pre-quantized NVFP4 accepts a broadcast [num_experts] FC1 activation scale matching scalar."""
     hidden_size, intermediate_size, num_tokens = 128, 128, 64
     case = _build_prequantized_nvfp4_moe_case(
         num_tokens,
@@ -3526,6 +3821,7 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
         torch.arange(num_tokens, device="cuda", dtype=torch.int32) % num_experts
     ).unsqueeze(1)
     weights = torch.ones((num_tokens, 1), device="cuda", dtype=torch.float32)
+    x_sf = case["x_sf_swiz"] if swizzled_input_sf else case["x_sf_lin"]
 
     per_expert_scales = list(case["quant_scales"])
     per_expert_scales[0] = case["a1_gs"].repeat(num_experts)
@@ -3533,22 +3829,6 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
     out_per_expert = torch.empty(
         (num_tokens, hidden_size), device="cuda", dtype=case["otype"]
     )
-    if num_experts > 1:
-        with pytest.raises(RuntimeError, match="per-expert FC1 activation scale"):
-            fused_moe.cutlass_fused_moe(
-                case["x_q"],
-                selected,
-                weights,
-                case["w1_q"],
-                case["w2_q"],
-                case["otype"],
-                quant_scales=per_expert_scales,
-                input_sf=case["x_sf_swiz"],
-                swizzled_input_sf=True,
-                output=out_per_expert,
-            )
-        return
-
     out_scalar = torch.empty_like(out_per_expert)
     fused_moe.cutlass_fused_moe(
         case["x_q"],
@@ -3558,8 +3838,8 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
         case["w2_q"],
         case["otype"],
         quant_scales=case["quant_scales"],
-        input_sf=case["x_sf_swiz"],
-        swizzled_input_sf=True,
+        input_sf=x_sf,
+        swizzled_input_sf=swizzled_input_sf,
         output=out_scalar,
     )
     fused_moe.cutlass_fused_moe(
@@ -3570,10 +3850,11 @@ def test_moe_nvfp4_prequantized_per_expert_fc1_act_scale(num_experts):
         case["w2_q"],
         case["otype"],
         quant_scales=per_expert_scales,
-        input_sf=case["x_sf_swiz"],
-        swizzled_input_sf=True,
+        input_sf=x_sf,
+        swizzled_input_sf=swizzled_input_sf,
         output=out_per_expert,
     )
+    assert torch.isfinite(out_per_expert).all()
     torch.testing.assert_close(out_per_expert, out_scalar, rtol=0, atol=0)
 
 
@@ -5049,6 +5330,7 @@ def test_moe_fp8_mxfp4_humming_tiny_amax_stays_finite(tiny_stage):
 W4A8_CORRECTNESS_CONFIGS = [
     (1, 512, 2, 2, 512),
     (4, 512, 2, 2, 512),
+    (4097, 512, 2, 2, 512),  # expanded_num_rows=8194 -> kProcessRows=4 tail check
 ]
 
 
@@ -5371,6 +5653,7 @@ def test_workspace_cpu_tensor_rejected():
     reason="workspace device-guard test requires two CUDA devices",
 )
 @_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.gpu_resources(count=2)
 def test_workspace_device_tracks_input_not_current_device():
     with torch.cuda.device(1):
         inputs = _make_ws_inputs(64)
@@ -5512,6 +5795,543 @@ def test_vectorized_kernel_rejects_misaligned_input():
             torch.bfloat16,
             quant_scales=None,
             output=torch.empty_like(x),
+        )
+
+
+def _load_prequant_scale_test_module():
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.core import gen_jit_spec
+    from flashinfer.jit.utils import write_if_different
+
+    gen_dir = jit_env.FLASHINFER_GEN_SRC_DIR / "test_prequant_scale_bounds"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    binding = gen_dir / "prequant_scale_test_binding.cu"
+    src = r"""
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <tvm/ffi/container/tensor.h>
+#include "tvm_ffi_utils.h"
+#include "tensorrt_llm/kernels/preQuantScaleKernel.h"
+
+using tvm::ffi::Optional;
+using tvm::ffi::TensorView;
+
+void run_prequant_scale(TensorView out, TensorView act, TensorView scale,
+                        int64_t rows, int64_t cols, Optional<TensorView> valid_tokens) {
+  cudaStream_t stream = get_stream(act.device());
+  int64_t const* valid_ptr =
+      valid_tokens.has_value() ? static_cast<int64_t const*>(valid_tokens.value().data_ptr())
+                               : nullptr;
+  auto in_dt = act.dtype();
+  auto out_dt = out.dtype();
+  if (in_dt.code == kDLBfloat && in_dt.bits == 16 && out_dt.code == kDLBfloat && out_dt.bits == 16) {
+    tensorrt_llm::kernels::apply_per_channel_scale_kernel_launcher<__nv_bfloat16, __nv_bfloat16>(
+        static_cast<__nv_bfloat16*>(out.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(act.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(scale.data_ptr()),
+        static_cast<int>(rows), static_cast<int>(cols), valid_ptr, stream);
+  } else if (in_dt.code == kDLFloat && in_dt.bits == 16 && out_dt.code == kDLFloat && out_dt.bits == 16) {
+    tensorrt_llm::kernels::apply_per_channel_scale_kernel_launcher<half, half>(
+        static_cast<half*>(out.data_ptr()),
+        static_cast<half const*>(act.data_ptr()),
+        static_cast<half const*>(scale.data_ptr()),
+        static_cast<int>(rows), static_cast<int>(cols), valid_ptr, stream);
+  } else {
+    tensorrt_llm::kernels::apply_per_channel_scale_kernel_launcher<__nv_bfloat16, __nv_fp8_e4m3>(
+        static_cast<__nv_fp8_e4m3*>(out.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(act.data_ptr()),
+        static_cast<__nv_bfloat16 const*>(scale.data_ptr()),
+        static_cast<int>(rows), static_cast<int>(cols), valid_ptr, stream);
+  }
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_prequant_scale, run_prequant_scale);
+"""
+    write_if_different(binding, src)
+    spec = gen_jit_spec(
+        "test_prequant_scale_bounds",
+        [
+            binding,
+            jit_env.FLASHINFER_CSRC_DIR
+            / "nv_internal/tensorrt_llm/kernels/preQuantScaleKernel.cu",
+        ],
+        extra_cuda_cflags=["-DENABLE_BF16", "-DENABLE_FP8"],
+        extra_include_paths=[
+            jit_env.FLASHINFER_CSRC_DIR / "nv_internal",
+            jit_env.FLASHINFER_CSRC_DIR / "nv_internal/include",
+        ],
+    )
+    return spec.build_and_load()
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize(
+    "rows,cols",
+    [
+        (1025, 4096),  # kProcessRows = 4, 1 valid row in last block
+        (4099, 4096),  # kProcessRows = 8, 3 valid rows in last block
+        (16389, 4096),  # kProcessRows = 16, 5 valid rows in last block
+    ],
+)
+@pytest.mark.parametrize(
+    "in_dtype,out_dtype",
+    [
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float8_e4m3fn),
+    ],
+)
+def test_prequant_scale_kernel_row_bounds(rows, cols, in_dtype, out_dtype):
+    """Regression test for #23011: apply_per_channel_scale must not read or
+    write past `rows` or `*num_valid_tokens_ptr` when kProcessRows > 1."""
+    if out_dtype == torch.float8_e4m3fn and get_compute_capability(
+        torch.device("cuda")
+    ) < (8, 9):
+        pytest.skip("FP8 E4M3 requires SM89+")
+    torch.manual_seed(0)
+    mod = _load_prequant_scale_test_module()
+    guard_rows = 16
+    act = torch.randn(rows, cols, dtype=in_dtype, device="cuda")
+    scale = torch.rand(cols, dtype=in_dtype, device="cuda") * 0.5 + 0.75
+
+    # 1. Exact `rows` bound with 16 canary rows immediately past `rows`.
+    canary_val = 7.0
+    out_full = torch.full(
+        (rows + guard_rows, cols), canary_val, dtype=in_dtype, device="cuda"
+    )
+    if out_dtype == torch.float8_e4m3fn:
+        out_full = out_full.to(out_dtype)
+    mod.run_prequant_scale(out_full[:rows], act, scale, rows, cols, None)
+    expected_canary = torch.full(
+        (guard_rows, cols), canary_val, dtype=in_dtype, device="cuda"
+    )
+    if out_dtype == torch.float8_e4m3fn:
+        expected_canary = expected_canary.to(out_dtype)
+        assert torch.equal(
+            out_full[rows:].view(torch.uint8), expected_canary.view(torch.uint8)
+        )
+        ref = (act * scale).to(out_dtype)
+        assert torch.equal(out_full[:rows].view(torch.uint8), ref.view(torch.uint8))
+    else:
+        assert torch.equal(out_full[rows:], expected_canary)
+        ref = act * scale
+        assert torch.equal(out_full[:rows], ref)
+
+    # 2. Dynamic `*num_valid_tokens_ptr` smaller than `rows` and non-multiple of kProcessRows.
+    valid_n = rows - 2
+    valid_tensor = torch.tensor([valid_n], dtype=torch.int64, device="cuda")
+    out_dyn = expected_canary[:1].expand(rows, cols).clone()
+    mod.run_prequant_scale(out_dyn, act, scale, rows, cols, valid_tensor)
+    tail_ref = expected_canary[:1].expand(rows - valid_n, cols)
+    if out_dtype == torch.float8_e4m3fn:
+        assert torch.equal(
+            out_dyn[valid_n:].view(torch.uint8), tail_ref.view(torch.uint8)
+        )
+    else:
+        assert torch.equal(out_dyn[valid_n:], tail_ref)
+
+
+# ---------------------------------------------------------------------------
+# Device-side token count (num_active_tokens) and fp32 output
+# ---------------------------------------------------------------------------
+_NAT_FILL = 7.0
+_NAT_HIDDEN, _NAT_INTER, _NAT_EXPERTS, _NAT_TOP_K = 256, 256, 8, 2
+
+
+def _num_active_tokens_case(
+    num_rows,
+    num_active,
+    *,
+    seed=0,
+    ep_size=2,
+    ep_rank=1,
+    bias=False,
+    dtype=torch.bfloat16,
+):
+    """An expert-parallel case for the device token count. Rows at or beyond ``num_active``
+    carry stale routing ids that name a local expert, so a kernel that reads them does extra
+    work and writes those rows. The last live row routes only to the other rank's experts, so
+    the finalize has to handle a live token without a local expert."""
+    torch.manual_seed(seed)
+    local = _NAT_EXPERTS // ep_size
+    x = torch.randn(num_rows, _NAT_HIDDEN, dtype=dtype, device="cuda") / 5
+    w31 = (
+        torch.randn(local, 2 * _NAT_INTER, _NAT_HIDDEN, dtype=dtype, device="cuda") / 5
+    )
+    w2 = torch.randn(local, _NAT_HIDDEN, _NAT_INTER, dtype=dtype, device="cuda") / 5
+    router_logits = torch.randn(
+        num_rows, _NAT_EXPERTS, dtype=torch.float32, device="cuda"
+    )
+    routing_weights, selected_experts = compute_routing(router_logits, _NAT_TOP_K)
+    selected_experts = selected_experts.to(torch.int32)
+    other_rank = (ep_rank + 1) % ep_size
+    selected_experts[num_active - 1] = (
+        torch.arange(_NAT_TOP_K, dtype=torch.int32, device="cuda") + other_rank * local
+    )
+    selected_experts[num_active:] = ep_rank * local
+    kwargs = dict(quant_scales=None, ep_size=ep_size, ep_rank=ep_rank)
+    if bias:
+        kwargs["fc1_expert_biases"] = (
+            torch.randn(local, 2 * _NAT_INTER, dtype=dtype, device="cuda") / 5
+        )
+        kwargs["fc2_expert_biases"] = (
+            torch.randn(local, _NAT_HIDDEN, dtype=dtype, device="cuda") / 5
+        )
+    return dict(
+        x=x,
+        selected_experts=selected_experts,
+        routing_weights=routing_weights,
+        w31=w31,
+        w2=w2,
+        count=torch.tensor([num_active], dtype=torch.int32, device="cuda"),
+        num_active=num_active,
+        kwargs=kwargs,
+    )
+
+
+def _nat_call(case, output_dtype, out, rows=None, **overrides):
+    """Run the kernel on the first ``rows`` rows of the case (all when None) into ``out``."""
+    n = case["x"].shape[0] if rows is None else rows
+    fused_moe.cutlass_fused_moe(
+        case["x"][:n].contiguous(),
+        case["selected_experts"][:n].contiguous(),
+        case["routing_weights"][:n].contiguous(),
+        case["w31"],
+        case["w2"],
+        output_dtype,
+        output=out,
+        **dict(case["kwargs"], **overrides),
+    )
+    return out
+
+
+def _nat_bounded(case, output_dtype, **overrides):
+    """The bounded call: the whole buffer with ``num_active_tokens``, output pre-filled."""
+    out = torch.full(case["x"].shape, _NAT_FILL, dtype=output_dtype, device="cuda")
+    return _nat_call(
+        case, output_dtype, out, num_active_tokens=case["count"], **overrides
+    )
+
+
+def _nat_reference(case, **overrides):
+    """The unbounded kernel on the live prefix alone, in the case's dtype, unfused finalize,
+    pre-filled."""
+    n, dtype = case["num_active"], case["x"].dtype
+    out = torch.full((n, _NAT_HIDDEN), _NAT_FILL, dtype=dtype, device="cuda")
+    return _nat_call(case, dtype, out, rows=n, use_fused_finalize=False, **overrides)
+
+
+def _nat_check(case, out, ref, *, enable_alltoall=False):
+    """The contract: live rows match the unbounded kernel, rows past the count are untouched,
+    and a live row without a local expert is zeroed (left alone under all-to-all)."""
+    n = case["num_active"]
+    torch.testing.assert_close(out[:n].to(ref.dtype), ref, rtol=1e-2, atol=1e-2)
+    assert torch.equal(out[n:], torch.full_like(out[n:], _NAT_FILL)), (
+        "rows past the count written"
+    )
+    expected = _NAT_FILL if enable_alltoall else 0.0
+    assert torch.equal(out[n - 1], torch.full_like(out[n - 1], expected))
+
+
+@pytest.mark.parametrize(
+    "num_rows,num_active,dtype",
+    [(128, 50, torch.bfloat16), (512, 300, torch.bfloat16), (128, 50, torch.float16)],
+)
+@pytest.mark.parametrize("enable_alltoall", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens(num_rows, num_active, dtype, enable_alltoall, bias):
+    """Rows at or beyond ``num_active_tokens`` are ignored (stale routing ids included) and left
+    untouched, the live rows match the unbounded kernel, and the fp32 output is the bf16 or fp16
+    output's accumulation before its final rounding: both bounded calls take the default tactic
+    and the unfused finalize. (128, 50) takes the fused single-block expert-map prologue,
+    (512, 300) the three-step one. Biases are read in the GEMM dtype for both output dtypes."""
+    case = _num_active_tokens_case(num_rows, num_active, bias=bias, dtype=dtype)
+    ref = _nat_reference(case, enable_alltoall=enable_alltoall, profile_ids=[-1, -1])
+    out_half = _nat_bounded(
+        case, dtype, enable_alltoall=enable_alltoall, profile_ids=[-1, -1]
+    )
+    out_fp32 = _nat_bounded(
+        case, torch.float32, enable_alltoall=enable_alltoall, profile_ids=[-1, -1]
+    )
+    _nat_check(case, out_half, ref, enable_alltoall=enable_alltoall)
+    _nat_check(case, out_fp32, ref, enable_alltoall=enable_alltoall)
+    assert torch.equal(out_fp32[:num_active].to(dtype), out_half[:num_active])
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_cuda_graph_replay():
+    """One captured graph replayed at two counts over rewritten inputs: each replay equals the
+    eager bounded call, rows between the second and the first count keep the first replay's
+    values, rows past the first count keep the fill. The count tensor is the fixed-address int32
+    scalar the API is for, and the workspace is the pre-sized buffer a graph needs."""
+    num_rows, first, second = 512, 300, 100
+    case = _num_active_tokens_case(num_rows, first)
+    workspace = torch.empty(
+        fused_moe.cutlass_fused_moe_workspace_size(
+            num_rows,
+            _NAT_HIDDEN,
+            _NAT_INTER,
+            _NAT_EXPERTS,
+            _NAT_TOP_K,
+            x_dtype=torch.bfloat16,
+            weight_dtype=torch.bfloat16,
+            output_dtype=torch.float32,
+            ep_size=2,
+            ep_rank=1,
+            use_fused_finalize=False,
+        ),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    out = torch.full(
+        (num_rows, _NAT_HIDDEN), _NAT_FILL, dtype=torch.float32, device="cuda"
+    )
+    overrides = dict(
+        num_active_tokens=case["count"],
+        workspace_buffer=workspace,
+        profile_ids=[-1, -1],
+    )
+    for _ in range(2):  # runner construction and allocator warm-up outside the capture
+        _nat_call(case, torch.float32, out, **overrides)
+    torch.cuda.synchronize()
+    out.fill_(_NAT_FILL)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _nat_call(case, torch.float32, out, **overrides)
+    torch.cuda.synchronize()
+
+    def rewrite_inputs(seed, num_active):
+        fresh = _num_active_tokens_case(num_rows, num_active, seed=seed)
+        for name in ("x", "selected_experts", "routing_weights", "w31", "w2"):
+            case[name].copy_(fresh[name])
+        case["count"].fill_(num_active)
+        case["num_active"] = num_active
+
+    rewrite_inputs(1, first)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, _nat_bounded(case, torch.float32, profile_ids=[-1, -1]))
+    after_first = out.clone()
+
+    rewrite_inputs(2, second)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected = _nat_bounded(case, torch.float32, profile_ids=[-1, -1])
+    assert torch.equal(out[:second], expected[:second])
+    assert torch.equal(out[second:], after_first[second:])
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_every_gemm2_tactic():
+    """With the count every GEMM2 tactic the runner offers leaves the rows past the count alone,
+    and no runner with the fused finalize is built for a bounded call: the FINALIZE epilogue,
+    which zero-fills the whole output, is not in the tactic list it can select from."""
+    case = _num_active_tokens_case(128, 50)
+    major, minor = get_compute_capability(torch.device("cuda"))
+    runner_dict = get_cutlass_fused_moe_module(
+        f"{major * 10 + minor}"
+    ).MoERunner.runner_dict
+    runners_before = set(runner_dict)
+    ref = _nat_reference(case, profile_ids=[-1, -1])
+    _nat_check(case, _nat_bounded(case, torch.bfloat16, profile_ids=[-1, -1]), ref)
+    # (x, weight, output, deepseek_fp8, w4_group, mxfp8_act, packed, fused_finalize, humming)
+    runner = runner_dict[
+        (
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.bfloat16,
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,
+        )
+    ]
+    gemm1_count = runner.get_gemm1_tactic_count()
+    gemm2_count = runner.get_gemm2_tactic_count()
+    assert gemm2_count > 0
+    ran, rejected = 0, []
+    for tactic in range(gemm2_count):
+        try:
+            out = _nat_bounded(
+                case, torch.bfloat16, profile_ids=[-1, gemm1_count + tactic]
+            )
+            torch.cuda.synchronize()
+        except (
+            RuntimeError
+        ) as err:  # a tactic this shape cannot run says nothing about the count
+            rejected.append((tactic, str(err).splitlines()[0][:120]))
+            continue
+        ran += 1
+        _nat_check(case, out, ref)
+    assert ran, rejected
+    new_runners = set(runner_dict) - runners_before
+    assert all(key[7] is False for key in new_runners), new_runners
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_autotune():
+    """Autotuning a bounded fp32 call profiles the unfused runner (GEMM2 buffers in the GEMM
+    dtype) and keeps the contract; the call outside the tuning context reuses the winner."""
+    case = _num_active_tokens_case(512, 300)
+    ref = _nat_reference(case)
+    with autotune(True):
+        _nat_check(case, _nat_bounded(case, torch.float32), ref)
+    _nat_check(case, _nat_bounded(case, torch.float32), ref)
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] not in [10],
+    reason="MXFP8xMXFP8 is only supported on SM100 for now",
+)
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_mxfp8_fp32_output():
+    """MXFP8 activations with the count and fp32 output: the GEMMs produce bf16 and the finalize
+    stores the fp32 accumulation. Live rows match the unbounded bf16 kernel, rows past the count
+    are untouched, and fp32 rounded to bf16 equals the bounded bf16 output."""
+    torch.manual_seed(0)
+    num_rows, num_active = 256, 100
+    hidden, inter, e, top_k = _NAT_HIDDEN, _NAT_INTER, _NAT_EXPERTS, _NAT_TOP_K
+    x = torch.randn(num_rows, hidden, dtype=torch.bfloat16, device="cuda")
+    w1 = torch.randn((e, 2 * inter, hidden), device="cuda", dtype=torch.bfloat16) / 10
+    w2 = torch.randn((e, hidden, inter), device="cuda", dtype=torch.bfloat16) / 10
+    mxfp8_w1, w1_scale = quant_mxfp8_batches(w1, e)
+    mxfp8_w2, w2_scale = quant_mxfp8_batches(w2, e)
+    quant_scales = [
+        pack_mxfp8_scales_u8_to_int32_batches(w1_scale, 2 * inter, hidden),
+        torch.ones(e, device="cuda", dtype=torch.float32),
+        pack_mxfp8_scales_u8_to_int32_batches(w2_scale, hidden, inter),
+        torch.ones(e, device="cuda", dtype=torch.float32),
+    ]
+    router_logits = torch.randn(num_rows, e, dtype=torch.float32, device="cuda")
+    routing_weights, selected_experts = compute_routing(router_logits, top_k)
+    selected_experts = selected_experts.to(torch.int32)
+    selected_experts[num_active:] = 3  # stale ids past the count name an expert
+    count = torch.tensor([num_active], dtype=torch.int32, device="cuda")
+
+    def run(rows, output_dtype, **overrides):
+        # A prefix quantizes to the same fp8 values row by row; its block scales come from its
+        # own quantization, in the swizzled layout the kernel expects for that many rows.
+        x_fp8, x_sf = mxfp8_quantize(x[:rows].contiguous(), True, 32)
+        out = torch.full((rows, hidden), _NAT_FILL, dtype=output_dtype, device="cuda")
+        fused_moe.cutlass_fused_moe(
+            x_fp8,
+            selected_experts[:rows].contiguous(),
+            routing_weights[:rows].contiguous(),
+            mxfp8_w1.contiguous(),
+            mxfp8_w2.contiguous(),
+            output_dtype,
+            quant_scales=quant_scales,
+            input_sf=x_sf,
+            use_mxfp8_act_scaling=True,
+            output=out,
+            profile_ids=[-1, -1],
+            **overrides,
+        )
+        return out
+
+    ref = run(num_active, torch.bfloat16, use_fused_finalize=False)
+    out_bf16 = run(num_rows, torch.bfloat16, num_active_tokens=count)
+    out_fp32 = run(num_rows, torch.float32, num_active_tokens=count)
+    for out in (out_bf16, out_fp32):
+        torch.testing.assert_close(
+            out[:num_active].to(torch.bfloat16), ref, rtol=1e-2, atol=1e-2
+        )
+        assert torch.equal(
+            out[num_active:], torch.full_like(out[num_active:], _NAT_FILL)
+        )
+    assert torch.equal(out_fp32[:num_active].to(torch.bfloat16), out_bf16[:num_active])
+
+
+@pytest.mark.parametrize("ep_size", [1, 2])
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_zero(ep_size):
+    """A zero count is a legitimate step (a rank without live tokens inside a replayed graph): the
+    kernels run with no local row and leave the output untouched, on a single rank as on an
+    expert-parallel one. A negative count is clamped to zero. The grouped GEMMs take their
+    problem shapes from the device offsets, so no padding is involved."""
+    case = _num_active_tokens_case(128, 1, ep_size=ep_size, ep_rank=ep_size - 1)
+    case["num_active"] = 0
+    for count in (0, -5):
+        case["count"].fill_(count)
+        for output_dtype in (torch.bfloat16, torch.float32):
+            out = _nat_bounded(case, output_dtype, profile_ids=[-1, -1])
+            torch.cuda.synchronize()
+            assert torch.equal(out, torch.full_like(out, _NAT_FILL))
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_zero_dim_count():
+    """A zero-dimensional count is the same scalar as a one-element vector."""
+    case = _num_active_tokens_case(128, 50)
+    expected = _nat_bounded(case, torch.bfloat16, profile_ids=[-1, -1])
+    out = torch.full(case["x"].shape, _NAT_FILL, dtype=torch.bfloat16, device="cuda")
+    _nat_call(
+        case,
+        torch.bfloat16,
+        out,
+        num_active_tokens=case["count"].reshape(()),
+        profile_ids=[-1, -1],
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_num_active_tokens_rejections():
+    """The contract checks on the count and on fp32 output fire before any kernel work."""
+    case = _num_active_tokens_case(128, 50)
+    count = case["count"]
+
+    def call(output_dtype=torch.bfloat16, **overrides):
+        out = torch.empty(case["x"].shape, dtype=output_dtype, device="cuda")
+        return _nat_call(case, output_dtype, out, **overrides)
+
+    with pytest.raises(ValueError, match="use_fused_finalize=True cannot be combined"):
+        call(num_active_tokens=count, use_fused_finalize=True)
+    with pytest.raises(ValueError, match="use_fused_finalize=True cannot be combined"):
+        call(output_dtype=torch.float32, use_fused_finalize=True)
+    with pytest.raises(
+        ValueError, match="backend='cake' does not take num_active_tokens"
+    ):
+        call(num_active_tokens=count, backend="cake")
+    with pytest.raises(ValueError, match="not supported in min_latency_mode"):
+        call(num_active_tokens=count, min_latency_mode=True)
+    with pytest.raises(
+        ValueError, match="not supported with use_deepseek_fp8_block_scale"
+    ):
+        call(num_active_tokens=count, use_deepseek_fp8_block_scale=True)
+    with pytest.raises(ValueError, match="Invalid dtype of num_active_tokens"):
+        call(num_active_tokens=count.to(torch.int64))
+    with pytest.raises(ValueError, match="Invalid device of num_active_tokens"):
+        call(num_active_tokens=count.cpu())
+    with pytest.raises(ValueError, match="Invalid shape of num_active_tokens"):
+        call(num_active_tokens=torch.tensor([50, 50], dtype=torch.int32, device="cuda"))
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_moe_fp32_output_rejects_quantized_activations():
+    """fp32 output is a finalize-side conversion of the bf16/fp16 runners and of the MXFP8
+    runner; a per-tensor fp8 runner rejects it when it is built, before any kernel work."""
+    m, hidden, inter, e, top_k = 8, 128, 128, 2, 1
+    x = torch.zeros((m, hidden), dtype=torch.float8_e4m3fn, device="cuda")
+    w31 = torch.zeros((e, 2 * inter, hidden), dtype=torch.float8_e4m3fn, device="cuda")
+    w2 = torch.zeros((e, hidden, inter), dtype=torch.float8_e4m3fn, device="cuda")
+    per_expert = torch.ones(e, dtype=torch.float32, device="cuda")
+    scalar = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+    with pytest.raises(RuntimeError, match="float32 output is supported for"):
+        fused_moe.cutlass_fused_moe(
+            x,
+            torch.zeros((m, top_k), dtype=torch.int32, device="cuda"),
+            torch.ones((m, top_k), dtype=torch.float32, device="cuda"),
+            w31,
+            w2,
+            torch.float32,
+            quant_scales=[per_expert, scalar, per_expert, scalar],
+            output=torch.empty((m, hidden), dtype=torch.float32, device="cuda"),
         )
 
 

@@ -44,7 +44,8 @@ Runner provisioning and authorization remain the host security boundary.
 and newly added runners do not start cold. The workflow's "Configure compile
 cache" step selects it with `CI_COMPILE_CACHE_S3_URL` and
 `CI_COMPILE_CACHE_S3_LANE` (GPU plus `part1`..`part5` for the A10G shards,
-`all` otherwise). Objects live at
+`single`/`multi` for the two H100 jobs, whose `single` seed targeted H100 runs
+read, `all` otherwise). Objects live at
 `s3://<SCCACHE_BUCKET>/compile-cache/main/<image ID>/<GPU>/<lane>.tar.gz` and
 are read anonymously over HTTPS.
 

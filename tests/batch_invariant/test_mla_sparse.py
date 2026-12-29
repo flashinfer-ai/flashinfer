@@ -1385,6 +1385,7 @@ def test_list_validation_during_capture_and_arrays_in_refused_slots():
         stable(rows, qk_rope_head_dim=False)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "capture_plan_device", [True, False], ids=["plan-device", "caller-device"]
 )

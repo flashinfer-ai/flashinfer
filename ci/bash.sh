@@ -95,6 +95,10 @@ if [[ ${USE_GPU} == "true" ]]; then
     export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+${PYTEST_ADDOPTS} }--ignore=tests/infra/test_sharding"
     DOCKER_ENV="${DOCKER_ENV} -e PYTEST_ADDOPTS"
 
+    if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" || -n "${CHANGE_ID:-}" ]]; then
+        DOCKER_ENV="${DOCKER_ENV} -e FLASHINFER_FROST_MOE_CASES_PER_PATH=1"
+    fi
+
     # Forward CI_GPU_NAME so summary.py can record the lane without a torch import.
     if [[ -n "${CI_GPU_NAME:-}" ]]; then
         DOCKER_ENV="${DOCKER_ENV} -e CI_GPU_NAME"

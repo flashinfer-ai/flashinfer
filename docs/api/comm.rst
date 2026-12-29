@@ -1175,7 +1175,8 @@ TP MoE Finalize + RMSNorm
 -------------------------
 
 Tensor-parallel MoE finalize fused with the all-reduce and per-expert RMSNorm,
-over an NVLink multicast workspace (hidden size 4096, top-k 8). Initialize the
+over an NVLink multicast workspace (top-k 8, configurable hidden size such as
+4096 or 8192, shared BF16 or per-expert FP32 RMSNorm scale). Initialize the
 process-wide workspace collectively with ``init_tp_moe_finalize_rmsnorm`` before
 the first call.
 

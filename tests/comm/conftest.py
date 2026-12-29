@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import os
 import sys
 
@@ -62,7 +63,29 @@ def pytest_sessionfinish(session, exitstatus):
 Shared test utilities for comm tests.
 """
 
+
+import pynvml
+import torch
+
 from flashinfer.comm.mnnvl import MnnvlMemory
+
+# What NVML raises on a host without an NVIDIA driver.
+_NO_NVIDIA_DRIVER = (
+    pynvml.NVMLError_LibraryNotFound,
+    pynvml.NVMLError_DriverNotLoaded,
+)
+
+
+def init_nvml() -> None:
+    """Initialize NVML for a test module, unless the host has no NVIDIA driver.
+
+    pytest imports a module to collect its tests, and CI may collect on a
+    host without a GPU (a plan job on a CPU node). There nvmlInit() raises
+    and the whole module fails to collect; mnnvl_available() reports no MNNVL
+    instead, which skips its tests.
+    """
+    with contextlib.suppress(*_NO_NVIDIA_DRIVER):
+        pynvml.nvmlInit()
 
 
 def mnnvl_available() -> bool:
@@ -71,23 +94,12 @@ def mnnvl_available() -> bool:
     Handle exchange uses either FABRIC handles or POSIX fds over SCM_RIGHTS
     sockets, so no extra container capability (e.g. SYS_PTRACE) is required.
     """
-    return MnnvlMemory.supports_mnnvl()
-
-
-def _default_dist_init_method() -> str:
-    value = os.environ.get("MASTER_PORT", "29500")
+    if not torch.cuda.is_available():
+        return False
     try:
-        master_port = int(value)
-    except ValueError as error:
-        raise pytest.UsageError(
-            f"MASTER_PORT must be an integer between 1 and 65534; got {value!r}"
-        ) from error
-    if not 1 <= master_port < 65535:
-        raise pytest.UsageError(
-            "MASTER_PORT must be between 1 and 65534 because tests/comm also "
-            f"uses MASTER_PORT + 1; got {master_port}"
-        )
-    return f"tcp://localhost:{master_port + 1}"
+        return MnnvlMemory.supports_mnnvl()
+    except _NO_NVIDIA_DRIVER:
+        return False
 
 
 def pytest_addoption(parser):
@@ -101,8 +113,11 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
-    if config.getoption("dist_init_method") is None:
-        config.option.dist_init_method = _default_dist_init_method()
+    if (
+        config.getoption("num_nodes") > 1
+        and config.getoption("dist_init_method") is None
+    ):
+        raise pytest.UsageError("multi-node tests require --dist_init_method")
 
 
 @pytest.fixture

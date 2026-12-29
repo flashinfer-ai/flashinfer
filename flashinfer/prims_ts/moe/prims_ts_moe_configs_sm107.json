@@ -1073,16 +1073,16 @@
             "tile_scheduler": "persistent",
             "use_clc_fast_drain": true,
             "use_work_throttle": true,
-            "route_act,mma_n,tile_n,epi_tile_n,tile_k,num_stages_a,num_stages_b,num_stages_smem_sfa,num_stages_smem_sfb,num_stages_tmem_sfa,num_stages_tmem_sfb,num_stages_tmem_acc,num_stages_c_smem,num_load_b_warps,num_load_sfb_warps,mma_regs,load_regs,load_a_regs,load_b_regs,load_sf_regs,load_sfa_regs,load_sfb_regs,copy_sf_regs,padding_regs,workid_regs,epilogue_regs,use_tma_store": [
-                ["ldgsts", 32, 32, 32, 1024, 3, 3, 4, 2, 5, 5, 2, 2, 4, 2, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 160, true],
-                ["ldgsts", 32, 32, 32, 512, 6, 6, 6, 5, 2, 2, 2, 2, 4, 2, 48, 56, 56, 56, 56, 56, 56, 48, 56, 48, 144, true],
-                ["ldgsts", 64, 64, 32, 256, 8, 8, 15, 8, 16, 12, 6, 2, 4, 1, 48, 40, 56, 48, 48, 56, 56, 56, 48, 48, 192, true],
-                ["ldgsts", 64, 64, 32, 256, 8, 8, 7, 8, 12, 8, 2, 1, 4, 1, 48, 56, 56, 48, 48, 56, 56, 56, 48, 48, 152, true],
-                ["tma", 16, 16, 16, 512, 5, 5, 4, 6, 3, 3, 2, 3, 2, 1, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 160, false],
-                ["tma", 16, 16, 16, 512, 7, 7, 10, 6, 3, 3, 2, 1, 2, 1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 128, false],
-                ["tma", 16, 16, 16, 512, 7, 7, 7, 12, 3, 3, 2, 1, 2, 1, 56, 56, 64, 64, 64, 56, 64, 56, 64, 56, 144, true],
-                ["tma", 32, 32, 32, 512, 5, 5, 5, 8, 2, 2, 2, 2, 4, 1, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 160, true],
-                ["tma", 64, 64, 32, 256, 9, 8, 7, 8, 16, 12, 2, 1, 4, 1, 48, 56, 56, 48, 48, 56, 56, 56, 48, 48, 152, true]
+            "route_act,mma_n,tile_n,epi_tile_n,tile_k,num_stages_a,num_stages_b,num_stages_smem_sfa,num_stages_smem_sfb,num_stages_tmem_sfa,num_stages_tmem_sfb,num_stages_tmem_acc,num_stages_c_smem,num_load_b_warps,num_load_sfb_warps,mma_regs,load_regs,load_a_regs,load_b_regs,load_sf_regs,load_sfa_regs,load_sfb_regs,copy_sf_regs,sync_regs,padding_regs,workid_regs,epilogue_regs,use_tma_store": [
+                ["ldgsts", 32, 32, 32, 1024, 3, 3, 4, 2, 5, 5, 2, 2, 4, 2, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 160, true],
+                ["ldgsts", 32, 32, 32, 512, 6, 6, 6, 5, 2, 2, 2, 2, 4, 2, 48, 56, 56, 56, 56, 56, 56, 48, 48, 56, 48, 144, true],
+                ["ldgsts", 64, 64, 32, 256, 8, 8, 15, 8, 16, 12, 6, 2, 4, 1, 48, 40, 56, 48, 48, 56, 56, 56, 48, 48, 48, 192, true],
+                ["ldgsts", 64, 64, 32, 256, 8, 8, 7, 8, 12, 8, 2, 1, 4, 1, 48, 56, 56, 48, 48, 56, 56, 56, 48, 48, 48, 152, true],
+                ["tma", 16, 16, 16, 512, 5, 5, 4, 6, 3, 3, 2, 3, 2, 1, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 160, false],
+                ["tma", 16, 16, 16, 512, 7, 7, 10, 6, 3, 3, 2, 1, 2, 1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 128, false],
+                ["tma", 16, 16, 16, 512, 7, 7, 7, 12, 3, 3, 2, 1, 2, 1, 56, 56, 64, 64, 64, 56, 64, 56, 56, 64, 56, 144, true],
+                ["tma", 32, 32, 32, 512, 5, 5, 5, 8, 2, 2, 2, 2, 4, 1, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 160, true],
+                ["tma", 64, 64, 32, 256, 9, 8, 7, 8, 16, 12, 2, 1, 4, 1, 48, 56, 56, 48, 48, 56, 56, 56, 48, 48, 48, 152, true]
             ],
             "fused_act,act,eltwise_act_type": [
                 [true, "swiglu", "none"],

@@ -1,8 +1,6 @@
 """Stage bf16 activations + routing into SM120 MXFP8 mega-MoE symmetric buffers.
 
-Torch-composed staging only: the SM120 tree does not ship the fused
-``DataPreprocess`` staging shim the sm100 tree has, so quantization
-(``mxfp8_quantize_per_block_32_row``) and the routing repack are separate
+Quantization (``mxfp8_quantize_per_block_32_row``) and routing repack run as separate
 stream-ordered ops. The live-token count is memoized on the workspace object
 (``_staged_tokens``) for ``compute(output=None)``.
 """

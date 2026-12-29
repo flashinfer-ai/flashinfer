@@ -30,6 +30,8 @@ def _run_micro_trellis(
     seed: int,
     mac: int = 64,
     intermediate_hadamard: bool = False,
+    route_ids: torch.Tensor | None = None,
+    route_weights: torch.Tensor | None = None,
 ):
     device = torch.device("cuda")
     torch.manual_seed(seed)
@@ -48,20 +50,28 @@ def _run_micro_trellis(
     topk_ids = torch.stack(
         [torch.randperm(E, device=device)[:top_k] for _ in range(m)]
     ).to(torch.int32)
+    if route_ids is not None:
+        topk_ids = route_ids
     topk_weights = torch.softmax(torch.randn(m, top_k, device=device), dim=-1).float()
+    if route_weights is not None:
+        topk_weights = route_weights
     rot_segments = 6 if intermediate_hadamard else 3
     rotations = (
         torch.rand((E, rot_segments * n), generator=gen, dtype=torch.float32).add_(0.5)
     ).to(device=device, dtype=torch.float16)
 
-    oracle = trellis_moe_reference(
-        x.float(),
-        w13_ref,
-        down_w,
-        rotations,
-        topk_ids,
-        topk_weights,
-        intermediate_hadamard=intermediate_hadamard,
+    oracle = (
+        None
+        if route_ids is not None
+        else trellis_moe_reference(
+            x.float(),
+            w13_ref,
+            down_w,
+            rotations,
+            topk_ids,
+            topk_weights,
+            intermediate_hadamard=intermediate_hadamard,
+        )
     )
 
     kernel = MoEMicroKernelBackend(
@@ -141,3 +151,22 @@ def test_micro_trellis_matches_reference(
     assert cosine > 0.995, cosine
     rel = ((got - want).norm() / want.norm().clamp_min(1e-9)).item()
     assert rel < 0.12, rel
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_micro_t256_int64_route_ids_out_of_range_contribute_zero() -> None:
+    """The micro t256 FC2 checks int64 route ids at their stored width:
+    1 << 32 (expert 0 if narrowed first) and an id equal to the expert count
+    contribute zero. The control routes those slots to valid experts with zero
+    weight, so it does not share the invalid-id path."""
+    ids = torch.tensor([[3, 5, 1 << 32, 8]], dtype=torch.int64, device="cuda")
+    control = torch.tensor([[3, 5, 0, 1]], dtype=torch.int64, device="cuda")
+    weights = torch.tensor([[0.3, 0.2, 0.25, 0.25]], device="cuda")
+    control_weights = torch.tensor([[0.3, 0.2, 0.0, 0.0]], device="cuda")
+    shape = dict(E=8, m=1, K=512, n=256, top_k=4, seed=20261206, mac=8)
+    got, _ = _run_micro_trellis(**shape, route_ids=ids, route_weights=weights)
+    want, _ = _run_micro_trellis(
+        **shape, route_ids=control, route_weights=control_weights
+    )
+    assert torch.isfinite(got).all() and want.abs().max() > 0
+    torch.testing.assert_close(got, want)

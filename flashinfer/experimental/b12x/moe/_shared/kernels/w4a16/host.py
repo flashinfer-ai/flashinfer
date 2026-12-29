@@ -9,6 +9,7 @@ import torch
 
 from b12x._lib.env import env_flag
 from b12x._lib.quant.block_codec import BLOCK_CODECS
+from b12x._lib.prq_codec import PRQ_ROWS_GROUPS
 from b12x.moe._shared.kernels.activations import (
     SUPPORTED_MOE_ACTIVATIONS,
     is_gated_moe_activation,
@@ -322,7 +323,7 @@ def packed_gemm_scratch_elements(
     )
     if moe_block_size == 8:
         elements *= 2
-        if weight_layout in BLOCK_CODECS:
+        if weight_layout in (*BLOCK_CODECS, "prq2"):
             # Parallel split-K retains one M8 partial per resident CTA.
             elements = max(elements, int(sms) * 2 * 8 * 256)
     return max(elements, 1)
@@ -369,7 +370,7 @@ def plan_w4a16_buffers(
     # helper graph-safe for every currently supported TC-decode shape.
     gemm_route_slots = route_slots
     if int(m) <= 8 and (
-        bool(prepared.is_gated) or prepared.weight_layout in BLOCK_CODECS
+        bool(prepared.is_gated) or prepared.weight_layout in (*BLOCK_CODECS, "prq2")
     ):
         gemm_route_slots = max(gemm_route_slots, routed_rows * block_size_m)
     scratch_sms = int(sms)
@@ -395,12 +396,21 @@ def plan_w4a16_buffers(
         fc1_cols=fc1_cols,
         route_slots=route_slots,
         route_blocks=route_blocks,
-        fc1_c_tmp_elements=packed_gemm_scratch_elements(
-            size_n=fc1_cols,
-            route_slots=gemm_route_slots,
-            moe_block_size=block_size_m,
-            sms=scratch_sms,
-            weight_layout=prepared.weight_layout,
+        fc1_c_tmp_elements=max(
+            packed_gemm_scratch_elements(
+                size_n=fc1_cols,
+                route_slots=gemm_route_slots,
+                moe_block_size=block_size_m,
+                sms=scratch_sms,
+                weight_layout=prepared.weight_layout,
+            ),
+            # Fused PRQ2 A4: NVFP4 input rows + route-block readiness counters +
+            # the FC2 tile queue (kernel.prq2_a4_fc1_scratch_words; 256-byte
+            # rounding inlined to keep this module free of the kernel import).
+            (int(m) * int(hidden_size) + 1) // 2 // 64 * 64 + 64 + int(route_blocks) + 1
+            if prepared.weight_layout == "prq2"
+            and getattr(prepared, "scale_format", None) in PRQ_ROWS_GROUPS
+            else 0,
         ),
         fc2_c_tmp_elements=packed_gemm_scratch_elements(
             size_n=hidden_size,

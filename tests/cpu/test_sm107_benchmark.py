@@ -148,13 +148,32 @@ def test_host_wall_timing_is_explicit():
     )
 
 
-def test_genphase_heuristic_is_not_inference_heuristic():
-    pkg = MagicMock()
-    benchmark()._selected_knobs(
+def test_genphase_heuristic_supports_baseline_provider():
+    def default_knobs(capacity, *, quant_kind, kernel_variant):
+        return (capacity, quant_kind, kernel_variant)
+
+    pkg = argparse.Namespace(default_knobs=default_knobs)
+    selected = benchmark()._selected_knobs(
         pkg, "heuristic", 8, 256, "balanced", "nvfp4", 4, "genphase"
     )
+    assert selected == (256, "nvfp4", "genphase")
+
+
+def test_genphase_heuristic_uses_alternate_provider():
+    pkg = MagicMock()
+    benchmark()._selected_knobs(
+        pkg,
+        "heuristic",
+        8,
+        256,
+        "balanced",
+        "nvfp4",
+        4,
+        "genphase",
+        provider="cutedsl_internal",
+    )
     pkg.default_knobs.assert_called_once_with(
-        256, quant_kind="nvfp4", kernel_variant="genphase"
+        256, quant_kind="nvfp4", kernel_variant="genphase", provider="cutedsl_internal"
     )
 
 

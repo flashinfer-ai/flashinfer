@@ -47,16 +47,31 @@ def counter_ints(wide: bool = False) -> int:
     max_local = 2048 // max_world
     # kMaxTiles: the capacity's tokens per rank, top-8, 8 per tile
     max_tiles = max_local + max_world * MAX_TOKENS_PER_RANK
-    return 12 + max_local + max_tiles + 2 * max_world + 4 * max_world
+    gin_counts = 2 + 4  # dispatch, combine, the four GIN row chunks (kGinCounts)
+    return (
+        14 + max_local + max_tiles + gin_counts * max_world + 2 * gin_counts * max_world
+    )
 
 
 def _align(value: int, alignment: int) -> int:
     return (value + alignment - 1) // alignment * alignment
 
 
-def pool_row_bytes(hidden: int) -> int:
-    """An expert-pool row: the MXFP8 token, its UE8M0 scales and the source's (token * 8 + k), padded to 16 bytes."""
-    return hidden + _align(hidden // 32 + 4, 16)
+def act_bytes(n: int, activation: str = "mxfp8") -> int:
+    """Value bytes of ``n`` quantized activation channels (kernel: act_bytes)."""
+    return n if activation == "mxfp8" else n // 2
+
+
+def act_scale_bytes(n: int, activation: str = "mxfp8") -> int:
+    """Scale bytes of ``n`` activation channels: one UE8M0 per 32, NVFP4 one UE4M3 per 16 (kernel: act_scale_bytes)."""
+    return n // 16 if activation == "nvfp4" else n // 32
+
+
+def pool_row_bytes(hidden: int, activation: str = "mxfp8") -> int:
+    """An expert-pool row: the quantized token, its scales and the source's (token * 8 + k), padded to 16 bytes."""
+    return act_bytes(hidden, activation) + _align(
+        act_scale_bytes(hidden, activation) + 4, 16
+    )
 
 
 def buffer_layout(
@@ -68,6 +83,7 @@ def buffer_layout(
     intermediate: int,
     gin: bool = False,
     wide: bool = False,
+    activation: str = "mxfp8",
 ) -> list[int]:
     """Byte offsets of the symmetric buffer, in the order the binding reads them:
     [total, x, x_sf, topk_idx, topk_weights, pool, recv_cnt, recv_flag, comb, comb_flag,
@@ -80,17 +96,21 @@ def buffer_layout(
     (packed in the expert rank's (local expert, slot) order, ending where the token rows start)
     then the token rows (packed), so one put carries both; the partials staged for and received
     from GIN ranks; the packed row of each (token, k); the routing counts staged for GIN ranks.
-    ``wide``: the layout of the 32-rank kernel build (a larger counter block)."""
+    ``wide``: the layout of the 32-rank kernel build (a larger counter block). ``activation``: the
+    kernel's activation format (the staged rows, the pool rows and the intermediate shrink with 4-bit
+    values)."""
     epr = experts // ranks
     # expert pool: per source rank its routes here, packed (a token reaches each local expert at
     # most once); the FC1 output: those rows plus each expert's last partial tile (64-token items)
     rows = ranks * capacity * min(topk, epr)
     inter_rows = rows + epr * 64
-    row_bytes = pool_row_bytes(hidden)
+    row_bytes = pool_row_bytes(hidden, activation)
     gin_block = _align(capacity * topk * 4, 16) + capacity * row_bytes  # per GIN rank
+    # staged per GIN rank: that block, or a call's routed copies when they go in chunks
+    stage_block = max(gin_block, capacity * min(topk, epr) * row_bytes)
     sizes = (
-        capacity * hidden,
-        capacity * (hidden // 32),
+        capacity * act_bytes(hidden, activation),
+        capacity * act_scale_bytes(hidden, activation),
         capacity * topk * 8,
         capacity * topk * 4,
         rows * row_bytes,
@@ -100,10 +120,10 @@ def buffer_layout(
         ranks * 4,
         2 * ranks * (epr + 1) * 4,  # two halves, by epoch parity
         ranks * 4,
-        inter_rows * intermediate,
-        inter_rows * (intermediate // 128) * 4,
+        inter_rows * act_bytes(intermediate, activation),
+        inter_rows * act_scale_bytes(intermediate, activation),
         counter_ints(wide) * 4,
-        ranks * gin_block if gin else 0,
+        ranks * stage_block if gin else 0,
         ranks * gin_block if gin else 0,
         ranks * capacity * topk * hidden * 2 if gin else 0,
         ranks * capacity * topk * hidden * 2 if gin else 0,
@@ -126,13 +146,18 @@ def wide_build(world_size: int) -> bool:
 
 @functools.cache
 def kernel_module(
-    fast_math: bool, gin_type: int | None = None, wide: bool = False
+    fast_math: bool,
+    gin_type: int | None = None,
+    wide: bool = False,
+    activation: str = "mxfp8",
 ) -> Any:
     """The kernel's JIT module: P2P only, or with GIN pairs for one NCCL GIN backend; ``wide``
-    for groups of 9 to 32 ranks."""
+    for groups of 9 to 32 ranks; one build per activation format."""
     from .......jit.megamoe import gen_megamoe_sm120_mxfp4_module
 
-    return gen_megamoe_sm120_mxfp4_module(fast_math, gin_type, wide).build_and_load()
+    return gen_megamoe_sm120_mxfp4_module(
+        fast_math, gin_type, wide, activation
+    ).build_and_load()
 
 
 @functools.cache
@@ -171,6 +196,7 @@ class NosyncWorkspace:
         intermediate: int,
         transport: str | tuple[int, ...],
         fast_math: bool,
+        activation: str = "mxfp8",
     ) -> None:
         if isinstance(transport, tuple):  # per-pair table (config.py): 1 P2P, 2 GIN
             if len(transport) != world_size * world_size:
@@ -188,6 +214,7 @@ class NosyncWorkspace:
         self.top_k = top_k
         self.hidden = hidden
         self.intermediate = intermediate
+        self.activation = activation
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.staged_rows = 0
         self.compile_tokens_per_rank: int | None = None
@@ -206,6 +233,7 @@ class NosyncWorkspace:
             intermediate,
             gin=transport != "p2p",
             wide=wide_build(world_size),
+            activation=activation,
         )
         num_bytes = self.offsets[0]
         if world_size == 1:
@@ -223,13 +251,20 @@ class NosyncWorkspace:
         else:
             self._init_nccl_window(num_bytes, transport)
         self.module = kernel_module(
-            fast_math, self._gin_type if self.gin else None, wide_build(world_size)
+            fast_math,
+            self._gin_type if self.gin else None,
+            wide_build(world_size),
+            activation,
         )
         if world_size > 1:
             torch.distributed.barrier(group=group)
         torch.cuda.synchronize(self.device)
-        self.x = self._view(1, (capacity, hidden), torch.uint8)
-        self.x_sf = self._view(2, (capacity, hidden // 32), torch.uint8)
+        self.x = self._view(1, (capacity, act_bytes(hidden, activation)), torch.uint8)
+        self.x_sf = self._view(
+            2, (capacity, act_scale_bytes(hidden, activation)), torch.uint8
+        )
+        # the dequantization inputs of the NVFP4 kernel, unused (empty) in the others
+        self._no_alpha = torch.empty(0, dtype=torch.float32, device=self.device)
         self.topk_idx = self._view(3, (capacity, top_k), torch.int64)
         self.topk_weights = self._view(4, (capacity, top_k), torch.float32)
         self.output = torch.zeros(
@@ -314,6 +349,7 @@ class NosyncWorkspace:
         num_tokens: int,
         swiglu_limit: float,
         tokens_per_item: int | None,
+        inter_scale: float = 1.0,
     ) -> None:
         self.module.megamoe_sm120_mxfp4_fused(
             y,
@@ -324,6 +360,9 @@ class NosyncWorkspace:
             weights.w2,
             weights.w13_scale,
             weights.w2_scale,
+            self._no_alpha if weights.w13_alpha is None else weights.w13_alpha,
+            self._no_alpha if weights.w2_alpha is None else weights.w2_alpha,
+            float(inter_scale),
             self.offsets,
             [
                 self.num_experts,

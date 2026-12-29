@@ -1204,6 +1204,7 @@ def test_disabled_constructor_rejects_without_compiling(monkeypatch):
     assert torch.isfinite(out).all()
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_cold_capture_on_input_device_with_other_device_current(monkeypatch):
     _sm90_or_skip()
     import flashinfer.fused_moe.smallt_sm90 as smallt

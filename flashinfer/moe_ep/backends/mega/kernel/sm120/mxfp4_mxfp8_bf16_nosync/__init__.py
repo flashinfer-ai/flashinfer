@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM120 MXFP4 x MXFP8 nosync MegaMoE backend: one persistent kernel per layer
+"""SM120 MXFP4 x MXFP8 nosync MegaMoE backend (also W4A4: MXFP4 or NVFP4 activations, see
+``Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig.activation``): one persistent kernel per layer
 (routing exchange, dispatch, FC1 + SwiGLU, FC2, combine) for up to 224 tokens per
 rank over PCIe peer-to-peer, or NCCL GIN for the pairs the transport assigns to
 the NIC. Deployments add it to their configured backend with
@@ -25,11 +26,12 @@ per source instead. No remote atomics and no host-side synchronization."""
 
 from .backend import Sm120Mxfp4Mxfp8NosyncMegaKernelBackend
 from .config import Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig
-from .weights import NosyncMegaWeights, preprocess_mega_weights
+from .weights import NosyncMegaWeights, Nvfp4MoEWeights, preprocess_mega_weights
 
 __all__ = [
     "Sm120Mxfp4Mxfp8NosyncMegaKernelBackend",
     "Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig",
     "NosyncMegaWeights",
+    "Nvfp4MoEWeights",
     "preprocess_mega_weights",
 ]

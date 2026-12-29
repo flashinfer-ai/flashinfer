@@ -946,27 +946,12 @@ class TmemSResource(MlaResource):
                 )
                 self.new_max_state[scale_idx] = new_max_vals[scale_idx]
         for scale_idx in cutlass.range_constexpr(num_scale_groups):
-            if cutlass.const_expr(cfg.defer_sparse_max_update):
-                old_anchor = old_max_vals[scale_idx]
-                candidate = new_max_vals[scale_idx]
-                # Any common normalization anchor gives the same attention.
-                # Match FlashMLA's six-log2 bound (weights up to 64).
-                # This fixed deferral is for BF16; explicit tuning replaces it.
-                # Initialize normally and update on larger score increases.
-                if old_anchor != neg_max_f32() and self.scale_softmax_log2 > Float32(
-                    0.0
-                ):
-                    increase_log2 = (candidate - old_anchor) * self.scale_softmax_log2
-                    limit = Float32(6.0)
-                    if increase_log2 <= limit:
-                        new_max_vals[scale_idx] = old_anchor
-                self.new_max_state[scale_idx] = new_max_vals[scale_idx]
-            elif cutlass.const_expr(cfg.softmax_rescale_threshold_log2 > 0.0):
+            if cutlass.const_expr(cfg.softmax_rescale_threshold_log2 > 0.0):
                 # Threshold skip correction: keep the previous row max while
                 # this K tile raises it by at most the compile-time threshold
-                # (log2 units, like the sparse bound above). P grows by at most
-                # 2**threshold and the unchanged max lets correction skip the
-                # O rescale. The first tile always adopts the new max.
+                # (log2 units). P grows by at most 2**threshold and the
+                # unchanged max lets correction skip the O rescale. The first
+                # tile always adopts the new max.
                 old_anchor = old_max_vals[scale_idx]
                 if old_anchor != neg_max_f32():
                     increase_log2 = (

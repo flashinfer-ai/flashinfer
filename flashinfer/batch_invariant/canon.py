@@ -550,9 +550,9 @@ class BlockedFold:
     everything that decides the order and the reset: the issue order inside a block
     (:meth:`inner_steps`), the digit value of each issue (:meth:`step_index`) and the
     accumulate predicate (:meth:`accumulate`). :meth:`trace` simulates the whole nest for a
-    concrete block count, so the term a kernel builds is conformed node for node against the
-    reduction's canonical term (``GemmKernelPlan.verify``) and against the Lean loop model
-    (``GEMMConfig.kblockLoop``, generated cases in ``Cases.lean``).
+    concrete block count. ``GemmKernelPlan.verify`` compares the result with the canonical
+    reduction term. The block-scale FP8 cases in ``BIKernels/Cases/GEMM.lean`` also check
+    the per-block traces after promotion against ``BIK.GEMM.promoteLoop``.
     """
 
     digit: str

@@ -1095,6 +1095,7 @@ def test_rejected_argument_validation_replan_restores_captured_metadata():
     assert torch.equal(out, eager_before)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_dual_device_smoke():
     """Each device arms its own dynamic-smem opt-in (per-device
     std::call_once): the same warp-group launch class must run correctly on

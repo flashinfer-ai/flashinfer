@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -185,6 +186,19 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
             batch_invariant=config.batch_invariant,
         )
         workspace._epilogue_default_ones = torch.ones_like(workspace.fc1_alpha)
+        workspace._epilogue_scalar_buffers = {
+            (1.0, 1.0): workspace._epilogue_default_ones
+        }
+        for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
+            value = getattr(config, name)
+            if isinstance(value, (int, float)):
+                scalar_value = float(value)
+                if math.isfinite(scalar_value):
+                    key = (scalar_value, math.copysign(1.0, scalar_value))
+                    if key not in workspace._epilogue_scalar_buffers:
+                        workspace._epilogue_scalar_buffers[key] = torch.full_like(
+                            workspace.fc1_alpha, scalar_value
+                        )
         if config.finalize_mode is FinalizeMode.NONE:
             workspace._unfinalized_route_map = torch.arange(
                 fleet_params.max_tokens_per_rank * config.top_k,
@@ -298,6 +312,9 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
 
     def _forget_workspace_state(self, workspace: Any) -> None:
         workspace._staging_inputs = None
+        workspace._live_fc1_alpha = None
+        workspace._live_fc2_alpha = None
+        workspace._live_fc1_norm_const = None
         workspace._frontend._launch_inputs = None
         mega = workspace._frontend._mega
         if mega is not None:
@@ -334,26 +351,88 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
                     "MegaMoE normalization is not warmed for CUDA graph capture; "
                     "call layer.warmup(...) with fc1_norm_const first"
                 )
+        mutable_workspace_buffers = tuple(
+            buf
+            for buf in (
+                workspace.fc1_alpha,
+                workspace.fc2_alpha,
+                workspace.fc1_norm_const,
+                workspace.x,
+                workspace.topk_idx,
+                workspace.topk_weights,
+                workspace.combine_output,
+            )
+            if buf is not None
+        )
         destinations = []
         epilogue_sources = []
         for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
             source = getattr(t, name)
             if source is None:
                 source = getattr(self._kernel_config, name)
-            destination = getattr(workspace, name)
             if source is None:
-                source = workspace._epilogue_default_ones
-            if isinstance(source, (int, float)):
-                destination.fill_(source)
+                # Bind read-only ones directly (unused fc1_norm_const passes None
+                # via _use_fc1_norm_const=False) to avoid a per-forward copy launch.
+                setattr(workspace, f"_live_{name}", workspace._epilogue_default_ones)
+            elif isinstance(source, (int, float)):
+                scalar_value = float(source)
+                scalar_buffers = getattr(workspace, "_epilogue_scalar_buffers", None)
+                key = (
+                    (scalar_value, math.copysign(1.0, scalar_value))
+                    if math.isfinite(scalar_value)
+                    else None
+                )
+                cached = (
+                    scalar_buffers.get(key)
+                    if scalar_buffers is not None and key is not None
+                    else None
+                )
+                if cached is not None:
+                    # Bind an immutable scalar buffer so fallback copies into
+                    # getattr(workspace, name) (including graph replays) cannot
+                    # overwrite it.
+                    setattr(workspace, f"_live_{name}", cached)
+                elif (
+                    torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    destination = getattr(workspace, name)
+                    destination.fill_(scalar_value)
+                    setattr(workspace, f"_live_{name}", destination)
+                else:
+                    buffer = torch.full_like(getattr(workspace, name), scalar_value)
+                    if scalar_buffers is not None and key is not None:
+                        scalar_buffers[key] = buffer
+                    setattr(workspace, f"_live_{name}", buffer)
             else:
-                # Resolve live configuration tensors on every call without
-                # lending their storage to mutable workspace scalars.
-                destinations.append(destination)
-                epilogue_sources.append(source)
+                destination = getattr(workspace, name)
+                if (
+                    source.device == destination.device
+                    and source.is_contiguous()
+                    and not source.is_neg()
+                    and source.dtype == destination.dtype
+                    and source.shape == destination.shape
+                    and not any(
+                        torch._C._overlaps(source, ws_buf)
+                        for ws_buf in mutable_workspace_buffers
+                    )
+                ):
+                    # Bind contiguous workspace-device FP32 scales directly so
+                    # eager forwards and captured graphs observe live values
+                    # without a copy kernel. Sources overlapping mutable
+                    # workspace buffers (epilogue or token staging/output) stay
+                    # on the ordered fallback-copy path.
+                    setattr(workspace, f"_live_{name}", source)
+                else:
+                    destinations.append(destination)
+                    epilogue_sources.append(source)
+                    setattr(workspace, f"_live_{name}", destination)
         if epilogue_sources:
-            # Workspace aliases preserve the ordering of the individual copies.
+            # Workspace aliases preserve the ordering of the individual copies,
+            # and peer/host tensors stay on copy_() rather than _foreach_copy_.
             if any(
-                torch._C._overlaps(source, destination)
+                source.device != destination.device
+                or torch._C._overlaps(source, destination)
                 for source in epilogue_sources
                 for destination in destinations
             ):
@@ -362,7 +441,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
                 ):
                     destination.copy_(source)
             else:
-                # Batch the common contiguous CUDA copies into one launch.
+                # Batch fallback copies into one launch.
                 torch._foreach_copy_(destinations, epilogue_sources)
         workspace._use_fc1_norm_const = (
             t.fc1_norm_const is not None
@@ -400,6 +479,9 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
             return output
         finally:
             workspace._staging_inputs = None
+            workspace._live_fc1_alpha = None
+            workspace._live_fc2_alpha = None
+            workspace._live_fc1_norm_const = None
 
     def compute_unfinalized(
         self,
@@ -445,3 +527,6 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
             )
         finally:
             workspace._staging_inputs = None
+            workspace._live_fc1_alpha = None
+            workspace._live_fc2_alpha = None
+            workspace._live_fc1_norm_const = None

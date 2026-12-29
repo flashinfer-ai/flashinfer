@@ -14,10 +14,10 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
-from types import SimpleNamespace
 
 from flashinfer.gdn_kernels.gates import materialize_gates, validate_gate_inputs
 from flashinfer.gdn_prefill import chunk_gated_delta_rule

@@ -23,14 +23,12 @@ decay prefix; the boundary state and the cached rows a completed chunk replaces,
 with the span writing the decay prefix after each of its rows into the record. Settling a verify with fewer rows kept
 than were run (:meth:`ExactPool.accept`, or the next verify) sets the slot's count and prefix to the kept position
 and, when the kept rows stop before a boundary the span crossed, puts the recorded boundary state and rows back: the
-slot is then what that many single steps leave, without running a row again. The kernel of
-``include/flashinfer/kda/batch_invariant_verify.cuh`` moves bytes and counts only; every row and prefix value is the
-step kernel's.
+slot is then what that many single steps leave, without running a row again. The kernel of ``settle_kernel.py``
+moves bytes and counts only; every row and prefix value is the step kernel's.
 """
 
 from __future__ import annotations
 
-import functools
 import math
 import weakref
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -53,13 +51,6 @@ _MISALIGNED = "a tensor read 16 bytes at a time (v of a step: 4) does not start 
 
 def _refuse(what: str):
     return unsupported(CLASS, what, "tensors of the shapes the step kernels address")
-
-
-@functools.cache
-def _verify_module():
-    from ...jit.kda_batch_invariant_verify import gen_kda_batch_invariant_verify_module
-
-    return gen_kda_batch_invariant_verify_module().build_and_load()
 
 
 def _release(storage: int) -> None:
@@ -198,11 +189,12 @@ class ExactPool:
         if (
             tuple(pool.shape) != (self.slots, self.H, HEAD_DIM, HEAD_DIM)
             or pool.dtype != torch.float32
+            or pool.device != self.device
             or not pool.is_contiguous()
             or pool.data_ptr() % 16
         ):
             raise _refuse(
-                "a pool of another extent or layout than the one this state was made for"
+                "a pool of another extent, layout or device than the one this state was made for"
             )
 
     def _check_ints(self, pool, *ids) -> None:
@@ -441,7 +433,11 @@ class ExactPool:
                     "a verify or a settlement first run on a pool inside a CUDA graph capture",
                     "one eager verify on the pool before the capture",
                 )
+            from .settle_kernel import kernel
+
             rec = VerifyRecord(self.slots, self.H, CHUNK, self.device)
+            # built here, on an eager call: a settlement may first run inside a capture
+            rec.settle = kernel(self.device)
             # the first record stays: a finalizer run during the allocation may have made and used one
             self.__dict__.setdefault("record", rec)
         return self.record
@@ -461,11 +457,25 @@ class ExactPool:
             if torch.cuda.is_current_stream_capturing():
                 self.verify_record()
             return
-        _verify_module().kda_batch_invariant_verify_settle(
+        # the kernel reads the vectors by element: any contiguous shape of one entry per sequence
+        slot_ids, accepted = (
+            t.view(-1) if t is not None and t.ndim != 1 and t.is_contiguous() else t
+            for t in (slot_ids, accepted)
+        )
+        self._check_ints(pool, slot_ids, *(() if accepted is None else (accepted,)))
+        self._check_pool(pool)
+        if (
+            not self.slots * self.H
+            or not slot_ids.numel()
+            or not 0 <= int(tokens) <= min(CHUNK, rec.cap)
+            or (accepted is not None and accepted.numel() != slot_ids.numel())
+        ):
+            raise _refuse(
+                "a settlement on a pool without slots, without slot ids, with other counts than slot ids or with more rows than a chunk"
+            )
+        rec.settle(
             slot_ids,
             slot_ids if accepted is None else accepted,
-            int(accepted is not None),
-            int(tokens),
             pool,
             self.state_bf16,
             self.cnt,
@@ -477,6 +487,8 @@ class ExactPool:
             self.l_rows,
             self.stamp,
             *rec.buffers(),
+            int(accepted is not None),
+            int(tokens),
         )
 
     def verify(
@@ -541,6 +553,9 @@ class ExactPool:
                 raise _refuse("spans that leave the packed rows")
             if (q.data_ptr() | k.data_ptr() | v.data_ptr() | g.data_ptr()) % 16:
                 raise RuntimeError(_MISALIGNED)
+        if slot_ids.ndim != 1:
+            # the span takes a vector: refused before the settlement changes the slot
+            raise _refuse("slot ids that are not a vector")
         self.settle(pool, slot_ids, accepted, tokens)
         self.span(
             pool,
@@ -563,6 +578,8 @@ class VerifyRecord:
 
     def __init__(self, S: int, HV: int, cap: int, dev: torch.device) -> None:
         self.cap = cap
+        #: The settle kernel for the pool's device.
+        self.settle: Any = None
 
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)

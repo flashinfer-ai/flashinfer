@@ -168,12 +168,19 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True, scope="module")
-def warmup_jit():
+def warmup_jit(request):
     # Build the local architecture's libraries that have no prebuilt file before
     # the first test, through the spec objects the package's loader itself builds
     # on first use (``cake_build.load_library``); a prebuilt or already cached
-    # library loads without compiling.
-    if _supported():
+    # library loads without compiling.  A session holding only this module's
+    # multi-GPU test (its own scheduler batch) launches one program, which
+    # builds its library on first use.
+    single_gpu = any(
+        item.get_closest_marker("gpu_resources") is None
+        for item in request.session.items
+        if getattr(item, "module", None) is request.module
+    )
+    if _supported() and single_gpu:
         arch = loader.arch_for_capability(_capability())
         for spec in loader.specs_for_arch(arch):
             spec.build_and_load()
@@ -3667,6 +3674,7 @@ def test_alignment_constants_match_the_kernel_sources() -> None:
         assert f16_widest == backend.F16_STATE_ALIGNMENT_BYTES == 8
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU")
 def test_runs_on_a_non_current_device_and_its_current_stream() -> None:
     """Inputs on cuda:1 whose current stream is a non-default stream, called while cuda:0

@@ -115,7 +115,6 @@ def _get_compiled(
             )
 
         g = torch.empty(T, H, D, dtype=bf, device=dev)
-        beta = torch.empty(T, H, dtype=bf, device=dev)
         alog = torch.empty(H, dtype=torch.float32, device=dev)
         dtb = torch.empty(H, D, dtype=torch.float32, device=dev)
         st = torch.empty(N * H, D, D, dtype=torch.float32, device=dev)
@@ -148,7 +147,12 @@ def _get_compiled(
                 qkv_fake(),
                 qkv_fake(),
                 mk(g),
-                mk(beta, 4),
+                cute.runtime.make_fake_tensor(
+                    cutlass.BFloat16,
+                    shape=(cute.sym_int(), H),
+                    stride=(cute.sym_int64(divisibility=8), 1),
+                    assumed_align=16,
+                ),
                 from_dlpack(alog, assumed_align=16),
                 from_dlpack(dtb, assumed_align=16),
                 mk(st),
@@ -204,7 +208,8 @@ def _get_compiled(
 
         tfn = build_and_load_cute_dsl_kernel(
             "kda_persistent",
-            "kda_" + hashlib.sha256(repr(key).encode()).hexdigest()[:24],
+            # key[0] is the device index: in-process only, so other GPUs hit too.
+            "kda_" + hashlib.sha256(repr(key[1:]).encode()).hexdigest()[:24],
             compile_kernel,
             extra_key_files=[str(Path(__file__)), str(Path(_k.__file__))],
         )

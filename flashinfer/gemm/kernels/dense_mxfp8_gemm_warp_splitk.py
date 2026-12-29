@@ -47,8 +47,6 @@ from .dense_bf16_gemm_warp_splitk import (
     _MAILBOX_PADDED_GROUP_VALUES,
     _MAX_K_TILES,
     _MAX_STAGES,
-    _SM_SMEM_BYTES,
-    _SMEM_CAPACITY,
     _SUPPORTED_B_LOADER_WARPS,
     _SUPPORTED_OUTPUT_TILES,
     _a_fragment_offset,
@@ -59,6 +57,8 @@ from .dense_bf16_gemm_warp_splitk import (
     _ldmatrix_x4,
     _make_smem_layout,
     _partial_offset,
+    _sm_smem_bytes,
+    _smem_capacity,
 )
 
 # One K block per MMA step: m16n8k32 in E4M3, run as two FP16 m16n8k16.
@@ -243,6 +243,7 @@ def _legal_stages(
     k_tile_count = k // k_tile
     if k_tile_count > _MAX_K_TILES or not _k_tile_count_supported(k_tile, k_tile_count):
         return ()
+    capacity = _smem_capacity()
     return tuple(
         stages
         for stages in range(_min_stages(k, k_tile), min(_MAX_STAGES, k_tile_count) + 1)
@@ -251,7 +252,7 @@ def _legal_stages(
                 output_tile, token_tile, k_tile, stages, b_loader_warps
             )
         )
-        <= _SMEM_CAPACITY
+        <= capacity
     )
 
 
@@ -314,7 +315,7 @@ def validate_tactic(tactic: MxFp8WarpSplitKTactic, m: int, n: int, k: int) -> No
     ):
         raise ValueError(f"invalid stages={tactic.stages}")
     required_smem = _smem_bytes(tactic)
-    if required_smem > _SMEM_CAPACITY:
+    if required_smem > _smem_capacity():
         raise ValueError(f"tactic requires {required_smem} bytes of shared memory")
 
 
@@ -428,7 +429,7 @@ def default_tactic(m: int, n: int, k: int) -> MxFp8WarpSplitKTactic:
             )
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     )
     # The ring closest to _TARGET_RING_BYTES (deeper on ties).
     stages = min(
@@ -953,8 +954,20 @@ def _from_dlpack_1d(tensor: _torch.Tensor, *, dynamic: bool):
     return tensor
 
 
-@functools.cache
-def _compile(
+def _disk_kernel_name(out_dtype, n: int, k: int, tactic, use_pdl: bool) -> str:
+    """Symbol-safe on-disk name encoding every warp split-K codegen parameter."""
+    dtype = str(out_dtype).removeprefix("torch.")
+    tactic_part = "x".join(str(int(v)) for v in dataclasses.astuple(tactic))
+    return f"{dtype}_n{n}_k{k}_t{tactic_part}_pdl{int(use_pdl)}"
+
+
+def _disk_key_files() -> tuple:
+    from . import dense_bf16_gemm_warp_splitk
+
+    return (__file__, dense_bf16_gemm_warp_splitk.__file__)
+
+
+def _compile_kernel(
     device_index: int,
     out_dtype,
     n: int,
@@ -962,8 +975,6 @@ def _compile(
     tactic: MxFp8WarpSplitKTactic,
     use_pdl: bool,
 ):
-    # M is a runtime value: only the tactic, N, K, and dtypes specialize the kernel
-    # (the activation rows and its scale length are dynamic below).
     with _torch.cuda.device(device_index):
         weight_sf_len = _swizzled_scale_len(n, k)
         act_sf_len = _swizzled_scale_len(_MAX_M, k)
@@ -990,14 +1001,41 @@ def _compile(
         )
 
 
+@functools.cache
+def _compile(
+    device_index: int,
+    out_dtype,
+    n: int,
+    k: int,
+    tactic: MxFp8WarpSplitKTactic,
+    use_pdl: bool,
+):
+    # M is a runtime value: only the tactic, N, K, and dtypes specialize the kernel
+    # (the activation rows and its scale length are dynamic below).
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # Persist as a plain object file (no TVM-FFI): the kernel is launched with
+    # dlpack/CuTe arguments, which the reloaded function accepts unchanged. A
+    # failed export or reload is non-fatal and falls back to recompiling.
+    with _torch.cuda.device(device_index):
+        return build_and_load_cute_dsl_kernel(
+            "mm_mxfp8_warp_splitk",
+            _disk_kernel_name(out_dtype, n, k, tactic, use_pdl),
+            lambda: _compile_kernel(device_index, out_dtype, n, k, tactic, use_pdl),
+            _disk_key_files(),
+            enable_tvm_ffi=False,
+        )
+
+
 def run_mxfp8_warp_splitk(
     a, b, a_descale, b_descale, out, pdl: bool, tactic: MxFp8WarpSplitKTactic
 ):
     m, n, k = validate_inputs(a, b, a_descale, b_descale, out)
-    validate_tactic(tactic, m, n, k)
     device_index = a.device.index
     assert device_index is not None
     with _torch.cuda.device(a.device):
+        # The SMEM bound is the device's.
+        validate_tactic(tactic, m, n, k)
         compiled = _compile(device_index, out.dtype, n, k, tactic, pdl)
         # Two E4M3 bytes read as one 16-bit element; the kernel only moves them.
         compiled(

@@ -3095,6 +3095,40 @@ class MegaMHCPlan:
             )
         if sf_layout == "extra" and shared_sf_block_m <= 0:
             raise ValueError("shared_sf_block_m must be positive")
+        from ...utils import get_compute_capability
+
+        if get_compute_capability(x.device) == (12, 0):
+            from .sm120 import init_sm120_plan
+
+            init_sm120_plan(
+                self,
+                x=x,
+                residual=residual,
+                post_mix=post_mix,
+                comb_res_mix=comb_res_mix,
+                shifted_prev_mix=shifted_prev_mix,
+                fn=fn,
+                mix_scales=mix_scales,
+                mix_bases=mix_bases,
+                rmsnorm_weight=rmsnorm_weight,
+                hc_norm_eps=hc_norm_eps,
+                hc_pre_eps=hc_pre_eps,
+                hc_post_scale=hc_post_scale,
+                sinkhorn_eps=sinkhorn_eps,
+                num_sinkhorn_iters=num_sinkhorn_iters,
+                rmsnorm_eps=rmsnorm_eps,
+                rmsnorm_scale=rmsnorm_scale,
+                sf_layout=sf_layout,
+                out=out,
+                deterministic=deterministic,
+                scratch=scratch,
+                split_barriers=split_barriers,
+                launch_epochs=launch_epochs,
+                fnp=fnp,
+                claim_launch_epochs=_claim_launch_epochs,
+                new_outputs=_new_outputs,
+            )
+            return
         arch, sms = device_facts(x.device.index)
         shifted = shifted_prev_mix is not None
         store_fp8 = sf_layout in FP8_LAYOUTS

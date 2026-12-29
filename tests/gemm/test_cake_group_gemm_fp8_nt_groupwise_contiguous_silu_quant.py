@@ -777,6 +777,7 @@ def test_cuda_graph_replay_after_first_launch(group_counts, n2, k):
     _assert_matches(prepared.out_q, prepared.out_s, ref_q, ref_s)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
     reason="requires two CUDA devices",
