@@ -472,10 +472,18 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   int const batchId = blockIdx.x;
   int const tid = threadIdx.x;
   T const threshold = twiddleOut<T>(counters[batchId].kthValueBits, false);
+  T const* row = probs + batchId * vocabSize;
   float threadSum = 0.0f;
-  for (int i = tid; i < vocabSize; i += blockDim.x) {
-    T val = probs[batchId * vocabSize + i];
+  auto addKept = [&threadSum, threshold](T val, IdxT) {
     if (val >= threshold) threadSum += static_cast<float>(val);
+  };
+  // For top_p >= 1 this is the first read of the row, so load it in wide words. The other rows use
+  // scalar loads, so that how a row is split over the threads never depends on its batch index.
+  if (reinterpret_cast<size_t>(probs) % sizeof(WideT) == 0 &&
+      vocabSize % (sizeof(WideT) / sizeof(T)) == 0) {
+    vectorizedProcess<T>(tid, blockDim.x, row, vocabSize, addKept);
+  } else {
+    for (int i = tid; i < vocabSize; i += blockDim.x) addKept(row[i], i);
   }
   typedef cub::BlockReduce<float, 1024> BlockReduce;
   __shared__ typename BlockReduce::TempStorage temp;

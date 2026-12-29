@@ -2428,6 +2428,46 @@ def test_top_p_renorm_probs_sum_rounds_below_target(p, is_deterministic):
     assert probs[renorm_prob > 0].sum().item() >= p - 1e-3
 
 
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_probs_keeps_entry_reaching_target(is_deterministic):
+    # The first three values sum to 0.7375, so 0.85 needs the fourth one too.
+    head = [
+        0.3125000298023224,
+        0.3125,
+        0.11250000447034836,
+        0.11249998956918716,
+        0.07499998807907104,
+        0.07499998807907104,
+    ]
+    probs = torch.zeros(1, 2048, dtype=torch.float32, device="cuda:0")
+    probs[0, : len(head)] = torch.tensor(head, device="cuda:0")
+    renorm_prob = flashinfer.sampling.top_p_renorm_probs(
+        probs, 0.85, is_deterministic=is_deterministic
+    )
+    assert torch.nonzero(renorm_prob[0]).flatten().tolist() == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("vocab_size", [4096, 4099])
+@pytest.mark.parametrize("offset", [0, 1])
+@pytest.mark.parametrize("p", [0.9, 1.0])
+def test_top_p_renorm_probs_unaligned_rows(vocab_size, offset, p):
+    # An offset of 1 float or a vocab size that is not a multiple of 4 leaves
+    # rows off the 16-byte boundary that the wide loads need.
+    torch.manual_seed(42)
+    row = torch.softmax(torch.randn(vocab_size, device="cuda:0"), dim=-1)
+    buffer = torch.empty(3 * vocab_size + offset, device="cuda:0")
+    probs = buffer[offset:].view(3, vocab_size)
+    probs.copy_(row.expand(3, -1))
+    renorm_prob = flashinfer.sampling.top_p_renorm_probs(
+        probs, p, is_deterministic=True
+    )
+    assert torch.equal(renorm_prob, renorm_prob[:1].expand(3, -1))
+    kept = renorm_prob[0] > 0
+    if p == 1.0:
+        assert torch.equal(kept, row > 0)
+    torch.testing.assert_close(renorm_prob[0], row * kept / row[kept].sum())
+
+
 @pytest.mark.parametrize("vocab_size", [4096, 151936])
 @pytest.mark.parametrize("p", [1.0, 1.0 - 2**-24])
 def test_top_p_renorm_probs_flat_rows_keep_mass(vocab_size, p):
