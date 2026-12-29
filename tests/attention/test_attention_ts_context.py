@@ -7608,7 +7608,7 @@ def test_attention_ts_context_mxfp8_output_contract():
             v_dtype=_FP8,
             out_dtype=_FP8,
             out_scale_dtype=E8M0,
-            vc_config=context_module.VCAttentionConfig(demean=True),
+            vc_config=context_module.VCAttentionConfig(v_smoothing=True),
         )
 
     wrapper = BatchPrefillTSWrapper()

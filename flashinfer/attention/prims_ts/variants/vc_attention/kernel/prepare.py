@@ -347,7 +347,7 @@ class VcKvPass1(Shape):
         seq_len_kv,
         num_heads,
         repair_tiles,
-        demean: bool,
+        v_smoothing: bool,
         *,
         enable_pdl: bool,
     ):
@@ -359,7 +359,7 @@ class VcKvPass1(Shape):
             repair_tiles,
             enable_pdl=enable_pdl,
         )
-        self.demean = demean
+        self.v_smoothing = v_smoothing
 
     @cute.jit
     def __call__(self, mK, mV, mPerm, mKPerm, mMean, mKSum, mStats, stream):
@@ -501,7 +501,7 @@ class VcKvPass1(Shape):
         mean = cutlass.Array(Float32, COLS_PER_THREAD, space=cutlass.AddressSpace.rmem)
         for j in cutlass.range_constexpr(COLS_PER_THREAD):
             mean[j] = psum[j] * inv_count
-            if cutlass.const_expr(not self.demean):
+            if cutlass.const_expr(not self.v_smoothing):
                 mean[j] = Float32(0.0)
         if rg == 0:
             store_tile_cols(mMean.iterator.toint(), bh, self.num_tiles, t, col0, mean)
@@ -1389,7 +1389,7 @@ def compiled(
     """
     cdt, is_bf16 = in_dtype(dtype)
     qk8 = qk_dtype in VC_QK8_DTYPES
-    demean = bool(vc_config.demean)
+    v_smoothing = bool(vc_config.v_smoothing)
     repair_tokens = vc_config.repair_tokens
     repair_tiles = vc_config.repair_tiles
     repair = repair_tiles > 0
@@ -1423,7 +1423,7 @@ def compiled(
         "p1": build(
             "p1",
             lambda: cute.compile(
-                VcKvPass1(*shape, demean, enable_pdl=enable_pdl),
+                VcKvPass1(*shape, v_smoothing, enable_pdl=enable_pdl),
                 x16(),
                 x16(),
                 perm,
@@ -1446,7 +1446,7 @@ def compiled(
                 f32(),
                 f32(),
                 e4m3(),
-                fake1d(cutlass.BFloat16) if demean else None,
+                fake1d(cutlass.BFloat16) if v_smoothing else None,
                 f32() if repair else None,
                 stream,
                 options=COMPILE_OPTIONS,
@@ -1520,7 +1520,7 @@ def vc_prepare(
     ``qk_dtype`` defaults to ``k.dtype`` (QK16, where ``q_out`` is ``q``
     unchanged and ``q_scale``/``k_scale`` are ``None``); passing
     ``torch.float8_e4m3fn`` or ``torch.int8`` runs the QK8 rotation/quantization
-    pass. ``vc_config`` supplies ``demean`` and ``repair_tokens``.
+    pass. ``vc_config`` supplies ``v_smoothing`` and ``repair_tokens``.
     """
     if not isinstance(vc_config, VCAttentionConfig):
         raise TypeError("vc_config must be a VCAttentionConfig instance")
@@ -1540,7 +1540,7 @@ def vc_prepare(
             f"got {resolved_qk_dtype}"
         )
     is_qk8 = resolved_qk_dtype in VC_QK8_DTYPES
-    demean = bool(vc_config.demean)
+    v_smoothing = bool(vc_config.v_smoothing)
     repair_tokens = vc_config.repair_tokens
     if repair_tokens > s_k:
         raise ValueError(f"repair_tokens must be <= {s_k}, got {repair_tokens}")
@@ -1581,7 +1581,7 @@ def vc_prepare(
     if repair:
         energy = torch.empty((b, h, s_k), dtype=torch.float32, device=dev)
         index = torch.empty((b, h, repair_tokens), dtype=torch.int32, device=dev)
-    elif demean:
+    elif v_smoothing:
         groups = blocks(t, VC_MEAN_GROUP_TILES)
         mu = torch.empty(
             (b, h, groups, *vc_mean_group_shape(d)), dtype=torch.bfloat16, device=dev

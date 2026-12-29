@@ -577,7 +577,7 @@ class BatchPrefillTSWrapper:
     ) -> VCAttentionOperands:
         """Prepare VC-Attention operands matching this wrapper's active plan.
 
-        Derives ``qk_dtype``, ``demean``, ``repair_tokens``, and ``enable_pdl``
+        Derives ``qk_dtype``, ``v_smoothing``, ``repair_tokens``, and ``enable_pdl``
         directly from ``plan()`` so operand preparation stays aligned with the
         compiled attention kernel.
         """
@@ -1397,11 +1397,11 @@ def batch_prefill(
         # config, operands with no tile means may be repair operands.
         raise NotImplementedError(
             "batch_prefill does not run V repair operands; plan "
-            "BatchPrefillTSWrapper with VCAttentionConfig(demean=False, repair_tokens=...), or "
-            "pass vc_config=VCAttentionConfig(demean=False) for plain operands"
+            "BatchPrefillTSWrapper with VCAttentionConfig(repair_tokens=...), or "
+            "pass vc_config=VCAttentionConfig(v_smoothing=False) for plain operands"
         )
     if vc is not None and vc_config is None:
-        vc_config = VCAttentionConfig(demean=vc.tile_means is not None)
+        vc_config = VCAttentionConfig(v_smoothing=vc.tile_means is not None)
     geometry = resolve_geometry(
         q,
         k,

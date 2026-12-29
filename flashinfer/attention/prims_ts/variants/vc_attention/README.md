@@ -38,27 +38,27 @@ q_bf16, k_bf16, v_bf16 = (
     torch.randn(1, S, H, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)
 )
 
-def plan(qk_dtype, demean):
+def plan(qk_dtype, v_smoothing):
     wrapper = BatchPrefillTSWrapper()
     wrapper.plan(device="cuda", batch_size=1, max_q_len=S, max_kv_len=S, num_qo_heads=H,
                  num_kv_heads=H, head_dim=128, q_dtype=qk_dtype, k_dtype=qk_dtype,
                  v_dtype=torch.float8_e4m3fn, out_dtype=torch.bfloat16,
-                 vc_config=VCAttentionConfig(demean=demean))
+                 vc_config=VCAttentionConfig(v_smoothing=v_smoothing))
     return wrapper
 
-# One plan per demean phase; prep.step() picks demean and maintains the k-means perm.
+# One plan per v_smoothing phase; prep.step() picks v_smoothing and maintains the k-means perm.
 prep = VCAttentionPreprocessor()
-qk16 = {demean: plan(torch.bfloat16, demean) for demean in (True, False)}
-demean, perm = prep.step(v_bf16, denoise_step=(step, num_steps))
-ops = qk16[demean].prepare_vc(q_bf16, k_bf16, v_bf16, perm=perm)
-out = qk16[demean].run(ops.q, ops.k, ops.v, vc=ops.params)
+qk16 = {v_smoothing: plan(torch.bfloat16, v_smoothing) for v_smoothing in (True, False)}
+v_smoothing, perm = prep.step(v_bf16, denoise_step=(step, num_steps))
+ops = qk16[v_smoothing].prepare_vc(q_bf16, k_bf16, v_bf16, perm=perm)
+out = qk16[v_smoothing].run(ops.q, ops.k, ops.v, vc=ops.params)
 
 # QK8: plan either vc_qk8_dtype("cuda") or explicit torch.int8 / torch.float8_e4m3fn;
-# prepare_vc() derives qk_dtype, demean, and repair_tokens directly from plan().
-qk8 = {demean: plan(vc_qk8_dtype("cuda"), demean) for demean in (True, False)}
-demean, perm = prep.step(v_bf16, denoise_step=(step, num_steps))
-ops8 = qk8[demean].prepare_vc(q_bf16, k_bf16, v_bf16, perm=perm)
-out8 = qk8[demean].run(ops8.q, ops8.k, ops8.v, vc=ops8.params)
+# prepare_vc() derives qk_dtype, v_smoothing, and repair_tokens directly from plan().
+qk8 = {v_smoothing: plan(vc_qk8_dtype("cuda"), v_smoothing) for v_smoothing in (True, False)}
+v_smoothing, perm = prep.step(v_bf16, denoise_step=(step, num_steps))
+ops8 = qk8[v_smoothing].prepare_vc(q_bf16, k_bf16, v_bf16, perm=perm)
+out8 = qk8[v_smoothing].run(ops8.q, ops8.k, ops8.v, vc=ops8.params)
 ```
 
 The one-shot `batch_prefill(q, k, v, vc=ops.params)` plans the recipe from the
@@ -74,7 +74,7 @@ operands; `vc_config` without `vc` is rejected, and V repair operands need a wra
 | Output dtype | `torch.bfloat16` or `torch.float16` |
 | Geometry | `head_dim=128`, `num_qo_heads == num_kv_heads`, `packed_query=False`, `mask_type="dense"` |
 | Kernel form | SM100/SM103: QK16 runs two-CTA UMMA, QK8 follows the device default; SM90: warp-specialized WGMMA + TMA; SM120: warp-MMA + TMA (static persistent when work exceeds one wave) |
-| Recipes | Tile means (`demean=True`, default); plain E4M3 V (`demean=False`); V repair (`demean=False`, `repair_tokens > 0`) |
+| Recipes | Tile means (`v_smoothing=True`, default); plain E4M3 V (`v_smoothing=False`); V repair (`repair_tokens > 0`) |
 | Preparation inputs | CUDA bf16/fp16 `[B, S, H, 128]` K/V (and Q under QK8); QK16 plans need bf16 Q/K |
 | LSE / attention sinks | Unsupported |
 
@@ -87,7 +87,7 @@ the run device; a validating `run()` checks dtype and shape against the plan.
 | Field | Shape and dtype | When |
 | --- | --- | --- |
 | `v_scale` | `[B, Hkv, D]` fp32 per-channel residual scale | Always |
-| `tile_means` | `[B, Hkv, ceil(Skv / 2048), 16, 256]` packed bf16 mean operands | `demean=True` plans only |
+| `tile_means` | `[B, Hkv, ceil(Skv / 2048), 16, 256]` packed bf16 mean operands | `v_smoothing=True` plans only |
 | `q_scale` | `[Hq, B, ceil(Sq / 128)]` fp32 | QK8 plans only |
 | `k_scale` | `[Hkv, B, ceil(Skv_rows / 128)]` fp32, `Skv_rows` including repair tiles | QK8 plans only |
 
@@ -99,12 +99,12 @@ does not check them. Other plan/run rules follow the [context kernel](../context
 ## Preprocessor and quantizers
 
 `VCAttentionPreprocessor.step` applies the paper's V-Smooth schedule and returns
-`(demean, perm)`: grouping and demeaning run on the first `smooth_step_fraction`
+`(v_smoothing, perm)`: grouping and V-smoothing run on the first `smooth_step_fraction`
 (default 0.25) of the denoising steps; inside that window the permutation is
 refreshed every `perm_refresh_every` (default 4) steps, warm-started from the
-previous centroids, and kept afterwards with `demean=False`. Pass `perm` to
+previous centroids, and kept afterwards with `v_smoothing=False`. Pass `perm` to
 `wrapper.prepare_vc(q, k, v, perm=perm)` so operand quantization derives
-`qk_dtype`, `demean`, `repair_tokens`, and `enable_pdl` directly from `plan()`.
+`qk_dtype`, `v_smoothing`, `repair_tokens`, and `enable_pdl` directly from `plan()`.
 
 - **Generations.** Step 0, or a step behind the last one seen, cold-starts the
   k-means from fixed seed rows: one host draw from `VC_KMEANS_SEED`, shared by every
@@ -121,7 +121,7 @@ previous centroids, and kept afterwards with `demean=False`. Pass `perm` to
 For standalone preparation outside a wrapper, `vc_quantize(q, k, v, *, qk_dtype=None, vc_config=VCAttentionConfig(), ...)`
 in `flashinfer.attention.prims_ts.variants.vc_attention.quantization` handles every
 recipe (QK16, QK8 E4M3/INT8, tile means, plain E4M3 V, and V repair via
-`VCAttentionConfig(repair_tokens=...)`, which implies `demean=False`) and returns
+`VCAttentionConfig(repair_tokens=...)`, which implies `v_smoothing=False`) and returns
 `VCAttentionOperands` with `ops.q` always populated and `ops.params` ready for
 `BatchPrefillTSWrapper.run`. `vc_reference(ops)` is the fp32 torch reference.
 

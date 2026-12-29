@@ -61,8 +61,8 @@ class VcProblem:
     enable_pdl: bool
 
     @property
-    def demean(self) -> bool:
-        return bool(self.vc.demean)
+    def v_smoothing(self) -> bool:
+        return bool(self.vc.v_smoothing)
 
     @property
     def repair_tokens(self) -> int:
@@ -132,11 +132,11 @@ class VcProblem:
 
     @property
     def num_mu_ops(self) -> int:
-        return blocks(self.num_total_tiles, 8) if self.demean else 0
+        return blocks(self.num_total_tiles, 8) if self.v_smoothing else 0
 
     @property
     def num_mu_groups(self) -> int:
-        if not self.demean:
+        if not self.v_smoothing:
             return 0
         return blocks(self.num_total_tiles, VC_MEAN_GROUP_TILES)
 

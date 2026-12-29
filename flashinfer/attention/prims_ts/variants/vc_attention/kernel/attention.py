@@ -198,7 +198,7 @@ class VcWgmmaAttention:
 
     @property
     def mu_stages(self) -> int:
-        return 2 if self.cfg.demean else 0
+        return 2 if self.cfg.v_smoothing else 0
 
     @cute.jit
     def __call__(
@@ -806,7 +806,7 @@ class VcWgmmaAttention:
                 if lane_p == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
                 if tidx == Int32(0):
-                    if cutlass.const_expr(self.cfg.demean):
+                    if cutlass.const_expr(self.cfg.v_smoothing):
                         self._load_mu_tile(
                             vc_mu,
                             smem_base,
@@ -873,7 +873,7 @@ class VcWgmmaAttention:
                 cute.arch.barrier(barrier_id=1, number_of_threads=128)
                 if tidx == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
-                    if cutlass.const_expr(self.cfg.demean):
+                    if cutlass.const_expr(self.cfg.v_smoothing):
                         self._load_mu_tile(
                             vc_mu,
                             smem_base,
@@ -961,7 +961,7 @@ class VcWgmmaAttention:
                     y1[nt0], y1[nt1], Int32(0x6420)
                 )
 
-        if cutlass.const_expr(self.cfg.demean):
+        if cutlass.const_expr(self.cfg.v_smoothing):
             if (tm1 >= Int32(8)) & ((tm1 & Int32(7)) == Int32(0)):
                 g_mu = g_mu_base + ((tm1 >> Int32(3)) - Int32(1))
                 mu_ms = g_mu & Int32(1)
@@ -1060,7 +1060,7 @@ class VcWgmmaAttention:
                 o_regs[df * 4 + 3] = o_regs[df * 4 + 3] * acc_scale1
             row_sum0 = row_sum0 * acc_scale0
             row_sum1 = row_sum1 * acc_scale1
-            if cutlass.const_expr(self.cfg.demean):
+            if cutlass.const_expr(self.cfg.v_smoothing):
                 ms0_lo = ms0_lo * acc_scale0
                 ms0_hi = ms0_hi * acc_scale0
                 ms1_lo = ms1_lo * acc_scale1
@@ -1380,7 +1380,7 @@ class VcWgmmaAttention:
             row_sum0 = row_sum0 + rsum0_last
             row_sum1 = row_sum1 + rsum1_last
 
-        if cutlass.const_expr(self.cfg.demean):
+        if cutlass.const_expr(self.cfg.v_smoothing):
             if cutlass.const_expr(
                 self.cfg.num_total_tiles >= 9
                 and ((self.cfg.num_total_tiles - 1) & 7) == 0
@@ -2276,7 +2276,7 @@ class VcWarpMmaAttention:
                 o_regs[i] = o_out[i]
             row_sum0 = row_sum0 * acc_scale0
             row_sum1 = row_sum1 * acc_scale1
-            if cutlass.const_expr(self.cfg.demean):
+            if cutlass.const_expr(self.cfg.v_smoothing):
                 ms0_lo = ms0_lo * acc_scale0
                 ms0_hi = ms0_hi * acc_scale0
                 ms1_lo = ms1_lo * acc_scale1
@@ -2314,7 +2314,7 @@ class VcWarpMmaAttention:
             row_sum0 = row_sum0 + tile_sum0
             row_sum1 = row_sum1 + tile_sum1
 
-        if cutlass.const_expr(self.cfg.demean):
+        if cutlass.const_expr(self.cfg.v_smoothing):
             slot_in_8 = tile_idx & Int32(7)
             if slot_in_8 == qlane:
                 ms0_lo = tile_sum0
@@ -2534,7 +2534,7 @@ class VcWarpMmaAttention:
             ) * Int64(4)
 
         mu_head_base = Int64(0)
-        if cutlass.const_expr(self.cfg.demean):
+        if cutlass.const_expr(self.cfg.v_smoothing):
             mu_head_base = Int64(vc_mu.iterator.toint()) + (
                 (Int64(bb) * Int64(self.cfg.num_heads) + Int64(hh))
                 * Int64(self.cfg.num_mu_groups)
@@ -2690,7 +2690,7 @@ class VcWarpMmaAttention:
                 pass_on_turn=Int32(1),
             )
             old_c = atom_add_smem_lane0(cnt_base + stage * Int32(4), lane)
-            if cutlass.const_expr(self.cfg.demean):
+            if cutlass.const_expr(self.cfg.v_smoothing):
                 do_mean = Int32((k & Int32(7)) == Int32(0))
                 self._run_mean_l1(
                     o_regs,
@@ -2849,7 +2849,7 @@ class VcWarpMmaAttention:
             )
             old_t = atom_add_smem_lane0(cnt_base + stage * Int32(4), lane)
             if cutlass.const_expr(
-                self.cfg.demean and ((self.cfg.num_total_tiles - 1) & 7) == 0
+                self.cfg.v_smoothing and ((self.cfg.num_total_tiles - 1) & 7) == 0
             ):
                 self._run_mean_l1(
                     o_regs,
@@ -2933,7 +2933,7 @@ class VcWarpMmaAttention:
             do_qk=False,
             pass_on_turn=Int32(grp == Int32(0)),
         )
-        if cutlass.const_expr(self.cfg.demean):
+        if cutlass.const_expr(self.cfg.v_smoothing):
             self._run_mean_l1(
                 o_regs,
                 mu_head_base,
@@ -3212,7 +3212,9 @@ def compile_vc_context(compile_spec: Any):
         qk_quant=vc_qk8,
     )
     vc_mu_fake = (
-        fake_compact(BFloat16, vc_shapes["tile_means"], 16) if vc_cfg.demean else None
+        fake_compact(BFloat16, vc_shapes["tile_means"], 16)
+        if vc_cfg.v_smoothing
+        else None
     )
     vc_q_scale_fake = (
         fake_compact(Float32, (num_heads, batch_size * vc_shapes["q_scale"][2]), 16)

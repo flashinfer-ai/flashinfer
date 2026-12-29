@@ -126,12 +126,12 @@ def _reference_quantize(
     perm: torch.Tensor | None = None,
     kmeans_iters: int = VC_KMEANS_ITERS,
     generator: torch.Generator | None = None,
-    demean: bool = True,
+    v_smoothing: bool = True,
 ) -> VCAttentionOperands:
     """Turn ``[B, S, H, D]`` K/V into VC-Attention-QK16 kernel operands.
 
     Keys are permuted with the values and kept in their dtype. Values are
-    permuted, split into 128-token tile means and residuals (``demean=False``
+    permuted, split into 128-token tile means and residuals (``v_smoothing=False``
     keeps the means at zero), and the residuals are quantized to E4M3 with one
     scale per (batch, head, channel), returned as ``v_scale`` for the run's
     ``vc`` operands.
@@ -159,7 +159,7 @@ def _reference_quantize(
     mean = (v_pad * valid.view(1, num_kv_tiles, vca.VC_K_BLOCK_SIZE, 1, 1)).sum(
         dim=2
     ) / counts.view(1, num_kv_tiles, 1, 1)  # [B, T, H, D]
-    if not demean:
+    if not v_smoothing:
         mean = torch.zeros_like(mean)
     residual = (v_pad - mean.unsqueeze(2)) * valid.view(
         1, num_kv_tiles, vca.VC_K_BLOCK_SIZE, 1, 1
@@ -179,7 +179,7 @@ def _reference_quantize(
         mean=mean,
         mu=_pack_tile_means(mean, v_scale),
         perm=perm,
-        vc_config=VCAttentionConfig(demean=demean),
+        vc_config=VCAttentionConfig(v_smoothing=v_smoothing),
     )
 
 
@@ -193,7 +193,7 @@ def _reference_quantize_fp8(
     perm: torch.Tensor | None = None,
     kmeans_iters: int = VC_KMEANS_ITERS,
     generator: torch.Generator | None = None,
-    demean: bool = True,
+    v_smoothing: bool = True,
 ) -> VCAttentionOperands:
     """Turn ``[B, S, H, D]`` Q/K/V into VC-Attention-QK8 kernel operands.
 
@@ -231,7 +231,7 @@ def _reference_quantize_fp8(
     mean = (v_pad * valid.view(1, num_kv_tiles, vca.VC_K_BLOCK_SIZE, 1, 1)).sum(
         dim=2
     ) / counts.view(1, num_kv_tiles, 1, 1)  # [B, T, H, D]
-    if not demean:
+    if not v_smoothing:
         mean = torch.zeros_like(mean)
     residual = (v_pad - mean.unsqueeze(2)) * valid.view(
         1, num_kv_tiles, vca.VC_K_BLOCK_SIZE, 1, 1
@@ -248,7 +248,7 @@ def _reference_quantize_fp8(
         mean=mean,
         mu=_pack_tile_means(mean, v_scale),
         perm=perm,
-        vc_config=VCAttentionConfig(demean=demean),
+        vc_config=VCAttentionConfig(v_smoothing=v_smoothing),
         q_scale=q_scale.permute(1, 0, 2).contiguous(),
         k_scale=k_scale.permute(1, 0, 2).contiguous(),
     )
@@ -519,7 +519,7 @@ def test_vc_attention_matches_dequantized_reference(case: _VCCase):
 @_REQUIRES_VC_GPU
 def test_vc_mean_step():
     """A constant tile mean shifts every output by exactly that constant. A plan
-    with demean off equals the means plan fed zero tile means and differs from a
+    with v_smoothing off equals the means plan fed zero tile means and differs from a
     run whose means are non-zero."""
     q, k, v = _random_inputs(1, 1024, 2)
     wrapper = BatchPrefillTSWrapper()
@@ -544,7 +544,7 @@ def test_vc_mean_step():
         batch_size=1,
         seq_len=1024,
         num_heads=2,
-        vc_config=VCAttentionConfig(demean=False),
+        vc_config=VCAttentionConfig(v_smoothing=False),
     )
     plain = wrapper_off.prepare_vc(q, k, v, perm=ops.perm)
     assert plain.params.tile_means is None
@@ -896,12 +896,12 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
 
 @_REQUIRES_VC_GPU
 def test_vc_preprocessor_step_schedule():
-    """First 25% of steps: grouping + demeaning (refreshed every 4 steps); afterwards demeaning
+    """First 25% of steps: grouping + V-smoothing (refreshed every 4 steps); afterwards V-smoothing
     is off and the permutation the window left behind is kept (paper Section 3.4)."""
     q, k, v = _random_inputs(1, 1024, 2)
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
     wrappers = {}
-    for demean in (True, False):
+    for v_smoothing in (True, False):
         w = BatchPrefillTSWrapper()
         _plan(
             w,
@@ -909,17 +909,17 @@ def test_vc_preprocessor_step_schedule():
             seq_len=1024,
             num_heads=2,
             sm_scale=sm_scale,
-            vc_config=VCAttentionConfig(demean=demean),
+            vc_config=VCAttentionConfig(v_smoothing=v_smoothing),
         )
-        wrappers[demean] = w
+        wrappers[v_smoothing] = w
     prep = VCAttentionPreprocessor()
     exact = torch.nn.functional.scaled_dot_product_attention(
         q.float().transpose(1, 2), k.float().transpose(1, 2), v.float().transpose(1, 2)
     ).transpose(1, 2)
     rng_state = torch.cuda.get_rng_state()
-    demean0, perm0_ref = prep.step(v, denoise_step=(0, 40))
-    step0 = wrappers[demean0].prepare_vc(q, k, v, perm=perm0_ref)
-    assert step0.demean
+    v_smoothing0, perm0_ref = prep.step(v, denoise_step=(0, 40))
+    step0 = wrappers[v_smoothing0].prepare_vc(q, k, v, perm=perm0_ref)
+    assert step0.v_smoothing
     perm0 = step0.perm.clone()
     # The k-means leaves the caller's generator untouched.
     assert torch.equal(torch.cuda.get_rng_state(), rng_state)
@@ -959,7 +959,7 @@ def test_vc_preprocessor_step_schedule():
             two_rows.to(torch.bfloat16).contiguous(), num_clusters=2
         )[1]
     assert centroids.unique().tolist() == [4.0, 5.0]
-    out = wrappers[step0.demean].run(step0.q, step0.k, step0.v, vc=step0.params)
+    out = wrappers[step0.v_smoothing].run(step0.q, step0.k, step0.v, vc=step0.params)
     assert (
         _relative_error(out.float(), vca.vc_reference(step0, sm_scale=sm_scale)) < 6e-2
     )
@@ -970,9 +970,9 @@ def test_vc_preprocessor_step_schedule():
     assert not torch.equal(step4.perm, perm0)  # refreshed at step 4
     # The new grouping lands in the existing buffer so a captured CUDA graph reads it.
     assert prep.groupings[(1, 1024, 2, None)]["perm"].data_ptr() == perm_ptr
-    demean_late, perm_late = prep.step(v, denoise_step=(20, 40))  # V-Smooth off
-    late = wrappers[demean_late].prepare_vc(q, k, v, perm=perm_late)
-    assert not late.demean
+    v_smoothing_late, perm_late = prep.step(v, denoise_step=(20, 40))  # V-Smooth off
+    late = wrappers[v_smoothing_late].prepare_vc(q, k, v, perm=perm_late)
+    assert not late.v_smoothing
     assert torch.equal(late.perm, step4.perm)
     # A later generation that begins before the last refresh starts cold, as
     # for a sampler that starts late. The grouping matches a fresh
@@ -986,18 +986,18 @@ def test_vc_preprocessor_step_schedule():
     # Outside the smooth window a new generation runs in input order instead of
     # on the previous generation's permutation.
     prep.step(v, denoise_step=(20, 40))
-    stale_demean, stale_perm = prep.step(v, denoise_step=(19, 40))
-    assert not stale_demean
+    stale_v_smoothing, stale_perm = prep.step(v, denoise_step=(19, 40))
+    assert not stale_v_smoothing
     assert torch.equal(stale_perm, torch.arange(1024).to(stale_perm).expand(1, 2, -1))
     # A CUDA graph runner names the step kind in place of a step. There is no
     # step bookkeeping and a missing grouping starts cold. The cold graph
     # replays the fixed seed rows and matches the eager grouping.
     runner_prep = VCAttentionPreprocessor()
     assert torch.equal(runner_prep.step(v, mode="keep")[1], perm0)
-    warm_demean, warm_perm = runner_prep.step(v.flip(1), mode="warm")
-    assert warm_demean and not torch.equal(warm_perm, perm0)
-    plain_demean, plain_perm = runner_prep.step(v, mode="plain")
-    assert not plain_demean and torch.equal(plain_perm, warm_perm)
+    warm_v_smoothing, warm_perm = runner_prep.step(v.flip(1), mode="warm")
+    assert warm_v_smoothing and not torch.equal(warm_perm, perm0)
+    plain_v_smoothing, plain_perm = runner_prep.step(v, mode="plain")
+    assert not plain_v_smoothing and torch.equal(plain_perm, warm_perm)
     assert torch.equal(runner_prep.step(v, mode="cold")[1], perm0)
     assert runner_prep.last_step is None
     static_v = v.clone()
@@ -1020,7 +1020,7 @@ def test_vc_preprocessor_step_schedule():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured.perm, perm0)
-    out_late = wrappers[late.demean].run(late.q, late.k, late.v, vc=late.params)
+    out_late = wrappers[late.v_smoothing].run(late.q, late.k, late.v, vc=late.params)
     assert _relative_error(out_late.float(), exact) < 1e-1
     # The same schedule drives QK8 preparation for any planned QK8 dtype.
     qk8_wrapper = BatchPrefillTSWrapper()
@@ -1032,9 +1032,14 @@ def test_vc_preprocessor_step_schedule():
         sm_scale=sm_scale,
         qk_dtype=_QK8,
     )
-    qk8_demean, qk8_perm = VCAttentionPreprocessor().step(v, denoise_step=(0, 40))
+    qk8_v_smoothing, qk8_perm = VCAttentionPreprocessor().step(v, denoise_step=(0, 40))
     qk8 = qk8_wrapper.prepare_vc(q, k, v, perm=qk8_perm)
-    assert qk8_demean and qk8.q.dtype == _QK8 and qk8.q_scale is not None and qk8.demean
+    assert (
+        qk8_v_smoothing
+        and qk8.q.dtype == _QK8
+        and qk8.q_scale is not None
+        and qk8.v_smoothing
+    )
     assert torch.equal(
         qk8.v_scale, vc_quantize(q, k, v, qk_dtype=_FP8, perm=qk8.perm).v_scale
     )
@@ -1264,35 +1269,35 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
         context_compile.get_compiled_context.cache_clear()
         context_compile.context_compile_spec.cache_clear()
 
-    # VCAttentionConfig derives demean=False when repair_tokens > 0 and computes
+    # VCAttentionConfig derives v_smoothing=False when repair_tokens > 0 and computes
     # repair_tiles / repair_tail_len from repair_tokens.
     cfg_partial = VCAttentionConfig(repair_tokens=3)
     assert (
-        not cfg_partial.demean
+        not cfg_partial.v_smoothing
         and cfg_partial.repair_tiles == 1
         and cfg_partial.repair_tail_len == 3
     )
     cfg_full = VCAttentionConfig(repair_tokens=128)
     assert (
-        not cfg_full.demean
+        not cfg_full.v_smoothing
         and cfg_full.repair_tiles == 1
         and cfg_full.repair_tail_len == 0
     )
     cfg_multi = VCAttentionConfig(repair_tokens=200)
     assert (
-        not cfg_multi.demean
+        not cfg_multi.v_smoothing
         and cfg_multi.repair_tiles == 2
         and cfg_multi.repair_tail_len == 72
     )
     with pytest.raises(ValueError, match="repair_tokens must be >= 0"):
-        VCAttentionConfig(demean=False, repair_tokens=-1)
-    with pytest.raises(ValueError, match="repair_tokens requires demean=False"):
-        VCAttentionConfig(demean=True, repair_tokens=3)
+        VCAttentionConfig(v_smoothing=False, repair_tokens=-1)
+    with pytest.raises(ValueError, match="repair_tokens requires v_smoothing=False"):
+        VCAttentionConfig(v_smoothing=True, repair_tokens=3)
     with pytest.raises(TypeError, match="repair_tokens must be an integer"):
-        VCAttentionConfig(demean=False, repair_tokens=True)
+        VCAttentionConfig(v_smoothing=False, repair_tokens=True)
     with pytest.raises(TypeError, match="unexpected keyword argument"):
-        VCAttentionConfig(demean=False, repair_tiles=1)
-    # Legacy positional (demean, repair_tiles) calls fail visibly instead of
+        VCAttentionConfig(v_smoothing=False, repair_tiles=1)
+    # Legacy positional (v_smoothing, repair_tiles) calls fail visibly instead of
     # silently interpreting tiles as tokens.
     with pytest.raises(TypeError, match="positional argument"):
         VCAttentionConfig(False, 1)
@@ -1311,7 +1316,7 @@ def test_vc_long_kv_fp22_and_int64_prepare():
     q, k, v = _random_inputs(1, seq_kv, 1, seq_len_q=seq_q)
     perm = torch.arange(seq_kv, device=k.device, dtype=torch.int32).view(1, 1, -1)
 
-    # Biased V with demean=False catches Hopper FP22 under-accumulation.
+    # Biased V with v_smoothing=False catches Hopper FP22 under-accumulation.
     v_bias = (v.float() + 2.0).to(torch.bfloat16)
     w_plain = BatchPrefillTSWrapper()
     _plan(
@@ -1322,7 +1327,7 @@ def test_vc_long_kv_fp22_and_int64_prepare():
         sm_scale=sm_scale,
         qk_dtype=_FP8,
         seq_len_q=seq_q,
-        vc_config=VCAttentionConfig(demean=False),
+        vc_config=VCAttentionConfig(v_smoothing=False),
     )
     ops_plain = w_plain.prepare_vc(q, k, v_bias, perm=perm)
     out_plain = w_plain.run(ops_plain.q, ops_plain.k, ops_plain.v, vc=ops_plain.params)
@@ -1330,7 +1335,7 @@ def test_vc_long_kv_fp22_and_int64_prepare():
     assert torch.isfinite(out_plain).all()
     assert _relative_error(out_plain.float(), ref_plain) < 3e-2
 
-    # Correlated Q/K/V with demean=True catches FP22 drift on non-zero-mean weighted residuals.
+    # Correlated Q/K/V with v_smoothing=True catches FP22 drift on non-zero-mean weighted residuals.
     sign = (torch.arange(seq_kv, device=k.device) % 2 * 2 - 1).view(1, seq_kv, 1, 1)
     q_corr = (q.float() + 0.5).to(torch.bfloat16)
     k_corr = (k.float() + 0.5 * sign).to(torch.bfloat16)
@@ -1344,7 +1349,7 @@ def test_vc_long_kv_fp22_and_int64_prepare():
         sm_scale=sm_scale,
         qk_dtype=_FP8,
         seq_len_q=seq_q,
-        vc_config=VCAttentionConfig(demean=True),
+        vc_config=VCAttentionConfig(v_smoothing=True),
     )
     ops_corr = w_corr.prepare_vc(q_corr, k_corr, v_corr, perm=perm)
     out_corr = w_corr.run(ops_corr.q, ops_corr.k, ops_corr.v, vc=ops_corr.params)
@@ -1372,7 +1377,7 @@ def test_vc_expcast_large_logits():
         sm_scale=1.0,
         qk_dtype=torch.bfloat16,
         seq_len_q=1,
-        vc_config=VCAttentionConfig(demean=False),
+        vc_config=VCAttentionConfig(v_smoothing=False),
     )
     ops = w.prepare_vc(q, k, v, perm=perm)
     out = w.run(ops.q, ops.k, ops.v, vc=ops.params)
@@ -1399,7 +1404,7 @@ def test_vc_expcast_large_logits():
             sm_scale=1.0 / math.sqrt(_HEAD_DIM),
             qk_dtype=torch.bfloat16,
             seq_len_q=1,
-            vc_config=VCAttentionConfig(demean=False),
+            vc_config=VCAttentionConfig(v_smoothing=False),
         )
         ops_huge = w_huge.prepare_vc(q_huge, k_huge, v, perm=perm)
         out_huge = w_huge.run(ops_huge.q, ops_huge.k, ops_huge.v, vc=ops_huge.params)
@@ -1435,7 +1440,7 @@ def test_vc_expcast_large_logits():
         sm_scale=sm_scale,
         qk_dtype=torch.bfloat16,
         seq_len_q=16,
-        vc_config=VCAttentionConfig(demean=False),
+        vc_config=VCAttentionConfig(v_smoothing=False),
     )
     ops_s = w_s.prepare_vc(q_s, k_s, v_s, perm=perm)
     out_s = w_s.run(ops_s.q, ops_s.k, ops_s.v, vc=ops_s.params)
@@ -1469,7 +1474,7 @@ def test_vc_expcast_large_logits():
                 sm_scale=sm_scale,
                 qk_dtype=_INT8,
                 seq_len_q=16,
-                vc_config=VCAttentionConfig(demean=False),
+                vc_config=VCAttentionConfig(v_smoothing=False),
             )
             ops_tiny = w_tiny.prepare_vc(q_tiny, k_tiny, v_tiny, perm=perm_tail)
             out_tiny = w_tiny.run(

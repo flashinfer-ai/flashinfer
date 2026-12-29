@@ -22,11 +22,11 @@ the means inside online softmax with ExpCast E4M3 probabilities.
   head and returns the token permutation and centroids.
 * ``vc_quantize`` is the single preparation entry point for every recipe:
   QK16 (``qk_dtype=None`` / bf16/fp16), QK8 (``qk_dtype=torch.int8`` or
-  ``torch.float8_e4m3fn``), tile means (``demean=True``), plain E4M3 V
-  (``demean=False``), and V repair (``repair_tokens`` or ``repair_budget``).
+  ``torch.float8_e4m3fn``), tile means (``v_smoothing=True``), plain E4M3 V
+  (``v_smoothing=False``), and V repair (``repair_tokens > 0``).
 * ``VCAttentionPreprocessor`` tracks the paper's V-Smooth schedule and cached
   k-means permutations across denoising steps (``step()`` returns
-  ``(demean, perm)`` for ``BatchPrefillTSWrapper.prepare_vc``).
+  ``(v_smoothing, perm)`` for ``BatchPrefillTSWrapper.prepare_vc``).
 """
 
 from __future__ import annotations
@@ -87,8 +87,8 @@ class VCAttentionOperands:
     k_scale: torch.Tensor | None = None  # [H, B, ceil(S_k / 128)] fp32
 
     @property
-    def demean(self) -> bool:
-        return bool(self.vc_config.demean)
+    def v_smoothing(self) -> bool:
+        return bool(self.vc_config.v_smoothing)
 
     @property
     def repair_tokens(self) -> int:
@@ -113,7 +113,7 @@ class VCAttentionOperands:
 class VCAttentionPreprocessor:
     """Caller-owned preparation of bf16 K/V with the paper's V-Smooth schedule.
 
-    Value grouping and demeaning run on the first ``smooth_step_fraction`` of
+    Value grouping and V-smoothing run on the first ``smooth_step_fraction`` of
     the denoising steps. Inside that window the token permutation is
     recomputed every ``perm_refresh_every`` steps (k-means warm-started from
     the previous centroids) and kept afterwards, when the plain per-channel
@@ -165,18 +165,18 @@ class VCAttentionPreprocessor:
         grouped_tokens: tuple[int, int] | None = None,
         mode: str | None = None,
     ) -> tuple[bool, torch.Tensor]:
-        """Advance the V-Smooth schedule and return ``(demean, perm)`` for ``v``.
+        """Advance the V-Smooth schedule and return ``(v_smoothing, perm)`` for ``v``.
 
         ``denoise_step`` is the sampler's ``(step_index, num_steps)``. Kept
         out of torch.compile so the step index and the k-means refresh do not
         recompile the caller per step. ``grouped_tokens=(start, stop)`` groups
         only that token range. In a joint sequence the range holds the video
         tokens. The other tokens follow in input order. ``None`` groups the
-        whole sequence. Outside the smooth window ``demean`` is ``False``.
+        whole sequence. Outside the smooth window ``v_smoothing`` is ``False``.
         ``mode`` names the step kind outright for a CUDA graph runner that
         replays one graph per kind: ``cold`` regroups from the seed rows,
-        ``warm`` refreshes from the current centroids, ``keep`` demeans on the
-        current grouping and ``plain`` runs without tile means.
+        ``warm`` refreshes from the current centroids, ``keep`` applies V-smoothing
+        on the current grouping and ``plain`` runs without tile means.
         """
         if grouped_tokens is not None:
             start, stop = grouped_tokens
@@ -268,7 +268,7 @@ class VCAttentionPreprocessor:
         enable_pdl: Optional[bool] = None,
     ) -> VCAttentionOperands:
         """Advance the V-Smooth schedule and quantize ``(q, k, v)`` via ``vc_quantize``."""
-        demean, perm = self.step(
+        v_smoothing, perm = self.step(
             v,
             denoise_step=denoise_step,
             grouped_tokens=grouped_tokens,
@@ -279,7 +279,7 @@ class VCAttentionPreprocessor:
             k,
             v,
             qk_dtype=qk_dtype,
-            vc_config=VCAttentionConfig(demean=demean),
+            vc_config=VCAttentionConfig(v_smoothing=v_smoothing),
             perm=perm,
             enable_pdl=enable_pdl,
         )
@@ -331,7 +331,7 @@ def vc_quantize(
       ``torch.int8`` centres K, applies the 128-point Hadamard rotation, and
       quantizes Q and K with per-128-token block scales (QK8).
     * ``vc_config`` selects tile means (default), plain E4M3 V
-      (``VCAttentionConfig(demean=False)``), or V repair
+      (``VCAttentionConfig(v_smoothing=False)``), or V repair
       (``VCAttentionConfig(repair_tokens=...)``).
     * ``enable_pdl`` (``None``: where supported) launches the preparation passes
       with programmatic dependent launch.
@@ -382,7 +382,7 @@ def vc_quantize(
         v=v8,
         v_scale=v_scale,
         mean=mean,
-        mu=mu if vc_config.demean else None,
+        mu=mu if vc_config.v_smoothing else None,
         perm=perm,
         vc_config=vc_config,
         seq_len_kv=k.shape[1] if repair else None,

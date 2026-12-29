@@ -377,7 +377,7 @@ def get_compiled_context(
         umma_fp8_k64_qk=fp8_mla,
         ldtm_stat_scalar_chunks=fp8_mla,
         p_smem_fp8_cadence=fp8_mla,
-        vc_attention=("means" if compile_spec.vc.demean else "outliers")
+        vc_attention=("means" if compile_spec.vc.v_smoothing else "outliers")
         if vc_attention
         else None,
         sage_scale_layout=sage_scale_layout,
@@ -598,7 +598,7 @@ def get_compiled_context(
             num_qo_heads=num_qo_heads,
             qk_quant=vc_qk8,
         )
-        if compile_spec.vc.demean:
+        if compile_spec.vc.v_smoothing:
             vc_mu_fake = fake_compact(cutlass.BFloat16, vc_shapes["tile_means"], 16)
         if vc_qk8:
             # The kernel reads the Q and K scale tables as one row of blocks per head.

@@ -72,15 +72,16 @@ if TYPE_CHECKING:
 class VCAttentionConfig:
     """Compile-time VC-Attention recipe of one plan.
 
-    With demean on, the default, the kernel restores the tile means. Each
-    128-token K/V tile stores E4M3 residuals around its bf16 mean and the
-    kernel adds the mean back. With demean off the means are zero and the
-    kernel skips that step. This is the plan for the steps after the V-Smooth
-    window. The demean flag changes per denoising step while a plan is
-    compiled once, so a caller holds one plan of each kind.
+    With ``v_smoothing`` on (the default), the kernel restores the tile means.
+    Each 128-token K/V tile stores E4M3 residuals around its bf16 mean and the
+    kernel adds the mean back. With ``v_smoothing`` off the means are zero and
+    the kernel skips that step. This is the plan for the steps after the
+    V-Smooth window. The ``v_smoothing`` flag changes per denoising step while a
+    plan is compiled once, so a caller holds one plan of each kind.
 
-    A positive ``repair_tokens`` selects V repair and needs demean off. The
-    preprocessor appends ``repair_tiles = ceil(repair_tokens / 128)`` 128-row
+    A positive ``repair_tokens`` selects V repair and implies
+    ``v_smoothing=False``. The preprocessor appends
+    ``repair_tiles = ceil(repair_tokens / 128)`` 128-row
     tiles of the largest quantization residuals after the sequence and the
     kernel adds them to the output. Each repair tile costs one extra K/V tile
     of attention work. Budgets of two to five percent of the sequence were used
@@ -93,7 +94,7 @@ class VCAttentionConfig:
     block shares one E4M3 Q scale and every 128-token K/V tile one K scale.
     """
 
-    demean: bool | None = None
+    v_smoothing: bool | None = None
     repair_tokens: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -103,12 +104,12 @@ class VCAttentionConfig:
             raise TypeError("repair_tokens must be an integer")
         if self.repair_tokens < 0:
             raise ValueError(f"repair_tokens must be >= 0, got {self.repair_tokens}")
-        if self.demean is None:
-            object.__setattr__(self, "demean", self.repair_tokens == 0)
-        elif not isinstance(self.demean, bool):
-            raise TypeError("demean must be a bool or None")
-        if self.repair_tokens and self.demean:
-            raise ValueError("repair_tokens requires demean=False")
+        if self.v_smoothing is None:
+            object.__setattr__(self, "v_smoothing", self.repair_tokens == 0)
+        elif not isinstance(self.v_smoothing, bool):
+            raise TypeError("v_smoothing must be a bool or None")
+        if self.repair_tokens and self.v_smoothing:
+            raise ValueError("repair_tokens requires v_smoothing=False")
 
     @property
     def repair_tiles(self) -> int:
@@ -132,8 +133,8 @@ class VCAttentionParams:
     per-channel E4M3 residual scale. ``tile_means`` is the packed bf16 mean
     operand ``[B, Hkv, ceil(num_kv_tiles / 16), 16, 256]`` the preparation
     writes, the means already divided by ``v_scale``. The scale must be positive
-    and finite. The kernel does not check it. A plan with demean off takes no
-    ``tile_means``.
+    and finite. The kernel does not check it. A plan with ``v_smoothing`` off
+    takes no ``tile_means``.
     """
 
     k_scale: torch.Tensor | None = None
@@ -164,7 +165,7 @@ def validate_vc_params(
     if not isinstance(params, VCAttentionParams):
         raise TypeError("vc must be a VCAttentionParams instance")
     if "tile_means" not in expected_shapes and params.tile_means is not None:
-        raise ValueError("tile_means must be None on a plan with demean off")
+        raise ValueError("tile_means must be None on a plan with v_smoothing off")
     for name, expected_shape in expected_shapes.items():
         tensor = getattr(params, name)
         if not isinstance(tensor, torch.Tensor):
@@ -320,7 +321,7 @@ def vc_scale_shapes(
             blocks(seq_len_kv, VC_K_BLOCK_SIZE),
         )
     shapes["v_scale"] = (batch_size, num_kv_heads, head_dim)
-    if config.demean:
+    if config.v_smoothing:
         shapes["tile_means"] = (
             batch_size,
             num_kv_heads,
