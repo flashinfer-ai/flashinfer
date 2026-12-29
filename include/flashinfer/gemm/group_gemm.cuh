@@ -16,10 +16,12 @@
 #ifndef FLASHINFER_GEMM_GROUP_GEMM_CUH_
 #define FLASHINFER_GEMM_GROUP_GEMM_CUH_
 
+#include <algorithm>
 #include <sstream>
 
 #include "../allocator.h"
 #include "../cutlass_utils.cuh"
+#include "../utils.cuh"
 
 namespace flashinfer {
 
@@ -45,15 +47,20 @@ namespace group_gemm {
 
 template <typename DType>
 cudaError_t CutlassSegmentGEMMRun(void* workspace_buffer, size_t workspace_buffer_size_in_bytes,
-                                  void* all_problems, int64_t batch_size, void* x, void* w, void* y,
-                                  void* x_ld, void* w_ld, void* y_ld, bool weight_column_major,
-                                  cudaStream_t stream) {
+                                  void* all_problems, int64_t batch_size, int64_t total_rows,
+                                  int64_t d_out, void* x, void* w, void* y, void* x_ld, void* w_ld,
+                                  void* y_ld, bool weight_column_major, cudaStream_t stream) {
   using cutlass::epilogue::thread::LinearCombination;
   using cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle;
+  if (batch_size == 0 || total_rows == 0 || d_out == 0) {
+    return cudaSuccess;
+  }
+
   int device;
   int smem_limit_per_sm;
-  cudaGetDevice(&device);
-  cudaDeviceGetAttribute(&smem_limit_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device);
+  FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
+  FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&smem_limit_per_sm,
+                                              cudaDevAttrMaxSharedMemoryPerMultiprocessor, device));
 
   DISPATCH_WEIGHT_LAYOUT(weight_column_major, WEIGHT_LAYOUT, {
     DISPATCH_SMEM_CONFIG(smem_limit_per_sm, NUM_STAGES, {
@@ -82,9 +89,28 @@ cudaError_t CutlassSegmentGEMMRun(void* workspace_buffer, size_t workspace_buffe
       using EpilogueOutputOp = typename GemmKernel::Epilogue::OutputOp;
       typename EpilogueOutputOp::Params epilogue_op(1.0, 1.0);
       using GemmGrouped = cutlass::gemm::device::GemmGrouped<GemmKernel>;
+
+      // Each nonempty segment needs one row for its first tile and kM more for each
+      // additional tile. This bound stays valid when lengths change on graph replay.
+      using Tile = typename GemmKernel::ThreadblockShape;
+      const int64_t nonempty_max = std::min(batch_size, total_rows);
+      const int64_t row_tiles = nonempty_max + (total_rows - nonempty_max) / Tile::kM;
+      const int64_t col_tiles = 1 + (d_out - 1) / Tile::kN;
+      const int64_t tile_bound = row_tiles * col_tiles;
+
+      // Skip the occupancy query when the original four CTAs could cover every tile.
+      int threadblock_count;
+      if (tile_bound <= 4) {
+        threadblock_count = static_cast<int>(tile_bound);
+      } else {
+        // Query one resident wave without passing device-only problem sizes to CUTLASS.
+        const int capacity = GemmGrouped::sufficient();
+        FLASHINFER_CHECK(capacity > 0, "Failed to determine grouped GEMM occupancy");
+        threadblock_count = std::min<int64_t>(capacity, tile_bound);
+      }
       typename GemmGrouped::Arguments args(
           reinterpret_cast<cutlass::gemm::GemmCoord*>(all_problems), (int)batch_size,
-          /*threadblock_count=*/4, epilogue_op, static_cast<DType**>(x), static_cast<DType**>(w),
+          threadblock_count, epilogue_op, static_cast<DType**>(x), static_cast<DType**>(w),
           static_cast<DType**>(y), static_cast<DType**>(y), reinterpret_cast<int64_t*>(x_ld),
           reinterpret_cast<int64_t*>(w_ld), reinterpret_cast<int64_t*>(y_ld),
           reinterpret_cast<int64_t*>(y_ld));

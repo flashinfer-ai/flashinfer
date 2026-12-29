@@ -20,6 +20,7 @@ import torch
 import flashinfer
 from flashinfer.utils import (
     determine_gemm_backend,
+    get_compute_capability,
     has_flashinfer_jit_cache,
     is_sm90a_supported,
 )
@@ -126,6 +127,121 @@ def test_segment_gemm(
             rtol=1e-3,
             atol=2e-3,
         )
+
+
+def _sm80_wrapper(device):
+    if get_compute_capability(device)[0] < 8:
+        pytest.skip("SM80 grouped GEMM requires compute capability >= 8.0")
+    workspace = torch.empty(32 << 20, dtype=torch.uint8, device=device)
+    return flashinfer.gemm.SegmentGEMMWrapper(workspace, backend="sm80")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("column_major", [False, True])
+@pytest.mark.parametrize(
+    "lengths,n",
+    [
+        ([0, 0], 128),
+        ([1], 64),
+        ([1, 1, 1, 1], 128),
+        ([1, 1, 1, 129], 128),
+        ([0, 127, 128, 129, 0, 255, 256, 257, 0], 136),
+        ([1, 129] * 128, 512),
+    ],
+    ids=[
+        "empty",
+        "single_tile",
+        "four_tiles",
+        "five_tiles",
+        "tile_edges",
+        "multiple_waves",
+    ],
+)
+def test_segment_gemm_sm80_scheduling(dtype, column_major, lengths, n):
+    device = torch.device("cuda:0")
+    with torch.cuda.stream(torch.cuda.Stream(device=device)):
+        wrapper = _sm80_wrapper(device)
+        groups = len(lengths)
+        indices = ([2, 0, 2, 1] * ((groups + 3) // 4))[:groups]
+        # Small integer operands keep FP32 partial sums exact for both layouts.
+        x = torch.randint(-2, 3, (sum(lengths), 128), device=device).to(dtype)
+        w = torch.randint(-2, 3, (3, 128, n), device=device).to(dtype)
+        expected = torch.cat(
+            [
+                a.float() @ w[i].float()
+                for a, i in zip(x.split(lengths), indices, strict=True)
+            ]
+        )
+        weights = w.transpose(1, 2).contiguous() if column_major else w
+        kwargs = dict(
+            weight_column_major=column_major,
+            seg_lens=torch.tensor(lengths, device=device),
+            weight_indices=torch.tensor(indices, device=device),
+        )
+        result = wrapper.run(x, weights, groups, **kwargs)
+        torch.testing.assert_close(result, expected.to(dtype), rtol=0, atol=0)
+        # Preserve the SM80 epilogue's current beta=1 behavior across grid changes.
+        out = torch.ones_like(result)
+        result = wrapper.run(x, weights, groups, out=out, **kwargs)
+        assert result is out
+        torch.testing.assert_close(result, (expected + 1).to(dtype), rtol=0, atol=0)
+
+
+def test_segment_gemm_sm80_graph_replay():
+    device = torch.device("cuda:0")
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        wrapper = _sm80_wrapper(device)
+        x = torch.ones((256, 128), device=device, dtype=torch.float16)
+        w = torch.ones((3, 128, 128), device=device, dtype=x.dtype)
+        w[1].mul_(2)
+        ptr = torch.tensor([0, 0, 128, 256, 256], device=device)
+        indices = torch.tensor([0, 1, 2, 0], device=device)
+        out = torch.empty_like(x)
+
+        def run():
+            out.zero_()
+            wrapper.run(x, w, 4, False, out=out, seg_indptr=ptr, weight_indices=indices)
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        graph.replay()
+        torch.testing.assert_close(out[:128], torch.full_like(out[:128], 256))
+        torch.testing.assert_close(out[128:], torch.full_like(out[128:], 128))
+
+        # The same shapes now describe five output tiles instead of two.
+        ptr.copy_(torch.tensor([0, 1, 2, 127, 256], device=device))
+        indices.copy_(torch.tensor([2, 0, 1, 2], device=device))
+        x.mul_(2)
+        w[2].mul_(3)
+        for _ in range(2):
+            graph.replay()
+            for part, value in zip(
+                out.split([1, 1, 125, 129]), [768, 256, 512, 768], strict=True
+            ):
+                torch.testing.assert_close(part, torch.full_like(part, value))
+
+
+@pytest.mark.gpu_resources(count=2)
+def test_segment_gemm_sm80_switch_devices():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("Requires two CUDA devices")
+    for ordinal in (0, 1, 0):
+        device = torch.device("cuda", ordinal)
+        with torch.cuda.device(device):
+            wrapper = _sm80_wrapper(device)
+            x = torch.ones((32, 128), device=device, dtype=torch.float16)
+            w = torch.ones((32, 128, 128), device=device, dtype=x.dtype)
+            y = wrapper.run(
+                x,
+                w,
+                32,
+                False,
+                seg_lens=torch.ones(32, device=device, dtype=torch.int64),
+            )
+            torch.testing.assert_close(y, torch.full_like(x, 128))
 
 
 if __name__ == "__main__":

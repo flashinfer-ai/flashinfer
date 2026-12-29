@@ -34,7 +34,8 @@ int64_t bmm_fp8_run_with_descriptor(TensorView A, TensorView B, TensorView D, Te
 
 void CutlassSegmentGEMM(TensorView workspace_buffer, TensorView all_problems, TensorView x_ptr,
                         TensorView w_ptr, TensorView y_ptr, TensorView x_ld, TensorView w_ld,
-                        TensorView y_ld, TensorView empty_x_data, bool weight_column_major);
+                        TensorView y_ld, TensorView y, TensorView empty_x_data,
+                        bool weight_column_major);
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(cutlass_segment_gemm, CutlassSegmentGEMM);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(bmm_fp8, bmm_fp8);

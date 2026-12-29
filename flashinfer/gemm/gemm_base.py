@@ -651,6 +651,7 @@ def get_gemm_module():
             x_ld,
             w_ld,
             y_ld,
+            y,
             empty_x_data,
             weight_column_major,
         )
