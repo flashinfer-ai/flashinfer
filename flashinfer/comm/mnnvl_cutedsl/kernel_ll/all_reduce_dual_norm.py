@@ -197,8 +197,8 @@ class _AllReduceDualNormDeviceKernel:
 
     def smem_size_in_bytes(self) -> int:
         if self.cluster_size == 1:
-            # Two ping-pong (2, warps) reduction banks (post-norm & next-norm) for persistent CTAs.
-            return 4 * self.warps * 4
+            # (2, warps) reduction banks (post-norm & next-norm); barriers separate passes & tokens.
+            return 2 * self.warps * 4
         # (2, C) peer scalar sums (post & next), 2 mbarriers, (2, warps) warp sums
         return 2 * self.cluster_size * 4 + 2 * 8 + 2 * self.warps * 4
 
@@ -755,7 +755,6 @@ class _AllReduceDualNormDeviceKernel:
             params,
             outputs,
             shared,
-            residual_prescaled=True,
         )
         # 5. Re-arm this rank's own multicast slot on the shared push plane (never read back here).
         if cutlass.const_expr(self.exchange != MAILBOX and not constants.pushed):
@@ -783,13 +782,13 @@ class _AllReduceDualNormDeviceKernel:
         params,
         outputs,
         smem,
-        residual_prescaled: cutlass.Constexpr[bool] = False,
     ) -> None:
         """Post-norm, gated residual and next RMSNorm of ``token``'s reduced row.
-        Exact two-pass row reductions: ``post_sum = sum(b**2)`` then
-        ``next_sum = sum(residual_out**2)`` directly from the BF16-rounded
-        residual update (no cancellation error)."""
-        post_gamma, next_gamma, alpha_values, beta_values = params
+        Expects ``stream_values`` pre-scaled by ``alpha`` (when gated) and updates
+        it in-place with ``residual_out``. Exact two-pass row reductions:
+        ``post_sum = sum(b**2)`` then ``next_sum = sum(residual_out**2)`` directly
+        from the BF16-rounded residual update (no cancellation error)."""
+        post_gamma, next_gamma, _, beta_values = params
         residual_output, norm_output, router_output = outputs
         reduction, partials, mbarrier = smem
         constants = self.constants
@@ -800,11 +799,6 @@ class _AllReduceDualNormDeviceKernel:
         )
         layout = cute.make_layout((packs, VEC_BF16), stride=(VEC_BF16, 1))
         values = cute.make_rmem_tensor(layout, Float32)
-        updated = (
-            stream_values
-            if residual_prescaled
-            else cute.make_rmem_tensor(layout, Float32)
-        )
         inv_hidden = Float32(1.0 / self.hidden)
 
         # 1. Post-norm sum of squares: sum(b**2).
@@ -844,21 +838,17 @@ class _AllReduceDualNormDeviceKernel:
                     normed_buf[e] = F.mul(normed_buf[e], post_gamma[p, e])
             normed = normed_buf.load().to(BFloat16).to(Float32)
             for e in cutlass.range_constexpr(VEC_BF16):
-                if cutlass.const_expr(residual_prescaled or constants.gate == "none"):
-                    gated = stream_values[p, e]
-                else:
-                    gated = F.mul(alpha_values[p, e], stream_values[p, e])
                 if cutlass.const_expr(constants.gate == "none"):
-                    res_val = F.add(gated, normed[e])
+                    res_val = F.add(stream_values[p, e], normed[e])
                 else:
-                    res_val = F.fma(beta_values[p, e], normed[e], gated)
-                updated[p, e] = res_val
+                    res_val = F.fma(beta_values[p, e], normed[e], stream_values[p, e])
+                stream_values[p, e] = res_val
                 next_sq = F.fma(res_val, res_val, next_sq)
             column = (
                 Int64(token) * self.hidden
                 + Int64(row_tidx + p * self.num_row_threads) * VEC_BF16
             )
-            store_f32x8(residual_output, column, updated[p, None].load())
+            store_f32x8(residual_output, column, stream_values[p, None].load())
 
         # 3. Next-norm sum of squares directly from residual_out (separate SMEM bank & mbarrier).
         next_sum = self._reduce_row_sum(
@@ -881,7 +871,7 @@ class _AllReduceDualNormDeviceKernel:
             )
             normalized = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
             for e in cutlass.range_constexpr(VEC_BF16):
-                normalized[e] = F.mul(updated[p, e], next_rstd)
+                normalized[e] = F.mul(stream_values[p, e], next_rstd)
                 if cutlass.const_expr(constants.has_next_weight):
                     normalized[e] = F.mul(normalized[e], next_gamma[p, e])
             store_global_u32x4(
@@ -935,12 +925,9 @@ class _AllReduceDualNormDeviceKernel:
         # ---------------------------------------------------------------------
         smem = cutlass.utils.SmemAllocator()
         partials = mbarrier = None
-        if cutlass.const_expr(cluster_size == 1):
-            reduction = smem.allocate_array(Float32, 4 * self.warps)
-        else:
+        if cutlass.const_expr(cluster_size > 1):
             partials = smem.allocate_array(Float32, 2 * cluster_size)  # (2, C)
             mbarrier = smem.allocate_array(Int64, 2)  # [0]=post-norm, [1]=next-norm
-            reduction = smem.allocate_array(Float32, 2 * self.warps)
             # Expect (C - 1) peer FP32 partial sums on each mbarrier.
             if warp == 0:
                 with cute.arch.elect_one():
@@ -955,6 +942,7 @@ class _AllReduceDualNormDeviceKernel:
                     cute.arch.mbarrier_init_fence()
             # The matching wait must come before the first remote store.
             cute.arch.cluster_arrive_relaxed()
+        reduction = smem.allocate_array(Float32, 2 * self.warps)
 
         # ---------------------------------------------------------------------
         # Load static model weights, gates, and constant peer bases (before PDL wait)
@@ -1088,28 +1076,26 @@ class _AllReduceDualNormDeviceKernel:
                 if cutlass.const_expr(self.enable_pdl):
                     cute.arch.griddepcontrol_launch_dependents()
 
-                # 2. Pipelined receive + norm boundary per token (ping-pong SMEM avoids an extra barrier).
-                buf_idx = Int32(0)
+                # 2. Pipelined receive + norm boundary per token.
+                #    Pass 1 and Pass 2 use separate SMEM banks with a barrier each, so
+                #    consecutive tokens safely reuse the same two banks without ping-pong.
                 for token in cutlass.range(block, m, ctas):
                     stage = self._load_stage(s, token)
                     self._load_residual(row_tidx, residual, token, stream_values)
                     if cutlass.const_expr(not constants.one_shot):
-                        # Two-shot: launch the next token's 2nd hop before polling this token's gather.
+                        # Two-shot: launch the next token's 2nd hop before scaling & polling this token.
                         if token + ctas < m:
                             next_stage = self._load_stage(s, token + ctas)
                             self._reduce_slice(
                                 s, row_tidx, partial, token + ctas, next_stage, upcoming
                             )
+                        self._scale_residual(stream_values, alpha_values)
                         self._gather(s, row_tidx, token, stage, branch, owned)
                         owned.store(upcoming.load())
                     else:
+                        self._scale_residual(stream_values, alpha_values)
                         # One-shot: poll and sum every rank's row into `branch`.
                         self._reduce_rows(s, row_tidx, partial, token, stage, branch)
-                    iter_shared = (
-                        reduction + buf_idx * (2 * self.warps),
-                        partials,
-                        mbarrier,
-                    )
                     self._boundary(
                         row_tidx,
                         cluster_rank,
@@ -1118,9 +1104,8 @@ class _AllReduceDualNormDeviceKernel:
                         stream_values,
                         params,
                         outputs,
-                        iter_shared,
+                        shared,
                     )
-                    buf_idx = Int32(1) - buf_idx
                     if cutlass.const_expr(self.exchange == MAILBOX):
                         # Advance this token's generation once every thread has finished reading it.
                         if cutlass.const_expr(self.warps == 1):

@@ -22,6 +22,7 @@ from torch.distributed import ProcessGroup
 from ..api_logging import flashinfer_api
 from ..trace.templates.comm import all_reduce_gated_residual_next_rmsnorm_trace
 from .mnnvl_cutedsl.kernel_ll.all_reduce_dual_norm import (
+    ONE_SHOT_MAX_TOKENS_X_TP,
     LLAllReduceDualNorm,
     LLAllReduceDualNormTuning,
     _DualNormConstants,
@@ -162,7 +163,7 @@ class MNNVLCuteDSLAllReduceDualNormWorkspace(_AllGatherWorkspace[LLAllReduceDual
             use_oneshot: The calls' ``use_oneshot``.
             tuning: Launch shape; None uses the default for ``num_tokens``.
         """
-        one_shot = _one_shot(pushed, use_oneshot)
+        one_shot = _one_shot(self, num_tokens, pushed, use_oneshot)
         if pushed and not one_shot:
             raise ValueError("pushed calls are one-shot")
         self.impl.compiled(
@@ -183,9 +184,20 @@ class MNNVLCuteDSLAllReduceDualNormWorkspace(_AllGatherWorkspace[LLAllReduceDual
         )
 
 
-def _one_shot(pushed: bool, use_oneshot: bool | None) -> bool:
-    """Whether a call runs one-shot: ``use_oneshot``, else one-shot only when pushed."""
-    return pushed if use_oneshot is None else use_oneshot
+def _one_shot(
+    workspace: MNNVLCuteDSLAllReduceDualNormWorkspace,
+    num_tokens: int,
+    pushed: bool,
+    use_oneshot: bool | None,
+) -> bool:
+    """Whether a call runs one-shot: ``use_oneshot``, else one-shot when pushed
+    or when ``num_tokens * tp_size <= 128`` and the one-shot slots fit."""
+    if use_oneshot is not None:
+        return use_oneshot
+    return pushed or (
+        num_tokens * workspace.tp_size <= ONE_SHOT_MAX_TOKENS_X_TP
+        and workspace.fits_rows(num_tokens, False, True)
+    )
 
 
 @flashinfer_api
@@ -219,7 +231,7 @@ def supports_all_reduce_gated_residual_next_rmsnorm(
     tuning = tuning or (default_all_reduce_dual_norm_tuning(hidden, m) if m else None)
     if tuning is None:
         return False
-    one_shot = _one_shot(pushed, use_oneshot)
+    one_shot = _one_shot(workspace, m, pushed, use_oneshot)
     # The rows must fit the workspace (also rejects pushed 2-shot).
     if not workspace.fits_rows(m, pushed, one_shot):
         return False
@@ -314,8 +326,9 @@ def all_reduce_gated_residual_next_rmsnorm(
         want_router: Also return ``y`` in FP32.
         use_oneshot: True: every rank multicasts its whole partial to every
             rank (one exchange round). False: two-shot (scatter slices, reduce,
-            multicast the slice sums). None: two-shot, or one-shot for pushed
-            calls. Pushed calls are one-shot; False rejects them.
+            multicast the slice sums). None: one-shot for pushed calls or when
+            ``M * tp_size <= 128`` and the one-shot buffer fits, else two-shot.
+            Pushed calls are one-shot; False rejects them.
         tuning: Launch shape; None uses the default for ``M``. Compile it with
             :meth:`MNNVLCuteDSLAllReduceDualNormWorkspace.compile` before graph capture.
 
@@ -344,7 +357,7 @@ def all_reduce_gated_residual_next_rmsnorm(
         gate=gate,
         has_router=want_router,
         pushed=partial is None,
-        one_shot=_one_shot(partial is None, use_oneshot),
+        one_shot=_one_shot(workspace, residual.shape[0], partial is None, use_oneshot),
         tuning=tuning
         or default_all_reduce_dual_norm_tuning(workspace.hidden_dim, residual.shape[0]),
     )

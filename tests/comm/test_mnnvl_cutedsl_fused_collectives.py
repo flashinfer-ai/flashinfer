@@ -1205,11 +1205,12 @@ def _ar_one_shot_worker(
             )
             gate, kwargs = _ar_boundary(step, hidden)
             # Plane: every M fits a slot. Mailbox: two interleaved passes that
-            # together run each fitting call one-shot once.
+            # together run each fitting call one-shot once, plus default (None).
             exchanges = (
                 (workspace, AR_EXCHANGES[step % len(AR_EXCHANGES)]),
                 (mailbox, step % 2 == 0 and m <= rows),
                 (mailbox, step % 2 == 1 and m <= rows),
+                (mailbox, None),
                 (mailbox, False),
             )
             for ws, one_shot in exchanges:
@@ -1223,6 +1224,14 @@ def _ar_one_shot_worker(
                 assert ws.check_support(local_ok), f"unsupported at M={m}"
                 _ar_compile(ws, m, gate, kwargs, use_oneshot=one_shot)
             calls.append((partial, residual, kwargs, [x for _, x in exchanges]))
+
+        # Default use_oneshot=None selects one-shot iff M * TP <= 128 and fits.
+        from flashinfer.comm.mnnvl_cutedsl_ar_dual_norm import _one_shot
+
+        for ws in (workspace, mailbox):
+            assert _one_shot(ws, rows, False, None) is True
+            assert _one_shot(ws, rows + 1, False, None) is False
+            assert _one_shot(ws, rows, True, None) is True
 
         # Rejections: pushed two-shot; mailbox one-shot above its rows.
         partial, residual, kwargs, _ = calls[0]
@@ -1246,7 +1255,7 @@ def _ar_one_shot_worker(
             lambda: run(workspace, 0), graph, plane, epoch, len(calls)
         )
         mailbox_out = []
-        for column in (1, 2):
+        for column in (1, 2, 3):
             if graph:
                 stream = torch.cuda.Stream()
                 stream.wait_stream(torch.cuda.current_stream())
@@ -1258,7 +1267,7 @@ def _ar_one_shot_worker(
             else:
                 out = run(mailbox, column)
             mailbox_out.append(out)
-        reference = run(mailbox, 3)
+        reference = run(mailbox, 4)
         torch.cuda.synchronize()
         assert _ar_mailbox_rearmed(mailbox), f"rank {rank}: mailbox not re-armed"
         for step, (call, want, *got) in enumerate(
@@ -1375,6 +1384,12 @@ def test_all_reduce_gated_residual_next_rmsnorm_trace() -> None:
     assert all_reduce_gated_residual_next_rmsnorm.pdl_static == frozenset(
         ("alpha", "beta", "post_weight", "next_weight")
     )
+    from flashinfer.comm.mnnvl_cutedsl_ar_dual_norm import _one_shot
+
+    small_plane = SimpleNamespace(tp_size=4, fits_rows=lambda m, p, os: not os)
+    assert _one_shot(small_plane, 8, False, None) is False
+    assert _one_shot(small_plane, 8, True, None) is True
+    assert _one_shot(small_plane, 8, False, True) is True
 
 
 # ---------------------------------------------------------------------------
