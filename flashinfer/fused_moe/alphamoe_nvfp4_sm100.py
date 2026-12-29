@@ -289,6 +289,20 @@ def _check_alphamoe_nvfp4_supported(
     return True
 
 
+def _check_routed_route_extent(hidden_states: torch.Tensor, top_k: int) -> None:
+    """Reject routed per-route offsets that wrap signed int32.
+
+    The routed kernels index their per-route workspace as 32-bit ``pair * K``
+    with ``pair < M * top_k``. Only the routed entries allocate those buffers;
+    the aligned entry keeps its own workspace contract.
+    """
+    m = hidden_states.shape[0]
+    k = 2 * hidden_states.shape[1]
+    extent = m * top_k * k
+    if extent > _INT32_MAX:
+        raise ValueError(f"M * top_k * K ({extent}) must fit in signed int32")
+
+
 @functools.cache
 def get_alphamoe_nvfp4_sm100_module():
     """Build and cache the AlphaMoE NVFP4 TVM-FFI module."""
@@ -1142,6 +1156,7 @@ def alphamoe_nvfp4_routed_moe(
         w1_scale_prepared,
         w2_scale_prepared,
     )
+    _check_routed_route_extent(hidden_states, top_k)
     _check_prepared_w1_data(gemm1_weights, w1_data_prepared)
     _check_prepared_w2_data(gemm2_weights, w2_data_prepared)
     _check_prepared_w2_data_k256(gemm2_weights, w2_data_prepared_k256)
@@ -2366,6 +2381,7 @@ def alphamoe_nvfp4_routed_moe_deferred(
         w1_scale_prepared,
         w2_scale_prepared,
     )
+    _check_routed_route_extent(hidden_states, top_k)
     _check_prepared_w1_data(gemm1_weights, w1_data_prepared)
     _check_prepared_w2_data(gemm2_weights, w2_data_prepared)
     _check_prepared_w2_data_k256(gemm2_weights, w2_data_prepared_k256)
