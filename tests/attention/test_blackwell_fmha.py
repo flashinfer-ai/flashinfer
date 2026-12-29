@@ -257,6 +257,50 @@ def test_blackwell_cutlass_varlen(
     torch.testing.assert_close(lse, lse_ref, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("api", ["wrapper", "fmha_varlen"])
+def test_blackwell_cutlass_int64_indptr(api):
+    """int64 offsets, PyTorch's default integer dtype, match the int32 result."""
+    if not is_sm100a_supported(torch.device("cuda")) and not is_sm110a_supported(
+        torch.device("cuda")
+    ):
+        pytest.skip("only SM100A and SM110A are supported on this device")
+    torch.manual_seed(42)
+    indptr = [0, 64, 112, 208]
+    num_heads, head_dim = 32, 128
+    q, k, v = (
+        torch.randn(
+            indptr[-1], num_heads, head_dim, dtype=torch.bfloat16, device="cuda"
+        )
+        for _ in range(3)
+    )
+
+    def run(index_dtype):
+        offsets = torch.tensor(indptr, dtype=index_dtype, device="cuda")
+        # NaN shows any row that the kernel does not write.
+        out = torch.full_like(q, float("nan"))
+        if api == "fmha_varlen":
+            flashinfer.prefill.fmha_varlen(q, k, v, offsets, offsets, out=out)
+            return out
+        wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(
+            torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8),
+            kv_layout="NHD",
+            backend="cutlass",
+        )
+        wrapper.plan(
+            offsets,
+            offsets,
+            num_heads,
+            num_heads,
+            head_dim,
+            causal=False,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+        return wrapper.run(q, k, v, out=out)
+
+    torch.testing.assert_close(run(torch.int64), run(torch.int32))
+
+
 @pytest.mark.parametrize("qo_indptr_list", [[0, 10, 20, 30, 40, 50, 60, 100]])
 @pytest.mark.parametrize("kv_indptr_list", [[0, 50, 50, 50, 50, 50, 50, 50]])
 @pytest.mark.parametrize("num_qo_heads", [32])
