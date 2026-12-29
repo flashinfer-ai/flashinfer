@@ -57,6 +57,13 @@ def test_packbits_flattens_like_numpy(shape, layout, bitorder):
     assert torch.equal(numpy_packbits_ref(x.cpu(), bitorder), x_packed.cpu())
 
 
+@pytest.mark.parametrize("num_elements", [0, 8])
+def test_packbits_rejects_unknown_bitorder(num_elements):
+    x = torch.zeros(num_elements, dtype=torch.bool, device="cuda:0")
+    with pytest.raises(RuntimeError, match="bitorder must be"):
+        flashinfer.quantization.packbits(x, "middle")
+
+
 @pytest.mark.parametrize("batch_size", [1, 10, 99, 128, 777, 999])
 @pytest.mark.parametrize("bitorder", ["big", "little"])
 def test_segment_packbits(batch_size, bitorder):

@@ -25,6 +25,7 @@ void packbits(TensorView x, const std::string& bitorder, TensorView y) {
   TVM_FFI_ICHECK(bitorder == "big" || bitorder == "little") << "bitorder must be 'big' or 'little'";
 
   int64_t num_elements = x.numel();
+  if (num_elements == 0) return;  // CUDA rejects a launch with zero blocks
   auto stream = get_stream(x.device());
   cudaError_t status = quantization::PackBits(
       static_cast<bool*>(x.data_ptr()), static_cast<uint8_t*>(y.data_ptr()), num_elements,
