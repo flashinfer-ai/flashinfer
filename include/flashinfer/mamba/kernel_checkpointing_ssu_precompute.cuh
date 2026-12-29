@@ -88,10 +88,10 @@ template <typename dt_t, typename weight_t, typename matrixA_t, int NPREDICTED, 
           int HEADS_PER_CTA, int NUM_WARPS, typename SmemT>
 __device__ __forceinline__ void load_phase1_coeffs(SmemT& smem,
                                                    CheckpointingSsuParams const& params, int warp,
-                                                   int lane, int first_head, int seq_len,
-                                                   int64_t outer, int seq, int64_t cache_slot,
-                                                   int ring_start, bool must_checkpoint,
-                                                   int prev_k) {
+                                                   int lane, int first_head, int num_heads,
+                                                   int seq_len, int64_t outer, int seq,
+                                                   int64_t cache_slot, int ring_start,
+                                                   bool must_checkpoint, int prev_k) {
   auto const* __restrict__ A_ptr = reinterpret_cast<matrixA_t const*>(params.A);
   auto const* __restrict__ dt_bias_ptr = reinterpret_cast<weight_t const*>(params.dt_bias);
   int const flat_tid = warp * warpSize + lane;
@@ -100,11 +100,11 @@ __device__ __forceinline__ void load_phase1_coeffs(SmemT& smem,
   // idx → (t, h) with h = idx % HEADS_PER_CTA so consecutive threads hit consecutive
   // heads → coalesced read.
   auto const* __restrict__ dt_ptr = reinterpret_cast<dt_t const*>(params.dt);
-  constexpr int DT_N = HEADS_PER_CTA * NPREDICTED;
+  int const DT_N = num_heads * NPREDICTED;
 #pragma unroll
   for (int idx = flat_tid; idx < DT_N; idx += CTA_THREADS) {
-    int const h = idx % HEADS_PER_CTA;
-    int const t = idx / HEADS_PER_CTA;
+    int const h = idx % num_heads;
+    int const t = idx / num_heads;
     float v = 0.f;
     if (t < seq_len)
       v = toFloat(dt_ptr[outer * params.dt_stride_seq + (int64_t)t * params.dt_stride_token +
@@ -112,7 +112,7 @@ __device__ __forceinline__ void load_phase1_coeffs(SmemT& smem,
     smem.dt[h][t] = v;  // raw; bias + softplus applied in PHASE 2
   }
   // Per-head dt_bias + A (one thread per head; heads contiguous → coalesced).
-  if (flat_tid < HEADS_PER_CTA) {
+  if (flat_tid < num_heads) {
     smem.A[flat_tid] = toFloat(A_ptr[first_head + flat_tid]);
     smem.dt_bias[flat_tid] = dt_bias_ptr ? toFloat(dt_bias_ptr[first_head + flat_tid]) : 0.f;
   }
@@ -125,7 +125,7 @@ __device__ __forceinline__ void load_phase1_coeffs(SmemT& smem,
     int const scan_warp = flat_tid >> 5;
     int const scan_lane = flat_tid & 31;
     constexpr int NWARPS = CTA_THREADS / 32;
-    for (int h = scan_warp; h < HEADS_PER_CTA; h += NWARPS) {
+    for (int h = scan_warp; h < num_heads; h += NWARPS) {
       int64_t const hh = (int64_t)(first_head + h);
       float const a = toFloat(A_ptr[hh]);
       int rr = ring_start + scan_lane;
@@ -368,6 +368,7 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
   int const lane = threadIdx.x;
   int const warp = threadIdx.y;
   int const first_head = group_idx * HEADS_PER_GROUP + head_tile * HEADS_PER_CTA;
+  int const num_heads = min(HEADS_PER_CTA, HEADS_PER_GROUP - head_tile * HEADS_PER_CTA);
 
   // ── Per-slot setup (shared across the group's heads) ──
   auto const* __restrict__ sbi = reinterpret_cast<stateIndex_t const*>(params.state_batch_indices);
@@ -420,8 +421,8 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
   // the wait, so its LDGs fill the conv1d wait window.  No-op without programmatic conv1d.
   if constexpr (ENABLE_PDL) {
     load_phase1_coeffs<dt_t, weight_t, matrixA_t, NPREDICTED, MAX_WINDOW, HEADS_PER_CTA, NUM_WARPS>(
-        smem, params, warp, lane, first_head, seq_len, outer, seq, cache_slot, ring_start,
-        must_checkpoint, prev_k);
+        smem, params, warp, lane, first_head, num_heads, seq_len, outer, seq, cache_slot,
+        ring_start, must_checkpoint, prev_k);
     gdc_wait();
   }
 
@@ -440,8 +441,8 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
   // overlap the B/C + old_B cp.async issued above instead of exposing its LDG latency.
   if constexpr (!ENABLE_PDL) {
     load_phase1_coeffs<dt_t, weight_t, matrixA_t, NPREDICTED, MAX_WINDOW, HEADS_PER_CTA, NUM_WARPS>(
-        smem, params, warp, lane, first_head, seq_len, outer, seq, cache_slot, ring_start,
-        must_checkpoint, prev_k);
+        smem, params, warp, lane, first_head, num_heads, seq_len, outer, seq, cache_slot,
+        ring_start, must_checkpoint, prev_k);
   }
 
   // ── Drain ALL cp.async ONCE (C/B from load_C/load_B + old_B from load_old_B) BEFORE
@@ -524,7 +525,7 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
 #pragma unroll
   for (int iter = 0; iter < NUM_ITER; ++iter) {
     int const h = h_base + iter;
-    bool const has_head = (h < HEADS_PER_CTA);
+    bool const has_head = (h < num_heads);
     int const head = first_head + h;
 
     if (has_head) {
@@ -564,7 +565,7 @@ __global__ void checkpointing_ssu_precompute_kernel(CheckpointingSsuParams param
     int const h_local = i / NPREDICTED;
     int const t = i % NPREDICTED;
     int const h = h_base + h_local;
-    if (h >= HEADS_PER_CTA || t >= seq_len) continue;
+    if (h >= num_heads || t >= seq_len) continue;
     int const head = first_head + h;
 
     cumAdt_gmem[(int64_t)(seq * params.nheads + head) * NPREDICTED_PAD_MMA_M + t] =
