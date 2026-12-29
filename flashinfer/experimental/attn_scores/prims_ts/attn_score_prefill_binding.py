@@ -48,7 +48,11 @@ def banked_raster_config(
         split_kv="auto",
         sched_mode="balanced",
         schedule_has_sentinel=True,
-        tile_q=4 * 128 // heads,
+        tile_q=(
+            tactic.tile_q
+            if tactic is not None and tactic.tile_q is not None
+            else 4 * 128 // heads
+        ),
         epi_wg_kv=1,
         epi_wg_q=4,
         num_q_stages=1,
@@ -62,6 +66,8 @@ def banked_raster_config(
         store_registers=None,
         store_warpgroup=False,
         query_interleaved=False,
+        raster_direct_publish=bool(tactic is not None and tactic.raster_direct_publish),
+        raster_parts=None if tactic is None else tactic.raster_parts,
         smem_capacity=arch.smem_capacity,
         tmem_columns=arch.tmem_columns,
     )
@@ -91,6 +97,17 @@ def balanced_scorer(k2_candidate):
         if name not in SCHEDULE_FIELDS
     }
     return {**kept, "sched_mode": "balanced"}
+
+
+def balanced_direct_scorer(k2_candidate):
+    """The stored K2 scorer on the 1-stream direct-publish 2-part balanced schedule."""
+    return {
+        **balanced_scorer(k2_candidate),
+        "raster_q_streams": 1,
+        "raster_direct_publish": True,
+        "raster_wide_tma": True,
+        "raster_parts": 2,
+    }
 
 
 def raster_geometry(cfg):

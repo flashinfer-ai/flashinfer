@@ -560,9 +560,9 @@ class _PrimsTSCandidateKernelBase:
                 "threshold dtype must be float32 for banked publication "
                 "or int32 FP32 bits for pooled publication"
             )
-        if cutlass.const_expr(cfg.epi_stream_q > 1):
+        if cutlass.const_expr(cfg.banked_raster):
             stream_layout_error = (
-                "two Q streams require the banked raster, segment boundaries "
+                "the banked raster requires segment boundaries "
                 "and contiguous row totals"
             )
             if cutlass.const_expr(
@@ -1188,7 +1188,10 @@ class _PrimsTSCandidateKernelBase:
                 name="SmemBufferedOut",
             )
         stream_outputs = None
-        if cutlass.const_expr(cfg.accumulator_streams > 1 and not cfg.has_store_wg):
+        # Banked raster attaches its exchange scratch to each stream, even a single one.
+        if cutlass.const_expr(
+            (cfg.accumulator_streams > 1 or cfg.banked_raster) and not cfg.has_store_wg
+        ):
             stream_outputs = [gmem_out]
             for stream in cutlass.range_constexpr(1, cfg.accumulator_streams):
                 stream_outputs.append(
@@ -1210,9 +1213,10 @@ class _PrimsTSCandidateKernelBase:
 
         if cutlass.const_expr(cfg.banked_raster):
             for stream in cutlass.range_constexpr(cfg.epi_stream_q):
-                stream_outputs[stream].exchange = SmemScoreTransposeResource(
-                    cfg, name=f"Transpose{stream}"
-                )
+                if cutlass.const_expr(cfg.uses_raster_exchange):
+                    stream_outputs[stream].exchange = SmemScoreTransposeResource(
+                        cfg, name=f"Transpose{stream}"
+                    )
                 stream_outputs[stream].raster = schedule_meta
                 stream_outputs[stream].segment_offsets = block_table
 
@@ -1236,7 +1240,7 @@ class _PrimsTSCandidateKernelBase:
                 ),
             )
         smem_allocator = SmemAllocator()
-        if cutlass.const_expr(cfg.banked_raster):
+        if cutlass.const_expr(cfg.uses_raster_exchange):
             for output in stream_outputs:
                 self._register_output_smem(smem_allocator, output)
         else:

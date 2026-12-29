@@ -352,7 +352,11 @@ class AttnScoreTactic:
         """
         self.validate_tuning_fields()
         if cfg.banked_raster and (
-            self.skip_popc is not None or self.kv_per_work_item is not None
+            (
+                self.skip_popc is not None
+                and not (self.raster_direct_publish or cfg.raster_direct_publish)
+            )
+            or self.kv_per_work_item is not None
         ):
             raise TacticRejected(
                 "banked raster does not use skip_popc or kv_per_work_item"

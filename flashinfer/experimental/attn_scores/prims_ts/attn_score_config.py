@@ -273,6 +273,15 @@ class AttnScoreConfig:
     publish_pipeline: bool = _tactic_field(False)
     # Explicit layout and scheduling choices; None resolves the workload tactic.
     query_interleaved: Optional[bool] = _tactic_field(None)
+    # Publish banked-raster scores directly from registers without shared-memory transpose.
+    raster_direct_publish: bool = _tactic_field(False)
+    # Override maximum raster pieces per query tile (None uses the default 4).
+    raster_parts: Optional[int] = _tactic_field(None)
+    # Independently committed query streams of the balanced raster layout: 2 slices each UMMA
+    # per epilogue warpgroup; 1 issues one UMMA over the whole query tile.
+    raster_q_streams: int = _tactic_field(2)
+    # Load full 128-key raster blocks in one TMA instead of four 32-key stripes.
+    raster_wide_tma: bool = _tactic_field(False)
     # Leading heads in each period that use the ALU ReLU.
     relu_alu_count: int = _tactic_field(0)
     # Head period of the ALU ReLU mask; zero disables it.
@@ -380,6 +389,10 @@ class AttnScoreConfig:
             "publish_buffer_bytes",
             "publish_pipeline",
             "query_interleaved",
+            "raster_direct_publish",
+            "raster_parts",
+            "raster_q_streams",
+            "raster_wide_tma",
             "relu_alu_count",
             "relu_alu_period",
             "relu_alu_slot_period",
@@ -636,11 +649,29 @@ class AttnScoreConfig:
             raise TacticRejected(
                 "banked_candidates and global_pooled are mutually exclusive"
             )
+        if self.raster_q_streams not in (1, 2):
+            raise TacticRejected("raster_q_streams must be 1 or 2")
+        if type(self.raster_direct_publish) is not bool:
+            raise TacticRejected("raster_direct_publish must be boolean")
+        if type(self.raster_wide_tma) is not bool:
+            raise TacticRejected("raster_wide_tma must be boolean")
+        if self.raster_parts is not None and (
+            type(self.raster_parts) is not int or self.raster_parts not in (2, 4)
+        ):
+            raise TacticRejected("raster_parts must be None or in (2, 4)")
         if self.banked_raster:
             # Limits of the balanced scorer itself: two Q streams of two math
             # warpgroups, each warp draining 32 lanes of an M128 block and
             # publishing quads of its query rows. Tiles, UMMA stages, unroll,
             # TMEM loads and weight placement are checked with every layout below.
+            allowed_queries = (
+                (1, 2, 4, 8, WARP_SIZE // 2, WARP_SIZE)
+                if self.raster_direct_publish
+                else (4, 8, WARP_SIZE // 2, WARP_SIZE)
+            )
+            collector_ok = not self.pad_q_collectors or (
+                self.raster_direct_publish and self.epi_stream_q == 1
+            )
             if not (
                 self.contiguous_kv
                 and self.next_n is None
@@ -648,10 +679,10 @@ class AttnScoreConfig:
                 and not self.inline_balanced
                 and not self.packed_kv_origin
                 and self.mma_m == 128
-                and self.queries_per_epi_wg in (4, 8, WARP_SIZE // 2, WARP_SIZE)
+                and self.queries_per_epi_wg in allowed_queries
                 and (self.epi_wg_q, self.epi_wg_kv) == (4, 1)
                 and not self.epi_qi
-                and not self.pad_q_collectors
+                and collector_ok
                 and not self.has_store_wg
                 and not self.publish_pipeline
                 and self.math_mode == "relu_fast"
@@ -733,7 +764,11 @@ class AttnScoreConfig:
                 self,
                 "weight_in_smem",
                 # The ALU ReLU mask reads weights from registers.
-                (self.banked_raster and not self.relu_alu_count)
+                (
+                    self.banked_raster
+                    and (not self.raster_direct_publish or self.cols_per_epi_wg > 64)
+                    and not self.relu_alu_count
+                )
                 or bool(
                     not interleave
                     and self.epi_wg_kv > 2
@@ -1174,7 +1209,7 @@ class AttnScoreConfig:
     @property
     def kv_page_rows(self) -> int:
         """Keys of one KV TMA box: the block, cut at page boundaries."""
-        if self.banked_raster:
+        if self.banked_raster and not self.raster_wide_tma:
             return WARP_SIZE
         if self.contiguous_kv:
             return self.mma_m
@@ -1190,9 +1225,14 @@ class AttnScoreConfig:
         return self.banked_candidates and self.split_kv == "auto"
 
     @property
+    def uses_raster_exchange(self) -> bool:
+        """Whether banked-raster math warps transpose reduced scores through SMEM."""
+        return self.banked_raster and not self.raster_direct_publish
+
+    @property
     def epi_stream_q(self) -> int:
         """Independently committed Q ranges sharing one KV stage."""
-        return 2 if self.banked_raster else 1
+        return self.raster_q_streams if self.banked_raster else 1
 
     @property
     def accumulator_streams(self) -> int:
@@ -1217,7 +1257,9 @@ class AttnScoreConfig:
         # Four 32-key stripes x tile_q FP32 scores = 64 KiB for 128 rows,
         # 32 KiB for 64 rows. Each warp reuses its stripe every KV stage.
         return (
-            self.tile_q * WARPS_PER_WARPGROUP * WARP_SIZE if self.banked_raster else 0
+            self.tile_q * WARPS_PER_WARPGROUP * WARP_SIZE
+            if self.uses_raster_exchange
+            else 0
         )
 
     @property
@@ -1255,7 +1297,14 @@ class AttnScoreConfig:
             and self.banked_candidates
             and self.page_size == 0
             and self.epi_wg_kv == 1
-            and not self.skips_work_item_tail
+            and (
+                not self.skips_work_item_tail
+                or (
+                    self.banked_raster
+                    and self.raster_direct_publish
+                    and self.epi_stream_q == 1
+                )
+            )
         )
         return (
             (self.has_store_wg or banked_prefill)
@@ -1321,7 +1370,7 @@ class AttnScoreConfig:
         if self.uses_separate_scale_pipeline:
             stages += scale_stages
         data = q + w + kv + scales + Int64.width // 8
-        if self.epi_stream_q > 1:
+        if self.uses_raster_exchange:
             data += self.transpose_floats * (Float32.width // 8)
         if self.has_store_wg:
             data += (
@@ -1531,7 +1580,11 @@ class AttnScoreConfig:
     def selector_kv_parts(self) -> int:
         """Private-bank selector splits, including independent KV streams."""
         if self.banked_raster:
-            return self.raster_kv_parts()
+            return (
+                self.raster_kv_parts()
+                if self.raster_parts is None
+                else self.raster_parts
+            )
         return (
             self.kv_splits * self.epi_wg_kv
             if self.banked_candidates
@@ -1614,8 +1667,9 @@ class AttnScoreConfig:
             if f.name not in readable
             and f.name not in ("store_warps_kv", "store_warps_q")
             and (f.name != "cluster_q" or getattr(self, f.name) != 1)
+            and (f.name != "raster_q_streams" or getattr(self, f.name) != 2)
             and (
-                f.name not in ("cta_shards", "ctas_per_sm")
+                f.name not in ("cta_shards", "ctas_per_sm", "raster_parts")
                 or getattr(self, f.name) is not None
             )
             and (
@@ -1623,6 +1677,8 @@ class AttnScoreConfig:
                 not in (
                     "inline_balanced",
                     "packed_kv_origin",
+                    "raster_direct_publish",
+                    "raster_wide_tma",
                     "relu_alu_slot_period",
                     "skip_popc",
                     "uniform_query_weight",

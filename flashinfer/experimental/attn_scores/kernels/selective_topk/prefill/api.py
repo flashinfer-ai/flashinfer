@@ -1661,6 +1661,7 @@ class ThrowawayTopK:
                                 )
                             )
                             or glm_kv_parts == 2
+                            or raster is not None
                         )
                         else {}
                     ),

@@ -146,7 +146,9 @@ class Crossing:
         )
         self.bins = self.threads * 2
         self.minblocks = (1536 if compact and not wide_cache else 2048) // self.threads
-        self.early_metadata = compact and precounted and not wide_cache
+        self.early_metadata = (
+            (compact or bool(raster_tile)) and precounted and not wide_cache
+        )
         # Give each pooled prefix the cooperative lanes and cache of its cursor segment.
         self.header_slots = header_slots
         self.raster_tile = raster_tile
@@ -232,6 +234,34 @@ class Crossing:
         if cutlass.const_expr(self.raster_tile):
             counts, boundaries = counts
             offsets = boundaries[row // self.raster_tile, None]
+        if cutlass.const_expr(
+            self.raster_tile
+            and self.banks > 4
+            and not self.pooled_segments
+            and not self.with_scores
+            and not self.bank_local
+        ):
+            unsplit = cute.arch.make_warp_uniform(
+                offsets[4] == offsets[self.banks]
+            )
+            four_shift = (self.threads // 4).bit_length() - 1
+            full_shift = self.bank_threads.bit_length() - 1
+            bank_shift = cute.arch.make_warp_uniform(
+                cutlass.Int32(four_shift) if unsplit else cutlass.Int32(full_shift)
+            )
+            bank_threads = cute.arch.make_warp_uniform(
+                cutlass.Int32(1) << bank_shift
+            )
+            bank_cache = cute.arch.make_warp_uniform(
+                bank_threads * cutlass.Int32(self.cache_items)
+            )
+            bank = tid >> bank_shift
+            local = tid & (bank_threads - cutlass.Int32(1))
+        else:
+            bank_threads = self.bank_threads
+            bank_cache = self.bank_cache
+            bank = tid // self.bank_threads
+            local = tid % self.bank_threads
         row_scored = cutlass.Int32(0)
         lane = cute.arch.lane_idx()
         warp = tid // 32
@@ -245,13 +275,16 @@ class Crossing:
             early_upper = cutlass.Float32(samples[row, samples.shape[1] - 30])
             if cutlass.const_expr(self.pooled_segments):
                 early_count = pooled_bank_count(
-                    candidates, pooled_cursors, row, tid // self.bank_threads, self.banks
+                    candidates, pooled_cursors, row, bank, self.banks
                 )
             else:
                 # Empty-row bank headers may be stale. This prefetch is used
                 # only when the visible length exceeds k; keep the short-row
                 # output and recovery decisions independent of its value.
-                early_count = cutlass.Int32(candidates[row, tid // self.bank_threads])
+                early_count = cutlass.Int32(candidates[row, bank])
+            early_raster_start = (
+                offsets[bank] if cutlass.const_expr(self.raster_tile) else None
+            )
 
         if cutlass.const_expr(self.qblock > 4):
             if row % self.qblock == 0 and tid < 32:
@@ -396,11 +429,10 @@ class Crossing:
                     value = starts[row] + i
                 out[row, i] = value
         elif n >= required:
-            bank = tid // self.bank_threads
-            local = tid % self.bank_threads
             if cutlass.const_expr(self.early_metadata):
                 bank_count = early_count
                 threshold_value = early_tau
+                raster_start = early_raster_start
             else:
                 if cutlass.const_expr(self.pooled_segments):
                     bank_count = pooled_bank_count(
@@ -409,8 +441,10 @@ class Crossing:
                 else:
                     bank_count = cutlass.Int32(candidates[row, bank])
                 threshold_value = thresholds[row]
+                raster_start = (
+                    offsets[bank] if cutlass.const_expr(self.raster_tile) else None
+                )
             span = (candidates.shape[1] - self.header_slots) // self.banks
-            raster_start = offsets[bank] if cutlass.const_expr(self.raster_tile) else None
             # Each lane copies adjacent entries in a 128-bit transaction.
             # Entries beyond the cache are read from global memory.
             # The last pair may include one unused entry, but stays in its bank.
@@ -421,7 +455,7 @@ class Crossing:
                 copy_entries = 4 if cutlass.const_expr(self.packed) else 2
                 for group in cutlass.range_constexpr(self.cache_items // copy_entries):
                     offset = (
-                        group * (self.bank_threads * copy_entries)
+                        group * (bank_threads * copy_entries)
                         + local * copy_entries
                     )
                     if offset < bank_count:
@@ -441,7 +475,7 @@ class Crossing:
                             cute.make_layout(copy_entries),
                         )
                         dst = cute.make_tensor(
-                            (cached.iterator + bank * self.bank_cache + offset).align(
+                            (cached.iterator + bank * bank_cache + offset).align(
                                 16
                             ),
                             cute.make_layout(copy_entries),
@@ -452,7 +486,7 @@ class Crossing:
                     cpasync.CopyG2SOp(), cutlass.Int64, num_bits_per_copy=128
                 )
                 for group in cutlass.range_constexpr(self.cache_items // 2):
-                    offset = group * (self.bank_threads * 2) + local * 2
+                    offset = group * (bank_threads * 2) + local * 2
                     if offset < bank_count:
                         src = cute.make_tensor(
                             (
@@ -470,7 +504,7 @@ class Crossing:
                             cute.make_layout(2),
                         )
                         dst = cute.make_tensor(
-                            (cached.iterator + bank * self.bank_cache + offset).align(
+                            (cached.iterator + bank * bank_cache + offset).align(
                                 16
                             ),
                             cute.make_layout(2),
@@ -519,7 +553,7 @@ class Crossing:
                     self.dtype,
                     self.packed,
                     self.threads,
-                    self.bank_threads,
+                    bank_threads,
                     self.barrier_id,
                 )
             span_value = upper - threshold_value
@@ -527,7 +561,7 @@ class Crossing:
             if (span_value > 0.0) & (span_value < float("inf")):
                 inverse_span = cutlass.Float32(self.bins - 1) / span_value
             cute.arch.cp_async_wait_group(0)
-            stream_start = self.bank_cache
+            stream_start = bank_cache
             hist[tid * 2] = 0
             hist[tid * 2 + 1] = 0
             cute.arch.barrier(
@@ -540,11 +574,11 @@ class Crossing:
             if cutlass.const_expr(self.ds_meta):
                 prefix_meta.fill(0)
             for j in cutlass.range_constexpr(self.cache_items):
-                offset = j * self.bank_threads + local
+                offset = j * bank_threads + local
                 if cutlass.const_expr(not self.ds_meta):
                     prefix_meta[j] = cutlass.Uint32(0)
                 if offset < bank_count:
-                    entry = cached[bank * self.bank_cache + offset]
+                    entry = cached[bank * bank_cache + offset]
                     cache_bucket = numeric_bucket(
                         candidate_score(entry, self.dtype, self.packed),
                         threshold_value,
@@ -571,10 +605,10 @@ class Crossing:
                     )
             entry_buffer = cute.make_rmem_tensor((4,), self.entry_type)
             for base in cutlass.range(
-                stream_start, bank_count, self.bank_threads * 4
+                stream_start, bank_count, bank_threads * 4
             ):
                 for j in cutlass.range_constexpr(4):
-                    offset = base + j * self.bank_threads + local
+                    offset = base + j * bank_threads + local
                     entry_buffer[j] = self.entry_type(0)
                     if offset < bank_count:
                         if cutlass.const_expr(self.direct_stream):
@@ -583,16 +617,16 @@ class Crossing:
                                 row, self.header_slots + bank_start(bank, span, raster_start) + offset
                             ]
                         else:
-                            if offset < self.bank_cache:
+                            if offset < bank_cache:
                                 entry_buffer[j] = cached[
-                                    bank * self.bank_cache + offset
+                                    bank * bank_cache + offset
                                 ]
                             else:
                                 entry_buffer[j] = candidates[
                                     row, self.header_slots + bank_start(bank, span, raster_start) + offset
                                 ]
                 for j in cutlass.range_constexpr(4):
-                    offset = base + j * self.bank_threads + local
+                    offset = base + j * bank_threads + local
                     if offset < bank_count:
                         entry = entry_buffer[j]
                         key = score_key(candidate_score(entry, self.dtype, self.packed))
@@ -705,17 +739,17 @@ class Crossing:
                     lo = cutlass.Uint32(0xFFFFFFFF)
                     hi = cutlass.Uint32(0)
                     for j in cutlass.range_constexpr(self.cache_items):
-                        offset = j * self.bank_threads + local
+                        offset = j * bank_threads + local
                         if offset < bank_count:
                             if cutlass.Int32(prefix_meta[j] >> 20) == crossing:
-                                entry = cached[bank * self.bank_cache + offset]
+                                entry = cached[bank * bank_cache + offset]
                                 key = score_key(
                                     candidate_score(entry, self.dtype, self.packed)
                                 )
                                 lo = min(lo, key)
                                 hi = max(hi, key)
                     for offset in cutlass.range(
-                        stream_start + local, bank_count, self.bank_threads
+                        stream_start + local, bank_count, bank_threads
                     ):
                         entry = candidates[
                             row, self.header_slots + bank_start(bank, span, raster_start) + offset
@@ -752,10 +786,10 @@ class Crossing:
                 for i in cutlass.range(required + tid, self.k, self.threads):
                     out[row, i] = -1
                 for j in cutlass.range_constexpr(self.cache_items):
-                    offset = j * self.bank_threads + local
+                    offset = j * bank_threads + local
                     if offset < bank_count:
                         if cutlass.const_expr(self.ds_meta):
-                            meta_entry = cached[bank * self.bank_cache + offset]
+                            meta_entry = cached[bank * bank_cache + offset]
                             prefix_index = bank_index(
                                 meta_entry, self.packed, bank, self.bank_local
                             )
@@ -780,7 +814,7 @@ class Crossing:
                             )
                             staged[prefix_pos] = prefix_index
                         elif prefix_bucket == crossing:
-                            prefix_entry = cached[bank * self.bank_cache + offset]
+                            prefix_entry = cached[bank * bank_cache + offset]
                             prefix_key = score_key(
                                 candidate_score(prefix_entry, self.dtype, self.packed)
                             )
@@ -798,10 +832,10 @@ class Crossing:
                                 ci[prefix_pos] = prefix_index
                 entry_buffer = cute.make_rmem_tensor((4,), self.entry_type)
                 for base in cutlass.range(
-                    stream_start, bank_count, self.bank_threads * 4
+                    stream_start, bank_count, bank_threads * 4
                 ):
                     for j in cutlass.range_constexpr(4):
-                        offset = base + j * self.bank_threads + local
+                        offset = base + j * bank_threads + local
                         entry_buffer[j] = self.entry_type(0)
                         if offset < bank_count:
                             if cutlass.const_expr(self.direct_stream):
@@ -810,16 +844,16 @@ class Crossing:
                                     row, self.header_slots + bank_start(bank, span, raster_start) + offset
                                 ]
                             else:
-                                if offset < self.bank_cache:
+                                if offset < bank_cache:
                                     entry_buffer[j] = cached[
-                                        bank * self.bank_cache + offset
+                                        bank * bank_cache + offset
                                     ]
                                 else:
                                     entry_buffer[j] = candidates[
                                         row, self.header_slots + bank_start(bank, span, raster_start) + offset
                                     ]
                     for j in cutlass.range_constexpr(4):
-                        offset = base + j * self.bank_threads + local
+                        offset = base + j * bank_threads + local
                         if offset < bank_count:
                             emit_entry = entry_buffer[j]
                             emit_index = selection_index(

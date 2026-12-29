@@ -71,6 +71,9 @@ def _peel_candidate_bounds(cfg: AttnScoreConfig) -> bool:
         and cfg.contiguous_kv
         and not cfg.has_store_wg
         and not cfg.publish_pipeline
+        and (
+            not cfg.banked_raster or (cfg.raster_direct_publish and cfg.raster_wide_tma)
+        )
         and cfg.epi_wg_kv == 1
     )
 
@@ -258,7 +261,7 @@ class GmemThrowawayOutResource(MemoryResource):
             else None
         )
         groups = cfg.num_q_groups if cfg.has_store_wg else cfg.queries_per_epi_wg
-        if cfg.banked_raster:
+        if cfg.uses_raster_exchange:
             groups = 1
         rmem = cutlass.AddressSpace.rmem
         if cfg.global_pooled:
@@ -283,7 +286,9 @@ class GmemThrowawayOutResource(MemoryResource):
         # item[3]: causal_base
         self.item = cutlass.Array(Int32, 4, space=rmem)
         if _peel_candidate_bounds(cfg):
-            self.kv_pos = cutlass.Array(Int32, 1, space=rmem)
+            self.kv_pos = cutlass.Array(
+                Int32, 3 if cfg.banked_raster else 1, space=rmem
+            )
 
     def _hoisted_bank(self) -> bool:
         return (
@@ -1174,6 +1179,62 @@ class GmemThrowawayOutResource(MemoryResource):
     def begin_row(self, stage_info: StageInfo, *, weights=None) -> None:
         cfg = self.cfg
         q = Int32(stage_info.work_tile.tile_idx[0])
+        if cutlass.const_expr(cfg.banked_raster):
+            cta = cute.arch.block_idx()[0]
+            piece = Int32(self.raster[(cta, 3)])
+            for slot_i in cutlass.range_constexpr(1, self.raster.shape[1] // 4):
+                if q == Int32(self.raster[(cta, 4 * slot_i)]):
+                    piece = Int32(self.raster[(cta, 4 * slot_i + 3)])
+            warp = cute.arch.warp_idx() % Int32(WARPS_PER_WARPGROUP)
+            segment = piece * Int32(WARPS_PER_WARPGROUP) + warp
+            start = Int32(self.segment_offsets[q, segment])
+            span = Int32(self.segment_offsets[q, segment + 1]) - start
+            slot = _epi_wg_q(cfg) * Int32(cfg.queries_per_epi_wg)
+            row_base = q * Int32(cfg.tile_q) + slot
+            self.item[0] = row_base
+            self.item[1] = span
+            self.item[2] = slot
+            self.item[3] = segment
+            bank_offset = Int64(start + Int32(cfg.num_count_segments))
+            if (self.raster[(cta + 1, 0)] != q) & (cute.arch.lane_idx() == 0):
+                for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
+                    for i in cutlass.range_constexpr(1, cfg.selector_kv_parts):
+                        extra = segment + Int32(i * WARPS_PER_WARPGROUP)
+                        if extra < Int32(cfg.num_count_segments):
+                            self.values[(row_base + Int32(g), extra)] = Int64(0)
+            if cutlass.const_expr(_shared_row_base(cfg)):
+                self.row_addr[0] = self._bank_row_address(q, row_base, bank_offset)
+            for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
+                row = row_base + Int32(g)
+                self.row_start[g] = Int32(self.tile_meta[row])
+                self.row_end[g] = Int32(self.context_lens[row])
+                self.row_thr[g] = Float32(self.policy_values[row])
+                if cutlass.const_expr(not _shared_row_base(cfg)):
+                    if cutlass.const_expr(g == 0):
+                        self.row_addr[0] = self._bank_row_address(q, row, bank_offset)
+                    else:
+                        self.row_addr[g] = self.row_addr[0] + (
+                            Int64(self.values.layout.stride[0]) * Int64(g * 8)
+                        )
+                self.cursors[g] = Int32(0)
+            if cutlass.const_expr(cfg.can_pair_banked_appends and cfg.skip_popc):
+                # Raster capacity reserves private headroom per piece; scale back to
+                # one piece's effective candidate budget so sparsity skips match grid-stride.
+                sparse_keys = (
+                    Int64(self.capacity // (2 * cfg.selector_kv_parts))
+                    * cfg.bank_append_keys_per_slot
+                )
+                dense = cutlass.Boolean(False)
+                for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
+                    row_keys = self.row_end[g] - self.row_start[g]
+                    dense |= (row_keys > 0) & (Int64(row_keys) < sparse_keys)
+                if cutlass.const_expr(_peel_candidate_bounds(cfg)):
+                    self.row_pair_dense[0] = Uint32(
+                        cute.arch.make_warp_uniform(Int32(dense))
+                    )
+                else:
+                    self.row_pair_dense[0] = Uint32(dense)
+            return
         if cutlass.const_expr(cfg.queries_per_epi_wg == 1 and cfg.kv_splits == 1):
             slot = _epi_wg_q(cfg)
             if cutlass.const_expr(cfg.banked_candidates and cfg.contiguous_kv):
@@ -1339,7 +1400,9 @@ class GmemThrowawayOutResource(MemoryResource):
         cfg = self.cfg
         start = Int32(self.row_start[0])
         end = Int32(self.row_end[0])
-        if cutlass.const_expr(cfg.queries_per_epi_wg == 1 and cfg.kv_splits == 1):
+        if cutlass.const_expr(
+            cfg.queries_per_epi_wg == 1 and cfg.kv_splits == 1 and not cfg.banked_raster
+        ):
             if self.item[1] == Int32(0):
                 start = Int32(0)
                 end = Int32(0)
@@ -1353,18 +1416,37 @@ class GmemThrowawayOutResource(MemoryResource):
         return start, end
 
     @cute.jit
+    def init_raster_kv_pos(self, first: Int32, live: Int32) -> None:
+        if cutlass.const_expr(self.cfg.banked_raster):
+            uniform = cute.arch.make_warp_uniform
+            warp = uniform(cute.arch.warp_idx() % Int32(WARPS_PER_WARPGROUP))
+            last = uniform(live - Int32(1))
+            odd = uniform(last | Int32(1))
+            stage = uniform(first)
+            for _ in cutlass.range_constexpr(2):
+                stage = uniform(stage * Int32(2))
+                stage = uniform(stage - (((last - stage) >> Int32(31)) & odd))
+            tile_kv = Int32(self.cfg.tile_kv)
+            warp_off = warp * Int32(WARP_SIZE)
+            self.kv_pos[0] = uniform(stage * tile_kv + warp_off)
+            self.kv_pos[1] = uniform(last * tile_kv + warp_off)
+            self.kv_pos[2] = uniform(odd * tile_kv)
+
+    @cute.jit
     def init_kv_pos(self, first: Int32) -> None:
-        self.kv_pos[0] = (
-            Int32(first) * Int32(self.cfg.blocks_per_unit * self.cfg.mma_m)
-            + (cute.arch.warp_idx() % WARPS_PER_WARPGROUP) * WARP_SIZE
-            + cute.arch.lane_idx()
-        )
+        if cutlass.const_expr(not self.cfg.banked_raster):
+            self.kv_pos[0] = (
+                Int32(first) * Int32(self.cfg.blocks_per_unit * self.cfg.mma_m)
+                + (cute.arch.warp_idx() % WARPS_PER_WARPGROUP) * WARP_SIZE
+                + cute.arch.lane_idx()
+            )
 
     @cute.jit
     def advance_kv_pos(self, step: Constexpr[int]) -> None:
-        self.kv_pos[0] = self.kv_pos[0] + Int32(
-            step * self.cfg.blocks_per_unit * self.cfg.mma_m
-        )
+        if cutlass.const_expr(not self.cfg.banked_raster):
+            self.kv_pos[0] = self.kv_pos[0] + Int32(
+                step * self.cfg.blocks_per_unit * self.cfg.mma_m
+            )
 
     @cute.jit
     def _load_row_pair_into_state(self, row) -> None:
@@ -1456,6 +1538,7 @@ class GmemThrowawayOutResource(MemoryResource):
         cfg = self.cfg
 
         relu_base = relu_kv_block_base(cfg, stage_info)
+        kv_pos = self._row_block_key(stage_info, sub)
         pair_rows = cfg.bank_append_pair_rows
         if cutlass.const_expr(cfg.can_pair_banked_appends and cfg.skip_popc):
             scores = cute.make_rmem_tensor(pair_rows, Float32)
@@ -1464,7 +1547,7 @@ class GmemThrowawayOutResource(MemoryResource):
                 scores[query % pair_rows] = score
                 if cutlass.const_expr(query % pair_rows == pair_rows - 1):
                     self._publish_row_pair(
-                        stage_info, scores, sub, query + 1 - pair_rows
+                        stage_info, scores, sub, query + 1 - pair_rows, kv_pos=kv_pos
                     )
 
             emit = emit_pair
@@ -1473,7 +1556,7 @@ class GmemThrowawayOutResource(MemoryResource):
             def emit(query, score):
                 if cutlass.const_expr(not cfg.banked_candidates):
                     score = selective_score_f32(score)
-                self._publish_row_block(stage_info, score, sub, query)
+                self._publish_row_block(stage_info, score, sub, query, kv_pos=kv_pos)
 
         _drain_rows(
             cfg,
@@ -1490,6 +1573,38 @@ class GmemThrowawayOutResource(MemoryResource):
 
     @cute.jit
     def _row_block_key(self, stage_info: StageInfo, sub: Constexpr[int]):
+        if cutlass.const_expr(self.cfg.banked_raster):
+            if cutlass.const_expr(
+                _peel_candidate_bounds(self.cfg)
+                and isinstance(stage_info.label, _InteriorKvPublish)
+            ):
+                block = sub % self.cfg.blocks_per_unit
+                uniform = cute.arch.make_warp_uniform
+                base = uniform(self.kv_pos[0])
+                if cutlass.const_expr(block == self.cfg.blocks_per_unit - 1):
+                    nxt = uniform(base + Int32(4 * self.cfg.tile_kv))
+                    last_key = uniform(self.kv_pos[1])
+                    odd_keys = uniform(self.kv_pos[2])
+                    nxt = uniform(nxt - (((last_key - nxt) >> Int32(31)) & odd_keys))
+                    self.kv_pos[0] = nxt
+                if cutlass.const_expr(block == 0):
+                    return base + cute.arch.lane_idx()
+                return base + Int32(block * self.cfg.mma_m) + cute.arch.lane_idx()
+            warp = cute.arch.make_warp_uniform(
+                cute.arch.warp_idx() % Int32(WARPS_PER_WARPGROUP)
+            )
+            return (
+                cute.arch.make_warp_uniform(
+                    _raster_stripe(
+                        stage_info,
+                        warp,
+                        self.cfg,
+                        sub // self.cfg.blocks_per_unit,
+                        sub % self.cfg.blocks_per_unit,
+                    )
+                )
+                + cute.arch.lane_idx()
+            )
         if cutlass.const_expr(_peel_candidate_bounds(self.cfg)):
             if cutlass.const_expr(sub == 0):
                 return self.kv_pos[0]
@@ -1525,8 +1640,10 @@ class GmemThrowawayOutResource(MemoryResource):
         scores,
         sub: Constexpr[int],
         first: Constexpr[int] = 0,
+        kv_pos=None,
     ):
-        kv_pos = self._row_block_key(stage_info, sub)
+        if cutlass.const_expr(kv_pos is None):
+            kv_pos = self._row_block_key(stage_info, sub)
         pair_rows = self.cfg.bank_append_pair_rows
         peeled = _peel_candidate_bounds(self.cfg)
         interior = peeled and isinstance(stage_info.label, _InteriorKvPublish)
@@ -1562,8 +1679,13 @@ class GmemThrowawayOutResource(MemoryResource):
                 cursor = self.cursors[row]
                 slot = cursor + Int32(cute.arch.popc(mask & lanes))
                 row_addr = self._row_address(row)
+                span = (
+                    self.item[1]
+                    if cutlass.const_expr(self.cfg.banked_raster)
+                    else self.seg_cap
+                )
                 _store_pair_if(
-                    hit & (slot < self.seg_cap),
+                    hit & (slot < span),
                     cutlass.Uint64(row_addr) + cutlass.Uint64(Uint32(slot)) * 8,
                     kv_pos,
                     fp32_to_i32_bits(score),
@@ -1575,10 +1697,18 @@ class GmemThrowawayOutResource(MemoryResource):
 
     @cute.jit
     def _publish_row_block(
-        self, stage_info: StageInfo, score, sub: Constexpr[int], group: Constexpr[int]
+        self,
+        stage_info: StageInfo,
+        score,
+        sub: Constexpr[int],
+        group: Constexpr[int],
+        kv_pos=None,
     ) -> None:
-        span = self.seg_cap
-        kv_pos = self._row_block_key(stage_info, sub)
+        span = (
+            self.item[1] if cutlass.const_expr(self.cfg.banked_raster) else self.seg_cap
+        )
+        if cutlass.const_expr(kv_pos is None):
+            kv_pos = self._row_block_key(stage_info, sub)
         peeled = _peel_candidate_bounds(self.cfg)
         interior = peeled and isinstance(stage_info.label, _InteriorKvPublish)
         if cutlass.const_expr(interior):
@@ -1617,6 +1747,13 @@ class GmemThrowawayOutResource(MemoryResource):
     @cute.jit
     def publish_row_count(self, stage_info: StageInfo) -> None:
         # A raw count above span is an overflow; PackedTopK flags it.
+        if cutlass.const_expr(self.cfg.banked_raster):
+            if cute.arch.lane_idx() == 0:
+                for g in cutlass.range_constexpr(self.cfg.queries_per_epi_wg):
+                    self._publish_segment_count(
+                        self.item[0] + Int32(g), self.item[3], self.cursors[g]
+                    )
+            return
         if cutlass.const_expr(
             self.cfg.queries_per_epi_wg == 1 and self.cfg.kv_splits == 1
         ):

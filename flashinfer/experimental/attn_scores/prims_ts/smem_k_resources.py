@@ -186,13 +186,21 @@ class SmemKResource(RuntimeClusterPipelineMixin, MemoryResource):
         cfg = self.cfg
         if cutlass.const_expr(cfg.banked_raster):
             if prims.elect_sync():
-                for stripe in cutlass.range_constexpr(cfg.mma_m // WARP_SIZE):
+                boxes = self._boxes_per_block()
+                stripes_per_box = cfg.kv_page_rows // WARP_SIZE
+                for box in cutlass.range_constexpr(boxes):
                     prims.cp_async_bulk_tensor_shared_cta_global(
-                        self._box(stage_info, block * self._boxes_per_block() + stripe),
+                        self._box(stage_info, block * boxes + box),
                         self.tma_desc,
                         (
                             Int32(0),
-                            _raster_stripe(stage_info, stripe, cfg, stage, block),
+                            _raster_stripe(
+                                stage_info,
+                                box * stripes_per_box,
+                                cfg,
+                                stage,
+                                block,
+                            ),
                         ),
                         stage_info.barrier,
                     )

@@ -926,9 +926,35 @@ def balanced_replay_probe():
         (8192, dict(stage_unroll=2)),
         # More query tiles than CTAs: a CTA runs three or more pieces.
         (8192, dict(tile_q=32, num_umma_stages=2, tmem_ld_wait="chunk")),
+        (
+            8192,
+            dict(
+                tile_q=32,
+                tile_kv=128,
+                num_q_stages=2,
+                num_kv_stages=4,
+                num_umma_stages=2,
+                stage_unroll=4,
+                tmem_ld_wait="chunk",
+                tmem_ld_width=16,
+                relu_alu_count=2,
+                relu_alu_period=8,
+                raster_q_streams=1,
+                raster_direct_publish=True,
+                raster_wide_tma=True,
+                raster_parts=2,
+            ),
+        ),
         (2048, dict(tile_q=16, tile_kv=256, num_umma_stages=2, tmem_ld_width=32)),
     ],
-    ids=["tmem_ld", "alu_relu", "unroll", "tile_q32_umma2", "tile_q16_kv256"],
+    ids=[
+        "tmem_ld",
+        "alu_relu",
+        "unroll",
+        "tile_q32_umma2",
+        "wide_direct_2part",
+        "tile_q16_kv256",
+    ],
 )
 def test_balanced_scorer_layouts_match_reference(rows, scorer):
     """Balanced prefill runs stored scorer kernels unchanged."""
@@ -940,6 +966,40 @@ def test_balanced_scorer_layouts_match_reference(rows, scorer):
         wrapper = make_wrapper("primsts", case, math_mode="relu_fast")
         indices = run_eager(wrapper, case)
     check_result(wrapper, indices, case)
+
+
+def test_balanced_direct_publish_short_replay_graph():
+    """1-stream direct-publish 2-part balanced replay handles live-bound clipping."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(8192, 32768, 8, seed=7, compression_ratio=1)
+    tactic = AttnScoreTactic(
+        sched_mode="balanced",
+        tile_q=32,
+        tile_kv=128,
+        num_q_stages=2,
+        num_kv_stages=4,
+        num_umma_stages=2,
+        stage_unroll=4,
+        tmem_ld_wait="chunk",
+        tmem_ld_width=16,
+        relu_alu_count=2,
+        relu_alu_period=8,
+        raster_q_streams=1,
+        raster_direct_publish=True,
+        raster_wide_tma=True,
+        raster_parts=2,
+    )
+    with use_tactic(tactic):
+        wrapper = make_wrapper("primsts", case, top_k=512, math_mode="relu_fast")
+        run_eager(wrapper, case)
+        graph, indices = capture_prefill(wrapper, case)
+
+    for live in (32768, 10240, 32768):
+        case.kv_indptr[-1] = live
+        indices.fill_(-1)
+        graph.replay()
+        check_result(wrapper, indices, case, top_k=512, live_tokens=live)
 
 
 def test_uniform_cutoff_is_schedule_independent():

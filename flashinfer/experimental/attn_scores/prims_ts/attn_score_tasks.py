@@ -253,9 +253,78 @@ class _DirectDrainTask(_ItemDomainTask):
         row_end = uniform(Int32(row_end))
         keys_per_stage = out.cfg.blocks_per_unit * out.cfg.mma_m
         keys_per_group = keys_per_stage * self.step
+        end = uniform(cutlass.max(Int32(resolved_domain), Int32(0)))
+        start = Int32(self.domain_start)
+        step = Int32(self.step)
+        if cutlass.const_expr(out.cfg.banked_raster):
+            raw_start = uniform(Int32(work_tile.tile_idx[1]))
+            first = uniform(raw_start & Int32(0xFFFF))
+            live = uniform(raw_start >> Int32(16))
+            full_end = uniform(cutlass.max((end // self.step) * self.step, start))
+            # Every physical raster stage p lies in [0, live). When row_start <= 0
+            # and row_end >= live * keys_per_stage, all full groups are interior.
+            # When row_end >= (live - 1) * keys_per_stage, only the unique logical
+            # stage s_last mapping to physical stage live - 1 can cross row_end.
+            all_interior = (
+                (row_start <= Int32(0))
+                & (row_end > Int32(0))
+                & (live >= Int32(3))
+                & (live * keys_per_stage <= row_end)
+            )
+            except_last = (
+                (row_start <= Int32(0))
+                & (row_end > Int32(0))
+                & (live >= Int32(3))
+                & ((live - Int32(1)) * keys_per_stage <= row_end)
+            )
+            s_last = live - Int32(1)
+            if (live & Int32(1)) != Int32(0):
+                if (live & Int32(3)) == Int32(1):
+                    s_last = (live - Int32(1)) >> Int32(2)
+                else:
+                    s_last = (Int32(3) * live - Int32(1)) >> Int32(2)
+            rel = uniform(s_last - first)
+            idx = start
+            checked_limit = end
+            interior_end = start
+            next_checked = end
+            next_interior = start
+            if all_interior:
+                checked_limit = start
+                interior_end = full_end
+                next_checked = end
+                next_interior = full_end
+            elif except_last:
+                if (rel < start) | (rel >= full_end):
+                    checked_limit = start
+                    interior_end = full_end
+                    next_checked = end
+                    next_interior = full_end
+                else:
+                    bad_group = uniform(
+                        start + ((rel - start) // self.step) * self.step
+                    )
+                    checked_limit = start
+                    interior_end = bad_group
+                    next_checked = uniform(cutlass.min(bad_group + step, end))
+                    next_interior = full_end
+            while idx < end:
+                while idx < checked_limit:
+                    self._run_stage_group(idx, work_tile, end, False)
+                    idx = idx + step
+                    self.dummy = cutlass.Boolean(True)
+                if idx < interior_end:
+                    out.init_raster_kv_pos(first + idx, live)
+                    while idx < interior_end:
+                        self._run_stage_group(idx, work_tile, end, True)
+                        idx = idx + step
+                        self.dummy = cutlass.Boolean(True)
+                checked_limit = next_checked
+                interior_end = next_interior
+                next_checked = end
+            return
         first = uniform(Int32(work_tile.tile_idx[1]))
         base = first * keys_per_stage
-        end = uniform(cutlass.max(Int32(resolved_domain), Int32(0)))
         interior_end = (
             cutlass.min(
                 cutlass.max(row_end - base, Int32(0)) // keys_per_group,
@@ -268,13 +337,11 @@ class _DirectDrainTask(_ItemDomainTask):
             * self.step,
             interior_end,
         )
-        start = Int32(self.domain_start)
         interior_start = cutlass.max(Int32(interior_start), start)
         interior_end = cutlass.max(Int32(interior_end), interior_start)
         out.init_kv_pos(first + start)
         idx = start
         checked_limit = interior_start
-        step = Int32(self.step)
         while idx < end:
             while idx < checked_limit:
                 self._run_stage_group(idx, work_tile, end, False)
@@ -614,7 +681,7 @@ def _create_tasks(
     direct = not cfg.has_store_wg and not cfg.publish_pipeline
     staged = not cfg.has_store_wg and cfg.publish_pipeline
     eager = cfg.tmem_ld_wait == "eager"
-    use_address = cfg.smem_weights and (cfg.has_store_wg or eager or cfg.banked_raster)
+    use_address = cfg.smem_weights
     prefetch_pair = (
         direct and not cfg.banked_raster and hasattr(gmem_out, "prefetch_row_pair")
     )
@@ -688,14 +755,14 @@ def _create_tasks(
             scales = resources[banks:]
             for bank in range(banks):
                 acc[bank].init_math_state()
-            if cutlass.const_expr(direct and not cfg.banked_raster):
+            if cutlass.const_expr(direct and not cfg.uses_raster_exchange):
                 out.init_store_state()
             with work_tile_loop(queue):
                 if cutlass.const_expr(staged):
                     out.begin_producer_tile()
                 if cutlass.const_expr(prefetch_pair):
                     out.prefetch_row_pair()
-                if cutlass.const_expr(cfg.banked_raster):
+                if cutlass.const_expr(cfg.uses_raster_exchange):
                     out.begin_piece()
                 w.wait()
                 weights = (
@@ -703,17 +770,19 @@ def _create_tasks(
                     if cutlass.const_expr(use_address)
                     else w.load_weights()
                 )
-                if cutlass.const_expr(cfg.banked_raster):
+                if cutlass.const_expr(cfg.uses_raster_exchange):
                     unit = w.checked_unit()
                 elif cutlass.const_expr(direct):
-                    if cutlass.const_expr(prefetch_pair and not use_address):
+                    if cutlass.const_expr(
+                        isinstance(gmem_out, GmemThrowawayOutResource)
+                    ):
                         out.begin_row(weights=weights)
                     else:
                         out.begin_row()
                 with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
                     if cutlass.const_expr(cfg.has_store_wg):
                         out.acquire()
-                    if cutlass.const_expr(cfg.banked_raster):
+                    if cutlass.const_expr(cfg.uses_raster_exchange):
                         exchange = resources[banks]
                         for stage in range(cfg.stage_unroll):
                             with stage_scope(queue, stage):
@@ -730,8 +799,11 @@ def _create_tasks(
                                     out.publish_scores(stage=stage, block=block)
                                     exchange.finish_reads()
                     else:
+                        kv_stream = 0 if cfg.epi_stream_q > 1 else stream
                         for stage in range(cfg.stage_unroll):
-                            if cutlass.const_expr(cfg.stage_has_stream(stage, stream)):
+                            if cutlass.const_expr(
+                                cfg.stage_has_stream(stage, kv_stream)
+                            ):
                                 with stage_scope(queue, stage):
                                     bank = cfg.stage_accumulator_bank(stage)
                                     drain_stage(
@@ -742,12 +814,12 @@ def _create_tasks(
                                         out,
                                         weights,
                                         stage,
-                                        stream,
+                                        kv_stream,
                                     )
                     if cutlass.const_expr(cfg.has_store_wg):
                         out.commit()
                 w.release()
-                if cutlass.const_expr(cfg.banked_raster):
+                if cutlass.const_expr(cfg.uses_raster_exchange):
                     out.publish_piece_count()
                 elif cutlass.const_expr(proposal is not None):
                     resources[-1].finish_tile(output=gmem_out)
@@ -1052,7 +1124,7 @@ def _create_tasks(
         stream = group % cfg.accumulator_streams
         out = math_outputs[stream]
         resources = stream_math_resources(stream)
-        scratch = [out.exchange] if cfg.banked_raster else []
+        scratch = [out.exchange] if cfg.uses_raster_exchange else []
         # A fused K1 proposal reads the completed sample plane.
         reads = [out] if proposal is not None else []
         writes = [proposal] if proposal is not None else []
@@ -1203,7 +1275,7 @@ def _create_tasks(
         )
     for stream, output in enumerate(math_outputs):
         inputs = [smem_w, *stream_math_resources(stream), wq]
-        if cfg.banked_raster:
+        if cfg.uses_raster_exchange:
             graph[output.exchange] = inputs
             inputs = [*inputs, output.exchange]
         graph[output] = inputs

@@ -1076,9 +1076,17 @@ def _prefill_table(
             k2 = prefill_binding.balanced_scorer(scorer.get("k2_candidate", {}))
             return {**sampler, **scorer, "k2_candidate": k2}
 
+        def promoted_direct(record):
+            scorer = {name: record[name] for name in SCORER_FIELDS if name in record}
+            k2 = prefill_binding.balanced_direct_scorer(scorer.get("k2_candidate", {}))
+            return {**sampler, **scorer, "k2_candidate": k2}
+
+        base_tactics = tactics
         tactics = append_variants(
-            chain_product(tactics, fallback=(balanced,)), tactics, promoted
+            chain_product(tactics, fallback=(balanced,)), base_tactics, promoted
         )
+        if base.num_heads == 8:
+            tactics = append_variants(tactics, base_tactics, promoted_direct)
     return tactics, bind
 
 

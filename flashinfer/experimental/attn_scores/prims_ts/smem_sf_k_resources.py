@@ -150,12 +150,20 @@ class SmemSfKResource(MemoryResource):
                 # The first block expects every block's scales of the stage.
                 if cutlass.const_expr(block == 0 and expect):
                     prims.mbarrier_expect_tx(stage_info.barrier, cfg.scale_stage_bytes)
-                for stripe in cutlass.range_constexpr(cfg.mma_m // WARP_SIZE):
+                boxes = cfg.mma_m // cfg.kv_page_rows
+                stripes_per_box = cfg.kv_page_rows // WARP_SIZE
+                for box in cutlass.range_constexpr(boxes):
                     prims.cp_async_bulk_tensor_shared_cta_global(
-                        scales.data_ptr(stripe * WARP_SIZE),
+                        scales.data_ptr(box * cfg.kv_page_rows),
                         self.tma_desc,
                         (
-                            _raster_stripe(stage_info, stripe, cfg, stage, block),
+                            _raster_stripe(
+                                stage_info,
+                                box * stripes_per_box,
+                                cfg,
+                                stage,
+                                block,
+                            ),
                             Int32(0),
                         ),
                         stage_info.barrier,

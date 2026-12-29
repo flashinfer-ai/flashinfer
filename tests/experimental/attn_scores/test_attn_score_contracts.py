@@ -1491,3 +1491,68 @@ def test_qwen38_uniform_query_weight_resolution_and_conflicts():
         flashinfer.FP8MQATopKWrapper(
             backend="cutedsl", uniform_query_weight=True, **qwen_common
         )
+
+
+def test_balanced_direct_publish_config_contracts():
+    from flashinfer.experimental.attn_scores.prims_ts import (
+        AttnScoreTactic,
+        attn_score_prefill_binding as prefill_binding,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        TacticRejected,
+        attn_score_arch,
+    )
+
+    arch = attn_score_arch((10, 3))
+    for heads, tile_q in ((8, 32), (32, 8), (64, 4)):
+        tactic = AttnScoreTactic(
+            sched_mode="balanced",
+            tile_q=tile_q,
+            tile_kv=128,
+            num_q_stages=2,
+            num_kv_stages=4,
+            num_umma_stages=2,
+            stage_unroll=4,
+            tmem_ld_wait="chunk",
+            tmem_ld_width=16 if heads == 8 else 32,
+            relu_alu_count=2,
+            relu_alu_period=heads,
+            raster_q_streams=1,
+            raster_direct_publish=True,
+            raster_wide_tma=True,
+            raster_parts=2,
+        )
+        cfg = prefill_binding.banked_raster_config(
+            arch, heads, "relu_fast", True, tactic=tactic
+        )
+        assert cfg.banked_raster
+        assert not cfg.uses_raster_exchange
+        assert cfg.epi_stream_q == 1
+        assert cfg.kv_page_rows == 128
+        assert cfg.selector_kv_parts == 2
+        assert cfg.num_count_segments == 8
+        assert cfg.transpose_floats == 0
+
+    for bad in (
+        dict(raster_q_streams=3),
+        dict(raster_parts=3),
+        dict(raster_direct_publish=1),
+        dict(raster_wide_tma=1),
+    ):
+        with pytest.raises(TacticRejected):
+            tactic = AttnScoreTactic(sched_mode="balanced", tile_q=32, **bad)
+            prefill_binding.banked_raster_config(
+                arch, 8, "relu_fast", True, tactic=tactic
+            )
+
+    promoted = prefill_binding.balanced_direct_scorer(
+        {"tile_q": 32, "sched_mode": "grid_stride", "skip_popc": True}
+    )
+    assert promoted == {
+        "tile_q": 32,
+        "sched_mode": "balanced",
+        "raster_q_streams": 1,
+        "raster_direct_publish": True,
+        "raster_wide_tma": True,
+        "raster_parts": 2,
+    }

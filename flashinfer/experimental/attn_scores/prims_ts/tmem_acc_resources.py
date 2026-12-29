@@ -209,7 +209,7 @@ class TmemAccResource(MemoryResource):
             default_factory=lambda: cutlass.vector.full(
                 [
                     cfg.queries_per_epi_wg
-                    if cfg.epi_stream_q > 1
+                    if cfg.uses_raster_exchange
                     else max(1, cfg.eager_fragment_values)
                 ],
                 0.0,
@@ -282,7 +282,8 @@ class TmemAccResource(MemoryResource):
             and self.cfg.tmem_ld_wait != "eager"
         ):
             prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
-        if cutlass.const_expr(self.cfg.epi_stream_q > 1):
+        # The banked-raster drain hands rows to the exchange through shared memory.
+        if cutlass.const_expr(self.cfg.uses_raster_exchange):
             prims.fence_proxy(
                 kind=prims.Proxy.ASYNC_SHARED, space=SharedSpace.shared_cta
             )
@@ -310,9 +311,21 @@ class TmemAccResource(MemoryResource):
             # uniformity information; every MMA lane has identical descriptor bits.
             kv_desc = make_warp_uniform_i64(kv_desc)
         if cutlass.const_expr(manage_collector):
-            op = prims.Tcgen05MMACollectorOp.USE
-            if cutlass.const_expr(first_block):
-                if stage_info.loop_offset == 0:
+            is_first = cutlass.const_expr(first_block) and (stage_info.loop_offset == 0)
+            is_last = cutlass.const_expr(last_block) and (
+                stage_info.loop_offset + stage + 1
+                >= stage_info.work_tile.tile_idx[2] - stage_info.work_tile.tile_idx[1]
+            )
+            if is_first:
+                if is_last:
+                    self._mma(
+                        stage_info,
+                        q_desc,
+                        kv_desc,
+                        collector_op=prims.Tcgen05MMACollectorOp.DISCARD,
+                        block=block,
+                    )
+                else:
                     self._mma(
                         stage_info,
                         q_desc,
@@ -320,25 +333,22 @@ class TmemAccResource(MemoryResource):
                         collector_op=prims.Tcgen05MMACollectorOp.FILL,
                         block=block,
                     )
-                else:
-                    self._mma(stage_info, q_desc, kv_desc, collector_op=op, block=block)
-            elif cutlass.const_expr(last_block):
-                if (
-                    stage_info.loop_offset + stage + 1
-                    >= stage_info.work_tile.tile_idx[2]
-                    - stage_info.work_tile.tile_idx[1]
-                ):
-                    self._mma(
-                        stage_info,
-                        q_desc,
-                        kv_desc,
-                        collector_op=prims.Tcgen05MMACollectorOp.LASTUSE,
-                        block=block,
-                    )
-                else:
-                    self._mma(stage_info, q_desc, kv_desc, collector_op=op, block=block)
+            elif is_last:
+                self._mma(
+                    stage_info,
+                    q_desc,
+                    kv_desc,
+                    collector_op=prims.Tcgen05MMACollectorOp.LASTUSE,
+                    block=block,
+                )
             else:
-                self._mma(stage_info, q_desc, kv_desc, collector_op=op, block=block)
+                self._mma(
+                    stage_info,
+                    q_desc,
+                    kv_desc,
+                    collector_op=prims.Tcgen05MMACollectorOp.USE,
+                    block=block,
+                )
             return
         if cutlass.const_expr(skip_first):
             if stage_info.loop_offset > 0:
