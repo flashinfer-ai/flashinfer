@@ -3855,25 +3855,33 @@ def test_top_k_renorm_probs(batch_size, vocab_size, k, distribution, dtype):
 @pytest.mark.parametrize("is_deterministic", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_top_k_renorm_probs_nan_row(vocab_size, is_deterministic, dtype):
-    # Exercise both filtering and k >= vocab_size in the same launch.
-    probs = torch.zeros((4, vocab_size), dtype=dtype, device="cuda")
+    # Even if every SM gets its own group, a finite row must reuse a
+    # group which previously handled a NaN.
+    num_rows = torch.cuda.get_device_properties("cuda").multi_processor_count + 4
+    probs = torch.zeros((num_rows, vocab_size), dtype=dtype, device="cuda")
     probs[:, 1] = 0.5
     probs[:, vocab_size // 2] = 0.375
     probs[:, -2] = 0.125
     probs[0, 0] = torch.nan
     probs[1, -1] = torch.nan
-    top_k = torch.tensor(
-        [2, vocab_size, 2, vocab_size], dtype=torch.int32, device=probs.device
-    )
+    probs[2, 0] = torch.nan
+    probs[3, -1] = torch.nan
+    # Converting a negative NaN to bfloat16 can drop its sign.
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    probs.view(bits)[3, -1] |= torch.iinfo(bits).min
+    top_k = torch.full((num_rows,), 2, dtype=torch.int32, device=probs.device)
+    top_k[1] = vocab_size
+    top_k[2] = 1
+    top_k[-1] = vocab_size
 
     out = flashinfer.sampling.top_k_renorm_probs(
         probs, top_k, is_deterministic=is_deterministic
     )
 
-    # The top-2 rows drop the smallest finite entry. A NaN denominator
-    # propagates to every position, including the masked ones.
+    # Only the final finite row keeps all three entries. For NaN rows,
+    # the denominator must propagate to every position, even masked ones.
     expected = probs.float().clone()
-    expected[::2, -2] = 0
+    expected[4:-1, -2] = 0
     expected /= expected.sum(dim=-1, keepdim=True)
     torch.testing.assert_close(out, expected.to(dtype), equal_nan=True)
 
