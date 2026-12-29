@@ -591,6 +591,8 @@ void moeA2ACombineInto(TensorView payload, int64_t localNumTokens, TensorView wo
   }
   if (phase == CombinePhase::Publish) {
     tl_throughput::moe_a2a_publish_combine_launch(params);
+  } else if (phase == CombinePhase::Reduce) {
+    tl_throughput::moe_a2a_reduce_combine_launch(params);
   } else {
     tl_throughput::moe_a2a_combine_launch(params);
   }

@@ -487,7 +487,8 @@ void moe_a2a_publish_combine_launch(MoeA2ACombineParams const& params) {
           params.ep_size, params.enable_rank_mask ? params.active_rank_mask[0] : ~uint64_t{0});
 }
 
-void moe_a2a_combine_launch(MoeA2ACombineParams const& params) {
+template <bool kAlreadyPublished>
+static void launchCombine(MoeA2ACombineParams const& params) {
   FLASHINFER_CHECK(params.workspace != nullptr, "workspace must be defined");
   FLASHINFER_CHECK(params.top_k > 0 && params.top_k <= kMaxTopK, "top_k is out of range");
   FLASHINFER_CHECK(params.ep_size > 0 && params.ep_size <= kMaxRanks, "ep_size is out of range");
@@ -500,15 +501,17 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params) {
   uint64_t const completion_offset =
       byteOffset(params.completion_flags[params.ep_rank], rank_workspace);
   bool const fuse_topk6_publication =
-      useBf16TopK6Combine(params) && params.prepare_payload != nullptr;
+      !kAlreadyPublished && useBf16TopK6Combine(params) && params.prepare_payload != nullptr;
 
-  if (!fuse_topk6_publication) {
-    launchWithPdlWhenEnabled("mnnvl_moe_alltoall_publish_combine", params.enable_pdl,
-                             kernel_flashinfer_mnnvl_moe_alltoall_publish_combine, 1,
-                             kPublicationThreads, 0, params.stream, params.workspace,
-                             params.workspace_stride_bytes, flag_offset, completion_offset, false,
-                             params.ep_rank, params.ep_size, params.enable_pdl,
-                             params.enable_rank_mask, params.active_rank_mask[0]);
+  if constexpr (!kAlreadyPublished) {
+    if (!fuse_topk6_publication) {
+      launchWithPdlWhenEnabled("mnnvl_moe_alltoall_publish_combine", params.enable_pdl,
+                               kernel_flashinfer_mnnvl_moe_alltoall_publish_combine, 1,
+                               kPublicationThreads, 0, params.stream, params.workspace,
+                               params.workspace_stride_bytes, flag_offset, completion_offset, false,
+                               params.ep_rank, params.ep_size, params.enable_pdl,
+                               params.enable_rank_mask, params.active_rank_mask[0]);
+    }
   }
 
   bool const quantized = params.quant_mode != MoeA2ACombineQuantMode::NONE;
@@ -662,6 +665,10 @@ void moe_a2a_combine_launch(MoeA2ACombineParams const& params) {
       static_cast<int>(params.swizzle_mode), params.output_scalar_scale, layout.blocks_per_row,
       layout.padded_scale_cols, params.enable_pdl);
 }
+
+void moe_a2a_combine_launch(MoeA2ACombineParams const& params) { launchCombine<false>(params); }
+
+void moe_a2a_reduce_combine_launch(MoeA2ACombineParams const& params) { launchCombine<true>(params); }
 
 bool moe_a2a_combine_fuses_quantization(MoeA2ACombineParams const& params) {
   return useFusedQuantizedCombine(params);
