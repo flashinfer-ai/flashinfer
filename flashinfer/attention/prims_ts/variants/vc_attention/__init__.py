@@ -206,12 +206,10 @@ def vc_qk8_dtype(device: torch.device | int | str) -> torch.dtype:
 
 @torch.no_grad()
 def vc_reference(
-    q: torch.Tensor, ops: VCAttentionOperands, *, sm_scale: float | None = None
+    ops: VCAttentionOperands, *, sm_scale: float | None = None
 ) -> torch.Tensor:  # noqa: D401
-    """fp32 attention of ``q`` over the dequantized VC operands (what the kernel
-    computes, up to E4M3 P rounding), as ``[B, S_q, H, D]`` fp32. Under
-    VC-Attention-QK8 the rotated E4M3 ``ops.q`` and ``ops.k`` are dequantized
-    with their scales and ``q`` is unused."""
+    """fp32 attention over the dequantized VC operands (what the kernel
+    computes, up to E4M3 P rounding), as ``[B, S_q, H, D]`` fp32."""
     b, s_k, h, d = ops.k.shape
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(d)
@@ -226,7 +224,7 @@ def vc_reference(
             -1
         )
     else:
-        q = q.float()
+        q = ops.q.float()
         k = ops.k.float()
     v = ops.v.float() * ops.v_scale.unsqueeze(1)
     repairs_v = ops.repair_tiles > 0

@@ -45,6 +45,7 @@ from cutlass.experimental import primitives as prims
 from flashinfer.utils import resolve_enable_pdl
 
 from .. import (
+    blocks,
     vc_mean_group_shape,
     vc_repair_kv_len,
 )
@@ -66,6 +67,7 @@ from ..constants import (
     VC_MEAN_GROUP_TILES,
     VC_MEAN_MMA_K,
     VC_MEAN_OPERANDS,
+    VC_QK8_DTYPES,
 )
 from ....compile_cache import build_and_load_attention_kernel
 from ....device.packing import (
@@ -1368,7 +1370,7 @@ def in_dtype(dtype: torch.dtype):
 @functools.lru_cache(maxsize=None)
 def compiled(
     dtype: torch.dtype,
-    qk8_dtype: torch.dtype,
+    qk_dtype: torch.dtype,
     demean: bool,
     batch: int,
     seq_len_kv: int,
@@ -1378,26 +1380,26 @@ def compiled(
     enable_pdl: bool,
     compile_arch: tuple[int, int] | None = None,
 ):
-    """The kernels of one geometry. ``seq_len_q`` is 0 under QK16 and ``repair_tokens`` is 0
-    without repair. ``qk8_dtype`` is the Q/K code type the QK8 kernel writes. Absent
-    operands are ``None`` at compile time as at run time. ``enable_pdl`` compiles
-    every pass for programmatic dependent launch.
+    """Compile the preparation passes for one geometry and target Q/K dtype.
 
-    Each kernel goes through the PrimTS on-disk CuTe DSL cache like the context
-    kernels, keyed by this geometry and the attention source tree, so a process
-    loads a kernel it or an earlier process compiled on this machine.
+    ``qk_dtype`` selects the Q/K code type: ``dtype`` (bf16/fp16) for QK16, or
+    ``torch.float8_e4m3fn`` / ``torch.int8`` for QK8. Under QK16 ``seq_len_q``
+    is normalized to 0 so the K/V passes are shared across query lengths.
+    Absent operands are ``None`` at compile time as at run time.
     """
     cdt, is_bf16 = in_dtype(dtype)
-    repair_tiles = (repair_tokens + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
+    qk8 = qk_dtype in VC_QK8_DTYPES
+    repair_tiles = blocks(repair_tokens, VC_K_BLOCK_SIZE)
+    repair = repair_tiles > 0
+    effective_sq = seq_len_q if qk8 else 0
     spec = (
         str(dtype),
-        str(qk8_dtype),
+        str(qk_dtype),
         demean,
         batch,
         seq_len_kv,
         num_heads,
-        repair_tiles,
-        seq_len_q,
+        effective_sq,
         repair_tokens,
         enable_pdl,
     )
@@ -1411,9 +1413,7 @@ def compiled(
     f32 = lambda: fake1d(Float32, 64)  # noqa: E731
     i32 = lambda: fake1d(Int32, 16)  # noqa: E731
     e4m3 = lambda: fake1d(cutlass.Float8E4M3FN, 16)  # noqa: E731
-    x8 = lambda: fake1d(code_dtype(qk8_dtype), 16)  # noqa: E731
     x16 = lambda: fake1d(cdt)  # noqa: E731
-    qk8, repair = seq_len_q > 0, repair_tiles > 0
     shape = (is_bf16, batch, seq_len_kv, num_heads, repair_tiles)
     perm = None if repair else i32()
     kperm = None if qk8 else x16()
@@ -1445,7 +1445,7 @@ def compiled(
                 f32(),
                 f32(),
                 e4m3(),
-                None if repair else fake1d(cutlass.BFloat16),
+                fake1d(cutlass.BFloat16) if demean else None,
                 f32() if repair else None,
                 stream,
                 options=COMPILE_OPTIONS,
@@ -1478,6 +1478,7 @@ def compiled(
             ),
         )
     if qk8:
+        x8 = lambda: fake1d(code_dtype(qk_dtype), 16)  # noqa: E731
         k["qk"] = build(
             "qk",
             lambda: cute.compile(
@@ -1500,188 +1501,67 @@ def compiled(
 
 @torch.no_grad()
 def vc_prepare(
+    q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    perm: torch.Tensor,
     *,
+    qk_dtype: torch.dtype | None = None,
+    perm: torch.Tensor | None = None,
     demean: bool = True,
+    repair_tokens: int = 0,
     enable_pdl: Optional[bool] = None,
 ):
-    """VC-Attention-QK16 operands ``(k_perm, v8, v_scale, mean, mu)`` of
-    contiguous ``[B, S, H, D]`` K and V in ``perm`` order."""
-    # No Q, so the QK pass is not built and the code type only keys the cache.
-    return prepare(
-        None,
-        k,
-        v,
-        perm,
-        qk8_dtype=torch.float8_e4m3fn,
-        demean=demean,
-        repair_tokens=0,
-        enable_pdl=enable_pdl,
-    )[:5]
+    """Run the fused VC-Attention preparation passes for any QK16 or QK8 recipe.
 
-
-@torch.no_grad()
-def prepare_qk8(
-    q, k, v, perm, *, qk8_dtype: torch.dtype, demean: bool, enable_pdl: Optional[bool]
-):
-    """VC-Attention-QK8 operands ``(q8, k8, v8, q_scale, k_scale, v_scale, mean,
-    mu)`` of contiguous ``[B, S, H, D]`` Q, K and V, K and V in ``perm`` order,
-    with Q/K codes of ``qk8_dtype``."""
-    if q.shape[-1] != VC_HEAD_DIM or not q.is_contiguous():
-        raise ValueError(
-            f"VC fused preparation needs contiguous head_dim {VC_HEAD_DIM} Q"
-        )
-    k8, v8, v_scale, mean, mu, q8, q_scale, k_scale = prepare(
-        q,
-        k,
-        v,
-        perm,
-        qk8_dtype=qk8_dtype,
-        demean=demean,
-        repair_tokens=0,
-        enable_pdl=enable_pdl,
-    )
-    return q8, k8, v8, q_scale, k_scale, v_scale, mean, mu
-
-
-def vc_prepare_fp8(
-    q, k, v, perm, *, demean: bool = True, enable_pdl: Optional[bool] = None
-):
-    """``prepare_qk8`` with E4M3 Q/K codes."""
-    return prepare_qk8(
-        q,
-        k,
-        v,
-        perm,
-        qk8_dtype=torch.float8_e4m3fn,
-        demean=demean,
-        enable_pdl=enable_pdl,
-    )
-
-
-def vc_prepare_int8(
-    q, k, v, perm, *, demean: bool = True, enable_pdl: Optional[bool] = None
-):
-    """``prepare_qk8`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
-    return prepare_qk8(
-        q, k, v, perm, qk8_dtype=torch.int8, demean=demean, enable_pdl=enable_pdl
-    )
-
-
-@torch.no_grad()
-def prepare_repair(
-    q,
-    k,
-    v,
-    *,
-    qk8_dtype: torch.dtype,
-    repair_tokens: int,
-    enable_pdl: Optional[bool],
-):
-    """V repair operands ``(q8, k_all, v_all, q_scale, k_scale, v_scale)`` in
-    input order plus ``ceil(repair_tokens / 128)`` tiles of the
-    ``repair_tokens`` largest-residual tokens. The QK8 entries, Q/K codes of
-    ``qk8_dtype``, are ``None`` under QK16."""
-    if q is not None and (q.shape[-1] != VC_HEAD_DIM or not q.is_contiguous()):
-        raise ValueError(
-            f"VC fused preparation needs contiguous head_dim {VC_HEAD_DIM} Q"
-        )
-    if not 0 < repair_tokens <= k.shape[1]:
-        raise ValueError("repair_tokens must be in (0, seq_len_kv]")
-    k_all, v_all, v_scale, _, _, q8, q_scale, k_scale = prepare(
-        q,
-        k,
-        v,
-        None,
-        qk8_dtype=qk8_dtype,
-        demean=False,
-        repair_tokens=repair_tokens,
-        enable_pdl=enable_pdl,
-    )
-    return q8, k_all, v_all, q_scale, k_scale, v_scale
-
-
-def vc_prepare_repair(
-    q,
-    k,
-    v,
-    *,
-    repair_tokens: int,
-    enable_pdl: Optional[bool] = None,
-):
-    """``prepare_repair`` with E4M3 Q/K codes under QK8."""
-    return prepare_repair(
-        q,
-        k,
-        v,
-        qk8_dtype=torch.float8_e4m3fn,
-        repair_tokens=repair_tokens,
-        enable_pdl=enable_pdl,
-    )
-
-
-def vc_prepare_repair_int8(
-    q,
-    k,
-    v,
-    *,
-    repair_tokens: int,
-    enable_pdl: Optional[bool] = None,
-):
-    """``prepare_repair`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
-    return prepare_repair(
-        q,
-        k,
-        v,
-        qk8_dtype=torch.int8,
-        repair_tokens=repair_tokens,
-        enable_pdl=enable_pdl,
-    )
-
-
-def prepare(
-    q,
-    k,
-    v,
-    perm,
-    *,
-    qk8_dtype: torch.dtype,
-    demean: bool,
-    repair_tokens: int,
-    enable_pdl: Optional[bool],
-):
-    """Run the passes and return ``(k_out, v8, v_scale, mean, mu, q8, q_scale,
-    k_scale)``. ``q`` selects QK8 and the QK8 outputs, Q/K codes of ``qk8_dtype``,
-    are ``None`` without it.
-
-    ``enable_pdl`` (``None``: where the device supports it) launches every pass
-    with programmatic dependent launch. Each pass waits for the preceding grid
-    before its first global memory access, so the passes stay ordered as on a
-    plain stream.
+    Returns ``(q_out, k_out, v8, q_scale, k_scale, v_scale, mean, mu)``.
+    ``qk_dtype`` defaults to ``k.dtype`` (QK16, where ``q_out`` is ``q``
+    unchanged and ``q_scale``/``k_scale`` are ``None``); passing
+    ``torch.float8_e4m3fn`` or ``torch.int8`` runs the QK8 rotation/quantization
+    pass. Positive ``repair_tokens`` runs V repair (requires ``demean=False``).
     """
     b, s_k, h, d = k.shape
     if d != VC_HEAD_DIM:
         raise ValueError(f"VC fused preparation supports head_dim {VC_HEAD_DIM} only")
     if not (k.is_contiguous() and v.is_contiguous()):
         raise ValueError("k and v must be contiguous")
+    if q.shape[0] != b or q.shape[2:] != (h, d) or q.dtype != k.dtype:
+        raise ValueError(
+            "q must be [B, S_q, H, D] with the batch, heads, head_dim and dtype of k"
+        )
+    resolved_qk_dtype = k.dtype if qk_dtype is None else qk_dtype
+    if resolved_qk_dtype not in (k.dtype, *VC_QK8_DTYPES):
+        raise ValueError(
+            f"qk_dtype must be {k.dtype}, torch.float8_e4m3fn, or torch.int8; "
+            f"got {resolved_qk_dtype}"
+        )
+    is_qk8 = resolved_qk_dtype in VC_QK8_DTYPES
+    if is_qk8 and not q.is_contiguous():
+        raise ValueError(
+            f"VC fused preparation needs contiguous head_dim {VC_HEAD_DIM} Q"
+        )
+    if isinstance(repair_tokens, bool) or not isinstance(repair_tokens, int):
+        raise TypeError("repair_tokens must be an integer")
+    if repair_tokens < 0 or repair_tokens > s_k:
+        raise ValueError(f"repair_tokens must be in [0, {s_k}], got {repair_tokens}")
+    if repair_tokens > 0 and demean:
+        raise ValueError("repair_tokens requires demean=False")
+
     dev = k.device
-    t = (s_k + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
-    repair_tiles = (repair_tokens + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE
+    t = blocks(s_k, VC_K_BLOCK_SIZE)
+    repair_tiles = blocks(repair_tokens, VC_K_BLOCK_SIZE)
     repair = repair_tiles > 0
     rows = vc_repair_kv_len(s_k, repair_tiles) if repair else s_k
-    s_q = 0 if q is None else q.shape[1]
+    s_q = q.shape[1]
     enable_pdl = resolve_enable_pdl(enable_pdl, dev)
     with torch.cuda.device(dev):
         ker = compiled(
             k.dtype,
-            qk8_dtype,
+            resolved_qk_dtype,
             bool(demean),
             b,
             s_k,
             h,
-            s_q,
+            s_q if is_qk8 else 0,
             repair_tokens,
             enable_pdl,
             torch.cuda.get_device_capability(dev),
@@ -1696,15 +1576,15 @@ def prepare(
     v8 = torch.empty((b, rows, h, d), dtype=torch.float8_e4m3fn, device=dev)
     v_scale = torch.empty((b, h, d), dtype=torch.float32, device=dev)
     k_perm = k_sum = mu = energy = index = None
-    if q is None:
+    if not is_qk8:
         k_perm = torch.empty((b, rows, h, d), dtype=k.dtype, device=dev)
     else:
         k_sum = torch.empty((b, h, t, d), dtype=torch.float32, device=dev)
     if repair:
         energy = torch.empty((b, h, s_k), dtype=torch.float32, device=dev)
         index = torch.empty((b, h, repair_tokens), dtype=torch.int32, device=dev)
-    else:
-        groups = (t + VC_MEAN_GROUP_TILES - 1) // VC_MEAN_GROUP_TILES
+    elif demean:
+        groups = blocks(t, VC_MEAN_GROUP_TILES)
         mu = torch.empty(
             (b, h, groups, *vc_mean_group_shape(d)), dtype=torch.bfloat16, device=dev
         )
@@ -1742,24 +1622,25 @@ def prepare(
         rank = torch.arange(s_k, 0, -1, dtype=torch.int32, device=dev)
         index = (keep * rank).topk(repair_tokens, dim=-1).indices.to(torch.int32)
         ker["rows"](
-            flat(k) if q is None else None,
+            flat(k) if not is_qk8 else None,
             flat(v),
             flat(index),
             flat(stats),
             flat(k_perm),
             flat(v8),
         )
-    if q is None:
-        return k_perm, v8, v_scale, mean, mu, None, None, None
-    k8 = torch.empty((b, rows, h, d), dtype=qk8_dtype, device=dev)
-    q8 = torch.empty((b, s_q, h, d), dtype=qk8_dtype, device=dev)
+    mean_out = None if repair else mean
+    if not is_qk8:
+        return q, k_perm, v8, None, None, v_scale, mean_out, mu
+    k8 = torch.empty((b, rows, h, d), dtype=resolved_qk_dtype, device=dev)
+    q8 = torch.empty((b, s_q, h, d), dtype=resolved_qk_dtype, device=dev)
     k_scale = torch.empty(
-        (h, b, (rows + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE),
+        (h, b, blocks(rows, VC_K_BLOCK_SIZE)),
         dtype=torch.float32,
         device=dev,
     )
     q_scale = torch.empty(
-        (h, b, (s_q + VC_K_BLOCK_SIZE - 1) // VC_K_BLOCK_SIZE),
+        (h, b, blocks(s_q, VC_K_BLOCK_SIZE)),
         dtype=torch.float32,
         device=dev,
     )
@@ -1774,4 +1655,4 @@ def prepare(
         flat(q_scale),
         flat(k_scale),
     )
-    return k8, v8, v_scale, mean, mu, q8, q_scale, k_scale
+    return q8, k8, v8, q_scale, k_scale, v_scale, mean_out, mu
