@@ -16,6 +16,7 @@ limitations under the License.
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import flashinfer
 
@@ -74,3 +75,20 @@ def test_situ_keyword_only_scales():
     x = torch.randn(1, 16, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(TypeError):
         flashinfer.situ_and_mul(x, None, False, 4.0, 25.0)
+
+
+@pytest.mark.parametrize(
+    "shape,limit",
+    [
+        ((1, 2**32), "half-width"),
+        ((2**31, 2), "row count"),
+        ((2**32 + 1, 2), "row count"),
+        ((2**16, 2**15, 2), "row count"),
+    ],
+)
+def test_situ_launch_limits(shape, limit):
+    # Exercise the public API without allocating the oversized inputs on the GPU.
+    with FakeTensorMode():
+        x = torch.empty(shape, dtype=torch.float16, device="cuda")
+        with pytest.raises(ValueError, match=limit):
+            flashinfer.situ_and_mul(x)

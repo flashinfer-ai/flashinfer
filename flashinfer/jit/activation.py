@@ -26,6 +26,7 @@ activation_templ = r"""
 #include <flashinfer/activation.cuh>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <climits>
 #include <type_traits>
 #include "tvm_ffi_utils.h"
 
@@ -43,13 +44,21 @@ void {{ func_name }}(TensorView out, TensorView input, double beta, double linea
   CHECK_SAME_DTYPE(input, out);
   TVM_FFI_ICHECK(input.ndim() > 0 && input.size(input.ndim() - 1) % 2 == 0);
   TVM_FFI_ICHECK_EQ(input.numel(), 2 * out.numel());
-  if (!out.numel()) return;
   const activation::SiTUAndMul act{float(beta), float(1.0 / beta), float(linear_beta),
                                    linear_beta > 0 ? float(1.0 / linear_beta) : 0.f};
 {% else %}
 void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
   const activation::ActAndMul<{{ act_func_name }}> act{};
 {% endif %}
+  const int64_t numel = input.numel();
+  if (!numel) return;
+  const int64_t packed_width = input.size(input.ndim() - 1);
+  const int64_t num_tokens = numel / packed_width;
+  // Check before narrowing to the kernel's int width or dim3's unsigned grid.x.
+  // All supported CUDA devices allow at most 2^31 - 1 blocks along x.
+  TVM_FFI_ICHECK_LE(packed_width / 2, INT_MAX) << "act_and_mul half-width exceeds int32";
+  TVM_FFI_ICHECK_LE(num_tokens, INT_MAX) << "act_and_mul row count exceeds CUDA grid-x limit";
+  const int d = static_cast<int>(packed_width / 2);
   using Act = std::remove_const_t<decltype(act)>;
   const uintptr_t src = reinterpret_cast<uintptr_t>(input.data_ptr());
   const uintptr_t dst = reinterpret_cast<uintptr_t>(out.data_ptr());
@@ -58,8 +67,6 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
                  src >= dst + out.numel() * sizeof(half))
       << "SiTU output must not overlap input";
 {% endif %}
-  int d = input.size(input.ndim() -1) / 2;
-  int64_t num_tokens = input.numel() / input.size(input.ndim() -1);
 
   ffi::CUDADeviceGuard guard(out.device().device_id);
   int num_sms_attr = 0;

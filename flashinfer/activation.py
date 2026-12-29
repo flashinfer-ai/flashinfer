@@ -178,6 +178,8 @@ def situ_and_mul(
     ----------
     input : torch.Tensor
         Contiguous CUDA FP16 or BF16 tensor of shape (..., 2 * H).
+        For nonempty inputs, H and the product of the leading dimensions
+        must each be at most 2**31 - 1.
     out : Optional[torch.Tensor]
         Contiguous output buffer of shape (..., H) matching input dtype and device.
         Must not overlap the input.
@@ -208,7 +210,15 @@ def situ_and_mul(
         linear_beta is not None and not 2.0**-126 <= linear_beta <= 2.0**126
     ):
         raise ValueError("SiTU scales must be in [2**-126, 2**126]")
-    shape = input.shape[:-1] + (input.shape[-1] // 2,)
+    # Reject unsupported launches before allocating a potentially huge output.
+    width = input.shape[-1] // 2
+    numel = input.numel()
+    if numel:
+        if width > 2**31 - 1:
+            raise ValueError("SiTU half-width exceeds the signed int32 limit")
+        if numel // (2 * width) > 2**31 - 1:
+            raise ValueError("SiTU row count exceeds the CUDA grid-x limit")
+    shape = input.shape[:-1] + (width,)
     if out is None:
         out = input.new_empty(shape)
     elif (
@@ -220,7 +230,7 @@ def situ_and_mul(
         raise ValueError(
             "Expected contiguous out with matching shape, dtype and device"
         )
-    if out.numel():
+    if numel:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
         _get_situ_and_mul_module()(
