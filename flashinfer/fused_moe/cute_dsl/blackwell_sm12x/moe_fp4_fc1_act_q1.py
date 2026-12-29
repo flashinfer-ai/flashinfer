@@ -32,6 +32,7 @@ from ._moe_utils.heuristic import select_fp4_fc1_act_q1_tile
 from ._moe_utils.moe_epilogue import (
     EPI_CONFIGS,
     EpiMethod,
+    nvfp4_q1_smem_bytes,
 )
 from ._moe_utils.moe_kernel_builder import (
     Sm12xGemmConfig,
@@ -78,10 +79,23 @@ def resolve_stage(tile, epi, activation=ActivationType.Swiglu, gather=False, *, 
         stage = 4
         cfg_factory(tuple(tile), stage, epi=epi, activation=activation, gather=gather)
         return stage
-    return Sm12xGemmConfig.max_ab_stage(
-        functools.partial(cfg_factory, epi=epi, activation=activation, gather=gather),
-        tuple(tile),
+    factory = functools.partial(
+        cfg_factory, epi=epi, activation=activation, gather=gather
     )
+    stage = Sm12xGemmConfig.max_ab_stage(factory, tuple(tile))
+    if not is_swapab(tile):
+        capacity = cutlass.utils.SmemAllocator.capacity_in_bytes()
+        while stage >= 2:
+            cfg = factory(tuple(tile), stage)
+            extra = nvfp4_q1_smem_bytes((tile[0], tile[1]), cfg.mma.num_warp_n)
+            if cfg.smem_bytes + extra + cfg.MBAR_RESERVE <= capacity:
+                break
+            stage -= 1
+        else:
+            raise ValueError(
+                f"tile {tuple(tile)} exceeds SMEM capacity with Q1 epilogue"
+            )
+    return stage
 
 
 def resolve_stage_store(
@@ -135,6 +149,7 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
         situ_beta=SITU_BETA,
         situ_linear_beta=SITU_LINEAR_BETA,
         gather=False,
+        fastmath=False,
     ):
         if not self.can_implement(
             n=n,
@@ -154,6 +169,7 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
         self.tile, self.out_dtype = tuple(tile), out_dtype
         self.activation, self.enable_pdl = activation, enable_pdl
         self.gather = gather
+        self.fastmath = bool(fastmath)
         self.swiglu_limit = swiglu_limit
         self.situ_beta, self.situ_linear_beta = (situ_beta, situ_linear_beta)
         if epi is None:
@@ -172,6 +188,7 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
             self.ab_stage,
             epi=self.epi,
             activation=activation,
+            fastmath=self.fastmath,
             enable_pdl=enable_pdl,
             swiglu_limit=swiglu_limit,
             situ_beta=situ_beta,
@@ -318,6 +335,7 @@ def _op(
     situ_beta=SITU_BETA,
     situ_linear_beta=SITU_LINEAR_BETA,
     gather=False,
+    fastmath=False,
 ):
     return CuteDslSm120GroupedNvfp4Fc1ActQ1Op(
         n=n,
@@ -331,6 +349,7 @@ def _op(
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
         gather=gather,
+        fastmath=fastmath,
     )
 
 
@@ -344,6 +363,7 @@ def compiled_kernel(sample_args, *, op, grid_x: int, sm_version: str):
         op.out_dtype,
         op.enable_pdl,
         op.gather,
+        op.fastmath,
         op.swiglu_limit,
         op.situ_beta,
         op.situ_linear_beta,
@@ -539,6 +559,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
     token_map: torch.Tensor | None = None,
     worklist: torch.Tensor | None = None,
     workcount: torch.Tensor | None = None,
+    fastmath: bool = False,
 ):
     _validate_inputs(
         a_q,
@@ -592,6 +613,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
                                 swiglu_limit,
                                 situ_beta,
                                 situ_linear_beta,
+                                fastmath=fastmath,
                             )
                         ],
                         TuningConfig(),
@@ -622,6 +644,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
             situ_beta,
             situ_linear_beta,
             gather=gather,
+            fastmath=fastmath,
         )
         sf_shape = out_sf_shape(total_rows, n, int(b_q.shape[0]))
         q = (
@@ -695,6 +718,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
     situ_linear_beta: float = SITU_LINEAR_BETA,
     out_q: torch.Tensor | None = None,
     out_sf: torch.Tensor | None = None,
+    fastmath: bool = False,
 ):
     from ....quantization import fp4_quantize
     from . import moe_fp4_q0_route_triton as route
@@ -738,6 +762,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             situ_beta,
             situ_linear_beta,
             gather=gather,
+            fastmath=fastmath,
         )
         decode = is_swapab(tile)
         if enable_pdl and (out_q is None or out_sf is None):
@@ -837,6 +862,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             token_map=token_map if gather else None,
             worklist=workspace.worklist if decode else None,
             workcount=workspace.workcount if decode else None,
+            fastmath=fastmath,
         )
         return offsets, token_map, token_weights, q, sf
 
@@ -850,12 +876,14 @@ class _Fc1ActQ1Runner(TunableRunner):
         swiglu_limit=None,
         situ_beta=SITU_BETA,
         situ_linear_beta=SITU_LINEAR_BETA,
+        fastmath=False,
     ):
         self.out_dtype = out_dtype
         self._out = None
         self.activation, self.enable_pdl = activation, enable_pdl
         self.swiglu_limit = swiglu_limit
         self.situ_beta, self.situ_linear_beta = (situ_beta, situ_linear_beta)
+        self.fastmath = bool(fastmath)
 
     def __hash__(self) -> int:
         return hash(type(self))
@@ -921,6 +949,7 @@ class _Fc1ActQ1Runner(TunableRunner):
             swiglu_limit=self.swiglu_limit,
             situ_beta=self.situ_beta,
             situ_linear_beta=self.situ_linear_beta,
+            fastmath=self.fastmath,
             out_q=out[0],
             out_sf=out[1],
             token_map=inputs[8] if len(inputs) == 9 else None,
@@ -942,6 +971,7 @@ class _Fc1ActQ1Runner(TunableRunner):
             self.swiglu_limit,
             self.situ_beta,
             self.situ_linear_beta,
+            self.fastmath,
             torch.cuda.get_device_capability(a_q.device),
         )
 

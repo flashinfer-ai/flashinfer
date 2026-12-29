@@ -11,16 +11,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Triton FP4 Q0 quantization followed by route scatter."""
+"""FP4 Q0 quantization followed by route scatter."""
 
 from dataclasses import dataclass
 from typing import Optional
 
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
 import torch
 import triton
-import triton.language as tl
+from cutlass import Float32, Int32, Int64, Uint32, Uint64
+from cutlass.cute.runtime import from_dlpack
 
-from ....utils import round_up as align, ceil_div
+from ....cute_dsl.fp4_common import (
+    get_ptr_as_int64,
+    ld_global_nc_u32,
+    ld_global_nc_v4_u32,
+    st_global_u32,
+    st_global_u64,
+)
+from ....quantization.quantization_cute_dsl_utils import (
+    _quantize_nvfp4_from_h2x8_bfloat,
+)
+from ....utils import ceil_div
+from ....utils import round_up as align
+from ._moe_utils.moe_epilogue import sf_word_byte_offset, shfl_bfly_u32
 from ._moe_utils.sm12x_blockscaled_layout import compute_padded_offset
 from ._moe_utils.moe_route_meta import (
     count_expert_kernel as _count_expert_kernel,
@@ -32,7 +48,6 @@ from ._moe_utils.moe_route_meta import (
 )
 
 GRAN_K = 16
-DIRECT_BLOCK_K = 256
 NVFP4_SF_M_ALIGN = 128
 SF_COL_ALIGN = 4
 DECODE_BLOCK_N = 256
@@ -326,90 +341,6 @@ def make_nvfp4_q0_route_workspace(
     )
 
 
-@triton.jit
-def _nvfp4_q0_route_direct_kernel(
-    x,
-    global_scale,
-    dst_rows,
-    scale_dst_rows,
-    q_out,
-    scale_out_fp8,
-    hidden_size: tl.constexpr,
-    top_k: tl.constexpr,
-    direct_block_k: tl.constexpr,
-    gran_k: tl.constexpr,
-    padded_sf_cols: tl.constexpr,
-    s_xm: tl.constexpr,
-    s_xk: tl.constexpr,
-    s_qom: tl.constexpr,
-    s_qok: tl.constexpr,
-    use_gdc: tl.constexpr,
-    launch_pdl: tl.constexpr,
-):
-    token_idx = tl.program_id(0)
-    direct_block = tl.program_id(1)
-    sf_id = tl.arange(0, direct_block_k // gran_k)
-    sf_lane = sf_id[:, None]
-    value_lane = tl.arange(0, gran_k)[None, :]
-    cols = direct_block * direct_block_k + sf_lane * gran_k + value_lane
-    values = tl.load(
-        x + token_idx * s_xm + cols * s_xk, mask=cols < hidden_size, other=0.0
-    ).to(tl.float32)
-    scale = tl.load(global_scale).to(tl.float32)
-    sf = tl.minimum(tl.max(tl.abs(values), axis=1) * (scale / 6.0), 448.0).to(
-        tl.float8e4nv
-    )
-    sf_f32 = sf.to(tl.float32)
-    encode = tl.where(sf_f32 == 0.0, 0.0, scale / sf_f32)
-    pair_lane = tl.arange(0, gran_k // 2)[None, :]
-    pair_col = direct_block * direct_block_k + sf_lane * gran_k + pair_lane * 2
-    pair_valid = pair_col < hidden_size
-    low = tl.load(
-        x + token_idx * s_xm + pair_col * s_xk, mask=pair_valid, other=0.0
-    ).to(tl.float32)
-    high = tl.load(
-        x + token_idx * s_xm + (pair_col + 1) * s_xk, mask=pair_valid, other=0.0
-    ).to(tl.float32)
-    even = low * encode[:, None]
-    odd = high * encode[:, None]
-    packed = tl.inline_asm_elementwise(
-        """
-        {
-            .reg .b8 r;
-            cvt.rn.satfinite.e2m1x2.f32 r, $1, $2;
-            mov.b32 $0, {r, r, r, r};
-        }
-        """,
-        constraints="=r,f,f",
-        args=[odd, even],
-        dtype=tl.uint8,
-        is_pure=True,
-        pack=1,
-    )
-    sf_col = direct_block * (direct_block_k // gran_k) + sf_id
-    sf_valid = sf_col < hidden_size // gran_k
-    if use_gdc:
-        tl.extra.cuda.gdc_launch_dependents()
-    for slot_idx in tl.static_range(0, top_k):
-        pair_idx = token_idx * top_k + slot_idx
-        routed_row = tl.load(dst_rows + pair_idx)
-        scale_row = tl.load(scale_dst_rows + pair_idx)
-        route_valid = routed_row != -1
-        tl.store(
-            q_out + routed_row * s_qom + (pair_col >> 1) * s_qok,
-            packed,
-            mask=pair_valid & route_valid,
-        )
-        sf_index = (
-            (sf_col & 3)
-            + (sf_col >> 2) * 512
-            + (scale_row & 31) * 16
-            + ((scale_row & 127) >> 5) * 4
-            + (scale_row >> 7) * 128 * padded_sf_cols
-        )
-        tl.store(scale_out_fp8 + sf_index, sf, mask=sf_valid & route_valid)
-
-
 def _validate(x, topk_ids, topk_weights, num_experts, global_scale):
     if (
         any(
@@ -604,6 +535,184 @@ def nvfp4_route_meta_triton(
     return workspace.offsets, workspace.token_map, workspace.token_weights
 
 
+class CuteDslSm120Nvfp4Q0RouteKernel:
+    """Coalesced 1-token/CTA NVFP4 Q0 quantization + routed scatter for any H % 16 == 0."""
+
+    def __init__(self, hidden_size: int, top_k: int, enable_pdl: bool):
+        assert hidden_size > 0 and hidden_size % GRAN_K == 0
+        self.hidden_size = hidden_size
+        self.num_groups = hidden_size // GRAN_K
+        self.top_k = top_k
+        self.enable_pdl = enable_pdl
+        self.block_threads = min(256, align(self.num_groups, 32))
+        self.num_iters = ceil_div(self.num_groups, self.block_threads)
+
+    @cute.jit
+    def __call__(
+        self,
+        mX: cute.Tensor,
+        mGs: cute.Tensor,
+        mDstRows: cute.Tensor,
+        mScaleDstRows: cute.Tensor,
+        mQOut: cute.Tensor,
+        mSfOut: cute.Tensor,
+        num_tokens: Int32,
+        padded_sf_cols: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(
+            mX, mGs, mDstRows, mScaleDstRows, mQOut, mSfOut, padded_sf_cols
+        ).launch(
+            grid=[num_tokens, 1, 1],
+            block=[self.block_threads, 1, 1],
+            stream=stream,
+            use_pdl=self.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mX: cute.Tensor,
+        mGs: cute.Tensor,
+        mDstRows: cute.Tensor,
+        mScaleDstRows: cute.Tensor,
+        mQOut: cute.Tensor,
+        mSfOut: cute.Tensor,
+        padded_sf_cols: Int32,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        tok, _, _ = cute.arch.block_idx()
+        H = self.hidden_size
+        num_groups = self.num_groups
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        g = mGs[0].to(Float32)
+        tok_x_base = Int64(tok) * Int64(H)
+        q_row_bytes = Int64(H // 2)
+        exact_multiple = (num_groups % self.block_threads) == 0
+
+        for it in cutlass.range_constexpr(self.num_iters):
+            group_idx = Int32(it * self.block_threads) + tid
+            valid_g = (
+                True
+                if cutlass.const_expr(exact_multiple)
+                else (group_idx < Int32(num_groups))
+            )
+            s0 = Uint32(0)
+            q_u64 = Uint64(0)
+            if valid_g:
+                col = Int64(group_idx) * Int64(16)
+                h0, h1, h2, h3 = ld_global_nc_v4_u32(
+                    get_ptr_as_int64(mX, tok_x_base + col)
+                )
+                h4, h5, h6, h7 = ld_global_nc_v4_u32(
+                    get_ptr_as_int64(mX, tok_x_base + col + Int64(8))
+                )
+                scale_fp8, q_val = _quantize_nvfp4_from_h2x8_bfloat(
+                    h0,
+                    h1,
+                    h2,
+                    h3,
+                    h4,
+                    h5,
+                    h6,
+                    h7,
+                    g,
+                    disable_fp4_quant_fast_math=True,
+                )
+                s0 = Uint32(scale_fp8)
+                q_u64 = Uint64(q_val)
+
+            s1 = shfl_bfly_u32(s0, 1)
+            s01 = s0 | (s1 << Uint32(8))
+            s23 = shfl_bfly_u32(s01, 2)
+            sf_word = s01 | (s23 << Uint32(16))
+
+            if cutlass.const_expr(self.enable_pdl and it == 0):
+                cute.arch.griddepcontrol_launch_dependents()
+
+            q_col_off = Int64(group_idx) * Int64(8)
+            cg = group_idx >> Int32(2)
+            is_sf_writer = (tid & Int32(3)) == Int32(0)
+
+            for slot in cutlass.range_constexpr(self.top_k):
+                pair_idx = Int64(tok) * Int64(self.top_k) + Int64(slot)
+                routed_row = Int32(
+                    ld_global_nc_u32(get_ptr_as_int64(mDstRows, pair_idx))
+                )
+                if routed_row >= Int32(0):
+                    if valid_g:
+                        st_global_u64(
+                            get_ptr_as_int64(
+                                mQOut, Int64(routed_row) * q_row_bytes + q_col_off
+                            ),
+                            q_u64,
+                        )
+                        if is_sf_writer:
+                            scale_row = Int32(
+                                ld_global_nc_u32(
+                                    get_ptr_as_int64(mScaleDstRows, pair_idx)
+                                )
+                            )
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    mSfOut,
+                                    sf_word_byte_offset(scale_row, cg, padded_sf_cols),
+                                ),
+                                sf_word,
+                            )
+
+
+_COMPILED_Q0_ROUTE: dict = {}
+
+
+def _run_cutedsl_q0_route(
+    x: torch.Tensor,
+    global_scale: torch.Tensor,
+    workspace: Nvfp4Q0RouteWorkspace,
+    top_k: int,
+    enable_pdl: bool,
+):
+    with torch.cuda.device(x.device):
+        num_tokens, hidden_size = int(x.shape[0]), int(x.shape[1])
+        if hidden_size == 0 or top_k == 0:
+            return
+        if not x.is_contiguous() or x.data_ptr() % ALIGN_BYTES:
+            x = x.contiguous()
+            if x.data_ptr() % ALIGN_BYTES:
+                x = x.clone()
+        padded_sf_cols = int(workspace.scale_out.shape[1])
+        stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+        props = torch.cuda.get_device_properties(x.device)
+        key = (hidden_size, top_k, enable_pdl, f"sm_{props.major}{props.minor}")
+        args = (
+            from_dlpack(x.reshape(-1), assumed_align=16).mark_layout_dynamic(),
+            from_dlpack(global_scale.reshape(-1)).mark_layout_dynamic(),
+            from_dlpack(
+                workspace.dst_rows.reshape(-1), assumed_align=4
+            ).mark_layout_dynamic(),
+            from_dlpack(
+                workspace.scale_dst_rows.reshape(-1), assumed_align=4
+            ).mark_layout_dynamic(),
+            from_dlpack(
+                workspace.q_out.reshape(-1), assumed_align=16
+            ).mark_layout_dynamic(),
+            from_dlpack(
+                workspace.scale_out.reshape(-1), assumed_align=16
+            ).mark_layout_dynamic(),
+            Int32(num_tokens),
+            Int32(padded_sf_cols),
+            stream,
+        )
+        compiled = _COMPILED_Q0_ROUTE.get(key)
+        if compiled is None:
+            op = CuteDslSm120Nvfp4Q0RouteKernel(hidden_size, top_k, enable_pdl)
+            compiled = cute.compile(op, *args)
+            _COMPILED_Q0_ROUTE[key] = compiled
+        compiled(*args)
+
+
 def nvfp4_q0_route_triton(
     x,
     topk_ids,
@@ -646,26 +755,7 @@ def nvfp4_q0_route_triton(
             raise ValueError(f"workspace.{name} does not match the Q0 route contract")
     workspace.scale_out.zero_()
     _route_meta(topk_ids, topk_weights, num_experts, workspace, workspace.scale_out)
-    _nvfp4_q0_route_direct_kernel[(num_tokens, ceil_div(hidden_size, DIRECT_BLOCK_K))](
-        x,
-        global_scale,
-        workspace.dst_rows,
-        workspace.scale_dst_rows,
-        workspace.q_out,
-        workspace.scale_out.view(torch.float8_e4m3fn),
-        hidden_size,
-        top_k,
-        DIRECT_BLOCK_K,
-        GRAN_K,
-        workspace.scale_out.shape[1],
-        x.stride(0),
-        x.stride(1),
-        workspace.q_out.stride(0),
-        workspace.q_out.stride(1),
-        use_gdc=enable_pdl,
-        launch_pdl=False,
-        num_warps=4,
-    )
+    _run_cutedsl_q0_route(x, global_scale, workspace, top_k, bool(enable_pdl))
     stream = torch.cuda.current_stream(x.device)
     for tensor in vars(workspace).values():
         tensor.record_stream(stream)

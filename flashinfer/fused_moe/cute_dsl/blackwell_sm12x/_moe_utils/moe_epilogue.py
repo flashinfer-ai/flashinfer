@@ -25,7 +25,20 @@ import cutlass.utils.hopper_helpers as sm90_utils
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .....cute_dsl.fp4_common import cvt_f32_to_e4m3, nvfp4_compute_output_scale
+from .....cute_dsl.fp4_common import (
+    cvt_f32_to_e4m3,
+    cvt_fp32x2_to_e2m1x2,
+    get_ptr_as_int64,
+    get_smem_ptr_as_int32,
+    ld_shared_v4_u32,
+    nvfp4_compute_output_scale,
+    rcp_approx_ftz,
+    st_global_u32,
+    st_global_v4_u32,
+    st_shared_i32,
+    st_shared_u8,
+)
+from .....cute_dsl.narrow_cvt import target_inline_asm
 from .sm12x_blockscaled_layout import compute_padded_offset
 
 MXFP8_MAX = 448.0
@@ -1270,54 +1283,284 @@ def quantize_nvfp4_store(
                     gSF[index] = u8(sf_u32 & cutlass.Uint32(0xFF))
 
 
+@dsl_user_op
+def _nvfp4_encode_from_fp8_rcp(
+    fp8_val: cutlass.Uint32, rcp_global_scale: cutlass.Float32, *, loc=None, ip=None
+) -> cutlass.Float32:
+    """Compute rcp_approx(float(fp8_val) * rcp_global_scale) using a hoisted rcp_global_scale."""
+    return cutlass.Float32(
+        target_inline_asm(
+            T.f32(),
+            [
+                cutlass.Uint32(fp8_val).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(rcp_global_scale).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .pred p_zero;
+                .reg .b16 fp8_pair;
+                .reg .b32 h2_32;
+                .reg .b16 h_lo, h_hi;
+                .reg .f32 scale_f32, product, result;
+
+                cvt.u16.u32 fp8_pair, $1;
+                cvt.rn.f16x2.e4m3x2 h2_32, fp8_pair;
+                mov.b32 {h_lo, h_hi}, h2_32;
+                cvt.f32.f16 scale_f32, h_lo;
+
+                mul.f32 product, scale_f32, $2;
+                rcp.approx.ftz.f32 result, product;
+
+                setp.eq.f32 p_zero, scale_f32, 0f00000000;
+                selp.f32 $0, 0f00000000, result, p_zero;
+            }
+            """,
+            "=f,r,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def shfl_bfly_u32(val: cutlass.Uint32, offset: int) -> cutlass.Uint32:
+    return cutlass.Uint32(
+        cute.arch.shuffle_sync_bfly(cutlass.Int32(val), offset=offset)
+    )
+
+
+@cute.jit
+def sf_word_byte_offset(
+    scale_row: cutlass.Int32, col_group: cutlass.Int32, padded_sf_cols: cutlass.Int32
+) -> cutlass.Int64:
+    return (
+        cutlass.Int64(col_group) * cutlass.Int64(512)
+        + cutlass.Int64(scale_row & cutlass.Int32(31)) * cutlass.Int64(16)
+        + cutlass.Int64((scale_row & cutlass.Int32(127)) >> cutlass.Int32(5))
+        * cutlass.Int64(4)
+        + cutlass.Int64(scale_row >> cutlass.Int32(7))
+        * cutlass.Int64(128)
+        * cutlass.Int64(padded_sf_cols)
+    )
+
+
+def nvfp4_q1_smem_bytes(tile_mn, num_warp_n: int) -> int:
+    """SMEM bytes for compact NVFP4 Q1 epilogue: sQ + sSF (+ sAmax when num_warp_n == 4)."""
+    bm, bn = tile_mn
+    assert bm in (32, 64, 128) and bn in (64, 128)
+    assert num_warp_n in (2, 4)
+    total = bm * (bn // 2) + bm * (bn // 16)
+    if num_warp_n == 4:
+        total += bm * (bn // 8) * 4
+    return total
+
+
 @cute.jit
 def store_wg_nvfp4_q1(
     acc,
-    thr_r2s,
-    thr_s2r,
-    sC,
-    gQ,
-    gSF,
+    thr_mma,
+    sQ_u32,
+    sSF_u8,
+    sAmax_f32,
+    gQ_u8,
+    gSF_u8,
     global_scale,
     tile,
     tile_mn,
-    padded_cols,
-    epi_empty,
+    n_total,
+    sfq_cols,
     epi_bar_id,
     mma_threads,
+    tidx,
+    num_warp_n: cutlass.Constexpr[int],
 ):
+    """Direct FP32-register -> NVFP4 quantization through compact sQ+sSF SMEM with STG.128/STG.32."""
+    i32, i64, f32, u8, u32 = (
+        cutlass.Int32,
+        cutlass.Int64,
+        cutlass.Float32,
+        cutlass.Uint8,
+        cutlass.Uint32,
+    )
     bm, bn = tile_mn
+    assert bm in (32, 64, 128) and bn in (64, 128) and mma_threads == 256
+    assert num_warp_n in (2, 4)
+
+    q_words_per_row = bn // 8
+    q_vecs_per_row = bn // 32
+    swiz_mask = q_vecs_per_row - 1
+    sf_cols_per_row = bn // 16
+    sf_words_per_row = bn // 64
+    half_cols_per_row = bn // 8
+
+    tC = thr_mma.partition_C(cute.make_identity_tensor((bm, bn)))
+    scale = read_expert_scale(global_scale, tile.group)
+    scale_over_6 = scale * f32(1.0 / 6.0)
+    rcp_scale = rcp_approx_ftz(scale)
+
+    lane = tidx & i32(31)
+    is_group_leader = (lane & i32(3)) == i32(0)
+
+    sQ_base = get_smem_ptr_as_int32(sQ_u32, i32(0))
+    sSF_base = get_smem_ptr_as_int32(sSF_u8, i32(0))
+    sSF_u32 = cute.recast_tensor(sSF_u8, u32)
+
+    m_reps = cute.size(acc, mode=[1])
+    n_reps = cute.size(acc, mode=[2])
+
+    # Guard sQ/sSF(/sAmax) against prior tile's S2G readers (safe even when k_tile_count < ab_stage).
     cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
-    rmem_to_smem(convert_acc(acc, cutlass.BFloat16), thr_r2s, sC)
+
+    if cutlass.const_expr(num_warp_n == 2):
+        for mi in cutlass.range_constexpr(m_reps):
+            for r in cutlass.range_constexpr(2):
+                row = i32(tC[((0, r), mi, 0)][0])
+                row_swiz = row & i32(swiz_mask)
+                for gj in cutlass.range_constexpr(n_reps // 2):
+                    ni0 = 2 * gj
+                    ni1 = 2 * gj + 1
+                    col0 = i32(tC[((0, r), mi, ni0)][1])
+                    sf_col = col0 >> i32(4)
+
+                    v0 = acc[((0, r), mi, ni0)]
+                    v1 = acc[((1, r), mi, ni0)]
+                    v2 = acc[((0, r), mi, ni1)]
+                    v3 = acc[((1, r), mi, ni1)]
+
+                    am01 = cute.arch.fmax(
+                        cute.arch.fmax(v0, -v0), cute.arch.fmax(v1, -v1)
+                    )
+                    am23 = cute.arch.fmax(
+                        cute.arch.fmax(v2, -v2), cute.arch.fmax(v3, -v3)
+                    )
+                    amax = cute.arch.fmax(am01, am23)
+                    amax = cute.arch.warp_reduction_max(amax, threads_in_group=4)
+
+                    sf_u32 = cvt_f32_to_e4m3(amax * scale_over_6)
+                    enc = _nvfp4_encode_from_fp8_rcp(sf_u32, rcp_scale)
+
+                    b_lo = cvt_fp32x2_to_e2m1x2(v0 * enc, v1 * enc)
+                    b_hi = cvt_fp32x2_to_e2m1x2(v2 * enc, v3 * enc)
+
+                    lo_1 = shfl_bfly_u32(b_lo, 1)
+                    hi_1 = shfl_bfly_u32(b_hi, 1)
+                    lo_01 = b_lo | (lo_1 << u32(8))
+                    hi_01 = b_hi | (hi_1 << u32(8))
+                    lo_23 = shfl_bfly_u32(lo_01, 2)
+                    hi_23 = shfl_bfly_u32(hi_01, 2)
+
+                    if is_group_leader:
+                        word_lo = lo_01 | (lo_23 << u32(16))
+                        word_hi = hi_01 | (hi_23 << u32(16))
+                        vec_idx = (sf_col >> i32(1)) ^ row_swiz
+                        sub_pair = (sf_col & i32(1)) << i32(1)
+                        sq_off_u32 = (
+                            row * i32(q_words_per_row) + (vec_idx << i32(2)) + sub_pair
+                        )
+                        st_shared_i32(sQ_base + sq_off_u32 * i32(4), i32(word_lo))
+                        st_shared_i32(
+                            sQ_base + (sq_off_u32 + i32(1)) * i32(4), i32(word_hi)
+                        )
+                        st_shared_u8(
+                            sSF_base + row * i32(sf_cols_per_row) + sf_col,
+                            u8(sf_u32 & u32(0xFF)),
+                        )
+    else:
+        # num_warp_n == 4 (bm == 32): each 16-elem NVFP4 group spans 2 N-warps (8 cols each).
+        for mi in cutlass.range_constexpr(m_reps):
+            for r in cutlass.range_constexpr(2):
+                row = i32(tC[((0, r), mi, 0)][0])
+                for ni in cutlass.range_constexpr(n_reps):
+                    col0 = i32(tC[((0, r), mi, ni)][1])
+                    half_idx = col0 >> i32(3)
+                    v0 = acc[((0, r), mi, ni)]
+                    v1 = acc[((1, r), mi, ni)]
+                    half_am = cute.arch.fmax(
+                        cute.arch.fmax(v0, -v0), cute.arch.fmax(v1, -v1)
+                    )
+                    half_am = cute.arch.warp_reduction_max(half_am, threads_in_group=4)
+                    if is_group_leader:
+                        sAmax_f32[row * i32(half_cols_per_row) + half_idx] = half_am
+
+        cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
+
+        for mi in cutlass.range_constexpr(m_reps):
+            for r in cutlass.range_constexpr(2):
+                row = i32(tC[((0, r), mi, 0)][0])
+                row_swiz = row & i32(swiz_mask)
+                for ni in cutlass.range_constexpr(n_reps):
+                    col0 = i32(tC[((0, r), mi, ni)][1])
+                    sf_col = col0 >> i32(4)
+                    half_bit = (col0 >> i32(3)) & i32(1)
+                    half_idx = col0 >> i32(3)
+                    partner_idx = half_idx ^ i32(1)
+                    amax = cute.arch.fmax(
+                        sAmax_f32[row * i32(half_cols_per_row) + half_idx],
+                        sAmax_f32[row * i32(half_cols_per_row) + partner_idx],
+                    )
+                    sf_u32 = cvt_f32_to_e4m3(amax * scale_over_6)
+                    enc = _nvfp4_encode_from_fp8_rcp(sf_u32, rcp_scale)
+
+                    v0 = acc[((0, r), mi, ni)]
+                    v1 = acc[((1, r), mi, ni)]
+                    b = cvt_fp32x2_to_e2m1x2(v0 * enc, v1 * enc)
+                    b1 = shfl_bfly_u32(b, 1)
+                    b01 = b | (b1 << u32(8))
+                    b23 = shfl_bfly_u32(b01, 2)
+                    if is_group_leader:
+                        word = b01 | (b23 << u32(16))
+                        vec_idx = (sf_col >> i32(1)) ^ row_swiz
+                        sub_word = ((sf_col & i32(1)) << i32(1)) + half_bit
+                        sq_off_u32 = (
+                            row * i32(q_words_per_row) + (vec_idx << i32(2)) + sub_word
+                        )
+                        st_shared_i32(sQ_base + sq_off_u32 * i32(4), i32(word))
+                        if half_bit == i32(0):
+                            st_shared_u8(
+                                sSF_base + row * i32(sf_cols_per_row) + sf_col,
+                                u8(sf_u32 & u32(0xFF)),
+                            )
+
     cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
-    gQ_tile = cute.local_tile(
-        cute.domain_offset((tile.m_offset, 0), gQ),
-        (bm, bn),
-        (tile.m_block, tile.n_block),
-    )
-    sf_row_base = (
-        compute_padded_offset(tile.m_offset, tile.group, cutlass.Int32(128))
-        + tile.m_block * bm
-    )
-    sf_col_base = tile.n_block * (bn >> 4)
-    m_base = tile.m_offset + tile.m_block * bm
-    quantize_nvfp4_store(
-        thr_s2r,
-        sC,
-        gQ_tile,
-        gSF,
-        global_scale,
-        tile.group,
-        sf_row_base,
-        sf_col_base,
-        m_base,
-        tile.m_boundary,
-        padded_cols,
-        (bm, bn),
-        False,
-    )
-    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
-    cute.arch.mbarrier_arrive(epi_empty)
+
+    m_base = tile.m_offset + tile.m_block * i32(bm)
+    q_row_bytes = i64(n_total >> i32(1))
+    q_n_off = i64(tile.n_block) * i64(bn // 2)
+
+    vec_shift = 2 if bn == 128 else 1
+    rows_per_pass = 256 >> vec_shift
+    q_iters = max(1, bm // rows_per_pass)
+    col_vec = tidx & i32(q_vecs_per_row - 1)
+    row_base_q = tidx >> i32(vec_shift)
+    for qi in cutlass.range_constexpr(q_iters):
+        rq = row_base_q + i32(qi * rows_per_pass)
+        if cutlass.const_expr(bm >= rows_per_pass) or rq < i32(bm):
+            if m_base + rq < tile.m_boundary:
+                v_swiz = col_vec ^ (rq & i32(swiz_mask))
+                smem_off = (rq * i32(q_words_per_row) + (v_swiz << i32(2))) * i32(4)
+                w0, w1, w2, w3 = ld_shared_v4_u32(sQ_base + smem_off)
+                g_off = (
+                    i64(m_base + rq) * q_row_bytes + q_n_off + i64(col_vec) * i64(16)
+                )
+                st_global_v4_u32(get_ptr_as_int64(gQ_u8, g_off), w0, w1, w2, w3)
+
+    sf_row_base = compute_padded_offset(
+        tile.m_offset, tile.group, i32(128)
+    ) + tile.m_block * i32(bm)
+    sf_cg_base = tile.n_block * i32(sf_words_per_row)
+    sf_shift = 1 if bn == 128 else 0
+    row_sf = tidx >> i32(sf_shift)
+    cg_local = tidx & i32(sf_words_per_row - 1)
+    if row_sf < i32(bm):
+        if m_base + row_sf < tile.m_boundary:
+            sf_word = sSF_u32[row_sf * i32(sf_words_per_row) + cg_local]
+            sf_off = sf_word_byte_offset(
+                sf_row_base + row_sf, sf_cg_base + cg_local, sfq_cols
+            )
+            st_global_u32(get_ptr_as_int64(gSF_u8, sf_off), sf_word)
 
 
 @cute.jit

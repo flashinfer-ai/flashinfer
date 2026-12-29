@@ -162,32 +162,61 @@ def gather_a_sfa(
     lane = cute.arch.lane_idx()
     begin = tile.m_offset + tile.m_block * bm
     rows = max(cutlass.Int32(0), min(tile.m_boundary - begin, cutlass.Int32(bm)))
-    source_layout = cute.make_layout(((16, 1),), stride=((1, 0),))
+    source_layout = cute.make_layout(((32, 1),), stride=((1, 0),))
+    a_parts = cute.size(tAsA, mode=[1])
+    sf_parts = ceil_div(bm, 32)
+    hoist_tok = bm <= 64
+    if cutlass.const_expr(hoist_tok):
+        tok_a = cute.make_rmem_tensor(cute.make_layout(a_parts), cutlass.Int32)
+        for part in cutlass.range_constexpr(a_parts):
+            row = (lane >> 2) + part * 8
+            tok_a[part] = token_map[begin + row] if row < rows else cutlass.Int32(-1)
+        tok_sf = cute.make_rmem_tensor(cute.make_layout(sf_parts), cutlass.Int32)
+        for part in cutlass.range_constexpr(sf_parts):
+            row = lane + part * 32
+            tok_sf[part] = token_map[begin + row] if row < rows else cutlass.Int32(-1)
+
+    col_byte = (lane & 3) * 16
+    row_stride_a = K >> 1
+    row_stride_sf = K >> 6
+    k_step_a = bk >> 1
+    k_step_sf = bk >> 6
+
     for kt in cutlass.range(0, k_tile_count):
         cute.arch.mbarrier_wait(a_empty + stage, phase)
         cute.arch.sync_warp()
-        for part in cutlass.range_constexpr(cute.size(tAsA, mode=[1])):
-            row = (lane >> 3) + part * 4
-            if row < rows:
-                token = token_map[begin + row]
+        for part in cutlass.range_constexpr(a_parts):
+            row = (lane >> 2) + part * 8
+            if cutlass.const_expr(hoist_tok):
+                token = tok_a[part]
+                valid = token >= cutlass.Int32(0)
+            else:
+                valid = row < rows
+                token = token_map[begin + row] if valid else cutlass.Int32(0)
+            if valid:
                 address = (
-                    gA_u8.iterator + token * (K >> 1) + kt * (bk >> 1) + (lane & 7) * 8
+                    gA_u8.iterator + token * row_stride_a + kt * k_step_a + col_byte
                 )
                 pointer = cute.make_ptr(
                     cutlass.Float4E2M1FN,
                     address.toint(),
                     cute.AddressSpace.gmem,
-                    assumed_align=8,
+                    assumed_align=16,
                 )
                 source = cute.make_tensor(pointer, source_layout)
                 cute.copy(g2s_a, source, tAsA[None, part, 0, stage])
-        for part in cutlass.range_constexpr(ceil_div(bm, 32)):
+        for part in cutlass.range_constexpr(sf_parts):
             row = lane + part * 32
-            if row < rows:
-                token = token_map[begin + row]
+            if cutlass.const_expr(hoist_tok):
+                token = tok_sf[part]
+                valid = token >= cutlass.Int32(0)
+            else:
+                valid = row < rows
+                token = token_map[begin + row] if valid else cutlass.Int32(0)
+            if valid:
                 for word in cutlass.range_constexpr(cute.size(sSFA, mode=[1])):
                     source = cute.make_tensor(
-                        gSFA_i32 + token * (K >> 6) + kt * (bk >> 6) + word,
+                        gSFA_i32 + token * row_stride_sf + kt * k_step_sf + word,
                         cute.make_layout(1),
                     )
                     target = cute.make_tensor(
@@ -664,11 +693,6 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         cfg = self.cfg
         assert self.gather == (token_map is not None)
         tiledmma = cfg.mma.make_tiled_mma(cfg.TILE)
-        tiled_r2s = (
-            cfg.epi.make_tiled_r2s(tiledmma)
-            if cutlass.const_expr(cfg.epi.HAS_R2S)
-            else None
-        )
         gA = cute.recast_tensor(gA_u8, cfg.load_ab.a_dtype)
         gB_e = cute.recast_tensor(gB_u8, cfg.load_ab.b_dtype)
         E, N2, K = (
@@ -679,7 +703,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         self.single_expert = False
         if cutlass.const_expr(cute.is_static(E)):
             self.single_expert = E == 1 and not self.gather
-        gQ = cute.recast_tensor(gQ_u8, cutlass.Float4E2M1FN)
+        gQ_flat = cute.make_tensor(gQ_u8.iterator, cute.make_layout(cute.size(gQ_u8)))
         gSFQ = cute.make_tensor(gSFQ_u8.iterator, cute.make_layout(cute.size(gSFQ_u8)))
         sfq_cols = cute.size(gSFQ_u8, mode=[1])
         gW = cute.make_tensor(
@@ -706,7 +730,6 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         sfb_smem = cfg.load_sf.make_smem_layout_sfb(tiledmma, cfg.TILE, cfg.ab_stage)
         gate_smem = b_smem
         gate_sf_smem = sfb_smem
-        epi_smem = cfg.epi.make_smem_layout(cfg.TILE)
         self.a_is_m_major = a_layout.is_m_major_a()
         self.b_is_n_major = b_layout.is_n_major_b()
 
@@ -718,12 +741,12 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         g2s_a, tiled_copy_a, g2s_sfa = None, None, None
         if cutlass.const_expr(self.gather):
             g2s_a = cute.make_copy_atom(
-                cpasync.CopyG2SOp(), cutlass.Float4E2M1FN, num_bits_per_copy=64
+                cpasync.CopyG2SOp(), cutlass.Float4E2M1FN, num_bits_per_copy=128
             )
             tiled_copy_a = cute.make_tiled_copy_tv(
                 g2s_a,
-                cute.make_ordered_layout((4, 8), order=(1, 0)),
-                cute.make_layout((1, 16)),
+                cute.make_ordered_layout((8, 4), order=(1, 0)),
+                cute.make_layout((1, 32)),
             )
             g2s_sfa = cute.make_copy_atom(
                 cpasync.CopyG2SOp(), cutlass.Int32, num_bits_per_copy=32
@@ -763,9 +786,10 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfb_stage)
         ) * (2 if cutlass.const_expr(cfg.gated) else 1)
 
-        epi_full_bars = cfg.epi.num_full_barriers
-        epi_empty_bars = cfg.epi.num_empty_barriers
-        epi_elems = cute.cosize(epi_smem) if cfg.owns_epi_smem else 0
+        num_warp_n = cfg.mma.num_warp_n
+        sq_elems = bm * (bn // 8)
+        ssf_elems = bm * (bn // 16)
+        samax_elems = bm * (bn // 8) if num_warp_n == 4 else 0
         gate_elems = cute.cosize(gate_smem) if cfg.gated else 0
         gate_sf_elems = cute.cosize(gate_sf_smem) if cfg.gated else 0
 
@@ -775,8 +799,6 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             a_empty: cute.struct.MemRange[cfg.I64, cfg.ab_stage]
             b_full: cute.struct.MemRange[cfg.I64, cfg.ab_stage]
             b_empty: cute.struct.MemRange[cfg.I64, cfg.ab_stage]
-            epi_full: cute.struct.MemRange[cfg.I64, epi_full_bars]
-            epi_empty: cute.struct.MemRange[cfg.I64, epi_empty_bars]
             sfull: cute.struct.MemRange[cfg.I64, cfg.sched_stages]
             sempty: cute.struct.MemRange[cfg.I64, cfg.sched_stages]
             work: cute.struct.MemRange[cfg.I32, cfg.sched_stages * cfg.fields]
@@ -798,19 +820,26 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             sSFG: cute.struct.Align[
                 cute.struct.MemRange[cfg.load_sf.sf_dtype, gate_sf_elems], 128
             ]
-            sC: cute.struct.Align[
-                cute.struct.MemRange[cfg.epi.out_dtype, epi_elems], 128
+            sQ: cute.struct.Align[cute.struct.MemRange[cfg.I32, sq_elems], 128]
+            sSF: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, ssf_elems], 16]
+            sAmax: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float32, samax_elems], 16
             ]
 
         smem_size = SharedStorage.size_in_bytes()
-        assert cfg.smem_bytes <= smem_size <= cfg.smem_bytes + cfg.MBAR_RESERVE, (
-            f"smem model {cfg.smem_bytes} B vs allocated {smem_size} B"
+        expected_smem = cfg.smem_bytes + moe_epilogue.nvfp4_q1_smem_bytes(
+            (bm, bn), num_warp_n
+        )
+        assert expected_smem <= smem_size <= expected_smem + cfg.MBAR_RESERVE, (
+            f"smem model {expected_smem} B vs allocated {smem_size} B"
+        )
+        assert smem_size <= cutlass.utils.SmemAllocator.capacity_in_bytes(), (
+            f"smem {smem_size} B exceeds capacity"
         )
 
         self.storage = SharedStorage
         self.kernel(
             tiledmma,
-            tiled_r2s,
             tma_atom_a,
             tma_atom_b,
             tma_atom_sfa,
@@ -819,7 +848,8 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             tma_tensor_b,
             tma_tensor_sfa,
             tma_tensor_sfb,
-            gQ,
+            gQ_u8,
+            gQ_flat,
             gSFQ,
             offsets,
             weight_global_scale,
@@ -830,7 +860,6 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             b_smem,
             sfa_smem,
             sfb_smem,
-            epi_smem,
             gA_u8,
             gSFA_u8,
             token_map,
@@ -849,7 +878,6 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
     def kernel(
         self,
         tiledmma,
-        tiled_r2s,
         tma_atom_a,
         tma_atom_b,
         tma_atom_sfa,
@@ -858,7 +886,8 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         tma_tensor_b,
         tma_tensor_sfa,
         tma_tensor_sfb,
-        gQ: cute.Tensor,
+        gQ_u8: cute.Tensor,
+        gQ_flat: cute.Tensor,
         gSFQ: cute.Tensor,
         offsets: cute.Tensor,
         weight_global_scale: cute.Tensor,
@@ -869,7 +898,6 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         b_smem,
         sfa_smem,
         sfb_smem,
-        epi_smem,
         gA_u8: cute.Tensor,
         gSFA_u8: cute.Tensor,
         token_map,
@@ -878,16 +906,15 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         g2s_sfa,
     ):
         cfg = self.cfg
-        epi_full_bars = cfg.epi.num_full_barriers
-        epi_empty_bars = cfg.epi.num_empty_barriers
         i32 = cutlass.Int32
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         bidx, _, _ = cute.arch.block_idx()
         bm, bn, bk = cfg.TILE[0], cfg.TILE[1], cfg.TILE[2]
+        num_warp_n = cfg.mma.num_warp_n
         gate_smem = b_smem
         gate_sf_smem = sfb_smem
-        M, N = cute.size(gQ, mode=[0]), cute.size(gQ, mode=[1])
+        M, N = cute.size(gQ_u8, mode=[0]), cute.size(gQ_u8, mode=[1]) * 2
         if cutlass.const_expr(self.gather):
             K = cute.size(gA_u8, mode=[1]) * 2
         else:
@@ -911,24 +938,15 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             sSFG = stg.sSFG.get_tensor(gate_sf_smem)
         sSFA = stg.sSFA.get_tensor(sfa_smem)
         sSFB = stg.sSFB.get_tensor(sfb_smem)
-        if cutlass.const_expr(cfg.epi.HAS_R2S):
-            if cutlass.const_expr(cfg.union_smem):
-                sC_stages = cute.make_tensor(
-                    cute.recast_ptr(stg.sA.data_ptr(), dtype=cfg.epi.out_dtype),
-                    epi_smem,
-                )
-            else:
-                sC_stages = stg.sC.get_tensor(epi_smem.outer, swizzle=epi_smem.inner)
-            if cutlass.const_expr(not cfg.epi.HAS_STORE_WARP):
-                sC = cute.slice_(sC_stages, (None, None, 0))
+        sQ_u32 = stg.sQ.get_tensor(cute.make_layout(bm * (bn // 8)))
+        sSF_u8 = stg.sSF.get_tensor(cute.make_layout(bm * (bn // 16)))
+        sAmax_f32 = (
+            stg.sAmax.get_tensor(cute.make_layout(bm * (bn // 8)))
+            if cutlass.const_expr(num_warp_n == 4)
+            else None
+        )
         a_full, a_empty = stg.a_full.data_ptr(), stg.a_empty.data_ptr()
         b_full, b_empty = stg.b_full.data_ptr(), stg.b_empty.data_ptr()
-        epi_full = (
-            stg.epi_full.data_ptr() if cutlass.const_expr(epi_full_bars > 0) else None
-        )
-        epi_empty = (
-            stg.epi_empty.data_ptr() if cutlass.const_expr(epi_empty_bars > 0) else None
-        )
         sfull, sempty = stg.sfull.data_ptr(), stg.sempty.data_ptr()
         sWork = stg.work.get_tensor(cute.make_layout((cfg.sched_stages, cfg.fields)))
 
@@ -941,20 +959,11 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                     cute.arch.mbarrier_init(a_empty + s, self.mma_threads)
                     cute.arch.mbarrier_init(b_full + s, 1)
                     cute.arch.mbarrier_init(b_empty + s, self.mma_threads)
-                for s in cutlass.range_constexpr(epi_full_bars):
-                    cute.arch.mbarrier_init(epi_full + s, cfg.epi.full_barrier_arrivals)
-                for s in cutlass.range_constexpr(epi_empty_bars):
-                    cute.arch.mbarrier_init(
-                        epi_empty + s, cfg.epi.empty_barrier_arrivals
-                    )
                 for s in cutlass.range_constexpr(cfg.sched_stages):
                     cute.arch.mbarrier_init(sfull + s, 1)
                     cute.arch.mbarrier_init(sempty + s, self.num_sched_consumers)
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
-
-        if cutlass.const_expr(cfg.epi.HAS_R2S):
-            tiled_s2r = cfg.epi.make_tiled_s2r(cfg.TILE)
 
         if cfg.is_prod_wg(warp_idx):
             cute.arch.setmaxregister_decrease(self.reg_prod)
@@ -1007,13 +1016,9 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                 if cutlass.const_expr(cfg.enable_pdl):
                     cute.arch.griddepcontrol_wait()
                 wstage, wphase = i32(0), i32(1)
-                epi_empty_phase = i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
                 while tile.valid != i32(0):
-                    if cutlass.const_expr(cfg.union_smem):
-                        cute.arch.mbarrier_wait(epi_empty, epi_empty_phase)
-                        epi_empty_phase ^= 1
                     if cutlass.const_expr(self.gather):
                         tAsA, gSFA_i32 = make_a_sfa_gather_partitions(
                             tiled_copy_a, gSFA_u8, sA, tidx
@@ -1074,13 +1079,9 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
 
             if warp_idx == self.load_warp_1:
                 wstage, wphase = i32(0), i32(1)
-                epi_empty_phase = i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
                 while tile.valid != i32(0):
-                    if cutlass.const_expr(cfg.union_smem):
-                        cute.arch.mbarrier_wait(epi_empty, epi_empty_phase)
-                        epi_empty_phase ^= 1
                     if cutlass.const_expr(not cfg.gated):
                         tBsB, tBgB, tBsSFB, tBgSFB, sfb_n_block = make_b_sfb_partitions(
                             tma_atom_b,
@@ -1151,9 +1152,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
 
         else:
             cute.arch.setmaxregister_increase(self.reg_math)
-            if cutlass.const_expr(cfg.epi.HAS_R2S):
-                thr_r2s = tiled_r2s.get_slice(tidx)
-                thr_s2r = tiled_s2r.get_slice(tidx)
+            thr_mma = tiledmma.get_slice(tidx)
             rstage, rphase = i32(0), i32(0)
             if cutlass.const_expr(cfg.enable_pdl):
                 cute.arch.griddepcontrol_wait()
@@ -1220,18 +1219,21 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                         cute.arch.griddepcontrol_launch_dependents()
                 moe_epilogue.store_wg_nvfp4_q1(
                     acc,
-                    thr_r2s,
-                    thr_s2r,
-                    sC,
-                    gQ,
+                    thr_mma,
+                    sQ_u32,
+                    sSF_u8,
+                    sAmax_f32,
+                    gQ_flat,
                     gSFQ,
                     global_scale,
                     tile,
                     (bm, bn),
+                    N,
                     sfq_cols,
-                    epi_empty,
                     cfg.epi_bar_id,
                     cfg.mma_threads,
+                    tidx,
+                    num_warp_n,
                 )
                 if cutlass.const_expr(cfg.enable_pdl):
                     tile = next_tile
