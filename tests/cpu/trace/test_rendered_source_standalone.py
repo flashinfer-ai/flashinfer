@@ -37,6 +37,37 @@ def _exec_in_fresh_namespace(source: str) -> dict:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("source", ["generated", "checked_in"])
+def test_segment_gemm_reference_standalone(source):
+    if source == "generated":
+        from flashinfer.trace.template import _render_reference_source
+        from flashinfer.trace.templates.attention import segment_gemm_run_trace
+
+        code = _render_reference_source(segment_gemm_run_trace.reference)
+    else:
+        path = FI_TRACE_OUT / "segment_gemm_run_k128_n64.json"
+        code = json.loads(path.read_text())["reference"]
+    ref = _exec_in_fresh_namespace(code)["_segment_gemm_run_reference"]
+
+    x = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.float16)
+    weights = torch.tensor([[[1], [0]], [[0], [1]]], dtype=x.dtype)
+    torch.testing.assert_close(ref(x, weights), x[:, :1])
+    actual = ref(x, weights, seg_lens=torch.tensor([1, 2]))
+    torch.testing.assert_close(actual, torch.tensor([[1], [4], [6]], dtype=x.dtype))
+
+    # Three segments share two weights. Explicit boundaries take precedence.
+    actual = ref(
+        x,
+        weights.transpose(1, 2).contiguous(),
+        weight_column_major=True,
+        seg_indptr=torch.tensor([0, 1, 2, 3]),
+        seg_lens=torch.tensor([2, 1, 0]),
+        weight_indices=torch.tensor([1, 0, 1]),
+    )
+    torch.testing.assert_close(actual, torch.tensor([[2], [3], [6]], dtype=x.dtype))
+
+
+@pytest.mark.cpu_only
 def test_block_sparse_json_init_and_reference_standalone():
     """The committed block-sparse JSON must exec and run without flashinfer."""
     doc = json.loads(BLOCK_SPARSE_JSON.read_text())
