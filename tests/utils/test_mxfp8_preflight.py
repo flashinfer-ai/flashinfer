@@ -406,14 +406,14 @@ def test_benchmark_batch_invariant_fp32_reaches_execution(monkeypatch, layout):
     """FP32 and the selected layout must survive the complete benchmark path."""
     from benchmarks.routines import quantization as benchmark
     from flashinfer.batch_invariant.quantization import mx_api
-    from flashinfer.cute_dsl import availability
+    from flashinfer.batch_invariant.quantization.layout import swizzle_sf
 
     args = SimpleNamespace(
         verbose=0,
         generate_repro_command=False,
         backends=["batch_invariant"],
         routine="mxfp8_quantize",
-        m=2,
+        m=4,
         k=32,
         is_sf_swizzled_layout=True,
         sf_layout=layout,
@@ -421,6 +421,7 @@ def test_benchmark_batch_invariant_fp32_reaches_execution(monkeypatch, layout):
         enable_pdl=None,
         no_cuda_graph=False,
         refcheck=True,
+        allow_output_mismatch=False,
         input_dtype="float32",
         output_path=None,
         dry_run_iters=0,
@@ -428,32 +429,28 @@ def test_benchmark_batch_invariant_fp32_reaches_execution(monkeypatch, layout):
         use_cupti=False,
         case_tag="batch-invariant-fp32",
     )
-    input_tensor = torch.arange(64, dtype=torch.float32).reshape(2, 32)
-    codes = torch.arange(64, dtype=torch.uint8).reshape(2, 32)
-    sf_layout_value = getattr(SfLayout, f"layout_{layout}")
-    scales = torch.arange(2, dtype=torch.uint8).reshape(2, 1)
+    input_tensor = torch.arange(args.m * args.k, dtype=torch.float32).view(
+        args.m, args.k
+    )
+    calls = []
 
     def execute(input, sf_swizzle_layout, alignment, enable_pdl):
-        from flashinfer.batch_invariant.quantization.layout import layout_of, swizzle_sf
+        assert mx_api.layout_of(sf_swizzle_layout) == layout
+        calls.append(input.size(0))
+        # Codes and scales follow each input row through slicing and permutation.
+        codes = input.to(torch.uint8)
+        scales = codes[:, :1].contiguous()
+        return codes, swizzle_sf(scales, len(input), args.k, 32, layout)
 
-        assert sf_swizzle_layout == sf_layout_value
-        return codes, swizzle_sf(scales, 2, 32, 32, layout_of(sf_swizzle_layout))
-
-    monkeypatch.setattr(
-        mx_api,
-        "mxfp8_quantize_batch_invariant",
-        execute,
-    )
+    monkeypatch.setattr(torch, "randn", lambda *a, **kw: input_tensor)
+    monkeypatch.setattr(mx_api, "check_device", Mock())
+    monkeypatch.setattr(mx_api, "mxfp8_quantize_batch_invariant", execute)
     monkeypatch.setattr(benchmark, "get_device", lambda args: input_tensor.device)
     monkeypatch.setattr(
         benchmark,
         "filter_backends_by_compute_capability",
         lambda backends, *args: backends,
     )
-    monkeypatch.setattr(utils, "get_compute_capability", lambda device: (10, 0))
-    monkeypatch.setattr(availability, "is_cute_dsl_available", lambda: True)
-    monkeypatch.setattr(availability, "is_cute_dsl_arch_supported", lambda *cc: True)
-    monkeypatch.setattr(utils, "device_support_pdl", lambda device: False)
     monkeypatch.setattr(benchmark, "bench_gpu_time", lambda **kwargs: [1.0])
     monkeypatch.setattr(
         benchmark.flashinfer,
@@ -461,7 +458,8 @@ def test_benchmark_batch_invariant_fp32_reaches_execution(monkeypatch, layout):
         lambda x_q, sf, **kwargs: input_tensor.float(),
     )
 
-    assert benchmark.testMxfp8Quantize(args) == []
+    benchmark.testMxfp8Quantize(args)
+    assert args.m in calls and 1 in calls  # full batch and the single-row refcheck
 
 
 def test_benchmark_rejects_dtype_before_allocating_input(monkeypatch):
