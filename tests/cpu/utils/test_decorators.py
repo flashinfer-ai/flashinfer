@@ -4,9 +4,10 @@ import pytest
 
 import flashinfer.api_logging as api_logging
 from flashinfer.utils import (
-    supported_compute_capability,
+    BackendSupportedError,
     backend_requirement,
     experimental_backend,
+    supported_compute_capability,
 )
 
 
@@ -118,6 +119,40 @@ def test_backend_requirement_support_checks():
     assert my_kernel.is_compute_capability_supported(75) is True  # cutlass has it
     assert my_kernel.is_compute_capability_supported(80) is True  # both have it
     assert my_kernel.is_compute_capability_supported(70) is False  # neither has it
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "backend_args,backend_kwargs",
+    [((), {"backend": "auto"}), (("auto",), {}), ((), {})],
+    ids=["keyword", "positional", "default"],
+)
+def test_auto_without_candidates_rejects_skip_check(backend_args, backend_kwargs):
+    calls = []
+
+    def check_a(x, backend="auto"):
+        return x == 1
+
+    def check_b(x, backend="auto"):
+        return x == 2
+
+    for checker in (check_a, check_b):
+        checker.is_compute_capability_supported = lambda cc: cc is None
+
+    @backend_requirement(
+        {"a": check_a, "b": check_b},
+        heuristic_func=lambda backends, *args, **kwargs: backends,
+    )
+    def my_kernel(x, backend="auto"):
+        calls.append(x)
+        return my_kernel.suitable_auto_backends[0] if backend == "auto" else backend
+
+    assert my_kernel(1, *backend_args, **backend_kwargs) == "a"
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        my_kernel(0, *backend_args, skip_check=True, **backend_kwargs)
+    assert calls == [1]
+    assert my_kernel(2, *backend_args, skip_check=True, **backend_kwargs) == "b"
+    assert my_kernel(0, backend="a", skip_check=True) == "a"
 
 
 @pytest.mark.cpu_only

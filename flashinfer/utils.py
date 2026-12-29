@@ -1709,7 +1709,8 @@ def backend_requirement(
     ---------------------------------------------
     skip_check : bool
         (Defaults to False)
-        If True, the function will not be validated. This is useful for performance-critical code paths.
+        Skips validation for direct calls. Calls with ``backend="auto"`` still
+        check candidate requirements and fail if no backend can be selected.
 
     Raises
     ------
@@ -1754,8 +1755,8 @@ def backend_requirement(
     -----
     - The decorator automatically extracts compute capability from tensor arguments
       by finding the first torch.Tensor in args or kwargs.
-    - A `skip_check=True` keyword argument can be passed to bypass validation for
-      performance-critical code paths.
+    - A `skip_check=True` keyword argument skips validation for direct calls.
+      Automatic backend selection still checks candidate requirements.
     - All validation is performed before the wrapped function executes.
     - Works in conjunction with the @supported_compute_capability decorator to
       provide fine-grained control over backend and architecture support.
@@ -1850,22 +1851,36 @@ def backend_requirement(
             # Whether the given backend exists in the API
             return backend in backend_checks
 
-        def suitable_auto_backends(cc, *args, **kwargs):
+        def no_suitable_auto_backends():
+            dropped = wrapper.dropped_experimental_backends
+            hint = (
+                f" (experimental backend(s) {sorted(dropped)} were "
+                f"excluded from automatic selection; set "
+                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
+                f"include them, or pass backend= explicitly)"
+                if dropped
+                else ""
+            )
+            return BackendSupportedError(
+                f"No suitable auto backends found for {func.__name__}{hint}"
+            )
+
+        def select_auto_backends(cc, arguments):
             # Cleared up front rather than only on the path that computes it: the
             # "no suitable auto backends" hint reads this attribute after a failed
             # call, and the common_check early return below would otherwise leave
             # the previous call's value in place -- reporting a problem-size
             # failure as an experimental-backend exclusion.
             wrapper.dropped_experimental_backends = []
-            if common_check is not None and not common_check(*args, **kwargs):
-                return False
+            if common_check is not None and not common_check(**arguments):
+                raise no_suitable_auto_backends()
             suitable_backends = []
             # Check for each backend support
             for backend in backend_checks:
                 req_checker = backend_checks[backend]
                 try:
                     if req_checker(
-                        *args, **kwargs
+                        **arguments
                     ) and req_checker.is_compute_capability_supported(cc):
                         suitable_backends.append(backend)
                 except ValueError:
@@ -1883,14 +1898,13 @@ def backend_requirement(
             wrapper.dropped_experimental_backends = dropped
             # If a heuristic function is provided, filter the suitable backends based on the heuristic function
             assert heuristic_func is not None, "Heuristic function must be provided"
-            suitable_backends = heuristic_func(suitable_backends, *args, **kwargs)
+            suitable_backends = heuristic_func(suitable_backends, **arguments)
             if not suitable_backends:
-                return False
+                raise no_suitable_auto_backends()
             for b in suitable_backends:
                 if b in experimental_backends:
                     warn_experimental_backend_once(func.__name__, b, automatic=True)
             wrapper.suitable_auto_backends = suitable_backends
-            return True
 
         def _get_capability(*args, **kwargs):
             capability = None
@@ -1937,21 +1951,7 @@ def backend_requirement(
 
                 if has_backend_choices():
                     if backend == "auto":
-                        if not suitable_auto_backends(
-                            capability, **kwargs_with_defaults
-                        ):
-                            dropped = wrapper.dropped_experimental_backends
-                            hint = (
-                                f" (experimental backend(s) {sorted(dropped)} were "
-                                f"excluded from automatic selection; set "
-                                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
-                                f"include them, or pass backend= explicitly)"
-                                if dropped
-                                else ""
-                            )
-                            raise BackendSupportedError(
-                                f"No suitable auto backends found for {func.__name__}{hint}"
-                            )
+                        select_auto_backends(capability, kwargs_with_defaults)
                     else:
                         if not is_backend_supported(backend, capability):
                             extra = (
@@ -1984,13 +1984,15 @@ def backend_requirement(
                         raise ValueError(
                             f"Problem size is not supported for {func.__name__}"
                         )
-            elif skip_check:
+            else:
                 backend = kwargs.get("backend")
-                if backend == "auto" and heuristic_func is not None:
-                    # This needs to be called for heuristic function
-                    capability = _get_capability(*args, **kwargs)
-                    suitable_auto_backends(capability, *args, **kwargs)
-                elif backend in experimental_backends:
+                if heuristic_func is not None and backend in (None, "auto"):
+                    kwargs_with_defaults = bind_with_defaults(args, kwargs)
+                    backend = kwargs_with_defaults.get("backend")
+                    if backend == "auto":
+                        capability = _get_capability(*args, **kwargs)
+                        select_auto_backends(capability, kwargs_with_defaults)
+                if backend in experimental_backends:
                     warn_experimental_backend_once(func.__name__, backend)
 
             return func(*args, **kwargs)
