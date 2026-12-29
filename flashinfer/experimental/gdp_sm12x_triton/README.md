@@ -50,7 +50,9 @@ the expanded sub-token timeline.
   `[N, H, V, K]` dense, or `[P, H, V, K]` pools with `state_indices` read
   slots (slots outside the pool read as zero; the final state is written
   only to `state_indices` slots of `output_state`, and an explicit output pool
-  is required with `output_final_state=True`).
+  is required with `output_final_state=True`). When returning both results,
+  `output` and `output_state` must have disjoint byte spans, including any
+  padding between rows or pool slots.
 - Internally the state, the `h` chunk caches, the WY factors (`w`, `u`) and
   `v_new` are FP32; the FP32 dot products use Triton's `tf32x3` (3-pass TF32)
   precision. Only the BF16/FP16 inputs (`q`, `k`, `v`) and the `output` are

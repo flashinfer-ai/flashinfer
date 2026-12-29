@@ -45,12 +45,18 @@ def _check(cond: bool, message: str) -> None:
 
 
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Byte-range overlap of two dense tensors (both must be contiguous)."""
-    a_start = a.data_ptr()
-    a_end = a_start + a.numel() * a.element_size()
-    b_start = b.data_ptr()
-    b_end = b_start + b.numel() * b.element_size()
-    return a_start < b_end and b_start < a_end
+    """Compare byte spans, including gaps in strided output or pool views."""
+    if not a.numel() or not b.numel():
+        return False
+
+    def span_bytes(x):
+        if x.is_contiguous():
+            return x.nbytes
+        last = sum((d - 1) * s for d, s in zip(x.shape, x.stride(), strict=True))
+        return (last + 1) * x.element_size()
+
+    a_start, b_start = a.data_ptr(), b.data_ptr()
+    return a_start < b_start + span_bytes(b) and b_start < a_start + span_bytes(a)
 
 
 def _check_pool_layout(tensor: torch.Tensor, H: int, V: int, K: int, name: str) -> None:
@@ -326,6 +332,12 @@ def chunk_gated_delta_product(
             and output.dtype == v.dtype,
             f"output must be a [{T}, {H}, {V}] {v.dtype} tensor on {device}",
         )
+        # Unlike an input alias, two overlapping results cannot be staged.
+        if output_final_state and output_state is not None:
+            _check(
+                not _overlaps(output, output_state),
+                "output and output_state must have disjoint byte spans",
+            )
 
     # ---- host-side chunk metadata (no chunk work for empty batches) ----------
     (
