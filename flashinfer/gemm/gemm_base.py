@@ -5441,6 +5441,37 @@ class SegmentGEMMWrapper:
         self._float_workspace_buffer = float_workspace_buffer
         self._int_workspace_buffer = int_workspace_buffer
 
+    @staticmethod
+    def _check_operands(
+        x: torch.Tensor, weights: torch.Tensor, out: torch.Tensor, backend: str
+    ) -> None:
+        """Reject operands that the kernels would misread.
+
+        The kernels get only the dtype of ``x``, the sizes and the data pointers, so
+        other dtypes and strides give wrong results without an error.
+        """
+        if weights.dtype != x.dtype:
+            raise ValueError(
+                f"weights must have the dtype of x ({x.dtype}), got {weights.dtype}"
+            )
+        out_dtypes = (torch.bfloat16, torch.float16) if is_float8(x) else (x.dtype,)
+        if out.dtype not in out_dtypes:
+            raise ValueError(
+                f"out must have dtype {' or '.join(map(str, out_dtypes))} for {x.dtype} inputs, got {out.dtype}"
+            )
+        for name, tensor in (("x", x), ("weights", weights), ("out", out)):
+            if not tensor.is_contiguous():
+                raise ValueError(f"{name} must be contiguous")
+            # The SM90 epilogue stores single elements, every other access is 16 bytes wide.
+            if name == "out" and backend == "sm90":
+                continue
+            row_bytes = tensor.size(-1) * tensor.element_size()
+            if row_bytes % 16 != 0 or tensor.data_ptr() % 16 != 0:
+                raise ValueError(
+                    f"the {backend} backend needs every row of {name} to start on a 16-byte "
+                    f"boundary, got rows of {row_bytes} bytes at address {tensor.data_ptr():#x}"
+                )
+
     @flashinfer_api(trace=segment_gemm_run_trace)
     def run(
         self,
@@ -5487,17 +5518,22 @@ class SegmentGEMMWrapper:
         Parameters
         ----------
         x : torch.Tensor
-            The input tensor with shape ``(sum(seg_lens), d_in)``.
+            The input tensor with shape ``(sum(seg_lens), d_in)``. ``x``, :attr:`weights` and :attr:`out` must
+            be contiguous. The kernels access memory in units of 16 bytes, so ``d_in`` must be a multiple of
+            16 bytes (8 elements for fp16 and bf16). ``d_out`` must be one too, except on the SM90 backend
+            with column-major weights.
         weights : torch.Tensor
             The 3D weight tensor with shape ``(num_weights, d_in, d_out)`` if :attr:`weight_column_major` is ``False``,
-            or ``(num_weights, d_out, d_in)`` if :attr:`weight_column_major` is ``True``.
+            or ``(num_weights, d_out, d_in)`` if :attr:`weight_column_major` is ``True``. It must have the
+            dtype of :attr:`x`.
         batch_size : int
             The number of segments.
         weight_column_major : bool
             Whether the weight tensor is column major.
         out : Optional[torch.Tensor]
             The output tensor, with shape ``(sum(seg_lens), d_out)``.
-            If not provided, a new tensor will be created internally.
+            If not provided, a new tensor will be created internally. Otherwise its content is overwritten,
+            and it must have the dtype of :attr:`x`, or bf16 or fp16 for FP8 inputs.
         seg_lens : Optional[torch.Tensor]
             The length of each segment, with shape ``(batch_size,)``, expects a 1D tensor of dtype ``torch.int64``.
         seg_indptr : Optional[torch.Tensor]
@@ -5536,13 +5572,14 @@ class SegmentGEMMWrapper:
                 raise ValueError(
                     f"Output tensor shape mismatch, expected {cumulative_batch_size, d_out}, got {out.shape}"
                 )
-        empty_x_data = torch.empty(0, dtype=x.dtype, device=x.device)
-        empty_y_data = torch.empty(0, dtype=out.dtype, device=out.device)
-
         if self.backend == "auto":
             backend = determine_gemm_backend(x.device)
         else:
             backend = self.backend
+        self._check_operands(x, weights, out, backend)
+
+        empty_x_data = torch.empty(0, dtype=x.dtype, device=x.device)
+        empty_y_data = torch.empty(0, dtype=out.dtype, device=out.device)
 
         if backend == "sm90":
             (

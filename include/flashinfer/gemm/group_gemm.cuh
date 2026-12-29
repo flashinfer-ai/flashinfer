@@ -80,7 +80,8 @@ cudaError_t CutlassSegmentGEMMRun(void* workspace_buffer, size_t workspace_buffe
           >::GemmKernel;
 
       using EpilogueOutputOp = typename GemmKernel::Epilogue::OutputOp;
-      typename EpilogueOutputOp::Params epilogue_op(1.0, 1.0);
+      // beta = 0: y is overwritten, as in the SM90 kernel.
+      typename EpilogueOutputOp::Params epilogue_op(1.0, 0.0);
       using GemmGrouped = cutlass::gemm::device::GemmGrouped<GemmKernel>;
       typename GemmGrouped::Arguments args(
           reinterpret_cast<cutlass::gemm::GemmCoord*>(all_problems), (int)batch_size,

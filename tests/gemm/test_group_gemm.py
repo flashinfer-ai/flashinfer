@@ -128,6 +128,29 @@ def test_segment_gemm(
         )
 
 
+@pytest.mark.parametrize("backend", ["sm90", "sm80"])
+@pytest.mark.parametrize("column_major", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_segment_gemm_overwrites_out(backend, column_major, dtype):
+    device = torch.device("cuda:0")
+    if backend == "sm90" and determine_gemm_backend(device) == "sm80":
+        pytest.skip("sm90 backend not supported on this device.")
+    torch.manual_seed(42)
+    segment_gemm = flashinfer.gemm.SegmentGEMMWrapper(
+        torch.empty(32 * 1024 * 1024, dtype=torch.int8, device=device), backend=backend
+    )
+    x = torch.randn(8, 128, dtype=dtype, device=device)
+    shape = (2, 64, 128) if column_major else (2, 128, 64)
+    weights = torch.randn(shape, dtype=dtype, device=device)
+    seg_lens = torch.tensor([3, 5], dtype=torch.int64, device=device)
+    expected = segment_gemm.run(x, weights, 2, column_major, seg_lens=seg_lens)
+    # NaN would survive any use of the old content.
+    out = torch.full_like(expected, float("nan"))
+    result = segment_gemm.run(x, weights, 2, column_major, out=out, seg_lens=seg_lens)
+    assert result is out
+    assert torch.equal(out, expected)
+
+
 if __name__ == "__main__":
     test_segment_gemm(199, 17, 128, 1024, False, False, torch.float16, "cuda:0", "auto")
     test_segment_gemm(199, 17, 128, 1024, False, True, torch.float16, "cuda:0", "auto")
