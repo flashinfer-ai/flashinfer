@@ -367,9 +367,8 @@ def vc_quantize(
         perm = None
     elif perm is None:
         perm = vc_token_permutation(v, iters=kmeans_iters, generator=generator)[0]
-    q_in = q.contiguous() if resolved_qk_dtype in VC_QK8_DTYPES else q
     q_out, k_out, v8, q_scale, k_scale, v_scale, mean, mu = vc_prepare(
-        q_in,
+        q.contiguous(),
         k.contiguous(),
         v.contiguous(),
         qk_dtype=resolved_qk_dtype,

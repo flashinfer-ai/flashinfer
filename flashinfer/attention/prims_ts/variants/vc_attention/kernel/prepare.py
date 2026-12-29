@@ -1527,8 +1527,8 @@ def vc_prepare(
     b, s_k, h, d = k.shape
     if d != VC_HEAD_DIM:
         raise ValueError(f"VC fused preparation supports head_dim {VC_HEAD_DIM} only")
-    if not (k.is_contiguous() and v.is_contiguous()):
-        raise ValueError("k and v must be contiguous")
+    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous()):
+        raise ValueError("q, k, and v must be contiguous")
     if q.shape[0] != b or q.shape[2:] != (h, d) or q.dtype != k.dtype:
         raise ValueError(
             "q must be [B, S_q, H, D] with the batch, heads, head_dim and dtype of k"
@@ -1540,10 +1540,6 @@ def vc_prepare(
             f"got {resolved_qk_dtype}"
         )
     is_qk8 = resolved_qk_dtype in VC_QK8_DTYPES
-    if is_qk8 and not q.is_contiguous():
-        raise ValueError(
-            f"VC fused preparation needs contiguous head_dim {VC_HEAD_DIM} Q"
-        )
     demean = bool(vc_config.demean)
     repair_tokens = vc_config.repair_tokens
     if repair_tokens > s_k:

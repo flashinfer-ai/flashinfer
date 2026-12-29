@@ -172,7 +172,7 @@ def _reference_quantize(
     v8 = (residual / v_scale.unsqueeze(1)).to(torch.float8_e4m3fn)
     mean = mean.permute(0, 2, 1, 3).contiguous()  # [B, H, T, D]
     return VCAttentionOperands(
-        q=q,
+        q=q.contiguous(),
         k=k_p.contiguous(),
         v=v8.contiguous(),
         v_scale=v_scale,
