@@ -49,53 +49,23 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from ...common.tensors import (
-    SUPPORTED_COMPUTE_CAPABILITIES as _TCGEN05_COMPUTE_CAPABILITIES,
-)
-from ..sage.config import (
-    INT8_QK_COMPUTE_CAPABILITIES as _TCGEN05_INT8_QK_CAPABILITIES,
+from .constants import (
+    E4M3_MAX,
+    INT8_QK_MAX,
+    VC_COMPUTE_CAPABILITIES,
+    VC_HEAD_DIM,
+    VC_INT8_QK_COMPUTE_CAPABILITIES,
+    VC_K_BLOCK_SIZE,
+    VC_MEAN_GROUP_TILES,
+    VC_MEAN_MMA_K,
+    VC_MEAN_OPERANDS,
+    VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+    VC_PARAM_DTYPES,
+    VC_QK8_DTYPES,
 )
 
 if TYPE_CHECKING:
     from .quantization import VCAttentionOperands
-
-
-# The head dimension the preparation kernels and the attention plans support.
-VC_HEAD_DIM = 128
-# Compute capabilities served by VC-Attention (non-tcgen05 WGMMA/warp-MMA,
-# full VC support, and INT8 Q/K tensor-core support).
-VC_NON_TCGEN05_COMPUTE_CAPABILITIES = ((9, 0), (12, 0))
-VC_COMPUTE_CAPABILITIES = tuple(
-    sorted(
-        (
-            *VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
-            *(c for c in _TCGEN05_COMPUTE_CAPABILITIES if c != (10, 7)),
-        )
-    )
-)
-VC_INT8_QK_COMPUTE_CAPABILITIES = tuple(
-    sorted((*VC_NON_TCGEN05_COMPUTE_CAPABILITIES, *_TCGEN05_INT8_QK_CAPABILITIES))
-)
-# The K/V tile whose value mean the kernel restores, its only supported size.
-VC_K_BLOCK_SIZE = 128
-# Q tokens per E4M3 Q scale of VC-Attention-QK8, powers of two up to the Q tile.
-# K of the bf16 UMMA mean step, one kind::f16 K step.
-VC_MEAN_MMA_K = 16
-# Mean UMMA steps issued back to back per group of tiles; each tile takes two of a
-# step's 16 K slots (bf16 hi/lo row sum).
-VC_MEAN_OPERANDS = 2
-VC_MEAN_GROUP_TILES = VC_MEAN_OPERANDS * VC_MEAN_MMA_K // 2
-E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
-# Largest magnitude of the symmetric INT8 Q/K code of VC-Attention-QK8.
-INT8_QK_MAX = float(torch.iinfo(torch.int8).max)
-
-
-VC_PARAM_DTYPES = {
-    "q_scale": torch.float32,
-    "k_scale": torch.float32,
-    "v_scale": torch.float32,
-    "tile_means": torch.bfloat16,
-}
 
 
 @dataclass(frozen=True)
@@ -295,6 +265,14 @@ def vc_reference(
     return torch.einsum("bhqk,bkhd->bqhd", probs, v)
 
 
+def vc_repair_tokens(seq_len_kv: int, budget: float) -> int:
+    """Repair token count for a V repair run: ``budget * seq_len_kv`` rounded,
+    at least one."""
+    if not (0.0 < budget < 1.0):
+        raise ValueError(f"budget must be in (0, 1), got {budget}")
+    return max(1, round(budget * seq_len_kv))
+
+
 def vc_repair_kv_len(seq_len_kv: int, repair_tiles: int) -> int:
     """K/V rows of a V repair run, the sequence zero-padded to whole tiles plus
     the repair tiles."""
@@ -304,9 +282,7 @@ def vc_repair_kv_len(seq_len_kv: int, repair_tiles: int) -> int:
 def vc_repair_tiles(seq_len_kv: int, budget: float) -> int:
     """Repair tiles of a V repair run, whole 128-row tiles holding the selected
     tokens, ``budget`` times the sequence length rounded and at least one."""
-    if not (0.0 < budget < 1.0):
-        raise ValueError(f"budget must be in (0, 1), got {budget}")
-    return blocks(max(1, round(budget * seq_len_kv)), VC_K_BLOCK_SIZE)
+    return blocks(vc_repair_tokens(seq_len_kv, budget), VC_K_BLOCK_SIZE)
 
 
 def vc_scale_shapes(
@@ -358,6 +334,7 @@ __all__ = [
     "VC_COMPUTE_CAPABILITIES",
     "VC_INT8_QK_COMPUTE_CAPABILITIES",
     "VC_NON_TCGEN05_COMPUTE_CAPABILITIES",
+    "VC_QK8_DTYPES",
     "vc_qk8_dtype",
     "VC_HEAD_DIM",
     "VC_K_BLOCK_SIZE",
@@ -367,6 +344,7 @@ __all__ = [
     "validate_vc_params",
     "vc_repair_kv_len",
     "vc_repair_tiles",
+    "vc_repair_tokens",
     "vc_mean_group_shape",
     "vc_mean_operand_shape",
     "VC_MEAN_GROUP_TILES",

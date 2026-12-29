@@ -51,6 +51,7 @@ from ...common.tuning import (
 )
 
 from ..vc_attention import (
+    VC_QK8_DTYPES,
     VCAttentionConfig,
     VCAttentionParams,
     validate_vc_params,
@@ -521,7 +522,7 @@ class BatchPrefillTSWrapper:
                 head_dim=geometry.head_dim_vo or geometry.head_dim,
                 seq_len_q=geometry.max_q_len,
                 num_qo_heads=geometry.num_qo_heads,
-                qk_quant=geometry.qk_dtype in (torch.float8_e4m3fn, torch.int8),
+                qk_quant=geometry.qk_dtype in VC_QK8_DTYPES,
             )
         sage_state = (
             build_context_sage_state(

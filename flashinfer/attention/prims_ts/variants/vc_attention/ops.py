@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import cutlass
@@ -37,21 +36,14 @@ from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from ...device.packing import pack_float2_to_bf16, pack_float2_to_fp16
-from . import VC_HEAD_DIM, VC_K_BLOCK_SIZE, VC_MEAN_GROUP_TILES
-
-COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
-LOG2E = math.log2(math.e)
-
-QT = 128
-KT = VC_K_BLOCK_SIZE
-HEAD_DIM = VC_HEAD_DIM
-WARP_MMA_THREADS = 256
-WGMMA_THREADS = 384  # 1 producer WG (128) + 2 compute WGs (256)
-V_STAGE_BYTES = KT * HEAD_DIM
-MU_OPERAND_BYTES = 4096
-EP_ROW_STRIDE_BYTES = 272
-WGMMA_O_ACC_BYTES = 256 * 64 * 4  # 64 KiB periodic FP32 promotion buffer for long KV
-WGMMA_O_FLUSH_PERIOD = 8
+from . import blocks, vc_repair_kv_len
+from .constants import (
+    EP_ROW_STRIDE_BYTES,
+    HEAD_DIM,
+    KT,
+    QT,
+    VC_MEAN_GROUP_TILES,
+)
 
 
 @dataclass(frozen=True)
@@ -71,7 +63,7 @@ class VcProblem:
 
     @property
     def repair_tiles(self) -> int:
-        return (self.repair_tokens + KT - 1) // KT
+        return blocks(self.repair_tokens, KT)
 
     @property
     def repair_tail_len(self) -> int:
@@ -100,7 +92,7 @@ class VcProblem:
     @property
     def kv_rows(self) -> int:
         if self.repair_tiles > 0:
-            return ((self.seq_len_kv + KT - 1) // KT + self.repair_tiles) * KT
+            return vc_repair_kv_len(self.seq_len_kv, self.repair_tiles)
         return self.seq_len_kv
 
     @property
@@ -129,17 +121,17 @@ class VcProblem:
 
     @property
     def num_q_tiles(self) -> int:
-        return (self.seq_len_q + QT - 1) // QT
+        return blocks(self.seq_len_q, QT)
 
     @property
     def num_mu_ops(self) -> int:
-        return (self.num_total_tiles + 7) // 8 if self.demean else 0
+        return blocks(self.num_total_tiles, 8) if self.demean else 0
 
     @property
     def num_mu_groups(self) -> int:
         if not self.demean:
             return 0
-        return (self.num_total_tiles + VC_MEAN_GROUP_TILES - 1) // VC_MEAN_GROUP_TILES
+        return blocks(self.num_total_tiles, VC_MEAN_GROUP_TILES)
 
 
 @dataclass(frozen=True)
@@ -973,20 +965,8 @@ def store_epilogue_rows(
 
 
 __all__ = [
-    "COMPILE_OPTIONS",
-    "EP_ROW_STRIDE_BYTES",
-    "HEAD_DIM",
-    "KT",
-    "LOG2E",
-    "MU_OPERAND_BYTES",
-    "QT",
     "SmemLayout",
-    "V_STAGE_BYTES",
     "VcProblem",
-    "WARP_MMA_THREADS",
-    "WGMMA_O_ACC_BYTES",
-    "WGMMA_O_FLUSH_PERIOD",
-    "WGMMA_THREADS",
     "atom_add_smem_lane0",
     "bar_arrive_64",
     "bar_sync_64",

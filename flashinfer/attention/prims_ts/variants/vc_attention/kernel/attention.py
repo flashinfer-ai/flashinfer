@@ -41,8 +41,7 @@ from ...context.kernel.device.expcast import (
 )
 from ...context.validation import fixed_kv_rows
 from .. import vc_scale_shapes
-from ..ops import (
-    COMPILE_OPTIONS,
+from ..constants import (
     EP_ROW_STRIDE_BYTES,
     HEAD_DIM,
     KT,
@@ -50,10 +49,14 @@ from ..ops import (
     MU_OPERAND_BYTES,
     QT,
     V_STAGE_BYTES,
+    VC_COMPILE_OPTIONS as COMPILE_OPTIONS,
+    VC_EXPCAST_LARGE_M_THRESHOLD as _LARGE_M_THRESHOLD,
     WARP_MMA_THREADS,
     WGMMA_O_ACC_BYTES,
     WGMMA_O_FLUSH_PERIOD,
     WGMMA_THREADS,
+)
+from ..ops import (
     SmemLayout,
     VcProblem,
     atom_add_smem_lane0,
@@ -81,8 +84,6 @@ from ..ops import (
 # ---------------------------------------------------------------------------
 # SM90 Warp-Specialized WGMMA + TMA VC-Attention Kernel
 # ---------------------------------------------------------------------------
-# Above this |m|, -8*m + VC_EXPCAST_CODE_BIAS loses sub-code FP32 precision.
-_LARGE_M_THRESHOLD = 65536.0
 
 
 @cute.jit

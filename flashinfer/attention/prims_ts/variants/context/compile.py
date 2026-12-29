@@ -67,6 +67,7 @@ from ..sage.layout import (
 )
 from ..sage.plan import SagePreparedScales, build_sage_prepared_scales
 from ..vc_attention import (
+    VC_QK8_DTYPES,
     VCAttentionConfig,
     vc_scale_shapes,
 )
@@ -300,7 +301,7 @@ def get_compiled_context(
     two_cta_umma = compile_spec.two_cta_umma
     vc_attention = compile_spec.vc is not None
     sage_scale_layout = compile_spec.sage_scale_layout
-    vc_qk8 = vc_attention and compile_spec.qk_dtype in (torch.float8_e4m3fn, torch.int8)
+    vc_qk8 = vc_attention and compile_spec.qk_dtype in VC_QK8_DTYPES
 
     validate_context_device_capability(device_index, vc=compile_spec.vc)
     capability = torch.cuda.get_device_capability(device_index)

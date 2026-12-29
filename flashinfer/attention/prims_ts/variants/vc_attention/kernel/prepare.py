@@ -34,7 +34,6 @@ occupancy that keeps enough loads in flight.
 from __future__ import annotations
 
 import functools
-import math
 from typing import Optional
 
 import cutlass
@@ -46,16 +45,27 @@ from cutlass.experimental import primitives as prims
 from flashinfer.utils import resolve_enable_pdl
 
 from .. import (
+    vc_mean_group_shape,
+    vc_repair_kv_len,
+)
+from ..constants import (
     E4M3_MAX,
     INT8_QK_MAX,
+    PREPARE_COL_GROUPS as COL_GROUPS,
+    PREPARE_COLS_PER_THREAD as COLS_PER_THREAD,
+    PREPARE_MU_ELEMS as MU_ELEMS,
+    PREPARE_ROW_GROUPS as ROW_GROUPS,
+    PREPARE_ROWS_PER_THREAD as ROWS_PER_THREAD,
+    PREPARE_SELECT_BINS as SELECT_BINS,
+    PREPARE_THREADS as THREADS,
+    PREPARE_WORDS as WORDS,
+    VC_COMPILE_OPTIONS as COMPILE_OPTIONS,
+    VC_HADAMARD_NORM as HADAMARD_NORM,
     VC_HEAD_DIM,
     VC_K_BLOCK_SIZE,
     VC_MEAN_GROUP_TILES,
     VC_MEAN_MMA_K,
     VC_MEAN_OPERANDS,
-    vc_mean_group_shape,
-    vc_mean_operand_shape,
-    vc_repair_kv_len,
 )
 from ....compile_cache import build_and_load_attention_kernel
 from ....device.packing import (
@@ -64,16 +74,6 @@ from ....device.packing import (
     pack_float4_to_int8,
 )
 
-COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
-THREADS = 256
-COLS_PER_THREAD = 8
-COL_GROUPS = VC_HEAD_DIM // COLS_PER_THREAD
-ROW_GROUPS = THREADS // COL_GROUPS
-ROWS_PER_THREAD = VC_K_BLOCK_SIZE // ROW_GROUPS
-WORDS = COLS_PER_THREAD // 2
-MU_ELEMS = math.prod(vc_mean_operand_shape(VC_HEAD_DIM))
-HADAMARD_NORM = 1.0 / math.sqrt(VC_HEAD_DIM)
-SELECT_BINS = 256
 assert THREADS == SELECT_BINS, "VcSelectPass owns one histogram bin per thread"
 
 

@@ -54,25 +54,20 @@ from typing import Any, Optional
 import torch
 
 from . import (
-    VC_HEAD_DIM,
-    VC_K_BLOCK_SIZE,
     VCAttentionParams,
     blocks,
     vc_qk8_dtype,
+    vc_repair_tokens,
 )
-
-# V-Smooth schedule. The paper groups and demeans on the first quarter of the
-# denoising steps and keeps the permutation afterwards. The refresh cadence
-# inside that window and the k-means size are not fixed by the paper. 64
-# clusters sort the values into 128-token tiles of similar rows while keeping
-# the online k-means a small fraction of the attention call, and 3 iterations
-# are enough because every refresh warm-starts from the previous centroids.
-VC_SMOOTH_STEP_FRACTION = 0.25
-VC_PERM_REFRESH_EVERY = 4
-VC_KMEANS_CLUSTERS = 64
-VC_KMEANS_ITERS = 3
-# Host seed of the k-means rows a cold start begins from.
-VC_KMEANS_SEED = 0
+from .constants import (
+    VC_HEAD_DIM,
+    VC_KMEANS_CLUSTERS,
+    VC_KMEANS_ITERS,
+    VC_KMEANS_SEED,
+    VC_K_BLOCK_SIZE,
+    VC_PERM_REFRESH_EVERY,
+    VC_SMOOTH_STEP_FRACTION,
+)
 
 
 @dataclass(frozen=True)
@@ -416,9 +411,7 @@ def quantize_repair(
         )
     validate_prepare_inputs(k)
     s_k = k.shape[1]
-    if not (0.0 < budget < 1.0):
-        raise ValueError(f"budget must be in (0, 1), got {budget}")
-    repair_tokens = max(1, round(budget * s_k))
+    repair_tokens = vc_repair_tokens(s_k, budget)
     q8, k_all, v_all, q_scale, k_scale, v_scale = prepare_fn(
         None if q is None else q.contiguous(),
         k.contiguous(),
