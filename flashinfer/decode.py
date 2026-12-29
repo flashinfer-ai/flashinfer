@@ -6419,7 +6419,6 @@ def fast_decode_plan(
     device; a ``ValueError`` is raised otherwise. Use
     :meth:`BatchDecodeWithPagedKVCacheWrapper.plan` to plan with host metadata.
     """
-    self._h200_gqa = None
     if getattr(self, "_batch_invariant", None) is not None:
         return self._plan_batch_invariant(
             indptr,
@@ -6625,7 +6624,6 @@ def fast_decode_plan(
                     "BatchDecodeWithPagedKVCacheWrapper.plan(wrapper, ...)"
                 )
     is_causal = q_len_per_req > 1
-    self._q_len_per_req = q_len_per_req
     if logits_soft_cap is None:
         logits_soft_cap = 0.0
 
@@ -6663,14 +6661,8 @@ def fast_decode_plan(
             )
         if self.use_tensor_cores and q_len_per_req > 1:
             self._qo_indptr_buf.copy_(qo_indptr_host, non_blocking=non_blocking)
-    else:
-        self._paged_kv_indptr_buf = indptr
-        self._paged_kv_indices_buf = indices
-        self._paged_kv_last_page_len_buf = last_page_len
-        if self.use_tensor_cores:
-            self._qo_indptr_buf = qo_indptr_host.to(
-                self.device, non_blocking=non_blocking
-            )
+    elif self.use_tensor_cores:
+        qo_indptr = qo_indptr_host.to(self.device, non_blocking=non_blocking)
 
     # Create empty tensors for dtype info if needed
     empty_q_data = torch.empty(
@@ -6766,6 +6758,16 @@ def fast_decode_plan(
             except Exception as e:
                 raise RuntimeError(f"Error in standard plan: {e}") from e
 
+    # Publish the new page buffers and retire the previous route together.
+    # A rejected fast replan must leave the H200 route with its original pages.
+    if not self.is_cuda_graph_enabled:
+        self._paged_kv_indptr_buf = indptr
+        self._paged_kv_indices_buf = indices
+        self._paged_kv_last_page_len_buf = last_page_len
+        if self.use_tensor_cores:
+            self._qo_indptr_buf = qo_indptr
+    self._h200_gqa = None
+    self._q_len_per_req = q_len_per_req
     self._pos_encoding_mode = pos_encoding_mode
     self._window_left = window_left
     self._logits_soft_cap = logits_soft_cap

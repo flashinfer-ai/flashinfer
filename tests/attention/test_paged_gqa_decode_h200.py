@@ -108,6 +108,40 @@ def test_h200_split_decode_replay_and_replan():
     assert wrapper._h200_gqa is None
 
 
+def test_h200_split_decode_fast_replan():
+    _require_h200()
+    q, k, v, ptr, ids = _inputs()
+    buf = torch.empty(128 << 20, device="cuda", dtype=torch.uint8)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(buf, use_tensor_cores=True)
+    _plan(wrapper, ptr, ids)
+    route = wrapper._h200_gqa
+    assert route is not None
+
+    def fast_plan(q_len):
+        flashinfer.fast_decode_plan(
+            wrapper,
+            ptr.to(q.device),
+            ids,
+            torch.ones_like(ptr[1:], device=q.device),
+            32,
+            8,
+            128,
+            1,
+            q_data_type=q.dtype,
+            sm_scale=0.1,
+            q_len_per_req=q_len,
+        )
+
+    with pytest.raises(ValueError, match="q_len_per_req"):
+        fast_plan(0)
+    assert wrapper._h200_gqa is route
+    _check(q, k, v, ptr, ids, *wrapper.run(q, (k, v), return_lse=True))
+
+    fast_plan(1)
+    assert wrapper._h200_gqa is None
+    _check(q, k, v, ptr, ids, *wrapper.run(q, (k, v), return_lse=True))
+
+
 @pytest.mark.parametrize(
     "backend,kwargs",
     [
