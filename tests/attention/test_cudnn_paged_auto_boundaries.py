@@ -769,6 +769,44 @@ def test_ragged_precompile_covers_later_requests():
     assert compiled_cache.stats()["misses"] == misses
 
 
+def test_decode_precompile_covers_later_batches():
+    """After the decode warmup, cuDNN decode at batch sizes and KV lengths between its steps compiles no cuDNN-FE kernel."""
+    _skip_unless_blackwell_runtime()
+    from cudnn.frost import compiled_cache
+
+    from flashinfer.cudnn import precompile_cudnn_decode
+
+    dtype, hq, hk, dim, page = torch.bfloat16, 32, 8, 128, 16
+    precompile_cudnn_decode(
+        hq,
+        hk,
+        dim,
+        page,
+        dtype=dtype,
+        batches=(1, 2, 4, 8, 16, 32, 64),
+        backend="cudnn",
+    )
+    misses = compiled_cache.stats()["misses"]
+    ws = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
+    kv = torch.randn(1024, 2, hk, page, dim, device="cuda", dtype=dtype)
+    for batch, ctx in ((3, 3000), (24, 1024), (48, 16384), (1, 700)):
+        n = -(-ctx // page)
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(ws, "HND", backend="cudnn")
+        w.plan(
+            torch.arange(batch + 1, dtype=torch.int32) * n,
+            torch.arange(n, dtype=torch.int32, device="cuda").repeat(batch),
+            torch.full((batch,), ctx - (n - 1) * page, dtype=torch.int32),
+            hq,
+            hk,
+            dim,
+            page,
+            q_data_type=dtype,
+            kv_data_type=dtype,
+        )
+        w.run(torch.randn(batch, hq, dim, device="cuda", dtype=dtype), kv)
+    assert compiled_cache.stats()["misses"] == misses
+
+
 def test_every_cudnn_handle_seeds_the_shipped_bundle(monkeypatch):
     """Decode and linear attention reach cuDNN-FE's compiled cache too, so their handles seed it like prefill's."""
     _skip_unless_blackwell_runtime()

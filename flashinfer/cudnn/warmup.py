@@ -212,3 +212,97 @@ def precompile_cudnn_ragged_prefill(
         used[(batch, length)] = wrapper._backend
     torch.cuda.synchronize(device)
     return used
+
+
+# Batches and KV lengths a decode warmup steps through: the split-KV renderings follow batch x heads against the SM
+# count and the KV length, so both short and long caches at every power-of-two batch reach them.
+_DECODE_BATCHES: Tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+_DECODE_KV_LENS: Tuple[int, ...] = (1024, 16384)
+
+
+@flashinfer_api
+def precompile_cudnn_decode(
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    kv_layout: str = "HND",
+    batches: Sequence[int] = _DECODE_BATCHES,
+    kv_lens: Sequence[int] = _DECODE_KV_LENS,
+    device: Optional[torch.device] = None,
+    backend: str = "auto",
+) -> Dict[Tuple[int, int], str]:
+    """Plan and run one paged decode step per ``(batch, kv_len)``; returns the backend each step used.
+
+    Steps that the auto backend routes away from cuDNN compile nothing here. Call it
+    once per worker, after the cuDNN compiled cache is configured, before serving
+    (or before CUDA-graph capture).
+
+    Parameters
+    ----------
+    num_qo_heads : int
+        Query/output heads of the served model, as passed to ``plan``.
+    num_kv_heads : int
+        Key/value heads; must divide ``num_qo_heads``.
+    head_dim : int
+        Head dimension of Q, K and V.
+    page_size : int
+        Tokens per KV-cache page.
+    dtype : torch.dtype
+        Q and KV-cache dtype. Default ``torch.bfloat16``.
+    kv_layout : str
+        ``"HND"`` (default) or ``"NHD"``, as passed to the wrapper.
+    batches : Sequence[int]
+        Batch sizes to step through. Default: powers of two from 1 to 256.
+    kv_lens : Sequence[int]
+        KV lengths every request reads. Default ``(1024, 16384)``.
+    device : Optional[torch.device]
+        Device to compile for. Default: the current CUDA device.
+    backend : str
+        Wrapper backend to plan with. Default ``"auto"`` compiles what auto
+        routes to cuDNN; ``"cudnn"`` compiles every step on cuDNN.
+
+    Returns
+    -------
+    Dict[Tuple[int, int], str]
+        The backend the wrapper used for each ``(batch, kv_len)``.
+    """
+    import flashinfer
+
+    device = (
+        torch.device("cuda", torch.cuda.current_device()) if device is None else device
+    )
+    pages_per_request = -(-max(kv_lens) // page_size)
+    shape = (
+        (num_kv_heads, page_size) if kv_layout == "HND" else (page_size, num_kv_heads)
+    )
+    # Every request reads the same pages: the kernels depend on the shapes, not the contents.
+    kv_cache = torch.zeros(
+        pages_per_request, 2, *shape, head_dim, dtype=dtype, device=device
+    )
+    workspace = torch.empty(256 << 20, dtype=torch.uint8, device=device)
+    used = {}
+    for kv in kv_lens:
+        pages = -(-kv // page_size)
+        for batch in batches:
+            wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                workspace, kv_layout, backend=backend
+            )
+            wrapper.plan(
+                torch.arange(batch + 1, dtype=torch.int32) * pages,
+                torch.arange(pages, dtype=torch.int32, device=device).repeat(batch),
+                torch.full((batch,), kv - (pages - 1) * page_size, dtype=torch.int32),
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                q_data_type=dtype,
+                kv_data_type=dtype,
+            )
+            q = torch.zeros(batch, num_qo_heads, head_dim, dtype=dtype, device=device)
+            wrapper.run(q, kv_cache)
+            used[(batch, kv)] = wrapper._backend
+    torch.cuda.synchronize(device)
+    return used

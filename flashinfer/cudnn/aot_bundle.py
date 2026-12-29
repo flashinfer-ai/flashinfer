@@ -57,9 +57,9 @@ def build_cudnn_frontend_bundle(
     dtypes: Iterable[torch.dtype] = DEFAULT_DTYPES,
     ragged_configs: Iterable[Tuple[int, int, int]] = DEFAULT_RAGGED_PREFILL_CONFIGS,
 ) -> int:
-    """Compile every paged-prefill kernel of ``configs`` and every ragged-prefill kernel of
-    ``ragged_configs``, in each of ``dtypes``, both for what ``backend="auto"`` routes to cuDNN
-    and for ``backend="cudnn"``, and copy the portable entries to ``out_dir``.
+    """Compile every paged-prefill and paged-decode kernel of ``configs`` and every ragged-prefill
+    kernel of ``ragged_configs``, in each of ``dtypes``, both for what ``backend="auto"`` routes to
+    cuDNN and for ``backend="cudnn"``, and copy the portable entries to ``out_dir``.
 
     Runs on a GPU of the target architecture. The compiles run in a fresh child
     process: graphs this process already built would otherwise be served from
@@ -67,12 +67,13 @@ def build_cudnn_frontend_bundle(
     """
     code = (
         "import json, sys, torch\n"
-        "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
+        "from flashinfer.cudnn.warmup import precompile_cudnn_decode, precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
         "paged, ragged, dtypes = json.loads(sys.argv[1])\n"
         "for backend in ('auto', 'cudnn'):\n"
         "    for name in dtypes:\n"
         "        for config in paged:\n"
         "            precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "            precompile_cudnn_decode(*config, dtype=getattr(torch, name), backend=backend)\n"
         "        for config in ragged:\n"
         "            precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
     )

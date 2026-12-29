@@ -62,6 +62,7 @@ specialization: warm it before CUDA graph capture.
 
     cudnn_batch_decode_with_kv_cache
     cudnn_batch_prefill_with_kv_cache
+    precompile_cudnn_decode
     precompile_cudnn_paged_prefill
     precompile_cudnn_ragged_prefill
 
