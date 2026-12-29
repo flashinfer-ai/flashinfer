@@ -733,14 +733,7 @@ __device__ __forceinline__ vec_t<DType, VEC_SIZE> GenerateGumbelNoise(uint64_t p
   }
 }
 
-// A strict total order on (value, position), so the result does not depend on reduction order.
-// NaN ranks above every number, as in torch.argmax: a row with a NaN logit samples a NaN slot,
-// which surfaces the bad input instead of hiding it. Without this, both IEEE comparisons are
-// false for a NaN and the op returns its right operand, so the result depended on fold order.
-// Equal values, and two NaNs, resolve to the larger position, as they did when each vocabulary
-// tile was reduced separately: CUB folds left to right, DataAndIndex::operator+ keeps the right
-// operand on a tie, and later tiles replaced earlier ones. Deciding ties by position lets each
-// thread keep a single candidate.
+// Strict total order on (value, position): NaN above every number, ties to the larger position.
 struct LogitsArgMaxOp {
   template <typename T>
   __device__ __forceinline__ T operator()(const T& a, const T& b) const {
@@ -776,6 +769,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
   vec_t<DType, VEC_SIZE> logits_vec;
   Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
+  Candidate nan_data = max_data;
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -790,9 +784,11 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
       const DType value = token_idx < d ? logits_vec[j] + gumbel_noise[j]
                                         : -cuda::std::numeric_limits<DType>::infinity();
-      max_data = LogitsArgMaxOp()(max_data, Candidate{value, token_idx});
+      max_data = max_data.data > value ? max_data : Candidate{value, token_idx};
+      nan_data = value != value ? Candidate{value, token_idx} : nan_data;
     }
   }
+  if (nan_data.data != nan_data.data) max_data = nan_data;
   max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
                  .Reduce(max_data, LogitsArgMaxOp());
   if (tx == 0) {
