@@ -185,7 +185,7 @@ class MoEEpLocalExperts(nn.Module):
         kernel = self._kernel
         if knobs is not None:
             kernel = self._create_kernel(
-                dataclasses.replace(self._mega_config.megakernel, knobs=deepcopy(knobs))
+                dataclasses.replace(self._mega_config.megakernel, knobs=deepcopy(knobs))  # type: ignore[type-var]
             )
         kernel.validate_init(self._bootstrap, fleet_params)
         with kernel.rank_local_allocation():

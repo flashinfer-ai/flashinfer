@@ -487,6 +487,8 @@ class Bf16Nvfp4CutedslMegaKernelBackend(
         self,
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
+        *,
+        zero_masked_routes: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import bf16_nvfp4_mega_moe
 

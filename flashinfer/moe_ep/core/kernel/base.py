@@ -638,7 +638,11 @@ class MegaKernelBackend(ABC):
         *,
         zero_masked_routes: bool = True,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
-        """Return borrowed GEMM2 rows, remaining weights, and route-to-row indices."""
+        """Return borrowed GEMM2 rows, remaining weights, and route-to-row indices.
+
+        With ``zero_masked_routes=False`` a backend may leave the rows and weights
+        of masked routes unspecified instead of zeroing them.
+        """
         raise NotImplementedError("this MegaMoE backend cannot defer top-k reduction")
 
     def rank_local_allocation(self) -> "AbstractContextManager[None]":

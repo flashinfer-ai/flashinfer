@@ -273,6 +273,8 @@ class Bf16CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBacke
         self,
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
+        *,
+        zero_masked_routes: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             MegaMoEBf16Inputs,

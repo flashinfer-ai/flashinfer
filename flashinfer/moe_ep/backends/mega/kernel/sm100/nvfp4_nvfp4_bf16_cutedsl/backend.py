@@ -616,6 +616,8 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         self,
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
+        *,
+        zero_masked_routes: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
