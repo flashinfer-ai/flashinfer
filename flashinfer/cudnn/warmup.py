@@ -240,7 +240,7 @@ def precompile_cudnn_batch_invariant(
 
     The batch-invariant cuDNN class builds one graph per power-of-two bucket: batch and
     page span for decode, batch, query length and KV span for paged prefill, batch and
-    query length for ragged prefill. Its kernels depend on the bucket, not on the live
+    query length for ragged prefill, with equal query lengths (dense) and different ones (THD) apart. Its kernels depend on the bucket, not on the live
     lengths inside it, so one causal step per bucket up to the given bounds compiles every
     kernel the config reaches. With cuDNN-FE's persistent compiled cache, a later process
     loads them from disk. Requests share one set of KV pages, so memory stays at
@@ -319,44 +319,46 @@ def precompile_cudnn_batch_invariant(
         if batch * q_len <= max_prefill_tokens
     ]
     for batch, q_len in prefill:
-        q = torch.zeros(
-            batch * q_len, num_qo_heads, head_dim, dtype=dtype, device=device
-        )
-        qo_indptr = torch.arange(batch + 1, dtype=torch.int32) * q_len
-        for kv in (s for s in spans if s >= q_len):
-            wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        # Equal query lengths run dense-Q; different ones run the THD layout, a separate graph and kernel set.
+        forms = [[q_len] * batch]
+        if batch > 1 and q_len > 1:
+            forms.append([q_len] + [q_len // 2] * (batch - 1))
+        for lens in forms:
+            qo_indptr = torch.tensor([0, *lens], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            tokens = int(qo_indptr[-1])
+            q = torch.zeros(tokens, num_qo_heads, head_dim, dtype=dtype, device=device)
+            for kv in (s for s in spans if s >= q_len):
+                wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                    workspace, "NHD", batch_invariant=True
+                )
+                wrapper.plan(
+                    qo_indptr,
+                    *paged(batch, kv),
+                    num_qo_heads,
+                    num_kv_heads,
+                    head_dim,
+                    page_size,
+                    causal=True,
+                    q_data_type=dtype,
+                    kv_data_type=dtype,
+                )
+                wrapper.run(q, kv_cache)
+                steps += 1
+            k = torch.zeros(tokens, num_kv_heads, head_dim, dtype=dtype, device=device)
+            wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
                 workspace, "NHD", batch_invariant=True
             )
             wrapper.plan(
-                qo_indptr,
-                *paged(batch, kv),
+                qo_indptr.to(device),
+                qo_indptr.to(device),
                 num_qo_heads,
                 num_kv_heads,
                 head_dim,
-                page_size,
                 causal=True,
                 q_data_type=dtype,
                 kv_data_type=dtype,
             )
-            wrapper.run(q, kv_cache)
+            wrapper.run(q, k, k)
             steps += 1
-        k = torch.zeros(
-            batch * q_len, num_kv_heads, head_dim, dtype=dtype, device=device
-        )
-        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            workspace, "NHD", batch_invariant=True
-        )
-        wrapper.plan(
-            qo_indptr.to(device),
-            qo_indptr.to(device),
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-            causal=True,
-            q_data_type=dtype,
-            kv_data_type=dtype,
-        )
-        wrapper.run(q, k, k)
-        steps += 1
     torch.cuda.synchronize(device)
     return steps
