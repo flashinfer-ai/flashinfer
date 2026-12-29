@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -198,7 +200,7 @@ def test_act_and_mul_strided_views(act, dtype, regime):
     mask[1::2, 3 : 3 + d] = False
     assert torch.all(out_base[mask] == sentinel)
 
-    # Strided unrolled split-CTA path (kUnroll=2, kContiguous=False): num_tokens in
+    # Strided unrolled split-CTA path (act_and_mul_split_strided_kernel, kUnroll=2): num_tokens in
     # [num_sms, 2 * num_sms) with d >= 2 * block_size * max_vec_size.
     if regime == "small":
         unroll_rows = max(1, 2 * num_sms - 1)
@@ -334,41 +336,59 @@ def test_act_and_mul_aliasing_and_overlap(act, dtype):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_act_and_mul_torch_compile(act, dtype, monkeypatch):
     fn = getattr(flashinfer.activation, f"{act}_and_mul")
-    overlap_results: list[bool] = []
-    orig_overlap = flashinfer.activation._tensors_overlap
+    fname = f"{act}_and_mul"
+    orig_gen = flashinfer.activation.gen_act_and_mul_module
+    raw_mod = orig_gen(act).build_and_load()
+    raw_fn = getattr(raw_mod, fname)
+    ffi_calls: list[tuple[int, int]] = []
 
-    def tracked_overlap(inp, out):
-        res = orig_overlap(inp, out)
-        overlap_results.append(res)
-        return res
+    def tracked_ffi(out, inp, enable_pdl):
+        ffi_calls.append((inp.data_ptr(), out.data_ptr()))
+        raw_fn(out, inp, enable_pdl)
 
-    # Aliased input/out views under torch.compile detect overlap and snapshot safely.
-    @torch.compile(backend="eager")
-    def compiled_aliased(x):
-        return fn(x, out=x[:, :64])
+    flashinfer.activation.get_act_and_mul_module.cache_clear()
+    torch._dynamo.reset()
+    monkeypatch.setattr(
+        flashinfer.activation,
+        "gen_act_and_mul_module",
+        lambda name: SimpleNamespace(
+            build_and_load=lambda: SimpleNamespace(**{fname: tracked_ffi})
+        ),
+    )
 
-    comp_buf = torch.randn(8, 128, device="cuda", dtype=dtype)
-    comp_ref = fn(comp_buf.clone())
-    monkeypatch.setattr(flashinfer.activation, "_tensors_overlap", tracked_overlap)
-    comp_out = compiled_aliased(comp_buf)
-    assert overlap_results == [True]
-    torch.testing.assert_close(comp_out, comp_ref, rtol=0, atol=0)
-    torch.testing.assert_close(comp_buf[:, :64], comp_ref, rtol=0, atol=0)
+    try:
+        # Aliased input/out views under torch.compile hit overlap retry and snapshot safely.
+        @torch.compile(backend="eager")
+        def compiled_aliased(x):
+            return fn(x, out=x[:, :64])
 
-    # Disjoint preallocated `out` under torch.compile must not trigger overlap snapshot.
-    @torch.compile(backend="eager")
-    def compiled_disjoint(x, out):
-        return fn(x, out=out)
+        comp_buf = torch.randn(8, 128, device="cuda", dtype=dtype)
+        comp_ref = fn(comp_buf.clone())
+        ffi_calls.clear()
+        comp_out = compiled_aliased(comp_buf)
+        assert len(ffi_calls) == 2
+        assert ffi_calls[0][0] == comp_buf.data_ptr()
+        assert ffi_calls[1][0] != comp_buf.data_ptr()
+        torch.testing.assert_close(comp_out, comp_ref, rtol=0, atol=0)
+        torch.testing.assert_close(comp_buf[:, :64], comp_ref, rtol=0, atol=0)
 
-    x_disjoint = torch.randn(8, 128, device="cuda", dtype=dtype)
-    out_disjoint = torch.empty(8, 64, device="cuda", dtype=dtype)
-    ref_disjoint = fn(x_disjoint)
-    overlap_results.clear()
-    out_compiled = compiled_disjoint(x_disjoint, out_disjoint)
-    assert overlap_results == [False]
-    assert out_compiled.data_ptr() == out_disjoint.data_ptr()
-    torch.testing.assert_close(out_disjoint, ref_disjoint, rtol=0, atol=0)
-    torch.cuda.synchronize()
+        # Disjoint preallocated `out` under torch.compile stays single-call zero-copy.
+        @torch.compile(backend="eager")
+        def compiled_disjoint(x, out):
+            return fn(x, out=out)
+
+        x_disjoint = torch.randn(8, 128, device="cuda", dtype=dtype)
+        out_disjoint = torch.empty(8, 64, device="cuda", dtype=dtype)
+        ref_disjoint = fn(x_disjoint)
+        ffi_calls.clear()
+        out_compiled = compiled_disjoint(x_disjoint, out_disjoint)
+        assert len(ffi_calls) == 1
+        assert ffi_calls[0][0] == x_disjoint.data_ptr()
+        assert out_compiled.data_ptr() == out_disjoint.data_ptr()
+        torch.testing.assert_close(out_disjoint, ref_disjoint, rtol=0, atol=0)
+        torch.cuda.synchronize()
+    finally:
+        flashinfer.activation.get_act_and_mul_module.cache_clear()
 
 
 @pytest.mark.parametrize("act", ["silu", "gelu", "gelu_tanh"])
@@ -376,8 +396,8 @@ def test_act_and_mul_torch_compile(act, dtype, monkeypatch):
 def test_act_and_mul_cuda_graph_strided_views(act, dtype):
     fn = getattr(flashinfer.activation, f"{act}_and_mul")
 
-    # CUDA graph replay with changed input data on both zero-copy strided/unaligned
-    # views and non-foldable transposed inputs (contiguous materialization fallback).
+    # CUDA graph replay with changed input data on zero-copy strided/unaligned
+    # views, non-foldable transposed inputs, and overlapping in-place views.
     raw_in = torch.randn(9, 520, device="cuda", dtype=dtype)
     raw_out = torch.full((9, 270), -55.0, device="cuda", dtype=dtype)
     x_g = raw_in[1::2, 1 : 1 + 512]
@@ -385,23 +405,32 @@ def test_act_and_mul_cuda_graph_strided_views(act, dtype):
     base_t = torch.randn(2, 4, 256, device="cuda", dtype=dtype)
     x_t = base_t.transpose(0, 1)
     y_t = torch.empty(4, 2, 128, device="cuda", dtype=dtype)
+    alias_buf = torch.randn(8, 128, device="cuda", dtype=dtype)
+    alias_orig = alias_buf.clone()
     y_g_ref1 = fn(x_g.contiguous())
     y_t_ref1 = fn(x_t.contiguous())
+    alias_ref1 = fn(alias_orig)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         fn(x_g, out=y_g)
         fn(x_t, out=y_t)
+        fn(alias_buf, out=alias_buf[:, :64])
+    alias_buf.copy_(alias_orig)
     graph.replay()
     torch.testing.assert_close(y_g, y_g_ref1, rtol=0, atol=0)
     torch.testing.assert_close(y_t, y_t_ref1, rtol=0, atol=0)
-    # Mutate both backing buffers in place and replay again to verify no stale captures.
+    torch.testing.assert_close(alias_buf[:, :64], alias_ref1, rtol=0, atol=0)
+    # Mutate all backing buffers in place and replay again to verify no stale captures.
     raw_in.normal_()
     base_t.normal_()
+    alias_buf.normal_()
     y_g_ref2 = fn(x_g.contiguous())
     y_t_ref2 = fn(x_t.contiguous())
+    alias_ref2 = fn(alias_buf.clone())
     graph.replay()
     torch.testing.assert_close(y_g, y_g_ref2, rtol=0, atol=0)
     torch.testing.assert_close(y_t, y_t_ref2, rtol=0, atol=0)
+    torch.testing.assert_close(alias_buf[:, :64], alias_ref2, rtol=0, atol=0)
     mask_g = torch.ones_like(raw_out, dtype=torch.bool)
     mask_g[1::2, 3 : 3 + 256] = False
     assert torch.all(raw_out[mask_g] == -55.0)

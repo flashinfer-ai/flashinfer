@@ -7,11 +7,11 @@ import torch
 
 import flashinfer.activation as act_mod
 from flashinfer.activation import (
+    _OVERLAP_ERROR_SUBSTR,
     _check_act_and_mul_input,
     _check_shape,
     _has_foldable_rows,
     _prepare_act_and_mul_input,
-    _tensors_overlap,
 )
 
 
@@ -100,44 +100,30 @@ def test_check_shape_and_input_validation():
         _check_shape(x, overlapping_out)
 
 
-def test_tensors_overlap_fast_and_strided_paths():
-    # Contiguous disjoint tensors hit the fast path.
-    a = torch.randn(8, 128, dtype=torch.bfloat16)
-    b = torch.empty(8, 64, dtype=torch.bfloat16)
-    assert not _tensors_overlap(a, b)
-
-    # Contiguous overlapping views and empty interior slices.
-    single_row = torch.randn(1, 128, dtype=torch.bfloat16)
-    assert _tensors_overlap(single_row, single_row[:, :64])
-    assert not _tensors_overlap(a[2:2], a[:, :64])
-
-    # Meta tensors conservatively report overlap when non-empty.
-    meta_in = torch.empty(4, 128, dtype=torch.bfloat16, device="meta")
-    meta_out = torch.empty(4, 64, dtype=torch.bfloat16, device="meta")
-    assert _tensors_overlap(meta_in, meta_out)
-    assert not _tensors_overlap(meta_in[:0], meta_out[:0])
-
-    # Disjoint row slices and disjoint equal-stride column slices of a shared buffer.
-    buf = torch.randn(8, 128, dtype=torch.bfloat16)
-    assert not _tensors_overlap(buf[:4], buf[4:, :64])
-
-    shared_cols = torch.randn(8, 192, dtype=torch.bfloat16)
-    assert not _tensors_overlap(shared_cols[:, :128], shared_cols[:, 128:])
-    assert not _tensors_overlap(shared_cols[:, 64:], shared_cols[:, :64])
-
-    # Overlapping strided rows and sliding-window views.
-    assert _tensors_overlap(buf[::2], buf[4:, :64])
-    window_buf = torch.randn(192, dtype=torch.float16)
-    window_in = window_buf.unfold(0, 128, 1)[:3]
-    window_out = window_buf.view(3, 64)
-    assert _tensors_overlap(window_in, window_out)
+def _spans_overlap(inp: torch.Tensor, out: torch.Tensor) -> bool:
+    if inp.numel() == 0 or out.numel() == 0 or inp.device != out.device:
+        return False
+    in_start = inp.data_ptr()
+    out_start = out.data_ptr()
+    in_end = (
+        in_start
+        + (sum((s - 1) * st for s, st in zip(inp.shape, inp.stride(), strict=True)) + 1)
+        * inp.element_size()
+    )
+    out_end = (
+        out_start
+        + (sum((s - 1) * st for s, st in zip(out.shape, out.stride(), strict=True)) + 1)
+        * out.element_size()
+    )
+    return not (in_end <= out_start or out_end <= in_start)
 
 
 def test_act_and_mul_runtime_overlap_snapshot_and_compile(monkeypatch):
     seen_calls: list[tuple[int, int, bool]] = []
 
     def fake_ffi(out: torch.Tensor, inp: torch.Tensor, enable_pdl: bool) -> None:
-        assert not _tensors_overlap(inp, out)
+        if _spans_overlap(inp, out):
+            raise ValueError(_OVERLAP_ERROR_SUBSTR)
         seen_calls.append((inp.data_ptr(), out.data_ptr(), inp.is_contiguous()))
         d = out.shape[-1]
         out.copy_(
@@ -154,7 +140,7 @@ def test_act_and_mul_runtime_overlap_snapshot_and_compile(monkeypatch):
     monkeypatch.setattr(act_mod, "device_support_pdl", lambda device: False)
 
     try:
-        # Overlapping sliding-window view snapshots as contiguous, not preserve_format.
+        # Overlapping sliding-window view retries with a contiguous snapshot.
         window_buf = torch.randn(192, dtype=torch.float16)
         window_in = window_buf.unfold(0, 128, 1)[:3]
         window_out = window_buf.view(3, 64)
@@ -168,6 +154,30 @@ def test_act_and_mul_runtime_overlap_snapshot_and_compile(monkeypatch):
         assert seen_calls[0][0] != window_in.data_ptr()
         assert seen_calls[0][2]  # snapshot is contiguous
         torch.testing.assert_close(window_out, window_ref, rtol=1e-3, atol=1e-3)
+
+        # Non-overlap ValueError from FFI must propagate without retrying.
+        non_overlap_calls = 0
+
+        def failing_ffi(out: torch.Tensor, inp: torch.Tensor, enable_pdl: bool) -> None:
+            nonlocal non_overlap_calls
+            non_overlap_calls += 1
+            raise ValueError("other ffi failure")
+
+        act_mod.get_act_and_mul_module.cache_clear()
+        monkeypatch.setattr(
+            act_mod,
+            "gen_act_and_mul_module",
+            lambda name: SimpleNamespace(
+                build_and_load=lambda: SimpleNamespace(silu_and_mul=failing_ffi)
+            ),
+        )
+        with pytest.raises(ValueError, match="other ffi failure"):
+            act_mod.silu_and_mul(torch.randn(4, 128, dtype=torch.float32))
+        assert non_overlap_calls == 1
+
+        # Restore fake_ffi for torch.compile tests.
+        act_mod.get_act_and_mul_module.cache_clear()
+        monkeypatch.setattr(act_mod, "gen_act_and_mul_module", lambda name: fake_spec)
 
         # Under torch.compile (static and dynamic shapes), disjoint `out=` stays
         # zero-copy while aliased `out=` snapshots safely.

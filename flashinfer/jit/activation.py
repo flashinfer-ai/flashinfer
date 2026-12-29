@@ -228,29 +228,35 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
         split = std::min(std::max(spread, fit), ceil_div(num_vecs, block_size));
         unroll = ceil_div(num_vecs, block_size * split) >= 2;
       }
+      const bool is_contiguous =
+          (num_tokens <= 1) ||
+          (in_row_stride == static_cast<int64_t>(2) * d && out_row_stride == d);
       if (split == 1 && !unroll) {
-        auto kernel =
-            flashinfer::activation::act_and_mul_kernel<c_type, {{ act_func_name }}, vec_size>;
-        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride);
+        if (is_contiguous) {
+          auto kernel =
+              flashinfer::activation::act_and_mul_kernel<c_type, {{ act_func_name }}, vec_size>;
+          cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d);
+        } else {
+          auto kernel = flashinfer::activation::act_and_mul_strided_kernel<
+              c_type, {{ act_func_name }}, vec_size>;
+          cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride);
+        }
         return;
       }
       config.gridDim = static_cast<uint32_t>(num_tokens * split);
-      if (unroll) {
-        const bool is_contiguous =
-            (num_tokens <= 1) ||
-            (in_row_stride == static_cast<int64_t>(2) * d && out_row_stride == d);
-        auto kernel = is_contiguous
-                          ? flashinfer::activation::act_and_mul_split_kernel<
-                                c_type, {{ act_func_name }}, vec_size, 2, true>
-                          : flashinfer::activation::act_and_mul_split_kernel<
-                                c_type, {{ act_func_name }}, vec_size, 2, false>;
-        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride,
-                           split);
+      if (is_contiguous) {
+        auto kernel = unroll ? flashinfer::activation::act_and_mul_split_kernel<
+                                   c_type, {{ act_func_name }}, vec_size, 2>
+                             : flashinfer::activation::act_and_mul_split_kernel<
+                                   c_type, {{ act_func_name }}, vec_size, 1>;
+        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, split);
       } else {
-        auto kernel = flashinfer::activation::act_and_mul_split_kernel<
-            c_type, {{ act_func_name }}, vec_size, 1, false>;
-        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride,
-                           split);
+        auto kernel = unroll ? flashinfer::activation::act_and_mul_split_strided_kernel<
+                                   c_type, {{ act_func_name }}, vec_size, 2>
+                             : flashinfer::activation::act_and_mul_split_strided_kernel<
+                                   c_type, {{ act_func_name }}, vec_size, 1>;
+        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, split, in_row_stride,
+                           out_row_stride);
       }
     };
 

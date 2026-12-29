@@ -29,21 +29,12 @@ namespace flashinfer {
 
 namespace activation {
 
-// vec_size must divide d, the element-aligned input/output base pointers, and
-// (when num_tokens > 1) in_row_stride and out_row_stride, so every vectorized
-// access (x_ptr, x_ptr + d, out_ptr) is aligned to vec_size * sizeof(T) bytes.
-// The launcher picks the largest power of two that satisfies these constraints.
 template <typename T, float (*Activation)(const float&), uint32_t vec_size>
-__global__ __launch_bounds__(256) void act_and_mul_kernel(T* __restrict__ out,
-                                                          const T* __restrict__ input, const int d,
-                                                          const int64_t in_row_stride,
-                                                          const int64_t out_row_stride) {
-  const int64_t token_idx = blockIdx.x;
+__device__ __forceinline__ void act_and_mul_row_loop(T* __restrict__ out_ptr,
+                                                     const T* __restrict__ x_ptr,
+                                                     const T* __restrict__ y_ptr, const int d) {
   const int64_t thread_idx = threadIdx.x;
   const int64_t stride = blockDim.x;
-  const T* x_ptr = input + token_idx * in_row_stride;
-  const T* y_ptr = x_ptr + d;
-  T* out_ptr = out + token_idx * out_row_stride;
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
@@ -66,26 +57,38 @@ __global__ __launch_bounds__(256) void act_and_mul_kernel(T* __restrict__ out,
 #endif
 }
 
-// Same computation as act_and_mul_kernel for launches where one block per row
-// leaves the GPU underused. Each row is split across `split` consecutive blocks
-// (blockIdx.x = row * split + chunk), and each thread issues kUnroll independent
-// loads per half before computing, instead of one dependent round trip per loop
-// iteration. Same vec_size alignment requirement as above.
-// When kContiguous is true, row offsets derive from d alone so ptxas keeps
-// register pressure low enough to issue all kUnroll vector loads before compute.
-template <typename T, float (*Activation)(const float&), uint32_t vec_size, uint32_t kUnroll,
-          bool kContiguous = false>
-__global__ __launch_bounds__(256) void act_and_mul_split_kernel(
-    T* __restrict__ out, const T* __restrict__ input, const int d, const int64_t in_row_stride,
-    const int64_t out_row_stride, const uint32_t split) {
-  const uint32_t row = blockIdx.x / split;
-  const uint32_t num_vecs = d / vec_size;
-  const uint32_t stride = blockDim.x * split;
-  uint32_t idx = (blockIdx.x - row * split) * blockDim.x + threadIdx.x;
-  const T* x_ptr = input + (kContiguous ? int64_t(row) * 2 * d : int64_t(row) * in_row_stride);
-  const T* y_ptr = x_ptr + d;
-  T* out_ptr = out + (kContiguous ? int64_t(row) * d : int64_t(row) * out_row_stride);
+// vec_size must divide d and the element-aligned input/output base pointers so
+// every vectorized access (x_ptr, x_ptr + d, out_ptr) is aligned to
+// vec_size * sizeof(T) bytes. The launcher picks the largest power of two that
+// satisfies these constraints (plus row strides for the strided kernel below).
+template <typename T, float (*Activation)(const float&), uint32_t vec_size>
+__global__ __launch_bounds__(256) void act_and_mul_kernel(T* __restrict__ out,
+                                                          const T* __restrict__ input,
+                                                          const int d) {
+  const int64_t token_idx = blockIdx.x;
+  const int64_t offset = token_idx * 2 * d;
+  act_and_mul_row_loop<T, Activation, vec_size>(out + token_idx * d, input + offset,
+                                                input + offset + d, d);
+}
 
+template <typename T, float (*Activation)(const float&), uint32_t vec_size>
+__global__ __launch_bounds__(256) void act_and_mul_strided_kernel(T* __restrict__ out,
+                                                                  const T* __restrict__ input,
+                                                                  const int d,
+                                                                  const int64_t in_row_stride,
+                                                                  const int64_t out_row_stride) {
+  const int64_t token_idx = blockIdx.x;
+  const T* x_ptr = input + token_idx * in_row_stride;
+  act_and_mul_row_loop<T, Activation, vec_size>(out + token_idx * out_row_stride, x_ptr, x_ptr + d,
+                                                d);
+}
+
+template <typename T, float (*Activation)(const float&), uint32_t vec_size, uint32_t kUnroll>
+__device__ __forceinline__ void act_and_mul_split_loop(T* __restrict__ out_ptr,
+                                                       const T* __restrict__ x_ptr,
+                                                       const T* __restrict__ y_ptr,
+                                                       const uint32_t num_vecs,
+                                                       const uint32_t stride, uint32_t idx) {
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
@@ -129,6 +132,44 @@ __global__ __launch_bounds__(256) void act_and_mul_split_kernel(
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");
 #endif
+}
+
+// Same computation as act_and_mul_kernel for launches where one block per row
+// leaves the GPU underused. Each row is split across `split` consecutive blocks
+// (blockIdx.x = row * split + chunk), and each thread issues kUnroll independent
+// loads per half before computing, instead of one dependent round trip per loop
+// iteration. Same vec_size alignment requirement as above.
+// Keep the contiguous (out, input, d, split) signature separate from the strided
+// variant so d and split remain adjacent in the parameter bank and ptxas keeps
+// row/split arithmetic in uniform registers on SM100.
+template <typename T, float (*Activation)(const float&), uint32_t vec_size, uint32_t kUnroll>
+__global__ __launch_bounds__(256) void act_and_mul_split_kernel(T* __restrict__ out,
+                                                                const T* __restrict__ input,
+                                                                const int d, const uint32_t split) {
+  const uint32_t row = blockIdx.x / split;
+  const uint32_t num_vecs = d / vec_size;
+  const uint32_t stride = blockDim.x * split;
+  const uint32_t idx = (blockIdx.x - row * split) * blockDim.x + threadIdx.x;
+  const T* x_ptr = input + int64_t(row) * 2 * d;
+  const T* y_ptr = x_ptr + d;
+  T* out_ptr = out + int64_t(row) * d;
+  act_and_mul_split_loop<T, Activation, vec_size, kUnroll>(out_ptr, x_ptr, y_ptr, num_vecs, stride,
+                                                           idx);
+}
+
+template <typename T, float (*Activation)(const float&), uint32_t vec_size, uint32_t kUnroll>
+__global__ __launch_bounds__(256) void act_and_mul_split_strided_kernel(
+    T* __restrict__ out, const T* __restrict__ input, const int d, const uint32_t split,
+    const int64_t in_row_stride, const int64_t out_row_stride) {
+  const uint32_t row = blockIdx.x / split;
+  const uint32_t num_vecs = d / vec_size;
+  const uint32_t stride = blockDim.x * split;
+  const uint32_t idx = (blockIdx.x - row * split) * blockDim.x + threadIdx.x;
+  const T* x_ptr = input + int64_t(row) * in_row_stride;
+  const T* y_ptr = x_ptr + d;
+  T* out_ptr = out + int64_t(row) * out_row_stride;
+  act_and_mul_split_loop<T, Activation, vec_size, kUnroll>(out_ptr, x_ptr, y_ptr, num_vecs, stride,
+                                                           idx);
 }
 
 }  // namespace activation

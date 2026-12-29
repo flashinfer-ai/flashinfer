@@ -43,6 +43,9 @@ from .quantization.nvfp4_quantization_utils import (
 )
 
 
+_OVERLAP_ERROR_SUBSTR = "input and out must not overlap in memory"
+
+
 @functools.cache
 def get_act_and_mul_module(act_func_name: str):
     module = gen_act_and_mul_module(act_func_name).build_and_load()
@@ -57,9 +60,13 @@ def get_act_and_mul_module(act_func_name: str):
     ) -> None:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
-        if _tensors_overlap(input, out):
-            input = input.clone(memory_format=torch.contiguous_format)
-        fn(out, input, enable_pdl)
+        try:
+            fn(out, input, enable_pdl)
+        except ValueError as err:
+            if _OVERLAP_ERROR_SUBSTR not in str(err):
+                raise
+            # The C++ launcher rejects overlapping spans before enqueuing any CUDA work.
+            fn(out, input.clone(memory_format=torch.contiguous_format), enable_pdl)
 
     @register_fake_op(f"flashinfer::{fname}")
     def _fake_act_and_mul(
@@ -99,80 +106,6 @@ def _has_foldable_rows(tensor: torch.Tensor, min_row_stride: int = 0) -> bool:
         if tensor.stride(axis) != expected:
             return False
         prev_axis = axis
-    return True
-
-
-def _fold_row_layout(tensor: torch.Tensor) -> tuple[int, int]:
-    """Return ``(num_tokens, row_stride)`` for a foldable non-empty tensor."""
-    num_tokens = 1
-    inner_lead = -1
-    for axis in range(tensor.ndim - 1):
-        size = tensor.shape[axis]
-        num_tokens *= size
-        if size > 1:
-            inner_lead = axis
-    if num_tokens <= 1:
-        return num_tokens, 0
-    return num_tokens, tensor.stride(inner_lead)
-
-
-def _tensors_overlap(input: torch.Tensor, out: torch.Tensor) -> bool:
-    """Return whether foldable ``input`` and ``out`` may overlap in memory.
-
-    Mirrors the byte-span overlap check in ``flashinfer/jit/activation.py`` so
-    ``_act_and_mul`` can snapshot overlapping inputs at runtime (including under
-    ``torch.compile`` without forcing a clone on disjoint ``out`` buffers).
-    """
-    if input.is_contiguous() and out.is_contiguous():
-        try:
-            in_start = input.data_ptr()
-            out_start = out.data_ptr()
-        except RuntimeError:
-            return True
-        if in_start == 0 or out_start == 0:
-            return input.numel() > 0 and out.numel() > 0
-        in_nbytes = input.numel() * input.element_size()
-        out_nbytes = out.numel() * out.element_size()
-        if in_start + in_nbytes <= out_start or out_start + out_nbytes <= in_start:
-            return False
-        return in_nbytes > 0 and out_nbytes > 0 and input.device == out.device
-
-    if input.numel() == 0 or out.numel() == 0 or input.device != out.device:
-        return False
-    if input.is_meta or out.is_meta:
-        return True
-    try:
-        in_start = input.data_ptr()
-        out_start = out.data_ptr()
-    except RuntimeError:
-        return True
-    if in_start == 0 or out_start == 0:
-        return True
-
-    in_elem_bytes = input.element_size()
-    out_elem_bytes = out.element_size()
-    in_tokens, in_row_stride = _fold_row_layout(input)
-    out_tokens, out_row_stride = _fold_row_layout(out)
-    in_width_bytes = input.shape[-1] * in_elem_bytes
-    out_width_bytes = out.shape[-1] * out_elem_bytes
-    in_end = in_start + (in_tokens - 1) * in_row_stride * in_elem_bytes + in_width_bytes
-    out_end = (
-        out_start + (out_tokens - 1) * out_row_stride * out_elem_bytes + out_width_bytes
-    )
-    if in_end <= out_start or out_end <= in_start:
-        return False
-    if (
-        in_tokens == out_tokens
-        and in_tokens > 1
-        and in_elem_bytes == out_elem_bytes
-        and in_row_stride == out_row_stride
-        and in_row_stride > 0
-    ):
-        period = in_row_stride * in_elem_bytes
-        if in_width_bytes + out_width_bytes <= period:
-            rem = (out_start - in_start) % period
-            if rem >= in_width_bytes and period - rem >= out_width_bytes:
-                return False
     return True
 
 
