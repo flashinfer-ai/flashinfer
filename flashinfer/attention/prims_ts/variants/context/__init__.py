@@ -57,6 +57,8 @@ from ..vc_attention import (
     validate_vc_params,
     vc_scale_shapes,
 )
+from ..vc_attention.constants import VC_KMEANS_ITERS
+from ..vc_attention.quantization import VCAttentionOperands, vc_quantize
 from flashinfer.utils import resolve_enable_pdl
 
 from flashinfer.api_logging import flashinfer_experimental_api
@@ -142,6 +144,7 @@ class ContextPlanState:
     use_attention_sinks: bool = False
     sage: Optional[SagePreparedScales] = None
     softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+    enable_pdl: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -558,6 +561,43 @@ class BatchPrefillTSWrapper:
             use_attention_sinks=use_attention_sinks,
             sage=sage_state,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            enable_pdl=enable_pdl,
+        )
+
+    @flashinfer_experimental_api
+    def prepare_vc(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        perm: Optional[torch.Tensor] = None,
+        kmeans_iters: int = VC_KMEANS_ITERS,
+        generator: Optional[torch.Generator] = None,
+    ) -> VCAttentionOperands:
+        """Prepare VC-Attention operands matching this wrapper's active plan.
+
+        Derives ``qk_dtype``, ``demean``, ``repair_tokens``, and ``enable_pdl``
+        directly from ``plan()`` so operand preparation stays aligned with the
+        compiled attention kernel.
+        """
+        state = self.plan_state
+        if state is None:
+            raise RuntimeError("plan() must be called before prepare_vc()")
+        vc = state.geometry.vc
+        if vc is None:
+            raise ValueError("prepare_vc() requires a plan built with vc_config")
+        return vc_quantize(
+            q,
+            k,
+            v,
+            qk_dtype=state.geometry.qk_dtype,
+            perm=perm,
+            demean=vc.demean,
+            repair_tokens=vc.repair_tokens,
+            kmeans_iters=kmeans_iters,
+            generator=generator,
+            enable_pdl=state.enable_pdl,
         )
 
     @flashinfer_experimental_api(trace=prims_ts_context_wrapper_trace_dispatch)

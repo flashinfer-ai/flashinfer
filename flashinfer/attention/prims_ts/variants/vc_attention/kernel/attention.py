@@ -151,32 +151,8 @@ def _pack_expcast_pairs(
 class VcWgmmaAttention:
     """Warp-specialized 3-WG WGMMA + TMA VC-Attention kernel for SM90."""
 
-    def __init__(
-        self,
-        *,
-        qk_kind: str,
-        out_is_bf16: bool,
-        demean: bool,
-        repair_tokens: int,
-        num_heads: int,
-        seq_len_q: int,
-        seq_len_kv: int,
-        is_persistent: bool,
-        max_active_clusters: int,
-        enable_pdl: bool,
-    ) -> None:
-        self.cfg = VcProblem(
-            qk_kind=qk_kind,
-            out_is_bf16=out_is_bf16,
-            demean=demean,
-            repair_tokens=repair_tokens,
-            num_heads=num_heads,
-            seq_len_q=seq_len_q,
-            seq_len_kv=seq_len_kv,
-            is_persistent=is_persistent,
-            max_active_clusters=max_active_clusters,
-            enable_pdl=enable_pdl,
-        )
+    def __init__(self, cfg: VcProblem) -> None:
+        self.cfg = cfg
         self.smem = SmemLayout.pack(
             [
                 ("q", self.cfg.k_stage_bytes, 16),
@@ -1711,32 +1687,8 @@ class VcWgmmaAttention:
 class VcWarpMmaAttention:
     """Paired-warp ping-pong mma.sync + TMA VC-Attention kernel for SM120."""
 
-    def __init__(
-        self,
-        *,
-        qk_kind: str,
-        out_is_bf16: bool,
-        demean: bool,
-        repair_tokens: int,
-        num_heads: int,
-        seq_len_q: int,
-        seq_len_kv: int,
-        is_persistent: bool,
-        max_active_clusters: int,
-        enable_pdl: bool,
-    ) -> None:
-        self.cfg = VcProblem(
-            qk_kind=qk_kind,
-            out_is_bf16=out_is_bf16,
-            demean=demean,
-            repair_tokens=repair_tokens,
-            num_heads=num_heads,
-            seq_len_q=seq_len_q,
-            seq_len_kv=seq_len_kv,
-            is_persistent=is_persistent,
-            max_active_clusters=max_active_clusters,
-            enable_pdl=enable_pdl,
-        )
+    def __init__(self, cfg: VcProblem) -> None:
+        self.cfg = cfg
         self.smem = SmemLayout.pack(
             [
                 ("kv", self.stages * self.stage_bytes, 1024),
@@ -3159,8 +3111,7 @@ def compile_vc_context(compile_spec: Any):
     v_cutlass_dtype = context_cutlass_dtype(compile_spec.v_dtype)
     out_cutlass_dtype = context_cutlass_dtype(compile_spec.out_dtype)
 
-    kernel_cls = VcWgmmaAttention if is_sm90 else VcWarpMmaAttention
-    kernel = kernel_cls(
+    cfg = VcProblem(
         qk_kind=qk_kind,
         out_is_bf16=compile_spec.out_dtype == torch.bfloat16,
         demean=vc_cfg.demean,
@@ -3172,6 +3123,7 @@ def compile_vc_context(compile_spec: Any):
         max_active_clusters=max_active_clusters,
         enable_pdl=compile_spec.enable_pdl,
     )
+    kernel = (VcWgmmaAttention if is_sm90 else VcWarpMmaAttention)(cfg)
 
     @cute.jit
     def tensor_adapter(
