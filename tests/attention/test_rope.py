@@ -2395,12 +2395,19 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         ({"rope_theta": 0.0}, "rope_theta"),
         ({"low_freq_factor": 0.0}, "low_freq_factor"),
         ({"low_freq_factor": -1.0}, "low_freq_factor"),
-        ({"low_freq_factor": 4.0, "high_freq_factor": 4.0}, "high_freq_factor"),
-        ({"low_freq_factor": 4.0, "high_freq_factor": 1.0}, "high_freq_factor"),
+        (
+            {"low_freq_factor": 4.0, "high_freq_factor": 4.0},
+            r"high_freq_factor \(4\) must be finite and > low_freq_factor",
+        ),
+        (
+            {"low_freq_factor": 4.0, "high_freq_factor": 1.0},
+            r"high_freq_factor \(1\) must be finite and > low_freq_factor",
+        ),
         ({"old_context_len": 0}, "old_context_length"),
-        ({"low_freq_factor": float("nan")}, "low_freq_factor"),
+        ({"low_freq_factor": float("nan")}, r"low_freq_factor \(nan\) must be"),
         ({"rope_scale": 1e-40}, "rope_scale"),
         ({"rope_theta": 1e-40}, "rope_theta"),
+        ({"rope_theta": 1e38}, "rope_theta"),
         (
             {
                 "low_freq_factor": 1.0,
