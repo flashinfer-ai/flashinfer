@@ -626,18 +626,15 @@ def _lds_v2_u64(saddr, *, loc=None, ip=None):
 
 @cute.jit
 def _quad_rank(ck64, mc, word):
-    """Count packed candidates strictly greater than word in a 16B-aligned slab."""
-    addr = ck64.iterator.toint()
-    mc2 = mc & cutlass.Int32(~1)
+    """Count candidates ahead of word in unsigned (key, column) order."""
+    # Let ptxas unroll a single-word loop. Explicit pairs and an odd tail
+    # grow both copies of row_topk in the main decode kernel.
     r = cutlass.Int32(0)
     j = cutlass.Int32(0)
-    while j < mc2:
-        lo, hi = _lds_v2_u64(addr + j * cutlass.Int32(8))
+    while j < mc:
         # The DSL re-wraps loop-carried values as signed. Cast at the comparison.
-        r = r + cutlass.Int32(lo > cutlass.Uint64(word)) + cutlass.Int32(hi > cutlass.Uint64(word))
-        j = j + cutlass.Int32(2)
-    if mc2 < mc:
-        r = r + cutlass.Int32(cutlass.Uint64(ck64[mc2]) > cutlass.Uint64(word))
+        r = r + cutlass.Int32(cutlass.Uint64(ck64[j]) > cutlass.Uint64(word))
+        j = j + cutlass.Int32(1)
     return r
 
 
@@ -4252,7 +4249,6 @@ class GvrTopkRegKernel:
         quad = cutlass.Int32(0)
         lim1 = cutlass.Int32(0)
         p = cutlass.Int32(0)
-        q2i = cutlass.Int32(0)
         idx = cutlass.Int32(0)
         m1 = cutlass.Int32(0)
         m2 = cutlass.Int32(0)
@@ -4930,9 +4926,15 @@ class GvrTopkRegKernel:
                     ofs_e = cutlass.Int32(0) - lead
                     if cutlass.const_expr(self.prefill_abs):
                         ofs_e = ks & cutlass.Int32(-4)
+                    # Bias the byte address once so the unrolled stores use p
+                    # directly. Store the column low and the radix key high.
+                    # Only [lim1, cross_end) is staged: empty for a whole bin,
+                    # otherwise m <= cmp_ by the escape check above.
+                    cross_end = above + m
+                    cross_base = ck_base - above * cutlass.Int32(8)
                     lim1 = above
                     if whole == cutlass.Int32(1):
-                        lim1 = above + m
+                        lim1 = cross_end
                     for s in cutlass.range_constexpr(S):
                         if cutlass.const_expr(self.brl):
                             q = _fmaf__reg(_val(frags, s), SC, CQ)  # bit-identical to classify
@@ -4956,13 +4958,12 @@ class GvrTopkRegKernel:
                                         s_out[p] = idx + ofs_e
                                     else:
                                         out_row[p] = self._ox(pre_idx, s_pt, idx + ofs_e)
-                                else:
-                                    if whole == cutlass.Int32(0):
-                                        q2i = p - above
-                                        if q2i < cmp_:  # escape-made-safe guard
-                                            ck64[q2i] = _pack_candidate(
-                                                fkey(_val(frags, s)), idx + ofs_e
-                                            )
+                                elif p < cross_end:
+                                    _st_s_v2_u32(
+                                        cross_base + p * cutlass.Int32(8),
+                                        cutlass.Uint32(idx + ofs_e),
+                                        fkey(_val(frags, s)),
+                                    )
                     # tail
                     if cutlass.const_expr(self.brl):
                         qt2 = _fmaf__reg(tval, SC, CQ)
@@ -4977,11 +4978,12 @@ class GvrTopkRegKernel:
                                 s_out[p] = tix + ofs_e
                             else:
                                 out_row[p] = self._ox(pre_idx, s_pt, tix + ofs_e)
-                        else:
-                            if whole == cutlass.Int32(0):
-                                q2i = p - above
-                                if q2i < cmp_:
-                                    ck64[q2i] = _pack_candidate(fkey(tval), tix + ofs_e)
+                        elif p < cross_end:
+                            _st_s_v2_u32(
+                                cross_base + p * cutlass.Int32(8),
+                                cutlass.Uint32(tix + ofs_e),
+                                fkey(tval),
+                            )
                 else:
                     # two-mask ballot emit
                     HIf = cutlass.Float32(_POS_INF)
