@@ -64,7 +64,7 @@ REG_PROD_BY_TACTIC = {
 
 
 GATHER_REG_PROD_BY_TACTIC = {
-    (128, 64, EpiMethod.WG_S2R_QUANT): 32,
+    (128, 64, EpiMethod.WG_S2R_QUANT): 64,
     (64, 64, EpiMethod.WG_S2R_QUANT): 88,
     (32, 64, EpiMethod.WG_S2R_QUANT): 88,
     (128, 128, EpiMethod.WG_S2R_QUANT): 64,
@@ -157,46 +157,52 @@ def gather_a_sfa(
     phase,
     K,
     tile_mnk: cutlass.Constexpr,
+    num_gather_warps: cutlass.Constexpr[int] = 1,
+    gw_id: cutlass.Constexpr[int] = 0,
 ):
     bm, _, bk = tile_mnk
+    i32, i64 = cutlass.Int32, cutlass.Int64
     lane = cute.arch.lane_idx()
     begin = tile.m_offset + tile.m_block * bm
-    rows = max(cutlass.Int32(0), min(tile.m_boundary - begin, cutlass.Int32(bm)))
+    rows = max(i32(0), min(tile.m_boundary - begin, i32(bm)))
     source_layout = cute.make_layout(((32, 1),), stride=((1, 0),))
-    a_parts = cute.size(tAsA, mode=[1])
-    sf_parts = ceil_div(bm, 32)
-    hoist_tok = bm <= 64
-    if cutlass.const_expr(hoist_tok):
-        tok_a = cute.make_rmem_tensor(cute.make_layout(a_parts), cutlass.Int32)
-        for part in cutlass.range_constexpr(a_parts):
-            row = (lane >> 2) + part * 8
-            tok_a[part] = token_map[begin + row] if row < rows else cutlass.Int32(-1)
-        tok_sf = cute.make_rmem_tensor(cute.make_layout(sf_parts), cutlass.Int32)
-        for part in cutlass.range_constexpr(sf_parts):
-            row = lane + part * 32
-            tok_sf[part] = token_map[begin + row] if row < rows else cutlass.Int32(-1)
+    total_a_parts = cute.size(tAsA, mode=[1])
+    total_sf_parts = ceil_div(bm, 32)
+    assert total_a_parts % num_gather_warps == 0
+    assert total_sf_parts % num_gather_warps == 0
+    assert 0 <= gw_id < num_gather_warps
+    a_parts_per_w = total_a_parts // num_gather_warps
+    sf_parts_per_w = total_sf_parts // num_gather_warps
+    a_part_base = gw_id * a_parts_per_w
+    sf_part_base = gw_id * sf_parts_per_w
 
-    col_byte = (lane & 3) * 16
-    row_stride_a = K >> 1
-    row_stride_sf = K >> 6
-    k_step_a = bk >> 1
-    k_step_sf = bk >> 6
+    tok_a = cute.make_rmem_tensor(cute.make_layout(a_parts_per_w), i32)
+    for p in cutlass.range_constexpr(a_parts_per_w):
+        part = a_part_base + p
+        row = (lane >> 2) + part * 8
+        tok_a[p] = token_map[begin + row] if row < rows else i32(-1)
+    tok_sf = cute.make_rmem_tensor(cute.make_layout(sf_parts_per_w), i32)
+    for sp in cutlass.range_constexpr(sf_parts_per_w):
+        sf_part = sf_part_base + sp
+        row = lane + sf_part * 32
+        tok_sf[sp] = token_map[begin + row] if row < rows else i32(-1)
+
+    col_byte = i64((lane & 3) * 16)
+    row_stride_a = i64(K >> 1)
+    row_stride_sf = i64(K >> 6)
+    k_step_a = i64(bk >> 1)
+    k_step_sf = i64(bk >> 6)
 
     for kt in cutlass.range(0, k_tile_count):
         cute.arch.mbarrier_wait(a_empty + stage, phase)
         cute.arch.sync_warp()
-        for part in cutlass.range_constexpr(a_parts):
-            row = (lane >> 2) + part * 8
-            if cutlass.const_expr(hoist_tok):
-                token = tok_a[part]
-                valid = token >= cutlass.Int32(0)
-            else:
-                valid = row < rows
-                token = token_map[begin + row] if valid else cutlass.Int32(0)
-            if valid:
-                address = (
-                    gA_u8.iterator + token * row_stride_a + kt * k_step_a + col_byte
-                )
+        k_off_a = i64(kt) * k_step_a + col_byte
+        k_off_sf = i64(kt) * k_step_sf
+        for p in cutlass.range_constexpr(a_parts_per_w):
+            part = a_part_base + p
+            token = tok_a[p]
+            if token >= i32(0):
+                address = gA_u8.iterator + i64(token) * row_stride_a + k_off_a
                 pointer = cute.make_ptr(
                     cutlass.Float4E2M1FN,
                     address.toint(),
@@ -205,18 +211,15 @@ def gather_a_sfa(
                 )
                 source = cute.make_tensor(pointer, source_layout)
                 cute.copy(g2s_a, source, tAsA[None, part, 0, stage])
-        for part in cutlass.range_constexpr(sf_parts):
-            row = lane + part * 32
-            if cutlass.const_expr(hoist_tok):
-                token = tok_sf[part]
-                valid = token >= cutlass.Int32(0)
-            else:
-                valid = row < rows
-                token = token_map[begin + row] if valid else cutlass.Int32(0)
-            if valid:
+        for sp in cutlass.range_constexpr(sf_parts_per_w):
+            sf_part = sf_part_base + sp
+            row = lane + sf_part * 32
+            token = tok_sf[sp]
+            if token >= i32(0):
+                sf_base = i64(token) * row_stride_sf + k_off_sf
                 for word in cutlass.range_constexpr(cute.size(sSFA, mode=[1])):
                     source = cute.make_tensor(
-                        gSFA_i32 + token * row_stride_sf + kt * k_step_sf + word,
+                        gSFA_i32 + sf_base + i64(word),
                         cute.make_layout(1),
                     )
                     target = cute.make_tensor(
@@ -229,7 +232,7 @@ def gather_a_sfa(
         cute.arch.cp_async_commit_group()
         stage += 1
         if stage == ab_stages:
-            stage = cutlass.Int32(0)
+            stage = i32(0)
             phase ^= 1
     return stage, phase
 
@@ -664,14 +667,20 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         self.cfg = cfg
         self.grid_x = grid_x
         self.gather = gather
+        self.num_gather_warps = (2 if cfg.TILE[0] >= 64 else 1) if gather else 0
         self.mma = cfg.mma
         self.sf = cfg.load_sf
         self.num_math_warps = cfg.num_math_warps
         self.mma_threads = cfg.mma_threads
+        assert not cfg.epi.HAS_STORE_WARP
         self.sched_warp = cfg.sched_warp
-        self.load_warp_0, self.load_warp_1 = cfg.load_warp_0, cfg.load_warp_1
+        self.load_warp_0 = cfg.load_warp_0
+        self.gather_warp_1 = cfg.load_warp_0 + 1
+        self.load_warp_1 = cfg.store_warp
         self.threads = cfg.threads
-        self.num_sched_consumers = cfg.num_sched_consumers
+        self.num_sched_consumers = cfg.num_sched_consumers + (
+            1 if self.num_gather_warps == 2 else 0
+        )
         self.reg_math, self.reg_prod = cfg.reg_math, cfg.reg_prod
 
     @cute.jit
@@ -950,12 +959,11 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         sfull, sempty = stg.sfull.data_ptr(), stg.sempty.data_ptr()
         sWork = stg.work.get_tensor(cute.make_layout((cfg.sched_stages, cfg.fields)))
 
+        a_full_arrivals = 32 * self.num_gather_warps if self.gather else 1
         if warp_idx == 0:
             with cute.arch.elect_one():
                 for s in cutlass.range_constexpr(cfg.ab_stage):
-                    cute.arch.mbarrier_init(
-                        a_full + s, 32 if cutlass.const_expr(self.gather) else 1
-                    )
+                    cute.arch.mbarrier_init(a_full + s, a_full_arrivals)
                     cute.arch.mbarrier_init(a_empty + s, self.mma_threads)
                     cute.arch.mbarrier_init(b_full + s, 1)
                     cute.arch.mbarrier_init(b_empty + s, self.mma_threads)
@@ -1040,6 +1048,8 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             wphase,
                             K,
                             cfg.TILE,
+                            num_gather_warps=self.num_gather_warps,
+                            gw_id=0,
                         )
                     else:
                         tAsA, tAgA, tAsSFA, tAgSFA, sfa_m_block = make_a_sfa_partitions(
@@ -1072,10 +1082,45 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             wphase,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
-                # Retire this warp's own cp.async copies before it exits: they complete only through
-                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
-                cute.arch.cp_async_commit_group()
-                cute.arch.cp_async_wait_group(0)
+                if cutlass.const_expr(self.gather):
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(0)
+
+            if cutlass.const_expr(self.num_gather_warps == 2):
+                if warp_idx == self.gather_warp_1:
+                    if cutlass.const_expr(cfg.enable_pdl):
+                        cute.arch.griddepcontrol_wait()
+                    wstage, wphase = i32(0), i32(1)
+                    cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
+                    tile = cons.get_next_tile(sWork, sfull, sempty)
+                    while tile.valid != i32(0):
+                        tAsA, gSFA_i32 = make_a_sfa_gather_partitions(
+                            tiled_copy_a, gSFA_u8, sA, tidx
+                        )
+                        wstage, wphase = gather_a_sfa(
+                            g2s_a,
+                            g2s_sfa,
+                            gA_u8,
+                            gSFA_i32,
+                            token_map,
+                            tAsA,
+                            sSFA,
+                            tile,
+                            a_full,
+                            a_empty,
+                            k_tile_count,
+                            cfg.ab_stage,
+                            wstage,
+                            wphase,
+                            K,
+                            cfg.TILE,
+                            num_gather_warps=2,
+                            gw_id=1,
+                        )
+                        tile = cons.get_next_tile(sWork, sfull, sempty)
+                    # Retire this warp's own cp.async copies before exit (they complete via arrive.noinc).
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(0)
 
             if warp_idx == self.load_warp_1:
                 wstage, wphase = i32(0), i32(1)
