@@ -78,6 +78,10 @@ def test_h200_split_decode_replay_and_replan():
     def run():
         return wrapper.run(q, (k, v), return_lse=True, out=out, lse=lse)
 
+    route = wrapper._h200_gqa
+    with pytest.raises(ValueError, match="v_sf_swizzled"):
+        _plan(wrapper, ptr, ids, v_sf_swizzled=True)
+    assert wrapper._h200_gqa is route
     run()
     _check(q, k, v, ptr, ids, out, lse)
     graph = torch.cuda.CUDAGraph()

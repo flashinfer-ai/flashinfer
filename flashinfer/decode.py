@@ -1455,6 +1455,7 @@ def _cudnn_auto_table_extent(longest: int, page_size: int) -> Tuple[int, int]:
 # Host fields a failing plan may rebind before it raises (eager mode rebinds the
 # page buffers). Graph-mode buffers are written in place, after validation.
 _PLAN_ROUTE_STATE = (
+    "_h200_gqa",
     "_cudnn_auto",
     "_auto_route",
     "_backend",
