@@ -228,22 +228,60 @@ Config Caching
 
 .. note::
 
-   Config caching (the ``cache`` parameter) is **experimental**.
-   Single-process and multi-threaded use is fully supported.
-   Multi-process and multi-node use is best-effort: where file locks are not
-   available, concurrent writes to a shared cache file may result in lost
-   updates from race conditions.
+   The **v1 file cache** described here (the ``cache`` parameter and
+   ``AutoTuner.save_configs()``) is **deprecated** and emits a
+   ``DeprecationWarning``.  It is **single-writer**: only one process at a
+   time may write a cache file, although any number may read it.  Concurrent
+   writes can lose updates.
 
-   This race-condition caveat applies to the **v1 file cache** described
-   here.  The experimental :func:`flashinfer.autotune_v2` managed store
-   removes it by writing one atomically-published file per entry — there is
-   no shared file to race on, so all ranks can tune concurrently into one
-   store.
+   Use the experimental :func:`flashinfer.autotune_v2` managed store instead.
+   It writes one atomically-published file per entry — there is no shared
+   file to race on, so all ranks can tune concurrently into one store.  See
+   `Moving from a v1 Cache File to v2`_.
 
 By default, autotuning results live only in memory and are lost when the
 process exits.  The ``cache`` parameter on ``flashinfer.autotune`` lets you
 persist results to a JSON file and load them back in future runs, avoiding
 repeated profiling.
+
+Moving from a v1 Cache File to v2
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Replace the cache file with a managed store:
+
+.. code-block:: python
+
+    import flashinfer
+
+    # Before
+    with flashinfer.autotune(True, cache="/data/tuned/my_configs.json"):
+        model(inputs)
+    with flashinfer.autotune(False, cache="/data/tuned/my_configs.json"):
+        model(inputs)
+
+    # After
+    with flashinfer.autotune_v2(cache_root="/data/tuned"):
+        model(inputs)
+    with flashinfer.autotune_v2(mode="replay", cache_root="/data/tuned"):
+        model(inputs)
+
+* ``cache_root`` is a directory, not a file name.  Without it, the store is in
+  ``FLASHINFER_AUTOTUNE_CACHE_DIR`` or ``FLASHINFER_CACHE_DIR/autotune``.
+* v2 does not import v1 files.  Tune once with ``autotune_v2`` to fill the
+  store, then stop passing ``cache``.
+* Winners are written as they are tuned, so no ``save_configs()`` call is
+  needed.
+* All ranks can tune into one store.  To make them use the same tactics
+  afterwards, call :func:`flashinfer.autotune_v2_reload` on every rank after a
+  barrier.
+* The store stays attached after the context exits.  Pass
+  ``cache_scope="context"`` to use it only inside the context.
+* If you tune with a ``measurement_policy``, pass the same policy when you
+  replay.
+* Set options that ``autotune_v2`` does not take, such as ``tie_tolerance``,
+  with an ``autotune(True, ...)`` context inside it, without ``cache``.
+* The PCIe IPC all-reduce still keeps its tuned configurations in a v1 file.
+  Its ``tune(cache=...)`` method works as before and does not warn.
 
 Saving Tuned Configs
 ^^^^^^^^^^^^^^^^^^^^
@@ -633,7 +671,8 @@ Context manager for autotuning with optional file-based caching.
        If ``False``, only use cached/loaded configs (no profiling).
    * - ``cache``
      - ``str | None``
-     - Optional path to a JSON config file.
+     - Deprecated, see `Moving from a v1 Cache File to v2`_.
+       Optional path to a JSON config file.
        On entry, configs are loaded from this file if it exists and added
        to those already loaded in this process (for a key present in several
        files, the file loaded last wins; entries for the same workload under
@@ -708,10 +747,12 @@ Quick Reference
      - Yes
      - Readers never see partial files.
    * - Multi-process, shared file, **all writing**
-     - Best-effort
-     - Works under low contention. Under high contention the last writer
-       can overwrite another's results. Use per-rank files for guaranteed
-       correctness.
+     - No
+     - A v1 cache file is single-writer: a later writer can overwrite
+       another's results. Use ``autotune_v2``, or one file per rank.
+   * - Multi-process, one ``autotune_v2`` store, **all writing**
+     - Yes
+     - Each entry is a separate file.
 
 Thread Safety
 ^^^^^^^^^^^^^
@@ -736,16 +777,10 @@ in-memory state is fully isolated.  The only shared resource is the cache
 - **Reads are safe.**  Writes use ``os.replace`` (atomic on local filesystems),
   so a concurrent reader always sees either the old or new complete file, never
   a partial one.
-- **Saves take turns where file locks work.**  Before writing,
-  ``save_configs`` re-reads the file from disk and merges any new entries from
-  other processes.  From the read to the write it holds an ``flock`` lock on
-  ``<path>.lock``, so simultaneous writers do not lose each other's new
-  entries.  The empty lock file stays next to the cache file; do not delete it
-  while processes are tuning.
-- **Other concurrent writes are best-effort.**  Without ``flock`` (Windows, or
-  a network filesystem mounted without lock support),
-  or after waiting 10 seconds for the lock, a save goes ahead unlocked and
-  logs a warning.  Two simultaneous writers can then still race::
+- **A cache file is single-writer.**  Before writing, ``save_configs``
+  re-reads the file from disk and merges the entries it finds there, so
+  processes that save one after another keep each other's results.  The
+  read-merge-write sequence is not atomic, so two simultaneous writers race::
 
       Process A                          Process B
       ─────────                          ─────────
@@ -758,8 +793,9 @@ in-memory state is fully isolated.  The only shared resource is the cache
                                          6. Write {X, Y, W}
                                             ← Z is lost
 
-If you are tuning with multiple processes (e.g. multi-GPU
-with ``torchrun``), you could use separate output files per rank and merge them afterwards:
+If you are tuning with multiple processes (e.g. multi-GPU with ``torchrun``),
+use ``autotune_v2``. With v1, use separate output files per rank and merge them
+afterwards:
 
 .. code-block:: python
 

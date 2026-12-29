@@ -112,19 +112,16 @@ def _lock_exclusive(fd: int) -> None:
 
 
 @contextlib.contextmanager
-def _file_lock(path: pathlib.Path, writers: str) -> Iterator[bool]:
+def _file_lock(path: pathlib.Path, writers: str) -> Iterator[None]:
     """Hold the lock file *path* for one block.
 
     It is opened for writing: NFS turns ``flock`` into a byte-range lock,
-    which needs that for an exclusive lock.
-
-    Yields whether the lock is held. Without ``fcntl``, on a filesystem
+    which needs that for an exclusive lock. Without ``fcntl``, on a filesystem
     without ``flock``, or after waiting ``_LOCK_TIMEOUT_S`` for a stuck
     holder, the block runs unlocked, and a warning logged once names the
     affected *writers*.
     """
     fd = None
-    locked = False
     owner_pid = os.getpid()
     try:
         if fcntl is not None:
@@ -134,14 +131,13 @@ def _file_lock(path: pathlib.Path, writers: str) -> Iterator[bool]:
                     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
                     _held_lock_fds.add(fd)
                 _lock_exclusive(fd)
-                locked = True
             except OSError as e:
                 if writers not in _unlocked_writers:
                     _unlocked_writers.add(writers)
                     logger.warning(
                         f"[Autotuner]: {writers} proceed without a lock: {e}"
                     )
-        yield locked
+        yield
     finally:
         if fd is not None and owner_pid == os.getpid():
             with _fd_registry_lock:

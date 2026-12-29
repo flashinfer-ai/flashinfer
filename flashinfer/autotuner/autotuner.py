@@ -9,7 +9,6 @@ import logging
 import itertools
 import json
 import os
-import pathlib
 import pkgutil
 import statistics
 import tempfile
@@ -33,8 +32,11 @@ from typing import (
 import torch
 from packaging.version import InvalidVersion, Version
 
-from flashinfer.api_logging import cake_auto_candidates_enabled
-from flashinfer.autotune_cache import _file_lock, _ManagedCacheRecord
+from flashinfer.api_logging import (
+    _warn_from_external_caller,
+    cake_auto_candidates_enabled,
+)
+from flashinfer.autotune_cache import _ManagedCacheRecord
 from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
 from flashinfer.utils import (
     next_positive_power_of_2,
@@ -1543,6 +1545,16 @@ def _log_cold_cache_hint(location: str) -> None:
     )
 
 
+def _warn_v1_cache_file(api: str) -> None:
+    """Point the caller of a v1 cache-file *api* to the managed v2 store."""
+    _warn_from_external_caller(
+        f"{api} is deprecated: it uses the v1 autotune cache file, which "
+        "supports only one writer. Use flashinfer.autotune_v2() instead; see "
+        "'Moving from a v1 Cache File to v2' in docs/autotuning.rst.",
+        DeprecationWarning,
+    )
+
+
 @contextlib.contextmanager
 def autotune(
     tune_mode: bool = True,
@@ -1568,8 +1580,10 @@ def autotune(
     tuning-enabled context exits, including when tuning raises an exception.
 
     .. note::
-        The ``cache`` parameter is **experimental**. Concurrent readers are
-        supported. Namespaced product records use single-writer semantics and
+        The ``cache`` parameter is **deprecated**; use
+        :func:`flashinfer.autotune_v2`, whose managed store supports
+        concurrent writers. Only one process at a time may write a v1 cache
+        file; concurrent readers are supported. Namespaced product records
         reject a changed on-disk generation instead of losing either writer's
         update. Ordinary tactic records keep their historical merge
         behavior, except that an entry loaded from the file does not
@@ -1578,7 +1592,7 @@ def autotune(
     Args:
         tune_mode: If ``True``, profile uncovered shapes during execution.
             If ``False``, only use cached/loaded configs (no profiling).
-        cache: Optional path to a JSON config file.
+        cache: Deprecated. Optional path to a JSON config file.
             On entry, configs are loaded from this file (if it exists) and
             added to those already loaded in this process; for a key
             present in several files, the file loaded last wins. Entries
@@ -1827,6 +1841,7 @@ def autotune(
     # re-reads the file, so a heal or replacement by another process is
     # re-evaluated).
     if cache is not None:
+        _warn_v1_cache_file("autotune(cache=...)")
         with tuner._lock:
             tuner._namespaced_records.clear()
             tuner._dirty_namespaces.clear()
@@ -1950,7 +1965,7 @@ def autotune(
         # different environment, and replaces one whose recorded
         # environment is indeterminate.
         if cache is not None and tune_mode and tuner._dirty:
-            tuner.save_configs(cache)
+            tuner._save_configs(cache)
 
 
 # Thread-local "currently inside the per-tactic measurement window" flag.
@@ -2826,9 +2841,6 @@ class AutoTuner:
         # Reentrant lock protecting all mutable state on this instance.
         # RLock is used because choose_one() calls search_cache() internally.
         self._lock = threading.RLock()
-        # Held through a whole save_configs(), outside the cache file's lock
-        # and ``_lock``.
-        self._save_lock = threading.RLock()
 
         # Add statistics tracking
         self.stats = AutoTunerStatistics()
@@ -2888,8 +2900,6 @@ class AutoTuner:
         # path, so that a save to that file can tell an entry another writer
         # saved there since from the one this process loaded.
         self._loaded_file_entries: dict[str, dict[str, Any]] = {}
-        # Cache files this process has saved without their lock.
-        self._unlocked_save_paths: set[str] = set()
         # Cache-file keys dropped because their tactic is blocklisted, so a
         # lookup for one reports "blocklisted_tactic" rather than "not_found"
         # whichever of the blocklist and the cache file was loaded first.
@@ -5352,14 +5362,15 @@ class AutoTuner:
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
-            # Retire both the lookup key and the synthesized bucket's key. A
-            # group rejection also covers the read-only legacy alias keys, so
-            # a restart cannot revive them. A retune leaves those: other
-            # configurations may share them, and the new entry comes first.
+            # Retire both the lookup key and the synthesized bucket's key. In
+            # the managed store, a group rejection also covers the read-only
+            # legacy alias keys, so a restart cannot revive them. A retune
+            # leaves those: other configurations may share them, and the new
+            # entry comes first.
             keys = set()
             legacy = (
                 getattr(runner, "legacy_cache_key_extras", None)
-                if record_group_rejection
+                if record_group_rejection and store is not None
                 else None
             )
             for tensors in (inputs, profile_inputs):
@@ -6759,6 +6770,11 @@ class AutoTuner:
     def save_configs(self, path: str) -> None:
         """Save the current profiling cache to a JSON file.
 
+        .. deprecated:: 0.7.9
+            Use :func:`flashinfer.autotune_v2`, whose managed store supports
+            concurrent writers. Only one process at a time may write a v1
+            cache file.
+
         Serializes all cached (runner, tactic) results so they can be loaded
         later via ``load_configs()`` or ``autotune(cache=...)``, avoiding the
         need to re-run autotuning.
@@ -6769,8 +6785,8 @@ class AutoTuner:
         saved to this file, which yields to a different loaded entry). This
         ensures the saved file is always a complete, self-contained config. A
         loaded entry does
-        not replace or revive an entry another writer changed or removed in
-        this file since this process loaded or saved it there. Entries include their
+        not replace an entry another writer saved over it in this file since
+        this process loaded it from there. Entries include their
         replay/L2 measurement policy when known, so tuning can reuse results
         measured under the same policy. Legacy entries without provenance are
         treated as hot-L2 measurements.
@@ -6809,19 +6825,11 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
-        # Saves of one AutoTuner take turns, so a save that waits for the
-        # file's lock cannot write its snapshot over a newer one.
-        with self._save_lock, contextlib.ExitStack() as file_lock:
-            self._save_configs(path, file_lock)
+        _warn_v1_cache_file("AutoTuner.save_configs()")
+        self._save_configs(path)
 
-    def _save_configs(self, path: str, file_lock: contextlib.ExitStack) -> None:
-        """save_configs() with ``_save_lock`` held. ``file_lock`` holds the
-        file's lock from the read to the replace. Do not take ``_lock`` in
-        between: ``choose_one`` holds it while it profiles, and other
-        processes would wait for that."""
-        # A blocklist loaded after load_configs() must drop listed entries
-        # even if save_configs() runs before any search_cache() lookup.
-        self._drop_blocklisted_file_configs("previously loaded cache files")
+    def _save_configs(self, path: str) -> None:
+        """:meth:`save_configs` for FlashInfer's own callers, no warning."""
         with self._lock:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
@@ -6838,9 +6846,7 @@ class AutoTuner:
             }
             unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
             loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
-            always_locked = abs_path not in self._unlocked_save_paths
-            observed_generation = self._observed_cache_generations.get(abs_path)
-            blocklisted_file_keys = set(self._blocklisted_file_keys)
+            blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
             for file_key, (runner_name, tactic) in self._file_configs.items():
@@ -6877,7 +6883,6 @@ class AutoTuner:
                 ):
                     if is_unsaved:
                         blocked_unsaved.add(file_key)
-                    blocklisted_file_keys.add(file_key)
                     continue
 
                 # Store runner class name (not positional index) for robustness
@@ -6915,14 +6920,6 @@ class AutoTuner:
 
         current_meta = _collect_metadata()
 
-        # Processes that save this file at the same time take turns, or each
-        # could replace it without the entries the other has just added.
-        locked = file_lock.enter_context(
-            _file_lock(pathlib.Path(f"{abs_path}.lock"), f"Writers of {abs_path}")
-        )
-        # An entry that a concurrent save dropped looks like a removed one.
-        keep_removed = locked and always_locked
-
         # Re-read the file from disk and merge to reduce lost updates when
         # multiple processes save to the same path.  Entries from this
         # process take priority over on-disk entries, except an entry it
@@ -6938,17 +6935,18 @@ class AutoTuner:
             with open(abs_path, "r") as f:
                 disk_configs = json.load(f)
             if not isinstance(disk_configs, dict):
-                # Damaged, not another writer's removals: write every entry.
                 disk_configs = {}
-                loaded_here = {}
             disk_meta = disk_configs.pop(_METADATA_KEY, None)
             disk_generation = disk_configs.pop(_CACHE_GENERATION_KEY, None)
             disk_namespaced_records = disk_configs.pop(_NAMESPACED_RECORDS_KEY, {})
-            if dirty_namespaces and disk_generation != observed_generation:
-                raise RuntimeError(
-                    "Autotuner cache changed after it was loaded; namespaced "
-                    "records require one writer per cache path"
-                )
+            if dirty_namespaces:
+                with self._lock:
+                    observed = self._observed_cache_generations.get(abs_path)
+                if disk_generation != observed:
+                    raise RuntimeError(
+                        "Autotuner cache changed after it was loaded; namespaced "
+                        "records require one writer per cache path"
+                    )
             hard, soft = (
                 _classify_metadata_mismatches(disk_meta, current_meta)
                 if disk_meta is not None
@@ -6968,7 +6966,6 @@ class AutoTuner:
                     f"cache path for the current environment, or delete "
                     f"the file to re-prime it."
                 )
-                file_lock.close()
                 with self._lock:
                     if "hard" in self._warned_cache_mismatch:
                         logger.debug(message)
@@ -6991,24 +6988,17 @@ class AutoTuner:
                     value = disk_configs.get(file_key)
                     if isinstance(value, list) and len(value) >= 2:
                         stale[file_key] = (value[0], _json_to_tactic(value[1]))
-                locally_blocked = set(self._blocklisted_keys_in(stale, stale))
-                for file_key in locally_blocked:
+                for file_key in self._blocklisted_keys_in(stale, stale):
                     disk_configs.pop(file_key, None)
                 written_entries = {}
                 for file_key, value in configs.items():
-                    # Another writer changed or removed this key here since
-                    # this process loaded or last saved it in this file: keep
-                    # that change. A key taken out above, by this process's
-                    # own retirement or blocklist, was not removed by another
-                    # writer.
+                    # Another writer saved this key here since this process
+                    # loaded or last saved it in this file: keep that entry.
                     seen = loaded_here.get(file_key)
                     if (
                         file_key not in unsaved_tuned_file_keys
                         and seen is not None
-                        and (keep_removed or file_key in disk_configs)
-                        and file_key not in invalidated_file_keys
-                        and file_key not in locally_blocked
-                        and disk_configs.get(file_key) != seen
+                        and disk_configs.get(file_key, seen) != seen
                     ):
                         continue
                     disk_configs[file_key] = value
@@ -7031,11 +7021,14 @@ class AutoTuner:
             # poisoned by e.g. cudnn_version="unknown", which would
             # otherwise be ignored by every future load_configs() forever.
         except FileNotFoundError:
-            if dirty_namespaces and observed_generation is not None:
-                raise RuntimeError(
-                    "Autotuner cache disappeared after it was loaded; namespaced "
-                    "records require one writer per cache path"
-                ) from None
+            if dirty_namespaces:
+                with self._lock:
+                    observed = self._observed_cache_generations.get(abs_path)
+                if observed is not None:
+                    raise RuntimeError(
+                        "Autotuner cache disappeared after it was loaded; namespaced "
+                        "records require one writer per cache path"
+                    ) from None
         except json.JSONDecodeError:
             if dirty_namespaces:
                 raise RuntimeError(
@@ -7079,12 +7072,9 @@ class AutoTuner:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
             raise
-        file_lock.close()
 
         normalized_written = json.loads(json.dumps(written_entries))
         with self._lock:
-            if not locked:
-                self._unlocked_save_paths.add(abs_path)
             saved_here = self._loaded_file_entries.setdefault(abs_path, {})
             saved_here.update(normalized_written)
             # This file now holds these winners; other files still need them.
@@ -7481,7 +7471,6 @@ class AutoTuner:
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
             self._loaded_file_entries.clear()
-            self._unlocked_save_paths.clear()
             self._tuned_file_key_generations.clear()
             self._saved_tuned_generations.clear()
             self._file_config_policies.clear()

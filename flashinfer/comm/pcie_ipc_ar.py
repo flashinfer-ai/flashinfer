@@ -1077,7 +1077,7 @@ class PcieIpcAllReduceWorkspace:
                 )
         elif self.rank == 0:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            tuner.save_configs(path)
+            tuner._save_configs(path)
         # Nobody leaves before the file is on disk: a peer that rebuilt its
         # workspace first would load a half-written table.
         dist.barrier(group=self.group)
