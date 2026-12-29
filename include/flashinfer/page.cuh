@@ -727,6 +727,14 @@ cudaError_t NVFP4QuantizeAppendPagedKVCacheWithSlotMapping(
   return cudaSuccess;
 }
 
+__device__ __forceinline__ float fp8_pth_fmax_propagate_nan(float a, float b) {
+  // fmaxf drops a NaN operand in favor of the non-NaN one; bitwise check stays
+  // intact under -use_fast_math.
+  if ((__float_as_uint(a) & 0x7fffffffu) > 0x7f800000u) return a;
+  if ((__float_as_uint(b) & 0x7fffffffu) > 0x7f800000u) return b;
+  return fmaxf(a, b);
+}
+
 // Block-wide max reduction. ``kNumThreads`` must equal ``blockDim.x``. ``red`` is
 // shared scratch of at least ``(kNumThreads + 31) / 32`` floats; pass a distinct
 // buffer per reduction.
@@ -735,7 +743,7 @@ __device__ __forceinline__ float fp8_pth_block_max(float val, float* red) {
   static_assert(kNumThreads % 32 == 0, "kNumThreads must be a multiple of 32");
 #pragma unroll
   for (uint32_t offset = 16; offset > 0; offset >>= 1) {
-    val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+    val = fp8_pth_fmax_propagate_nan(val, __shfl_xor_sync(0xffffffffu, val, offset));
   }
   const uint32_t warp = threadIdx.x >> 5;
   const uint32_t lane = threadIdx.x & 31;
@@ -748,7 +756,7 @@ __device__ __forceinline__ float fp8_pth_block_max(float val, float* red) {
   if (warp == 0) {
 #pragma unroll
     for (uint32_t offset = 16; offset > 0; offset >>= 1) {
-      val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, offset));
+      val = fp8_pth_fmax_propagate_nan(val, __shfl_xor_sync(0xffffffffu, val, offset));
     }
     if (lane == 0) {
       red[0] = val;
@@ -826,8 +834,8 @@ __global__ void FP8TokenHeadQuantizeAppendPagedKVCacheWithSlotMappingKernel(
     const uint32_t dim = threadIdx.x * EPT + i;
     k_vals[i] = nvfp4_append_to_float(append_key[append_k_base + dim]);
     v_vals[i] = nvfp4_append_to_float(append_value[append_v_base + dim]);
-    amax_k = fmaxf(amax_k, fabsf(k_vals[i]));
-    amax_v = fmaxf(amax_v, fabsf(v_vals[i]));
+    amax_k = fp8_pth_fmax_propagate_nan(amax_k, fabsf(k_vals[i]));
+    amax_v = fp8_pth_fmax_propagate_nan(amax_v, fabsf(v_vals[i]));
   }
 
   constexpr uint32_t kWarpCount = (kNumThreads + 31) / 32;
@@ -837,8 +845,8 @@ __global__ void FP8TokenHeadQuantizeAppendPagedKVCacheWithSlotMappingKernel(
   amax_v = fp8_pth_block_max<kNumThreads>(amax_v, red_v);
 
   const float fp8_max = fp8_pth_max_value<FP8Type>();
-  const float k_scale = fmaxf(__fdiv_rn(amax_k, fp8_max), 1e-12f);
-  const float v_scale = fmaxf(__fdiv_rn(amax_v, fp8_max), 1e-12f);
+  const float k_scale = fp8_pth_fmax_propagate_nan(__fdiv_rn(amax_k, fp8_max), 1e-12f);
+  const float v_scale = fp8_pth_fmax_propagate_nan(__fdiv_rn(amax_v, fp8_max), 1e-12f);
 
   uint8_t* k_out =
       paged_k_cache + page_idx * k_stride_page + entry_idx * k_stride_n + head_idx * k_stride_h;
