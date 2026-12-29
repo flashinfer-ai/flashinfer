@@ -253,7 +253,11 @@ __global__ void RMSNormQuantKernel(T* __restrict__ input, T* __restrict__ weight
     for (uint32_t j = 0; j < VEC_SIZE; j++) {
       output_vec[j] =
           float(input_vec[j]) * rms_rcp * (weight_bias + float(weight_vec[j])) * scale_inv;
-      output_vec[j] = fmaxf(-max_val, fminf(output_vec[j], max_val));
+      // fminf/fmaxf return the non-NaN operand, which would clamp NaN to +max_val;
+      // keep NaN propagating into the quantized output instead.
+      output_vec[j] = isnan(output_vec[j])
+                          ? output_vec[j]
+                          : fmaxf(-max_val, fminf(output_vec[j], max_val));
     }
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
       output_vec.cast_store(output + bx * stride_output + i * num_threads * VEC_SIZE +
@@ -648,7 +652,11 @@ __global__ void FusedAddRMSNormQuantKernel(T* __restrict__ input, T* __restrict_
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; j++) {
       output_vec[j] = x_vec[j] * rms_rcp * (weight_bias + float(weight_vec[j])) * scale_inv;
-      output_vec[j] = fmaxf(-max_val, fminf(output_vec[j], max_val));
+      // fminf/fmaxf return the non-NaN operand, which would clamp NaN to +max_val;
+      // keep NaN propagating into the quantized output instead.
+      output_vec[j] = isnan(output_vec[j])
+                          ? output_vec[j]
+                          : fmaxf(-max_val, fminf(output_vec[j], max_val));
     }
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
       output_vec.cast_store(output + bx * stride_output + i * num_threads * VEC_SIZE +
