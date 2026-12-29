@@ -202,7 +202,7 @@ class PagedSelectiveTopK:
             weights_dtype=weights_dtype,
             top_k=top_k,
             backend="primsts",
-            supported={h: (512,) for h in _PRIMS_TS_FP16_ACC_TOP_K},
+            supported={h: (512, 1024, 2048) for h in _PRIMS_TS_FP16_ACC_TOP_K},
         )
         self._weights_dtype = weights_dtype
         if acc_dtype == torch.float16:

@@ -105,7 +105,7 @@ its capacity limits. For named Qwen opt into scalar weights with
 Explicit `backend="cutedsl"` and FP32 accumulation keep their existing routes.
 
 Paged decode supports the same FP16 options for H4/H8/H32/H64, D128,
-TopK 512 and page sizes 32/64/128, with unsorted, nondeterministic indices
+TopK 512/1024/2048 and page sizes 32/64/128, with unsorted, nondeterministic indices
 and no tactic overrides. The filter, sampling, and recovery mirror FP16
 accumulation (unit-scale paged decode uses FP32 only as a secondary tie-breaker
 for exact K2 cutoff ties). Keep FP16 intermediates finite on every layer and replay.

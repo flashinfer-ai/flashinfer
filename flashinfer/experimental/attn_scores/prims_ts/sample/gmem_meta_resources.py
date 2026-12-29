@@ -27,6 +27,7 @@ from cutlass.experimental.task_scheduling.resources import (
 
 from ..gmem_meta_resources import (
     GmemMetaResource,
+    decode_item_query_coords,
     decode_sample_bounds,
     decode_sample_count,
 )
@@ -65,7 +66,9 @@ class GmemGatheredMetaResource(GmemMetaResource):
     @consumer_work(returns=(GmemMetaResource.query_start,))
     @cute.jit
     def item_query_start(self, stage_info):
-        return Int32(stage_info.work_tile.tile_idx[0])
+        return decode_item_query_coords(
+            self.cfg, Int32(stage_info.work_tile.tile_idx[0])
+        )[0]
 
     @consumer_work(returns=(GmemMetaResource.page,))
     @cute.jit

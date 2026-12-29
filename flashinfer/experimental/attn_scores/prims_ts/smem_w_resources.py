@@ -39,6 +39,7 @@ from .attn_score_math import (
     relu_alu_head,
 )
 from .attn_score_utils import _epi_wg_q, _smem_stage
+from .gmem_meta_resources import decode_item_query_coords
 
 
 def _strict_query_group_halved(cfg) -> bool:
@@ -158,6 +159,9 @@ class SmemWResource(MemoryResource):
         ):
             width = min(256, self.cfg.w_stage_bytes // 2)
             stage = self._stage(stage_info, cutlass.Float16)
+            if cutlass.const_expr(self.cfg.odd_flat_w):
+                # Start at the aligned row; readers skip _row_shift halves.
+                query_start = query_start & Int32(-2)
             if prims.elect_sync():
                 for j in cutlass.range_constexpr(0, self.cfg.w_stage_bytes // 2, width):
                     prims.cp_async_bulk_tensor_shared_cta_global(
@@ -173,6 +177,14 @@ class SmemWResource(MemoryResource):
                     )
         elif cutlass.const_expr(not self.cfg.uniform_query_weight):
             self._tma(stage_info, (Int32(0), query_start))
+
+    @cute.jit
+    def _row_shift(self, stage_info: StageInfo) -> Int32:
+        """FP16 halves before the item's first row in an ``odd_flat_w`` stage."""
+        row, _ = decode_item_query_coords(
+            self.cfg, Int32(stage_info.work_tile.tile_idx[0])
+        )
+        return (row & Int32(1)) * Int32(self.cfg.num_heads)
 
     @consumer_work(returns=(weights_addr,))
     @cute.jit
@@ -252,6 +264,8 @@ class SmemWResource(MemoryResource):
             # load.ext accepts integer halfwords, not floating-point halves.
             w = self._stage(stage_info, cutlass.Int16)
             base = _epi_wg_q(self.cfg) * Int32(self.cfg.cols_per_epi_wg)
+            if cutlass.const_expr(self.cfg.odd_flat_w):
+                base += self._row_shift(stage_info)
             if cutlass.const_expr(self.cfg.banked_raster):
                 # Each lane owns four columns and broadcasts two pairs in the drain.
                 base += cute.arch.lane_idx() * 4

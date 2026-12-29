@@ -130,7 +130,6 @@ class FP8PrefillMQALogitsKernel:
         assert not self.native_lowp or (
             supports_native_recovery(
                 num_heads,
-                top_k,
                 primsts_fp16=native_fp16 and (not paged_kv or fp16_rescale is not None),
             )
             and not use_relu_trick
@@ -1161,11 +1160,23 @@ class FP8PrefillMQALogitsKernel:
     ):
         smem = indexer_memory.SmemAllocator()
         query_base = cutlass.Int32(0)
+        odd_flat_w = (
+            self.paged_kv
+            and self.weight_bytes == 2
+            and self.num_heads == 4
+            and not self.uniform_query_weight
+        )
+        w_row_shift = cutlass.Int32(0)
         if cutlass.const_expr(self.paged_kv):
             query_base = task_row_base
             mB_nkl = cute.domain_offset((query_base * self.num_heads, 0), mB_nkl)
             if cutlass.const_expr(not self.uniform_query_weight):
-                mW_tma = cute.domain_offset((query_base * self.num_heads,), mW_tma)
+                w_base = query_base
+                if cutlass.const_expr(odd_flat_w):
+                    # 4-head FP16 rows are 8 bytes; align the 1D TMA start to 16 bytes.
+                    w_row_shift = query_base & cutlass.Int32(1)
+                    w_base = query_base & cutlass.Int32(-2)
+                mW_tma = cute.domain_offset((w_base * self.num_heads,), mW_tma)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
@@ -2084,9 +2095,14 @@ class FP8PrefillMQALogitsKernel:
                         # Load weights and per-token KV boundaries
                         q_base = query_base + q_block_idx * block_q_val
                         for t_i in cutlass.range_constexpr(block_q_val):
+                            w_row_i = (
+                                min(t_i + w_row_shift, block_q_val - 1)
+                                if cutlass.const_expr(odd_flat_w)
+                                else t_i
+                            )
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = (
-                                    sW[t_i * num_heads + w_j, q_stage_local]
+                                    sW[w_row_i * num_heads + w_j, q_stage_local]
                                 ) * (
                                     0.5
                                     if cutlass.const_expr(
@@ -2455,6 +2471,11 @@ class FP8PrefillMQALogitsKernel:
                                         ):
                                             h_g = i * subtile_n + h
                                             x4 = _subview(tTR_rAcc, h, 4)
+                                            w_row = (
+                                                min(t + w_row_shift, block_q_val - 1)
+                                                if cutlass.const_expr(odd_flat_w)
+                                                else t
+                                            )
                                             if cutlass.const_expr(self.packed_weights):
                                                 packed_w = cute.make_tensor(
                                                     cute.recast_ptr(
@@ -2464,11 +2485,13 @@ class FP8PrefillMQALogitsKernel:
                                                     cute.make_layout(self.N // 2),
                                                 )
                                                 w4 = _subview(
-                                                    packed_w, (t * num_heads + h_g) // 2, 2
+                                                    packed_w,
+                                                    (w_row * num_heads + h_g) // 2,
+                                                    2,
                                                 )
                                             else:
                                                 w4 = _subview(
-                                                    sw_col, t * num_heads + h_g, 4
+                                                    sw_col, w_row * num_heads + h_g, 4
                                                 )
                                             self._accumulate_native(x4, w4, s_acc)
                                     else:
@@ -2732,9 +2755,14 @@ class FP8PrefillMQALogitsKernel:
                         ) * logits_stride0
                         q_base = query_base + q_block_idx * block_q_val
                         for t_i in cutlass.range_constexpr(block_q_val):
+                            w_row_i = (
+                                min(t_i + w_row_shift, block_q_val - 1)
+                                if cutlass.const_expr(odd_flat_w)
+                                else t_i
+                            )
                             for w_j in cutlass.range_constexpr(NUM_W_IN_REG):
                                 w_cache[t_i * NUM_W_IN_REG + w_j] = (
-                                    sW[t_i * num_heads + w_j, q_stage_local]
+                                    sW[w_row_i * num_heads + w_j, q_stage_local]
                                 ) * (
                                     0.5
                                     if cutlass.const_expr(
@@ -3099,6 +3127,11 @@ class FP8PrefillMQALogitsKernel:
                                         ):
                                             h_g = i * subtile_n + h
                                             x4 = _subview(tTR_rAcc, h, 4)
+                                            w_row = (
+                                                min(t + w_row_shift, block_q_val - 1)
+                                                if cutlass.const_expr(odd_flat_w)
+                                                else t
+                                            )
                                             if cutlass.const_expr(self.packed_weights):
                                                 packed_w = cute.make_tensor(
                                                     cute.recast_ptr(
@@ -3108,11 +3141,13 @@ class FP8PrefillMQALogitsKernel:
                                                     cute.make_layout(self.N // 2),
                                                 )
                                                 w4 = _subview(
-                                                    packed_w, (t * num_heads + h_g) // 2, 2
+                                                    packed_w,
+                                                    (w_row * num_heads + h_g) // 2,
+                                                    2,
                                                 )
                                             else:
                                                 w4 = _subview(
-                                                    sw_col, t * num_heads + h_g, 4
+                                                    sw_col, w_row * num_heads + h_g, 4
                                                 )
                                             self._accumulate_native(x4, w4, s_acc)
                                     else:

@@ -1532,12 +1532,40 @@ class AttnScoreConfig:
         return self.padded_mma_n * self.head_dim
 
     @property
+    def odd_flat_w(self) -> bool:
+        """H4 FP16 decode items whose flat W transfer can start 8 bytes off.
+
+        A 4-head FP16 row is 8 bytes, and a 1D TMA load needs a 16-byte
+        aligned start. Decode K2 starts at ``request * next_n + t * tile_q``
+        (odd when ``next_n`` is odd or a request spans tiles of odd
+        ``tile_q``), and the pipeline decode sampler (``prepared_sample_ranges``)
+        starts each ``tile_q == 1`` item directly at ``tile_idx[0]`` (odd for
+        every odd query row).
+        """
+        return (
+            self.rescale_q
+            and self.num_heads == 4
+            and not self.uniform_query_weight
+            and (
+                self.prepared_sample_ranges
+                or (
+                    self.next_n is not None
+                    and (
+                        self.next_n % 2 == 1
+                        or (self.tile_q % 2 == 1 and self.tile_q < self.next_n)
+                    )
+                )
+            )
+        )
+
+    @property
     def w_stage_bytes(self) -> int:
         if self.uniform_query_weight:
             return 0
         if self.rescale_q:
-            # H4 needs a flat transfer rounded up to TMA's 16-byte minimum.
-            return (self.mma_n + 7) // 8 * 16
+            # H4 needs a flat transfer rounded up to TMA's 16-byte minimum; an
+            # odd decode row loads from the aligned row before it.
+            return (self.mma_n + 4 * self.odd_flat_w + 7) // 8 * 16
         return self.mma_n * (Float32.width // 8)
 
     @property

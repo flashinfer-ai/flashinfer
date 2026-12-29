@@ -39,9 +39,10 @@ def is_h64_short_route(num_heads, top_k, num_keys):
     return num_heads == 64 and top_k == 2048 and num_keys <= 32 * top_k
 
 
-def supports_native_recovery(num_heads, top_k, *, primsts_fp16):
+def supports_native_recovery(num_heads, *, primsts_fp16):
+    # Recovery takes TopK at run time; the wrappers validate which TopK they serve.
     return num_heads in _FP16_ACC_TOP_K or (
-        primsts_fp16 and top_k in _PRIMS_TS_FP16_ACC_TOP_K.get(num_heads, ())
+        primsts_fp16 and num_heads in _PRIMS_TS_FP16_ACC_TOP_K
     )
 
 

@@ -120,6 +120,19 @@ def prefill_sample_count(cfg: Constexpr, end):
 
 
 @cute.jit
+def decode_item_query_coords(cfg: Constexpr[AttnScoreConfig], tile: Int32):
+    """First logical query row and request of a decode K2 or pipeline K1 item."""
+    if cutlass.const_expr(cfg.next_n is not None):
+        tiles_per_request = cute.ceil_div(cfg.next_n, cfg.tile_q)
+        request = tile // Int32(tiles_per_request)
+        row = request * Int32(cfg.next_n) + (tile % Int32(tiles_per_request)) * Int32(
+            cfg.tile_q
+        )
+        return row, request
+    return tile, tile
+
+
+@cute.jit
 def decode_tile_rows(tile: Int32, next_n: Constexpr[int], tile_q: Constexpr[int]):
     tiles_per_request = (next_n + tile_q - 1) // tile_q
     first = (tile % tiles_per_request) * tile_q
@@ -321,12 +334,7 @@ class GmemMetaResource(MemoryResource):
 
     @cute.jit
     def _query_coords(self, tile: Int32):
-        tiles_per_request = cute.ceil_div(self.cfg.next_n, self.cfg.tile_q)
-        request = tile // Int32(tiles_per_request)
-        row = request * Int32(self.cfg.next_n) + (
-            tile % Int32(tiles_per_request)
-        ) * Int32(self.cfg.tile_q)
-        return row, request
+        return decode_item_query_coords(self.cfg, tile)
 
     @cute.jit
     def _request(self, tile: Int32) -> Int32:

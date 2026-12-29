@@ -76,6 +76,57 @@ def test_tuned_decode_is_correct_eager_and_replayed(tmp_path):
     check_decode(replayed, case, 512)
 
 
+def test_tuned_fp16_decode_tiles_starting_at_odd_rows(tmp_path):
+    """H4 FP16 tuning profiles one-wave tiles that start at an odd query row.
+
+    B1 next_n=2 at 16K keys exercises tile_q=1 only while the shortlist offers
+    it; its second tile reads row 1's head weights. Each row's weights pick a
+    different key range.
+    """
+    from flashinfer import FP8PagedMQATopKWrapper
+    from flashinfer.autotuner import autotune
+
+    keys, top_k, page = DECODE_KEYS, 512, 64
+    wrapper = FP8PagedMQATopKWrapper(
+        num_heads=4,
+        max_context_length=keys,
+        max_chunk_size=2,
+        max_batch_size=1,
+        device="cuda",
+        page_size=page,
+        top_k=top_k,
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    # Keys [top_k, 2 * top_k) match head 0 and keys [2 * top_k, 3 * top_k) head 1.
+    pages_k = top_k // page
+    table = torch.zeros((1, keys // page), device="cuda", dtype=torch.int32)
+    table[0, pages_k : 2 * pages_k] = 1
+    table[0, 2 * pages_k : 3 * pages_k] = 2
+    pool = torch.zeros((3, page, 1, 132), device="cuda", dtype=torch.uint8)
+    pages = pool.view(3, -1)
+    values = pages[:, : page * 128].view(torch.float8_e4m3fn).view(3, page, 128)
+    values[1, :, :64].fill_(2)
+    values[2, :, 64:].fill_(2)
+    pages[:, page * 128 :].view(torch.float32).fill_(1)
+    q = torch.zeros((1, 2, 4, 128), device="cuda")
+    q[:, :, 0, :64] = 448
+    q[:, :, 1, 64:] = 448
+    q = q.to(torch.float8_e4m3fn)
+    weights = torch.zeros((1, 2, 4), device="cuda", dtype=torch.float16)
+    weights[0, 0, :2] = torch.tensor([1 / 128, 1 / 1024])
+    weights[0, 1, :2] = torch.tensor([1 / 1024, 1 / 128])
+    lengths = torch.full((1,), keys, device="cuda", dtype=torch.int32)
+    wrapper.plan(lengths, table, next_n=2)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        wrapper.run(q, weights, pool)
+    indices = wrapper.run(q, weights, pool).view(2, top_k).sort().values
+    winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    assert torch.equal(indices[0], winners + top_k)
+    assert torch.equal(indices[1], winners + 2 * top_k)
+
+
 def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
     from flashinfer.autotuner import autotune
 

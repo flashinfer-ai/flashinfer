@@ -178,9 +178,9 @@ class FP8PagedMQATopKWrapper:
             Filter QK accumulation defaults to FP32. Opt in with
             ``acc_dtype=torch.float16`` and ``torch.float16`` for both
             ``weights_dtype`` and ``logits_dtype`` with FP8 inputs, head
-            dimension 128, 4/8/32/64 heads, and ``top_k=512``. This supports
-            ordinary unsorted, nondeterministic index selection without ``spec`` or
-            tactic overrides.
+            dimension 128, 4/8/32/64 heads, and ``top_k`` 512, 1024 or 2048.
+            This supports ordinary unsorted, nondeterministic index selection
+            without ``spec`` or tactic overrides.
             Generic Q must fill the E4M3FN range (448 / amax per head).
             The filter multiplies Q by ``2**-9`` in shared memory before MMA
             and multiplies the weights by 512, using the actual per-key scales.

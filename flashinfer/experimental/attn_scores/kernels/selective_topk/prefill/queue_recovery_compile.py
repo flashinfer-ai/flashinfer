@@ -55,13 +55,13 @@ def _compile_gemm(
     if native_fp16 and (
         qkv_dtype not in ("fp8", "mxfp4")
         or not supports_native_recovery(
-            heads, k, primsts_fp16=runtime_grid and qkv_dtype == "fp8"
+            heads, primsts_fp16=runtime_grid and qkv_dtype == "fp8"
         )
         or safe_relu
     ):
         raise ValueError(
             "native_fp16 requires H4/H32/H64 FP8 or MXFP4 inputs "
-            "(H8 FP8 also supported at TopK 512 or 2048 with the PrimsTS runtime grid) "
+            "(H8 FP8 also supported with the PrimsTS runtime grid) "
             "and FP16/BF16/FP32 logits with strict sampler"
         )
     if native_bf16 and (
