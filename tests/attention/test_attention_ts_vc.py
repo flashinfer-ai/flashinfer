@@ -38,15 +38,11 @@ from flashinfer.attention.prims_ts import (
 )
 from flashinfer.attention.prims_ts.variants import vc_attention as vca
 from flashinfer.attention.prims_ts.variants.vc_attention.quantization import (
-    vc_quantize_int8,
-    vc_quantize_repair_int8,
     VC_KMEANS_ITERS,
     VCAttentionOperands,
     VCAttentionPreprocessor,
     hadamard_matrix,
     vc_quantize,
-    vc_quantize_fp8,
-    vc_quantize_repair,
     vc_token_permutation,
 )
 
@@ -59,18 +55,13 @@ _REQUIRES_VC_GPU = pytest.mark.skipif(
 
 _FP8 = torch.float8_e4m3fn
 _INT8 = torch.int8
-# The QK8 quantizers (means, repair) by Q/K code type.
-_QK8_QUANTIZERS = {
-    _FP8: (vc_quantize_fp8, vc_quantize_repair),
-    _INT8: (vc_quantize_int8, vc_quantize_repair_int8),
-}
 # INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120).
 _INT8_QK_GPU = pytest.mark.skipif(
     torch.cuda.is_available()
     and torch.cuda.get_device_capability() not in vca.VC_INT8_QK_COMPUTE_CAPABILITIES,
     reason="INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120)",
 )
-# The code type VCAttentionPreprocessor picks on this GPU: INT8 on SM90/SM100/SM120, E4M3 elsewhere.
+# The default QK8 code type on this GPU: INT8 on SM90/SM100/SM120, E4M3 elsewhere.
 _QK8 = vca.vc_qk8_dtype("cuda") if torch.cuda.is_available() else _FP8
 _HEAD_DIM = 128
 
@@ -128,6 +119,7 @@ def _pad_tokens(x: torch.Tensor, block: int) -> torch.Tensor:
 
 @torch.no_grad()
 def _reference_quantize(
+    q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     *,
@@ -180,6 +172,7 @@ def _reference_quantize(
     v8 = (residual / v_scale.unsqueeze(1)).to(torch.float8_e4m3fn)
     mean = mean.permute(0, 2, 1, 3).contiguous()  # [B, H, T, D]
     return VCAttentionOperands(
+        q=q,
         k=k_p.contiguous(),
         v=v8.contiguous(),
         v_scale=v_scale,
@@ -430,17 +423,6 @@ def _plan(
     wrapper.plan(**{**arguments, **overrides})
 
 
-def _quantize(case: _VCCase, q, k, v):
-    qk8 = _QK8_QUANTIZERS.get(case.qk_dtype)  # None under QK16
-    if case.repair_budget and qk8 is not None:
-        return qk8[1](k, v, budget=case.repair_budget, q=q)
-    if case.repair_budget:
-        return vc_quantize_repair(k, v, budget=case.repair_budget)
-    if qk8 is not None:
-        return qk8[0](q, k, v)
-    return vc_quantize(k, v)
-
-
 def _run_case(case: _VCCase):
     q, k, v = _random_inputs(
         case.batch_size, case.seq_len, case.num_heads, seq_len_q=case.seq_len_q
@@ -449,21 +431,30 @@ def _run_case(case: _VCCase):
         tile = torch.arange(case.seq_len, device=k.device) // vca.VC_K_BLOCK_SIZE
         gain = 1 + case.k_tile_gain * (tile % 5 - 2) / 2
         k = (k.float() * gain[None, :, None, None]).to(k.dtype)
-    ops = _quantize(case, q, k, v)
-    q_run = q if ops.q is None else ops.q
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    repair_tokens = (
+        vca.vc_repair_tokens(case.seq_len, case.repair_budget)
+        if case.repair_budget
+        else 0
+    )
+    vc_cfg = VCAttentionConfig(demean=not repair_tokens, repair_tokens=repair_tokens)
     if case.one_shot:
+        ops = vc_quantize(
+            q,
+            k,
+            v,
+            qk_dtype=case.qk_dtype,
+            demean=vc_cfg.demean,
+            repair_tokens=repair_tokens,
+        )
         out = batch_prefill(
-            q_run,
+            ops.q,
             ops.k,
             ops.v,
             softmax_scale=sm_scale,
             out_dtype=torch.bfloat16,
             vc=ops.params,
-            vc_config=VCAttentionConfig(
-                demean=ops.demean,
-                repair_tokens=ops.repair_tokens,
-            ),
+            vc_config=vc_cfg,
         )
     else:
         wrapper = BatchPrefillTSWrapper()
@@ -475,14 +466,12 @@ def _run_case(case: _VCCase):
             sm_scale=sm_scale,
             qk_dtype=case.qk_dtype,
             seq_len_q=case.seq_len_q,
-            vc_config=VCAttentionConfig(
-                demean=ops.demean,
-                repair_tokens=ops.repair_tokens,
-            ),
+            vc_config=vc_cfg,
         )
-        out = wrapper.run(q_run, ops.k, ops.v, vc=ops.params)
-    reference = vca.vc_reference(q, ops, sm_scale=sm_scale)
-    if case.repair_budget and case.qk_dtype not in _QK8_QUANTIZERS:
+        ops = wrapper.prepare_vc(q, k, v)
+        out = wrapper.run(ops.q, ops.k, ops.v, vc=ops.params)
+    reference = vca.vc_reference(ops, sm_scale=sm_scale)
+    if case.repair_budget and case.qk_dtype not in vca.VC_QK8_DTYPES:
         # Under QK8 the repair tiles carry their own K scale, so their key
         # copies are not byte identical and this match does not apply.
         torch.testing.assert_close(
@@ -540,40 +529,41 @@ def test_vc_mean_step():
     with demean off equals the means plan fed zero tile means and differs from a
     run whose means are non-zero."""
     q, k, v = _random_inputs(1, 1024, 2)
-    ops = vc_quantize(k, v)
     wrapper = BatchPrefillTSWrapper()
     _plan(wrapper, batch_size=1, seq_len=1024, num_heads=2)
+    ops = wrapper.prepare_vc(q, k, v)
     outs = {}
     for name, value in (("zero", 0.0), ("one", 1.0)):
         mean = torch.full_like(ops.mean, value)
         mu = _pack_tile_means(mean, ops.v_scale)
-        outs[name] = wrapper.run(q, ops.k, ops.v, vc=replace(ops.params, tile_means=mu))
+        outs[name] = wrapper.run(
+            ops.q, ops.k, ops.v, vc=replace(ops.params, tile_means=mu)
+        )
     torch.testing.assert_close(
         outs["one"].float() - outs["zero"].float(),
         torch.ones_like(outs["zero"], dtype=torch.float32),
         rtol=0,
         atol=1.6e-2,
     )
-    plain = vc_quantize(k, v, perm=ops.perm, demean=False)
-    assert plain.params.tile_means is None
     wrapper_off = BatchPrefillTSWrapper()
     _plan(
         wrapper_off,
         batch_size=1,
         seq_len=1024,
         num_heads=2,
-        vc_config=VCAttentionConfig(
-            demean=plain.demean,
-            repair_tokens=plain.repair_tokens,
-        ),
+        vc_config=VCAttentionConfig(demean=False),
     )
-    out_off = wrapper_off.run(q, plain.k, plain.v, vc=plain.params)
+    plain = wrapper_off.prepare_vc(q, k, v, perm=ops.perm)
+    assert plain.params.tile_means is None
+    out_off = wrapper_off.run(plain.q, plain.k, plain.v, vc=plain.params)
     zero_mu = _pack_tile_means(torch.zeros_like(ops.mean), plain.v_scale)
     out_on = wrapper.run(
-        q, plain.k, plain.v, vc=replace(plain.params, tile_means=zero_mu)
+        plain.q, plain.k, plain.v, vc=replace(plain.params, tile_means=zero_mu)
     )
     torch.testing.assert_close(out_on, out_off, rtol=0, atol=0)
-    assert not torch.equal(wrapper.run(q, ops.k, ops.v, vc=ops.params), outs["zero"])
+    assert not torch.equal(
+        wrapper.run(ops.q, ops.k, ops.v, vc=ops.params), outs["zero"]
+    )
 
 
 @_REQUIRES_VC_GPU
@@ -655,9 +645,11 @@ def test_vc_kernel_config_rejects_invalid_profiles():
 @_REQUIRES_VC_GPU
 def test_vc_run_rejects_mismatched_operands():
     q, k, v = _random_inputs(1, 1024, 2)
-    ops = vc_quantize(k, v)
     wrapper = BatchPrefillTSWrapper()
+    with pytest.raises(RuntimeError, match="plan\\(\\) must be called"):
+        wrapper.prepare_vc(q, k, v)
     _plan(wrapper, batch_size=1, seq_len=1024, num_heads=2)
+    ops = wrapper.prepare_vc(q, k, v)
     good = ops.params
     with pytest.raises(ValueError, match="v_scale must have shape"):
         wrapper.run(q, ops.k, ops.v, vc=replace(good, v_scale=good.v_scale[:, :, :-1]))
@@ -682,16 +674,21 @@ def test_vc_run_rejects_mismatched_operands():
             _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
     else:
         _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+        with pytest.raises(ValueError, match="requires a plan built with vc_config"):
+            plain.prepare_vc(q, k, v)
         with pytest.raises(ValueError, match="rejected by a plan without"):
             plain.run(q, ops.k, ops.v, vc=good)
-    ops8 = vc_quantize_fp8(q, k, v)
-    with pytest.raises(ValueError, match="belong to VC-Attention-QK8"):
-        wrapper.run(q, ops.k, ops.v, vc=replace(good, k_scale=ops8.k_scale))
     qk8 = BatchPrefillTSWrapper()
     _plan(qk8, batch_size=1, seq_len=1024, num_heads=2, qk_dtype=_FP8)
+    ops8 = qk8.prepare_vc(q, k, v)
+    assert ops8.q.dtype == _FP8 and ops8.k.dtype == _FP8
+    with pytest.raises(ValueError, match="belong to VC-Attention-QK8"):
+        wrapper.run(q, ops.k, ops.v, vc=replace(good, k_scale=ops8.k_scale))
     good8 = ops8.params
     if _QK8 is _INT8:
-        # INT8 Q/K plans default to the E4M3 V and bf16 output VC supplies.
+        # INT8 Q/K plans default to the E4M3 V and bf16 output VC supplies,
+        # and prepare_vc derives INT8 directly from plan() while qk8 above
+        # derived E4M3 on the same GPU.
         defaults = BatchPrefillTSWrapper()
         _plan(
             defaults,
@@ -704,6 +701,8 @@ def test_vc_run_rejects_mismatched_operands():
         )
         geometry = defaults.plan_state.geometry
         assert (geometry.pv_dtype, geometry.out_dtype) == (_FP8, torch.bfloat16)
+        ops_i8 = defaults.prepare_vc(q, k, v)
+        assert ops_i8.q.dtype == _INT8 and ops_i8.k.dtype == _INT8
     with pytest.raises(ValueError, match="k_scale must have shape"):
         qk8.run(
             ops8.q, ops8.k, ops8.v, vc=replace(good8, k_scale=good8.k_scale[:, :-1])
@@ -721,12 +720,12 @@ def test_one_shot_vc_config_requires_the_operands():
     with pytest.raises(ValueError, match="vc_config requires"):
         batch_prefill(q, q, q.to(_FP8), vc_config=VCAttentionConfig())
     q, k, v = _random_inputs(1, 1024, 2)
-    repair = vc_quantize_repair(k, v, budget=0.02)
+    repair = vc_quantize(q, k, v, repair_budget=0.02)
     with pytest.raises(NotImplementedError, match="does not run V repair"):
-        batch_prefill(q, repair.k, repair.v, vc=repair.params)
+        batch_prefill(repair.q, repair.k, repair.v, vc=repair.params)
     with pytest.raises(NotImplementedError, match="does not run V repair"):
         batch_prefill(
-            q,
+            repair.q,
             repair.k,
             repair.v,
             vc=repair.params,
@@ -737,10 +736,10 @@ def test_one_shot_vc_config_requires_the_operands():
         )
 
 
-@pytest.mark.parametrize("qk8_dtype", [torch.float8_e4m3fn, torch.int8])
+@pytest.mark.parametrize("qk_dtype", [torch.float8_e4m3fn, torch.int8])
 @pytest.mark.parametrize("enable_pdl", [True, False])
 def test_vc_prepare_compiles_enable_pdl_into_every_pass(
-    monkeypatch, enable_pdl, qk8_dtype
+    monkeypatch, enable_pdl, qk_dtype
 ):
     """enable_pdl is in every pass's cache key and compiled kernel object, for
     both Q/K code types."""
@@ -756,11 +755,11 @@ def test_vc_prepare_compiles_enable_pdl_into_every_pass(
     monkeypatch.setattr(prepare.cute, "compile", lambda kernel, *a, **kw: kernel)
     # QK8 with repair builds all five passes.
     prepare.compiled.__wrapped__(
-        torch.bfloat16, qk8_dtype, False, 1, 1000, 2, 500, 100, enable_pdl
+        torch.bfloat16, qk_dtype, False, 1, 1000, 2, 500, 100, enable_pdl
     )
     assert set(builds) == {"p1", "p2", "select", "rows", "qk"}
     for spec, compile_fn in builds.values():
-        assert spec[1] == str(qk8_dtype)
+        assert spec[1] == str(qk_dtype)
         assert spec[-1] is enable_pdl
         assert compile_fn().enable_pdl is enable_pdl
 
@@ -770,16 +769,8 @@ def test_vc_quantize_entry_points_take_enable_pdl():
 
     for fn in (
         vc_quantize,
-        vc_quantize_fp8,
-        vc_quantize_int8,
-        vc_quantize_repair,
-        vc_quantize_repair_int8,
         VCAttentionPreprocessor.prepare,
         prepare.vc_prepare,
-        prepare.vc_prepare_fp8,
-        prepare.vc_prepare_int8,
-        prepare.vc_prepare_repair,
-        prepare.vc_prepare_repair_int8,
     ):
         last = list(inspect.signature(fn).parameters.values())[-1]
         assert last.name == "enable_pdl", fn.__qualname__
@@ -790,10 +781,11 @@ def test_vc_quantize_entry_points_take_enable_pdl():
 @_REQUIRES_VC_GPU
 @pytest.mark.parametrize("batch,seq_len,heads", [(1, 2000, 2), (2, 4096, 4)])
 def test_vc_quantize_fused_matches_reference(batch, seq_len, heads):
-    _, k, v = _random_inputs(batch, seq_len, heads)
+    q, k, v = _random_inputs(batch, seq_len, heads)
     perm = vc_token_permutation(v)[0]
-    ref = _reference_quantize(k, v, perm=perm)
-    fused = vc_quantize(k, v, perm=perm)
+    ref = _reference_quantize(q, k, v, perm=perm)
+    fused = vc_quantize(q, k, v, perm=perm)
+    assert fused.q is q
     assert torch.equal(fused.k, ref.k)
     torch.testing.assert_close(fused.v_scale, ref.v_scale, rtol=1e-6, atol=0)
     torch.testing.assert_close(fused.mean, ref.mean, rtol=1e-5, atol=1e-6)
@@ -812,7 +804,7 @@ def test_vc_quantize_fp8_fused_matches_reference(batch, seq_len, heads, qk_dtype
     q, k, v = _random_inputs(batch, seq_len, heads)
     perm = vc_token_permutation(v)[0]
     ref = _reference_quantize_fp8(q, k, v, qk_dtype=qk_dtype, perm=perm)
-    fused = _QK8_QUANTIZERS[qk_dtype][0](q, k, v, perm=perm)
+    fused = vc_quantize(q, k, v, qk_dtype=qk_dtype, perm=perm)
     assert fused.q.dtype == qk_dtype and fused.k.dtype == qk_dtype
     torch.testing.assert_close(fused.q_scale, ref.q_scale, rtol=1e-6, atol=0)
     torch.testing.assert_close(fused.k_scale, ref.k_scale, rtol=1e-6, atol=0)
@@ -834,10 +826,10 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
     E4M3 (V); the repair tiles hold the tokens of largest residual energy
     (copied keys, then E4M3 residuals that complement the stored V codes), then
     zero rows."""
-    _, k, v = _random_inputs(batch, seq_len, heads)
+    q, k, v = _random_inputs(batch, seq_len, heads)
     budget = 0.02
-    ops = vc_quantize_repair(k, v, budget=budget)
-    selected = max(1, round(budget * seq_len))
+    ops = vc_quantize(q, k, v, repair_budget=budget)
+    selected = vca.vc_repair_tokens(seq_len, budget)
     whole = seq_len // vca.VC_K_BLOCK_SIZE * vca.VC_K_BLOCK_SIZE
     shift = ops.repair_tiles * vca.VC_K_BLOCK_SIZE
     vs = (v.float().abs().amax(dim=1) / vca.E4M3_MAX).clamp_min(1e-12)
@@ -883,7 +875,7 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
     # cutoff get the repair rows.
     tied_v = v[:, 1:2].expand_as(v).clone()
     tied_v[:, 0] = v[:, 0] * 8
-    tied = vc_quantize_repair(k, tied_v, budget=budget)
+    tied = vc_quantize(q, k, tied_v, repair_budget=budget)
     tied_vs = (tied_v.float().abs().amax(dim=1) / vca.E4M3_MAX).unsqueeze(1)
     tied_energy = (
         ((tied_v.float() - (tied_v.float() / tied_vs).to(_FP8).float() * tied_vs) ** 2)
@@ -905,14 +897,25 @@ def test_vc_preprocessor_step_schedule():
     is off and the permutation the window left behind is kept (paper Section 3.4)."""
     q, k, v = _random_inputs(1, 1024, 2)
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
-    wrapper = BatchPrefillTSWrapper()
-    _plan(wrapper, batch_size=1, seq_len=1024, num_heads=2, sm_scale=sm_scale)
+    wrappers = {}
+    for demean in (True, False):
+        w = BatchPrefillTSWrapper()
+        _plan(
+            w,
+            batch_size=1,
+            seq_len=1024,
+            num_heads=2,
+            sm_scale=sm_scale,
+            vc_config=VCAttentionConfig(demean=demean),
+        )
+        wrappers[demean] = w
     prep = VCAttentionPreprocessor()
     exact = torch.nn.functional.scaled_dot_product_attention(
         q.float().transpose(1, 2), k.float().transpose(1, 2), v.float().transpose(1, 2)
     ).transpose(1, 2)
     rng_state = torch.cuda.get_rng_state()
-    step0 = prep.prepare(k, v, denoise_step=(0, 40))
+    demean0, perm0_ref = prep.step(v, denoise_step=(0, 40))
+    step0 = wrappers[demean0].prepare_vc(q, k, v, perm=perm0_ref)
     assert step0.demean
     perm0 = step0.perm.clone()
     # The k-means leaves the caller's generator untouched.
@@ -921,12 +924,12 @@ def test_vc_preprocessor_step_schedule():
     # depends neither on the generation before it nor on the other batch
     # elements.
     assert torch.equal(
-        VCAttentionPreprocessor().prepare(k, v, denoise_step=(0, 40)).perm, perm0
+        VCAttentionPreprocessor().step(v, denoise_step=(0, 40))[1], perm0
     )
-    batched = VCAttentionPreprocessor().prepare(
-        torch.cat([k, k.flip(1)]), torch.cat([v, v.flip(1)]), denoise_step=(0, 40)
+    _, batched_perm = VCAttentionPreprocessor().step(
+        torch.cat([v, v.flip(1)]), denoise_step=(0, 40)
     )
-    assert torch.equal(batched.perm[:1], perm0)
+    assert torch.equal(batched_perm[:1], perm0)
     # A long sequence repeats the grouping too. One cluster label that flips
     # between runs would move every tile behind it.
     long_v = _random_inputs(1, 524288, 1)[2]
@@ -953,88 +956,88 @@ def test_vc_preprocessor_step_schedule():
             two_rows.to(torch.bfloat16).contiguous(), num_clusters=2
         )[1]
     assert centroids.unique().tolist() == [4.0, 5.0]
-    out = wrapper.run(q, step0.k, step0.v, vc=step0.params)
+    out = wrappers[step0.demean].run(step0.q, step0.k, step0.v, vc=step0.params)
     assert (
-        _relative_error(out.float(), vca.vc_reference(q, step0, sm_scale=sm_scale))
-        < 6e-2
+        _relative_error(out.float(), vca.vc_reference(step0, sm_scale=sm_scale)) < 6e-2
     )
-    step1 = prep.prepare(k, v, denoise_step=(1, 40))
+    step1 = prep.prepare(q, k, v, denoise_step=(1, 40))
     assert torch.equal(step1.perm, perm0)  # no refresh at step 1
     perm_ptr = prep.groupings[(1, 1024, 2, None)]["perm"].data_ptr()
-    step4 = prep.prepare(k, v.flip(1), denoise_step=(4, 40))
+    step4 = prep.prepare(q, k, v.flip(1), denoise_step=(4, 40))
     assert not torch.equal(step4.perm, perm0)  # refreshed at step 4
     # The new grouping lands in the existing buffer so a captured CUDA graph reads it.
     assert prep.groupings[(1, 1024, 2, None)]["perm"].data_ptr() == perm_ptr
-    late = prep.prepare(k, v, denoise_step=(20, 40))  # V-Smooth off
+    demean_late, perm_late = prep.step(v, denoise_step=(20, 40))  # V-Smooth off
+    late = wrappers[demean_late].prepare_vc(q, k, v, perm=perm_late)
     assert not late.demean
     assert torch.equal(late.perm, step4.perm)
     # A later generation that begins before the last refresh starts cold, as
     # for a sampler that starts late. The grouping matches a fresh
     # preprocessor's.
-    prep.prepare(k, v.flip(1), denoise_step=(8, 40))
-    assert torch.equal(prep.prepare(k, v, denoise_step=(4, 40)).perm, perm0)
+    prep.step(v.flip(1), denoise_step=(8, 40))
+    assert torch.equal(prep.step(v, denoise_step=(4, 40))[1], perm0)
     # The same holds after the previous generation ran past the smooth window
     # and the new one begins at a step that is not a refresh step.
-    prep.prepare(k, v.flip(1), denoise_step=(20, 40))
-    assert torch.equal(prep.prepare(k, v, denoise_step=(1, 16)).perm, perm0)
+    prep.step(v.flip(1), denoise_step=(20, 40))
+    assert torch.equal(prep.step(v, denoise_step=(1, 16))[1], perm0)
     # Outside the smooth window a new generation runs in input order instead of
     # on the previous generation's permutation.
-    prep.prepare(k, v, denoise_step=(20, 40))
-    stale = prep.prepare(k, v, denoise_step=(19, 40))
-    assert not stale.demean
-    assert torch.equal(stale.perm, torch.arange(1024).to(stale.perm).expand(1, 2, -1))
+    prep.step(v, denoise_step=(20, 40))
+    stale_demean, stale_perm = prep.step(v, denoise_step=(19, 40))
+    assert not stale_demean
+    assert torch.equal(stale_perm, torch.arange(1024).to(stale_perm).expand(1, 2, -1))
     # A CUDA graph runner names the step kind in place of a step. There is no
     # step bookkeeping and a missing grouping starts cold. The cold graph
     # replays the fixed seed rows and matches the eager grouping.
     runner_prep = VCAttentionPreprocessor()
-    assert torch.equal(runner_prep.prepare(k, v, mode="keep").perm, perm0)
-    warm = runner_prep.prepare(k, v.flip(1), mode="warm")
-    assert warm.demean and not torch.equal(warm.perm, perm0)
-    plain = runner_prep.prepare(k, v, mode="plain")
-    assert not plain.demean and torch.equal(plain.perm, warm.perm)
-    assert torch.equal(runner_prep.prepare(k, v, mode="cold").perm, perm0)
+    assert torch.equal(runner_prep.step(v, mode="keep")[1], perm0)
+    warm_demean, warm_perm = runner_prep.step(v.flip(1), mode="warm")
+    assert warm_demean and not torch.equal(warm_perm, perm0)
+    plain_demean, plain_perm = runner_prep.step(v, mode="plain")
+    assert not plain_demean and torch.equal(plain_perm, warm_perm)
+    assert torch.equal(runner_prep.step(v, mode="cold")[1], perm0)
     assert runner_prep.last_step is None
     static_v = v.clone()
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for _ in range(2):
-            runner_prep.prepare(k, static_v, mode="cold")
+            runner_prep.prepare(q, k, static_v, mode="cold")
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = runner_prep.prepare(k, static_v, mode="cold")
+        captured = runner_prep.prepare(q, k, static_v, mode="cold")
     static_v.copy_(v.flip(1))
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(
-        captured.perm, VCAttentionPreprocessor().prepare(k, v.flip(1), mode="cold").perm
+        captured.perm, VCAttentionPreprocessor().step(v.flip(1), mode="cold")[1]
     )
     static_v.copy_(v)
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured.perm, perm0)
-    wrapper_late = BatchPrefillTSWrapper()
+    out_late = wrappers[late.demean].run(late.q, late.k, late.v, vc=late.params)
+    assert _relative_error(out_late.float(), exact) < 1e-1
+    # The same schedule drives QK8 preparation for any planned QK8 dtype.
+    qk8_wrapper = BatchPrefillTSWrapper()
     _plan(
-        wrapper_late,
+        qk8_wrapper,
         batch_size=1,
         seq_len=1024,
         num_heads=2,
         sm_scale=sm_scale,
-        vc_config=VCAttentionConfig(
-            demean=late.demean,
-            repair_tokens=late.repair_tokens,
-        ),
+        qk_dtype=_QK8,
     )
-    out_late = wrapper_late.run(q, late.k, late.v, vc=late.params)
-    assert _relative_error(out_late.float(), exact) < 1e-1
-    # The same schedule drives the QK8 preparation, which also returns coded Q.
-    qk8 = VCAttentionPreprocessor().prepare(k, v, q=q, denoise_step=(0, 40))
-    assert qk8.q.dtype == _QK8 and qk8.q_scale is not None and qk8.demean
-    assert torch.equal(qk8.v_scale, vc_quantize_fp8(q, k, v, perm=qk8.perm).v_scale)
+    qk8_demean, qk8_perm = VCAttentionPreprocessor().step(v, denoise_step=(0, 40))
+    qk8 = qk8_wrapper.prepare_vc(q, k, v, perm=qk8_perm)
+    assert qk8_demean and qk8.q.dtype == _QK8 and qk8.q_scale is not None and qk8.demean
+    assert torch.equal(
+        qk8.v_scale, vc_quantize(q, k, v, qk_dtype=_FP8, perm=qk8.perm).v_scale
+    )
     # A token range groups only the tokens inside it. The others follow in
     # input order.
-    ranged = VCAttentionPreprocessor().prepare(k, v, grouped_tokens=(200, 900)).perm
+    ranged = VCAttentionPreprocessor().step(v, grouped_tokens=(200, 900))[1]
     assert torch.equal(
         ranged[..., :700].sort(dim=-1).values,
         torch.arange(200, 900).to(ranged).expand(1, 2, -1),
@@ -1043,17 +1046,17 @@ def test_vc_preprocessor_step_schedule():
     assert torch.equal(ranged[..., 700:], rest.expand(1, 2, -1))
     # A refresh with the range warm-starts from the range's centroids.
     ranged_prep = VCAttentionPreprocessor()
-    ranged_prep.prepare(k, v, grouped_tokens=(200, 900), denoise_step=(0, 40))
-    refreshed = ranged_prep.prepare(
-        k, v.flip(1), grouped_tokens=(200, 900), denoise_step=(4, 40)
+    ranged_prep.step(v, grouped_tokens=(200, 900), denoise_step=(0, 40))
+    _, refreshed = ranged_prep.step(
+        v.flip(1), grouped_tokens=(200, 900), denoise_step=(4, 40)
     )
-    assert torch.equal(refreshed.perm[..., 700:], rest.expand(1, 2, -1))
+    assert torch.equal(refreshed[..., 700:], rest.expand(1, 2, -1))
     # A new generation seen through one grouping cold-starts the others too.
     # The range here last refreshed at step 4 of the previous generation.
-    ranged_prep.prepare(k, v, denoise_step=(20, 40))
-    ranged_prep.prepare(k, v, denoise_step=(0, 40))
+    ranged_prep.step(v, denoise_step=(20, 40))
+    ranged_prep.step(v, denoise_step=(0, 40))
     assert torch.equal(
-        ranged_prep.prepare(k, v, grouped_tokens=(200, 900), denoise_step=(1, 40)).perm,
+        ranged_prep.step(v, grouped_tokens=(200, 900), denoise_step=(1, 40))[1],
         ranged,
     )
 
@@ -1294,7 +1297,6 @@ def test_vc_long_kv_fp22_and_int64_prepare():
 
     # Biased V with demean=False catches Hopper FP22 under-accumulation.
     v_bias = (v.float() + 2.0).to(torch.bfloat16)
-    ops_plain = vc_quantize_fp8(q, k, v_bias, perm=perm, demean=False)
     w_plain = BatchPrefillTSWrapper()
     _plan(
         w_plain,
@@ -1306,8 +1308,9 @@ def test_vc_long_kv_fp22_and_int64_prepare():
         seq_len_q=seq_q,
         vc_config=VCAttentionConfig(demean=False),
     )
+    ops_plain = w_plain.prepare_vc(q, k, v_bias, perm=perm)
     out_plain = w_plain.run(ops_plain.q, ops_plain.k, ops_plain.v, vc=ops_plain.params)
-    ref_plain = vca.vc_reference(q, ops_plain, sm_scale=sm_scale)
+    ref_plain = vca.vc_reference(ops_plain, sm_scale=sm_scale)
     assert torch.isfinite(out_plain).all()
     assert _relative_error(out_plain.float(), ref_plain) < 3e-2
 
@@ -1316,7 +1319,6 @@ def test_vc_long_kv_fp22_and_int64_prepare():
     q_corr = (q.float() + 0.5).to(torch.bfloat16)
     k_corr = (k.float() + 0.5 * sign).to(torch.bfloat16)
     v_corr = (v.float() * 0.2 + 2.0 * sign).to(torch.bfloat16)
-    ops_corr = vc_quantize_fp8(q_corr, k_corr, v_corr, perm=perm, demean=True)
     w_corr = BatchPrefillTSWrapper()
     _plan(
         w_corr,
@@ -1328,8 +1330,9 @@ def test_vc_long_kv_fp22_and_int64_prepare():
         seq_len_q=seq_q,
         vc_config=VCAttentionConfig(demean=True),
     )
+    ops_corr = w_corr.prepare_vc(q_corr, k_corr, v_corr, perm=perm)
     out_corr = w_corr.run(ops_corr.q, ops_corr.k, ops_corr.v, vc=ops_corr.params)
-    ref_corr = vca.vc_reference(q_corr, ops_corr, sm_scale=sm_scale)
+    ref_corr = vca.vc_reference(ops_corr, sm_scale=sm_scale)
     assert torch.isfinite(out_corr).all()
     assert _relative_error(out_corr.float(), ref_corr) < 3e-2
 
@@ -1344,7 +1347,6 @@ def test_vc_expcast_large_logits():
     k = torch.full((1, 128, 1, _HEAD_DIM), 16.0, device=device, dtype=torch.bfloat16)
     v = torch.ones((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
     perm = torch.arange(128, device=device, dtype=torch.int32).view(1, 1, -1)
-    ops = vc_quantize(k, v, perm=perm, demean=False)
     w = BatchPrefillTSWrapper()
     _plan(
         w,
@@ -1356,7 +1358,8 @@ def test_vc_expcast_large_logits():
         seq_len_q=1,
         vc_config=VCAttentionConfig(demean=False),
     )
-    out = w.run(q, ops.k, ops.v, vc=ops.params)
+    ops = w.prepare_vc(q, k, v, perm=perm)
+    out = w.run(ops.q, ops.k, ops.v, vc=ops.params)
     assert torch.isfinite(out).all()
     torch.testing.assert_close(
         out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
@@ -1371,7 +1374,6 @@ def test_vc_expcast_large_logits():
         k_huge = torch.full(
             (1, 128, 1, _HEAD_DIM), 8192.0, device=device, dtype=torch.bfloat16
         )
-        ops_huge = vc_quantize(k_huge, v, perm=perm, demean=False)
         w_huge = BatchPrefillTSWrapper()
         _plan(
             w_huge,
@@ -1383,7 +1385,8 @@ def test_vc_expcast_large_logits():
             seq_len_q=1,
             vc_config=VCAttentionConfig(demean=False),
         )
-        out_huge = w_huge.run(q_huge, ops_huge.k, ops_huge.v, vc=ops_huge.params)
+        ops_huge = w_huge.prepare_vc(q_huge, k_huge, v, perm=perm)
+        out_huge = w_huge.run(ops_huge.q, ops_huge.k, ops_huge.v, vc=ops_huge.params)
         assert torch.isfinite(out_huge).all()
         torch.testing.assert_close(
             out_huge.float(),
@@ -1407,7 +1410,6 @@ def test_vc_expcast_large_logits():
     v_s[:, :16] = 2.0
     v_s[:, 16:48] = 0.5
     v_s[:, 48:] = 0.125
-    ops_s = vc_quantize(k_s, v_s, perm=perm, demean=False)
     w_s = BatchPrefillTSWrapper()
     _plan(
         w_s,
@@ -1419,8 +1421,9 @@ def test_vc_expcast_large_logits():
         seq_len_q=16,
         vc_config=VCAttentionConfig(demean=False),
     )
-    out_s = w_s.run(q_s, ops_s.k, ops_s.v, vc=ops_s.params)
-    ref_s = vca.vc_reference(q_s, ops_s, sm_scale=sm_scale)
+    ops_s = w_s.prepare_vc(q_s, k_s, v_s, perm=perm)
+    out_s = w_s.run(ops_s.q, ops_s.k, ops_s.v, vc=ops_s.params)
+    ref_s = vca.vc_reference(ops_s, sm_scale=sm_scale)
     assert torch.isfinite(out_s).all()
     assert _relative_error(out_s.float(), ref_s) < 6e-2
 
@@ -1441,9 +1444,6 @@ def test_vc_expcast_large_logits():
             v_tiny = torch.ones(
                 (1, sk_tail, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16
             )
-            ops_tiny = vc_quantize_int8(
-                q_tiny, k_tiny, v_tiny, perm=perm_tail, demean=False
-            )
             w_tiny = BatchPrefillTSWrapper()
             _plan(
                 w_tiny,
@@ -1455,10 +1455,11 @@ def test_vc_expcast_large_logits():
                 seq_len_q=16,
                 vc_config=VCAttentionConfig(demean=False),
             )
+            ops_tiny = w_tiny.prepare_vc(q_tiny, k_tiny, v_tiny, perm=perm_tail)
             out_tiny = w_tiny.run(
                 ops_tiny.q, ops_tiny.k, ops_tiny.v, vc=ops_tiny.params
             )
-            ref_tiny = vca.vc_reference(q_tiny, ops_tiny, sm_scale=sm_scale)
+            ref_tiny = vca.vc_reference(ops_tiny, sm_scale=sm_scale)
             assert torch.isfinite(out_tiny).all()
             assert _relative_error(out_tiny.float(), ref_tiny) < 3e-2
 
@@ -1474,8 +1475,7 @@ def test_vc_repair_unused_slots_masked(seq_kv):
     k = torch.full((1, seq_kv, 1, _HEAD_DIM), -4.0, device=device, dtype=torch.bfloat16)
     v = torch.ones((1, seq_kv, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
 
-    ops = vc_quantize_repair(k, v, budget=0.02)
-    assert 0 < ops.repair_tokens < ops.repair_tiles * vca.VC_K_BLOCK_SIZE
+    repair_tokens = vca.vc_repair_tokens(seq_kv, 0.02)
     wrapper = BatchPrefillTSWrapper()
     _plan(
         wrapper,
@@ -1487,11 +1487,13 @@ def test_vc_repair_unused_slots_masked(seq_kv):
         seq_len_q=16,
         vc_config=VCAttentionConfig(
             demean=False,
-            repair_tokens=ops.repair_tokens,
+            repair_tokens=repair_tokens,
         ),
     )
-    out = wrapper.run(q, ops.k, ops.v, vc=ops.params)
-    ref = vca.vc_reference(q, ops, sm_scale=sm_scale)
+    ops = wrapper.prepare_vc(q, k, v)
+    assert 0 < ops.repair_tokens < ops.repair_tiles * vca.VC_K_BLOCK_SIZE
+    out = wrapper.run(ops.q, ops.k, ops.v, vc=ops.params)
+    ref = vca.vc_reference(ops, sm_scale=sm_scale)
     assert torch.isfinite(out).all()
     assert torch.isfinite(ref).all()
     torch.testing.assert_close(out.float(), ref, rtol=0, atol=2e-2)
