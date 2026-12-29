@@ -1100,6 +1100,7 @@ def gated_delta_rule_decode_pretranspose(
         Per-batch indices of shape ``[B]`` (int32 or int64) mapping each
         batch entry to its slot in ``initial_state``.  Required when
         ``initial_state`` is provided.
+        int64 values are converted to int32, so slot indices must fit in int32.
 
         **Padding / inactive sequences**: set the index to ``-1`` for any
         batch entry that should be treated as padding:
@@ -1214,6 +1215,19 @@ def gated_delta_rule_decode_pretranspose(
             f"output_state_indices must be int32 or int64, "
             f"got {output_state_indices.dtype}"
         )
+    # Convert int64 slot indices before the backend choice, so they take the same
+    # kernel as int32 ones; a tensor passed for reading and writing stays one tensor.
+    if use_pool:
+        aliased = output_state_indices is initial_state_indices
+        if initial_state_indices.dtype == torch.int64:
+            initial_state_indices = initial_state_indices.to(torch.int32)
+        if aliased:
+            output_state_indices = initial_state_indices
+        elif (
+            output_state_indices is not None
+            and output_state_indices.dtype == torch.int64
+        ):
+            output_state_indices = output_state_indices.to(torch.int32)
 
     ugpu_pool = use_pool and initial_state.dim() == 5
     if ugpu_pool:
