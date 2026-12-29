@@ -668,7 +668,9 @@ static void launchCombine(MoeA2ACombineParams const& params) {
 
 void moe_a2a_combine_launch(MoeA2ACombineParams const& params) { launchCombine<false>(params); }
 
-void moe_a2a_reduce_combine_launch(MoeA2ACombineParams const& params) { launchCombine<true>(params); }
+void moe_a2a_reduce_combine_launch(MoeA2ACombineParams const& params) {
+  launchCombine<true>(params);
+}
 
 bool moe_a2a_combine_fuses_quantization(MoeA2ACombineParams const& params) {
   return useFusedQuantizedCombine(params);
