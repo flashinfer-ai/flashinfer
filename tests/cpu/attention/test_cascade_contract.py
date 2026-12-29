@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -67,4 +70,28 @@ def test_merge_state_in_place_forwards_float32_s_without_copy(monkeypatch):
 
 
 def test_no_cuda_initialization():
-    assert not torch.cuda.is_initialized()
+    repo_root = str(Path(__file__).resolve().parents[3])
+    probe = (
+        "from types import SimpleNamespace\n"
+        "import torch\n"
+        "import flashinfer.cascade as cascade_mod\n"
+        "cascade_mod.get_cascade_module = lambda: SimpleNamespace("
+        "merge_state_in_place=lambda *a: None)\n"
+        "v = torch.ones((2, 4, 16), dtype=torch.float16)\n"
+        "s_bad = torch.zeros((2, 4), dtype=torch.bfloat16)\n"
+        "try:\n"
+        "    cascade_mod.merge_state_in_place(v, s_bad, v, s_bad)\n"
+        "except ValueError:\n"
+        "    pass\n"
+        "s_ok = torch.zeros((2, 4), dtype=torch.float32)\n"
+        "cascade_mod.merge_state_in_place(v, s_ok, v, s_bad)\n"
+        "assert not torch.cuda.is_initialized()\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
