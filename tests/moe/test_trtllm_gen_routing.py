@@ -36,6 +36,10 @@ Notes on test construction:
   than element-wise equality.
 """
 
+import os
+from pathlib import Path
+import subprocess
+import sys
 import zlib
 
 import pytest
@@ -1217,6 +1221,17 @@ def test_ep_shard_deepseekv3(
         pytest.param(
             4, 16, 2, 32, RoutingMethodType.Renormalize, 8, 8, None, id="empty-local"
         ),
+        pytest.param(
+            16,
+            128,
+            4,
+            32,
+            RoutingMethodType.MiniMax2,
+            0,
+            128,
+            None,
+            id="minimax2-single-cta",
+        ),
     ],
 )
 def test_routing_tile_padding(
@@ -1251,12 +1266,17 @@ def test_routing_tile_padding(
     tile_experts = torch.empty(max_ctas, device=device, dtype=torch.int32)
     tile_limits = torch.empty_like(tile_experts)
     tile_count = torch.empty_like(padded_count)
+    bias = (
+        torch.zeros(num_experts, device=device, dtype=torch.float32)
+        if routing_method == RoutingMethodType.MiniMax2
+        else None
+    )
     module = get_trtllm_gen_routing_module()
 
     def invoke():
         module.trtllm_gen_routing(
             logits,
-            None,
+            bias,
             topk_packed,
             weights,
             histogram,
@@ -1509,3 +1529,137 @@ def test_coop_block_bit_exact(
         unused = torch.ones(p, dtype=torch.bool, device="cuda")
         unused[live] = False
         assert (route[:p][unused] == -1).all(), "padded slots must be initialized to -1"
+
+
+@pytest.mark.parametrize("enable_pdl", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens,tile_tokens_dim,hot_experts",
+    [
+        (8, 8, False),
+        (9, 8, False),
+        (9, 8, True),
+        (17, 8, False),
+        (32, 16, False),
+        (32, 8, True),
+        (33, 8, False),
+    ],
+)
+def test_minimax2_single_cta_routing(
+    num_tokens, tile_tokens_dim, hot_experts, enable_pdl
+):
+    """9..32 tokens with 128 local experts, top-4, and fp32 logits/bias dispatch to
+    routingMiniMax2SingleCtaKernel on SM100/SM103; 8 and 33 tokens keep routingCustom."""
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("MiniMax2 single-CTA routing specialization targets SM100/SM103")
+    num_experts, top_k, scale = 128, 4, 2.0
+    seed = stable_seed(
+        "minimax2_single_cta", num_tokens, tile_tokens_dim, hot_experts, enable_pdl
+    )
+    logits, bias_bf16 = make_sigmoid_bias_inputs(num_tokens, num_experts, top_k, seed)
+    bias = bias_bf16.float()
+    if hot_experts:
+        # Force every token onto the same 4 experts so each active expert spans multiple tiles.
+        for k in range(top_k):
+            logits[:, k] = 6.0 + 0.25 * (top_k - k)
+
+    permute_info, ref_scores = routing_reference_minimax2(
+        logits, bias, top_k, num_experts, tile_tokens_dim, scale
+    )
+    result = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.MiniMax2,
+        top_k,
+        routed_scaling_factor=scale,
+        tile_tokens_dim=tile_tokens_dim,
+        enable_pdl=enable_pdl,
+    )
+    assert result.topk_weights.dtype == torch.bfloat16
+    check_selection(result, permute_info, ref_scores, top_k)
+    check_permutation(result, permute_info, num_tokens, top_k)
+
+    # On 9..32 tokens, routingMiniMax2SingleCtaKernel ranks each expert's rows in token order.
+    if 9 <= num_tokens <= 32:
+        e2p = result.expanded_idx_to_permuted_idx.long()
+        ids = result.topk_ids.long()
+        for expert in ids.unique().tolist():
+            perm = e2p[ids == expert].tolist()
+            assert perm == sorted(perm)
+
+    # BF16 bias falls back to routingCustom and must select the same experts and weights.
+    if num_tokens == 17 and not hot_experts and not enable_pdl:
+        fallback = trtllm_gen_routing(
+            logits,
+            bias_bf16,
+            RoutingMethodType.MiniMax2,
+            top_k,
+            routed_scaling_factor=scale,
+            tile_tokens_dim=tile_tokens_dim,
+            enable_pdl=False,
+        )
+        check_selection(fallback, permute_info, ref_scores, top_k)
+        check_permutation(fallback, permute_info, num_tokens, top_k)
+
+
+@pytest.mark.parametrize(
+    "override,expected_kernel",
+    [
+        (None, "routingMiniMax2SingleCtaKernel"),
+        ("1", "routingIndicesBlockScoresKernel"),
+        ("0", "routingIndicesClusterKernel"),
+    ],
+)
+def test_minimax2_single_cta_force_block_per_token_override(override, expected_kernel):
+    """Run in a fresh process because routingCustom::run caches
+    FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN on its first call."""
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("MiniMax2 single-CTA routing specialization targets SM100/SM103")
+    # Pre-warm the JIT module in the parent process so subprocesses reuse the compiled .so.
+    get_trtllm_gen_routing_module()
+
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = os.environ.copy()
+    existing_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}:{existing_py}" if existing_py else repo_root
+    if override is None:
+        env.pop("FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN", None)
+    else:
+        env["FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN"] = override
+
+    script = f"""
+import torch
+from flashinfer.fused_moe import trtllm_gen_routing
+from flashinfer.tllm_enums import RoutingMethodType
+from tests.moe.test_trtllm_gen_routing import (
+    check_permutation,
+    check_selection,
+    make_sigmoid_bias_inputs,
+)
+from tests.moe.trtllm_gen_fused_moe_utils import routing_reference_minimax2
+
+num_tokens, num_experts, top_k, tile, scale = 17, 128, 4, 8, 2.0
+logits, bias_bf16 = make_sigmoid_bias_inputs(num_tokens, num_experts, top_k, 42)
+bias = bias_bf16.float()
+permute_info, ref_scores = routing_reference_minimax2(
+    logits, bias, top_k, num_experts, tile, scale
+)
+# Warmup outside profiler so module load/init is excluded.
+trtllm_gen_routing(
+    logits, bias, RoutingMethodType.MiniMax2, top_k,
+    routed_scaling_factor=scale, tile_tokens_dim=tile, enable_pdl=False,
+)
+torch.cuda.synchronize()
+with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+    result = trtllm_gen_routing(
+        logits, bias, RoutingMethodType.MiniMax2, top_k,
+        routed_scaling_factor=scale, tile_tokens_dim=tile, enable_pdl=False,
+    )
+    torch.cuda.synchronize()
+check_selection(result, permute_info, ref_scores, top_k)
+check_permutation(result, permute_info, num_tokens, top_k)
+events = [e.key for e in prof.key_averages()]
+assert any({expected_kernel!r} in k for k in events), events
+if {override is not None!r}:
+    assert not any("routingMiniMax2SingleCtaKernel" in k for k in events), events
+"""
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
