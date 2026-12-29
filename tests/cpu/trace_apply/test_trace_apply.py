@@ -2148,6 +2148,53 @@ def test_compiled_solution_keeps_original_for_single_cpu_tensor_in_split_input(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("out_on", ["cuda", "cpu"])
+def test_compiled_solution_keeps_original_for_cpu_destination_buffer(
+    monkeypatch, out_on
+):
+    """A host ``out`` buffer keeps the original API even when every input is on
+    CUDA. With ``out`` on CUDA the call runs the solution."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    calls = []
+
+    def original(input, weight, eps=1e-6, out=None, *args, **kwargs):
+        calls.append("original")
+        return out
+
+    def kernel(*args):
+        calls.append("solution")
+
+    monkeypatch.setattr(fnorm, "rmsnorm", original)
+    sol = Solution.from_dict(
+        {
+            "name": "cuda_rms_out",
+            "definition": "rmsnorm_h16",
+            "author": "tester",
+            "spec": {
+                "language": "cuda",
+                "target_hardware": ["sm100"],
+                "entry_point": "main.cu::run",
+                "destination_passing_style": True,
+            },
+            "sources": [{"path": "main.cu", "content": "// not built\n"}],
+        }
+    )
+    with FakeTensorMode():
+        x = torch.empty(4, 16, device="cuda:0")
+        w = torch.empty(16, device="cuda:0")
+        cuda_out = torch.empty(4, 16, device="cuda:0")
+    out = cuda_out if out_on == "cuda" else torch.empty(4, 16)
+    ta.register_preloaded("rmsnorm_h16", "cuda_rms_out", kernel)
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": sol})
+        flashinfer.norm.rmsnorm(x, w, out=out)
+    finally:
+        ta.unregister_preloaded("rmsnorm_h16", "cuda_rms_out")
+    assert calls == (["solution"] if out_on == "cuda" else ["original"])
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("q_on", ["cuda", "cpu"])
 def test_compiled_solution_runs_with_plan_metadata_on_the_host(monkeypatch, q_on):
     """plan() takes its index metadata on the host, so a host indptr passed to

@@ -220,20 +220,23 @@ def device_plan_inputs(
 
     Used for a solution in a GPU kernel language, for every tensor input the
     adapter fills from the plan except a template scalar. ``plan()`` takes its
-    index metadata on the host and copies it to the wrapper's device. The copy
-    named in ``adapter.device_attrs`` is used if it is on the wrapper's
-    device, of the same dtype and the same length. Both it and the host
-    tensor must be 1-D. For a wrapper in CUDA-graph mode, host metadata keeps
-    the original API. Its ``plan()`` fills the front of preallocated buffers,
-    so a later ``plan()`` can change the length a captured solution saw. A
-    tensor already on the wrapper's device is left as it is, in every mode,
-    as on main.
+    index metadata on the host and copies it to the wrapper's device.
+    A tensor already on the wrapper's device is left as it is and not checked,
+    in every mode. That is the usual case for decode and MLA, whose adapters
+    read the wrapper's own buffers first. If the wrapper names no CUDA device,
+    a tensor on any CUDA device is left as it is too.
+    For a tensor off the wrapper's device, the copy named in
+    ``adapter.device_attrs`` is used if it is on that device, of the same
+    dtype and the same length. Both it and the host tensor must be 1-D. For a
+    wrapper in CUDA-graph mode, such a tensor keeps the original API. Its
+    ``plan()`` fills the front of preallocated buffers, so a later ``plan()``
+    can change the length a captured solution saw.
     Returns False if a tensor off the wrapper's device has no such copy. That
     is the case when the wrapper keeps the copy in another dtype, as the cuDNN
     backend keeps int64 metadata as int32. So a solution never gets a dtype
     other than the one passed to ``plan()``. It is also the case for a
-    batch-invariant wrapper, whose ``plan()`` returns before it refreshes
-    those buffers. No copy is made here, so the answer is the same in eager
+    batch-invariant wrapper, whose ``plan()`` refreshes those buffers only in
+    CUDA-graph mode. No copy is made here, so the answer is the same in eager
     mode and inside CUDA-graph capture. A call that keeps the original API
     inside a capture has kept it in the eager calls before it too.
     """

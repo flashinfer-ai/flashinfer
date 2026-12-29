@@ -318,8 +318,7 @@ def _has_non_cuda_operand(
     either. Nor is an input the template declares as a scalar, such as a
     scale. The API accepts it as a one-element host tensor, so such calls
     keep running the solution. Any other value never counts, and its
-    attributes are not read, such as the ``act_pack``/``weight_pack`` objects
-    of ``MoELayer``."""
+    attributes are not read."""
     values = [
         namespace.get(param)
         for key, desc in template.inputs.items()
