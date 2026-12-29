@@ -355,7 +355,7 @@ def test_context_block_sparse_and_nvfp4_prims_defaults_and_bounds():
         )
     with pytest.raises(ValueError, match="VC-Attention"):
         context_compile.ContextCompileSpec(
-            **{**base_spec, "vc": SimpleNamespace(demean=True)},
+            **{**base_spec, "vc": SimpleNamespace(v_smoothing=True)},
             softmax_rescale_threshold_log2=2.0,
         )
 
