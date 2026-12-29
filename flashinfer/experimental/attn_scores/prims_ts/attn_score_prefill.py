@@ -18,6 +18,8 @@ from dataclasses import replace
 import cutlass.cute as cute
 import torch
 
+from flashinfer.autotuner import AutoTuner
+
 from .attn_score_compile_cache import (
     _decode_compile_spec,
     candidate_signature,
@@ -76,13 +78,21 @@ def select_prefill_candidate(engine, choice):
 def _select_prefill_offer(engine, *, lookup_only):
     from .runner import PrimsTsAttnScoreRunner
 
-    from flashinfer.autotuner import AutoTuner
-
     tuner = AutoTuner.get()
     rows, keys, device = engine._candidate_workload
-    choices = prefill_binding.prefill_tuning_tactics(
-        engine._candidate_choices, engine.max_partitions
-    )
+    offers = getattr(engine, "_candidate_tuning_offers", None)
+    if offers is None:
+        choices = prefill_binding.prefill_tuning_tactics(
+            engine._candidate_choices, engine.max_partitions
+        )
+        tactic_keys = tuple(plan.key() for plan in choices)
+        tactic_indices = tuple(
+            getattr(engine, "_table_candidate_indices", {}).get(plan, index)
+            for index, plan in enumerate(choices)
+        )
+        offers = (choices, tactic_keys, tactic_indices)
+        engine._candidate_tuning_offers = offers
+    choices, tactic_keys, tactic_indices = offers
     choice = choices[0]
     if len(choices) > 1:
         trial = None
@@ -96,9 +106,9 @@ def _select_prefill_offer(engine, *, lookup_only):
                     trial._candidate_choices,
                     trial.max_partitions,
                 )
-                assert tuple(plan.key() for plan in trial_choices) == tuple(
-                    plan.key() for plan in choices
-                ), "capacity profile changed prefill tactic keys"
+                assert tuple(plan.key() for plan in trial_choices) == tactic_keys, (
+                    "capacity profile changed prefill tactic keys"
+                )
             chain, _ = _prepare_prefill_chain(trial, trial_choices[index])
 
             def launch():
@@ -119,10 +129,8 @@ def _select_prefill_offer(engine, *, lookup_only):
                 *engine._candidate_context,
                 "max-keys",
             ),
-            tactic_indices=tuple(
-                getattr(engine, "_table_candidate_indices", {}).get(plan, index)
-                for index, plan in enumerate(choices)
-            ),
+            tactic_keys=tactic_keys,
+            tactic_indices=tactic_indices,
         )
         try:
             choice = runner.tactic(
@@ -136,7 +144,13 @@ def _select_prefill_offer(engine, *, lookup_only):
 def run_prefill_candidate(engine, *, lookup_only=False):
     """Select a joint sampler and candidate plan with recovery included in tuning."""
     if not torch.cuda.is_current_stream_capturing() and engine._candidate_choices:
-        _select_prefill_offer(engine, lookup_only=lookup_only)
+        tuner = AutoTuner.get()
+        if tuner.is_tuning_mode or not getattr(
+            engine, "_candidate_offer_selected", False
+        ):
+            _select_prefill_offer(engine, lookup_only=lookup_only)
+            if not (lookup_only and tuner.is_tuning_mode):
+                engine._candidate_offer_selected = True
     for _, stage in engine.stages:
         stage.run()
     return engine.output

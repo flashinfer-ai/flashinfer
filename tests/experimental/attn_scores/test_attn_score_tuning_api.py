@@ -88,11 +88,31 @@ def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
     )
     wrapper = prefill_wrapper(case)
     wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    out = torch.empty((case.rows, 512), device="cuda", dtype=torch.int32)
     with autotune(True, cache=str(tmp_path / "tune.json")):
-        indices = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+        indices = wrapper.run(
+            case.q, case.weights, case.keys, k_scale=case.key_scales, out=out
+        )
     torch.cuda.synchronize()
     assert wrapper.error.item() == wrapper.repair_error.item() == 0
     check_prefill(indices, case, 512)
+
+    # Warmed eager call and a rebound K pool of the same layout reuse the tuned choice.
+    eager = wrapper.run(
+        case.q, case.weights, case.keys, k_scale=case.key_scales, out=out
+    )
+    torch.cuda.synchronize()
+    check_prefill(eager, case, 512)
+
+    rebound = wrapper.run(
+        case.q,
+        case.weights,
+        case.keys.clone(),
+        k_scale=case.key_scales.clone(),
+        out=out,
+    )
+    torch.cuda.synchronize()
+    check_prefill(rebound, case, 512)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

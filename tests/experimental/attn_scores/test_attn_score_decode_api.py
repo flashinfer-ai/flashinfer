@@ -506,6 +506,7 @@ def test_all_keys_tied_returns_distinct_valid_keys():
     ("change", "match"),
     [
         (dict(num_heads=12), "head geometry"),
+        (dict(num_heads=16), "head geometry"),
         (dict(page_size=48), "page size 32/64/128"),
         (dict(top_k=300), "top_k=512/1024/2048"),
         (dict(strategy="full"), "selective only"),

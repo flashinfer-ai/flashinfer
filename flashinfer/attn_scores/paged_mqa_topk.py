@@ -46,7 +46,10 @@ class FP8PagedMQATopKWrapper:
 
     Kernel scheduling is selected internally from prepared capacity and device
     resources and stays fixed across shorter graph replays. The scorer, selector
-    and recovery launch with programmatic dependent launch (PDL).
+    and recovery launch with programmatic dependent launch (PDL). Decode layers
+    rely on PDL completion order: a kernel launched with programmatic dependent
+    launch between two indexer layers must wait for its predecessor before it
+    exits.
 
     The wrapper prepares one workspace of kernels and scratch per input
     shape. Its first run must be eager, outside capture; a capture may then
@@ -56,7 +59,10 @@ class FP8PagedMQATopKWrapper:
     wrappers. Keep the wrapper and all bound tensors alive until those graphs
     are discarded. Calls sharing a workspace must be serialized. Valid
     lengths, live page indices and fast-mode weights are preconditions on
-    every run and replay.
+    every run and replay: ``seq_lens`` entries outside ``[0, max_keys]`` or
+    live ``block_table`` entries outside ``[0, num_pages)`` are unchecked on
+    device and may return out-of-range indices or trigger an illegal memory
+    access that faults the CUDA context.
 
     Autotuning profiles at the configured key capacity and may hold up to six
     trial workspaces. A short first call uses a separate synthetic KV pool.
@@ -115,7 +121,7 @@ class FP8PagedMQATopKWrapper:
         backend : {"primsts"}, optional
             Candidate scorer backend. Decode supports ``"primsts"`` only.
         num_heads : int
-            Number of query heads: 4, 8, 16, 32 or 64.
+            Number of query heads: 4, 8, 32 or 64.
         head_dim : int, optional
             Head dimension. Only 128 is supported.
         qkv_dtype : {"fp8"}, optional

@@ -105,9 +105,11 @@ class DecodeMetadata:
 
     ``seq_lens`` contains key counts after compression, including the keys for
     the current decode step. Query ``t`` of request ``b`` sees keys before
-    ``max(0, seq_lens[b] - next_n + t + 1)``. Lengths must lie within the
-    prepared capacity. Each launch overwrites the metadata buffers, including
-    during CUDA graph replay.
+    ``max(0, seq_lens[b] - next_n + t + 1)``. Lengths in ``[0, max_keys]`` and
+    live ``block_table`` page ids in ``[0, num_pages)`` are unchecked caller
+    preconditions; out-of-range values may return indices past capacity or
+    trigger an illegal memory access that faults the CUDA context. Each launch
+    overwrites the metadata buffers, including during CUDA graph replay.
     """
 
     pdl = False

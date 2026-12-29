@@ -505,6 +505,15 @@ def test_negative_prefix_views_use_logical_values(backend):
     wrapper = make_wrapper(backend, case)
     logical = replace(case, kv_indptr=torch._neg_view(-case.kv_indptr))
     check_result(wrapper, run_eager(wrapper, logical), case)
+    out = torch._neg_view(
+        torch.empty((case.rows, 512), device="cuda", dtype=torch.int32)
+    )
+    indices = wrapper.run(
+        case.q, case.weights, case.keys, k_scale=case.key_scales, out=out
+    )
+    torch.cuda.synchronize()
+    assert indices is out
+    check_result(wrapper, indices, case)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -610,6 +619,56 @@ def test_graph_replay_tracks_inputs_and_lengths(backend):
     graph.replay()
     torch.cuda.synchronize()
     assert torch.all(indices == -1)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_first_step_plan_refreshes_before_first_run(backend):
+    """A fresh wrapper snapshots planned prefixes in plan(), matching a warmed wrapper."""
+    case = serving_case(seed=23)
+    wrapper = make_wrapper(backend, case)
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    case.kv_indptr[-1] = PREFILL_TOKENS // 2
+    indices = wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    torch.cuda.synchronize()
+    check_result(wrapper, indices, case, live_tokens=PREFILL_TOKENS)
+
+
+def test_distinct_k_layouts_warn_once_without_num_keys():
+    """With num_keys=None, caching more than four distinct K layouts warns once."""
+    import warnings
+
+    case = prefill_case(64, 4096, 8, seed=29)
+    wrapper = make_wrapper("primsts", case)
+    case.kv_indptr[-1] = 1024
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        for rows in (4096, 3840, 3584, 3328):
+            wrapper.run(
+                case.q,
+                case.weights,
+                case.keys[:rows].clone(),
+                k_scale=case.key_scales[:rows].clone(),
+            )
+    assert not [w for w in caught if "distinct K/scale layouts" in str(w.message)]
+
+    with pytest.warns(UserWarning, match="distinct K/scale layouts"):
+        wrapper.run(
+            case.q,
+            case.weights,
+            case.keys[:3072].clone(),
+            k_scale=case.key_scales[:3072].clone(),
+        )
+
+    with warnings.catch_warnings(record=True) as later:
+        warnings.simplefilter("always", UserWarning)
+        wrapper.run(
+            case.q,
+            case.weights,
+            case.keys[:2816].clone(),
+            k_scale=case.key_scales[:2816].clone(),
+        )
+    assert not [w for w in later if "distinct K/scale layouts" in str(w.message)]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

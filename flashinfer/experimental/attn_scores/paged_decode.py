@@ -160,10 +160,6 @@ class PagedSelectiveTopK:
         sort,
         return_topk_scores,
     ):
-        from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
-            direct_prefill_shape_supported,
-        )
-
         self._deterministic = deterministic
         self._sort = sort
         self._return_topk_scores = return_topk_scores
@@ -183,7 +179,7 @@ class PagedSelectiveTopK:
         resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
         )
-        if not direct_prefill_shape_supported(num_heads):
+        if type(num_heads) is not int or num_heads not in (4, 8, 32, 64):
             raise ValueError("backend='primsts' does not support this head geometry")
         if page_size not in (32, 64, 128) or top_k not in (512, 1024, 2048):
             raise ValueError(

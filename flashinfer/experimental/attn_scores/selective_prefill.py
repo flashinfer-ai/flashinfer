@@ -7,6 +7,7 @@
 
 from contextlib import nullcontext
 from functools import partial
+import warnings
 
 import torch
 
@@ -440,6 +441,7 @@ class _CapacitySelectiveTopKPlan:
         )
         self._engines = {}
         self._templates = {}
+        self._warned_template_growth = False
         self._scale_owners = {}
         self._k_scale = None
         self._state.q.zero_()
@@ -824,6 +826,22 @@ class _CapacitySelectiveTopKPlan:
                             self._score_ready,
                         )
                     self._templates[layout] = (engine, score_keys, score_scale)
+                    if (
+                        self._num_keys is None
+                        and not self._warned_template_growth
+                        and len(self._templates) > 4
+                    ):
+                        self._warned_template_growth = True
+                        warnings.warn(
+                            f"FP8MQATopKWrapper with num_keys=None has cached "
+                            f"{len(self._templates)} distinct K/scale layouts; "
+                            "each distinct layout keeps its own template engine "
+                            "and scratch workspace until clear_pools(). Pass "
+                            "num_keys, reuse a fixed-capacity K buffer, or call "
+                            "clear_pools() to bound memory.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
                     template = None
                 else:
                     engine = self._bind_engine(
@@ -930,6 +948,7 @@ class _CapacitySelectiveTopKPlan:
             )
 
         engine._candidate_chains = {}
+        engine.__dict__.pop("_candidate_offer_selected", None)
         engine.__dict__.pop("_bind_candidate_rows", None)
         engine._candidate_rebind = bind_stage
         if hasattr(engine, "_capacity_profile"):
@@ -960,6 +979,7 @@ class _CapacitySelectiveTopKPlan:
             self._engine = None
             self._keys = self._scales = None
             self._templates.clear()
+            self._warned_template_growth = False
             self._cache_protected_ranges()
 
     def _bind_supplied_rows(self, engine):
@@ -1399,20 +1419,11 @@ class _CapacitySelectiveTopKPlan:
             if new_range_buffers:
                 self._cache_protected_ranges()
             self._check_caller_capture(capturing, "plan input copies")
-            # Before the first pool is prepared, planning only stages inputs.
-            # Pool preparation validates this staged step before any scoring.
-            if (
-                self._state.is_prepared
-                or _ranges is not None
-                or self._engine is not None
-            ):
-                if _ranges is None:
-                    self._state.refresh()
-                self._check_caller_capture(capturing, "plan metadata refresh")
-                self._refresh_schedules()
-                self._check_caller_capture(capturing, "plan schedule refresh")
-            else:
-                self._repair_error.zero_()
+            if _ranges is None:
+                self._state.refresh()
+            self._check_caller_capture(capturing, "plan metadata refresh")
+            self._refresh_schedules()
+            self._check_caller_capture(capturing, "plan schedule refresh")
             # A step without rows keeps the launch of max_chunk_size.
             self._step_rows = num_query_rows or self._capacity.max_chunk_size
             self._reset_rows_past(self._step_rows)
@@ -1546,6 +1557,7 @@ class _CapacitySelectiveTopKPlan:
             not self._rows_bindable
             or out.shape[0] != self._capacity.max_chunk_size
             or out.data_ptr() % 16
+            or out.is_neg()
         ):
             return None
         from dataclasses import replace
