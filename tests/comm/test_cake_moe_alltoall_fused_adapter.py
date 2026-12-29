@@ -464,7 +464,7 @@ def test_fused_quantized_combine_routes_mirror_the_cake_host_rule():
     assert "int const grid = std::max(params.local_num_tokens, 1);" in launcher_source
     # both quantized routes take the scale geometry from one helper
     assert launcher_source.count("quantizedCombineLayout(params);") == 2
-    # the host boundary skips the BF16/FP16 intermediate on the fused route
+    # Only phases that reduce through the non-fused route need the intermediate.
     assert (
         "bool moe_a2a_combine_fuses_quantization(MoeA2ACombineParams const& params);"
         in header
@@ -474,7 +474,8 @@ def test_fused_quantized_combine_routes_mirror_the_cake_host_rule():
         "return useFusedQuantizedCombine(params); }" in launcher
     )
     assert (
-        "if (!tl_throughput::moe_a2a_combine_fuses_quantization(params)) { "
+        "if (phase != CombinePhase::Publish && "
+        "!tl_throughput::moe_a2a_combine_fuses_quantization(params)) { "
         "accumulationStorage = alloc_tensor({localNumTokens, elementsPerToken}, "
         "payload.dtype(), payload.device()); "
         "params.accumulation_data = accumulationStorage.data_ptr(); }" in adapter
