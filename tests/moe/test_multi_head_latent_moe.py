@@ -26,6 +26,8 @@ SCALE = 4.9
 
 
 def _prepared(dim, inter, experts, heads, tokens, seed=0):
+    if ARCH == 12 and dim == 512:
+        pytest.importorskip("triton")
     problem = ref.make_problem_on("cuda", heads, tokens, dim, inter, experts, seed=seed)
     _, router, _, w_gate, w_up, w_down = problem
     return problem, prepare_multi_head_latent_moe_weights(w_gate, w_up, w_down, router)
@@ -120,8 +122,16 @@ def _check(
         pytest.param(PRODUCTION, 2, 257, (9, 10, 12), id="production"),
         pytest.param((256, 128, 1, 1), 1, 0, (9, 10, 12), id="empty"),
         pytest.param((256, 128, 65, 6), 3, 129, (9, 10, 12), id="odd-experts"),
+        # Every expert gets 257 rows, then 256 in the sliced repeat below.
+        # This changes both the last unpaired block and the up-GEMM tail split.
+        pytest.param((512, 2048, 8, 8), 1, 257, (10,), id="sm100-d512"),
         pytest.param((128, 256, 8, 2), 1, 1, (9, 10), id="narrow-head"),
         pytest.param((512, 3072, 128, 8), 1, 65, (9, 10), id="large-head"),
+        pytest.param((512, 2048, 256, 8), 1, 65, (9, 10, 12), id="d512"),
+        # Dropping one token crosses the 32/64- and 64/128-row tile boundaries.
+        pytest.param((512, 2048, 8, 4), 2, 65, (12,), id="sm120-short-boundary"),
+        pytest.param((512, 2048, 8, 4), 2, 384, (12,), id="sm120-tile-boundary"),
+        pytest.param((512, 2048, 8, 4), 1, 0, (12,), id="sm120-d512-empty"),
         pytest.param((256, 80, 32, 4), 2, 65, (12,), id="sm120-intermediate"),
     ],
 )
@@ -191,28 +201,140 @@ def test_reads_unaligned_and_strided_activations():
 
 @pytest.mark.slow
 @pytest.mark.skipif(os.environ.get("MHL_MOE_SLOW") != "1", reason="multi-GB regression")
-def test_large_token_batch():
+@pytest.mark.parametrize(
+    "dim,inter",
+    [
+        (256, 128),
+        pytest.param(
+            512,
+            2048,
+            marks=pytest.mark.skipif(ARCH != 12, reason="SM120 D512 row offsets"),
+        ),
+    ],
+)
+def test_large_token_batch(dim, inter):
     if ARCH == 10:
         pytest.skip("the SM100 router already uses a persistent 1-D grid")
-    tokens, dim, inter = 65535 * 64 + 1, 256, 128
+    if dim == 512:
+        pytest.importorskip("triton")
+    # Also cross the 32-bit element offset limit for D512 inputs and outputs.
+    tokens = 65536 * 64 + 1
     x = torch.zeros((tokens, 1, dim), device="cuda", dtype=torch.bfloat16)
     router = torch.zeros((1, 1, dim), device="cuda")
     gate = torch.zeros((1, dim, inter), device="cuda", dtype=x.dtype)
     down = torch.zeros((1, inter, dim), device="cuda", dtype=x.dtype)
+    x[-1, 0, 0] = gate[0, 0, 0] = down[0, 0, 0] = 1
     weights = prepare_multi_head_latent_moe_weights(gate, gate, down, router)
     out, idx, probs = _op(x, weights, router[..., 0].contiguous(), 1, route_scale=1.0)
     assert out.shape == x.shape
-    assert torch.count_nonzero(out).item() == 0
+    assert torch.count_nonzero(out).item() == 1
+    assert out[-1, 0, 0] > 0
     assert torch.count_nonzero(idx).item() == 0
     assert torch.all(probs == 1)
 
 
-def test_cuda_graph_replay():
+@pytest.mark.parametrize("heads,groups", [(0, 0), (2, 4)])
+def test_rejects_mismatched_expert_shard(heads, groups):
+    router = torch.empty(heads, 4, 512, device="cuda")
+    gate = torch.empty(groups, 512, 2048, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="H > 0 and w_gate"):
+        prepare_multi_head_latent_moe_weights(gate, gate, gate.mT, router)
+
+
+def test_d512_checkpoint_views():
+    """A local shard stores [gate | up] together and the down weights as [G, D, I]."""
+    if ARCH == 12:
+        pytest.importorskip("triton")
+    problem = ref.make_problem_on("cuda", 2, 129, 512, 2048, 11, seed=7)
+    x, router, bias, gate, up, down = problem
+    checkpoint = torch.cat((gate.mT, up.mT), dim=1)
+    gate_view, up_view = checkpoint.chunk(2, dim=1)
+    weights = prepare_multi_head_latent_moe_weights(
+        gate_view.mT, up_view.mT, down.mT.contiguous().mT, router
+    )
+    out, idx, probs = _op(
+        x, weights, bias, 8, route_scale=5.16, swiglu_alpha=1.5, swiglu_limit=1.0
+    )
+    _check(problem, out, idx, probs, 8, route_scale=5.16, alpha=1.5, limit=1.0)
+
+
+@pytest.mark.skipif(ARCH != 12, reason="SM120 D512 shape restriction")
+def test_sm120_d512_rejects_other_intermediate_sizes():
+    with pytest.raises(ValueError, match="does not support D=512, I=1024"):
+        _prepared(512, 1024, 8, 1, 1)
+
+
+@pytest.mark.skipif(ARCH != 12, reason="SM120 D512 chunked intermediate")
+@pytest.mark.parametrize("tokens", [63, 65, 385, 769])
+def test_sm120_d512_chunked_experts(monkeypatch, tokens):
+    """Exercise a partial last chunk, including padding, for all tile sizes."""
+    (x, _, bias, *_), weights = _prepared(512, 2048, 8, 2, tokens, seed=6)
+    from flashinfer.fused_moe.multi_head_latent_moe import _sm120_d512
+
+    kwargs = dict(top_k=4, route_scale=5.16, swiglu_alpha=1.5, swiglu_limit=3.0)
+    expected = _op(x, weights, bias, **kwargs)
+    monkeypatch.setattr(_sm120_d512, "_CHUNK_ROWS", 768)
+    actual = _op(x, weights, bias, **kwargs)
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(ARCH != 12, reason="SM120 D512 descriptor loads")
+@pytest.mark.parametrize("tokens", [416, 417, 448, 449, 769])
+def test_sm120_d512_descriptor_fallback(monkeypatch, tokens):
+    """The descriptor and pointer paths must agree across a partial chunk."""
+    (x, _, bias, *_), weights = _prepared(512, 2048, 8, 2, tokens, seed=9)
+    if tokens < 769:
+        # Route every token to the same four experts. Their last tiles have
+        # 32, 33, 64 or 65 live rows, crossing both prefix cutoffs.
+        bias.zero_()
+        bias[:, :4] = 2.0
+    from flashinfer.fused_moe.multi_head_latent_moe import _sm120_d512 as backend
+
+    if backend.TensorDescriptor is None:
+        pytest.skip("Triton host tensor descriptors unavailable")
+    monkeypatch.setattr(backend, "_CHUNK_ROWS", 3072)
+    kwargs = dict(top_k=4, swiglu_alpha=1.5, swiglu_limit=3.0)
+    actual = _op(x, weights, bias, **kwargs)
+    monkeypatch.setattr(backend, "TensorDescriptor", None)
+    expected = _op(x, weights, bias, **kwargs)
+    for a, b in zip(actual, expected, strict=True):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "shape,tokens",
+    [
+        (PRODUCTION, 257),
+        ((512, 2048, 16, 4), 257),
+        pytest.param(
+            (512, 2048, 32, 4),
+            256,
+            marks=pytest.mark.skipif(ARCH != 12, reason="SM120 D512 short replay"),
+        ),
+        pytest.param(
+            (512, 2048, 8, 4),
+            8193,
+            marks=pytest.mark.skipif(ARCH != 12, reason="SM120 D512 chunked replay"),
+        ),
+    ],
+)
+def test_cuda_graph_replay(shape, tokens):
     """No host synchronisation: capture once, replay with 3 new inputs and biases (hence new routing and new plans), each
     bitwise equal to eager."""
-    dim, inter, experts, top_k = PRODUCTION
-    (x, _, bias, *_), weights = _prepared(dim, inter, experts, 2, 257, seed=10)
+    dim, inter, experts, top_k = shape
+    (x, _, bias, *_), weights = _prepared(dim, inter, experts, 2, tokens, seed=10)
     static_x, static_b = x.clone(), bias.clone()
+    _check_graph_replay(static_x, static_b, weights, top_k)
+
+
+@pytest.mark.skipif(ARCH != 10, reason="SM100 D512 schedule")
+def test_sm100_d512_graph_replay():
+    (x, _, bias, *_), weights = _prepared(512, 2048, 8, 2, 257, seed=10)
+    _check_graph_replay(x, bias, weights, 2)
+
+
+def _check_graph_replay(static_x, static_b, weights, top_k):
     run = lambda t, b: multi_head_latent_moe(
         t, weights, b, top_k=top_k, return_routing=True
     )
@@ -226,12 +348,117 @@ def test_cuda_graph_replay():
         static_out = run(static_x, static_b)
     for seed in (11, 12, 13):
         g = torch.Generator("cuda").manual_seed(seed)
-        static_x.copy_(torch.randn(x.shape, generator=g, device="cuda").bfloat16())
+        static_x.copy_(
+            torch.randn(static_x.shape, generator=g, device="cuda").bfloat16()
+        )
         static_b.copy_(
-            torch.randn(bias.shape, generator=g, device="cuda")
+            torch.randn(static_b.shape, generator=g, device="cuda")
             * (0.01 if seed == 11 else 2.0)
         )
         graph.replay()
         eager = run(static_x.clone(), static_b.clone())
         for a, b in zip(static_out, eager, strict=True):
             assert torch.equal(a, b), seed
+
+
+@pytest.mark.skipif(ARCH != 9, reason="SM90 paired FC2 panels")
+def test_sm90_expert_panel_pairs():
+    """Exercise same-expert and cross-expert pairs with an idle final rank."""
+    problem = ref.make_problem_on("cuda", 1, 512, 512, 2048, 2, seed=87)
+    x, router, bias, gate, up, down = problem
+    router.zero_()
+    router[0, :, 0] = torch.tensor([1, -1], device="cuda")
+    bias.zero_()
+    weights = prepare_multi_head_latent_moe_weights(gate, up, down, router, paired=True)
+    x[:, 0, 0] = -1
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _op(x, weights, bias, 1)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _op(x, weights, bias, 1)
+
+    # A multiple of 128 yields four panels of rows. Other splits yield
+    # five, so a cluster must handle an odd final tile without storing it twice.
+    for split in (0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 511, 512, 64):
+        x[:, 0, 0] = -1
+        x[:split, 0, 0] = 1
+        graph.replay()
+        out, ids, probs = captured
+        assert (ids == 0).sum().item() == split
+        _check(problem, out, ids, probs, 1)
+        eager = _op(x, weights, bias, 1)
+        for got, expected in zip(captured, eager, strict=True):
+            assert torch.equal(got, expected), split
+
+
+@pytest.mark.parametrize("precision", ["fp8", "nvfp4", "mxfp8"])
+def test_quantized_d512(precision):
+    pytest.importorskip("triton")
+    cc = torch.cuda.get_device_capability()
+    if cc not in ((9, 0), (10, 0), (10, 3), (12, 0)):
+        pytest.skip("unsupported quantized architecture")
+    if precision == "nvfp4" and ARCH == 9:
+        with pytest.raises(ValueError, match="unsupported quantization"):
+            from flashinfer.fused_moe.multi_head_latent_moe.api import _quantized_module
+
+            _quantized_module(precision, torch.device("cuda"))
+        return
+    problem, reference = _prepared(512, 2048, 256, 2, 129, seed=73)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization=precision
+    )
+    for a in (x, x[:17] * 2**-16):
+        target, ids, probs = _op(a, reference, bias, 8)
+        result, indices, scores = _op(a, weights, bias, 8)
+        assert torch.equal(ids, indices)
+        assert torch.equal(probs, scores)
+        error = (result.float() - target.float()).norm() / target.float().norm()
+        assert error < (0.35 if precision == "nvfp4" else 0.12), error
+    with pytest.raises(ValueError, match="top-8"):
+        _op(x, weights, bias, 4)
+    assert _op(x[:0], weights, bias, 8)[0].shape == x[:0].shape
+    _check_graph_replay(x, bias, weights, 8)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="SM120 NVFP4 range selection",
+)
+def test_nvfp4_gain_replay():
+    from flashinfer.fused_moe.multi_head_latent_moe import _nvfp4
+
+    x = torch.zeros((257, 512), dtype=torch.bfloat16, device="cuda")
+    bound = torch.tensor([2.0], device=x.device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _nvfp4._range(x, bound, sm120=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            gain = _nvfp4._range(x, bound, sm120=True)
+        for first, last in [
+            (0.5, 0.0),
+            (0.0, 0.125),
+            (0.0, 0.126),
+            (1e-8, 0.0),
+            (0.0, 0.0),
+        ]:
+            x[0, 0] = first
+            x[-1, -1] = last
+            graph.replay()
+            assert torch.equal(gain, _nvfp4._range(x, bound))
+
+
+@pytest.mark.skipif(ARCH != 9, reason="SM90 paired router")
+def test_paired_routing():
+    problem, reference = _prepared(512, 2048, 256, 2, 129, seed=19)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(gate, up, down, router, paired=True)
+    for got, expected in zip(
+        _op(x, weights, bias, 8), _op(x, reference, bias, 8), strict=True
+    ):
+        assert torch.equal(got, expected)
