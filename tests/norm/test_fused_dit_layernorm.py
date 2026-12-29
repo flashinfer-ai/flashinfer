@@ -566,10 +566,7 @@ def _run_nvfp4_or_mxfp8_test(mode, output_type, batch_size=1, seq_len=768):
     # 3. Norm output sanity: packed data should be non-zero
     assert norm_out.any(), "norm_out is all zeros — kernel likely did not write output"
 
-    # TODO: Add dequantized norm accuracy check when torchao is available.
-    # Full NVFP4 dequant requires sf_out tensor (swizzled scale factors) which
-    # would need the API to return a 3-tuple. MXFP8 similarly needs sf_out.
-    # For now, residual accuracy + non-zero output sanity is verified.
+    # TODO: Check dequantized norm accuracy using a preallocated sf_out.
 
 
 @pytest.mark.parametrize("mode", ["gate_residual_gamma_beta", "residual_scale_shift"])
@@ -586,6 +583,44 @@ def test_mxfp8_output(mode, batch_size, seq_len):
     if _get_sm() < 100:
         pytest.skip("MXFP8 output requires SM100+ (Blackwell)")
     _run_nvfp4_or_mxfp8_test(mode, "mxfp8", batch_size, seq_len)
+
+
+@pytest.mark.parametrize("output_type", ["nvfp4", "mxfp8"])
+def test_quantized_scale_stores(output_type):
+    """Check each group's scale and every lane's packed output, including under memcheck."""
+    if _get_sm() < 100:
+        pytest.skip("Quantized output requires SM100+ (Blackwell)")
+
+    # A full 128-row tile leaves no padding in the swizzled scale buffer.
+    x = torch.zeros(1, 128, HIDDEN_DIM, dtype=torch.bfloat16, device="cuda")
+    temb = x.new_zeros((1, 128, 6, HIDDEN_DIM))
+    bias = torch.zeros(HIDDEN_DIM, dtype=torch.float32, device="cuda")
+    nvfp4 = output_type == "nvfp4"
+    k_tiles = HIDDEN_DIM // (64 if nvfp4 else 128)
+    sf_out = torch.zeros(1, 1, k_tiles, 32, 4, 4, dtype=torch.uint8, device="cuda")
+    norm_out = torch.zeros(
+        1, 128, HIDDEN_DIM // (8 if nvfp4 else 4), dtype=torch.int32, device="cuda"
+    )
+
+    # Zero input and unit shift give an exact pre-quantization value of 1.
+    fused_dit_residual_layernorm_scale_shift(
+        x,
+        temb[:, :, 0, :],
+        temb[:, :, 1, :],
+        scale_bias=bias,
+        shift_bias=torch.ones_like(bias),
+        use_nvfp4=nvfp4,
+        use_mxfp8=not nvfp4,
+        global_scaling_factor=bias.new_tensor([6.0]) if nvfp4 else None,
+        sf_out=sf_out,
+        norm_out=norm_out,
+    )
+
+    # NVFP4: E4M3 scale 1, two E2M1 values of 6 per byte.
+    # MXFP8: 1/448 rounds up to E8M0 scale 2**-8, giving E4M3 value 256.
+    expected_sf, expected_data = (0x38, 0x77) if nvfp4 else (0x77, 0x78)
+    assert torch.all(sf_out == expected_sf)
+    assert torch.all(norm_out.view(torch.uint8) == expected_data)
 
 
 # ---------------------------------------------------------------------------
