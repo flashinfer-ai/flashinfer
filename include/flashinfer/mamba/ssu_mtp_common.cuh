@@ -23,6 +23,7 @@
 #include <cuda/barrier>
 #include <limits>
 
+#include "common.cuh"
 #include "conversion.cuh"
 
 namespace flashinfer::mamba::mtp {
@@ -182,14 +183,14 @@ __device__ __forceinline__ float computeBlockScaleEncode(
     for (int p = 0; p < pairsPerTileMember; p++) {
       int const c0 = baseCol(t, p * 2);
       if (c0 < DSTATE) {
-        local_max = fmaxf(local_max, fmaxf(fabsf(rState[t][p].x), fabsf(rState[t][p].y)));
+        local_max = nan_max(local_max, nan_max(fabsf(rState[t][p].x), fabsf(rState[t][p].y)));
       }
     }
   }
   // Reduce max across lanesPerRow lanes
 #pragma unroll
   for (int offset = lanesPerRow / 2; offset >= 1; offset /= 2) {
-    local_max = fmaxf(local_max, __shfl_down_sync(UINT32_MAX, local_max, offset));
+    local_max = nan_max(local_max, __shfl_down_sync(UINT32_MAX, local_max, offset));
   }
   // Broadcast from member 0 of each group
   local_max = __shfl_sync(UINT32_MAX, local_max, lane_member_0);
