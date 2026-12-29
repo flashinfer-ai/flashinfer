@@ -1155,19 +1155,18 @@ def mm_nvfp4_svdquant(
     tune_sm120_implementations = False
     offer_cake = False
     if backend == "auto":
-        if "cutlass-sm120" in mm_nvfp4_svdquant.suitable_auto_backends:
+        auto_backends = mm_nvfp4_svdquant.get_suitable_auto_backends()
+        if "cutlass-sm120" in auto_backends:
             from .svdquant_sm120_auto import mm_auto
 
             return mm_auto(
                 [a, b, a_sf, b_sf, alpha_scalar, d, l1, bias, out],
                 enable_pdl,
-                mm_nvfp4_svdquant.suitable_auto_backends,
+                auto_backends,
             )
-        backend = mm_nvfp4_svdquant.suitable_auto_backends[0]
+        backend = auto_backends[0]
         tune_sm120_implementations = backend == "cute-dsl"
-        offer_cake = (
-            backend == "cutlass" and "cake" in mm_nvfp4_svdquant.suitable_auto_backends
-        )
+        offer_cake = backend == "cutlass" and "cake" in auto_backends
 
     if backend == "cute-dsl":
         inputs = [a, b, a_sf, b_sf, alpha_scalar, d, l1, bias, out]
@@ -1325,7 +1324,7 @@ def nvfp4_quantize_smooth(
     if enable_pdl is None:
         enable_pdl = device_support_pdl(x.device)
     if backend == "auto":
-        backend = nvfp4_quantize_smooth.suitable_auto_backends[0]
+        backend = nvfp4_quantize_smooth.get_suitable_auto_backends()[0]
     x, pre_quant_scale = _normalize_nvfp4_quantize_smooth_inputs(x, pre_quant_scale)
     # SM8x runs the stock quantizer on x * pre_quant_scale.
     if get_compute_capability(x.device)[0] == 8:

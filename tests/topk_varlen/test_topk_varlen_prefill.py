@@ -900,6 +900,7 @@ def test_prefill_skip_check_refuses_other_backends():
     """``skip_check=True`` bypasses the checkers; the dispatcher must still
     refuse ``row_starts`` on every backend but gvr_2 BEFORE launching anything
     (a radix / gvr run would silently rank the row prefix, not the window)."""
+    from flashinfer.topk_varlen.topk_varlen import _cute_dsl_ready
     from flashinfer.utils import BackendSupportedError
 
     n, rows, k = 4096, 8, 512
@@ -911,14 +912,30 @@ def test_prefill_skip_check_refuses_other_backends():
             flashinfer.top_k_varlen(
                 lg, le, k, row_starts=rs, backend=b, skip_check=True
             )
-    # decode-mode arguments are refused by the API body before any dispatch;
-    # with the checkers bypassed this holds on every GPU, whatever the backend
+    # With an explicit backend the checkers are bypassed and the API body
+    # refuses decode-mode arguments before any dispatch; with backend="auto"
+    # selection still runs: when gvr_2 is admitted it reaches the same
+    # ValueError in the body, otherwise it refuses before the body.
+    gvr2_admitted = flashinfer.top_k_varlen.is_backend_supported(
+        "gvr_2", _cc()
+    ) and _cute_dsl_ready(lg.device)
     hint = torch.zeros(rows, k, dtype=torch.int32, device=_DEV)
     for kw in ({"next_n": 1}, {"compress_ratio": 1}, {"pre_idx": hint}):
-        for b in ("gvr_2", "auto"):
+        with pytest.raises(ValueError, match="decode-mode argument"):
+            flashinfer.top_k_varlen(
+                lg, le, k, row_starts=rs, backend="gvr_2", skip_check=True, **kw
+            )
+        if gvr2_admitted:
             with pytest.raises(ValueError, match="decode-mode argument"):
                 flashinfer.top_k_varlen(
-                    lg, le, k, row_starts=rs, backend=b, skip_check=True, **kw
+                    lg, le, k, row_starts=rs, backend="auto", skip_check=True, **kw
+                )
+        else:
+            with pytest.raises(
+                BackendSupportedError, match="No suitable auto backends"
+            ):
+                flashinfer.top_k_varlen(
+                    lg, le, k, row_starts=rs, backend="auto", skip_check=True, **kw
                 )
     if flashinfer.top_k_varlen.is_backend_supported("gvr_2", _cc()):
         out, _ = flashinfer.top_k_varlen(

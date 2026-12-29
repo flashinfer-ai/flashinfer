@@ -84,7 +84,7 @@ from ..experimental.sm12x_gemm.support import check_sm12x_cute  # checker only
 @flashinfer_api
 def mm_bf16(a, b, out=None, backend="auto"):
     if backend == "auto":
-        backend = mm_bf16.suitable_auto_backends[0]
+        backend = mm_bf16.get_suitable_auto_backends()[0]
     if backend == "sm12x_cute":
         from ..experimental.sm12x_gemm import run  # deferred import
         return run(a, b, out)

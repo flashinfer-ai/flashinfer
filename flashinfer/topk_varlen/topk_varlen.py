@@ -1953,7 +1953,10 @@ def top_k_varlen(
         ``backend``), or an explicit backend is not registered for the device.
         Admission runs before the argument checks below, so such a call raises
         this error even when a ``ValueError`` condition also holds.
-        ``skip_check=True`` bypasses admission, not the argument checks, and
+        ``skip_check=True`` bypasses admission for explicit backends (for
+        ``backend="auto"`` selection still runs and raises
+        :class:`BackendSupportedError` if no backend serves the call), not the
+        argument checks, and
         keeps two refusals that prevent a silently wrong launch: ``row_starts``
         with a backend that does not serve windowed (prefill) mode, and an
         explicit ``"gvr"`` without a hint.
@@ -2259,7 +2262,7 @@ def top_k_varlen(
         out_values = _check_out("out_values", out_values, logits.dtype)
 
     if backend == "auto":
-        backend = top_k_varlen.suitable_auto_backends[0]
+        backend = top_k_varlen.get_suitable_auto_backends()[0]
     if (row_starts is not None or page_table is not None) and backend != "gvr_2":
         # reachable under skip_check=True only (every other checker refuses
         # row_starts and page_table): refuse BEFORE dispatch -- a radix / gvr
