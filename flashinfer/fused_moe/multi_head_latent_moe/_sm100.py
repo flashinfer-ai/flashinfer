@@ -167,16 +167,20 @@ def _launch_2cta(
     limit,
     ctas=None,
 ):
+    from ._sm100_gemm2cta import uses_clc_2cta
+
     fn = _compiled_2cta(k_dim, n_dim, swiglu, gather)
-    if not swiglu and not gather:
+    if uses_clc_2cta(k_dim, n_dim, swiglu, gather):
         clusters = (
             max(1, max(ctas // 2, blk_e.numel())) if ctas else max(1, blk_e.numel())
         )
     else:
+        split_n = (not swiglu) and (not gather) and (k_dim, n_dim) == (2048, 512)
+        max_units = blk_e.numel() * (2 if split_n else 1)
         clusters = (
             max(1, ctas // 2)
             if ctas
-            else max(1, min(_sm_count(c.device.index or 0) // 2, blk_e.numel()))
+            else max(1, min(_sm_count(c.device.index or 0) // 2, max_units))
         )
     fn(
         a,

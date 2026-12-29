@@ -628,11 +628,23 @@ def test_sm100_localized_graph_concurrency_and_release():
     assert torch.equal(out_ea, ref_large)
     assert torch.equal(out_eb, ref_other)
 
-    # Verify auto-shrink drops oversized h/y buffers when batch shrinks
+    # Verify shared runtime slot across distinct weight sets (no per-layer scratch
+    # multiplication) and auto-shrink when batch shrinks
     rt, _ = _sm100_locality._get_runtime(0)
     assert rt is not None
-    slot = rt._owner_slots[id(weights.localized_experts[0][0])]
-    large_h_numel = slot.bufs[(0, "h", torch.bfloat16)].numel()
+    slot = rt._slot
+    large_h_buf = slot.bufs[(0, "h", torch.bfloat16)]
+    large_h_ptr = large_h_buf.data_ptr()
+    large_h_numel = large_h_buf.numel()
+    weights_b = prepare_multi_head_latent_moe_weights(
+        wg, wu, wd, rw, localize_experts=None
+    )
+    out_b = multi_head_latent_moe(x_large, weights_b, bias, top_k=top_k)
+    torch.cuda.synchronize()
+    assert torch.equal(out_b, ref_large)
+    assert slot.bufs[(0, "h", torch.bfloat16)].data_ptr() == large_h_ptr
+    del large_h_buf, weights_b, out_b
+
     old_floor = _sm100_locality._SCRATCH_SHRINK_FLOOR_BYTES
     try:
         _sm100_locality._SCRATCH_SHRINK_FLOOR_BYTES = 1
@@ -643,17 +655,37 @@ def test_sm100_localized_graph_concurrency_and_release():
     finally:
         _sm100_locality._SCRATCH_SHRINK_FLOOR_BYTES = old_floor
 
+    # Dropping localized weights immediately after async launch (cached-slot and
+    # concurrent fallback paths) must keep VMM mappings alive until GPU completion.
+    w_tmp_a = prepare_multi_head_latent_moe_weights(
+        wg, wu, wd, rw, localize_experts=None
+    )
+    w_tmp_b = prepare_multi_head_latent_moe_weights(
+        wg, wu, wd, rw, localize_experts=None
+    )
+    with torch.cuda.stream(s_a):
+        out_tmp_a = multi_head_latent_moe(x_large, w_tmp_a, bias, top_k=top_k)
+    with torch.cuda.stream(s_b):
+        out_tmp_b = multi_head_latent_moe(x_other, w_tmp_b, bias, top_k=top_k)
+    del w_tmp_a, w_tmp_b
+    gc.collect()
+    s_a.synchronize()
+    s_b.synchronize()
+    assert torch.equal(out_tmp_a, ref_large)
+    assert torch.equal(out_tmp_b, ref_other)
+
     from flashinfer.fused_moe.multi_head_latent_moe import release_localized_scratch
 
     assert release_localized_scratch(0) == 1
     assert release_localized_scratch("cuda:0") == 0
+    assert len(rt._inflight_weights) == 0
     with pytest.raises(TypeError):
         release_localized_scratch(True)
     with pytest.raises(ValueError):
         release_localized_scratch("cpu")
     # Captured graph must still replay cleanly after eager scratch was explicitly released
-    out_small_g.zero_()
     with torch.cuda.stream(s_a):
+        out_small_g.zero_()
         g_small.replay()
     s_a.synchronize()
     assert torch.equal(out_small_g, ref_small)
@@ -665,9 +697,11 @@ def test_sm100_localized_graph_concurrency_and_release():
         out_ea,
         out_eb,
         out_shrunk,
+        out_tmp_a,
+        out_tmp_b,
         slot,
         weights,
     )
     gc.collect()
     torch.cuda.synchronize()
-    assert len(rt._owner_slots) == 0
+    assert not rt._slot.bufs

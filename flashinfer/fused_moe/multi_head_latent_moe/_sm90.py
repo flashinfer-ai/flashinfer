@@ -387,7 +387,7 @@ def run_fused_sm90(
         src.data_ptr(),
         work_cnt.data_ptr(),
     )
-    scalars = (m_max, groups, x_rows.shape[0], float(alpha), float(limit))
+    scalars = (m_max, groups, x_rows.shape[0], 0.5 * float(alpha), float(limit))
     fn = _compiled(
         "fused",
         dim,

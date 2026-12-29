@@ -10,7 +10,7 @@ registers under ``min_blocks=2`` on SM90) with TMA + ``wgmma.m64nEPk16``:
   (2 consumer warpgroups, 384 threads) with 2-CTA TMA multicast of weight tiles ``sB``.
 - Accumulation order: per 64-wide ``d`` chunk, ``hi`` / ``mid`` / ``lo`` bf16 terms in one fp32
   accumulator.
-- Epilogue: ``ex2.approx.ftz`` + ``rcp.approx.ftz`` sigmoid + bias -> order-preserving int32 keys,
+- Epilogue: ``ex2.approx.ftz`` + ``div.full`` sigmoid + bias -> order-preserving int32 keys,
   exact 4-lane quad ``K``-th threshold early-out with bitmask scatter through ``sQ``, CTA-aggregated
   shared-memory rank atomics, and global output stores. Both ``bm=64`` and ``bm=128`` execute the
   same per-64-row wgmma and top-k math, so outputs are bitwise identical across the ``bm`` threshold.
@@ -47,15 +47,6 @@ def _ex2_ftz(a, *, loc=None, ip=None):
     return _asm_f32(
         [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
         "ex2.approx.ftz.f32 $0, $1;",
-        "=f,f",
-    )
-
-
-@dsl_user_op
-def _rcp_ftz(a, *, loc=None, ip=None):
-    return _asm_f32(
-        [cutlass.Float32(a).ir_value(loc=loc, ip=ip)],
-        "rcp.approx.ftz.f32 $0, $1;",
         "=f,f",
     )
 
@@ -497,11 +488,12 @@ class _RouterSm90:
                         for v2 in cutlass.range_constexpr(self.init_v2):
                             for v0 in cutlass.range_constexpr(2):
                                 col = 8 * v2 + 2 * q + v0
-                                sc = _rcp_ftz(
+                                sc = _div_full(
+                                    1.0,
                                     1.0
                                     + _ex2_ftz(
                                         acc[4 * v2 + 2 * rh + v0] * -1.4426950408889634
-                                    )
+                                    ),
                                 )
                                 key = cutlass.Int32(_I32_MIN)
                                 if col < E:
@@ -519,12 +511,13 @@ class _RouterSm90:
                                 for v0 in cutlass.range_constexpr(2):
                                     j = 2 * (v2 - b_start) + v0
                                     col = 8 * v2 + 2 * q + v0
-                                    sc = _rcp_ftz(
+                                    sc = _div_full(
+                                        1.0,
                                         1.0
                                         + _ex2_ftz(
                                             acc[4 * v2 + 2 * rh + v0]
                                             * -1.4426950408889634
-                                        )
+                                        ),
                                     )
                                     key = cutlass.Int32(_I32_MIN)
                                     if col < E:

@@ -10,11 +10,9 @@ Activations ``x`` are read zero-copy, and the final branchless combine produces 
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import threading
-import weakref
-from typing import Iterator, Optional, Tuple
+from typing import Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
@@ -42,11 +40,12 @@ class _LocalizedFill:
     """
 
     def __init__(self, experts: int, top_k: int, bm: int):
-        if bm < 1 or _FILL_SPAN % bm:
-            raise ValueError(f"bm={bm} must divide {_FILL_SPAN}")
+        if bm < 1 or (bm & (bm - 1)) != 0 or _FILL_SPAN % bm:
+            raise ValueError(f"bm={bm} must be a power of two dividing {_FILL_SPAN}")
         self.experts = experts
         self.top_k = top_k
         self.bm = bm
+        self.bm_shift = bm.bit_length() - 1
         self.blocks = _FILL_SPAN // bm
 
     @cute.jit
@@ -183,7 +182,7 @@ class _LocalizedFill:
         m_max1 = mSrc1.shape[0]
         for j in cutlass.range_constexpr(_FILL_ITEMS):
             r = base + j * _FILL_THREADS + tidx
-            lb = (j * _FILL_THREADS + tidx) >> 7  # BM = 128
+            lb = (j * _FILL_THREADS + tidx) >> self.bm_shift
             if r < m_max0:
                 if r - sMeta[lb, 0] >= sMeta[lb, 1]:
                     mSrc0[r] = -1
@@ -322,7 +321,7 @@ def _compile_localized_combine(dim: int, top_k: int, device_index: int):
 
 
 class _ScratchSlot:
-    """Isolated eager locality-domain scratch slot for one weight-set owner."""
+    """Reusable eager locality-domain scratch slot shared across sequential layers."""
 
     def __init__(self) -> None:
         self.bufs: dict[Tuple[int, str, torch.dtype], torch.Tensor] = {}
@@ -332,7 +331,6 @@ class _ScratchSlot:
         self.last_stream: Optional[int] = None
         self.has_recorded = False
         self.in_use = False
-        self.dropped = False
 
     def alloc(
         self,
@@ -456,32 +454,12 @@ class _Sm100LocalityRuntime:
         self.pools = pools
         self.streams = (streams[0], streams[1])
         self.sm_counts = (int(resources[0].sm.smCount), int(resources[1].sm.smCount))
-        self._lock = threading.RLock()
-        self._lock_depth = 0
-        self._owner_slots: dict[int, _ScratchSlot] = {}
-        self._owner_finalizers: dict[int, weakref.finalize] = {}
-        self._deferred_clear: list[_ScratchSlot] = []
-        self._pending_drops: list[int] = []
-
-    @contextlib.contextmanager
-    def _locked(self) -> Iterator[int]:
-        with self._lock:
-            self._lock_depth += 1
-            try:
-                yield self._lock_depth
-            finally:
-                try:
-                    if self._lock_depth == 1:
-                        while self._pending_drops:
-                            owner_key = self._pending_drops.pop()
-                            slot = self._owner_slots.pop(owner_key, None)
-                            self._owner_finalizers.pop(owner_key, None)
-                            if slot is not None:
-                                slot.dropped = True
-                                if not slot.in_use and slot.bufs:
-                                    self._deferred_clear.append(slot)
-                finally:
-                    self._lock_depth -= 1
+        self._lock = threading.Lock()
+        self._slot = _ScratchSlot()
+        self._inflight_weights: list[
+            Tuple[torch.cuda.Event, Tuple[torch.Tensor, ...]]
+        ] = []
+        self._event_pool: list[torch.cuda.Event] = []
 
     def empty(
         self, domain: int, shape: Tuple[int, ...], dtype: torch.dtype
@@ -493,66 +471,48 @@ class _Sm100LocalityRuntime:
         with torch.cuda.device(self.device):
             return bool(torch.cuda.is_current_stream_capturing())
 
-    def _drain_deferred(self) -> int:
+    def prune_completed_weights(self) -> None:
+        """Drop references to localized weights whose domain work has completed."""
         if self._is_capturing():
-            return 0
-        with self._locked():
-            if not self._deferred_clear:
-                return 0
-            pending = self._deferred_clear
-            self._deferred_clear = []
-        cleared = 0
-        for idx, slot in enumerate(pending):
-            try:
-                if slot.clear():
-                    cleared += 1
-            except Exception:
-                with self._locked():
-                    self._deferred_clear.extend(pending[idx:])
-                raise
-        return cleared
+            return
+        retired: list[Tuple[torch.Tensor, ...]] = []
+        with self._lock:
+            still_inflight: list[Tuple[torch.cuda.Event, Tuple[torch.Tensor, ...]]] = []
+            for ev, weights_tuple in self._inflight_weights:
+                if ev.query():
+                    retired.append(weights_tuple)
+                    if len(self._event_pool) < 16:
+                        self._event_pool.append(ev)
+                else:
+                    still_inflight.append((ev, weights_tuple))
+            self._inflight_weights = still_inflight
+        # Drop retired weight references outside self._lock so synchronous VMM
+        # unmap callbacks never run while holding the runtime lock.
+        del retired
 
-    def _drop_owner_slot(self, owner_key: int) -> None:
-        with self._locked() as depth:
-            # Never mutate _owner_slots when entered reentrantly via cyclic GC
-            # while an outer frame holds the lock (e.g. iterating _owner_slots).
-            if depth > 1:
-                self._pending_drops.append(owner_key)
-                return
-            slot = self._owner_slots.pop(owner_key, None)
-            self._owner_finalizers.pop(owner_key, None)
-            if slot is None:
-                return
-            slot.dropped = True
-            if slot.in_use or not slot.bufs:
-                return
-            if self._is_capturing():
-                self._deferred_clear.append(slot)
-                return
-            slot.in_use = True
-        try:
-            slot.clear()
-        finally:
-            with self._locked():
-                if slot.bufs:
-                    self._deferred_clear.append(slot)
-                slot.in_use = False
+    def acquire_weight_event(self) -> torch.cuda.Event:
+        """Prune completed in-flight weight holders and return an Event for the next launch."""
+        self.prune_completed_weights()
+        with self._lock:
+            ev_out = self._event_pool.pop() if self._event_pool else None
+        return ev_out if ev_out is not None else torch.cuda.Event()
 
-    def checkout_slot(
-        self, owner_tensor: torch.Tensor, stream_ptr: int
-    ) -> Optional[_ScratchSlot]:
-        """Acquire the owner's reusable eager slot if idle; return ``None`` if busy on another stream."""
-        self._drain_deferred()
-        owner_key = id(owner_tensor)
-        with self._locked():
-            slot = self._owner_slots.get(owner_key)
-            if slot is None:
-                slot = _ScratchSlot()
-                self._owner_slots[owner_key] = slot
-                fin = weakref.finalize(owner_tensor, self._drop_owner_slot, owner_key)
-                fin.atexit = False
-                self._owner_finalizers[owner_key] = fin
-            elif slot.in_use or (
+    def track_inflight_weights(
+        self, ev: torch.cuda.Event, weights_tuple: Tuple[torch.Tensor, ...]
+    ) -> None:
+        with self._lock:
+            self._inflight_weights.append((ev, weights_tuple))
+
+    def recycle_weight_event(self, ev: torch.cuda.Event) -> None:
+        with self._lock:
+            if len(self._event_pool) < 16:
+                self._event_pool.append(ev)
+
+    def checkout_slot(self, stream_ptr: int) -> Optional[_ScratchSlot]:
+        """Acquire the shared eager slot if idle or same-stream; return ``None`` if busy on another stream."""
+        with self._lock:
+            slot = self._slot
+            if slot.in_use or (
                 slot.has_recorded
                 and slot.last_stream != stream_ptr
                 and not slot.ev_combine_done.query()
@@ -564,59 +524,41 @@ class _Sm100LocalityRuntime:
     def release_slot(
         self, slot: _ScratchSlot, stream: torch.cuda.Stream, recorded: bool
     ) -> None:
-        clear_now = False
-        with self._locked():
+        with self._lock:
             if recorded:
                 slot.last_stream = stream.cuda_stream
                 slot.has_recorded = True
-            if slot.dropped:
-                if self._is_capturing():
-                    slot.in_use = False
-                    self._deferred_clear.append(slot)
-                else:
-                    clear_now = True
-            else:
-                slot.in_use = False
-        if clear_now:
-            try:
-                slot.clear()
-            finally:
-                with self._locked():
-                    if slot.bufs:
-                        self._deferred_clear.append(slot)
-                    slot.in_use = False
+            slot.in_use = False
 
     def clear_scratch(self) -> int:
-        """Release all idle cached scratch slots on this device; returns count cleared."""
+        """Release the cached scratch slot (if idle) and drain completed weight holders; returns 1 if cleared else 0."""
         if self._is_capturing():
             return 0
-        cleared = self._drain_deferred()
-        claimed: list[_ScratchSlot] = []
-        with self._locked():
-            for slot in tuple(self._owner_slots.values()):
-                if not slot.in_use and slot.bufs:
-                    claimed.append(slot)
-                    slot.in_use = True
-        next_idx = 0
+        with self._lock:
+            inflight = self._inflight_weights
+            self._inflight_weights = []
+        for idx, (ev, _weights_tuple) in enumerate(inflight):
+            try:
+                ev.synchronize()
+            except Exception:
+                with self._lock:
+                    self._inflight_weights.extend(inflight[idx:])
+                raise
+            self.recycle_weight_event(ev)
+        del inflight
+
+        claimed = False
+        with self._lock:
+            if not self._slot.in_use and self._slot.bufs:
+                self._slot.in_use = True
+                claimed = True
+        if not claimed:
+            return 0
         try:
-            for idx, slot in enumerate(claimed):
-                try:
-                    if slot.clear():
-                        cleared += 1
-                finally:
-                    with self._locked():
-                        if slot.dropped and slot.bufs:
-                            self._deferred_clear.append(slot)
-                        slot.in_use = False
-                        next_idx = idx + 1
+            return 1 if self._slot.clear() else 0
         finally:
-            if next_idx < len(claimed):
-                with self._locked():
-                    for slot in claimed[next_idx:]:
-                        if slot.dropped and slot.bufs:
-                            self._deferred_clear.append(slot)
-                        slot.in_use = False
-        return cleared
+            with self._lock:
+                self._slot.in_use = False
 
     def pin(self, domain: int, src: torch.Tensor) -> torch.Tensor:
         dst = self.empty(domain, tuple(src.shape), src.dtype)
@@ -700,6 +642,7 @@ def prepare_localized_sm100_weights(
                 f"SM100 locality domains unavailable on cuda:{dev_idx}: {err}"
             )
         return None
+    rt.prune_completed_weights()
     split_g = groups // 2
     d0 = (rt.pin(0, w13t[:split_g].contiguous()), rt.pin(0, w2t[:split_g].contiguous()))
     d1 = (rt.pin(1, w13t[split_g:].contiguous()), rt.pin(1, w2t[split_g:].contiguous()))
@@ -768,20 +711,33 @@ def run_localized_2gemm_sm100(
     )
 
     # 2. Localized plan + Die 0 / Die 1 execution + combine.
-    # During CUDA Graph capture or when the owner's eager slot is busy on
+    # During CUDA Graph capture or when the shared eager slot is busy on
     # another stream, allocate isolated per-call scratch from PyTorch's native
     # caching allocator (graph-private pool under capture; record_stream-safe
     # under concurrent eager streams) with fresh per-call Events.
+    # Eager calls also pin localized_weights until both domain streams join,
+    # because CUDAPluggableAllocator unmaps VMM memory synchronously on free.
     with torch.cuda.device(device):
         s_main = torch.cuda.current_stream(device)
         capturing = torch.cuda.is_current_stream_capturing()
-        slot = (
-            None
-            if capturing
-            else rt.checkout_slot(localized_weights[0][0], s_main.cuda_stream)
+        ev_weights = None if capturing else rt.acquire_weight_event()
+        weights_pin = (
+            localized_weights[0][0],
+            localized_weights[0][1],
+            localized_weights[1][0],
+            localized_weights[1][1],
         )
+        try:
+            slot = None if capturing else rt.checkout_slot(s_main.cuda_stream)
+        except Exception:
+            if ev_weights is not None:
+                rt.recycle_weight_event(ev_weights)
+            raise
         recorded = False
+        joined_d = False
+        weights_tracked = False
         launched_main = False
+        forked_d = [False, False]
         launched_d = [False, False]
         ev_done: Tuple[torch.cuda.Event, torch.cuda.Event] = (
             slot.ev_done
@@ -860,6 +816,7 @@ def run_localized_2gemm_sm100(
             for d in (0, 1):
                 sd = rt.streams[d]
                 sd.wait_event(ev_fork)
+                forked_d[d] = True
                 if not capturing:
                     x_rows.record_stream(sd)
                     if slot is None:
@@ -902,6 +859,11 @@ def run_localized_2gemm_sm100(
                     ev_done[d].record(sd)
             s_main.wait_event(ev_done[0])
             s_main.wait_event(ev_done[1])
+            joined_d = True
+            if ev_weights is not None:
+                ev_weights.record(s_main)
+                rt.track_inflight_weights(ev_weights, weights_pin)
+                weights_tracked = True
 
             # 4. Branchless localized combine
             _compile_localized_combine(dim, top_k, dev_idx)(
@@ -911,13 +873,25 @@ def run_localized_2gemm_sm100(
                 slot.ev_combine_done.record(s_main)
                 recorded = True
         finally:
-            if slot is not None:
-                if not recorded and (launched_main or launched_d[0] or launched_d[1]):
+            try:
+                if not joined_d and (forked_d[0] or forked_d[1]):
                     for d in (0, 1):
-                        if launched_d[d]:
+                        if forked_d[d]:
                             ev_done[d].record(rt.streams[d])
                             s_main.wait_event(ev_done[d])
-                    slot.ev_combine_done.record(s_main)
-                    recorded = True
-                rt.release_slot(slot, s_main, recorded)
+                    joined_d = True
+                if ev_weights is not None and not weights_tracked:
+                    if launched_d[0] or launched_d[1]:
+                        ev_weights.record(s_main)
+                        rt.track_inflight_weights(ev_weights, weights_pin)
+                        weights_tracked = True
+                    else:
+                        rt.recycle_weight_event(ev_weights)
+                if slot is not None:
+                    if not recorded and (launched_main or forked_d[0] or forked_d[1]):
+                        slot.ev_combine_done.record(s_main)
+                        recorded = True
+            finally:
+                if slot is not None:
+                    rt.release_slot(slot, s_main, recorded)
     return out.view(tokens, heads, dim), idx, probs

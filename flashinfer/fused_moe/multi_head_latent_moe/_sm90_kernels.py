@@ -1873,10 +1873,15 @@ class Sm90FusedMlpKernel:
         for c in cutlass.range(cfg.n_chunks, unroll=1):
             if cutlass.const_expr(pingpong):
                 cute.arch.barrier(barrier_id=1 + mwg, number_of_threads=256)
-            if c > 0:
                 warpgroup.wait_group(0)
-                w2_pipe.consumer_release(l_w2)
-                l_w2.advance()
+                if c > 0:
+                    w2_pipe.consumer_release(l_w2)
+                    l_w2.advance()
+            else:
+                if c > 0:
+                    warpgroup.wait_group(0)
+                    w2_pipe.consumer_release(l_w2)
+                    l_w2.advance()
             warpgroup.fence()
             for kb in cutlass.range_constexpr(cfg.k_tiles):
                 w13_pipe.consumer_wait(r_w13)
@@ -1967,7 +1972,7 @@ class Sm90FusedMlpKernel:
         m_max: cutlass.Int32,
         groups: cutlass.Int32,
         a_rows: cutlass.Int32,
-        alpha: cutlass.Float32,
+        half_alpha: cutlass.Float32,
         limit: cutlass.Float32,
         num_ctas: cutlass.Constexpr,
         stream: cuda.CUstream,
@@ -2088,7 +2093,7 @@ class Sm90FusedMlpKernel:
             mBlkExpert,
             mNumBlocks,
             mWorkCnt,
-            alpha,
+            half_alpha,
             limit,
             a_layout,
             w13_layout,
@@ -2115,7 +2120,7 @@ class Sm90FusedMlpKernel:
         mBlkExpert: cute.Tensor,
         mNumBlocks: cute.Tensor,
         mWorkCnt: cute.Tensor,
-        alpha: cutlass.Float32,
+        half_alpha: cutlass.Float32,
         limit: cutlass.Float32,
         a_layout: cute.ComposedLayout,
         w13_layout: cute.ComposedLayout,
@@ -2294,7 +2299,6 @@ class Sm90FusedMlpKernel:
                 pipeline.PipelineUserType.Consumer, cfg.a_bufs
             )
             y_base = mY.iterator.toint()
-            half_alpha = cutlass.Float32(0.5) * alpha
             row_in = 64 * mwg + 16 * warp_in_wg + lane // 4
 
             t_iter = cutlass.Int32(0)

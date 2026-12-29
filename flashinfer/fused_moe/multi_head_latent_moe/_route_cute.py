@@ -604,6 +604,8 @@ class _RouterCute:
                 cute.arch.sync_threads()
                 for i in cutlass.range_constexpr(cute.size(acc)):
                     r, col = tCcC[i]
+                    if cutlass.const_expr(self.use_wgmma):
+                        col = col + wg * 128
                     if col >= lo and col < lo + self.EPH:
                         sK[r, col - lo] = _f32_bits(acc[i])
                 cute.arch.sync_threads()

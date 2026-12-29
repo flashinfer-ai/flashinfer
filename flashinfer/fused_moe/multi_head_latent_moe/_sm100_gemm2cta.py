@@ -36,6 +36,11 @@ def resident_b_stages_2cta(k_dim: int, bn: int = 256, c_stages: int = 4) -> int:
     ) // (bn // 2 * BK * 2)
 
 
+def uses_clc_2cta(k_dim: int, n_dim: int, swiglu: bool, gather_resident: bool) -> bool:
+    """Whether the 2-CTA grouped GEMM uses CLC dynamic scheduling (all down shapes except D512/I2048 split_n)."""
+    return (not swiglu) and (not gather_resident) and (k_dim, n_dim) != (2048, 512)
+
+
 class GroupedGemm2CtaSm100:
     """Persistent 2-CTA tcgen05 grouped GEMM over pairs of 128-row expert blocks (see the module docstring).
 
@@ -83,7 +88,7 @@ class GroupedGemm2CtaSm100:
         self.split_tma = gather_resident and swiglu and (k_dim, n_dim) == (512, 4096)
         self.epi_wgs = 2 if swiglu and not self.split_tma else 1
         self.epi_stages = epi_stages
-        self.use_clc = (not swiglu) and (not gather_resident) and (not self.split_n)
+        self.use_clc = uses_clc_2cta(k_dim, n_dim, swiglu, gather_resident)
         self.work_stages = 4
         self.epilogue_warps = tuple(range(4 * self.epi_wgs))
         self.mma_warp = 4 * self.epi_wgs
