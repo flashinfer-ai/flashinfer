@@ -301,6 +301,34 @@ def test_blackwell_cutlass_int64_indptr(api):
     torch.testing.assert_close(run(torch.int64), run(torch.int32))
 
 
+def test_blackwell_cutlass_rejects_int64_indptr_buffers():
+    """CUDA-graph mode cannot convert the buffers that the captured kernel reads."""
+    if not is_sm100a_supported(torch.device("cuda")) and not is_sm110a_supported(
+        torch.device("cuda")
+    ):
+        pytest.skip("only SM100A and SM110A are supported on this device")
+    offsets = torch.tensor([0, 64, 112, 208], dtype=torch.int64, device="cuda")
+    wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(
+        torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8),
+        kv_layout="NHD",
+        backend="cutlass",
+        use_cuda_graph=True,
+        qo_indptr_buf=offsets.clone(),
+        kv_indptr_buf=offsets.clone(),
+    )
+    with pytest.raises(ValueError, match="int32 indptr buffers"):
+        wrapper.plan(
+            offsets,
+            offsets,
+            32,
+            32,
+            128,
+            causal=False,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+
+
 @pytest.mark.parametrize("qo_indptr_list", [[0, 10, 20, 30, 40, 50, 60, 100]])
 @pytest.mark.parametrize("kv_indptr_list", [[0, 50, 50, 50, 50, 50, 50, 50]])
 @pytest.mark.parametrize("num_qo_heads", [32])

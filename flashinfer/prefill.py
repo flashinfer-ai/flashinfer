@@ -9166,6 +9166,20 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 "before capture, or use backend='auto' or an explicit "
                 "'cudnn'/'fa2' if you need to re-plan"
             )
+        if (
+            self.is_cuda_graph_enabled
+            and self._requested_backend == "cutlass"
+            and any(
+                buf.dtype != torch.int32
+                for buf in (self._qo_indptr_buf, self._kv_indptr_buf)
+            )
+        ):
+            # A captured kernel reads the registered buffers, so a converted copy
+            # would go stale. Reject here as well, before any plan state exists.
+            raise ValueError(
+                "the cutlass backend reads qo_indptr/kv_indptr as int32; "
+                "pass int32 indptr buffers in CUDA-graph mode"
+            )
 
         self._qo_indptr_last = int(qo_indptr_host[-1])
         total_num_rows = self._qo_indptr_last
@@ -9859,12 +9873,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 buf.dtype != torch.int32
                 for buf in (self._qo_indptr_buf, self._kv_indptr_buf)
             ):
-                # The plan and run kernels both read these buffers as int32.
-                if self.is_cuda_graph_enabled:
-                    raise ValueError(
-                        "the cutlass backend reads qo_indptr/kv_indptr as int32; "
-                        "pass int32 indptr buffers in CUDA-graph mode"
-                    )
+                # The plan and run kernels both read these buffers as int32. Only
+                # eager mode gets here, CUDA-graph mode rejects other dtypes above.
                 self._qo_indptr_buf = self._qo_indptr_buf.to(torch.int32)
                 self._kv_indptr_buf = self._kv_indptr_buf.to(torch.int32)
             # In CUDA-graph mode only the first plan reaches here: a re-plan is
