@@ -148,6 +148,28 @@ def test_default_trace_replays_precomputed_gates(definition_source, alpha, beta)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("with_gates", [False, True])
+def test_linear_gates_replay_qk_normalization(with_gates):
+    # With unit gates, QK normalization gives 5 instead of 3 * 2 * 5.
+    q = torch.tensor([[[3.0]]])
+    k = torch.tensor([[[2.0]]])
+    v = torch.tensor([[[5.0]]])
+    cu = torch.tensor([0, 1])
+    gates = dict(g=torch.ones(1, 1), beta=torch.ones(1, 1)) if with_gates else {}
+    definition = chunk_gated_delta_rule.fi_trace(
+        q=q, k=k, v=v, cu_seqlens=cu, use_qk_l2norm_in_kernel=True, **gates
+    )
+    assert "use_qk_l2norm_in_kernel" in definition["inputs"]
+    namespace = {}
+    exec(definition["reference"], namespace)
+    inputs = dict(a=gates["g"], b=gates["beta"]) if with_gates else {}
+    output, _ = namespace["_gdn_prefill_gates_reference"](
+        q=q, k=k, v=v, cu_seqlens=cu, use_qk_l2norm_in_kernel=True, **inputs
+    )
+    torch.testing.assert_close(output, v)
+
+
+@pytest.mark.cpu_only
 def test_transformed_trace_preserves_default_definition_and_runs_standalone():
     default = gdn_prefill_trace()
     transformed = gdn_prefill_trace(use_gate_in_kernel=True)

@@ -362,15 +362,28 @@ def test_output_adapt_inplace_writeback():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("precomputed_axes", [False, True])
-def test_gdn_prefill_dps_output_uses_value_heads(precomputed_axes):
+@pytest.mark.parametrize("nq,nv", [(4, 8), (8, 4)])
+@pytest.mark.parametrize("op", ["gdn", "gdn2", "gdp"])
+def test_prefill_dps_output_uses_larger_head_count(precomputed_axes, nq, nv, op):
     from flashinfer.trace.templates.gdn import gdn_prefill_trace
+    from flashinfer.trace.templates.gdn2 import gdn2_prefill_trace
+    from flashinfer.trace.templates.gdp import gdp_prefill_trace
 
-    template = gdn_prefill_trace()
-    q = torch.zeros(3, 4, 128, dtype=torch.float16)
-    v = q.new_ones((3, 8, 128))
-    state = torch.zeros(1, 8, 128, 128)
+    template = {
+        "gdn": gdn_prefill_trace,
+        "gdn2": gdn2_prefill_trace,
+        "gdp": gdp_prefill_trace,
+    }[op]()
+    q = torch.zeros(3, nq, 128, dtype=torch.float16)
+    v = q.new_ones((6 if op == "gdp" else 3, nv, 128))
+    expected = q.new_ones((3, max(nq, nv), 128))
+    state = torch.zeros(1, max(nq, nv), 128, 128)
     namespace = dict(
-        q=q, k=q, v=v, initial_state=state, cu_seqlens=torch.tensor([0, 3])
+        q=q,
+        k=q.repeat(2, 1, 1) if op == "gdp" else q,
+        v=v,
+        initial_state=state,
+        cu_seqlens=torch.tensor([0, 3]),
     )
     axes = (
         extract_axes(build_extractor_maps([template]), namespace)
@@ -378,9 +391,9 @@ def test_gdn_prefill_dps_output_uses_value_heads(precomputed_axes):
         else None
     )
 
-    def solution(output, new_state, **kwargs):
-        output.copy_(kwargs["v"])
-        new_state.zero_()
+    def solution(output, **kwargs):
+        output.copy_(expected)
+        kwargs["new_state" if op == "gdn" else "final_state"].zero_()
 
     out, final = adapt.adapt_and_call(
         template=template,
@@ -391,7 +404,7 @@ def test_gdn_prefill_dps_output_uses_value_heads(precomputed_axes):
         dests=adapt.output_dests(template),
         axes=axes,
     )
-    torch.testing.assert_close(out, v)
+    torch.testing.assert_close(out, expected)
     torch.testing.assert_close(final, state)
 
 
