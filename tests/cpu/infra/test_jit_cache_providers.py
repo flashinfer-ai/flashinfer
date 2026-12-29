@@ -1603,6 +1603,25 @@ def _cute_dsl_provider_wheel(
     )
 
 
+@pytest.mark.cpu_only
+def test_gdn_smoke_reports_provider_version_mismatch(tmp_path, monkeypatch):
+    from flashinfer.jit import cute_dsl_core
+    from scripts.infra.smoke_test_gdn_prefill_provider import _check_provider_version
+
+    wheel = "apache-tvm-ffi==0.1.16;nvidia-cutlass-dsl==4.9.0"
+    installed = "apache-tvm-ffi==0.1.16;nvidia-cutlass-dsl==4.9.1"
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(json.dumps({"cute_dsl_provider_version": wheel}))
+    monkeypatch.setattr(
+        cute_dsl_core, "_get_cute_dsl_provider_version", lambda: installed
+    )
+
+    with pytest.raises(RuntimeError, match="provider version mismatch") as exc:
+        _check_provider_version(meta_path)
+    assert wheel in str(exc.value)
+    assert installed in str(exc.value)
+
+
 def test_provider_validation_accepts_cute_dsl_modules(
     tmp_path, provider_validation_module
 ):

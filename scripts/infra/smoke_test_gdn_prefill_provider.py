@@ -1,39 +1,51 @@
-"""GPU smoke test for an installed GDN prefill provider wheel.
+#!/usr/bin/env python3
+"""Run GDN prefill with JIT disabled against an installed provider wheel."""
 
-Install matching FlashInfer, jit-cache shim and provider wheels, then run with
-FLASHINFER_TEST_GDN_PROVIDER set to the provider ID (for example, sm120f).
-"""
-
+import argparse
 import os
-import subprocess
-import sys
+import tempfile
 from importlib.metadata import distribution
-from pathlib import Path
 from unittest.mock import patch
 
-import pytest
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--provider", required=True, help="Provider ID, e.g. sm100a")
+    args = parser.parse_args()
+
+    if not __debug__:
+        parser.error("Run without Python optimization so smoke assertions are enabled")
+
+    # Configure the cold cache before importing FlashInfer in this process.
+    with tempfile.TemporaryDirectory() as workspace:
+        os.environ["FLASHINFER_WORKSPACE_BASE"] = workspace
+        os.environ["FLASHINFER_CACHE_DIR"] = workspace  # Windows cache root
+        os.environ["FLASHINFER_DISABLE_JIT"] = "1"
+        os.environ["FLASHINFER_CUTE_DSL_DISABLE_CACHE"] = "0"
+        os.environ["FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY"] = "0"
+        os.environ.pop("CUTE_DSL_ARCH", None)
+        os.environ.pop("CUTE_EXPERIMENTAL_DSL_ARCH", None)
+        _smoke(args.provider)
 
 
-def test_gdn_prefill_loads_from_installed_provider(tmp_path):
-    provider = os.environ.get("FLASHINFER_TEST_GDN_PROVIDER")
-    if not provider:
-        pytest.skip("requires an installed GDN provider wheel and a matching GPU")
-
-    env = {
-        **os.environ,
-        "FLASHINFER_WORKSPACE_BASE": str(tmp_path),
-        "FLASHINFER_DISABLE_JIT": "1",
-        "FLASHINFER_CUTE_DSL_DISABLE_CACHE": "0",
-        "FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY": "0",
-    }
-    env.pop("CUTE_DSL_ARCH", None)
-    env.pop("CUTE_EXPERIMENTAL_DSL_ARCH", None)
-    subprocess.run(
-        [sys.executable, "-I", str(Path(__file__).resolve()), provider],
-        cwd=tmp_path,
-        env=env,
-        check=True,
+def _check_provider_version(meta_path):
+    from flashinfer.jit.cute_dsl_core import (
+        _get_cute_dsl_provider_version,
+        _read_provider_meta,
     )
+
+    meta = _read_provider_meta(meta_path)
+    if not isinstance(meta, dict) or not meta.get("cute_dsl_provider_version"):
+        raise RuntimeError(
+            f"Missing or invalid cute_dsl_provider_version in {meta_path}"
+        )
+    wheel_version = meta["cute_dsl_provider_version"]
+    installed_version = _get_cute_dsl_provider_version()
+    if wheel_version != installed_version:
+        raise RuntimeError(
+            f"CuTe DSL provider version mismatch in {meta_path}: "
+            f"wheel={wheel_version!r}, installed={installed_version!r}"
+        )
 
 
 def _smoke(provider):
@@ -52,9 +64,22 @@ def _smoke(provider):
     assert major in (9, 10, 11, 12), target
 
     wheel = distribution(f"flashinfer-jit-cache-{provider}")
-    assert any(
-        item.provider_id == provider for item in jit_env.FLASHINFER_AOT_PROVIDERS
-    ), f"{provider} was not discovered by the installed jit-cache shim"
+    installed = {p.provider_id: p for p in jit_env.FLASHINFER_AOT_PROVIDERS}
+    if provider not in installed:
+        raise RuntimeError(
+            f"{provider} was not discovered by the installed jit-cache shim"
+        )
+
+    expected = {
+        False: "gdn_blackwell_prefill" if major in (10, 11) else "gdn_delta_rule_dsl"
+    }
+    if (major, minor) in ((10, 0), (10, 3), (11, 0)):
+        expected[True] = "gdn_delta_rule_dsl_blackwell"
+
+    for module in expected.values():
+        module_dir = installed[provider].jit_cache_dir / f"{module}_{target}_cute_dsl"
+        _check_provider_version(module_dir / "meta.json")
+
     assert wheel.files, f"{wheel.metadata['Name']} has no wheel file inventory"
     packaged_objects = {
         wheel.locate_file(entry).resolve()
@@ -90,11 +115,6 @@ def _smoke(provider):
     beta = torch.full_like(gates, 0.25)
     state = torch.zeros(1, value_heads, dim, dim, dtype=torch.float32, device=q.device)
     cu_seqlens = torch.tensor([0, tokens], dtype=torch.int32, device=q.device)
-    expected = {
-        False: "gdn_blackwell_prefill" if major in (10, 11) else "gdn_delta_rule_dsl"
-    }
-    if (major, minor) in ((10, 0), (10, 3), (11, 0)):
-        expected[True] = "gdn_delta_rule_dsl_blackwell"
 
     with (
         patch.object(JitSpecCuteDsl, "try_load", record_load),
@@ -124,4 +144,4 @@ def _smoke(provider):
 
 
 if __name__ == "__main__":
-    _smoke(sys.argv[1])
+    main()

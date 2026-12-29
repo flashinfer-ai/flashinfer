@@ -329,6 +329,19 @@ FLASHINFER_DISABLE_JIT=1 \
 python scripts/infra/smoke_test_jit_cache_provider.py --provider sm121a
 ```
 
+For a provider with GDN prefill objects, run this additional GPU smoke check
+after installing matching FlashInfer, shim and provider wheels. Select a matching
+GPU and use the same CuTe DSL and TVM-FFI versions as the build. For example,
+on SM100 with CUDA 13, run
+
+```bash
+python -I scripts/infra/smoke_test_gdn_prefill_provider.py --provider sm100a
+```
+
+The script uses an empty workspace, disables JIT and checks that the loaded GDN
+objects belong to the specified wheel. It also exercises context parallelism
+on supported targets.
+
 The initial DGX Spark build produced a 250,767,917-byte provider wheel containing
 657 modules (487,366,496 bytes uncompressed), a 16,105,950-byte
 `flashinfer-python` wheel, and a 4,349-byte shim. The build generated 3,404 Ninja
