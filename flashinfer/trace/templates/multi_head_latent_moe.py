@@ -121,6 +121,7 @@ _TRACES = {
         "sm120",
         "sm120_d512",
         "sm90_fp8",
+        "sm90_fp8_bound",
         "sm100_fp8",
         "sm120_fp8",
         "sm120_fp8_bound",
@@ -139,7 +140,7 @@ def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
     precision = getattr(weights, "quantization", "bf16")
     if precision != "bf16":
         backend = f"{backend}_{precision}"
-        if backend == "sm120_fp8" and len(weights.experts) == 5:
+        if backend in ("sm90_fp8", "sm120_fp8") and len(weights.experts) == 5:
             backend += "_bound"
     elif backend == "sm120" and weights.router3.shape[-1] == 512:
         backend = "sm120_d512"
