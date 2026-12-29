@@ -149,7 +149,10 @@ def merge_state_in_place(
     >>> s_other = torch.randn(seq_len, num_heads, dtype=torch.float32).to("cuda:0")
     >>> flashinfer.merge_state_in_place(v, s, v_other, s_other)
     """
-    s = s.to(torch.float32)
+    if s.dtype != torch.float32:
+        raise ValueError(
+            f"s must have dtype torch.float32 for in-place update, got {s.dtype}."
+        )
     s_other = s_other.to(torch.float32)
     get_cascade_module().merge_state_in_place(v, s, v_other, s_other, mask)
 

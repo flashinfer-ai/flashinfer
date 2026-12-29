@@ -26,6 +26,9 @@ void merge_state(TensorView v_a, TensorView s_a, TensorView v_b, TensorView s_b,
   CHECK_INPUT(s_a);
   CHECK_INPUT(v_b);
   CHECK_INPUT(s_b);
+  CHECK_INPUT_TYPE(s_a, dl_float32);
+  CHECK_INPUT_TYPE(s_b, dl_float32);
+  CHECK_INPUT_TYPE(s_merged, dl_float32);
   CHECK_DEVICE(s_a, v_a);
   CHECK_DEVICE(v_b, v_a);
   CHECK_DEVICE(s_b, v_a);
@@ -63,6 +66,8 @@ void merge_state_in_place(TensorView v, TensorView s, TensorView v_other, Tensor
   CHECK_INPUT(s);
   CHECK_INPUT(v_other);
   CHECK_INPUT(s_other);
+  CHECK_INPUT_TYPE(s, dl_float32);
+  CHECK_INPUT_TYPE(s_other, dl_float32);
   CHECK_DEVICE(s, v);
   CHECK_DEVICE(v_other, v);
   CHECK_DEVICE(s_other, v);
@@ -103,6 +108,8 @@ void merge_state_in_place(TensorView v, TensorView s, TensorView v_other, Tensor
 void merge_states(TensorView v, TensorView s, TensorView v_merged, TensorView s_merged) {
   CHECK_INPUT(v);
   CHECK_INPUT(s);
+  CHECK_INPUT_TYPE(s, dl_float32);
+  CHECK_INPUT_TYPE(s_merged, dl_float32);
   CHECK_DEVICE(s, v);
   CHECK_DIM(4, v);
   CHECK_DIM(3, s);
