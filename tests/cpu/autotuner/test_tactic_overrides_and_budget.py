@@ -140,6 +140,16 @@ def test_autotune_max_candidates_context_and_nesting(tuner_env, monkeypatch):
     assert selected_full == (runner, 0)
     assert len(profiled) == 30
 
+    # A subsequent shortlisted tune reuses the exhaustive winner without
+    # re-profiling or overwriting it with a shortlisted candidate.
+    profiled.clear()
+    with autotune(True, max_candidates=4):
+        selected_after_full = tuner.choose_one(
+            "ctx_budget_op", [runner], TuningConfig(), [torch.zeros(4, 8)]
+        )
+    assert selected_after_full == (runner, 0)
+    assert profiled == []
+
     # Context max_candidates overrides env var, then restores it on exit.
     monkeypatch.setenv("FLASHINFER_AUTOTUNE_MAX_CANDIDATES", "6")
     assert autotune_max_candidates() == 6
@@ -193,6 +203,120 @@ def test_autotune_max_candidates_applies_to_rank_tactics(tuner_env):
         )
     assert shortlist == [20, 21, 22]
     assert sorted(t for _, t in profiled) == [20, 21, 22, 23, 24]
+
+    # Exhaustive search retunes the shortlisted ranking, and a later default/shortlisted
+    # call reuses the exhaustive ranking instead of overwriting it.
+    profiled.clear()
+    with autotune(True, max_candidates=0):
+        full_shortlist = tuner.rank_tactics(
+            "rank_budget_op", [runner], TuningConfig(), [torch.zeros(4, 8)], k=3
+        )
+    assert full_shortlist == [0, 1, 2]
+    assert len(profiled) == 25
+
+    profiled.clear()
+    with autotune(True, max_candidates=5):
+        reused = tuner.rank_tactics(
+            "rank_budget_op", [runner], TuningConfig(), [torch.zeros(4, 8)], k=3
+        )
+    assert reused == [0, 1, 2]
+    assert profiled == []
+
+
+def test_exhaustive_policy_satisfies_strict_replay_and_loaded_configs(
+    tuner_env, tmp_path
+):
+    from flashinfer.autotune_cache import autotune_v2_reload
+
+    tuner, profiled = tuner_env
+    runner = _RankedRunner(list(range(30)), ranked=list(range(29, -1, -1)))
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+    v2_root = tmp_path / "v2_store"
+
+    # 1. Tune exhaustively in autotune_v2 (max_candidates=0), then replay under
+    #    strict_replay=True with the default candidate budget (both warm memory
+    #    and cold reload from disk).
+    with autotune_v2(
+        mode="tune", cache_root=v2_root, cache_scope="context", max_candidates=0
+    ):
+        assert tuner.choose_one("v2_full_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 31  # 30 tactics + v2 default-candidate race (-1)
+    profiled.clear()
+
+    report_warm = ReplayCoverage()
+    with autotune_v2(
+        mode="replay",
+        cache_root=v2_root,
+        cache_scope="context",
+        strict_replay=True,
+        replay_report=report_warm,
+    ):
+        assert tuner.choose_one("v2_full_op", [runner], cfg, inp) == (runner, 0)
+    assert report_warm.hits == 1
+    assert report_warm.misses == 0
+    assert report_warm.records[0]["stored_policy"][-2:] == ("candidate_search", "full")
+    assert "candidate_search" not in report_warm.records[0]["requested_policy"]
+
+    # Cold disk path (clear in-memory winners and reload managed store).
+    tuner.clear_cache()
+    autotune_v2_reload()
+    report_cold = ReplayCoverage()
+    with autotune_v2(
+        mode="replay",
+        cache_root=v2_root,
+        cache_scope="context",
+        strict_replay=True,
+        replay_report=report_cold,
+    ):
+        assert tuner.choose_one("v2_full_op", [runner], cfg, inp) == (runner, 0)
+    assert report_cold.hits == 1
+    assert report_cold.misses == 0
+    assert profiled == []
+
+    # Incremental autotune_v2(mode="tune") with default budget reuses the
+    # exhaustive managed entry without overwriting it on disk.
+    with autotune_v2(mode="tune", cache_root=v2_root, cache_scope="context"):
+        assert tuner.choose_one("v2_full_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    # Different timing objective still mismatches even with exhaustive provenance.
+    cold_l2_cfg = TuningConfig(use_cold_l2_cache=True)
+    with (
+        pytest.raises(RuntimeError, match="policy_mismatch"),
+        autotune_v2(
+            mode="replay",
+            cache_root=v2_root,
+            cache_scope="context",
+            strict_replay=True,
+        ),
+    ):
+        tuner.choose_one("v2_full_op", [runner], cold_l2_cfg, inp)
+
+    # 2. save_configs / load_configs file provenance: exhaustive file config is
+    #    preserved during default-budget autotune(True), whereas shortlisted file
+    #    config is still retuned by autotune(True, max_candidates=0).
+    tuner.clear_cache()
+    cfg_path = str(tmp_path / "full_configs.json")
+    with autotune(True, cache=cfg_path, max_candidates=0):
+        assert tuner.choose_one("file_full_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 30
+    profiled.clear()
+
+    tuner.clear_cache()
+    with autotune(True, cache=cfg_path):
+        assert tuner.choose_one("file_full_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    tuner.clear_cache()
+    short_path = str(tmp_path / "short_configs.json")
+    with autotune(True, cache=short_path, max_candidates=4):
+        assert tuner.choose_one("file_short_op", [runner], cfg, inp) == (runner, 26)
+    profiled.clear()
+    tuner.clear_cache()
+    with autotune(True, cache=short_path, max_candidates=0):
+        assert tuner.choose_one("file_short_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 30
 
 
 def test_legacy_runner_backwards_compatible(tuner_env):

@@ -3834,7 +3834,9 @@ class AutoTuner:
                             (winner_identity, cache_key),
                             default_policy if winner_identity is None else None,
                         )
-                    if check_memory_policy and cached_policy != requested_policy:
+                    if check_memory_policy and not self._policy_satisfies(
+                        cached_policy, requested_policy
+                    ):
                         if profiling_candidates is not None:
                             return False, 0, -1, None
                         if (
@@ -3938,10 +3940,9 @@ class AutoTuner:
                     ):
                         continue
                     if file_key in self._file_configs:
-                        if (
-                            self.is_tuning_mode
-                            and self._file_config_policies.get(file_key, default_policy)
-                            != requested_policy
+                        if self.is_tuning_mode and not self._policy_satisfies(
+                            self._file_config_policies.get(file_key, default_policy),
+                            requested_policy,
                         ):
                             if profiling_candidates is not None:
                                 return False, 0, -1, None
@@ -4056,9 +4057,8 @@ class AutoTuner:
                             self._managed_decoded[memo_key] = hit
                     if hit is None:
                         continue
-                    if (
-                        require_profiling_policy
-                        and hit.profiling_policy != requested_policy
+                    if require_profiling_policy and not self._policy_satisfies(
+                        hit.profiling_policy, requested_policy
                     ):
                         if profiling_candidates is not None:
                             return False, 0, -1, None
@@ -5664,22 +5664,27 @@ class AutoTuner:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
 
+            requested_policy = self._profiling_policy(tuning_config)
             _check_tuning_group_phase(
                 ("ranking_profile", custom_op),
-                (self._profiling_policy(tuning_config), override_plan),
+                (requested_policy, override_plan),
                 plan_error,
             )
             assert cache_key is not None
-            # A shortlist is reused only for the same measurement policy and
+            # A shortlist is reused only for a compatible measurement policy and
             # the same declared tactic pool (see get_tactic_cache_key).
-            shortlist_identity = (self._profiling_policy(tuning_config), tactic_key)
+            shortlist_identity = (requested_policy, tactic_key)
             ranked_cache = self._ranked_cache()
             if override_hit is not None:
                 local_hit = True
                 hit_shortlist: tuple[Any, ...] = (override_hit[2],)
             else:
                 cached = ranked_cache.get(cache_key)
-                local_hit = cached is not None and cached[0] == shortlist_identity
+                local_hit = (
+                    cached is not None
+                    and cached[0][1] == tactic_key
+                    and self._policy_satisfies(cached[0][0], requested_policy)
+                )
                 hit_shortlist = (
                     cached[1][:k] if local_hit and cached is not None else ()
                 )
@@ -6679,6 +6684,20 @@ class AutoTuner:
         if autotune_max_candidates() is None:
             policy += ("candidate_search", "full")
         return policy
+
+    @staticmethod
+    def _policy_satisfies(stored_policy: tuple | None, requested_policy: tuple) -> bool:
+        """Return whether ``stored_policy`` satisfies ``requested_policy``.
+
+        An entry measured under exhaustive candidate search
+        (``("candidate_search", "full")``) satisfies any shortlisted candidate
+        budget with the same timing objective, while a shortlisted entry does
+        not satisfy an exhaustive search request.
+        """
+        return stored_policy is not None and (
+            stored_policy == requested_policy
+            or stored_policy == (*requested_policy, "candidate_search", "full")
+        )
 
     @staticmethod
     def _default_profiling_policy(tuning_config: TuningConfig) -> tuple:
