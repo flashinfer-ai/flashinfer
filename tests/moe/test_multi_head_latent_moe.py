@@ -490,3 +490,184 @@ def test_sm90_tactic_thresholds_batch_invariant():
     assert torch.equal(out_r_lo, out_r_hi[1:])
     assert torch.equal(idx_r_lo, idx_r_hi[1:])
     assert torch.equal(probs_r_lo, probs_r_hi[1:])
+
+
+def test_trace_skips_localized_only_weights():
+    """Trace/Apply must skip localized-only weights instead of synthesizing meta tensors."""
+    from flashinfer.fused_moe.multi_head_latent_moe import MultiHeadLatentMoEWeights
+    from flashinfer.trace.templates.multi_head_latent_moe import (
+        multi_head_latent_moe_trace,
+    )
+
+    r3 = torch.empty((3, 2, 16, 512), dtype=torch.bfloat16)
+    d0 = (
+        torch.empty((16, 512, 512), dtype=torch.bfloat16),
+        torch.empty((16, 512, 256), dtype=torch.bfloat16),
+    )
+    d1 = (
+        torch.empty((16, 512, 512), dtype=torch.bfloat16),
+        torch.empty((16, 512, 256), dtype=torch.bfloat16),
+    )
+    w_loc = MultiHeadLatentMoEWeights(
+        backend="sm100",
+        router3=r3,
+        experts=(),
+        inter=256,
+        localized_experts=(d0, d1),
+    )
+    assert multi_head_latent_moe_trace(weights=w_loc, return_routing=False) is None
+    assert multi_head_latent_moe_trace(weights=w_loc, return_routing=True) is None
+
+
+@pytest.mark.skipif(ARCH != 10, reason="SM100 locality-domain regression")
+def test_sm100_localized_graph_concurrency_and_release():
+    """Captured small-batch graph survives larger eager scratch growth and release,
+    concurrent replay+eager and dual-stream eager stay isolated, and scratch shrinks/releases."""
+    import gc
+
+    from flashinfer.fused_moe.multi_head_latent_moe import _sm100_locality
+
+    dim, inter, experts, heads, top_k = 512, 256, 32, 2, 4
+    g = torch.Generator("cuda").manual_seed(31)
+    wg = (
+        torch.randn(
+            (heads * experts, dim, inter),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
+        )
+        * 0.05
+    )
+    wu = (
+        torch.randn(
+            (heads * experts, dim, inter),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
+        )
+        * 0.05
+    )
+    wd = (
+        torch.randn(
+            (heads * experts, inter, dim),
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
+        )
+        * 0.05
+    )
+    rw = (
+        torch.randn(
+            (heads, experts, dim), dtype=torch.float32, device="cuda", generator=g
+        )
+        * 0.1
+    )
+    bias = (
+        torch.randn((heads, experts), dtype=torch.float32, device="cuda", generator=g)
+        * 0.05
+    )
+    weights = prepare_multi_head_latent_moe_weights(
+        wg, wu, wd, rw, localize_experts=None
+    )
+    if weights.localized_experts is None:
+        pytest.skip("SM100 locality domains unavailable on this runtime")
+
+    w_ref = prepare_multi_head_latent_moe_weights(
+        wg, wu, wd, rw, localize_experts=False
+    )
+    x_small = torch.randn(
+        (32, heads, dim), dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    x_large = torch.randn(
+        (2048, heads, dim), dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    x_other = torch.randn(
+        (192, heads, dim), dtype=torch.bfloat16, device="cuda", generator=g
+    )
+
+    # 1. Capture small-batch graph on stream A
+    s_a = torch.cuda.Stream()
+    s_b = torch.cuda.Stream()
+    with torch.cuda.stream(s_a):
+        _ = multi_head_latent_moe(x_small, weights, bias, top_k=top_k)
+    s_a.synchronize()
+    g_small = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_small, stream=s_a):
+        out_small_g = multi_head_latent_moe(x_small, weights, bias, top_k=top_k)
+    s_a.synchronize()
+
+    # 2. Grow eager scratch with a much larger batch on default stream
+    out_large = multi_head_latent_moe(x_large, weights, bias, top_k=top_k)
+    torch.cuda.synchronize()
+    ref_large = multi_head_latent_moe(x_large, w_ref, bias, top_k=top_k)
+    assert torch.equal(out_large, ref_large)
+
+    # 3. Replay g_small on stream A concurrently with eager call on stream B
+    ref_small = multi_head_latent_moe(x_small, w_ref, bias, top_k=top_k)
+    ref_other = multi_head_latent_moe(x_other, w_ref, bias, top_k=top_k)
+    torch.cuda.synchronize()
+    for _ in range(3):
+        out_small_g.zero_()
+        torch.cuda.synchronize()
+        with torch.cuda.stream(s_a):
+            g_small.replay()
+        with torch.cuda.stream(s_b):
+            out_other = multi_head_latent_moe(x_other, weights, bias, top_k=top_k)
+        s_a.synchronize()
+        s_b.synchronize()
+        assert torch.equal(out_small_g, ref_small)
+        assert torch.equal(out_other, ref_other)
+
+    # 4. Concurrent 2-stream eager calls + auto-shrink + explicit release + owner GC cleanup
+    with torch.cuda.stream(s_a):
+        out_ea = multi_head_latent_moe(x_large, weights, bias, top_k=top_k)
+    with torch.cuda.stream(s_b):
+        out_eb = multi_head_latent_moe(x_other, weights, bias, top_k=top_k)
+    s_a.synchronize()
+    s_b.synchronize()
+    assert torch.equal(out_ea, ref_large)
+    assert torch.equal(out_eb, ref_other)
+
+    # Verify auto-shrink drops oversized h/y buffers when batch shrinks
+    rt, _ = _sm100_locality._get_runtime(0)
+    assert rt is not None
+    slot = rt._owner_slots[id(weights.localized_experts[0][0])]
+    large_h_numel = slot.bufs[(0, "h", torch.bfloat16)].numel()
+    old_floor = _sm100_locality._SCRATCH_SHRINK_FLOOR_BYTES
+    try:
+        _sm100_locality._SCRATCH_SHRINK_FLOOR_BYTES = 1
+        out_shrunk = multi_head_latent_moe(x_small, weights, bias, top_k=top_k)
+        torch.cuda.synchronize()
+        assert torch.equal(out_shrunk, ref_small)
+        assert slot.bufs[(0, "h", torch.bfloat16)].numel() < large_h_numel
+    finally:
+        _sm100_locality._SCRATCH_SHRINK_FLOOR_BYTES = old_floor
+
+    from flashinfer.fused_moe.multi_head_latent_moe import release_localized_scratch
+
+    assert release_localized_scratch(0) == 1
+    assert release_localized_scratch("cuda:0") == 0
+    with pytest.raises(TypeError):
+        release_localized_scratch(True)
+    with pytest.raises(ValueError):
+        release_localized_scratch("cpu")
+    # Captured graph must still replay cleanly after eager scratch was explicitly released
+    out_small_g.zero_()
+    with torch.cuda.stream(s_a):
+        g_small.replay()
+    s_a.synchronize()
+    assert torch.equal(out_small_g, ref_small)
+    del (
+        g_small,
+        out_small_g,
+        out_large,
+        out_other,
+        out_ea,
+        out_eb,
+        out_shrunk,
+        slot,
+        weights,
+    )
+    gc.collect()
+    torch.cuda.synchronize()
+    assert len(rt._owner_slots) == 0
