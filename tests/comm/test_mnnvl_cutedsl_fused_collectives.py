@@ -893,9 +893,14 @@ def _assert_ar_bitwise(got, want, context: str) -> None:
             assert torch.equal(g.view(torch.int16), w.view(torch.int16)), context
 
 
-def _ar_plane_workspace(world_size: int, atom_bytes: int, device, group):
+def _ar_plane_workspace(
+    world_size: int,
+    atom_bytes: int,
+    device,
+    group,
+    hidden: int = DUAL_NORM_HIDDEN,
+):
     """A two-phase plane whose slots hold AR_MAX_TOKENS full rows, and its workspace."""
-    hidden = DUAL_NORM_HIDDEN
     half_bytes = world_size * AR_MAX_TOKENS * hidden * 2
     plane = SymmetricBuffer.allocate(
         (2 * half_bytes,),
@@ -949,14 +954,14 @@ def _ar_dual_norm_worker(
     world_size: int,
     graph: bool,
     atom_bytes: int,
+    hidden: int = DUAL_NORM_HIDDEN,
 ) -> None:
     """Mailbox and push-plane two-shot modes: bitwise equal to each other, on
     every rank, and close to the FP32 reference."""
     _init_group(local_rank, master_port, world_size)
     rank, group = dist.get_rank(), dist.group.WORLD
-    hidden = DUAL_NORM_HIDDEN
     plane, epoch, _, workspace = _ar_plane_workspace(
-        world_size, atom_bytes, torch.device("cuda", local_rank), group
+        world_size, atom_bytes, torch.device("cuda", local_rank), group, hidden=hidden
     )
     mailbox = MNNVLCuteDSLAllReduceDualNormWorkspace(
         world_size, rank, AR_MAX_TOKENS, hidden, group=group
@@ -1057,13 +1062,16 @@ def _ar_dual_norm_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("atom_bytes", [2, 4])
+@pytest.mark.parametrize(
+    ("atom_bytes", "hidden"),
+    [(2, DUAL_NORM_HIDDEN), (4, DUAL_NORM_HIDDEN), (4, 7168)],
+)
 def test_all_reduce_gated_residual_next_rmsnorm(
-    world_size: int, graph: bool, atom_bytes: int
+    world_size: int, graph: bool, atom_bytes: int, hidden: int
 ) -> None:
-    _launch(_ar_dual_norm_worker, world_size, graph, atom_bytes)
+    _launch(_ar_dual_norm_worker, world_size, graph, atom_bytes, hidden)
 
 
 def _ar_gemm_push_worker(
@@ -1145,7 +1153,7 @@ def _ar_gemm_push_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("multicast", [False, True])
 def test_all_reduce_gated_residual_next_rmsnorm_gemm_push(
@@ -1290,7 +1298,7 @@ def _ar_one_shot_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("atom_bytes", [2, 4])
 def test_all_reduce_gated_residual_next_rmsnorm_one_shot(
@@ -1329,7 +1337,13 @@ def _ar_plane_checks_worker(
                     push_plane=plane,
                 )
 
-        # Reject empty (0,) gate tensors and uncompilable tuning configurations.
+        # Reject hidden sizes that cannot be tiled into warp fragments (e.g. H=2880).
+        with pytest.raises(ValueError, match="multiple of 256"):
+            MNNVLCuteDSLAllReduceDualNormWorkspace(
+                world_size, rank, AR_MAX_TOKENS, 2880, group=group
+            )
+
+        # Reject empty (0,) gate tensors and unsupported tuning configurations.
         dev = torch.device("cuda", local_rank)
         p = torch.zeros((1, DUAL_NORM_HIDDEN), dtype=torch.bfloat16, device=dev)
         r = torch.zeros((1, DUAL_NORM_HIDDEN), dtype=torch.float32, device=dev)
@@ -1346,13 +1360,22 @@ def _ar_plane_checks_worker(
             assert not supports_all_reduce_gated_residual_next_rmsnorm(
                 workspace, p, r, tuning=bad_tuning
             )
+        # Cluster co-residency: M * cluster_size <= 128 allowed, > 128 rejected.
+        p32 = torch.zeros((32, DUAL_NORM_HIDDEN), dtype=torch.bfloat16, device=dev)
+        r32 = torch.zeros((32, DUAL_NORM_HIDDEN), dtype=torch.float32, device=dev)
+        assert supports_all_reduce_gated_residual_next_rmsnorm(
+            workspace, p32, r32, tuning=LLAllReduceDualNormTuning(4, 128)
+        )
+        assert not supports_all_reduce_gated_residual_next_rmsnorm(
+            workspace, p32, r32, tuning=LLAllReduceDualNormTuning(8, 128)
+        )
     finally:
         workspace.destroy()
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_all_reduce_gated_residual_next_rmsnorm_plane_checks(world_size: int) -> None:
     _launch(_ar_plane_checks_worker, world_size)
 

@@ -57,6 +57,7 @@ from ..cute_dsl_primitives import (
     store_lamport_sentinel_u32x4,
 )
 from ....batch_invariant.fp_interface.cute import CuteF32 as F
+from ....cute_dsl.utils import mbarrier_wait_acquire_cluster
 from ..runtime import (
     current_cu_stream,
     make_fake_dynamic_compact_tensor,
@@ -70,12 +71,17 @@ from .device_kernels import LAMPORT_GENERATIONS, push_plane_phase
 MAILBOX, PLANE = "mailbox", "plane"
 # Sizes the mailbox's one-shot slots: one-shot pays off while M * tp is at most this.
 ONE_SHOT_MAX_TOKENS_X_TP = 128
+# Maximum CTAs launched when cluster_size > 1 so every token's cluster stays
+# co-resident across ranks (larger grids can deadlock waiting on unscheduled peers).
+MAX_CLUSTER_CTAS = 128
 
 
 @dataclass(frozen=True, slots=True)
 class LLAllReduceDualNormTuning:
     """CTAs per token (a cluster) and threads per CTA; ``8 * threads *
-    cluster_size`` must divide the hidden size."""
+    cluster_size`` must divide the hidden size. When ``cluster_size > 1``,
+    ``num_tokens * cluster_size`` must not exceed ``min(128, sm_count)`` so
+    every token's cluster is co-resident across ranks."""
 
     cluster_size: int
     threads: int
@@ -109,7 +115,7 @@ def default_all_reduce_dual_norm_tuning(
                     max_threads == 1024 or fragments // threads <= 2
                 ):
                     return LLAllReduceDualNormTuning(1, threads)
-    raise ValueError("hidden_size must be a multiple of 1024")
+    raise ValueError("hidden_size must be a multiple of 256")
 
 
 @dataclass(frozen=True, slots=True)
@@ -686,8 +692,7 @@ class _AllReduceDualNormDeviceKernel:
                     mbarrier,
                     tidx,
                 )
-            while not cute.arch.mbarrier_try_wait(mbarrier, 0):  # spin, no sleep
-                pass
+            mbarrier_wait_acquire_cluster(mbarrier, Int32(0))
             slot = tidx % self.cluster_size
             peer_sum = Float32(0.0)
             if slot != cluster_rank:
@@ -1144,8 +1149,14 @@ class LLAllReduceDualNorm:
         enable_pdl: bool,
         push_plane: PushPlane | None = None,
     ) -> None:
-        if hidden_size % (tp_size * VEC_BF16):
-            raise ValueError("hidden_size must split into 8-element rank shards")
+        if (
+            hidden_size <= 0
+            or hidden_size % (WARP_SIZE * VEC_BF16)
+            or hidden_size % (tp_size * VEC_BF16)
+        ):
+            raise ValueError(
+                "hidden_size must be a positive multiple of 256 and 8 * tp_size"
+            )
         if dist.get_world_size(group) != tp_size or dist.get_rank(group) != rank:
             raise ValueError("ProcessGroup size or rank does not match tp_size or rank")
         self.hidden_size, self.tp_size, self.rank = hidden_size, tp_size, rank

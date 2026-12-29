@@ -22,6 +22,7 @@ from torch.distributed import ProcessGroup
 from ..api_logging import flashinfer_api
 from ..trace.templates.comm import all_reduce_gated_residual_next_rmsnorm_trace
 from .mnnvl_cutedsl.kernel_ll.all_reduce_dual_norm import (
+    MAX_CLUSTER_CTAS,
     ONE_SHOT_MAX_TOKENS_X_TP,
     LLAllReduceDualNorm,
     LLAllReduceDualNormTuning,
@@ -63,7 +64,8 @@ class MNNVLCuteDSLAllReduceDualNormWorkspace(_AllGatherWorkspace[LLAllReduceDual
             tp_size: Number of ranks in ``group``, at least 2.
             tp_rank: This rank's index in ``group``.
             max_token_num: Largest ``M`` a call may reduce.
-            hidden_dim: Hidden size ``H``, a multiple of ``8 * tp_size`` and 1024.
+            hidden_dim: Hidden size ``H``, a positive multiple of
+                ``8 * tp_size`` and 256.
             group: TP process group.
             enable_pdl: Launch the kernel with programmatic dependent launch.
             push_plane: Exchange through the caller's plane instead of an own
@@ -228,9 +230,7 @@ def supports_all_reduce_gated_residual_next_rmsnorm(
     pushed = partial is None
     m = residual.shape[0] if residual.ndim == 2 else 0
     # Needs a launch shape (the caller's or the default for M).
-    tuning = tuning or (default_all_reduce_dual_norm_tuning(hidden, m) if m else None)
-    if tuning is None:
-        return False
+    tuning = tuning or default_all_reduce_dual_norm_tuning(hidden, m)
     one_shot = _one_shot(workspace, m, pushed, use_oneshot)
     # The rows must fit the workspace (also rejects pushed 2-shot).
     if not workspace.fits_rows(m, pushed, one_shot):
@@ -264,6 +264,11 @@ def supports_all_reduce_gated_residual_next_rmsnorm(
             v.dtype == dtype and is_dense_on(v, device, align) and v.shape == shape
         ):
             return False
+    # Clusters wait on peer ranks, so all of them must be co-resident.
+    if tuning.cluster_size > 1 and m * tuning.cluster_size > min(
+        MAX_CLUSTER_CTAS, workspace.impl._sm_count
+    ):
+        return False
     # Validate tuning against the same constraints enforced at kernel construction.
     return validate_dual_norm_tuning(tuning, hidden, workspace.tp_size) is None
 
