@@ -1659,3 +1659,29 @@ def test_tensor_core_decode_cuda_graph_padding_without_split_kv():
 
     o = wrapper.run(q, kv_data)
     torch.testing.assert_close(o, o_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("buffer_name", ["out", "lse"])
+def test_batch_decode_rejects_non_contiguous_output_buffers(buffer_name):
+    batch_size, num_heads, head_dim, page_size = 4, 8, 128, 16
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        torch.zeros(128 << 20, dtype=torch.uint8, device="cuda"), backend="fa2"
+    )
+    indptr = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
+    indices = torch.arange(batch_size, dtype=torch.int32, device="cuda")
+    last_page_len = torch.full((batch_size,), page_size, dtype=torch.int32).cuda()
+    wrapper.plan(
+        indptr, indices, last_page_len, num_heads, num_heads, head_dim, page_size
+    )
+    q = torch.ones(batch_size, num_heads, head_dim, dtype=torch.float16).cuda()
+    kv = torch.ones(
+        batch_size, page_size, num_heads, head_dim, dtype=torch.float16
+    ).cuda()
+    shape = q.shape if buffer_name == "out" else q.shape[:2]
+    dtype = q.dtype if buffer_name == "out" else torch.float32
+    # every other element of a twice-as-wide buffer: right shape, not contiguous
+    backing = torch.full((*shape[:-1], shape[-1] * 2), 77.0, dtype=dtype).cuda()
+
+    with pytest.raises(ValueError, match=f"{buffer_name} must be contiguous"):
+        wrapper.run(q, (kv, kv), return_lse=True, **{buffer_name: backing[..., ::2]})
+    assert (backing == 77.0).all()

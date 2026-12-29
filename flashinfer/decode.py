@@ -4254,6 +4254,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
         elif self._backend == "trtllm-gen":
             q = q.view(q.size(0) // q_len_per_req, q_len_per_req, q.size(1), q.size(2))
 
+        if not self._uses_cudnn:
+            # These kernels index out and lse densely and take no strides for them.
+            for name, buf in (("out", out), ("lse", lse)):
+                if buf is not None and not buf.is_contiguous():
+                    raise ValueError(
+                        f"{name} must be contiguous, got strides {buf.stride()} "
+                        f"for shape {tuple(buf.shape)}."
+                    )
+
         trtllm_gen_bmm2_scale: Optional[Union[float, torch.Tensor]] = None
 
         if self._uses_cudnn:
