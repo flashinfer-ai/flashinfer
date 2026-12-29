@@ -113,7 +113,10 @@ def test_default_global_scale_launches_no_fill(api, fmt):
 @pytest.mark.parametrize("api", ["rms", "add"])
 def test_default_global_scale_in_graph_after_warmup(api, fmt):
     """After an eager warmup, a graph captured without global_scale reads the
-    cached scale, and its replay gives the explicit-scale outputs."""
+    cached scale, and its replay gives the explicit-scale outputs. For NVFP4,
+    a replay after the cached tensor is set to 2.0 gives the outputs of an
+    explicit 2.0, so the graph reads that tensor, not one made during capture.
+    The MXFP4 outputs do not depend on the global scale."""
     from flashinfer.cute_dsl import fp4_common
 
     m, h = 16, 1024
@@ -121,28 +124,49 @@ def test_default_global_scale_in_graph_after_warmup(api, fmt):
     block = _FORMATS[fmt]
     scale_dtype = torch.float8_e4m3fn if fmt == "nvfp4" else torch.uint8
     one = torch.ones(1, dtype=torch.float32, device="cuda")
+    two = torch.full((1,), 2.0, dtype=torch.float32, device="cuda")
     y_ref, s_ref = _call(api, fmt, x, r.clone(), w, global_scale=one)
+    y_two, s_two = _call(api, fmt, x, r.clone(), w, global_scale=two)
     _call(api, fmt, x, r.clone(), w)  # caches the default scale
     cached = fp4_common._unit_global_scales[x.device]
 
-    # Caller buffers filled with 0xFF, so a replay that writes nothing fails.
-    y = torch.full((m, h // 2), 0xFF, dtype=torch.uint8, device="cuda")
-    s = torch.full((m, h // block), 0xFF, dtype=torch.uint8, device="cuda")
+    y = torch.empty((m, h // 2), dtype=torch.uint8, device="cuda")
+    s = torch.empty((m, h // block), dtype=torch.uint8, device="cuda")
     outputs = {
         "y_fp4": y.view(torch.float4_e2m1fn_x2),
         "block_scale": s.view(scale_dtype),
     }
     r_graph = r.clone()
     graph = torch.cuda.CUDAGraph()
+
+    def replay():
+        # add_rmsnorm_fp4quant updates the residual in place.
+        r_graph.copy_(r)
+        # Caller buffers filled with 0xFF, so a replay that writes nothing fails.
+        y.fill_(0xFF)
+        s.fill_(0xFF)
+        graph.replay()
+        torch.cuda.synchronize()
+
     try:
         with torch.cuda.graph(graph):
             _call(api, fmt, x, r_graph, w, **outputs)
         assert fp4_common._unit_global_scales[x.device] is cached
-        graph.replay()
-        torch.cuda.synchronize()
+        replay()
         assert torch.equal(y, _bits(y_ref))
         assert torch.equal(s, _bits(s_ref))
+        if fmt == "nvfp4":
+            # The check below means something only if 2.0 changes the outputs.
+            assert not (
+                torch.equal(_bits(y_two), _bits(y_ref))
+                and torch.equal(_bits(s_two), _bits(s_ref))
+            )
+            cached.fill_(2.0)
+            replay()
+            assert torch.equal(y, _bits(y_two))
+            assert torch.equal(s, _bits(s_two))
     finally:
+        cached.fill_(1.0)
         # Destroy the graph here, not inside a later capture.
         graph.reset()
 
