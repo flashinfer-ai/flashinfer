@@ -377,7 +377,7 @@ def test_prefill_dps_output_uses_larger_head_count(precomputed_axes, nq, nv, op)
     q = torch.zeros(3, nq, 128, dtype=torch.float16)
     v = q.new_ones((6 if op == "gdp" else 3, nv, 128))
     expected = q.new_ones((3, max(nq, nv), 128))
-    state = torch.zeros(1, max(nq, nv), 128, 128)
+    state = torch.ones(1, max(nq, nv), 128, 128)
     namespace = dict(
         q=q,
         k=q.repeat(2, 1, 1) if op == "gdp" else q,
@@ -405,7 +405,9 @@ def test_prefill_dps_output_uses_larger_head_count(precomputed_axes, nq, nv, op)
         axes=axes,
     )
     torch.testing.assert_close(out, expected)
-    torch.testing.assert_close(final, state)
+    assert final.data_ptr() != state.data_ptr()
+    torch.testing.assert_close(final, torch.zeros_like(state))
+    torch.testing.assert_close(state, torch.ones_like(state))
 
 
 @pytest.mark.cpu_only
