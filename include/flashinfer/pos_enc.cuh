@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -102,14 +103,14 @@ __device__ __forceinline__ float get_alibi_slope(uint32_t head_idx, uint32_t num
  * \param freq A vector of float indicates the thread-local rope frequency
  * \param offset A integer indicates the offset of the position in RoPE
  */
-template <uint32_t vec_size, uint32_t bdx, typename T>
+template <uint32_t vec_size, uint32_t bdx, typename T, bool partial_vec = false>
 __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope(
     const T* x, const vec_t<float, vec_size>& freq, int32_t offset,
     const uint32_t rotary_dim = vec_size * bdx) {
   vec_t<float, vec_size> permuted_vec, vec;
   vec.cast_load(x + threadIdx.x * vec_size);
 
-  if ((rotary_dim / 2) % vec_size != 0) {
+  if constexpr (partial_vec) {
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
       const uint32_t dim = threadIdx.x * vec_size + i;
@@ -146,14 +147,14 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope(
   return vec;
 }
 
-template <uint32_t vec_size, uint32_t bdx, typename T>
+template <uint32_t vec_size, uint32_t bdx, typename T, bool partial_vec = false>
 __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_cos_sin(
     const T* x, const vec_t<float, vec_size>& cos, const vec_t<float, vec_size>& sin,
     const uint32_t rotary_dim = vec_size * bdx) {
   vec_t<float, vec_size> permuted_vec, vec;
   vec.cast_load(x + threadIdx.x * vec_size);
 
-  if ((rotary_dim / 2) % vec_size != 0) {
+  if constexpr (partial_vec) {
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
       const uint32_t dim = threadIdx.x * vec_size + i;
@@ -196,7 +197,7 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_cos_sin(
  * \param freq A vector of float indicates the thread-local rope frequency
  * \param offset A integer indicates the offset of the position in RoPE
  */
-template <uint32_t vec_size, uint32_t bdx, typename T>
+template <uint32_t vec_size, uint32_t bdx, typename T, bool partial_vec = false>
 __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_interleave(
     const T* x, const vec_t<float, vec_size>& freq, int32_t offset,
     const uint32_t rotary_dim = vec_size * bdx) {
@@ -207,7 +208,7 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_interleav
     vec_before = vec;
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
-      if (threadIdx.x * vec_size + i < rotary_dim) {
+      if (!partial_vec || threadIdx.x * vec_size + i < rotary_dim) {
         float embed = float(offset) * freq[i];
         float cos, sin;
         __sincosf(embed, &sin, &cos);
@@ -218,7 +219,7 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_interleav
   return vec;
 }
 
-template <uint32_t vec_size, uint32_t bdx, typename T>
+template <uint32_t vec_size, uint32_t bdx, typename T, bool partial_vec = false>
 __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_cos_sin_interleave(
     const T* x, const vec_t<float, vec_size>& cos, const vec_t<float, vec_size>& sin,
     const uint32_t rotary_dim = vec_size * bdx) {
@@ -229,7 +230,7 @@ __device__ __forceinline__ vec_t<float, vec_size> vec_apply_llama_rope_cos_sin_i
     vec_before = vec;
 #pragma unroll
     for (uint32_t i = 0; i < vec_size; ++i) {
-      if (threadIdx.x * vec_size + i < rotary_dim) {
+      if (!partial_vec || threadIdx.x * vec_size + i < rotary_dim) {
         vec[i] = vec[i] * cos[i] + ((i % 2 == 0) ? -vec_before[i ^ 1] : vec_before[i ^ 1]) * sin[i];
       }
     }
@@ -738,7 +739,7 @@ __global__ void RopeQuantizeKernel(
 }
 
 template <bool interleave, uint32_t head_dim, uint32_t vec_size, uint32_t bdx, typename DType,
-          typename IdType>
+          typename IdType, bool partial_vec = false>
 __global__ void BatchQKApplyRotaryPosIdsHeadParallelismKernel(
     DType* q, DType* k, DType* q_rope, DType* k_rope, IdType* __restrict__ pos_ids, uint32_t nnz,
     uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t rotary_dim, size_t q_stride_n,
@@ -787,9 +788,11 @@ __global__ void BatchQKApplyRotaryPosIdsHeadParallelismKernel(
           q_rope + get_elem_offset_impl(idx, qo_head_idx, 0, q_rope_stride_n, q_rope_stride_h);
       vec_t<float, vec_size> q_vec;
       if constexpr (interleave) {
-        q_vec = vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx>(q_ptr, cos, sin, rotary_dim);
+        q_vec = vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx, DType, partial_vec>(
+            q_ptr, cos, sin, rotary_dim);
       } else {
-        q_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx>(q_ptr, cos, sin, rotary_dim);
+        q_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx, DType, partial_vec>(q_ptr, cos, sin,
+                                                                                rotary_dim);
       }
       q_vec.cast_store(q_rope_ptr + tx * vec_size);
     } else {
@@ -799,9 +802,11 @@ __global__ void BatchQKApplyRotaryPosIdsHeadParallelismKernel(
           k_rope + get_elem_offset_impl(idx, kv_head_idx, 0, k_rope_stride_n, k_rope_stride_h);
       vec_t<float, vec_size> k_vec;
       if constexpr (interleave) {
-        k_vec = vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx>(k_ptr, cos, sin, rotary_dim);
+        k_vec = vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx, DType, partial_vec>(
+            k_ptr, cos, sin, rotary_dim);
       } else {
-        k_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx>(k_ptr, cos, sin, rotary_dim);
+        k_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx, DType, partial_vec>(k_ptr, cos, sin,
+                                                                                rotary_dim);
       }
       k_vec.cast_store(k_rope_ptr + tx * vec_size);
     }
@@ -809,7 +814,8 @@ __global__ void BatchQKApplyRotaryPosIdsHeadParallelismKernel(
 }
 
 template <bool interleave, uint32_t head_dim, uint32_t vec_size, uint32_t bdx, typename DType,
-          typename IdType, uint32_t heads_per_step = 1, bool split_heads = false>
+          typename IdType, uint32_t heads_per_step = 1, bool split_heads = false,
+          bool partial_vec = false>
 __global__ void BatchQKApplyRotaryPosIdsKernel(
     DType* q, DType* k, DType* q_rope, DType* k_rope, IdType* __restrict__ pos_ids, uint32_t nnz,
     uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t rotary_dim, size_t q_stride_n,
@@ -866,10 +872,11 @@ __global__ void BatchQKApplyRotaryPosIdsKernel(
       };
       auto apply_head = [&](DType* in_ptr) {
         if constexpr (interleave) {
-          return vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx>(in_ptr, cos, sin,
-                                                                        rotary_dim);
+          return vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx, DType, partial_vec>(
+              in_ptr, cos, sin, rotary_dim);
         } else {
-          return vec_apply_llama_rope_cos_sin<vec_size, bdx>(in_ptr, cos, sin, rotary_dim);
+          return vec_apply_llama_rope_cos_sin<vec_size, bdx, DType, partial_vec>(in_ptr, cos, sin,
+                                                                                 rotary_dim);
         }
       };
 #pragma unroll 1
@@ -899,10 +906,11 @@ __global__ void BatchQKApplyRotaryPosIdsKernel(
             q_rope + get_elem_offset_impl(idx, qo_head_idx, 0, q_rope_stride_n, q_rope_stride_h);
         vec_t<float, vec_size> q_vec;
         if constexpr (interleave) {
-          q_vec =
-              vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx>(q_ptr, cos, sin, rotary_dim);
+          q_vec = vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx, DType, partial_vec>(
+              q_ptr, cos, sin, rotary_dim);
         } else {
-          q_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx>(q_ptr, cos, sin, rotary_dim);
+          q_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx, DType, partial_vec>(q_ptr, cos, sin,
+                                                                                  rotary_dim);
         }
         q_vec.cast_store(q_rope_ptr + tx * vec_size);
       }
@@ -914,10 +922,11 @@ __global__ void BatchQKApplyRotaryPosIdsKernel(
             k_rope + get_elem_offset_impl(idx, kv_head_idx, 0, k_rope_stride_n, k_rope_stride_h);
         vec_t<float, vec_size> k_vec;
         if constexpr (interleave) {
-          k_vec =
-              vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx>(k_ptr, cos, sin, rotary_dim);
+          k_vec = vec_apply_llama_rope_cos_sin_interleave<vec_size, bdx, DType, partial_vec>(
+              k_ptr, cos, sin, rotary_dim);
         } else {
-          k_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx>(k_ptr, cos, sin, rotary_dim);
+          k_vec = vec_apply_llama_rope_cos_sin<vec_size, bdx, DType, partial_vec>(k_ptr, cos, sin,
+                                                                                  rotary_dim);
         }
         k_vec.cast_store(k_rope_ptr + tx * vec_size);
       }
@@ -926,7 +935,7 @@ __global__ void BatchQKApplyRotaryPosIdsKernel(
 }
 
 template <bool interleave, uint32_t head_dim, uint32_t vec_size, uint32_t bdx, typename DType,
-          typename IdType>
+          typename IdType, bool partial_vec = false>
 __global__ void BatchQKApplyRotaryKernel(
     DType* q, DType* k, DType* q_rope, DType* k_rope, IdType* __restrict__ indptr,
     IdType* __restrict__ offsets, uint32_t batch_size, uint32_t num_qo_heads, uint32_t num_kv_heads,
@@ -968,11 +977,11 @@ __global__ void BatchQKApplyRotaryKernel(
             q_rope + get_elem_offset_impl(indptr[batch_idx] + i * bdy + ty, qo_head_idx, 0,
                                           q_rope_stride_n, q_rope_stride_h);
         if constexpr (interleave) {
-          q_vec = vec_apply_llama_rope_interleave<vec_size, bdx>(q_ptr, freq, offset + i * bdy + ty,
-                                                                 rotary_dim);
+          q_vec = vec_apply_llama_rope_interleave<vec_size, bdx, DType, partial_vec>(
+              q_ptr, freq, offset + i * bdy + ty, rotary_dim);
         } else {
-          q_vec =
-              vec_apply_llama_rope<vec_size, bdx>(q_ptr, freq, offset + i * bdy + ty, rotary_dim);
+          q_vec = vec_apply_llama_rope<vec_size, bdx, DType, partial_vec>(
+              q_ptr, freq, offset + i * bdy + ty, rotary_dim);
         }
         q_vec.cast_store(q_rope_ptr + tx * vec_size);
       }
@@ -993,11 +1002,11 @@ __global__ void BatchQKApplyRotaryKernel(
             k_rope + get_elem_offset_impl(indptr[batch_idx] + i * bdy + ty, kv_head_idx, 0,
                                           k_rope_stride_n, k_rope_stride_h);
         if constexpr (interleave) {
-          k_vec = vec_apply_llama_rope_interleave<vec_size, bdx>(k_ptr, freq, offset + i * bdy + ty,
-                                                                 rotary_dim);
+          k_vec = vec_apply_llama_rope_interleave<vec_size, bdx, DType, partial_vec>(
+              k_ptr, freq, offset + i * bdy + ty, rotary_dim);
         } else {
-          k_vec =
-              vec_apply_llama_rope<vec_size, bdx>(k_ptr, freq, offset + i * bdy + ty, rotary_dim);
+          k_vec = vec_apply_llama_rope<vec_size, bdx, DType, partial_vec>(
+              k_ptr, freq, offset + i * bdy + ty, rotary_dim);
         }
         k_vec.cast_store(k_rope_ptr + tx * vec_size);
       }
@@ -1831,6 +1840,28 @@ cudaError_t BatchQKApplyRotaryPosIdsCosSinCache(
       /*quant_scale_kv=*/1.0f, interleave, /*enable_pdl=*/false, stream);
 }
 
+// Select the specialization before querying occupancy. Inlining the partial-vector
+// fallback into aligned kernels raises their register count and can change the launch.
+template <bool interleave, uint32_t head_dim, uint32_t vec_size, uint32_t bdx, typename DType,
+          typename IdType>
+inline auto SelectRopePosIdsKernels(uint32_t rotary_dim, bool two_heads) {
+  auto select = [two_heads](auto partial) {
+    constexpr bool partial_vec = decltype(partial)::value;
+    auto split = two_heads ? BatchQKApplyRotaryPosIdsKernel<interleave, head_dim, vec_size, bdx,
+                                                            DType, IdType, 2, true, partial_vec>
+                           : BatchQKApplyRotaryPosIdsKernel<interleave, head_dim, vec_size, bdx,
+                                                            DType, IdType, 1, true, partial_vec>;
+    auto unsplit = BatchQKApplyRotaryPosIdsKernel<interleave, head_dim, vec_size, bdx, DType,
+                                                  IdType, 1, false, partial_vec>;
+    auto head_parallel =
+        BatchQKApplyRotaryPosIdsHeadParallelismKernel<interleave, head_dim, vec_size, bdx, DType,
+                                                      IdType, partial_vec>;
+    return std::make_tuple(split, unsplit, head_parallel);
+  };
+  return RopeVectorPathIsWrong(interleave, rotary_dim, vec_size) ? select(std::true_type{})
+                                                                 : select(std::false_type{});
+}
+
 template <typename DType, typename IdType>
 cudaError_t BatchQKApplyRotaryPosIds(
     DType* q, DType* k, DType* q_rope, DType* k_rope, IdType* __restrict__ pos_ids, uint32_t nnz,
@@ -1880,12 +1911,9 @@ cudaError_t BatchQKApplyRotaryPosIds(
                       (void*)&smooth_b,
                       (void*)&rope_rcp_scale,
                       (void*)&rope_rcp_theta};
-      auto split_kernel = two_heads ? BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size,
-                                                                     bdx, DType, IdType, 2, true>
-                                    : BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size,
-                                                                     bdx, DType, IdType, 1, true>;
-      auto unsplit_kernel =
-          BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>;
+      auto [split_kernel, unsplit_kernel, head_parallel_kernel] =
+          SelectRopePosIdsKernels<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>(rotary_dim,
+                                                                                      two_heads);
 
       uint32_t num_ctas_0 = 0;
       FLASHINFER_CUDA_CALL(RopeResidentCtas(two_heads ? (void*)split_kernel : (void*)unsplit_kernel,
@@ -1905,10 +1933,8 @@ cudaError_t BatchQKApplyRotaryPosIds(
       } else {
         dim3 nblks(nblks_x, num_qo_heads + num_kv_heads);
         dim3 nthrs(bdx, bdy);
-        auto kernel_1 = BatchQKApplyRotaryPosIdsHeadParallelismKernel<INTERLEAVE, HEAD_DIM,
-                                                                      vec_size, bdx, DType, IdType>;
-
-        FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel_1, nblks, nthrs, args, 0, stream));
+        FLASHINFER_CUDA_CALL(
+            cudaLaunchKernel((void*)head_parallel_kernel, nblks, nthrs, args, 0, stream));
       }
     });
   });
@@ -1943,7 +1969,10 @@ cudaError_t BatchQKApplyRotary(DType* q, DType* k, DType* q_rope, DType* k_rope,
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
-      auto kernel = BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>;
+      auto kernel =
+          RopeVectorPathIsWrong(INTERLEAVE, rotary_dim, vec_size)
+              ? BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType, true>
+              : BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType, false>;
       // Split each (request, head) token walk over gridDim.y; nnz == 0 disables the split.
       const uint32_t nblks_x = batch_size * (num_qo_heads + num_kv_heads);
       uint32_t split = 1;
@@ -2027,7 +2056,10 @@ cudaError_t BatchQKApplyLlama31Rotary(
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
-      auto kernel = BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>;
+      auto kernel =
+          RopeVectorPathIsWrong(INTERLEAVE, rotary_dim, vec_size)
+              ? BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType, true>
+              : BatchQKApplyRotaryKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType, false>;
       // Split each (request, head) token walk over gridDim.y; nnz == 0 disables the split.
       const uint32_t nblks_x = batch_size * (num_qo_heads + num_kv_heads);
       uint32_t split = 1;
@@ -2098,12 +2130,9 @@ cudaError_t BatchQKApplyLlama31RotaryPosIds(
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
       const uint32_t nblks_x = (nnz + bdy - 1) / bdy;
-      auto split_kernel = two_heads ? BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size,
-                                                                     bdx, DType, IdType, 2, true>
-                                    : BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size,
-                                                                     bdx, DType, IdType, 1, true>;
-      auto unsplit_kernel =
-          BatchQKApplyRotaryPosIdsKernel<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>;
+      auto [split_kernel, unsplit_kernel, head_parallel_kernel] =
+          SelectRopePosIdsKernels<INTERLEAVE, HEAD_DIM, vec_size, bdx, DType, IdType>(rotary_dim,
+                                                                                      two_heads);
       uint32_t split = 1;
       bool use_split_kernel = false;
       FLASHINFER_CUDA_CALL(RopeHeadSplit(nblks_x, (void*)split_kernel, (void*)unsplit_kernel,
