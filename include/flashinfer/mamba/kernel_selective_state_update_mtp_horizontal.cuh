@@ -501,6 +501,8 @@ __global__ void __launch_bounds__(horiz::NUM_WARPS * 32, 6)
     }
     // bar_out_ready: 4 compute warps only
     init(&sram.bar_out_ready, horiz::NUM_COMPUTE_WARPS_PER_GROUP * warpSize);
+    // Make the initialized barriers visible to the async proxy, as the STP kernels do
+    cuda::device::experimental::fence_proxy_async_shared_cta();
   }
   __syncthreads();
 
