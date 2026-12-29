@@ -59,6 +59,13 @@ def preflight_gpu(world_size, expected_arch=None, *, allow_unsupported=False):
     target = os.environ.setdefault("CUTE_DSL_ARCH", arch + "a")
     if target not in (arch, arch + "a"):
         raise RuntimeError(f"BI qualification needs native {arch}a, found {target}")
+    if cc == (10, 7):
+        # An SM107 Arch entry alone does not guarantee a compatible DSL compiler.
+        from cudnn.frost.buffers import cutedsl_compiler_requirement_error
+
+        error = cutedsl_compiler_requirement_error(cc)
+        if error:
+            raise RuntimeError(error)
     return arch
 
 

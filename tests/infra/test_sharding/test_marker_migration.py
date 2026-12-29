@@ -442,9 +442,9 @@ def test_bi(ep_world_size, kind):
     [
         ((10, 0), (12, 9), set()),
         ((10, 3), (13, 0), {"w8a16_e4m3", "w8a16_e5m2"}),
-        ((10, 7), (13, 2), {"mxfp4", "w4a16", "w8a16_e4m3", "w8a16_e5m2"}),
+        ((10, 7), (13, 4), {"mxfp4", "w4a16", "w8a16_e4m3", "w8a16_e5m2"}),
     ],
-    ids=["cu129-sm100", "cu130-sm103", "cu132-sm107"],
+    ids=["cu129-sm100", "cu130-sm103", "cu134-sm107"],
 )
 def test_native_bi_collection_preserves_supported_rank_coverage(
     tmp_path, monkeypatch, capability, compiler, extra_kinds
@@ -534,6 +534,27 @@ def test_native_bi_runner_reports_rank_verdicts(tmp_path, capability):
     assert all("BI qualification forbids skipped cases" in text for text in failures)
     assert any("missing backend" in text for text in failures)
     assert any("known failure" in text for text in failures)
+
+
+def test_bi_preflight_checks_sm107_compiler(monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.moe_ep.qualify_batch_invariant import preflight_gpu
+
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    cuda = SimpleNamespace(
+        device_count=lambda: 1, get_device_capability=lambda _: (10, 7)
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    error = "SM107 requires a CuTe DSL compiler with CUDA 13.4 or newer"
+    buffers = SimpleNamespace(
+        cutedsl_compiler_requirement_error=lambda cc: error if cc == (10, 7) else None
+    )
+    monkeypatch.setitem(sys.modules, "cudnn.frost.buffers", buffers)
+    with pytest.raises(RuntimeError, match=error):
+        preflight_gpu(1)
+    buffers.cutedsl_compiler_requirement_error = lambda cc: None
+    assert preflight_gpu(1) == "sm_107"
 
 
 def test_native_bi_rejects_non_peer_accessible_group(tmp_path):

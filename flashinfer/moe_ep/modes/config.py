@@ -67,9 +67,10 @@ def _batch_invariant_numerical_contract(config: MegaConfig | SplitConfig):
 
 
 def _validate_batch_invariant_candidates(candidates):
+    """Return the shared BI contract, or an empty dict for ordinary candidates."""
     contracts = [_batch_invariant_numerical_contract(c) for c in candidates]
     if not any(contract is not None for contract in contracts):
-        return
+        return {}
     if any(contract is None for contract in contracts):
         raise ValueError(
             "AutoConfig cannot mix batch-invariant candidates with ordinary or "
@@ -78,7 +79,7 @@ def _validate_batch_invariant_candidates(candidates):
     if any(contract != contracts[0] for contract in contracts):
         raise ValueError(
             "Batch-invariant AutoConfig candidates must use the same calculation: "
-            "expert geometry, activation clamp and routing-weight placement"
+            "expert geometry, activation, clamp, output dtype and routing-weight placement"
         )
     bindings = [
         (c.quantize_input, c.preprocess_weights, id(c.transformed_weights))
@@ -89,6 +90,7 @@ def _validate_batch_invariant_candidates(candidates):
             "Batch-invariant AutoConfig candidates must bind the same weight sources, "
             "quantize_input and preprocess_weights"
         )
+    return contracts[0]
 
 
 @dataclass

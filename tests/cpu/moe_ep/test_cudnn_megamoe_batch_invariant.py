@@ -86,6 +86,17 @@ def test_only_bi_routes_to_cudnn(cls, options, w, a, monkeypatch):
     "cls,options,field",
     [
         (_BF16, dict(activation="situ", situ_beta=1.0), "activation"),
+        (_BF16, dict(activation="relu2", gate_up_clamp=2.0), "gate_up_clamp"),
+        (_BF16, dict(activation="identity", activation_clamp=2.0), "gate_up_clamp"),
+        (_BF16, dict(activation="relu2", tanh_clamp_scale=16.0), "tanh_clamp_scale"),
+        (
+            _BF16,
+            dict(activation="relu2", apply_routing_weights_before_fc2=False),
+            "apply_routing",
+        ),
+        (_BF16, dict(activation="identity", output_dtype="fp16"), "output_dtype"),
+        (_BF16, dict(output_dtype="fp32"), "output_dtype"),
+        (_BF16, dict(tanh_clamp_scale=16.0), "tanh_clamp_scale"),
         (_BF16, dict(swiglu_alpha=1.7, swiglu_beta=1.0), "swiglu_alpha"),
         (_BF16, dict(finalize_mode=moe_ep.FinalizeMode.NONE), "finalize_mode"),
         (_BF16, dict(activation_clamp=2.0, gate_up_clamp=1.0), "disagree"),
@@ -122,6 +133,58 @@ def test_unsupported_options_do_not_change_arithmetic(cls, options, field):
                 dict(intermediate_size=256, top_k=2, batch_invariant=True), **options
             )
         )
+
+
+@pytest.mark.parametrize(
+    "scale", [None, True, -1, 0, 1e-50, 1e40, float("nan"), float("inf")]
+)
+def test_clamped_relu2_requires_positive_fp32_scale(scale):
+    with pytest.raises(ValueError, match="tanh_clamp_scale"):
+        _BF16(
+            64,
+            2,
+            batch_invariant=True,
+            activation="clamped_relu2",
+            tanh_clamp_scale=scale,
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [dict(activation="relu2"), dict(output_dtype="fp32"), dict(tanh_clamp_scale=16.0)],
+)
+def test_native_bf16_rejects_pointwise_options(options):
+    with pytest.raises(ValueError, match="SwiGLU|batch_invariant"):
+        _BF16(64, 2, **options)
+
+
+def test_gated_bf16_preserves_auto_config_cache_key():
+    from flashinfer.moe_ep.core.selection import plain
+    from flashinfer.moe_ep.modes.auto_layer import _candidate_plain
+
+    config = moe_ep.MegaConfig(_BF16(64, 2))
+    previous = plain(config)
+    fields = previous["fields"]["megakernel"]["fields"]
+    del fields["tanh_clamp_scale"], fields["output_dtype"]
+    assert _candidate_plain(config) == previous
+
+
+def test_pointwise_auto_config_requires_same_arithmetic():
+    config = _BF16(
+        64, 2, batch_invariant=True, activation="clamped_relu2", tanh_clamp_scale=16.0
+    )
+    first = moe_ep.MegaConfig(config)
+    # Two host values that encode the same FP32 scale select the same operation.
+    moe_ep.AutoConfig(
+        (first, moe_ep.MegaConfig(replace(config, tanh_clamp_scale=16.0 + 1e-9)))
+    )
+    for other in (
+        replace(config, tanh_clamp_scale=8.0),
+        replace(config, output_dtype="fp32"),
+        replace(config, activation="relu2", tanh_clamp_scale=None),
+    ):
+        with pytest.raises(ValueError, match="same calculation"):
+            moe_ep.AutoConfig((first, moe_ep.MegaConfig(other)))
 
 
 @pytest.mark.parametrize(
@@ -212,6 +275,42 @@ def _request():
         torch.tensor([[1, -1]], dtype=torch.int32),
         torch.tensor([[0.75, float("nan")]]),
     )
+
+
+def test_pointwise_weights_and_output_buffers(monkeypatch):
+    config = _BF16(64, 2, batch_invariant=True, activation="relu2", output_dtype="fp32")
+    weights = moe_ep.MoEWeightPack(
+        torch.arange(2 * 64 * 128).view(2, 64, 128).bfloat16(),
+        torch.zeros((2, 128, 64), dtype=torch.bfloat16),
+    )
+    backend = moe_ep.MegaConfig(config)
+    gated = moe_ep.MoEWeightPack(weights.w13.repeat(1, 2, 1), weights.w2)
+    with pytest.raises(moe_ep.MoEEpConfigError, match="w13 must have shape"):
+        moe_ep.MoEEpLayer(_BOOTSTRAP, _FLEET, gated, backend=backend)
+
+    def launch(op, x, w1, w2, ids, scores):
+        path = op.config.data_path
+        assert path.act_func == "srelu" and path.output_format == cudnn.MoeFormat.FP32
+        assert path.combine_format == cudnn.MoeFormat.BF16
+        assert path.apply_topk_in_fc1 and path.gate_up_clamp is None
+        assert torch.equal(w1, weights.w13.transpose(1, 2))
+        return x.float() + 0.001
+
+    monkeypatch.setattr(cudnn.MoeEp, "__call__", launch)
+    layer = moe_ep.MoEEpLayer(_BOOTSTRAP, _FLEET, weights, backend=backend)
+    try:
+        t = _request()
+        bad = torch.empty_like(t.hidden_states)
+        with pytest.raises(moe_ep.MoEEpConfigError, match="FP32 output"):
+            layer.forward(replace(t, output=bad))
+        layer.stage_inputs(t)
+        with pytest.raises(moe_ep.MoEEpConfigError, match="FP32 output"):
+            layer.compute_staged(output=bad)
+        output = torch.empty_like(bad, dtype=torch.float32)
+        assert layer.compute_staged(output=output).data_ptr() == output.data_ptr()
+        assert torch.equal(output, t.hidden_states.float() + 0.001)
+    finally:
+        layer.destroy()
 
 
 def test_staging_masks_reuse_and_close(monkeypatch):

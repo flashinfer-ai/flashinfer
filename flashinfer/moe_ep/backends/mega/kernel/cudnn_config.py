@@ -22,6 +22,11 @@ _FORMATS = {
     "sm107_mxfp8_mxfp4_bf16_cutedsl": ("mxfp4", "mxfp8"),
 }
 _MXFP8 = {"mxfp8_e4m3": "mxfp8", "mxfp8_e5m2": "mxfp8_e5m2"}
+_BF16_POINTWISE = {
+    "identity": "identity",
+    "relu2": "srelu",
+    "clamped_relu2": "tanh_clamp_srelu_act",
+}
 _ALIASES = {
     "bf16_cutedsl": "sm100_bf16_bf16_bf16_cutedsl",
 }
@@ -47,6 +52,44 @@ def _formats(config):
     ):
         return _FORMATS[name]
     raise ValueError(f"Unsupported cuDNN batch_invariant format or kind for {name}")
+
+
+def _fp32(value, name):
+    if (
+        type(value) not in (float, int)
+        or abs(value) > 3.4028234663852886e38
+        or not math.isfinite(value)
+    ):
+        raise ValueError(f"{name} must be finite in float32")
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def _bf16_pointwise(config, clamp):
+    if config.activation not in _BF16_POINTWISE:
+        raise ValueError(
+            f"Unsupported BF16 batch_invariant activation: {config.activation!r}"
+        )
+    if clamp is not None:
+        raise ValueError("gate_up_clamp requires a gated activation")
+    if not config.apply_routing_weights_before_fc2:
+        raise ValueError(
+            "BF16 pointwise requires apply_routing_weights_before_fc2=True"
+        )
+    if config.output_dtype not in ("bf16", "fp32"):
+        raise ValueError("output_dtype must be 'bf16' or 'fp32'")
+    scale = config.tanh_clamp_scale
+    if config.activation == "clamped_relu2":
+        scale = _fp32(scale, "tanh_clamp_scale")
+        if scale <= 0:
+            raise ValueError("tanh_clamp_scale must be positive in float32")
+    elif scale is not None:
+        raise ValueError("tanh_clamp_scale requires activation='clamped_relu2'")
+    return dict(
+        fc1_projections=1,
+        act_func=_BF16_POINTWISE[config.activation],
+        tanh_clamp_scale=scale,
+        output_format=config.output_dtype,
+    )
 
 
 def cudnn_contract(config):
@@ -86,14 +129,11 @@ def cudnn_contract(config):
         if clamp is not None and clamp != alias:
             raise ValueError("gate_up_clamp and activation_clamp disagree")
         clamp = alias
-    if clamp is not None:
-        if (
-            type(clamp) not in (float, int)
-            or not math.isfinite(clamp)
-            or abs(clamp) > 3.4028234663852886e38
-        ):
-            raise ValueError("gate_up_clamp must be finite in float32")
-        clamp = struct.unpack("f", struct.pack("f", abs(clamp)))[0]
+    pointwise = {}
+    if weight == "bf16" and config.activation != "swiglu":
+        pointwise = _bf16_pointwise(config, clamp)
+    elif clamp is not None:
+        clamp = abs(_fp32(clamp, "gate_up_clamp"))
 
     if getattr(config, "finalize_mode", None) not in (
         None,
@@ -110,6 +150,12 @@ def cudnn_contract(config):
     # Do not silently discard changes to arithmetic, scalar inputs, shared
     # experts or native launch controls that MoeEp cannot represent.
     for field in fields(config):
+        if pointwise and field.name in {
+            "activation",
+            "tanh_clamp_scale",
+            "output_dtype",
+        }:
+            continue
         if field.name in {
             "kernel_name",
             "batch_invariant",
@@ -139,4 +185,5 @@ def cudnn_contract(config):
         top_k=config.top_k,
         gate_up_clamp=clamp,
         apply_routing_weights_before_fc2=early,
+        **pointwise,
     )

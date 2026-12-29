@@ -1013,6 +1013,7 @@ def test_ineligible_split_plan_is_skipped_before_discovery_forward(monkeypatch):
     plan.destroy = Mock()
     layer = SimpleNamespace(
         _prototypes={0: Mock(spec=MoEEpSplitLayer)},
+        _output_dtype=torch.bfloat16,
         _failed_plans=[],
         _collective=c,
         rejected_candidates={},

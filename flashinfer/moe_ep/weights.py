@@ -33,7 +33,8 @@ class MoEWeightPack:
 
     * ``MoEWeightPack(w13, w2)`` -> :class:`UnquantizedMoEWeights` —
       ``w13`` ``[local_experts, 2*intermediate, hidden]`` and ``w2``
-      ``[local_experts, hidden, intermediate]`` in bf16/fp32.
+      ``[local_experts, hidden, intermediate]`` in bf16/fp32. For single-projection
+      experts, ``w13`` has shape ``[local_experts, intermediate, hidden]``.
     * ``MoEWeightPack(w13, w2, w13_scale, w2_scale)`` ->
       :class:`PrequantizedMoEWeights` — packed quantized data (e.g. fp4
       ``[..., hidden // 2]`` / ``[..., intermediate // 2]``) plus both block

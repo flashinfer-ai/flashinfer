@@ -35,6 +35,15 @@ _FORMATS = {
     "w8a16_e4m3": ("mxfp8", "bf16"),
     "w8a16_e5m2": ("mxfp8_e5m2", "bf16"),
 }
+_POINTWISE = {
+    f"bf16_{activation}_{output}": (activation, act_func, scale, output)
+    for activation, act_func, scale in (
+        ("identity", "identity", None),
+        ("relu2", "srelu", None),
+        ("clamped_relu2", "tanh_clamp_srelu_act", 16.0),
+    )
+    for output in ("bf16", "fp32")
+}
 _HIDDEN = 512
 _INTERMEDIATE = 256
 _CAPACITY = 257
@@ -73,6 +82,15 @@ def _kernel_config(kind, early):
         batch_invariant=True,
         gate_up_clamp=_CLAMP,
     )
+    if kind in _POINTWISE:
+        activation, _, scale, output = _POINTWISE[kind]
+        common.update(
+            gate_up_clamp=None,
+            activation=activation,
+            tanh_clamp_scale=scale,
+            output_dtype=output,
+        )
+        kind = "bf16"
     if kind.startswith("w8a16"):
         return moe_ep.Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
             **common, kind="bf16_mxfp8_" + kind.removeprefix("w8a16_")
@@ -110,6 +128,15 @@ def _kernel_config(kind, early):
 def _reference_config(kind, early, group):
     import cudnn
 
+    path = dict(gate_up_clamp=_CLAMP)
+    if kind in _POINTWISE:
+        _, act_func, scale, output = _POINTWISE[kind]
+        path = dict(
+            act_func=act_func,
+            tanh_clamp_scale=scale,
+            output_format=cudnn.MoeFormat(output),
+        )
+        kind = "bf16"
     weight, activation = _FORMATS[kind]
     return cudnn.MoeEpConfig(
         model=cudnn.MoeEpModelConfig(
@@ -125,7 +152,7 @@ def _reference_config(kind, early, group):
             operand_format=cudnn.MoeFormat(weight),
             activation_format=cudnn.MoeFormat(activation),
             apply_topk_in_fc1=early,
-            gate_up_clamp=_CLAMP,
+            **path,
         ),
         batch_invariant=True,
     )
@@ -134,7 +161,7 @@ def _reference_config(kind, early, group):
 def _operand(shape, fmt, generator):
     options = dict(device="cuda", generator=generator)
     if fmt == "bf16":
-        return torch.randn(shape, dtype=torch.bfloat16, **options) * 0.05, None
+        return torch.randn(shape, dtype=torch.bfloat16, **options).mul_(0.05), None
     if fmt in ("mxfp4", "nvfp4"):
         packed_shape = (*shape[:-1], shape[-1] // 2)
         data = torch.randint(256, packed_shape, dtype=torch.uint8, **options)
@@ -153,12 +180,14 @@ def _operand(shape, fmt, generator):
     return data, scale
 
 
-def _problem(kind, rank, world, prequantized):
+def _problem(kind, rank, world, prequantized, *, fc1_projections=2):
     from flashinfer.moe_ep import MoEEpTensors, MoEWeightPack
 
     generator = torch.Generator(device="cuda").manual_seed(732 + rank)
     weight, activation = _FORMATS[kind]
-    w13, s13 = _operand((_LOCAL_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN), weight, generator)
+    w13, s13 = _operand(
+        (_LOCAL_EXPERTS, fc1_projections * _INTERMEDIATE, _HIDDEN), weight, generator
+    )
     w2, s2 = _operand((_LOCAL_EXPERTS, _HIDDEN, _INTERMEDIATE), weight, generator)
     weights = MoEWeightPack(w13, w2, s13, s2)
     n = _CAPACITY - rank * 4
@@ -173,11 +202,17 @@ def _problem(kind, rank, world, prequantized):
     scores /= scores.sum(dim=1, keepdim=True)
     scores[19].zero_()
     scores[20, 1] = 0
-    # Every rank sends to all peers, with different batch sizes per rank.
-    row = torch.arange(n, device="cuda")
-    local = rank * _LOCAL_EXPERTS
-    third = ((rank + row + 1) % world) * _LOCAL_EXPERTS + 2
-    ids = torch.stack((local + row % 2, local + 1 - row % 2, third), dim=1)
+    if _TOP_K == 3:
+        # Every rank sends to all peers, with different batch sizes per rank.
+        row = torch.arange(n, device="cuda")
+        local = rank * _LOCAL_EXPERTS
+        third = ((rank + row + 1) % world) * _LOCAL_EXPERTS + 2
+        ids = torch.stack((local + row % 2, local + 1 - row % 2, third), dim=1)
+    else:
+        logits = torch.rand(
+            n, _LOCAL_EXPERTS * world, device="cuda", generator=generator
+        )
+        ids = logits.topk(_TOP_K).indices
     return weights, MoEEpTensors(x, ids, scores, scales=scales)
 
 
@@ -382,22 +417,31 @@ def _check(kind, *, early=True, group=None, prequantized=False):
     from flashinfer.moe_ep import MoEEpConfigError
 
     rank, world = (group.rank(), group.size()) if group is not None else (0, 1)
-    weights, tensors = _problem(kind, rank, world, prequantized)
-    weight_fmt, activation_fmt = _FORMATS[kind]
+    base = "bf16" if kind in _POINTWISE else kind
+    weights, tensors = _problem(
+        base, rank, world, prequantized, fc1_projections=1 if kind in _POINTWISE else 2
+    )
+    weight_fmt, activation_fmt = _FORMATS[base]
     fc1, fc2 = _reference_weights(weights, weight_fmt)
     x = _reference_activation(tensors, activation_fmt)
     config = _reference_config(kind, early, group)
+    output_format = config.data_path.output_format
+    dtype = torch.float32 if output_format.value == "fp32" else torch.bfloat16
     with cudnn.MoeEp(config) as reference:
         expected = reference(x, fc1, fc2, tensors.topk_ids, tensors.topk_weights)
         assert_collectively(
-            torch.isfinite(expected).all() and expected.count_nonzero() > 0,
+            expected.dtype == dtype
+            and torch.isfinite(expected).all()
+            and expected.count_nonzero() > 0,
             expected.device,
             f"invalid cuDNN result for {kind}",
         )
 
-    if kind in ("bf16", "mxfp8_e4m3", "mxfp8_e5m2"):
+    if base in ("bf16", "mxfp8_e4m3", "mxfp8_e5m2"):
         training = _training_reference(config, tensors, x, fc1, fc2)
+        assert_collectively(training.dtype == dtype, expected.device, "training dtype")
         assert_bits(training, expected, f"{kind} cuDNN training forward")
+    del fc1, fc2
 
     with _layer(
         _kernel_config(kind, early),
@@ -412,7 +456,13 @@ def _check(kind, *, early=True, group=None, prequantized=False):
         assert contract["operand_format"] == weight_fmt
         assert contract["activation_format"] == activation_fmt
         assert contract["apply_routing_weights_before_fc2"] is early
-        if world == 2 and kind == "bf16":
+        if kind in _POINTWISE:
+            _, act_func, scale, output = _POINTWISE[kind]
+            assert contract["fc1_projections"] == 1
+            assert contract["act_func"] == act_func
+            assert contract["tanh_clamp_scale"] == scale
+            assert contract["output_format"] == output
+        if world == 2 and base == "bf16":
             # Reject a bad first request on one rank before either rank enters
             # cuDNN. The valid forward below retries on the same workspace.
             alpha = torch.ones(_LOCAL_EXPERTS, device="cuda") if rank == 0 else None
@@ -433,11 +483,12 @@ def _check(kind, *, early=True, group=None, prequantized=False):
                 try:
                     layer.compute_staged(output=bad_out)
                 except MoEEpConfigError as exc:
-                    rejected = "BF16 output" in str(exc)
+                    rejected = f"{output_format.name} output" in str(exc)
                 assert_collectively(
                     rejected, expected.device, "rank-local output failure"
                 )
         owned = layer.forward(tensors)
+        assert_collectively(owned.dtype == dtype, expected.device, "rollout dtype")
         assert_bits(owned, expected, f"{kind} full batch")
         for selection in ([29], [128, 29, 0, 29, 19], [] if rank == 0 else [2]):
             rows = torch.tensor(selection, dtype=torch.int64, device="cuda")
@@ -450,7 +501,7 @@ def _check(kind, *, early=True, group=None, prequantized=False):
         assert layer.batch_invariant_fingerprint == fingerprint
 
 
-@pytest.mark.parametrize("kind", _FORMATS)
+@pytest.mark.parametrize("kind", [*_FORMATS, *_POINTWISE])
 def test_cudnn_megamoe_batch_invariant(kind, single_rank):
     _check(kind)
 
@@ -502,35 +553,56 @@ def test_cudnn_megamoe_bf16_source_weights(kind, single_rank):
         assert fixed.batch_invariant_fingerprint == fingerprint
 
 
-@pytest.mark.parametrize("kind", ["bf16", "nvfp4", "w8a16_e4m3"])
+@pytest.mark.parametrize(
+    "kind", ["bf16", "nvfp4", "w8a16_e4m3", "bf16_clamped_relu2_fp32"]
+)
 def test_cudnn_megamoe_auto_config(kind, single_rank):
     from flashinfer import moe_ep
 
-    weights, tensors = _problem("bf16", 0, 1, False)
+    weights, tensors = _problem(
+        "bf16", 0, 1, False, fc1_projections=1 if kind in _POINTWISE else 2
+    )
     kernel = _kernel_config(kind, True)
     with _layer(kernel, weights) as direct:
         expected = direct.forward(tensors)
-    # The complete EP selector accepts [up, gate]. Direct Mega uses [gate, up].
-    gate, up = weights.w13.chunk(2, dim=1)
+    if kind not in _POINTWISE:
+        # The complete EP selector accepts [up, gate]. Direct Mega uses [gate, up].
+        gate, up = weights.w13.chunk(2, dim=1)
+        weights = moe_ep.MoEWeightPack(torch.cat((up, gate), dim=1), weights.w2)
     selectors = (kernel, replace(kernel, knobs={}))
     layer = moe_ep.MoEEpLayer(
         bootstrap=moe_ep.BootstrapConfig(rank=0, world_size=1),
         fleet_params=_fleet(1),
-        weights=moe_ep.MoEWeightPack(torch.cat((up, gate), dim=1), weights.w2),
+        weights=weights,
         backend=moe_ep.AutoConfig(
             candidates=tuple(moe_ep.MegaConfig(config) for config in selectors)
         ),
     )
     try:
+        if kind in _POINTWISE:
+            workspace = layer.create_workspace(tensors)
+            output = layer.forward(tensors, workspace=workspace)
+            assert output.dtype == torch.float32
+            assert_bits(output, expected, "AutoConfig workspace output")
         _replay(layer, tensors, expected)
         assert layer.get_selected_plan()["candidate"] in (0, 1)
     finally:
         layer.destroy()
 
 
-@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
-@pytest.mark.parametrize("kind", _FORMATS)
-def test_cudnn_megamoe_expert_parallel(ep_world_size, kind):
+def pytest_generate_tests(metafunc):
+    if metafunc.definition.name != "test_cudnn_megamoe_expert_parallel":
+        return
+    cases = [(kind, world) for kind in _FORMATS for world in (2, 4, 8)]
+    cases.append(("bf16_clamped_relu2_fp32", 2))
+    if metafunc.config.getoption("--full"):
+        cases.append(("bf16_clamped_relu2_fp32", 4))
+    metafunc.parametrize(
+        "kind,ep_world_size", gpu_cases(cases, index=1, launcher="torchrun")
+    )
+
+
+def test_cudnn_megamoe_expert_parallel(ep_world_size, kind, monkeypatch):
     from flashinfer import moe_ep
 
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -542,6 +614,11 @@ def test_cudnn_megamoe_expert_parallel(ep_world_size, kind):
     if not dist.is_initialized():
         device = torch.device("cuda", torch.cuda.current_device())
         dist.init_process_group("nccl", device_id=device)
+    if world == 4 and kind in _POINTWISE:
+        monkeypatch.setitem(globals(), "_LOCAL_EXPERTS", 512 // world)
+        monkeypatch.setitem(globals(), "_TOP_K", 10)
+        monkeypatch.setitem(globals(), "_HIDDEN", 1536)
+        monkeypatch.setitem(globals(), "_INTERMEDIATE", 7168)
     try:
         _check(kind, group=dist.group.WORLD)
     except BaseException as error:

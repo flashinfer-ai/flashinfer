@@ -69,11 +69,26 @@ class CudnnMegaKernel(MegaKernelBackend):
     def __init__(self, config):
         super().__init__(config)
         self._contract = cudnn_contract(config)
+        self._fc1_projections = self._contract.get("fc1_projections", 2)
+        self._output_dtype = (
+            torch.float32
+            if self._contract.get("output_format") == "fp32"
+            else torch.bfloat16
+        )
         try:
             import cudnn
 
             self._weight = cudnn.MoeFormat(self._contract["operand_format"])
             self._activation = cudnn.MoeFormat(self._contract["activation_format"])
+            pointwise = {}
+            if self._fc1_projections == 1:
+                pointwise = dict(
+                    act_func=self._contract["act_func"],
+                    tanh_clamp_scale=self._contract["tanh_clamp_scale"],
+                    output_format=cudnn.MoeFormat.FP32
+                    if self._output_dtype == torch.float32
+                    else cudnn.MoeFormat.BF16,
+                )
             self._path = cudnn.MoeEpDataPathConfig(
                 operand_format=self._weight,
                 activation_format=None
@@ -81,11 +96,13 @@ class CudnnMegaKernel(MegaKernelBackend):
                 else self._activation,
                 gate_up_clamp=self._contract["gate_up_clamp"],
                 apply_topk_in_fc1=self._contract["apply_routing_weights_before_fc2"],
+                **pointwise,
             )
         except (ImportError, AttributeError, TypeError) as exc:
+            feature = "BF16 pointwise MoeEp" if self._fc1_projections == 1 else "MoeEp"
             raise ImportError(
                 "MegaMoE batch_invariant=True requires nvidia-cudnn-frontend>=1.36.0 "
-                "with MoeEp support"
+                f"with {feature} support"
             ) from exc
 
     @classmethod
@@ -132,6 +149,7 @@ class CudnnMegaKernel(MegaKernelBackend):
                     self._contract["intermediate"],
                     fleet_params.token_hidden_size,
                     activation_format=self._activation,
+                    fc1_projections=self._fc1_projections,
                 )
             )
         )
@@ -173,17 +191,17 @@ class CudnnMegaKernel(MegaKernelBackend):
             raise MoEEpConfigError("Warm up cuDNN MegaMoE before CUDA graph capture")
         return self._prepare(step)
 
-    @staticmethod
-    def _validate_output(output, workspace, ids):
+    def _validate_output(self, output, workspace, ids):
         if output is not None and (
-            output.dtype != torch.bfloat16
+            output.dtype != self._output_dtype
             or output.device != ids.device
             or output.ndim != 2
             or output.shape[0] < ids.shape[0]
             or output.shape[1] != workspace.op.hidden_size
         ):
+            fmt = self._contract.get("output_format", "bf16").upper()
             raise MoEEpConfigError(
-                "Expected a BF16 output covering the live token rows"
+                f"Expected a {fmt} output covering the live token rows"
             )
 
     def _inputs(self, t, workspace, *, quantize_input, stage=False):
@@ -316,6 +334,8 @@ class CudnnMegaKernel(MegaKernelBackend):
         return output[: result.shape[0]].copy_(result)
 
     def ep_weight_pack(self, weights):
+        if self._fc1_projections == 1:
+            return weights
         # AutoConfig's canonical layout is [up, gate]. Direct MegaConfig
         # callers already supply [gate, up].
         up, gate = weights.w13.chunk(2, dim=1)

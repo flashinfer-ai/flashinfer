@@ -96,10 +96,11 @@ def prepare_weights(
     hidden_size: int,
     *,
     activation_format: cudnn.MoeFormat | None = None,
+    fc1_projections: int = 2,
 ) -> tuple[
     torch.Tensor | cudnn.BlockScaledTensor, torch.Tensor | cudnn.BlockScaledTensor
 ]:
-    """Keep the gate-then-up order and expose K as dimension 1 of both weights."""
+    """Preserve FC1 row order and expose K as dimension 1 of both weights."""
     from cudnn import MoeFormat
 
     if weights.w13.ndim != 3 or weights.w13.shape[0] == 0:
@@ -147,7 +148,11 @@ def prepare_weights(
 
     return (
         convert(
-            "w13", weights.w13, weights.w13_scale, 2 * intermediate_size, hidden_size
+            "w13",
+            weights.w13,
+            weights.w13_scale,
+            fc1_projections * intermediate_size,
+            hidden_size,
         ),
         convert("w2", weights.w2, weights.w2_scale, hidden_size, intermediate_size),
     )

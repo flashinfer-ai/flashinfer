@@ -31,8 +31,9 @@ resolve but warn).
 ### Mega (fused comm + MoE kernel)
 
 Selected via `MegaConfig(megakernel=<config>)`. One symmetric-memory kernel
-owns dispatch, expert compute, and combine; output is always BF16
-`[num_tokens, hidden]`.
+owns dispatch, expert compute and combine. Output defaults to BF16
+`[num_tokens, hidden]`. [Batch-invariant BF16 pointwise experts](#bf16-pointwise-experts)
+also support FP32 output.
 
 | Backend | Activation | Weight | Output | Arch | Tuning |
 |---|---|---|---|---|---|
@@ -299,17 +300,18 @@ batch preserves the bits of its finalized output. Keep the token's inputs,
 ordered routes and scores, expert weights and scales, activation settings,
 GPU architecture, software stack, EP topology and expert placement fixed.
 Router computation is outside this guarantee. For comparison with training,
-use the same cuDNN format, quantization, clamp and routing-weight placement.
+use the same cuDNN formats, quantization, activation, clamp and routing-weight
+placement.
 cuDNN provides a matching training forward for BF16 and matching MXFP8
 operands. FlashInfer uses the rollout API for all formats.
 
 #### Formats and routing
 
-The size columns give required multiples of the hidden and post-SwiGLU
+The size columns give required multiples of the hidden and post-activation
 intermediate widths. The supported GPUs are SM100, SM103 and SM107 unless
 indicated. Select the config for the target architecture with the matching
 activation, weight and output types. The `Sm100` BF16-activation configs
-also run on SM107.
+also run on SM107. SM107 requires a CuTe DSL CUDA compiler of at least 13.4.
 
 | Activations | Weights | Hidden | Intermediate | Additional requirements |
 | --- | --- | --- | --- | --- |
@@ -332,10 +334,42 @@ FlashInfer translates a dropped slot (`-1`) to expert zero with score zero
 before calling cuDNN. W4A16 and W8A16 support at most 32 ranks in one NVLink
 domain and require `4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
 
+#### BF16 pointwise experts
+
+Select a single FC1 projection on the BF16 config. This example uses
+tanh-clamped squared ReLU and keeps the FP32 sum of the BF16 route outputs.
+
+```python
+megakernel = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
+    intermediate_size=intermediate_size,
+    top_k=top_k,
+    batch_invariant=True,
+    activation="clamped_relu2",
+    tanh_clamp_scale=16.0,
+    output_dtype="fp32",
+)
+```
+
+| FlashInfer `activation` | cuDNN `act_func` |
+| --- | --- |
+| `"identity"` | `"identity"` |
+| `"relu2"` | `"srelu"` |
+| `"clamped_relu2"` | `"tanh_clamp_srelu_act"` |
+
+Only `"clamped_relu2"` takes `tanh_clamp_scale`, a required positive finite
+FP32 value. Leave `gate_up_clamp` and its alias unset. All three activations
+require `apply_routing_weights_before_fc2=True`. cuDNN sums routes in top-k
+slot order. Select `output_dtype="bf16"` (default) or `"fp32"` independently
+of the activation. A caller-provided output must match that dtype.
+
+Use `w13` of shape `[local_experts, intermediate, hidden]` in both direct
+Mega and `AutoConfig` calls. Both preserve the projection's row order.
+`w2` keeps its usual shape `[local_experts, hidden, intermediate]`.
+
 #### Weights, activation staging and lifetime
 
-- Pass a canonical `MoEWeightPack`. Direct Mega layers use FC1 rows in
-  `[gate, up]` order. With `AutoConfig`, use the unified `[up, gate]`
+- Pass a canonical `MoEWeightPack`. For gated experts, direct Mega layers
+  use FC1 rows in `[gate, up]` order. With `AutoConfig`, use the `[up, gate]`
   order described in [Complete EP selection](#complete-ep-selection).
   For prequantized weights provide both unswizzled scale planes. NVFP4 uses
   one E4M3 scale per 16 values, including the full dequantization factor.
@@ -347,9 +381,9 @@ domain and require `4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
 - For quantized activations, pass BF16 `hidden_states` with the default
   `MegaConfig.quantize_input=True`, or supply prequantized `hidden_states`
   and `scales` with `quantize_input=False`.
-- Use standard SwiGLU, optional `gate_up_clamp`, BF16 combine and finalized
-  BF16 output. Leave `fc1_alpha`, `fc2_alpha` and `fc1_norm_const` unset for
-  unit global multipliers. Where available, use `FinalizeMode.AUTO` or
+- Gated experts use standard SwiGLU, optional `gate_up_clamp` and finalized
+  BF16 output. All paths use BF16 combine. Leave `fc1_alpha`, `fc2_alpha` and
+  `fc1_norm_const` unset for unit global multipliers. Where available, use `FinalizeMode.AUTO` or
   `FinalizeMode.DEFAULT`. The layer rejects shared experts, custom activation
   coefficients, SiTU, per-token activation scales and deferred finalization.
   The default result is owned. To copy it into an existing buffer, set
@@ -408,15 +442,14 @@ runs. See [the test runner guide](../development/testing.md#megamoe-batch-invari
 `AutoConfig` compares explicitly configured Mega and split candidates during an
 `autotune_v2()` warmup. Candidates must implement the same quantization,
 activation and expert geometry, using canonical BF16 weights and contiguous
-BF16 inputs with finalized BF16 output. Routing tensors are contiguous, with
-int32/int64 expert IDs and float32 weights. FC1 rows use the unified MoE API's
-`[up, gate]` order.
+BF16 inputs with the same finalized output dtype. Routing tensors are
+contiguous, with int32/int64 expert IDs and float32 weights. Gated FC1 rows
+use the unified MoE API's `[up, gate]` order.
 Routing-weight placement, the NVFP4 activation recipe and the combine format
 must also agree. In particular, mixing a split candidate with Rubin Mega
 requires `apply_routing_weights_before_fc2=False` and `combine_dtype="bf16"`.
 Ordinary outer selection requires the default SwiGLU constants, matching the
-split-candidate contract. Batch-invariant Mega candidates also require
-standard SwiGLU.
+split-candidate contract.
 Candidate preparation converts native weight layouts before tuning. Mega
 candidates use the shared BF16/W4A16/W8A16 adapters and Blackwell/Rubin
 block-scaled adapters, including next standard/GenPhase quantized providers.
@@ -430,8 +463,9 @@ and are not supported in automatic-selection cache contracts. The built-in
 
 An `AutoConfig` containing a batch-invariant candidate requires every candidate
 to use batch-invariant cuDNN rollout with the same arithmetic fingerprint.
-Use canonical BF16 inputs and weights and finalized BF16 output. Candidates
-must agree on `quantize_input` and `preprocess_weights` and share the same
+For [pointwise experts](#bf16-pointwise-experts) this includes the activation,
+clamp scale and final output dtype. Candidates must also agree on
+`quantize_input` and `preprocess_weights` and share the same
 `transformed_weights` object if supplied.
 
 ```python

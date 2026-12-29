@@ -324,7 +324,8 @@ Direct torchrun selects BI cases matching its world size. In native multi-GPU
 runs, the `megamoe_bi` marker applies strict qualification. Collection deselects
 unsupported cuDNN formats on supported GPUs. Matching MXFP4 requires SM107.
 W4A16 and W8A16 require CuTe DSL CUDA compiler versions 13.2 and 13.0 or
-later, respectively. A group of GPUs with the same unsupported architecture
+later, respectively. On SM107, all formats require the CuTe DSL CUDA
+compiler to be at least 13.4. A group of GPUs with the same unsupported architecture
 reports its planned cases as skipped. On supported hardware, execution checks
 that the group is homogeneous, has local peer access and matches the declared
 world size. Skips, xfails or missing passing source coverage fail the batch.
@@ -335,7 +336,10 @@ checks the host adapter and compares the public FlashInfer layer with
 `cudnn.MoeEp` rollout on one GPU and an explicitly sized EP group. Use
 `--families` to restrict GPU cases to `bf16`, `nvfp4`, `mxfp4`, `mxfp8` or
 `a16`. The `mxfp4` family includes MXFP8 activations with MXFP4 weights, and
-`a16` includes W4A16 and W8A16. Independent arithmetic proofs run separately.
+`a16` includes W4A16 and W8A16. The `bf16` family checks single-projection
+activations with BF16 and FP32 output. The two-rank test covers clamped
+squared ReLU with FP32 output. Use `--full` with four ranks for the larger
+512-expert case. Independent arithmetic proofs run separately.
 
 ### Packing independent local GPU groups
 

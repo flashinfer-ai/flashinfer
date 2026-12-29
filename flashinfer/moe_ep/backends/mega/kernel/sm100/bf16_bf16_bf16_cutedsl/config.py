@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 from flashinfer.moe_ep._compat import legacy_finalize
 from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
@@ -16,8 +17,10 @@ class Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConfi
     """Parameters for the SM100 BF16 CuTeDSL MegaMoE kernel.
 
     ``batch_invariant=True`` uses the cuDNN MoeEp BF16 forward. The caller
-    supplies routing IDs and weights. Computing them lies outside this guarantee. The routing
-    weight placement is a numerical parameter, never an autotuning axis.
+    supplies routing IDs and weights. Computing them lies outside this guarantee.
+    Single-projection experts use one FC1 matrix per expert, apply routing
+    weights before FC2 and can retain the FP32 final sum. Only
+    ``clamped_relu2`` takes a positive ``tanh_clamp_scale``.
     """
 
     kernel_name: str = "sm100_bf16_bf16_bf16_cutedsl"
@@ -26,7 +29,11 @@ class Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConfi
     # False weights the rounded BF16 FC2 rows in the FP32 top-k finalizer.
     apply_routing_weights_before_fc2: bool = True
     batch_invariant: bool = field(default=False, kw_only=True)
-    activation: str = field(default="swiglu", kw_only=True)
+    activation: Literal["swiglu", "identity", "relu2", "clamped_relu2"] = field(
+        default="swiglu", kw_only=True
+    )
+    tanh_clamp_scale: float | None = field(default=None, kw_only=True)
+    output_dtype: Literal["bf16", "fp32"] = field(default="bf16", kw_only=True)
     swiglu_alpha: float | None = field(default=None, kw_only=True)
     swiglu_beta: float | None = field(default=None, kw_only=True)
     situ_beta: float | None = field(default=None, kw_only=True)
@@ -38,6 +45,10 @@ class Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConfi
 
             cudnn_contract(self)
             return
+        if self.tanh_clamp_scale is not None or self.output_dtype != "bf16":
+            raise ValueError(
+                "tanh_clamp_scale and FP32 output require batch_invariant=True"
+            )
         if (
             self.activation != "swiglu"
             or self.swiglu_alpha is not None
