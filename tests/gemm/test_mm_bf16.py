@@ -889,6 +889,7 @@ def test_is_mm_bf16_tactic_supported(monkeypatch):
     # explicit-tactic parsing accept direct/warp and reject cluster split-K.
     with monkeypatch.context() as m:
         m.setattr(gemm_base, "get_compute_capability", lambda _dev: (12, 0))
+        m.setattr("flashinfer.utils.get_compute_capability", lambda _dev: (12, 0))
         m.setattr(gemm_base, "is_sm100a_supported", lambda _dev: False)
         m.setattr(gemm_base, "is_sm120a_supported", lambda _dev: True)
         m.setattr(
