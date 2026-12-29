@@ -10882,7 +10882,8 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
         with torch.cuda.device(x.device):
             workspace, q, sf, fc1_tile, fc2_tile, work = self._native_workspace(x, ids)
             enable_pdl = self.config.execution.enable_pdl is not False
-            out.zero_()
+            if work is not None:
+                out.zero_()
             offsets, token_map, route_weights, q, sf = (
                 self._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
                     x,
@@ -10913,6 +10914,8 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
                         total_rows=ids.numel(),
                     )
                 work_args = dict(worklist=worklist, workcount=workcount)
+            else:
+                out.zero_()
             self._fc2_module.cute_dsl_sm12x_fc2_finalize_nvfp4(
                 q,
                 sf,

@@ -40,6 +40,7 @@ from ._moe_utils.sm12x_blockscaled_layout import (
     Sm120SfConfigNvfp4,
     compute_padded_offset,
 )
+from .moe_w4a16_fp4_helpers import create_l2_evict_first_policy
 
 ATOM_MNK = (16, 8, 64)
 
@@ -49,9 +50,9 @@ def is_swapab(tile):
 
 
 REG_PROD_BY_TACTIC = {
-    (128, 128, EpiMethod.WG_SCATTER): 88,
-    (64, 128, EpiMethod.WG_SCATTER): 88,
-    (32, 128, EpiMethod.WG_SCATTER): 88,
+    (128, 128, EpiMethod.WG_SCATTER): 40,
+    (64, 128, EpiMethod.WG_SCATTER): 40,
+    (32, 128, EpiMethod.WG_SCATTER): 40,
 }
 
 SCATTER_EPIS = (EpiMethod.WG_SCATTER,)
@@ -77,7 +78,7 @@ def make_cfg(tile, ab_stage, epi=EpiMethod.WG_SCATTER, enable_pdl=False):
         ab_stage,
         tile,
         epi_bar_id=3,
-        union_smem=True,
+        union_smem=False,
         reg_prod=REG_PROD_BY_TACTIC[tactic],
         enable_pdl=enable_pdl,
     )
@@ -251,6 +252,7 @@ def copy_b_sfb(
     stage,
     phase,
 ):
+    weight_cache_policy = cutlass.Int64(create_l2_evict_first_policy())
     for kt in cutlass.range(0, k_tile_count):
         cute.arch.mbarrier_wait(b_empty + stage, phase)
         fence_smem_refill_acquire()
@@ -261,12 +263,14 @@ def copy_b_sfb(
             tBgB[(None, tile.n_block, kt, tile.group)],
             tBsB[(None, stage)],
             tma_bar_ptr=b_full + stage,
+            cache_policy=weight_cache_policy,
         )
         cute.copy(
             tma_atom_sfb,
             tBgSFB[(None, tile.n_block, kt, tile.group)],
             tBsSFB[(None, stage)],
             tma_bar_ptr=b_full + stage,
+            cache_policy=weight_cache_policy,
         )
         stage += 1
         if stage == ab_stages:
@@ -665,7 +669,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             cfg.load_ab.b_dtype, b_stage
         ) + cute.size_in_bytes(cfg.load_sf.sf_dtype, sfb_stage)
 
-        epi_empty_bars = cfg.epi.num_empty_barriers
+        epi_empty_bars = cfg.epi.num_empty_barriers if cfg.union_smem else 0
         epi_elems = cute.cosize(epi_smem) if cfg.owns_epi_smem else 0
         epi_aux_elems = (
             cfg.epi.aux_smem_bytes(cfg.TILE) * 8 // cfg.epi.out_dtype.width
@@ -763,7 +767,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
         epi_smem,
     ):
         cfg = self.cfg
-        epi_empty_bars = cfg.epi.num_empty_barriers
+        epi_empty_bars = cfg.epi.num_empty_barriers if cfg.union_smem else 0
         i32 = cutlass.Int32
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -1006,6 +1010,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                     cfg.epi_bar_id,
                     cfg.mma_threads,
                     tidx,
+                    evict_last=True,
                 )
                 tile = cons.get_next_tile(sWork, sfull, sempty)
 
