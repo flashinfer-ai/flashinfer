@@ -358,6 +358,17 @@ def _fp8_blockscale_2shot_kernel(
                     tl.store(output_ptr + offsets, result_bf16, mask=mask)
 
             block_start += tl.num_programs(0) * stride_per_program
+
+        # Barrier 3: peers read this rank's buffer in P2P Phase 3, so all ranks
+        # must finish before any rank starts the next call's Phase 1 writes.
+        symm_mem_sync(
+            signal_pad_ptrs,
+            None,
+            rank,
+            world_size,
+            hasPreviousMemAccess=True,
+            hasSubsequentMemAccess=True,
+        )
     else:
         block_start = pid * stride_per_program
         while block_start < numel:
@@ -426,6 +437,32 @@ def _get_buf(numel: int, scale_group: int, device: torch.device, group) -> _Cach
     hdl = symm_mem.rendezvous(buf, group=group)
     _cache[key] = _CachedBuf(buf, hdl, alloc_numel, scale_group, ws)
     return _cache[key]
+
+
+def _is_power_of_two(value: int) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int)
+        and value > 0
+        and (value & (value - 1)) == 0
+    )
+
+
+def _validate_output(inp: torch.Tensor, output: torch.Tensor) -> None:
+    if output.device != inp.device:
+        raise ValueError(
+            f"output device ({output.device}) must match input device ({inp.device})"
+        )
+    if output.shape != inp.shape:
+        raise ValueError(
+            f"output shape {output.shape} must match input shape {inp.shape}"
+        )
+    if output.dtype != inp.dtype:
+        raise ValueError(
+            f"output dtype {output.dtype} must match input dtype {inp.dtype}"
+        )
+    if not output.is_contiguous():
+        raise ValueError("Output tensor must be contiguous")
 
 
 def reset():
@@ -520,16 +557,22 @@ def quantized_all_reduce(
     Returns:
         All-reduced output tensor (same shape/dtype as input).
     """
+    if not inp.is_cuda:
+        raise ValueError(f"Input tensor must be a CUDA tensor, got {inp.device}")
     if inp.dtype != torch.bfloat16:
         raise ValueError(f"Expected bfloat16, got {inp.dtype}")
     if not inp.is_contiguous():
         raise ValueError("Input tensor must be contiguous")
+    if output is not None:
+        _validate_output(inp, output)
     numel = inp.numel()
     if numel == 0:
         if output is None:
             return torch.empty_like(inp)
         return output
     ws = dist.get_world_size(group)
+    if not _is_power_of_two(ws) or ws > 16:
+        raise ValueError(f"world_size must be a power of 2 up to 16, got {ws}")
     if numel % 8 != 0:
         raise ValueError(f"numel must be divisible by 8, got {numel}")
 
@@ -539,21 +582,40 @@ def quantized_all_reduce(
             f"quantized_all_reduce requires SM90+ (Hopper or later), got SM{major}0"
         )
 
+    if not _is_power_of_two(scale_group):
+        raise ValueError(
+            f"scale_group must be a positive power of 2, got {scale_group}"
+        )
+
     # Apply analytical heuristics for unspecified params
     defaults = _select_params(numel, ws)
+    user_max_num_blocks = max_num_blocks is not None
     if block_size is None:
         block_size = defaults["block_size"]
+    elif not _is_power_of_two(block_size):
+        raise ValueError(f"block_size must be a positive power of 2, got {block_size}")
     if max_num_blocks is None:
         max_num_blocks = defaults["max_num_blocks"]
+    elif (
+        isinstance(max_num_blocks, bool)
+        or not isinstance(max_num_blocks, int)
+        or max_num_blocks <= 0
+    ):
+        raise ValueError(
+            f"max_num_blocks must be a positive integer, got {max_num_blocks}"
+        )
     if p2p_phase3 is None:
         p2p_phase3 = defaults["p2p_phase3"]
     if num_warps is None:
         num_warps = defaults["num_warps"]
+    elif not _is_power_of_two(num_warps):
+        raise ValueError(f"num_warps must be a positive power of 2, got {num_warps}")
 
-    # Clamp for small tensors
-    scale_group = min(scale_group, numel)
-    block_size = min(block_size, numel)
-    block_size = max(block_size, scale_group)
+    # Clamp for small tensors while keeping Triton arange sizes powers of 2
+    numel_pow2 = triton.next_power_of_2(numel)
+    scale_group = min(scale_group, numel_pow2)
+    block_size = min(block_size, numel_pow2)
+    block_size = max(block_size, scale_group, ws)
 
     if block_size % scale_group != 0:
         raise ValueError(
@@ -567,23 +629,25 @@ def quantized_all_reduce(
 
     GROUPS_PER_BLOCK = block_size // scale_group
     cached = _get_buf(numel, scale_group, inp.device, group)
+    max_signal_blocks = cached.hdl.signal_pad_size // (ws * 4)
+    if max_signal_blocks <= 0:
+        raise RuntimeError(
+            f"Symmetric memory signal pad ({cached.hdl.signal_pad_size} bytes) "
+            f"is too small for world_size={ws}"
+        )
+    if user_max_num_blocks and max_num_blocks > max_signal_blocks:
+        raise ValueError(
+            f"max_num_blocks ({max_num_blocks}) exceeds signal pad capacity "
+            f"({max_signal_blocks} blocks for world_size={ws})"
+        )
+    max_num_blocks = min(max_num_blocks, max_signal_blocks)
+
     num_groups_total, data_offset, _ = _compute_layout(numel, scale_group, ws)
     stride_per_program = block_size * ws
     num_blocks = min(triton.cdiv(numel, stride_per_program), max_num_blocks)
 
     if output is None:
         output = torch.empty_like(inp)
-    else:
-        if output.shape != inp.shape:
-            raise ValueError(
-                f"output shape {output.shape} must match input shape {inp.shape}"
-            )
-        if output.dtype != inp.dtype:
-            raise ValueError(
-                f"output dtype {output.dtype} must match input dtype {inp.dtype}"
-            )
-        if not output.is_contiguous():
-            raise ValueError("Output tensor must be contiguous")
 
     _fp8_blockscale_2shot_kernel[(num_blocks,)](
         cached.hdl.buffer_ptrs_dev,
