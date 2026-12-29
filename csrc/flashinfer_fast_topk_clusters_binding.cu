@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <flashinfer/fast_topk_clusters_exact.cuh>
 
+#include "topk_transform_checks.h"
 #include "tvm_ffi_utils.h"
 
 using tvm::ffi::Optional;
@@ -126,8 +127,9 @@ void fast_topk_clusters_exact_ragged_transform(TensorView logits, TensorView ind
                                                bool pdl_enabled) {
   CHECK_DIM(2, logits);
   CHECK_DIM(2, indices);
-  CHECK_DIM(1, seq_lens);
-  CHECK_DIM(1, offsets);
+  CHECK_CUDA(logits);
+  CheckRaggedRowArg(logits, offsets, "offsets");
+  CheckRaggedRowArg(logits, seq_lens, "lengths");
   const int batch_size = static_cast<int>(logits.size(0));
 
   const int* hist_ptr = nullptr;

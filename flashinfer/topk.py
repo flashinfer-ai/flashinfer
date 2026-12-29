@@ -1519,12 +1519,12 @@ def top_k_ragged_transform(
     """
     device = input.device
     num_rows = input.size(0)
-    _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts)
 
     algo = os.environ.get("FLASHINFER_TOPK_ALGO")
     if can_use_sampled_topk_sm90(algo, input, k, deterministic, tie_break):
         from .topk_varlen.kernels import sampled_topk_sm90
 
+        _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts)
         output_indices = torch.empty(num_rows, k, dtype=torch.int32, device=device)
         sampled_topk_sm90.run(
             input,

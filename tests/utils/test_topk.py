@@ -4720,17 +4720,47 @@ def test_sampled_topk_sm90_cuda_graph(set_topk_algo):
     _check_sampled_out(out, x, lengths, None, offsets, k)
 
 
+@pytest.mark.parametrize("algo", ["auto", "default", "clusters", "cub"])
 @pytest.mark.parametrize("name", ["offsets", "lengths", "row_starts"])
-def test_top_k_ragged_transform_rejects_int64(name, set_topk_algo):
-    set_topk_algo("auto")
+def test_top_k_ragged_transform_rejects_invalid_rows(algo, name, set_topk_algo):
+    set_topk_algo(algo)
     x = torch.randn(4, 4096, device="cuda")
     offsets = torch.arange(4, device=x.device, dtype=torch.int32) * 4096
     args = {"offsets": offsets, "lengths": torch.full_like(offsets, 4096)}
     if name == "row_starts":
         args[name] = torch.zeros_like(offsets)
-    args[name] = args[name].long()
-    with pytest.raises(ValueError, match=f"{name}.*int32"):
-        flashinfer.top_k_ragged_transform(x, k=3000, **args)
+    row = args[name]
+    extra = torch.cat((row, row[:1]))
+    strided = row.repeat_interleave(2)[::2]
+    for bad in (row.long(), extra, strided, row.cpu()):
+        args[name] = bad
+        with pytest.raises(ValueError, match=name):
+            flashinfer.top_k_ragged_transform(x, k=3000, **args)
+
+
+@pytest.mark.parametrize("backend", ["radix", "clusters", "cub"])
+def test_ragged_topk_bindings_reject_int64_offsets(backend):
+    from flashinfer.jit.topk import gen_topk_module
+
+    if backend == "clusters":
+        _require_sm100_or_sm103()
+    mod = gen_topk_module().build_and_load()
+    x = torch.zeros(4, 64, device="cuda")
+    offsets = torch.zeros(4, dtype=torch.int64, device=x.device)
+    lengths = torch.full_like(offsets, 64, dtype=torch.int32)
+    out = torch.empty_like(x, dtype=torch.int32)
+    with pytest.raises(ValueError, match="offsets.*int32"):
+        if backend == "clusters":
+            overflow = out.new_empty((4, 4 * 64))
+            mod.fast_topk_clusters_exact_ragged_transform(
+                x, out, lengths, offsets, None, overflow, 64, 64, 1, False
+            )
+        elif backend == "radix":
+            mod.radix_topk_ragged_transform(
+                x, out, offsets, lengths, None, 64, False, 0, False, None
+            )
+        else:
+            mod.cub_topk_ragged_transform(x, out, offsets, lengths, None, 64, 0, None)
 
 
 def test_sampled_topk_sm90_argument_errors(set_topk_algo):
@@ -4738,7 +4768,8 @@ def test_sampled_topk_sm90_argument_errors(set_topk_algo):
     x = torch.randn(32, 4096, device="cuda")
     ok = torch.full((32,), 4096, dtype=torch.int32, device="cuda")
     set_topk_algo("sampled")
-    for bad in (ok[:31], ok.long(), ok.view(2, 16), ok.repeat(2)[::2]):
+    extra_row = torch.cat((ok, ok[:1]))
+    for bad in (ok[:31], extra_row, ok.long(), ok.view(2, 16), ok.repeat(2)[::2]):
         with pytest.raises(ValueError, match="lengths"):
             flashinfer.top_k_ragged_transform(x, ok, bad, 512)
     with pytest.raises(ValueError, match="offsets"):

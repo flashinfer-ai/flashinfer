@@ -629,7 +629,8 @@ void cub_topk_ragged_transform(TensorView input, TensorView output_indices, Tens
                                TensorView lengths, Optional<TensorView> maybe_workspace_buffer,
                                int64_t top_k, int64_t tie_break,
                                Optional<TensorView> maybe_row_starts) {
-  CheckCUBTopKArgs(input, lengths, top_k, tie_break);
+  CheckCUBTopKInput(input, top_k, tie_break, /*allow_oversized_k=*/true);
+  CheckRaggedRowArg(input, lengths, "lengths");
   const int64_t num_rows = input.size(0);
   const int64_t max_len = input.size(1);
   TVM_FFI_ICHECK_GE(input.stride(0), max_len) << "input rows must not overlap";
@@ -642,20 +643,9 @@ void cub_topk_ragged_transform(TensorView input, TensorView output_indices, Tens
   TVM_FFI_ICHECK_EQ(output_indices.size(1), top_k)
       << "output_indices must have shape (num_rows, top_k)";
 
-  CHECK_INPUT_AND_TYPE(offsets, dl_int32);
-  CHECK_DEVICE(offsets, input);
-  CHECK_DIM(1, offsets);  // offsets: (num_rows,)
-  TVM_FFI_ICHECK_EQ(offsets.size(0), num_rows) << "offsets must have one entry per row: expected "
-                                               << num_rows << ", got " << offsets.size(0);
-
+  CheckRaggedRowArg(input, offsets, "offsets");
   if (maybe_row_starts.has_value()) {
-    const auto& row_starts = maybe_row_starts.value();
-    CHECK_INPUT_AND_TYPE(row_starts, dl_int32);
-    CHECK_DEVICE(row_starts, input);
-    CHECK_DIM(1, row_starts);  // row_starts: (num_rows,)
-    TVM_FFI_ICHECK_EQ(row_starts.size(0), num_rows)
-        << "row_starts must have one entry per row: expected " << num_rows << ", got "
-        << row_starts.size(0);
+    CheckRaggedRowArg(input, maybe_row_starts.value(), "row_starts");
   }
 
   if (num_rows == 0) {
@@ -700,7 +690,8 @@ void cub_topk_ragged_transform(TensorView input, TensorView output_indices, Tens
 int64_t cub_topk_ragged_transform_workspace_size(TensorView input, TensorView lengths,
                                                  int64_t top_k, int64_t tie_break,
                                                  bool with_row_starts) {
-  CheckCUBTopKArgs(input, lengths, top_k, tie_break);
+  CheckCUBTopKInput(input, top_k, tie_break, /*allow_oversized_k=*/true);
+  CheckRaggedRowArg(input, lengths, "lengths");
   const auto* lengths_ptr = static_cast<const int32_t*>(lengths.data_ptr());
 
   const int64_t num_rows = input.size(0);

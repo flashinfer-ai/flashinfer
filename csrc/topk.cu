@@ -181,15 +181,12 @@ void radix_topk_ragged_transform(TensorView input, TensorView output_indices, Te
                                  bool dsa_graph_safe, Optional<TensorView> maybe_row_starts) {
   CHECK_INPUT(input);
   CHECK_INPUT(output_indices);
-  CHECK_INPUT(offsets);
-  CHECK_INPUT(lengths);
   CHECK_DIM(2, input);           // input: (num_rows, max_len)
   CHECK_DIM(2, output_indices);  // output_indices: (num_rows, top_k)
-  CHECK_DIM(1, offsets);         // offsets: (num_rows,)
-  CHECK_DIM(1, lengths);         // lengths: (num_rows,)
+  CheckRaggedRowArg(input, offsets, "offsets");
+  CheckRaggedRowArg(input, lengths, "lengths");
   if (maybe_row_starts.has_value()) {
-    CHECK_INPUT(maybe_row_starts.value());
-    CHECK_DIM(1, maybe_row_starts.value());
+    CheckRaggedRowArg(input, maybe_row_starts.value(), "row_starts");
   }
 
   unsigned int num_rows = input.size(0);
@@ -209,8 +206,6 @@ void radix_topk_ragged_transform(TensorView input, TensorView output_indices, Te
   }
   int32_t* row_starts_ptr = nullptr;
   if (maybe_row_starts.has_value()) {
-    TVM_FFI_ICHECK(static_cast<unsigned int>(maybe_row_starts.value().size(0)) == num_rows)
-        << "row_starts must have shape (num_rows,)";
     row_starts_ptr = static_cast<int32_t*>(maybe_row_starts.value().data_ptr());
   }
 
