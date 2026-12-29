@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Plan and launch of the sparse MLA classes on their own kernel sources (:mod:`.kernel`).
+"""Plan and launch of the sparse MLA classes through cuDNN Frontend.
 
 A plan is one compiled shape: device, head count, Q / KV dtype, query width and whether each scale is a host float or
 a device tensor. The row count and the list width are launch-time extents, so one plan serves every batch size and
@@ -8,9 +8,7 @@ every ``top_k``. Nothing here reads ``flashinfer.attention.prims_ts``."""
 
 from __future__ import annotations
 
-import hashlib
 import numbers
-import os
 import threading
 from typing import Dict, Optional, Union
 
@@ -21,7 +19,6 @@ from ..support import check_device, unsupported
 from . import spec
 
 Scale = Union[float, torch.Tensor]
-_JIT_MODULE = "batch_invariant_mla_sparse"
 _DTYPE_KEYS = {torch.bfloat16: "bf16", torch.float8_e4m3fn: "e4m3"}
 #: Host scales that round to a positive fp32 and stay finite when the kernel multiplies them by log2(e).
 _MIN_SCALE, _MAX_SCALE = 1e-45, 2.35e38
@@ -52,7 +49,7 @@ def clear_plans() -> None:
 
 
 def _settle(device) -> None:
-    # A kept buffer is filled on the creating stream; other streams read it from the cache.
+    # Cached buffers may be used immediately on another stream.
     torch.cuda.current_stream(device).synchronize()
 
 
@@ -107,249 +104,57 @@ def full_lengths(device, rows: int, top_k: int) -> torch.Tensor:
 
 
 class _RowBuffers:
-    """Per row count: the unused second list, its zero lengths and the LSE scratch, as views of kept buffers."""
+    """Retain LSE destinations for output-only calls, including those captured before a resize."""
 
     def __init__(self, device, heads: int, name: str):
         self.device, self.heads, self.name = device, heads, name
-        self.views: Dict[int, tuple] = {}
+        self.views: Dict[int, torch.Tensor] = {}
         self.capacity = 0
         self.backing: list = []
 
-    def get(self, rows: int) -> tuple:
+    def get(self, rows: int) -> torch.Tensor:
         found = self.views.get(rows)
         if found is None:
             _not_capturing(self.name, self.device)
             with _lock:
                 if rows > self.capacity:
-                    capacity, dev = _capacity(rows), self.device
+                    capacity = _capacity(rows)
                     self.backing.append(
-                        (
-                            torch.zeros((capacity, 1), device=dev, dtype=torch.int32),
-                            torch.zeros((capacity,), device=dev, dtype=torch.int32),
-                            torch.empty(
-                                (capacity, 1, self.heads),
-                                device=dev,
-                                dtype=torch.float32,
-                            ),
+                        torch.empty(
+                            (capacity, self.heads),
+                            device=self.device,
+                            dtype=torch.float32,
                         )
                     )
-                    _settle(dev)
+                    # Publish the allocation only once its creating stream has released prior uses.
+                    _settle(self.device)
                     self.capacity = capacity
-                no_list, no_lengths, scratch = self.backing[-1]
-                found = self.views.setdefault(
-                    rows,
-                    (
-                        _ffi(no_list[:rows]),
-                        _ffi(no_lengths[:rows]),
-                        _ffi(scratch[:rows].permute(2, 1, 0)),
-                    ),
-                )
+                found = self.views.setdefault(rows, self.backing[-1][:rows])
         return found
 
 
-def _stable(value) -> object:
-    import dataclasses
-    import enum
-
-    if isinstance(value, enum.Enum):
-        return (type(value).__qualname__, value.name)
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if isinstance(value, type):
-        return (value.__module__, value.__qualname__)
-    if dataclasses.is_dataclass(value):
-        return (
-            type(value).__qualname__,
-            tuple(
-                (f.name, _stable(getattr(value, f.name)))
-                for f in dataclasses.fields(value)
-                if f.compare
-            ),
-        )
-    if isinstance(value, (tuple, list)):
-        return tuple(_stable(v) for v in value)
-    raise TypeError(f"no stable encoding for {type(value).__name__}")
-
-
-def _ffi(tensor: torch.Tensor):
-    """A plan-owned tensor converted once for the compiled call (it keeps the storage alive)."""
+def _provider(name, device):
     try:
-        import tvm_ffi
-
-        return tvm_ffi.from_dlpack(tensor)
-    except Exception:  # noqa: BLE001
-        return tensor
-
-
-def _fake_scale(is_tensor: bool):
-    import cutlass
-    import cutlass.cute as cute
-
-    if is_tensor:
-        return cute.runtime.make_fake_compact_tensor(
-            cutlass.Float32, (1,), stride_order=(0,), assumed_align=4
+        from cudnn.ops import sparse_mla_forward
+        from cudnn.frost import cutedsl_runtime_available
+    except ImportError as exc:
+        raise unsupported(
+            name,
+            "missing cudnn.ops.sparse_mla_forward",
+            "nvidia-cudnn-frontend >= 1.36.0",
+        ) from exc
+    cc = torch.cuda.get_device_capability(device)
+    if not cutedsl_runtime_available(cc):
+        raise unsupported(
+            name,
+            f"the installed CuTe DSL on compute capability {cc[0]}.{cc[1]}",
+            "a CuTe DSL version and compiler supported by cuDNN Frontend on this device",
         )
-    return cutlass.Float32(1.0)
-
-
-def build_kernel(device: torch.device, num_qo_heads: int, dtype: str, rope_dim: int):
-    """The kernel object of one class on its pinned schedule (:data:`.spec.PROFILES`, :data:`.spec.KERNEL_STATE`)."""
-    from .kernel.mla_decode.throughput_2cta.kernel import MlaDecodeTs
-
-    profile = spec.PROFILES[dtype]
-    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
-    kernel = MlaDecodeTs(
-        page_size=1,
-        max_active_clusters=sm_count // spec.CTAS_PER_ROW,
-        is_persistent=True,
-        is_var_seq=False,
-        is_var_split_kv=False,
-        static_split_kv=spec.SPLIT_KV,
-        qkv_dtype=dtype,
-        out_dtype="bf16",
-        rope_dim=rope_dim,
-        num_heads=num_qo_heads,
-        seq_len_q=1,
-        batch_size=1,
-        mask_type="dense",
-        softmax_rescale_threshold_log2=0.0,
-        fixed_seqlen=True,
-    )
-    kernel.kv_cache_format = "native"
-    kernel.extra_kv_cache_format = "native"
-    kernel.sparse_gather_warps = profile["gather_issue_warps"]
-    kernel.sparse_kv_stages = profile.get("kv_pipeline_stages", 0)
-    kernel.sparse_uniform_pages = False
-    kernel.sparse_balanced_registers = False
-    kernel.lse_base_on_e = False
-    kernel.runtime_kv_lengths = False
-    kernel.use_kv_bounds = False
-    kernel.zero_empty_rows = False
-    kernel.output_quant = None
-    kernel.assume_valid_prefix = False
-    kernel.fuse_sparse_epilogue = True
-    kernel.fuse_sparse_reduction = False
-    kernel.direct_sparse = True
-    kernel.direct_sparse_capacities = (1, 0)
-    return kernel
-
-
-def _compile(kernel, device, num_qo_heads, q_dtype, rope_dim, scale_is_tensor):
-    import cutlass
-    import cutlass.cute as cute
-
-    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
-    from .kernel.mla_decode.helpers.diagnostics import mla_build_diagnostics
-
-    latent = spec.LATENT_DIM
-    query_dim = latent + rope_dim
-    rope_view = rope_dim or latent
-    qkv = {torch.bfloat16: cutlass.BFloat16, torch.float8_e4m3fn: cutlass.Float8E4M3FN}[
-        q_dtype
-    ]
-    pages = cute.sym_int()
-    batch = cute.sym_int()
-    q_stride = (query_dim, 1, num_qo_heads * query_dim, num_qo_heads * query_dim)
-    q_latent = cute.runtime.make_fake_tensor(
-        qkv, (num_qo_heads, latent, 1, batch), stride=q_stride, assumed_align=16
-    )
-    q_rope = cute.runtime.make_fake_tensor(
-        qkv, (num_qo_heads, rope_view, 1, batch), stride=q_stride, assumed_align=16
-    )
-    c_latent = cute.runtime.make_fake_tensor(
-        qkv, (1, latent, pages), stride=(query_dim, 1, query_dim), assumed_align=16
-    )
-    c_extra = cute.runtime.make_fake_tensor(
-        qkv,
-        (1, query_dim, cute.sym_int()),
-        stride=(query_dim, 1, query_dim),
-        assumed_align=16,
-    )
-    page_offsets = cute.runtime.make_fake_tensor(
-        cutlass.Int32,
-        (cute.sym_int(), batch),
-        stride=(1, cute.sym_int64(divisibility=1)),
-        assumed_align=4,
-    )
-    out_row = num_qo_heads * latent
-    out = cute.runtime.make_fake_tensor(
-        cutlass.BFloat16,
-        (num_qo_heads, latent, 1, batch),
-        stride=(latent, 1, out_row, out_row),
-        assumed_align=16,
-    )
-    lse = cute.runtime.make_fake_tensor(
-        cutlass.Float32,
-        (num_qo_heads, 1, batch),
-        stride=(1, num_qo_heads, num_qo_heads),
-        assumed_align=4,
-    )
-    lengths = cute.runtime.make_fake_compact_tensor(
-        cutlass.Int32, (batch,), stride_order=(0,), assumed_align=4
-    )
-
-    def indices():
-        return cute.runtime.make_fake_tensor(
-            cutlass.Int32,
-            (batch, cute.sym_int()),
-            stride=(cute.sym_int64(), 1),
-            assumed_align=4,
-        )
-
-    sinks = cute.runtime.make_fake_compact_tensor(
-        cutlass.Float32, (num_qo_heads,), stride_order=(0,), assumed_align=4
-    )
-    sparse_inputs = (indices(), indices(), lengths, lengths, sinks, _fake_scale(False))
-    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-
-    def compile_kernel():
-        with mla_build_diagnostics():
-            return cute.compile[cute.FrontendNext](
-                kernel,
-                q_latent,
-                q_rope,
-                c_latent,
-                c_extra,
-                page_offsets,
-                out,
-                lse,
-                None,
-                cutlass.Int32(spec.SPLIT_KV),
-                lengths,
-                None,
-                sparse_inputs,
-                _fake_scale(scale_is_tensor[0]),
-                _fake_scale(scale_is_tensor[1]),
-                stream,
-                None,
-                cutlass.Int32(0),
-                None,
-                options=spec.COMPILE_OPTIONS,
-            )
-
-    identity = (
-        _stable(kernel.compile_signature()),
-        num_qo_heads,
-        _DTYPE_KEYS[q_dtype],
-        rope_dim,
-        tuple(scale_is_tensor),
-        spec.COMPILE_OPTIONS,
-    )
-    key = hashlib.sha256(repr(identity).encode()).hexdigest()
-    root = spec._kernel_dir()
-    with torch.cuda.device(device):
-        major, minor = torch.cuda.get_device_capability()
-        return build_and_load_cute_dsl_kernel(
-            _JIT_MODULE,
-            f"sm{major}{minor}_{key}",
-            compile_kernel,
-            extra_key_files=[os.path.join(root, f) for f in spec.term_source_files()]
-            + [os.path.abspath(__file__), os.path.abspath(spec.__file__)],
-        )
+    return sparse_mla_forward
 
 
 class SparseMLAPlan:
-    """One compiled shape of a sparse MLA class; :meth:`run` launches it for any row count and list width."""
+    """One shape of a sparse MLA class; :meth:`run` launches it for any row count and list width."""
 
     def __init__(
         self, device, num_qo_heads, q_dtype, rope_dim, softmax_scale, output_scale
@@ -369,18 +174,7 @@ class SparseMLAPlan:
             isinstance(output_scale, torch.Tensor),
         )
         self._tensor_scales = self.scale_is_tensor != (False, False)
-        self.kernel = build_kernel(device, num_qo_heads, _DTYPE_KEYS[q_dtype], rope_dim)
-        self._compiled = _compile(
-            self.kernel, device, num_qo_heads, q_dtype, rope_dim, self.scale_is_tensor
-        )
-        sinks = torch.full(
-            (num_qo_heads,), -torch.inf, device=device, dtype=torch.float32
-        )
-        extra = torch.zeros(
-            (1, 1, self.query_dim), device=device, dtype=q_dtype
-        ).permute(1, 2, 0)
-        _settle(device)
-        self._sinks, self._extra = _ffi(sinks), _ffi(extra)
+        self._forward = _provider(self.class_name, device)
         self._rows = _RowBuffers(device, num_qo_heads, self.class_name)
 
     def check(
@@ -556,57 +350,52 @@ class SparseMLAPlan:
         """Launch on trusted arguments: ``query`` ``[rows, heads, 576|512]``, ``kv_cache`` ``[storage_rows, 576|512]``,
         ``indices`` int32 ``[rows, top_k]``, ``lengths`` int32 ``[rows]``, ``out`` bf16 ``[rows, heads, 512]``, ``lse``
         fp32 ``[rows, heads]`` or ``None``. ``query``, ``kv_cache``, ``out`` and ``lse`` may carry other leading
-        dimensions as long as they are contiguous with these element counts. Nothing is checked and nothing is read
-        on the host; :meth:`check` holds the layout rules. A scale override keeps the plan's kind (host float or
-        device tensor)."""
+        dimensions as long as they are contiguous with these element counts. This skips FlashInfer validation and
+        reads no tensor values on the host. See :meth:`check` for the layout rules. A scale override keeps the
+        plan's kind (host float or device tensor)."""
         rows = lengths.shape[0]
         if rows == 0:
             return
-        latent = spec.LATENT_DIM
-        heads = self.num_qo_heads
-        dim = self.query_dim
-        no_list, no_lengths, scratch = self._rows.views.get(rows) or self._rows.get(
-            rows
-        )
-        row = heads * dim
-        start = query.storage_offset()
-        q_latent = query.as_strided((heads, latent, 1, rows), (dim, 1, row, row), start)
-        row = heads * latent
-        self._compiled(
-            q_latent,
-            query.as_strided(
-                (heads, self.rope_dim, 1, rows),
-                (dim, 1, heads * dim, heads * dim),
-                start + latent,
+        heads, dim = self.num_qo_heads, self.query_dim
+        scratch = self._rows.get(rows)
+        dest = out.view(rows, heads, spec.LATENT_DIM)
+        stats = scratch if lse is None else lse.view(rows, heads)
+
+        # cuDNN checks the full storage span of a strided list. FlashInfer also
+        # permits a destination in a gap between rows, after checking each live span.
+        if indices.stride(0) > indices.shape[1] and rows > 1:
+            start = indices.data_ptr()
+            end = (
+                start
+                + ((rows - 1) * indices.stride(0) + indices.shape[1])
+                * indices.element_size()
             )
-            if self.rope_dim
-            else q_latent,
-            kv_cache.as_strided(
-                (1, latent, kv_cache.numel() // dim),
-                (dim, 1, dim),
-                kv_cache.storage_offset(),
-            ),
-            self._extra,
-            indices.transpose(0, 1),
-            out.as_strided(
-                (heads, latent, 1, rows), (latent, 1, row, row), out.storage_offset()
-            ),
-            scratch
-            if lse is None
-            else lse.as_strided(
-                (heads, 1, rows), (1, heads, heads), lse.storage_offset()
-            ),
-            None,
-            spec.SPLIT_KV,
-            lengths,
-            None,
-            (indices, no_list, lengths, no_lengths, self._sinks, 1.0),
-            self.softmax_scale if softmax_scale is None else softmax_scale,
-            self.output_scale if output_scale is None else output_scale,
-            None,
-            1,
-            None,
-        )
+            if any(
+                t.data_ptr() < end and start < t.data_ptr() + t.nbytes
+                for t in (dest, stats)
+            ):
+                indices = indices.contiguous()
+
+        try:
+            self._forward(
+                query.view(rows, heads, dim),
+                kv_cache.view(-1, dim),
+                indices,
+                lengths,
+                batch_invariant=True,
+                softmax_scale=self.softmax_scale
+                if softmax_scale is None
+                else softmax_scale,
+                output_scale=self.output_scale
+                if output_scale is None
+                else output_scale,
+                output=dest,
+                lse=stats,
+            )
+        except (ImportError, NotImplementedError, ValueError) as exc:
+            raise unsupported(
+                self.class_name, str(exc), "a supported cuDNN sparse MLA forward call"
+            ) from exc
 
     @flashinfer_api
     def run(
@@ -763,7 +552,8 @@ def plan(
     softmax_scale: Scale,
     output_scale: Scale = 1.0,
 ) -> SparseMLAPlan:
-    """The plan of one compiled shape, built once per process and kept.
+    """The plan of one shape, kept per process. cuDNN compiles on the first nonempty launch.
+    Warm each row count and scale kind before CUDA graph capture.
 
     Parameters
     ----------

@@ -2,22 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """The sparse MLA classes ``mla.sparse.<dtype>.d<576|512>``: constants, list contract and fingerprint.
 
-The term is the kernel under :mod:`.kernel`, a frozen copy of the sparse MLA decode kernel of
-``flashinfer.attention.prims_ts`` (two-CTA family) that this package owns, built on one pinned schedule: one 128-row
-query tile per query row, KV never split, the 512 output columns never split. A query row's output is a function of
-that row alone: its query, its selected-key list in list order, the cache bytes at those indices and the two scales.
+cuDNN Frontend runs the two-CTA kernel with one 128-row query tile per query row and no KV split.
+A query row's output depends only on its query, its ordered list of selected keys, the cache bytes at
+those indices and the two scales.
 The row is folded over its own list in whole 128-key tiles in list order; the two CTAs of its cluster each take 64 of
 the tile's query rows, and no partial result is rounded and merged, which is what the planned-extent schedules of the
-default path do. Prefill, chunked prefill, decode and multi-token (MTP) rows are placements of the same row term
-(``lean/BIKernels/MlaSparse.lean``); ``README.md`` gives the term in order.
+default path do. Prefill, chunked prefill, decode and multi-token (MTP) rows are placements of the same row term.
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
-import os
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
 FAMILY = "mla.sparse"
 #: SM100, SM103 and SM107 give one set of bits for the same inputs.
@@ -35,42 +32,6 @@ QUERY_TILE = 128
 #: CTAs that serve one query row (one cluster).
 CTAS_PER_ROW = 2
 SPLIT_KV = 1
-
-#: Loader settings per Q / KV dtype (list-gather issue warps, KV pipeline depth); they move no arithmetic.
-PROFILES: Dict[str, Dict[str, int]] = {
-    "e4m3": dict(gather_issue_warps=1),
-    "bf16": dict(gather_issue_warps=8, kv_pipeline_stages=7),
-}
-
-#: Static state of the kernel object; a device test compares it with the kernel a plan builds.
-KERNEL_STATE: Dict[str, object] = dict(
-    is_persistent=True,
-    static_split_kv=SPLIT_KV,
-    is_var_split_kv=False,
-    is_var_seq=False,
-    fixed_seqlen=True,
-    softmax_rescale_threshold_log2=0.0,
-    fuse_sparse_epilogue=True,
-    fuse_sparse_reduction=False,
-    direct_sparse=True,
-    assume_valid_prefix=False,
-    output_quant=None,
-    kv_cache_format="native",
-    extra_kv_cache_format="native",
-    lse_base_on_e=False,
-    use_kv_bounds=False,
-    zero_empty_rows=False,
-    sparse_uniform_pages=False,
-    sparse_balanced_registers=False,
-    direct_sparse_capacities=(1, 0),
-)
-
-#: Compiler options of the kernel build (the level the ``prims_ts`` MLA path uses; level 3 is slower here).
-COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 2"
-#: The ``prims_ts`` commit the kernel copy was taken from.
-KERNEL_BASE = "25bc267eb84dd1b28997f62aa4c282a09184c952"
-#: sha256 over the kernel copy (:func:`source_digest`); a device-free test pins it, so an edit is a decision.
-KERNEL_DIGEST = "728e4f247d107dd8b7b52ba15c6de0c0166f011015a0fa6ea2d465aaf43bbaf8"
 
 
 def dtype_name(dtype) -> str:
@@ -114,50 +75,12 @@ def tile_bounds(length: int) -> List[Tuple[int, int]]:
     return [(t * KEY_TILE, (t + 1) * KEY_TILE) for t in range(key_tiles(length))]
 
 
-def _kernel_dir() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernel")
-
-
-def term_source_files() -> List[str]:
-    """The kernel sources of the classes, relative to :mod:`.kernel`, in a fixed order."""
-    root = _kernel_dir()
-    found = []
-    for base, _, names in os.walk(root):
-        found += [
-            os.path.relpath(os.path.join(base, n), root).replace(os.sep, "/")
-            for n in names
-            if n.endswith(".py")
-        ]
-    return sorted(found)
-
-
-@functools.lru_cache(maxsize=None)
-def source_digest() -> str:
-    h = hashlib.sha256()
-    for rel in term_source_files():
-        with open(os.path.join(_kernel_dir(), rel), "rb") as f:
-            h.update(rel.encode())
-            h.update(f.read())
-    return h.hexdigest()
-
-
-def _dsl_version() -> str:
-    from importlib import metadata
-
-    try:
-        return metadata.version("nvidia-cutlass-dsl")
-    except metadata.PackageNotFoundError:
-        return "none"
-
-
 @functools.lru_cache(maxsize=None)
 def spec_fingerprint(dtype, head_dim: int) -> str:
-    """Identifier of one class: its constants, the pinned schedule, the digest of the classes' own kernel sources
-    (a frozen copy, so their source is the dataflow and an edit renames the class) and the installed
-    ``nvidia-cutlass-dsl`` version that compiles them. The identifier therefore differs between environments with
-    different DSL builds, and does not move when ``flashinfer.attention.prims_ts`` changes."""
+    """Identify the numerical class and the provider and compiler versions that implement it."""
+    from .. import _dist_version
+
     name = class_name(dtype, head_dim)
-    profile = PROFILES[dtype_name(dtype)]
     parts = [
         f"class={name}",
         f"latent={LATENT_DIM}",
@@ -165,13 +88,11 @@ def spec_fingerprint(dtype, head_dim: int) -> str:
         f"key_tile={KEY_TILE}",
         f"query_tile={QUERY_TILE}",
         f"ctas_per_row={CTAS_PER_ROW}",
-        "profile=" + ",".join(f"{k}={profile[k]}" for k in sorted(profile)),
         "out=bf16",
         "lse=f32.ln",
-        "kernel=" + ",".join(f"{k}={KERNEL_STATE[k]}" for k in sorted(KERNEL_STATE)),
-        f"options={COMPILE_OPTIONS}",
-        f"cute_dsl={_dsl_version()}",
-        f"sources={source_digest()}",
+        f"split_kv={SPLIT_KV}",
+        f"cudnn.ops.sparse_mla_forward={_dist_version('nvidia-cudnn-frontend')}",
+        f"cute_dsl={_dist_version('nvidia-cutlass-dsl')}",
     ]
     digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
     return f"{name.replace('.', '-')}-{digest}"
