@@ -566,15 +566,50 @@ def test_sm100_localized_graph_concurrency_and_release():
         torch.randn((heads, experts), dtype=torch.float32, device="cuda", generator=g)
         * 0.05
     )
-    weights = prepare_multi_head_latent_moe_weights(
-        wg, wu, wd, rw, localize_experts=None
-    )
-    if weights.localized_experts is None:
-        pytest.skip("SM100 locality domains unavailable on this runtime")
+    w_ref = prepare_multi_head_latent_moe_weights(wg, wu, wd, rw)
+    assert w_ref.localized_experts is None
 
-    w_ref = prepare_multi_head_latent_moe_weights(
-        wg, wu, wd, rw, localize_experts=False
+    # Malformed localized_experts shards must raise ValueError (not IndexError)
+    # so collective validation paths such as _pipeline.check_pipeline catch them.
+    from flashinfer.fused_moe.multi_head_latent_moe.api import (
+        MultiHeadLatentMoEWeights,
+        _check_weights,
     )
+
+    valid_shard = (
+        torch.empty(
+            (heads * experts // 2, 2 * inter, dim), dtype=torch.bfloat16, device="cuda"
+        ),
+        torch.empty(
+            (heads * experts // 2, dim, inter), dtype=torch.bfloat16, device="cuda"
+        ),
+    )
+    for bad_shards in (
+        ((), ()),
+        (
+            (torch.tensor(0.0, device="cuda"), torch.tensor(0.0, device="cuda")),
+            valid_shard,
+        ),
+    ):
+        bad_w = MultiHeadLatentMoEWeights(
+            backend="sm100",
+            router3=w_ref.router3,
+            experts=(),
+            inter=inter,
+            localized_experts=bad_shards,  # type: ignore[arg-type]
+        )
+        with pytest.raises(ValueError, match="localized_experts"):
+            _check_weights(bad_w, heads, dim, torch.device("cuda:0"))
+    del valid_shard
+
+    try:
+        weights = prepare_multi_head_latent_moe_weights(
+            wg, wu, wd, rw, localize_experts=True
+        )
+    except RuntimeError:
+        pytest.skip("SM100 locality domains unavailable on this runtime")
+    assert weights.localized_experts is not None
+
     x_small = torch.randn(
         (32, heads, dim), dtype=torch.bfloat16, device="cuda", generator=g
     )
@@ -588,6 +623,9 @@ def test_sm100_localized_graph_concurrency_and_release():
     # 1. Capture small-batch graph on stream A
     s_a = torch.cuda.Stream()
     s_b = torch.cuda.Stream()
+    cur = torch.cuda.current_stream()
+    s_a.wait_stream(cur)
+    s_b.wait_stream(cur)
     with torch.cuda.stream(s_a):
         _ = multi_head_latent_moe(x_small, weights, bias, top_k=top_k)
     s_a.synchronize()
@@ -637,7 +675,7 @@ def test_sm100_localized_graph_concurrency_and_release():
     large_h_ptr = large_h_buf.data_ptr()
     large_h_numel = large_h_buf.numel()
     weights_b = prepare_multi_head_latent_moe_weights(
-        wg, wu, wd, rw, localize_experts=None
+        wg, wu, wd, rw, localize_experts=True
     )
     out_b = multi_head_latent_moe(x_large, weights_b, bias, top_k=top_k)
     torch.cuda.synchronize()
@@ -658,11 +696,14 @@ def test_sm100_localized_graph_concurrency_and_release():
     # Dropping localized weights immediately after async launch (cached-slot and
     # concurrent fallback paths) must keep VMM mappings alive until GPU completion.
     w_tmp_a = prepare_multi_head_latent_moe_weights(
-        wg, wu, wd, rw, localize_experts=None
+        wg, wu, wd, rw, localize_experts=True
     )
     w_tmp_b = prepare_multi_head_latent_moe_weights(
-        wg, wu, wd, rw, localize_experts=None
+        wg, wu, wd, rw, localize_experts=True
     )
+    cur = torch.cuda.current_stream()
+    s_a.wait_stream(cur)
+    s_b.wait_stream(cur)
     with torch.cuda.stream(s_a):
         out_tmp_a = multi_head_latent_moe(x_large, w_tmp_a, bias, top_k=top_k)
     with torch.cuda.stream(s_b):

@@ -125,7 +125,7 @@ def prepare_weights(
     *,
     paired: bool = False,
     quantization: str = "bf16",
-    localize_experts: Optional[bool] = None,
+    localize_experts: bool = False,
 ) -> MultiHeadLatentMoEWeights:
     """Checkpoint layout -> kernel layout, once at load time.
     Quantization defaults to "bf16". For two local heads, D512/I2048, E256
@@ -138,8 +138,10 @@ def prepare_weights(
     ``backend``: ``"auto"`` (the backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
     architecture's backend or an unsupported shape (SM120: D = 256 or D = 512 with I = 2048 and Triton; SM100: D % 128 == 0, I % 128 == 0; SM90: see
     ``_sm90.supports_sm90``) raises ``ValueError``, an unsupported GPU ``NotImplementedError``.
-    ``localize_experts``: on SM100, pin expert halves to locality domain 0 / 1 for the 2-GEMM path (``None`` enables
-    automatically for non-fused SM100 shapes when CUDA 13.4 locality domains are available; ``False`` disables).
+    ``localize_experts``: opt-in (defaults to ``False``) on SM100 BF16 to pin expert halves to locality domain 0 / 1 for
+    the 2-GEMM path when CUDA 13.4 locality domains are available. Each domain reserves worst-case ``h`` / ``y`` scratch
+    (up to 2x single-stream scratch memory); call :func:`release_localized_scratch` between large-batch eager warmup and
+    CUDA Graph capture to avoid retaining both eager and graph-private scratch pools simultaneously.
     """
     heads, experts, dim = router_weight.shape
     # Reject a global router paired with a local expert shard before packing it.
@@ -151,9 +153,9 @@ def prepare_weights(
     backend = _resolve_backend(backend, dim, inter, experts, w_gate.device)
     if paired and (backend, dim, inter) != ("sm90", 512, 2048):
         raise ValueError("paired requires SM90 D512/I2048")
+    if localize_experts and (backend != "sm100" or quantization != "bf16"):
+        raise ValueError("localize_experts requires bf16 weights on SM100")
     if quantization != "bf16":
-        if localize_experts is True:
-            raise ValueError("localize_experts is only supported for bf16 weights")
         if paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
             raise ValueError(
                 "quantized experts require H2 E256 D512 I2048 without paired"
@@ -188,20 +190,16 @@ def prepare_weights(
     prepared = getattr(backend_mod, f"prepare_{backend}_weights")(w_gate, w_up, w_down)
     expert_weights = prepared if isinstance(prepared, tuple) else (prepared,)
     localized_experts = None
-    if backend == "sm100" and localize_experts is not False:
-        want_localized = (
-            localize_experts is True or not backend_mod.supports_fused_sm100(dim, inter)
-        )
-        if want_localized:
-            from . import _sm100_locality
+    if localize_experts:
+        from . import _sm100_locality
 
-            localized_experts = _sm100_locality.prepare_localized_sm100_weights(
-                expert_weights[0], expert_weights[1], strict=(localize_experts is True)
-            )
-            if localized_experts is not None and not backend_mod.supports_fused_sm100(
-                dim, inter
-            ):
-                expert_weights = ()
+        localized_experts = _sm100_locality.prepare_localized_sm100_weights(
+            expert_weights[0], expert_weights[1], strict=True
+        )
+        if localized_experts is not None and not backend_mod.supports_fused_sm100(
+            dim, inter
+        ):
+            expert_weights = ()
     return MultiHeadLatentMoEWeights(
         backend,
         _route_cute.split_router_weight(router_weight),
@@ -273,10 +271,25 @@ def _check_weights(
                 raise ValueError(f"{name} must be a contiguous tensor on {device}")
     else:
         if weights.localized_experts is not None:
-            if weights.backend != "sm100" or len(weights.localized_experts) != 2:
+            if (
+                weights.backend != "sm100"
+                or not isinstance(weights.localized_experts, tuple)
+                or len(weights.localized_experts) != 2
+            ):
                 raise ValueError(
                     "localized_experts is only valid for SM100 with 2 locality-domain shards"
                 )
+            for d, shard in enumerate(weights.localized_experts):
+                if (
+                    not isinstance(shard, tuple)
+                    or len(shard) != 2
+                    or not all(
+                        isinstance(t, torch.Tensor) and t.dim() == 3 for t in shard
+                    )
+                ):
+                    raise ValueError(
+                        f"localized_experts[{d}] must be a pair of 3D tensors"
+                    )
             g0 = weights.localized_experts[0][0].shape[0]
             g1 = weights.localized_experts[1][0].shape[0]
             if g0 + g1 != groups or g0 < 1 or g1 < 1:
