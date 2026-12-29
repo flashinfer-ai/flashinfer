@@ -226,13 +226,6 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
-with contextlib.suppress(ImportError):
-    from .gdn_prefill import (
-        GDNPrefillBackend as GDNPrefillBackend,
-        chunk_gated_delta_rule as chunk_gated_delta_rule,
-        gdn_prefill_supported_backends as gdn_prefill_supported_backends,
-    )
-
 # CuteDSL high-level APIs (conditionally if cute_dsl available)
 with contextlib.suppress(ImportError):
     from .fused_moe import (
@@ -246,6 +239,7 @@ with contextlib.suppress(ImportError):
         cute_dsl_fused_moe_bf16 as cute_dsl_fused_moe_bf16,
         CuteDslBf16MoEWrapper as CuteDslBf16MoEWrapper,
     )
+    from .gdn_prefill import chunk_gated_delta_rule as chunk_gated_delta_rule
     from .gdn_paged import (
         chunk_gated_delta_rule_paged as chunk_gated_delta_rule_paged,
         gated_delta_rule_decode_paged as gated_delta_rule_decode_paged,

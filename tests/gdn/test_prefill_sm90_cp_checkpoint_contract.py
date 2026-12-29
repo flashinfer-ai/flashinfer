@@ -12,17 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM90/Hopper numerical & enumeration contract tests for checkpointed GDN prefill.
+"""SM90 checkpointed GDN prefill contract from #9595.
 
-Pins the serve-shaped checkpointed chunked-prefill contract from #9595:
-- ``gdn_prefill_supported_backends`` surfaces both ``flashinfer_non_cp``
-  (``chunk_gated_delta_rule_sm90``) and ``flashinfer_cp``
-  (``cp_delta_rule_dsl_sm90``) on SM90 while ``cake_gdn`` and ``cudnn`` reject.
-- Both routes produce finite, numerically accurate outputs, final states, and
-  slot-offset checkpoints matching the FP32 reference across small unaligned
-  cases and the serve-shaped ``T=8177`` (2 seqs, 127 checkpoint slots,
-  ``hk=4, hv=12, D=128``, ``checkpoint_every_n_tokens=64``) contract in both
-  linear and log gate domains.
+Compare both native routes against an FP32 reference for ragged inputs and
+T=8177 serving cases (hk=4, hv=12, D=128), including each checkpoint slot.
 """
 
 from __future__ import annotations
@@ -35,15 +28,13 @@ import torch.nn.functional as F
 
 from flashinfer import gdn_prefill
 from flashinfer.cute_dsl.availability import is_cute_dsl_arch_supported
-from flashinfer.gdn_prefill import (
-    chunk_gated_delta_rule,
-    gdn_prefill_supported_backends,
-)
+from flashinfer.gdn_prefill import chunk_gated_delta_rule
 from flashinfer.utils import is_sm90a_supported
 
 from .reference_delta_rule import blockwise_delta_rule, exclusive_cumsum
 
 _MAX_REL_L2 = 2e-2
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _skip_unless_sm90() -> None:
@@ -61,9 +52,10 @@ def _assert_rel_l2_close(
     got: torch.Tensor,
     ref: torch.Tensor,
     *,
-    max_rel_l2: float = _MAX_REL_L2,
     label: str,
 ) -> None:
+    # Only FP8 state stores need a wider bound. Outputs stay BF16.
+    max_rel_l2 = 1e-1 if got.dtype in _FP8_DTYPES else _MAX_REL_L2
     got_f = got.float()
     ref_f = ref.float()
     diff = (got_f - ref_f).abs()
@@ -157,6 +149,7 @@ def _make_serve_inputs(
     hv: int = 12,
     head_dim: int = 128,
     checkpoint_every_n_tokens: int = 64,
+    state_dtype: torch.dtype = torch.float32,
     gate_domain: str = "linear",
     with_initial_state: bool = True,
     seed: int = 9595,
@@ -241,7 +234,7 @@ def _make_serve_inputs(
                 device=device,
             )
             * 0.05
-        ).contiguous()
+        ).to(state_dtype)
         if with_initial_state
         else None
     )
@@ -262,16 +255,9 @@ def _make_serve_inputs(
 
 
 @torch.inference_mode()
-def test_sm90_checkpointed_backend_enumeration_and_rejections() -> None:
+def test_sm90_checkpointed_backend_rejections() -> None:
     _skip_unless_sm90()
     device = torch.device("cuda")
-    routes = gdn_prefill_supported_backends(device, checkpoint_every_n_tokens=64)
-    assert tuple(r.name for r in routes) == ("flashinfer_non_cp", "flashinfer_cp")
-    assert tuple((r.backend, r.use_cp) for r in routes) == (
-        ("flashinfer", False),
-        ("flashinfer", True),
-    )
-
     inp = _make_serve_inputs([128, 128], seed=1)
     out = torch.empty_like(inp["v"])
     out_state = torch.empty_like(inp["initial_state"])
@@ -314,6 +300,10 @@ def test_sm90_checkpointed_backend_enumeration_and_rejections() -> None:
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("checkpoint_every_n_tokens", [64, 128])
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16, torch.float16, *_FP8_DTYPES], ids=str
+)
 @pytest.mark.parametrize(
     "seq_lens, gate_domain, with_initial_state",
     [
@@ -330,10 +320,11 @@ def test_sm90_cp_and_non_cp_checkpointed_numerical_contract(
     seq_lens: list[int],
     gate_domain: str,
     with_initial_state: bool,
+    state_dtype: torch.dtype,
+    checkpoint_every_n_tokens: int,
 ) -> None:
     _skip_unless_sm90()
     device = torch.device("cuda")
-    checkpoint_every_n_tokens = 64
     hk, hv, head_dim = 4, 12, 128
 
     inp = _make_serve_inputs(
@@ -343,10 +334,11 @@ def test_sm90_cp_and_non_cp_checkpointed_numerical_contract(
         head_dim=head_dim,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         gate_domain=gate_domain,
+        state_dtype=state_dtype,
         with_initial_state=with_initial_state,
     )
     if sum(seq_lens) == 8177:
-        assert inp["total_ckpts"] == 127
+        assert inp["total_ckpts"] == {64: 127, 128: 63}[checkpoint_every_n_tokens]
 
     ref_o, ref_state, ref_ckpt = _fp32_reference_with_checkpoints(
         inp["q"],
@@ -360,26 +352,22 @@ def test_sm90_cp_and_non_cp_checkpointed_numerical_contract(
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
     )
 
-    routes = gdn_prefill_supported_backends(
-        device, checkpoint_every_n_tokens=checkpoint_every_n_tokens
-    )
-    assert len(routes) == 2
-
-    route_outputs: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-    for route in routes:
+    route_outputs = {}
+    for use_cp in (False, True):
+        route = "cp" if use_cp else "non_cp"
         out = torch.full_like(inp["v"], float("nan"))
         out_state = torch.full(
             (len(seq_lens), hv, head_dim, head_dim),
             float("nan"),
             dtype=torch.float32,
             device=device,
-        )
+        ).to(state_dtype)
         ckpt = torch.full(
             (inp["total_ckpts"], hv, head_dim, head_dim),
             float("nan"),
             dtype=torch.float32,
             device=device,
-        )
+        ).to(state_dtype)
         chunk_gated_delta_rule(
             q=inp["q"],
             k=inp["k"],
@@ -396,37 +384,33 @@ def test_sm90_cp_and_non_cp_checkpointed_numerical_contract(
             state_checkpoints=ckpt,
             checkpoint_cu_starts=inp["checkpoint_cu_starts"],
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
-            use_cp=route.use_cp,
-            backend=route.backend,
+            use_cp=use_cp,
+            backend="flashinfer",
             gate_domain=gate_domain,
         )
         torch.cuda.synchronize()
 
-        assert torch.isfinite(out).all(), f"{route.name} produced non-finite output"
-        assert torch.isfinite(out_state).all(), (
-            f"{route.name} produced non-finite output_state"
+        assert torch.isfinite(out).all(), f"{route} produced non-finite output"
+        assert torch.isfinite(out_state.float()).all(), (
+            f"{route} produced non-finite output_state"
         )
-        assert torch.isfinite(ckpt).all(), (
-            f"{route.name} left unwritten/non-finite checkpoint slots"
+        assert torch.isfinite(ckpt.float()).all(), (
+            f"{route} left unwritten/non-finite checkpoint slots"
         )
 
-        _assert_rel_l2_close(out, ref_o, label=f"{route.name} output vs ref")
-        _assert_rel_l2_close(
-            out_state, ref_state, label=f"{route.name} output_state vs ref"
-        )
-        _assert_rel_l2_close(
-            ckpt, ref_ckpt, label=f"{route.name} state_checkpoints vs ref"
-        )
+        _assert_rel_l2_close(out, ref_o, label=f"{route} output vs ref")
+        _assert_rel_l2_close(out_state, ref_state, label=f"{route} output_state vs ref")
+        _assert_rel_l2_close(ckpt, ref_ckpt, label=f"{route} state_checkpoints vs ref")
         for slot in range(inp["total_ckpts"]):
             _assert_rel_l2_close(
                 ckpt[slot],
                 ref_ckpt[slot],
-                label=f"{route.name} state_checkpoints[{slot}] vs ref",
+                label=f"{route} state_checkpoints[{slot}] vs ref",
             )
-        route_outputs[route.name] = (out, out_state, ckpt)
+        route_outputs[route] = (out, out_state, ckpt)
 
-    non_cp_o, non_cp_s, non_cp_c = route_outputs["flashinfer_non_cp"]
-    cp_o, cp_s, cp_c = route_outputs["flashinfer_cp"]
+    non_cp_o, non_cp_s, non_cp_c = route_outputs["non_cp"]
+    cp_o, cp_s, cp_c = route_outputs["cp"]
     _assert_rel_l2_close(cp_o, non_cp_o, label="cp vs non_cp output")
     _assert_rel_l2_close(cp_s, non_cp_s, label="cp vs non_cp output_state")
     _assert_rel_l2_close(cp_c, non_cp_c, label="cp vs non_cp state_checkpoints")

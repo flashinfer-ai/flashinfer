@@ -13,8 +13,6 @@ before the decode loop takes over.
     :toctree: ../generated
 
     chunk_gated_delta_rule
-    GDNPrefillBackend
-    gdn_prefill_supported_backends
 
 SM90 (Hopper) chunked prefill and checkpointing routes
 ------------------------------------------------------
@@ -23,14 +21,10 @@ On SM90 (Hopper — e.g. H100, H200, H20), ``backend="cake_gdn"`` is unavailable
 (SM100a/SM103a/SM107a only) and ``backend="cudnn"`` rejects
 ``checkpoint_every_n_tokens > 0``.  For checkpointed chunked-prefill serving
 contracts, ``backend="flashinfer"`` provides **two** eligible native CuTe-DSL
-routes, both surfaced by :func:`gdn_prefill_supported_backends` (which
-enumerates stable ``flashinfer``, ``cake_gdn``, and ``cudnn`` routes only and
-excludes experimental backends such as ``sm120_cute`` and ``qla_cute``):
+routes for ``chunk_gated_delta_rule``:
 
-- ``flashinfer_non_cp`` (``chunk_gated_delta_rule(..., backend="flashinfer", use_cp=False)``):
-  launches ``chunk_gated_delta_rule_sm90``.
-- ``flashinfer_cp`` (``chunk_gated_delta_rule(..., backend="flashinfer", use_cp=True)``):
-  launches the context-parallel SM90 CuTe-DSL pipeline ``cp_delta_rule_dsl_sm90``.
+- ``use_cp=False`` launches ``chunk_gated_delta_rule_sm90``.
+- ``use_cp=True`` launches the context-parallel pipeline ``cp_delta_rule_dsl_sm90``.
 
 With the default ``backend="auto", use_cp="auto"`` on Hopper HBM GPUs, FlashInfer
 automatically selects ``cp_delta_rule_dsl_sm90`` when
@@ -41,10 +35,12 @@ or fallback across the two routes.
 
 The SM90 CP checkpointed serving contract covers contiguous FP16/BF16 Q/K/V and
 output with ``head_size == 128`` (equal-head, GQA, and GVA head ratios), FP32
-``g`` and ``beta``, ``initial_state`` and ``output_state`` (FP32, BF16, FP16,
-or FP8), ``state_checkpoints`` with slot-offset ``checkpoint_cu_starts``, and
-any positive multiple-of-64 ``checkpoint_every_n_tokens`` (including ragged
-sequences whose lengths are not multiples of 64).  Precomputed ``g`` defaults to
+``g`` and ``beta``, and FP32, BF16, FP16, or FP8 (E4M3FN or E5M2) for
+``initial_state``, ``output_state``, and ``state_checkpoints``. Set
+``checkpoint_every_n_tokens`` to a positive multiple of 64. For each sequence,
+allocate ``seq_len // checkpoint_every_n_tokens`` slots and pass their prefix
+sums in ``checkpoint_cu_starts`` as slot offsets. A partial final interval does
+not consume a slot. Precomputed ``g`` defaults to
 linear decay alpha in ``(0, 1]`` (``gate_domain="linear"``); pass
 ``gate_domain="log"`` when supplying negative natural-log decay values.  Paged
 slot-addressing extensions (``output_state_indices``,
