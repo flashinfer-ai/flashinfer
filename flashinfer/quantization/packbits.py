@@ -52,14 +52,14 @@ def packbits(x: torch.Tensor, bitorder: str = "big") -> torch.Tensor:
     Parameters
     ----------
     x: torch.Tensor
-        The 1D binary-valued array to pack.
+        The binary-valued array to pack. An array with more than one dimension is flattened first.
     bitorder: str
         The bit-order ("bit"/"little") of the output. Default is "big".
 
     Returns
     -------
     y: torch.Tensor
-        An uint8 packed array, shape ``((x.size(0) + 7) / 8),)``.
+        An uint8 packed array, shape ``((x.numel() + 7) // 8,)``.
 
     Examples
     --------
@@ -75,7 +75,8 @@ def packbits(x: torch.Tensor, bitorder: str = "big") -> torch.Tensor:
     --------
     segment_packbits
     """
-    return _packbits(x, bitorder)
+    # The kernel packs every element of x, while _packbits sizes its output by x.size(0).
+    return _packbits(x.flatten(), bitorder)
 
 
 @flashinfer_api

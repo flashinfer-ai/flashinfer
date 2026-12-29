@@ -41,6 +41,22 @@ def test_packbits(num_elements, bitorder):
     assert torch.equal(x_packed_ref.cpu(), x_packed.cpu())
 
 
+@pytest.mark.parametrize("shape", [(3, 5), (8, 65536), (2, 3, 7)])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_packbits_multi_dimensional(shape, transpose, bitorder):
+    # numpy.packbits flattens its input too when it gets no axis.
+    torch.manual_seed(42)
+    x_cpu = torch.rand(shape) < 0.5
+    if transpose:
+        x_cpu = x_cpu.transpose(0, 1)
+    x_gpu = x_cpu.to(0)
+    assert x_gpu.is_contiguous() != transpose
+    x_packed = flashinfer.quantization.packbits(x_gpu, bitorder)
+
+    assert torch.equal(numpy_packbits_ref(x_cpu, bitorder), x_packed.cpu())
+
+
 @pytest.mark.parametrize("batch_size", [1, 10, 99, 128, 777, 999])
 @pytest.mark.parametrize("bitorder", ["big", "little"])
 def test_segment_packbits(batch_size, bitorder):
