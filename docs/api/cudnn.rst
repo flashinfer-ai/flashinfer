@@ -64,6 +64,7 @@ specialization: warm it before CUDA graph capture.
     cudnn_batch_prefill_with_kv_cache
     precompile_cudnn_paged_prefill
     precompile_cudnn_ragged_prefill
+    precompile_cudnn_batch_invariant
 
 Paged prefill: class graphs and warmup
 --------------------------------------

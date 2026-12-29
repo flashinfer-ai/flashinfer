@@ -50,16 +50,26 @@ DEFAULT_RAGGED_PREFILL_CONFIGS: Tuple[Tuple[int, int, int], ...] = (
 
 DEFAULT_DTYPES: Tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16)
 
+# (num_qo_heads, num_kv_heads, head_dim, page_size) of the batch-invariant configs a bundle covers by default.
+DEFAULT_BATCH_INVARIANT_CONFIGS: Tuple[Tuple[int, int, int, int], ...] = (
+    (32, 8, 128, 16),
+    (32, 8, 64, 16),
+)
+
 
 def build_cudnn_frontend_bundle(
     out_dir,
     configs: Iterable[Tuple[int, int, int, int]] = DEFAULT_PAGED_PREFILL_CONFIGS,
     dtypes: Iterable[torch.dtype] = DEFAULT_DTYPES,
     ragged_configs: Iterable[Tuple[int, int, int]] = DEFAULT_RAGGED_PREFILL_CONFIGS,
+    batch_invariant_configs: Iterable[
+        Tuple[int, int, int, int]
+    ] = DEFAULT_BATCH_INVARIANT_CONFIGS,
 ) -> int:
     """Compile every paged-prefill kernel of ``configs`` and every ragged-prefill kernel of
     ``ragged_configs``, in each of ``dtypes``, both for what ``backend="auto"`` routes to cuDNN
-    and for ``backend="cudnn"``, and copy the portable entries to ``out_dir``.
+    and for ``backend="cudnn"``, plus the ``batch_invariant=True`` kernels of
+    ``batch_invariant_configs``, and copy the portable entries to ``out_dir``.
 
     Runs on a GPU of the target architecture. The compiles run in a fresh child
     process: graphs this process already built would otherwise be served from
@@ -67,19 +77,23 @@ def build_cudnn_frontend_bundle(
     """
     code = (
         "import json, sys, torch\n"
-        "from flashinfer.cudnn.warmup import precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
-        "paged, ragged, dtypes = json.loads(sys.argv[1])\n"
+        "from flashinfer.cudnn.warmup import precompile_cudnn_batch_invariant, precompile_cudnn_paged_prefill, precompile_cudnn_ragged_prefill\n"
+        "paged, ragged, dtypes, bi = json.loads(sys.argv[1])\n"
         "for backend in ('auto', 'cudnn'):\n"
         "    for name in dtypes:\n"
         "        for config in paged:\n"
         "            precompile_cudnn_paged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
         "        for config in ragged:\n"
         "            precompile_cudnn_ragged_prefill(*config, dtype=getattr(torch, name), backend=backend)\n"
+        "for name in dtypes:\n"
+        "    for config in bi:\n"
+        "        precompile_cudnn_batch_invariant(*config, dtype=getattr(torch, name))\n"
     )
     plan = [
         [list(c) for c in configs],
         [list(c) for c in ragged_configs],
         [str(d).rsplit(".", 1)[-1] for d in dtypes],
+        [list(c) for c in batch_invariant_configs],
     ]
     with tempfile.TemporaryDirectory() as scratch:
         # An installed bundle would serve kernels in place, so they would never reach the scratch cache.
