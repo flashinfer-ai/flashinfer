@@ -30,6 +30,7 @@ import functools
 import hashlib
 import json
 import os
+import threading
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,20 @@ class _CompiledGemm:
 _COMPILED_GEMM_CACHE: dict[
     tuple[str, str, str, bool, bool, int, str], _CompiledGemm
 ] = {}
+
+# Precompile runs tactics on several threads, and tactics share GEMMs. Threads
+# that miss on one key together would each load the GEMM, and the copy that
+# loses the dictionary slot waits in a reference cycle for a full GC pass. That
+# pass can run inside a later CUDA graph capture, where the driver refuses to
+# unload the copy's library and invalidates the capture. A GEMM is therefore
+# loaded once per key.
+_COMPILED_GEMM_LOCKS: dict[tuple, threading.Lock] = {}
+_COMPILED_GEMM_LOCKS_GUARD = threading.Lock()
+
+
+def _compiled_gemm_lock(key: tuple) -> threading.Lock:
+    with _COMPILED_GEMM_LOCKS_GUARD:
+        return _COMPILED_GEMM_LOCKS.setdefault(key, threading.Lock())
 
 
 def clear_compiled_gemm_cache() -> None:
@@ -273,27 +288,35 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
         device_index,
         compile_arch,
     )
-    if key in _COMPILED_GEMM_CACHE:
-        from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
-            _prepare_tma_descriptors,
-        )
+    if key not in _COMPILED_GEMM_CACHE:
+        with _compiled_gemm_lock(key):
+            if key not in _COMPILED_GEMM_CACHE:
+                compiled = _compile_or_load(
+                    cfg_hash,
+                    fc1_or_fc2,
+                    io,
+                    stream,
+                    device_index,
+                    reencode_tma=reencode_tma,
+                )
+                _COMPILED_GEMM_CACHE[key] = compiled
+                return compiled.kernel
 
-        # Fresh IO dictionaries still need descriptors for their addresses,
-        # but must not retrace/compile the preparation code on every forward.
-        compiled = _COMPILED_GEMM_CACHE[key]
-        if reencode_tma:
-            io["_reencode_tma"] = True
-            return compiled.kernel
-        with torch.cuda.device(device_index):
-            compiled.prepare_descriptors = _prepare_tma_descriptors(
-                io,
-                stream,
-                prepare=compiled.prepare_descriptors,
-                reencode_tma=reencode_tma,
-            )
-        return compiled.kernel
-    compiled = _compile_or_load(
-        cfg_hash, fc1_or_fc2, io, stream, device_index, reencode_tma=reencode_tma
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
+        _prepare_tma_descriptors,
     )
-    _COMPILED_GEMM_CACHE[key] = compiled
+
+    # Fresh IO dictionaries still need descriptors for their addresses,
+    # but must not retrace/compile the preparation code on every forward.
+    compiled = _COMPILED_GEMM_CACHE[key]
+    if reencode_tma:
+        io["_reencode_tma"] = True
+        return compiled.kernel
+    with torch.cuda.device(device_index):
+        compiled.prepare_descriptors = _prepare_tma_descriptors(
+            io,
+            stream,
+            prepare=compiled.prepare_descriptors,
+            reencode_tma=reencode_tma,
+        )
     return compiled.kernel

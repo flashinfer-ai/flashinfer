@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import concurrent.futures
+import threading
+import time
+
 import pytest
 import torch
 
@@ -128,3 +132,33 @@ def test_compiled_gemms_are_reused_from_disk(monkeypatch, request, tmp_path):
 
     assert torch.equal(first, reference)
     assert torch.equal(second, reference)
+
+
+def test_concurrent_misses_load_a_gemm_once(monkeypatch):
+    """Precompile threads that miss on one GEMM together load it only once."""
+    threads = 4
+    arrived = threading.Barrier(threads)
+    loads = []
+
+    def slow_load(cfg_hash, fc1_or_fc2, io, stream, device_index, *, reencode_tma):
+        loads.append(threading.get_ident())
+        # Hold the miss long enough for every other thread to reach it too.
+        time.sleep(0.2)
+        return compile_cache._CompiledGemm(kernel=object())
+
+    monkeypatch.setattr(compile_cache, "_COMPILED_GEMM_CACHE", {})
+    monkeypatch.setattr(compile_cache, "_COMPILED_GEMM_LOCKS", {})
+    monkeypatch.setattr(compile_cache, "_compile_or_load", slow_load)
+    monkeypatch.setattr(compile_cache, "_compile_target_key", lambda io: (0, "sm_100a"))
+    # Re-encoded descriptors keep the cache hit free of CUDA calls.
+    monkeypatch.setattr(batched_gemm_run, "_reencode_tma_on_launch", lambda cfg: True)
+
+    def launch():
+        arrived.wait()
+        return compile_cache.get_compiled_gemm("cfg", "fc1", {"cfg": None}, None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as pool:
+        kernels = list(pool.map(lambda _: launch(), range(threads)))
+
+    assert len(loads) == 1
+    assert all(kernel is kernels[0] for kernel in kernels)

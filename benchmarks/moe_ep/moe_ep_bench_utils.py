@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import statistics
+import traceback
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -227,6 +228,28 @@ def first_error(local_error: Optional[str]) -> Optional[str]:
     errors = allgather(local_error)
     reasons = [f"rank{r}: {error}" for r, error in enumerate(errors) if error]
     return "; ".join(reasons) or None
+
+
+class CollectiveError(RuntimeError):
+    """Raised on every rank together; carries every failed rank's error."""
+
+
+def raise_if_any_rank_failed(local_error: Optional[BaseException]) -> None:
+    """Agree on failures: every rank calls this at the same point.
+
+    A rank that failed alone would otherwise go on to a collective its peers
+    never reach, or wait in one they have left. A failed rank prints its
+    traceback; then every rank raises :class:`CollectiveError` if any failed.
+    """
+    message = None
+    if local_error is not None:
+        traceback.print_exception(
+            type(local_error), local_error, local_error.__traceback__
+        )
+        message = f"{type(local_error).__name__}: {local_error}"
+    errors = first_error(message)
+    if errors is not None:
+        raise CollectiveError(errors) from local_error
 
 
 # ----------------------------------------------------------------------------
@@ -709,23 +732,33 @@ def time_windows(
             forward()
             windows.iteration = None
 
-    graph = None
+    graph, error = None, None
     if use_cuda_graph:
         # One replay covers warmup and timed iterations, so no host gaps remain.
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            _run_iterations()
+        try:
+            with torch.cuda.graph(graph):
+                _run_iterations()
+        except RuntimeError as exc:
+            error = exc
+    # A capture can fail on some ranks only. Every rank learns of it before
+    # any of them waits in the barrier below.
+    raise_if_any_rank_failed(error)
     if cupti_ctx is not None:
         cupti, cupti_kernels, cupti_events = cupti_ctx
         cupti.activity_flush_all(0)
         cupti_kernels.clear()
         cupti_events.clear()
     sync()
-    if graph is not None:
-        graph.replay()
-    else:
-        _run_iterations()
-    sync()
+    try:
+        if graph is not None:
+            graph.replay()
+        else:
+            _run_iterations()
+        torch.cuda.synchronize()
+    except RuntimeError as exc:
+        error = exc
+    raise_if_any_rank_failed(error)
     stats: Dict[str, Any] = {}
     if cupti_ctx is not None:
         cupti.activity_flush_all(0)
