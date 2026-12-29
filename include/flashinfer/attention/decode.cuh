@@ -21,6 +21,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cuda/std/bit>
 #include <iostream>
 
 #include "../cp_async.cuh"
@@ -44,9 +45,10 @@ namespace {
 /*!
  * \brief Load k tile from smem and compute qk
  * \tparam pos_encoding_mode The positional encoding mode used in the kernel
- * \tparam head_dim A template integer indicates the head dimension
  * \tparam vec_size A template integer indicates the vector size
  * \tparam bdx A template integer indicates the block size in x dimension
+ * \tparam bdy A template integer indicates the block size in y dimension
+ * \tparam bdz A template integer indicates the block size in z dimension
  * \tparam tile_size A template integer indicates the tile size per (bdx * bdy) threads.
  * \tparam T A template type indicates the input data type
  * \param smem A pointer to the start of shared memory
@@ -59,8 +61,8 @@ namespace {
  * \param s A float indicates the thread-local result of qk
  * \param st The self-attention state to be updated
  */
-template <PosEncodingMode pos_encoding_mode, uint32_t vec_size, uint32_t bdx, uint32_t tile_size,
-          typename AttentionVariant, typename Params, typename T>
+template <PosEncodingMode pos_encoding_mode, uint32_t vec_size, uint32_t bdx, uint32_t bdy,
+          uint32_t bdz, uint32_t tile_size, typename AttentionVariant, typename Params, typename T>
 __device__ __forceinline__ void compute_qk(
     const Params& params, AttentionVariant variant, const uint32_t batch_idx, const T* smem,
     const vec_t<float, vec_size>& q_vec, const vec_t<float, vec_size>& freq, uint32_t kv_idx_base,
@@ -71,6 +73,7 @@ __device__ __forceinline__ void compute_qk(
   for (uint32_t j = 0; j < tile_size; ++j) {
     vec_t<float, vec_size> k_vec;
     if constexpr (pos_encoding_mode == PosEncodingMode::kRoPELlama) {
+      static_assert(bdx % 2 == 0, "Each RoPE half must contain whole vectors");
       // apply rotary embedding for all rows in k matrix of kv-cache
       k_vec = vec_apply_llama_rope<vec_size, bdx>(smem + j * bdx * vec_size, freq,
                                                   kv_idx_base + tz * tile_size + j);
@@ -83,9 +86,23 @@ __device__ __forceinline__ void compute_qk(
     for (uint32_t i = 0; i < vec_size; ++i) {
       s[j] += q_vec[i] * k_vec[i];
     }
+    if constexpr (cuda::std::has_single_bit(bdx)) {
 #pragma unroll
-    for (uint32_t offset = bdx / 2; offset > 0; offset /= 2) {
-      s[j] += math::shfl_xor_sync(s[j], offset);
+      for (uint32_t offset = bdx / 2; offset > 0; offset /= 2) {
+        s[j] += math::shfl_xor_sync(s[j], offset);
+      }
+    } else {
+      // A non-power-of-two row can straddle warps. Reduce only its own QK fragments.
+      __shared__ float partials[bdz * bdy][bdx];
+      const uint32_t row = tz * bdy + ty;
+      partials[row][tx] = s[j];
+      __syncthreads();
+      s[j] = 0.f;
+#pragma unroll
+      for (uint32_t i = 0; i < bdx; ++i) {
+        s[j] += partials[row][i];
+      }
+      __syncthreads();  // Finish all reads before the next key reuses the row.
     }
     const uint32_t pos = kv_idx_base + tz * tile_size + j;
     s[j] = variant.LogitsTransform(params, s[j], batch_idx, /*qo_idx=*/0, /*kv_idx=*/pos,
@@ -319,7 +336,7 @@ __global__ void SingleDecodeWithKVCacheKernel(const __grid_constant__ Params par
     // compute qk
     cp_async::wait_group<2 * num_stages_smem - 1>();
     block.sync();
-    compute_qk<pos_encoding_mode, vec_size, bdx, bdy * tile_size_per_bdx>(
+    compute_qk<pos_encoding_mode, vec_size, bdx, bdy, bdz, bdy * tile_size_per_bdx>(
         params, variant, /*batch_idx=*/0,
         k_smem + (stage_idx * bdz + tz) * bdy * tile_size_per_bdx * head_dim, q_vec, freq,
         consumer_kv_idx_base, iter * bdy * tile_size_per_bdx * bdz, kv_chunk_size, qo_head_idx,
@@ -552,7 +569,7 @@ __device__ __inline__ void BatchDecodeWithPagedKVCacheDevice(const Params& param
     // compute qk
     cp_async::wait_group<2 * num_stages_smem - 1>();
     block.sync();
-    compute_qk<POS_ENCODING_MODE, vec_size, bdx, bdy * tile_size_per_bdx>(
+    compute_qk<POS_ENCODING_MODE, vec_size, bdx, bdy, bdz, bdy * tile_size_per_bdx>(
         params, variant, batch_idx,
         k_smem + (stage_idx * bdz + tz) * bdy * tile_size_per_bdx * head_dim, q_vec, freq,
         (paged_kv.rope_pos_offset == nullptr ? 0 : paged_kv.rope_pos_offset[batch_idx]) +
@@ -691,6 +708,7 @@ cudaError_t SingleDecodeWithKVCacheDispatched(Params params, typename Params::DT
   constexpr uint32_t bdx = HEAD_DIM / vec_size;
   auto compute_capacity = GetCudaComputeCapability();
   static_assert(bdx <= 32U);
+  static_assert(HEAD_DIM % vec_size == 0, "Each decode head must contain whole vectors");
   DISPATCH_GQA_GROUP_SIZE(num_qo_heads / num_kv_heads, GROUP_SIZE, {
     constexpr uint32_t bdy = GROUP_SIZE;
     constexpr uint32_t num_threads =
@@ -711,8 +729,8 @@ cudaError_t SingleDecodeWithKVCacheDispatched(Params params, typename Params::DT
       FLASHINFER_CUDA_CALL(
           cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
-      if (seq_len <= 256 || tmp == nullptr) {
-        // no need to use partition-kv kernel
+      // The split-KV merge only dispatches power-of-two head dimensions.
+      if (seq_len <= 256 || tmp == nullptr || !cuda::std::has_single_bit(HEAD_DIM)) {
         dim3 nblks = dim3(1, num_kv_heads);
         dim3 nthrs = dim3(bdx, bdy, bdz);
         params.kv_chunk_size = seq_len;
@@ -783,6 +801,7 @@ cudaError_t BatchDecodeWithPagedKVCacheDispatched(Params params, typename Params
   auto compute_capacity = GetCudaComputeCapability();
   constexpr uint32_t bdx = HEAD_DIM / vec_size;
   static_assert(bdx <= 32);
+  static_assert(HEAD_DIM % vec_size == 0, "Each decode head must contain whole vectors");
   DISPATCH_GQA_GROUP_SIZE(num_qo_heads / num_kv_heads, GROUP_SIZE, {
     constexpr uint32_t bdy = GROUP_SIZE;
     constexpr uint32_t num_threads = std::max(128U, bdx * bdy);
