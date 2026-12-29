@@ -254,6 +254,8 @@ def _build_gather_cache_key(
     use_a_per_token_scale,
     pre_fc2_routing,
     zero_output,
+    has_global_scale,
+    has_clamped_relu2_limit,
 ) -> Tuple:
     """Build the compile-time gather kernel cache key."""
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
@@ -288,6 +290,8 @@ def _build_gather_cache_key(
         pre_fc2_routing,
         # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
         zero_output,
+        bool(has_global_scale),
+        bool(has_clamped_relu2_limit),
     )
 
 
@@ -437,6 +441,8 @@ def _get_compiled_gather_kernel(
         use_a_per_token_scale,
         pre_fc2_routing,
         zero_out_ptr is not None,
+        norm_const_ptr is not None,
+        clamped_relu2_limit_ptr is not None,
     )
 
     if cache_key not in _gather_kernel_cache:
@@ -1075,7 +1081,9 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         else out.data_ptr()
     )
     torch_stream = (
-        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+        _main_stream
+        if _main_stream is not None
+        else torch.cuda.current_stream(a.device)
     )
     a_addr = a.data_ptr()
     b_addr = b.data_ptr()
@@ -1127,6 +1135,8 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             use_a_per_token_scale,
             pre_fc2_routing,
             False,
+            norm_const_addr is not None,
+            clamped_relu2_limit_addr is not None,
         )
         compiled_gemm = _gather_kernel_cache.get(cache_key)
         if compiled_gemm is not None:

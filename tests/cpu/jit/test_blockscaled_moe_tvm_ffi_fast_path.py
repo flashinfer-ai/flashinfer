@@ -29,11 +29,11 @@ def test_no_deprecated_cute_address_space(module):
 
 
 class FakeTensor:
-    def __init__(self, address, shape, dtype=torch.uint8):
+    def __init__(self, address, shape, dtype=torch.uint8, device=None):
         self.address = address
         self.shape = shape
         self.dtype = dtype
-        self.device = torch.device("cuda:0")
+        self.device = torch.device("cuda:0") if device is None else device
         self.ndim = len(shape)
 
     def data_ptr(self):
@@ -104,6 +104,22 @@ def _gather_inputs(stream, mode="default"):
             activation_type=ActivationType.ClampedRelu2,
             gated=False,
         )
+    if mode == "clamped_relu2":
+        kwargs.update(
+            out=FakeTensor(0x5000, (128, 256), torch.bfloat16),
+            clamped_relu2_limit=FakeTensor(0xE000, (1,), torch.float32),
+            activation_type=ActivationType.ClampedRelu2,
+            gated=False,
+        )
+    if mode in ("fp8_unscaled", "fp8_scaled"):
+        kwargs.update(
+            c_dtype="float8_e4m3fn",
+            quantize_output=True,
+            out=FakeTensor(0x5000, (128, 128), torch.float8_e4m3fn),
+            out_scale=FakeTensor(0x6000, (1,)),
+        )
+        if mode == "fp8_scaled":
+            kwargs["global_scale"] = FakeTensor(0xC000, (1,), torch.float32)
     return kwargs
 
 
@@ -362,6 +378,9 @@ def test_finalize_cache_miss_uses_gmem_pointers_and_raw_launch(monkeypatch, laun
         ("gather", "default"),
         ("gather", "per_token"),
         ("gather", "routing"),
+        ("gather", "clamped_relu2"),
+        ("gather", "fp8_unscaled"),
+        ("gather", "fp8_scaled"),
         ("finalize", "default"),
         ("finalize", "per_token"),
     ],
@@ -391,13 +410,20 @@ def test_cache_key_matches_compile_getter(monkeypatch, launch_env, module_name, 
         module.blockscaled_contiguous_grouped_gemm_finalize_fusion(**kwargs)
     expected_key = cache.key
     if module_name == "gather":
+        expected_c_dtype = (
+            "float4_e2m1fn"
+            if mode == "routing"
+            else "float8_e4m3fn"
+            if mode in ("fp8_unscaled", "fp8_scaled")
+            else "bfloat16"
+        )
         assert expected_key == (
             "sm100",
             "float4_e2m1fn",
             "float4_e2m1fn",
             "float8_e4m3fn",
-            "float4_e2m1fn" if mode == "routing" else "bfloat16",
-            mode == "routing",
+            expected_c_dtype,
+            mode in ("routing", "fp8_unscaled", "fp8_scaled"),
             16,
             128,
             2,
@@ -411,7 +437,7 @@ def test_cache_key_matches_compile_getter(monkeypatch, launch_env, module_name, 
             True,
             (
                 ActivationType.ClampedRelu2.value
-                if mode == "routing"
+                if mode in ("routing", "clamped_relu2")
                 else ActivationType.Swiglu.value
             ),
             gather.DEFAULT_SWIGLU_ALPHA,
@@ -419,10 +445,12 @@ def test_cache_key_matches_compile_getter(monkeypatch, launch_env, module_name, 
             gather.DEFAULT_SWIGLU_LIMIT,
             None,
             None,
-            mode != "routing",
+            mode not in ("routing", "clamped_relu2"),
             mode == "per_token",
             mode == "routing",
             False,
+            mode in ("routing", "fp8_scaled"),
+            mode in ("routing", "clamped_relu2"),
         )
     else:
         assert expected_key == (
@@ -457,3 +485,125 @@ def test_cache_key_matches_compile_getter(monkeypatch, launch_env, module_name, 
         module.blockscaled_contiguous_grouped_gemm_finalize_fusion(**kwargs)
     monkeypatch.setattr(module, cache_name, {expected_key: compiled})
     assert original_getter(**getter.call_args.kwargs) is compiled
+
+
+def test_gather_cache_does_not_collide_across_optional_global_scale(
+    monkeypatch, launch_env
+):
+    orig_get_compiled = gather._get_compiled_gather_kernel
+    unscaled_compiled = Mock()
+    scaled_compiled = Mock()
+    cache = {}
+    monkeypatch.setattr(gather, "_gather_kernel_cache", cache)
+
+    # 1. Populate cache with unscaled FP8 quantized output (global_scale=None).
+    _, _, get_unscaled = _install_slow_path(
+        monkeypatch, gather, "_get_compiled_gather_kernel"
+    )
+    unscaled_kwargs = _gather_inputs(launch_env, "fp8_unscaled")
+    gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(**unscaled_kwargs)
+    compile_kwargs = dict(get_unscaled.call_args.kwargs)
+    unscaled_key = gather._build_gather_cache_key(
+        "float4_e2m1fn",
+        "float4_e2m1fn",
+        "float8_e4m3fn",
+        "float8_e4m3fn",
+        True,
+        16,
+        128,
+        2,
+        (128, 128),
+        None,
+        None,
+        (1, 1),
+        True,
+        False,
+        False,
+        8,
+        True,
+        ActivationType.Swiglu.value,
+        gather.DEFAULT_SWIGLU_ALPHA,
+        gather.DEFAULT_SWIGLU_BETA,
+        gather.DEFAULT_SWIGLU_LIMIT,
+        None,
+        None,
+        True,
+        False,
+        False,
+        False,
+        False,
+        False,
+    )
+    cache[unscaled_key] = unscaled_compiled
+    assert get_unscaled.call_count == 1
+
+    # 2. A call with global_scale provided must miss unscaled_key and compile
+    #    a distinct kernel specialized for global_sf_ptr is not None.
+    _, compiled_miss, get_scaled = _install_slow_path(
+        monkeypatch, gather, "_get_compiled_gather_kernel"
+    )
+    scaled_kwargs = _gather_inputs(launch_env, "fp8_scaled")
+    gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(**scaled_kwargs)
+    assert get_scaled.call_count == 1
+    unscaled_compiled.assert_not_called()
+    compiled_miss.assert_called_once_with(*_gather_expected(scaled_kwargs))
+    scaled_key = (*unscaled_key[:-2], True, False)
+    assert scaled_key != unscaled_key
+
+    # 3. Real _get_compiled_gather_kernel calls with clamped_relu2_limit_ptr
+    #    None vs non-None compile and store distinct cache entries.
+    monkeypatch.setattr(gather, "_compile_in_process", lambda fn: Mock())
+    monkeypatch.setattr(gather.cute, "compile", Mock())
+    assert orig_get_compiled(**compile_kwargs) is unscaled_compiled
+    with_limit_kwargs = {
+        **compile_kwargs,
+        "clamped_relu2_limit_ptr": SimpleNamespace(address=0xE000),
+    }
+    compiled_with_limit = orig_get_compiled(**with_limit_kwargs)
+    assert compiled_with_limit is not unscaled_compiled
+    assert cache[(*unscaled_key[:-1], True)] is compiled_with_limit
+
+    cache[scaled_key] = scaled_compiled
+    _forbid_slow_path(monkeypatch, gather, "_get_compiled_gather_kernel")
+    gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(**scaled_kwargs)
+    scaled_compiled.assert_called_once_with(*_gather_expected(scaled_kwargs))
+
+
+@pytest.mark.parametrize("module_name", ["gather", "finalize"])
+def test_default_stream_resolves_from_input_device(
+    monkeypatch, launch_env, module_name
+):
+    target_device = torch.device("cuda:1")
+    device_stream = SimpleNamespace(cuda_stream=0x111100)
+    seen_devices = []
+
+    def fake_current_stream(device=None):
+        seen_devices.append(device)
+        assert device == target_device
+        return device_stream
+
+    monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
+    compiled = Mock()
+    if module_name == "gather":
+        monkeypatch.setattr(gather, "_gather_kernel_cache", HitCache(compiled))
+        _forbid_slow_path(monkeypatch, gather, "_get_compiled_gather_kernel")
+        kwargs = _gather_inputs(device_stream)
+        for val in kwargs.values():
+            if isinstance(val, FakeTensor):
+                val.device = target_device
+        expected = _gather_expected(kwargs)
+        kwargs["_main_stream"] = None
+        gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(**kwargs)
+    else:
+        monkeypatch.setattr(finalize, "_finalize_kernel_cache", HitCache(compiled))
+        _forbid_slow_path(monkeypatch, finalize, "_get_compiled_finalize_kernel")
+        kwargs = _finalize_inputs(device_stream)
+        for val in kwargs.values():
+            if isinstance(val, FakeTensor):
+                val.device = target_device
+        expected = _finalize_expected(kwargs)
+        kwargs["_main_stream"] = None
+        finalize.blockscaled_contiguous_grouped_gemm_finalize_fusion(**kwargs)
+
+    assert seen_devices == [target_device]
+    compiled.assert_called_once_with(*expected)

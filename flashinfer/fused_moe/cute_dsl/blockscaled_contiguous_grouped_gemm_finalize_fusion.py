@@ -765,7 +765,9 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         else out.data_ptr()
     )
     torch_stream = (
-        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+        _main_stream
+        if _main_stream is not None
+        else torch.cuda.current_stream(a.device)
     )
     a_addr = a.data_ptr()
     b_addr = b.data_ptr()
