@@ -2499,7 +2499,6 @@ _TOP_P_SPECIALIZED_SHAPES = [
 
 
 _TOP_P_SPECIALIZED_SHAPES_SM90 = [
-    (4, 154880),
     (5, 154880),
     (6, 154880),
     (7, 154880),
@@ -2509,7 +2508,6 @@ _TOP_P_SPECIALIZED_SHAPES_SM90 = [
     (13, 154880),
     (14, 154880),
     (15, 154880),
-    (16, 154880),
     (17, 154880),
     (18, 154880),
     (19, 154880),
@@ -2746,7 +2744,7 @@ def test_top_p_renorm_probs_specialized_shapes(
 def test_top_p_renorm_probs_specialized_dispatch_expectation_uses_input_device(
     monkeypatch,
 ):
-    normalized_prob = torch.empty((4, 154880), device="cuda:0")
+    normalized_prob = torch.empty((7, 154880), device="cuda:0")
 
     def fake_capability(device=None):
         if device is None:

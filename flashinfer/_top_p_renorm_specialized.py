@@ -13,7 +13,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Specialized top-p renormalisation on SM90 (H20) and SM103 (B300 / GB300).
+Specialized top-p renormalisation on SM90 and SM103 (B300 / GB300).
+
+The SM90 allowlist was measured on H20 and applies to all devices with compute capability 9.0.
 
 Private implementation module, not public API: its only caller is
 :func:`flashinfer.sampling.top_p_renorm_probs`, which calls :func:`top_p_renorm_probs_specialized`

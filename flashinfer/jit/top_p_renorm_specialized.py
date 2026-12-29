@@ -33,7 +33,9 @@ TOP_P_RENORM_SPECIALIZED_MODULE_NAME = "top_p_renorm_probs_specialized_sm103"
 
 
 def gen_top_p_renorm_specialized_module() -> JitSpec:
-    """Cluster top-p renorm kernel for SM90 (H20) and SM103 (B300 / GB300).
+    """Cluster top-p renorm kernel for SM90 and SM103 (B300 / GB300).
+
+    The SM90 allowlist was measured on H20 and applies to all devices with compute capability 9.0.
 
     Built without ``-use_fast_math``: the renormalising division is the IEEE division, so the
     output is a numerical peer of the stock path.
