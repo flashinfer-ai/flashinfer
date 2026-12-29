@@ -8,14 +8,15 @@ import pytest
 import torch
 
 from flashinfer.moe_ep.backends.mega.kernel import shared_expert as common_shared_expert
-from flashinfer.quantization.mxfp8_shared_staging import stage_shared_bf16
 
 
 def _require_cuda_triton():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     pytest.importorskip("triton")
-    return torch.device("cuda")
+    from flashinfer.quantization.mxfp8_shared_staging import stage_shared_bf16
+
+    return torch.device("cuda"), stage_shared_bf16
 
 
 def _quantize_mxfp8_ref(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -127,7 +128,7 @@ def _verify_tile(
     ],
 )
 def test_stage_shared_bf16_small_and_padding(live_rows, staged_rows, hidden):
-    device = _require_cuda_triton()
+    device, stage_shared_bf16 = _require_cuda_triton()
     x = torch.randn((live_rows, hidden), device=device, dtype=torch.bfloat16)
     ws = _make_workspace(staged_rows, hidden, device)
 
@@ -141,7 +142,7 @@ def test_stage_shared_bf16_small_and_padding(live_rows, staged_rows, hidden):
 
 def test_stage_shared_bf16_rows_exceed_grid_y_limit():
     """Regression test: staged_rows > 65408 previously overflowed CUDA gridDim.y (65535)."""
-    device = _require_cuda_triton()
+    device, stage_shared_bf16 = _require_cuda_triton()
     rows, hidden = 65536, 4096
     required_bytes = rows * hidden * 3 + 256 * 1024**2
     if torch.cuda.mem_get_info()[0] < required_bytes:
@@ -170,7 +171,7 @@ def test_stage_shared_bf16_rows_exceed_grid_y_limit():
 
 def test_stage_shared_inputs_dispatch_large_rows(monkeypatch):
     """stage_shared_inputs uses the fused path above 65408 rows and falls back past int32 rows."""
-    device = _require_cuda_triton()
+    device, stage_shared_bf16 = _require_cuda_triton()
     rows, hidden = 65536, 128
     ws = _make_workspace(rows, hidden, device, fill_sentinel=False)
     x = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16)
@@ -238,7 +239,7 @@ def test_stage_shared_inputs_dispatch_large_rows(monkeypatch):
 
 def test_stage_shared_bf16_large_int64_offsets():
     """Regression test: > 2^31 elements previously overflowed signed int32 offsets."""
-    device = _require_cuda_triton()
+    device, stage_shared_bf16 = _require_cuda_triton()
     rows, hidden = 65408, 33792
     assert rows * hidden > 2**31 - 1
     required_bytes = rows * hidden * 3 + 1024**3
