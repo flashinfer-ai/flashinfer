@@ -76,7 +76,11 @@ def packbits(x: torch.Tensor, bitorder: str = "big") -> torch.Tensor:
     segment_packbits
     """
     # The kernel packs every element of x, while _packbits sizes its output by x.size(0).
-    return _packbits(x.flatten(), bitorder)
+    # flatten() can return a strided view, which the kernel does not accept.
+    x = x.flatten().contiguous()
+    if x.numel() == 0:
+        return torch.empty(0, dtype=torch.uint8, device=x.device)
+    return _packbits(x, bitorder)
 
 
 @flashinfer_api
