@@ -39,9 +39,8 @@ from typing import Any, Optional
 import torch
 
 from . import (
+    VCAttentionConfig,
     VCAttentionParams,
-    blocks,
-    vc_repair_tokens,
 )
 from .constants import (
     VC_HEAD_DIM,
@@ -53,6 +52,8 @@ from .constants import (
     VC_QK8_DTYPES,
     VC_SMOOTH_STEP_FRACTION,
 )
+
+_DEFAULT_VC_CONFIG = VCAttentionConfig()
 
 
 @dataclass(frozen=True)
@@ -80,16 +81,23 @@ class VCAttentionOperands:
         torch.Tensor | None
     )  # [B, H, ceil(num_kv_tiles / 16), 16, 256] bf16 packed kernel operands
     perm: torch.Tensor | None  # [B, H, S_k] int32/int64 token permutation
-    demean: bool = True  # whether the means were subtracted (else zero)
-    repair_tokens: int = 0
+    vc_config: VCAttentionConfig = _DEFAULT_VC_CONFIG
     seq_len_kv: int | None = None  # K/V tokens before the repair tiles and padding
     q_scale: torch.Tensor | None = None  # [H, B, ceil(S_q / 128)] fp32
     k_scale: torch.Tensor | None = None  # [H, B, ceil(S_k / 128)] fp32
 
     @property
+    def demean(self) -> bool:
+        return bool(self.vc_config.demean)
+
+    @property
+    def repair_tokens(self) -> int:
+        return self.vc_config.repair_tokens
+
+    @property
     def repair_tiles(self) -> int:
         """Number of 128-row repair tiles holding ``repair_tokens``."""
-        return blocks(self.repair_tokens, VC_K_BLOCK_SIZE)
+        return self.vc_config.repair_tiles
 
     @property
     def params(self) -> "VCAttentionParams":
@@ -271,8 +279,8 @@ class VCAttentionPreprocessor:
             k,
             v,
             qk_dtype=qk_dtype,
+            vc_config=VCAttentionConfig(demean=demean),
             perm=perm,
-            demean=demean,
             enable_pdl=enable_pdl,
         )
 
@@ -310,10 +318,8 @@ def vc_quantize(
     v: torch.Tensor,
     *,
     qk_dtype: torch.dtype | None = None,
+    vc_config: VCAttentionConfig = _DEFAULT_VC_CONFIG,
     perm: torch.Tensor | None = None,
-    demean: bool | None = None,
-    repair_tokens: int = 0,
-    repair_budget: float | None = None,
     kmeans_iters: int = VC_KMEANS_ITERS,
     generator: torch.Generator | None = None,
     enable_pdl: Optional[bool] = None,
@@ -324,13 +330,14 @@ def vc_quantize(
       keeps Q and K in bf16/fp16 (QK16), while ``torch.float8_e4m3fn`` or
       ``torch.int8`` centres K, applies the 128-point Hadamard rotation, and
       quantizes Q and K with per-128-token block scales (QK8).
-    * ``repair_tokens`` or ``repair_budget`` (mutually exclusive) selects V
-      repair in input order instead of tile means; ``demean`` defaults to
-      ``False`` under repair (explicit ``demean=True`` raises) and ``True``
-      otherwise.
+    * ``vc_config`` selects tile means (default), plain E4M3 V
+      (``VCAttentionConfig(demean=False)``), or V repair
+      (``VCAttentionConfig(repair_tokens=...)``).
     * ``enable_pdl`` (``None``: where supported) launches the preparation passes
       with programmatic dependent launch.
     """
+    if not isinstance(vc_config, VCAttentionConfig):
+        raise TypeError("vc_config must be a VCAttentionConfig instance")
     if (
         q.dim() != 4
         or k.shape != v.shape
@@ -343,20 +350,11 @@ def vc_quantize(
             "q, k, v must be [B, S, H, D] with matching batch, heads, head_dim and dtype"
         )
     validate_prepare_inputs(q)
-    if repair_budget is not None:
-        if repair_tokens:
-            raise ValueError("pass either repair_tokens or repair_budget, not both")
-        repair_tokens = vc_repair_tokens(k.shape[1], repair_budget)
-    if isinstance(repair_tokens, bool) or not isinstance(repair_tokens, int):
-        raise TypeError("repair_tokens must be an integer")
-    if repair_tokens < 0 or repair_tokens > k.shape[1]:
+    if vc_config.repair_tokens > k.shape[1]:
         raise ValueError(
-            f"repair_tokens must be in [0, {k.shape[1]}], got {repair_tokens}"
+            f"repair_tokens must be <= {k.shape[1]}, got {vc_config.repair_tokens}"
         )
-    repair = repair_tokens > 0
-    resolved_demean = (not repair) if demean is None else bool(demean)
-    if repair and resolved_demean:
-        raise ValueError("repair_tokens requires demean=False")
+    repair = vc_config.repair_tokens > 0
     resolved_qk_dtype = q.dtype if qk_dtype is None else qk_dtype
     if resolved_qk_dtype not in (q.dtype, *VC_QK8_DTYPES):
         raise ValueError(
@@ -375,9 +373,8 @@ def vc_quantize(
         k.contiguous(),
         v.contiguous(),
         qk_dtype=resolved_qk_dtype,
+        vc_config=vc_config,
         perm=perm,
-        demean=resolved_demean,
-        repair_tokens=repair_tokens,
         enable_pdl=enable_pdl,
     )
     return VCAttentionOperands(
@@ -386,10 +383,9 @@ def vc_quantize(
         v=v8,
         v_scale=v_scale,
         mean=mean,
-        mu=mu if resolved_demean else None,
+        mu=mu if vc_config.demean else None,
         perm=perm,
-        demean=resolved_demean,
-        repair_tokens=repair_tokens,
+        vc_config=vc_config,
         seq_len_kv=k.shape[1] if repair else None,
         q_scale=q_scale,
         k_scale=k_scale,

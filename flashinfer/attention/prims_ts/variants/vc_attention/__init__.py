@@ -93,7 +93,7 @@ class VCAttentionConfig:
     block shares one E4M3 Q scale and every 128-token K/V tile one K scale.
     """
 
-    demean: bool = True
+    demean: bool | None = None
     repair_tokens: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -103,6 +103,10 @@ class VCAttentionConfig:
             raise TypeError("repair_tokens must be an integer")
         if self.repair_tokens < 0:
             raise ValueError(f"repair_tokens must be >= 0, got {self.repair_tokens}")
+        if self.demean is None:
+            object.__setattr__(self, "demean", self.repair_tokens == 0)
+        elif not isinstance(self.demean, bool):
+            raise TypeError("demean must be a bool or None")
         if self.repair_tokens and self.demean:
             raise ValueError("repair_tokens requires demean=False")
 

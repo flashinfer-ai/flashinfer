@@ -36,7 +36,7 @@ from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from ...device.packing import pack_float2_to_bf16, pack_float2_to_fp16
-from . import blocks, vc_repair_kv_len
+from . import VCAttentionConfig, blocks, vc_repair_kv_len
 from .constants import (
     EP_ROW_STRIDE_BYTES,
     HEAD_DIM,
@@ -52,8 +52,7 @@ class VcProblem:
 
     qk_kind: str
     out_is_bf16: bool
-    demean: bool
-    repair_tokens: int
+    vc: VCAttentionConfig
     num_heads: int
     seq_len_q: int
     seq_len_kv: int
@@ -62,12 +61,20 @@ class VcProblem:
     enable_pdl: bool
 
     @property
+    def demean(self) -> bool:
+        return bool(self.vc.demean)
+
+    @property
+    def repair_tokens(self) -> int:
+        return self.vc.repair_tokens
+
+    @property
     def repair_tiles(self) -> int:
-        return blocks(self.repair_tokens, KT)
+        return self.vc.repair_tiles
 
     @property
     def repair_tail_len(self) -> int:
-        return self.repair_tokens % KT
+        return self.vc.repair_tail_len
 
     @property
     def is_bf16_qk(self) -> bool:

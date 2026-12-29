@@ -179,7 +179,7 @@ def _reference_quantize(
         mean=mean,
         mu=_pack_tile_means(mean, v_scale),
         perm=perm,
-        demean=demean,
+        vc_config=VCAttentionConfig(demean=demean),
     )
 
 
@@ -241,14 +241,14 @@ def _reference_quantize_fp8(
     v8 = (residual / v_scale.unsqueeze(1)).to(torch.float8_e4m3fn)
     mean = mean.permute(0, 2, 1, 3).contiguous()  # [B, H, T, D]
     return VCAttentionOperands(
+        q=q8.contiguous(),
         k=k8.contiguous(),
         v=v8.contiguous(),
         v_scale=v_scale,
         mean=mean,
         mu=_pack_tile_means(mean, v_scale),
         perm=perm,
-        demean=demean,
-        q=q8.contiguous(),
+        vc_config=VCAttentionConfig(demean=demean),
         q_scale=q_scale.permute(1, 0, 2).contiguous(),
         k_scale=k_scale.permute(1, 0, 2).contiguous(),
     )
@@ -437,16 +437,9 @@ def _run_case(case: _VCCase):
         if case.repair_budget
         else 0
     )
-    vc_cfg = VCAttentionConfig(demean=not repair_tokens, repair_tokens=repair_tokens)
+    vc_cfg = VCAttentionConfig(repair_tokens=repair_tokens)
     if case.one_shot:
-        ops = vc_quantize(
-            q,
-            k,
-            v,
-            qk_dtype=case.qk_dtype,
-            demean=vc_cfg.demean,
-            repair_tokens=repair_tokens,
-        )
+        ops = vc_quantize(q, k, v, qk_dtype=case.qk_dtype, vc_config=vc_cfg)
         out = batch_prefill(
             ops.q,
             ops.k,
@@ -454,7 +447,7 @@ def _run_case(case: _VCCase):
             softmax_scale=sm_scale,
             out_dtype=torch.bfloat16,
             vc=ops.params,
-            vc_config=vc_cfg,
+            vc_config=ops.vc_config,
         )
     else:
         wrapper = BatchPrefillTSWrapper()
@@ -720,7 +713,12 @@ def test_one_shot_vc_config_requires_the_operands():
     with pytest.raises(ValueError, match="vc_config requires"):
         batch_prefill(q, q, q.to(_FP8), vc_config=VCAttentionConfig())
     q, k, v = _random_inputs(1, 1024, 2)
-    repair = vc_quantize(q, k, v, repair_budget=0.02)
+    repair = vc_quantize(
+        q,
+        k,
+        v,
+        vc_config=VCAttentionConfig(repair_tokens=vca.vc_repair_tokens(1024, 0.02)),
+    )
     with pytest.raises(NotImplementedError, match="does not run V repair"):
         batch_prefill(repair.q, repair.k, repair.v, vc=repair.params)
     with pytest.raises(NotImplementedError, match="does not run V repair"):
@@ -729,10 +727,7 @@ def test_one_shot_vc_config_requires_the_operands():
             repair.k,
             repair.v,
             vc=repair.params,
-            vc_config=VCAttentionConfig(
-                demean=repair.demean,
-                repair_tokens=repair.repair_tokens,
-            ),
+            vc_config=repair.vc_config,
         )
 
 
@@ -755,7 +750,14 @@ def test_vc_prepare_compiles_enable_pdl_into_every_pass(
     monkeypatch.setattr(prepare.cute, "compile", lambda kernel, *a, **kw: kernel)
     # QK8 with repair builds all five passes.
     prepare.compiled.__wrapped__(
-        torch.bfloat16, qk_dtype, False, 1, 1000, 2, 500, 100, enable_pdl
+        torch.bfloat16,
+        qk_dtype,
+        VCAttentionConfig(repair_tokens=100),
+        1,
+        1000,
+        2,
+        500,
+        enable_pdl,
     )
     assert set(builds) == {"p1", "p2", "select", "rows", "qk"}
     for spec, compile_fn in builds.values():
@@ -828,8 +830,9 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
     zero rows."""
     q, k, v = _random_inputs(batch, seq_len, heads)
     budget = 0.02
-    ops = vc_quantize(q, k, v, repair_budget=budget)
     selected = vca.vc_repair_tokens(seq_len, budget)
+    repair_cfg = VCAttentionConfig(repair_tokens=selected)
+    ops = vc_quantize(q, k, v, vc_config=repair_cfg)
     whole = seq_len // vca.VC_K_BLOCK_SIZE * vca.VC_K_BLOCK_SIZE
     shift = ops.repair_tiles * vca.VC_K_BLOCK_SIZE
     vs = (v.float().abs().amax(dim=1) / vca.E4M3_MAX).clamp_min(1e-12)
@@ -875,7 +878,7 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
     # cutoff get the repair rows.
     tied_v = v[:, 1:2].expand_as(v).clone()
     tied_v[:, 0] = v[:, 0] * 8
-    tied = vc_quantize(q, k, tied_v, repair_budget=budget)
+    tied = vc_quantize(q, k, tied_v, vc_config=repair_cfg)
     tied_vs = (tied_v.float().abs().amax(dim=1) / vca.E4M3_MAX).unsqueeze(1)
     tied_energy = (
         ((tied_v.float() - (tied_v.float() / tied_vs).to(_FP8).float() * tied_vs) ** 2)
@@ -1261,13 +1264,26 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
         context_compile.get_compiled_context.cache_clear()
         context_compile.context_compile_spec.cache_clear()
 
-    # VCAttentionConfig derives repair_tiles and repair_tail_len from repair_tokens.
-    cfg_partial = VCAttentionConfig(demean=False, repair_tokens=3)
-    assert cfg_partial.repair_tiles == 1 and cfg_partial.repair_tail_len == 3
-    cfg_full = VCAttentionConfig(demean=False, repair_tokens=128)
-    assert cfg_full.repair_tiles == 1 and cfg_full.repair_tail_len == 0
-    cfg_multi = VCAttentionConfig(demean=False, repair_tokens=200)
-    assert cfg_multi.repair_tiles == 2 and cfg_multi.repair_tail_len == 72
+    # VCAttentionConfig derives demean=False when repair_tokens > 0 and computes
+    # repair_tiles / repair_tail_len from repair_tokens.
+    cfg_partial = VCAttentionConfig(repair_tokens=3)
+    assert (
+        not cfg_partial.demean
+        and cfg_partial.repair_tiles == 1
+        and cfg_partial.repair_tail_len == 3
+    )
+    cfg_full = VCAttentionConfig(repair_tokens=128)
+    assert (
+        not cfg_full.demean
+        and cfg_full.repair_tiles == 1
+        and cfg_full.repair_tail_len == 0
+    )
+    cfg_multi = VCAttentionConfig(repair_tokens=200)
+    assert (
+        not cfg_multi.demean
+        and cfg_multi.repair_tiles == 2
+        and cfg_multi.repair_tail_len == 72
+    )
     with pytest.raises(ValueError, match="repair_tokens must be >= 0"):
         VCAttentionConfig(demean=False, repair_tokens=-1)
     with pytest.raises(ValueError, match="repair_tokens requires demean=False"):
@@ -1485,10 +1501,7 @@ def test_vc_repair_unused_slots_masked(seq_kv):
         sm_scale=sm_scale,
         qk_dtype=torch.bfloat16,
         seq_len_q=16,
-        vc_config=VCAttentionConfig(
-            demean=False,
-            repair_tokens=repair_tokens,
-        ),
+        vc_config=VCAttentionConfig(repair_tokens=repair_tokens),
     )
     ops = wrapper.prepare_vc(q, k, v)
     assert 0 < ops.repair_tokens < ops.repair_tiles * vca.VC_K_BLOCK_SIZE

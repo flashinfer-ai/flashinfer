@@ -45,6 +45,7 @@ from cutlass.experimental import primitives as prims
 from flashinfer.utils import resolve_enable_pdl
 
 from .. import (
+    VCAttentionConfig,
     blocks,
     vc_mean_group_shape,
     vc_repair_kv_len,
@@ -1371,16 +1372,15 @@ def in_dtype(dtype: torch.dtype):
 def compiled(
     dtype: torch.dtype,
     qk_dtype: torch.dtype,
-    demean: bool,
+    vc_config: VCAttentionConfig,
     batch: int,
     seq_len_kv: int,
     num_heads: int,
     seq_len_q: int,
-    repair_tokens: int,
     enable_pdl: bool,
     compile_arch: tuple[int, int] | None = None,
 ):
-    """Compile the preparation passes for one geometry and target Q/K dtype.
+    """Compile the preparation passes for one geometry, Q/K dtype, and VC recipe.
 
     ``qk_dtype`` selects the Q/K code type: ``dtype`` (bf16/fp16) for QK16, or
     ``torch.float8_e4m3fn`` / ``torch.int8`` for QK8. Under QK16 ``seq_len_q``
@@ -1389,18 +1389,19 @@ def compiled(
     """
     cdt, is_bf16 = in_dtype(dtype)
     qk8 = qk_dtype in VC_QK8_DTYPES
-    repair_tiles = blocks(repair_tokens, VC_K_BLOCK_SIZE)
+    demean = bool(vc_config.demean)
+    repair_tokens = vc_config.repair_tokens
+    repair_tiles = vc_config.repair_tiles
     repair = repair_tiles > 0
     effective_sq = seq_len_q if qk8 else 0
     spec = (
         str(dtype),
         str(qk_dtype),
-        demean,
+        vc_config,
         batch,
         seq_len_kv,
         num_heads,
         effective_sq,
-        repair_tokens,
         enable_pdl,
     )
 
@@ -1499,6 +1500,9 @@ def compiled(
     return k
 
 
+_DEFAULT_VC_CONFIG = VCAttentionConfig()
+
+
 @torch.no_grad()
 def vc_prepare(
     q: torch.Tensor,
@@ -1506,9 +1510,8 @@ def vc_prepare(
     v: torch.Tensor,
     *,
     qk_dtype: torch.dtype | None = None,
+    vc_config: VCAttentionConfig = _DEFAULT_VC_CONFIG,
     perm: torch.Tensor | None = None,
-    demean: bool = True,
-    repair_tokens: int = 0,
     enable_pdl: Optional[bool] = None,
 ):
     """Run the fused VC-Attention preparation passes for any QK16 or QK8 recipe.
@@ -1517,8 +1520,10 @@ def vc_prepare(
     ``qk_dtype`` defaults to ``k.dtype`` (QK16, where ``q_out`` is ``q``
     unchanged and ``q_scale``/``k_scale`` are ``None``); passing
     ``torch.float8_e4m3fn`` or ``torch.int8`` runs the QK8 rotation/quantization
-    pass. Positive ``repair_tokens`` runs V repair (requires ``demean=False``).
+    pass. ``vc_config`` supplies ``demean`` and ``repair_tokens``.
     """
+    if not isinstance(vc_config, VCAttentionConfig):
+        raise TypeError("vc_config must be a VCAttentionConfig instance")
     b, s_k, h, d = k.shape
     if d != VC_HEAD_DIM:
         raise ValueError(f"VC fused preparation supports head_dim {VC_HEAD_DIM} only")
@@ -1539,16 +1544,14 @@ def vc_prepare(
         raise ValueError(
             f"VC fused preparation needs contiguous head_dim {VC_HEAD_DIM} Q"
         )
-    if isinstance(repair_tokens, bool) or not isinstance(repair_tokens, int):
-        raise TypeError("repair_tokens must be an integer")
-    if repair_tokens < 0 or repair_tokens > s_k:
-        raise ValueError(f"repair_tokens must be in [0, {s_k}], got {repair_tokens}")
-    if repair_tokens > 0 and demean:
-        raise ValueError("repair_tokens requires demean=False")
+    demean = bool(vc_config.demean)
+    repair_tokens = vc_config.repair_tokens
+    if repair_tokens > s_k:
+        raise ValueError(f"repair_tokens must be <= {s_k}, got {repair_tokens}")
 
     dev = k.device
     t = blocks(s_k, VC_K_BLOCK_SIZE)
-    repair_tiles = blocks(repair_tokens, VC_K_BLOCK_SIZE)
+    repair_tiles = vc_config.repair_tiles
     repair = repair_tiles > 0
     rows = vc_repair_kv_len(s_k, repair_tiles) if repair else s_k
     s_q = q.shape[1]
@@ -1557,12 +1560,11 @@ def vc_prepare(
         ker = compiled(
             k.dtype,
             resolved_qk_dtype,
-            bool(demean),
+            vc_config,
             b,
             s_k,
             h,
             s_q if is_qk8 else 0,
-            repair_tokens,
             enable_pdl,
             torch.cuda.get_device_capability(dev),
         )

@@ -118,13 +118,12 @@ previous centroids, and kept afterwards with `demean=False`. Pass `perm` to
   keys would precede the long video tail in rows attending to it, and that tail
   would round to zero against the row maximum.
 
-For standalone preparation outside a wrapper, `vc_quantize(q, k, v, *, qk_dtype=None, ...)`
+For standalone preparation outside a wrapper, `vc_quantize(q, k, v, *, qk_dtype=None, vc_config=VCAttentionConfig(), ...)`
 in `flashinfer.attention.prims_ts.variants.vc_attention.quantization` handles every
 recipe (QK16, QK8 E4M3/INT8, tile means, plain E4M3 V, and V repair via
-`repair_tokens` or `repair_budget`) and returns `VCAttentionOperands` with `ops.q`
-always populated and `ops.params` ready for `BatchPrefillTSWrapper.run`. A repair
-plan sets `VCAttentionConfig(demean=False, repair_tokens=...)`. `vc_reference(ops)`
-is the fp32 torch reference.
+`VCAttentionConfig(repair_tokens=...)`, which implies `demean=False`) and returns
+`VCAttentionOperands` with `ops.q` always populated and `ops.params` ready for
+`BatchPrefillTSWrapper.run`. `vc_reference(ops)` is the fp32 torch reference.
 
 ## Dataflow
 

@@ -3114,8 +3114,7 @@ def compile_vc_context(compile_spec: Any):
     cfg = VcProblem(
         qk_kind=qk_kind,
         out_is_bf16=compile_spec.out_dtype == torch.bfloat16,
-        demean=vc_cfg.demean,
-        repair_tokens=vc_cfg.repair_tokens,
+        vc=vc_cfg,
         num_heads=num_heads,
         seq_len_q=max_q_len,
         seq_len_kv=max_seq_len_k,
