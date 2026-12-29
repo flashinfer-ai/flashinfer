@@ -237,6 +237,24 @@ inline cudaError_t launch_varlen_preprocess_seq_idx(const void* seq_idx_in, bool
 // Fast base-2 exponential helper (1 MUFU ex2.approx vs ~15-op IEEE expf).
 __device__ __forceinline__ float exp2_fast(float x) { return exp2f(x * kLog2E); }
 
+__device__ __forceinline__ bool bf16x2_has_nonfinite(uint32_t u) {
+  return ((u & 0x7F800000u) == 0x7F800000u) || ((u & 0x00007F80u) == 0x00007F80u);
+}
+
+__device__ __forceinline__ bool sCx_has_nonfinite_128x64(const __nv_bfloat16* sCx, int tid) {
+  bool local_nf = false;
+  const uint4* u4 = reinterpret_cast<const uint4*>(sCx);
+#pragma unroll
+  for (int i = tid; i < 1024; i += 128) {
+    const uint4 v = u4[i];
+    if (bf16x2_has_nonfinite(v.x) || bf16x2_has_nonfinite(v.y) || bf16x2_has_nonfinite(v.z) ||
+        bf16x2_has_nonfinite(v.w)) {
+      local_nf = true;
+    }
+  }
+  return __syncthreads_or(local_nf) != 0;
+}
+
 template <auto Kernel>
 inline cudaError_t ensure_dynamic_smem(int smem_bytes, int static_smem_bytes = 0) {
   if (smem_bytes + static_smem_bytes <= 48 * 1024) {
@@ -516,15 +534,17 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
       const int row = r0 + row_inside;
       const int swiz = swizzle_64_offset(row, col);
       const int t = ch * kChunkSize + k_base + row;
+      const bool active_t =
+          (t < seq_len) && (!kVarlen || (kFuseCumsum && seq_idx[t] == s_warp_last_key[3]));
       const int64_t b_row_off = (static_cast<int64_t>(t) * ngroups + g) * nDim;
 
       const int n_col0 = n_base + col;
-      const bool valid_b0 = (t < seq_len) && (n_col0 < nDim);
+      const bool valid_b0 = active_t && (n_col0 < nDim);
       cp_async_cg_16B(sB[0] + swiz, valid_b0 ? (B_base + b_row_off + n_col0) : B_base,
                       valid_b0 ? 16 : 0);
 
       const int n_col1 = n_base + 64 + col;
-      const bool valid_b1 = (t < seq_len) && (n_col1 < nDim);
+      const bool valid_b1 = active_t && (n_col1 < nDim);
       cp_async_cg_16B(sB[1] + swiz, valid_b1 ? (B_base + b_row_off + n_col1) : B_base,
                       valid_b1 ? 16 : 0);
     }
@@ -536,13 +556,19 @@ __global__ void __launch_bounds__(128, 4) chunk_state_tc_kernel(
       const int swiz = swizzle_64_offset(row, col);
 
       const int t = ch * kChunkSize + k_base + row;
+      const bool active_t =
+          (t < seq_len) && (!kVarlen || (kFuseCumsum && seq_idx[t] == s_warp_last_key[3]));
       const int d_col = d_base + col;
 
-      const bool valid_x = (t < seq_len) && (d_col < dDim);
-      const __nv_bfloat16* g_x =
-          valid_x ? x_base + (static_cast<int64_t>(t) * nheads + h) * dDim + d_col : x_base;
+      const bool valid_x = active_t && (d_col < dDim);
+      if (!valid_x) {
+        *reinterpret_cast<uint4*>(sx_hi + swiz) = uint4{};
+        *reinterpret_cast<uint4*>(sx_lo + swiz) = uint4{};
+        continue;
+      }
+      const __nv_bfloat16* g_x = x_base + (static_cast<int64_t>(t) * nheads + h) * dDim + d_col;
 
-      const uint4 loaded = valid_x ? reinterpret_cast<const uint4*>(g_x)[0] : uint4{};
+      const uint4 loaded = reinterpret_cast<const uint4*>(g_x)[0];
       const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&loaded);
       const float w = sw[k_base + row];
 
@@ -811,6 +837,7 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
   float acc[64] = {};
   float pending_chunk_dA = compute_cumsum(ch_start, pref_dt);
   float dA_sc = pending_chunk_dA;
+  int cur_seq_first = kVarlen ? s_warp_first_key[0] : 0;
   int cur_seq_last = kVarlen ? s_warp_last_key[3] : 0;
   bool pending_reset = false;
   __syncthreads();  // publish sw[0..127] for ch_start
@@ -851,11 +878,27 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
       mbarrier_wait(bar_step1, ph1);
     }
 
+    __nv_bfloat16* sB_cur = sB_base + cur * (2 * 64 * 64);
     const __nv_bfloat16* sx_raw_cur = sx_raw_base + cur * (64 * 64);
+    const bool chunk_has_boundary = kVarlen && (cur_seq_first != cur_seq_last);
 #pragma unroll
     for (int r0 = 0; r0 < 64; r0 += 16) {
       const int row = r0 + row_inside;
       const int swiz = swizzle_64_offset(row, col);
+
+      if constexpr (kVarlen) {
+        if (chunk_has_boundary) {
+          const int t = ch * kChunkSize + k_base + row;
+          const int row_seq = seq_idx[(t < seq_len) ? t : (seq_len - 1)];
+          if (row_seq != cur_seq_last) {
+            *reinterpret_cast<uint4*>(sx_hi + swiz) = uint4{};
+            *reinterpret_cast<uint4*>(sx_lo + swiz) = uint4{};
+            *reinterpret_cast<uint4*>(sB_cur + swiz) = uint4{};
+            *reinterpret_cast<uint4*>(sB_cur + 64 * 64 + swiz) = uint4{};
+            continue;
+          }
+        }
+      }
 
       const uint4 loaded = *reinterpret_cast<const uint4*>(sx_raw_cur + swiz);
       const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&loaded);
@@ -883,7 +926,6 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
     fence_proxy_async_shared_cta();
     __syncthreads();
 
-    const __nv_bfloat16* sB_cur = sB_base + cur * (2 * 64 * 64);
     wgmma_fence_acc(acc);
     wgmma_fence();
 
@@ -910,6 +952,7 @@ __global__ void __launch_bounds__(128, 3) super_chunk_state_kernel(
         const int next_seq_first = s_warp_first_key[0];
         const int next_seq_last = s_warp_last_key[3];
         pending_reset = (next_seq_first != cur_seq_last) || (next_seq_first != next_seq_last);
+        cur_seq_first = next_seq_first;
         cur_seq_last = next_seq_last;
       }
     }
@@ -1966,20 +2009,16 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
   for (int m_blk = 0; m_blk < 2; ++m_blk) {
     const int r0 = row_band[m_blk] + (lane >> 2);
     const int r1 = r0 + 8;
-    float w0 = expf(sdA[r0]);
-    float w1 = expf(sdA[r1]);
-    if constexpr (kVarlen) {
-      if (has_boundary) {
-        if (s_seq_idx[r0] != seq_first) w0 = 0.0f;
-        if (s_seq_idx[r1] != seq_first) w1 = 0.0f;
-      }
-    }
+    const bool keep0 = !kVarlen || !has_boundary || (s_seq_idx[r0] == seq_first);
+    const bool keep1 = !kVarlen || !has_boundary || (s_seq_idx[r1] == seq_first);
+    const float w0 = keep0 ? expf(sdA[r0]) : 0.0f;
+    const float w1 = keep1 ? expf(sdA[r1]) : 0.0f;
 #pragma unroll
     for (int atom_n = 0; atom_n < 8; ++atom_n) {
-      acc[m_blk][atom_n * 4 + 0] *= w0;
-      acc[m_blk][atom_n * 4 + 1] *= w0;
-      acc[m_blk][atom_n * 4 + 2] *= w1;
-      acc[m_blk][atom_n * 4 + 3] *= w1;
+      acc[m_blk][atom_n * 4 + 0] = keep0 ? (acc[m_blk][atom_n * 4 + 0] * w0) : 0.0f;
+      acc[m_blk][atom_n * 4 + 1] = keep0 ? (acc[m_blk][atom_n * 4 + 1] * w0) : 0.0f;
+      acc[m_blk][atom_n * 4 + 2] = keep1 ? (acc[m_blk][atom_n * 4 + 2] * w1) : 0.0f;
+      acc[m_blk][atom_n * 4 + 3] = keep1 ? (acc[m_blk][atom_n * 4 + 3] * w1) : 0.0f;
     }
     if constexpr (kVarlen) {
       if (has_boundary && init_state != nullptr) {
@@ -2097,61 +2136,107 @@ __global__ void __launch_bounds__(128, kVarlen ? 3 : 4) chunk_scan_tc_kernel(
   };
 
   // Phase 2: Lower-triangular M @ X via WGMMA RS mode (A in regs, B = sCx [128, 64] MN-major).
+  // On boundary chunks containing non-finite X, isolate sequences via guarded per-row accumulation
+  // so 0 * NaN/Inf in WGMMA never leaks across packed requests; finite boundary chunks run WGMMA.
+  const bool x_nonfinite = (kVarlen && has_boundary) ? sCx_has_nonfinite_128x64(sCx, tid) : false;
+
+  if constexpr (kVarlen) {
+    if (has_boundary && x_nonfinite) {
+      for (int m_blk = 0; m_blk < 2; ++m_blk) {
+        const int r0 = row_band[m_blk] + (lane >> 2);
+        const int r1 = r0 + 8;
+        const float da_r0 = sdA[r0];
+        const float da_r1 = sdA[r1];
+        const int32_t sr0 = s_seq_idx[r0];
+        const int32_t sr1 = s_seq_idx[r1];
+        const int k_limit = (m_blk == 0) ? 64 : kChunkSize;
+#pragma unroll 1
+        for (int c = 0; c < k_limit; ++c) {
+          if (ch * kChunkSize + c >= seq_len) break;
+          const int32_t sc_tok = s_seq_idx[c];
+          const bool do0 = (c <= r0) && (sc_tok == sr0);
+          const bool do1 = (c <= r1) && (sc_tok == sr1);
+          if (!do0 && !do1) continue;
+          const float da_c = sdA[c];
+          const float dt_c = sdt[c];
+          const float m0 = do0 ? (expf(da_r0 - da_c) * dt_c * CB_base[r0 * kChunkSize + c]) : 0.0f;
+          const float m1 = do1 ? (expf(da_r1 - da_c) * dt_c * CB_base[r1 * kChunkSize + c]) : 0.0f;
 #pragma unroll
-  for (int m_blk = 0; m_blk < 2; ++m_blk) {
-    const int r_base = row_band[m_blk];
-    const int r0 = r_base + (lane >> 2);
-    const int r1 = r0 + 8;
-    const float da_r0 = sdA[r0];
-    const float da_r1 = sdA[r1];
-    const int k_limit = (m_blk == 0) ? 64 : kChunkSize;
-
-    for (int k0 = 0; k0 < k_limit; k0 += 16) {
-      uint32_t frag_a_hi[4] = {};
-      uint32_t frag_a_lo[4] = {};
-
-      if (k0 <= r_base) {
-        const int c0 = k0 + (lane & 3) * 2;
-        const int c1 = c0 + 8;
-
-        const float da_c0_0 = sdA[c0], da_c0_1 = sdA[c0 + 1];
-        const float dt_c0_0 = sdt[c0], dt_c0_1 = sdt[c0 + 1];
-        const float da_c1_0 = sdA[c1], da_c1_1 = sdA[c1 + 1];
-        const float dt_c1_0 = sdt[c1], dt_c1_1 = sdt[c1 + 1];
-
-        if (k0 < r_base) {
-          pack_m_pair_full(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
-                           frag_a_lo[0]);
-          pack_m_pair_full(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
-                           frag_a_lo[1]);
-          pack_m_pair_full(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
-                           frag_a_lo[2]);
-          pack_m_pair_full(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
-                           frag_a_lo[3]);
-        } else {
-          pack_m_pair_diag(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
-                           frag_a_lo[0]);
-          pack_m_pair_diag(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
-                           frag_a_lo[1]);
-          pack_m_pair_diag(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
-                           frag_a_lo[2]);
-          pack_m_pair_diag(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
-                           frag_a_lo[3]);
+          for (int atom_n = 0; atom_n < 8; ++atom_n) {
+            const int c_local = atom_n * 8 + (lane & 3) * 2;
+            const float2 xf = __bfloat1622float2(
+                *reinterpret_cast<const __nv_bfloat162*>(sCx + swizzle_64_elem(c, c_local)));
+            if (do0) {
+              acc[m_blk][atom_n * 4 + 0] += m0 * xf.x;
+              acc[m_blk][atom_n * 4 + 1] += m0 * xf.y;
+            }
+            if (do1) {
+              acc[m_blk][atom_n * 4 + 2] += m1 * xf.x;
+              acc[m_blk][atom_n * 4 + 3] += m1 * xf.y;
+            }
+          }
         }
       }
+    }
+  }
 
-      const uint64_t desc_x =
-          make_wgmma_desc(sCx + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
+  if (!(kVarlen && has_boundary && x_nonfinite)) {
+#pragma unroll
+    for (int m_blk = 0; m_blk < 2; ++m_blk) {
+      const int r_base = row_band[m_blk];
+      const int r0 = r_base + (lane >> 2);
+      const int r1 = r0 + 8;
+      const float da_r0 = sdA[r0];
+      const float da_r1 = sdA[r1];
+      const int k_limit = (m_blk == 0) ? 64 : kChunkSize;
 
-      wgmma_fence_acc(acc[m_blk]);
-      wgmma_fence_reg(frag_a_hi);
-      wgmma_fence_reg(frag_a_lo);
-      wgmma_fence();
-      wgmma_m64n64k16_rs_bf16<1>(acc[m_blk], frag_a_hi, desc_x);
-      wgmma_m64n64k16_rs_bf16<1>(acc[m_blk], frag_a_lo, desc_x);
-      wgmma_commit_group();
-      wgmma_wait_group<0>();
-      wgmma_fence_acc(acc[m_blk]);
+      for (int k0 = 0; k0 < k_limit; k0 += 16) {
+        uint32_t frag_a_hi[4] = {};
+        uint32_t frag_a_lo[4] = {};
+
+        if (k0 <= r_base) {
+          const int c0 = k0 + (lane & 3) * 2;
+          const int c1 = c0 + 8;
+
+          const float da_c0_0 = sdA[c0], da_c0_1 = sdA[c0 + 1];
+          const float dt_c0_0 = sdt[c0], dt_c0_1 = sdt[c0 + 1];
+          const float da_c1_0 = sdA[c1], da_c1_1 = sdA[c1 + 1];
+          const float dt_c1_0 = sdt[c1], dt_c1_1 = sdt[c1 + 1];
+
+          if (k0 < r_base) {
+            pack_m_pair_full(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
+                             frag_a_lo[0]);
+            pack_m_pair_full(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
+                             frag_a_lo[1]);
+            pack_m_pair_full(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
+                             frag_a_lo[2]);
+            pack_m_pair_full(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
+                             frag_a_lo[3]);
+          } else {
+            pack_m_pair_diag(r0, da_r0, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[0],
+                             frag_a_lo[0]);
+            pack_m_pair_diag(r1, da_r1, c0, da_c0_0, da_c0_1, dt_c0_0, dt_c0_1, frag_a_hi[1],
+                             frag_a_lo[1]);
+            pack_m_pair_diag(r0, da_r0, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[2],
+                             frag_a_lo[2]);
+            pack_m_pair_diag(r1, da_r1, c1, da_c1_0, da_c1_1, dt_c1_0, dt_c1_1, frag_a_hi[3],
+                             frag_a_lo[3]);
+          }
+        }
+
+        const uint64_t desc_x =
+            make_wgmma_desc(sCx + k0 * 64, /*lbo=*/128, /*sbo=*/1024, kWgmmaSwizzle128B);
+
+        wgmma_fence_acc(acc[m_blk]);
+        wgmma_fence_reg(frag_a_hi);
+        wgmma_fence_reg(frag_a_lo);
+        wgmma_fence();
+        wgmma_m64n64k16_rs_bf16<1>(acc[m_blk], frag_a_hi, desc_x);
+        wgmma_m64n64k16_rs_bf16<1>(acc[m_blk], frag_a_lo, desc_x);
+        wgmma_commit_group();
+        wgmma_wait_group<0>();
+        wgmma_fence_acc(acc[m_blk]);
+      }
     }
   }
 
@@ -2568,28 +2653,24 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
         const int r01 = r00 + 8;
         const int r10 = row_band[1] + (lane >> 2);
         const int r11 = r10 + 8;
-        float w00 = s_exp_dA[r00];
-        float w01 = s_exp_dA[r01];
-        float w10 = s_exp_dA[r10];
-        float w11 = s_exp_dA[r11];
-        if constexpr (kVarlen) {
-          if (has_boundary) {
-            if (s_seq_idx[r00] != seq_first) w00 = 0.0f;
-            if (s_seq_idx[r01] != seq_first) w01 = 0.0f;
-            if (s_seq_idx[r10] != seq_first) w10 = 0.0f;
-            if (s_seq_idx[r11] != seq_first) w11 = 0.0f;
-          }
-        }
+        const bool keep00 = !kVarlen || !has_boundary || (s_seq_idx[r00] == seq_first);
+        const bool keep01 = !kVarlen || !has_boundary || (s_seq_idx[r01] == seq_first);
+        const bool keep10 = !kVarlen || !has_boundary || (s_seq_idx[r10] == seq_first);
+        const bool keep11 = !kVarlen || !has_boundary || (s_seq_idx[r11] == seq_first);
+        const float w00 = keep00 ? s_exp_dA[r00] : 0.0f;
+        const float w01 = keep01 ? s_exp_dA[r01] : 0.0f;
+        const float w10 = keep10 ? s_exp_dA[r10] : 0.0f;
+        const float w11 = keep11 ? s_exp_dA[r11] : 0.0f;
 #pragma unroll
         for (int atom_n = 0; atom_n < 8; ++atom_n) {
-          acc0[atom_n * 4 + 0] *= w00;
-          acc0[atom_n * 4 + 1] *= w00;
-          acc0[atom_n * 4 + 2] *= w01;
-          acc0[atom_n * 4 + 3] *= w01;
-          acc1[atom_n * 4 + 0] *= w10;
-          acc1[atom_n * 4 + 1] *= w10;
-          acc1[atom_n * 4 + 2] *= w11;
-          acc1[atom_n * 4 + 3] *= w11;
+          acc0[atom_n * 4 + 0] = keep00 ? (acc0[atom_n * 4 + 0] * w00) : 0.0f;
+          acc0[atom_n * 4 + 1] = keep00 ? (acc0[atom_n * 4 + 1] * w00) : 0.0f;
+          acc0[atom_n * 4 + 2] = keep01 ? (acc0[atom_n * 4 + 2] * w01) : 0.0f;
+          acc0[atom_n * 4 + 3] = keep01 ? (acc0[atom_n * 4 + 3] * w01) : 0.0f;
+          acc1[atom_n * 4 + 0] = keep10 ? (acc1[atom_n * 4 + 0] * w10) : 0.0f;
+          acc1[atom_n * 4 + 1] = keep10 ? (acc1[atom_n * 4 + 1] * w10) : 0.0f;
+          acc1[atom_n * 4 + 2] = keep11 ? (acc1[atom_n * 4 + 2] * w11) : 0.0f;
+          acc1[atom_n * 4 + 3] = keep11 ? (acc1[atom_n * 4 + 3] * w11) : 0.0f;
         }
         if constexpr (kVarlen) {
           if (defer_cb0) {
@@ -2674,184 +2755,256 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
           }
         }
 
-        uint32_t hi0[4], lo0[4], hi1[4], lo1[4];
-
-        auto run_cb_strip = [&](float(&acc)[32], int m_blk, int k_strip, int cur_stage,
-                                bool is_first_phase2, bool is_first_acc, bool wait_x0, bool wait_x1,
-                                bool has_next, int next_m_blk, int next_k_strip, bool prefetch_b0) {
-          if (!is_first_phase2) __syncthreads();
-          if (has_next) {
-            issue_cb_tma(cur_stage ^ 1, ch, next_m_blk, next_k_strip);
-          } else if (prefetch_b0) {
-            // sCB[0] ([16KB..24KB)) was retired by this __syncthreads(): prefetch Phase 4's
-            // B[ch, 0..31] right now so it overlaps with Strip 5 AND Phase 3 Epilogue!
-            issue_b32_tma(0, ch, 0);
+        bool x_nonfinite = false;
+        if constexpr (kVarlen) {
+          if (has_boundary) {
+            mbarrier_wait(bar_x0, ph_x0);
+            mbarrier_wait(bar_x1, ph_x1);
+            x_nonfinite = sCx_has_nonfinite_128x64(sCx, tid);
           }
-          wait_cb_stage(cur_stage);
+        }
 
-          const float* sCB_cur = sCB_base + cur_stage * (64 * 32);
-          const int r_base = m_blk * 64 + warp * 16;
-          const int row0 = m_blk * 64 + r0_in;
-          const int row1 = m_blk * 64 + r1_in;
-          const float dA_r0 = sdA[row0];
-          const float dA_r1 = sdA[row1];
-          const float er0 = chunk_factored ? s_exp_dA[row0] : 0.0f;
-          const float er1 = chunk_factored ? s_exp_dA[row1] : 0.0f;
-
-          auto build_sub_frags = [&](int sub, uint32_t(&f_hi)[4], uint32_t(&f_lo)[4]) {
-            const int k0 = k_strip * 32 + sub * 16;
-            if (k0 > r_base) {
-              f_hi[0] = f_hi[1] = f_hi[2] = f_hi[3] = 0;
-              f_lo[0] = f_lo[1] = f_lo[2] = f_lo[3] = 0;
-              return;
+        if (kVarlen && has_boundary && x_nonfinite) {
+          float* sTmpY = reinterpret_cast<float*>(sBuf1);  // 8 KB = 32 * 64 FP32 (free in Phase 2)
+          auto accum_strip_isolated = [&](float(&cur_acc)[32], int m_blk, int k_strip,
+                                          int cur_stage, bool is_first, bool has_next,
+                                          int next_m_blk, int next_k_strip) {
+            if (!is_first) __syncthreads();
+            if (has_next) {
+              issue_cb_tma(cur_stage ^ 1, ch, next_m_blk, next_k_strip);
             }
-            const int sc_k_base = sub * 16;
-            const int c0_g = k0 + (lane & 3) * 2;
-            const int c1_g = c0_g + 8;
-            const int c0_l = sc_k_base + (lane & 3) * 2;
-            const int c1_l = c0_l + 8;
+            wait_cb_stage(cur_stage);
+            const float* sCB_cur = sCB_base + cur_stage * (64 * 32);
 
-            auto read_cb_pair = [&](int r_local, int c_local) -> float2 {
-              const int swiz_c = ((c_local >> 2) ^ (r_local & 7)) << 2;
-              return *reinterpret_cast<const float2*>(sCB_cur + r_local * 32 + swiz_c +
-                                                      (c_local & 3));
-            };
-            auto split_pair = [](float2 v, uint32_t& hi_out, uint32_t& lo_out) {
-              const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
-              const float2 hf = __bfloat1622float2(h);
-              const __nv_bfloat162 l = __floats2bfloat162_rn(v.x - hf.x, v.y - hf.y);
-              hi_out = *reinterpret_cast<const uint32_t*>(&h);
-              lo_out = *reinterpret_cast<const uint32_t*>(&l);
-            };
-
-            if (k0 < r_base) {
-              if (chunk_factored) {
-                const float2 wc0 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c0_g);
-                const float2 wc1 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c1_g);
-                const float2 cb00 = read_cb_pair(r0_in, c0_l);
-                const float2 cb10 = read_cb_pair(r1_in, c0_l);
-                const float2 cb01 = read_cb_pair(r0_in, c1_l);
-                const float2 cb11 = read_cb_pair(r1_in, c1_l);
-                split_pair(make_float2(cb00.x * er0 * wc0.x, cb00.y * er0 * wc0.y), f_hi[0],
-                           f_lo[0]);
-                split_pair(make_float2(cb10.x * er1 * wc0.x, cb10.y * er1 * wc0.y), f_hi[1],
-                           f_lo[1]);
-                split_pair(make_float2(cb01.x * er0 * wc1.x, cb01.y * er0 * wc1.y), f_hi[2],
-                           f_lo[2]);
-                split_pair(make_float2(cb11.x * er1 * wc1.x, cb11.y * er1 * wc1.y), f_hi[3],
-                           f_lo[3]);
-              } else {
-                auto make_full = [&](int row, float dA_r, int c_g, float2 cb) -> float2 {
-                  float m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
-                  float m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
-                  if constexpr (kVarlen) {
-                    if (has_boundary) {
-                      const int32_t sr = s_seq_idx[row];
-                      if (sr != s_seq_idx[c_g]) m0 = 0.0f;
-                      if (sr != s_seq_idx[c_g + 1]) m1 = 0.0f;
-                    }
+            for (int half_r = 0; half_r < 64; half_r += 32) {
+              for (int idx = tid; idx < 32 * 64; idx += 128) {
+                const int r_in = half_r + (idx >> 6);
+                const int d_loc = idx & 63;
+                const int row_g = m_blk * 64 + r_in;
+                const float dA_r = sdA[row_g];
+                const int32_t sr = s_seq_idx[row_g];
+                float sum = 0.0f;
+                for (int c_l = 0; c_l < 32; ++c_l) {
+                  const int c_g = k_strip * 32 + c_l;
+                  if (c_g > row_g || ch * kChunkSize + c_g >= seq_len) break;
+                  if (s_seq_idx[c_g] == sr) {
+                    const float cb_v =
+                        sCB_cur[r_in * 32 + (((c_l >> 2) ^ (r_in & 7)) << 2) + (c_l & 3)];
+                    const float m_v = cb_v * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
+                    const float xv = __bfloat162float(sCx[swizzle_64_elem(c_g, d_loc)]);
+                    sum += m_v * xv;
                   }
-                  return make_float2(m0, m1);
-                };
-                split_pair(make_full(row0, dA_r0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0],
-                           f_lo[0]);
-                split_pair(make_full(row1, dA_r1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1],
-                           f_lo[1]);
-                split_pair(make_full(row0, dA_r0, c1_g, read_cb_pair(r0_in, c1_l)), f_hi[2],
-                           f_lo[2]);
-                split_pair(make_full(row1, dA_r1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3],
-                           f_lo[3]);
+                }
+                sTmpY[idx] = sum;
               }
-            } else {
-              if (chunk_factored) {
-                const float2 wc0 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c0_g);
-                const float2 wc1 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c1_g);
-                auto make_diag_f = [](int row, float er, int c_g, float2 wc, float2 cb) -> float2 {
-                  return make_float2((c_g <= row) ? (cb.x * (er * wc.x)) : 0.0f,
-                                     (c_g + 1 <= row) ? (cb.y * (er * wc.y)) : 0.0f);
-                };
-                split_pair(make_diag_f(row0, er0, c0_g, wc0, read_cb_pair(r0_in, c0_l)), f_hi[0],
-                           f_lo[0]);
-                split_pair(make_diag_f(row1, er1, c0_g, wc0, read_cb_pair(r1_in, c0_l)), f_hi[1],
-                           f_lo[1]);
-                split_pair(make_diag_f(row0, er0, c1_g, wc1, read_cb_pair(r0_in, c1_l)), f_hi[2],
-                           f_lo[2]);
-                split_pair(make_diag_f(row1, er1, c1_g, wc1, read_cb_pair(r1_in, c1_l)), f_hi[3],
-                           f_lo[3]);
-              } else {
-                auto make_diag_e = [&](int row, float dA_r, int c_g, float2 cb) -> float2 {
-                  float m0 = 0.0f, m1 = 0.0f;
-                  if constexpr (kVarlen) {
-                    const int32_t sr = s_seq_idx[row];
-                    if (c_g <= row && (!has_boundary || sr == s_seq_idx[c_g])) {
-                      m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
-                    }
-                    if (c_g + 1 <= row && (!has_boundary || sr == s_seq_idx[c_g + 1])) {
-                      m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
-                    }
-                  } else {
-                    if (c_g <= row) m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
-                    if (c_g + 1 <= row) m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
-                  }
-                  return make_float2(m0, m1);
-                };
-                split_pair(make_diag_e(row0, dA_r0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0],
-                           f_lo[0]);
-                split_pair(make_diag_e(row1, dA_r1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1],
-                           f_lo[1]);
-                split_pair(make_diag_e(row0, dA_r0, c1_g, read_cb_pair(r0_in, c1_l)), f_hi[2],
-                           f_lo[2]);
-                split_pair(make_diag_e(row1, dA_r1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3],
-                           f_lo[3]);
+              __syncthreads();
+              if ((warp >> 1) == (half_r >> 5)) {
+                const int r0_sub = (warp & 1) * 16 + (lane >> 2);
+                const int r1_sub = r0_sub + 8;
+#pragma unroll
+                for (int atom_n = 0; atom_n < 8; ++atom_n) {
+                  const int c_loc = atom_n * 8 + (lane & 3) * 2;
+                  const float2 v0 = *reinterpret_cast<const float2*>(sTmpY + r0_sub * 64 + c_loc);
+                  const float2 v1 = *reinterpret_cast<const float2*>(sTmpY + r1_sub * 64 + c_loc);
+                  cur_acc[atom_n * 4 + 0] += v0.x;
+                  cur_acc[atom_n * 4 + 1] += v0.y;
+                  cur_acc[atom_n * 4 + 2] += v1.x;
+                  cur_acc[atom_n * 4 + 3] += v1.y;
+                }
               }
+              __syncthreads();
             }
           };
-
-          const uint64_t desc_x0 = make_wgmma_desc(sCx + (k_strip * 32) * 64, /*lbo=*/128,
-                                                   /*sbo=*/1024, kWgmmaSwizzle128B);
-          const uint64_t desc_x1 = make_wgmma_desc(sCx + (k_strip * 32 + 16) * 64, /*lbo=*/128,
-                                                   /*sbo=*/1024, kWgmmaSwizzle128B);
-
-          // Pipeline sub=0 with previous strip's sub=1 WGMMA (hi0/lo0 already retired by
-          // wait_group<1> at previous strip end). Then drain previous strip's sub=1 before
-          // overwriting hi1/lo1.
-          build_sub_frags(0, hi0, lo0);
-          if (wait_x0) mbarrier_wait(bar_x0, ph_x0);
-          if (wait_x1) mbarrier_wait(bar_x1, ph_x1);
-
-          wgmma_fence_reg(hi0);
-          wgmma_fence_reg(lo0);
-          wgmma_fence();
-          wgmma_m64n64k16_rs_bf16<1>(acc, hi0, desc_x0);
-          wgmma_m64n64k16_rs_bf16<1>(acc, lo0, desc_x0);
-          wgmma_commit_group();
-
-          if (!is_first_acc) wgmma_wait_group<1>();
-          build_sub_frags(1, hi1, lo1);
-          wgmma_fence_reg(hi1);
-          wgmma_fence_reg(lo1);
-          wgmma_fence();
-          wgmma_m64n64k16_rs_bf16<1>(acc, hi1, desc_x1);
-          wgmma_m64n64k16_rs_bf16<1>(acc, lo1, desc_x1);
-          wgmma_commit_group();
-          wgmma_wait_group<1>();
-        };
-
-        const bool need_b0 = (ch + 1 < ch_end) && !has_boundary;
-        wgmma_fence_acc(acc0);
-        run_cb_strip(acc0, 0, 0, 0, true, true, true, false, true, 0, 1, false);
-        run_cb_strip(acc0, 0, 1, 1, false, false, false, false, true, 1, 0, false);
-        wgmma_wait_group<0>();
-        wgmma_fence_acc(acc0);
-
-        wgmma_fence_acc(acc1);
+          accum_strip_isolated(acc0, 0, 0, 0, true, true, 0, 1);
+          accum_strip_isolated(acc0, 0, 1, 1, false, true, 1, 0);
 #pragma unroll 1
-        for (int k_strip = 0; k_strip < 4; ++k_strip) {
-          run_cb_strip(acc1, 1, k_strip, k_strip & 1, false, (k_strip == 0), false, (k_strip == 2),
-                       k_strip + 1 < 4, 1, k_strip + 1, (k_strip == 3) && need_b0);
+          for (int k_strip = 0; k_strip < 4; ++k_strip) {
+            accum_strip_isolated(acc1, 1, k_strip, k_strip & 1, false, k_strip + 1 < 4, 1,
+                                 k_strip + 1);
+          }
+        } else {
+          uint32_t hi0[4], lo0[4], hi1[4], lo1[4];
+
+          auto run_cb_strip = [&](float(&acc)[32], int m_blk, int k_strip, int cur_stage,
+                                  bool is_first_phase2, bool is_first_acc, bool wait_x0,
+                                  bool wait_x1, bool has_next, int next_m_blk, int next_k_strip,
+                                  bool prefetch_b0) {
+            if (!is_first_phase2) __syncthreads();
+            if (has_next) {
+              issue_cb_tma(cur_stage ^ 1, ch, next_m_blk, next_k_strip);
+            } else if (prefetch_b0) {
+              // sCB[0] ([16KB..24KB)) was retired by this __syncthreads(): prefetch Phase 4's
+              // B[ch, 0..31] right now so it overlaps with Strip 5 AND Phase 3 Epilogue!
+              issue_b32_tma(0, ch, 0);
+            }
+            wait_cb_stage(cur_stage);
+
+            const float* sCB_cur = sCB_base + cur_stage * (64 * 32);
+            const int r_base = m_blk * 64 + warp * 16;
+            const int row0 = m_blk * 64 + r0_in;
+            const int row1 = m_blk * 64 + r1_in;
+            const float dA_r0 = sdA[row0];
+            const float dA_r1 = sdA[row1];
+            const float er0 = chunk_factored ? s_exp_dA[row0] : 0.0f;
+            const float er1 = chunk_factored ? s_exp_dA[row1] : 0.0f;
+
+            auto build_sub_frags = [&](int sub, uint32_t(&f_hi)[4], uint32_t(&f_lo)[4]) {
+              const int k0 = k_strip * 32 + sub * 16;
+              if (k0 > r_base) {
+                f_hi[0] = f_hi[1] = f_hi[2] = f_hi[3] = 0;
+                f_lo[0] = f_lo[1] = f_lo[2] = f_lo[3] = 0;
+                return;
+              }
+              const int sc_k_base = sub * 16;
+              const int c0_g = k0 + (lane & 3) * 2;
+              const int c1_g = c0_g + 8;
+              const int c0_l = sc_k_base + (lane & 3) * 2;
+              const int c1_l = c0_l + 8;
+
+              auto read_cb_pair = [&](int r_local, int c_local) -> float2 {
+                const int swiz_c = ((c_local >> 2) ^ (r_local & 7)) << 2;
+                return *reinterpret_cast<const float2*>(sCB_cur + r_local * 32 + swiz_c +
+                                                        (c_local & 3));
+              };
+              auto split_pair = [](float2 v, uint32_t& hi_out, uint32_t& lo_out) {
+                const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+                const float2 hf = __bfloat1622float2(h);
+                const __nv_bfloat162 l = __floats2bfloat162_rn(v.x - hf.x, v.y - hf.y);
+                hi_out = *reinterpret_cast<const uint32_t*>(&h);
+                lo_out = *reinterpret_cast<const uint32_t*>(&l);
+              };
+
+              if (k0 < r_base) {
+                if (chunk_factored) {
+                  const float2 wc0 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c0_g);
+                  const float2 wc1 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c1_g);
+                  const float2 cb00 = read_cb_pair(r0_in, c0_l);
+                  const float2 cb10 = read_cb_pair(r1_in, c0_l);
+                  const float2 cb01 = read_cb_pair(r0_in, c1_l);
+                  const float2 cb11 = read_cb_pair(r1_in, c1_l);
+                  split_pair(make_float2(cb00.x * er0 * wc0.x, cb00.y * er0 * wc0.y), f_hi[0],
+                             f_lo[0]);
+                  split_pair(make_float2(cb10.x * er1 * wc0.x, cb10.y * er1 * wc0.y), f_hi[1],
+                             f_lo[1]);
+                  split_pair(make_float2(cb01.x * er0 * wc1.x, cb01.y * er0 * wc1.y), f_hi[2],
+                             f_lo[2]);
+                  split_pair(make_float2(cb11.x * er1 * wc1.x, cb11.y * er1 * wc1.y), f_hi[3],
+                             f_lo[3]);
+                } else {
+                  auto make_full = [&](int row, float dA_r, int c_g, float2 cb) -> float2 {
+                    float m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
+                    float m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                    if constexpr (kVarlen) {
+                      if (has_boundary) {
+                        const int32_t sr = s_seq_idx[row];
+                        if (sr != s_seq_idx[c_g]) m0 = 0.0f;
+                        if (sr != s_seq_idx[c_g + 1]) m1 = 0.0f;
+                      }
+                    }
+                    return make_float2(m0, m1);
+                  };
+                  split_pair(make_full(row0, dA_r0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0],
+                             f_lo[0]);
+                  split_pair(make_full(row1, dA_r1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1],
+                             f_lo[1]);
+                  split_pair(make_full(row0, dA_r0, c1_g, read_cb_pair(r0_in, c1_l)), f_hi[2],
+                             f_lo[2]);
+                  split_pair(make_full(row1, dA_r1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3],
+                             f_lo[3]);
+                }
+              } else {
+                if (chunk_factored) {
+                  const float2 wc0 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c0_g);
+                  const float2 wc1 = *reinterpret_cast<const float2*>(s_inv_exp_dt + c1_g);
+                  auto make_diag_f = [](int row, float er, int c_g, float2 wc,
+                                        float2 cb) -> float2 {
+                    return make_float2((c_g <= row) ? (cb.x * (er * wc.x)) : 0.0f,
+                                       (c_g + 1 <= row) ? (cb.y * (er * wc.y)) : 0.0f);
+                  };
+                  split_pair(make_diag_f(row0, er0, c0_g, wc0, read_cb_pair(r0_in, c0_l)), f_hi[0],
+                             f_lo[0]);
+                  split_pair(make_diag_f(row1, er1, c0_g, wc0, read_cb_pair(r1_in, c0_l)), f_hi[1],
+                             f_lo[1]);
+                  split_pair(make_diag_f(row0, er0, c1_g, wc1, read_cb_pair(r0_in, c1_l)), f_hi[2],
+                             f_lo[2]);
+                  split_pair(make_diag_f(row1, er1, c1_g, wc1, read_cb_pair(r1_in, c1_l)), f_hi[3],
+                             f_lo[3]);
+                } else {
+                  auto make_diag_e = [&](int row, float dA_r, int c_g, float2 cb) -> float2 {
+                    float m0 = 0.0f, m1 = 0.0f;
+                    if constexpr (kVarlen) {
+                      const int32_t sr = s_seq_idx[row];
+                      if (c_g <= row && (!has_boundary || sr == s_seq_idx[c_g])) {
+                        m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
+                      }
+                      if (c_g + 1 <= row && (!has_boundary || sr == s_seq_idx[c_g + 1])) {
+                        m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                      }
+                    } else {
+                      if (c_g <= row) m0 = cb.x * exp2_fast(dA_r - sdA[c_g]) * sdt[c_g];
+                      if (c_g + 1 <= row) m1 = cb.y * exp2_fast(dA_r - sdA[c_g + 1]) * sdt[c_g + 1];
+                    }
+                    return make_float2(m0, m1);
+                  };
+                  split_pair(make_diag_e(row0, dA_r0, c0_g, read_cb_pair(r0_in, c0_l)), f_hi[0],
+                             f_lo[0]);
+                  split_pair(make_diag_e(row1, dA_r1, c0_g, read_cb_pair(r1_in, c0_l)), f_hi[1],
+                             f_lo[1]);
+                  split_pair(make_diag_e(row0, dA_r0, c1_g, read_cb_pair(r0_in, c1_l)), f_hi[2],
+                             f_lo[2]);
+                  split_pair(make_diag_e(row1, dA_r1, c1_g, read_cb_pair(r1_in, c1_l)), f_hi[3],
+                             f_lo[3]);
+                }
+              }
+            };
+
+            const uint64_t desc_x0 = make_wgmma_desc(sCx + (k_strip * 32) * 64, /*lbo=*/128,
+                                                     /*sbo=*/1024, kWgmmaSwizzle128B);
+            const uint64_t desc_x1 = make_wgmma_desc(sCx + (k_strip * 32 + 16) * 64, /*lbo=*/128,
+                                                     /*sbo=*/1024, kWgmmaSwizzle128B);
+
+            // Pipeline sub=0 with previous strip's sub=1 WGMMA (hi0/lo0 already retired by
+            // wait_group<1> at previous strip end). Then drain previous strip's sub=1 before
+            // overwriting hi1/lo1.
+            build_sub_frags(0, hi0, lo0);
+            if (wait_x0 && !(kVarlen && has_boundary)) mbarrier_wait(bar_x0, ph_x0);
+            if (wait_x1 && !(kVarlen && has_boundary)) mbarrier_wait(bar_x1, ph_x1);
+
+            wgmma_fence_reg(hi0);
+            wgmma_fence_reg(lo0);
+            wgmma_fence();
+            wgmma_m64n64k16_rs_bf16<1>(acc, hi0, desc_x0);
+            wgmma_m64n64k16_rs_bf16<1>(acc, lo0, desc_x0);
+            wgmma_commit_group();
+
+            if (!is_first_acc) wgmma_wait_group<1>();
+            build_sub_frags(1, hi1, lo1);
+            wgmma_fence_reg(hi1);
+            wgmma_fence_reg(lo1);
+            wgmma_fence();
+            wgmma_m64n64k16_rs_bf16<1>(acc, hi1, desc_x1);
+            wgmma_m64n64k16_rs_bf16<1>(acc, lo1, desc_x1);
+            wgmma_commit_group();
+            wgmma_wait_group<1>();
+          };
+
+          const bool need_b0 = (ch + 1 < ch_end) && !has_boundary;
+          wgmma_fence_acc(acc0);
+          run_cb_strip(acc0, 0, 0, 0, true, true, true, false, true, 0, 1, false);
+          run_cb_strip(acc0, 0, 1, 1, false, false, false, false, true, 1, 0, false);
+          wgmma_wait_group<0>();
+          wgmma_fence_acc(acc0);
+
+          wgmma_fence_acc(acc1);
+#pragma unroll 1
+          for (int k_strip = 0; k_strip < 4; ++k_strip) {
+            run_cb_strip(acc1, 1, k_strip, k_strip & 1, false, (k_strip == 0), false,
+                         (k_strip == 2), k_strip + 1 < 4, 1, k_strip + 1,
+                         (k_strip == 3) && need_b0);
+          }
+          wgmma_wait_group<0>();
+          wgmma_fence_acc(acc1);
         }
-        wgmma_wait_group<0>();
-        wgmma_fence_acc(acc1);
       }
 
       // -----------------------------------------------------------------------
@@ -3051,7 +3204,13 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                 for (int r0 = 0; r0 < 32; r0 += 16) {
                   const int row = r0 + row_inside;
                   const int swiz = swizzle_64_offset(row, col);
-                  const float w_val = sw[k_base + row];
+                  const int k_idx = k_base + row;
+                  if (k_idx < seg_lo || k_idx >= seg_hi) {
+                    *reinterpret_cast<uint4*>(sx_hi + swiz) = uint4{};
+                    *reinterpret_cast<uint4*>(sx_lo + swiz) = uint4{};
+                    continue;
+                  }
+                  const float w_val = sw[k_idx];
                   const uint4 raw = *reinterpret_cast<const uint4*>(sX_cur + swiz);
                   const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
 
@@ -3073,10 +3232,22 @@ __global__ void __launch_bounds__(128, 3) super_chunk_scan_kernel(
                 }
 
                 wait_b_stage(cur);
+                __nv_bfloat16* sB_cur = sBuf0 + cur * (2 * 32 * 64);
+                if (k_base < seg_lo || k_base + 32 > seg_hi) {
+#pragma unroll
+                  for (int r0 = 0; r0 < 32; r0 += 16) {
+                    const int row = r0 + row_inside;
+                    const int k_idx = k_base + row;
+                    if (k_idx < seg_lo || k_idx >= seg_hi) {
+                      const int swiz = swizzle_64_offset(row, col);
+                      *reinterpret_cast<uint4*>(sB_cur + swiz) = uint4{};
+                      *reinterpret_cast<uint4*>(sB_cur + 32 * 64 + swiz) = uint4{};
+                    }
+                  }
+                }
                 fence_proxy_async_shared_cta();
                 __syncthreads();
 
-                const __nv_bfloat16* sB_cur = sBuf0 + cur * (2 * 32 * 64);
                 wgmma_fence_acc(s_acc);
                 wgmma_fence();
 #pragma unroll

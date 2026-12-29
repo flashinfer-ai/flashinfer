@@ -87,7 +87,6 @@ def sm90_ssd_combined_requirement(
     deferred features raise ``ValueError`` with a clear explanation. When
     ``backend == "auto"``, unsupported cases return ``False``.
     """
-    del dt_softplus  # both True and False are supported
     explicit = backend == "sm90_cuda"
 
     def reject(message: str) -> bool:
@@ -249,6 +248,10 @@ def sm90_ssd_combined_requirement(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         return reject(f"Invalid dt_limit=({dt_min}, {dt_max})")
+    if dt_softplus and dt_max <= 0.0:
+        return reject(
+            f"dt_limit upper bound dt_max ({dt_max}) must be > 0 when dt_softplus=True"
+        )
 
     if state_dtype is None:
         if initial_states is not None:

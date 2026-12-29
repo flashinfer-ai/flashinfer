@@ -101,6 +101,10 @@ def chunk_cumsum(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
+    if dt_softplus and dt_max <= 0.0:
+        raise ValueError(
+            f"dt_limit upper bound dt_max ({dt_max}) must be > 0 when dt_softplus=True"
+        )
 
     nchunks = (seq_len + chunk_size - 1) // chunk_size
 
@@ -504,6 +508,9 @@ def sm90_ssd_combined_fwd(
 
     Allocates stream-owned per-call scratch workspaces via ``torch.empty`` so
     concurrent CUDA streams and retained CUDA graphs never race on shared buffers.
+    Packed-varlen ``cu_seqlens`` / ``seq_idx`` values are preprocessed on-device
+    without host synchronization; malformed metadata values are memory-safe but
+    produce undefined outputs and final states.
     """
     if chunk_size != 128:
         raise ValueError(f"chunk_size must be 128, got {chunk_size}")
@@ -610,6 +617,10 @@ def sm90_ssd_combined_fwd(
     dt_min, dt_max = float(dt_limit[0]), float(dt_limit[1])
     if math.isnan(dt_min) or math.isnan(dt_max) or dt_min > dt_max:
         raise ValueError(f"Invalid dt_limit=({dt_min}, {dt_max})")
+    if dt_softplus and dt_max <= 0.0:
+        raise ValueError(
+            f"dt_limit upper bound dt_max ({dt_max}) must be > 0 when dt_softplus=True"
+        )
 
     if state_dtype is None:
         if initial_states is not None:
@@ -617,7 +628,7 @@ def sm90_ssd_combined_fwd(
         elif final_states is not None:
             resolved_state_dtype = final_states.dtype
         else:
-            resolved_state_dtype = torch.float32
+            resolved_state_dtype = torch.bfloat16
     else:
         resolved_state_dtype = state_dtype
     if resolved_state_dtype not in _VALID_STATE_DTYPES:

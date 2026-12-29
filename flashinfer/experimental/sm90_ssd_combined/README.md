@@ -63,14 +63,14 @@ from flashinfer.experimental.sm90_ssd_combined import sm90_ssd_combined_fwd
   - `dt`: `[batch, seq_len, nheads]` (`float32` or `bfloat16`).
   - `dt_bias`: optional `[nheads]` (`float32` or `bfloat16`, independent of `dt`).
   - `A`: `[nheads]` (`float32`).
-  - `dt_limit`: `(dt_min, dt_max)` with finite/non-NaN bounds and `dt_min <= dt_max`.
+  - `dt_limit`: `(dt_min, dt_max)` with non-NaN bounds and `dt_min <= dt_max` (and `dt_max > 0` when `dt_softplus=True`).
   - `D`: optional `[nheads]` or `[nheads, headdim]` (`bfloat16`).
   - `initial_states`, `final_states`: optional `[batch, nheads, headdim, dstate]` (batched) or `[num_seqs, nheads, headdim, dstate]` (packed varlen), in `float32`, `bfloat16`, or `float16`.
 - **Shapes:** Any positive `seq_len` (including partial trailing chunks and `seq_len < 128`), `headdim % 8 == 0`, `dstate % 8 == 0`, `nheads % ngroups == 0`.
 - **Packed varlen (`batch == 1`):**
   - `cu_seqlens` (contiguous `int32` `[num_seqs + 1]`, non-decreasing from `0` to `seq_len`, including empty `0`-length sequences), or
   - `seq_idx` (contiguous `int32`/`int64` `[1, seq_len]`, non-decreasing sequence IDs in `[0, num_seqs)`). When `cu_seqlens` is omitted, the sequence count `num_seqs` must be provided via `num_seqs`, `initial_states.shape[0]`, or `final_states.shape[0]`.
-  - Metadata is derived on-device with zero host sync (CUDA-Graph safe, including mutated `cu_seqlens` across graph replays).
+  - Metadata is derived on-device with zero host sync (CUDA-Graph safe, including mutated `cu_seqlens` across graph replays). Because device-side metadata values are not synchronized to the host, malformed `cu_seqlens` or `seq_idx` values (negative, out-of-range, non-monotonic, `cu_seqlens[0] != 0`, or `cu_seqlens[-1] != seq_len`) are not rejected on the host: execution remains memory-safe, and the resulting outputs and final states are undefined.
 - **Numerics & execution:** Compiled with `use_fast_math=False`; bitwise deterministic across runs; all scratch buffers are stream-owned per call (safe under concurrent CUDA streams and CUDA Graph capture/replay).
 
 ### Deferred / Unsupported (fail closed)

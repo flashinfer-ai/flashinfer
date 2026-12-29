@@ -1299,7 +1299,11 @@ def ssd_combined_fwd(
             Explicit ``backend="sm90_cuda"`` needs no environment variable and
             emits :class:`~flashinfer.api_logging.ExperimentalWarning` once;
             ``backend="auto"`` selects ``"sm90_cuda"`` on SM90a only when
-            ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set.
+            ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set.  On
+            ``"sm90_cuda"``, packed-varlen ``cu_seqlens`` / ``seq_idx`` values
+            are preprocessed on-device without host synchronization (for CUDA
+            Graph capture); malformed metadata is memory-safe but yields
+            undefined outputs and final states.
 
     Returns:
         A pair containing the token-major output ``out`` with shape
@@ -1341,7 +1345,10 @@ def ssd_combined_fwd(
 
     use_sm90_cuda = False
     if backend == "sm90_cuda" or (
-        backend == "auto" and x.is_cuda and is_sm90a_supported(x.device)
+        backend == "auto"
+        and isinstance(x, torch.Tensor)
+        and x.is_cuda
+        and is_sm90a_supported(x.device)
     ):
         from ..experimental.sm90_ssd_combined.support import (
             sm90_ssd_combined_requirement,

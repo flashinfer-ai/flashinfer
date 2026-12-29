@@ -470,6 +470,7 @@ def test_seqlen_edge_and_partial_chunks(seqlen: int):
         **inputs,
         dt_softplus=dt_softplus,
         dt_limit=dt_limit,
+        state_dtype=torch.float32,
     )
 
     _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
@@ -515,6 +516,7 @@ def test_geometry_matrix(
         **inputs,
         dt_softplus=dt_softplus,
         dt_limit=dt_limit,
+        state_dtype=torch.float32,
     )
 
     _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
@@ -558,6 +560,7 @@ def test_optional_arguments_matrix(
         **inputs,
         dt_softplus=dt_softplus,
         dt_limit=dt_limit,
+        state_dtype=torch.float32,
     )
 
     _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
@@ -596,6 +599,7 @@ def test_4x_operand_magnitude_scaling():
         **inputs,
         dt_softplus=dt_softplus,
         dt_limit=dt_limit,
+        state_dtype=torch.float32,
     )
 
     _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
@@ -639,6 +643,7 @@ def test_extreme_dt_and_A_regimes(dt_val: float, A_val: float, dt_softplus: bool
         **inputs,
         dt_softplus=dt_softplus,
         dt_limit=dt_limit,
+        state_dtype=torch.float32,
     )
 
     _assert_ssd_close(out_got, fs_got, out_ref, fs_ref)
@@ -661,7 +666,9 @@ def test_large_step_prefix_sum_absorption(seqlen: int):
     C[:, :, :, 0] = 1.0
 
     out_ref, fs_ref = _fp64_reference(x, dt, A, B, C, dt_softplus=True)
-    out_got, fs_got = sm90_ssd_combined_fwd(x, dt, A, B, C, dt_softplus=True)
+    out_got, fs_got = sm90_ssd_combined_fwd(
+        x, dt, A, B, C, dt_softplus=True, state_dtype=torch.float32
+    )
 
     assert fs_got is not None
     assert torch.isfinite(out_got).all() and torch.isfinite(fs_got).all()
@@ -1065,11 +1072,15 @@ def test_super_chunk_combined_fwd_and_cuda_graph(use_z, use_init):
         seed=77,
     )
     ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=True)
-    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, dt_softplus=True, state_dtype=torch.float32
+    )
     _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
 
     # Bitwise determinism across repeated calls
-    got_out2, got_fs2 = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    got_out2, got_fs2 = sm90_ssd_combined_fwd(
+        **inputs, dt_softplus=True, state_dtype=torch.float32
+    )
     assert torch.equal(got_out, got_out2)
     assert got_fs is not None and got_fs2 is not None
     assert torch.equal(got_fs, got_fs2)
@@ -1088,7 +1099,9 @@ def test_super_chunk_combined_fwd_and_cuda_graph(use_z, use_init):
     # Mutate input in place and poison output buffers so assertions prove replay
     # computes fresh outputs from the updated inputs rather than reusing warmup values.
     inputs["x"].mul_(0.75)
-    expected_out, expected_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=True)
+    expected_out, expected_fs = sm90_ssd_combined_fwd(
+        **inputs, dt_softplus=True, state_dtype=torch.float32
+    )
     assert not torch.equal(expected_out, got_out)
     out_buf.fill_(float("nan"))
     fs_buf.fill_(float("nan"))
@@ -1339,6 +1352,38 @@ def test_step6_1_dtype_validation_errors():
         sm90_ssd_combined_fwd(
             **{**inputs, "dt_bias": inputs["dt_bias"].to(torch.float16)}
         )
+
+    # Direct export defaults final_states dtype to bfloat16 when no state tensor is given
+    no_state_inputs = {**inputs, "initial_states": None}
+    _, default_fs = sm90_ssd_combined_fwd(**no_state_inputs, dt_softplus=True)
+    assert default_fs is not None and default_fs.dtype == torch.bfloat16
+
+    # dt_softplus=True rejects dt_max <= 0 across direct runtime, cumsum, and support checker
+    for bad_dt_limit in ((-2.0, -1.0), (-1.0, 0.0), (0.0, 0.0)):
+        with pytest.raises(ValueError, match="dt_max"):
+            sm90_ssd_combined_fwd(
+                **no_state_inputs, dt_softplus=True, dt_limit=bad_dt_limit
+            )
+        with pytest.raises(ValueError, match="dt_max"):
+            chunk_cumsum(
+                inputs["dt"], inputs["A"], dt_softplus=True, dt_limit=bad_dt_limit
+            )
+        assert (
+            sm90_ssd_combined_requirement(
+                **no_state_inputs,
+                dt_softplus=True,
+                dt_limit=bad_dt_limit,
+                backend="auto",
+            )
+            is False
+        )
+        with pytest.raises(ValueError, match="dt_max"):
+            sm90_ssd_combined_requirement(
+                **no_state_inputs,
+                dt_softplus=True,
+                dt_limit=bad_dt_limit,
+                backend="sm90_cuda",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1849,7 +1894,10 @@ def test_long_context_16384_varlen_and_batched():
     )
     cu_seqlens, _ = _make_varlen_metadata(lengths)
     got_out, got_fs = sm90_ssd_combined_fwd(
-        **inputs, cu_seqlens=cu_seqlens, dt_softplus=True
+        **inputs,
+        cu_seqlens=cu_seqlens,
+        dt_softplus=True,
+        state_dtype=torch.float32,
     )
     assert torch.isfinite(got_out).all()
     assert got_fs is not None and torch.isfinite(got_fs).all()
@@ -1864,6 +1912,7 @@ def test_long_context_16384_varlen_and_batched():
         D=inputs["D"],
         dt_bias=inputs["dt_bias"],
         dt_softplus=True,
+        state_dtype=torch.float32,
     )
     _assert_ssd_close(
         got_out[:, :4096],
@@ -2286,5 +2335,120 @@ def test_super_chunk_extreme_dt_factored_overflow_fallback():
     inputs["C"].fill_(1.0)
 
     ref_out, ref_fs = _fp64_reference(**inputs, dt_softplus=False)
-    got_out, got_fs = sm90_ssd_combined_fwd(**inputs, dt_softplus=False)
+    got_out, got_fs = sm90_ssd_combined_fwd(
+        **inputs, dt_softplus=False, state_dtype=torch.float32
+    )
     _assert_ssd_close(got_out, got_fs, ref_out, ref_fs)
+
+
+@_requires_sm90
+@pytest.mark.parametrize(
+    "seqlen,splits,mode",
+    [
+        # 4-kernel path: 3 packed sequences with non-16-aligned mid-chunk splits
+        # inside chunk 0 (token 20) and chunk 1 (token 150), partial trailing chunk.
+        (260, (0, 20, 150, 260), "cu_seqlens"),
+        (260, (0, 20, 150, 260), "seq_idx"),
+        # Super-chunk streaming path (>16 MiB intermediate state footprint at H=32, D=64, N=128):
+        # tests mid-chunk boundaries inside super-chunk 0 and mid-stream super-chunks.
+        (6000, (0, 20, 150, 3013, 6000), "cu_seqlens"),
+        (6000, (0, 20, 150, 3013, 6000), "seq_idx"),
+    ],
+)
+@pytest.mark.parametrize(
+    "poison_field",
+    ["x", "dt", "B", "C", "z", "initial_states", "all"],
+)
+def test_varlen_midchunk_nan_isolation(seqlen, splits, mode, poison_field):
+    """A NaN in one packed sequence must not corrupt neighboring sequences across mid-chunk splits."""
+    nheads, ngroups, headdim, dstate = 32, 1, 64, 128
+    num_seqs = len(splits) - 1
+    lengths = tuple(splits[i + 1] - splits[i] for i in range(num_seqs))
+    inputs = _make_varlen_inputs(
+        lengths=lengths,
+        nheads=nheads,
+        ngroups=ngroups,
+        headdim=headdim,
+        dstate=dstate,
+        d_mode="2d",
+        use_z=True,
+        use_dt_bias=True,
+        use_initial_states=True,
+        state_dtype=torch.float32,
+        seed=509 + seqlen,
+    )
+
+    cu_seqlens = torch.tensor(splits, dtype=torch.int32, device="cuda")
+    if mode == "cu_seqlens":
+        varlen_kwargs = dict(cu_seqlens=cu_seqlens)
+    else:
+        seq_idx = torch.empty((1, seqlen), dtype=torch.int32, device="cuda")
+        for s in range(num_seqs):
+            seq_idx[0, splits[s] : splits[s + 1]] = s
+        varlen_kwargs = dict(seq_idx=seq_idx, num_seqs=num_seqs)
+
+    # Use unbounded dt_limit=(-inf, inf) so NaN in dt is not clamped away by dt_min=0.
+    dt_limit = (-float("inf"), float("inf"))
+    ref_out, ref_fs = _fp64_reference(
+        **inputs,
+        cu_seqlens=cu_seqlens,
+        dt_softplus=True,
+        dt_limit=dt_limit,
+    )
+    clean_out, clean_fs = sm90_ssd_combined_fwd(
+        **inputs,
+        **varlen_kwargs,
+        dt_softplus=True,
+        dt_limit=dt_limit,
+        state_dtype=torch.float32,
+    )
+    assert clean_fs is not None
+    _assert_ssd_close(clean_out, clean_fs, ref_out, ref_fs)
+
+    # Poison sequence 0 (forward leak check) and sequence 1 (bidirectional leak check).
+    for bad_seq in (0, 1):
+        lo, hi = splits[bad_seq], splits[bad_seq + 1]
+        poisoned = {
+            k: (v.clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in inputs.items()
+        }
+        fields = (
+            ("x", "dt", "B", "C", "z", "initial_states")
+            if poison_field == "all"
+            else (poison_field,)
+        )
+        for f in fields:
+            if f == "initial_states":
+                poisoned["initial_states"][bad_seq] = float("nan")
+            else:
+                poisoned[f][:, lo:hi] = float("nan")
+
+        got_out, got_fs = sm90_ssd_combined_fwd(
+            **poisoned,
+            **varlen_kwargs,
+            dt_softplus=True,
+            dt_limit=dt_limit,
+            state_dtype=torch.float32,
+        )
+        assert got_fs is not None
+
+        for s in range(num_seqs):
+            if s == bad_seq:
+                continue
+            s_lo, s_hi = splits[s], splits[s + 1]
+            assert torch.isfinite(got_out[:, s_lo:s_hi]).all(), (
+                f"NaN leaked from seq {bad_seq} ({poison_field}) into seq {s} out"
+            )
+            assert torch.isfinite(got_fs[s]).all(), (
+                f"NaN leaked from seq {bad_seq} ({poison_field}) into seq {s} final_state"
+            )
+            assert torch.equal(got_fs[s], clean_fs[s])
+            if poison_field not in ("x", "all"):
+                assert torch.equal(got_out[:, s_lo:s_hi], clean_out[:, s_lo:s_hi])
+            else:
+                _assert_ssd_close(
+                    got_out[:, s_lo:s_hi],
+                    got_fs[s : s + 1],
+                    ref_out[:, s_lo:s_hi],
+                    ref_fs[s : s + 1],
+                )
