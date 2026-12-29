@@ -166,7 +166,7 @@ def test_merge_states_kernel_large_negative_and_neginf_lse(lse_values):
 
     v_ref, s_ref = flashinfer.merge_states(v, s)
     torch.testing.assert_close(v_merged, v_ref, rtol=1e-3, atol=1e-3)
-    torch.testing.assert_close(s_merged, s_ref, rtol=1e-3, atol=1e-3, equal_nan=False)
+    torch.testing.assert_close(s_merged, s_ref, rtol=0, atol=1e-2, equal_nan=False)
 
 
 def test_merge_states_kernel_preserves_nan_lse():
