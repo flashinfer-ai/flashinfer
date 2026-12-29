@@ -44,7 +44,7 @@ scale into ``output_scale``.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
@@ -124,7 +124,7 @@ class VCAttentionConfig:
     """
 
     demean: bool = True
-    repair_tokens: int = 0
+    repair_tokens: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
         if isinstance(self.repair_tokens, bool) or not isinstance(
