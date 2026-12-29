@@ -1623,6 +1623,22 @@ def test_softmax_split_output_overlap(offset):
             softmax(workspace, logits, output, None, 1.0, False)
 
 
+@pytest.mark.parametrize("vocab_size", [32000, 128256])
+@pytest.mark.parametrize("per_row", [False, True])
+def test_softmax_zero_temperature_with_partial_slices(vocab_size, per_row):
+    # Exercise the generic split-vocabulary kernels even on devices with a separate fast path.
+    softmax = flashinfer.sampling.get_sampling_module().softmax
+    workspace = torch.empty(1024 * 1024, dtype=torch.uint8, device="cuda")
+    logits = torch.randn(2, vocab_size, device="cuda", dtype=torch.float32)
+    temperature = torch.tensor([0.0, 0.5], device="cuda") if per_row else None
+    expected = torch.full_like(logits, 1.0 / vocab_size)
+    if per_row:
+        expected[1] = torch.softmax(logits[1] / 0.5, dim=-1)
+
+    actual = softmax(workspace, logits, temperature, 0.0, False)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=1e-5)
+
+
 # Batches of at most 128 rows with a vocabulary of at least 24576 take the vocab-splitting
 # map-reduce kernels; the rest take the fused kernel.
 @pytest.mark.parametrize("batch_size,vocab_size", [(128, 4096), (4, 32768)])
