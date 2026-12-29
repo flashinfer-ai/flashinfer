@@ -35,6 +35,7 @@ template <int Slots>
 __device__ inline void CountedHandoff<Arrivals>::init_slots(uint64_t* barrier) {
 #pragma unroll
   for (int slot = 0; slot < Slots; ++slot) init(barrier + slot);
+  fence_proxy_async_shared_cta();
 }
 template <int Arrivals>
 __device__ inline void CountedHandoff<Arrivals>::publish(uint64_t* barrier) {
@@ -66,6 +67,7 @@ __device__ inline void AsyncRing<Slots, ReadyArrivals, FreeArrivals>::init(uint6
     Ready::init(ready + slot);
     Free::init(free + slot);
   }
+  fence_proxy_async_shared_cta();
 }
 
 template <int Id, int Threads>

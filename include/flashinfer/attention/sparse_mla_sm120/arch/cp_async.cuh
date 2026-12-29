@@ -34,30 +34,35 @@
 
 __device__ __forceinline__ void cp_async_4B(void* smem_ptr, const void* gmem_ptr) {
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(addr), "l"(gmem_ptr));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(addr), "l"(gmem_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_8B(void* smem_ptr, const void* gmem_ptr) {
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(addr), "l"(gmem_ptr));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(addr), "l"(gmem_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_16B(void* smem_ptr, const void* gmem_ptr) {
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(addr), "l"(gmem_ptr));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(addr), "l"(gmem_ptr) : "memory");
 }
 
 __device__ __forceinline__ void cp_async_16B_l2(void* smem_ptr, const void* gmem_ptr) {
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(addr), "l"(gmem_ptr));
+  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(addr), "l"(gmem_ptr)
+               : "memory");
 }
 
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n"); }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_all;\n"); }
+__device__ __forceinline__ void cp_async_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void cp_async_wait_all() {
+  asm volatile("cp.async.wait_all;\n" ::: "memory");
+}
 
 template <int N>
 __device__ __forceinline__ void cp_async_wait_group() {
-  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
 }
 
 // cp.async.bulk: SM90+ bulk global → shared (mbarrier-based completion)
@@ -68,7 +73,8 @@ __device__ __forceinline__ void cp_async_bulk_g2s(void* smem_dst, const void* gm
   asm volatile(
       "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
       " [%0], [%1], %2, [%3];\n" ::"r"(dst_addr),
-      "l"(gmem_src), "r"(bytes), "r"(mbar_addr));
+      "l"(gmem_src), "r"(bytes), "r"(mbar_addr)
+      : "memory");
 }
 
 // cp.async.bulk with L2 cache hint (evict_first for streaming KV data)
@@ -80,7 +86,8 @@ __device__ __forceinline__ void cp_async_bulk_g2s_l2hint(void* smem_dst, const v
   asm volatile(
       "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
       " [%0], [%1], %2, [%3], %4;\n" ::"r"(dst_addr),
-      "l"(gmem_src), "r"(bytes), "r"(mbar_addr), "l"(cache_policy));
+      "l"(gmem_src), "r"(bytes), "r"(mbar_addr), "l"(cache_policy)
+      : "memory");
 }
 
 // cp.async.bulk.prefetch: warm L2 for a future bulk copy. Pure hint, no
