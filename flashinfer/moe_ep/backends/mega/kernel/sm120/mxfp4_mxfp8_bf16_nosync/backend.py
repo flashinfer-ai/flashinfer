@@ -29,17 +29,13 @@ from ......core.validation.common import (
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
-from ..mxfp4_mxfp8_bf16_cake.cake_staging import (
-    quantize_activations_k32,
-    validate_forward_inputs,
-)
+from ..mxfp4_mxfp8_bf16_cake.cake_staging import validate_forward_inputs
 from .config import MAX_TOKENS_PER_RANK, Sm120_Mxfp4_Mxfp8_Bf16_Nosync_MegaMoeConfig
 from .weights import (
     NosyncMegaWeights,
     preprocess_mega_weights,
     validate_transformed_mega_weights,
 )
-from .quant import quantize_activations_mxfp4, quantize_activations_nvfp4
 from .workspace import NosyncWorkspace, wide_build
 
 if TYPE_CHECKING:
@@ -218,6 +214,8 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
         self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
     ) -> None:
         ws: NosyncWorkspace = workspace
+        fwd_uniform_t = ws._forward_uniform_t
+        ws._forward_uniform_t = None
         rows = int(t.hidden_states.shape[0])
         bound = ws.compile_tokens_per_rank
         if bound is not None and rows > bound:
@@ -225,27 +223,61 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
                 f"{KERNEL_NAME}: compile_tokens_per_rank={bound} is below this rank's "
                 f"{rows} tokens"
             )
-        if quantize_input:
-            activation = self._kernel_config.activation
-            if activation == "nvfp4":
-                codes, exponents = quantize_activations_nvfp4(
-                    t.hidden_states, self._kernel_config.input_scale
-                )
-            elif activation == "mxfp4":
-                codes, exponents = quantize_activations_mxfp4(t.hidden_states)
-            else:
-                codes, exponents = quantize_activations_k32(t.hidden_states)
-        else:
-            codes, exponents = (
-                t.hidden_states.view(torch.uint8),
-                t.scales.view(torch.uint8),
+        uniform_t = (
+            int(fwd_uniform_t)
+            if fwd_uniform_t is not None
+            else (int(bound) if bound is not None else rows)
+        )
+        if rows > 0:
+            topk_ids = (
+                t.topk_ids if t.topk_ids.is_contiguous() else t.topk_ids.contiguous()
             )
-        ws.x[:rows].copy_(codes)
-        ws.x_sf[:rows].copy_(exponents)
-        ws.topk_idx[:rows].copy_(t.topk_ids)
-        ws.topk_weights[:rows].copy_(t.topk_weights)
-        if rows == 0:  # the kernel runs one fully masked row for a rank without tokens
-            ws.topk_idx[0].fill_(-1)
+            topk_weights = (
+                t.topk_weights
+                if t.topk_weights.is_contiguous()
+                else t.topk_weights.contiguous()
+            )
+            if quantize_input:
+                x_bf16 = (
+                    t.hidden_states
+                    if t.hidden_states.is_contiguous()
+                    else t.hidden_states.contiguous()
+                )
+                ws._staged = (
+                    rows,
+                    uniform_t,
+                    x_bf16,
+                    ws.x,
+                    ws.x_sf,
+                    topk_ids,
+                    topk_weights,
+                )
+            else:
+                x_q = t.hidden_states.view(torch.uint8)
+                if not x_q.is_contiguous():
+                    x_q = x_q.contiguous()
+                x_sf = t.scales.view(torch.uint8)
+                if not x_sf.is_contiguous():
+                    x_sf = x_sf.contiguous()
+                ws._staged = (
+                    rows,
+                    uniform_t,
+                    ws._no_bf16,
+                    x_q,
+                    x_sf,
+                    topk_ids,
+                    topk_weights,
+                )
+        else:
+            ws._staged = (
+                0,
+                uniform_t,
+                ws._no_bf16,
+                ws.x,
+                ws.x_sf,
+                ws.topk_idx,
+                ws.topk_weights,
+            )
         ws.staged_rows = rows
 
     def workspace_output(self, workspace: Any) -> torch.Tensor:
@@ -259,13 +291,12 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
         output: torch.Tensor | None,
     ) -> torch.Tensor:
         ws: NosyncWorkspace = workspace
-        rows = ws.staged_rows
-        launch_rows = max(rows, 1)
+        rows, uniform_t, x_bf16, x_q, x_sf, topk_ids, topk_weights = ws._staged
         direct = (
             output is not None
             and output.dtype == torch.bfloat16
             and output.is_contiguous()
-            and output.shape[0] >= launch_rows
+            and output.shape[0] >= rows
             and output.shape[1] == ws.hidden
         )
         y = output if direct else ws.output
@@ -273,13 +304,21 @@ class Sm120Mxfp4Mxfp8NosyncMegaKernelBackend(MegaKernelBackend):
         ws.launch(
             y,
             transformed_weights,
-            launch_rows,
+            x_bf16,
+            x_q,
+            x_sf,
+            topk_ids,
+            topk_weights,
+            rows,
+            uniform_t,
             config.swiglu_limit,
             config.tokens_per_item,
+            config.input_scale,
             config.inter_scale,
         )
         if output is not None and not direct:
-            output[:rows].copy_(ws.output[:rows])
+            if rows > 0:
+                output[:rows].copy_(ws.output[:rows])
             return output
         return y[:rows]
 

@@ -24,6 +24,8 @@ device communicator the kernel's GIN puts use.
 from __future__ import annotations
 
 import functools
+import math
+import socket
 from typing import Any
 
 import torch
@@ -31,10 +33,14 @@ import torch
 ERROR_INDEX = 3
 EPOCH_INDEX = 5
 FLAG_INDEX = 8  # kCtrFlag: per kind, the epoch whose flags from every rank arrived
-_CTR_SLOT = 14
+PFGO_INDEX = 16  # kCtrPfGo: wait-window prefetch release epoch
+_CTR_SLOT = 13
 # GIN contexts (queue-pair sets): CTAs spread their puts over them; on RTX 6000D EP8 four beat one
 # (1.8 vs 2.5 ms at 128 tokens per rank) and sixteen added signal-poll cost at small batches.
 GIN_CONTEXTS = 4
+_AUTO_P2P_COMM_WEIGHT_RATIO = 0.037
+_AUTO_ALL_GIN_P2P_BYTES = 1 << 20
+_AUTO_ALL_GIN_NIC_BYTES = 13 << 19
 
 
 def counter_ints(wide: bool = False) -> int:
@@ -47,10 +53,10 @@ def counter_ints(wide: bool = False) -> int:
     max_local = 2048 // max_world
     # kMaxTiles: the capacity's tokens per rank, top-8, 8 per tile
     max_tiles = max_local + max_world * MAX_TOKENS_PER_RANK
-    gin_counts = 2 + 4  # dispatch, combine, the four GIN row chunks (kGinCounts)
-    return (
-        14 + max_local + max_tiles + gin_counts * max_world + 2 * gin_counts * max_world
-    )
+    gin_counts = 3 + 4  # route, dispatch, combine, the four GIN row chunks (kGinCounts)
+    # 19 scalar counters + kCtrNcopy[W] + kCtrCombSent[W] + kCtrL1[T] + kCtrTile[T], aligned to 8B for u64 gin_cum
+    ctr_cum = (19 + 2 * max_world + 2 * max_tiles + 1) & ~1
+    return ctr_cum + 2 * gin_counts * max_world
 
 
 def _align(value: int, alignment: int) -> int:
@@ -68,9 +74,11 @@ def act_scale_bytes(n: int, activation: str = "mxfp8") -> int:
 
 
 def pool_row_bytes(hidden: int, activation: str = "mxfp8") -> int:
-    """An expert-pool row: the quantized token, its scales and the source's (token * 8 + k), padded to 16 bytes."""
-    return act_bytes(hidden, activation) + _align(
-        act_scale_bytes(hidden, activation) + 4, 16
+    """An expert-pool row: quantized token + 16B-aligned scales + 16B meta tail (kernel: pool_row_bytes)."""
+    return (
+        act_bytes(hidden, activation)
+        + _align(act_scale_bytes(hidden, activation), 16)
+        + 16
     )
 
 
@@ -86,36 +94,22 @@ def buffer_layout(
     activation: str = "mxfp8",
 ) -> list[int]:
     """Byte offsets of the symmetric buffer, in the order the binding reads them:
-    [total, x, x_sf, topk_idx, topk_weights, pool, recv_cnt, recv_flag, comb, comb_flag,
-    route, route_flag, inter, inter_s, ctr, stage_row, inbox, stage_comb, comb_gin, cidx,
-    stage_route]. Every region sits at the same offset on every rank; pool /
-    recv_* / route* are written by the other ranks, comb by the expert ranks, the rest only
-    locally. route holds, per source rank, its routes to each local expert and the number of its
-    tokens routed here. The last six regions (empty without NIC pairs) serve GIN, which sends a
-    token once per rank: per GIN rank a block staged for it / received from it, its slot table
-    (packed in the expert rank's (local expert, slot) order, ending where the token rows start)
-    then the token rows (packed), so one put carries both; the partials staged for and received
-    from GIN ranks; the packed row of each (token, k); the routing counts staged for GIN ranks.
-    ``wide``: the layout of the 32-rank kernel build (a larger counter block). ``activation``: the
-    kernel's activation format (the staged rows, the pool rows and the intermediate shrink with 4-bit
-    values)."""
+    [total, x, x_sf, topk_idx, topk_weights, pool, recv_flag, comb, comb_flag, route,
+    route_flag, inter, inter_s, ctr, qbuf, qmeta, stage_row, stage_comb, comb_gin, cidx,
+    stage_route]. Every region sits at the same offset on every rank; both P2P and GIN
+    dispatch land directly in ``pool`` using unified tight per-sender packing."""
     epr = experts // ranks
-    # expert pool: per source rank its routes here, packed (a token reaches each local expert at
-    # most once); the FC1 output: those rows plus each expert's last partial tile (64-token items)
-    rows = ranks * capacity * min(topk, epr)
+    ps = capacity * min(topk, epr)
+    rows = ranks * ps
     inter_rows = rows + epr * 64
     row_bytes = pool_row_bytes(hidden, activation)
-    gin_block = _align(capacity * topk * 4, 16) + capacity * row_bytes  # per GIN rank
-    # staged per GIN rank: that block, or a call's routed copies when they go in chunks
-    stage_block = max(gin_block, capacity * min(topk, epr) * row_bytes)
     sizes = (
         capacity * act_bytes(hidden, activation),
         capacity * act_scale_bytes(hidden, activation),
         capacity * topk * 8,
         capacity * topk * 4,
         rows * row_bytes,
-        ranks * epr * 4,
-        ranks * 4,
+        16 * ranks * 4,  # up to 8 P2P dispatch chunks per sender + headroom
         capacity * topk * hidden * 2,
         ranks * 4,
         2 * ranks * (epr + 1) * 4,  # two halves, by epoch parity
@@ -123,12 +117,13 @@ def buffer_layout(
         inter_rows * act_bytes(intermediate, activation),
         inter_rows * act_scale_bytes(intermediate, activation),
         counter_ints(wide) * 4,
-        ranks * stage_block if gin else 0,
-        ranks * gin_block if gin else 0,
+        capacity * row_bytes,
+        capacity * topk * 8,
+        ranks * ps * row_bytes if gin else 0,
         ranks * capacity * topk * hidden * 2 if gin else 0,
         ranks * capacity * topk * hidden * 2 if gin else 0,
         capacity * topk * 4 if gin else 0,
-        ranks * (epr + 1) * 4 if gin else 0,
+        2 * ranks * epr * 4 if gin else 0,  # two halves, by epoch parity
     )
     offsets, cursor = [], 0
     for size in sizes:
@@ -218,9 +213,13 @@ class NosyncWorkspace:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.staged_rows = 0
         self.compile_tokens_per_rank: int | None = None
+        self._forward_uniform_t: int | None = None
+        self._p2p_ws: NosyncWorkspace | None = None
+        self._p2p_max_t = 0
+        self._all_gin_min_t = 0
         self.gin: list[
             int
-        ] = []  # [device ncclDevComm*, ncclWindow_t, GIN rank mask, contexts]
+        ] = []  # [device ncclDevComm*, ncclWindow_t, GIN rank mask, contexts, max_nic_peers]
         self._gin_type: int | None = None
         self._gin_session: tuple[Any, int] | None = None
         self._symm_handle: Any = None
@@ -249,7 +248,7 @@ class NosyncWorkspace:
             self.buffer.zero_()
             self.peer_ptrs = [int(p) for p in self._symm_handle.buffer_ptrs]
         else:
-            self._init_nccl_window(num_bytes, transport)
+            self._init_nccl_window(num_bytes, transport, fast_math)
         self.module = kernel_module(
             fast_math,
             self._gin_type if self.gin else None,
@@ -263,17 +262,67 @@ class NosyncWorkspace:
         self.x_sf = self._view(
             2, (capacity, act_scale_bytes(hidden, activation)), torch.uint8
         )
-        # the dequantization inputs of the NVFP4 kernel, unused (empty) in the others
+        # unused placeholder views for non-NVFP4 alpha / pre-quantized x_bf16
         self._no_alpha = torch.empty(0, dtype=torch.float32, device=self.device)
+        self._no_bf16 = torch.empty(0, dtype=torch.bfloat16, device=self.device)
         self.topk_idx = self._view(3, (capacity, top_k), torch.int64)
         self.topk_weights = self._view(4, (capacity, top_k), torch.float32)
         self.output = torch.zeros(
             capacity, hidden, dtype=torch.bfloat16, device=self.device
         )
+        self._staged: tuple[Any, ...] = (
+            0,
+            0,
+            self._no_bf16,
+            self.x,
+            self.x_sf,
+            self.topk_idx,
+            self.topk_weights,
+        )
         self.destroyed = False
 
+    def _auto_p2p_max_tokens(self) -> int:
+        row_bytes = pool_row_bytes(self.hidden, self.activation)
+        comm_per_tok = self.top_k * (row_bytes + 2 * self.hidden)
+        weight_bytes = (
+            (self.num_experts // self.world_size)
+            * (3 * self.hidden * self.intermediate)
+            // 2
+        )
+        return int((_AUTO_P2P_COMM_WEIGHT_RATIO * weight_bytes) // comm_per_tok)
+
+    def _auto_all_gin_min_tokens(self, max_nic_peers: int) -> int:
+        p2p_peers = (self.world_size - 1) - max_nic_peers
+        if p2p_peers <= 0 or max_nic_peers <= 0:
+            return 0
+        row_bytes = pool_row_bytes(self.hidden, self.activation)
+        comm_per_tok = self.top_k * (row_bytes + 2 * self.hidden)
+        p2p_comm_per_tok = comm_per_tok * p2p_peers / float(self.world_size - 1)
+        nic_comm_per_tok = comm_per_tok * max_nic_peers / float(self.world_size - 1)
+        return max(
+            1,
+            math.ceil(_AUTO_ALL_GIN_P2P_BYTES / p2p_comm_per_tok),
+            math.ceil(_AUTO_ALL_GIN_NIC_BYTES / nic_comm_per_tok),
+        )
+
+    def _can_p2p_all(self) -> bool:
+        devs: list[Any] = [None] * self.world_size
+        torch.distributed.all_gather_object(
+            devs, torch.cuda.current_device(), group=self.group
+        )
+        my_dev = devs[self.rank]
+        local_ok = len(set(devs)) == self.world_size and all(
+            torch.cuda.can_device_access_peer(my_dev, d) for d in devs if d != my_dev
+        )
+        peer_ok: list[Any] = [None] * self.world_size
+        torch.distributed.all_gather_object(peer_ok, local_ok, group=self.group)
+        return all(peer_ok)
+
     def _init_nccl_window(
-        self, num_bytes: int, transport: str | tuple[int, ...]
+        self,
+        num_bytes: int,
+        transport: str | tuple[int, ...],
+        fast_math: bool,
     ) -> None:
         """The buffer as one NCCL symmetric window on the group's communicator: load/store peer
         pointers where NCCL maps a pair, NCCL GIN for the rest ("auto"), for every other rank
@@ -327,10 +376,37 @@ class NosyncWorkspace:
                 f"ranks {[w for w in range(ranks) if mask >> w & 1]} need the NIC transport, "
                 "but the NCCL communicator offers no GIN"
             )
+        max_nic_peers = max(bin(int(m)).count("1") for m in masks)
         self.peer_ptrs = [0 if mask >> w & 1 else peers[w] for w in range(ranks)]
-        self.gin = [dev_comm, win, mask, contexts] if mask else []
+        self.gin = [dev_comm, win, mask, contexts, max_nic_peers] if mask else []
         self._gin_type = gin_type
         self.buffer = torch.as_tensor(_DeviceBytes(base, num_bytes), device="cuda")
+        if transport == "auto" and max_nic_peers != 0:
+            hosts: list[Any] = [None] * ranks
+            torch.distributed.all_gather_object(
+                hosts, socket.gethostname(), group=group
+            )
+            single_node = len(set(hosts)) == 1
+            if single_node and ranks <= 8:
+                p2p_max_t = self._auto_p2p_max_tokens()
+                p2p_tcap = min(self.capacity, p2p_max_t)
+                if p2p_tcap >= 1 and self._can_p2p_all():
+                    self._p2p_ws = NosyncWorkspace(
+                        group=group,
+                        rank=rank,
+                        world_size=ranks,
+                        num_experts=self.num_experts,
+                        capacity=p2p_tcap,
+                        top_k=self.top_k,
+                        hidden=self.hidden,
+                        intermediate=self.intermediate,
+                        transport="p2p",
+                        fast_math=fast_math,
+                        activation=self.activation,
+                    )
+                    self._p2p_max_t = p2p_tcap
+            if 0 < max_nic_peers < ranks - 1:
+                self._all_gin_min_t = self._auto_all_gin_min_tokens(max_nic_peers)
 
     def _view(
         self, slot: int, shape: tuple[int, ...], dtype: torch.dtype
@@ -346,13 +422,49 @@ class NosyncWorkspace:
         self,
         y: torch.Tensor,
         weights: Any,
+        x_bf16: torch.Tensor,
+        x_q: torch.Tensor,
+        x_sf: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
         num_tokens: int,
+        uniform_t: int,
         swiglu_limit: float,
         tokens_per_item: int | None,
+        input_scale: float = 1.0,
         inter_scale: float = 1.0,
     ) -> None:
+        if (
+            self._p2p_ws is not None
+            and uniform_t <= self._p2p_max_t
+            and num_tokens <= self._p2p_ws.capacity
+        ):
+            self._p2p_ws.launch(
+                y,
+                weights,
+                x_bf16,
+                x_q,
+                x_sf,
+                topk_ids,
+                topk_weights,
+                num_tokens,
+                uniform_t,
+                swiglu_limit,
+                tokens_per_item,
+                input_scale,
+                inter_scale,
+            )
+            return
+        force_all_gin = (
+            self._all_gin_min_t > 0 and uniform_t >= self._all_gin_min_t
+        )
         self.module.megamoe_sm120_mxfp4_fused(
             y,
+            x_bf16,
+            x_q,
+            x_sf,
+            topk_ids,
+            topk_weights,
             self.buffer,
             self.peer_ptrs,
             self.rank,
@@ -362,6 +474,7 @@ class NosyncWorkspace:
             weights.w2_scale,
             self._no_alpha if weights.w13_alpha is None else weights.w13_alpha,
             self._no_alpha if weights.w2_alpha is None else weights.w2_alpha,
+            float(input_scale),
             float(inter_scale),
             self.offsets,
             [
@@ -372,9 +485,11 @@ class NosyncWorkspace:
                 self.capacity,
             ],
             num_tokens,
+            uniform_t,
             float(swiglu_limit),
             self.gin,
             tokens_per_item or 0,
+            force_all_gin,
         )
 
     def error(self) -> int:
@@ -382,18 +497,25 @@ class NosyncWorkspace:
         (a rank that never entered the call) records its code here and the kernel exits instead of
         hanging; each call clears it on entry. Synchronizes with the device."""
         ctr = self._view(_CTR_SLOT, (EPOCH_INDEX + 1,), torch.int32)
-        return int(ctr[ERROR_INDEX].item())
+        err = int(ctr[ERROR_INDEX].item())
+        if err == 0 and self._p2p_ws is not None:
+            err = self._p2p_ws.error()
+        return err
 
     def set_epoch(self, epoch: int) -> None:
         """Make ``epoch`` (modulo 2^32) the last call's epoch: the counter and the flags the other
         ranks wrote here. Tests use it to cross the epoch's wrap; every rank calls it between
         calls (no kernel in flight), then the EP group synchronizes."""
+        if self._p2p_ws is not None:
+            self._p2p_ws.set_epoch(epoch)
         value = (epoch + 2**31) % 2**32 - 2**31  # the int32 with these 32 bits
-        ctr = self._view(_CTR_SLOT, (FLAG_INDEX + 3,), torch.int32)
+        ctr = self._view(_CTR_SLOT, (PFGO_INDEX + 1,), torch.int32)
         ctr[EPOCH_INDEX] = value
         ctr[FLAG_INDEX : FLAG_INDEX + 3] = value  # the local copies of the peers' flags
-        # recv_flag, comb_flag, route_flag: one int per source rank
-        for slot in (7, 9, 11):
+        ctr[PFGO_INDEX] = value
+        # recv_flag (16 * W for chunked P2P), comb_flag (W), route_flag (W)
+        self._view(6, (16 * self.world_size,), torch.int32).fill_(value)
+        for slot in (8, 10):
             self._view(slot, (self.world_size,), torch.int32).fill_(value)
         torch.cuda.synchronize(self.device)
 
@@ -402,6 +524,9 @@ class NosyncWorkspace:
         if self.destroyed:
             return
         self.destroyed = True
+        if self._p2p_ws is not None:
+            self._p2p_ws.destroy()
+            self._p2p_ws = None
         torch.cuda.synchronize(self.device)
         self.x = self.x_sf = self.topk_idx = self.topk_weights = None
         self.buffer = None

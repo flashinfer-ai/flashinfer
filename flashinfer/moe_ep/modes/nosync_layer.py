@@ -332,10 +332,10 @@ class MoEEpNosyncLayer(nn.Module):
         except AttributeError:
             return getattr(self._modules["base"], name)
 
-    def _uses_nosync(self, rows: int, bound: int | None) -> bool:
+    def _uses_nosync(self, rows: int, bound: int | None) -> tuple[bool, int]:
         self._ensure_nosync()
         if self.nosync is None:
-            return False
+            return False, rows if bound is None else bound
         if bound is None:
             bound = rows
             if self._world > 1 and not torch.cuda.is_current_stream_capturing():
@@ -344,13 +344,14 @@ class MoEEpNosyncLayer(nn.Module):
                     largest, op=torch.distributed.ReduceOp.MAX, group=self._group
                 )
                 bound = int(largest.item())
-        return bound <= self._limit
+        return bound <= self._limit, bound
 
     def forward(self, t: "MoEEpTensors", **kwargs: Any) -> torch.Tensor:
         """``base.forward`` for large calls; the nosync kernel for small ones (``kwargs`` of
         ``base.forward`` that select its workspaces or graph state do not apply there)."""
-        self.last_call_nosync = self._uses_nosync(t.num_tokens, None)
+        self.last_call_nosync, bound = self._uses_nosync(t.num_tokens, None)
         if self.last_call_nosync:
+            self.nosync._ensure_workspace()._forward_uniform_t = bound
             view = bool(kwargs.get("return_workspace_view", False))
             return self.nosync.forward(t, return_workspace_view=view)
         return self.base.forward(t, **kwargs)
@@ -362,9 +363,12 @@ class MoEEpNosyncLayer(nn.Module):
         compile_tokens_per_rank: int | None = None,
         **kwargs: Any,
     ) -> None:
-        self.last_call_nosync = self._uses_nosync(t.num_tokens, compile_tokens_per_rank)
+        self.last_call_nosync, bound = self._uses_nosync(
+            t.num_tokens, compile_tokens_per_rank
+        )
         self._staged = self.nosync if self.last_call_nosync else self.base
         if self.last_call_nosync:
+            self.nosync._ensure_workspace()._forward_uniform_t = bound
             self.nosync.stage_inputs(t, compile_tokens_per_rank=compile_tokens_per_rank)
         else:
             self.base.stage_inputs(
