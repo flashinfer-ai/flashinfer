@@ -229,6 +229,10 @@ class TmemCResource(MemoryResource):
     tmem_raw_addr: Any = None
     idesc: Any = None
     scale_d: Any = None
+    # Overlap-window indices. Declared so kernels assign them a first value
+    # rather than creating them under the caller's runtime control flow.
+    _mma_local_idx: Any = None
+    _epi_local_idx: Any = None
     _alloc_c: Constexpr[Optional[TmemAllocation]] = None
     packed_epilogue: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     t2r_rmem: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()

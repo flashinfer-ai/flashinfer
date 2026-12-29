@@ -62,6 +62,16 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_config import DType
 assert DType.BF16
 assert "cutlass.experimental.task_scheduling" not in sys.modules
 assert "cutlass.experimental.task_scheduling.resources" not in sys.modules
+
+from flashinfer.prims_ts.moe.partition import MoeLocalizedKernelResources
+assert MoeLocalizedKernelResources
+assert "cutlass.experimental.task_scheduling" not in sys.modules
+assert "cutlass.experimental.task_scheduling.resources" not in sys.modules
+
+from flashinfer.locality_domain import locality_domain_id_unsupported_reason
+assert callable(locality_domain_id_unsupported_reason)
+assert "cutlass.experimental.task_scheduling" not in sys.modules
+assert "cutlass.experimental.task_scheduling.resources" not in sys.modules
 """
     )
 
@@ -232,10 +242,13 @@ sys.meta_path.insert(0, _Stub())
 
 
 @pytest.mark.cpu_only
-def test_prims_ts_directory_still_collects_without_cutlass_experimental(tmp_path):
-    """``tests/prims_ts`` must COLLECT cleanly on a DSL that lacks 4.7.
+@pytest.mark.parametrize("test_dir", ("tests/prims_ts", "tests/cpu/prims_ts"))
+def test_prims_ts_directory_still_collects_without_cutlass_experimental(
+    tmp_path, test_dir
+):
+    """Each Prims-TS test directory must COLLECT cleanly on a DSL that lacks 4.7.
 
-    ``collect_ignore`` in ``tests/prims_ts/conftest.py`` is hand-maintained: a new
+    ``collect_ignore`` in each directory's ``conftest.py`` is hand-maintained: a new
     test module that imports the vendored kernels at module scope cannot be marked
     during collection, only dropped before it, and forgetting to list it silently
     reintroduces #5213 (``ERROR tests/prims_ts``) on every pre-4.7 lane.
@@ -260,7 +273,7 @@ def test_prims_ts_directory_still_collects_without_cutlass_experimental(tmp_path
             sys.executable,
             "-m",
             "pytest",
-            "tests/prims_ts",
+            test_dir,
             "--collect-only",
             "-q",
             "--color=no",
@@ -275,8 +288,8 @@ def test_prims_ts_directory_still_collects_without_cutlass_experimental(tmp_path
     )
 
     assert result.returncode == 0, (
-        "tests/prims_ts failed to collect under a simulated CUTLASS DSL 4.6.\n"
+        f"{test_dir} failed to collect under a simulated CUTLASS DSL 4.6.\n"
         "If this is a newly added module that imports the Prims-TS kernels at "
-        "module scope, add it to collect_ignore in tests/prims_ts/conftest.py.\n"
+        f"module scope, add it to collect_ignore in {test_dir}/conftest.py.\n"
         f"exit={result.returncode}\n{result.stdout}\n{result.stderr}"
     )

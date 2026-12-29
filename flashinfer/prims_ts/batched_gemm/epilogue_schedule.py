@@ -9,7 +9,7 @@ barriers. Explicit steps also support interleaved gated NVFP4 output.
 Legacy and overlap-window epilogues keep their existing schedules.
 """
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum
 
 from .config_types import DType
@@ -334,6 +334,14 @@ class EpilogueStepPlan:
     retained_fragments: tuple[int, ...]
     peak_payload_words: int
     gated: bool = False
+    fc1_rolled_actions: tuple[EpilogueAction, ...] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self):
+        # Kernels read this inside runtime loops, where the DSL rejects the
+        # folding loop's data-dependent Python writes.
+        object.__setattr__(self, "fc1_rolled_actions", self._fold_fc1_actions())
 
     @property
     def fragment_count(self):
@@ -397,15 +405,18 @@ class EpilogueStepPlan:
         # Steps with identical lowered instructions share a compilation.
         return tuple(tuple(asdict(a).values()) for a in self.actions)
 
-    @property
-    def fc1_rolled_actions(self):
+    def _fold_fc1_actions(self):
         """One output-unit body when the validated schedule repeats exactly.
 
         Preserve the legacy rolled FC1 loop without bypassing the planner's
         actions or waits. Grouped emissions and early release retain their
         general lowering. Fragment/slot addresses advance at runtime.
         """
-        if not self.gated or self.after_release:
+        if (
+            not self.gated
+            or all(a.op != EpilogueOp.RELEASE for a in self.actions)
+            or self.after_release
+        ):
             return ()
         blocks, current = [], []
         for action in self.before_release:

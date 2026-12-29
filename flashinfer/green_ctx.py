@@ -31,7 +31,6 @@ except ImportError as e:
     ) from e
 
 from .api_logging import flashinfer_api
-from .cake_fmha import enable_cake_fmha_sm_partitions
 from .cuda_utils import checkCudaErrors
 from .utils import get_compute_capability, round_up
 
@@ -108,6 +107,11 @@ def split_resource_by_sm_count(
 def create_green_ctx_streams(
     cu_dev: CUdevResource, resources: List[CUdevResource]
 ) -> List[torch.Stream]:
+    # Imported here: a module-level import would make every kernel that
+    # queries locality domains key its strict CuTe-DSL cache on the attention
+    # stack (cake_fmha -> decode -> mla).
+    from .cake_fmha import enable_cake_fmha_sm_partitions
+
     # cake_fmha's small-M decode plans its split count on the launch
     # stream's SMs (the default); turn that back on if the process had
     # turned it off, since these streams run on an SM partition.

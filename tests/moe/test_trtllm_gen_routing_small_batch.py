@@ -247,6 +247,8 @@ def run_routing(
         int(ActivationType.Swiglu),
         True,  # norm_topk_prob (unused by these methods)
         replay,
+        None,  # locality_counters_side0
+        None,  # locality_counters_side1
     )
     outs = list(out)
     t = {i: torch.from_dlpack(outs[i]) for i in range(1, 7)}

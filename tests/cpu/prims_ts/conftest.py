@@ -58,6 +58,7 @@ if not HAS_PRIMS_TS_RUNTIME:
         "test_moe_bf16_prefill_tiles.py",
         "test_moe_bf16_support.py",
         "test_moe_compile_cache.py",
+        "test_moe_locality_runner.py",
         "test_moe_nvfp4_support.py",
     ]
 

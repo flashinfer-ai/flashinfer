@@ -88,5 +88,8 @@ def test_high_throughput_gpu_workloads_have_valid_register_budgets(
         manager = _ProductionTaskManager.__new__(_ProductionTaskManager)
         manager.tasks = tasks
         manager._verbose = False
+        # TaskManager.__init__'s default, which production kernels keep;
+        # newer DSLs read it here and older ones ignore it.
+        manager.num_cta_ranks = None
         manager._verify_warp_group_registers()
         manager._verify_register_budget()

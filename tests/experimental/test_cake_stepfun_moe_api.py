@@ -1188,6 +1188,8 @@ def _staged_routing_args(
             activation,
             norm_topk_prob,
             replay,
+            None,
+            None,
         )
     elif precision == "fp8":
         args = (
@@ -1205,6 +1207,8 @@ def _staged_routing_args(
             activation,
             norm_topk_prob,
             replay,
+            None,
+            None,
         )
     elif precision == "nvfp4":
         args = (
@@ -1225,6 +1229,8 @@ def _staged_routing_args(
             norm_topk_prob,
             [],  # No routing metadata: run the routing kernel.
             replay,
+            None,
+            None,
         )
     elif precision == "mxfp8":
         args = (
@@ -1242,6 +1248,8 @@ def _staged_routing_args(
             int(inner.fp8_quantization_type),
             norm_topk_prob,
             replay,
+            None,
+            None,
         )
     else:
         raise KeyError(precision)
