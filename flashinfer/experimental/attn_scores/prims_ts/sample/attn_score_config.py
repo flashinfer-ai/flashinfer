@@ -415,7 +415,7 @@ class SampleConfigMaxCtas:
     # ---------------------------------------------------------------------------
     # ABI
     # ---------------------------------------------------------------------------
-    # FP16 accumulation: None uses FP32, False uses checked unit scales, True rebases Q.
+    # FP16 accumulation: None uses FP32; False skips Q rescale (unit k_scale); True scales Q by 2^-9.
     fp16_rescale: bool | None = dataclasses.field(default=None, repr=False)
     # Query heads per token.
     heads: int

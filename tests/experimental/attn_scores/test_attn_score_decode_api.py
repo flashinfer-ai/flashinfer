@@ -22,6 +22,7 @@ from tests.experimental.attn_scores.attn_score_reference import (
     check_decode,
     decode_case,
     fp8,
+    head_split_decode_case,
     reference_scores,
     requires_sm100f,
 )
@@ -1092,125 +1093,112 @@ def test_qwen38_paged_decode_auto_enables_uniform_query_weight(uniform_query_wei
 )
 def test_scaled_fp16_paged_decode(heads, top_k):
     """Each query row's own head weights pick its winners, eager and replayed."""
-    from flashinfer import FP8PagedMQATopKWrapper
-
     # With next_n=5 the second request starts at odd row 5.
     next_n = 5
-    wrapper = FP8PagedMQATopKWrapper(
-        max_context_length=8192,
-        max_chunk_size=2 * next_n,
-        max_batch_size=2,
-        device="cuda",
-        num_heads=heads,
-        page_size=32,
+    case = head_split_decode_case(
+        2, next_n, heads, keys=8192, page_size=32, top_k=top_k
+    )
+    wrapper = make_wrapper(
+        case,
+        heads=heads,
+        max_keys=8192,
         top_k=top_k,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
         weights_dtype=torch.float16,
         logits_dtype=torch.float16,
     )
-    lengths = torch.full((2,), 8192, device="cuda", dtype=torch.int32)
-    # Keys [top_k, 2 * top_k) match head 0 and keys [2 * top_k, 3 * top_k) head 1.
-    pages_k = top_k // 32
-    table = torch.zeros((2, 256), device="cuda", dtype=torch.int32)
-    table[:, pages_k : 2 * pages_k] = 1
-    table[:, 2 * pages_k : 3 * pages_k] = 2
-    pool = torch.zeros((3, 32, 1, 132), device="cuda", dtype=torch.uint8)
-    pages = pool.view(3, -1)
-    keys = pages[:, : 32 * 128].view(torch.float8_e4m3fn).view(3, 32, 128)
-    keys[1, :, :64].fill_(2)
-    keys[2, :, 64:].fill_(2)
-    pages[:, 32 * 128 :].view(torch.float32).fill_(1)
-    q = torch.zeros((2, next_n, heads, 128), device="cuda")
-    q[:, :, 0, :64] = 448
-    q[:, :, 1, 64:] = 448
-    q = q.to(torch.float8_e4m3fn)
     # Even rows weight head 0, odd rows head 1, so a row read from its
     # neighbour's weights selects the other key range.
     odd = (torch.arange(2 * next_n, device="cuda") % 2).view(2, next_n)
-    weights = torch.zeros((2, next_n, heads), device="cuda", dtype=torch.float16)
 
     def set_weights(flip):
         side = odd ^ flip
-        weights[..., 0] = torch.where(side == 0, 1 / 128, 1 / 1024)
-        weights[..., 1] = torch.where(side == 1, 1 / 128, 1 / 1024)
+        case.weights[..., 0] = torch.where(side == 0, 1 / 128, 1 / 1024)
+        case.weights[..., 1] = torch.where(side == 1, 1 / 128, 1 / 1024)
         winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
         return winners + top_k * (side[..., None] + 1).to(torch.int32)
 
     expected = set_weights(0)
-    wrapper.plan(lengths, table, next_n=next_n)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
     with pytest.raises(ValueError, match="torch.float16"):
-        wrapper.run(q, weights.float(), pool)
-    actual = wrapper.run(q, weights, pool)
+        wrapper.run(case.q, case.weights.float(), case.pool)
+    actual = wrapper.run(case.q, case.weights, case.pool)
     assert torch.equal(actual.view(2, next_n, top_k).sort().values, expected)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        wrapper.plan(lengths, table, next_n=next_n)
-        indices = wrapper.run(q, weights, pool)
+        wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+        indices = wrapper.run(case.q, case.weights, case.pool)
     indices.fill_(-2)
     expected = set_weights(1)
     graph.replay()
     assert torch.equal(indices.view(2, next_n, top_k).sort().values, expected)
 
 
-def test_scaled_fp16_pipeline_sampler_odd_rows():
-    """H4 FP16 pipeline K1 aligns odd query rows and reads each row's weights.
+@pytest.mark.parametrize("bg", [0.5, 0.0], ids=["k1_nonzero_bg", "k4_overflow_bg"])
+def test_scaled_fp16_pipeline_sampler_odd_rows(bg):
+    """H4 FP16 pipeline K1 and K4 align odd query rows and read each row's weights.
 
     >128K next_n=1 B=2 defaults to the pipeline decode sampler on sm100f.
     """
-    from flashinfer import FP8PagedMQATopKWrapper
-
     top_k, page = 512, 64
     keys = 131072 + page
-    wrapper = FP8PagedMQATopKWrapper(
-        max_context_length=keys,
-        max_chunk_size=2,
-        max_batch_size=2,
-        device="cuda",
-        num_heads=4,
-        page_size=page,
+    case = head_split_decode_case(
+        2, 1, 4, keys=keys, page_size=page, top_k=top_k, bg=bg
+    )
+    # Row 0's weights are 8x larger than row 1's and select the opposite head.
+    case.weights[0, 0, 0] = 1 / 32
+    case.weights[1, 0, 1] = 1 / 256
+    wrapper = make_wrapper(
+        case,
+        heads=4,
+        max_keys=keys,
         top_k=top_k,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
         weights_dtype=torch.float16,
         logits_dtype=torch.float16,
     )
-    pages_k = top_k // page
-    table = torch.zeros((2, keys // page), device="cuda", dtype=torch.int32)
-    table[:, pages_k : 2 * pages_k] = 1
-    table[:, 2 * pages_k : 3 * pages_k] = 2
-    pool = torch.zeros((3, page, 1, 132), device="cuda", dtype=torch.uint8)
-    pages = pool.view(3, -1)
-    values = pages[:, : page * 128].view(torch.float8_e4m3fn).view(3, page, 128)
-    values[0].fill_(0.5)
-    values[1, :, :64].fill_(2)
-    values[2, :, 64:].fill_(2)
-    pages[:, page * 128 :].view(torch.float32).fill_(1)
-    q = torch.zeros((2, 1, 4, 128), device="cuda")
-    q[:, :, 0, :64] = 448
-    q[:, :, 1, 64:] = 448
-    q = q.to(torch.float8_e4m3fn)
-    weights = torch.zeros((2, 1, 4), device="cuda", dtype=torch.float16)
-    # Row 0's weights are 8x larger than row 1's and select the opposite head.
-    weights[0, 0, 0] = 1 / 32
-    weights[1, 0, 1] = 1 / 256
-    lengths = torch.full((2,), keys, device="cuda", dtype=torch.int32)
-    wrapper.plan(lengths, table, next_n=1)
     winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
-    # Non-zero background exercises K1's weight read on odd row 1.
-    indices = wrapper.run(q, weights, pool).view(2, top_k).sort().values
+    indices = run_eager(wrapper, case).view(2, top_k).sort().values
     assert torch.equal(indices[0], winners + top_k)
     assert torch.equal(indices[1], winners + 2 * top_k)
-    thresholds = wrapper._last_workspace._reset[2][:2]
-    assert thresholds[0] > 4 * thresholds[1] > 0
-    # Zero background drives K2 overflow into K4 recovery on odd row 1.
-    values[0].zero_()
-    indices = wrapper.run(q, weights, pool).view(2, top_k).sort().values
-    assert torch.equal(indices[0], winners + top_k)
-    assert torch.equal(indices[1], winners + 2 * top_k)
+    if bg:
+        thresholds = wrapper._last_workspace._reset[2][:2]
+        assert thresholds[0] > 4 * thresholds[1] > 0
 
 
-def test_native_fp16_paged_decode():
+def _qwen_decode_clear_values(table, pages):
+    return None, torch.arange(4096, 4608, device="cuda", dtype=torch.int32).expand(
+        32, -1
+    )
+
+
+def _qwen_decode_tie_values(table, pages):
+    # Leave 511 clear winners. The last key beats 64 others by 1/64
+    # in FP32, but all 65 dots round to 95.25 in the FP16 filter.
+    table[:, 71] = 3
+    table[:, 72] = 4
+    keys = pages[:, : 64 * 128].view(torch.float8_e4m3fn).view(5, 64, 128)
+    keys[3, :63].fill_(1)
+    keys[3, 63, :127].fill_(0.75)
+    keys[4, :, :127].fill_(0.75)
+    keys[4, 63, 127].fill_(1 / 64)
+    winners = (
+        torch.arange(4096, 4608, device="cuda", dtype=torch.int32)
+        .expand(32, -1)
+        .clone()
+    )
+    winners[:, -1] = 73 * 64 - 1
+    return 128**-0.5, winners
+
+
+@pytest.mark.parametrize(
+    "value_gen",
+    [_qwen_decode_clear_values, _qwen_decode_tie_values],
+    ids=["clear_winners", "fp16_tie_cutoff"],
+)
+def test_native_fp16_paged_decode(value_gen):
     from flashinfer import FP8PagedMQATopKWrapper
 
     wrapper = FP8PagedMQATopKWrapper(
@@ -1245,22 +1233,11 @@ def test_native_fp16_paged_decode():
         .to(torch.float8_e4m3fn)
         .contiguous()
     )
+    weight, expected = value_gen(table, pages)
     wrapper.plan(lengths, table, next_n=1)
-    indices = wrapper.run(q, kv_fused=pool)
-    expected = torch.arange(4096, 4608, device="cuda", dtype=torch.int32).expand(32, -1)
+    indices = (
+        wrapper.run(q, kv_fused=pool)
+        if weight is None
+        else wrapper.run(q, weight, pool)
+    )
     assert torch.equal(indices.sort().values, expected)
-
-    # Leave 511 clear winners. The last key beats 64 others by 1/64
-    # in FP32, but all 65 dots round to 95.25 in the FP16 filter.
-    table[:, 71] = 3
-    table[:, 72] = 4
-    keys = pages[:, : 64 * 128].view(torch.float8_e4m3fn).view(5, 64, 128)
-    keys[3, :63].fill_(1)
-    keys[3, 63, :127].fill_(0.75)
-    keys[4, :, :127].fill_(0.75)
-    keys[4, 63, 127].fill_(1 / 64)
-    wrapper.plan(lengths, table, next_n=1)
-    indices = wrapper.run(q, 128**-0.5, pool)
-    winners = expected.clone()
-    winners[:, -1] = 73 * 64 - 1
-    assert torch.equal(indices.sort().values, winners)

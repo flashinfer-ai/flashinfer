@@ -85,8 +85,14 @@ def test_tuned_fp16_decode_tiles_starting_at_odd_rows(tmp_path):
     """
     from flashinfer import FP8PagedMQATopKWrapper
     from flashinfer.autotuner import autotune
+    from tests.experimental.attn_scores.attn_score_reference import (
+        head_split_decode_case,
+    )
 
     keys, top_k, page = DECODE_KEYS, 512, 64
+    case = head_split_decode_case(1, 2, 4, keys=keys, page_size=page, top_k=top_k)
+    case.weights[0, 0, :2] = torch.tensor([1 / 128, 1 / 1024])
+    case.weights[0, 1, :2] = torch.tensor([1 / 1024, 1 / 128])
     wrapper = FP8PagedMQATopKWrapper(
         num_heads=4,
         max_context_length=keys,
@@ -99,29 +105,10 @@ def test_tuned_fp16_decode_tiles_starting_at_odd_rows(tmp_path):
         weights_dtype=torch.float16,
         logits_dtype=torch.float16,
     )
-    # Keys [top_k, 2 * top_k) match head 0 and keys [2 * top_k, 3 * top_k) head 1.
-    pages_k = top_k // page
-    table = torch.zeros((1, keys // page), device="cuda", dtype=torch.int32)
-    table[0, pages_k : 2 * pages_k] = 1
-    table[0, 2 * pages_k : 3 * pages_k] = 2
-    pool = torch.zeros((3, page, 1, 132), device="cuda", dtype=torch.uint8)
-    pages = pool.view(3, -1)
-    values = pages[:, : page * 128].view(torch.float8_e4m3fn).view(3, page, 128)
-    values[1, :, :64].fill_(2)
-    values[2, :, 64:].fill_(2)
-    pages[:, page * 128 :].view(torch.float32).fill_(1)
-    q = torch.zeros((1, 2, 4, 128), device="cuda")
-    q[:, :, 0, :64] = 448
-    q[:, :, 1, 64:] = 448
-    q = q.to(torch.float8_e4m3fn)
-    weights = torch.zeros((1, 2, 4), device="cuda", dtype=torch.float16)
-    weights[0, 0, :2] = torch.tensor([1 / 128, 1 / 1024])
-    weights[0, 1, :2] = torch.tensor([1 / 1024, 1 / 128])
-    lengths = torch.full((1,), keys, device="cuda", dtype=torch.int32)
-    wrapper.plan(lengths, table, next_n=2)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=2)
     with autotune(True, cache=str(tmp_path / "tune.json")):
-        wrapper.run(q, weights, pool)
-    indices = wrapper.run(q, weights, pool).view(2, top_k).sort().values
+        wrapper.run(case.q, case.weights, case.pool)
+    indices = wrapper.run(case.q, case.weights, case.pool).view(2, top_k).sort().values
     winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
     assert torch.equal(indices[0], winners + top_k)
     assert torch.equal(indices[1], winners + 2 * top_k)

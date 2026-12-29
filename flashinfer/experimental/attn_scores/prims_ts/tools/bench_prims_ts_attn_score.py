@@ -344,7 +344,9 @@ def preview_cell(
     )
 
     native = math_mode == "native_fp16"
-    table_mode = "relu_fast" if native else math_mode
+    # native_fp16 shares relu_fast shortlist/serving geometry before binding FP16 twins
+    # (matching _geometry_math_mode in the prefill/decode selective wrappers).
+    geometry_math_mode = "relu_fast" if native else math_mode
     arch = AttnScoreArchitectures.targets.get(arch_name, AttnScoreArchitectures.default)
     key = serving_key(
         arch_name,
@@ -354,7 +356,7 @@ def preview_cell(
         rows=rows,
         sms=arch.num_sms,
         top_k=top_k,
-        math_mode=table_mode,
+        math_mode=geometry_math_mode,
         next_n=next_n,
         qkv_dtype=in_dtype,
         logits_dtype="fp32" if native else out_dtype,
@@ -380,7 +382,7 @@ def preview_cell(
         )
         pages = pool_pages(shape)
         incumbent_offer = resolve_decode_offer(
-            replace(shape, math_mode=table_mode) if native else shape,
+            replace(shape, math_mode=geometry_math_mode) if native else shape,
             num_pages=pages,
         )
         # Live autotuning also offers a one-wave variant after the table rows.
@@ -395,7 +397,7 @@ def preview_cell(
                 rows=rows,
                 keys=keys,
                 top_k=top_k,
-                math_mode=table_mode,
+                math_mode=geometry_math_mode,
                 compression_ratio=compression_ratio,
                 uniform_query_weight=uniform_query_weight,
             )
