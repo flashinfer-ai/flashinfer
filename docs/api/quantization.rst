@@ -226,6 +226,10 @@ Block-scale matrices compressed per 16-row slab (CSF), such as NVFP4 MoE expert
 scales kept compressed on the GPU and expanded into the fused MoE scale layout
 before each call.
 
+For MXFP4 E8M0 scales, the experimental ``encode_mxfp4_csf_scales`` returns
+CPU planes for ``b12x.moe.fused_moe.Mxfp4CsfWeights``. The separate
+``expand_csf_scales`` API accepts the format produced by ``encode_csf_scales``.
+
 .. currentmodule:: flashinfer.quantization
 
 .. autosummary::
@@ -233,6 +237,7 @@ before each call.
 
     encode_csf_scales
     expand_csf_scales
+    encode_mxfp4_csf_scales
 
 FP8 Quantization
 ----------------
