@@ -1027,6 +1027,9 @@ __device__ __forceinline__ void consumer_func_horizontal(
       }
     }
 
+    // Order this thread's writes to sram.state[stage] before the producer's TMA store,
+    // which reads them through the async proxy
+    cde::fence_proxy_async_shared_cta();
     auto _ = sram.bar_empty[stage].arrive();
   }
 }
