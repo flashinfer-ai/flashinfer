@@ -240,8 +240,9 @@ def precompile_cudnn_batch_invariant(
 
     The batch-invariant cuDNN class builds one graph per power-of-two bucket: batch and
     page span for decode, batch, query length and KV span for paged prefill, batch and
-    query length for ragged prefill, with equal query lengths (dense) and different ones (THD) apart. Its kernels depend on the bucket, not on the live
-    lengths inside it, so one causal step per bucket up to the given bounds compiles every
+    query length for ragged prefill. Equal query lengths (dense) and different ones (THD)
+    are separate graphs. The kernels depend on the bucket, not on the live lengths inside
+    it, so one causal step per bucket and layout up to the given bounds compiles every
     kernel the config reaches. With cuDNN-FE's persistent compiled cache, a later process
     loads them from disk. Requests share one set of KV pages, so memory stays at
     ``max_kv_len`` tokens of KV.
@@ -324,7 +325,9 @@ def precompile_cudnn_batch_invariant(
         if batch > 1 and q_len > 1:
             forms.append([q_len] + [q_len // 2] * (batch - 1))
         for lens in forms:
-            qo_indptr = torch.tensor([0, *lens], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            qo_indptr = torch.tensor([0, *lens], dtype=torch.int32).cumsum(
+                0, dtype=torch.int32
+            )
             tokens = int(qo_indptr[-1])
             q = torch.zeros(tokens, num_qo_heads, head_dim, dtype=dtype, device=device)
             for kv in (s for s in spans if s >= q_len):
