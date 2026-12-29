@@ -20,6 +20,8 @@ from .utils import (
     cudnn_frontend_frost_runtime_available,
 )
 
+from .aot_bundle import seed_cudnn_frontend_bundles
+
 try:
     import cudnn
 
@@ -63,6 +65,43 @@ def _cudnn_supports_direct_seqlens(dtype: torch.dtype, *, mixed: bool = False) -
         return False
 
 
+def _cudnn_supports_device_split_count() -> bool:
+    """cuDNN-FE chooses the paged D128 split count on the device (knob SPLIT_KV_RUNTIME).
+
+    A graph declared at a class batch then serves every live batch of the class
+    without fixing the count to the declaration.
+    """
+    return CUDNN_AVAILABLE and hasattr(
+        getattr(cudnn, "knob_type", None), "SPLIT_KV_RUNTIME"
+    )
+
+
+def cudnn_class_batch(
+    batch_size: int,
+    q_bound: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    sm_count: int,
+) -> int:
+    """Declared batch of a short-chunk class graph, else ``batch_size``.
+
+    Batch 1 keeps its own graph (cuDNN-FE compiles a batch-one kernel). From
+    batch 2, one graph serves a class: rows past the live batch are
+    zero-length sequences. The capacity follows where cuDNN-FE splits the KV
+    loop: 16 when the class packs GQA heads (fewer Q tiles), otherwise one wave
+    of unpacked units. Larger batches keep the exact declaration.
+    """
+    if batch_size < 2 or q_bound > 128 or num_kv_heads <= 0:
+        return batch_size
+    group = num_qo_heads // num_kv_heads
+    tiles = -(-q_bound // 128)
+    packed = (
+        group > 1 and -(-q_bound * group // 128) * num_kv_heads < tiles * num_qo_heads
+    )
+    capacity = 16 if packed else sm_count // (num_qo_heads * tiles)
+    return capacity if batch_size <= capacity else batch_size
+
+
 def _cudnn_supports_paged_token_offsets(
     dtype: torch.dtype, *, explicit_q: bool, explicit_kv: bool
 ) -> bool:
@@ -89,6 +128,21 @@ def _cudnn_supports_paged_auto() -> bool:
             and bool(getattr(binder, "supports_paged_packed_split", False))
         )
     except (AttributeError, TypeError, ValueError):
+        return False
+
+
+@functools.cache
+def _cudnn_has_hopper_d256_prefill_engine() -> bool:
+    """H100 / H200 D256 prefill leads FA3 on a backend engine cuDNN 9.26 added.
+
+    On 9.24 the frontend falls back to a slower engine (group 2: 0.07-0.47x FA3)
+    or its own kernel, which trails FA3 on long square prefill (#10756).
+    """
+    if not CUDNN_AVAILABLE:
+        return False
+    try:
+        return cudnn.backend_version() >= 92600
+    except Exception:
         return False
 
 
@@ -169,6 +223,36 @@ def _cudnn_supports_bounded_ragged(*, d128: bool = False) -> bool:
         )
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _ragged_one_wave_declaration(
+    batch: int, num_qo_heads: int, max_seq_q: int, max_seq_kv: int, device
+) -> Optional[tuple[int, int]]:
+    """Declared (s_q, s_kv) for a long-KV ragged step whose 128-row query
+    tiles fit in one wave, else None.
+
+    Such a step needs split-KV to fill the GPU. cuDNN offers its split-KV plans
+    only with per-request mask lengths, and runs them unsplit under a shape
+    override, so these steps get an exact-batch graph instead of the override
+    envelope. Power-of-two length classes keep graphs reusable across steps.
+    """
+    if batch < 1 or max_seq_q < 1 or max_seq_kv < max(4 * max_seq_q, 4096):
+        return None
+    if get_compute_capability(device)[0] != 10:
+        return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if batch * num_qo_heads * -(-max_seq_q // 128) > _sm_count(index):
+        return None
+
+    def pow2(n: int) -> int:
+        return 1 << (int(n) - 1).bit_length()
+
+    return (1 if max_seq_q == 1 else pow2(max_seq_q), pow2(max_seq_kv))
 
 
 def _cudnn_supports_shape_override() -> bool:
@@ -259,7 +343,18 @@ def _get_dummy_scale_tensor(device: torch.device):
     return t
 
 
+def _device_index(stream, device) -> int:
+    if stream is not None:
+        device = stream.device
+    if isinstance(device, torch.device):
+        device = device.index
+    return torch.cuda.current_device() if device is None else int(device)
+
+
 def _create_cudnn_handle(stream=None, *, device=None):
+    # Kernels shipped with a jit-cache provider reach cuDNN-FE's compiled cache before the first build.
+    # Entries are accepted per device architecture, so seeding is per device.
+    seed_cudnn_frontend_bundles(_device_index(stream, device))
     return get_cudnn_attention_handle(cudnn, stream, device=device)
 
 

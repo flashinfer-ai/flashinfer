@@ -7,7 +7,7 @@ import warnings
 import weakref
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import torch
 import torch.nn as nn
@@ -148,20 +148,6 @@ class MoEEpMegaLayer(nn.Module):
                 self._kernel.runtime_requirements(bootstrap),
             )
 
-        validate_bootstrap_world_size(bootstrap)
-
-        if backend.transformed_weights is None:
-            validate_fleet_weights(
-                weights,
-                fleet_params,
-                bootstrap.world_size,
-                **(
-                    {"allow_shared_expert": True}
-                    if getattr(self._kernel, "supports_shared_expert", False)
-                    else {}
-                ),
-            )
-
         self._weights: Optional[MoEWeightPack] = (
             weights if backend.transformed_weights is None else None
         )
@@ -181,14 +167,62 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_workspace: Any = None
         self._staged_transformed: Any = None
 
-        if backend.transformed_weights is not None:
-            self._transformed = self._kernel.prepare_transformed_weights(
-                backend.transformed_weights,
-                self._bootstrap,
-                self._fleet_params,
-            )
-        elif backend.preprocess_weights:
-            self._preprocess_weights()
+        try:
+            validate_bootstrap_world_size(bootstrap)
+
+            def validate_pack() -> None:
+                if backend.transformed_weights is None:
+                    if not backend.preprocess_weights:
+                        raise MoEEpConfigError(
+                            "preprocess_weights=False requires "
+                            "MegaConfig.transformed_weights at init"
+                        )
+                    validate_fleet_weights(
+                        weights,
+                        fleet_params,
+                        bootstrap.world_size,
+                        **(
+                            {"allow_shared_expert": True}
+                            if getattr(self._kernel, "supports_shared_expert", False)
+                            else {}
+                        ),
+                    )
+
+            # With the backend's weight preparation, where that is a collective
+            # step: a rank whose pack is rejected (or that has neither weights
+            # to preprocess nor kernel-ready ones) then fails every rank instead
+            # of leaving them waiting in it. Also with kernel-ready weights
+            # (the preparation checks those), so that the ranks issue the same
+            # collective steps whichever weight input each has.
+            self._kernel.agree_on_weights(validate_pack)
+
+            if backend.transformed_weights is not None:
+                self._transformed = self._kernel.prepare_transformed_weights(
+                    backend.transformed_weights,
+                    self._bootstrap,
+                    self._fleet_params,
+                )
+                # Execution reads only the prepared weights; where the backend
+                # copied the caller's tensors (e.g. into a die placement), the
+                # caller decides whether to keep them.
+                self._mega_config = dataclasses.replace(
+                    backend, transformed_weights=None
+                )
+            elif backend.preprocess_weights:
+                self._preprocess_weights()
+        except Exception:
+            # As destroy() releases them: the weights (and memory the backend
+            # placed for them), then the runtime reference this layer took.
+            self._transformed = None
+            self._weights = None
+            try:
+                self._kernel.release_weights()
+            finally:
+                if self._runtime is not None:
+                    finalize_moe_ep_runtime(self._runtime)
+                    self._runtime = None
+                self._destroyed = True
+            raise
 
     @property
     def batch_invariant_fingerprint(self) -> str | None:
@@ -239,6 +273,75 @@ class MoEEpMegaLayer(nn.Module):
                 max_tokens_per_rank=max_tokens_per_rank,
                 tuning_live_tokens=None,
             )
+        )
+
+    def tune_workspace(
+        self,
+        t: MoEEpTensors,
+        max_tokens_per_rank: int,
+        *,
+        kernel_variant: Literal["auto", "inference", "genphase"] = "auto",
+    ) -> Any | None:
+        """Select fixed variant and knobs before allocating a serving workspace.
+
+        Call on all EP ranks before capture with the same capacity and a
+        representative local batch of physical routes. The active
+        autotune_v2 context controls whether a cache miss runs a search.
+        Specify ``kernel_variant`` to search only that variant's knobs.
+        Cache hits use input metadata without allocating a workspace or
+        launching a forward. Trials on a miss may write to t.output.
+        Returns None if the backend has no variant tuner, the operation is
+        skipped, or replay has no matching result.
+
+        For a returned config ``winner``, allocate the serving workspace with
+        ``create_workspace(max_tokens_per_rank, kernel_variant=winner.kernel_variant,
+        knobs=winner.knobs)`` and warm it before capture.
+        """
+        if self._destroyed:
+            raise MoEEpConfigError("MegaMoE layer has been destroyed")
+        if not self._kernel.supports_variant_tuning:
+            return None
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise MoEEpConfigError("MegaMoE workspace tuning cannot run during capture")
+
+        from ..backends.mega.kernel.variant_selection import VariantBackend
+        from ..core.selection import Collective
+
+        def prepare():
+            if isinstance(max_tokens_per_rank, bool) or not isinstance(
+                max_tokens_per_rank, int
+            ):
+                raise TypeError("max_tokens_per_rank must be an int")
+            if max_tokens_per_rank <= 0:
+                raise ValueError("max_tokens_per_rank must be positive")
+            if kernel_variant not in ("auto", "inference", "genphase"):
+                raise ValueError(
+                    "kernel_variant must be 'auto', 'inference', or 'genphase'"
+                )
+            fleet = dataclasses.replace(
+                self._fleet_params,
+                max_tokens_per_rank=max_tokens_per_rank,
+                tuning_live_tokens=None,
+            )
+            kernel = self._kernel.workspace_tuning_backend(
+                self._megakernel_config, kernel_variant
+            )
+            assert isinstance(kernel, VariantBackend)
+            kernel.bind_ep_bootstrap(self._bootstrap)
+            quantize_input = self._resolve_quantize_input(t)
+            kernel.validate_forward(t, fleet, quantize_input=quantize_input)
+            self._validate_caller_output(t, fleet)
+            return kernel, fleet, self.get_transformed_weights(), quantize_input
+
+        kernel, fleet, weights, quantize_input = Collective(self._bootstrap).prepare(
+            prepare
+        )
+        return kernel.tune_workspace(
+            fleet,
+            t,
+            weights,
+            quantize_input=quantize_input,
+            kernel_variant=kernel_variant,
         )
 
     def create_workspace(
@@ -428,7 +531,9 @@ class MoEEpMegaLayer(nn.Module):
                     "cannot override an already allocated default workspace"
                 )
             kernel = create_mega_kernel(
-                dataclasses.replace(self._megakernel_config, **overrides)
+                self._kernel.workspace_override_config(
+                    self._megakernel_config, overrides
+                )
             )
             kernel.bind_ep_bootstrap(self._bootstrap)
         fleet_params = dataclasses.replace(
@@ -576,11 +681,6 @@ class MoEEpMegaLayer(nn.Module):
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
         if self._transformed is None:
-            if not self._mega_config.preprocess_weights:
-                raise MoEEpConfigError(
-                    "preprocess_weights=False requires "
-                    "MegaConfig.transformed_weights at init"
-                )
             self._preprocess_weights()
         assert self._transformed is not None
         return self._transformed
@@ -716,6 +816,23 @@ class MoEEpMegaLayer(nn.Module):
             backend_workspace, kernel = self._workspace, self._kernel
         return kernel.get_tuned_config(backend_workspace)
 
+    @staticmethod
+    def _validate_caller_output(t: MoEEpTensors, fleet_params: FleetParams) -> None:
+        caller_output = t.output
+        if caller_output is not None and (
+            caller_output.dtype != torch.bfloat16
+            or caller_output.device != t.hidden_states.device
+            or caller_output.ndim != 2
+            or caller_output.shape[0] < t.num_tokens
+            or caller_output.shape[1] != fleet_params.token_hidden_size
+        ):
+            raise MoEEpConfigError(
+                "MegaMoE caller output must be a bf16 CUDA tensor with shape "
+                f"at least ({t.num_tokens}, {fleet_params.token_hidden_size}); "
+                f"got shape={tuple(caller_output.shape)}, "
+                f"dtype={caller_output.dtype}, device={caller_output.device}"
+            )
+
     def _resolve_quantize_input(self, t: "MoEEpTensors") -> bool:
         if not self._mega_config.quantize_input:
             return False
@@ -845,20 +962,7 @@ class MoEEpMegaLayer(nn.Module):
                 transformed_weights,
             )
 
-        caller_output = t.output
-        if caller_output is not None and (
-            caller_output.dtype != torch.bfloat16
-            or caller_output.device != t.hidden_states.device
-            or caller_output.ndim != 2
-            or caller_output.shape[0] < t.num_tokens
-            or caller_output.shape[1] != fleet_params.token_hidden_size
-        ):
-            raise MoEEpConfigError(
-                "MegaMoE caller output must be a bf16 CUDA tensor with shape "
-                f"at least ({t.num_tokens}, {fleet_params.token_hidden_size}); "
-                f"got shape={tuple(caller_output.shape)}, "
-                f"dtype={caller_output.dtype}, device={caller_output.device}"
-            )
+        self._validate_caller_output(t, fleet_params)
 
         kernel.set_compile_tokens_per_rank(
             backend_workspace,
@@ -1189,7 +1293,11 @@ class MoEEpMegaLayer(nn.Module):
         """Collectively release all profiles and runtime resources.
 
         Call this explicitly, in the same order on every EP rank, after all
-        CUDA work and captured graphs that reference the layer have retired.
+        CUDA work and captured graphs that reference the layer have retired,
+        and while no CUDA graph capture is underway on the layer's device, on
+        any stream: memory a backend allocated outside PyTorch (e.g. die-aware
+        weights) is released after a device synchronize, which would break
+        such a capture.
         """
 
         if self._destroyed:
@@ -1209,6 +1317,12 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_kernel = None
         self._staged_workspace = None
         self._staged_transformed = None
+        # The layer's own weight references; aliases a caller took with
+        # get_transformed_weights() stay valid. Then the backend returns memory
+        # it allocated outside PyTorch that only these references held.
+        self._transformed = None
+        self._weights = None
+        self._kernel.release_weights()
         if self._runtime is not None:
             finalize_moe_ep_runtime(self._runtime)
             self._runtime = None

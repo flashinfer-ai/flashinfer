@@ -16,9 +16,9 @@ import torch
 
 from flashinfer.utils import get_compute_capability
 
-# K = 48 tiles of 128: 24 / 16 / 12 per rank at split 2 / 3 / 4, so the 4-stage
-# ring wraps several times.
-_N, _K, _STAGES = 4096, 6144, 4
+# K = 48 tiles of 128: 24 / 16 / 12 / 6 per rank at split 2 / 3 / 4 / 8, so the
+# 4-stage ring wraps; N leaves a partial last tile.
+_N, _K, _STAGES = 4000, 6144, 4
 _INPUTS = 4  # distinct activations, cycled over consecutive launches
 _LAUNCHES = 16  # GEMM launches per graph or eager round
 _GRAPH_REPLAYS = 500
@@ -26,8 +26,17 @@ _EAGER_ROUNDS = 20
 _SLEEP_CYCLES = 4_000_000  # about 2 ms: the eager launches queue up behind it
 
 # Kernel tile (mma_m, mma_n) per public M: single row, full and partial M tiles,
-# both mma_m values.
-_TILES = {1: (128, 8), 8: (64, 8), 17: (128, 32), 32: (64, 32)}
+# both mma_m values, and token tiles whose 16 B chunks split unevenly over the ranks.
+_TILES = {
+    1: (128, 8),
+    8: (64, 8),
+    17: (128, 32),
+    20: (128, 48),
+    23: (128, 40),
+    27: (64, 40),
+    30: (64, 56),
+    32: (64, 32),
+}
 
 
 def _require_splitk():
@@ -41,9 +50,10 @@ def _require_splitk():
         pytest.skip("nvidia-cutlass-dsl is not available.")
 
 
+@pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("m", sorted(_TILES))
-@pytest.mark.parametrize("split_k", [2, 3, 4])
-def test_splitk_replays_are_bitwise_stable(split_k, m):
+@pytest.mark.parametrize("split_k", [2, 3, 4, 8])
+def test_splitk_replays_are_bitwise_stable(split_k, m, bias):
     _require_splitk()
     from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
         SplitKTactic,
@@ -58,12 +68,13 @@ def test_splitk_replays_are_bitwise_stable(split_k, m):
     w = w.to(torch.bfloat16)
     acts = torch.randn((_INPUTS, m, _K), device="cuda", generator=generator)
     acts = acts.to(torch.bfloat16)
-    reference = acts.double() @ w.double().T
+    b = torch.randn(_N, device="cuda", generator=generator).bfloat16() if bias else None
+    reference = acts.double() @ w.double().T + (b.double() if bias else 0)
     # The weights are read before the kernel's PDL wait: publish them first.
     torch.cuda.synchronize()
 
     def launch(a, out):
-        run_splitk_dense(a, w.T, None, out, True, tactic)
+        run_splitk_dense(a, w.T, b, out, True, tactic)
 
     first = torch.empty((_INPUTS, m, _N), device="cuda", dtype=torch.bfloat16)
     for i in range(_INPUTS):

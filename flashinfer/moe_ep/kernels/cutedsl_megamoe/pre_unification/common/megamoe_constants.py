@@ -33,6 +33,9 @@ Fp8Fc2ActSfKTilesPerGroup = Fp8ActSfPlanes // Fp8Fc2ActSfPlanesPerKTile
 # flashinfer MXFP4 / NVFP4 / INT4 configs choose per shape (fc2_act_scale_k).  Shared
 # kernel code asks the kernel (_fc2_activation_scale_k()) for the block in use.
 Fp8Mxfp4HybridFc2ActivationScaleK = 64
+# A non-gated ReLU^2 FC1 keeps all 128 rows of an epilogue warpgroup as output
+# channels, and each warpgroup forms one h scale block from them.
+Relu2Fc2ActivationScaleK = 128
 
 
 def fp8_fc2_activation_scale_k(fp8_scale_mode: str) -> int:

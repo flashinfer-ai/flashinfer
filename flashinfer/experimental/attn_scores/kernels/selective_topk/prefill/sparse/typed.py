@@ -15,7 +15,7 @@ import cutlass
 import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 from cutlass import testing
-from ..dtype_selection import SparseSelector
+from ..dtype_selection import SparseSelector, ScoredSparseSelector
 from ...api import DTYPES
 from ...mqa_logits_util import KernelLaunch
 from .compile import compile_call, compile_score
@@ -88,16 +88,21 @@ def prepare_typed_stages(self, x, math_mode, logits_dtype):
         x["candidate_blocks"],
         self.output,
     )
+    self.scores_complete = x.get("token_scores") is not None
+    self.emits_scores = self.scores_complete
+    selector = ScoredSparseSelector if self.scores_complete else SparseSelector
+    if self.scores_complete:
+        self.select_args += (x["token_scores"],)
     self.recovery_args = (self.scores, *self.select_args[1:])
     self.selector = compile_call(
-        SparseSelector,
+        selector,
         self.select_args,
         DTYPES[logits_dtype],
         deterministic=self.deterministic,
         sort=self.sort,
     )
     self.recovery = compile_call(
-        SparseSelector,
+        selector,
         self.recovery_args,
         DTYPES[logits_dtype],
         recovery=True,

@@ -33,7 +33,7 @@ rounded to bf16) is folded over the slots in slot order, `acc_{r+1} = add(acc_r,
   construction, as for the GEMM. The grouped GEMM model (`groupedRow`) erases the grouping: which rows share an expert's
   segment, how many (the expert load) and where a row sits inside it never enter the per-row fold, which is the dense
   class `kfold`. What stays empirical is that the kernels compute these terms: the device suite
-  (`tests/moe/test_unified_moe_batch_invariant.py`) checks the routing, the activation chains and the combine bit for
+  (`tests/moe/test_unified_moe_batch_invariant_bf16.py`) checks the routing, the activation chains and the combine bit for
   bit against the exact CPU evaluation of these terms, and the grouped kernel against the dense one.
 -/
 namespace BIK.MoE

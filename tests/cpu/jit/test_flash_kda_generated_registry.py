@@ -14,10 +14,10 @@
 
 """CPU checks of the generated FlashKDA module table and its registry."""
 
-import pytest
-
 import json
 import re
+
+import pytest
 
 from flashinfer.jit import flash_kda
 

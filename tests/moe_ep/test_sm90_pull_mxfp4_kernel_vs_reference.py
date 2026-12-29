@@ -9,6 +9,10 @@ vendored package.  Instead, it independently reverses the physical Humming
 interleave, unfolds offsets, constructs the exact E4M3 operand bytes, and
 models the two FP8 WGMMA legs and their hybrid scales.
 
+The ``relu2`` cases use a non-gated ``relu(x)^2`` FC1 (``intermediate`` rows,
+no gate/up interleave, 1x128 h scales) and also check the unreduced per-route
+rows of ``defer_topk_reduce``.
+
 Run the single-GPU check on Hopper::
 
     MEGA_NO_DIST=1 CUDA_VISIBLE_DEVICES=0 pytest -v -m arch_hopper \
@@ -82,15 +86,19 @@ def _make_raw_leg(*, experts: int, rows: int, logical_k: int, salt: int):
     return _pack_e2m1_codes(codes), exponent.contiguous()
 
 
-def _single_rank_problem(*, hidden=128, intermediate=128):
+def _single_rank_problem(
+    *, hidden=128, intermediate=128, activation="swiglu", num_tokens=13, max_tokens=32
+):
     import torch
 
     experts = 2
     topk = 2
-    num_tokens = 13
-    max_tokens = 32
 
-    generator = torch.Generator(device="cuda").manual_seed(3738)
+    # The synthetic weights repeat channels, so one h value at an E4M3
+    # rounding midpoint moves a whole ReLU^2 route by an FP8 step when the
+    # kernel and oracle amax differ in the last bits; 4049 has no such tie.
+    seed = 3738 if activation == "swiglu" else 4049
+    generator = torch.Generator(device="cuda").manual_seed(seed)
     hidden_states = (
         torch.randn(
             num_tokens,
@@ -109,7 +117,7 @@ def _single_rank_problem(*, hidden=128, intermediate=128):
 
     w13, w13_scale = _make_raw_leg(
         experts=experts,
-        rows=2 * intermediate,
+        rows=(2 if activation == "swiglu" else 1) * intermediate,
         logical_k=hidden,
         salt=1,
     )
@@ -126,7 +134,8 @@ def _single_rank_problem(*, hidden=128, intermediate=128):
         "topk": topk,
         "num_tokens": num_tokens,
         "max_tokens": max_tokens,
-        "gate_up_clamp": 4.0,
+        "activation": activation,
+        "gate_up_clamp": 4.0 if activation == "swiglu" else None,
         "hidden_states": hidden_states.contiguous(),
         "topk_ids": topk_ids.contiguous(),
         "topk_weights": topk_weights,
@@ -308,10 +317,16 @@ def _swiglu_sm90_reference(gate, up):
     return (up * gate) * sigmoid
 
 
-def _reference_reduced(
-    *, problem, symm_buffer, transformed_l1, transformed_l2, fc2_scale_k=FC2_SCALE_K
+def _reference_terms(
+    *,
+    problem,
+    symm_buffer,
+    transformed_l1,
+    transformed_l2,
+    fc2_scale_k=FC2_SCALE_K,
+    weights_before_fc2=True,
 ):
-    """Independent fused FC1/top-k/FC2/combine reference."""
+    """Independent per-route FC1/FC2 rows ``[n, topk, hidden]`` and h scales."""
     import torch
 
     n = problem["num_tokens"]
@@ -346,22 +361,28 @@ def _reference_reduced(
                 fc1_residual[expert],
             )
 
-            pairs = fc1.shape[1] // (2 * GATE_UP_INTERLEAVE)
-            gate_up = fc1.view(-1, pairs, 2, GATE_UP_INTERLEAVE)
-            gate = gate_up[:, :, 0, :]
-            up = gate_up[:, :, 1, :]
-            limit = problem["gate_up_clamp"]
-            gate = gate.clamp(max=limit)
-            up = up.clamp(min=-limit, max=limit)
-            swiglu = _swiglu_sm90_reference(gate, up).reshape(-1, intermediate)
+            if problem["activation"] == "relu2":
+                act = torch.relu(fc1).square()
+            else:
+                pairs = fc1.shape[1] // (2 * GATE_UP_INTERLEAVE)
+                gate_up = fc1.view(-1, pairs, 2, GATE_UP_INTERLEAVE)
+                gate = gate_up[:, :, 0, :]
+                up = gate_up[:, :, 1, :]
+                limit = problem["gate_up_clamp"]
+                gate = gate.clamp(max=limit)
+                up = up.clamp(min=-limit, max=limit)
+                act = _swiglu_sm90_reference(gate, up).reshape(-1, intermediate)
 
-            # The fused deepgemm graph applies top-k after SwiGLU but before
-            # the lossy K64 E4M3 handoff.  Combine therefore performs a plain
-            # sum and must not multiply these weights a second time.
-            swiglu.mul_(
-                symm_buffer.topk_weights[tokens, slots].to(torch.float32).unsqueeze(1)
-            )
-            fc2_activation, fc2_scale = _quantize_fc2_k64_reference(swiglu, fc2_scale_k)
+            # The fused deepgemm graph applies top-k after the activation but
+            # before the lossy K64 E4M3 handoff.  Combine therefore performs a
+            # plain sum and must not multiply these weights a second time.
+            if weights_before_fc2:
+                act.mul_(
+                    symm_buffer.topk_weights[tokens, slots]
+                    .to(torch.float32)
+                    .unsqueeze(1)
+                )
+            fc2_activation, fc2_scale = _quantize_fc2_k64_reference(act, fc2_scale_k)
             all_fc2_scales.append(fc2_scale)
             fc2 = _hybrid_wgmma_reference(
                 fc2_activation,
@@ -376,7 +397,7 @@ def _reference_reduced(
 
     scales = torch.cat(all_fc2_scales, dim=0)
     assert scales.shape[1] == intermediate // fc2_scale_k
-    return terms.to(torch.float32).sum(dim=1), scales
+    return terms, scales
 
 
 def _assert_kernel_h_scales(symm_buffer, reference_scales, *, scale_k, intermediate):
@@ -406,21 +427,29 @@ def _assert_kernel_h_scales(symm_buffer, reference_scales, *, scale_k, intermedi
 
 
 @pytest.mark.arch_hopper
+@pytest.mark.parametrize("activation", ["swiglu", "relu2"])
 @pytest.mark.parametrize("active_dispatch_warps", [1, 2, 4])
 def test_sm90_mxfp4_kernel_matches_independent_reference(
-    monkeypatch, active_dispatch_warps
+    monkeypatch, active_dispatch_warps, activation
 ) -> None:
     """Raw MXFP4 ABI -> production preprocess -> fused public launch."""
-    _run_independent_reference(monkeypatch, active_dispatch_warps=active_dispatch_warps)
+    _run_independent_reference(
+        monkeypatch,
+        active_dispatch_warps=active_dispatch_warps,
+        activation=activation,
+        fc2_act_scale_k=FC2_SCALE_K if activation == "swiglu" else None,
+    )
 
 
 @pytest.mark.arch_hopper
+@pytest.mark.parametrize("activation", ["swiglu", "relu2"])
 @pytest.mark.parametrize("mma_tiler_mnk", [(256, 32, 128), (256, 32, 256)])
 def test_sm90_mxfp4_kernel_h128_matches_independent_reference(
-    monkeypatch, mma_tiler_mnk
+    monkeypatch, mma_tiler_mnk, activation
 ) -> None:
-    """fc2_act_scale_k=128: one h scale per M256 task tile, promoted once per
-    K128 in FC2 (K128 and K256 mainloops, several K tiles per scale box)."""
+    """fc2_act_scale_k=128: one h scale per M256 task tile (SwiGLU) or per
+    warpgroup (ReLU^2), promoted once per K128 in FC2 (K128 and K256
+    mainloops, several K tiles per scale box)."""
     _run_independent_reference(
         monkeypatch,
         active_dispatch_warps=1,
@@ -428,7 +457,99 @@ def test_sm90_mxfp4_kernel_h128_matches_independent_reference(
         fc2_act_scale_k=128,
         hidden=512,
         intermediate=512,
+        activation=activation,
     )
+
+
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("weights_before_fc2", [True, False])
+@pytest.mark.parametrize(
+    "mma_tiler_mnk", [(256, 32, 128), (256, 64, 256), (128, 32, 128)]
+)
+def test_sm90_mxfp4_relu2_reduced_matches_independent_reference(
+    monkeypatch, mma_tiler_mnk, weights_before_fc2
+) -> None:
+    """ReLU^2 with the default h block; apply_routing_weights_before_fc2=False
+    moves the routing weights into the top-k reduction."""
+    _run_independent_reference(
+        monkeypatch,
+        active_dispatch_warps=1,
+        mma_tiler_mnk=mma_tiler_mnk,
+        fc2_act_scale_k=None,
+        hidden=512,
+        intermediate=512,
+        activation="relu2",
+        weights_before_fc2=weights_before_fc2,
+    )
+
+
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize("mma_tiler_mnk", [(256, 32, 128), (128, 16, 128)])
+def test_sm90_mxfp4_relu2_unreduced_rows_match_independent_reference(
+    monkeypatch, mma_tiler_mnk
+) -> None:
+    """defer_topk_reduce: unweighted per-route FC2 rows, no top-k reduction."""
+    _run_independent_reference(
+        monkeypatch,
+        active_dispatch_warps=1,
+        mma_tiler_mnk=mma_tiler_mnk,
+        fc2_act_scale_k=None,
+        hidden=512,
+        intermediate=512,
+        activation="relu2",
+        weights_before_fc2=False,
+        defer_topk_reduce=True,
+    )
+
+
+# The default tactics for hidden 8192 / intermediate 4096 / 256 experts / top-8
+# on 8 ranks, smallest to largest token bucket.
+@pytest.mark.arch_hopper
+@pytest.mark.parametrize(
+    "mma_tiler_mnk, cluster_shape_mnk",
+    [
+        ((256, 16, 256), (2, 1, 1)),
+        ((256, 32, 128), (1, 1, 1)),
+        ((256, 64, 256), (2, 1, 1)),
+    ],
+)
+def test_sm90_mxfp4_relu2_unreduced_rows_large_shape(
+    monkeypatch, mma_tiler_mnk, cluster_shape_mnk
+) -> None:
+    _run_independent_reference(
+        monkeypatch,
+        active_dispatch_warps=1,
+        mma_tiler_mnk=mma_tiler_mnk,
+        cluster_shape_mnk=cluster_shape_mnk,
+        fc2_act_scale_k=None,
+        hidden=8192,
+        intermediate=4096,
+        num_tokens=77,
+        max_tokens=128,
+        activation="relu2",
+        weights_before_fc2=False,
+        defer_topk_reduce=True,
+    )
+
+
+def _assert_close_to_reference(actual, expected, *, label, relative_to_amax):
+    """ReLU^2 outputs are not O(1), so compare them relative to their amax."""
+    import torch
+
+    actual = actual.to(torch.float32)
+    assert torch.isfinite(actual).all()
+    relative_l2 = (actual - expected).norm() / expected.norm().clamp_min(1.0e-6)
+    print(
+        f"[sm90 mxfp4 independent oracle {label}] "
+        f"rel_l2={relative_l2.item():.4g} "
+        f"max|d|={(actual - expected).abs().max().item():.4g} "
+        f"amax(ref)={expected.abs().max().item():.4g}"
+    )
+    scale = expected.abs().max().clamp_min(1.0e-6) if relative_to_amax else 1.0
+    torch.testing.assert_close(
+        actual / scale, expected / scale, rtol=3.0e-2, atol=2.0e-2
+    )
+    assert relative_l2.item() < 0.035
 
 
 def _run_independent_reference(
@@ -436,9 +557,15 @@ def _run_independent_reference(
     *,
     active_dispatch_warps,
     mma_tiler_mnk=MMA_TILER_MNK,
+    cluster_shape_mnk=(1, 1, 1),
     fc2_act_scale_k=FC2_SCALE_K,
     hidden=128,
     intermediate=128,
+    num_tokens=13,
+    max_tokens=32,
+    activation="swiglu",
+    weights_before_fc2=True,
+    defer_topk_reduce=False,
 ) -> None:
     _require_hopper()
 
@@ -456,7 +583,13 @@ def _run_independent_reference(
     # collective tests in the process.
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     pkg = _sm90_tree()
-    problem = _single_rank_problem(hidden=hidden, intermediate=intermediate)
+    problem = _single_rank_problem(
+        hidden=hidden,
+        intermediate=intermediate,
+        activation=activation,
+        num_tokens=num_tokens,
+        max_tokens=max_tokens,
+    )
 
     raw = PrequantizedMoEWeights(
         w13=problem["w13"],
@@ -468,6 +601,7 @@ def _run_independent_reference(
         raw,
         intermediate_size=problem["intermediate"],
         hidden_size=problem["hidden"],
+        fc1_activation=activation,
     )
 
     symm_buffer = pkg.get_symm_buffer_for_hopper_mxfp4_mega_moe(
@@ -482,11 +616,16 @@ def _run_independent_reference(
         pingpong=False,
         mma_tiler_mnk=mma_tiler_mnk,
         active_dispatch_warps=active_dispatch_warps,
-        cluster_shape_mnk=(1, 1, 1),
+        cluster_shape_mnk=cluster_shape_mnk,
         gate_up_clamp=problem["gate_up_clamp"],
         fc2_act_scale_k=fc2_act_scale_k,
+        apply_routing_weights_before_fc2=weights_before_fc2,
+        fc1_activation=activation,
+        defer_topk_reduce=defer_topk_reduce,
     )
     try:
+        # fc2_act_scale_k=None resolves to the activation's default block.
+        fc2_act_scale_k = symm_buffer._frontend.config.fc2_act_scale_k
         stage_mega_moe_inputs(
             problem["hidden_states"],
             problem["topk_weights"],
@@ -499,15 +638,59 @@ def _run_independent_reference(
         )
 
         n = problem["num_tokens"]
-        y_reference, fc2_scales = _reference_reduced(
+        terms, fc2_scales = _reference_terms(
             problem=problem,
             symm_buffer=symm_buffer,
             transformed_l1=transformed_l1,
             transformed_l2=transformed_l2,
             fc2_scale_k=fc2_act_scale_k,
+            weights_before_fc2=weights_before_fc2,
         )
         assert torch.isfinite(fc2_scales).all()
         assert (fc2_scales > 0).all()
+        relative_to_amax = activation == "relu2"
+
+        if defer_topk_reduce:
+            rows = pkg.hopper_mxfp4_mega_moe(
+                None,
+                transformed_l1,
+                transformed_l2,
+                symm_buffer,
+                num_tokens=n,
+                sync=True,
+            )
+            assert rows.shape == (n, problem["topk"], problem["hidden"])
+            _assert_kernel_h_scales(
+                symm_buffer,
+                fc2_scales,
+                scale_k=fc2_act_scale_k,
+                intermediate=problem["intermediate"],
+            )
+            _assert_close_to_reference(
+                rows,
+                terms.to(torch.float32),
+                label="unreduced",
+                relative_to_amax=relative_to_amax,
+            )
+            # The rows alias the workspace: snapshot them before relaunching.
+            first_rows = rows.clone()
+            again = pkg.hopper_mxfp4_mega_moe(
+                None,
+                transformed_l1,
+                transformed_l2,
+                symm_buffer,
+                num_tokens=n,
+                sync=True,
+            )
+            assert torch.equal(again, first_rows)
+            return
+
+        route_weights = (
+            torch.ones_like(problem["topk_weights"])
+            if weights_before_fc2
+            else symm_buffer.topk_weights[:n].to(torch.float32)
+        )
+        y_reference = (terms.to(torch.float32) * route_weights.unsqueeze(-1)).sum(dim=1)
 
         y_first = torch.empty(
             (n, problem["hidden"]), dtype=torch.bfloat16, device="cuda"
@@ -553,18 +736,11 @@ def _run_independent_reference(
         assert output_view.shape == (n, problem["hidden"])
         assert torch.equal(output_view, y_first)
 
-        actual = y_first.to(torch.float32)
-        assert torch.isfinite(actual).all()
-        relative_l2 = (actual - y_reference).norm() / y_reference.norm().clamp_min(
-            1.0e-6
+        _assert_close_to_reference(
+            y_first,
+            y_reference,
+            label="reduced",
+            relative_to_amax=relative_to_amax,
         )
-        print(
-            "[sm90 mxfp4 independent oracle] "
-            f"rel_l2={relative_l2.item():.4g} "
-            f"max|d|={(actual - y_reference).abs().max().item():.4g} "
-            f"amax(ref)={y_reference.abs().max().item():.4g}"
-        )
-        torch.testing.assert_close(actual, y_reference, rtol=3.0e-2, atol=2.0e-2)
-        assert relative_l2.item() < 0.035
     finally:
         symm_buffer.destroy()

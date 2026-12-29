@@ -369,6 +369,7 @@ class GenphaseTokenComm(KernelComponent):
             "refine_output_stages": int,
             "smem_limit_bytes": OptionalRequirement(int),
             "sf_plain_transport": OptionalRequirement(bool),
+            "sf_pusher_cta_count": OptionalRequirement(int),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -388,15 +389,18 @@ class GenphaseTokenComm(KernelComponent):
         self.token_padding_block = impl_desc["token_padding_block"]
         self.sf_padding_block = impl_desc["sf_padding_block"]
         self.pusher_cta_count = impl_desc["pusher_cta_count"]
-        if self.pusher_cta_count <= self.sf_pusher_cta_count:
-            # The first sf_pusher_cta_count pushers carry the scale factors; at least one more pushes data.
-            raise ValueError(f"pusher_cta_count must exceed {self.sf_pusher_cta_count}, got {self.pusher_cta_count}.")
         self.refine_participant_groups = impl_desc["refine_participant_groups"]
         self.refine_output_stages = impl_desc["refine_output_stages"]
         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
-        # Scale factors as a bulk-copied plane gated by a flag (the refine then waits for the metadata
-        # and the flag) instead of tagged LL words; faster where the SF rows are wide and the token count high.
+        # Bulk-copy scale factors as a plane gated by a flag instead of tagged LL words.
+        # Refinement waits for both the metadata and the flag.
         self.sf_plain_transport = impl_desc.get("sf_plain_transport", False)
+        self.sf_pusher_cta_count = impl_desc.get("sf_pusher_cta_count", type(self).sf_pusher_cta_count)
+        if not 0 < self.sf_pusher_cta_count < self.pusher_cta_count:
+            raise ValueError(
+                f"sf_pusher_cta_count must be in 1 .. pusher_cta_count - 1, got {self.sf_pusher_cta_count} of "
+                f"{self.pusher_cta_count}."
+            )
 
         self._validate_configuration()
         # The exchange stages the caller's whole top-k plane (and scores) in SMEM next
@@ -653,8 +657,8 @@ class GenphaseTokenComm(KernelComponent):
         """Padded column extent the runs traverse, so runs tile the row exactly."""
         return self.refine_run_count * self.refine_run_columns
 
-    # Runs one refine work item covers. A block is split into column parts so that
-    # the otherwise idle groups share its serial run loop (see profiles/NOTES.md).
+    # Runs per refine work item. Split each block into column parts so the groups
+    # share its serial run loop.
     refine_item_runs: ClassVar[int] = 7
 
     @property

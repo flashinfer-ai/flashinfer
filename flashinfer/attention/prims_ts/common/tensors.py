@@ -22,6 +22,16 @@ MAX_INT32 = 2**31 - 1
 SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 
+def use_fp32_partials(partial_o_dtype: Optional[torch.dtype]) -> bool:
+    if partial_o_dtype is None:
+        return False
+    if not isinstance(partial_o_dtype, torch.dtype):
+        raise TypeError("partial_o_dtype must be a torch.dtype or None")
+    if partial_o_dtype != torch.float32:
+        raise ValueError("partial_o_dtype supports only torch.float32 or None")
+    return True
+
+
 def attention_dtype_key(dtype: torch.dtype) -> str:
     if not isinstance(dtype, torch.dtype):
         raise TypeError("attention-ts dtypes must be torch.dtype values")

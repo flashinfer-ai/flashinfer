@@ -113,8 +113,10 @@ class ThrowawayTopK:
         chunk_rows=256,
         pdl=True,
         math_mode="relu_strict",
+        acc_dtype=torch.float32,
         out=None,
         _score_ends=None,
+        _token_score_buffers=None,
         _validate_numerics=True,
         compression_ratio=1,
         candidate_k_block_ids=None,
@@ -127,6 +129,8 @@ class ThrowawayTopK:
         sort=False,
     ):
         self.deterministic = deterministic
+        self.emits_scores = False
+        self.scores_complete = False
         self.sort = sort
         self.pdl = bool(pdl)
         if phase != "prefill":
@@ -157,13 +161,21 @@ class ThrowawayTopK:
             raise ValueError("Q and K encodings must match")
         m, n = q.shape[0], k.shape[0]
         heads = q.shape[1]
-        from ...._selective_math_policy import validate_math_mode
+        from ...._selective_math_policy import validate_acc_dtype, validate_math_mode
 
         math_mode = validate_math_mode(
             math_mode,
             qkv_dtype=self.qkv_dtype,
             num_heads=heads,
             logits_dtype=logits_dtype,
+        )
+        acc_dtype = validate_acc_dtype(
+            acc_dtype,
+            math_mode,
+            qkv_dtype=self.qkv_dtype,
+            num_heads=heads,
+            logits_dtype=logits_dtype,
+            top_k=top_k,
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"
@@ -304,6 +316,11 @@ class ThrowawayTopK:
                     q_scale=q_scale.view(torch.int32).reshape(m, heads),
                     k_scale=k_scale,
                     candidate_blocks=candidate_k_block_ids,
+                    token_scores=(
+                        _token_score_buffers[0]
+                        if _token_score_buffers is not None and not deterministic
+                        else None
+                    ),
                     packed_kv_addresses=_kv_base_pointers,
                     request_kv=_request_kv,
                     candidate_valid_lens=candidate_valid_lens,
@@ -315,7 +332,7 @@ class ThrowawayTopK:
                 logits_dtype,
             )
             if sort and not deterministic:
-                self._append_output_sort(n)
+                self._append_output_sort(n, _token_score_buffers)
             return
         if candidate_valid_lens is not None:
             raise ValueError("candidate_valid_lens requires candidate_k_block_ids")
@@ -1005,7 +1022,27 @@ class ThrowawayTopK:
             and n % 128 == 0
             and sm100
         )
+        # acc_dtype=torch.float16: the filter (K2) accumulates in FP16 and is fp8_safe_filter, not the shared-FP8 one.
+        # The sampler, the recovery and the dense H64 filter of at most 32 * top_k keys (dsv32_short) keep FP32.
+        dsv32_short = heads == 64 and top_k == 2048 and n <= 32 * top_k
+        fp16_acc = acc_dtype == torch.float16 and not dsv32_short
+        if fp16_acc:
+            shared_fp8_queries = False
         self.shared_fp8_queries = shared_fp8_queries
+        self.fp16_acc = fp16_acc
+        # Work around a ptxas sm_103a instruction-scheduling regression on the H64
+        # 2-accumulator HMNMX2/HFMA2 epilogue (sm_103a emits 59/64 st=1 no-yield insts,
+        # spiking dispatch_stall and dropping tensor_active from ~97% to ~87% on B300).
+        # This FP8 filter uses only sm_100f family instructions, so compiling it with
+        # sm_100f on SM103 restores the SM100 epilogue schedule (~97% tensor_active)
+        # while keeping identical 4-chain FP16 summation order across SM100 and SM103.
+        self.filter_gpu_arch = (
+            "sm_100f"
+            if fp16_acc
+            and heads == 64
+            and get_compute_capability(q.device) == (10, 3)
+            else None
+        )
         # Validated ends fit N; aligned N contains every complete 128-key tile.
         # The pair-query epilogue clamps K-scale indices for a partial final tile.
         glm_pair = (
@@ -1100,7 +1137,8 @@ class ThrowawayTopK:
             ),
             dsv4=dsv4,
             aligned_k=(
-                (
+                (fp16_acc and heads == 64 and n % 128 == 0)
+                or (
                     dsv4
                     or (
                         heads == 32
@@ -1135,6 +1173,8 @@ class ThrowawayTopK:
             pdl=self.pdl,
             native_bf16=native_bf16,
             native_fp16=native_fp16,
+            fp16_acc=fp16_acc,
+            gpu_arch=self.filter_gpu_arch,
             shared_kv_queries=shared_kv_queries,
             shared_fp8_queries=shared_fp8_queries,
             publish_blocks=policy.get("publish_blocks", False),
@@ -1191,6 +1231,7 @@ class ThrowawayTopK:
         )
         if glm_mid_window and n <= 1 << 20:
             from .crossing_glmflash_mid import compile_selector as compile_selection
+        self.candidate_banks = 4 if compile_selection is compile_precounted_selector else 8
         # Fix the selector geometry from allocated capacity, never live candidate counts.
         publisher_narrow = bool(
             policy.get("ds41")
@@ -1250,18 +1291,23 @@ class ThrowawayTopK:
             and compile_selection
             in (compile_precounted_selector, compile_mxfp4_selector)
         )
+        self.emits_scores = (
+            _token_score_buffers is not None and not deterministic
+            and compile_selection in (compile_precounted_selector, compile_mxfp4_selector)
+        )
+        if self.emits_scores:
+            capacity_policy["score_dtype"] = _token_score_buffers[0].dtype
         if deterministic and not det_cross:
             from .deterministic import CandidateSelector
             from .sparse.compile import compile_call
 
-            banks = 4 if compile_selection is compile_precounted_selector else 8
             selector = compile_call(
                 CandidateSelector,
                 select_args,
                 top_k,
                 ((window_rows + 8191) // 8192) * 8192,
                 qtile,
-                banks,
+                self.candidate_banks,
                 dtype,
                 short_publisher,
                 self.pdl,
@@ -1385,6 +1431,20 @@ class ThrowawayTopK:
             deterministic=deterministic,
             sort=sort,
         )
+        if self.emits_scores:
+            select = selector
+
+            # Keep indices as a stage argument so a shorter plan can rebind the output view.
+            def selector(candidates, counts, starts, ends, indices, *rest):
+                select(
+                    candidates,
+                    counts,
+                    starts,
+                    ends,
+                    (indices, *_token_score_buffers),
+                    *rest,
+                )
+
         self.stages = [
             (name, KernelLaunch(fn, testing.JitArguments(*args), out))
             for name, fn, args, out in (
@@ -1423,15 +1483,22 @@ class ThrowawayTopK:
         self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
 
         if sort and not deterministic:
-            self._append_output_sort(n)
+            self._append_output_sort(n, _token_score_buffers)
 
-    def _append_output_sort(self, capacity):
+    def _append_output_sort(self, capacity, score_buffers):
         from .deterministic import compile_output_sort
 
         words = (capacity + 8191) // 8192 if capacity <= 65536 else 0
-        fn = compile_output_sort(self.output.shape[1], words)
+        args = (
+            (self.output,) if score_buffers is None else (self.output, score_buffers[0])
+        )
+        fn = compile_output_sort(
+            self.output.shape[1],
+            words,
+            DTYPES[args[1].dtype] if score_buffers is not None else None,
+        )
         self.stages.append(
-            ("sort", KernelLaunch(fn, testing.JitArguments(self.output), self.output))
+            ("sort", KernelLaunch(fn, testing.JitArguments(*args), self.output))
         )
 
     def prepare_live_bounds(self, *args):

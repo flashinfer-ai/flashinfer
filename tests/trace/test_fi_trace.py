@@ -2088,6 +2088,29 @@ def test_cutlass_fused_moe_fi_trace_nvfp4_4over6_axis():
     assert pinned["name"].endswith(f"_r4o6{nvfp4_4over6_code(recipe)}")
 
 
+def test_cutlass_fused_moe_fi_trace_output_dtype():
+    """The output is described by ``output_dtype`` and by a caller's buffer."""
+    e, h, i, k, s = 4, 256, 512, 2, 16
+
+    def meta(*shape, dtype=torch.bfloat16):
+        return torch.empty(*shape, dtype=dtype, device="meta")
+
+    kwargs = dict(
+        input=meta(s, h),
+        token_selected_experts=meta(s, k, dtype=torch.int32),
+        token_final_scales=meta(s, k, dtype=torch.float32),
+        fc1_expert_weights=meta(e, 2 * i, h),
+        fc2_expert_weights=meta(e, h, i),
+        quant_scales=[],
+    )
+    trace = flashinfer.fused_moe.cutlass_fused_moe.fi_trace
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        name = str(dtype).removeprefix("torch.")
+        for buffer in (None, meta(s, h, dtype=dtype)):
+            defn = trace(**kwargs, output_dtype=dtype, output=buffer)
+            assert defn["outputs"]["output"]["dtype"] == name
+
+
 def test_fi_trace_filename_matches_definition_name(tmp_path):
     """The written filename is exactly '<definition_name>.json'."""
     from flashinfer.decode import BatchDecodeWithPagedKVCacheWrapper

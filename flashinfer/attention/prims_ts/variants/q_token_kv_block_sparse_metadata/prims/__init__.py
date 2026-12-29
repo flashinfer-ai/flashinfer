@@ -19,7 +19,6 @@ from .config import (
     make_nvfp4_prims_config,
     supports_nvfp4_prims,
 )
-from .launch import launch_nvfp4_prims
 
 __all__ = [
     "Nvfp4PrimsConfig",
@@ -27,3 +26,11 @@ __all__ = [
     "make_nvfp4_prims_config",
     "supports_nvfp4_prims",
 ]
+
+
+def __getattr__(name: str):
+    if name == "launch_nvfp4_prims":
+        from .launch import launch_nvfp4_prims
+
+        return launch_nvfp4_prims
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

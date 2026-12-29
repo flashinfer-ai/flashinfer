@@ -18,12 +18,13 @@ class CakeAlltoAllConfig:
 
     The dispatch workspace holds each token's activations as described by
     ``MoEEpCommParams.dispatch_format`` plus its routing;
-    ``extra_payload_bytes_per_token`` reserves room for anything else sent per
-    token. ``eplb_stats_num_experts`` enables all-gathering EPLB statistics of
-    that many experts during dispatch. ``enable_rank_mask`` compiles in
-    rank-mask support for ``active_rank_mask``. ``use_low_precision_combine``
-    sends combine payloads as FP8. ``comm_backend`` exchanges the MNNVL memory
-    handles and defaults to torch.distributed over the bootstrap process group.
+    ``extra_payload_bytes_per_token`` reserves room for the dispatch's
+    ``extra_payloads``, the sum of their row sizes. ``eplb_stats_num_experts``
+    enables all-gathering EPLB statistics of that many experts during
+    dispatch. ``enable_rank_mask`` compiles in rank-mask support for
+    ``active_rank_mask``. ``use_low_precision_combine`` sends combine payloads
+    as FP8. ``comm_backend`` exchanges the MNNVL memory handles and defaults
+    to torch.distributed over the bootstrap process group.
     ``enable_pdl`` launches the kernels with programmatic dependent launch;
     ``None`` (default) enables it on compute capability 9.0 and newer.
     """

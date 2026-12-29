@@ -53,8 +53,17 @@
 #ifndef CAKE_VARIANT_NS_2
 #define CAKE_VARIANT_NS_2 variant_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835_sm_100a_475cfbbf5b57
 #endif
+#ifndef CAKE_VARIANT_NS_3
+#define CAKE_VARIANT_NS_3 variant_cake_trtllm_mla_blackwell_6e23f45712d6d04944bf_sm_100a_475cfbbf5b57
+#endif
+#ifndef CAKE_VARIANT_NS_4
+#define CAKE_VARIANT_NS_4 variant_cake_trtllm_mla_blackwell_45e12c35798e9b7a4667_sm_100a_3bc2ebd5fe9f
+#endif
 #ifndef CAKE_PROGRAM_KERNEL_1
 #define CAKE_PROGRAM_KERNEL_1 kernel_cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e
+#endif
+#ifndef CAKE_PROGRAM_KERNEL_4
+#define CAKE_PROGRAM_KERNEL_4 kernel_cake_trtllm_mla_blackwell_45e12c35798e9b7a4667
 #endif
 // Most query rows the head reducer (CAKE_VARIANT_NS_2) serves; the default is B200's (sm_100a), a module sets its own.
 #ifndef CAKE_FP8_HEAD_REDUCE_MAX_ROWS
@@ -73,6 +82,24 @@
 #ifndef CAKE_FP8_HEAD_REDUCE_MAX_ITEMS
 #define CAKE_FP8_HEAD_REDUCE_MAX_ITEMS 112
 #endif
+// Single-barrier online warp_split reducer (CAKE_VARIANT_NS_3): 256 CTAs/row, 8 warps, 7296 B SMEM.
+#ifndef CAKE_FP8_WARP_SPLIT_MAX_ROWS
+#define CAKE_FP8_WARP_SPLIT_MAX_ROWS 4
+#endif
+#ifndef CAKE_FP8_WARP_SPLIT_MIN_SPLITS
+#define CAKE_FP8_WARP_SPLIT_MIN_SPLITS 4
+#endif
+#ifndef CAKE_FP8_WARP_SPLIT_CTAS
+#define CAKE_FP8_WARP_SPLIT_CTAS 256
+#endif
+// One-split CLC persistent producer (CAKE_VARIANT_NS_4): launched when num_split == 1 and
+// num_queries > CAKE_FP8_PERSISTENT_MIN_ROWS (multi-wave: 74 on sm_100a, 76 on sm_103a).
+#ifndef CAKE_FP8_PERSISTENT_MIN_ROWS
+#define CAKE_FP8_PERSISTENT_MIN_ROWS 74
+#endif
+#ifndef CAKE_FP8_PERSISTENT_SMEM_BYTES
+#define CAKE_FP8_PERSISTENT_SMEM_BYTES 226304
+#endif
 // Stringise the expansion of a macro argument: the dispatch (and launch) messages
 // name the family (and the kernel).
 #define CAKE_STR_(x) #x
@@ -80,7 +107,9 @@
 
 extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29(__nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_stats, __nv_bfloat16* __restrict__ O, float* __restrict__ LSE, int num_split, int num_reduce_ctas, int num_queries, float bmm2_scale);
 extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835(__nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_stats, __nv_bfloat16* __restrict__ O, float* __restrict__ LSE, int num_split, int num_reduce_ctas, int num_queries, float bmm2_scale);
+extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_6e23f45712d6d04944bf(__nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_stats, __nv_bfloat16* __restrict__ O, float* __restrict__ LSE, int num_split, int num_reduce_ctas, int num_queries, float bmm2_scale);
 extern "C" __global__ void CAKE_PROGRAM_KERNEL_1(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_stats, __nv_bfloat16* __restrict__ O, float* __restrict__ LSE, int* __restrict__ seq_lens_kv, int* __restrict__ work_batch_indices, int* __restrict__ page_table, float softmax_scale_log2, float bmm2_scale, int num_split, int num_queries, int max_pages_per_seq, int q_len);
+extern "C" __global__ void CAKE_PROGRAM_KERNEL_4(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ partial_O, float* __restrict__ partial_stats, __nv_bfloat16* __restrict__ O, float* __restrict__ LSE, int* __restrict__ seq_lens_kv, int* __restrict__ work_batch_indices, int* __restrict__ page_table, float softmax_scale_log2, float bmm2_scale, int num_split, int num_queries, int max_pages_per_seq, int q_len);
 
 namespace CAKE_PROGRAM_SHIM {
 
@@ -506,6 +535,169 @@ void Run(TensorView arg_partial_O, TensorView arg_partial_stats, TensorView arg_
 }
 }  // namespace CAKE_VARIANT_NS_2
 
+namespace CAKE_VARIANT_NS_3 {
+
+void Run(TensorView arg_partial_O, TensorView arg_partial_stats, TensorView arg_O, TensorView arg_LSE, int64_t arg_num_split, int64_t arg_num_reduce_ctas, int64_t arg_num_queries, double arg_bmm2_scale, int64_t grid_x, int64_t grid_y, int64_t grid_z, cudaStream_t stream) {
+  DLDevice dev = arg_partial_O.device();
+  tvm::ffi::CUDADeviceGuard device_guard(dev.device_id);
+  check_cuda_tensor(arg_partial_O, "partial_O");
+  check_dtype(arg_partial_O, DLDataType{kDLBfloat, 16, 1}, "partial_O");
+  check_contiguous(arg_partial_O, "partial_O");
+  check_cuda_tensor(arg_partial_stats, "partial_stats");
+  check_dtype(arg_partial_stats, DLDataType{kDLFloat, 32, 1}, "partial_stats");
+  check_contiguous(arg_partial_stats, "partial_stats");
+  check_cuda_tensor(arg_O, "O");
+  check_dtype(arg_O, DLDataType{kDLBfloat, 16, 1}, "O");
+  check_contiguous(arg_O, "O");
+  check_cuda_tensor(arg_LSE, "LSE");
+  check_dtype(arg_LSE, DLDataType{kDLFloat, 32, 1}, "LSE");
+  check_contiguous(arg_LSE, "LSE");
+  TVM_FFI_CHECK(arg_num_split >= 1 && arg_num_split <= 2147483647LL, ValueError)
+      << "warp_split reducer requires num_split >= 1, got " << arg_num_split;
+  TVM_FFI_CHECK(arg_num_reduce_ctas == CAKE_FP8_WARP_SPLIT_CTAS, ValueError)
+      << "warp_split reducer requires num_reduce_ctas == " << CAKE_FP8_WARP_SPLIT_CTAS
+      << ", got " << arg_num_reduce_ctas;
+  check_same_device(arg_partial_stats, arg_partial_O, "partial_stats", "partial_O");
+  check_same_device(arg_O, arg_partial_O, "O", "partial_O");
+  check_same_device(arg_LSE, arg_partial_O, "LSE", "partial_O");
+  TVM_FFI_CHECK(grid_x == CAKE_FP8_WARP_SPLIT_CTAS && grid_y > 0 && grid_z == 1, ValueError)
+      << "warp_split reducer expects grid (" << CAKE_FP8_WARP_SPLIT_CTAS << ", num_queries, 1), got ("
+      << grid_x << ", " << grid_y << ", " << grid_z << ")";
+
+  __nv_bfloat16* p_partial_O = static_cast<__nv_bfloat16*>(arg_partial_O.data_ptr());
+  float* p_partial_stats = static_cast<float*>(arg_partial_stats.data_ptr());
+  __nv_bfloat16* p_O = static_cast<__nv_bfloat16*>(arg_O.data_ptr());
+  float* p_LSE = static_cast<float*>(arg_LSE.data_ptr());
+  int32_t v_num_split = (int32_t)arg_num_split;
+  int32_t v_num_reduce_ctas = (int32_t)arg_num_reduce_ctas;
+  int32_t v_num_queries = (int32_t)arg_num_queries;
+  float v_bmm2_scale = (float)arg_bmm2_scale;
+  void* kargs[] = {&p_partial_O, &p_partial_stats, &p_O, &p_LSE, &v_num_split, &v_num_reduce_ctas, &v_num_queries, &v_bmm2_scale};
+
+  dim3 grid((uint32_t)grid_x, (uint32_t)grid_y, (uint32_t)grid_z);
+  dim3 block(256u, 1u, 1u);
+  cudaLaunchAttribute attrs[1]{};
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.dynamicSmemBytes = 7296u;
+  config.stream = stream;
+  config.attrs = attrs;
+  config.numAttrs = 1;
+  cudaError_t launch_status = cudaLaunchKernelExC(
+      &config, reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_6e23f45712d6d04944bf), kargs);
+  TVM_FFI_CHECK(launch_status == cudaSuccess, RuntimeError)
+      << "cudaLaunchKernelExC for kernel_cake_trtllm_mla_blackwell_6e23f45712d6d04944bf failed: "
+      << cudaGetErrorString(launch_status);
+}
+}  // namespace CAKE_VARIANT_NS_3
+
+namespace CAKE_VARIANT_NS_4 {
+
+void Run(TensorView arg_tmap_q, TensorView arg_tmap_k, TensorView arg_tmap_v, TensorView arg_partial_O, TensorView arg_partial_stats, TensorView arg_O, TensorView arg_LSE, TensorView arg_seq_lens_kv, TensorView arg_work_batch_indices, TensorView arg_page_table, double arg_softmax_scale_log2, double arg_bmm2_scale, int64_t arg_num_split, int64_t arg_num_queries, int64_t arg_max_pages_per_seq, int64_t arg_q_len, int64_t grid_x, int64_t grid_y, int64_t grid_z, cudaStream_t stream) {
+  DLDevice dev = arg_tmap_q.device();
+  tvm::ffi::CUDADeviceGuard device_guard(dev.device_id);
+  {
+    static thread_local int encoder_context_device = -1;
+    if (encoder_context_device != dev.device_id) {
+      TVM_FFI_CHECK_CUDA_ERROR(cudaSetDevice(dev.device_id));
+      encoder_context_device = dev.device_id;
+    }
+  }
+  check_cuda_tensor(arg_tmap_q, "tmap_q");
+  check_dtype(arg_tmap_q, DLDataType{kDLUInt, 8, 1}, "tmap_q");
+  check_contiguous(arg_tmap_q, "tmap_q");
+  check_cuda_tensor(arg_tmap_k, "tmap_k");
+  check_dtype(arg_tmap_k, DLDataType{kDLUInt, 8, 1}, "tmap_k");
+  check_contiguous(arg_tmap_k, "tmap_k");
+  check_cuda_tensor(arg_tmap_v, "tmap_v");
+  check_dtype(arg_tmap_v, DLDataType{kDLUInt, 8, 1}, "tmap_v");
+  check_contiguous(arg_tmap_v, "tmap_v");
+  check_cuda_tensor(arg_partial_O, "partial_O");
+  check_dtype(arg_partial_O, DLDataType{kDLBfloat, 16, 1}, "partial_O");
+  check_contiguous(arg_partial_O, "partial_O");
+  check_cuda_tensor(arg_partial_stats, "partial_stats");
+  check_dtype(arg_partial_stats, DLDataType{kDLFloat, 32, 1}, "partial_stats");
+  check_contiguous(arg_partial_stats, "partial_stats");
+  check_cuda_tensor(arg_O, "O");
+  check_dtype(arg_O, DLDataType{kDLBfloat, 16, 1}, "O");
+  check_contiguous(arg_O, "O");
+  check_cuda_tensor(arg_LSE, "LSE");
+  check_dtype(arg_LSE, DLDataType{kDLFloat, 32, 1}, "LSE");
+  check_contiguous(arg_LSE, "LSE");
+  check_cuda_tensor(arg_seq_lens_kv, "seq_lens_kv");
+  check_dtype(arg_seq_lens_kv, DLDataType{kDLInt, 32, 1}, "seq_lens_kv");
+  check_contiguous(arg_seq_lens_kv, "seq_lens_kv");
+  check_cuda_tensor(arg_work_batch_indices, "work_batch_indices");
+  check_dtype(arg_work_batch_indices, DLDataType{kDLInt, 32, 1}, "work_batch_indices");
+  check_contiguous(arg_work_batch_indices, "work_batch_indices");
+  check_cuda_tensor(arg_page_table, "page_table");
+  check_dtype(arg_page_table, DLDataType{kDLInt, 32, 1}, "page_table");
+  check_contiguous(arg_page_table, "page_table");
+  TVM_FFI_CHECK(arg_num_split == 1, ValueError)
+      << "persistent page64 producer requires num_split == 1, got " << arg_num_split;
+  TVM_FFI_CHECK(arg_q_len >= 1 && arg_q_len <= 2147483647LL, ValueError)
+      << "scalar 'q_len' value " << arg_q_len << " must be a positive i32";
+  check_same_device(arg_tmap_k, arg_tmap_q, "tmap_k", "tmap_q");
+  check_same_device(arg_tmap_v, arg_tmap_q, "tmap_v", "tmap_q");
+  check_same_device(arg_partial_O, arg_tmap_q, "partial_O", "tmap_q");
+  check_same_device(arg_partial_stats, arg_tmap_q, "partial_stats", "tmap_q");
+  check_same_device(arg_O, arg_tmap_q, "O", "tmap_q");
+  check_same_device(arg_LSE, arg_tmap_q, "LSE", "tmap_q");
+  check_same_device(arg_seq_lens_kv, arg_tmap_q, "seq_lens_kv", "tmap_q");
+  check_same_device(arg_work_batch_indices, arg_tmap_q, "work_batch_indices", "tmap_q");
+  check_same_device(arg_page_table, arg_tmap_q, "page_table", "tmap_q");
+  TVM_FFI_CHECK(grid_x == 2 && grid_y > 0 && grid_z == 1, ValueError)
+      << "persistent page64 launch grid must be (2, num_queries, 1), got ("
+      << grid_x << ", " << grid_y << ", " << grid_z << ")";
+
+  CUtensorMap p_tmap_q = CAKE_VARIANT_NS_0::EncodeTma_tmap_q(arg_tmap_q);
+  CUtensorMap p_tmap_k = CAKE_VARIANT_NS_0::EncodeTma_tmap_k(arg_tmap_k);
+  CUtensorMap p_tmap_v = CAKE_VARIANT_NS_0::EncodeTma_tmap_v(arg_tmap_v);
+  __nv_bfloat16* p_partial_O = static_cast<__nv_bfloat16*>(arg_partial_O.data_ptr());
+  float* p_partial_stats = static_cast<float*>(arg_partial_stats.data_ptr());
+  __nv_bfloat16* p_O = static_cast<__nv_bfloat16*>(arg_O.data_ptr());
+  float* p_LSE = static_cast<float*>(arg_LSE.data_ptr());
+  int* p_seq_lens_kv = static_cast<int*>(arg_seq_lens_kv.data_ptr());
+  int* p_work_batch_indices = static_cast<int*>(arg_work_batch_indices.data_ptr());
+  int* p_page_table = static_cast<int*>(arg_page_table.data_ptr());
+  float v_softmax_scale_log2 = (float)arg_softmax_scale_log2;
+  float v_bmm2_scale = (float)arg_bmm2_scale;
+  int32_t v_num_split = (int32_t)arg_num_split;
+  int32_t v_num_queries = (int32_t)arg_num_queries;
+  int32_t v_max_pages_per_seq = (int32_t)arg_max_pages_per_seq;
+  int32_t v_q_len = (int32_t)arg_q_len;
+  void* kargs[] = {&p_tmap_q, &p_tmap_k, &p_tmap_v, &p_partial_O, &p_partial_stats, &p_O, &p_LSE, &p_seq_lens_kv, &p_work_batch_indices, &p_page_table, &v_softmax_scale_log2, &v_bmm2_scale, &v_num_split, &v_num_queries, &v_max_pages_per_seq, &v_q_len};
+
+  static const bool smem_ready = CakeSetMaxDynamicSmem(
+      reinterpret_cast<const void*>(CAKE_PROGRAM_KERNEL_4), CAKE_FP8_PERSISTENT_SMEM_BYTES);
+  (void)smem_ready;
+  dim3 grid((uint32_t)grid_x, (uint32_t)grid_y, (uint32_t)grid_z);
+  dim3 block(384u, 1u, 1u);
+  cudaLaunchAttribute attrs[2]{};
+  attrs[0].id = cudaLaunchAttributeClusterDimension;
+  attrs[0].val.clusterDim.x = 2u;
+  attrs[0].val.clusterDim.y = 1u;
+  attrs[0].val.clusterDim.z = 1u;
+  attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[1].val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.dynamicSmemBytes = (uint32_t)CAKE_FP8_PERSISTENT_SMEM_BYTES;
+  config.stream = stream;
+  config.attrs = attrs;
+  config.numAttrs = 2;
+  cudaError_t launch_status = cudaLaunchKernelExC(
+      &config, reinterpret_cast<const void*>(CAKE_PROGRAM_KERNEL_4), kargs);
+  TVM_FFI_CHECK(launch_status == cudaSuccess, RuntimeError)
+      << "cudaLaunchKernelExC for " CAKE_STR(CAKE_PROGRAM_KERNEL_4) " failed: "
+      << cudaGetErrorString(launch_status);
+}
+}  // namespace CAKE_VARIANT_NS_4
+
 void Dispatch(tvm::ffi::TensorView arg_query, tvm::ffi::TensorView arg_kv, tvm::ffi::TensorView arg_output, tvm::ffi::TensorView arg_lse, tvm::ffi::TensorView arg_seq_lens, tvm::ffi::TensorView arg_page_table, tvm::ffi::TensorView arg_ws_partial_output, tvm::ffi::TensorView arg_ws_partial_stats, float softmax_scale_log2, float bmm2_scale, int32_t num_split, int32_t num_queries, int32_t max_pages_per_seq, int32_t num_reduce_ctas, int32_t q_len, int64_t cuda_stream_ptr) {
   check_cuda_tensor(arg_query, "query");
   check_cuda_tensor(arg_kv, "kv");
@@ -533,15 +725,23 @@ void Dispatch(tvm::ffi::TensorView arg_query, tvm::ffi::TensorView arg_kv, tvm::
     int64_t gz = 1;
     // The program derives each row's request from q_len and never reads
     // work_batch_indices; seq_lens fills that parameter.
-    CAKE_PROGRAM_SHIM::CAKE_VARIANT_NS_0::Run(arg_query, arg_kv, arg_kv, arg_ws_partial_output, arg_ws_partial_stats, arg_output, arg_lse, arg_seq_lens, arg_seq_lens, arg_page_table, softmax_scale_log2, bmm2_scale, num_split, num_queries, max_pages_per_seq, q_len, gx, gy, gz, stream);
+    if (num_split == 1 && num_queries > CAKE_FP8_PERSISTENT_MIN_ROWS) {
+      CAKE_PROGRAM_SHIM::CAKE_VARIANT_NS_4::Run(arg_query, arg_kv, arg_kv, arg_ws_partial_output, arg_ws_partial_stats, arg_output, arg_lse, arg_seq_lens, arg_seq_lens, arg_page_table, softmax_scale_log2, bmm2_scale, num_split, num_queries, max_pages_per_seq, q_len, gx, gy, gz, stream);
+    } else {
+      CAKE_PROGRAM_SHIM::CAKE_VARIANT_NS_0::Run(arg_query, arg_kv, arg_kv, arg_ws_partial_output, arg_ws_partial_stats, arg_output, arg_lse, arg_seq_lens, arg_seq_lens, arg_page_table, softmax_scale_log2, bmm2_scale, num_split, num_queries, max_pages_per_seq, q_len, gx, gy, gz, stream);
+    }
   }
   // One split: the producer writes the normalized output and the LSE itself,
   // so the reducer is not launched.
   if (num_split > 1) {
-    // Both reducer builds write the same O and LSE bits; num_reduce_ctas is the head build's CTA count
-    // per query row (grid (num_reduce_ctas, num_queries)) or the other build's per eight-head slice
-    // group (grid (num_reduce_ctas, 2, num_queries)).
-    if (num_queries <= CAKE_FP8_HEAD_REDUCE_MAX_ROWS &&
+    if (num_queries <= CAKE_FP8_WARP_SPLIT_MAX_ROWS &&
+        num_split >= CAKE_FP8_WARP_SPLIT_MIN_SPLITS &&
+        num_reduce_ctas == CAKE_FP8_WARP_SPLIT_CTAS) {
+      int64_t gx = CAKE_FP8_WARP_SPLIT_CTAS;
+      int64_t gy = num_queries;
+      int64_t gz = 1;
+      CAKE_PROGRAM_SHIM::CAKE_VARIANT_NS_3::Run(arg_ws_partial_output, arg_ws_partial_stats, arg_output, arg_lse, num_split, num_reduce_ctas, num_queries, bmm2_scale, gx, gy, gz, stream);
+    } else if (num_queries <= CAKE_FP8_HEAD_REDUCE_MAX_ROWS &&
         num_split >= (int64_t)CAKE_FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW * num_queries &&
         num_reduce_ctas >= 1 && num_reduce_ctas <= CAKE_FP8_HEAD_REDUCE_MAX_CTAS &&
         ((128 + (int64_t)num_reduce_ctas - 1) / num_reduce_ctas) * num_split <= CAKE_FP8_HEAD_REDUCE_MAX_ITEMS) {

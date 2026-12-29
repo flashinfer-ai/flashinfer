@@ -214,7 +214,11 @@ def _weight_parts(weight):
     from ._iq2_xs import IQ2XSLinearWeight
 
     if isinstance(weight, IQ2XSLinearWeight):
-        return weight.values, weight.metadata, None, False
+        # PRQ W2-s weights carry their A4 alpha [G, G, T_G] as the global (fp4 stays False).
+        global_scale = getattr(weight, "w2s_alpha", None)
+        if global_scale is None:
+            global_scale = getattr(weight, "weight_scale_2", None)
+        return weight.values, weight.metadata, global_scale, False
     if isinstance(weight, NVFP4LinearWeight):
         return weight.values, weight.scale_mma, weight.global_scale, True
     if isinstance(weight, MXFP8LinearWeight):

@@ -18,6 +18,28 @@ from .bank_local_index import bank_index
 
 
 @cute.jit
+def pooled_total(source, cursors, row):
+    span = (source.shape[1] - 8) // (cursors.shape[1] - 1)
+    total = cutlass.Int32(0)
+    overflow = False
+    for segment in cutlass.range_constexpr(1, cursors.shape[1]):
+        count = cursors[row, segment]
+        total += count
+        overflow |= (count < 0) | (count > span)
+    if overflow:
+        total = cutlass.Int32(-1)
+    return total
+
+
+@cute.jit
+def pooled_bank_count(source, cursors, row, bank, banks: cutlass.Constexpr):
+    pieces = banks // (cursors.shape[1] - 1)
+    span = (source.shape[1] - 8) // banks
+    count = cursors[row, 1 + bank // pieces]
+    return min(span, max(cutlass.Int32(0), count - (bank % pieces) * span))
+
+
+@cute.jit
 def stream_key(entry, dtype: cutlass.Constexpr, packed: cutlass.Constexpr):
     key = score_key(candidate_score(entry, dtype, packed))
     # Expanded BF16 scores have no information in the low 16 FP32 bits.
@@ -45,11 +67,14 @@ def select_stream(
     header_slots: cutlass.Constexpr = 8,
     storage_banks: cutlass.Constexpr = 0,
     warp_uniform_counts: cutlass.Constexpr = False,
+    pooled_cursors=None,
+    scores=None,
 ):
     if cutlass.const_expr(storage_banks == 0):
         storage_banks = banks
     bank_threads = threads // banks
-    # The radix width must match log2(threads); 128-thread callers use four banks.
+    # At 1,024 threads the radix advances nine bits. The extra bucket bit
+    # belongs to the matched pivot prefix and is constant across candidates.
     radix_bits = (
         7
         if cutlass.const_expr(threads == 128)
@@ -62,7 +87,10 @@ def select_stream(
     bank = tid // bank_threads
     local = tid % bank_threads
     # Logical bank ownership and physical payload spacing can differ.
-    count = cutlass.Int32(source[row, bank])
+    if cutlass.const_expr(pooled_cursors is not None):
+        count = pooled_bank_count(source, pooled_cursors, row, bank, banks)
+    else:
+        count = cutlass.Int32(source[row, bank])
     span = (source.shape[1] - header_slots) // storage_banks
     loop_count = count
     if cutlass.const_expr(warp_uniform_counts):
@@ -165,6 +193,8 @@ def select_stream(
         hist[1] = above
     for i in cutlass.range(required + tid, k, threads):
         out[row, i] = -1
+        if cutlass.const_expr(scores is not None):
+            scores[row, i] = scores.element_type(-float("inf"))
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)
     for base in cutlass.range(0, loop_count, bank_threads):
         offset = base + local
@@ -201,10 +231,24 @@ def select_stream(
             out[row, pos] = bank_index(
                 entry, source.element_type == cutlass.Int32, bank, bank_local
             )
+            if cutlass.const_expr(scores is not None):
+                value = candidate_score(
+                    entry, dtype, source.element_type == cutlass.Int32
+                )
+                scores[row, pos] = scores.element_type(
+                    value if value == value else cutlass.Float32(-float("inf"))
+                )
         if tie:
             pos = tie_base + cutlass.Int32(cute.arch.popc(mt & lower))
             if pos < required:
                 out[row, pos] = bank_index(
                     entry, source.element_type == cutlass.Int32, bank, bank_local
                 )
+                if cutlass.const_expr(scores is not None):
+                    value = candidate_score(
+                        entry, dtype, source.element_type == cutlass.Int32
+                    )
+                    scores[row, pos] = scores.element_type(
+                        value if value == value else cutlass.Float32(-float("inf"))
+                    )
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=threads)

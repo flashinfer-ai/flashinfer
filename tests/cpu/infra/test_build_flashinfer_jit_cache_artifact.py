@@ -1,15 +1,20 @@
-import pytest
-
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 
 REPO_ROOT = Path(__file__).parents[3]
 ARTIFACT_SCRIPT = (
     REPO_ROOT / "scripts" / "infra" / "build_flashinfer_jit_cache_artifact.sh"
+)
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="runs the bash CI helper build_flashinfer_jit_cache_artifact.sh",
 )
 
 

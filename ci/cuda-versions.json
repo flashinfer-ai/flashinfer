@@ -28,7 +28,7 @@
       "label": "cu134",
       "version": "13.4",
       "image": "nvidia/cuda:13.4.1-devel-ubuntu24.04",
-      "pytorch_index": "nightly/cu134",
+      "pytorch_index": "cu134",
       "cudnn_version": "9.26.0.51"
     },
     {
@@ -87,7 +87,7 @@
     {
       "label": "cu134",
       "version": "13.4",
-      "pytorch_index": "nightly/cu134",
+      "pytorch_index": "cu134",
       "x86_64_provider_architectures": [
         "8.0",
         "8.9",

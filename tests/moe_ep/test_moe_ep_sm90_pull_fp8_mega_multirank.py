@@ -45,11 +45,29 @@ import os
 
 import pytest
 
+from tests.infra.test_helpers.parametrize import parametrize_product
+
 # This test verifies the mega path only through the pull_style_cutedsl_megakernel
 # shim public API (``flashinfer.moe_ep.shims.sm90.cutedsl_megamoe``);
 # it never imports the src/ kernel packages directly, so a new src/ drop can't
 # silently break it.
 pytest.importorskip("flashinfer.moe_ep.shims.sm90.cutedsl_megamoe")
+
+
+def _cases(argnames, rows, ids, *, regular):
+    """Parametrize ``rows``; the regular lane runs the rows named in ``regular``.
+
+    Every case spawns four fresh ranks, so the regular lane keeps one row per
+    kernel path and ``--full`` runs them all.
+    """
+    names = dict(zip(rows, ids, strict=True))
+    by_id = dict(zip(ids, rows, strict=True))
+    return parametrize_product(
+        {argnames: rows},
+        regular=[(by_id[name],) for name in regular],
+        ids=lambda case: names[case[0]],
+    )
+
 
 E4M3_MAX = 448.0
 # Static per-tensor calibration (identical on all ranks by contract): randn
@@ -579,6 +597,8 @@ def _run_mega_layer(
                     tail_split_pairs=tail_split_pairs,
                     dispatch_pull_batch=dispatch_pull_batch,
                     dispatch_pull_rotate=dispatch_pull_rotate,
+                    rank_dedup=rank_dedup,
+                    fc1_weight_layout=fc1_weight_layout,
                 ),
                 quantize_input=quantize_input,
                 preprocess_weights=True,
@@ -719,13 +739,16 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_swap_ab_matches_reference():
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "fp8_scale_mode,token_back_mode",
     [
         ("per_tensor", "reuse_dispatch_warps"),
         ("per_tensor", "standalone_warps"),
         ("blockwise", "reuse_dispatch_warps"),
     ],
+    ["per_tensor-reuse", "per_tensor-standalone", "blockwise-reuse"],
+    # Each placement once; blockwise is the scale mode vLLM ships.
+    regular=["per_tensor-standalone", "blockwise-reuse"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_token_back_matches_reference(
     fp8_scale_mode, token_back_mode
@@ -755,7 +778,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_token_back_matches_reference(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "fp8_scale_mode,swap_ab,token_back_mode,dispatch_pull_rotate",
     [
         ("per_tensor", False, None, None),
@@ -764,6 +787,9 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_token_back_matches_reference(
         ("per_tensor", False, "reuse_dispatch_warps", None),
         ("per_tensor", True, None, True),
     ],
+    ["pt", "bw", "pt-swap", "pt-reuse", "pt-swap-rotate"],
+    # The swap and reuse rows also cover the per_tensor non-swap dedup path.
+    regular=["bw", "pt-reuse", "pt-swap-rotate"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
     fp8_scale_mode, swap_ab, token_back_mode, dispatch_pull_rotate
@@ -799,13 +825,16 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_dedup_dispatch_matches_reference(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "fp8_scale_mode,combine_format",
     [
         ("per_tensor", "bf16"),
         ("per_tensor", "32e4m3xe8m0"),
         ("blockwise", "32e4m3xe8m0"),
     ],
+    ["per_tensor-bf16", "per_tensor-32e4m3xe8m0", "blockwise-32e4m3xe8m0"],
+    # The small-hidden test also runs both wires on per_tensor.
+    regular=["per_tensor-bf16", "blockwise-32e4m3xe8m0"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
     fp8_scale_mode, combine_format
@@ -838,8 +867,10 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("swap_ab", [False, True])
-@pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
+@parametrize_product(
+    {"fp8_scale_mode": ["per_tensor", "blockwise"], "swap_ab": [False, True]},
+    regular=[("per_tensor", True), ("blockwise", False)],
+)
 def test_moe_ep_sm90_pull_fp8_mega_layer_canonical_fc1_weights(fp8_scale_mode, swap_ab):
     """Canonical gate || up FC1 storage with the online TMA gather matches the
     offline-interleaved reference bit for bit (same bytes, same scales)."""
@@ -863,8 +894,10 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_canonical_fc1_weights(fp8_scale_mode, s
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("rank_dedup", ["dispatch", "both"])
-@pytest.mark.parametrize("fp8_scale_mode", ["per_tensor", "blockwise"])
+@parametrize_product(
+    {"fp8_scale_mode": ["per_tensor", "blockwise"], "rank_dedup": ["dispatch", "both"]},
+    regular=[("per_tensor", "dispatch"), ("blockwise", "both")],
+)
 def test_moe_ep_sm90_pull_fp8_mega_layer_rank_dedup(fp8_scale_mode, rank_dedup):
     """Provider rank dedup: "dispatch" only changes the transport (bit-exact);
     "both" returns fp32-accumulated rank partials on a BF16 wire."""
@@ -923,8 +956,12 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_grouped_token_back_small_hidden(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
-    "active_dispatch_warps,dispatch_pull_batch", [(2, None), (4, None), (2, 2)]
+@_cases(
+    "active_dispatch_warps,dispatch_pull_batch",
+    [(2, None), (4, None), (2, 2)],
+    ["2-None", "4-None", "2-2"],
+    # Two active warps also run in the (2, 2) row and the small-hidden test.
+    regular=["4-None", "2-2"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_active_dispatch_warps(
     active_dispatch_warps, dispatch_pull_batch
@@ -957,7 +994,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_active_dispatch_warps(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "fp8_scale_mode,swap_ab,dispatch_pull",
     [
         ("per_tensor", False, None),
@@ -968,6 +1005,10 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_active_dispatch_warps(
         ("blockwise", True, (3, True)),
         ("per_tensor", True, (1, True)),
     ],
+    ["pt", "bw", "pt-swap", "pt-pull3", "bw-swap-pull3", "pt-swap-pull1"],
+    # fold_producer_warps defaults to True, so the rows without a pull
+    # schedule repeat test_..._matches_reference and test_..._swap_ab_...
+    regular=["pt-pull3", "bw-swap-pull3", "pt-swap-pull1"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_fold_producer_warps(
     fp8_scale_mode, swap_ab, dispatch_pull
@@ -1001,7 +1042,13 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_fold_producer_warps(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize("cluster_shape_mnk", [(1, 1, 1), (2, 2, 1)])
+@_cases(
+    "cluster_shape_mnk",
+    [(1, 1, 1), (2, 2, 1)],
+    ["cga111", "cga221"],
+    # The cga (2, 2, 1) geometry is the bw_coop_N256_cga22_reuse heuristic row.
+    regular=["cga111"],
+)
 def test_moe_ep_sm90_pull_fp8_mega_layer_blockwise_coop_n256(cluster_shape_mnk):
     """Blockwise non-swap cooperative M64N256 (2 epilogue WGs, no ping-pong).
 
@@ -1118,7 +1165,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_recalibrated_heuristic_rows(case):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "case",
     [
         # (scale, swap_ab, tile, pingpong, cga, token_back): the tail-split
@@ -1132,12 +1179,14 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_recalibrated_heuristic_rows(case):
         ("blockwise", False, (64, 256, 128), False, (2, 1, 1), "epi_warps"),
         ("blockwise", False, (64, 256, 128), False, (2, 1, 1), "reuse_dispatch_warps"),
     ],
-    ids=[
+    [
         "pt_pp_M128N128_cga12_epi",
         "pt_pp_M128N128_cga12_reuse",
         "bw_coop_N256_cga21_epi",
         "bw_coop_N256_cga21_reuse",
     ],
+    # test_..._graph_replay runs both epi_warps rows eagerly before capture.
+    regular=["pt_pp_M128N128_cga12_reuse", "bw_coop_N256_cga21_reuse"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_layer_tail_split_pairs(case):
     """Bit-exact check of the tail-split pair tasks against the reference.
@@ -1202,7 +1251,7 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_graph_replay(fp8_scale_mode):
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "case",
     [
         ("per_tensor", (128, 8, 128), True, (2, 1, 1), 16),
@@ -1220,12 +1269,22 @@ def test_moe_ep_sm90_pull_fp8_mega_layer_graph_replay(fp8_scale_mode):
         ("blockwise", (256, 72, 128), False, (1, 1, 1), 64),
         ("blockwise", (256, 80, 128), False, (1, 1, 1), 64),
     ],
-    ids=[
+    [
         "pt_pp_M128N8",
         "pt_coop_M256N8",
         "bw_coop_M256N8",
         "bw_coop_M256N8_cga1",
         "bw_coop_M256N72_t35",
+        "bw_coop_M256N72_t64",
+        "bw_coop_M256N80_t64",
+    ],
+    # pt_coop_M256N8 is the pt32_coop_M256N8 heuristic row at 16 tokens; the
+    # 64-token N72 row runs a full and a partial tile, the 35-token one only
+    # the partial tile.
+    regular=[
+        "pt_pp_M128N8",
+        "bw_coop_M256N8",
+        "bw_coop_M256N8_cga1",
         "bw_coop_M256N72_t64",
         "bw_coop_M256N80_t64",
     ],
@@ -1639,14 +1698,10 @@ def _run_mega_torch_oracle(
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
-    "fp8_scale_mode,swap_ab",
-    [
-        ("per_tensor", False),
-        ("per_tensor", True),
-        ("blockwise", False),
-        ("blockwise", True),
-    ],
+@parametrize_product(
+    {"fp8_scale_mode": ["per_tensor", "blockwise"], "swap_ab": [False, True]},
+    # The layer tests check all four kernels bit-exactly against the shim.
+    regular=[("per_tensor", True), ("blockwise", False)],
 )
 def test_moe_ep_sm90_pull_fp8_mega_multirank_torch_oracle(fp8_scale_mode, swap_ab):
     """Real cross-rank EP kernel vs pure-torch global math (see helper doc)."""
@@ -1712,14 +1767,10 @@ def test_sm90_pull_fp8_mega_kernel_is_registered():
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
-    "fp8_scale_mode,swap_ab",
-    [
-        ("per_tensor", False),
-        ("per_tensor", True),
-        ("blockwise", False),
-        ("blockwise", True),
-    ],
+@parametrize_product(
+    {"fp8_scale_mode": ["per_tensor", "blockwise"], "swap_ab": [False, True]},
+    # The deterministic test also checks fc1_c on all four kernels.
+    regular=[("per_tensor", False), ("blockwise", True)],
 )
 def test_moe_ep_sm90_pull_fp8_mega_multirank_generate_c(fp8_scale_mode, swap_ab):
     """Training forward (generate_c=True): the raw pre-SwiGLU fc1 gate+up
@@ -1741,7 +1792,7 @@ def test_moe_ep_sm90_pull_fp8_mega_multirank_generate_c(fp8_scale_mode, swap_ab)
 
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_hopper
-@pytest.mark.parametrize(
+@_cases(
     "fp8_scale_mode,swap_ab,active_dispatch_warps",
     [
         ("per_tensor", False, 1),
@@ -1752,6 +1803,9 @@ def test_moe_ep_sm90_pull_fp8_mega_multirank_generate_c(fp8_scale_mode, swap_ab)
         ("per_tensor", True, 4),
         ("blockwise", False, 2),
     ],
+    ["pt-1", "pt-swap-1", "bw-1", "bw-swap-1", "pt-swap-4", "bw-2"],
+    # Every kernel once, with one and several dispatch warps.
+    regular=["pt-1", "bw-swap-1", "pt-swap-4", "bw-2"],
 )
 def test_moe_ep_sm90_pull_fp8_mega_multirank_deterministic(
     fp8_scale_mode, swap_ab, active_dispatch_warps

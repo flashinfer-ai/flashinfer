@@ -8,10 +8,12 @@ import os
 
 import pytest
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 from ._megamoe_bi_helpers import assert_bits, fail_stop_distributed
 from .test_nvfp4_megamoe_batch_invariant import _layer, _problem
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.megamoe_bi]
 KINDS = ("bf16", "nvfp4", "w8a16")
 
 
@@ -388,10 +390,10 @@ def _distributed(kind):
         moe_ep.finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("kind", KINDS)
 def test_blackwell_batch_invariant_outer_autoconfig_expert_parallel(
-    kind, monkeypatch, tmp_path
+    ep_world_size, kind, monkeypatch, tmp_path
 ):
     import torch.distributed as dist
 
@@ -401,8 +403,9 @@ def test_blackwell_batch_invariant_outer_autoconfig_expert_parallel(
         _run(kind, rank, world, monkeypatch, type(tmp_path)(paths[0]))
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 def test_blackwell_batch_invariant_outer_autoconfig_expert_parallel_empty_tuning(
+    ep_world_size,
     monkeypatch,
 ):
     import torch

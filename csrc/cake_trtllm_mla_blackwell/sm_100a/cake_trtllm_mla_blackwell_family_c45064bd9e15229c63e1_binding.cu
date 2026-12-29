@@ -53,7 +53,7 @@
 #define CAKE_PROGRAM_SHIM cake_host_shim_8e29683c165f0d12
 #endif
 #ifndef CAKE_VARIANT_NS
-#define CAKE_VARIANT_NS variant_cake_trtllm_mla_blackwell_fc05888047d534767968_sm_100a_15a61ea7a637
+#define CAKE_VARIANT_NS variant_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6_sm_100a_15a61ea7a637
 #endif
 // The most query rows of one launch: the program's O element offsets, ((row x 128 + head) x 512 +
 // column), are 32-bit (32768 rows end at 2^31 - 1). No module sets it in its "binding_flags".
@@ -65,7 +65,7 @@
 #define CAKE_STR_(x) #x
 #define CAKE_STR(x) CAKE_STR_(x)
 
-extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_fc05888047d534767968(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k_nope, const __grid_constant__ CUtensorMap tmap_k_rope, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ O, int* __restrict__ seq_lens_kv, int* __restrict__ page_table, float* __restrict__ sinks, float softmax_scale_log2, float bmm2_scale, int num_split, int total_work_items, int max_pages_per_seq, int enable_sink, int q_len, int page_shift);
+extern "C" __global__ void kernel_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6(const __grid_constant__ CUtensorMap tmap_q, const __grid_constant__ CUtensorMap tmap_k_nope, const __grid_constant__ CUtensorMap tmap_k_rope, const __grid_constant__ CUtensorMap tmap_v, __nv_bfloat16* __restrict__ O, int* __restrict__ seq_lens_kv, int* __restrict__ page_table, float* __restrict__ sinks, float softmax_scale_log2, float bmm2_scale, int num_split, int total_work_items, int max_pages_per_seq, int enable_sink, int q_len, int page_shift);
 
 namespace CAKE_PROGRAM_SHIM {
 
@@ -413,7 +413,7 @@ void Run(TensorView arg_tmap_q, TensorView arg_tmap_k_nope, TensorView arg_tmap_
   void* kargs[] = {&p_tmap_q, &p_tmap_k_nope, &p_tmap_k_rope, &p_tmap_v, &p_O, &p_seq_lens_kv, &p_page_table, &p_sinks, &v_softmax_scale_log2, &v_bmm2_scale, &v_num_split, &v_total_work_items, &v_max_pages_per_seq, &v_enable_sink, &v_q_len, &v_page_shift};
 
   static const bool smem_ready = CakeSetMaxDynamicSmem(
-      reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_fc05888047d534767968), 231424);
+      reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6), 231424);
   (void)smem_ready;
   dim3 grid((uint32_t)grid_x, (uint32_t)grid_y, (uint32_t)grid_z);
   dim3 block(384u, 1u, 1u);
@@ -437,9 +437,9 @@ void Run(TensorView arg_tmap_q, TensorView arg_tmap_k_nope, TensorView arg_tmap_
   config.attrs = attrs;
   config.numAttrs = n;
   cudaError_t launch_status = cudaLaunchKernelExC(
-      &config, reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_fc05888047d534767968), kargs);
+      &config, reinterpret_cast<const void*>(kernel_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6), kargs);
   TVM_FFI_CHECK(launch_status == cudaSuccess, RuntimeError)
-      << "cudaLaunchKernelExC for kernel_cake_trtllm_mla_blackwell_fc05888047d534767968 failed: "
+      << "cudaLaunchKernelExC for kernel_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6 failed: "
       << cudaGetErrorString(launch_status);
 }
 }  // namespace CAKE_VARIANT_NS

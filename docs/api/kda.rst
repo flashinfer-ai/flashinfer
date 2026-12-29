@@ -345,6 +345,30 @@ CUDA 12.9 or newer uses one ``sm_100f`` module on CC 10.0 and CC 10.3.
 Unsupported devices or contracts raise an error without falling back to
 another KDA implementation.
 
+Host copy of ``cu_seqlens`` for serving
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The packed prefill routes that schedule on the host (small-BH, Cake, and the
+CuTe DSL decomposed variant) read ``cu_seqlens`` back from the device, which
+synchronizes the stream, so the call waits for every kernel queued before it.
+A serving step that changes the offsets every call cannot reuse a cached read
+anyway. On the small-BH, Cake, PTX, TIRx and persistent routes the read is
+cached per offsets tensor only when the tensor has a version counter, so it is
+never cached under ``torch.inference_mode``. A framework that already holds the
+batch offsets on the host (for example vLLM's ``query_start_loc_cpu``) should
+pass them as ``recurrent_kda(..., cu_seqlens_host=...)``, a 1-D CPU tensor or
+a sequence of ints with the same values as ``cu_seqlens``. The values are
+trusted and not compared with the device tensor, so the host and device copies
+must describe the same batch. The hint is honoured by the small-BH, Cake,
+CuTe DSL (including persistent), PTX and TIRx routes; the SM120 and cuDNN
+routes ignore it.
+Without the hint, the CuTe DSL decomposed and engine routes memoize the
+offsets contents per int64 tensor object. Under ``torch.inference_mode`` there
+is no version counter, so an int64 offsets buffer refilled in place with a
+different segmentation is not detected; offsets of another dtype are cast and
+re-read on every call. Pass ``cu_seqlens_host`` (always honoured) or use a new
+tensor.
+
 Frozen / speculative-verify mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -376,6 +400,91 @@ small ``B * HV * T``. Requires SM90+ for the WY path and ``K = V = 128``;
     packed_fused_kda_decode
     packed_kda_decode
     recurrent_kda
+
+.. _kda-indexed-single-token-decode:
+
+Indexed single-token decode
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For state-updating ``recurrent_kda`` calls with ``backend="cute-dsl"``, ``T=1``
+and ``ssm_state_indices``, the batched ``[B, 1, ...]`` form without ``cu_seqlens``
+gathers the selected state-pool rows into a temporary and scatters them back
+following decode. In-place updates therefore do not imply that the call avoids
+state copies. Each gather and scatter moves the full selected state: at
+``HV=64`` and ``K=V=128``, that is 2 MiB of BF16 state per sequence.
+
+Calls served by the ``T=1`` fast path are the exception. It is on by default
+(``FLASHINFER_KDA_T1_FAST_PATH=0`` disables it) and takes batched indexed calls
+with ``H=HV=12``, ``K=V=128`` on SM100, SM103 or SM107,
+``output_final_state=False``, no ``cu_seqlens`` and one of the two supported
+gate conventions (raw gates with ``use_gate_in_kernel=True``,
+``beta_is_logit=True`` and ``lower_bound=-5.0``, or precomputed log gates with
+sigmoid ``beta``); see ``_t1_fast_path_mode`` in
+``flashinfer/kda_kernels/recurrent_kda.py`` for the full conditions. The fast
+path indexes the pool inside the kernel, with no gather or scatter.
+
+Both cases also apply when ``auto`` resolves to the CuTe DSL backend: eligible
+calls take the fast path, other batched indexed calls gather and scatter. Cake
+paths that directly index the pool do not have this gather/scatter cost.
+
+Frozen decode (``disable_state_update=True``) is different: the batched indexed
+form reads the selected pool rows directly and writes no state back, so it
+needs no layout change. In frozen mode the packed ``cu_seqlens`` form below
+requires ``correction_cache`` and ``kg_cache`` and raises without them.
+
+For a serving pool whose calls would otherwise gather and scatter (for example
+``HV=64`` on the CuTe DSL backend), use the packed ``[1, B, ...]`` form with one
+token per sequence and ``cu_seqlens = [0, 1, ..., B]`` to let the decode kernel
+access the selected slots directly. Keep calls that already index the pool in
+the batched form. Passing ``cu_seqlens`` opts out of the fast path, and under
+``auto`` it also keeps a call on CuTe DSL that Cake would otherwise serve, so
+the packed form removes no copy there.
+
+When ``B * H >= 128`` the CuTe DSL kernel is compiled for 32-byte-aligned
+tensor data. Fresh CUDA allocations satisfy this; a view that starts at an
+offset into a larger buffer may not, even if it is contiguous.
+
+For example, given contiguous BF16 CUDA tensors
+``q, k, v, g`` of shape ``[B, 1, H, 128]``, ``beta`` of shape ``[B, 1, H]``,
+a contiguous BF16 ``state_pool`` of shape ``[num_slots, H, 128, 128]``, and
+contiguous CUDA int32 ``slots`` of shape ``[B]`` containing unique, in-range,
+nonnegative pool indices:
+
+.. code-block:: python
+
+    from flashinfer import recurrent_kda
+    import torch
+
+    # Prepare and reuse this metadata for a fixed batch size, outside timing
+    # and CUDA graph capture. Each sequence contributes exactly one token.
+    B = q.shape[0]
+    cu_seqlens = torch.arange(B + 1, dtype=torch.int32, device=q.device)
+
+    # g contains precomputed log gates; beta contains sigmoid probabilities.
+    # Swapping the batch and singleton token axes creates views, not copies.
+    output, _ = recurrent_kda(
+        q.transpose(0, 1),
+        k.transpose(0, 1),
+        v.transpose(0, 1),
+        g.transpose(0, 1),
+        beta.transpose(0, 1),
+        initial_state=state_pool,
+        ssm_state_indices=slots,
+        cu_seqlens=cu_seqlens,
+        backend="cute-dsl",
+    )
+    output = output.transpose(0, 1)  # [B, 1, H, 128]
+
+The selected slots of ``state_pool`` are updated in place. With
+``output_final_state=True``, the packed call returns the pool itself, whereas
+the batched indexed CuTe DSL path returns the gathered per-sequence state;
+use the caller-owned pool when converting a serving call between these forms.
+If each batch row already owns a contiguous state row, the batched form can
+instead pass that contiguous state tensor without ``ssm_state_indices``.
+
+Profile the complete public call, including state movement, rather than only
+the decode kernel. This layout change avoids the indexed state copies; it does
+not guarantee an allocation-free call or a fixed speedup.
 
 .. _apikda_prefill:
 
@@ -426,7 +535,11 @@ non-overlapping token-row strides with contiguous head/features, 16-byte-aligned
 base pointers and token strides divisible by eight BF16 elements. Fixed batches
 must flatten without a copy (batch stride equals token count times token stride).
 Explicit ``backend="cute-dsl"`` consumes these views directly, including views
-into packed QKV storage; G, beta and output retain their contiguous layouts.
+into packed QKV storage. On SM100/SM103, explicit ``backend="cute-dsl"`` also
+accepts beta with non-overlapping token rows, unit head stride, and a
+flattenable batch; contiguous beta keeps its 16-byte base alignment requirement,
+while ``backend="auto"`` preserves its existing routing for non-contiguous beta.
+G and output retain contiguous layouts.
 It supports the in-kernel lower-bound gate, fixed or packed-varlen
 layout, BF16 recurrent state, explicit ``seq_order``, and the same checkpoint
 contract as Cake. ``checkpoint_cu_starts`` must always be int64. Packed
@@ -850,8 +963,10 @@ This backend requires SM100 or SM103 with
 ``nvidia-cutlass-dsl>=4.7.0``. Its supported contract is:
 
 * BF16 Q/K/V ``[B,T,H,128]`` with the token-strided layout described above
-  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]`` and
-  beta ``[B,T,H]``; ``T > 1``, positive H divisible by eight and
+  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]``;
+  BF16 beta ``[B,T,H]`` with unit head stride, non-overlapping rows,
+  16-byte-aligned base and row pitch, and a flattenable batch;
+  ``T > 1``, positive H divisible by eight and
   ``B*T*H*128 < 2**31``;
 * contiguous FP32 ``A_log[H]`` and ``dt_bias[H*128]`` or ``dt_bias[H,128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,

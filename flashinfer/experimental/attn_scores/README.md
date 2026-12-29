@@ -23,6 +23,18 @@ the -1 padding. It sorts indices, not scores. Both flags are fixed at
 construction and default to False. Without `deterministic`, `sort` adds a
 final sort launch; with it, selection writes sorted rows directly.
 
+Set `return_topk_scores=True` on the wrapper to get `indices, scores` from
+`run` or `run_scaled`. Both tensors have shape `[Q, top_k]`. Each score is
+the logit for the token at the same position, in the configured `logits_dtype`.
+Padding and NaNs return negative infinity. The wrapper reuses its score
+buffer on the next call. Use `scores.clone()` to keep a layer's result.
+Rows resolved from candidates reuse their stored ranking scores. Some short
+or recovered rows recompute only the selected logits with warp MMA. FP32
+rounding can differ slightly between the two accumulation paths; with
+`acc_dtype=torch.float16`, recomputed rows use FP32 QK accumulation on
+unrescaled Q, so their scores can differ from the FP16 filter's ranking scores
+by more than FP32 rounding.
+
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
 same scale granularity. For block-scaled input, pass Q scales as uint8[R,H,4]
@@ -44,6 +56,18 @@ the native dtype, and combine four native FMA chains as `(c0+c2)+(c1+c3)`.
 For FP8 inputs, `native_fp16` divides QK by 512 and multiplies weights by
 512 to avoid overflowing FP16. FP8 applies the FP32 K scale after the head
 sum. MXFP4 applies block scales inside the dot product.
+
+`acc_dtype` is the type the filter accumulates the QK dots in, FP32 by
+default. `acc_dtype=torch.float16` exists for `native_fp16` with FP8 inputs,
+FP16 logits and H4 (`top_k=512`, 1024 or 2048), H32 (`top_k=2048` or 512) or
+H64 (`top_k=2048`). For standard 448 / amax callers it accepts the full E4M3FN
+range because the filter multiplies its Q tiles by `2**-9` before the tensor
+cores read them. That step rounds Q elements below 8 in magnitude to integers,
+so Q must fill the range as the 448 / amax quantization does; a much smaller
+range loses recall silently. `model_config="Qwen3.8-Flash-Next"` uses unscaled
+unit-scale FP8 inputs, skips the `2**-9` Q rescale, and requires raw `Q . K`
+dot products and partial sums to remain within FP16 range (`<= 65504`). See
+`FP8MQATopKWrapper`.
 
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` requires weights of
@@ -261,3 +285,24 @@ bit 0x20 is cleared by `plan()`, not by preparing another pool. Pool warmup
 uses inactive candidate bounds and does not validate a stale candidate table.
 Model tuning uses prepared capacity so launch templates remain fixed during
 CUDA Graph replay; a short live step may therefore use a large-capacity template.
+
+## Experimental low-level pooled selection and paged recovery
+
+Separate from `FP8MQATopKWrapper` (which serves continuous K prefill only), two
+internal experimental CuTe DSL entry points support pooled candidate arenas and
+paged-KV decode recovery:
+
+- `compile_pooled_selector` (`kernels/selective_topk/prefill/pooled_selection.py`):
+  selects exact TopK from pooled 1/2/4/8-segment candidate arenas with
+  multiple-of-4 `k`, `qblock in [1, 32]`, pooled token IDs `< 2**20`, and
+  optional request-level recovery queueing (`request_recovery=True`, `qblock=1`).
+- `FP8PrefillMQALogitsKernel.paged` (`kernels/selective_topk/prefill/fp8_queue_recovery.py`):
+  direct FP8 recovery kernel (`mode="recover"`, `paged_kv=True`,
+  `page_size in (32, 64, 128)`, `block_kv=128`, `next_n >= 1`)
+  accepting a `(block_table, lengths, marks)` or chained 4-tuple
+  `(block_table, lengths, marks, (row_queue, reset_counts))` metadata argument
+  that retires queue headers, cleanup tickets, claim marks, and counts in-kernel
+  across CUDA Graph replays.
+
+See `tests/experimental/attn_scores/test_selective_selector_recovery.py` for
+runnable examples of both paths.

@@ -21,7 +21,12 @@ Dispatch contract (the specialized-backend pattern):
 
 - ``backend="auto"`` routes to "specialized" only on the exact shapes of the
   package allowlist (``mm_mxfp8_specialized_sm107_workloads.json``); every
-  other call keeps the stock path, with the reason recorded.
+  other call keeps the stock path, with the reason recorded. The file also
+  lists explicit-only shapes (K=5120 at M=32, (4, 6144, 1024) and
+  (12, 1536, 6144)): the kernel serves them for an
+  explicit ``backend="specialized"`` and ``"auto"`` never picks them, because
+  a serving decode graph that contains them replayed slower with the kernel
+  than with the stock backend.
 - An explicitly selected backend is never silently swapped AND never falls
   back: only ``backend="specialized"`` (or "auto") can reach this kernel, and
   explicit ``backend="specialized"`` that cannot serve a call raises
@@ -38,6 +43,21 @@ Dispatch contract (the specialized-backend pattern):
   raises (reason ``kill_switch``).
 - ``fallback_reasons`` and per-backend dispatch counters are recorded; see
   ``_mm_mxfp8_specialized_stats``.
+
+Launch: the allowlisted routes are programmatic-dependent-launch (PDL)
+kernels, like the stock CuTe-DSL ``mm_mxfp8`` kernels on SM107: the kernel
+waits for the previous kernel of its stream before it reads its operands, so
+it can directly follow a PDL kernel that produces them, and a PDL kernel that
+consumes its output can directly follow it. A serving decode CUDA graph
+places these GEMMs between PDL producers and PDL consumers; a plain launch
+there stalls the chain and costs more than the kernel saves. Under PDL the
+K=5120 rows up to M=16 (N=1152) / M=8 (N=1792) use a lower-block-count
+single-CTA route instead of their cluster route: it leaves room for a kernel
+running beside the GEMM on another stream. Run alone that route is slower
+than the cluster route and still faster than or level with CuTe-DSL; it is
+the form that replays faster than CuTe-DSL in a serving decode graph.
+``FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1`` (read at call time) restores
+the plain launch of every route, cluster routes included.
 """
 
 import functools
@@ -62,6 +82,15 @@ _DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 # Dispatch surface of the specialized backend (package data).
 _WORKLOAD_FILE = "mm_mxfp8_specialized_sm107_workloads.json"
 
+# Set to "1" to launch the allowlisted routes as plain kernels instead of PDL
+# kernels (see the module docstring). Read at call time.
+_PDL_DISABLE_ENV = "FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE"
+
+
+def pdl_launch_enabled() -> bool:
+    """Whether the allowlisted routes launch as PDL kernels (the default)."""
+    return os.environ.get(_PDL_DISABLE_ENV) != "1"
+
 
 @functools.cache
 def _load_allowlist() -> Optional[dict]:
@@ -74,6 +103,12 @@ def _load_allowlist() -> Optional[dict]:
             "cc": tuple(int(v) for v in payload["compute_capability"]),
             "shapes": frozenset(
                 tuple(int(v) for v in shape) for shape in payload["shapes_mnk"]
+            ),
+            # Served for an explicit backend="specialized" only; "auto" and
+            # the autotuner never pick them (see the note in the JSON).
+            "explicit_only": frozenset(
+                tuple(int(v) for v in shape)
+                for shape in payload.get("explicit_only_shapes_mnk", [])
             ),
         }
     except (
@@ -177,6 +212,7 @@ def _common_supported(
     out: torch.Tensor,
     out_dtype: torch.dtype,
     use_8x4_sf_layout: bool,
+    explicit: bool = False,
 ) -> Optional[str]:
     """GPU-free guards of the specialized backend."""
     if os.environ.get(_DISABLE_ENV) == "1":
@@ -210,7 +246,10 @@ def _common_supported(
     allowlist = _load_allowlist()
     if allowlist is None:
         return "allowlist_unavailable"
-    if (a.shape[0], b.shape[1], a.shape[1]) not in allowlist["shapes"]:
+    mnk = (a.shape[0], b.shape[1], a.shape[1])
+    if mnk not in allowlist["shapes"] and not (
+        explicit and mnk in allowlist["explicit_only"]
+    ):
         return "shape_not_allowlisted"
     return None
 
@@ -277,10 +316,15 @@ def _specialized_supported(
     out: torch.Tensor,
     out_dtype: torch.dtype,
     use_8x4_sf_layout: bool,
+    explicit: bool = False,
 ) -> Optional[str]:
-    """Return ``None`` when the specialized backend serves this call, else the reason."""
+    """Return ``None`` when the specialized backend serves this call, else the reason.
+
+    ``explicit`` is True only for an explicit ``backend="specialized"`` call,
+    which is also served on the explicit-only shapes.
+    """
     reason = _common_supported(
-        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout
+        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout, explicit
     )
     if reason is not None:
         return reason
@@ -343,7 +387,12 @@ def _launch_specialized(
     module = _get_specialized_module()
     if module is None:
         return False
-    module.mm_mxfp8_smallm_sm107_run(a, b.t(), a_descale, b_descale, out)
+    run = (
+        module.mm_mxfp8_smallm_sm107_run_pdl
+        if pdl_launch_enabled()
+        else module.mm_mxfp8_smallm_sm107_run
+    )
+    run(a, b.t(), a_descale, b_descale, out)
     return True
 
 
@@ -364,8 +413,10 @@ class SpecializedMxfp8SmallMRunner(TunableRunner):
         self._use_8x4_sf_layout = use_8x4_sf_layout
 
     def get_cache_key_extras(self, inputs) -> tuple:
+        # The launch mode selects a different kernel on some routes, so a
+        # measurement taken in one mode must not be reused in the other.
         a, b, _, _, _, out, _ = inputs
-        return (a.dtype, b.dtype, out.dtype)
+        return (a.dtype, b.dtype, out.dtype, pdl_launch_enabled())
 
     def _eligible(self, inputs) -> bool:
         a, b, a_descale, b_descale, _, out, _ = inputs
@@ -457,7 +508,7 @@ def dispatch_mm_mxfp8_specialized(
     global _marker_logged
     _stats["calls"] += 1
     reason = _specialized_supported(
-        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout
+        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout, explicit
     )
     if reason is None:
         if _launch_specialized(a, b, a_descale, b_descale, out):

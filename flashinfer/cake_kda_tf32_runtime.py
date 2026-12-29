@@ -7,7 +7,6 @@ https://www.apache.org/licenses/LICENSE-2.0
 from __future__ import annotations
 
 from functools import partial
-from typing import cast
 
 from flashinfer.jit import cake_kda_tf32 as _kda_registry
 from flashinfer.jit.cake_kda_tf32 import _RENDERED_ROUTES, _factory
@@ -430,33 +429,53 @@ AFFINE_BF16_COST_MODEL_US: dict[tuple[str, str], tuple[float, float, float, floa
     # owner/helper schedule, and the composite's parts take the serving ABI.
     # The composite's passes other than its scan, which the kind adds from
     # ``AFFINE_SCAN_MODEL_US``. Fitted by least squares on CUDA-graph replays,
-    # 2026-12-05: the sequential terms on forced-sequential calls of 100 shapes
-    # per architecture (1 to 8 sequences of 1024 to 8192 tokens at 1 to 32
-    # heads), the composite terms on 203 forced-composite runs per architecture
-    # (these and other shapes, some on each scan body), less their scan. With
-    # the scan model, the fit picks the faster schedule on 98 of the 100 GB300
-    # shapes and 97 of the B200 ones, missing by at most 3%; the
-    # ``lower_bound`` fits picked the slower one on 19 and 18 of them, by up to
-    # 28% (one 2304-token sequence at 4 heads: 83.9 us instead of 66.2).
-    ("sm_100a", "lower_bound_fp32_pool"): (23.4, 3.95, 9.8, 1.02),
-    ("sm_103a", "lower_bound_fp32_pool"): (21.9, 3.70, 10.4, 0.96),
+    # 2026-12-07, of 159 shapes per architecture (1 to 16 sequences of 1024 to
+    # 16384 tokens at 1 to 32 heads): the sequential terms on forced-sequential
+    # calls, the composite terms on forced-composite calls on each scan body,
+    # less their scan and the beta padding copy. With the scan model, the fit
+    # takes the fastest schedule and scan body on 157 of the B200 shapes and
+    # 155 of the GB300 ones, missing by at most 1.5% and 3.7% (GB300: one
+    # 8192-token sequence at 32 heads stays sequential, 275 us against 265 on
+    # the banded body).
+    ("sm_100a", "lower_bound_fp32_pool"): (23.0, 4.02, 10.3, 1.01),
+    ("sm_103a", "lower_bound_fp32_pool"): (22.1, 3.70, 8.9, 0.98),
 }
 # The model kinds whose composite estimate adds the scan of ``AFFINE_SCAN_MODEL_US``;
 # the composite fixed part of the other kinds covers their scan.
 AFFINE_SCANNED_MODEL_KINDS = frozenset({"lower_bound_fp32_pool"})
 # The composite's scan walks each sequence's windows in order: per architecture,
-# (fixed us, {scan CTAs per sequence-head: (us per window with one scan CTA per
-# SM, us per window for each further CTA per SM)}). The row-per-warp body runs
-# 32 CTAs of 4 state rows per sequence-head; the banded bodies of the head-count
-# routes (``_RENDERED_HEAD_ROUTES``) run 11 CTAs of 12 rows or 8 CTAs of 16 rows,
-# with packed FMAs and the carry broadcast from shared memory. A window costs
-# about a fixed part plus a part per state row on the busiest SM: banded rows
-# cost far less, but one banded CTA has more of them. Fitted by least squares
-# on the scan kernels of the 203 composite runs per architecture above,
-# 2026-12-05 (rms 1.07 us on GB300, 1.12 on B200).
-AFFINE_SCAN_MODEL_US: dict[str, tuple[float, dict[int, tuple[float, float]]]] = {
-    "sm_100a": (1.49, {32: (1.19, 0.85), 11: (1.53, 0.57), 8: (1.72, 0.76)}),
-    "sm_103a": (1.61, {32: (1.11, 0.74), 11: (1.42, 0.50), 8: (1.59, 0.67)}),
+# (fixed us, {scan body: (us per window with one scan CTA per SM, us per window
+# for each further CTA per SM)}). Bodies are keyed by name: ``rpw`` is the
+# row-per-warp body (32 CTAs of 4 state rows per sequence-head), ``bandN`` the
+# banded body of the head-count route N (``_RENDERED_HEAD_ROUTES``, ceil(128 / N)
+# CTAs of N rows: 11 CTAs of 12 rows or 8 CTAs of 16 rows, with packed FMAs and
+# the carry broadcast from shared memory), and a scan-body route
+# (``_RENDERED_SCAN_BODY_ROUTES``) keys its own terms by its name: ``split_k``
+# keeps 32 CTAs of 4 rows but splits each window's 128-step reduction over the
+# CTA's four warps (another summation order, so other output bits). A window
+# costs about a fixed part plus a part per state row on the busiest SM: banded
+# rows cost far less, but one banded CTA has more of them. Fitted by least
+# squares on the scan kernels of the forced-composite calls above (159 shapes
+# per architecture on each body), 2026-12-07 (rms 0.85 us on both).
+AFFINE_SCAN_MODEL_US: dict[str, tuple[float, dict[str, tuple[float, float]]]] = {
+    "sm_100a": (
+        1.10,
+        {
+            "rpw": (1.19, 0.85),
+            "band12": (1.50, 0.72),
+            "band16": (1.70, 0.81),
+            "split_k": (0.65, 0.37),
+        },
+    ),
+    "sm_103a": (
+        1.24,
+        {
+            "rpw": (1.10, 0.76),
+            "band12": (1.39, 0.65),
+            "band16": (1.58, 0.72),
+            "split_k": (0.59, 0.34),
+        },
+    ),
 }
 SMALL_BH_GROUP_SIZE = 8
 SMALL_BH_MAX_TASKS = 8
@@ -635,36 +654,43 @@ def _affine_bf16_model_kind(
 
 def _affine_scan_body(
     gpu_arch: str | None, *, num_sequences: int, num_heads: int, sm_count: int
-) -> tuple[int | None, float | None]:
-    """``(route_heads, window_us)``: the composite scan body with the cheapest modelled window.
+) -> tuple[int | None, str | None, float | None]:
+    """``(route_heads, scan_body, window_us)``: the composite scan body with the cheapest modelled window.
 
-    ``route_heads`` names the body through the scan module's head-count routes
-    (``_RENDERED_HEAD_ROUTES``): ``None`` for the row-per-warp body, else the
-    head count whose route is the banded body. The banded bodies read the head
-    count at run time and write the same bits as the row-per-warp body, so a
-    call at any head count may take any of them. A window costs more the more
-    scan CTAs share an SM (``AFFINE_SCAN_MODEL_US``). Without a scan model for
-    the architecture the routes keep the call's head count (window cost
-    ``None``).
+    The bodies, in order: the row-per-warp body (``rpw``, no route), the banded
+    body of each head-count route (``bandN``, taken through ``route_heads`` N
+    and ``_RENDERED_HEAD_ROUTES``) and each body of the scan-body routes (keyed
+    by its name, taken through ``scan_body`` and ``_RENDERED_SCAN_BODY_ROUTES``);
+    the route a body does not take is ``None``. A body without terms in
+    ``AFFINE_SCAN_MODEL_US`` is never taken, and a tie keeps the first body.
+    The banded bodies read the head count at run time and write the same bits
+    as the row-per-warp body, so a call at any head count may take any of
+    them; a scan-body route may write other bits. A window costs more the more
+    scan CTAs share an SM. Without a scan model for the architecture the routes
+    keep the call's head count (no scan body, window cost ``None``).
     """
     model = AFFINE_SCAN_MODEL_US.get(gpu_arch) if gpu_arch is not None else None
     if model is None:
-        return num_heads, None
+        return num_heads, None, None
     _, windows = model
-    bodies: dict[int | None, int] = {None: 32}
+    # body name -> (route_heads, scan_body, scan CTAs per sequence-head)
+    bodies: dict[str, tuple[int | None, str | None, int]] = {"rpw": (None, None, 32)}
     for by_heads in _kda_registry._RENDERED_HEAD_ROUTES.get(gpu_arch, {}).values():
         for heads, (_, ctas) in by_heads.items():
-            bodies.setdefault(heads, cast(int, ctas))
-    best: tuple[int | None, float] | None = None
-    for route_heads, ctas in bodies.items():
-        if ctas not in windows:
+            bodies.setdefault(f"band{heads}", (heads, None, int(ctas)))
+    for by_body in _kda_registry._RENDERED_SCAN_BODY_ROUTES.get(gpu_arch, {}).values():
+        for body, (_, ctas) in by_body.items():
+            bodies.setdefault(body, (None, body, int(ctas)))
+    best: tuple[int | None, str | None, float] | None = None
+    for name, (route_heads, scan_body, ctas) in bodies.items():
+        if name not in windows:
             continue
-        first, further = windows[ctas]
+        first, further = windows[name]
         per_sm = -(-num_sequences * num_heads * ctas // sm_count)
         window_us = first + further * (per_sm - 1)
-        if best is None or window_us < best[1]:
-            best = (route_heads, window_us)
-    return best if best is not None else (num_heads, None)
+        if best is None or window_us < best[2]:
+            best = (route_heads, scan_body, window_us)
+    return best if best is not None else (num_heads, None, None)
 
 
 def _affine_bf16_composite_estimate_us(
@@ -714,7 +740,7 @@ def _affine_bf16_composite_estimate_us(
     estimate = composite_fixed + waves * composite_chunk * window_chunks
     scan_model = AFFINE_SCAN_MODEL_US.get(gpu_arch) if scan and gpu_arch else None
     if scan_model is not None:
-        _, window_us = _affine_scan_body(
+        _, _, window_us = _affine_scan_body(
             gpu_arch,
             num_sequences=len(chunk_counts),
             num_heads=num_heads,
@@ -1114,6 +1140,29 @@ def _ffi_raw_pointer_carrier(tensor):
     return carrier
 
 
+def _typed_state_pointer_args(
+    state_indices, state_checkpoints, checkpoint_cu_starts
+) -> dict:
+    """The state-index and checkpoint tensors of the generated fused M128 programs.
+
+    Those programs take the state indices (int32 in ``state_indices``, int64 in
+    ``state_indices64``), the checkpoint rows and the checkpoint row table as
+    tensors; the shipped modules take the integer ``*_addr`` arguments beside
+    them.  A tensor the call does not pass binds a null pointer.
+    """
+    import torch
+
+    def of_dtype(tensor, dtype):
+        return tensor if tensor is not None and tensor.dtype == dtype else None
+
+    return {
+        "state_indices": of_dtype(state_indices, torch.int32),
+        "state_indices64": of_dtype(state_indices, torch.int64),
+        "state_checkpoints": state_checkpoints,
+        "checkpoint_cu_starts": checkpoint_cu_starts,
+    }
+
+
 def _ffi_arguments(arguments) -> tuple:
     """Positional FFI arguments with every torch tensor exported to tvm-ffi once.
 
@@ -1294,6 +1343,7 @@ def _correction_merge_factory(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -1307,7 +1357,7 @@ def _correction_merge_factory(
     keywords are not part of the row's key, and a merging build has no
     work bins and no owner/helper build.
     """
-    del route_heads, route_work_bins, owner_helper, owner_helper_pool
+    del route_heads, scan_body, route_work_bins, owner_helper, owner_helper_pool
     arch = detect_gpu_arch()
     rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
     module = rows.get(_kda_registry._key(args, kwargs))
@@ -1659,6 +1709,7 @@ def _work_bin_turnover_program(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -1667,11 +1718,12 @@ def _work_bin_turnover_program(
     """The turnover build of the factory row's work-binned module, or ``None``.
 
     ``None`` for a call without work bins or with owner/helper CTAs (pooled or
-    not), when the row has no module on this device, when the head-count routes
-    take the module elsewhere at ``route_heads``, when the loader names no
-    work-binned build of the module (``_factory`` would not take work bins), or
-    when it names no turnover build of it (``_RENDERED_WORK_BIN_TURN_ROUTES``).
-    The routing keywords are not part of the row's key (as in ``_factory``).
+    not), when the row has no module on this device, when the scan-body routes
+    take the module elsewhere at ``scan_body`` or the head-count routes at
+    ``route_heads``, when the loader names no work-binned build of the module
+    (``_factory`` would not take work bins), or when it names no turnover build
+    of it (``_RENDERED_WORK_BIN_TURN_ROUTES``). The routing keywords are not
+    part of the row's key (as in ``_factory``).
     """
     if not route_work_bins or owner_helper or owner_helper_pool:
         return None
@@ -1679,6 +1731,9 @@ def _work_bin_turnover_program(
     rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
     module = rows.get(_kda_registry._key(args, kwargs))
     if module is None:
+        return None
+    bodies = getattr(_kda_registry, "_RENDERED_SCAN_BODY_ROUTES", {})
+    if scan_body in bodies.get(arch, {}).get(module, {}):
         return None
     heads = getattr(_kda_registry, "_RENDERED_HEAD_ROUTES", {})
     if route_heads in heads.get(arch, {}).get(module, {}):
@@ -5103,6 +5158,11 @@ class FlashKDABlackwellBF16FusedLaunch:
                 use_state_indices=int(state_indices is not None),
                 checkpoint_every_n_tokens=checkpoint_every_n_tokens,
             )
+            self.args.update(
+                _typed_state_pointer_args(
+                    state_indices, state_checkpoints, checkpoint_cu_starts
+                )
+            )
         if uses_default_fused_m128:
             op_export = (
                 _allocate_operator_export(offsets, num_heads, q.device)
@@ -5764,12 +5824,13 @@ class _PairMapFoldUnavailable(Exception):
 def _pair_map_fold_program(name, *args, **kwargs):
     """The pair-map fold build of the factory row's main module, or ``None``.
 
-    ``None`` when the row has no module on this device, when the head-count
-    routes take the module elsewhere at ``route_heads``, when the call asks
-    for a work-binned or owner/helper build the loader names for the module
-    (a fold build has neither), or when the loader names no fold build of the
-    module (``_RENDERED_FOLD_ROUTES``).  The routing keywords are not part of
-    the row's key (a pooled owner/helper build is an owner/helper build).
+    ``None`` when the row has no module on this device, when the scan-body
+    routes take the module elsewhere at ``scan_body`` or the head-count routes
+    at ``route_heads``, when the call asks for a work-binned or owner/helper
+    build the loader names for the module (a fold build has neither), or when
+    the loader names no fold build of the module (``_RENDERED_FOLD_ROUTES``).
+    The routing keywords are not part of the row's key (a pooled owner/helper
+    build is an owner/helper build).
     """
     return _main_fold_program("_RENDERED_FOLD_ROUTES", name, *args, **kwargs)
 
@@ -5779,6 +5840,7 @@ def _main_fold_program(
     name,
     *args,
     route_heads=None,
+    scan_body=None,
     route_work_bins=False,
     owner_helper=False,
     owner_helper_pool=False,
@@ -5795,6 +5857,9 @@ def _main_fold_program(
     rows = _kda_registry.FACTORIES.get(arch, {}).get(name, {})
     module = rows.get(_kda_registry._key(args, kwargs))
     if module is None:
+        return None
+    bodies = getattr(_kda_registry, "_RENDERED_SCAN_BODY_ROUTES", {})
+    if scan_body in bodies.get(arch, {}).get(module, {}):
         return None
     heads = getattr(_kda_registry, "_RENDERED_HEAD_ROUTES", {})
     if route_heads in heads.get(arch, {}).get(module, {}):
@@ -6032,14 +6097,22 @@ def _affine_window_table(
 
 # Arguments a launch binds itself for the generated programs whose plans name
 # them (no shipped module plan does): the tensor map of the caller's FP32
-# final state that a program built with final_state_warp_tma stores through.
-RUNTIME_BOUND_ARGS = (("tma_buffer", "final_state_f32_tma"),)
+# final state that a program built with final_state_warp_tma stores through,
+# and the state indices, checkpoint rows and checkpoint row table that the
+# fused M128 programs take as typed pointers (``_typed_state_pointer_args``).
+RUNTIME_BOUND_ARGS = (
+    ("tma_buffer", "final_state_f32_tma"),
+    ("buffer", "state_indices"),
+    ("buffer", "state_indices64"),
+    ("buffer", "state_checkpoints"),
+    ("buffer", "checkpoint_cu_starts"),
+)
 
 
 def _takes_final_state_tma(module) -> bool:
     """``module`` stores the FP32 final state through ``final_state_f32_tma``."""
     plan = getattr(module, "_arg_plan", ())
-    return any(name == RUNTIME_BOUND_ARGS[0][1] for _kind, name in plan)
+    return any(name == "final_state_f32_tma" for _kind, name in plan)
 
 
 def _gathers_window_indices(launch) -> bool:
@@ -6575,6 +6648,8 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             )
         self._main.args.update(
             state_indices_addr=self._part_state_indices.data_ptr(),
+            state_indices=self._part_state_indices,
+            state_indices64=None,
             state_slot_stride=initial_state.stride(0),
             use_state_indices=1,
         )
@@ -6593,6 +6668,12 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
             published = torch.empty((num_parts,), dtype=torch.int64, device=q.device)
             self._main.args.update(
                 state_indices_addr=state_indices.data_ptr(),
+                state_indices=state_indices
+                if state_indices.dtype == torch.int32
+                else None,
+                state_indices64=state_indices
+                if state_indices.dtype == torch.int64
+                else None,
                 state_indices_i64=int(state_indices.dtype == torch.int64),
                 window_table=uploaded_i64["window_table"],
                 gathered_row_starts=self._part_row_starts
@@ -6607,6 +6688,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 self._main.args["checkpoint_cu_starts_addr"] = (
                     self._checkpoint_start.data_ptr()
                 )
+                self._main.args["checkpoint_cu_starts"] = self._checkpoint_start
             self._main.__dict__.pop("_launch_records", None)
             self.schedule += "_gathered_indices"
         self._main.args["initial_state_f32"] = self._initial_pool_pointer
@@ -6674,6 +6756,8 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 # ``norm_inv_out`` and stores into the pool (``final_state_f32``).
                 self._correction.args.update(
                     state_indices_addr=self._merge_final_offsets.data_ptr(),
+                    state_indices=None,
+                    state_indices64=self._merge_final_offsets,
                     use_state_indices=0,
                     norm_inv_out=self._main_final,
                     final_state_f32=_ffi_raw_pointer_carrier(self._final_pool),
@@ -6863,15 +6947,16 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
         # The hi/lo carry variant is keyed only on the apply route so the
         # published plain scan programs (bf16 and tf32) keep their build key.
         scan_kwargs = dict(carry_hilo=True) if self._apply_route else {}
-        # A generated scan routed by head count (one body per band height)
-        # covers ``ctas_per_head`` row bands of each sequence-head; the other
-        # scan programs run 32 row-band CTAs per sequence-head. The plain scan
-        # takes the body with the cheapest modelled window at the call's load,
-        # through that body's head-count route (``_affine_scan_body``); the
-        # apply route's hi/lo carry scan keeps the call's head count.
-        scan_route_heads = heads
+        # A generated scan routed by head count (one body per band height) or
+        # by scan body covers ``ctas_per_head`` row bands of each
+        # sequence-head; the other scan programs run 32 row-band CTAs per
+        # sequence-head. The plain scan takes the body with the cheapest
+        # modelled window at the call's load, through that body's head-count
+        # or scan-body route (``_affine_scan_body``); the apply route's hi/lo
+        # carry scan keeps the call's head count.
+        scan_route_heads, scan_body = heads, None
         if not self._apply_route:
-            scan_route_heads, _ = _affine_scan_body(
+            scan_route_heads, scan_body, _ = _affine_scan_body(
                 detect_gpu_arch(q.device),
                 num_sequences=num_sequences,
                 num_heads=heads,
@@ -6882,6 +6967,7 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
                 _factory,
                 "compiled_flashkda_split_scan_bf16_m128",
                 route_heads=scan_route_heads,
+                scan_body=scan_body,
             ),
             use_pdl=True,
             compute_dtype=compute_dtype,
@@ -6891,6 +6977,11 @@ class FlashKDABlackwellAffineSplitLaunch(FlashKDABlackwellBF16FusedLaunch):
         self._scan_ctas_per_head = (
             getattr(self._scan_module, "ctas_per_head", None) or 32
         )
+        taken_scan_body = getattr(self._scan_module, "scan_body", None)
+        if taken_scan_body is not None:
+            # The schedule names a scan body: it writes other bits than the
+            # row-per-warp and banded bodies.
+            self.schedule += "_" + taken_scan_body
         if not self._apply_route:
             # Unused by the plain schedule; the kernel ABI still carries the pointers.
             self._carry_hi = self._carry.view(torch.bfloat16)
