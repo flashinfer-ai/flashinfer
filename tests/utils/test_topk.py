@@ -639,8 +639,6 @@ def test_multi_cta_top_k_under_torch_compile_captures_cuda_graph(
             warm_snapshot = warm_buf.clone()
         warm_stream.synchronize()
 
-        monkeypatch.setattr(torch._dynamo.config, "error_on_recompile", True)
-        monkeypatch.setattr(torch._dynamo.config, "fail_on_recompile_limit_hit", True)
         cache_keys_before_capture = set(cache.keys())
         cache_calls_during_capture = 0
         orig_get_stream_cache_buf = flashinfer.topk._get_stream_cache_buf
@@ -651,29 +649,49 @@ def test_multi_cta_top_k_under_torch_compile_captures_cuda_graph(
             return orig_get_stream_cache_buf(*args, **kwargs)
 
         graph = torch.cuda.CUDAGraph()
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                flashinfer.topk, "_get_stream_cache_buf", counting_get_stream_cache_buf
-            )
-            with torch.cuda.graph(graph, stream=capture_stream):
-                actual = compiled(scores, probs)
-        assert cache_calls_during_capture == 0
-        assert set(cache.keys()) == cache_keys_before_capture
+        with torch._dynamo.config.patch(
+            error_on_recompile=True, fail_on_recompile_limit_hit=True
+        ):
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    flashinfer.topk,
+                    "_get_stream_cache_buf",
+                    counting_get_stream_cache_buf,
+                )
+                with torch.cuda.graph(graph, stream=capture_stream):
+                    actual = compiled(scores, probs)
+            assert cache_calls_during_capture == 0
+            assert set(cache.keys()) == cache_keys_before_capture
 
-        scores.copy_(scores.flip(-1) * 1.5)
-        probs.copy_(probs.flip(-1).square())
-        probs.div_(probs.sum(dim=-1, keepdim=True))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert cache[buf_key] is warm_buf
-        assert torch.equal(warm_buf, warm_snapshot)
-        torch.testing.assert_close(actual, fn(scores, probs), rtol=0, atol=0)
+            scores.copy_(scores.flip(-1) * 1.5)
+            probs.copy_(probs.flip(-1).square())
+            probs.div_(probs.sum(dim=-1, keepdim=True))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert cache[buf_key] is warm_buf
+            assert torch.equal(warm_buf, warm_snapshot)
+            torch.testing.assert_close(actual, fn(scores, probs), rtol=0, atol=0)
 
-        # Exceed Dynamo's default recompile limit of eight.
-        with torch.cuda.stream(warm_stream):
+            warm_scores = scores.flip(-1).contiguous()
+            warm_probs = probs.flip(-1).contiguous()
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            warm_stream.wait_stream(torch.cuda.current_stream())
+            warm_outputs = []
+            # Exceed Dynamo's default recompile limit of eight while keeping
+            # capture_stream busy so graph replays overlap warm_stream calls.
             for _ in range(9):
-                compiled(scores, probs)
-        warm_stream.synchronize()
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(8):
+                        graph.replay()
+                with torch.cuda.stream(warm_stream):
+                    warm_outputs.append(compiled(warm_scores, warm_probs))
+            torch.cuda.synchronize()
+
+        assert cache[buf_key] is warm_buf
+        torch.testing.assert_close(actual, fn(scores, probs), rtol=0, atol=0)
+        warm_expected = fn(warm_scores, warm_probs)
+        for warm_out in warm_outputs:
+            torch.testing.assert_close(warm_out, warm_expected, rtol=0, atol=0)
     finally:
         torch._dynamo.reset()
 
