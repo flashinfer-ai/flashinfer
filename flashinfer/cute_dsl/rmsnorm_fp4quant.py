@@ -34,7 +34,7 @@ from cutlass import Float32, Int32, Uint8
 from ..api_logging import flashinfer_api
 from .utils import require_cute_dsl_arch as _require_cute_dsl_arch_for
 from ..trace.templates.norm import rmsnorm_fp4quant_trace
-from ..utils import device_support_pdl
+from ..utils import device_support_pdl, get_device_sm_count
 from .fp4_common import (
     # Constants
     FLOAT4_E2M1_MAX,
@@ -197,6 +197,37 @@ class RMSNormFP4QuantKernel:
     def _compute_num_threads(H_per_cta: int) -> int:
         """Compute total threads per block based on H per CTA."""
         return 128 if H_per_cta <= 16384 else 256
+
+    @staticmethod
+    def _should_stage_weight(
+        H: int, M: int, block_size: int, sm_version: int, num_sms: int
+    ) -> bool:
+        """Whether staging W in shared memory pays off for this shape.
+
+        Staging hides the latency of the W load but doubles the shared memory of a
+        CTA. This leaves less L1 cache and fits fewer CTAs per SM, so it only wins
+        while few CTAs share an SM. The limits are measured on B200.
+        """
+        if sm_version not in (100, 103):
+            return H * M < (1 << 22)
+
+        kernel = RMSNormFP4QuantKernel
+        rows_per_block = kernel._compute_num_threads(
+            H
+        ) // kernel._compute_threads_per_row(H)
+        max_ctas_per_sm = 1.0
+        for max_h, limit_16, limit_32 in (
+            (3072, 4.0, 2.0),
+            (4608, 3.5, 1.0),
+            (6144, 3.5, 1.5),
+            (14335, 2.5, 1.0),
+            (16384, 3.0, 2.0),
+        ):
+            if max_h >= H:
+                max_ctas_per_sm = limit_16 if block_size == 16 else limit_32
+                break
+        num_ctas = -(-M // rows_per_block)
+        return num_ctas <= max_ctas_per_sm * num_sms
 
     @staticmethod
     def _estimate_smem_bytes(H: int, cluster_n: int, elem_size: int) -> int:
@@ -1018,10 +1049,13 @@ def rmsnorm_fp4quant(
         actual_scale_format,
         is_sf_swizzled_layout,
         enable_pdl,
-        # A staged W doubles the CTA's shared memory: it pays off while the kernel
-        # is latency-bound and costs occupancy once it is bandwidth-bound. Same
-        # bound as the fused-add kernel's SM100 launch config.
-        hidden_size * batch_size < (1 << 22),
+        RMSNormFP4QuantKernel._should_stage_weight(
+            hidden_size,
+            batch_size,
+            block_size,
+            sm_version,
+            get_device_sm_count(input.device),
+        ),
     )
     tensor_api(
         input_2d.contiguous(),
