@@ -26,6 +26,7 @@ from .mnnvl_cutedsl.kernel_ll.all_reduce_dual_norm import (
     LLAllReduceDualNormTuning,
     _DualNormConstants,
     default_all_reduce_dual_norm_tuning,
+    validate_dual_norm_tuning,
 )
 from .mnnvl_cutedsl.kernel_ll.column_gather import PushPlane
 from .mnnvl_cutedsl.runtime import collective_support, is_dense_on
@@ -236,9 +237,11 @@ def supports_all_reduce_gated_residual_next_rmsnorm(
         and is_dense_on(partial, device, 16)
     ):
         return False
-    # alpha and beta must be given together, as [1] or [H].
-    gate_len = alpha.numel() if alpha is not None else 0
-    if (alpha is None) != (beta is None) or gate_len not in (0, 1, hidden):
+    # alpha and beta must be given together, as [1] or [H] (reject empty (0,) gates).
+    if (alpha is None) != (beta is None):
+        return False
+    gate_len = 0 if alpha is None else alpha.numel()
+    if alpha is not None and gate_len not in (1, hidden):
         return False
     # alpha/beta must be FP32 and post_weight/next_weight [H] BF16, all dense and aligned.
     vectors = [(v, torch.float32, 32 if gate_len > 1 else 4) for v in (alpha, beta)]
@@ -249,11 +252,14 @@ def supports_all_reduce_gated_residual_next_rmsnorm(
             v.dtype == dtype and is_dense_on(v, device, align) and v.shape == shape
         ):
             return False
-    # H must split into 8-element vectors over the cluster's threads.
-    return hidden % (8 * tuning.threads * tuning.cluster_size) == 0
+    # Validate tuning against the same constraints enforced at kernel construction.
+    return validate_dual_norm_tuning(tuning, hidden, workspace.tp_size) is None
 
 
-@flashinfer_api(trace=all_reduce_gated_residual_next_rmsnorm_trace)
+@flashinfer_api(
+    trace=all_reduce_gated_residual_next_rmsnorm_trace,
+    pdl_static=("alpha", "beta", "post_weight", "next_weight"),
+)
 def all_reduce_gated_residual_next_rmsnorm(
     partial: torch.Tensor | None,
     residual: torch.Tensor,
@@ -280,10 +286,10 @@ def all_reduce_gated_residual_next_rmsnorm(
         y = residual_out * rsqrt(mean(residual_out**2) + next_eps) * w_next
         norm_out = bf16(y); router_out = y
 
-    ``mean(residual_out**2)`` is computed in one pass from the moments of
-    ``alpha * residual`` and ``beta * b`` (before the BF16 rounding of ``n``;
-    one CTA reduction, plus one cluster reduction when ``tuning.cluster_size > 1``),
-    so different ``tuning`` shapes can differ in the last bits.
+    ``mean(b**2)`` and ``mean(residual_out**2)`` are each reduced over the row
+    in FP32 (one CTA reduction, plus one cluster DSMEM exchange when
+    ``tuning.cluster_size > 1``), so different ``tuning`` shapes can differ in
+    the last bits.
 
     One-shot and two-shot give the same ``b`` up to the sign of a zero sum, and
     a pushed call the same ``b`` as a one-shot call on the producer's output.

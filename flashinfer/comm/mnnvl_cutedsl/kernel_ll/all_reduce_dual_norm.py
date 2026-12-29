@@ -57,7 +57,6 @@ from ..cute_dsl_primitives import (
     store_lamport_sentinel_u32x4,
 )
 from ....batch_invariant.fp_interface.cute import CuteF32 as F
-from ....cute_dsl.fp4_common import fmax_f32
 from ..runtime import (
     current_cu_stream,
     make_fake_dynamic_compact_tensor,
@@ -139,6 +138,32 @@ class _Slots(NamedTuple):
     m: Int32
 
 
+VALID_CLUSTER_SIZES = (1, 2, 4, 8, 16)
+MAX_THREADS_PER_CTA = 1024
+
+
+def validate_dual_norm_tuning(
+    tuning: LLAllReduceDualNormTuning, hidden: int, tp: int
+) -> str | None:
+    """Return an error message if ``tuning`` cannot compile for ``(hidden, tp)``, else None."""
+    cluster_size, threads = tuning.cluster_size, tuning.threads
+    if cluster_size not in VALID_CLUSTER_SIZES:
+        return "cluster_size must be 1, 2, 4, 8 or 16"
+    if (
+        threads <= 0
+        or threads > MAX_THREADS_PER_CTA
+        or threads % WARP_SIZE
+        or threads < cluster_size
+    ):
+        return (
+            f"threads must be a positive warp multiple in "
+            f"[{cluster_size}, {MAX_THREADS_PER_CTA}]"
+        )
+    if hidden % (VEC_BF16 * threads * cluster_size) or hidden % (VEC_BF16 * tp):
+        return "hidden must split into 8-element fragments per thread and rank"
+    return None
+
+
 class _AllReduceDualNormDeviceKernel:
     def __init__(
         self,
@@ -153,15 +178,10 @@ class _AllReduceDualNormDeviceKernel:
         atom_bytes: int,
         enable_pdl: bool,
     ) -> None:
+        err = validate_dual_norm_tuning(constants.tuning, hidden, tp)
+        if err is not None:
+            raise ValueError(err)
         cluster_size, threads = constants.tuning.cluster_size, constants.tuning.threads
-        if threads % WARP_SIZE or threads < cluster_size:
-            raise ValueError("threads must be a warp multiple of at least cluster_size")
-        if cluster_size not in (1, 2, 4, 8, 16):
-            raise ValueError("cluster_size must be 1, 2, 4, 8 or 16")
-        if hidden % (VEC_BF16 * threads * cluster_size) or hidden % (VEC_BF16 * tp):
-            raise ValueError(
-                "hidden must split into 8-element fragments per thread and rank"
-            )
         self.hidden, self.tp, self.rank, self.capacity_m = hidden, tp, rank, capacity_m
         self.one_shot_rows = one_shot_rows
         # Mailbox: the one-shot slots follow the [3, capacity_m, H] gather rows.
@@ -177,10 +197,10 @@ class _AllReduceDualNormDeviceKernel:
 
     def smem_size_in_bytes(self) -> int:
         if self.cluster_size == 1:
-            # Two ping-pong (4, warps) moment areas for persistent CTAs.
-            return 8 * self.warps * 4
-        # (C,4) peer sums, an mbarrier, (4,warps) warp sums
-        return self.cluster_size * 16 + 8 + 4 * self.warps * 4
+            # Two ping-pong (2, warps) reduction banks (post-norm & next-norm) for persistent CTAs.
+            return 4 * self.warps * 4
+        # (2, C) peer scalar sums (post & next), 2 mbarriers, (2, warps) warp sums
+        return 2 * self.cluster_size * 4 + 2 * 8 + 2 * self.warps * 4
 
     @cute.jit
     def __call__(
@@ -623,19 +643,57 @@ class _AllReduceDualNormDeviceKernel:
             stream_values[p, None].store(load_f32x8(residual, element))
 
     @cute.jit
-    def _prep_residual(self, stream_values, alpha_values) -> Float32:
-        """Scale ``stream_values`` in-place by ``alpha`` and warp-sum
-        ``m1 = sum((alpha s)^2)`` while NVLink packets are in flight."""
-        m1 = Float32(0.0)
-        for p in cutlass.range_constexpr(self.packs):
-            for e in cutlass.range_constexpr(VEC_BF16):
-                gated = stream_values[p, e]
-                if cutlass.const_expr(self.constants.gate != "none"):
-                    gated = F.mul(alpha_values[p, e], gated)
-                    stream_values[p, e] = gated
-                m1 = F.fma(gated, gated, m1)
-        cute.arch.sync_warp()
-        return self._warp_sum(m1, WARP_SIZE)
+    def _scale_residual(self, stream_values, alpha_values) -> None:
+        """Scale ``stream_values`` in-place by ``alpha`` while NVLink packets are in flight."""
+        if cutlass.const_expr(self.constants.gate != "none"):
+            for p in cutlass.range_constexpr(self.packs):
+                for e in cutlass.range_constexpr(VEC_BF16):
+                    stream_values[p, e] = F.mul(alpha_values[p, e], stream_values[p, e])
+
+    @cute.jit
+    def _reduce_row_sum(
+        self,
+        value: Float32,
+        reduction,
+        partials,
+        mbarrier,
+        cluster_rank,
+        wait_cluster: cutlass.Constexpr[bool],
+    ) -> Float32:
+        """Reduce one FP32 value per thread across the CTA (and cluster if C > 1)."""
+        tidx, _, _ = cute.arch.thread_idx()
+        total = self._warp_sum(value, WARP_SIZE)
+        if cutlass.const_expr(self.warps > 1):
+            lane = cute.arch.lane_idx()
+            warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            with cute.arch.elect_one():
+                cute.arch.store((reduction + warp).llvm_ptr, total)
+            cute.arch.barrier()
+            lane_val = Float32(0.0)
+            if lane < self.warps:
+                lane_val = cute.arch.load((reduction + lane).llvm_ptr, Float32)
+            total = self._warp_sum(lane_val, WARP_SIZE)
+        if cutlass.const_expr(self.cluster_size > 1):
+            if cutlass.const_expr(wait_cluster):
+                cute.arch.cluster_wait()
+            if tidx < self.cluster_size and tidx != cluster_rank:
+                buf = cute.make_rmem_tensor(cute.make_layout((1,)), Float32)
+                buf[0] = total
+                word = cute.recast_tensor(buf, Int32)[0]
+                cute.arch.store_async_dsmem(
+                    (partials + cluster_rank).align(4),
+                    word,
+                    mbarrier,
+                    tidx,
+                )
+            while not cute.arch.mbarrier_try_wait(mbarrier, 0):  # spin, no sleep
+                pass
+            slot = tidx % self.cluster_size
+            peer_sum = Float32(0.0)
+            if slot != cluster_rank:
+                peer_sum = cute.arch.load((partials + slot).llvm_ptr, Float32)
+            total = total + self._warp_sum(peer_sum, self.cluster_size)
+        return total
 
     @cute.jit
     def _run_one_token(
@@ -653,7 +711,7 @@ class _AllReduceDualNormDeviceKernel:
         shared,
     ) -> None:
         """Single-token path (one cluster or one CTA per token): send onto NVLink,
-        overlap residual load + m1 prep with RTT, receive, boundary, re-arm, advance."""
+        overlap residual load + alpha scaling with RTT, receive, boundary, re-arm, advance."""
         constants = self.constants
         _, _, alpha_values, _ = params
         packed_layout = cute.make_layout((self.packs, 4), stride=(4, 1))
@@ -677,11 +735,11 @@ class _AllReduceDualNormDeviceKernel:
             # One-shot (published): multicast this rank's full partial (pushed calls skip this).
             own = cute.make_rmem_tensor(packed_layout, Uint32)
             self._broadcast(s, row_tidx, partial, token, stage, own)
-        # 2. Overlap local residual load and m1 = sum((alpha * s)^2) with NVLink RTT before polling.
+        # 2. Overlap local residual load and alpha scaling with NVLink RTT before polling.
         self._load_residual(row_tidx, residual, token, stream_values)
         if cutlass.const_expr(self.enable_pdl):
             cute.arch.griddepcontrol_launch_dependents()
-        m1_pre = self._prep_residual(stream_values, alpha_values)
+        self._scale_residual(stream_values, alpha_values)
         # 3. Poll peers' packets into `branch` and re-arm the slots we read.
         if cutlass.const_expr(not constants.one_shot):
             self._gather(s, row_tidx, token, stage, branch, owned)
@@ -697,7 +755,7 @@ class _AllReduceDualNormDeviceKernel:
             params,
             outputs,
             shared,
-            m1_pre,
+            residual_prescaled=True,
         )
         # 5. Re-arm this rank's own multicast slot on the shared push plane (never read back here).
         if cutlass.const_expr(self.exchange != MAILBOX and not constants.pushed):
@@ -725,11 +783,12 @@ class _AllReduceDualNormDeviceKernel:
         params,
         outputs,
         smem,
-        m1_pre=None,
+        residual_prescaled: cutlass.Constexpr[bool] = False,
     ) -> None:
         """Post-norm, gated residual and next RMSNorm of ``token``'s reduced row.
-        Single-pass four-moment reduction uses one CTA barrier (plus one cluster
-        DSMEM exchange when ``cluster_size > 1``); ``reduction`` is ``(4, warps)``."""
+        Exact two-pass row reductions: ``post_sum = sum(b**2)`` then
+        ``next_sum = sum(residual_out**2)`` directly from the BF16-rounded
+        residual update (no cancellation error)."""
         post_gamma, next_gamma, alpha_values, beta_values = params
         residual_output, norm_output, router_output = outputs
         reduction, partials, mbarrier = smem
@@ -739,15 +798,17 @@ class _AllReduceDualNormDeviceKernel:
         post_scale = (
             constants.has_post_weight and not constants.post_weight_is_input_scale
         )
-        has_m1_pre = m1_pre is not None
         layout = cute.make_layout((packs, VEC_BF16), stride=(VEC_BF16, 1))
         values = cute.make_rmem_tensor(layout, Float32)
         updated = (
-            stream_values if has_m1_pre else cute.make_rmem_tensor(layout, Float32)
+            stream_values
+            if residual_prescaled
+            else cute.make_rmem_tensor(layout, Float32)
         )
-        moments = cute.make_rmem_tensor(cute.make_layout((4,)), Float32)
-        moments.fill(Float32(0.0))
-        # 1. Four moments: b^2, (alpha s)^2, (alpha s)(beta b'), (beta b')^2.
+        inv_hidden = Float32(1.0 / self.hidden)
+
+        # 1. Post-norm sum of squares: sum(b**2).
+        post_sq = Float32(0.0)
         for p in cutlass.range_constexpr(packs):
             values[p, None].store(
                 packed_u32x4_to_bf16x8(branch[p, None].load()).to(Float32)
@@ -758,85 +819,23 @@ class _AllReduceDualNormDeviceKernel:
                     scaled[e] = F.mul(values[p, e], post_gamma[p, e])
                 values[p, None].store(scaled.load().to(BFloat16).to(Float32))
             for e in cutlass.range_constexpr(VEC_BF16):
-                moment = values[p, e]
-                if cutlass.const_expr(post_scale):
-                    moment = F.mul(moment, post_gamma[p, e])
-                scaled = (
-                    moment
-                    if cutlass.const_expr(constants.gate == "none")
-                    else F.mul(beta_values[p, e], moment)
-                )
-                if cutlass.const_expr(has_m1_pre):
-                    gated = stream_values[p, e]
-                else:
-                    gated = (
-                        stream_values[p, e]
-                        if cutlass.const_expr(constants.gate == "none")
-                        else F.mul(alpha_values[p, e], stream_values[p, e])
-                    )
-                    updated[p, e] = gated
-                    moments[1] = F.fma(gated, gated, moments[1])
-                moments[0] = F.fma(values[p, e], values[p, e], moments[0])
-                moments[2] = F.fma(gated, scaled, moments[2])
-                moments[3] = F.fma(scaled, scaled, moments[3])
-        if cutlass.const_expr(has_m1_pre):
-            moments[1] = m1_pre
-        inv_hidden = Float32(1.0 / self.hidden)
-        # 2. CTA sums of the four moments behind one barrier (skipped if 1 warp).
-        tidx, _, _ = cute.arch.thread_idx()
-        for k in cutlass.range_constexpr(4):
-            if cutlass.const_expr(not (has_m1_pre and k == 1)):
-                moments[k] = self._warp_sum(moments[k], WARP_SIZE)
-        if cutlass.const_expr(self.warps > 1):
-            lane = cute.arch.lane_idx()
-            warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-            for k in cutlass.range_constexpr(4):
-                with cute.arch.elect_one():
-                    cute.arch.store(
-                        (reduction + k * self.warps + warp).llvm_ptr, moments[k]
-                    )
-            cute.arch.barrier()
-            for k in cutlass.range_constexpr(4):
-                value = Float32(0.0)
-                if lane < self.warps:
-                    value = cute.arch.load(
-                        (reduction + k * self.warps + lane).llvm_ptr, Float32
-                    )
-                moments[k] = self._warp_sum(value, WARP_SIZE)
-        # 3. Cluster exchange of the four moments (if cluster_size > 1).
-        if cutlass.const_expr(self.cluster_size > 1):
-            cute.arch.cluster_wait()
-            if tidx < self.cluster_size and tidx != cluster_rank:
-                words = cute.recast_tensor(moments, Int32)  # bit view
-                cute.arch.store_async_dsmem(
-                    (partials + cluster_rank * 4).align(16),
-                    (words[0], words[1], words[2], words[3]),
-                    mbarrier,
-                    tidx,
-                )
-            while not cute.arch.mbarrier_try_wait(mbarrier, 0):  # spin, no sleep
-                pass
-            slot = tidx % self.cluster_size
-            for k in cutlass.range_constexpr(4):
-                peer_sum = Float32(0.0)
-                if slot != cluster_rank:
-                    peer_sum = cute.arch.load(
-                        (partials + slot * 4 + k).llvm_ptr, Float32
-                    )
-                moments[k] = moments[k] + self._warp_sum(peer_sum, self.cluster_size)
+                post_sq = F.fma(values[p, e], values[p, e], post_sq)
+
+        post_sum = self._reduce_row_sum(
+            post_sq,
+            reduction,
+            partials,
+            mbarrier,
+            cluster_rank,
+            wait_cluster=True,
+        )
         post_rstd = cute.math.rsqrt(
-            F.fma(moments[0], inv_hidden, Float32(constants.post_eps)), approx=True
+            F.fma(post_sum, inv_hidden, Float32(constants.post_eps)), approx=True
         )
-        next_sum = F.fma(
-            post_rstd,
-            F.fma(post_rstd, moments[3], F.mul(Float32(2.0), moments[2])),
-            moments[1],
-        )
-        next_sum = fmax_f32(next_sum, Float32(0.0))
-        next_rstd = cute.math.rsqrt(
-            F.fma(next_sum, inv_hidden, Float32(constants.next_eps)), approx=True
-        )
-        # 4. Gated residual from the reduced statistics.
+
+        # 2. Gated residual from the BF16-rounded post-norm branch; fire STG.256
+        #    for residual_output before the second reduction to overlap stores with it.
+        next_sq = Float32(0.0)
         for p in cutlass.range_constexpr(packs):
             normed_buf = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
             for e in cutlass.range_constexpr(VEC_BF16):
@@ -845,18 +844,41 @@ class _AllReduceDualNormDeviceKernel:
                     normed_buf[e] = F.mul(normed_buf[e], post_gamma[p, e])
             normed = normed_buf.load().to(BFloat16).to(Float32)
             for e in cutlass.range_constexpr(VEC_BF16):
-                if cutlass.const_expr(constants.gate == "none"):
-                    updated[p, e] = F.add(updated[p, e], normed[e])
+                if cutlass.const_expr(residual_prescaled or constants.gate == "none"):
+                    gated = stream_values[p, e]
                 else:
-                    updated[p, e] = F.fma(beta_values[p, e], normed[e], updated[p, e])
-
-        # Outputs: fire FP32 residual store before next-norm ALU to overlap STG.256.
-        for p in cutlass.range_constexpr(packs):
+                    gated = F.mul(alpha_values[p, e], stream_values[p, e])
+                if cutlass.const_expr(constants.gate == "none"):
+                    res_val = F.add(gated, normed[e])
+                else:
+                    res_val = F.fma(beta_values[p, e], normed[e], gated)
+                updated[p, e] = res_val
+                next_sq = F.fma(res_val, res_val, next_sq)
             column = (
                 Int64(token) * self.hidden
                 + Int64(row_tidx + p * self.num_row_threads) * VEC_BF16
             )
             store_f32x8(residual_output, column, updated[p, None].load())
+
+        # 3. Next-norm sum of squares directly from residual_out (separate SMEM bank & mbarrier).
+        next_sum = self._reduce_row_sum(
+            next_sq,
+            reduction + self.warps,
+            partials + self.cluster_size if self.cluster_size > 1 else None,
+            mbarrier + 1 if self.cluster_size > 1 else None,
+            cluster_rank,
+            wait_cluster=False,
+        )
+        next_rstd = cute.math.rsqrt(
+            F.fma(next_sum, inv_hidden, Float32(constants.next_eps)), approx=True
+        )
+
+        # 4. Write next-norm output (and optional FP32 router copy).
+        for p in cutlass.range_constexpr(packs):
+            column = (
+                Int64(token) * self.hidden
+                + Int64(row_tidx + p * self.num_row_threads) * VEC_BF16
+            )
             normalized = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
             for e in cutlass.range_constexpr(VEC_BF16):
                 normalized[e] = F.mul(updated[p, e], next_rstd)
@@ -909,30 +931,38 @@ class _AllReduceDualNormDeviceKernel:
         row_tidx = cluster_rank * self.num_threads + tidx
 
         # ---------------------------------------------------------------------
-        # Shared storage and cluster mbarrier
+        # Shared storage and cluster mbarriers
         # ---------------------------------------------------------------------
         smem = cutlass.utils.SmemAllocator()
         partials = mbarrier = None
         if cutlass.const_expr(cluster_size == 1):
-            reduction = smem.allocate_array(Float32, 8 * self.warps)
-        else:
-            partials = smem.allocate_array(Float32, cluster_size * 4)  # (C,4):(4,1)
-            mbarrier = smem.allocate_array(Int64, 1)
             reduction = smem.allocate_array(Float32, 4 * self.warps)
-            # Expect (C - 1) peer moment quads on the mbarrier.
+        else:
+            partials = smem.allocate_array(Float32, 2 * cluster_size)  # (2, C)
+            mbarrier = smem.allocate_array(Int64, 2)  # [0]=post-norm, [1]=next-norm
+            reduction = smem.allocate_array(Float32, 2 * self.warps)
+            # Expect (C - 1) peer FP32 partial sums on each mbarrier.
             if warp == 0:
                 with cute.arch.elect_one():
-                    cute.arch.mbarrier_init(mbarrier, 1)
+                    cute.arch.mbarrier_init(mbarrier + 0, 1)
                     cute.arch.mbarrier_arrive_and_expect_tx(
-                        mbarrier, (cluster_size - 1) * 16
+                        mbarrier + 0, (cluster_size - 1) * 4
+                    )
+                    cute.arch.mbarrier_init(mbarrier + 1, 1)
+                    cute.arch.mbarrier_arrive_and_expect_tx(
+                        mbarrier + 1, (cluster_size - 1) * 4
                     )
                     cute.arch.mbarrier_init_fence()
             # The matching wait must come before the first remote store.
             cute.arch.cluster_arrive_relaxed()
 
         # ---------------------------------------------------------------------
-        # Load weights and constant peer bases (before the PDL wait)
+        # Load static model weights, gates, and constant peer bases (before PDL wait)
         # ---------------------------------------------------------------------
+        # `post_weight`, `next_weight`, `alpha`, and `beta` are declared `pdl_static`
+        # on `@flashinfer_api` (static model parameters never written by the preceding
+        # kernel), so hoisting their reads hides weight fetch latency behind the
+        # upstream producer. Dynamic inputs (`partial`, `residual`) stay after wait.
         # Each is (P,8):(8,1).
         layout = cute.make_layout((packs, VEC_BF16), stride=(VEC_BF16, 1))
         packed_layout = cute.make_layout((packs, 4), stride=(4, 1))
@@ -1076,7 +1106,7 @@ class _AllReduceDualNormDeviceKernel:
                         # One-shot: poll and sum every rank's row into `branch`.
                         self._reduce_rows(s, row_tidx, partial, token, stage, branch)
                     iter_shared = (
-                        reduction + buf_idx * (4 * self.warps),
+                        reduction + buf_idx * (2 * self.warps),
                         partials,
                         mbarrier,
                     )

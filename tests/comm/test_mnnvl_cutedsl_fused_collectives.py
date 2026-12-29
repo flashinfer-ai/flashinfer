@@ -31,6 +31,7 @@ from flashinfer.comm.mnnvl_cutedsl_ag import (
     supports_all_gather_rmsnorm_fp4_quantize,
 )
 from flashinfer.comm.mnnvl_cutedsl_ar_dual_norm import (
+    LLAllReduceDualNormTuning,
     MNNVLCuteDSLAllReduceDualNormWorkspace,
     all_reduce_gated_residual_next_rmsnorm,
     supports_all_reduce_gated_residual_next_rmsnorm,
@@ -1006,6 +1007,49 @@ def _ar_dual_norm_worker(
             gathered = [torch.empty_like(rows) for _ in range(world_size)]
             dist.all_gather(gathered, rows)
             assert all(torch.equal(g, rows) for g in gathered), context
+
+        # Near-cancellation check: residual cancels the BF16-rounded post-norm branch.
+        branch_full = torch.empty((1, hidden), dtype=torch.bfloat16, device="cuda")
+        branch_full[:, : hidden // 2] = 1.0
+        branch_full[:, hidden // 2 :] = 2.0
+        cancel_partial = branch_full if rank == 0 else torch.zeros_like(branch_full)
+        branch_f32 = branch_full.float()
+        post_eps, next_eps = 1e-8, 1e-5
+        post_norm_bf16 = (
+            branch_f32
+            * torch.rsqrt(branch_f32.pow(2).mean(dim=-1, keepdim=True) + post_eps)
+        ).bfloat16()
+        cancel_residual = -post_norm_bf16.float() + 0.01
+        cancel_kwargs = dict(
+            post_eps=post_eps,
+            next_eps=next_eps,
+            alpha=None,
+            beta=None,
+            post_weight=None,
+            post_weight_is_input_scale=False,
+            next_weight=None,
+            want_router=False,
+        )
+        partials = [torch.empty_like(cancel_partial) for _ in range(world_size)]
+        dist.all_gather(partials, cancel_partial)
+        ref_res, ref_norm = _ar_dual_norm_reference(
+            partials, cancel_residual, cancel_kwargs
+        )
+        for use_os in (False, True):
+            got_res, got_norm, _ = all_reduce_gated_residual_next_rmsnorm(
+                cancel_partial,
+                cancel_residual,
+                mailbox,
+                use_oneshot=use_os,
+                **cancel_kwargs,
+            )
+            torch.cuda.synchronize()
+            assert _rel_l2(got_res, ref_res) < 1e-3, (
+                f"cancel residual use_oneshot={use_os}"
+            )
+            assert _rel_l2(got_norm, ref_norm) < 5e-3, (
+                f"cancel norm use_oneshot={use_os}"
+            )
     finally:
         workspace.destroy()
         mailbox.destroy()
@@ -1275,6 +1319,24 @@ def _ar_plane_checks_worker(
                     group=group,
                     push_plane=plane,
                 )
+
+        # Reject empty (0,) gate tensors and uncompilable tuning configurations.
+        dev = torch.device("cuda", local_rank)
+        p = torch.zeros((1, DUAL_NORM_HIDDEN), dtype=torch.bfloat16, device=dev)
+        r = torch.zeros((1, DUAL_NORM_HIDDEN), dtype=torch.float32, device=dev)
+        empty_gate = torch.empty((0,), dtype=torch.float32, device=dev)
+        assert not supports_all_reduce_gated_residual_next_rmsnorm(
+            workspace, p, r, alpha=empty_gate, beta=empty_gate
+        )
+        for bad_tuning in (
+            LLAllReduceDualNormTuning(cluster_size=4, threads=0),
+            LLAllReduceDualNormTuning(cluster_size=4, threads=16),
+            LLAllReduceDualNormTuning(cluster_size=32, threads=32),
+            LLAllReduceDualNormTuning(cluster_size=1, threads=2048),
+        ):
+            assert not supports_all_reduce_gated_residual_next_rmsnorm(
+                workspace, p, r, tuning=bad_tuning
+            )
     finally:
         workspace.destroy()
         dist.destroy_process_group()
@@ -1310,6 +1372,9 @@ def test_all_reduce_gated_residual_next_rmsnorm_trace() -> None:
     assert consumer["name"] == published["name"]
     assert published["axes"]["hidden"]["value"] == 4096
     assert consumer["inputs"]["partial"].get("optional") is True
+    assert all_reduce_gated_residual_next_rmsnorm.pdl_static == frozenset(
+        ("alpha", "beta", "post_weight", "next_weight")
+    )
 
 
 # ---------------------------------------------------------------------------
