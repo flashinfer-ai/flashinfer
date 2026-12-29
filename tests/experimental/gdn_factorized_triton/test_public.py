@@ -163,6 +163,19 @@ def test_fp32_recurrence(sm):
     close(final[2], state)
 
 
+def test_nan_gate_propagation(sm):
+    kw = inputs(2048, 8)
+    kw["g"][300, 4] = float("nan")
+    out, final = run(kw, True)
+    # NaN in g at token 300 (chunk 9, starting at token 288) must propagate to
+    # the head's final state and all outputs from that chunk onward, matching native.
+    assert torch.isnan(final[2, 4]).all()
+    assert torch.isnan(out[288:, 4]).all()
+    other_heads = [i for i in range(16) if i != 4]
+    assert torch.isfinite(out[:, other_heads]).all()
+    assert torch.isfinite(final[2, other_heads]).all()
+
+
 def test_default_and_fallback(sm, monkeypatch):
     kw = inputs(2048, 8)
     monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
