@@ -18,9 +18,10 @@ def _stage_shared_bf16_kernel(
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(1)
-    cols = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    sf_cols = tl.program_id(0) * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK + tl.arange(0, BLOCK)
+    sf_cols = col_blk * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
     sf_width: tl.constexpr = HIDDEN // 32
 
     if row < live_rows:
@@ -67,9 +68,8 @@ def _stage_shared_bf16_kernel(
 def stage_shared_bf16(x, workspace, staged_rows):
     """Write the existing data and scale buffers without temporary tensors."""
     hidden = workspace.shared_x.shape[1]
-    _stage_shared_bf16_kernel[
-        (triton.cdiv(hidden, 1024), triton.cdiv(staged_rows, 128) * 128)
-    ](
+    padded_rows = triton.cdiv(staged_rows, 128) * 128
+    _stage_shared_bf16_kernel[(padded_rows, triton.cdiv(hidden, 1024))](
         x,
         workspace.shared_x.view(torch.uint8),
         workspace.shared_x_sf_linear.view(torch.uint8),
