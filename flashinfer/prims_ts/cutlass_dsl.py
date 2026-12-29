@@ -289,10 +289,11 @@ def _installed_dsl_skips_clc_producer_tail() -> bool:
     )
 
 
-def clc_exit_cluster_barrier_required() -> bool:
+def clc_exit_cluster_barrier_required(override: str | None = None) -> bool:
     """Whether Prims-TS kernels need the CLC teardown compatibility barrier."""
 
-    override = os.environ.get(_CLC_EXIT_BARRIER_ENV, "auto")
+    if override is None:
+        override = os.environ.get(_CLC_EXIT_BARRIER_ENV, "auto")
     if override == "1":
         return True
     if override == "0":

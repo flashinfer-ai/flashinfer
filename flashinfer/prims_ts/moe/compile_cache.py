@@ -149,14 +149,14 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
         device_index,
         compile_arch,
     )
-    if key in _COMPILED_GEMM_CACHE:
+    compiled = _COMPILED_GEMM_CACHE.get(key)
+    if compiled is not None:
         from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
             _prepare_tma_descriptors,
         )
 
         # Fresh IO dictionaries still need descriptors for their addresses,
         # but must not retrace/compile the preparation code on every forward.
-        compiled = _COMPILED_GEMM_CACHE[key]
         if reencode_tma:
             io["_reencode_tma"] = True
             return compiled.kernel

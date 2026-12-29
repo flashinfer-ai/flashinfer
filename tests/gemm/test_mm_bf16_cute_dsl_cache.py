@@ -452,7 +452,6 @@ def test_compilation_needs_no_gpu(tmp_path):
         tmp_path,
         CUDA_VISIBLE_DEVICES="",
         CUTE_DSL_ARCH="sm_103a",
-        CUTE_DSL_COMPILER_OPT="",
         CUTE_EXPERIMENTAL_DSL_ARCH="sm_100a",
         CUTE_EXPERIMENTAL_DSL_COMPILER_OPT="",
         _FLASHINFER_CUTE_DSL_WORKER_TARGET_ARCH="sm_103a",

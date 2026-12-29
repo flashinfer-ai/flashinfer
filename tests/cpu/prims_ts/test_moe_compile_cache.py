@@ -33,6 +33,7 @@ def test_compiled_gemm_cache_is_partitioned_by_target_and_checks(monkeypatch, re
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "0")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER", "0")
     compiled = []
     target = [(0, "sm100a")]
 
@@ -78,14 +79,18 @@ def test_compiled_gemm_cache_is_partitioned_by_target_and_checks(monkeypatch, re
     exhaustive_checks = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
     assert exhaustive_checks is not structural_checks
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 1")
-    assert (
-        compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
-        is not exhaustive_checks
-    )
+    options = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
+    assert options is not exhaustive_checks
+    with monkeypatch.context() as override:
+        override.setenv("FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER", "1")
+        assert (
+            compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream") is not options
+        )
+    assert compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream") is options
 
     assert first is not second
     assert second is not third
-    assert len(compiled) == 8
+    assert len(compiled) == 9
 
 
 def _fake_launch_io(address: int = 1 << 20, *, align: int = 16, shape=None) -> dict:

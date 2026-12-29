@@ -120,27 +120,42 @@ def _check_compile_environment(expected: Optional[str], actual: str) -> None:
         )
 
 
+@functools.lru_cache(maxsize=32)
+def _portable_shared_libs(cutlass_file: str, shared_libs: str) -> str:
+    # Wheel contents are fixed for this process. Avoid resolving these paths on
+    # every cache lookup, and keep the CUDA variant and external paths in the key.
+    wheel_root = Path(cutlass_file).resolve().parents[2]
+    if wheel_root.name != "nvidia_cutlass_dsl":
+        return shared_libs
+    portable = []
+    for library in shared_libs.split(os.pathsep):
+        path = Path(library)
+        if path.is_absolute():
+            resolved = path.resolve()
+            if resolved.is_relative_to(wheel_root):
+                library = (
+                    f"<cutlass-wheel>/{resolved.relative_to(wheel_root).as_posix()}"
+                )
+        portable.append(library)
+    return os.pathsep.join(portable)
+
+
 def _read_cute_dsl_compile_environment_key() -> str:
     import cutlass
     from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
 
-    wheel_root = Path(cutlass.__file__).parents[2]
     # A compilation can trace helpers from either DSL.
     environments = []
     for dsl_class in (CuTeDSL, CuteExperimentalDSL):
         dsl = dsl_class._get_dsl()
         environment = dsl.envar
-        if environment.shared_libs and wheel_root.name == "nvidia_cutlass_dsl":
-            # A provider is portable across wheel install locations.
-            # Keep the CUDA variant and external library paths in the key.
-            environment = copy(environment)
-            libraries = (Path(lib) for lib in environment.shared_libs.split(os.pathsep))
-            environment.shared_libs = os.pathsep.join(
-                f"<cutlass-wheel>/{lib.relative_to(wheel_root).as_posix()}"
-                if lib.is_relative_to(wheel_root)
-                else str(lib)
-                for lib in libraries
-            )
+        if environment.shared_libs:
+            libraries = _portable_shared_libs(cutlass.__file__, environment.shared_libs)
+            if libraries != environment.shared_libs:
+                # Resolve lazy device detection on the singleton before copying.
+                _ = environment.arch
+                environment = copy(environment)
+                environment.shared_libs = libraries
         cache_key = getattr(environment, "cache_key_str", None)
         if cache_key is not None:
             environments.append(cache_key())
@@ -386,7 +401,9 @@ class JitSpecCuteDsl(JitSpec):
     def lock_path(self) -> Path:
         # Keep locks outside module_dir: it can be replaced on invalidation,
         # and creating it before meta.json would make it appear stale.
-        return get_tmpdir() / f"{self.module_dir_name}.{self.kernel_name}.lock"
+        # Hash the full identity so long specialization names fit in one filename.
+        digest = hashlib.sha256(self.name.encode()).hexdigest()
+        return get_tmpdir() / f"cute_dsl_kernel_{digest}.lock"
 
     @property
     def module_lock_path(self) -> Path:

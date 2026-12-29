@@ -134,25 +134,38 @@ def test_legacy_frontend_settings_isolate_cache_objects(cache, monkeypatch, sett
 
 
 @pytest.mark.cpu_only
-def test_provider_key_is_independent_of_cutlass_wheel_location(cache, monkeypatch):
+@pytest.mark.parametrize("symlink_prefix", [False, True])
+def test_provider_key_is_independent_of_cutlass_wheel_location(
+    cache, monkeypatch, symlink_prefix
+):
     cutlass = pytest.importorskip("cutlass")
     from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
 
     def relocate_wheel(prefix, cuda_variant):
-        wheel = cache / prefix / "nvidia_cutlass_dsl"
+        wheel = prefix / "nvidia_cutlass_dsl"
         monkeypatch.setattr(
             cutlass, "__file__", str(wheel / "dsl_packages/cutlass/__init__.py")
         )
-        library = wheel / cuda_variant / "lib/libcute_dsl_runtime.so"
+        library = (wheel / cuda_variant / "lib/libcute_dsl_runtime.so").resolve()
         for dsl in (CuTeDSL, CuteExperimentalDSL):
             monkeypatch.setattr(dsl._get_dsl().envar, "shared_libs", str(library))
 
-    relocate_wheel("builder", "cu13")
+    relocate_wheel(cache / "builder", "cu13")
     _install_provider(monkeypatch, cache / "provider", [_spec()])
-    relocate_wheel("consumer", "cu13")
+    consumer = cache / "consumer"
+    consumer.mkdir()
+    if symlink_prefix:
+        alias = cache / "alias"
+        try:
+            alias.symlink_to(consumer, target_is_directory=True)
+        except OSError as error:
+            pytest.skip(f"Cannot create a symlink to the wheel prefix: {error}")
+        consumer = alias
+    relocate_wheel(consumer, "cu13")
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
     assert _spec().build_and_load() == b"provider"
 
-    relocate_wheel("consumer", "cu12")
+    relocate_wheel(consumer, "cu12")
     assert not _spec().is_compiled
 
 

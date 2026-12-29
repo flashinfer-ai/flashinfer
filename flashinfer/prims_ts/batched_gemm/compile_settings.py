@@ -8,19 +8,18 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 
-from ..cutlass_dsl import clc_exit_cluster_barrier_required
+from ..cutlass_dsl import _CLC_EXIT_BARRIER_ENV, clc_exit_cluster_barrier_required
 from ..utils import get_prims_ts_compile_options
 
 _DEBUG_CHECKS = "FLASHINFER_PRIMS_TS_DEBUG_CHECKS"
+_EXHAUSTIVE_CHECKS = "FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS"
 
 
-def _read_exhaustive_checks(debug_checks: str | None) -> bool:
-    value = os.environ.get(
-        "FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS",
-        "0" if debug_checks is None else debug_checks,
-    )
-    return value.lower() not in {"0", "false", "no", "off"}
+def _exhaustive_checks_enabled(value: str | None, debug_checks: str | None) -> bool:
+    value = debug_checks if value is None else value
+    return value is not None and value.lower() not in {"0", "false", "no", "off"}
 
 
 @dataclass(frozen=True)
@@ -36,16 +35,30 @@ _ACTIVE_SETTINGS: ContextVar[GemmCompileSettings | None] = ContextVar(
 )
 
 
+@lru_cache(maxsize=32)
+def _resolve_gemm_compile_settings(
+    options: str,
+    debug_checks: str | None,
+    exhaustive_checks: str | None,
+    clc_override: str,
+) -> GemmCompileSettings:
+    return GemmCompileSettings(
+        options,
+        debug_checks,
+        _exhaustive_checks_enabled(exhaustive_checks, debug_checks),
+        clc_exit_cluster_barrier_required(clc_override),
+    )
+
+
 def gemm_compile_settings() -> GemmCompileSettings:
     settings = _ACTIVE_SETTINGS.get()
     if settings is not None:
         return settings
-    debug_checks = os.environ.get(_DEBUG_CHECKS)
-    return GemmCompileSettings(
+    return _resolve_gemm_compile_settings(
         get_prims_ts_compile_options(),
-        debug_checks,
-        _read_exhaustive_checks(debug_checks),
-        clc_exit_cluster_barrier_required(),
+        os.environ.get(_DEBUG_CHECKS),
+        os.environ.get(_EXHAUSTIVE_CHECKS),
+        os.environ.get(_CLC_EXIT_BARRIER_ENV, "auto"),
     )
 
 
@@ -67,7 +80,9 @@ def gemm_debug_checks_enabled() -> bool:
 def gemm_exhaustive_checks_enabled() -> bool:
     settings = _ACTIVE_SETTINGS.get()
     if settings is None:
-        return _read_exhaustive_checks(os.environ.get(_DEBUG_CHECKS))
+        return _exhaustive_checks_enabled(
+            os.environ.get(_EXHAUSTIVE_CHECKS), os.environ.get(_DEBUG_CHECKS)
+        )
     return settings.exhaustive_checks
 
 

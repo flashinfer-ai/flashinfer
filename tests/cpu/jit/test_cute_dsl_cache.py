@@ -837,16 +837,20 @@ def test_failed_export_does_not_retry_an_unloadable_object(
 
 @pytest.mark.cpu_only
 def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch):
+    from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+
     cache = cute_dsl_cache
     exporting, release = Event(), Event()
     builds = []
+    module_name = "gdn_blackwell_prefill"
+    long_name = make_kernel_name("state_pool", "x" * 256)
 
     def compile_kernel():
         builds.append(1)
         return _ExportedKernel(b"kernel")
 
-    def spec(kernel_name="same"):
-        return cache.JitSpecCuteDsl("shared", kernel_name, compile_kernel, "source")
+    def spec(kernel_name=long_name):
+        return cache.JitSpecCuteDsl(module_name, kernel_name, compile_kernel, "source")
 
     first_spec = spec()
     export = first_spec._export_object
@@ -867,7 +871,7 @@ def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch)
                 missed.set()
             return hit
 
-    waiter = CacheFillingSpec("shared", "same", compile_kernel, "source")
+    waiter = CacheFillingSpec(module_name, long_name, compile_kernel, "source")
     with ThreadPoolExecutor(max_workers=3) as pool:
         first = pool.submit(first_spec.build_and_load)
         try:
