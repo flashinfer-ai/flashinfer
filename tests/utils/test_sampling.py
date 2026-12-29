@@ -2206,6 +2206,41 @@ def test_split_row_min_p_threshold_is_inclusive(vocab_size):
     assert abs(counts[on_threshold].item() / len(samples) - 0.2) < 0.04
 
 
+# On SM90 the first two shapes take the split-row kernel (66 outputs on parts with 132 SMs or
+# more), the other two the single-CTA kernel. The answers must not depend on which one runs.
+@pytest.mark.parametrize(
+    "batch_size,vocab_size", [(4, 32000), (66, 32000), (67, 32000), (4, 257)]
+)
+def test_min_p_nan_pivot_keeps_nothing(batch_size, vocab_size):
+    torch.manual_seed(42)
+    probs = torch.softmax(torch.randn(batch_size, vocab_size, device="cuda:0"), dim=-1)
+    row = torch.arange(batch_size, device="cuda:0") % 4
+    nan_row, inf_row = row == 1, row == 2
+    probs[inf_row, vocab_size // 2] = float("inf")
+
+    def check(min_p, keeps_nothing):
+        samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
+            probs, min_p, seed=7, offset=0, return_valid=True
+        )
+        assert torch.equal(valid, ~keeps_nothing)
+        assert torch.all(samples[keeps_nothing] == 0)
+        return samples
+
+    # Rows with a NaN min_p, and with an infinite probability and min_p = 0 (inf * 0 is NaN),
+    # between ordinary rows.
+    min_p = torch.full((batch_size,), 0.25, device="cuda:0")
+    min_p[nan_row] = float("nan")
+    min_p[inf_row] = 0.0
+    samples = check(min_p, nan_row | inf_row)
+    kept = probs >= probs.amax(dim=-1, keepdim=True) * min_p.unsqueeze(-1)
+    ordinary = ~(nan_row | inf_row)
+    assert torch.all(kept.gather(1, samples.long().unsqueeze(1)).squeeze(1)[ordinary])
+
+    # The same through a scalar min_p.
+    check(float("nan"), torch.ones_like(nan_row))
+    check(0.0, inf_row)
+
+
 @parametrize_product(
     {
         "batch_size": [1, 99, 989],
@@ -4795,7 +4830,8 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
     crash. ``more_outputs`` is the shape the fix enables -- fewer probs rows than
     outputs -- where the output-indexed read would run off the threshold array.
 
-    At vocab 8192 (top-k) and 32000 (min-p) they take the SM90 split-row kernel.
+    Top-k at vocab 8192 and min-p at vocab 32000 take the SM90 split-row kernel. Min-p does so
+    only up to one output per two SMs, so that case draws its samples 36 outputs at a time.
     """
     num_classes = 4
     stride = vocab_size // num_classes
@@ -4808,7 +4844,7 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         ],
         device=rows.device,
     )
-    lanes = 1024
+    lanes, calls = (12, 86) if (api, vocab_size) == ("min_p", 32000) else (1024, 1)
     # row 1 keeps every class; rows 0 and 2 keep their argmax only.
     if api == "top_k":
         values, dtype = [1, num_classes, 1], torch.int32
@@ -4831,13 +4867,23 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         if api == "top_k"
         else flashinfer.sampling.min_p_sampling_from_probs
     )
-    samples, valid = fn(
-        probs, threshold, indices=indices, seed=20260919, offset=0, return_valid=True
-    )
-
-    assert samples.shape == indices.shape
-    assert samples.dtype == indices.dtype
-    assert valid.shape == indices.shape and valid.dtype == torch.bool
+    draws = [
+        fn(
+            probs,
+            threshold,
+            indices=indices,
+            seed=20260919,
+            offset=4 * i,
+            return_valid=True,
+        )
+        for i in range(calls)
+    ]
+    for samples, valid in draws:
+        assert samples.shape == indices.shape
+        assert samples.dtype == indices.dtype
+        assert valid.shape == indices.shape and valid.dtype == torch.bool
+    samples, valid = (torch.cat(x) for x in zip(*draws, strict=True))
+    lanes *= calls
     assert bool(valid.all())
     assert bool(((samples >= 0) & (samples < vocab_size)).all())
     assert bool((samples % stride == 0).all())
