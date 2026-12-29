@@ -4738,18 +4738,30 @@ def test_top_k_ragged_transform_rejects_invalid_rows(algo, name, set_topk_algo):
             flashinfer.top_k_ragged_transform(x, k=3000, **args)
 
 
-@pytest.mark.parametrize("backend", ["radix", "clusters", "cub"])
-def test_ragged_topk_bindings_reject_int64_offsets(backend):
+@pytest.mark.parametrize(
+    "backend,name",
+    [
+        ("radix", "offsets"),
+        ("clusters", "offsets"),
+        ("clusters", "lengths"),
+        ("cub", "offsets"),
+    ],
+)
+def test_ragged_topk_bindings_reject_int64_rows(backend, name):
     from flashinfer.jit.topk import gen_topk_module
 
     if backend == "clusters":
         _require_sm100_or_sm103()
     mod = gen_topk_module().build_and_load()
     x = torch.zeros(4, 64, device="cuda")
-    offsets = torch.zeros(4, dtype=torch.int64, device=x.device)
-    lengths = torch.full_like(offsets, 64, dtype=torch.int32)
+    offsets = torch.zeros(4, dtype=torch.int32, device=x.device)
+    lengths = torch.full_like(offsets, 64)
+    if name == "offsets":
+        offsets = offsets.long()
+    else:
+        lengths = lengths.long()
     out = torch.empty_like(x, dtype=torch.int32)
-    with pytest.raises(ValueError, match="offsets.*int32"):
+    with pytest.raises(ValueError, match=f"{name}.*int32"):
         if backend == "clusters":
             overflow = out.new_empty((4, 4 * 64))
             mod.fast_topk_clusters_exact_ragged_transform(
