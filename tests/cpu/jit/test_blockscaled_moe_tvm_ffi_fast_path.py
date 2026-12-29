@@ -68,7 +68,9 @@ def launch_env(monkeypatch):
     ):
         monkeypatch.setattr(module, "get_compute_capability", lambda device: (10, 3))
         monkeypatch.setattr(module, "get_num_sm", lambda device: 132)
-        monkeypatch.setattr(module, "get_max_active_clusters", lambda cluster: 8)
+        monkeypatch.setattr(
+            module, "get_max_active_clusters", lambda cluster, device=None: 8
+        )
         monkeypatch.setattr(kernel, "can_implement", lambda *args, **kwargs: True)
     return SimpleNamespace(cuda_stream=0xABCDE0)
 
@@ -576,15 +578,22 @@ def test_default_stream_resolves_from_input_device(
     target_device = torch.device("cuda:1")
     device_stream = SimpleNamespace(cuda_stream=0x111100)
     seen_devices = []
+    seen_cluster_devices = []
 
     def fake_current_stream(device=None):
         seen_devices.append(device)
         assert device == target_device
         return device_stream
 
+    def fake_max_active_clusters(cluster, device=None):
+        seen_cluster_devices.append(device)
+        assert device == target_device
+        return 8
+
     monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
     compiled = Mock()
     if module_name == "gather":
+        monkeypatch.setattr(gather, "get_max_active_clusters", fake_max_active_clusters)
         monkeypatch.setattr(gather, "_gather_kernel_cache", HitCache(compiled))
         _forbid_slow_path(monkeypatch, gather, "_get_compiled_gather_kernel")
         kwargs = _gather_inputs(device_stream)
@@ -595,6 +604,9 @@ def test_default_stream_resolves_from_input_device(
         kwargs["_main_stream"] = None
         gather.blockscaled_contiguous_gather_grouped_gemm_act_fusion(**kwargs)
     else:
+        monkeypatch.setattr(
+            finalize, "get_max_active_clusters", fake_max_active_clusters
+        )
         monkeypatch.setattr(finalize, "_finalize_kernel_cache", HitCache(compiled))
         _forbid_slow_path(monkeypatch, finalize, "_get_compiled_finalize_kernel")
         kwargs = _finalize_inputs(device_stream)
@@ -606,4 +618,5 @@ def test_default_stream_resolves_from_input_device(
         finalize.blockscaled_contiguous_grouped_gemm_finalize_fusion(**kwargs)
 
     assert seen_devices == [target_device]
+    assert seen_cluster_devices == [target_device]
     compiled.assert_called_once_with(*expected)

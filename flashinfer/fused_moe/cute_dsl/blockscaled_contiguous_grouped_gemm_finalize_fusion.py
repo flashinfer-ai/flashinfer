@@ -752,7 +752,7 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
 
     # Compute max active clusters (cached to avoid expensive HardwareInfo queries)
     max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
+        cluster_shape_mn[0] * cluster_shape_mn[1], a.device
     )
     # Scale full-device occupancy to the green context's SM allocation.
     if sm_count < total_sm:
