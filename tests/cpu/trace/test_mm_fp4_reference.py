@@ -43,8 +43,8 @@ def _pack_along_k(codes: torch.Tensor) -> torch.Tensor:
 
 
 def _scale_buffer(grid: torch.Tensor, block_size: int) -> torch.Tensor:
-    """The 2-D 128x4 buffer mm_fp4 takes for a [rows, K // block_size] grid of
-    scale bytes (uint8, or float8_e4m3fn), laid out by the library's swizzle."""
+    """The 2-D 128x4 buffer of a [rows, K // block_size] grid of scale bytes
+    (uint8, or float8_e4m3fn), laid out by the library's swizzle."""
     from flashinfer.batch_invariant.quantization.layout import swizzle_sf_128x4
 
     rows, cols = grid.shape
@@ -120,8 +120,7 @@ def test_mm_fp4_reference_reads_the_sign_bit():
     not hasattr(torch, "float4_e2m1fn_x2"), reason="torch has no float4_e2m1fn_x2"
 )
 def test_mm_fp4_reference_accepts_float4_dtype():
-    """mm_fp4 also takes A and B as float4_e2m1fn_x2; the reference reads them
-    as the same bytes."""
+    """The reference reads float4_e2m1fn_x2 A and B as the same bytes as uint8."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
     inputs, expected = _make_case(130, 64, 128, 16, seed=3)
@@ -217,8 +216,8 @@ def test_unpack_e2m1_matches_library_cpu_decoder():
 
 @pytest.mark.cpu_only
 def test_mm_fp4_reference_reads_float8_typed_mxfp4_scales():
-    """mm_fp4 accepts MXFP4 scales typed float8_e4m3fn as well as uint8. It reads
-    the same UE8M0 bytes, so the reference gives the same result for both."""
+    """The reference reads MXFP4 scales typed float8_e4m3fn as it reads uint8.
+    Both hold the same UE8M0 bytes, so it gives the same result for both."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
     inputs, expected = _make_case(130, 64, 128, 32, seed=7)
@@ -284,8 +283,7 @@ def test_mm_fp4_json_reference_matches_source(tmp_path):
         block_size=bs,
     )
     assert committed == json.loads(json.dumps(definition))
-    # The constraints admit the traced call and refuse an empty batch,
-    # which mm_fp4 does not run.
+    # The constraints admit the traced call and refuse an empty batch.
     axes = {k: v["value"] for k, v in committed["axes"].items() if "value" in v}
     for rows, ok in ((128, True), (1, True), (0, False)):
         env = dict(axes, M=rows, M_padded=(rows + 127) // 128 * 128)
@@ -534,8 +532,7 @@ def test_mm_fp4_trace_and_apply_refuse_an_out_not_shaped_m_n():
 
 @pytest.mark.cpu_only
 def test_mm_fp4_trace_refuses_an_empty_m():
-    """An empty M writes no definition: mm_fp4 does not run it, and the init
-    could not replay it."""
+    """An empty M writes no definition: the init could not replay it."""
     with pytest.raises(ValueError):
         _trace_case(0, 256, 512)
 

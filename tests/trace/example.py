@@ -219,7 +219,7 @@ ulysses_scatter_heads_ws1_d128.json
 Note: top_p_sampling files appear for vocab_size=151936 because
 top_k_top_p_sampling calls top_p_sampling internally.
 FP4 MoE files are only generated on Blackwell (SM100+) GPUs with fp4_quantize available.
-gemm_fp4_v2_N2048_K7168_block_size16.json requires a GPU mm_fp4 supports (SM100+): its
+gemm_fp4_v2_N2048_K7168_block_size16.json requires a GPU mm_fp4 supports (SM8x or SM100+): its
 backend check runs before the trace hook.
 GDN prefill files require SM90+ (Hopper) GPU.
 MSA (msa_*) files require SM120/SM121 (consumer Blackwell) GPUs.

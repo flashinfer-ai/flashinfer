@@ -228,9 +228,8 @@ def _mm_fp4_reference(A, B, a_descale, b_descale, alpha=None, block_size=16):
         raise ValueError(f"K = {K} is not a multiple of block_size = {block_size}")
 
     def _block_scales(buf, rows):
-        # mm_fp4 takes the scales as uint8 or float8_e4m3fn for either block size and
-        # reads the bytes as UE8M0 (block_size 32) or E4M3 (16). A buffer of another
-        # dtype would be misread, so it is refused.
+        # uint8 and float8_e4m3fn are read as the same bytes: UE8M0 (block_size 32)
+        # or E4M3 (16). A buffer of another dtype would be misread, so it is refused.
         if buf.dtype not in (torch.uint8, torch.float8_e4m3fn):
             raise ValueError(
                 f"scales must be uint8 or float8_e4m3fn bytes, got {buf.dtype}"
@@ -534,7 +533,7 @@ def _mm_fp4_init(
     Sourced from ``tests/gemm/test_mm_fp4.py::_test_mm_fp4`` (nvfp4
     branch): ``input`` and ``mat2`` are ``randn`` bf16, quantized via
     ``flashinfer.nvfp4_quantize`` with ``global_sf = (448 * 6) / amax``.
-    Requires SM100+ at runtime. nvfp4_quantize returns CUDA tensors even for
+    Requires an SM8x or SM100+ GPU. nvfp4_quantize returns CUDA tensors even for
     a CPU ``device``; alpha is moved to their device.
     """
     del K_div_2, M_padded, N_padded, K_div_block_size_padded, alpha_len
@@ -558,9 +557,7 @@ def _mm_fp4_init(
         torch.tensor([448.0 * 6.0], dtype=torch.float32, device=device)
         / mat2_bf16.float().abs().nan_to_num().max()
     )
-    # nvfp4_quantize moves its inputs with an argument-less .cuda(), i.e. to
-    # the current device. Make the requested device current, so the codes and
-    # scales land on the same device as alpha.
+    # Run the quantizer with the requested device current.
     import contextlib  # noqa: PLC0415
 
     torch_device = torch.device(device)
@@ -686,8 +683,8 @@ def _mm_fp4_one_dtype(kwargs: dict[str, Any]):
     """``kwargs`` with float4_e2m1fn_x2 A and B viewed as uint8, and uint8
     NVFP4 scale buffers viewed as float8_e4m3fn.
 
-    mm_fp4 reads the same bytes from either dtype. With one dtype, both forms
-    trace to one definition and reach its solution alike.
+    The bytes stay the same. With one dtype, both forms trace to one
+    definition and reach its solution alike.
     """
     out = dict(kwargs)
     for key in ("a", "b"):
@@ -715,7 +712,7 @@ def _mm_fp4_unsupported(kwargs: dict[str, Any]):
     buffer other than bfloat16, and a K that is not a multiple of block_size.
     So are scale buffers that are not the 2-D 128x4 buffers of A and B. A
     reshaped view of the same bytes would be recorded with other axes. So is
-    an empty M, N or K; mm_fp4 does not run an empty M or N. So are an
+    an empty M, N or K. So are an
     ``out`` that is not [M, N], and an A, weight (B.T), scale buffer or
     ``out`` that is not dense.
     Tracing and Trace Apply both refuse these calls. Such a call writes no

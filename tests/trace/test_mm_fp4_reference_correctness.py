@@ -33,10 +33,8 @@ def _quantized_operands(m, n, k, fmt):
 def _mm_fp4_or_skip(*args, **kwargs):
     """Run flashinfer.mm_fp4, skipping when no backend serves this call.
 
-    mm_fp4's automatic selection checks each backend against this call
-    (format, block size, shapes, GPU). It raises BackendSupportedError when
-    none fits, e.g. for MXFP4 on a GPU whose FP4 backends take only NVFP4.
-    Any other error fails the test.
+    mm_fp4 raises BackendSupportedError when no backend fits the call. Any
+    other error fails the test.
     """
     import flashinfer
     from flashinfer.utils import BackendSupportedError
@@ -121,12 +119,8 @@ def test_mm_fp4_init_inputs_run():
 
 
 def test_mm_fp4_init_quantizes_on_the_requested_device(monkeypatch):
-    """init runs nvfp4_quantize with the requested device current.
-
-    nvfp4_quantize moves its inputs to the current device. Without the guard,
-    a "cuda:1" request gets codes and scales on the current GPU and alpha on
-    cuda:1.
-    """
+    """init runs nvfp4_quantize with the requested device current, and every
+    tensor it returns is on that device."""
     import flashinfer
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
