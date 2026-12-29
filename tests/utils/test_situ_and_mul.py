@@ -26,7 +26,7 @@ def test_situ_and_mul_offset_views(shape):
     x = torch.randn(size + 1, device="cuda", dtype=torch.float16)[1:].view(shape)
     storage = torch.full((size // 2 + 2,), 42, device=x.device, dtype=x.dtype)
     out = storage[1:-1].view(*shape[:-1], shape[-1] // 2)
-    result = flashinfer.situ_and_mul(x, out=out, enable_pdl=False)
+    result = flashinfer.situ_and_mul(x, out, False)
     gate, up = x.float().chunk(2, -1)
     assert result is out
     torch.testing.assert_close(out, (gate.tanh() * gate.sigmoid() * up).half())
@@ -52,7 +52,7 @@ def test_situ_and_mul_invalid():
             flashinfer.situ_and_mul(invalid)
     for kwargs in (
         dict(beta=0),
-        dict(linear_beta=-2),
+        dict(linear_beta=-1),
         dict(out=x),
         dict(out=x[:, ::2]),
     ):
@@ -60,3 +60,17 @@ def test_situ_and_mul_invalid():
             flashinfer.situ_and_mul(x, **kwargs)
     with pytest.raises(RuntimeError, match="must not overlap"):
         flashinfer.situ_and_mul(x, out=x.view(-1)[:32].view(4, 8))
+
+
+@pytest.mark.parametrize("key", ["beta", "linear_beta"])
+@pytest.mark.parametrize("scale", [2.0**-127, 2.0**127, float("inf"), float("nan")])
+def test_situ_invalid_scales(key, scale):
+    x = torch.randn(1, 16, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="scales"):
+        flashinfer.situ_and_mul(x, **{key: scale})
+
+
+def test_situ_keyword_only_scales():
+    x = torch.randn(1, 16, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(TypeError):
+        flashinfer.situ_and_mul(x, None, False, 4.0, 25.0)

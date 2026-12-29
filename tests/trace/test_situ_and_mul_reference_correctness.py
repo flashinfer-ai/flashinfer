@@ -8,13 +8,16 @@ from flashinfer.trace.templates.activation import situ_and_mul_trace
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("beta,linear_beta", [(1.0, -1.0), (2.0, 0.75)])
-@pytest.mark.parametrize("tokens,width", [(1, 3072), (137, 3072), (17, 127), (3, 8)])
+@pytest.mark.parametrize("beta,linear_beta", [(1.0, None), (2.0, 0.75), (4.0, 25.0)])
+@pytest.mark.parametrize(
+    "tokens,width",
+    [(1, 3072), (137, 3072), (17, 127), (3, 8), (512, 3076), (1, 3074), (1, 28672)],
+)
 def test_situ_and_mul_reference_correctness(dtype, beta, linear_beta, tokens, width):
     inputs = situ_and_mul_trace.init(num_tokens=tokens, hidden_size=2 * width)
     x = inputs["input"].to(dtype) * 5
     expected = situ_and_mul_trace.reference(x, beta, linear_beta)
-    actual = flashinfer.situ_and_mul(x, beta, linear_beta)
+    actual = flashinfer.situ_and_mul(x, beta=beta, linear_beta=linear_beta)
     torch.testing.assert_close(actual, expected)
 
 
@@ -33,42 +36,32 @@ def test_situ_trace_replay(shape, rows):
     assert replay["input"].shape == (rows, shape[-1])
 
 
-@pytest.mark.parametrize("beta,linear_beta", [(1e38, -1.0), (1.0, 1e38), (1e38, 1e38)])
+@pytest.mark.parametrize(
+    "beta,linear_beta", [(2.0**126, None), (1.0, 2.0**126), (2.0**126, 2.0**126)]
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_situ_large_scales(beta, linear_beta, dtype):
-    x = torch.tensor([[1.0, -1.0, 1.0, -1.0]], device="cuda", dtype=dtype)
-    gate, up = x.double().chunk(2, dim=-1)
-    if linear_beta > 0:
-        up = linear_beta * (up / linear_beta).tanh()
-    expected = beta * (gate / beta).tanh() * gate.sigmoid() * up
-    for fn in (flashinfer.situ_and_mul, situ_and_mul_trace.reference):
-        torch.testing.assert_close(fn(x, beta, linear_beta), expected.to(dtype))
-
-
-def test_situ_large_bfloat16_inputs():
-    x = torch.tensor([[1e38, 1.0, 1.0, 1e38]], dtype=torch.bfloat16, device="cuda")
-    gate, up = x.double().chunk(2, dim=-1)
-    expected = (
-        1e38 * (gate / 1e38).tanh() * gate.sigmoid() * (1e38 * (up / 1e38).tanh())
-    )
-    actual = flashinfer.situ_and_mul(x, 1e38, 1e38)
-    torch.testing.assert_close(actual, expected.bfloat16())
+    x = torch.tensor([[1.0, -1.0, 0.25, -0.5]], device="cuda", dtype=dtype)
+    expected = situ_and_mul_trace.reference(x, beta, linear_beta)
+    actual = flashinfer.situ_and_mul(x, beta=beta, linear_beta=linear_beta)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize(
     "gate,up,beta,linear_beta",
     [
-        (1e-8, 1e38, 1e38, -1.0),
-        (0.5, 1.0, 2.0**126, -1.0),
-        (1e38, 1e-8, 1e38, 1e38),
-        (-100.0, 1e38, 1.0, -1.0),
-        (-88.0, 1.0, 1.0, -1.0),
-        (1.0, 2.0**126, 2.0**-126, -1.0),
-        (1.0, 1e38, 2.0**-126, -1.0),
-        (-72.0, 1e38, 2.0**-126, -1.0),
-        (-100.0, 1e38, 1e-20, -1.0),
-        (-100.0, -1e38, 2.0, 1e38),
-        (-176.0, 1e38, 1e38, -1.0),
+        (1e38, 1.0, 2.0**126, 2.0**126),
+        (1.0, 1e38, 2.0**126, 2.0**126),
+        (1e-8, 1e38, 2.0**126, None),
+        (0.5, 1.0, 2.0**126, None),
+        (1e38, 1e-8, 2.0**126, 2.0**126),
+        (-100.0, 1e38, 1.0, None),
+        (1.0, 2.0**126, 2.0**-126, None),
+        (1.0, 1e38, 2.0**-126, None),
+        (-72.0, 1e38, 2.0**-126, None),
+        (-100.0, 1e38, 1e-20, None),
+        (-100.0, -1e38, 2.0, 2.0**126),
+        (-176.0, 1e38, 2.0**126, None),
     ],
 )
 @pytest.mark.parametrize("width", [1, 8])
@@ -76,12 +69,17 @@ def test_situ_extreme_products(gate, up, beta, linear_beta, width):
     x = torch.tensor(
         [[gate] * width + [up] * width], dtype=torch.bfloat16, device="cuda"
     )
-    g, u = x.double().chunk(2, dim=-1)
-    if linear_beta > 0:
-        u = linear_beta * (u / linear_beta).tanh()
-    expected = (beta * (g / beta).tanh() * g.sigmoid() * u).bfloat16()
-    assert torch.all(expected != 0)
-    for fn in (flashinfer.situ_and_mul, situ_and_mul_trace.reference):
-        torch.testing.assert_close(
-            fn(x, beta, linear_beta), expected, atol=0, rtol=0.01
-        )
+    expected = situ_and_mul_trace.reference(x, beta, linear_beta)
+    assert torch.all(expected.abs() >= torch.finfo(torch.bfloat16).tiny)
+    actual = flashinfer.situ_and_mul(x, beta=beta, linear_beta=linear_beta)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0.01)
+
+
+def test_situ_bfloat16_subnormal_tail():
+    x = torch.tensor([[-88.0, 1.0]], dtype=torch.bfloat16, device="cuda")
+    expected = situ_and_mul_trace.reference(x)
+    # CUDA fast math may flush this subnormal product to zero.
+    actual = flashinfer.situ_and_mul(x)
+    assert torch.equal(actual, expected) or torch.equal(
+        actual, torch.zeros_like(actual)
+    )

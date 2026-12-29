@@ -22,7 +22,6 @@ import torch
 
 from .api_logging import flashinfer_api
 from .jit import gen_act_and_mul_module
-from .jit.activation import gen_situ_and_mul_module
 from .trace.templates.activation import (
     gelu_and_mul_trace,
     gelu_tanh_and_mul_trace,
@@ -135,7 +134,7 @@ def silu_and_mul(
 
 @functools.cache
 def _get_situ_and_mul_module():
-    module = gen_situ_and_mul_module().build_and_load()
+    module = gen_act_and_mul_module("situ").build_and_load()
 
     @register_custom_op("flashinfer::situ_and_mul", mutates_args=("out",))
     def run(
@@ -163,10 +162,11 @@ def _get_situ_and_mul_module():
 @flashinfer_api(trace=situ_and_mul_trace)
 def situ_and_mul(
     input: torch.Tensor,
-    beta: float = 1.0,
-    linear_beta: float = -1.0,
     out: Optional[torch.Tensor] = None,
     enable_pdl: Optional[bool] = None,
+    *,
+    beta: float = 1.0,
+    linear_beta: Optional[float] = None,
 ) -> torch.Tensor:
     r"""Fused SiTU gate and multiplication for a packed gate/up projection.
 
@@ -178,15 +178,21 @@ def situ_and_mul(
     ----------
     input : torch.Tensor
         Contiguous CUDA FP16 or BF16 tensor of shape (..., 2 * H).
-    beta : float
-        Positive gate soft-clipping scale.
-    linear_beta : float
-        Positive up-projection soft-clipping scale, or -1 to disable it.
     out : Optional[torch.Tensor]
         Contiguous output buffer of shape (..., H) matching input dtype and device.
         Must not overlap the input.
     enable_pdl : Optional[bool]
         Enable programmatic dependent launch when supported.
+
+    beta : float
+        Gate soft-clipping scale in [2**-126, 2**126].
+    linear_beta : Optional[float]
+        Up-projection scale in the same range. None disables clipping.
+
+    Notes
+    -----
+    Like the other gated activations this uses CUDA fast math. Subnormal
+    float32 intermediates and results may flush to zero.
 
     Returns
     -------
@@ -198,11 +204,10 @@ def situ_and_mul(
     if input.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("SiTU requires float16 or bfloat16 input")
     _check_act_and_mul_input(input)
-    limits = torch.finfo(torch.float32)
-    if not (limits.tiny <= beta <= limits.max) or not (
-        linear_beta == -1 or limits.tiny <= linear_beta <= limits.max
+    if not 2.0**-126 <= beta <= 2.0**126 or (
+        linear_beta is not None and not 2.0**-126 <= linear_beta <= 2.0**126
     ):
-        raise ValueError("Expected positive beta and positive linear_beta or -1")
+        raise ValueError("SiTU scales must be in [2**-126, 2**126]")
     shape = input.shape[:-1] + (input.shape[-1] // 2,)
     if out is None:
         out = input.new_empty(shape)
@@ -218,7 +223,13 @@ def situ_and_mul(
     if out.numel():
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
-        _get_situ_and_mul_module()(out, input, beta, linear_beta, enable_pdl)
+        _get_situ_and_mul_module()(
+            out,
+            input,
+            beta,
+            linear_beta if linear_beta is not None else 0.0,
+            enable_pdl,
+        )
     return out
 
 
