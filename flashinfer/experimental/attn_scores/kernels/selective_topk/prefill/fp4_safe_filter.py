@@ -190,8 +190,11 @@ class FP4PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         input_dtype=cutlass.Float4E2M1FN,
+        flex_reduction: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
+        # FP32 head reduction (c0+c2)+(c1+c3) instead of a left-to-right sum.
+        self.flex_reduction = bool(flex_reduction)
         self.bank_local_candidates = bool(bank_local_candidates)
         assert not bank_local_candidates or (
             publish_blocks
@@ -2286,7 +2289,7 @@ class FP4PrefillMQALogitsKernel:
                                 )
                                 score = native_sum_fp32(self.native_dtype, reduced)
                             else:
-                                score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
+                                score = head_sum(s_acc, None, self.flex_reduction)
                             if outrow < num_q_tokens:
                                 valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
                                 cursor = publish_bank(
@@ -2466,7 +2469,7 @@ class FP4PrefillMQALogitsKernel:
                                 )
                                 score = native_sum_fp32(self.native_dtype, reduced)
                             else:
-                                score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
+                                score = head_sum(s_acc, None, self.flex_reduction)
                             if outrow < num_q_tokens:
                                 valid = (
                                     True
@@ -2630,7 +2633,7 @@ class FP4PrefillMQALogitsKernel:
                             reduced = native_add(self.native_dtype, s_acc[0], s_acc[1])
                             score = native_sum_fp32(self.native_dtype, reduced)
                         else:
-                            score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
+                            score = head_sum(s_acc, None, self.flex_reduction)
                         if outrow < num_q_tokens:
                             valid = (kv_pos >= kv_start) & (kv_pos < kv_end)
                             cursor = publish_bank(
@@ -3079,15 +3082,13 @@ class FP4PrefillMQALogitsKernel:
                                                     else:
                                                         scores[local0] = head_sum(
                                                             acc0,
-                                                            self.native_dtype
-                                                            if self.native_lowp
-                                                            else None,
+                                                            self.native_dtype if self.native_lowp else None,
+                                                            self.flex_reduction,
                                                         )
                                                         scores[local0 + 1] = head_sum(
                                                             acc1,
-                                                            self.native_dtype
-                                                            if self.native_lowp
-                                                            else None,
+                                                            self.native_dtype if self.native_lowp else None,
+                                                            self.flex_reduction,
                                                         )
                                         else:
                                             for local_q in cutlass.range_constexpr(
@@ -3206,9 +3207,8 @@ class FP4PrefillMQALogitsKernel:
                                                 ):
                                                     score = head_sum(
                                                         head_acc,
-                                                        self.native_dtype
-                                                        if self.native_lowp
-                                                        else None,
+                                                        self.native_dtype if self.native_lowp else None,
+                                                        self.flex_reduction,
                                                     )
                                                 else:
                                                     x4 = _subview(
@@ -3720,15 +3720,13 @@ class FP4PrefillMQALogitsKernel:
                                                 else:
                                                     scores[local0] = head_sum(
                                                         acc0,
-                                                        self.native_dtype
-                                                        if self.native_lowp
-                                                        else None,
+                                                        self.native_dtype if self.native_lowp else None,
+                                                        self.flex_reduction,
                                                     )
                                                     scores[local0 + 1] = head_sum(
                                                         acc1,
-                                                        self.native_dtype
-                                                        if self.native_lowp
-                                                        else None,
+                                                        self.native_dtype if self.native_lowp else None,
+                                                        self.flex_reduction,
                                                     )
                                     else:
                                         for local_q in cutlass.range_constexpr(
@@ -3834,9 +3832,8 @@ class FP4PrefillMQALogitsKernel:
                                             if cutlass.const_expr(self.num_heads == 32):
                                                 score = head_sum(
                                                     head_acc,
-                                                    self.native_dtype
-                                                    if self.native_lowp
-                                                    else None,
+                                                    self.native_dtype if self.native_lowp else None,
+                                                    self.flex_reduction,
                                                 )
                                             else:
                                                 x4 = _subview(
@@ -4363,15 +4360,13 @@ class FP4PrefillMQALogitsKernel:
                                         else:
                                             scores[local0] = head_sum(
                                                 acc0,
-                                                self.native_dtype
-                                                if self.native_lowp
-                                                else None,
+                                                self.native_dtype if self.native_lowp else None,
+                                                self.flex_reduction,
                                             )
                                             scores[local0 + 1] = head_sum(
                                                 acc1,
-                                                self.native_dtype
-                                                if self.native_lowp
-                                                else None,
+                                                self.native_dtype if self.native_lowp else None,
+                                                self.flex_reduction,
                                             )
                             else:
                                 for local_q in cutlass.range_constexpr(
@@ -4464,9 +4459,8 @@ class FP4PrefillMQALogitsKernel:
                                     if cutlass.const_expr(self.num_heads == 32):
                                         score = head_sum(
                                             head_acc,
-                                            self.native_dtype
-                                            if self.native_lowp
-                                            else None,
+                                            self.native_dtype if self.native_lowp else None,
+                                            self.flex_reduction,
                                         )
                                     else:
                                         x4 = _subview(

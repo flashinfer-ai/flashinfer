@@ -107,8 +107,13 @@ class Crossing:
         sort=True,
         compact_h4=False,
         with_scores=False,
+        open_low=False,
     ):
         self.with_scores = with_scores
+        # K1 may publish -inf for rows barely wider than K (large top_k). Their
+        # histogram then spans the finite sample minimum it leaves in the
+        # sample row instead of collapsing every candidate into one bucket.
+        self.open_low = bool(open_low)
         self.copy_full_cache = bool(copy_full_cache)
         self.row_readiness = bool(row_readiness)
         if self.row_readiness:
@@ -823,6 +828,11 @@ class Crossing:
                 cute.arch.barrier(
                     barrier_id=self.barrier_id, number_of_threads=self.threads
                 )
+            if cutlass.const_expr(self.open_low):
+                if threshold_value == float("-inf"):
+                    threshold_value = cutlass.Float32(
+                        samples[row, samples.shape[1] - 32 + 1]
+                    )
             if cutlass.const_expr(self.exhaustive):
                 cute.arch.cp_async_wait_group(0)
                 threshold_value, upper = self.cached_bounds(
@@ -1595,6 +1605,7 @@ def compile_selector(
     score_dtype=None,
     request_recovery=False,
     arena_cols=0,
+    open_low=False,
 ):
     if request_recovery and qblock != 1:
         raise ValueError("request recovery requires one query row per selector CTA")
@@ -1647,6 +1658,7 @@ def compile_selector(
             compact_h4=compact_h4,
             det_capacity=det_capacity,
             sort=sort,
+            open_low=open_low,
         ),
         *tensors,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),

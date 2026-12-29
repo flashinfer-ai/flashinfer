@@ -12,11 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Compare full scoring plus GVR2 with selective TopK on identical seeded inputs.
+"""Compare full scoring plus top_k_varlen with selective TopK on identical seeded inputs.
 
 Time step setup and per-layer CUDA graph replay separately. For L layers the cost
 is setup + L × layer. Each route settles before its timed block, with a five-second
 pause after each block. KV lengths count original tokens, including Q.
+The Full route selects with top_k_varlen(backend="gvr_2"), or backend="auto"
+for --top-k above 2048, where the fastest exact backend depends on the shape.
 
 Examples::
 
@@ -50,6 +52,10 @@ if __name__ != "__main__":
     import torch
 
 ROWS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+
+
+def _full_backend(top_k):
+    return "gvr_2" if top_k <= 2048 else "auto"
 
 
 def _percentile(samples: list[float], fraction: float) -> float:
@@ -117,6 +123,7 @@ def _validate_pauses(pauses, repeats, reverse=False, settle_seconds=None):
 
 def _validated_routes(component, repeats):
     summaries = []
+    # Retain the schema 21/22 arm key even when the backend is selected automatically.
     for route in ("full_gvr2", "selective"):
         summary = _validated_summary(component[route]["raw_us"], repeats)
         for field, value in zip(
@@ -233,7 +240,7 @@ def _render_results(results):
         f"Same-route settling warmup immediately before each timed block: {settling_seconds:g} seconds; five-second pauses remain after each block.",
         "",
         "Per-step setup runs once per forward pass and is shared across indexer layers: paged FP8 builds row/group metadata and request IDs, gathers the page table and computes the scorer schedule; the MXFP4/MXFP8 dense fallback has no setup work; selective calls plan() with pre-staged prefixes to validate and publish step metadata.",
-        "Layer is one indexer TopK operation: FP8 full calls fp8_paged_mqa_logits + top_k_varlen(gvr_2); block-scaled full uses a PyTorch FP32 dense fallback; selective calls run_scaled().",
+        "Layer is one indexer TopK operation: full scoring uses fp8_paged_mqa_logits or a PyTorch FP32 dense fallback for block-scaled inputs, followed by top_k_varlen. Selective calls run_scaled().",
         "For L indexer layers, model cost per forward pass is per-step setup + L * layer; a standalone single call costs per-step setup + layer.",
     ]
     rows.sort(
@@ -283,8 +290,8 @@ def _render_results(results):
                 "",
                 "Profiles: " + profile_text + ".",
                 "",
-                f"| {heads_label} | Compression Ratio | {dimension} | Original context | Full indexer + GVRv2 layer (ms) | Indexer-throwaway + TopK layer (ms) | Layer speedup |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
+                f"| {heads_label} | Compression Ratio | {dimension} | Original context | Full top_k_varlen backend | Full layer (ms) | Indexer-throwaway + TopK layer (ms) | Layer speedup |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for row, summaries, _ in group:
@@ -299,8 +306,12 @@ def _render_results(results):
                 else str(row["num_heads"])
             )
             size = query if query == 1 else batch * query
+            backend = row.get("full_config", {}).get(
+                "topk_backend", _full_backend(row["top_k"])
+            )
             lines.append(
                 f"| {heads} | {row['compression_ratio']} | {size} | {context} | "
+                f"{backend} | "
                 f"{summaries[0][0] / 1000:.6f} | {summaries[1][0] / 1000:.6f} | "
                 f"{summaries[0][0] / summaries[1][0]:.4f}x |"
             )
@@ -318,7 +329,7 @@ def _render_results(results):
                 "",
                 "Selective includes device validation and table copy; full does not provide equivalent validation.",
                 "",
-                "| B / Q / H / K / ratio / KV | Deterministic | Sort | Full indexer + GVRv2 per-step setup | Indexer-throwaway + TopK per-step setup |",
+                "| B / Q / H / K / ratio / KV | Deterministic | Sort | Full indexer per-step setup | Indexer-throwaway + TopK per-step setup |",
                 "| --- | --- | --- | --- | --- |",
             ]
         )
@@ -582,7 +593,7 @@ class _ReferenceGroups:
 
 class _FullGVR:
     """Prepare page maps, row bounds and the schedule once per step.
-    Each layer replays the public paged FP8 scorer followed by GVR.
+    Each layer replays the public paged FP8 scorer followed by top_k_varlen.
     """
 
     def __init__(
@@ -736,7 +747,7 @@ class _FullGVR:
                 top_k,
                 next_n=1,
                 compress_ratio=1,
-                backend="gvr_2",
+                backend=_full_backend(top_k),
                 return_values=False,
                 out_indices=output,
                 workspace=workspace,
@@ -786,7 +797,7 @@ class _DenseGVR:
                 top_k,
                 next_n=1,
                 compress_ratio=1,
-                backend="gvr_2",
+                backend=_full_backend(top_k),
                 return_values=False,
                 out_indices=self.output,
                 workspace=workspace,
@@ -1053,7 +1064,7 @@ def _context_capacity(kv_len, max_context_length, compression_ratio):
 
 
 def run_row(kv_len: int, args) -> dict:
-    """Benchmark equivalent full/GVR and selective routes on original-token bounds."""
+    """Benchmark full and selective routes on original-token bounds."""
     from flashinfer.attn_scores import FP8MQATopKWrapper
 
     max_context, physical_capacity = _context_capacity(
@@ -1387,6 +1398,8 @@ def run_row(kv_len: int, args) -> dict:
         raise AssertionError("selective device capacity validation failed")
     if exact_error:
         raise AssertionError(f"selective exact completion failed: {exact_error}")
+    full_backend = _full_backend(args.top_k)
+    route = "gvr2" if full_backend == "gvr_2" else "auto"
     return {
         "bs": args.batch_size,
         "backend": "cutedsl",
@@ -1414,12 +1427,10 @@ def run_row(kv_len: int, args) -> dict:
         "num_heads": args.num_heads,
         "head_dim": args.head_dim,
         "page_size": args.page_size,
-        "route_label": "public-"
-        + encoding
-        + "-scorer-gvr2-vs-public-selective-topk-"
-        + "cutedsl",
+        "route_label": f"public-{encoding}-scorer-{route}-vs-public-selective-topk-cutedsl",
         "execution_mode": "cuda-graph-replay",
         "full_config": {
+            "topk_backend": full_backend,
             "scorer_encoding": "fp32" if fp4 or mxfp8 else "fp8",
             "logits_dtype": "float32",
             "query_chunks": [(first, stop) for first, stop, _ in full.scorer_chunks],
@@ -1507,7 +1518,7 @@ def run_row(kv_len: int, args) -> dict:
             "continuous K/scales bound directly"
             if args.batch_size == 1
             else "packed Q/weights/prefix staging outside timing; continuous K/scales bound directly for token selection",
-            "layer_work": "full logits+GVR2; selective run including resets, "
+            "layer_work": f"full logits + top_k_varlen({full_backend}); selective run including resets, "
             "publication, selection, repair and output",
             "step_work": (
                 "dense fallback setup is a no-op"
@@ -1626,7 +1637,12 @@ def main() -> None:
         help="Measure selective before the Full anchor for a drift-control rerun.",
     )
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--top-k", type=int, choices=(512, 1024, 2048), default=512)
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        choices=(512, 1024, 2048, 4096, 8192, 16384),
+        default=512,
+    )
     parser.add_argument(
         "--compression-ratio",
         type=int,

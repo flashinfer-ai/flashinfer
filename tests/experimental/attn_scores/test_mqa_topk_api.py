@@ -405,6 +405,11 @@ def test_summary_validates_identity_and_duplicates_without_cuda(benchmark, tmp_p
     ).stdout
     assert "MXFP4/MXFP8 dense fallback has no setup work" in rendered
     assert "Partial successful prefixes only" in rendered
+    assert "| gvr_2 |" in rendered
+    large = {**row, "top_k": 16384, "kv": 65536, "q": 4096}
+    mixed = {**result, "rows": [row, large]}
+    report = benchmark._render_results([("mixed", mixed)])
+    assert "| auto |" in report and "| gvr_2 |" in report
     with pytest.raises(ValueError, match="duplicate comparison"):
         benchmark._render_results([("one", result), ("two", result)])
     variants = [("legacy", result)] + [
@@ -504,6 +509,8 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         ("sort", False),
         ("acc_dtype", torch.float32),
         ("return_topk_scores", False),
+        ("return_valid_lengths", False),
+        ("paired_head_sum", False),
     ):
         parameter = inspect.signature(public).parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -551,8 +558,10 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         math_mode="native_fp16",
         acc_dtype=torch.float16,
         return_topk_scores=True,
+        return_valid_lengths=True,
     )
     assert seen["return_topk_scores"] is scored.return_topk_scores is True
+    assert seen["return_valid_lengths"] is True
     assert seen["acc_dtype"] == torch.float16
     assert op.plan(1, 2) == (
         (1, 2),
@@ -907,6 +916,23 @@ def test_return_topk_scores_requires_bool(flag):
                 backend=backend,
                 return_topk_scores=flag,
             )
+
+
+def test_return_valid_lengths_requires_scores():
+    from flashinfer.attn_scores import FP8MQATopKWrapper
+
+    options = dict(
+        max_context_length=8192,
+        num_heads=64,
+        max_chunk_size=64,
+        max_batch_size=1,
+        device="cuda",
+        backend="cutedsl",
+    )
+    with pytest.raises(ValueError, match="return_topk_scores"):
+        FP8MQATopKWrapper(**options, return_valid_lengths=True)
+    with pytest.raises(TypeError, match="return_valid_lengths"):
+        FP8MQATopKWrapper(**options, return_topk_scores=True, return_valid_lengths=1)
 
 
 def test_selective_compile_cache_includes_gvr_source():

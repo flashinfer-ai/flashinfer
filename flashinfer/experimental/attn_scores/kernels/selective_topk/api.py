@@ -28,7 +28,7 @@ class ThrowawayTopK:
     """Four-stage prefill with exact TopK recovery. Ranking uses the requested logits
     precision. Deterministic mode breaks ties by increasing logical index.
 
-    Raw callers supply monotone causal ends, 0 <= starts <= ends <= N, score ends
+    Raw callers supply nondecreasing causal ends, 0 <= starts <= ends <= N, score ends
     in [0, N] and FP8 scales for all N keys on each replay. With candidate blocks,
     active rows start at zero. Each block addresses eight keys. Candidate valid
     lengths are writable K1 scratch. Returned indices address the source keys.
@@ -68,6 +68,11 @@ class ThrowawayTopK:
         _request_kv=None,
         deterministic=False,
         sort=False,
+        _prefix_rows=False,
+        values=False,
+        out_values=None,
+        out_lengths=None,
+        ordered=False,
     ):
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
@@ -77,8 +82,8 @@ class ThrowawayTopK:
         self.pdl = bool(pdl)
         if phase != "prefill":
             raise ValueError("only prefill is supported")
-        if top_k not in (512, 1024, 2048):
-            raise ValueError("top_k must be 512/1024/2048")
+        if top_k not in (512, 1024, 2048, 4096, 8192, 16384):
+            raise ValueError("top_k must be 512/1024/2048/4096/8192/16384")
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError("unsupported logits dtype")
         if q.dtype not in (torch.float8_e4m3fn, torch.int8, torch.uint8):
@@ -284,6 +289,11 @@ class ThrowawayTopK:
             _request_kv=_request_kv,
             deterministic=deterministic,
             sort=sort,
+            _prefix_rows=_prefix_rows,
+            values=values,
+            out_values=out_values,
+            out_lengths=out_lengths,
+            ordered=ordered,
         )
         self.__dict__.update(backend.__dict__)
         self.effective_logits_dtype = (

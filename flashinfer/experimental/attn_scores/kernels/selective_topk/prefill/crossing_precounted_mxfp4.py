@@ -38,7 +38,9 @@ import cuda.bindings.driver as cuda
 from ..api import DTYPES
 from .selection import (
     score_key,
+    key_score,
     candidate_score,
+    candidate_logit,
     bits32,
     float32,
 )
@@ -99,8 +101,19 @@ class Crossing:
         with_scores=False,
         pooled_segments=0,
         recover_failed_row=False,
+        values=False,
     ):
         self.with_scores = with_scores
+        # Also store the score of every emitted index and each row's valid
+        # length. Both live behind the index block of ``out`` (see kernel).
+        if values and (
+            qblock > 4 or boundary_extremes or compact or bank_local or det_capacity
+            or with_scores or pooled_segments
+        ):
+            raise ValueError(
+                "score output supports the two-query uncompacted selector only"
+            )
+        self.values = bool(values)
         self.bank_local = bool(bank_local)
         assert not bank_local or (packed and dtype == cutlass.BFloat16 and k == 512)
         self.sort = sort
@@ -299,6 +312,15 @@ class Crossing:
                     & (visible_row > self.k)
                     & (amount < required_row)
                 )
+                if cutlass.const_expr(self.values):
+                    # No stage has scored the keys of a short row; K4 emits such
+                    # rows from its dense scores.
+                    needs = needs | (
+                        valid
+                        & (lane % 8 == 0)
+                        & (visible_row <= self.k)
+                        & (visible_row > 0)
+                    )
                 if cutlass.const_expr(self.det_words):
                     if valid and lane % 8 == 0:
                         needs |= (visible_row > self.k) & floor_may_hide_ties(
@@ -343,6 +365,21 @@ class Crossing:
         staged = mem.allocate_tensor(
             cutlass.Int32, cute.make_layout(self.k), byte_alignment=128
         )
+        if cutlass.const_expr(self.values):
+            # One allocation, in int32 words: [rows*k] indices, then [rows,k]
+            # scores at word rows*k, then [rows] valid lengths at word 2*rows*k.
+            vrows = out.shape[0]
+            vals = cute.make_tensor(
+                cute.recast_ptr(
+                    out.iterator + cutlass.Int64(vrows) * out.stride[0],
+                    dtype=self.dtype,
+                ),
+                cute.make_layout((vrows, self.k), stride=(self.k, 1)),
+            )
+            lens = cute.make_tensor(
+                out.iterator + cutlass.Int64(2) * cutlass.Int64(vrows) * out.stride[0],
+                cute.make_layout(vrows),
+            )
         if cutlass.const_expr(self.pooled_segments):
             pooled_n = pooled_total(candidates, pooled_cursors, row)
             if tid == 0:
@@ -375,6 +412,9 @@ class Crossing:
                 n = cutlass.Int32(0)
                 if tid == 0:
                     counts[row] = 0
+        if cutlass.const_expr(self.values):
+            if tid == 0:
+                lens[row] = required
         if ends[row] - starts[row] <= self.k:
             # Every visible key belongs to the result; scores and sampling are
             # irrelevant. Output order is unspecified by the TopK contract.
@@ -383,6 +423,9 @@ class Crossing:
                 if i < required:
                     value = starts[row] + i
                 out[row, i] = value
+                if cutlass.const_expr(self.values):
+                    if i >= required:
+                        vals[row, i] = self.dtype(float("-inf"))
         elif n >= required:
             bank = tid // self.bank_threads
             local = tid % self.bank_threads
@@ -734,6 +777,8 @@ class Crossing:
             if (m <= 128) | whole | uniform_boundary:
                 for i in cutlass.range(required + tid, self.k, self.threads):
                     out[row, i] = -1
+                    if cutlass.const_expr(self.values):
+                        vals[row, i] = self.dtype(float("-inf"))
                 for j in cutlass.range_constexpr(self.cache_items):
                     offset = j * self.bank_threads + local
                     if offset < bank_count:
@@ -760,6 +805,12 @@ class Crossing:
                                 scope="cta",
                             )
                             staged[prefix_pos] = prefix_index
+                            if cutlass.const_expr(self.values):
+                                vals[row, prefix_pos] = candidate_logit(
+                                    cached[bank * self.bank_cache + offset],
+                                    self.dtype,
+                                    self.packed,
+                                )
                         elif prefix_bucket == crossing:
                             prefix_entry = cached[bank * self.bank_cache + offset]
                             prefix_key = score_key(
@@ -774,6 +825,10 @@ class Crossing:
                             if uniform_boundary:
                                 if prefix_pos < need:
                                     staged[above + prefix_pos] = prefix_index
+                                    if cutlass.const_expr(self.values):
+                                        vals[row, above + prefix_pos] = candidate_logit(
+                                            prefix_entry, self.dtype, self.packed
+                                        )
                             else:
                                 ck[prefix_pos] = prefix_key
                                 ci[prefix_pos] = prefix_index
@@ -829,6 +884,10 @@ class Crossing:
                                     scope="cta",
                                 )
                                 staged[emit_pos] = emit_index
+                                if cutlass.const_expr(self.values):
+                                    vals[row, emit_pos] = candidate_logit(
+                                        emit_entry, self.dtype, self.packed
+                                    )
                             elif emit_bucket == crossing:
                                 emit_pos = cute.arch.atomic_add(
                                     (state.iterator + 3).llvm_ptr,
@@ -839,6 +898,10 @@ class Crossing:
                                 if uniform_boundary:
                                     if emit_pos < need:
                                         staged[above + emit_pos] = emit_index
+                                        if cutlass.const_expr(self.values):
+                                            vals[row, above + emit_pos] = candidate_logit(
+                                                emit_entry, self.dtype, self.packed
+                                            )
                                 else:
                                     ck[emit_pos] = emit_key
                                     ci[emit_pos] = emit_index
@@ -850,9 +913,26 @@ class Crossing:
                         rank_crossing(ck, ci, m, need, above, tid, staged, self.threads)
                 elif cutlass.const_expr(self.dtype == cutlass.BFloat16):
                     if (not whole) & (not uniform_boundary):
-                        refine_quantized(
-                            ck, ci, m, need, above, tid, staged, self.threads
-                        )
+                        if cutlass.const_expr(self.values):
+                            refine_quantized(
+                                ck,
+                                ci,
+                                m,
+                                need,
+                                above,
+                                tid,
+                                staged,
+                                self.threads,
+                                cute.make_tensor(
+                                    vals.iterator + cutlass.Int64(row) * vals.stride[0],
+                                    cute.make_layout(self.k),
+                                ),
+                                self.dtype,
+                            )
+                        else:
+                            refine_quantized(
+                                ck, ci, m, need, above, tid, staged, self.threads
+                            )
                 elif cutlass.const_expr(self.boundary_extremes):
                     if (not whole) & (not uniform_boundary):
                         if (need == 1) | (need == m - 1):
@@ -899,6 +979,8 @@ class Crossing:
                                 )
                             if lane == 0 and rank < need:
                                 staged[above + rank] = ci[item]
+                                if cutlass.const_expr(self.values):
+                                    vals[row, above + rank] = self.dtype(key_score(key))
                 cute.arch.barrier(
                     barrier_id=self.barrier_id, number_of_threads=self.threads
                 )
@@ -993,7 +1075,7 @@ class Crossing:
                         banks=self.banks,
                         bank_local=self.bank_local,
                         pooled_cursors=pooled_cursors,
-                        scores=scores,
+                        scores=vals if cutlass.const_expr(self.values) else scores,
                     )
                     if cutlass.const_expr(self.with_scores):
                         row_scored = cutlass.Int32(1)
@@ -1046,6 +1128,7 @@ def compile_selector(
     score_dtype=None,
     request_recovery=False,
     arena_cols=0,
+    values=False,
 ):
     if request_recovery and qblock != 1:
         raise ValueError("request recovery requires one query row per selector CTA")
@@ -1100,6 +1183,7 @@ def compile_selector(
             narrow_cache=narrow_cache,
             det_capacity=det_capacity,
             sort=sort,
+            values=values,
         ),
         *tensors,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
