@@ -109,9 +109,7 @@ def run(
             device=device,
             dtypes=(torch.int32,),
         )
-    if output is None:
-        output = q.new_zeros((B, T, H, 64))
-    else:
+    if output is not None:
         gdp._check_tensor(
             output, "output", shape=(B, T, H, 64), device=device, dtypes=model_dtypes
         )
@@ -139,6 +137,9 @@ def run(
                 "on the same device with the state pool dtype"
             )
         check_disjoint(
+            output, pool, message="output must be disjoint from initial_state"
+        )
+        check_disjoint(
             state_checkpoints,
             pool,
             read,
@@ -154,6 +155,8 @@ def run(
             output,
             rand_seed,
         )
+    if output is None:
+        output = q.new_zeros((B, T, H, 64))
     if B == 0 or T == 0:
         return output, pool
 

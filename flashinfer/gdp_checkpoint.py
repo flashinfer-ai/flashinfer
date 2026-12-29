@@ -17,23 +17,31 @@
 import torch
 
 
-def check_disjoint(checkpoints, *tensors):
+def _span_bytes(tensor):
+    if tensor.is_contiguous():
+        return tensor.nbytes
+    span = 1 + sum(
+        (d - 1) * s for d, s in zip(tensor.shape, tensor.stride(), strict=True)
+    )
+    return span * tensor.element_size()
+
+
+def check_disjoint(
+    checkpoints,
+    *tensors,
+    message="state_checkpoints must be disjoint from all other tensors",
+):
     """Reject overlapping byte spans without reading device data."""
-    if checkpoints is None:
+    if checkpoints is None or not checkpoints.numel():
         return
     lo = checkpoints.data_ptr()
-    hi = lo + checkpoints.nbytes
+    hi = lo + _span_bytes(checkpoints)
     for tensor in tensors:
         if tensor is None or tensor.device != checkpoints.device or not tensor.numel():
             continue
         start = tensor.data_ptr()
-        span = 1 + sum(
-            (d - 1) * s for d, s in zip(tensor.shape, tensor.stride(), strict=True)
-        )
-        if start < hi and lo < start + span * tensor.element_size():
-            raise ValueError(
-                "state_checkpoints must be disjoint from all other tensors"
-            )
+        if start < hi and lo < start + _span_bytes(tensor):
+            raise ValueError(message)
 
 
 def prepare_checkpoints(q, v, cu_seqlens, n, interval, after, dtype, buffer):

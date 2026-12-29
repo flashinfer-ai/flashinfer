@@ -14,12 +14,17 @@
 
 """SM12x Gated DeltaProduct decode and verification with per-token snapshots."""
 
+from functools import partial
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from flashinfer.gdp_decode import triton_gated_delta_product_mtp as decode
+from flashinfer import cake_gated_delta_product_mtp
 from flashinfer.utils import get_compute_capability
+
+decode = partial(cake_gated_delta_product_mtp, backend="triton_sm12x")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -108,7 +113,7 @@ def test_decode_and_verify(t, n, dtype, pool_dtype, mode):
         args["output_state_indices"] = torch.tensor(
             [3, -1, 4], device="cuda", dtype=torch.int32
         )
-        args["scale"] = 0.0
+        args["scale"] = 0.125
     elif mode == "readonly":
         args.update(disable_state_update=True, use_qk_l2norm=False, scale=0.25)
     elif mode == "scatter":
@@ -132,6 +137,8 @@ def test_decode_and_verify(t, n, dtype, pool_dtype, mode):
     assert pool is args["initial_state"]
     if "output" in args:
         assert out is args["output"]
+    if mode == "write":
+        assert out[:2].count_nonzero() > 0
     assert torch.equal(out[2], ref[2])
     assert torch.equal(pool[~touched], after[~touched])
     torch.testing.assert_close(out, ref, rtol=torch.finfo(out.dtype).eps, atol=2e-6)
@@ -191,33 +198,114 @@ def test_graph_reads_current_slots_and_rounding_seed():
     assert torch.equal(out, expected) and not torch.equal(pool, after)
 
 
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.float16])
-def test_verify_into_separate_state_checkpoints(state_dtype):
-    args = _inputs(3, 3, pool_dtype=state_dtype)
-    if state_dtype == torch.float16:
-        args["rand_seed"] = torch.tensor([42], device="cuda")
-    slots = torch.tensor(
-        [[6, -1, 8], [10, 11, 12], [7, 9, 13]], device="cuda", dtype=torch.int32
-    )
+@pytest.mark.parametrize("t,n", [(1, 1), (3, 3), (4, 3), (16, 4)])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize(
+    "state_dtype,seed",
+    [(torch.float32, None), (torch.float16, None), (torch.float16, 42)],
+)
+def test_verify_into_separate_state_checkpoints(
+    t, n, normalize, padded, state_dtype, seed
+):
+    from tests.gdn import test_cake_gdp_decode as ref
+
+    args = _inputs(t, n, pool_dtype=state_dtype)
+    args["use_qk_l2norm"] = normalize
+    if not padded:
+        args["initial_state"] = args["initial_state"].contiguous()
+    if seed is not None:
+        args["rand_seed"] = torch.tensor([seed], device="cuda")
+    slots = torch.arange(6, 6 + 3 * t, device="cuda", dtype=torch.int32).view(3, t)
+    if t > 1:
+        slots[0, 1] = -1
+    args["ssm_state_indices"] = slots
     live = args["initial_state"][:3]
     before = live.clone()
-    expected, states = decode(**args, ssm_state_indices=slots)
-    snapshots = torch.full_like(states.contiguous(), -1.25)
-    args.update(
-        initial_state=live, ssm_state_indices=slots, state_checkpoints=snapshots
-    )
-    out, pool = decode(**args)
+    expected, states = decode(**args)
+    snapshots = torch.full_like(states, -1.25, memory_format=torch.contiguous_format)
+    out, pool = decode(**dict(args, initial_state=live), state_checkpoints=snapshots)
 
-    assert pool is live and torch.equal(live, before)
-    assert torch.equal(out, expected)
-    written = [6, 8, 10, 11, 12]
-    assert torch.equal(snapshots[written], states[written])
+    assert pool is live and ref._same_bits(live, before)
+    assert ref._same_bits(out, expected)
+    read = args["initial_state_indices"]
+    rows, steps = torch.where((read[:, None] >= 0) & (slots >= 0))
+    written = slots[rows, steps].long()
+    assert ref._same_bits(snapshots[written], states[written])
     snapshots[written] = -1.25
     assert (snapshots == -1.25).all()
+
+    if state_dtype == torch.float16:
+        # Preserve the row padding in the twin. Conversion with .float()
+        # alone packs the rows and changes the kernel specialization.
+        full = torch.empty_strided(
+            states.shape, states.stride(), device=states.device, dtype=torch.float32
+        )
+        full.copy_(states)
+        twin = dict(args, initial_state=full)
+        twin.pop("rand_seed", None)
+        twin_out, _ = decode(**twin)
+        assert ref._same_bits(out, twin_out)
+        bits = ref._expected_fp16_bits(
+            SimpleNamespace(pool=states, read=read),
+            SimpleNamespace(pool=full),
+            written.tolist(),
+            rows.tolist(),
+            seed,
+            10,
+        )
+        assert torch.equal(
+            states[written].cpu().view(torch.uint16), torch.from_numpy(bits)
+        )
+
+
+def test_out_of_range_slots_skip_only_the_affected_row_or_store():
+    args = _inputs(2, 3)
+    # Keep a guard slot just past each view so an erroneous store is observable.
+    backing = args["initial_state"]
+    before = backing.clone()
+    pool = backing[:-1]
+    args["initial_state"] = pool
+    args["initial_state_indices"][2] = len(pool)
+    write = torch.tensor([len(pool), 4, 5], device="cuda")
+    out, _ = decode(**args, output_state_indices=write)
+    assert not out[2].count_nonzero() and out[0].count_nonzero()
+    assert not torch.equal(pool[4], before[4])
+    assert torch.equal(backing[:4], before[:4]) and torch.equal(backing[5:], before[5:])
+
+    backing.copy_(before)
+    slots = torch.tensor([[2, 0], [1, -1], [0, 1]], dtype=torch.int32, device="cuda")
+    checkpoints = torch.zeros_like(pool[:3].contiguous())
+    actual, _ = decode(
+        **args, ssm_state_indices=slots, state_checkpoints=checkpoints[:2]
+    )
+    assert torch.equal(actual, out) and torch.equal(backing, before)
+    assert checkpoints[0].count_nonzero()
+    assert checkpoints[1].count_nonzero() and not checkpoints[2].count_nonzero()
+
+
+def test_output_cannot_overwrite_live_pool_in_checkpoint_mode():
+    args = _inputs(2, 3, pool_dtype=torch.float16)
+    pool = args["initial_state"]
+    before = pool.clone()
+    output = pool[5, 0, :12, :64].view(3, 2, 2, 64)
+    slots = torch.arange(6, device="cuda", dtype=torch.int32).view(3, 2)
+    with pytest.raises(ValueError, match="output must be disjoint from initial_state"):
+        decode(
+            **args,
+            output=output,
+            ssm_state_indices=slots,
+            state_checkpoints=torch.empty_like(pool.contiguous()),
+        )
+    assert torch.equal(pool, before)
 
 
 def test_invalid_snapshot_and_rounding_modes():
     args = _inputs(2, 2)
+    with pytest.raises(ValueError, match="state_checkpoints requires backend"):
+        cake_gated_delta_product_mtp(**args, state_checkpoints=args["initial_state"])
+    with pytest.raises(ValueError, match="backend must be"):
+        cake_gated_delta_product_mtp(**args, backend="auto")
     slots = torch.arange(6, 12, device="cuda", dtype=torch.int32).view(3, 2)
     with pytest.raises(ValueError, match="ssm_state_indices"):
         decode(**args, state_checkpoints=args["initial_state"].contiguous())
