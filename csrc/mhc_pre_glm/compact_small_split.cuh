@@ -11,6 +11,7 @@
 #include <tvm/ffi/extra/c_env_api.h>
 #include <tvm/ffi/tvm_ffi.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <flashinfer/mhc/mhc_pre_glm/compact_small_split.cuh>
@@ -19,9 +20,21 @@ namespace persistent_compact {
 
 namespace ffi = tvm::ffi;
 
+// Test hook (0 = off): upper bound on the resident cluster counts the launcher
+// plans with. Tests set it through the module's
+// set_compact_cluster_cap_for_testing export to run several tiles per cluster
+// on a device whose occupancy would give every tile its own cluster.
+inline std::atomic<int>& cluster_cap_for_testing() {
+  static std::atomic<int> cap{0};
+  return cap;
+}
+
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input) {
+         ffi::TensorView layer_input, float rms_eps, float post_mult, bool fp32_collapse = false) {
+  // fp32_collapse: at the token counts that have a dedicated instantiation
+  // (which forms layer_input with a packed bf16 chain), launch the
+  // instantiation for the neighbouring counts instead; it collapses in fp32.
   const int T = static_cast<int>(residual.shape()[0]);
   if (T <= 0) return;
   cudaStream_t stream =
@@ -166,6 +179,11 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
       maxclu_by_dev[dev_] = std::make_pair(maxclu, maxclu_base);
     }
   }  // cfg_lk released before launch
+  const int cluster_cap = cluster_cap_for_testing().load(std::memory_order_relaxed);
+  if (cluster_cap > 0) {
+    maxclu = maxclu < cluster_cap ? maxclu : cluster_cap;
+    maxclu_base = maxclu_base < cluster_cap ? maxclu_base : cluster_cap;
+  }
 
   const int ntiles = (T + TT - 1) / TT;
   const int split = (2 * ntiles <= maxclu) ? 1 : 0;
@@ -180,59 +198,70 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   __nv_bfloat16* lip = static_cast<__nv_bfloat16*>(layer_input.data_ptr());
   if (T <= 8) {
     dim3 small_grid(CLU, 2, 1);
-    if (T == 1) {
-      mhc_kernel<true, 2, 1, true>
-          <<<small_grid, NTH, sm_t2_push, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 1, 2);
+    if (fp32_collapse && (T == 1 || T == 2 || T == 4 || T == 8)) {
+      if (T <= 2) {
+        mhc_kernel<true, 2, 0, true><<<small_grid, NTH, sm_t2_push, stream>>>(
+            res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
+      } else if (T == 4) {
+        mhc_kernel<true, 4, 0, true><<<small_grid, NTH, sm_t4_push, stream>>>(
+            res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
+      } else {
+        mhc_kernel<true, 8, 0, true><<<small_grid, NTH, sm_t8_push, stream>>>(
+            res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
+      }
+    } else if (T == 1) {
+      mhc_kernel<true, 2, 1, true><<<small_grid, NTH, sm_t2_push, stream>>>(
+          res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
     } else if (T == 2) {
-      mhc_kernel<true, 2, 2, true>
-          <<<small_grid, NTH, sm_t2_push, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 1, 2);
+      mhc_kernel<true, 2, 2, true><<<small_grid, NTH, sm_t2_push, stream>>>(
+          res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
     } else if (T < 4) {
-      mhc_kernel<true, 4, 0, true>
-          <<<small_grid, NTH, sm_t4_push, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 1, 2);
+      mhc_kernel<true, 4, 0, true><<<small_grid, NTH, sm_t4_push, stream>>>(
+          res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
     } else if (T == 4) {
       mhc_kernel<true, 2, 4, true><<<dim3(CLU, 4, 1), NTH, sm_t2_push, stream>>>(
-          res, fnp, scp, bap, pop, cop, lip, T, 2, 4);
+          res, fnp, scp, bap, pop, cop, lip, T, 2, 4, rms_eps, post_mult);
     } else if (T < 8) {
-      mhc_kernel<true, 8, 0, true>
-          <<<small_grid, NTH, sm_t8_push, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 1, 2);
+      mhc_kernel<true, 8, 0, true><<<small_grid, NTH, sm_t8_push, stream>>>(
+          res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
     } else {
       // Two 4-token tiles across four cluster groups instead of one 8-token
       // tile across two: a one-tile cluster's tile is its entire critical
       // path, and the fn bytes a CTA pulls do not depend on tile height, so
       // the shorter tile wins despite twice as many clusters fetching fn.
       mhc_kernel<true, 4, 8, true><<<dim3(CLU, 4, 1), NTH, sm_t4_push, stream>>>(
-          res, fnp, scp, bap, pop, cop, lip, T, 2, 4);
+          res, fnp, scp, bap, pop, cop, lip, T, 2, 4, rms_eps, post_mult);
     }
     return;
   }
-  if (T == 16) {
-    mhc_kernel<true, 8, 16, true>
-        <<<dim3(CLU, 4, 1), NTH, sm_t8_push, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 2, 4);
+  if (T == 16 && !fp32_collapse) {
+    mhc_kernel<true, 8, 16, true><<<dim3(CLU, 4, 1), NTH, sm_t8_push, stream>>>(
+        res, fnp, scp, bap, pop, cop, lip, T, 2, 4, rms_eps, post_mult);
     return;
   }
-  if (T == 32) {
-    mhc_kernel<true, 16, 32, true>
-        <<<dim3(CLU, 4, 1), NTH, sm_split, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 2, 4);
+  if (T == 32 && !fp32_collapse) {
+    mhc_kernel<true, 16, 32, true><<<dim3(CLU, 4, 1), NTH, sm_split, stream>>>(
+        res, fnp, scp, bap, pop, cop, lip, T, 2, 4, rms_eps, post_mult);
     return;
   }
   if (T < 32) {
     const int small_ntiles = (T + 15) / 16;
     const int small_nc = 2 * small_ntiles;
     mhc_kernel<true, 16, 0, true><<<dim3(CLU, small_nc, 1), NTH, sm_t16_push, stream>>>(
-        res, fnp, scp, bap, pop, cop, lip, T, small_ntiles, small_nc);
+        res, fnp, scp, bap, pop, cop, lip, T, small_ntiles, small_nc, rms_eps, post_mult);
     return;
   }
-  if (T == 64) {
-    mhc_kernel<true, 16, 64, true>
-        <<<dim3(CLU, 8, 1), NTH, sm_t16_push, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, 4, 8);
+  if (T == 64 && !fp32_collapse) {
+    mhc_kernel<true, 16, 64, true><<<dim3(CLU, 8, 1), NTH, sm_t16_push, stream>>>(
+        res, fnp, scp, bap, pop, cop, lip, T, 4, 8, rms_eps, post_mult);
     return;
   }
   if (split) {
-    mhc_kernel<true>
-        <<<grid, NTH, sm_split, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, ntiles, NC);
+    mhc_kernel<true><<<grid, NTH, sm_split, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, ntiles,
+                                                      NC, rms_eps, post_mult);
   } else {
-    mhc_kernel<false>
-        <<<grid, NTH, sm_base, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, ntiles, NC);
+    mhc_kernel<false><<<grid, NTH, sm_base, stream>>>(res, fnp, scp, bap, pop, cop, lip, T, ntiles,
+                                                      NC, rms_eps, post_mult);
   }
 }
 

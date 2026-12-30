@@ -147,3 +147,90 @@ def test_tinygemm2_output_past_int32_index(has_bias, use_pdl):
         input[rows].float(), weight.float(), bias.float() if has_bias else None
     )
     torch.testing.assert_close(out[rows].float(), ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("operand", ["input", "weight"])
+def test_tinygemm_bf16_rejects_misaligned_tma_operand(monkeypatch, operand):
+    """Contiguous BF16 slices with non-16B-aligned base pointers must raise
+    ValueError before TMA descriptor encoding (#11004)."""
+    from flashinfer.gemm import routergemm
+
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _dev: (9, 0))
+    M, N, K = 4, 64, 256
+    raw_a = torch.empty(M * K + 1, device="cuda", dtype=torch.bfloat16)
+    raw_w = torch.empty(N * K + 1, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+
+    a = raw_a[1:].view(M, K) if operand == "input" else raw_a[:-1].view(M, K)
+    w = raw_w[1:].view(N, K) if operand == "weight" else raw_w[:-1].view(N, K)
+    assert a.is_contiguous() and w.is_contiguous()
+
+    with pytest.raises(ValueError, match=f"{operand} must be 16-byte aligned"):
+        routergemm.tinygemm_bf16(a, w, out)
+
+
+@pytest.mark.parametrize("input_features", [1, 12, 68])
+def test_tinygemm_bf16_rejects_unaligned_input_features(monkeypatch, input_features):
+    """input_features not divisible by 8 violates the 16-byte TMA row stride
+    and must raise ValueError (#11004)."""
+    from flashinfer.gemm import routergemm
+
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _dev: (9, 0))
+    a = torch.empty((4, input_features), device="cuda", dtype=torch.bfloat16)
+    w = torch.empty((64, input_features), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((4, 64), device="cuda", dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="input_features .* must be a multiple of 8"):
+        routergemm.tinygemm_bf16(a, w, out)
+
+
+@pytest.mark.parametrize("input_features", [8, 64, 256, 360, 720, 1440, 2880])
+def test_tinygemm_bf16_accepts_aligned_slices_and_k(monkeypatch, input_features):
+    """16-byte-aligned contiguous views (including non-zero storage offsets and
+    non-32B-aligned out) with K % 8 == 0 pass validation."""
+    from flashinfer.gemm import routergemm
+
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _dev: (9, 0))
+    M, N = 4, 64
+    raw_a = torch.empty(M * input_features + 8, device="cuda", dtype=torch.bfloat16)
+    raw_w = torch.empty(N * input_features + 8, device="cuda", dtype=torch.bfloat16)
+    raw_out = torch.empty(M * N + 8, device="cuda", dtype=torch.bfloat16)
+
+    a = raw_a[8:].view(M, input_features)
+    w = raw_w[8:].view(N, input_features)
+    out = raw_out[8:].view(M, N)
+    assert a.data_ptr() % 16 == 0 and w.data_ptr() % 16 == 0
+    assert routergemm._tinygemm_bf16_shape_checks(a, w, out, None, False) is True
+
+
+def test_tinygemm_bf16_sm100_small_k_bias_falls_back_to_reference(monkeypatch):
+    """SM100 tinygemm2_sm100 requires K >= 64; smaller K multiples of 8 fall back."""
+    import flashinfer.gemm.routergemm as rg
+
+    calls = []
+
+    class _FakeMod:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def tinygemm2_op(self, *args):
+            calls.append((self.tag, "ref"))
+
+        def tinygemm2_sm100_op(self, *args):
+            calls.append((self.tag, "sm100"))
+
+    monkeypatch.setattr(rg, "_tinygemm2_wgmma_program", lambda *a, **k: None)
+    monkeypatch.setattr(rg, "_tinygemm2_tcgen05_program", lambda *a, **k: None)
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda dev: (10, 0))
+    monkeypatch.setattr(rg, "_use_tinygemm2_sm100", lambda dev: True)
+    monkeypatch.setattr(rg, "get_tinygemm2_module", lambda: _FakeMod("ref"))
+    monkeypatch.setattr(rg, "get_tinygemm2_sm100_module", lambda: _FakeMod("sm100"))
+
+    for k, expected in [(8, ("ref", "ref")), (64, ("sm100", "sm100"))]:
+        calls.clear()
+        inp = torch.empty((1, k), dtype=torch.bfloat16, device="cuda")
+        wt = torch.empty((16, k), dtype=torch.bfloat16, device="cuda")
+        out = torch.empty((1, 16), dtype=torch.bfloat16, device="cuda")
+        bias = torch.empty((16,), dtype=torch.bfloat16, device="cuda")
+        rg.tinygemm_bf16(inp, wt, out, bias)
+        assert calls == [expected]

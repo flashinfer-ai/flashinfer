@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import contextlib
+import contextvars
 import os
 import logging
 import functools
@@ -442,12 +443,12 @@ def get_compute_capability(device: torch.device) -> Tuple[int, int]:
 
 
 def _check_block_scale_quantization_support(device: torch.device, op_name: str) -> None:
-    # The CUDA quantization kernels have no implementation below SM100.
+    # The CUDA quantization kernels run on SM8x and SM100 or newer.
     if device.type == "cuda":
         major, minor = get_compute_capability(device)
-        if major < 10:
+        if major < 8 or major == 9:
             raise RuntimeError(
-                f"{op_name} requires SM100 or newer; got SM{major}{minor}"
+                f"{op_name} requires SM8x or SM100 or newer; got SM{major}{minor}"
             )
 
 
@@ -1077,6 +1078,78 @@ def get_device_sm_count(device: torch.device) -> int:
     return get_device_properties(device).multi_processor_count
 
 
+# Two layers, so a budget reaches every thread that launches kernels:
+# - the process default (set_sm_budget) is seen by all threads, including
+#   threads started later, such as vLLM's dual-batch-overlap workers;
+# - the scoped budget (sm_budget) is per thread / per asyncio task, so one
+#   thread's block never leaks into another thread's launches.
+# The effective budget is the smaller of the two.
+_default_sm_budget: Optional[int] = None
+_scoped_sm_budget: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar(
+    "flashinfer_sm_budget", default=None
+)
+
+
+def _check_sm_budget(num_sms: int) -> None:
+    if num_sms < 1:
+        raise ValueError(f"SM budget must be positive, got {num_sms}")
+
+
+def set_sm_budget(num_sms: Optional[int]) -> None:
+    """Set the process-wide SM budget for persistent kernels; None clears it.
+
+    Applies to every thread, including threads started later. Use it when the
+    SMs held back are reserved for the life of the process, for example for a
+    communication kernel that runs beside every GEMM. See :func:`sm_budget`.
+    """
+    global _default_sm_budget
+    if num_sms is not None:
+        _check_sm_budget(num_sms)
+    _default_sm_budget = num_sms
+
+
+@contextlib.contextmanager
+def sm_budget(num_sms: int):
+    """Cap the SMs that persistent kernels launched inside the block may use.
+
+    A static persistent kernel fixes each cluster's work at launch, so a kernel
+    on another stream that holds a few SMs delays it until those SMs free up.
+    Under a budget, kernels that honor it size their grid to ``num_sms`` SMs and
+    leave the rest free. Nested budgets keep the smaller value. The budget is
+    part of the compile and autotune cache keys, so each budget gets its own
+    kernels and tactics, and a CUDA graph keeps the budget it was captured with.
+
+    The block applies to the current thread (and asyncio task) only. Threads
+    started inside it do not inherit it; for a budget every thread should see,
+    use :func:`set_sm_budget`. The effective budget is the smaller of the two.
+
+    Honored by the CuTe-DSL ``mm_mxfp8`` and ``mm_fp4`` backends.
+    """
+    _check_sm_budget(num_sms)
+    previous = _scoped_sm_budget.get()
+    token = _scoped_sm_budget.set(
+        num_sms if previous is None else min(previous, num_sms)
+    )
+    try:
+        yield
+    finally:
+        _scoped_sm_budget.reset(token)
+
+
+def get_sm_budget() -> Optional[int]:
+    """The effective SM budget for the calling thread, or None when unset."""
+    budgets = [
+        b for b in (_default_sm_budget, _scoped_sm_budget.get()) if b is not None
+    ]
+    return min(budgets) if budgets else None
+
+
+def sm_budget_cache_key() -> tuple:
+    """Autotune cache-key extras for runners that honor :func:`sm_budget`."""
+    budget = get_sm_budget()
+    return () if budget is None else (("num_sms", budget),)
+
+
 @functools.cache
 def get_device_name(device: torch.device) -> str:
     return get_device_properties(device).name
@@ -1589,7 +1662,8 @@ def backend_requirement(
     compute capability, and optionally validates problem size constraints. It performs
     runtime checks before executing the function and raises appropriate errors if
     requirements are not met. If checking overheads are a concern, you can pass a
-    `skip_check` keyword argument to the function to bypass the validation.
+    `skip_check` keyword argument to the function to bypass the validation (a
+    ``backend="auto"`` call still runs the backend selection).
 
     Parameters
     ----------
@@ -1650,7 +1724,15 @@ def backend_requirement(
     ---------------------------------------------
     skip_check : bool
         (Defaults to False)
-        If True, the function will not be validated. This is useful for performance-critical code paths.
+        If True, the function will not be validated. For performance-critical code
+        paths, name an explicit backend: only then is the selection cost skipped.
+        For a function with a ``heuristic_func``, a ``backend="auto"`` call that ``bypass``
+        does not claim still selects its backends, whether ``backend`` is passed by keyword,
+        by position or left at its default. The
+        selection runs the requirement checks and the heuristic on the call's arguments and
+        raises ``BackendSupportedError`` when no backend is suitable, as with
+        ``skip_check=False``. As on the checked path, the selection is one attribute per
+        function, so concurrent calls of the same function can read each other's selection.
 
     Raises
     ------
@@ -1696,7 +1778,7 @@ def backend_requirement(
     - The decorator automatically extracts compute capability from tensor arguments
       by finding the first torch.Tensor in args or kwargs.
     - A `skip_check=True` keyword argument can be passed to bypass validation for
-      performance-critical code paths.
+      performance-critical code paths; ``backend="auto"`` still runs the selection.
     - All validation is performed before the wrapped function executes.
     - Works in conjunction with the @supported_compute_capability decorator to
       provide fine-grained control over backend and architecture support.
@@ -1706,6 +1788,27 @@ def backend_requirement(
         # Get the function signature once for reuse
         sig = inspect.signature(func)
         bind_with_defaults = _make_bind_with_defaults(sig)
+
+        # Where a call passes ``backend``, read without binding the arguments:
+        # by keyword, by position, or not at all (the signature default).
+        backend_param = sig.parameters.get("backend")
+        backend_index = None
+        backend_default = None
+        if backend_param is not None:
+            if backend_param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                backend_index = list(sig.parameters).index("backend")
+            if backend_param.default is not inspect.Parameter.empty:
+                backend_default = backend_param.default
+
+        def passed_backend(args, kwargs):
+            if "backend" in kwargs:
+                return kwargs["backend"]
+            if backend_index is not None and len(args) > backend_index:
+                return args[backend_index]
+            return backend_default
 
         # Backends whose checker carries @experimental_backend. Placement is the
         # backstop: a checker defined under flashinfer.experimental without the
@@ -1833,6 +1936,22 @@ def backend_requirement(
             wrapper.suitable_auto_backends = suitable_backends
             return True
 
+        def select_auto_backends(capability, kwargs_with_defaults):
+            if suitable_auto_backends(capability, **kwargs_with_defaults):
+                return
+            dropped = wrapper.dropped_experimental_backends
+            hint = (
+                f" (experimental backend(s) {sorted(dropped)} were "
+                f"excluded from automatic selection; set "
+                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
+                f"include them, or pass backend= explicitly)"
+                if dropped
+                else ""
+            )
+            raise BackendSupportedError(
+                f"No suitable auto backends found for {func.__name__}{hint}"
+            )
+
         def _get_capability(*args, **kwargs):
             capability = None
             # Find the first tensor argument.
@@ -1878,21 +1997,7 @@ def backend_requirement(
 
                 if has_backend_choices():
                     if backend == "auto":
-                        if not suitable_auto_backends(
-                            capability, **kwargs_with_defaults
-                        ):
-                            dropped = wrapper.dropped_experimental_backends
-                            hint = (
-                                f" (experimental backend(s) {sorted(dropped)} were "
-                                f"excluded from automatic selection; set "
-                                f"FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1 to "
-                                f"include them, or pass backend= explicitly)"
-                                if dropped
-                                else ""
-                            )
-                            raise BackendSupportedError(
-                                f"No suitable auto backends found for {func.__name__}{hint}"
-                            )
+                        select_auto_backends(capability, kwargs_with_defaults)
                     else:
                         if not is_backend_supported(backend, capability):
                             extra = (
@@ -1925,12 +2030,17 @@ def backend_requirement(
                         raise ValueError(
                             f"Problem size is not supported for {func.__name__}"
                         )
-            elif skip_check:
-                backend = kwargs.get("backend")
+            elif has_backend_choices():
+                # For an explicit backend this branch runs no checker (an
+                # experimental one only warns). An "auto" call with a heuristic
+                # still selects its backends for this call, as a checked call
+                # does, and raises when none is suitable. The decorated function
+                # then reads the selection from its suitable_auto_backends
+                # attribute.
+                backend = passed_backend(args, kwargs)
                 if backend == "auto" and heuristic_func is not None:
-                    # This needs to be called for heuristic function
                     capability = _get_capability(*args, **kwargs)
-                    suitable_auto_backends(capability, *args, **kwargs)
+                    select_auto_backends(capability, bind_with_defaults(args, kwargs))
                 elif backend in experimental_backends:
                     warn_experimental_backend_once(func.__name__, backend)
 

@@ -249,6 +249,14 @@ with contextlib.suppress(ImportError):
 from .gdn2_prefill import chunk_gated_delta_rule2 as chunk_gated_delta_rule2
 from .gdp_prefill import chunk_gated_delta_product as chunk_gated_delta_product
 
+# GDP speculative-decode replay (CuTe DSL, sm_100a / sm_103a); absent without the CuTe DSL.
+with contextlib.suppress(ImportError):
+    from .gdp_conv_replay_decode import gdp_conv_replay as gdp_conv_replay
+    from .gdp_conv_replay_decode import (
+        gdp_conv_replay_materialize as gdp_conv_replay_materialize,
+    )
+    from .gdp_conv_replay_decode import gdp_gated_rmsnorm as gdp_gated_rmsnorm
+
 
 # The fused GDN decode step is surfaced here like the other GDN APIs; the
 # code lives under flashinfer/gdn_kernels/experimental/ (see its README),
@@ -395,6 +403,7 @@ from .quantization import packbits as packbits
 from .quantization import segment_packbits as segment_packbits
 from .qsa import qsa_forward as qsa_forward
 from .qsa import qsa_indexed_forward as qsa_indexed_forward
+from .qsa import qsa_prefill_topk_indexer as qsa_prefill_topk_indexer
 from .qsa import qsa_topk_indexer as qsa_topk_indexer
 from .rope import apply_llama31_rope as apply_llama31_rope
 from .rope import apply_llama31_rope_inplace as apply_llama31_rope_inplace
@@ -454,6 +463,8 @@ from .trtllm_low_latency_gemm import (
     prepare_low_latency_gemm_weights as prepare_low_latency_gemm_weights,
 )
 from .utils import next_positive_power_of_2 as next_positive_power_of_2
+from .utils import set_sm_budget as set_sm_budget
+from .utils import sm_budget as sm_budget
 from .mla_kv_pack import concat_mla_kv_quant_fp8 as concat_mla_kv_quant_fp8
 from .xqa import xqa as xqa
 from .xqa import xqa_mla as xqa_mla

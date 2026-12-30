@@ -119,7 +119,8 @@ def _make_decode_wrapper(
         _use_tensor_cores=use_tensor_cores or backend == "trtllm-gen",
         _use_cuda_graph=captured,
         _cudnn_auto=False,
-        _cudnn_auto_frozen=None,
+        _auto_route=None,
+        _auto_route_frozen=None,
         _use_xqa_mtp_decode=False,
         _xqa_mtp_decode_frozen=None,
         _cuda_graph_backend=selected
@@ -259,6 +260,42 @@ def test_paged_prefill_auto_replan_from_fa3_allows_alibi(monkeypatch):
         _plan_paged_prefill(w, "ALIBI")
 
 
+def test_paged_prefill_sm100_auto_alibi_falls_back_to_fa2(monkeypatch):
+    seen_backends = []
+
+    class _FakeModule:
+        workspace_size = staticmethod(lambda *args, **kwargs: (256, 128))
+
+        def plan(self, *args, **kwargs):
+            return [0]
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fp, "get_compute_capability", lambda device: (10, 0))
+    monkeypatch.setattr(fp, "determine_attention_backend", lambda *a, **k: "fa2")
+    monkeypatch.setattr(fp, "_blackwell_paged_auto_cudnn", lambda *a, **k: False)
+    monkeypatch.setattr(fp, "get_batch_prefill_module", _fake_get_module)
+    w = _make_paged_prefill_wrapper("auto", selected="trtllm-gen", captured=False)
+    w.__dict__["observe_writes"] = False
+    size = w.workspace_size(
+        torch.tensor([0, 4], dtype=torch.int32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        page_size=16,
+        causal=True,
+        pos_encoding_mode="ALIBI",
+        q_data_type=torch.bfloat16,
+    )
+    assert size == (256, 128)
+    assert seen_backends == ["fa2"]
+
+
 def test_paged_prefill_custom_jit_module_not_rejected():
     w = _make_paged_prefill_wrapper("fa3", jit_module=object())
     with pytest.raises(_PlanCommitReached):
@@ -321,7 +358,7 @@ def test_ragged_prefill_plan_allows_none(backend):
         _plan_ragged_prefill(w, "NONE")
 
 
-@pytest.mark.parametrize("prior_backend", ["fa3", "cutlass", "fmha_v2"])
+@pytest.mark.parametrize("prior_backend", ["fa3", "cutlass", "fmha_v2", "trtllm-gen"])
 def test_ragged_prefill_auto_replan_allows_alibi(prior_backend):
     w = _make_ragged_prefill_wrapper("auto", selected=prior_backend, captured=False)
     with pytest.raises(_PlanCommitReached):
@@ -416,13 +453,16 @@ def test_decode_auto_workspace_size_from_fa3_resolves_to_fa2(
     assert size == (128, 64)
 
 
+@pytest.mark.parametrize("backend", ["trtllm-gen", "fa3"])
 @pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
-def test_decode_workspace_size_fa3_rejects_pos_encoding(monkeypatch, pos_encoding_mode):
+def test_decode_workspace_size_rejects_pos_encoding(
+    monkeypatch, backend, pos_encoding_mode
+):
     called = []
     monkeypatch.setattr(
         fd, "get_batch_prefill_module", lambda *a, **k: called.append(a)
     )
-    w = _make_decode_wrapper("fa3", use_tensor_cores=True)
+    w = _make_decode_wrapper(backend, use_tensor_cores=True)
     w.__dict__["observe_writes"] = False
     with pytest.raises(NotImplementedError, match=pos_encoding_mode):
         w.workspace_size(
@@ -437,6 +477,44 @@ def test_decode_workspace_size_fa3_rejects_pos_encoding(monkeypatch, pos_encodin
             q_data_type=torch.float16,
         )
     assert called == []
+
+
+@pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
+def test_decode_sm100_auto_replan_from_trtllm_gen_resolves_to_fa2(
+    monkeypatch, pos_encoding_mode
+):
+    seen_backends = []
+
+    class _FakeModule:
+        def workspace_size(self, *args, **kwargs):
+            return (128, 64)
+
+        def plan(self, *args, **kwargs):
+            return [0]
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (10, 0))
+    monkeypatch.setattr(fd, "get_batch_prefill_module", _fake_get_module)
+    w = _make_decode_wrapper("auto", selected="trtllm-gen", use_tensor_cores=True)
+    w.__dict__["observe_writes"] = False
+    size = w.workspace_size(
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=128,
+        page_size=16,
+        pos_encoding_mode=pos_encoding_mode,
+        q_data_type=torch.bfloat16,
+    )
+    assert size == (128, 64)
+    _plan_decode(w, pos_encoding_mode)
+    assert seen_backends == ["fa2", "fa2"]
+    assert w._backend == "fa2"
 
 
 @pytest.mark.parametrize("backend", ["trtllm-gen", "fa3"])
@@ -499,9 +577,34 @@ def test_decode_cuda_graph_auto_freezes_fa3_and_rejects_replan_to_fa2(
     assert w._backend == "fa3"
     assert w._cuda_graph_backend == "fa3"
 
-    # Replanning with ALIBI/ROPE_LLAMA resolves auto to fa2, which must be
-    # rejected before touching captured CUDA-graph metadata buffers.
+    # Replanning or sizing with ALIBI/ROPE_LLAMA or MTP resolves auto to fa2,
+    # which must be rejected before touching captured CUDA-graph metadata buffers.
     monkeypatch.setattr(fd, "determine_attention_backend", lambda *a, **k: "fa2")
+    with pytest.raises(ValueError, match="CUDA graph backend 'fa3'"):
+        w.workspace_size(
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=64,
+            page_size=16,
+            pos_encoding_mode=pos_encoding_mode,
+            q_data_type=torch.float16,
+        )
+    with pytest.raises(ValueError, match="CUDA graph backend 'fa3'"):
+        w.workspace_size(
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=64,
+            page_size=16,
+            q_len_per_req=2,
+            pos_encoding_mode="NONE",
+            q_data_type=torch.float16,
+        )
     with pytest.raises(ValueError, match="CUDA graph backend 'fa3'"):
         w._plan_impl(
             torch.tensor([0, 1], dtype=torch.int32),
@@ -518,6 +621,28 @@ def test_decode_cuda_graph_auto_freezes_fa3_and_rejects_replan_to_fa2(
     assert w._cuda_graph_backend == "fa3"
     assert w._paged_kv_indices_buf.tolist() == [7]
     assert w._paged_kv_last_page_len_buf.tolist() == [4]
+
+
+def test_decode_cuda_graph_auto_frozen_route_rejects_workspace_size_switch(monkeypatch):
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (10, 0))
+    w = _make_decode_wrapper(
+        "auto", selected="trtllm-gen", use_tensor_cores=True, captured=True
+    )
+    w.__dict__["_auto_route_frozen"] = "trtllm-gen"
+    w.__dict__["observe_writes"] = False
+    with pytest.raises(ValueError, match="first planned on trtllm-gen"):
+        w.workspace_size(
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([0], dtype=torch.int32),
+            torch.tensor([4], dtype=torch.int32),
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=128,
+            page_size=16,
+            pos_encoding_mode="ALIBI",
+            q_data_type=torch.bfloat16,
+            block_tables=torch.tensor([[0]], dtype=torch.int32),
+        )
 
 
 def test_decode_auto_replan_from_fa3_to_fa2_updates_qo_indptr_for_mtp(monkeypatch):

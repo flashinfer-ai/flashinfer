@@ -73,6 +73,11 @@ This displays:
 - Environment variables and artifact paths
 - Downloaded cubin status and module compilation status
 
+Counting downloaded cubins lists the cubin repository, which can take minutes.
+``flashinfer show-config --offline`` (or ``FLASHINFER_SHOW_CONFIG_OFFLINE=1``)
+counts the cubins in ``FLASHINFER_CUBIN_DIR`` instead and skips module
+registration, so it contacts no server.
+
 Artifact Management
 -------------------
 

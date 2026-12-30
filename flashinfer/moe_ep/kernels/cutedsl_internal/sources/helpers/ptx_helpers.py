@@ -136,6 +136,27 @@ def situ_pair_tanh_approx(gate_pair, up_pair, beta: float, linear_beta: Optional
 
 
 @dsl_user_op
+def special_register_u32(name: str, *, loc: Optional[ir.Location] = None,
+                         ip: Optional[ir.InsertionPoint] = None) -> Int32:
+    """Read ``%<name>`` (e.g. ``tid.x``, ``laneid``) as a side-effecting asm, so LLVM does not CSE it with an earlier
+    read: a kernel-top thread / lane index then dies early instead of staying live (or spilled) through a long
+    region and being reloaded after it."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [],
+            f"mov.u32 $0, %{name};",
+            "=r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def read_clock64(*, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None) -> Int64:
     """Read the per-SM 64-bit cycle counter."""
     return Int64(
@@ -543,6 +564,43 @@ def stg_f32(address: Int64, value: Float32, predicate: Optional[Int32] = None, *
 
 
 @dsl_user_op
+def stg_u8(address: Int64, value: Int32, predicate: Int32, *, loc=None, ip=None) -> None:
+    """``if predicate: *(uint8_t *)address = value`` as one predicated ``st.global.b8`` (the low byte of ``value``).
+    The caller computes the address and value unconditionally: ptxas if-converts a guarded index computation into
+    predicated definitions, which do not end the old values' live ranges, so they stay loop-carried through an
+    enclosing loop."""
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip),
+         Int32(predicate).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\t.reg .b16 h;\n\tsetp.ne.s32 p, $2, 0;\n\tcvt.u16.u32 h, $1;\n\t@p st.global.b8 [$0], h;\n\t}",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stg_u32(address: Int64, value: Int32, predicate: Int32, *, loc=None, ip=None) -> None:
+    """``if predicate: *(uint32_t *)address = value`` as one predicated ``st.global.b32``."""
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip),
+         Int32(predicate).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.b32 [$0], $1;\n\t}",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def stg_b64(address: Int64, value: Int64, predicate: Optional[Int32] = None, *, loc=None, ip=None) -> None:
     if predicate is None:
         llvm.inline_asm(
@@ -585,8 +643,9 @@ def stg_256b_l2_evict_first(
 ) -> None:
     """Store 32 bytes in one PTX operation with an L2 evict-first hint.
 
-    Use ``v8.b32`` to match CopyUniversal's 256-bit store. ``v4.b64`` has
-    the same width but a different register datapath.
+    Keep the payload as ``v8.b32``: this matches CopyUniversal's original
+    256-bit store. Repacking it as ``v4.b64`` changes the register datapath and
+    measurably regresses the epilogue despite having the same byte width.
     """
     llvm.inline_asm(
         None,
@@ -1164,6 +1223,8 @@ __all__ = [
     "stg_e8m0_from_f32",
     "stg_e8m0x8_from_f32",
     "stg_f32",
+    "stg_u8",
+    "stg_u32",
     "stg_v4_b32",
     "tma_load_1d",
     "fence_acq_rel_gpu",

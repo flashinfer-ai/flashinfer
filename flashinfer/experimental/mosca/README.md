@@ -144,7 +144,11 @@ Within the kernel file:
 
 **Behavior with every switch off.** The kernel is upstream DeepGEMM's. The
 multi-GPU test checks this: with every switch off, outputs are bitwise equal to
-the stable `sm100_fp8_fp4_bf16_deepgemm` backend.
+the stable `sm100_fp8_fp4_bf16_deepgemm` backend in the default fast-math mode.
+With `fast_math=False`, DeepGEMM versions use different SwiGLU evaluation orders
+(`g / d` versus `g * (1 / d)`) that can round differently. That mode is checked
+bitwise against the switches-off MOSCA kernel and against the independent torch
+oracle for accuracy, without changing the kernel's arithmetic.
 
 ## Validated coverage
 

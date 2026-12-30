@@ -1197,10 +1197,9 @@ def test_admitted_pool_launch_keeps_the_pool_build_over_the_long_task_build(plan
     # A launch the helper-pool rule admits takes the helper-pool build, never
     # the long-task bin-mix build.
     planner.configure("sm_100a", long_task=True)
-    module = next(iter(TURN["sm_100a"]))
-    pool = registry._RENDERED_WORK_BIN_POOL_ROUTES["sm_100a"].get(module)
-    if pool is None:
-        pytest.skip("the loader names no helper-pool build on sm_100a")
+    pool_routes = registry._RENDERED_WORK_BIN_POOL_ROUTES["sm_100a"]
+    module = next(m for m in TURN["sm_100a"] if m in pool_routes)
+    pool = pool_routes[module]
     plan = _launch(_prepare([1024, 64] * 8, 12))
     assert plan.work_bin_mix and plan.module.name == pool
     assert LONG_MIX not in {kernel.name for kernel in _Kernel.made}

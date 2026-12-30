@@ -110,11 +110,58 @@ class RunSummary(TypedDict):
     estimated_makespan_ms: int
     estimated_total_overhead_ms: int
     capacity: CapacityMetrics
+    planning: PlanningSummary
     attempts: list[AttemptSummary]
     infrastructure_errors: list[str]
     shard_infrastructure_errors: dict[str, list[str]]
     failed_nodes: list[FailedNodeSummary]
     sources: list[SourceSummary]
+
+
+class TimingCoverage(TypedDict):
+    provided_cases: int
+    default_cases: int
+    other_fallback_cases: int
+    unclassified_cases: int
+    default_fraction: float | None
+
+
+class PlanningSummary(TypedDict):
+    options: dict[str, int]
+    timing_coverage: TimingCoverage
+    resource_sources: dict[str, list[str]]
+
+
+def planning_summary(plan: Plan) -> PlanningSummary:
+    """Describe frozen planning inputs, without implying measured utilization."""
+
+    provided = plan.fallback_counts.get("provided", 0)
+    default = plan.fallback_counts.get("default-case", 0)
+    classified = sum(plan.fallback_counts.values())
+    total = len(plan.nodes)
+    return {
+        "options": plan.options.to_dict(),
+        "timing_coverage": {
+            "provided_cases": provided,
+            "default_cases": default,
+            "other_fallback_cases": classified - provided - default,
+            "unclassified_cases": max(0, total - classified),
+            "default_fraction": default / total
+            if total and classified == total
+            else None,
+        },
+        "resource_sources": {
+            name: sorted(
+                {node.source_file for node in plan.nodes if getattr(node, name)}
+            )
+            for name in (
+                "node_exclusive",
+                "host_memory_heavy",
+                "gpu_exclusive",
+                "long_running",
+            )
+        },
+    }
 
 
 def batch_directory(junit_dir: Path, unit: Unit) -> Path:
@@ -621,6 +668,7 @@ def publish_summary_under_lock(junit_dir: Path, plan: Plan) -> RunSummary:
         "estimated_makespan_ms": capacity["estimated_makespan_ms"],
         "estimated_total_overhead_ms": capacity["total_estimated_overhead_ms"],
         "capacity": capacity,
+        "planning": planning_summary(plan),
         "attempts": attempts,
         "infrastructure_errors": [
             f"shard-{index}: {error}"

@@ -44,11 +44,14 @@ from ...sage.layout import (
     SageVSection,
 )
 from ...sage.modes import SageScoreScaling
+from ....common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    canonicalize_softmax_rescale_threshold_log2,
+)
 from ....device.quant_output import QuantOutputFormat, quant_output_format
 from ....device.tcgen05 import ldtm_stat_supported
 from .device.constants import (
     E4M3_MAX,
-    SOFTMAX_RESCALE_THRESHOLD_LOG2,
     KV_TILE_256_MAX_EX2_EMULATED_PAIRS,
     BITS_PER_BYTE,
     BYTES_PER_KIB,
@@ -942,10 +945,9 @@ class FmhaDecodeConfig:
     sage_k_block_size: int = 0
     sage_k_summary_block_size: int = 0
     sage_v_mean: bool = False
-    # Binades a deferred exponent anchor may lag the row maximum, at most
-    # ``SOFTMAX_RESCALE_THRESHOLD_LOG2``; 0 keeps exact anchors and None the
-    # P dtype's default. See ``softmax_anchor_headroom_log2``.
-    softmax_rescale_threshold_log2: float | None = None
+    # Binades a deferred exponent anchor may lag the row maximum (0.0 keeps
+    # exact online-softmax anchors; bounds depend on effective ``pv_dtype``).
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
     # Nonzero means each K/V stage covers only this many head-dim columns.
     # H256 SwapsMmaAb uses 128-column stages to keep TMA and TMEM layouts valid.
     head_dim_per_stage_kv: int = 0
@@ -970,6 +972,8 @@ class FmhaDecodeConfig:
     # Compile-time attention-mask selection. Public APIs normalize the string
     # names in MASK_TYPES to the integer constants used by CuTe DSL branches.
     mask_type: int = DENSE
+    # Keep normalized split outputs in FP32 until the standalone reduction.
+    fp32_partial_o: bool = False
 
     @property
     def acc_dtype_bytes(self) -> int:
@@ -1081,17 +1085,38 @@ class FmhaDecodeConfig:
         return KV_TILE_256_CORRECTION_TASK_REGISTERS if self.tile_size_kv == 256 else 88
 
     @property
+    def supports_deferred_softmax_anchor(self) -> bool:
+        """Whether this schedule safely supports deferred online-softmax anchors.
+
+        FMHA Swaps-MMA-AB does not implement deferred anchors. Fused GMEM
+        split-KV profiles with FP16 partial O also normalize to exact rescaling
+        (``0.0``) because unnormalized split numerators amplified by ``2**T``
+        could overflow FP16 before reduction.
+        """
+        if not self.use_keeps_mma_ab:
+            return False
+        if (
+            self.use_split_kv
+            and not self.use_separate_reduction_kernel
+            and not self.use_bf16_output
+        ):
+            return False
+        return True
+
+    @property
     def defers_softmax_anchor_updates(self) -> bool:
         """Whether small row-max increases keep the previous exponent anchor.
 
         Keeps correction skips the in-place O rescale whenever the anchor is
         unchanged, so keeping the prior anchor within
         ``softmax_anchor_headroom_log2`` binades trades a bounded P range for
-        fewer TMEM rescales. A row maximum moves often but rarely by much, so
-        every Keeps profile takes the trade. A zero headroom anchors on the
-        exact row maximum.
+        fewer TMEM rescales. Default zero headroom anchors on the exact row
+        maximum; positive headroom opts in on eligible Keeps profiles.
         """
-        return self.use_keeps_mma_ab and self.softmax_anchor_headroom_log2 > 0
+        return (
+            self.supports_deferred_softmax_anchor
+            and self.softmax_anchor_headroom_log2 > 0
+        )
 
     # The full TileQ128 Keeps graph has the largest live softmax/correction
     # fragments and needs registers moved from its descriptor-only task group.
@@ -2179,14 +2204,20 @@ class FmhaDecodeConfig:
         """Binades a deferred exponent anchor may lag the row maximum.
 
         A probability is ``2**(s - anchor)`` times its scale with ``s - anchor``
-        at most this headroom. ``softmax_rescale_threshold_log2`` sets it.
-        Otherwise 16-bit P allows ``SOFTMAX_RESCALE_THRESHOLD_LOG2``, far
-        inside its range, and FP8 P keeps exact anchors: FP8 headroom lowers
-        the E4M3 scale by the same number of binades (``fp8_p_quant_scale``).
+        at most this headroom. Defaults to ``0.0`` (exact anchors). For FP8 P,
+        positive headroom lowers the E4M3 scale by the same number of binades
+        (``fp8_p_quant_scale``). Schedules without safe deferred-anchor support
+        normalize to ``0.0``.
         """
-        if self.softmax_rescale_threshold_log2 is not None:
-            return self.softmax_rescale_threshold_log2
-        return 0.0 if self.use_fp8_pv else SOFTMAX_RESCALE_THRESHOLD_LOG2
+        canonical = canonicalize_softmax_rescale_threshold_log2(
+            self.softmax_rescale_threshold_log2,
+            p_dtype=self.pv_dtype,
+        )
+        return (
+            canonical
+            if self.supports_deferred_softmax_anchor
+            else DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+        )
 
     @property
     def softmax_fragments_per_route_atom(self) -> int:
@@ -2446,6 +2477,37 @@ class FmhaDecodeConfig:
     def supports_cluster_smem_reduction(self) -> bool:
         """Whether cluster reduction is both selected and eligible."""
         return self.use_cluster_smem_reduction and self.can_use_cluster_smem_reduction
+
+    @property
+    def supports_fp32_partial_o(self) -> bool:
+        """Whether both ends of the split workspace support FP32 output rows.
+
+        The single-CTA reducer merges in registers. Cluster reducers publish
+        another 16-bit intermediate through shared memory.
+        """
+        return (
+            self.uses_keeps_transformed_kv
+            and self.uses_q_token_kv_block_sparse_page_route
+            and self.uses_nvfp4_scale_tensors
+            and self.use_bf16_q
+            and self.use_bf16_output
+            and self.quant_output is None
+            and self.headdim == 256
+            and self.heads_q_per_kv == 8
+            and self.max_seq_len_q == 1
+            and self.shares_sparse_pattern
+            and self.num_tokens_per_page == 4
+            and self.effective_storage_tokens_per_page == 64
+            and self.tile_size_q == 64
+            and self.tile_size_kv == 128
+            and self.num_insts_kv == 1
+            and self.has_valid_split_kv_fanout
+            and self.max_splits_kv <= 16
+            and self.use_separate_reduction_kernel
+            and not self.runtime_split_kv
+            and not self.use_cluster_smem_reduction
+            and self.parallel_reduction_cluster_size == 1
+        )
 
     @property
     def supports_grouped_keeps(self) -> bool:
@@ -2909,12 +2971,12 @@ class FmhaDecodeConfig:
     def use_bf16_separate_partial_o(self) -> bool:
         """Whether normalized separate-GMEM partial O uses BF16 storage.
 
-        FP16 output keeps FP16 partials to preserve its mantissa/error
-        envelope. BF16 and FP8 output use BF16 partials for the wider range,
+        Unless FP32 partials are requested, FP16 output keeps FP16 partials
+        and BF16 and FP8 output use BF16 partials for the wider range,
         as does a quantized output: its partials carry ``output_scale``, which
         must not overflow an FP16 carrier before the block scale is chosen.
         """
-        return (
+        return not self.fp32_partial_o and (
             self.use_bf16_output or self.use_fp8_output or self.quant_output is not None
         )
 
@@ -3798,6 +3860,14 @@ class FmhaDecodeConfig:
             config_field.name: getattr(self, config_field.name)
             for config_field in fields(self)
         }
+        if not self.fp32_partial_o:
+            # Preserve existing specializations for the default partial dtype.
+            del items["fp32_partial_o"]
+        elif not self.supports_fp32_partial_o:
+            raise ValueError(
+                "FP32 partial outputs require a supported split-KV profile"
+            )
+        items["softmax_rescale_threshold_log2"] = self.softmax_anchor_headroom_log2
         if not self.fixed_seqlen:
             policy = replace(self, fixed_seqlen=True)
             for name in LENGTH_DERIVED_FIELDS:
@@ -5462,12 +5532,9 @@ def validate_profile_support(
             "heads_q_per_kv metadata must equal num_heads_q / num_heads_kv"
         )
     cfg.validate_sage_profile()
-    threshold = cfg.softmax_rescale_threshold_log2
-    if threshold is not None and not 0.0 <= threshold <= SOFTMAX_RESCALE_THRESHOLD_LOG2:
-        raise ValueError(
-            "softmax_rescale_threshold_log2 must lie in "
-            f"[0, {SOFTMAX_RESCALE_THRESHOLD_LOG2:g}], got {threshold}"
-        )
+    canonicalize_softmax_rescale_threshold_log2(
+        cfg.softmax_rescale_threshold_log2, p_dtype=cfg.pv_dtype
+    )
     cfg.validate_block_sparse_profile(heads_q_per_kv=heads_q_per_kv)
     if use_groups_tokens_heads_q:
         make_q_tile_geometry(

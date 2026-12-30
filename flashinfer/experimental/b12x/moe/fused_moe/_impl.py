@@ -3,11 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x._lib.prq_codec import (
-    P1_CODEBOOKS,
-    P1_ROWS_SCALE_FORMATS,
-    split_p1_rows_scale_format,
-)
+from b12x._lib.prq_codec import P1_CODEBOOKS, PRQ_GROUP_SIZES, PRQ_ROWS_GROUPS
 
 import os
 import logging
@@ -117,7 +113,6 @@ from ._tuning import (
     MoeDecodeQuery,
     _PRQ2_A4_FUSED_MAX_TOKENS,
     _PRQ_K64_SCALE_FORMATS,
-    _prq_fused_only,
     _prq_staged_only_format,
     _prq_staged_phases_selected,
     _PRQ2_M1_DIRECT_SHAPES,
@@ -175,17 +170,7 @@ _W4A16_SCALE_FORMATS = {
     "prq2_g32": "prq2_g32",
     "prq2_g64": "prq2_g64",
     "prq2_g128": "prq2_g128",
-    "prq2_r128": "prq2_r128",
-    "prq2_r128_w2g64": "prq2_r128_w2g64",
-    "prq2_r32": "prq2_r32",
-    "prq2_r16": "prq2_r16",
-    **{
-        f: f for f in P1_ROWS_SCALE_FORMATS
-    },  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
-    "prq3_r128": "prq3_r128",
-    "prq3_r128_w2g64": "prq3_r128_w2g64",
-    "prq3_r32": "prq3_r32",
-    "prq3_r16": "prq3_r16",
+    **{f: f for f in PRQ_ROWS_GROUPS},
     "e4m3_k16": "e4m3_k16",
     "e4m3_k16_csf": "e4m3_k16_csf",
     "e4m3_k32": "e4m3_k32",
@@ -1728,36 +1713,6 @@ def _normalize_w4a16_scale_format(scale_format: str) -> str:
         ) from exc
 
 
-# Row-major A4 seed planes of every PRQ codec (P2 prq2, P1 prq1, P3 prq3). P1
-# formats name the seed codebook: prq1_r128 (dual32), prq1_knuth64_r128,
-# prq1_knuth64_r32, ...
-_P1_CODEBOOK_ROWS_FORMATS = tuple(
-    f for f in P1_ROWS_SCALE_FORMATS if f not in ("prq1_r128", "prq1_r128_w2g64")
-)
-_PRQ_ROWS_W2G64_SCALE_FORMATS = (
-    "prq2_r128_w2g64",
-    "prq1_r128_w2g64",
-    "prq3_r128_w2g64",
-    *(f for f in _P1_CODEBOOK_ROWS_FORMATS if f.endswith("_w2g64")),
-)
-# P2 rows with G32/G16 scales (P2_B32/B16): A4 loop and staged phases only.
-_PRQ2_ROWS_SMALL_GROUP_FORMATS = {"prq2_r32": 32, "prq2_r16": 16}
-# P3 rows with G32/G16 scales (P3_B32/B16): the same kernels with the P3 decode.
-_PRQ3_ROWS_SMALL_GROUP_FORMATS = {"prq3_r32": 32, "prq3_r16": 16}
-# P1 rows with G32/G16 scales (P1_B32/B16): A4 loop, staged phases, A16 route.
-_PRQ1_ROWS_SMALL_GROUP_FORMATS = {"prq1_r32": 32, "prq1_r16": 16}
-_PRQ_ROWS_SCALE_FORMATS = (
-    "prq2_r128",
-    *_PRQ2_ROWS_SMALL_GROUP_FORMATS,
-    *_PRQ3_ROWS_SMALL_GROUP_FORMATS,
-    "prq1_r128",
-    *_PRQ1_ROWS_SMALL_GROUP_FORMATS,
-    "prq3_r128",
-    *_P1_CODEBOOK_ROWS_FORMATS,
-    *_PRQ_ROWS_W2G64_SCALE_FORMATS,
-)
-
-
 def _prq3_planes(
     w13: torch.Tensor, quant_mode: str, hidden: int, experts: int, rows: tuple[int, ...]
 ) -> bool:
@@ -1773,28 +1728,15 @@ def _prq3_planes(
 
 
 def _prq2_group_size(scale_format: str) -> int:
-    """FC1 G of a PRQ2 W2A16 scale format: prq2_g{G}, or prq2_r128[_w2g64]
-    (row-major A4 planes)."""
-    if _prq2_rows_scale_format(scale_format):
-        scale_format = split_p1_rows_scale_format(scale_format)[1]
-        return {
-            **_PRQ2_ROWS_SMALL_GROUP_FORMATS,
-            **_PRQ1_ROWS_SMALL_GROUP_FORMATS,
-            **_PRQ3_ROWS_SMALL_GROUP_FORMATS,
-        }.get(scale_format, 128)
+    """FC1 scale group of a paired or row-major PRQ format."""
+    if scale_format in PRQ_ROWS_GROUPS:
+        return PRQ_ROWS_GROUPS[scale_format]
     return int(scale_format.removeprefix("prq2_g"))
 
 
-def _prq2_w2_group_size(scale_format: str) -> int:
-    """FC2 G of a PRQ2 W2A16 scale format (64 for prq2_r128_w2g64)."""
-    if scale_format in _PRQ_ROWS_W2G64_SCALE_FORMATS:
-        return 64
-    return _prq2_group_size(scale_format)
-
-
 def _prq2_rows_scale_format(scale_format: str | None) -> bool:
-    """Row-major PRQ2 A4 planes (FC2 G128 or G64)."""
-    return scale_format in _PRQ_ROWS_SCALE_FORMATS
+    """Row-major PRQ A4 planes."""
+    return scale_format in PRQ_ROWS_GROUPS
 
 
 def _w4a16_scale_format_for_source(source_format: str) -> str:
@@ -3045,27 +2987,17 @@ def _prq2_a4_fused_block(query: MoeDecodeQuery) -> int | None:
     experts = int(query.num_experts)
     if tokens == 1:
         return 8
-    if _prq_fused_only(query):
-        # G128 FC2 with I % 128 == 64 (only the fused loop reads it): M8 blocks
-        # up to 128 tokens, M16 up to the loop's token limit.
-        if tokens <= _PRQ2_A4_FUSED_TOKENS[1]:
-            return 8
-        return 16 if tokens <= _PRQ2_A4_FUSED_MAX_TOKENS else None
     if _PRQ2_A4_FUSED_TOKENS[0] <= tokens <= _PRQ2_A4_FUSED_TOKENS[1]:
         # From 8 routes per expert on average (Gemma 4 N128: 128 x 8 / 128), most
         # experts need two M8 blocks; one M16 block reads their weights once
         # (GB10 smoke: Gemma N128 976 vs 1014 us). Fewer routes keep M8.
-        # This also covers FC2 G64, P1, P3 and P2 G32/G16, which have no micro
-        # kernel: the fused loop serves N 1 to 128 for them.
         return 16 if _PRQ2_A4_FUSED_M16_MIN_ROUTES_PER_EXPERT * experts <= routes else 8
     if (
         _prq_staged_only_format(query)
         and tokens <= _PRQ2_A4_FUSED_MAX_TOKENS
         and not _prq_staged_phases_selected(query)
     ):
-        # P1, P3 and P2 G32/G16 have no other A4 kernel when the default policy
-        # does not select the staged phases (deterministic_output=True and
-        # materialization on): keep the fused loop at any load.
+        # Without staged phases these formats need the fused loop at any load.
         return 16
     if (
         _PRQ2_A4_FUSED_TOKENS[1] < tokens <= _PRQ2_A4_FUSED_MAX_TOKENS
@@ -7101,7 +7033,6 @@ def plan_b12x_fp4_moe_weights(
     trellis_pair_kinds: Sequence[str] | frozenset[str] | None = None,
     intermediate_hadamard_blocks: tuple[int, int] | None = None,
     prq2_group_size: int | None = None,
-    prq2_w2_group_size: int | None = None,
     prq_codec: str = "p2",
     p1_codebook: str = "dual32",
     prq_w2s: bool = False,
@@ -7128,7 +7059,6 @@ def plan_b12x_fp4_moe_weights(
             io_dtype=str(params_dtype).removeprefix("torch."),
             w13_layout=w13_layout,
             prq2_group_size=prq2_group_size,
-            prq2_w2_group_size=prq2_w2_group_size,
         )
         for mode in modes
     )
@@ -7138,6 +7068,7 @@ def plan_b12x_fp4_moe_weights(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         w4a16_layout=w4a16_layout,
+        prq_codec=prq_codec,
         trellis_bits=trellis_bits,
         trellis_tile_config=trellis_tile_config,
         intermediate_hadamard=intermediate_hadamard,
@@ -7152,7 +7083,6 @@ def plan_b12x_fp4_moe_weights(
         nvfp4_inline_scales=bool(nvfp4_inline_scales),
         w4a16_compressed_scales=bool(w4a16_compressed_scales),
         w4a8_csf_inline=bool(w4a8_csf_inline),
-        prq_codec=prq_codec,
         p1_codebook=p1_codebook,
         prq_w2s=bool(prq_w2s),
         prq_static_input=bool(prq_static_input),
@@ -7637,7 +7567,7 @@ def _is_prq_a4_global_block_row(alphas: torch.Tensor, num_experts: int) -> bool:
 
 
 def prepare_b12x_prq2_weights(
-    *, plan, weights, group_size, w2_group_size=None, codec="p2", p1_codebook=None
+    *, plan, weights, group_size, codec="p2", p1_codebook=None
 ) -> B12XFP4ExpertWeights:
     """Own compact PRQ2 planes through the canonical expert package."""
     from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
@@ -7653,8 +7583,7 @@ def prepare_b12x_prq2_weights(
         activation=plan.activation,
         w13_layout=plan.w13_layout,
         group_size=group_size,
-        w2_group_size=w2_group_size,
-        activation_mode="a4" if "nvfp4" in plan.quant_modes else "a16",
+        row_planes=_prq2_rows_scale_format(plan.w4a16_scale_format),
         codec=codec,
         p1_codebook=p1_codebook,
         w13_weight_scale_2=weights.w13_weight_scale_2,
@@ -8151,11 +8080,6 @@ def plan_tp_moe_execution(
         apply_router_weight_on_input=apply_router_weight_on_input,
         prq2_group_size=(
             _prq2_group_size(weight_plan.w4a16_scale_format)
-            if source_format == "prq2"
-            else None
-        ),
-        prq2_w2_group_size=(
-            _prq2_w2_group_size(weight_plan.w4a16_scale_format)
             if source_format == "prq2"
             else None
         ),
@@ -11857,7 +11781,6 @@ def _get_dynamic_kernel(
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_inline_scales: bool = False,
     prq2: bool = False,
-    prq2_w2_g64: bool = False,
     prq1: bool = False,
     prq3: bool = False,
     prq2_group: int = 128,
@@ -11910,13 +11833,11 @@ def _get_dynamic_kernel(
         # P3 (PRQ3): only the staged phase kernels decode P3 seeds.
         raise ValueError("PRQ3 A4 runs only the staged phase kernels")
     if prq2_group != 128 and (
-        prq2_group not in (16, 32)
+        prq2_group not in PRQ_GROUP_SIZES
         or not prq2
-        or prq2_w2_g64
         or not nvfp4_materialize_intermediate
     ):
-        # P2 G32/G16: only the staged phase kernels read the small scale groups.
-        raise ValueError("PRQ G32/G16 A4 runs only the P1/P2/P3 staged phase kernels")
+        raise ValueError(f"PRQ G{prq2_group} A4 requires a supported staged kernel")
     # Both MX byte-container recipes ride the nvfp4-shaped launch ABI (no
     # repack/residual operands) and the MXFP8 activation scratch with UE8M0
     # K/32 scales (sf_vec_size 32).  w6a8_mx passes Float8E4M3FN views of the
@@ -12009,9 +11930,8 @@ def _get_dynamic_kernel(
         # PRQ2 reads I % 128 == 64 through separate up/gate row views instead.
         swap_ab = False
     prq2_i_tail = bool(prq2 and int(n) % 128 != 0)
-    if prq2_i_tail and not prq2_w2_g64 and prq2_group == 128:
-        # G32/G16 FC2 reads I % 128 == 64 as K64 units (set_prq2_small_groups).
-        raise ValueError("PRQ2 A4 with I % 128 != 0 requires the FC2 G64 scales")
+    if prq2 and (int(k) % prq2_group or int(n) % prq2_group):
+        raise ValueError(f"PRQ requires H and I divisible by {prq2_group}")
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
 
     # The key is also the program's compile spec, so every element is spelled
@@ -12066,7 +11986,6 @@ def _get_dynamic_kernel(
         *(("prq1_p1", str(p1_codebook)) if prq1 else ()),
         *(("prq3_p3",) if prq3 else ()),
         *((f"prq2_small_g{int(prq2_group)}",) if prq2_group != 128 else ()),
-        *(("prq2_w2g64",) if prq2_w2_g64 else ()),
         *(("prq2_i_tail",) if prq2_i_tail else ()),
         *(("nvfp4_inline_scales_v2",) if nvfp4_inline_scales else ()),
         *(("w4a8_csf_inline",) if w4a8_csf_inline else ()),
@@ -12109,8 +12028,6 @@ def _get_dynamic_kernel(
         kernel_kwargs["fp32_atomic_output"] = True
     if prq2:
         kernel_kwargs["prq2"] = True
-    if prq2_w2_g64:
-        kernel_kwargs["prq2_w2_g64"] = True
     if prq2_i_tail:
         kernel_kwargs["prq2_i_tail"] = True
     if prq_w2s and not materialize_intermediate:
@@ -12191,8 +12108,6 @@ def _get_dynamic_kernel(
             if (int(n) * (int(k) // 128)) % 4:
                 raise ValueError("the PRQ2 I tail needs I * H / 128 divisible by 4")
             kernel.materialized_phase1_kernel.set_prq2_i_tail(int(n))
-        if prq2_w2_g64:
-            kernel.materialized_phase2_kernel.set_prq2_fc2_g64(int(n) // 64)
         if prq2_group != 128 and prq3:
             # P3 G32/G16 scales (prq_staging.prq3_b_fragments_small_groups), after
             # set_prq3 and the I tail.
@@ -12813,30 +12728,18 @@ def _launch_dynamic_flat(
         # into int32 words along the contiguous axis, then restore the order.
         w13_fp4 = w13_fp4.permute(2, 0, 1).view(torch.int32).permute(1, 2, 0)
         down_fp4 = down_fp4.permute(2, 0, 1).view(torch.int32).permute(1, 2, 0)
-    # P2/P1 G32/G16 (prq2_r32/r16, prq1_r32/r16): the w13 scales hold K/32 or
-    # K/16 groups per row (G128 holds K/128, so the byte count tells the group apart).
+    # Each row stores one scale byte per group for every PRQ codec.
     prq2_group = 128
-    # P3 G32/G16 (prq3_r32/r16) as well: the group count does not depend on the codec.
     if prq2:
         w13_groups = (
             w13_sf.numel() * w13_sf.element_size() // (int(E) * int(w13_fp4.shape[0]))
         )
-        if w13_groups in (int(k) // 32, int(k) // 16):
+        if w13_groups and int(k) % w13_groups == 0:
             prq2_group = int(k) // w13_groups
-    # PRQ2 FC2 G64 (prq2_r128_w2g64): the down scales hold I / 64 groups per row.
-    prq2_w2_g64 = bool(
-        prq2
-        and prq2_group == 128
-        and int(n) % 64 == 0
-        and int(n) // 64 != (int(n) + 127) // 128
-        and down_sf.numel() * down_sf.element_size() >= int(E) * int(k) * (int(n) // 64)
-    )
-    if prq2 and int(n) % 128 and not prq2_w2_g64 and prq2_group == 128:
-        raise ValueError(
-            "PRQ2 A4 with I % 128 != 0 requires the FC2 G64 scales "
-            f"(down scale bytes {down_sf.numel() * down_sf.element_size()}, "
-            f"E {int(E)}, H {int(k)}, I {int(n)}, shape {tuple(down_sf.shape)})"
-        )
+        if down_sf.numel() * down_sf.element_size() * prq2_group != int(E) * int(
+            k
+        ) * int(n):
+            raise ValueError("PRQ requires the same scale group for both projections")
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     compiled, mac = _get_dynamic_kernel(
@@ -12856,7 +12759,6 @@ def _launch_dynamic_flat(
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         nvfp4_inline_scales=nvfp4_inline_scales,
         prq2=prq2,
-        prq2_w2_g64=prq2_w2_g64,
         prq1=prq1,
         prq3=prq3,
         p1_codebook=p1_codebook,

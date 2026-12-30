@@ -692,15 +692,8 @@ def _make_compile_inputs(state_dtype, conv_dim_first=False):
     )
 
 
-@functools.cache
-def _get_compiled_kernel(
-    state_dtype, use_lower_bound, packed_t1=False, conv_dim_first=False
-):
-    """Get a shape-dynamic specialization from the two-level CuTe DSL cache.
-
-    ``lower_bound`` and ``norm_eps`` are runtime arguments: the returned
-    callable takes them after the tensors.
-    """
+def _kernel_spec_args(state_dtype, use_lower_bound, packed_t1, conv_dim_first):
+    """Kernel name and compile closure, shared with the jit-cache export."""
     state_is_bf16 = state_dtype == torch.bfloat16
     compile_state_dtype = BF16 if state_is_bf16 else F32
     state_name = "bf16" if state_is_bf16 else "f32"
@@ -710,10 +703,9 @@ def _get_compiled_kernel(
         f"_packed{int(packed_t1)}"
         f"{'_ds' if conv_dim_first else ''}"
     )
-    kernel = build_and_load_cute_dsl_kernel(
-        _CUTE_DSL_MODULE,
-        kernel_name,
-        lambda: cute.compile(
+
+    def compile_fn():
+        return cute.compile(
             _fused_kda_decode_launch,
             *_make_compile_inputs(compile_state_dtype, conv_dim_first),
             state_is_bf16,
@@ -721,7 +713,27 @@ def _get_compiled_kernel(
             use_lower_bound,
             conv_dim_first,
             options="--enable-tvm-ffi --generate-line-info",
-        ),
+        )
+
+    return kernel_name, compile_fn
+
+
+@functools.cache
+def _get_compiled_kernel(
+    state_dtype, use_lower_bound, packed_t1=False, conv_dim_first=False
+):
+    """Get a shape-dynamic specialization from the two-level CuTe DSL cache.
+
+    ``lower_bound`` and ``norm_eps`` are runtime arguments: the returned
+    callable takes them after the tensors.
+    """
+    kernel_name, compile_fn = _kernel_spec_args(
+        state_dtype, use_lower_bound, packed_t1, conv_dim_first
+    )
+    kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        kernel_name,
+        compile_fn,
         extra_key_files=_SOURCE_FILES,
     )
     if packed_t1:

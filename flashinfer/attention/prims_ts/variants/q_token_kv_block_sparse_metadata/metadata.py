@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from ..block_sparse.common import num_sparse_pattern_heads
 from ...common.scales import GlobalScale, resolve_scale
+from ...common.tuning import AttentionTuning
 from .selection import (
     MAX_GROUP_SIZE,
     MAX_TILE_SIZE_Q,
@@ -148,6 +149,9 @@ class PlanConfig:
     sm_scale: GlobalScale
     v_scale: GlobalScale
     enable_pdl: bool
+    fp32_partial_o: bool = False
+    tuning: Optional[AttentionTuning] = None
+    softmax_rescale_threshold_log2: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -736,6 +740,7 @@ def get_max_workspace_size(
     max_num_routes: Optional[int] = None,
     packed_query: bool = True,
     split_kv: Optional[bool] = None,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> int:
@@ -851,6 +856,15 @@ def get_max_workspace_size(
                     continue
             candidate_groups.append(group)
 
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and (
+        packed_query or candidate_groups != [1] or split_kv is False
+    ):
+        raise ValueError(
+            "partial_o_dtype=torch.float32 requires split enabled and fixed group_sizes=(1,)"
+        )
+
     split_route_limit = 0
     if True in split_modes:
         from ..decode.kernel.config import get_max_active_clusters_for_cluster_size
@@ -909,6 +923,7 @@ def get_max_workspace_size(
                     packed_query=packed_query,
                     sparse_block_size=sparse_block_size,
                     split_kv=split_mode,
+                    fp32_partial_o=fp32_partial_o and split_mode,
                     share_pattern_across_kv_heads=share_pattern_across_kv_heads,
                     count_current_block_in_topk=count_current_block_in_topk,
                 ).total_bytes
@@ -1006,6 +1021,7 @@ def get_workspace_layout(
     packed_query: bool = False,
     sparse_block_size: int = 4,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> WorkspaceLayout:
@@ -1029,6 +1045,10 @@ def get_workspace_layout(
         )
     if not isinstance(split_kv, bool):
         raise TypeError("split_kv must be a bool")
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and sparse_block_size != 4:
+        raise ValueError("partial_o_dtype=torch.float32 requires 4-token blocks")
     if not isinstance(max_num_storage_pages, int) or isinstance(
         max_num_storage_pages, bool
     ):
@@ -1109,6 +1129,7 @@ def get_workspace_layout(
         # PDL changes neither the selected launch nor its scratch.
         use_pdl=False,
         split_kv=split_kv,
+        fp32_partial_o=fp32_partial_o,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
     )
     # Eligible Keeps G2..G8/page-4 profiles consume one bit-plane per query.
@@ -1147,6 +1168,7 @@ def get_workspace_layout(
         use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
         use_split_kv=spec.config.use_split_kv,
         scratch_reserve=spec.scratch_reserve,
+        fp32_partial_o=spec.config.fp32_partial_o,
     )
     attention_scratch_bytes = attention_layout.total_bytes
     uses_split_kv = attention_layout.uses_split_kv
@@ -1197,6 +1219,7 @@ def resolve_workspace_size_call(
     group_size: int,
     kv_block_size: int,
     split_kv: bool,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool,
     count_current_block_in_topk: bool,
     q: Any,
@@ -1306,6 +1329,7 @@ def resolve_workspace_size_call(
                 group_size=group_size,
                 sparse_block_size=kv_block_size,
                 split_kv=split_kv,
+                fp32_partial_o=fp32_partial_o,
                 share_pattern_across_kv_heads=share_pattern_across_kv_heads,
                 count_current_block_in_topk=count_current_block_in_topk,
             ),
@@ -1360,6 +1384,7 @@ def resolve_workspace_size_call(
             group_size=group_size,
             sparse_block_size=kv_block_size,
             split_kv=split_kv,
+            fp32_partial_o=fp32_partial_o,
             share_pattern_across_kv_heads=share_pattern_across_kv_heads,
             count_current_block_in_topk=count_current_block_in_topk,
         ),
@@ -1383,6 +1408,7 @@ def get_workspace_layout_from_scalars(
     group_size: int = 1,
     sparse_block_size: int = 4,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> WorkspaceLayout:
@@ -1430,6 +1456,7 @@ def get_workspace_layout_from_scalars(
         packed_query=packed_query,
         sparse_block_size=sparse_block_size,
         split_kv=split_kv,
+        fp32_partial_o=fp32_partial_o,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
     )
@@ -1447,6 +1474,7 @@ def get_workspace_layout_from_tensors(
     group_size: int = 1,
     sparse_block_size: int = 4,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> WorkspaceLayout:
@@ -1494,6 +1522,10 @@ def get_workspace_layout_from_tensors(
         if k_cache.dtype == torch.uint8
         else (head_dim,)
     )
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and k_cache.shape[3] != head_dim // 2:
+        raise ValueError("partial_o_dtype=torch.float32 requires separate NVFP4 scales")
     if k_cache.device != query.device or k_cache.shape[3] not in cache_head_dims:
         raise ValueError("query and k_cache must share device and head dimension")
     if block_table.ndim != 2 or block_table.dtype != torch.int32:
@@ -1524,6 +1556,7 @@ def get_workspace_layout_from_tensors(
         packed_query=packed_query,
         sparse_block_size=sparse_block_size,
         split_kv=split_kv,
+        fp32_partial_o=fp32_partial_o,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
     )

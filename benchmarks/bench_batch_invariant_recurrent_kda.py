@@ -166,6 +166,7 @@ def run_point(a):
         phase=a.phase,
         tokens=a.tokens,
         order=a.order,
+        host_copies=a.host_copies and a.mode == "prefill",
         device=torch.cuda.get_device_name(0),
         flashinfer=flashinfer.__version__,
     )
@@ -193,6 +194,11 @@ def run_point(a):
 
             for var in a.order.split(","):
                 kw = dict(batch_invariant=True) if var == "bi" else dict(backend="auto")
+                if var == "bi" and a.host_copies:
+                    kw.update(
+                        cu_seqlens_host=cu.tolist(),
+                        ssm_state_indices_host=list(range(B)),
+                    )
                 row[f"{var}_us"], row[f"{var}_kernels_us"], _ = measure(
                     rec, lambda: call(**kw), a.iters, pre=reset
                 )
@@ -365,6 +371,11 @@ def main():
     ap.add_argument("--phase", default="8")
     ap.add_argument("--tokens", type=int, default=1)
     ap.add_argument("--ragged", action="store_true")
+    ap.add_argument(
+        "--host-copies",
+        action="store_true",
+        help="prefill: pass cu_seqlens_host and ssm_state_indices_host to the batch-invariant call",
+    )
     ap.add_argument("--order", default="")
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--grid", action="store_true")

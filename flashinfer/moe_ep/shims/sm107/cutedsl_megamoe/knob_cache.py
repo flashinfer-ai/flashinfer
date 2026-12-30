@@ -33,6 +33,17 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
 
 # Bump when kernel or knob semantics invalidate previous tuning results.
 BACKEND_REVISION = "sm107-block-scaled-70a6878d-runtime-v2"
+_INTERNAL_BACKEND_REVISION = "sm107-cutedsl-internal-v1"
+
+
+def backend_revision(provider: str) -> str:
+    return (
+        _INTERNAL_BACKEND_REVISION
+        if provider == "cutedsl_internal"
+        else BACKEND_REVISION
+    )
+
+
 _KEY_FIELDS = (
     "backend_revision",
     "kernel_variant",
@@ -57,7 +68,23 @@ _KEY_FIELDS = (
     "epilogue_warpgroups",
     "shared_expert",
     "combine_dedup",
+    "die_aware",
 )
+# The value of a key field that a record does not have (written before the
+# field existed): records keep matching the configurations they were made for.
+_KEY_DEFAULTS = {"batch_invariant": False, "combine_dedup": False, "die_aware": "off"}
+
+
+def _revision(provider: str, die_aware: str) -> str:
+    """The backend revision of a record: its provider's
+    (:func:`backend_revision`). A die-aware record carries its mode there too:
+    a reader or writer without the die_aware field compares the revision, so it
+    neither takes the record for a die-blind one nor replaces it; die-blind
+    records keep the revision of the records made before."""
+    revision = backend_revision(provider)
+    if die_aware == "off":
+        return revision
+    return f"{revision}+die_aware={die_aware}"
 
 
 def _bi_key(
@@ -317,6 +344,8 @@ def _matching_entries(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> List[Dict[str, Any]]:
     """Return records with a compatible numerical and execution contract."""
     if entries is None:
@@ -343,7 +372,7 @@ def _matching_entries(
             per_token_scale=per_token_scale,
             combine_dtype=combine_dtype,
         ),
-        backend_revision=BACKEND_REVISION,
+        backend_revision=_revision(provider, die_aware),
         kernel_variant=kernel_variant,
         allow_nondeterministic=allow_nondeterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
@@ -357,6 +386,7 @@ def _matching_entries(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        die_aware=die_aware,
         device=_device_key(device),
         dtype=dtype,
         world_size=world_size,
@@ -369,11 +399,7 @@ def _matching_entries(
     matches = [
         e
         for e in entries
-        if all(
-            e.get(f, False if f in ("batch_invariant", "combine_dedup") else None)
-            == key[f]
-            for f in _KEY_FIELDS
-        )
+        if all(e.get(f, _KEY_DEFAULTS.get(f)) == key[f] for f in _KEY_FIELDS)
         and isinstance(e.get("knobs"), dict)
         and (
             not batch_invariant
@@ -431,6 +457,8 @@ def lookup_record(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> Optional[Dict[str, Any]]:
     from flashinfer.moe_ep.core.tuning import select_token_entries
 
@@ -464,6 +492,8 @@ def lookup_record(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        provider=provider,
+        die_aware=die_aware,
     )
     matches = select_token_entries(matches, max_tokens, live_tokens)
     if not matches:
@@ -515,6 +545,8 @@ def make_record(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> Dict[str, Any]:
     """Build a tuning record shared by FlashInfer and the MegaMoE file."""
     if batch_invariant and not _bi_plan_valid(
@@ -555,7 +587,7 @@ def make_record(
             per_token_scale=per_token_scale,
             combine_dtype=combine_dtype,
         ),
-        backend_revision=BACKEND_REVISION,
+        backend_revision=_revision(provider, die_aware),
         kernel_variant=kernel_variant,
         allow_nondeterministic=allow_nondeterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
@@ -569,6 +601,7 @@ def make_record(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        die_aware=die_aware,
         device=_device_key(device),
         dtype=dtype,
         world_size=world_size,
@@ -601,10 +634,7 @@ def write_record(entry: Dict[str, Any]) -> Optional[str]:
             for e in entries
             if not (
                 all(
-                    e.get(
-                        f, False if f in ("batch_invariant", "combine_dedup") else None
-                    )
-                    == entry[f]
+                    e.get(f, _KEY_DEFAULTS.get(f)) == entry.get(f, _KEY_DEFAULTS.get(f))
                     for f in _KEY_FIELDS
                 )
                 and e.get("max_tokens") == max_tokens
@@ -649,14 +679,16 @@ def default_knobs(
     quant_kind: str = "nvfp4",
     kernel_variant: str = "inference",
     combine_dtype: str = "bf16",
+    provider: str = "cutedsl_megamoe",
 ) -> Dict[str, Any]:
     """Built-in SM107 configurations for cache misses.
 
-    Two token profiles (see TUNING.md): <2048 tokens/rank keeps the 128-wide
-    N tile, >=2048 the 256-wide.  Both use mixed CGA (4x1 preferred, 2x1
+    Two token profiles (see TUNING.md): <1024 tokens/rank keeps the 128-wide
+    N tile, >=1024 the 256-wide.  Both use mixed clusters (4x1 preferred, 2x1
     fallback), phase-interleave with the kernel-resolved minimum hint, atomic
     work IDs, FC2 bulk TMA stage 2, epi-warp token back, and separate top-k
     reduction.  Tile K is the kind's 2x-mode depth (2 x instruction K).
+    MXFP8 x MXFP4 keeps the 128-wide N tile up to 2048 tokens/rank.
 
     GenPhase uses uniform (4, 1) clusters and its required FC2 bulk path.
     NVFP4 combine disables the peer-facing bulk store, which cannot send FP4.
@@ -665,15 +697,22 @@ def default_knobs(
     if kernel_variant == "genphase":
         if combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
-        return {
+        knobs = {
             "cluster_shape_mn": (4, 1),
             "fc2_use_bulk": True,
             "reduce_topk_in_kernel": False,
         }
+        if provider == "cutedsl_internal":
+            knobs.update(
+                schedule_policy=("decode", None), work_id_mode="atomic_counter"
+            )
+        return knobs
     if kernel_variant != "inference":
         raise ValueError(f"unsupported kernel_variant {kernel_variant!r}")
     tile_k = 256 if quant_kind in ("nvfp4", "mxfp4") else 128
-    tile_n = 128 if max_tokens < 2048 else 256
+    # The 128-wide N tile is slower on some shapes from 1024 tokens/rank.
+    wide_from = 2048 if quant_kind == "mxfp4_mxfp8" else 1024
+    tile_n = 128 if max_tokens < wide_from else 256
     knobs = {
         "mma_tiler_mnk": (256, tile_n, tile_k),
         "cluster_shape_mn": (4, 1),
@@ -724,6 +763,8 @@ def resolve_knobs(
     epilogue_warpgroups: int = 1,
     shared_expert=None,
     combine_dedup: bool = False,
+    provider: str = "cutedsl_megamoe",
+    die_aware: str = "off",
 ) -> Tuple[Dict[str, Any], str]:
     """Pure-lookup knob resolution: cache hit, else the built-in heuristic.
 
@@ -758,6 +799,8 @@ def resolve_knobs(
         if isinstance(shared_expert, Sm107SharedExpertConfig)
         else shared_expert,
         combine_dedup=combine_dedup,
+        provider=provider,
+        die_aware=die_aware,
     )
     if cached is not None:
         return cached, "cache"
@@ -777,6 +820,7 @@ def resolve_knobs(
         quant_kind=dtype,
         kernel_variant=kernel_variant,
         combine_dtype=combine_dtype,
+        provider=provider,
     )
     if combine_dedup:
         selected.update(

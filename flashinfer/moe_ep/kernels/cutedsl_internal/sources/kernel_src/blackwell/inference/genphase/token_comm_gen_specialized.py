@@ -427,7 +427,7 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         self.refine_output_stages = impl_desc["refine_output_stages"]
         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
         # Scale factors as a bulk-copied plane gated by a flag (the refine then waits for the metadata
-        # and the flag) instead of tagged LL words.
+        # and the flag) instead of tagged LL words; faster where the SF rows are wide and the token count high.
         self.sf_plain_transport = impl_desc.get("sf_plain_transport", False)
 
         self._validate_configuration()

@@ -134,12 +134,38 @@ def test_auto_backend_preserves_blackwell_cutile_route(monkeypatch):
     monkeypatch.setattr(
         dispatcher.torch.cuda, "get_device_capability", lambda device: (10, 3)
     )
+    monkeypatch.setattr(dispatcher, "_cutile_toolchain_ready", lambda device: True)
     backend_module.all_gather_matmul_cutile = (
         lambda actual_inp, actual_w, actual_group, *, verbose: result
     )
     monkeypatch.setitem(sys.modules, backend_module.__name__, backend_module)
 
     assert dispatcher.all_gather_matmul(inp, object(), group) is result
+
+
+def test_auto_backend_uses_triton_on_blackwell_without_cutile_toolchain(monkeypatch):
+    # cuda-tile without its tileiras compiler (CUDA 12 images) cannot compile.
+    dispatcher = _dispatcher()
+    backend_module = ModuleType(
+        "flashinfer.comm.all_gather_matmul.all_gather_matmul_triton"
+    )
+    inp = SimpleNamespace(device="cuda:2")
+    group = object()
+    result = object()
+    probed = []
+    monkeypatch.setattr(
+        dispatcher.torch.cuda, "get_device_capability", lambda device: (10, 0)
+    )
+    monkeypatch.setattr(
+        dispatcher, "_cutile_toolchain_ready", lambda device: probed.append(device)
+    )
+    backend_module.all_gather_matmul_triton = (
+        lambda actual_inp, actual_w, actual_group, *, verbose: result
+    )
+    monkeypatch.setitem(sys.modules, backend_module.__name__, backend_module)
+
+    assert dispatcher.all_gather_matmul(inp, object(), group) is result
+    assert probed == ["cuda:2"]
 
 
 def test_auto_backend_preserves_pre_blackwell_triton_route(monkeypatch):

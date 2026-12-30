@@ -8,7 +8,8 @@ relevant to your change:
 - [Compiler and CI caches](#compiler-caches)
 - [New operations and tracing](#adding-a-new-operation)
 - [Precompiled packages](#building-precompiled-packages)
-- [Build implementation and dependencies](#build-implementation)
+- [Build implementation](#build-implementation)
+- [Bindings and dependencies](#bindings-and-dependencies)
 
 ## Compilation and workspace paths
 
@@ -47,12 +48,25 @@ from `csrc/`; render Jinja only for needed specialization and use
 
 ## Module caching
 
-`@functools.cache` retains loaded modules in Python; the file cache under
-`~/.cache/flashinfer/` retains compiled artifacts. nvcc freshness relies on
+The JIT workspace is `<cache root>/<version>/<arch>/`, with `generated/` for
+generated sources and `cached_ops/` for compiled modules. The default cache root
+is `~/.cache/flashinfer/` on Linux and macOS and `%SYSTEMDRIVE%\_fij_<tag>` on
+Windows, where `<tag>` identifies the user.
+Inspect generated sources and `build.ninja` when diagnosing builds. For cold-build
+comparisons, point `FLASHINFER_WORKSPACE_BASE` (Linux and macOS) or
+`FLASHINFER_CACHE_DIR` (Windows) to a fresh directory. Start a new process in
+an environment without matching AOT artifacts, including installed jit-cache
+providers, because those artifacts can be loaded from outside the workspace.
+Also isolate any caches the backend or compiler maintains outside the workspace.
+For the sparse CuTe-DSL backends, including `vsa_sm100_blk128`, set
+`FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=0` or point
+`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` to a fresh directory if measuring with
+that disk cache enabled. Set these variables before importing FlashInfer.
+
+`@functools.cache` retains loaded modules in Python. nvcc freshness relies on
 Ninja dependency/timestamp checks, not source-content hashes. Replacing a source
 with an older timestamp can therefore reuse a stale object. CuTe-DSL uses source
-hashes as described below. Set `FLASHINFER_WORKSPACE_BASE` to change the cache
-base; remove `~/.cache/flashinfer/` to clear the default cache.
+hashes as described below.
 
 ### CuTe-DSL artifacts and invalidation
 
@@ -60,9 +74,14 @@ With caching enabled and hashable sources, `build_and_load_cute_dsl_kernel()`
 wraps `JitSpecCuteDsl`, exporting kernels with
 `export_to_c()` and reloading through
 `cute.runtime.load_module(..., enable_tvm_ffi=True)`. Each
-`cached_ops/<module>_<arch>_cute_dsl/` contains `meta.json` and one `.o` per
+`cached_ops/<module>_<environment>_<arch>_cute_dsl/` contains `meta.json` and one `.o` per
 specialization. These are single-architecture artifacts: the target comes from
 `CUTE_DSL_ARCH` or the current device, rather than an nvcc fatbin.
+
+The environment digest covers code generation settings from both CuTe DSL
+compilers. Settings such as assertions and line information select separate
+directories. Old objects without the digest rebuild on demand. Callers key
+their explicit per-kernel compile options separately.
 
 Changes to DSL/Torch/TVM-FFI distributions, Python ABI, or kernel-source SHA256
 invalidate the module, which rebuilds lazily. See
@@ -71,16 +90,14 @@ invalidate the module, which rebuilds lazily. See
 
 ### CuTe-DSL kernels in jit-cache providers
 
-`JitSpecCuteDsl` checks installed jit-cache providers before the mutable cache.
-A provider module `<module>_<arch>_cute_dsl/` matches when the provider's
-architecture is the compile arch exactly and its `meta.json` equals the spec's
-`provider_meta`: arch, source SHA256, export format, and the installed
-`nvidia-cutlass-dsl*` / `apache-tvm-ffi` versions. Torch, the Python ABI and
-wheel RECORD hashes are not part of the provider key, so one provider serves any
-Torch build. Source labels are package-relative, so the hash does not depend on
-the install location. A miss or an unloadable object falls through to the
-mutable cache and JIT; provider directories are never written. Strict source
-keys (`FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY=1`) do not match provider objects.
+`JitSpecCuteDsl` checks read-only providers before the local cache. The provider
+must carry the target and the matching `<module>_<environment>_<arch>_cute_dsl/`
+directory. Its `meta.json` must match the compile architecture, compiler
+settings, source hash, export format, and installed `nvidia-cutlass-dsl*` and
+`apache-tvm-ffi` versions. Package-relative source labels let providers move
+between install locations. Providers can serve different Torch builds and Python
+ABIs. Missing or unloadable objects fall through to the local cache and JIT.
+Strict source keys (`FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY=1`) do not match provider objects.
 
 Operations register in `flashinfer/jit/cute_dsl_aot.py`
 (`CuteDslAOTOperation`: module name, architectures, kernel configs, spec factory).
@@ -88,9 +105,17 @@ Provider builds export them without a GPU in spawned workers
 (`FLASHINFER_CUTE_DSL_AOT_WORKERS`, default 8, capped by host memory); set
 `FLASHINFER_JIT_CACHE_CUTE_DSL=0` to skip them. Export standalone with
 `python -m flashinfer.jit.cute_dsl_aot --arch sm103a --out-dir <dir>` (`--list`
-prints counts). Build hosts must not reach a wedged or busy GPU driver: CuTe DSL
-probes the driver unless `CUTE_DSL_ARCH` and `CUTE_EXPERIMENTAL_DSL_ARCH` are set,
-which the exporter does. The dense BF16 form list is generated by
+prints counts). The exporter sets `CUTE_DSL_ARCH` and
+`CUTE_EXPERIMENTAL_DSL_ARCH` to avoid probing the driver.
+
+Serving must use the same compiler settings and architectures as the export.
+On mixed-GPU hosts, restrict each process to matching GPUs. If all its CuTe
+kernels use one target, you can set both architecture variables before import.
+Verify a provider hit before setting `FLASHINFER_DISABLE_JIT`. BF16 GEMM and
+Prims-TS MLA workers decline incompatible targets. Cold builds of those kernels
+and Prims-TS batched GEMM also reject incompatible targets.
+
+The dense BF16 form list is generated by
 `scripts/gen_cute_dsl_aot_bf16_forms.py` from a table of public model shapes;
 `tests/cpu/jit/test_cute_dsl_provider.py` fails when it is stale.
 `mm_mxfp8(backend="cute-dsl")` compiles its persistent and cluster split-K
@@ -101,6 +126,38 @@ PrimTS sparse MLA decode kernels specialize on the GPU, so
 compute capability, occupancy) and per model (heads, rows) without a GPU; a SKU
 missing from its table JITs as before. The module lives outside `prims_ts/`
 because every source there is part of those kernels' key.
+The fused KDA decode and DSV4 HCA decode runtimes build their kernel name and
+compile closure through the same helper the export uses (`_kernel_spec_args`,
+`_hca_kernel_spec_args`), so a registered form and the runtime lookup cannot
+drift apart; HCA bakes the 2-CTA occupancy, so it ships for 148-SM parts only.
+The SM90 BF16 fused MoE GEMMs (`sm90_moe_gemm1`, `sm90_moe_gemm2`) take
+`top_k` and the cluster occupancy at launch, so their sm90a forms cover every
+tactic the autotuner can pick for the packaged activations, independent of
+model shape and SM count.
+The fp32-state GDN MTP verify (`flashinfer/gdn_kernels/gdn_decode_mtp_aot.py`) ships sm90a
+only: the speculative-decoding verify forms for a contiguous state pool, per
+(H, HV, T) of the listed models and TP sizes, as the dispatcher picks them for
+B = 1..256. On that path the runtime compiles from fake tensors through
+`_mtp_kernel_spec_args`, the closure the export uses; the strided 4-D pool,
+per-token scatter and ReplaySSM paths keep compiling from the live tensors.
+The Blackwell chunked GDN prefill (`flashinfer/gdn_kernels/gdn_prefill_aot.py`) ships
+sm100a, sm103a, sm107a and sm110a: vLLM's warmup and serving forms (indexed
+state pool with and without write rows and checkpoints, plus the packed fp32
+call) per (key heads, value heads) of the listed models and TP sizes. Its SM
+count is a launch argument, and every call compiles from fake tensors through
+`_prefill_spec_args`, the closure the export uses. The delta-rule GDN prefill
+kernels (`flashinfer/gdn_kernels/gdn_delta_rule_dsl_aot.py`: SM90 and SM12x prefill, and
+the SM10x/SM11x context-parallel stages) are named by a hash of a key that
+several entry points derive from the call, so the export does not rebuild the
+key: it runs `chunk_gated_delta_rule` on CPU tensors against a simulated device
+and records each compile `cached_compile` would persist. Those compiles take
+fake tensors with the call's layouts at runtime too, so the export and a
+runtime miss compile the same inputs.
+
+A family provider (`sm120f`) carries CuTe-DSL kernels compiled for the
+arch-specific targets listed in `FAMILY_PROVIDER_TARGETS` (`sm120a`), and
+`JitSpecCuteDsl` accepts a provider whose architectures name the device arch
+or its family.
 
 ### Source-key coverage
 

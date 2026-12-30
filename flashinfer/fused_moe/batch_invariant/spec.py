@@ -220,6 +220,10 @@ MAX_GROUPS = 16
 #: The route kernels select, and the plan / gather / combine kernels fold, at most this many slots per token
 #: (``1 <= top_k <= min(num_experts, MAX_TOP_K)``: the bound of every entry point and of the fingerprint).
 MAX_TOP_K = 16
+#: Experts per launch (static smem tables of MAX_E + 1 ints; a whole number of lanes).
+MAX_E = 1024
+#: Supported SM architecture numbers for the batch-invariant MoE backends.
+MOE_ARCHS: Tuple[int, ...] = (100, 103, 107)
 
 
 def group_shape_error(

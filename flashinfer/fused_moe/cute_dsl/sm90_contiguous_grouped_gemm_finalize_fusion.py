@@ -17,7 +17,8 @@ Host wrapper for the SM90 MoE GEMM2: contiguous grouped GEMM + fused
 finalize.
 """
 
-from typing import Any, Dict, Tuple
+import functools
+from typing import Any, Callable, Dict, Tuple
 
 import torch
 
@@ -26,103 +27,175 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 
 from ...cute_dsl.utils import get_max_active_clusters, make_ptr
+from ...jit._cute_dsl_source import _hash_source_files
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ...utils import get_compute_capability
 from .hopper.contiguous_grouped_gemm_finalize_fusion import (
     Sm90ContiguousGroupedGemmFinalizeFusionKernel,
 )
 from .hopper.utils import TORCH_TO_CUTLASS_DTYPE
 
+_MODULE_NAME = "sm90_moe_gemm2"
+
+# Process-local L1 over the disk cache / jit-cache provider: compile key ->
+# TVM-FFI function.
 _finalize_kernel_cache: Dict[Tuple, Any] = {}
 
 
-def _get_compiled_finalize_kernel(
-    permuted_m: int,
-    n: int,
-    k: int,
-    num_experts: int,
-    num_tokens: int,
-    out_rows: int,
-    a_ptr: int,
-    b_ptr: int,
-    out_ptr: int,
-    tile_idx_ptr: int,
-    mn_limit_ptr: int,
-    token_id_ptr: int,
-    num_tiles_ptr: int,
-    token_scales_ptr: int,
-    max_active_clusters: int,
-    stream: int,
-    ab_dtype: type,
-    c_dtype: type,
+def finalize_kernel_key(
+    ab_dtype: torch.dtype,
+    c_dtype: torch.dtype,
     tile_shape_mn: Tuple[int, int],
     cluster_shape_mn: Tuple[int, int],
-    topk: int,
     use_fused_finalize: bool,
     raster_along_m: bool,
     enable_pdl: bool,
-) -> Any:
-    """Get or compile one GEMM2 specialization.
+) -> Tuple:
+    """Every codegen parameter of one GEMM2 kernel, picklable.
 
-    Problem dimensions, pointers, and the CUDA stream are runtime parameters;
-    pointer dtypes and the kernel-specializing parameters
-    (tile_size/cluster_shape_mn/raster_along_m tactics, ``topk``,
-    ``use_fused_finalize``, ``max_active_clusters``, ``enable_pdl``) form the
-    process-local compile key.
-
-    The kernel is compiled as a TVM-FFI function so that a launch takes the
-    raw device addresses, the dimensions and the stream handle directly (a
-    few microseconds of host time); pointer objects are built only here, as
-    compile-time examples of the pointer types.
+    Problem dimensions, ``topk`` and the occupancy are launch arguments, so
+    one kernel serves every shape, MoE configuration and SM count.
     """
-    cache_key = (
-        ab_dtype,
-        c_dtype,
-        tile_shape_mn,
-        cluster_shape_mn,
-        topk,
-        use_fused_finalize,
-        raster_along_m,
-        max_active_clusters,
-        enable_pdl,
-    )
-    compiled = _finalize_kernel_cache.get(cache_key)
-    if compiled is not None:
-        return compiled
-
-    gemm = Sm90ContiguousGroupedGemmFinalizeFusionKernel(
-        acc_dtype=cutlass.Float32,
-        tile_shape_mn=tile_shape_mn,
-        topk=topk,
-        use_fused_finalize=use_fused_finalize,
-        cluster_shape_mn=cluster_shape_mn,
-        raster_along_m=raster_along_m,
-        enable_pdl=enable_pdl,
+    return (
+        str(ab_dtype).removeprefix("torch."),
+        str(c_dtype).removeprefix("torch."),
+        tuple(int(v) for v in tile_shape_mn),
+        tuple(int(v) for v in cluster_shape_mn),
+        bool(use_fused_finalize),
+        bool(raster_along_m),
+        bool(enable_pdl),
     )
 
-    def ptr(dtype: type, address: int, align: int):
-        return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=align)
 
-    compiled = cute.compile(
-        gemm.wrapper,
-        ptr(ab_dtype, a_ptr, 16),
-        ptr(ab_dtype, b_ptr, 16),
-        ptr(c_dtype, out_ptr, 16),
-        ptr(cutlass.Int32, tile_idx_ptr, 4),
-        ptr(cutlass.Int32, mn_limit_ptr, 4),
-        ptr(cutlass.Int32, token_id_ptr, 4),
-        ptr(cutlass.Int32, num_tiles_ptr, 4),
-        ptr(cutlass.Float32, token_scales_ptr, 4),
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        num_tokens,
-        out_rows,
-        max_active_clusters=max_active_clusters,
-        stream=cuda.CUstream(stream),
-        options="--enable-tvm-ffi",
+def finalize_kernel_name(key: Tuple) -> str:
+    """Symbol-safe on-disk name of a GEMM2 kernel."""
+    ab, c, tile, cluster, fused, raster, pdl = key
+    return (
+        f"{ab}_{c}_t{tile[0]}x{tile[1]}_c{cluster[0]}x{cluster[1]}"
+        f"_f{int(fused)}_r{int(raster)}_pdl{int(pdl)}"
     )
-    _finalize_kernel_cache[cache_key] = compiled
+
+
+def _finalize_cache_key_files() -> Tuple[str, ...]:
+    from .hopper import contiguous_grouped_gemm_finalize_fusion, utils
+
+    return (__file__, contiguous_grouped_gemm_finalize_fusion.__file__, utils.__file__)
+
+
+@functools.cache
+def finalize_source_sha256() -> str:
+    return _hash_source_files(_finalize_cache_key_files())
+
+
+def make_finalize_compile_fn(key: Tuple) -> Callable[[], Any]:
+    """``cute.compile`` closure for one GEMM2 kernel; needs no GPU."""
+    ab, c, tile, cluster, fused, raster, pdl = key
+
+    def compile_fn():
+        gemm = Sm90ContiguousGroupedGemmFinalizeFusionKernel(
+            acc_dtype=cutlass.Float32,
+            tile_shape_mn=tile,
+            use_fused_finalize=fused,
+            cluster_shape_mn=cluster,
+            raster_along_m=raster,
+            enable_pdl=pdl,
+        )
+
+        # The kernel types max_active_clusters as Constexpr; this top-level
+        # annotation makes it a launch argument instead.
+        @cute.jit
+        def launch(
+            a_ptr: cute.Pointer,
+            b_ptr: cute.Pointer,
+            out_ptr: cute.Pointer,
+            tile_idx_ptr: cute.Pointer,
+            mn_limit_ptr: cute.Pointer,
+            token_id_ptr: cute.Pointer,
+            num_tiles_ptr: cute.Pointer,
+            token_scales_ptr: cute.Pointer,
+            m: cutlass.Int64,
+            n: cutlass.Int64,
+            k: cutlass.Int64,
+            l: cutlass.Int64,  # noqa: E741
+            num_tokens: cutlass.Int64,
+            out_rows: cutlass.Int64,
+            topk: cutlass.Int32,
+            max_active_clusters: cutlass.Int32,
+            stream: cuda.CUstream,
+        ):
+            gemm.wrapper(
+                a_ptr,
+                b_ptr,
+                out_ptr,
+                tile_idx_ptr,
+                mn_limit_ptr,
+                token_id_ptr,
+                num_tiles_ptr,
+                token_scales_ptr,
+                m,
+                n,
+                k,
+                l,
+                num_tokens,
+                out_rows,
+                topk,
+                max_active_clusters,
+                stream,
+            )
+
+        def ptr(dtype: type, align: int):
+            return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=align)
+
+        ab_dtype = TORCH_TO_CUTLASS_DTYPE[getattr(torch, ab)]
+        c_dtype = TORCH_TO_CUTLASS_DTYPE[getattr(torch, c)]
+        return cute.compile(
+            launch,
+            ptr(ab_dtype, 16),
+            ptr(ab_dtype, 16),
+            ptr(c_dtype, 16),
+            ptr(cutlass.Int32, 4),
+            ptr(cutlass.Int32, 4),
+            ptr(cutlass.Int32, 4),
+            ptr(cutlass.Int32, 4),
+            ptr(cutlass.Float32, 4),
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            cuda.CUstream(0),
+            options="--enable-tvm-ffi",
+        )
+
+    return compile_fn
+
+
+def make_finalize_spec(key: Tuple):
+    from ...jit.cute_dsl_core import JitSpecCuteDsl
+
+    return JitSpecCuteDsl(
+        _MODULE_NAME,
+        finalize_kernel_name(key),
+        make_finalize_compile_fn(key),
+        finalize_source_sha256(),
+    )
+
+
+def _get_compiled_finalize_kernel(key: Tuple) -> Any:
+    """The GEMM2 kernel for ``key``: process cache, then a jit-cache
+    provider or the disk cache, else a compile."""
+    compiled = _finalize_kernel_cache.get(key)
+    if compiled is None:
+        compiled = build_and_load_cute_dsl_kernel(
+            _MODULE_NAME,
+            finalize_kernel_name(key),
+            make_finalize_compile_fn(key),
+            source_sha256=finalize_source_sha256(),
+        )
+        _finalize_kernel_cache[key] = compiled
     return compiled
 
 
@@ -210,30 +283,15 @@ def sm90_contiguous_grouped_gemm_finalize_fusion(
     stream = torch.cuda.current_stream(a.device).cuda_stream
 
     compiled = _get_compiled_finalize_kernel(
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_local_experts,
-        num_tokens=num_tokens,
-        out_rows=out_rows,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        out_ptr=out_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        token_id_ptr=token_id_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        token_scales_ptr=token_scales_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        ab_dtype=ab_dtype,
-        c_dtype=c_dtype,
-        tile_shape_mn=tile_shape_mn,
-        cluster_shape_mn=cluster_shape_mn,
-        topk=topk,
-        use_fused_finalize=use_fused_finalize,
-        raster_along_m=raster_along_m,
-        enable_pdl=enable_pdl,
+        finalize_kernel_key(
+            a.dtype,
+            out.dtype,
+            tile_shape_mn,
+            cluster_shape_mn,
+            use_fused_finalize,
+            raster_along_m,
+            enable_pdl,
+        )
     )
     compiled(
         a_ptr,
@@ -250,6 +308,8 @@ def sm90_contiguous_grouped_gemm_finalize_fusion(
         num_local_experts,
         num_tokens,
         out_rows,
+        topk,
+        max_active_clusters,
         stream,
     )
     return out

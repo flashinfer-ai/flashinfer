@@ -128,6 +128,8 @@ class BlackwellEpTuningMixin:
     def ep_prepare_fixed(self, workspace, weights):
         """Compile and bind locally; the outer collective agrees before launch."""
         if not hasattr(workspace, "_frontend"):
+            if workspace.config.shared_expert is not None:
+                workspace.bind_shared_weights(weights.shared)
             workspace.prepare(*weights)
             return
         frontend = workspace._frontend
@@ -187,6 +189,8 @@ class BlackwellEpTuningMixin:
         def prepare_inputs():
             execution.prepare_trial_output()
             self.stage_inputs(tensors, workspace, quantize_input=True)
+            if workspace.config.shared_expert is not None:
+                workspace.bind_shared_weights(weights.shared)
 
         _prepare_collectively(prepare_inputs, self.ep_world_size, group)
         AutoTuner.get().choose_with_protocol(

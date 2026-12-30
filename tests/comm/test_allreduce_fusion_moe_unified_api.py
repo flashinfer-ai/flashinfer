@@ -10,26 +10,24 @@ Usage:
     mpirun -np 4 pytest tests/comm/test_allreduce_fusion_moe_unified_api.py -v
 """
 
+import sys
+from pathlib import Path
 from typing import Any
-
-import numpy as np
-import pytest
 
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
 
 from tests.comm.test_helpers.distributed import (
     file_rendezvous,
     gpu_cases,
     run_processes,
 )
-import torch
-import torch.distributed as dist
-
 from flashinfer.comm import (
     AllReduceFusionPattern,
     MNNVLAllReduceFusionWorkspace,

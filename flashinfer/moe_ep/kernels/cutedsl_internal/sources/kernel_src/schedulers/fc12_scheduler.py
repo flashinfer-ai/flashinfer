@@ -11,6 +11,7 @@ from ...api import ImplDesc, OptionalRequirement, ProblemDesc, StaticOrRuntimeIn
 from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.dsl_helpers import ReadyFlag, spin_wait, wait_ready
 from ...helpers.smem_workspace import SmemWorkspace
+from ...communication.nvlink_domain.sm_dispatch.plan import SmDispatchRolePlan
 from ...helpers.utils import ceil_div
 from .base import SchedulerBase, SchedulerWorkTileBase, WorkIdAcquisitionMode
 from .clc_mixed_cga import ClcMixedCgaSchedulerWorker
@@ -21,6 +22,7 @@ from .fc12_mapping import (
     create_fc12_task_mapping_state,
     create_phase_interleaved_fc12_mapping_state,
     make_fc12_done_tile,
+    map_dfc1_pair_work_id,
     map_fc12_linear_work_id,
     map_phase_interleaved_fc12_work_id,
     resolve_phase_interleaved_fc1_claim_target,
@@ -156,8 +158,6 @@ class SharedExpertStreamMixin:
         self._shared_fc1_swizzle = 0
         if not (impl_desc.get("shared_expert_stream", False) and problem_desc.get("shared_expert", False)):
             return
-        if not self.is_swap_ab:
-            raise ValueError("shared_expert tiles need the swap-AB work tile layout.")
         if self.work_id_mode == "cluster_launch_control":
             raise ValueError("shared_expert is not supported with work_id_mode='cluster_launch_control'.")
         if self.cluster_shape_mn[1] != 1:
@@ -170,11 +170,17 @@ class SharedExpertStreamMixin:
             sizes.append(value)
         tokens, gateup, output = sizes
         cluster_m = self.cluster_shape_mn[0]
-        feature_tile = cta_tile_m * cluster_m
+        # Swap-AB: tokens on N, features on the cluster's M; non-swap-AB: tokens on the cluster's M, features on N.
+        if self.is_swap_ab:
+            token_tile, feature_tile = cta_tile_n, cta_tile_m * cluster_m
+        else:
+            token_tile, feature_tile = cta_tile_m * cluster_m, cta_tile_n
         self._shared_tile_n = cta_tile_n
+        self._shared_cta_tile_m = cta_tile_m
+        self._shared_token_tile = token_tile
         self._shared_cluster_m = cluster_m
         self._shared_token_count = tokens
-        self.shared_token_blocks = ceil_div(tokens, cta_tile_n)
+        self.shared_token_blocks = ceil_div(tokens, token_tile)
         self._shared_feature_blocks = (ceil_div(gateup, feature_tile), ceil_div(output, feature_tile))
         self._shared_phase_tiles = tuple(blocks * self.shared_token_blocks for blocks in self._shared_feature_blocks)
         position = impl_desc.get("shared_l2_position")
@@ -229,7 +235,7 @@ class SharedExpertStreamMixin:
         return sizes_ready
 
     @cute.jit
-    def _decode_shared_tile(self, local_id: Int32, phase_offset: int, segment=None) -> SwapAbFc12WorkTileInfo:
+    def _decode_shared_tile(self, local_id: Int32, phase_offset: int, segment=None) -> SchedulerWorkTileBase:
         """Map a shared FC1 (``phase_offset`` 0) or FC2 (1) cluster work id to this CTA's tile, feature block fast.
 
         With ``segment`` = (first feature block, feature block count) the id counts that part of the feature blocks.
@@ -254,18 +260,41 @@ class SharedExpertStreamMixin:
         if cutlass.const_expr(self.non_clc_mixed_cga_config.is_mixed):
             # A fallback cluster's CTAs take their place in the logical preferred cluster their group claims for.
             cta_m = Int32(self._work_id_worker.cta_coord_in_preferred_cluster[0]) % Int32(self._shared_cluster_m)
-        valid_tokens = cutlass.min(
-            Int32(self._shared_token_count) - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
+        phase = Int32(int((BlockPhase.SharedLinear1, BlockPhase.SharedLinear2)[phase_offset]))
+        if cutlass.const_expr(self.is_swap_ab):
+            valid_tokens = cutlass.min(
+                Int32(self._shared_token_count) - token_block * Int32(self._shared_tile_n), Int32(self._shared_tile_n)
+            )
+            return SwapAbFc12WorkTileInfo(
+                expert_idx=Int32(0),
+                tile_m_idx=feature_block * Int32(self._shared_cluster_m) + cta_m,
+                tile_n_idx=token_block,
+                cumulative_data_physical_row=Int32(0),
+                cumulative_sf_physical_row=Int32(0),
+                cumulative_token_block_count=Int32(0),
+                valid_tokens_in_cta_tile=valid_tokens,
+                phase_and_flags=phase,
+            )
+        # Non-swap-AB: the cluster's CTAs split the token block on M; valid rows of the CTA tile (high half) and of
+        # the cluster tile (low half), as the routed decode packs them.
+        cta_token_block = token_block * Int32(self._shared_cluster_m) + cta_m
+        cta_valid = cutlass.min(
+            cutlass.max(Int32(self._shared_token_count) - cta_token_block * Int32(self._shared_cta_tile_m), Int32(0)),
+            Int32(self._shared_cta_tile_m),
         )
-        return SwapAbFc12WorkTileInfo(
+        cluster_valid = cutlass.min(
+            cutlass.max(Int32(self._shared_token_count) - token_block * Int32(self._shared_token_tile), Int32(0)),
+            Int32(self._shared_token_tile),
+        )
+        return NonSwapAbFc12WorkTileInfo(
             expert_idx=Int32(0),
-            tile_m_idx=feature_block * Int32(self._shared_cluster_m) + cta_m,
-            tile_n_idx=token_block,
+            tile_m_idx=cta_token_block,
+            tile_n_idx=feature_block,
             cumulative_data_physical_row=Int32(0),
             cumulative_sf_physical_row=Int32(0),
             cumulative_token_block_count=Int32(0),
-            valid_tokens_in_cta_tile=valid_tokens,
-            phase_and_flags=Int32(int((BlockPhase.SharedLinear1, BlockPhase.SharedLinear2)[phase_offset])),
+            valid_tokens_in_cta_cluster_tile=(cta_valid << Int32(16)) | cluster_valid,
+            phase_and_flags=phase,
         )
 
     @cute.jit
@@ -278,7 +307,7 @@ class SharedExpertStreamMixin:
             local_id = next_id
             next_id = next_id + Int32(self.compute_cluster_count)
         phase_tiles = Int32(self._shared_phase_tiles[fc2])
-        work_tile = make_fc12_done_tile(True)
+        work_tile = make_fc12_done_tile(self.is_swap_ab)
         if local_id < phase_tiles:
             work_tile = self._decode_shared_tile(local_id, fc2)
         else:
@@ -299,7 +328,7 @@ class SharedExpertStreamMixin:
         stage = self._shared_stage
         next_id = self._shared_next
         routed_done = self._routed_done
-        work_tile = make_fc12_done_tile(True)
+        work_tile = make_fc12_done_tile(self.is_swap_ab)
         if stage == Int32(_SHARED_FC1):
             work_tile, stage, next_id, work_id_worker = self._claim_shared_tile(work_id_worker, stage, next_id, 0)
         if cutlass.const_expr(self.shared_fc2_position == "early"):
@@ -1534,10 +1563,159 @@ class PhaseInterleavedFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         return result
 
 
+class SmRolePhaseInterleavedFc12Scheduler(PhaseInterleavedFc12Scheduler):
+    """Phase-interleaved scheduler with per-cluster roles (SM-specialized Rubin dgrad dispatch).
+
+    Persistent clusters whose role index (``dfc2_role_index`` of ``block_idx[2]`` with ``dfc2_role_mask``: the
+    locality-domain parity map, or the stride map when the mask is None; sources/communication/nvlink_domain/sm_dispatch/plan.py) is below
+    ``dfc2_role_clusters`` (dFC2 role) claim Linear1 (dFC2) while it lasts and then Linear2
+    (dFC1), so the tail they would leave idle is filled with dFC1 tiles. The other clusters (dFC1 role)
+    never claim Linear1: they start with the Linear1 stream marked exhausted, so the fused readiness probe of a held
+    consumer takes its probe-only path. Their preact / dFC2-output SMEM is therefore unused by compute and folded into
+    the dynamic 18-unit operand ring, whose last 2-3 lent units stage the rank's NVLink dispatch until the pull drains.
+
+    The role preference replaces the rolling FC1/FC2 cadence of the base claim loop; stream state, mapping and claim
+    path are the base's. Deferred consumer admission only (``defer_consumer_until_full_ready``), so the base's
+    prologue-claim synchronisation is never emitted. Every device use of the role count goes through
+    ``role_plan.role_count_device()``.
+
+    ``dfc1_pairs`` (set by the kernel's unit-ring plan before compilation): the Linear2 stream is mapped in dFC1
+    B-reuse token-block pairs (``map_dfc1_pair_work_id``).
+    """
+
+    @classmethod
+    def impl_desc_require(cls) -> dict[str, type]:
+        return {**super().impl_desc_require(), "dfc2_role_clusters": int,
+                "dfc2_role_mask": OptionalRequirement(Optional[tuple])}
+
+    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+        super().__init__(problem_desc, impl_desc)
+        self.dfc2_role_clusters = impl_desc["dfc2_role_clusters"]
+        self.dfc2_role_mask = impl_desc.get("dfc2_role_mask")
+        self.dfc1_pairs = False
+
+    @property
+    def role_plan(self) -> SmDispatchRolePlan:
+        return SmDispatchRolePlan(
+            launch_clusters=self.launch_cluster_cnt_merge_as_preferred,
+            dfc2_role_clusters=self.dfc2_role_clusters,
+            role_mask=self.dfc2_role_mask,
+        )
+
+    def _dfc2_role_index(self, cluster_idx):
+        return self.role_plan.role_index_device(cluster_idx)
+
+    @cute.jit
+    def assign_device_members(
+        self,
+        *,
+        expert_token_sizes: Optional[cute.Tensor],
+        expert_token_prefix_sum: Optional[cute.Tensor],
+        actual_expert_shape: Optional[Tuple],
+        block_idx: Tuple[Integer, Integer, Integer],
+        smem_workspace: SmemWorkspace,
+        smem_base: cute.Pointer,
+        device_workspace: DeviceWorkspace,
+        is_fallback_cluster: Optional[Boolean] = None,
+    ) -> None:
+        # Spelled out: inside jit code a zero-argument super() is rewritten to super(self.__class__, self).
+        PhaseInterleavedFc12Scheduler.assign_device_members(
+            self,
+            expert_token_sizes=expert_token_sizes,
+            expert_token_prefix_sum=expert_token_prefix_sum,
+            actual_expert_shape=actual_expert_shape,
+            block_idx=block_idx,
+            smem_workspace=smem_workspace,
+            smem_base=smem_base,
+            device_workspace=device_workspace,
+            is_fallback_cluster=is_fallback_cluster,
+        )
+        # dFC1-role clusters never claim Linear1.
+        control_state = self._control_state
+        control_state.fc1_exhausted = Boolean(
+            self._dfc2_role_index(block_idx[2]) >= self.role_plan.role_count_device()
+        )
+        self._control_state = control_state
+
+    @cute.jit
+    def _gen_next_routed_work(self, work_id_offset: Int32 = Int32(0)) -> SchedulerWorkTileBase:
+        """Claim the cluster's preferred stream first, the other one once it is exhausted."""
+        _ = work_id_offset
+        prefer_fc1 = self._dfc2_role_index(cute.arch.block_idx()[2]) < self.role_plan.role_count_device()
+        work_tile = make_fc12_done_tile(self.is_swap_ab)
+        work_id_worker = self._work_id_worker
+        task_mapping_state = self._task_mapping_state
+        control_state = self._control_state
+        fc1_exhausted = control_state.fc1_exhausted
+        fc2_exhausted = control_state.fc2_exhausted
+        stream_has_work = Boolean(False)
+        resolved = Boolean(False)
+
+        while not resolved:
+            if fc1_exhausted and fc2_exhausted:
+                work_tile = make_fc12_done_tile(self.is_swap_ab)
+                resolved = Boolean(True)
+
+            if not resolved:
+                want_fc1 = prefer_fc1
+                if want_fc1 and fc1_exhausted:
+                    want_fc1 = Boolean(False)
+                if (not want_fc1) and fc2_exhausted:
+                    want_fc1 = Boolean(True)
+
+                atomic_counter_index = Int32(1)
+                if want_fc1:
+                    atomic_counter_index = Int32(0)
+                linear_work_id = work_id_worker.claim_next_work(atomic_counter_index)
+                want_fc1 = work_id_worker.claimed_stream_index == Int32(0)
+                cta_id_in_mapping_cluster = _to_fc12_mapping_cta_coord(
+                    work_id_worker.cta_coord_in_preferred_cluster, self.is_swap_ab
+                )
+                phase = Int32(BlockPhase.Linear2)
+                if want_fc1:
+                    phase = Int32(BlockPhase.Linear1)
+                if cutlass.const_expr(self.dfc1_pairs):
+                    work_tile, stream_has_work, task_mapping_state = map_dfc1_pair_work_id(
+                        linear_work_id, phase, cta_id_in_mapping_cluster, task_mapping_state
+                    )
+                else:
+                    work_tile, stream_has_work, task_mapping_state = map_phase_interleaved_fc12_work_id(
+                        linear_work_id, phase, cta_id_in_mapping_cluster, task_mapping_state
+                    )
+                if stream_has_work:
+                    resolved = Boolean(True)
+                else:
+                    if want_fc1:
+                        fc1_exhausted = Boolean(True)
+                    else:
+                        fc2_exhausted = Boolean(True)
+
+        control_state.fc1_exhausted = fc1_exhausted
+        control_state.fc2_exhausted = fc2_exhausted
+        self._work_id_worker = work_id_worker
+        self._task_mapping_state = task_mapping_state
+        self._control_state = control_state
+        return work_tile
+
+    @cute.jit
+    def produce_tail(self) -> None:
+        # Spelled out: the base's zero-argument super() would recurse from this subclass inside jit code.
+        SchedulerBase.produce_tail(self)
+        self._work_id_worker.produce_tail()
+
+    def __new_from_mlir_values__(self, values: list) -> "SmRolePhaseInterleavedFc12Scheduler":
+        result = PhaseInterleavedFc12Scheduler.__new_from_mlir_values__(self, values)
+        result.dfc2_role_clusters = self.dfc2_role_clusters
+        result.dfc2_role_mask = self.dfc2_role_mask
+        result.dfc1_pairs = self.dfc1_pairs
+        return result
+
+
 __all__ = [
     "BlackwellFusedFc12Scheduler",
     "BlackwellFusedExtFc12Scheduler",
     "PhaseInterleavedFc12Scheduler",
+    "SmRolePhaseInterleavedFc12Scheduler",
     "minimum_phase_interleave_hint",
     "minimum_phase_interleave_ring_token_blocks",
 ]

@@ -72,6 +72,8 @@ class Sm100BlockScaledMoeConfig(BlockScaledMoeConfig):
             )
         if self.kernel_variant != "inference":
             raise ValueError("Use Sm100GenphaseMoeConfig for GenPhase.")
+        if self.shared_expert is not None and self.token_back_mode != "epi_warps":
+            raise ValueError("Standard shared fusion requires epi_warps.")
 
 
 class Sm100BlockScaledSymmBuffer(BlockScaledSymmBuffer):

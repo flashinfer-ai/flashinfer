@@ -1745,7 +1745,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         #
         # Specialized Schedule Warp
@@ -2398,6 +2399,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                         # full. We do NOT release a_pipeline here; MMA owns its
                         # consumer_release so each CTA's producer sees the empty arrive.
                         a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                        # A was written by cp.async (generic proxy) and is read by tcgen05.mma
+                        # (async proxy). The a_pipeline completion releases the cp.async writes
+                        # to the generic proxy only, so this thread fences after its acquire
+                        # wait and before relaying to the leader CTA's MMA warp. The PTX
+                        # memory model requires the fence even though current hardware works
+                        # without it.
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         a_sync_transform_pipeline.producer_commit(a_sync_transform_producer_state)
                         a_sync_transform_producer_state.advance()
                         a_consumer_state.advance()
@@ -2745,6 +2753,14 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                                 )
                             else:
                                 a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
+                                # A was written by cp.async (generic proxy) and is read by
+                                # tcgen05.mma (async proxy). The a_pipeline completion releases
+                                # the cp.async writes to the generic proxy only, so the acquire
+                                # wait alone does not make them visible to this thread's
+                                # async-proxy reads. The PTX memory model requires the fence even
+                                # though current hardware works without it. The 2-CTA path
+                                # fences in the A sync transform warp.
+                                cute.arch.fence_proxy("async.shared", space="cta")
                             b_pipeline.consumer_wait(b_consumer_state, peek_b_full_status)
                             a_stage_idx = a_consumer_state.index
                             b_stage_idx = b_consumer_state.index
@@ -3351,8 +3367,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             # Wait for C store complete
             #
             c_pipeline.producer_tail()
-
-        cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _apply_swiglu_epilogue(
@@ -4225,6 +4241,11 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
 
         # Check A/B layout
         if not (a_major == "k" and b_major == "k"):
+            return False
+
+        # SFA is gathered with 16 B cp.async.cg copies, so each scale row must
+        # be a multiple of 16 bytes.
+        if (k // sf_vec_size * sf_dtype.width // 8) % 16 != 0:
             return False
         return True
 

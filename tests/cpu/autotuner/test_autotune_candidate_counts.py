@@ -106,6 +106,26 @@ def test_cute_dsl_moe(enumerator):
     assert len(getattr(tuner, enumerator)()) <= K
 
 
+def test_batch_invariant_bf16_profiles_no_flashinfer_candidates():
+    """cuDNN selects the batch-invariant plan even inside autotune()."""
+    from unittest.mock import patch
+
+    import flashinfer
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm.batch_invariant import cudnn_gemm
+
+    a = torch.empty(16, 128, dtype=torch.bfloat16, device="meta")
+    b = torch.empty(128, 256, dtype=torch.bfloat16, device="meta")
+    with (
+        patch.object(AutoTuner, "choose_one") as choose,
+        patch.object(cudnn_gemm, "bf16_gemm") as gemm,
+        flashinfer.autotune(),
+    ):
+        flashinfer.mm_bf16(a, b, backend="auto", batch_invariant=True)
+    gemm.assert_called_once()
+    choose.assert_not_called()
+
+
 def test_batch_invariant_top_k():
     from flashinfer.gemm.batch_invariant import tuning
 

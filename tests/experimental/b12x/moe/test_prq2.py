@@ -132,7 +132,7 @@ def test_gated_a16_rejects_wrong_fc1_dtypes_before_reordering():
         num_experts=e,
         activation="silu",
         group_size=128,
-        activation_mode="a16",
+        row_planes=False,
     )
     with pytest.raises(ValueError, match="seeds must be"):
         prepare_prq2_moe_weights(wide, up_scale, down_seed, down_scale, **kwargs)
@@ -173,7 +173,7 @@ def test_uint8_seeds_at_any_address_or_stride_prepare_like_aligned_ones(
             intermediate_size=i,
             num_experts=e,
             activation=activation,
-            activation_mode=mode,
+            row_planes=mode == "a4",
         )
         return prepared.w13, prepared.w13_scale, prepared.w2, prepared.w2_scale
 

@@ -9,6 +9,12 @@ from flashinfer.hyperconnection import HCApplyContext, HCSumState
 from .api import HCSumPlan
 
 
+def _small_rows(plan):
+    # W8A16 plans take the fused small-T path beyond 24 rows.
+    small_rows = getattr(plan, "_small_rows", None)
+    return small_rows() if small_rows is not None else 24
+
+
 class HCSumRuntime:
     """Allocator-backed HC execution for a sequential inference lane.
 
@@ -21,7 +27,12 @@ class HCSumRuntime:
     """
 
     def __init__(self, plan, *, deterministic=False):
-        if not isinstance(plan, HCSumPlan) or type(deterministic) is not bool:
+        if not isinstance(plan, HCSumPlan):
+            from .weight_only import HCSumW8A16Plan
+
+            if not isinstance(plan, HCSumW8A16Plan):
+                raise ValueError("runtime requires an HC plan")
+        if type(deterministic) is not bool:
             raise ValueError("runtime requires an HCSumPlan and a bool mode")
         with torch.cuda.device(plan.up.device):
             if torch.cuda.is_current_stream_capturing():
@@ -29,7 +40,9 @@ class HCSumRuntime:
         self.plan = plan
         self.deterministic = deterministic
         self._small_down = torch.zeros(
-            (24, plan.kpad), dtype=plan.up.dtype, device=plan.up.device
+            (_small_rows(plan), plan.kpad),
+            dtype=plan.norm.dtype,
+            device=plan.norm.device,
         )
 
     def mix(self, residual, prepared=None):
@@ -42,17 +55,12 @@ class HCSumRuntime:
             if prepared is not None and prepared.matches(residual)
             else plan.bootstrap(residual)
         )
-        # A contiguous odd-row partition starts at a 16-byte offset. The
-        # small-T CuTe vector load needs 32-byte alignment; keep exact carried
-        # statistics instead of recomputing from rounded residuals.
         if not isinstance(sums, torch.Tensor):
             raise ValueError("prepared sum_sq must be a Tensor")
-        if rows <= 24 and sums.data_ptr() % 32:
-            sums = sums.clone(memory_format=torch.contiguous_format)
         ws = plan._allocate_workspace(
             rows,
             deterministic=self.deterministic,
-            small_down=self._small_down[:rows] if rows <= 24 else None,
+            small_down=self._small_down[:rows] if rows <= _small_rows(plan) else None,
         )
         mixed, alpha = plan.mix(residual, sums, ws)
         return mixed, HCApplyContext(

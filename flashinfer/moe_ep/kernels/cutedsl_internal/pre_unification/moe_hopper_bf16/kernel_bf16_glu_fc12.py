@@ -190,8 +190,10 @@ class Sm90SwigluBf16Fc12Kernel:
         # only R2S-stages FC1 output; the empty warp issues the TMA store,
         # waits completion, and release-publishes fc1_done -- hoisting the
         # publication ahead of the epilogue's consume_next / boundary path.
-        # Ping-pong keeps the in-epilogue store because it already
-        # publishes fc1_done before consume_next.
+        # Ping-pong keeps the in-epilogue store (its retire section already
+        # publishes before consume_next, and measured coop+offload loses
+        # to ping-pong by 8-30%); capability gate, not an error, so a
+        # heuristic sweep can mix both.
         self.fc1_store_offload = fc1_store_offload and not self.pingpong
         # Early fc1_done publication: publish right after the tile's
         # synchronous store lands, ahead of consume_next and the
@@ -753,7 +755,9 @@ class Sm90SwigluBf16Fc12Kernel:
         if fit >= 88:
             self.epi_aux_reg_cnt = fit
         else:
-            # Without room for the store server, publish fc1_done early.
+            # No room for the store server: fall back to early fc1_done
+            # publication, which recovers most of the mid-token win
+            # without a dedicated warp.
             self.fc1_store_offload = False
             self.fc1_early_done_publish = True
             self.epi_aux_reg_cnt = 24

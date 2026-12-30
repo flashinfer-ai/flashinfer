@@ -2089,11 +2089,13 @@ def test_source_tile_boundary_graph(heads, prefix, dtype):
 
 @pytest.mark.parametrize("heads", [64, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_softmax_score_jumps(heads, dtype):
+@pytest.mark.parametrize("threshold", [0.0, 6.0])
+def test_softmax_score_jumps(heads, dtype, threshold):
     batch = torch.cuda.get_device_properties(0).multi_processor_count + 1
     # The first two BK128 tiles initialize both softmax streams at zero.
-    # The following two tiles straddle the six-log2 update boundary. This
-    # checks both retained-anchor and rescaling paths.
+    # The following two tiles straddle the six-log2 update boundary, checking
+    # both exact rescaling (threshold=0.0) and deferred-anchor (threshold=6.0)
+    # retained-anchor/rescaling paths.
     q = torch.zeros((batch, 1, heads, 512), device="cuda", dtype=dtype)
     q[..., 1] = 1
     swa = torch.zeros((1, 256, 512), device="cuda", dtype=q.dtype)
@@ -2123,6 +2125,11 @@ def test_softmax_score_jumps(heads, dtype):
         max_extra_topk=384,
         use_attention_sinks=True,
         return_lse=True,
+        tuning=(
+            None
+            if threshold == 0.0
+            else MLAAttentionTuning(softmax_rescale_threshold_log2=threshold)
+        ),
     )
     softmax_scale = 0.6931471805599453
     meta = prepare_sparse_mla_indices(
@@ -2167,6 +2174,7 @@ def test_softmax_score_jumps(heads, dtype):
             ci,
             attention_sinks=attention_sinks,
             softmax_scale=softmax_scale,
+            p_scale=448.0 * 2.0**-threshold,
         )
         assert torch.isfinite(out).all()
         if dtype == torch.float8_e4m3fn:
@@ -2215,6 +2223,7 @@ def test_softmax_rescale_threshold_log2(dtype, rows, heads, capacity, threshold)
         max_topk=capacity, q_dtype=dtype, use_attention_sinks=True, return_lse=True
     )
     results = {}
+    compile_specs = {}
     for value in (None, 0.0, threshold):
         wrapper = BatchSparseMLADecodePagedTSWrapper()
         wrapper.plan(
@@ -2224,6 +2233,7 @@ def test_softmax_rescale_threshold_log2(dtype, rows, heads, capacity, threshold)
             **args,
             tuning=MLAAttentionTuning(softmax_rescale_threshold_log2=value),
         )
+        compile_specs[value] = wrapper.state["compile_spec"]
         meta = prepare_sparse_mla_indices(wrapper, q, kv, indices)
         results[value] = wrapper.run(
             q, kv, **meta, attention_sinks=attention_sinks, softmax_scale=softmax_scale
@@ -2254,11 +2264,15 @@ def test_softmax_rescale_threshold_log2(dtype, rows, heads, capacity, threshold)
     else:
         torch.testing.assert_close(out.double(), ref, atol=8e-4, rtol=0.01)
     torch.testing.assert_close(lse.double(), ref_lse, atol=2e-4, rtol=1e-4)
-    # None keeps the schedule's default: exact maxima, or (on some BF16
-    # schedules) a fixed six-binade deferral. An explicit value replaces it,
-    # so exactly one of the explicit plans reproduces the default output.
-    default_out = results[None][0]
-    assert torch.equal(results[0.0][0], default_out) != torch.equal(out, default_out)
+    # None and 0.0 both select exact online-softmax rescaling across every
+    # schedule, while a positive threshold compiles a distinct deferred-anchor
+    # kernel.
+    default_out, default_lse = results[None]
+    assert torch.equal(results[0.0][0], default_out)
+    assert torch.equal(results[0.0][1], default_lse)
+    assert compile_specs[None] == compile_specs[0.0]
+    assert compile_specs[threshold] != compile_specs[0.0]
+    assert compile_specs[threshold].kernel.softmax_rescale_threshold_log2 == threshold
 
 
 @pytest.mark.parametrize(

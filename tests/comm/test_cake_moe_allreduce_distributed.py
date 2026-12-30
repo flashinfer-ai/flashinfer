@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import multiprocessing as mp
-import socket
 import time
 from collections.abc import Callable
 
@@ -14,7 +12,12 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.jit import cake_trtllm_moe_allreduce_union as union
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
 
 HIDDEN_SIZE = 7168
@@ -56,17 +59,6 @@ WORKER_TIMEOUT_SECONDS = 20 * 60
 PUBLIC_WORKSPACE_CONTROL_INDEX_FACTOR = 3
 PUBLIC_WORKSPACE_PHASE_I32_OFFSET = 2
 PUBLIC_POINTER_PHASE_TRACE = (0, 1, 2, 0)
-
-
-def _get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
-            sock.bind(("::1", 0))
-            return int(sock.getsockname()[1])
 
 
 def _bounded_rand(
@@ -269,13 +261,13 @@ def _reduction_worker(
     world_size: int,
     rank: int,
     dtype: torch.dtype,
-    distributed_init_port: int,
+    init_method: str,
 ) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -352,14 +344,7 @@ def _reduction_worker(
             allreduce_ref = _rank_order_state_allreduce(local, dtype, group)
             allreduce_ref_f32 = allreduce_ref.float()
             residual_ref = (allreduce_ref_f32 + residual_in.float()).to(dtype)
-            residual_ref_f32 = residual_ref.float()
-            norm_ref = (
-                residual_ref_f32
-                * torch.rsqrt(
-                    residual_ref_f32.square().mean(dim=-1, keepdim=True) + rms_eps
-                )
-                * rms_gamma.float()
-            ).to(dtype)
+            norm_ref = rms_norm_reference(residual_ref, rms_gamma, eps=rms_eps)
 
             # Calls without the all-reduce output run the same kernels against
             # the loader-owned scratch tensor; the rows below cover its first
@@ -500,41 +485,12 @@ def _run_distributed(
     if unsupported:
         pytest.skip(f"Cake MoE all-reduce requires SM100/SM103 devices: {unsupported=}")
 
-    context = mp.get_context("spawn")
-    distributed_init_port = _get_open_port()
-    processes = [
-        context.Process(
-            target=worker,
-            args=(world_size, rank, dtype, distributed_init_port),
-            name=f"cake-moe-allreduce-rank-{rank}",
+    with file_rendezvous() as init_method:
+        run_processes(
+            worker,
+            [(world_size, rank, dtype, init_method) for rank in range(world_size)],
+            timeout=WORKER_TIMEOUT_SECONDS,
         )
-        for rank in range(world_size)
-    ]
-    for process in processes:
-        process.start()
-    deadline = time.monotonic() + WORKER_TIMEOUT_SECONDS
-    for process in processes:
-        process.join(timeout=max(0.0, deadline - time.monotonic()))
-    timed_out = [process for process in processes if process.is_alive()]
-    for process in timed_out:
-        process.terminate()
-    for process in timed_out:
-        process.join(timeout=10)
-    still_alive = [process for process in timed_out if process.is_alive()]
-    for process in still_alive:
-        process.kill()
-    for process in still_alive:
-        process.join(timeout=10)
-    timed_out_names = {process.name for process in timed_out}
-    failures = [
-        (
-            process.name,
-            "timeout" if process.name in timed_out_names else process.exitcode,
-        )
-        for process in processes
-        if process.exitcode != 0
-    ]
-    assert not failures, f"distributed Cake MoE all-reduce workers failed: {failures}"
 
 
 _DISTRIBUTED_CASES = (

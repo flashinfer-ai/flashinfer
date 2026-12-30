@@ -34,6 +34,7 @@ from flashinfer.comm import (
     create_allreduce_fusion_workspace,
     is_mnnvl_cutedsl_supported,
 )
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
 pytestmark = [
     pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
@@ -242,12 +243,7 @@ def test_residual_rms_norm(distributed_group):
             assert returned.data_ptr() == norm_out.data_ptr()
             # The reduced sum and the residual are each rounded to BF16 once.
             _assert_bf16_of(residual_out, prenorm, ulps=2, magnitude=magnitude)
-            values = residual_out.float()
-            expected_norm = (
-                values
-                * torch.rsqrt(values.square().mean(-1, keepdim=True) + RMS_EPS)
-                * gamma.float()
-            )
+            expected_norm = rms_norm_reference(residual_out.float(), gamma, eps=RMS_EPS)
             _assert_bf16_of(norm_out, expected_norm, ulps=2)
     finally:
         workspace.destroy()
@@ -293,12 +289,7 @@ def test_residual_rms_norm_dynamic_fp8(distributed_group):
             )
             assert returned.data_ptr() == quant_out.data_ptr()
             _assert_bf16_of(residual_out, prenorm, ulps=2, magnitude=magnitude)
-            values = residual_out.float()
-            norm = (
-                values
-                * torch.rsqrt(values.square().mean(-1, keepdim=True) + RMS_EPS)
-                * gamma.float()
-            )
+            norm = rms_norm_reference(residual_out.float(), gamma, eps=RMS_EPS)
             scale = (norm.abs().amax(-1, keepdim=True) / FP8_MAX).clamp(min=MIN_SCALE)
             torch.testing.assert_close(scale_out, scale, rtol=1e-3, atol=0)
             # Round-to-nearest E4M3 is within half a step: 2**-4 relative for

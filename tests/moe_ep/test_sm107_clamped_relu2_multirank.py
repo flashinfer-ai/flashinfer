@@ -78,12 +78,10 @@ def test_clamped_relu2_layer_ep4(decode):
         ).int()
         scores = torch.softmax(torch.randn(capacity, topk, device="cuda"), dim=-1)
         t = MoEEpTensors(x, ids, scores)
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import (
-            pre_unification as staging_pkg,
-        )
+        from flashinfer.moe_ep.backends.mega.kernel import quant_stage
 
         with patch.object(
-            staging_pkg, "fused_quant_stage", wraps=staging_pkg.fused_quant_stage
+            quant_stage, "fused_quant_stage", wraps=quant_stage.fused_quant_stage
         ) as stage:
             layer.forward(t)
             assert stage.call_count == 1

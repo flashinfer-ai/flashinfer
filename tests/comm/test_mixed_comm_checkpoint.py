@@ -14,8 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import socket
-
 import pytest
 import torch
 import torch.distributed as dist
@@ -30,12 +28,7 @@ from flashinfer.comm.mixed_comm import (
 )
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.utils import get_compute_capability
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 def _addresses(handler: MixedCommHandler) -> tuple:
@@ -73,11 +66,11 @@ def _set_input(
     )
 
 
-def _run_checkpoint_worker(rank: int, world_size: int, port: int) -> None:
+def _run_checkpoint_worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -208,9 +201,10 @@ def test_graph_replay_after_mixed_comm_checkpoint_restore() -> None:
     if not run_mixed_comm.is_compute_capability_supported(compute_capability_number):
         pytest.skip(f"run_mixed_comm is not supported on sm{compute_capability_number}")
 
-    mp.spawn(
-        _run_checkpoint_worker,
-        args=(2, _free_port()),
-        nprocs=2,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _run_checkpoint_worker,
+            args=(2, init_method),
+            nprocs=2,
+            join=True,
+        )

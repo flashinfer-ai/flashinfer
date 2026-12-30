@@ -69,10 +69,11 @@ out = wrapper.run(q, k, v, block_indptr, block_indices)  # [B, Sq, Hq, D]
 
 The Q tile is the largest row-pure tile: Swaps Q8/Q16/Q32 or Keeps Q64/Q128,
 capped at Q32 for KV blocks under 64 tokens. Q64 with coarse KV blocks uses
-KV256 routes; other plans use KV128. `softmax_rescale_threshold_log2` (0-8,
-default 8) lets a Q64/KV256 or Q128/KV128 row keep its exponent anchor while
-the row maximum rises by at most that many binades; 0 rescales on every new
-maximum.
+KV256 routes; other plans use KV128. `tuning=AttentionTuning(softmax_rescale_threshold_log2=T)`
+(or the legacy `softmax_rescale_threshold_log2` keyword; default `0.0`, bounds
+`[0, 8]` for FP8/FP16 P and `[0, 32]` for BF16 P) lets a Q64/KV256 or
+Q128/KV128 row keep its exponent anchor while the row maximum rises by at most
+`T` binades; `0.0` rescales on every new maximum.
 
 ## Lifecycle and ownership
 

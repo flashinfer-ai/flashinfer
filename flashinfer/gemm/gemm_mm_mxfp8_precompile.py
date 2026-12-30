@@ -12,12 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 import torch
 from filelock import FileLock
 
-from ..utils import get_device_index
+from ..utils import get_device_index, get_sm_budget
 from .gemm_mm_fp4_cute_dsl import (
     _available_host_memory_bytes,
+    _block_scaled_kernel_cache_key,
     _blockscaled_mxfp8_gemm_cache_key_files,
     _make_blockscaled_gemm_compile_fn,
     _mm_mxfp8_cache_key,
+    _mm_mxfp8_use_clc_scheduler,
     _mxfp8_blockscaled_kernel_disk_name,
 )
 
@@ -55,12 +57,12 @@ def make_mm_mxfp8_compile_fn(cache_key):
         Sm100BlockScaledSplitKGemmKernel,
     )
 
-    sf_vec_size, tile, cluster, swap, prefetch, pdl, dtype, slices = cache_key
+    sf_vec_size, tile, cluster, swap, prefetch, pdl, dtype, slices, clc = cache_key
     kernel = (
         Sm100BlockScaledSplitKGemmKernel(sf_vec_size, tile, slices, pdl)
         if slices > 1
         else Sm100BlockScaledPersistentDenseGemmKernel(
-            sf_vec_size, tile, cluster, prefetch, pdl
+            sf_vec_size, tile, cluster, prefetch, pdl, use_clc_scheduler=clc
         )
     )
     return _make_blockscaled_gemm_compile_fn(
@@ -145,6 +147,7 @@ def _run_mm_mxfp8_precompile_pool(payloads, workers):
 def precompile_mm_mxfp8_tactics(
     tactics, m, n, k, enable_pdl, out_dtype, kernel_cache, device
 ):
+    from ..cute_dsl.utils import get_max_active_clusters
     from ..jit.core import get_tmpdir
     from ..jit.cute_dsl_core import (
         JitSpecCuteDsl,
@@ -159,6 +162,7 @@ def precompile_mm_mxfp8_tactics(
     ):
         return
     device_index = get_device_index(device)
+    budget = get_sm_budget()
     # Compilation-target lookup depends on the current device.
     with torch.cuda.device(device_index):
         source_hash = _hash_source_files(_blockscaled_mxfp8_gemm_cache_key_files())
@@ -177,21 +181,46 @@ def precompile_mm_mxfp8_tactics(
                 return
             payloads = {}
             for tile, cluster, swap, prefetch, slices in tactics:
-                key = _mm_mxfp8_cache_key(
-                    32, tile, cluster, swap, prefetch, enable_pdl, out_dtype, slices
-                )
-                if (device_index, key) in kernel_cache:
-                    continue
-                name = _mxfp8_blockscaled_kernel_disk_name(key, 1, None)
-                spec = JitSpecCuteDsl("mm_mxfp8", name, None, source_hash)
-                if spec.is_compiled:
-                    continue
-                payloads[name] = dict(
-                    kernel_name=name,
-                    cache_key=key,
-                    device_index=device_index,
-                    source_sha256=source_hash,
-                )
+                kernel_m, kernel_n = (n, m) if swap else (m, n)
+                # Autotune buckets round M up, so a smaller M in this bucket
+                # may run the static kernel: compile it even when M picks CLC.
+                clc_options = [False]
+                if _mm_mxfp8_use_clc_scheduler(
+                    tile,
+                    cluster,
+                    kernel_m,
+                    kernel_n,
+                    slices,
+                    get_max_active_clusters(cluster[0] * cluster[1]),
+                ):
+                    clc_options.append(True)
+                for clc in clc_options:
+                    key = _mm_mxfp8_cache_key(
+                        32,
+                        tile,
+                        cluster,
+                        swap,
+                        prefetch,
+                        enable_pdl,
+                        out_dtype,
+                        slices,
+                        clc,
+                    )
+                    if (
+                        _block_scaled_kernel_cache_key(device_index, key, budget)
+                        in kernel_cache
+                    ):
+                        continue
+                    name = _mxfp8_blockscaled_kernel_disk_name(key, 1, None)
+                    spec = JitSpecCuteDsl("mm_mxfp8", name, None, source_hash)
+                    if spec.is_compiled:
+                        continue
+                    payloads[name] = dict(
+                        kernel_name=name,
+                        cache_key=key,
+                        device_index=device_index,
+                        source_sha256=source_hash,
+                    )
             # One new specialization is cheaper to compile in the caller.
             if len(payloads) > 1:
                 _run_mm_mxfp8_precompile_pool(

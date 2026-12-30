@@ -149,6 +149,10 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 from cuda.bindings import driver as cuda_drv
 from cutlass import Float32, Int32
+from ....common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    canonicalize_softmax_rescale_threshold_log2,
+)
 from ....device.tensor_map import create_tensor_map_ragged_from_tensor
 from ....device.quant_output import quant_output_format
 
@@ -217,9 +221,6 @@ PIPELINE_BARRIER_BYTES_PER_STAGE = 2 * cutlass.Int64.width // 8
 EARLY_TILE_SUM_DENSE_REGISTER_BUDGET = (176, 80, 80)
 EARLY_TILE_SUM_CAUSAL_REGISTER_BUDGET = (184, 88, 56)
 
-# Lazy-correction margin for BF16 V. cuDNN and FA4 use 8.
-CORR_SKIP_THRESHOLD_LOG2 = 8.0
-
 
 class FmhaTs:
     """Warp-specialised persistent FMHA kernel using the TS framework.
@@ -273,6 +274,9 @@ class FmhaTs:
         grouped-query attention with an even repeat count.
     enable_skip_correction : bool, optional
         Enable skip-correction for softmax rescaling (default: True).
+    softmax_rescale_threshold_log2 : float, optional
+        Keep the running row max while a tile raises it by at most this many
+        log2 units (default: 0.0 for exact rescaling).
     uses_ldtm_stat : bool, optional
         Use ``tcgen05.ld.red.max`` (LDTM.STAT) to fuse the per-chunk row_max
         into the TMEM S load on the non-masked path (default: False). The
@@ -345,6 +349,7 @@ class FmhaTs:
         sage_scale_layout: SageScaleLayout | None = None,
         out_sf_dtype: type | None = None,
         enable_pdl: bool = False,
+        softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
     ) -> None:
         """Initialize mode-specific tiling, dtype, and schedule configuration."""
         q_dtype = in_qk_dtype or cutlass.Float16
@@ -514,15 +519,23 @@ class FmhaTs:
             cfg.num_regs_correction = 88
             cfg.num_regs_other = 56
         cfg.enable_skip_correction = enable_skip_correction
-        # VC-Attention skips no correction. The skip keeps a stale row max,
-        # under which a larger score codes past VC_EXPCAST_CODE_BIAS and out of
-        # the E4M3 range. The exact per-tile max keeps every code at or below it.
-        # E4M3 V skips none either. A stale row max lets P reach 2^threshold, so
-        # P can only be scaled by 1 before the E4M3 cast and every P below 2^-10
-        # rounds to zero while the row sum still counts it. The exact max keeps
-        # P at or below 1, scaled by 448, which holds P down to 2^-18.
-        if enable_skip_correction and not cfg.vc_attention and v_dtype.width == 16:
-            cfg.corr_skip_threshold_log2 = CORR_SKIP_THRESHOLD_LOG2
+        # Validate against effective PV/P MMA dtype (``v_dtype = cfg.v_mma_dtype``).
+        # VC-Attention requires exact row maxes (0.0) so quantized scores stay
+        # within VC_EXPCAST_CODE_BIAS and the E4M3 range.
+        resolved_threshold = canonicalize_softmax_rescale_threshold_log2(
+            softmax_rescale_threshold_log2,
+            p_dtype=v_dtype,
+        )
+        if resolved_threshold > 0.0 and cfg.vc_attention:
+            raise ValueError(
+                "VC-Attention requires softmax_rescale_threshold_log2 == 0.0"
+            )
+        if resolved_threshold > 0.0 and not enable_skip_correction:
+            raise ValueError(
+                "positive softmax_rescale_threshold_log2 requires "
+                "enable_skip_correction=True"
+            )
+        cfg.softmax_rescale_threshold_log2 = resolved_threshold
         cfg.uses_ldtm_stat = uses_ldtm_stat
         cfg.fp8_psmem_early_token = fp8_psmem_early_token or cfg.is_fp8_q_nvfp4_kv
         cfg.d192_p_in_smem = d192_p_in_smem
