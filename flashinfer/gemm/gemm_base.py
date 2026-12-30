@@ -13829,17 +13829,25 @@ def _heuristic_func_bmm_fp8(
         else:
             heuristic_backends.append("cudnn")
 
-    # SM12x CUTLASS copies the full weight to pad N to 128. In the
-    # measured M ranges prefer cuBLAS when that copy is needed. With
-    # aligned N the winner varies across devices and cache conditions.
-    # Keep CUTLASS first for unaligned K: cuBLASLt can find no algorithm.
+    # SM12x CUTLASS copies the full (B, K, N) weight to pad N to 128. In the
+    # measured M ranges prefer cuBLAS when that copy is needed. On large weights
+    # (>= 128 MiB, e.g. FP8 LM heads verified during speculative decoding), the
+    # full-weight pad copy also dominates M=3..32 (3.3-4.2x slower on GB10 and
+    # 3.6x on RTX PRO 6000 for 202048x6656, plus ~1.34 GiB temp buffer). With
+    # aligned N the winner varies across devices and cache conditions. Keep
+    # CUTLASS first for unaligned K: cuBLASLt can find no algorithm.
+    _sm12x_pad_copy_weight_bytes = 128 * 1024 * 1024
     if (
         "cutlass_sm12x" in heuristic_backends
         and "cublas" in heuristic_backends
         and n % 128 != 0
         and n % 16 == 0
         and k % 16 == 0
-        and (m <= 2 or 33 <= m <= 128)
+        and (
+            m <= 2
+            or 33 <= m <= 128
+            or (m <= 128 and batch * n * k >= _sm12x_pad_copy_weight_bytes)
+        )
     ):
         heuristic_backends.remove("cutlass_sm12x")
         heuristic_backends.append("cutlass_sm12x")

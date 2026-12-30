@@ -315,6 +315,41 @@ def test_sm12x_keeps_cutlass_first_without_gpu(monkeypatch, m, n, k):
     assert mm_actual == expected
 
 
+@pytest.mark.parametrize("m", [3, 4, 16, 32])
+@pytest.mark.parametrize(
+    "n,k,expected",
+    [
+        # Large unaligned FP8 LM heads (>= 128 MiB): prefer cuBLAS at M=3..32.
+        (202048, 6656, ["cublas", "cudnn", "cutlass_sm12x"]),
+        (128320, 4096, ["cublas", "cudnn", "cutlass_sm12x"]),
+        # Large aligned N (no pad copy): keep CUTLASS first.
+        (151936, 5120, ["cutlass_sm12x", "cublas", "cudnn"]),
+        (202112, 6656, ["cutlass_sm12x", "cublas", "cudnn"]),
+        # Small unaligned weight at M=3..32: preserve #10168 route.
+        (64, 32, ["cutlass_sm12x", "cublas", "cudnn"]),
+    ],
+)
+def test_bmm_fp8_heuristic_sm12x_large_unaligned_weight_without_gpu(
+    monkeypatch, m, n, k, expected
+):
+    """Avoid SM12x CUTLASS weight-pad copy on large unaligned FP8 heads at M=3..32."""
+    monkeypatch.setattr(gemm_base, "_match_sm_version", lambda dev, vers: "120" in vers)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: True)
+
+    a = torch.empty((1, m, k), dtype=torch.float8_e4m3fn, device="meta")
+    b = torch.empty((1, k, n), dtype=torch.float8_e4m3fn, device="meta")
+    actual = gemm_base._heuristic_func_bmm_fp8(
+        ["cudnn", "cublas", "cutlass"], a, b, None, None, torch.bfloat16
+    )
+    assert actual == expected
+
+    mm_actual = gemm_base._heuristic_func_mm_fp8(
+        ["cudnn", "cublas", "cutlass"], a[0], b.transpose(1, 2)[0]
+    )
+    assert mm_actual == expected
+
+
 def test_cudnn_fp8_tuning_shares_one_all_plans_graph(monkeypatch):
     """Tuning enumerates and times cuDNN tactics on one policy=ALL graph per
     (n, k, dtypes) and M tier; serving builds only the winner at the bucket's
