@@ -1943,16 +1943,20 @@ def test_mm_fp4_l2_policy_rule():
 
 
 @pytest.mark.parametrize(
-    "backend,m,n,k",
+    "backend,m,n,k,tactic",
     [
-        ("cute-dsl", 128, 512, 512),
-        ("cute-dsl", 8, 2048, 4096),
-        ("cutedsl_low_latency", 8, 1280, 2944),
-        ("b12x", 128, 512, 512),
+        ("cute-dsl", 128, 512, 512, None),
+        ("cute-dsl", 8, 2048, 4096, ((128, 8), (1, 1), True, False, "sm100sk", 4)),
+        ("cutedsl_low_latency", 8, 1280, 2944, None),
+        ("b12x", 128, 512, 512, None),
     ],
 )
-def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
+def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k, tactic):
+    from flashinfer.gemm import gemm_base
+
     cc = get_compute_capability(torch.device("cuda"))
+    if tactic is not None and cc not in ((10, 0), (10, 3)):
+        pytest.skip("The split-K FP4 kernel requires SM100/SM103.")
     if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
         pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -1963,20 +1967,18 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     b_fp4, b_sf = nvfp4_quantize(b, b_global_sf, do_shuffle=False)
     alpha_value = (1.0 / (a_global_sf * b_global_sf)).item()
     alpha = torch.tensor(alpha_value, device="cuda")
+    operands = [a_fp4, b_fp4.T, a_sf, b_sf.T, alpha, torch.bfloat16]
 
     def run():
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-        mm_fp4(
-            a_fp4,
-            b_fp4.T,
-            a_sf,
-            b_sf.T,
-            alpha,
-            torch.bfloat16,
-            out,
-            backend=backend,
-            enable_pdl=True,
-        )
+        if tactic is None:
+            mm_fp4(*operands, out, backend=backend, enable_pdl=True)
+        else:
+            workspace = torch.empty(1, device="cuda", dtype=torch.uint8)
+            runner = gemm_base._cute_dsl_gemm_fp4_runner(  # pyright: ignore[reportPrivateUsage]
+                *cc, True, torch.bfloat16, True
+            )
+            runner(inputs=[*operands, out, 16, True, workspace], tactic=tactic)
         return out
 
     expected = run()
