@@ -1349,11 +1349,11 @@ def test_mm_fp4_cudnn_auto_declines_untransposed_b_descale(use_nvfp4):
     assert accepted(b_sf) is False
 
 
-def test_mm_fp4_auto_rejects_untransposed_b_descale_sm100():
+def test_mm_fp4_auto_rejects_untransposed_b_descale_sm100_sm103():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
-    if get_compute_capability(torch.device("cuda")) != (10, 0):
-        pytest.skip("requires SM100 CUTLASS FP4 GEMM")
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100 or SM103 CUTLASS FP4 GEMM")
 
     torch.manual_seed(42)
     a_fp4, a_sf, b_fp4, b_sf = _quantized_fp4_operands(128, 256, 512, use_nvfp4=True)
