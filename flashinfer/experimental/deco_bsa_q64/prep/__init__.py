@@ -5,10 +5,10 @@ from collections.abc import Callable
 
 import torch
 
-from flashinfer.experimental.deco_bsa_q64._shared.constants import TENSOR_ALIGNMENT
-from flashinfer.experimental.deco_bsa_q64._shared.constants import HEAD_DIM
-from flashinfer.experimental.deco_bsa_q64._shared.inputs import sample_rows
-from flashinfer.experimental.deco_bsa_q64._shared.runtime import (
+from flashinfer.cute_dsl.attention.deco_attention import TENSOR_ALIGNMENT
+from flashinfer.cute_dsl.attention.deco_attention.constants import HEAD_DIM
+from flashinfer.cute_dsl.attention.deco_attention.inputs import sample_rows
+from flashinfer.cute_dsl.attention.deco_attention.runtime import (
     carve,
     num_sms,
     workspace_bytes,

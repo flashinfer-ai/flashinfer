@@ -6,12 +6,12 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
     bf16x2,
     u2f,
     warp_sum,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     cp_async16,
     gptr,
     load_invariant,
@@ -19,8 +19,8 @@ from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
     sptr,
     store_vector,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.constants import INV_SQRT_HEAD_DIM
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import INV_SQRT_HEAD_DIM
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
     ld_shared_f32_v4_pred,
 )
 

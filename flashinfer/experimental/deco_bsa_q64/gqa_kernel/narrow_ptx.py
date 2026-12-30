@@ -15,29 +15,61 @@
 from cutlass.cute.typing import Float32, Int32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
+from flashinfer.cute_dsl.attention.deco_attention.common.ptx import (
     asm,
     early,
     f32,
     i32,
     tied,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
     RESCALE_THRESHOLD,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
     f32_literal,
 )
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     TO_GRID,
     ULP,
     _block_sums_decl,
-    _block_sums_ptx_gather,
     _landed_bits,
 )
+
+
+def _block_sums_ptx_gather(y, outs, qsel):
+    """_block_sums_ptx for y entries 2, 3 (and 6, 7) zero, with one shuffle level instead of two: lane q < 2 forms the
+    sum of block pair q of row r as (y_q + y_(q^2)) + (y_(q^1) + y_(q^3)) (the partials of lanes q, q ^ 2, q ^ 1, q ^ 3
+    of the quad), the same f16x2 additions in the same pairing and operand order as the reduce-scatter; lanes 2, 3
+    take +0 (their reduce-scatter adds zeros)."""
+    assert y[2] == "0" and y[3] == "0" and y[6] == "0" and y[7] == "0"
+    body = [
+        f"and.b32 bs_u, {qsel}, 1;",
+        "setp.ne.u32 bs_p0, bs_u, 0;",
+        f"and.b32 bs_u, {qsel}, 2;",
+        "setp.ne.u32 bs_p1, bs_u, 0;",
+    ]
+    for r in range(2):
+        a0, a1 = y[4 * r], y[4 * r + 1]
+        body += [
+            # own block pair (q & 1) and the other one
+            f"selp.b32 bs_k, {a1}, {a0}, bs_p0;",
+            f"selp.b32 bs_s, {a0}, {a1}, bs_p0;",
+            "shfl.sync.bfly.b32 bs_z0, bs_k, 2, 0x1f, 0xffffffff;",
+            "shfl.sync.bfly.b32 bs_z1, bs_s, 1, 0x1f, 0xffffffff;",
+            "shfl.sync.bfly.b32 bs_z2, bs_s, 3, 0x1f, 0xffffffff;",
+            "add.rn.f16x2 bs_r, bs_k, bs_z0;",
+            "add.rn.f16x2 bs_z3, bs_z1, bs_z2;",
+            "add.rn.f16x2 bs_t, bs_r, bs_z3;",
+            "selp.b32 bs_t, 0, bs_t, bs_p1;",
+            "mov.b32 {bs_l, bs_h}, bs_t;",
+            "cvt.f32.f16 bs_fl, bs_l;",
+            "cvt.f32.f16 bs_fh, bs_h;",
+            f"cvt.rn.bf16x2.f32 {outs[r]}, bs_fh, bs_fl;",
+        ]
+    return body
 
 
 @dsl_user_op

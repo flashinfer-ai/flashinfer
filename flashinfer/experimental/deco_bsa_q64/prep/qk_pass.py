@@ -34,13 +34,13 @@ from cutlass.utils import SmemAllocator
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import cuda as tma_cuda, primitives as prims
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import asm
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+from flashinfer.cute_dsl.attention.deco_attention.common.ptx import asm
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
     bf16x2,
     f2u,
     round_m3,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     gptr,
     load_invariant,
     load_vector,
@@ -48,20 +48,20 @@ from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
     sptr,
     store_vector,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.constants import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
     E2M1_MAX,
     QK_CHANNELS,
     QK_SCALE_ATOMS,
     QPRE,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
     e2m1x2_to_f32x2,
     f32x4_to_e2m1x4,
     mma_bf16,
     st_global_b32_v2_hint,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.valid_len import valid_len
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import row_addr
+from flashinfer.cute_dsl.attention.deco_attention.sm120.valid_len import valid_len
+from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import row_addr
 
 
 QK_THREADS = 128

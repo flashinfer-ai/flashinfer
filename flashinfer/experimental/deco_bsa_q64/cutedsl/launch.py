@@ -29,17 +29,17 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.typing import Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.dsl import barrier_cta_sync
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import gptr, sptr
-from flashinfer.experimental.deco_bsa_q64._shared.runtime import (
+from flashinfer.cute_dsl.attention.deco_attention.common.dsl import barrier_cta_sync
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import gptr, sptr
+from flashinfer.cute_dsl.attention.deco_attention.runtime import (
     compiled,
     current_stream,
     gmem_ptr,
 )
-from .epilogue import PART_N, merge_partial_kernel
+from .epilogue import PART_N
 from .kernel import attn_kernel
 from .kernel_t800 import attn_kernel as attn_kernel_t800
-from .layout import EP, IDX_LIMIT, INDEX_BYTES, K_STEPS, KT, NTHR, QT, SMEM_BYTES
+from .layout import IDX_LIMIT, INDEX_BYTES, KT, NTHR, SMEM_BYTES
 
 MAX_SPLIT = 6  # key-range pieces per unit of the split tail, at most
 
@@ -161,24 +161,6 @@ _ATTENTION_LAUNCHERS = {
     (True, True): _make_attention_launcher(attn_kernel_t800, True),
 }
 attn_launch = _ATTENTION_LAUNCHERS[False, False]
-
-
-@cute.jit
-def merge_launch(
-    part_ptr: cute.Pointer,
-    o_ptr: cute.Pointer,
-    vs_ptr: cute.Pointer,
-    lens_ptr,
-    S: Int32,
-    H: Int32,
-    n_full: Int32,
-    n_tail: Int32,
-    parts: Int32,
-    stream: cuda.CUstream,
-):
-    merge_partial_kernel(part_ptr, o_ptr, vs_ptr, S, H, parts, n_full, lens_ptr).launch(
-        grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream
-    )
 
 
 def scratch(
@@ -345,18 +327,3 @@ def run(
         *sizes,
         stream,
     )
-
-
-def prepare_buffers(buffers):
-    # Build each bulk-copy input in the exact shared-memory layout consumed by ldmatrix.
-    k = buffers["k4"]
-    b, s, h, _ = k.shape
-    codes = k.view(b, s // 64, 64, h, 128)[..., :96].unflatten(-1, (K_STEPS, 2, 16))
-    codes = codes.permute(0, 3, 1, 4, 2, 5, 6)
-    import torch
-
-    flip = ((torch.arange(64, device=k.device) & 4) != 0).view(1, 1, 1, 1, 64, 1, 1)
-    codes = torch.where(flip, codes.flip(-2), codes).flatten(-4)
-    scales = buffers["k_sf"].reshape(b, h, s // 128, K_STEPS, 32, 2, 8)
-    scales = scales.permute(0, 1, 2, 5, 3, 4, 6).reshape(b, h, s // 64, -1)
-    return {**buffers, "k4": torch.cat((codes, scales), dim=-1)}

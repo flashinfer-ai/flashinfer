@@ -12,48 +12,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""V pass of the sm_120 FP8-PV kernel: E4M3 V with smoothing over the 128 keys of a tile.
-
-* Every key tile of a (batch, head) loses its mean over its keys below S (rounded to BF16) before the E4M3 cast,
-  so the cast spends its range on the variation inside a tile: v8 = E4M3((V - vbar) / v8_scale) and
-  v_mean = vbar / v8_scale, with v8_scale the power of two at or above max|V - vbar| / 448 of the call.
-* v_mean holds one row per 16 keys, a tile's mean in all 8 of its rows: the rows that the means MMA of the
-  attention weights by the 16-key block sums of P.
-* The pass shares the basis launch (prep/basis.py): its spare CTAs scan V for max|V - vbar| (the tensor scale
-  needs it before any byte is cast) and, when the launch has room for it, run the pass on the tiles a counter
-  hands out (_vpass); v_kernel is the pass as its own launch otherwise.
-"""
+"""V scan and V pass for GQA with per-block valid lengths and optional centering. See prep/v_pass.py."""
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
-
 from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
-    RN,
     bf16x2,
     e4m3x4,
     pow2_ceil_448,
-    u2f,
 )
 from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     gptr,
     load_invariant,
     store_vector,
 )
-from flashinfer.cute_dsl.attention.deco_attention.constants import V_MEAN_HEADROOM
 from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import (
     EIG_THREADS,
     bf16_f32,
     group16,
     key_count,
     scan_max,
-    scan_max_word,
     store_slot,
     SM_RED,
 )
 from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
-    st_global_cs_b32_pred,
     st_global_cs_b32_v2_pred,
 )
 from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
@@ -65,66 +49,15 @@ from flashinfer.cute_dsl.attention.deco_attention.sm120.fp8pv.scan import (
     e4m3_nan,
     flag_tile,
 )
-
-from .layout import V_BYTES, V_PAYLOAD_BYTES
-
-from .basis_stacked import basis_cta, tok_addr, vpass_tiles, vscan_tiles
-
-V_THREADS = 128
-
-
-def image_base(v8_p, bh, tiles, tile, group):
-    return v8_p + (Int64(bh * tiles + tile) * 2 + (group >> 2)) * V_PAYLOAD_BYTES
-
-
-def value_offset(row, byte_column):
-    return row * 128 + (byte_column ^ ((row & 7) * 16))
-
-
-def mean_offset(group, byte_column):
-    row = (group & 3) + (byte_column >> 7) * 4
-    return V_BYTES + value_offset(row, byte_column & 127)
-
-
-def sum8(xs, n):
-    """Return xs and the count n summed over the 8 lanes 8 j .. 8 j + 7 (butterfly 1, 2, 4)."""
-    nf = Float32(n)
-    for m in (1, 2, 4):
-        xs = [x + cute.arch.shuffle_sync_bfly(x, offset=m) for x in xs]
-        nf = nf + cute.arch.shuffle_sync_bfly(nf, offset=m)
-    return xs, nf
-
-
-def tile_mean(sums, cnt):
-    """Return vbar of the thread's channels over its tile, BF16 values as f32: the tile sums over the key count."""
-    sums, nf = sum8(sums, cnt)
-    fc = cute.arch.fmax(nf, Float32(1.0))
-    mbw = [
-        bf16x2(
-            cute.math.div(sums[2 * e], fc, rounding=RN),
-            cute.math.div(sums[2 * e + 1], fc, rounding=RN),
-        )
-        for e in range(len(sums) // 2)
-    ]
-    return [bf16_f32(w, j) for w in mbw for j in range(2)]
-
-
-def _tile_fold(sums, vmx, vmn, cnt, mx):
-    """Return mx updated with max|v - vbar| of the thread's 8 channels; only sums and counts cross the tile's lanes."""
-    sums, nf = sum8(sums, cnt)
-    fc = cute.arch.fmax(nf, Float32(1.0))
-    any_ = Int32(cnt > 0)
-    for c in range(8):
-        mb = u2f(
-            bf16x2(cute.math.div(sums[c], fc, rounding=RN), Float32(0.0)) << Uint32(16)
-        )
-        # the deviation, or |mean| times the headroom that keeps the scaled mean finite
-        d = cute.arch.fmax(
-            cute.arch.fmax(vmx[c] - mb, mb - vmn[c]),
-            cute.arch.fmax(mb, -mb) * Float32(V_MEAN_HEADROOM),
-        )
-        mx = cute.arch.fmax(mx, Float32(cutlass.select_(any_ != 0, d, Float32(0.0))))
-    return mx
+from ..prep.basis_stacked import tok_addr
+from ..prep.v_pass import (
+    V_THREADS,
+    _tile_fold,
+    image_base,
+    mean_offset,
+    tile_mean,
+    value_offset,
+)
 
 
 @cute.jit
@@ -183,183 +116,6 @@ def _vscan_gs(
             else:
                 mx = _tile_fold(sums, vmx, vmn, cnt, mx)
     store_slot(mx, tid, sb, vmax_p, cta)
-
-
-def _encode_tile(
-    v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h
-):
-    """Encode one tile of the V pass in the basis launch (vpass_tiles) for the thread (group tid_h % 8, quad tid_h / 8).
-
-    * v_mean = vbar / v8_scale (exact) in the row of the thread's group, the E4M3 (V - vbar) / v8_scale of its 16 keys
-      below S, and the flag of the tile.
-    * With lengths the mean is over the cnt keys of the group below the length of the batch element, and the keys
-      from there on get zero codes.
-    """
-    grp = tid_h & 7
-    cq = tid_h >> 3
-    bh // H
-    cnt_s = key_count(k0, S)
-    cnt = cnt_s if lens_p is None else cnt
-    mf = tile_mean([sv[e] for e in range(4)], cnt)
-    image = image_base(v8_p, bh, T, tt, grp)
-    mean_dst = image + mean_offset(grp, cq * 8)
-    mean_words = [bf16x2(mf[2 * e] * i8, mf[2 * e + 1] * i8) for e in range(2)]
-    store_vector(gptr(Uint32, mean_dst, 8), mean_words, cop="cs")
-    # the tile's flag: a non-finite mean or a NaN code (a NaN code of a key past S comes with a NaN mean)
-    bad = bf16_nonfinite(mean_words[0]) | bf16_nonfinite(mean_words[1])
-    group_row = (grp & 3) * 16
-    for kk in range(16):
-        w0 = wv[kk * 2]
-        w1 = wv[kk * 2 + 1]
-        pk = e4m3x4(
-            (bf16_f32(w0, 0) - mf[0]) * i8,
-            (bf16_f32(w0, 1) - mf[1]) * i8,
-            (bf16_f32(w1, 0) - mf[2]) * i8,
-            (bf16_f32(w1, 1) - mf[3]) * i8,
-        )
-        if lens_p is not None:
-            pk = Uint32(cutlass.select_(kk < cnt, pk, Uint32(0)))
-        v8a = image + value_offset(group_row + kk, cq * 4)
-        st_global_cs_b32_pred(v8a, pk, Int32(kk < cnt_s))
-        bad = bad | e4m3_nan(pk)
-    flag_tile(flags_p, bh, tt, T, bad)
-
-
-@cute.jit
-def _vpass(
-    v_p: Int64,
-    v8_p: Int64,
-    vmean_p: Int64,
-    v8s_p: Int64,
-    flags_p: Int64,
-    done_p: Int64,
-    S: Int32,
-    H: Int32,
-    VP: Int32,
-    VH: Int32,
-    T: Int32,
-    ntiles: Int32,
-    pid: Int32,
-    tid: Int32,
-    sb: Int32,
-    lens_p,
-):
-    """Run the V pass in the basis launch: the tensor scale from the maximum of this launch's scan CTAs, then the
-    tiles of vpass_tiles with _encode_tile. A tile without a valid key is left as it is."""
-    v8s = pow2_ceil_448(scan_max_word(done_p))
-    if pid == 0 and tid == 0:
-        cute.arch.store(gptr(Float32, v8s_p), v8s)
-    i8 = cute.math.rcp(v8s)
-    vpass_tiles(
-        v_p,
-        done_p,
-        S,
-        H,
-        VP,
-        VH,
-        T,
-        ntiles,
-        tid,
-        sb,
-        lens_p,
-        lambda wv, sv, tile, bh, tt, k0, cnt, nk, tid_h: _encode_tile(
-            v8_p, vmean_p, flags_p, i8, S, H, T, lens_p, wv, sv, bh, tt, k0, cnt, tid_h
-        ),
-    )
-
-
-@cute.kernel
-def basis_kernel(
-    q_p: Int64,
-    k_p: Int64,
-    v_p: Int64,
-    rows_p: Int64,
-    had_p: Int64,
-    ut_p: Int64,
-    vmax_p: Int64,
-    done_p: Int64,
-    v8_p: Int64,
-    vmean_p: Int64,
-    v8s_p: Int64,
-    flags_p: Int64,
-    B: Int32,
-    S: Int32,
-    H: Int32,
-    QP: Int32,
-    KP: Int32,
-    VP: Int32,
-    QH: Int32,
-    KH: Int32,
-    VH: Int32,
-    T: Int32,
-    NQK: Int32,
-    BH: Int32,
-    nspare: Int32,
-    FUSED: cutlass.Constexpr,
-    lens_p,
-    rows_mode,
-    V_ONLY: cutlass.Constexpr = False,
-):
-    """Run the basis launch of the FP8-PV kernel: basis_cta with the scan and the pass of the smoothed V."""
-    basis_cta(
-        q_p,
-        k_p,
-        rows_p,
-        had_p,
-        ut_p,
-        done_p,
-        S,
-        H,
-        QP,
-        KP,
-        QH,
-        KH,
-        T,
-        NQK,
-        BH,
-        nspare,
-        FUSED,
-        V_ONLY,
-        lambda cta, tid, sb: _vscan_gs(
-            v_p, vmax_p, B, S, H, VP, VH, cta, nspare, tid, sb, lens_p
-        ),
-        # thread = (8-channel chunk, 16-key group), the groups of a chunk in lanes 8 j .. 8 j + 7
-        lambda ntiles, tid, sb: vscan_tiles(
-            v_p,
-            done_p,
-            S,
-            H,
-            VP,
-            VH,
-            T,
-            ntiles,
-            tid,
-            sb,
-            lens_p,
-            lambda u: (u & 7, u >> 3),
-            _tile_fold,
-        ),
-        lambda ntiles, pid, tid, sb: _vpass(
-            v_p,
-            v8_p,
-            vmean_p,
-            v8s_p,
-            flags_p,
-            done_p,
-            S,
-            H,
-            VP,
-            VH,
-            T,
-            ntiles,
-            pid,
-            tid,
-            sb,
-            lens_p,
-        ),
-        lens_p,
-        rows_mode,
-    )
 
 
 @cute.kernel

@@ -3,7 +3,7 @@
 
 import torch
 
-from flashinfer.experimental.deco_bsa_q64._shared.constants import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
     HEAD_DIM,
     QK_CHANNELS,
     QK_ROW_BYTES,

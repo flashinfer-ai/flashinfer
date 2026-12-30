@@ -6,15 +6,15 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     cp_async16,
     gptr,
     sptr,
     store_vector,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.common.state import State
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import mma_bf16
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.valid_len import valid_len
+from flashinfer.cute_dsl.attention.deco_attention.common.state import State
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import mma_bf16
+from flashinfer.cute_dsl.attention.deco_attention.sm120.valid_len import valid_len
 
 from .basis_stacked import chunk_src, ldsm_x4_t, sampled_token
 

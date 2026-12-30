@@ -21,18 +21,18 @@ import math
 import cutlass
 import cutlass.cute as cute
 from cutlass import dsl_user_op
-from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import asm, i32, i64
+from flashinfer.cute_dsl.attention.deco_attention.common.ptx import asm, i32, i64
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.dsl import barrier_cta_sync
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.dsl import barrier_cta_sync
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     gptr,
     load_invariant,
     mbar_wait,
     sptr,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.common.state import State
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.fp8pv import (
+from flashinfer.cute_dsl.attention.deco_attention.common.state import State
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     atom_add_shared_u32_lane0,
     lane_zero,
     stage_next,

@@ -7,7 +7,7 @@ import torch
 from cutlass import Int32, Int64
 from cutlass.cute.runtime import make_ptr
 from flashinfer.cute_dsl.attention.deco_attention.runtime import not_under_capture
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     load_invariant,
     sptr,
 )

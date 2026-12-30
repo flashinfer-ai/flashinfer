@@ -28,17 +28,16 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import BFloat16, Float32, Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import RN
-from flashinfer.experimental.deco_bsa_q64._shared.constants import RESCALE_THRESHOLD
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import RN
+from flashinfer.cute_dsl.attention.deco_attention.constants import RESCALE_THRESHOLD
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     gptr,
     load_invariant,
     load_vector,
     sptr,
     store_vector,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.valid_len import valid_len
-from .layout import EP, KT, NTHR, QT
+from .layout import EP, NTHR, QT
 
 PART_N = (
     68  # FP32 words per thread of a piece's partials: 64 of O, 2 anchors, 2 row sums
@@ -170,7 +169,7 @@ def store_partials(part_ptr, bid, tidx, O, anc0, anc1, l0, l1):
 def _merge_rows(
     part_ptr, vs_ptr, ob, bid, tidx, warp, lane, g, q, qt, bb, hh, split, S, H, nv
 ):
-    """Merge the `split` pieces of one unit (merge_partial_kernel) and store its rows, those from nv on as zeros."""
+    """Merge the `split` pieces of one unit and store its rows, those from nv on as zeros."""
     pb0 = part_ptr.toint() + Int64(bid * split * PART_N) * (NTHR * 4) + tidx * 4
     m0 = load_invariant(Float32, pb0 + 64 * (NTHR * 4))
     m1 = load_invariant(Float32, pb0 + 65 * (NTHR * 4))
@@ -216,78 +215,3 @@ def _merge_rows(
     store_rows(
         O, f, vsc, smem + warp * (16 * EP), g, q, lane, warp, qt, ob, bb, hh, S, H, nv
     )
-
-
-@cute.kernel
-def merge_partial_kernel(
-    part_ptr: cute.Pointer,
-    o_ptr: cute.Pointer,
-    vs_ptr: cute.Pointer,
-    S: Int32,
-    H: Int32,
-    split: Int32,
-    unit0: Int32,
-    lens_ptr,
-):
-    """Merge the split key-range pieces of unit unit0 + CTA index, in the thread mapping of the attention.
-
-    * The partials are brought to their common anchor and summed; the rows are normalized and stored as in a whole unit.
-    * With lengths the rows from the length on are zeros; a piece without a valid key tile left -inf anchors and zeros.
-    """
-    bid_, _, _ = cute.arch.block_idx()
-    tidx_, _, _ = cute.arch.thread_idx()
-    bid = Int32(bid_)
-    tidx = Int32(tidx_)
-    nT = (S + KT - 1) // KT
-    unit = unit0 + bid
-    qt = unit % nT
-    hh = (unit // nT) % H
-    bb = unit // (nT * H)
-    warp = tidx >> 5
-    lane = tidx & 31
-    g = lane >> 2
-    q = lane & 3
-    ob = o_ptr.toint()
-    if cutlass.const_expr(lens_ptr is None):
-        _merge_rows(
-            part_ptr,
-            vs_ptr,
-            ob,
-            bid,
-            tidx,
-            warp,
-            lane,
-            g,
-            q,
-            qt,
-            bb,
-            hh,
-            split,
-            S,
-            H,
-            None,
-        )
-    else:
-        nv = valid_len(lens_ptr.toint(), bb, S)
-        if qt * QT >= nv:
-            # the unit has no valid query row: its pieces wrote no partials, its rows are zeros
-            store_zero_rows(lane, warp, qt, ob, bb, hh, S, H)
-        else:
-            _merge_rows(
-                part_ptr,
-                vs_ptr,
-                ob,
-                bid,
-                tidx,
-                warp,
-                lane,
-                g,
-                q,
-                qt,
-                bb,
-                hh,
-                split,
-                S,
-                H,
-                nv,
-            )

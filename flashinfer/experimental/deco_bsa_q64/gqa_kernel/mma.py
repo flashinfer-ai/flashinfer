@@ -35,16 +35,16 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import warp
 from cutlass.cute.typing import BFloat16, Float8E4M3FN, Float32, Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     load_invariant,
     load_vector,
     mbar_wait,
     sptr,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     ldsm_b8_x2_trans,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import (
     ldsm_b16_x4,
     ldsm_b16_x4_trans,
     mma_nvf4,
