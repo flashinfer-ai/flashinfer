@@ -1055,7 +1055,8 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     from flashinfer.grouped_mm.cudnn import core
 
     graph = "moe_block_scale_mxfp8"
-    listed = tuple(e.engine for e in core._BAD_CUDNN_ENGINES if e.graph == graph)
+    # the engines the override 1 leaves out: every entry of the graph, on any device
+    listed = core._bad_engines_for(graph, (0, 0), 0, "1")
     built = core._build_cudnn_moe_block_scale_grouped_gemm_graph
     plans = {}  # graph shape -> (offered plan names, executable plan count)
 

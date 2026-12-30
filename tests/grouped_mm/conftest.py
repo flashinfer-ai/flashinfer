@@ -32,11 +32,22 @@ except (ImportError, OSError):
     CUDNN_HAS_MOE_API = False
 
 
-# The block-scale path re-lays out the token scales with a Triton kernel, except on SM8x,
-# which runs the plan-less SM8x GEMM (#9959) and never reaches the re-layout.
-_BLOCK_SCALE_RELAYOUT_RUNS = (
-    torch.cuda.is_available() and get_compute_capability(torch.device("cuda"))[0] != 8
-)
+def block_scale_runs_cudnn() -> bool:
+    """Whether the block-scale grouped GEMM runs cuDNN plans on this device, as the
+    block-scale MoE runner decides (SM8x runs the plan-less SM8x GEMM, #9959)."""
+    if not torch.cuda.is_available():
+        return False
+    from flashinfer.fused_moe.runners import CudnnGroupedGemmMxfp8Runner
+
+    major, minor = get_compute_capability(torch.device("cuda"))
+    runner = CudnnGroupedGemmMxfp8Runner.__new__(CudnnGroupedGemmMxfp8Runner)
+    runner._device_arch = major * 10 + minor
+    return runner._runs_cudnn()
+
+
+# The block-scale path re-lays out the token scales with a Triton kernel where it runs
+# cuDNN plans; SM8x never reaches the re-layout.
+_BLOCK_SCALE_RELAYOUT_RUNS = block_scale_runs_cudnn()
 
 
 def _requires_cudnn_moe(

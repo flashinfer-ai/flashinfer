@@ -12,9 +12,9 @@ import torch.nn.functional as F
 from flashinfer.fp8_quantization import mxfp8_quantize
 from flashinfer.grouped_mm import grouped_mm_mxfp8
 from flashinfer.grouped_mm.cudnn import _cudnn_moe_block_scale_min_version
-from flashinfer.utils import get_compute_capability
 
 from .conftest import (
+    block_scale_runs_cudnn,
     ref_grouped_mm,
     requires_cudnn_moe_block_scale,
     requires_grouped_mm_mxfp8_cc,
@@ -23,8 +23,7 @@ from .conftest import (
 # SM8x runs the plan-less SM8x GEMM (#9959): no cuDNN plans to count, index or
 # exclude, and no re-layout to refuse scales.
 requires_cudnn_block_scale_plans = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda"))[0] == 8,
+    not block_scale_runs_cudnn(),
     reason="SM8x runs grouped_mm_mxfp8 without cuDNN plans",
 )
 
