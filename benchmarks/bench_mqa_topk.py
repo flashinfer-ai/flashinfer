@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Compare the selective FP8 MQA TopK wrappers with Full logits + GVRv2.
+"""Compare the selective FP8 MQA TopK wrappers with Full logits + GVRv2,
+or compare two source trees (``--a-tree`` / ``--b-tree``) head-to-head.
 
 Prefill measures ``FP8MQATopKWrapper`` and decode measures
 ``FP8PagedMQATopKWrapper`` on identical seeded inputs, checking every row
@@ -20,7 +21,9 @@ against an FP32 TopK reference before and after timing::
 
     python benchmarks/bench_mqa_topk.py --phase prefill --num-heads 8 --q 8192 --keys 32768
     python benchmarks/bench_mqa_topk.py --phase prefill --backend cutedsl --total-q 8192 --batch-size 4 --kv 32768 --num-heads 64 --top-k 2048
+    python benchmarks/bench_mqa_topk.py --phase prefill --num-heads 8 --q 8192 --keys 32768 --a-tree ../base --b-tree .
     python benchmarks/bench_mqa_topk.py --phase decode --batch-size 8 --num-heads 8 --keys 8192
+    python benchmarks/bench_mqa_topk.py --phase decode --keys 8192 --a-tree ../base --b-tree .
     python benchmarks/bench_mqa_topk.py --summarize results/*.json
 
 Per-step setup runs once per forward pass and is shared by all indexer layers.
@@ -34,38 +37,23 @@ repair. For L indexer layers, model cost per forward pass is per-step setup +
 L * layer; a standalone single call costs per-step setup + layer.
 
 Both phases default to fresh processes with opposite route-construction
-orders, each running own-route A/A followed by AB/BA. Each block warms for
-100 ms, then measures 30 replay batches targeting one second in total, with at
-least ten replays per sample and a one-second pause. --timing-protocol legacy
-keeps prefill's single-replay protocol. Stderr defaults to warnings/errors;
---log-level INFO adds progress. --summarize
-regenerates the report without CUDA; its inputs must share one environment,
-GPU and schema. --max-context-length reserves a fixed original-token capacity
-while --kv sets the live context.
+orders, each running own-route A/A followed by AB/BA with 0-JIT CUDA-graph
+replay and SM clock monitoring. Each block warms for 100 ms, then measures
+30 replay batches targeting one second in total, with at least ten replays
+per sample and a one-second pause. --timing-protocol legacy keeps prefill's
+single-replay protocol. Stderr defaults to warnings/errors; --log-level INFO
+adds progress. --summarize regenerates the report without CUDA; its inputs
+must share one environment, GPU and schema. --max-context-length reserves a
+fixed original-token capacity while --kv sets the live context.
+
+With --a-tree and --b-tree, both prefill (primsts or cutedsl) and decode
+build each arm from its own source tree with isolated JIT caches, record
+compiled stage cubins and launch sources, share one graph and report
+"identical config" when arms match, and run the same FP32 oracle and paired
+AB/BA timing protocol. Decode also supports --config, --a-config, and
+--b-config tactic overrides (see --phase decode --list-config).
 
 See README_mqa_topk.md for more examples.
-
-Time PrimsTS decode arms with different tactic configs or source revisions.
-
-Arm B is the public FP8PagedMQATopKWrapper route with the --b-config tactic
-overrides; --config applies to both arms. Arm A is the native Full + GVRv2
-control, or a second public route with --a-config. --a-tree and --b-tree
-instead build each arm from that source tree's own route builders, with its
-own JIT caches. Public A/B arms record their compiled stage cubins and launch
-sources; matching arms share one graph and report "identical config".
-Inputs, checks, timing protocols and reports are those of
-benchmarks/bench_mqa_topk.py, which compares the public wrappers with
-Full + GVRv2 and renders saved results with --summarize.
-
-Examples (--keys counts compressed keys)::
-
-    python benchmarks/bench_mqa_topk.py --phase decode --list-config
-    python benchmarks/bench_mqa_topk.py --phase decode --keys 8192 --global-pooled --split-kv --b-config inline_balanced=false
-    python benchmarks/bench_mqa_topk.py --phase decode --keys 8192 --a-tree ../base --b-tree .
-
-External harnesses can import the route builders and decode inputs from
-decode_benchmark_inputs and the prefill Full + GVRv2 control and comparator
-helpers from benchmark_utils.
 """
 
 import argparse
@@ -73,13 +61,15 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
-import os
-import tempfile
-from contextlib import contextmanager, nullcontext
+import itertools
 import json
 import math
+import os
 import statistics
+import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -92,6 +82,7 @@ from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
     _FullGVR,
     _ReferenceGroups,
     _check_reference,
+    _comparison_from_blocks,
     _configure_logging,
     _context_capacity,
     _decode_mxfp4,
@@ -107,10 +98,12 @@ from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
     _validate_pauses,
     _validated_summary,
     add_comparison_options,
-    comparison_cells,
     benchmark_pair,
+    comparison_cells,
+    forbid_jit,
     full_check_failed,
     full_check_status,
+    identical_public_routes,
     natural_comparison,
     object_cubins,
     optional_prefill_full,
@@ -180,6 +173,33 @@ def object_cubin_hashes(path):
     return hashes
 
 
+def tree_source_info(tree):
+    """Record resolved path, git commit, and dirty flag for a comparison tree."""
+    resolved = Path(tree).resolve()
+    commit = None
+    dirty = None
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(resolved), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if head.returncode == 0:
+            commit = head.stdout.strip()
+        status = subprocess.run(
+            ["git", "-C", str(resolved), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if status.returncode == 0:
+            dirty = bool(status.stdout.strip())
+    except OSError:
+        pass
+    return {"tree": str(resolved), "commit": commit, "dirty": dirty}
+
+
 @contextmanager
 def observe_kernel_cubins(directory, registry):
     """Hash the compiled stage binaries before comparing two public routes."""
@@ -187,6 +207,7 @@ def observe_kernel_cubins(directory, registry):
 
     original = cute.compile
     original_load = cute.runtime.load_module
+    counter = itertools.count()
 
     class ModuleView:
         def __init__(self, module, hashes):
@@ -204,16 +225,29 @@ def observe_kernel_cubins(directory, registry):
         )
 
     def compile_stage(stage, *arguments, **kwargs):
-        kwargs["options"] = kwargs.get("options", "") + (
-            f" --keep-cubin --dump-dir={directory}"
-        )
+        stage_dir = Path(directory) / f"stage-{next(counter)}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        existing = kwargs.get("options", "")
+        extra = f"--dump-dir={stage_dir}"
+        if "--keep-cubin" not in existing:
+            extra = "--keep-cubin " + extra
+        kwargs["options"] = f"{existing} {extra}".strip()
         compiled = original(stage, *arguments, **kwargs)
-        raw = compiled.__cubin__
-        if isinstance(raw, str):
+        raw = getattr(compiled, "__cubin__", None)
+        hashes = []
+        if isinstance(raw, (str, Path)):
             raw = Path(raw).read_bytes()
-        if not raw:
+        if raw:
+            hashes = [hashlib.sha256(raw).hexdigest()]
+        else:
+            for cubin_file in sorted(stage_dir.glob("*.cubin")):
+                hashes.append(hashlib.sha256(cubin_file.read_bytes()).hexdigest())
+            if not hashes:
+                for obj_file in sorted(stage_dir.glob("*.o")):
+                    hashes.extend(object_cubin_hashes(obj_file))
+        if not hashes:
             raise RuntimeError("cannot establish compiled kernel identity")
-        registry[id(compiled)] = (compiled, [hashlib.sha256(raw).hexdigest()])
+        registry[id(compiled)] = (compiled, hashes)
         return compiled
 
     cute.compile = compile_stage
@@ -223,6 +257,44 @@ def observe_kernel_cubins(directory, registry):
     finally:
         cute.compile = original
         cute.runtime.load_module = original_load
+
+
+def _lookup_stage_cubins(function, registry, *, depth=0, seen=None):
+    """Resolve compiled CuTe cubin hashes through common wrapper/closure layers."""
+    if function is None or depth > 3:
+        return []
+    seen = set() if seen is None else seen
+    ident = id(function)
+    if ident in seen:
+        return []
+    seen.add(ident)
+    entry = registry.get(ident)
+    if entry is not None and entry[0] is function:
+        return list(entry[1])
+    hashes = []
+    for attr in ("function", "compiled_fn", "func", "__wrapped__"):
+        inner = getattr(function, attr, None)
+        if inner is not None and inner is not function:
+            for digest in _lookup_stage_cubins(
+                inner, registry, depth=depth + 1, seen=seen
+            ):
+                if digest not in hashes:
+                    hashes.append(digest)
+    if hashes:
+        return hashes
+    closure = getattr(function, "__closure__", None) or ()
+    for cell in closure:
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            continue
+        if callable(value):
+            for digest in _lookup_stage_cubins(
+                value, registry, depth=depth + 1, seen=seen
+            ):
+                if digest not in hashes:
+                    hashes.append(digest)
+    return hashes
 
 
 def route_kernel_cubins(route, registry):
@@ -239,13 +311,10 @@ def route_kernel_cubins(route, registry):
         stages.append(("K4_RECOVERY", workspace._recovery._recover))
     binaries = []
     for name, function in stages:
-        entry = registry.get(id(function))
-        if entry is None or entry[0] is not function:
-            function = getattr(function, "function", function)
-            entry = registry.get(id(function))
-        if entry is None or entry[0] is not function:
+        hashes = _lookup_stage_cubins(function, registry)
+        if not hashes:
             raise RuntimeError(f"missing compiled binary identity for {name}")
-        binaries.append({"stage": name, "sha256": entry[1]})
+        binaries.append({"stage": name, "sha256": hashes})
     return binaries
 
 
@@ -264,13 +333,67 @@ def route_launch_sources(route):
     }
 
 
-@contextmanager
-def tree_route_builders(tree):
-    """Import a tree's builders and fully prepare its routes before switching.
+def prefill_kernel_cubins(selective, registry):
+    """Collect compiled stage cubin hashes from a prepared prefill wrapper."""
+    engine = getattr(selective._capacity_plan, "_engine", None)
+    if engine is None or not getattr(engine, "stages", None):
+        raise RuntimeError("missing prefill engine stages for binary identity")
+    stages = []
+    for name, launch in engine.stages:
+        function = getattr(launch, "compiled_fn", launch)
+        if name == "K1" and hasattr(function, "proposal"):
+            stages.extend(
+                (("K1_SCORE", function.score), ("K1_PROPOSAL", function.proposal))
+            )
+        else:
+            stages.append((name, function))
+    binaries = []
+    for name, function in stages:
+        hashes = _lookup_stage_cubins(function, registry)
+        if not hashes:
+            raise RuntimeError(f"missing compiled binary identity for prefill {name}")
+        binaries.append({"stage": name, "sha256": hashes})
+    return binaries
 
-    A thin commit-comparison driver can use this context for each arm, retain
-    the graph owners, then time replay only. Lazy imports must finish here.
-    """
+
+def prefill_launch_sources(selective):
+    """Hash launch-side Python sources for a prepared prefill wrapper."""
+    plan = getattr(selective, "_capacity_plan", None)
+    engine = getattr(plan, "_engine", None) if plan is not None else None
+    sources = {}
+    for name, owner in (
+        ("wrapper", selective),
+        ("capacity_plan", plan),
+        ("engine", engine),
+    ):
+        if owner is None or not hasattr(type(owner), "run"):
+            continue
+        sources[name] = hashlib.sha256(
+            Path(inspect.unwrap(type(owner).run).__code__.co_filename).read_bytes()
+        ).hexdigest()
+    return sources
+
+
+def prefill_tactic_label(selective, backend):
+    """Concise deterministic label of the winning prefill tactic."""
+    if backend != "primsts":
+        return backend
+    engine = getattr(selective._capacity_plan, "_engine", None)
+    choice = getattr(engine, "_candidate_plan", None)
+    if choice is not None:
+        return (
+            f"{choice.publication}:split={choice.split_kv}:"
+            f"epi={choice.epi_wg_kv}:qcols={choice.query_columns}"
+        )
+    resolved = getattr(engine, "_candidate_config", None)
+    if resolved is not None:
+        return f"primsts:{type(resolved).__name__}"
+    return backend
+
+
+@contextmanager
+def tree_flashinfer_context(tree):
+    """Temporarily import FlashInfer from ``tree`` with isolated JIT caches."""
     tree = Path(tree).resolve()
     saved_modules = {
         key: value
@@ -280,7 +403,7 @@ def tree_route_builders(tree):
     saved_path = sys.path[:]
     variables = ("FLASHINFER_WORKSPACE_BASE", "CUDA_CACHE_PATH")
     saved_env = {key: os.environ.get(key) for key in variables}
-    name = "_mqa_benchmark_" + hashlib.sha256(str(tree).encode()).hexdigest()[:16]
+    tag = hashlib.sha256(str(tree).encode()).hexdigest()[:16]
     try:
         for key in saved_modules:
             del sys.modules[key]
@@ -290,7 +413,7 @@ def tree_route_builders(tree):
             if saved_env[variables[0]]
             else Path.home() / ".cache/flashinfer-bench"
         )
-        cache = cache_root / (tree.name + "-" + name[-8:])
+        cache = cache_root / (tree.name + "-" + tag[-8:])
         for directory in (cache / "flashinfer", cache / "cuda"):
             directory.mkdir(parents=True, exist_ok=True)
         os.environ[variables[0]] = str(cache / "flashinfer")
@@ -301,37 +424,53 @@ def tree_route_builders(tree):
             raise RuntimeError(
                 "FlashInfer import did not resolve to the requested tree"
             )
-        tools = tree / "flashinfer/experimental/attn_scores/prims_ts/tools"
-        # Older trees keep the route builders in api_benchmark.py or, before
-        # that, in the benchmark script.
-        for builders in (
-            tools / "decode_benchmark_inputs.py",
-            tools / "api_benchmark.py",
-            tree / "benchmarks/bench_fp8_mqa_selective_logits.py",
-        ):
-            if not builders.exists():
-                continue
-            spec = importlib.util.spec_from_file_location(name, builders)
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[name] = module
-            spec.loader.exec_module(module)
-            if hasattr(module, "build_decode_public_route"):
-                break
-        else:
-            raise ValueError("comparison trees must contain the shared route builders")
-        yield module
+        yield library, tree, tag
     finally:
         for key in list(sys.modules):
             if key == "flashinfer" or key.startswith("flashinfer."):
                 del sys.modules[key]
         sys.modules.update(saved_modules)
-        sys.modules.pop(name, None)
         sys.path[:] = saved_path
         for key, value in saved_env.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+@contextmanager
+def tree_route_builders(tree):
+    """Import a tree's decode builders and fully prepare its routes before switching.
+
+    A thin commit-comparison driver can use this context for each arm, retain
+    the graph owners, then time replay only. Lazy imports must finish here.
+    """
+    with tree_flashinfer_context(tree) as (_, resolved, tag):
+        name = "_mqa_benchmark_" + tag
+        tools = resolved / "flashinfer/experimental/attn_scores/prims_ts/tools"
+        # Older trees keep the route builders in api_benchmark.py or, before
+        # that, in the benchmark script.
+        try:
+            for builders in (
+                tools / "decode_benchmark_inputs.py",
+                tools / "api_benchmark.py",
+                resolved / "benchmarks/bench_fp8_mqa_selective_logits.py",
+            ):
+                if not builders.exists():
+                    continue
+                spec = importlib.util.spec_from_file_location(name, builders)
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[name] = module
+                spec.loader.exec_module(module)
+                if hasattr(module, "build_decode_public_route"):
+                    break
+            else:
+                raise ValueError(
+                    "comparison trees must contain the shared route builders"
+                )
+            yield module
+        finally:
+            sys.modules.pop(name, None)
 
 
 def run_decode_ab_row(original_tokens, args):
@@ -345,12 +484,14 @@ def run_decode_ab_row(original_tokens, args):
 
     def public(inputs, config, tree):
         if tree is None:
-            return build_decode_public_route(
+            route = build_decode_public_route(
                 inputs,
                 **options,
                 plan_autotune=bool(args.autotune),
                 tactic_overrides=config,
             )
+            route.identity.setdefault("backend", "primsts")
+            return route
         with tree_route_builders(tree) as module:
             build_route = module.build_decode_public_route
             params = inspect.signature(build_route).parameters
@@ -371,6 +512,8 @@ def run_decode_ab_row(original_tokens, args):
                     prepare_timed_graph(route, args)
             publish_observed_config(route.identity, configs)
             route.identity["requested_config"] = config
+            route.identity.setdefault("backend", "primsts")
+            route.identity.update(tree_source_info(tree))
             return route
 
     compare_public = bool(args.a_config or args.a_tree is not None)
@@ -460,9 +603,14 @@ def add_decode_options(parser):
     parser.add_argument(
         "--a-tree",
         type=Path,
-        help="Compare two trees' public decode routes, using each tree's shared builders.",
+        help="Compare two FlashInfer source trees (both --phase prefill and --phase decode), "
+        "each with isolated JIT caches, compiled cubin identity, and paired AB/BA timing.",
     )
-    parser.add_argument("--b-tree", type=Path)
+    parser.add_argument(
+        "--b-tree",
+        type=Path,
+        help="Second FlashInfer source tree for --a-tree/--b-tree comparison.",
+    )
     parser.add_argument(
         "--stage-activity-replays",
         type=int,
@@ -660,8 +808,6 @@ def prefill_partition_match(partitions):
 
 def run_row(kv_len, args):
     """Benchmark equivalent full/GVR and selective routes on original-token bounds."""
-    from flashinfer.attn_scores import FP8MQATopKWrapper
-
     pause_seconds = getattr(args, "pause_seconds", DEFAULT_PAUSE_SECONDS)
     max_context, physical_capacity = _context_capacity(
         kv_len, getattr(args, "max_context_length", None), args.compression_ratio
@@ -697,10 +843,13 @@ def run_row(kv_len, args):
         raise ValueError("cumulative original-token prefixes must fit int32")
     torch.backends.cuda.matmul.allow_tf32 = False
     backend = getattr(args, "backend", "cutedsl")
+    compare_trees = getattr(args, "a_tree", None) is not None
     _LOG.info(
-        "Cell: Full+GVR2 vs selective %s; %s B%d Q%s H%d D%d TopK %d, "
+        "Cell: %s; %s B%d Q%s H%d D%d TopK %d, "
         "original context %s -> %s keys (compression %d), page size %d",
-        backend,
+        f"two-tree {backend} A/B"
+        if compare_trees
+        else f"Full+GVR2 vs selective {backend}",
         encoding,
         args.batch_size,
         f"{args.q:,}",
@@ -809,26 +958,27 @@ def run_row(kv_len, args):
             scales.append(scale)
         continuous_keys.append(key)
         continuous_scales.append(scale)
-        # A dummy page keeps the public paged ABI valid for all-empty ratio4.
-        live_pages = (
-            _fuse_paged_kv(key, scales[-1] if mxfp8 else scale, args.page_size)
-            if physical_length
-            else torch.zeros(
-                (1, args.page_size, 1, args.head_dim // (2 if fp4 else 1) + 4),
-                device="cuda",
-                dtype=torch.uint8,
+        if not compare_trees:
+            # A dummy page keeps the public paged ABI valid for all-empty ratio4.
+            live_pages = (
+                _fuse_paged_kv(key, scales[-1] if mxfp8 else scale, args.page_size)
+                if physical_length
+                else torch.zeros(
+                    (1, args.page_size, 1, args.head_dim // (2 if fp4 else 1) + 4),
+                    device="cuda",
+                    dtype=torch.uint8,
+                )
             )
-        )
-        capacity_pages = max(1, math.ceil(physical_capacity / args.page_size))
-        if capacity_pages > live_pages.shape[0]:
-            padded_pages = torch.zeros(
-                (capacity_pages, *live_pages.shape[1:]),
-                device=live_pages.device,
-                dtype=live_pages.dtype,
-            )
-            padded_pages[: live_pages.shape[0]].copy_(live_pages)
-            live_pages = padded_pages
-        pages.append(live_pages)
+            capacity_pages = max(1, math.ceil(physical_capacity / args.page_size))
+            if capacity_pages > live_pages.shape[0]:
+                padded_pages = torch.zeros(
+                    (capacity_pages, *live_pages.shape[1:]),
+                    device=live_pages.device,
+                    dtype=live_pages.dtype,
+                )
+                padded_pages[: live_pages.shape[0]].copy_(live_pages)
+                live_pages = padded_pages
+            pages.append(live_pages)
     dense_keys = torch.cat(continuous_keys)
     dense_scales = torch.cat(continuous_scales)
     storage_keys = max(1, args.batch_size * physical_capacity)
@@ -849,15 +999,19 @@ def run_row(kv_len, args):
         padded_keys[: dense_keys.shape[0]].copy_(dense_keys)
         padded_scales[: dense_scales.shape[0]].copy_(dense_scales)
         dense_keys, dense_scales = padded_keys, padded_scales
-    kv_fused = torch.cat(pages).flip(0).contiguous()
-    pages_per_request = pages[0].shape[0]
-    block_table = (
-        kv_fused.shape[0]
-        - 1
-        - torch.arange(
-            args.batch_size * pages_per_request, device="cuda", dtype=torch.int32
-        )
-    ).view(args.batch_size, pages_per_request)
+    if compare_trees:
+        kv_fused, block_table = None, None
+        pages_per_request = max(1, math.ceil(physical_capacity / args.page_size))
+    else:
+        kv_fused = torch.cat(pages).flip(0).contiguous()
+        pages_per_request = pages[0].shape[0]
+        block_table = (
+            kv_fused.shape[0]
+            - 1
+            - torch.arange(
+                args.batch_size * pages_per_request, device="cuda", dtype=torch.int32
+            )
+        ).view(args.batch_size, pages_per_request)
     del pages
     torch.cuda.synchronize()
     done()
@@ -918,92 +1072,163 @@ def run_row(kv_len, args):
         torch.cuda.synchronize()
         done()
         full_graph, full_step_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        with torch.cuda.graph(full_graph):
+        with forbid_jit("full graph capture"), torch.cuda.graph(full_graph):
             full.layer()
-        with torch.cuda.graph(full_step_graph):
+        with forbid_jit("full step graph capture"), torch.cuda.graph(full_step_graph):
             full.step()
         return full, full_graph, full_step_graph
 
     autotune_profiles = {}
 
-    def build_selective(route_backend=backend, max_partitions=None):
-        done = _stage(
-            f"Allocating the selective {route_backend} wrapper (FP8MQATopKWrapper)"
+    def build_selective(
+        route_backend=backend,
+        max_partitions=None,
+        *,
+        tree=None,
+        role=None,
+        cubin_dir=None,
+    ):
+        tree_ctx = tree_flashinfer_context(tree) if tree is not None else nullcontext()
+        cubin_ctx = (
+            observe_kernel_cubins(cubin_dir, _KERNEL_CUBINS)
+            if cubin_dir is not None
+            else nullcontext()
         )
-        with tactic_scope(
-            {"_max_partitions": max_partitions} if max_partitions is not None else {}
-        ):
-            selective = FP8MQATopKWrapper(
-                backend=route_backend,
-                num_heads=args.num_heads,
-                head_dim=args.head_dim,
-                top_k=args.top_k,
-                math_mode=getattr(args, "math_mode", None),
-                acc_dtype=acc_dtype,
-                weights_dtype=getattr(torch, getattr(args, "weights_dtype", "float32")),
-                compression_ratio=args.compression_ratio,
-                max_context_length=max_context,
-                max_chunk_size=q.shape[0],
-                max_batch_size=args.batch_size,
-                device=q.device,
-                qkv_dtype=encoding,
-                logits_dtype=logits_dtype,
-                model_config=model,
-                deterministic=deterministic,
-                sort=sort,
-            )
-        torch.cuda.synchronize()
-        done()
-        done = _stage("Staging Q, weights and prefixes")
-        _validate_backend(route_backend, selective.resolved_backend)
-        staged = selective.input_buffers()
-        staged["q"].copy_(q)
-        launch_weights = (
-            constant_weight
-            if selective.uniform_query_weight
-            else staged["weights"].copy_(weights)
-        )
-        if fp4 or mxfp8:
-            staged["q_scale"].copy_(q_scale)
-        staged["qo_indptr"].copy_(cu_q)
-        staged["kv_indptr"].copy_(cu_tokens)
-        torch.cuda.synchronize()
-        done()
-        done = _stage("Selective first plan (eager)")
-        selective.plan(staged["qo_indptr"], staged["kv_indptr"])
-        torch.cuda.synchronize()
-        done()
-        done = _stage("Selective first run (eager), binding the contiguous K pool")
-        run_options = dict(q_scale=staged["q_scale"]) if fp4 or mxfp8 else {}
+        label_suffix = f" ({role}: {Path(tree).name})" if tree is not None else ""
+        with tree_ctx, cubin_ctx:
+            from flashinfer.attn_scores import FP8MQATopKWrapper as WrapperClass
 
-        def layer():
-            return selective.run(
-                staged["q"],
-                launch_weights,
-                dense_keys,
-                k_scale=dense_scales,
-                **run_options,
+            done = _stage(
+                f"Allocating the selective {route_backend} wrapper "
+                f"(FP8MQATopKWrapper){label_suffix}"
             )
-
-        enabled = bool(getattr(args, "autotune", False)) and route_backend == "primsts"
-        with public_chain_autotune(enabled) as profiling:
-            layer()
-        autotune_profiles[route_backend] = profiling
-        torch.cuda.synchronize()
-        done()
-        selective_graph, step_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
-        # Prefill plans the chunk before scoring. Each layer consumes newly
-        # staged dense inputs and needs the complete result, including repair.
-        with torch.cuda.graph(selective_graph):
-            selective_output = layer()
-        with torch.cuda.graph(step_graph):
+            scope = (
+                tactic_scope({"_max_partitions": max_partitions})
+                if max_partitions is not None
+                else nullcontext()
+            )
+            with scope:
+                selective = WrapperClass(
+                    backend=route_backend,
+                    num_heads=args.num_heads,
+                    head_dim=args.head_dim,
+                    top_k=args.top_k,
+                    math_mode=getattr(args, "math_mode", None),
+                    acc_dtype=acc_dtype,
+                    weights_dtype=getattr(
+                        torch, getattr(args, "weights_dtype", "float32")
+                    ),
+                    compression_ratio=args.compression_ratio,
+                    max_context_length=max_context,
+                    max_chunk_size=q.shape[0],
+                    max_batch_size=args.batch_size,
+                    device=q.device,
+                    qkv_dtype=encoding,
+                    logits_dtype=logits_dtype,
+                    model_config=model,
+                    deterministic=deterministic,
+                    sort=sort,
+                )
+            torch.cuda.synchronize()
+            done()
+            done = _stage(f"Staging Q, weights and prefixes{label_suffix}")
+            _validate_backend(route_backend, selective.resolved_backend)
+            staged = selective.input_buffers()
+            staged["q"].copy_(q)
+            launch_weights = (
+                constant_weight
+                if selective.uniform_query_weight
+                else staged["weights"].copy_(weights)
+            )
+            if fp4 or mxfp8:
+                staged["q_scale"].copy_(q_scale)
+            staged["qo_indptr"].copy_(cu_q)
+            staged["kv_indptr"].copy_(cu_tokens)
+            torch.cuda.synchronize()
+            done()
+            done = _stage(f"Selective first plan (eager){label_suffix}")
             selective.plan(staged["qo_indptr"], staged["kv_indptr"])
-        return selective, staged, selective_output, selective_graph, step_graph, layer
+            torch.cuda.synchronize()
+            done()
+            done = _stage(
+                f"Selective first run (eager), binding the contiguous K pool{label_suffix}"
+            )
+            run_options = dict(q_scale=staged["q_scale"]) if fp4 or mxfp8 else {}
+
+            def layer():
+                return selective.run(
+                    staged["q"],
+                    launch_weights,
+                    dense_keys,
+                    k_scale=dense_scales,
+                    **run_options,
+                )
+
+            enabled = (
+                bool(getattr(args, "autotune", False)) and route_backend == "primsts"
+            )
+            with public_chain_autotune(enabled) as profiling:
+                layer()
+            autotune_profiles[role or route_backend] = profiling
+            torch.cuda.synchronize()
+            done()
+            selective_graph, step_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+            # Prefill plans the chunk before scoring. Each layer consumes newly
+            # staged dense inputs and needs the complete result, including repair.
+            with forbid_jit("prefill graph capture"), torch.cuda.graph(selective_graph):
+                selective_output = layer()
+            with (
+                forbid_jit("prefill step graph capture"),
+                torch.cuda.graph(step_graph),
+            ):
+                selective.plan(staged["qo_indptr"], staged["kv_indptr"])
+            engine_local = getattr(selective._capacity_plan, "_engine", None)
+            resolved_local = getattr(engine_local, "_candidate_config", None)
+            identity = {
+                "route": "public_prefill_selective",
+                "backend": route_backend,
+                "requested_config": {},
+                "configuration_mode": "autotuned" if enabled else "public dispatch",
+                "tactic": prefill_tactic_label(selective, route_backend),
+                "resolved_config": asdict(resolved_local)
+                if resolved_local is not None
+                else None,
+                "partitions": prefill_partition_info(selective),
+                **(tree_source_info(tree) if tree is not None else {}),
+            }
+            if cubin_dir is not None:
+                identity["kernel_cubins"] = prefill_kernel_cubins(
+                    selective, _KERNEL_CUBINS
+                )
+                identity["launch_sources"] = prefill_launch_sources(selective)
+            return (
+                selective,
+                staged,
+                selective_output,
+                selective_graph,
+                step_graph,
+                layer,
+                identity,
+            )
 
     cutedsl_route, cutedsl_unavailable = None, None
     full_unavailable = None
     partition_limit = None
-    if getattr(args, "compare_cutedsl", False):
+    if compare_trees:
+        with tempfile.TemporaryDirectory(prefix="mqa-prefill-identity-") as cubin_dir:
+            builders = {
+                "a": lambda: build_selective(
+                    backend, tree=args.a_tree, role="a", cubin_dir=cubin_dir
+                ),
+                "b": lambda: build_selective(
+                    backend, tree=args.b_tree, role="b", cubin_dir=cubin_dir
+                ),
+            }
+            routes = {
+                role: builders[role]()
+                for role in ("ab" if args.construction_order == "a-first" else "ba")
+            }
+    elif getattr(args, "compare_cutedsl", False):
         from flashinfer.experimental.attn_scores._selective_math_policy import (
             resolve_prefill_backend,
         )
@@ -1037,19 +1262,55 @@ def run_row(kv_len, args):
             role: builders[role]()
             for role in ("ab" if args.construction_order == "a-first" else "ba")
         }
-    full, full_graph, full_step_graph = routes["a"] or (None, None, None)
-    (
-        selective,
-        staged,
-        selective_output,
-        selective_graph,
-        step_graph,
-        selective_capture,
-    ) = routes["b"]
-    if full_graph is not None:
-        full_graph.replay()
-    selective_graph.replay()
-    torch.cuda.synchronize()
+    if compare_trees:
+        (
+            selective_a,
+            _,
+            output_a,
+            graph_a,
+            step_graph_a,
+            capture_a,
+            identity_a,
+        ) = routes["a"]
+        (
+            selective,
+            staged,
+            selective_output,
+            selective_graph,
+            step_graph,
+            selective_capture,
+            identity_b,
+        ) = routes["b"]
+        full, full_graph, full_step_graph = None, None, None
+        route_identities = {"a": identity_a, "b": identity_b}
+        with forbid_jit("prefill graph replay"):
+            graph_a.replay()
+            selective_graph.replay()
+        torch.cuda.synchronize()
+    else:
+        full, full_graph, full_step_graph = routes["a"] or (None, None, None)
+        (
+            selective,
+            staged,
+            selective_output,
+            selective_graph,
+            step_graph,
+            selective_capture,
+            identity_b,
+        ) = routes["b"]
+        selective_a, output_a, graph_a, step_graph_a, capture_a = (
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        route_identities = {"a": {"route": "native_full_gvr2"}, "b": identity_b}
+        with forbid_jit("prefill graph replay"):
+            if full_graph is not None:
+                full_graph.replay()
+            selective_graph.replay()
+        torch.cuda.synchronize()
     atol, rtol = (5e-5, 1e-5) if args.q == 1 else (1e-4, 1e-4)
     if getattr(args, "exact_oracle", False):
         atol, rtol = 0.0, 0.0
@@ -1080,6 +1341,8 @@ def run_row(kv_len, args):
                 rescale_q=rescale_q,
             )
 
+        if compare_trees:
+            return check({"a": output_a, "b": selective_output})
         outputs = {"selective": selective_output}
         if cutedsl_route is not None:
             outputs["cutedsl"] = cutedsl_route[2]
@@ -1091,12 +1354,35 @@ def run_row(kv_len, args):
             ), recall
         return check({"full_gvr2": full.output, **outputs})
 
+    def _check_selective_errors(stage_label):
+        for role_name, wrapper in (
+            (("a", selective_a), ("b", selective))
+            if compare_trees
+            else (("selective", selective),)
+        ):
+            if int(wrapper.error.item()):
+                raise AssertionError(
+                    f"{role_name} device capacity validation failed ({stage_label})"
+                )
+            if int(wrapper.repair_error.item()):
+                raise AssertionError(
+                    f"{role_name} exact completion failed ({stage_label}): "
+                    f"{int(wrapper.repair_error.item())}"
+                )
+
     if cutedsl_route is not None:
-        cutedsl_route[3].replay()
+        with forbid_jit("cutedsl graph replay"):
+            cutedsl_route[3].replay()
         torch.cuda.synchronize()
     errors, _ = check_outputs("Reference check before timing")
-    if int(selective.error.item()) or int(selective.repair_error.item()):
-        raise AssertionError("selective exact completion failed before timing")
+    _check_selective_errors("before timing")
+    identical = compare_trees and identical_public_routes(route_identities)
+    timed_a_graph = graph_a if compare_trees else full_graph
+    timed_b_graph = graph_a if identical else selective_graph
+    timed_a_step = step_graph_a if compare_trees else full_step_graph
+    timed_b_step = step_graph_a if identical else step_graph
+    timed_a_capture = capture_a if compare_trees else (full.layer if full else None)
+    timed_b_capture = capture_a if identical else selective_capture
     natural = getattr(args, "timing_protocol", "legacy") == "natural"
     layer_only = getattr(args, "layer_only", False) or natural
     modern = getattr(args, "timing_protocol", "legacy") == "block"
@@ -1111,8 +1397,12 @@ def run_row(kv_len, args):
     step = None
     if not layer_only and modern:
         step_comparison = benchmark_pair(
-            full_step_graph.replay, step_graph.replay, **timing_options
+            timed_a_step.replay, timed_b_step.replay, **timing_options
         )
+        if identical:
+            step_comparison = _comparison_from_blocks(
+                step_comparison["aa"], step_comparison["pairs"], identical_config=True
+            )
     if not layer_only and not modern and not natural:
         step_full_us, step_selective_us, step_pauses = _paired_events(
             full_step_graph.replay,
@@ -1130,18 +1420,21 @@ def run_row(kv_len, args):
             "selective": {**_summarize(step_selective_us), "raw_us": step_selective_us},
             "post_component_pauses": step_pauses,
         }
-    if int(selective.error.item()) or int(selective.repair_error.item()):
-        raise AssertionError("selective step validation failed")
+    _check_selective_errors("after step timing")
     if natural:
-        calls = {"full_gvr2": full_graph.replay} if full is not None else {}
-        if cutedsl_route is not None:
-            calls["cutedsl"] = cutedsl_route[3].replay
-        calls["selective"] = selective_graph.replay
-        captures = {"selective": selective_capture}
-        if full is not None:
-            captures["full_gvr2"] = full.layer
-        if cutedsl_route is not None:
-            captures["cutedsl"] = cutedsl_route[5]
+        if compare_trees:
+            calls = {"a": timed_a_graph.replay, "b": timed_b_graph.replay}
+            captures = {"a": timed_a_capture, "b": timed_b_capture}
+        else:
+            calls = {"full_gvr2": full_graph.replay} if full is not None else {}
+            if cutedsl_route is not None:
+                calls["cutedsl"] = cutedsl_route[3].replay
+            calls["selective"] = selective_graph.replay
+            captures = {"selective": selective_capture}
+            if full is not None:
+                captures["full_gvr2"] = full.layer
+            if cutedsl_route is not None:
+                captures["cutedsl"] = cutedsl_route[5]
         comparison = natural_comparison(
             calls,
             capture_calls=captures,
@@ -1150,13 +1443,21 @@ def run_row(kv_len, args):
             min_seconds=args.min_seconds,
             replay_batch=args.replay_batch,
         )
-        full_us = comparison["blocks"].get("full_gvr2", {}).get("samples_us", [])
-        selective_us = comparison["blocks"]["selective"]["samples_us"]
+        if compare_trees:
+            full_us = comparison["blocks"]["a"]["samples_us"]
+            selective_us = comparison["blocks"]["b"]["samples_us"]
+        else:
+            full_us = comparison["blocks"].get("full_gvr2", {}).get("samples_us", [])
+            selective_us = comparison["blocks"]["selective"]["samples_us"]
         pauses = []
     elif modern:
         comparison = benchmark_pair(
-            full_graph.replay, selective_graph.replay, **timing_options
+            timed_a_graph.replay, timed_b_graph.replay, **timing_options
         )
+        if identical:
+            comparison = _comparison_from_blocks(
+                comparison["aa"], comparison["pairs"], identical_config=True
+            )
         full_us = comparison["pairs"]["ab"]["a"]["samples_us"]
         selective_us = comparison["pairs"]["ab"]["b"]["samples_us"]
         pauses = []
@@ -1174,25 +1475,30 @@ def run_row(kv_len, args):
         )
     # Check outputs from the measured replay, not only the pre-timing warmup.
     errors_after, recall = check_outputs("Reference check after timing")
-    exact_error = int(selective.repair_error.item())
-    if int(selective.error.item()):
-        raise AssertionError("selective device capacity validation failed")
-    if exact_error:
-        raise AssertionError(f"selective exact completion failed: {exact_error}")
+    _check_selective_errors("after timing")
+    exact_error = int(selective.repair_error.item()) + (
+        int(selective_a.repair_error.item()) if selective_a is not None else 0
+    )
     full_median, selective_median = (
         statistics.median(full_us) if full_us else None,
         statistics.median(selective_us),
     )
     _LOG.info(
-        "Cell done: layer median Full+GVR2 %s us, selective %s %.3f us",
+        "Cell done: layer median %s %s us, %s %.3f us",
+        f"Arm A ({backend})" if compare_trees else "Full+GVR2",
         f"{full_median:.3f}" if full_median is not None else "N/A",
-        backend,
+        f"Arm B ({backend})" if compare_trees else f"selective {backend}",
         selective_median,
     )
-    resolved = getattr(engine, "_candidate_config", None)
-    partitions = {"selective": prefill_partition_info(selective)}
-    if cutedsl_route is not None:
-        partitions["cutedsl"] = prefill_partition_info(cutedsl_route[0])
+    if compare_trees:
+        partitions = {
+            "a": identity_a["partitions"],
+            "b": identity_b["partitions"],
+        }
+    else:
+        partitions = {"selective": identity_b["partitions"]}
+        if cutedsl_route is not None:
+            partitions["cutedsl"] = cutedsl_route[6]["partitions"]
     matched = prefill_partition_match(partitions) if cutedsl_route is not None else None
     partition_status = (
         "cutedsl_unavailable"
@@ -1206,30 +1512,42 @@ def run_row(kv_len, args):
         else "unmatched"
     )
     mismatch = full_check_failed((errors, errors_after))
+    rep_a = (
+        comparison["representative"]["a_median_us"]
+        if modern and comparison is not None
+        else full_median
+    )
+    rep_b = (
+        comparison["representative"]["b_median_us"]
+        if modern and comparison is not None
+        else selective_median
+    )
     return {
         **(
             {
                 "comparison": comparison,
                 "step_comparison": step_comparison,
                 "physical_keys": physical_length,
-                "routes": {
-                    "a": {"route": "native_full_gvr2"},
-                    "b": {
-                        "route": "public_prefill_selective",
-                        "requested_config": {},
-                        "configuration_mode": "public dispatch",
-                        "resolved_config": asdict(resolved)
-                        if resolved is not None
-                        else None,
-                    },
-                },
+                "routes": route_identities,
             }
             if modern
             else {}
         ),
-        **({"natural_comparison": comparison} if natural else {}),
+        **(
+            {
+                "natural_comparison": comparison,
+                "physical_keys": physical_length,
+                "routes": route_identities,
+            }
+            if natural
+            else {}
+        ),
         "partitions": partitions,
-        "autotune_profiling": autotune_profiles.get(backend),
+        "autotune_profiling": (
+            {"a": autotune_profiles.get("a"), "b": autotune_profiles.get("b")}
+            if compare_trees
+            else autotune_profiles.get(backend)
+        ),
         "partition_limit": partition_limit,
         "matched_partitions": matched,
         "partition_status": partition_status,
@@ -1283,10 +1601,14 @@ def run_row(kv_len, args):
         "head_dim": args.head_dim,
         "page_size": args.page_size,
         "construction_order": args.construction_order,
-        "route_label": "public-"
-        + encoding
-        + "-scorer-gvr2-vs-public-selective-topk-"
-        + backend,
+        "route_label": (
+            f"two-tree-public-selective-topk-{backend}"
+            if compare_trees
+            else "public-"
+            + encoding
+            + "-scorer-gvr2-vs-public-selective-topk-"
+            + backend
+        ),
         "execution_mode": "cuda-graph-replay",
         "full_config": {
             "scorer_encoding": "fp32" if fp4 or mxfp8 else "fp8",
@@ -1314,11 +1636,15 @@ def run_row(kv_len, args):
             "needs_sampling": True,
             "sample_threshold_policy": "stratified",
         },
-        "full_gvr2": {**_summarize(full_us), "raw_us": full_us} if full_us else None,
+        "full_gvr2": (
+            None
+            if compare_trees
+            else ({**_summarize(full_us), "raw_us": full_us} if full_us else None)
+        ),
         "selective": {**_summarize(selective_us), "raw_us": selective_us},
-        "full_over_selective": full_median / selective_median
-        if full_median is not None
-        else None,
+        "full_over_selective": (
+            None if compare_trees else (rep_a / rep_b if rep_a is not None else None)
+        ),
         "step": step,
         "correctness": {
             "reference": "all-row independent FP32 math; lower-precision selective "
@@ -1366,8 +1692,8 @@ def run_row(kv_len, args):
             else _timing_order(getattr(args, "reverse_order", False), pause_seconds),
             "samples_per_block": args.repeats,
             "sleep_between_samples": False,
-            "a": "full_gvr2",
-            "b": "selective",
+            "a": "arm_a" if compare_trees else "full_gvr2",
+            "b": "arm_b" if compare_trees else "selective",
             "component": (
                 "one layer graph replay; per-step setup pair omitted"
                 if layer_only
@@ -1810,12 +2136,22 @@ def run(args, argv, *, script) -> None:
             )
     if args.full_query_tile is not None and args.full_query_tile <= 0:
         raise ValueError("full-query-tile must be positive")
+    if (args.a_tree is None) != (args.b_tree is None):
+        raise ValueError("a-tree and b-tree must be supplied together")
+    if args.a_tree is not None:
+        for flag, path in (("--a-tree", args.a_tree), ("--b-tree", args.b_tree)):
+            if not Path(path).is_dir():
+                raise ValueError(f"{flag} must be an existing directory: {path}")
+        if args.timing_protocol == "legacy":
+            raise ValueError("--a-tree/--b-tree requires block or natural timing")
+        if args.compare_cutedsl:
+            raise ValueError(
+                "--a-tree/--b-tree cannot be combined with --compare-cutedsl"
+            )
     decode_options = (
         args.config
         or args.a_config
         or args.b_config
-        or args.a_tree is not None
-        or args.b_tree is not None
         or args.global_pooled is not None
         or args.split_kv is not None
         or args.record_full_errors

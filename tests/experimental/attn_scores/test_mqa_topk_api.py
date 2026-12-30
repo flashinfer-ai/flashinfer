@@ -1220,3 +1220,337 @@ def test_pooled_and_paged_geometry_validation():
                 page_size=page_size,
                 block_kv=block_kv,
             )
+
+
+def test_two_tree_cli_validation(benchmark, tmp_path, monkeypatch):
+    repo = Path(__file__).resolve().parents[3]
+    for phase in ("prefill", "decode"):
+        argv = ["--phase", phase, "--a-tree", str(repo)]
+        with pytest.raises(ValueError, match="a-tree and b-tree must be supplied"):
+            benchmark.run(
+                benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+            )
+    missing = tmp_path / "does-not-exist"
+    argv = ["--phase", "prefill", "--a-tree", str(missing), "--b-tree", str(repo)]
+    with pytest.raises(ValueError, match="must be an existing directory"):
+        benchmark.run(
+            benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+        )
+    argv = [
+        "--phase",
+        "prefill",
+        "--a-tree",
+        str(repo),
+        "--b-tree",
+        str(repo),
+        "--timing-protocol",
+        "legacy",
+    ]
+    with pytest.raises(ValueError, match="requires block or natural timing"):
+        benchmark.run(
+            benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+        )
+    argv = [
+        "--phase",
+        "prefill",
+        "--a-tree",
+        str(repo),
+        "--b-tree",
+        str(repo),
+        "--timing-protocol",
+        "natural",
+        "--compare-cutedsl",
+    ]
+    with pytest.raises(ValueError, match="cannot be combined with --compare-cutedsl"):
+        benchmark.run(
+            benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+        )
+    argv = ["--phase", "prefill", "--b-config", "inline_balanced=false"]
+    with pytest.raises(ValueError, match="decode arm options require --phase decode"):
+        benchmark.run(
+            benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+        )
+    dispatched = []
+    monkeypatch.setattr(
+        benchmark,
+        "run_cells",
+        lambda args, cells, *a, **kw: dispatched.append((args, cells)),
+    )
+    for backend in ("primsts", "cutedsl"):
+        argv = [
+            "--phase",
+            "prefill",
+            "--backend",
+            backend,
+            "--num-heads",
+            "8",
+            "--q",
+            "64",
+            "--keys",
+            "8192",
+            "--a-tree",
+            str(repo),
+            "--b-tree",
+            str(repo),
+        ]
+        benchmark.run(
+            benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+        )
+    assert [entry[0].backend for entry in dispatched] == ["primsts", "cutedsl"]
+    assert all(entry[0].construction_order == "both" for entry in dispatched)
+
+
+def test_forbid_jit_blocks_env_and_cute_compile(monkeypatch):
+    import os
+    import types
+
+    from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
+        forbid_jit,
+    )
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    fake_cute = types.ModuleType("cutlass.cute")
+    fake_cute.compile = lambda *a, **kw: "ok"
+    monkeypatch.setitem(sys.modules, "cutlass.cute", fake_cute)
+
+    with forbid_jit("unit-test"):
+        assert os.environ.get("FLASHINFER_DISABLE_JIT") == "1"
+        with pytest.raises(
+            RuntimeError, match="unexpected JIT compilation during unit-test"
+        ):
+            fake_cute.compile()
+
+    assert "FLASHINFER_DISABLE_JIT" not in os.environ
+    assert fake_cute.compile() == "ok"
+
+
+def test_representative_reporting_and_summarize(benchmark, tmp_path):
+    import json
+    import subprocess
+
+    from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
+        _aggregate_decode_rows,
+        _comparison_from_blocks,
+        identical_public_routes,
+        render_decode_result,
+    )
+
+    def make_block(value):
+        return {
+            "samples_us": [value, value],
+            "median_us": value,
+            "p10_us": value,
+            "p90_us": value,
+            "warmup_seconds": 0.1,
+            "warmup_elapsed_seconds": 0.11,
+            "warmup_replays": 10,
+            "warmup_start_utc_ns": 1000,
+            "warmup_end_utc_ns": 2000,
+            "start_utc_ns": 2000,
+            "end_utc_ns": 3000,
+            "inner": 10,
+            "pause_seconds": 0.0,
+            "clocks": {
+                "samples": 2,
+                "sm_mhz": {"min": 2032, "median": 2032, "max": 2032},
+                "power_w": {"min": 300.0, "median": 300.0, "max": 300.0},
+                "temp_c": {"min": 50, "median": 50, "max": 50},
+            },
+        }
+
+    def make_comparison(a_ab, b_ab, a_ba, b_ba, *, identical_config=False):
+        return _comparison_from_blocks(
+            {
+                "a": [make_block(a_ab), make_block(a_ab)],
+                "b": [make_block(b_ab), make_block(b_ab)],
+            },
+            {
+                "ab": {"a": make_block(a_ab), "b": make_block(b_ab)},
+                "ba": {"a": make_block(a_ba), "b": make_block(b_ba)},
+            },
+            identical_config=identical_config,
+        )
+
+    protocol = {
+        "timing_protocol": "block",
+        "warmup_seconds": 0.1,
+        "samples": 2,
+        "pause_seconds": 0.0,
+        "target_seconds": 0.5,
+    }
+    route_a = {
+        "route": "public_prefill_selective",
+        "backend": "primsts",
+        "tactic": "banked:split=1:epi=2:qcols=64",
+        "resolved_config": {"tile_q": 8},
+        "kernel_cubins": [{"stage": "K2", "sha256": ["aaa"]}],
+        "launch_sources": {"wrapper": "111"},
+        "tree": "/tmp/tree-a",
+        "commit": "1234567890abcdef",
+        "dirty": False,
+    }
+    route_b = {
+        **route_a,
+        "tactic": "banked:split=2:epi=2:qcols=64",
+        "resolved_config": {"tile_q": 16},
+        "kernel_cubins": [{"stage": "K2", "sha256": ["bbb"]}],
+        "tree": "/tmp/tree-b",
+        "commit": "fedcba0987654321",
+    }
+
+    # Discrepancy <= 1%: single Saved value, no separate AB / BA breakdown.
+    comp_tight = make_comparison(100.0, 90.0, 100.4, 90.2)
+    assert comp_tight["representative"]["order_discrepancy_exceeds_1pct"] is False
+    row_tight = {
+        "bs": 1,
+        "num_heads": 8,
+        "q": 256,
+        "kv": 32768,
+        "physical_keys": 32768,
+        "compression_ratio": 1,
+        "top_k": 512,
+        "page_size": 64,
+        "physical_capacity": 32768,
+        "backend": "primsts",
+        "status": "ok",
+        "construction_order": "a-first",
+        "routes": {"a": route_a, "b": route_b},
+        "comparison": comp_tight,
+        "step_comparison": make_comparison(20.0, 19.0, 20.0, 19.0),
+    }
+    result_tight = {
+        "schema_version": 24,
+        "phase": "prefill",
+        "status": "complete",
+        "device": {"name": "NVIDIA B300"},
+        "environment": {"torch": "test"},
+        "protocol": protocol,
+        "rows": [row_tight],
+    }
+    rendered_tight = render_decode_result(result_tight)
+    assert "| Arm A (us) | Arm B (us) | A / B | Saved |" in rendered_tight
+    assert "AB " not in rendered_tight.split("| PASS |")[0].splitlines()[-1]
+    assert "Tactic change" in rendered_tight
+    assert "tree=tree-a (1234567890)" in rendered_tight
+
+    # Discrepancy > 1%: separate AB / BA savings surfaced inline.
+    comp_drift = make_comparison(100.0, 90.0, 100.0, 92.5)
+    assert comp_drift["representative"]["order_discrepancy_exceeds_1pct"] is True
+    rendered_drift = render_decode_result(
+        {**result_tight, "rows": [{**row_tight, "comparison": comp_drift}]}
+    )
+    assert "(AB +10.00% / BA +7.50%)" in rendered_drift
+
+    # Identical routes on both primsts and cutedsl prefill.
+    cutedsl_route = {
+        "route": "public_prefill_selective",
+        "backend": "cutedsl",
+        "tactic": "cutedsl",
+        "resolved_config": None,
+        "kernel_cubins": [{"stage": "K2", "sha256": ["ccc"]}],
+        "launch_sources": {"wrapper": "222"},
+    }
+    assert identical_public_routes({"a": cutedsl_route, "b": cutedsl_route}) is True
+    assert identical_public_routes({"a": route_a, "b": route_b}) is False
+
+    # Aggregate across two construction strata + offline --summarize CLI without CUDA.
+    strata = [
+        result_tight,
+        {
+            **result_tight,
+            "rows": [{**row_tight, "construction_order": "b-first"}],
+        },
+    ]
+    aggregated = {
+        **result_tight,
+        "construction_strata": strata,
+        "rows": _aggregate_decode_rows(strata),
+    }
+    out_json = tmp_path / "prefill_two_tree.json"
+    out_json.write_text(json.dumps(aggregated))
+    cli_run = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parents[3] / "benchmarks/bench_mqa_topk.py"),
+            "--summarize",
+            str(out_json),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_run.returncode == 0, cli_run.stdout + cli_run.stderr
+    cli_out = cli_run.stdout
+    assert "| Arm A (us) | Arm B (us) | A / B | Saved |" in cli_out
+    assert "PASS" in cli_out
+
+
+def test_prefill_kernel_cubins_resolves_wrappers_and_closures(benchmark):
+    import functools
+
+    def raw_k1_score():
+        return None
+
+    def raw_k1_proposal():
+        return None
+
+    def raw_k2():
+        return None
+
+    def raw_k3():
+        return None
+
+    def raw_k4():
+        return None
+
+    def wrap_selector(inner):
+        def launch(*args):
+            return inner(*args)
+
+        return launch
+
+    registry = {
+        id(raw_k1_score): (raw_k1_score, ["h_k1s"]),
+        id(raw_k1_proposal): (raw_k1_proposal, ["h_k1p"]),
+        id(raw_k2): (raw_k2, ["h_k2"]),
+        id(raw_k3): (raw_k3, ["h_k3"]),
+        id(raw_k4): (raw_k4, ["h_k4"]),
+    }
+    k1 = SimpleNamespace(score=raw_k1_score, proposal=raw_k1_proposal)
+    engine = SimpleNamespace(
+        stages=[
+            ("K1", SimpleNamespace(compiled_fn=k1)),
+            ("K2", SimpleNamespace(compiled_fn=SimpleNamespace(function=raw_k2))),
+            ("K3", SimpleNamespace(compiled_fn=wrap_selector(raw_k3))),
+            ("K4", SimpleNamespace(compiled_fn=functools.partial(raw_k4))),
+        ]
+    )
+    selective = SimpleNamespace(_capacity_plan=SimpleNamespace(_engine=engine))
+    assert benchmark.prefill_kernel_cubins(selective, registry) == [
+        {"stage": "K1_SCORE", "sha256": ["h_k1s"]},
+        {"stage": "K1_PROPOSAL", "sha256": ["h_k1p"]},
+        {"stage": "K2", "sha256": ["h_k2"]},
+        {"stage": "K3", "sha256": ["h_k3"]},
+        {"stage": "K4", "sha256": ["h_k4"]},
+    ]
+
+
+def test_tree_flashinfer_context_isolates_env_and_restores(
+    benchmark, monkeypatch, tmp_path
+):
+    import os
+
+    repo = Path(__file__).resolve().parents[3]
+    base_before = str(tmp_path / "host-ws")
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", base_before)
+    monkeypatch.delenv("CUDA_CACHE_PATH", raising=False)
+    path_before = sys.path[:]
+
+    with benchmark.tree_flashinfer_context(repo) as (lib, resolved, _):
+        assert resolved == repo.resolve()
+        assert Path(lib.__file__).resolve() == repo.resolve() / "flashinfer/__init__.py"
+        assert os.environ["FLASHINFER_WORKSPACE_BASE"] != base_before
+        assert "CUDA_CACHE_PATH" in os.environ
+
+    assert os.environ["FLASHINFER_WORKSPACE_BASE"] == base_before
+    assert "CUDA_CACHE_PATH" not in os.environ
+    assert sys.path == path_before

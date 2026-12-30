@@ -43,24 +43,29 @@ python benchmarks/bench_mqa_topk.py --phase decode \
   --batch-size 8 --num-heads 8 --keys 8192 --next-n 5
 ```
 
+Compare two source trees head-to-head (supported for both `--phase prefill` and `--phase decode`, including `--backend primsts` and `--backend cutedsl`):
+
+Each arm builds from its own source tree with isolated JIT caches (`FLASHINFER_WORKSPACE_BASE`, `CUDA_CACHE_PATH`), records compiled stage cubin hashes and launch sources, enforces 0-JIT CUDA-graph capture/replay with SM clock monitoring, checks both arms against the independent FP32 TopK oracle before and after timing, and reports `"identical config"` when compiled cubins, launch sources, and resolved configs match.
+
+```bash
+python benchmarks/bench_mqa_topk.py --phase prefill --num-heads 8 \
+  --q 8192 --keys 32768 --a-tree ../base --b-tree .
+python benchmarks/bench_mqa_topk.py --phase prefill --backend cutedsl \
+  --num-heads 64 --q 256 --keys 32768 --a-tree ../base --b-tree .
+python benchmarks/bench_mqa_topk.py --phase decode --num-heads 8 \
+  --keys 8192 --a-tree ../base --b-tree .
+```
+
 Compare two decode tactics on the same input:
 
-Arm B is the public FP8PagedMQATopKWrapper route with the --b-config tactic
-overrides; --config applies to both arms. Arm A is the native Full + GVRv2
-control, or a second public route with --a-config. --a-tree and --b-tree
-instead build each arm from that source tree's own route builders, with its
-own JIT caches. Public A/B arms record their compiled stage cubins and launch
-sources; matching arms share one graph and report "identical config".
-Inputs, checks, timing protocols and reports are those of
-benchmarks/bench_mqa_topk.py, which compares the public wrappers with
-Full + GVRv2 and renders saved results with --summarize.
+Arm B is the public `FP8PagedMQATopKWrapper` route with the `--b-config` tactic
+overrides; `--config` applies to both arms. Arm A is the native Full + GVRv2
+control, or a second public route with `--a-config`.
 
 ```bash
 python benchmarks/bench_mqa_topk.py --phase decode --num-heads 8 \
   --keys 8192 --global-pooled --split-kv --b-config inline_balanced=false
 ```
-
-Use `--a-tree` and `--b-tree` to compare two source trees.
 
 One prefill cell with 64 heads and a 128K-key context:
 
@@ -116,16 +121,18 @@ python benchmarks/bench_mqa_topk.py --summarize results/decode-table.json
 
 ## Reading the report
 
-The table prints Full + GVRv2 (A) and the selective wrapper (B) in
-microseconds, their ratio A/B, and the time B saves in each order.
+The table prints one representative latency per arm (averaging AB and BA
+medians before computing ratio and time saved), their ratio A/B, and the
+time B saves.
 
-- **Time saved = 100 x (1 - B/A).** Positive means the selective wrapper is
-  faster; a ratio above 1 means the same.
+- **Time saved = 100 x (1 - B/A).** Positive means Arm B (the selective
+  wrapper or `--b-tree`) is faster; a ratio above 1 means the same.
 - Each arm first runs twice for an A/A noise floor, then A before B and B
   before A. By default two fresh processes repeat this with opposite
-  construction orders, and the report averages them.
-- Treat differences under 1% as noise. Count a regression only when B loses
-  at least 1% in both orders.
+  construction orders, and the report averages them. Separate AB / BA order
+  savings are printed only when the two orders disagree by more than 1%.
+- Treat differences under 1% as noise. Count a regression (`BLOCK`) only
+  when B loses at least 1% in both orders.
 - `PASS` lines mean the correctness check passed. Equal scores may select
   different but equivalent keys.
 

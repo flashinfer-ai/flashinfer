@@ -263,6 +263,48 @@ def _stage(description: str):
     return done
 
 
+@contextmanager
+def forbid_jit(stage: str = "timing"):
+    """Fail immediately if FlashInfer or CuTe-DSL tries to JIT-compile inside a timed/capture region."""
+    previous_env = os.environ.get("FLASHINFER_DISABLE_JIT")
+    os.environ["FLASHINFER_DISABLE_JIT"] = "1"
+    cute_mod = sys.modules.get("cutlass.cute")
+    previous_compile = (
+        getattr(cute_mod, "compile", None) if cute_mod is not None else None
+    )
+    if cute_mod is not None and previous_compile is not None:
+
+        def _reject_compile(*args, **kwargs):
+            raise RuntimeError(f"unexpected JIT compilation during {stage}")
+
+        cute_mod.compile = _reject_compile
+    try:
+        yield
+    finally:
+        if cute_mod is not None and previous_compile is not None:
+            cute_mod.compile = previous_compile
+        if previous_env is None:
+            os.environ.pop("FLASHINFER_DISABLE_JIT", None)
+        else:
+            os.environ["FLASHINFER_DISABLE_JIT"] = previous_env
+
+
+def _representative_comparison(pairs, time_saved_pct):
+    """Compute one representative latency per arm across AB/BA before rounding."""
+    a_median = 0.5 * (pairs["ab"]["a"]["median_us"] + pairs["ba"]["a"]["median_us"])
+    b_median = 0.5 * (pairs["ab"]["b"]["median_us"] + pairs["ba"]["b"]["median_us"])
+    saved = 100.0 * (1.0 - b_median / a_median)
+    discrepancy = abs(time_saved_pct["ab"] - time_saved_pct["ba"])
+    return {
+        "a_median_us": a_median,
+        "b_median_us": b_median,
+        "ratio": a_median / b_median,
+        "time_saved_pct": saved,
+        "order_discrepancy_pct": discrepancy,
+        "order_discrepancy_exceeds_1pct": discrepancy > 1.0,
+    }
+
+
 def _comparison_from_blocks(aa, pairs, *, identical_config=False):
     floor = max(
         abs(pair[1]["median_us"] / pair[0]["median_us"] - 1) * 100
@@ -272,12 +314,14 @@ def _comparison_from_blocks(aa, pairs, *, identical_config=False):
         100 * (1 - pairs[order]["b"]["median_us"] / pairs[order]["a"]["median_us"])
         for order in ("ab", "ba")
     ]
+    time_saved = dict(zip(("ab", "ba"), deltas, strict=True))
     blocked = not identical_config and all(delta <= -1.0 for delta in deltas)
     return {
         "aa": aa,
         "aa_floor_pct": floor,
         "pairs": pairs,
-        "time_saved_pct": dict(zip(("ab", "ba"), deltas, strict=True)),
+        "time_saved_pct": time_saved,
+        "representative": _representative_comparison(pairs, time_saved),
         "regression_blocked": blocked,
         **({"identical_config": True} if identical_config else {}),
     }
@@ -345,17 +389,26 @@ def prefill_partition_info(wrapper):
     )
 
 
-def identical_decode_routes(routes):
+def identical_public_routes(routes):
     left, right = (routes[role] for role in ("a", "b"))
+    needs_config = left.get("route") == "public_paged_selective" or (
+        left.get("route") == "public_prefill_selective"
+        and left.get("backend", "primsts") == "primsts"
+    )
     return bool(
-        left.get("resolved_config")
+        (not needs_config or left.get("resolved_config"))
         and left.get("kernel_cubins")
         and left.get("launch_sources")
-        and left["resolved_config"] == right.get("resolved_config")
+        and left.get("backend") == right.get("backend")
+        and left.get("tactic") == right.get("tactic")
+        and left.get("resolved_config") == right.get("resolved_config")
         and left.get("kv_per_work_item") == right.get("kv_per_work_item")
         and left["kernel_cubins"] == right.get("kernel_cubins")
         and left["launch_sources"] == right.get("launch_sources")
     )
+
+
+identical_decode_routes = identical_public_routes
 
 
 # Only legacy prefill distinguishes layer-only and full-step receipts.
@@ -390,15 +443,20 @@ def result_protocol(result):
     )
 
 
-def render_natural_result(result):
-    """Render natural-order raw blocks without inventing AB/BA strata."""
-    public_pair = bool(result["rows"]) and all(
-        row.get("routes", {}).get(role, {}).get("route") == "public_paged_selective"
-        for row in result["rows"]
+def _is_public_pair(rows):
+    public_routes = ("public_paged_selective", "public_prefill_selective")
+    return bool(rows) and all(
+        row.get("routes", {}).get(role, {}).get("route") in public_routes
+        for row in rows
         for role in ("a", "b")
     )
+
+
+def render_natural_result(result):
+    """Render natural-order raw blocks without inventing AB/BA strata."""
+    public_pair = _is_public_pair(result["rows"])
     label_a, label_b, ratio_label = (
-        ("PrimsTS A us", "PrimsTS B us", "A / B")
+        ("Arm A us", "Arm B us", "A / B")
         if public_pair
         else ("Full + GVRv2 us", "Selective headline us", "Full / Selective")
     )
@@ -413,8 +471,18 @@ def render_natural_result(result):
     for row in result["rows"]:
         prefill = "natural_comparison" in row
         blocks = row["natural_comparison" if prefill else "comparison"]["blocks"]
-        a = blocks.get("full_gvr2" if prefill else "a", {}).get("median_us")
-        b = blocks["selective" if prefill else "b"]["median_us"]
+        a_key = (
+            "a"
+            if ("a" in blocks and public_pair)
+            else ("full_gvr2" if prefill else "a")
+        )
+        b_key = (
+            "b"
+            if ("b" in blocks and public_pair)
+            else ("selective" if prefill else "b")
+        )
+        a = blocks.get(a_key, {}).get("median_us")
+        b = blocks[b_key]["median_us"]
         native = (
             f"{blocks['cutedsl']['median_us']:.3f}" if "cutedsl" in blocks else "n/a"
         )
@@ -455,9 +523,25 @@ def render_natural_result(result):
 
 
 def render_decode_result(result):
-    """Render decode records without importing Torch or initializing CUDA."""
+    """Render paired block or natural records without importing Torch or initializing CUDA."""
     if result.get("protocol", {}).get("timing_protocol") == "natural":
         return render_natural_result(result)
+    public_pair = _is_public_pair(result["rows"])
+    native_full_pair = bool(result["rows"]) and all(
+        row.get("routes", {}).get("a", {}).get("route")
+        in ("native_paged_full_gvr2", "native_full_gvr2")
+        for row in result["rows"]
+    )
+    if native_full_pair:
+        backends = {row.get("backend", "primsts") for row in result["rows"]}
+        label_a = "Native Full + GVRv2 (us)"
+        label_b = (
+            "Indexer-throwaway + TopK (us)"
+            if backends == {"cutedsl"}
+            else "PrimsTS (us)"
+        )
+    else:
+        label_a, label_b = "Arm A (us)", "Arm B (us)"
     lines = [
         "Paged decode. KV is original tokens, and keys are compressed."
         if result.get("phase", "decode") == "decode"
@@ -468,29 +552,33 @@ def render_decode_result(result):
         f"{result['protocol'].get('target_seconds', 1.0):g} s, at least 10 replays per sample, "
         f"{result['protocol']['pause_seconds']:g} s pause.",
         "",
-        "| B | H | Q | Keys | A AB (us) | B AB (us) | A / B | Saved AB / BA | A/A floor | Verdict |",
+        f"| B | H | Q | Keys | {label_a} | {label_b} | A / B | Saved | A/A floor | Verdict |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     if result.get("status") != "complete":
         lines.insert(0, "Partial result; the invocation did not complete.\n")
+
+    def _arm_description(role, identity):
+        parts = [f"Arm {role.upper()}: {identity['route']}"]
+        if identity.get("backend"):
+            parts.append(f"backend={identity['backend']}")
+        if identity.get("tree"):
+            commit = (identity.get("commit") or "unknown")[:10]
+            dirty = "+dirty" if identity.get("dirty") else ""
+            parts.append(f"tree={Path(identity['tree']).name} ({commit}{dirty})")
+        schedule = identity.get(
+            "scorer_schedule",
+            "balanced" if identity.get("split_kv") else "public default",
+        )
+        parts.append(f"schedule: {schedule}")
+        return "; ".join(parts) + "."
+
     descriptions = {
-        f"Arm {role.upper()}: {identity['route']}; "
-        f"schedule: {identity.get('scorer_schedule', 'balanced' if identity.get('split_kv') else 'public default')}."
+        _arm_description(role, identity)
         for row in result["rows"]
         for role, identity in row.get("routes", {}).items()
     }
     lines[0:0] = [*sorted(descriptions), ""]
-    if result["rows"] and all(
-        row.get("routes", {}).get("a", {}).get("route")
-        in ("native_paged_full_gvr2", "native_full_gvr2")
-        for row in result["rows"]
-    ):
-        lines = [
-            line.replace("A AB (us)", "Native Full + GVRv2 (us)").replace(
-                "B AB (us)", "PrimsTS (us)"
-            )
-            for line in lines
-        ]
     if any(row.get("full_unavailable") for row in result["rows"]):
         lines[0:0] = [
             "Full N/A cells time one PrimsTS block per construction order.",
@@ -503,6 +591,7 @@ def render_decode_result(result):
         expected_rows = _aggregate_decode_rows(result["construction_strata"])
         if result["rows"] != expected_rows:
             raise ValueError("aggregate differs from raw construction strata")
+    tactic_changes = []
     for row in result["rows"]:
         comparison = row["comparison"]
         if row.get("full_unavailable"):
@@ -517,47 +606,76 @@ def render_decode_result(result):
             continue
         if not result.get("construction_strata"):
             _validate_comparison(comparison, result["protocol"])
-        pair = comparison["pairs"]["ab"]
         saved = comparison["time_saved_pct"]
+        rep = comparison.get("representative") or _representative_comparison(
+            comparison["pairs"], saved
+        )
         identical = comparison.get("identical_config", False)
-        if identical and not identical_decode_routes(row["routes"]):
+        if identical and not identical_public_routes(row["routes"]):
             raise ValueError(
                 "identical config requires matching configs and kernel cubins"
             )
         blocked = not identical and all(value <= -1 for value in saved.values())
         if comparison["regression_blocked"] != blocked:
             raise ValueError("regression verdict differs from both measured orders")
+        if rep["order_discrepancy_pct"] > 1.0:
+            saved_text = (
+                f"{rep['time_saved_pct']:+.2f}% "
+                f"(AB {saved['ab']:+.2f}% / BA {saved['ba']:+.2f}%)"
+            )
+        else:
+            saved_text = f"{rep['time_saved_pct']:+.2f}%"
         lines.append(
             f"| {row['bs']} | {row['num_heads']} | {row.get('q', 1)} | {row['physical_keys']} | "
-            f"{pair['a']['median_us']:.3f} | {pair['b']['median_us']:.3f} | {pair['a']['median_us'] / pair['b']['median_us']:.3f} | "
-            f"{saved['ab']:+.2f}% / {saved['ba']:+.2f}% | {comparison['aa_floor_pct']:.2f}% | "
+            f"{rep['a_median_us']:.3f} | {rep['b_median_us']:.3f} | {rep['ratio']:.3f} | "
+            f"{saved_text} | {comparison['aa_floor_pct']:.2f}% | "
             f"{'FULL_MISMATCH' if row.get('full_mismatch') else 'identical config' if identical else 'BLOCK' if blocked else 'PASS'} |"
         )
+        if public_pair:
+            tactic_a = row.get("routes", {}).get("a", {}).get("tactic")
+            tactic_b = row.get("routes", {}).get("b", {}).get("tactic")
+            if tactic_a != tactic_b and (tactic_a is not None or tactic_b is not None):
+                tactic_changes.append(
+                    f"Tactic change (B {row['bs']}, H {row['num_heads']}, Q {row.get('q', 1)}, "
+                    f"keys {row['physical_keys']}): A={tactic_a} -> B={tactic_b}"
+                )
     setup_rows = [row for row in result["rows"] if row.get("step_comparison")]
     if setup_rows:
+        step_a, step_b = (
+            ("Arm A (us)", "Arm B (us)")
+            if public_pair
+            else ("Full (us)", "PrimsTS (us)")
+        )
         lines.extend(
             [
                 "",
                 "Per-step setup (separate from layer time):",
                 "",
-                "| H | Q | Full (us) | PrimsTS (us) |",
+                f"| H | Q | {step_a} | {step_b} |",
                 "| --- | --- | --- | --- |",
             ]
         )
         for row in setup_rows:
             if not result.get("construction_strata"):
                 _validate_comparison(row["step_comparison"], result["protocol"])
-            pair = row["step_comparison"]["pairs"]["ab"]
+            step_rep = row["step_comparison"].get(
+                "representative"
+            ) or _representative_comparison(
+                row["step_comparison"]["pairs"],
+                row["step_comparison"]["time_saved_pct"],
+            )
             lines.append(
-                f"| {row['num_heads']} | {row['q']} | {pair['a']['median_us']:.3f} | {pair['b']['median_us']:.3f} |"
+                f"| {row['num_heads']} | {row['q']} | {step_rep['a_median_us']:.3f} | {step_rep['b_median_us']:.3f} |"
             )
     lines.extend(
         [
             "",
             "A = native Full + GVRv2; B = PrimsTS unless the arm descriptions specify a config or revision comparison.",
-            "Saved = 100 x (1 - B/A); positive is faster. Under 1% is noise; BLOCK requires a loss of at least 1% in both orders.",
+            "Representative latencies average AB and BA medians before computing ratio and Saved = 100 x (1 - B/A); AB/BA order savings are shown separately only when their discrepancy exceeds 1%. Under 1% is noise; BLOCK requires a loss of at least 1% in both orders.",
         ]
     )
+    for note in tactic_changes:
+        lines.extend(["", note])
     for row in result["rows"]:
         for role, identity in row.get("routes", {}).items():
             if identity.get("resolved_config") is not None:
@@ -591,11 +709,14 @@ def _validate_comparison(comparison, protocol):
     for pair in comparison["pairs"].values():
         for block in pair.values():
             _validate_block(block, protocol)
-    if comparison != _comparison_from_blocks(
+    expected = _comparison_from_blocks(
         comparison["aa"],
         comparison["pairs"],
         identical_config=comparison.get("identical_config", False),
-    ):
+    )
+    if "representative" not in comparison:
+        expected.pop("representative", None)
+    if comparison != expected:
         raise ValueError("comparison differs from its raw blocks")
 
 
@@ -631,6 +752,9 @@ def _aggregate_comparisons(comparisons):
         comparison["time_saved_pct"][order] = 100 * (
             1 - pair["b"]["median_us"] / pair["a"]["median_us"]
         )
+    comparison["representative"] = _representative_comparison(
+        comparison["pairs"], comparison["time_saved_pct"]
+    )
     comparison["aa_floor_pct"] = max(
         measured["aa_floor_pct"] for measured in comparisons
     )
@@ -668,7 +792,8 @@ def _aggregate_decode_rows(strata):
                 role: {
                     key: value
                     for key, value in identity.items()
-                    if key not in ("lengths_ptr", "page_table_ptr")
+                    if key
+                    not in ("lengths_ptr", "page_table_ptr", "autotune_profiling")
                 }
                 for role, identity in row["routes"].items()
             }
@@ -716,12 +841,12 @@ def _aggregate_decode_rows(strata):
             "raw_strata": [0, 1],
             "full_mismatch": status == "full_mismatch",
         }
-        if "full_gvr2" in left:
-            pair = comparison["pairs"]["ab"]
+        if left.get("full_gvr2") is not None:
+            rep = comparison["representative"]
             combined.update(
-                full_gvr2=pair["a"],
-                selective=pair["b"],
-                full_over_selective=pair["a"]["median_us"] / pair["b"]["median_us"],
+                full_gvr2={"median_us": rep["a_median_us"]},
+                selective={"median_us": rep["b_median_us"]},
+                full_over_selective=rep["ratio"],
             )
         rows.append(combined)
     return rows
@@ -1818,19 +1943,20 @@ def benchmark_block(
                 target_seconds=target_seconds,
                 clock_monitor=monitor,
             )
-    warmup_start_ns = time.time_ns()
-    started = time.monotonic()
-    warmup_replays = _warmup_replays(call, warmup_seconds, group=8, start=started)
-    warmup_elapsed = time.monotonic() - started
-    warmup_end_ns = time.time_ns()
-    estimate_us = max(_measure_replays(call, 32) / 32, 1.0)
-    inner = max(10, math.ceil(target_seconds * 1e6 / (samples * estimate_us)))
-    events = [_event_pair() for _ in range(samples)]
-    begin = time.time_ns()
-    for pair in events:
-        _record_replays(call, inner, pair)
-    torch.cuda.synchronize()
-    end = time.time_ns()
+    with forbid_jit("timed replay"):
+        warmup_start_ns = time.time_ns()
+        started = time.monotonic()
+        warmup_replays = _warmup_replays(call, warmup_seconds, group=8, start=started)
+        warmup_elapsed = time.monotonic() - started
+        warmup_end_ns = time.time_ns()
+        estimate_us = max(_measure_replays(call, 32) / 32, 1.0)
+        inner = max(10, math.ceil(target_seconds * 1e6 / (samples * estimate_us)))
+        events = [_event_pair() for _ in range(samples)]
+        begin = time.time_ns()
+        for pair in events:
+            _record_replays(call, inner, pair)
+        torch.cuda.synchronize()
+        end = time.time_ns()
     clocks = clock_monitor.between(begin, end)
     values = [first.elapsed_time(last) * 1000 / inner for first, last in events]
     pause_start = time.monotonic()
@@ -1987,17 +2113,18 @@ def _paired_events(
         )
         warmup_start_ns = time.time_ns()
         warmup_start = time.perf_counter()
-        warmup_replays = _warmup_replays(
-            call, settle_seconds, clock=time.perf_counter, start=warmup_start
-        )
-        warmup_elapsed = time.perf_counter() - warmup_start
-        warmup_end_ns = time.time_ns()
-        block_start_ns = time.time_ns()
-        samples = samples_a if key == "a" else samples_b
-        for _ in range(repeats):
-            samples.append(_measure_replays(call, 1))
-        torch.cuda.synchronize()
-        block_end_ns = time.time_ns()
+        with forbid_jit("timed replay"):
+            warmup_replays = _warmup_replays(
+                call, settle_seconds, clock=time.perf_counter, start=warmup_start
+            )
+            warmup_elapsed = time.perf_counter() - warmup_start
+            warmup_end_ns = time.time_ns()
+            block_start_ns = time.time_ns()
+            samples = samples_a if key == "a" else samples_b
+            for _ in range(repeats):
+                samples.append(_measure_replays(call, 1))
+            torch.cuda.synchronize()
+            block_end_ns = time.time_ns()
         _LOG.info(
             "%s: route %d/2 %s timed %d replays, median %.3f us; pausing %g s",
             label,
@@ -2114,7 +2241,7 @@ def _activity_summary(replays):
 
 def _capture_replays(capture, count):
     graph = torch.cuda.CUDAGraph(keep_graph=True)
-    with torch.cuda.graph(graph):
+    with forbid_jit("graph capture"), torch.cuda.graph(graph):
         for _ in range(count):
             capture()
     return graph
@@ -2336,21 +2463,24 @@ def _time_arm(
         batch_graph = _capture_replays(capture, replay_batch)
         call = batch_graph.replay
 
-    warmup_replays = _warmup_replays(call, warmup_seconds) * replay_batch
+    with forbid_jit("timed replay"):
+        warmup_replays = _warmup_replays(call, warmup_seconds) * replay_batch
 
-    begin = time.time_ns()
-    probe_us = _measure_replays(call, 1) / replay_batch
-    inner = max(1, int(min_seconds * 1e5 / max(probe_us * replay_batch, 1e-3)))
-    values, batches, measured_us = [], [], 0.0
-    while not values or measured_us < min_seconds * 1e6:
-        elapsed_us = _measure_replays(call, inner)
-        values.append(elapsed_us / (inner * replay_batch))
-        batches.append(inner * replay_batch)
-        measured_us += elapsed_us
-        inner = max(1, int(min_seconds * 1e5 / max(values[-1] * replay_batch, 1e-3)))
-    event_end = time.time_ns()
-    intervals = None if kernel_samples is None else kernel_samples(call)
-    end = time.time_ns()
+        begin = time.time_ns()
+        probe_us = _measure_replays(call, 1) / replay_batch
+        inner = max(1, int(min_seconds * 1e5 / max(probe_us * replay_batch, 1e-3)))
+        values, batches, measured_us = [], [], 0.0
+        while not values or measured_us < min_seconds * 1e6:
+            elapsed_us = _measure_replays(call, inner)
+            values.append(elapsed_us / (inner * replay_batch))
+            batches.append(inner * replay_batch)
+            measured_us += elapsed_us
+            inner = max(
+                1, int(min_seconds * 1e5 / max(values[-1] * replay_batch, 1e-3))
+            )
+        event_end = time.time_ns()
+        intervals = None if kernel_samples is None else kernel_samples(call)
+        end = time.time_ns()
     event_clocks = clock_monitor.between(begin, event_end) if clock_monitor else None
     kernel_clocks = (
         _diagnostic_clocks(clock_monitor, event_end, end)

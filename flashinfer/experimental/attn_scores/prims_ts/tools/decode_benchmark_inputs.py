@@ -32,6 +32,7 @@ from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
     benchmark_pair,
     build_fp8_tensors,
     check_topk_equivalence,
+    forbid_jit,
     full_check_failed,
     full_check_status,
     identical_decode_routes,
@@ -197,9 +198,10 @@ class DecodeRoute:
 
 def _capture_route(call):
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with forbid_jit("decode graph capture"), torch.cuda.graph(graph):
         call()
-    graph.replay()
+    with forbid_jit("decode graph replay"):
+        graph.replay()
     torch.cuda.synchronize()
     return graph
 
