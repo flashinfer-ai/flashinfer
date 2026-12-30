@@ -30,6 +30,7 @@ from .activation import (
     silu_and_mul_scaled_nvfp4_experts_quantize as silu_and_mul_scaled_nvfp4_experts_quantize,
 )
 from .attention import BatchAttention as BatchAttention
+from .attention import paged_fp8_k_nvfp4_v_fmha as paged_fp8_k_nvfp4_v_fmha
 from .attention import (
     BatchAttentionWithAttentionSinkWrapper as BatchAttentionWithAttentionSinkWrapper,
     BatchDecodeWithAttentionSinkWrapper as BatchDecodeWithAttentionSinkWrapper,
