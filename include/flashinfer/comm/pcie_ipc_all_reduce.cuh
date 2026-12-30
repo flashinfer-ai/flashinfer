@@ -50,11 +50,12 @@ constexpr int kMaxWorldSize = 8;
 constexpr int kSignalPhases = 8;
 
 // Number of ScratchRegion enumerators. The enum's integer value indexes
-// scratch_state_offset(), which reads a {epoch, arrival} pair per region, so
-// the slot count and the enum must move together. Spelled out here rather than
-// as a literal 2 inside compute_workspace_layout() because getting them out of
-// step lands scratch_state_offset() past signal_slots and inside the pack
-// scratch: silent corruption of the sentinel protocol, not a crash.
+// scratch_state_offset(), which reserves 2 int32 slots per region (a packed
+// {epoch, arrival} word plus a reserved unused word), so the slot count and
+// the enum must move together. Spelled out here rather than as a literal 2
+// inside compute_workspace_layout() because getting them out of step lands
+// scratch_state_offset() past signal_slots and inside the pack scratch:
+// silent corruption of the sentinel protocol, not a crash.
 constexpr int kScratchRegionCount = 2;
 
 // Copy-engine ring staging. It lives outside ScratchRegion on purpose: it has
@@ -644,24 +645,38 @@ __device__ __forceinline__ int advance_scratch_epoch(int32_t* state, int32_t* pe
   return load_volatile_i32(per_block_slot) & 1;
 #else
   (void)per_block_slot;
-  const int epoch = load_volatile_i32(state) & 1;
-  // Every thread must have read before this block announces its arrival.
-  __syncthreads();
+  // Pack (epoch << 16) | arrived into state[0], leaving state[1] unused so the
+  // workspace layout is unchanged (supports gridDim.x <= 65535). Only thread 0
+  // touches *state; the epoch is broadcast to the CTA via shared memory.
+  //
+  // The previous two-word protocol had every thread execute
+  // load_volatile_i32(state) before __syncthreads(). On sm_120a, BAR.SYNC is
+  // emitted with wait_mask = 0x00 and does not wait for an unconsumed
+  // LDG.E.STRONG.SYS: warps 1..N can still have that load in flight when
+  // thread 0 announces arrival and the last CTA flips state[0], splitting
+  // warps of the same CTA across opposite double-buffer epochs. With this
+  // single-word L2 atomic protocol, non-zero warps issue no global load at all,
+  // and the flip occurs only after all gridDim.x atomicAdd calls have returned
+  // in L2 coherence order.
+  __shared__ int s_epoch;
   if (threadIdx.x == 0) {
-    // Device scope, not system scope. This state is rank-local -- its only
-    // reader is this rank's next kernel on this stream -- and that reader wants
-    // nothing but the value itself, so there is nothing for a release to order.
-    // st.release.sys would flush this thread's writes system-wide over PCIe on
-    // the entry critical path.
-    if (gridDim.x == 1) {
-      // Sole CTA: trivially the last arrival, and the counter is already 0.
-      store_volatile_i32(state, epoch ^ 1);
-    } else if (atomicAdd(state + 1, 1) == static_cast<int32_t>(gridDim.x) - 1) {
-      store_volatile_i32(state + 1, 0);
-      store_volatile_i32(state, epoch ^ 1);
+    const uint32_t g = static_cast<uint32_t>(gridDim.x);
+    uint32_t prev;
+    if (g == 1u) {
+      // Sole CTA: trivially the last arrival, arrived counter is already 0.
+      prev = static_cast<uint32_t>(load_volatile_i32(state));
+      store_volatile_i32(state, static_cast<int32_t>(prev + (1u << 16)));
+    } else {
+      prev = atomicAdd(reinterpret_cast<uint32_t*>(state), 1u);
+      if ((prev & 0xffffu) == g - 1u) {
+        // Move the epoch bit forward and reset arrived from g back to 0.
+        atomicAdd(reinterpret_cast<uint32_t*>(state), (1u << 16) - g);
+      }
     }
+    s_epoch = static_cast<int>((prev >> 16) & 1u);
   }
-  return epoch;
+  __syncthreads();
+  return s_epoch;
 #endif
 }
 
@@ -2163,9 +2178,10 @@ inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_nume
   const size_t barrier_slots = static_cast<size_t>(kSignalPhases) *
                                static_cast<size_t>(max_blocks) * static_cast<size_t>(world_size);
   const size_t flag_slots = static_cast<size_t>(max_blocks);
-  // {epoch, arrival} per scratch region, in ScratchRegion order. Appended at
-  // the tail so phase_offset() and flag_offset(), both anchored at the front,
-  // are unchanged. See scratch_state_offset().
+  // Two int32 slots per scratch region in ScratchRegion order: a packed
+  // {epoch, arrival} word plus a reserved word kept for layout compatibility.
+  // Appended at the tail so phase_offset() and flag_offset(), both anchored
+  // at the front, are unchanged. See scratch_state_offset().
   const size_t scratch_state_slots = 2 * static_cast<size_t>(kScratchRegionCount);
   const size_t signal_slots = epoch_slots + barrier_slots + flag_slots + scratch_state_slots;
   auto align128 = [](size_t n) { return (n + 127u) & ~static_cast<size_t>(127u); };
