@@ -1173,21 +1173,20 @@ def _rmem_to_gmem_v2(addr, w0, w1, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def _rmem_to_gmem_u8(addr, val, *, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [
-            cutlass.Int64(addr).ir_value(loc=loc, ip=ip),
-            cutlass.Uint32(val).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.u8 [$0], $1;",
-        "l,r,~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
+@cute.jit
+def _pack_quad_u8(sc_u8: cutlass.Uint32, lane_in_quad: cutlass.Int32) -> cutlass.Uint32:
+    """Pack 4 low-byte scales from each 4-lane quad into one uint32 across all 4 lanes."""
+    peer1 = cute.arch.shuffle_sync_bfly(sc_u8, 1)
+    pair16 = cutlass.select_(
+        (lane_in_quad & 1) == 0,
+        sc_u8 | (peer1 << cutlass.Uint32(8)),
+        peer1 | (sc_u8 << cutlass.Uint32(8)),
+    )
+    peer2 = cute.arch.shuffle_sync_bfly(pair16, 2)
+    return cutlass.select_(
+        (lane_in_quad & 2) == 0,
+        pair16 | (peer2 << cutlass.Uint32(16)),
+        peer2 | (pair16 << cutlass.Uint32(16)),
     )
 
 
@@ -1627,6 +1626,11 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
         thr_peak = cutlass.Float32(0.0)
         enc_step = cutlass.Int32(0)
 
+        sc_s0 = cute.make_rmem_tensor((4,), cutlass.Uint32)
+        sc_s1 = cute.make_rmem_tensor((4,), cutlass.Uint32)
+        chunk_lo = blk_local << 1
+        chunk_hi = chunk_lo | 1
+
         tile_idx = bidx
         while tile_idx < num_tiles:
             token_blk = tile_idx // heads
@@ -1642,6 +1646,7 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
                 for pass_idx in cutlass.range_constexpr(4):
                     row_idx = row_local + pass_idx * 32
                     token_idx = token_blk * cfg.bm + row_idx
+                    sc_u8 = cutlass.Uint32(0)
                     if token_idx < tokens:
                         row_sw = row_idx & 7
                         smem_row = stage_a + row_idx * (cfg.bk * 2)
@@ -1664,17 +1669,27 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
                             w0,
                             w1,
                         )
-                        _rmem_to_gmem_u8(
-                            as_base
-                            + global_row * (cfg.dim >> 4)
-                            + d_chunk * 4
-                            + blk_local,
-                            sc_u8,
-                        )
+                    w_chunk = _pack_quad_u8(sc_u8, blk_local)
+                    sc_s0[pass_idx] = cutlass.select_(
+                        d_chunk == chunk_lo, w_chunk, sc_s0[pass_idx]
+                    )
+                    sc_s1[pass_idx] = cutlass.select_(
+                        d_chunk == chunk_hi, w_chunk, sc_s1[pass_idx]
+                    )
                 enc_bar.arrive_and_wait()
                 if enc_tid == 0:
                     cute.arch.mbarrier_arrive(enc_done_ptr + a_idx)
                 enc_step = enc_step + cutlass.Int32(1)
+            for pass_idx in cutlass.range_constexpr(4):
+                row_idx = row_local + pass_idx * 32
+                token_idx = token_blk * cfg.bm + row_idx
+                if token_idx < tokens:
+                    global_row = cutlass.Int64(token_idx) * heads + head_idx
+                    _rmem_to_gmem_v2(
+                        as_base + global_row * (cfg.dim >> 4) + blk_local * 8,
+                        sc_s0[pass_idx],
+                        sc_s1[pass_idx],
+                    )
             tile_idx += grid_ctas
 
         for off in cutlass.range_constexpr(5):
@@ -2312,10 +2327,14 @@ class CuteDslSm100Nvfp4GainReencode:
                     w0,
                     w1,
                 )
-                _rmem_to_gmem_u8(
-                    s_base + cutlass.Int64(row_idx) * 32 + cutlass.Int64(lane_idx),
-                    sc_u8,
-                )
+                sc_w0 = _pack_quad_u8(sc_u8, lane_idx & 3)
+                sc_w1 = cute.arch.shuffle_sync_bfly(sc_w0, 4)
+                if (lane_idx & 7) == 0:
+                    _rmem_to_gmem_v2(
+                        s_base + cutlass.Int64(row_idx) * 32 + cutlass.Int64(lane_idx),
+                        sc_w0,
+                        sc_w1,
+                    )
                 row_idx += row_step
 
 
