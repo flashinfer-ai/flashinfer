@@ -271,8 +271,26 @@ def test_run_ninja_surfaces_oom_hint(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="MAX_JOBS"):
+    with pytest.raises(RuntimeError, match="MAX_JOBS") as exc_info:
         cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "FLASHINFER_JIT_PREBUILD_MAX_JOBS" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_signal_oom_hint(monkeypatch, tmp_path):
+    output = "cc1plus: Killed signal terminated program cc1plus\n"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="MAX_JOBS") as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "killed by a signal" in str(exc_info.value)
+    assert "FLASHINFER_JIT_PREBUILD_MAX_JOBS" in str(exc_info.value)
 
 
 @pytest.mark.cpu_only

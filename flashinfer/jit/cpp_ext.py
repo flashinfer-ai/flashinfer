@@ -727,7 +727,19 @@ def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]
     if re.search(
         r"\b(?:exit(?:\s+status)?|code)\s*(?:=|:|\s)\s*137\b", output, re.IGNORECASE
     ):
-        hint = "the compiler was killed with exit 137, which usually means an out-of-memory build; try setting MAX_JOBS to a smaller value."
+        hint = (
+            "the compiler was killed with exit 137, which usually means an out-of-memory "
+            "build; try setting FLASHINFER_JIT_PREBUILD_MAX_JOBS (for JIT prebuilds) or "
+            "MAX_JOBS to a smaller value."
+        )
+    elif re.search(
+        r"\bkilled\s+signal\s+terminated\s+program\b", output, re.IGNORECASE
+    ):
+        hint = (
+            "the compiler was killed by a signal, which usually means an out-of-memory "
+            "build; try setting FLASHINFER_JIT_PREBUILD_MAX_JOBS (for JIT prebuilds) or "
+            "MAX_JOBS to a smaller value."
+        )
     elif re.search(
         r"(?im)^[^\n]*(?:fatal )?error(?:\s+[A-Z][A-Z0-9]*\d+)?\s*:[^\n]*"
         r"['\"]?[^'\"\s]+?\.(?:h|hh|hpp|cuh)\b[^\n]*"
