@@ -456,6 +456,120 @@ def test_nvfp4_gain_replay():
             assert torch.equal(gain, _nvfp4._range(x, bound))
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="SM100/SM103 NVFP4 CuTeDSL 1-CTA/2-CTA backend",
+)
+def test_nvfp4_sm100_1cta_2cta_parity_and_corners():
+    pytest.importorskip("triton")
+    from flashinfer.fused_moe.multi_head_latent_moe import _nvfp4_sm100
+
+    # Config auto-selection crossover and guardrails.
+    _, fc1_small, fc2_small, _ = _nvfp4_sm100.select_nvfp4_sm100_configs(
+        8192, 2, 256, 8
+    )
+    _, fc1_large, fc2_large, _ = _nvfp4_sm100.select_nvfp4_sm100_configs(
+        25296, 2, 256, 8
+    )
+    assert (fc1_small.cta_group, fc2_small.cta_group) == (1, 1)
+    assert (fc1_large.cta_group, fc2_large.cta_group) == (2, 2)
+    with pytest.raises(ValueError):
+        _nvfp4_sm100.CuteDslSm100Nvfp4FC1Config(n_dim=3072, tail_split=True)
+
+    x, router, bias, gate, up, down = ref.make_problem_on(
+        "cuda", 2, 513, 512, 2048, 256, seed=91
+    )
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization="nvfp4"
+    )
+    skew_bias = bias.clone()
+    skew_bias[:, :16] += 4.0
+
+    # 1-CTA == 2-CTA exact bitwise parity across normal, tiny dynamic-gain,
+    # skewed routing, and multi-chunk / odd-tail boundaries.
+    for inp, b, cap in (
+        (x, bias, 524288),
+        (x * 2**-16, bias, 524288),
+        (x, skew_bias, 4096),
+    ):
+        o1, idx1, p1 = _nvfp4_sm100.run_fused(
+            inp,
+            weights.router3,
+            b,
+            weights.experts,
+            top_k=8,
+            route_scale=5.16,
+            chunk_cap=cap,
+            cta_group=1,
+        )
+        o2, idx2, p2 = _nvfp4_sm100.run_fused(
+            inp,
+            weights.router3,
+            b,
+            weights.experts,
+            top_k=8,
+            route_scale=5.16,
+            chunk_cap=cap,
+            cta_group=2,
+        )
+        assert torch.equal(idx1, idx2)
+        assert torch.equal(p1, p2)
+        assert torch.equal(o1, o2)
+
+    # All-zero produces exact zero; NaN does not hang and keeps unit gain.
+    z_out = multi_head_latent_moe(
+        torch.zeros_like(x), weights, bias, top_k=8, route_scale=5.16
+    )
+    assert torch.equal(z_out, torch.zeros_like(x))
+    x_nan = x[:64].clone()
+    x_nan[-1, -1, -1] = float("nan")
+    counts = torch.zeros(2 * 256, dtype=torch.int32, device=x.device)
+    ranks = torch.empty(64 * 2 * 8, dtype=torch.int32, device=x.device)
+    idx_buf = torch.empty_like(ranks)
+    prob_buf = torch.empty(64 * 2 * 8, dtype=torch.float32, device=x.device)
+    _, _, nan_gain = _nvfp4_sm100.run_route_encode_nvfp4_sm100(
+        x_nan,
+        weights.router3,
+        bias,
+        weights.experts[-1],
+        8,
+        5.16,
+        counts,
+        ranks,
+        idx_buf,
+        prob_buf,
+    )
+    assert torch.equal(nan_gain, torch.ones(2, dtype=torch.float32, device=x.device))
+
+    # Single captured CUDA Graph cross-gain replay (normal -> tiny -> zero -> normal).
+    buf = x.clone()
+    b_buf = bias.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        multi_head_latent_moe(buf, weights, b_buf, top_k=8, route_scale=5.16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            g_out = multi_head_latent_moe(
+                buf, weights, b_buf, top_k=8, route_scale=5.16
+            )
+    torch.cuda.current_stream().wait_stream(stream)
+    for sample, sample_bias in (
+        (x, bias),
+        (x * 2**-16, skew_bias),
+        (torch.zeros_like(x), bias),
+        (x * 0.5, bias),
+    ):
+        buf.copy_(sample)
+        b_buf.copy_(sample_bias)
+        graph.replay()
+        eager = multi_head_latent_moe(
+            sample, weights, sample_bias, top_k=8, route_scale=5.16
+        )
+        assert torch.equal(g_out, eager)
+
+
 @pytest.mark.skipif(ARCH != 9, reason="SM90 paired router")
 def test_paired_routing():
     problem, reference = _prepared(512, 2048, 256, 2, 129, seed=19)

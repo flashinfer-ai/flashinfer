@@ -106,7 +106,11 @@ def _quantized_module(precision, device):
         from . import _mxfp8
 
         return _mxfp8
-    if precision == "nvfp4" and cc in ((10, 0), (10, 3), (12, 0)):
+    if precision == "nvfp4" and cc in ((10, 0), (10, 3)):
+        from . import _nvfp4_sm100
+
+        return _nvfp4_sm100
+    if precision == "nvfp4" and cc == (12, 0):
         from . import _nvfp4
 
         return _nvfp4
@@ -472,6 +476,20 @@ def multi_head_latent_moe(
             alpha=swiglu_alpha,
             limit=swiglu_limit,
         )
+        if return_routing:
+            return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
+        return out
+    if weights.quantization != "bf16" and hasattr(backend, "run_fused"):
+        with torch.cuda.device(device):
+            out, idx, probs = backend.run_fused(
+                x,
+                weights.router3,
+                expert_bias,
+                weights.experts,
+                top_k=top_k,
+                route_scale=route_scale,
+                norm_eps=norm_eps,
+            )
         if return_routing:
             return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
         return out
