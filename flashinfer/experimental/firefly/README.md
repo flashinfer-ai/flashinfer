@@ -95,7 +95,10 @@ GB300 do; reading them needs cuda-bindings 13.4 or later) `localize` takes the
 same layouts. There a die's own memory answers sooner but streams no faster, so
 only the long batches of experts of at least 4 MiB run by die
 (`schedule_die.long_by_die`: the token-major GEMMs, the CTA pairs and the
-weight-major down, with the tiles of the ordinary weights; the gate/up of a
+weight-major down, mostly with the plan of the ordinary weights; by die the
+gated gate/up keeps nearly full CTA pairs token-major below H = 5120
+(`DieRules.gate_up_w256`), SM103 runs neither GEMM as weight-major pairs at
+128-130 routes per expert (`DieRules.w256_low_band`), and the gate/up of a
 non-gated activation from 128 routes per expert reads the split layout
 off-die). The traffic between the dies' L2 caches then
 nearly vanishes and at the power limit the SM clock runs higher (8-27% at the
@@ -169,9 +172,9 @@ out = layer(MoEActivationPack(hidden_states_q=q, hidden_states_scale=sf,
 
 Per-tensor activations: `per_token_scale=False` in the `QuantConfig` and no
 `per_token_scale` in the pack; the kernels then load no row scales (except the
-gate/up of small batches without a scatter, which reads a constant vector of
-ones: it is faster that way). The output equals a per-token call with every
-per-token scale 1.
+gate/up of small batches without a scatter and the long batches' weight-major
+gate/up pairs, which read a constant vector of ones: they are faster that way).
+The output equals a per-token call with every per-token scale 1.
 
 One runner serves every batch size up to `tune_max_num_tokens` with one
 workspace and every layer of the same shape (the weights come with each
