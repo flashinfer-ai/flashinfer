@@ -186,7 +186,7 @@ def test_cake_backend_matches_the_package(
 
 def test_cake_backend_forwards_the_pool_and_the_scalars(monkeypatch) -> None:
     """``state_indices`` and every scalar reach the package entry unchanged (recorded through a stub)."""
-    recorded = {}
+    recorded: dict = {}
 
     def stub(q, k, v, g, beta, num_householder, scale, **kwargs):
         recorded.update(kwargs, num_householder=num_householder, scale=scale)
@@ -471,7 +471,9 @@ def test_cudnn_backends_accept_and_ignore_cu_seqlens_cpu(monkeypatch) -> None:
 
 def test_backend_value_is_validated() -> None:
     inputs = _inputs(1, (64,), 2, torch.Generator(device=_device()).manual_seed(SEED))
-    with pytest.raises(ValueError, match='"auto", "cudnn" or "cake"') as info:
+    with pytest.raises(
+        ValueError, match='"auto", "cudnn", "cake" or "triton_sm12x"'
+    ) as info:
         chunk_gated_delta_product(**inputs, backend="cutlass")
     assert "cake" in str(info.value) and "'cutlass'" in str(info.value)
     with pytest.raises(ValueError, match="cu_seqlens is required"):
