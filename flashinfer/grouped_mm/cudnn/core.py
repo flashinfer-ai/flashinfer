@@ -576,9 +576,7 @@ def _bind_as_declared(blob: torch.Tensor, declared: torch.Tensor) -> torch.Tenso
 
     The graph declares the logical token scales. cuDNN reads the scale buffer only
     through its base pointer, and the re-laid-out buffer is never smaller. So the
-    buffer is bound through a view with the declared shape. Binding a tensor of a different
-    shape makes cuDNN take its per-call shape-override path, which adds about 25 ms
-    of host time per execute. The view keeps the blob alive.
+    buffer is bound through a view with the declared shape. The view keeps the blob alive.
     """
     return blob.reshape(-1)[: declared.numel()].view(declared.shape)
 
