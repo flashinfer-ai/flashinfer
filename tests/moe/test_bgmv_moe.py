@@ -775,7 +775,9 @@ class TestBgmvMoeShrinkValidation:
         stride = fill_w_ptr(w_ptr, lora_a, E, 0)
         tokens = torch.arange(T, device="cuda")
         lora = torch.zeros(T, dtype=torch.int64, device="cuda")
-        return x, w_ptr, tokens, tokens % E, lora, stride, T, R
+        # lora_a is returned so callers keep its storage alive: w_ptr holds raw
+        # device pointers into it and the kernel reads them asynchronously.
+        return x, lora_a, w_ptr, tokens, tokens % E, lora, stride, T, R
 
     @staticmethod
     def _call(y, x, w_ptr, tokens, expert_ids, lora, stride, per_pair_input=False):
@@ -786,33 +788,33 @@ class TestBgmvMoeShrinkValidation:
         )
 
     def test_y_dtype_must_match_x(self):
-        x, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
+        x, _lora_a, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
         y = torch.zeros(1, T, R, dtype=torch.float32, device="cuda")
         with pytest.raises(RuntimeError, match="y must have the dtype of x"):
             self._call(y, x, w_ptr, tokens, expert_ids, lora, stride)
 
     def test_y_rows_must_match_num_pairs(self):
-        x, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
+        x, _lora_a, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
         buf = torch.zeros(1, T, R, dtype=x.dtype, device="cuda")
         with pytest.raises(RuntimeError, match="y must have one row for each pair"):
             self._call(buf[:, :2], x, w_ptr, tokens, expert_ids, lora, stride)
         assert bool((buf[:, 2:] == 0).all()), "short y must not write past its end"
 
     def test_expert_ids_len_must_match_num_pairs(self):
-        x, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
+        x, _lora_a, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
         y = torch.zeros(1, T, R, dtype=x.dtype, device="cuda")
         with pytest.raises(RuntimeError, match="expert_ids must have one entry for each pair"):
             self._call(y, x, w_ptr, tokens, expert_ids[:2], lora, stride)
 
     @pytest.mark.parametrize("per_pair_input", [False, True])
     def test_x_rows_must_match_tokens_or_pairs(self, per_pair_input):
-        x, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
+        x, _lora_a, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
         y = torch.zeros(1, T, R, dtype=x.dtype, device="cuda")
         with pytest.raises(RuntimeError, match="x must have one row for each token"):
             self._call(y, x[:2], w_ptr, tokens, expert_ids, lora, stride, per_pair_input)
 
     def test_valid_input_produces_expected_values(self):
-        x, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
+        x, lora_a, w_ptr, tokens, expert_ids, lora, stride, T, R = self._setup()
         y = torch.zeros(1, T, R, dtype=x.dtype, device="cuda")
         self._call(y, x, w_ptr, tokens, expert_ids, lora, stride)
         # bf16 accumulation of 1024 terms can drift by a few ULPs.
