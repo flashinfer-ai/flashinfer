@@ -302,6 +302,25 @@ __device__ __forceinline__ void filterAndHistogram(T const* inBuf, T* outBuf, in
   }
 }
 
+// Increment *ptr modulo (bound + 1) with acquire and release semantics, returning the old value.
+// Call it from one thread between two __syncthreads(): the fence releases the prior writes of the
+// whole CTA, and the second __syncthreads() extends the acquire to every thread.
+__device__ __forceinline__ uint32_t atomIncAcqRel(uint32_t* ptr, uint32_t bound) {
+#if (__CUDA_ARCH__ >= 700)
+  uint32_t old;
+  asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+  asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;\n"
+               : "=r"(old)
+               : "l"(ptr), "r"(bound)
+               : "memory");
+#else
+  __threadfence();
+  uint32_t old = atomicInc(ptr, bound);
+  __threadfence();
+#endif
+  return old;
+}
+
 // ======================== Main radix kernel ========================
 
 template <bool IsDeterministic, typename T>
@@ -342,10 +361,10 @@ __global__ void AirTopPRenormRadixKernel(Counter<T>* counters, HisT<IsDeterminis
                                                 countHistogram, histogramSmem, countHistogramSmem,
                                                 pass);
   __syncthreads();
-  __threadfence();
   bool isLastBlock = false;
   if (threadIdx.x == 0) {
-    uint32_t finished = atomicInc(&counter->finishedBlockCnt, gridDim.x - 1);
+    // Acquire the other CTAs' histogram writes before the last CTA reads and clears them.
+    uint32_t finished = atomIncAcqRel(&counter->finishedBlockCnt, gridDim.x - 1);
     isLastBlock = (finished == (gridDim.x - 1));
   }
   if (__syncthreads_or(isLastBlock)) {
