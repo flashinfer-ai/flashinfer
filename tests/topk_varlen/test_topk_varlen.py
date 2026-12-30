@@ -434,13 +434,7 @@ def test_no_pre_idx_selects_radix():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
 def test_skip_check_auto_backend():
-    """skip_check=True with backend="auto" must not raise TypeError.
-
-    When skip_check=True the decorator still calls heuristic_func with positional
-    args (*args from the caller).  The heuristic's old **kwargs signature caused
-    TypeError because the positional logits/seq_lens/top_k arguments overflowed
-    the single 'suitable_backends' slot.  Spelling out the full signature fixes it.
-    """
+    """skip_check=True with backend="auto" must not raise TypeError."""
     dtype, top_k, N, batch_size = torch.bfloat16, 512, 4096, 4
     logits, _, seq_lens = _make_inputs(batch_size, N, top_k, dtype, seed=77)
     # Must not raise TypeError regardless of hardware.
