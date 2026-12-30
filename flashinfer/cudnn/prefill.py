@@ -2324,12 +2324,13 @@ def cudnn_batch_prefill_with_kv_cache(
         that requires a CPU tensor when ``is_cuda_graph_compatible`` is
         ``False``.  May be omitted with ``batch_offsets_units="tokens"`` and
         ``batch_offsets_q`` set (the lengths are then implied by the indptr);
-        the cubin backend always requires it.
+        the cubin backend always requires it and accepts int32 or int64
+        lengths that fit in int32.
     actual_seq_lens_kv : Optional[torch.Tensor]
         Per-request KV lengths, shape ``(batch_size, 1, 1, 1)``.  Same device
         rules as ``actual_seq_lens_q``.  May be omitted with
         ``batch_offsets_units="tokens"`` and ``batch_offsets_k`` set (non-paged
-        KV); the cubin backend always requires it.
+        KV); the cubin backend has the same requirements as for query lengths.
     block_tables : Optional[torch.Tensor]
         Paged KV block table, shape ``(batch_size, num_pages_per_seq)`` on GPU.
         Pass ``None`` for non-paged KV layouts.
@@ -2677,6 +2678,19 @@ def cudnn_batch_prefill_with_kv_cache(
 
         if max_sequence_kv is None:
             max_sequence_kv = max_token_per_sequence
+
+        # The launcher reads both the host and device buffers as int32_t*.
+        # Normalize before the device copy so both see the same packed lengths.
+        for name, lengths in (
+            ("actual_seq_lens_q", actual_seq_lens_q),
+            ("actual_seq_lens_kv", actual_seq_lens_kv),
+        ):
+            if lengths.dtype not in (torch.int32, torch.int64):
+                raise ValueError(
+                    f"{name} must have dtype int32 or int64, got {lengths.dtype}"
+                )
+        actual_seq_lens_q = actual_seq_lens_q.int().contiguous()
+        actual_seq_lens_kv = actual_seq_lens_kv.int().contiguous()
 
         actual_seq_lens_q_gpu = actual_seq_lens_q.to(q.device, non_blocking=True)
 
