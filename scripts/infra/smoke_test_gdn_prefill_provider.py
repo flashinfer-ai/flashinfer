@@ -75,8 +75,10 @@ def _smoke(provider):
     }
     if (major, minor) in ((10, 0), (10, 3), (11, 0)):
         expected[True] = "gdn_delta_rule_dsl_blackwell"
+    elif (major, minor) in ((9, 0), (12, 0), (12, 1)):
+        expected[True] = "gdn_delta_rule_dsl"
 
-    for module in expected.values():
+    for module in dict.fromkeys(expected.values()):
         module_dir = installed[provider].jit_cache_dir / f"{module}_{target}_cute_dsl"
         _check_provider_version(module_dir / "meta.json")
 
@@ -129,6 +131,9 @@ def _smoke(provider):
                 gates,
                 beta,
                 initial_state=state,
+                # Make partial writes visible to the finiteness checks on each call.
+                output=torch.full_like(v, torch.nan),
+                output_state=torch.full_like(state, torch.nan),
                 output_final_state=True,
                 cu_seqlens=cu_seqlens,
                 use_qk_l2norm_in_kernel=False,
