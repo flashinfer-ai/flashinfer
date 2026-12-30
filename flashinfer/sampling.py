@@ -2274,7 +2274,11 @@ def _top_k_first_fast_path(
                 .squeeze(1)
                 .to(torch.int32)
             )
-        return gathered_indices[indices.long(), local.long()].to(indices.dtype)
+        # The sampling kernel marks negative rows invalid; do not let Python's
+        # negative indexing map their placeholder token into a real source row.
+        safe_rows = indices.clamp_min(0).long()
+        mapped = gathered_indices[safe_rows, local.long()].to(indices.dtype)
+        return mapped.masked_fill(indices < 0, 0)
 
     if return_valid:
         local, valid = result

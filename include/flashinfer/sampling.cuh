@@ -32,6 +32,7 @@
 #include <limits>
 #include <numeric>
 #include <tuple>
+#include <type_traits>
 
 #include "allocator.h"
 #include "math.cuh"
@@ -281,7 +282,8 @@ __device__ __forceinline__ float GetMaxValue(float* in_data, uint32_t row_idx, u
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     in_data_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      in_data_vec.cast_load(in_data + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      in_data_vec.cast_load(in_data + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -333,7 +335,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(bx) * d +
+                           (i * BLOCK_THREADS + tx) * VEC_SIZE);
 
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -395,7 +398,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
       }
     } else {
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        logits_vec.cast_load(logits + static_cast<size_t>(bx) * d +
+                             (i * BLOCK_THREADS + tx) * VEC_SIZE);
 
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -413,7 +417,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
     }
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      prob_vec.cast_store(output + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      prob_vec.cast_store(output + static_cast<size_t>(bx) * d +
+                          (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -456,7 +461,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < slice_size) {
-      logits_vec.cast_load(logits + bx * d + slice_start + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(bx) * d + slice_start +
+                           (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
@@ -501,7 +507,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
   running_denominator = temp_storage.shared_state.denominator;
 
   if (tx == 0) {
-    auto partial_results = reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer + bx * d);
+    auto partial_results = reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer +
+                                                                   static_cast<size_t>(bx) * d);
     partial_results[by] = {running_max, running_denominator};
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -524,7 +531,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
   const Float2SoftmaxReduceOp reduce_op;
 
   float2 thread_aggregate = make_float2(-cuda::std::numeric_limits<float>::infinity(), 0.0f);
-  auto partial_results = reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer + bx * d);
+  auto partial_results =
+      reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer + static_cast<size_t>(bx) * d);
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -561,7 +569,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(bx) * d +
+                           (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 
 #pragma unroll
@@ -574,7 +583,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
     }
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      prob_vec.cast_store(output + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      prob_vec.cast_store(output + static_cast<size_t>(bx) * d +
+                          (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -753,11 +763,20 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
     uint32_t offset_stride) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
+  const IdType raw_row_idx = indices == nullptr ? static_cast<IdType>(bx) : indices[bx];
+  if constexpr (std::is_signed_v<IdType>) {
+    if (raw_row_idx < 0) {
+      if (tx == 0) {
+        output[bx] = 0;
+      }
+      return;
+    }
+  }
+  const uint32_t row_idx = static_cast<uint32_t>(raw_row_idx);
+
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
-
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // Positions are 32-bit whatever IdType is. Slots past d keep their position, so a row
   // that is -inf everywhere still resolves to the last slot; the output maps a padded slot to 0.
   using Candidate = DataAndIndex<DType, uint32_t>;
@@ -770,12 +789,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(row_idx) * d +
+                           i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
     }
 
     vec_t<DType, VEC_SIZE> gumbel_noise = GenerateGumbelNoise<DType, VEC_SIZE>(
         philox_seed, philox_offset,
-        static_cast<uint64_t>(bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE));
+        static_cast<uint64_t>(bx) * d + static_cast<uint64_t>(i * BLOCK_THREADS + tx) * VEC_SIZE);
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
@@ -798,15 +818,26 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
     DType* probs, IdType* output, bool* valid, IdType* indices, uint32_t d, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
     uint32_t offset_stride) {
-  curandStatePhilox4_32_10_t state;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+
+  const IdType raw_row_idx = indices == nullptr ? static_cast<IdType>(bx) : indices[bx];
+  if constexpr (std::is_signed_v<IdType>) {
+    if (raw_row_idx < 0) {
+      if (tx == 0) {
+        output[bx] = 0;
+        valid[bx] = false;
+      }
+      return;
+    }
+  }
+  const uint32_t row_idx = static_cast<uint32_t>(raw_row_idx);
 
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
+  curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
 
   extern __shared__ __align__(
       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
@@ -827,7 +858,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     probs_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE +
+                          tx * VEC_SIZE);
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -868,13 +900,24 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKSamplingFro
   const uint32_t batch_size = gridDim.x;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
+  const IdType raw_row_idx = indices == nullptr ? static_cast<IdType>(bx) : indices[bx];
+  if constexpr (std::is_signed_v<IdType>) {
+    if (raw_row_idx < 0) {
+      if (tx == 0) {
+        output[bx] = 0;
+        valid[bx] = false;
+      }
+      return;
+    }
+  }
+  const uint32_t row_idx = static_cast<uint32_t>(raw_row_idx);
+
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // One entry per probs row: index by row_idx, not bx (#5340).
   const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
 
@@ -903,7 +946,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKSamplingFro
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
       }
 
       DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -930,7 +974,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKSamplingFro
       sampled_id = temp_storage.last_valid_id;
     }
     // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
-    float pivot_0 = probs[row_idx * d + sampled_id];
+    float pivot_0 = probs[static_cast<size_t>(row_idx) * d + sampled_id];
     float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
 
     ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
@@ -939,7 +983,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKSamplingFro
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
       }
 
       ValueCount<float> probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
@@ -1004,13 +1049,24 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
   const uint32_t batch_size = gridDim.x;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
+  const IdType raw_row_idx = indices == nullptr ? static_cast<IdType>(bx) : indices[bx];
+  if constexpr (std::is_signed_v<IdType>) {
+    if (raw_row_idx < 0) {
+      if (tx == 0) {
+        output[bx] = 0;
+        valid[bx] = false;
+      }
+      return;
+    }
+  }
+  const uint32_t row_idx = static_cast<uint32_t>(raw_row_idx);
+
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   float top_p = (top_p_arr == nullptr) ? top_p_val : top_p_arr[row_idx];
 
   extern __shared__ __align__(
@@ -1036,7 +1092,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
       }
 
       DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -1063,7 +1120,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
       sampled_id = temp_storage.last_valid_id;
     }
     // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
-    float pivot_0 = probs[row_idx * d + sampled_id];
+    float pivot_0 = probs[static_cast<size_t>(row_idx) * d + sampled_id];
     float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
 
     float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
@@ -1073,7 +1130,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPSamplingFro
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
       }
 
       float probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
@@ -1132,13 +1190,24 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
     uint32_t seed_stride, uint32_t offset_stride) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
+  const IdType raw_row_idx = indices == nullptr ? static_cast<IdType>(bx) : indices[bx];
+  if constexpr (std::is_signed_v<IdType>) {
+    if (raw_row_idx < 0) {
+      if (tx == 0) {
+        output[bx] = 0;
+        valid[bx] = false;
+      }
+      return;
+    }
+  }
+  const uint32_t row_idx = static_cast<uint32_t>(raw_row_idx);
+
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // One entry per probs row: index by row_idx, not bx (#5340).
   float p = (min_p_arr == nullptr) ? min_p_val : min_p_arr[row_idx];
 
@@ -1161,7 +1230,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     probs_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                          (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 
     float probs_gt_pivot[VEC_SIZE];
@@ -1192,7 +1262,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     probs_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                          (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -1231,13 +1302,29 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
   const uint32_t batch_size = gridDim.x;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
+  // Guard under an explicit null check before curand_init so ptxas stays <= 48
+  // registers on SM80/SM86/SM89 without needing __launch_bounds__.
+  uint32_t row_idx = bx;
+  if (indices != nullptr) {
+    const IdType raw_row_idx = indices[bx];
+    if constexpr (std::is_signed_v<IdType>) {
+      if (raw_row_idx < 0) {
+        if (tx == 0) {
+          output[bx] = 0;
+          valid[bx] = false;
+        }
+        return;
+      }
+    }
+    row_idx = static_cast<uint32_t>(raw_row_idx);
+  }
+
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
   curandStatePhilox4_32_10_t state;
   curand_init(philox_seed, bx, philox_offset, &state);
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   const uint32_t k = top_k_arr == nullptr ? top_k_val : top_k_arr[row_idx];
   const float p = top_p_arr == nullptr ? top_p_val : top_p_arr[row_idx];
 
@@ -1264,7 +1351,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
       }
 
       DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -1291,7 +1379,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
       }
     }
     // IEEE-754 arithmetic (no FTZ) for pivot computation.  See #769 / #774.
-    float pivot_0 = probs[row_idx * d + sampled_id];
+    float pivot_0 = probs[static_cast<size_t>(row_idx) * d + sampled_id];
     float pivot_1 = ieee_mul(ieee_add(pivot_0, high), 0.5f);
 
     ValueCount<float> aggregate_gt_pivot_0{0, 0}, aggregate_gt_pivot_1{0, 0};
@@ -1301,7 +1389,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopKTopPSamplin
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            (i * BLOCK_THREADS + tx) * VEC_SIZE);
       }
 
       ValueCount<float> probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
@@ -1441,7 +1530,17 @@ __global__ void __launch_bounds__(BLOCK_THREADS)
   auto& temp_storage = *reinterpret_cast<TempStorage*>(smem_split_row);
   float* chunk = reinterpret_cast<float*>(smem_split_row + round_up(sizeof(TempStorage), 16));
 
-  const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
+  const IdType raw_row_idx = indices == nullptr ? static_cast<IdType>(bx) : indices[bx];
+  if constexpr (std::is_signed_v<IdType>) {
+    if (raw_row_idx < 0) {
+      if (rank == 0 && tx == 0) {
+        output[bx] = 0;
+        valid[bx] = false;
+      }
+      return;
+    }
+  }
+  const uint32_t row_idx = static_cast<uint32_t>(raw_row_idx);
   const uint32_t chunk_start = min(rank * chunk_size, d);
   const uint32_t chunk_len = min(chunk_size, d - chunk_start);
 
@@ -2144,7 +2243,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
       probs_vec.fill(0.0f);
       const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
       if (base_idx < d) {
-        probs_vec.cast_load(probs + row_idx * d + base_idx);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d + base_idx);
       }
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -2171,7 +2270,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
       probs_vec.fill(0.0f);
       const uint32_t base_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE;
       if (base_idx < d) {
-        probs_vec.cast_load(probs + row_idx * d + base_idx);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d + base_idx);
       }
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -2180,7 +2279,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
         probs_vec[j] = (idx < d) ? (v * normalizer) : 0.0f;
       }
       if (base_idx < d) {
-        probs_vec.cast_store(renormed_prob + row_idx * d + base_idx);
+        probs_vec.cast_store(renormed_prob + static_cast<size_t>(row_idx) * d + base_idx);
       }
     }
     return;  // Exit after fast-path processing
@@ -2217,7 +2316,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d +
+                            i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
 
       float probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
@@ -2282,15 +2382,16 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     probs_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      probs_vec.cast_load(probs + static_cast<size_t>(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE +
+                          tx * VEC_SIZE);
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       probs_vec[j] = (probs_vec[j] > low) ? probs_vec[j] * normalizer : 0;
     }
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_store(renormed_prob + row_idx * d + i * BLOCK_THREADS * VEC_SIZE +
-                           tx * VEC_SIZE);
+      probs_vec.cast_store(renormed_prob + static_cast<size_t>(row_idx) * d +
+                           i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
     }
   }
 }
@@ -2344,13 +2445,15 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
 
   uint32_t pos = num_speculative_tokens;
   for (uint32_t i = 0; i < num_speculative_tokens; ++i) {
-    IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+    IdType draft_id = draft_token_ids[static_cast<size_t>(row_idx) * num_speculative_tokens + i];
+    float
+        q = target_probs[(static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i) * d +
+                         draft_id],
+        p = draft_probs[(static_cast<size_t>(row_idx) * num_speculative_tokens + i) * d + draft_id];
     float u = curand_uniform(&curand_state);
     if (u * p < q) {
       // accept the draft models output
-      output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
+      output_token_ids[static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i] = draft_id;
     } else {
       pos = i;
       break;
@@ -2360,9 +2463,11 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint32_t emitted_token_num = pos;
   uint32_t accepted_token_num = pos;
   for (uint32_t i = pos; i < num_speculative_tokens; ++i) {
-    int draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+    int draft_id = draft_token_ids[static_cast<size_t>(row_idx) * num_speculative_tokens + i];
+    float
+        q = target_probs[(static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i) * d +
+                         draft_id],
+        p = draft_probs[(static_cast<size_t>(row_idx) * num_speculative_tokens + i) * d + draft_id];
     float u = curand_uniform(&curand_state);
     // The first rejected position was already sampled by the prefix loop. Consume this
     // draw to preserve the correction-sampling RNG sequence, but do not count it twice.
@@ -2388,11 +2493,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
+      q_vec.cast_load(target_probs +
+                      (static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos) * d +
                       i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (pos != num_speculative_tokens) {
         // there is no draft_probs for the bonus token
-        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
+        p_vec.cast_load(draft_probs +
+                        (static_cast<size_t>(row_idx) * num_speculative_tokens + pos) * d +
                         i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
@@ -2421,11 +2528,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
+      q_vec.cast_load(target_probs +
+                      (static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos) * d +
                       i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (pos != num_speculative_tokens) {
         // there is no draft_probs for the bonus token
-        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
+        p_vec.cast_load(draft_probs +
+                        (static_cast<size_t>(row_idx) * num_speculative_tokens + pos) * d +
                         i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
@@ -2453,13 +2562,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     sampled_id = temp_storage.last_valid_id;
   }
   // set the first rejected token
-  output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;
+  output_token_ids[static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos] = sampled_id;
   // move to the next token
   pos++;
 
   // pad remaining tokens with -1
   for (; pos < num_speculative_tokens + 1; ++pos) {
-    output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = -1;
+    output_token_ids[static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos] = -1;
   }
 }
 
