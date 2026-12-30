@@ -136,6 +136,27 @@ def situ_pair_tanh_approx(gate_pair, up_pair, beta: float, linear_beta: Optional
 
 
 @dsl_user_op
+def special_register_u32(name: str, *, loc: Optional[ir.Location] = None,
+                         ip: Optional[ir.InsertionPoint] = None) -> Int32:
+    """Read ``%<name>`` (e.g. ``tid.x``, ``laneid``) as a side-effecting asm, so LLVM does not CSE it with an earlier
+    read: a kernel-top thread / lane index then dies early instead of staying live (or spilled) through a long
+    region and being reloaded after it."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [],
+            f"mov.u32 $0, %{name};",
+            "=r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def read_clock64(*, loc: Optional[ir.Location] = None, ip: Optional[ir.InsertionPoint] = None) -> Int64:
     """Read the per-SM 64-bit cycle counter."""
     return Int64(
@@ -543,6 +564,43 @@ def stg_f32(address: Int64, value: Float32, predicate: Optional[Int32] = None, *
 
 
 @dsl_user_op
+def stg_u8(address: Int64, value: Int32, predicate: Int32, *, loc=None, ip=None) -> None:
+    """``if predicate: *(uint8_t *)address = value`` as one predicated ``st.global.b8`` (the low byte of ``value``).
+    The caller computes the address and value unconditionally: ptxas if-converts a guarded index computation into
+    predicated definitions, which do not end the old values' live ranges, so they stay loop-carried through an
+    enclosing loop."""
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip),
+         Int32(predicate).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\t.reg .b16 h;\n\tsetp.ne.s32 p, $2, 0;\n\tcvt.u16.u32 h, $1;\n\t@p st.global.b8 [$0], h;\n\t}",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def stg_u32(address: Int64, value: Int32, predicate: Int32, *, loc=None, ip=None) -> None:
+    """``if predicate: *(uint32_t *)address = value`` as one predicated ``st.global.b32``."""
+    llvm.inline_asm(
+        None,
+        [Int64(address).ir_value(loc=loc, ip=ip), Int32(value).ir_value(loc=loc, ip=ip),
+         Int32(predicate).ir_value(loc=loc, ip=ip)],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.b32 [$0], $1;\n\t}",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def stg_b64(address: Int64, value: Int64, predicate: Optional[Int32] = None, *, loc=None, ip=None) -> None:
     if predicate is None:
         llvm.inline_asm(
@@ -585,8 +643,9 @@ def stg_256b_l2_evict_first(
 ) -> None:
     """Store 32 bytes in one PTX operation with an L2 evict-first hint.
 
-    Use ``v8.b32`` to match CopyUniversal's 256-bit store. ``v4.b64`` has
-    the same width but a different register datapath.
+    Keep the payload as ``v8.b32``: this matches CopyUniversal's original
+    256-bit store. Repacking it as ``v4.b64`` changes the register datapath and
+    measurably regresses the epilogue despite having the same byte width.
     """
     llvm.inline_asm(
         None,
@@ -656,6 +715,34 @@ def red_add_release_sys_s32(address: Int64, value: Int32, *, loc=None, ip=None) 
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def red_add_relaxed_sys_u64(address: Int64, value: Int64, *, loc=None, ip=None) -> None:
+    """64-bit relaxed add to a (possibly peer-mapped) global address. Preceded by ``fence_acq_rel_sys`` it is the PTX
+    release pattern, and several of them after ONE fence pipeline (a ``red.release`` would carry its own fence)."""
+    llvm.inline_asm(
+        None,
+        [address.ir_value(), value.ir_value()],
+        "red.relaxed.sys.global.add.u64 [$0], $1;",
+        "l,l",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def fence_acq_rel_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(None, [], "fence.acq_rel.sys;", "", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def mbarrier_inval(mbarrier_pointer, *, loc=None, ip=None) -> None:
+    """Invalidate an mbarrier before its SMEM is reused for anything else."""
+    llvm.inline_asm(None, [mbarrier_pointer.toint(loc=loc, ip=ip).ir_value()], "mbarrier.inval.shared::cta.b64 [$0];",
+                    "r", has_side_effects=True, asm_dialect=0, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -1111,9 +1198,11 @@ __all__ = [
     "cvt_f32x4_to_f8x4_scaled4_pack_i32",
     "cvt_f32x4_to_f8x4_scaled_pack_i32",
     "exit",
+    "fence_acq_rel_sys",
     "ldg_v4_b32",
     "lds128_v4_b32",
     "mbarrier_arrive_expect_tx_on_peer",
+    "mbarrier_inval",
     "movmatrix_b16",
     "nanosleep",
     "read_clock64",
@@ -1122,6 +1211,7 @@ __all__ = [
     "red_add_relaxed_gpu_s32",
     "red_add_relaxed_sys_f32",
     "red_add_relaxed_sys_s32",
+    "red_add_relaxed_sys_u64",
     "red_add_relaxed_sys_v2_bf16x2",
     "red_async_add_release_gpu_s32",
     "red_async_add_release_sys_u32",
@@ -1133,6 +1223,8 @@ __all__ = [
     "stg_e8m0_from_f32",
     "stg_e8m0x8_from_f32",
     "stg_f32",
+    "stg_u8",
+    "stg_u32",
     "stg_v4_b32",
     "tma_load_1d",
     "fence_acq_rel_gpu",

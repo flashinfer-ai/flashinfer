@@ -56,7 +56,8 @@ wait; (FC1, FC2) (die-blind builds only) is a late gate: it claims unit j+1 once
 TMA-A starts the load of the k tile that many k tiles before the end of FC1 / FC2
 unit j (0: before its first k tile). A late gate keeps a claim from running far
 ahead of the weight stream, so the last units of a launch go to the cluster that
-frees up first. With a fused shared expert the scheduler warp
+frees up first; it pays off for one or two tokens per rank, where the weight
+stream is the whole launch. With a fused shared expert the scheduler warp
 publishes the shared FC1 (and early shared FC2) units before its ``sizes_ready``
 wait, and tail shared FC2 units after the routed ones. The only FC1 -> FC2
 synchronization is still the FC2 TMA-B wait on the fc1_done counters, and the
@@ -81,6 +82,7 @@ the host places on that die, and ``off`` leaves the shared tiles die-blind.
 
 import hashlib
 import math
+import os
 from typing import ClassVar, Optional, Tuple, Union
 
 import cuda.bindings.driver as cuda
@@ -91,11 +93,16 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import OperandMajorMode
-from cutlass.cutlass_dsl import Int32, Int64
+from cutlass.cutlass_dsl import Float32, Int32, Int64
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from .....communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
+from .....helpers.expert_operands import (
+    check_expert_bias_operands,
+    refuse_unsupported_expert_bias,
+    refuse_unsupported_narrow_tokens,
+)
 from .....helpers.helper_weight_ready_gate import (
     derive_helper_weight_ready_topology,
     make_helper_weight_ready_generation_gate,
@@ -148,6 +155,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     gather_b_warp_ids: ClassVar[Tuple[int, int, int, int]] = (8, 9, 10, 11)
     scheduler_consumer_thread_count: ClassVar[int] = 11 * 32
     epilogue_register_count: ClassVar[int] = 256
+    # Register limit of the eight non-epilogue warps. The launch pool is 168 registers x 384 threads and the epilogue
+    # warps take 4 x 32 x 256 of it, so the others can keep up to 120 each. With 80 ptxas spills a few entry values
+    # to the stack in common configurations (8 bytes).
     other_warp_register_count: ClassVar[int] = 80
     tail_barrier_id: ClassVar[int] = 8
     largest_die_sm_count: ClassVar[int] = 112  # upper bound on the SM count of one die
@@ -155,6 +165,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     # Size the communication grid to fit alongside the compute grid on
     # the target device. With n_split, a compute cluster must be resident
     # on each die for progress.
+    # Default; the impl desc can override it per launch (``pusher_cta_count``, with ``sf_pusher_cta_count`` for the
+    # scale-factor share): at a large world size and token count more SF pushers bring the refine's input earlier.
     pusher_cta_count: ClassVar[int] = 27
     refine_participant_groups: ClassVar[int] = 2
     refine_output_stages: ClassVar[int] = 4
@@ -171,6 +183,16 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     a_major_mode: ClassVar[OperandMajorMode] = OperandMajorMode.K
     b_major_mode: ClassVar[OperandMajorMode] = OperandMajorMode.K
 
+    # rms_norm needs the standalone reduce. Up to this many tokens per rank it beats the tuned configuration plus a
+    # separate RMSNorm everywhere measured (Rubin, K3.1, EP 4-32, both routes); above it the tuned in-kernel reduce
+    # plus a separate RMSNorm can be faster, so the fused build is refused there rather than regress.
+    rms_norm_max_tokens_per_rank: ClassVar[int] = 256
+
+    @classmethod
+    def supports_rms_norm(cls, max_tokens_per_rank: int) -> bool:
+        """Whether a build with ``rms_norm`` is offered for this bucket (callers keep the separate RMSNorm above it)."""
+        return int(max_tokens_per_rank) <= cls.rms_norm_max_tokens_per_rank
+
     @classmethod
     def problem_desc_require(cls) -> dict[str, object]:
         return {
@@ -185,6 +207,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "topk_index_dtype": type,
             "max_tokens_per_rank": int,
             "apply_topk_at_fc1": bool,
+            # Two more operands: the per-expert FC1 bias, added to the scaled FC1 accumulator in the FC1
+            # epilogue, and the per-expert FC2 bias, added in the FC2 epilogue.
+            "fc1_bias": OptionalRequirement(bool),
+            "fc2_bias": OptionalRequirement(bool),
+            # Columns of one input token row when the tokens are narrower than hidden_size (the K extent of the
+            # FC1 weight): FC1 reads the columns past it as zeros. The scale factors it consumes for those columns
+            # are the padding of the caller's 16-byte scale rows, which must hold finite scales (zero bytes do).
+            "activation_hidden_size": OptionalRequirement(int),
+            # RMSNorm of the routed top-k sum in the standalone top-k reduce (e.g. Kimi K3.1's routed_expert_norm in
+            # the latent space): the reduce stores bf16(rmsnorm(bf16(sum), rms_weight, rms_eps)). The weight and eps
+            # are launch operands. Needs the standalone reduce (reduce_topk_in_kernel=False) and no shared term.
+            "rms_norm": OptionalRequirement(bool),
             **shared_kernel_problem_requirements(),
         }
 
@@ -205,13 +239,27 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             # True, False or (FC1, FC2); the tuple's contents are checked by value below.
             "claim_gate_on_tma_a": OptionalRequirement(Union[bool, tuple]),
             "sf_plain_transport": OptionalRequirement(bool),
+            "sf_push_prefetch": OptionalRequirement(bool),
+            "refine_batch_reload": OptionalRequirement(bool),
+            "pusher_cta_count": OptionalRequirement(int),
+            "sf_pusher_cta_count": OptionalRequirement(int),
             "helper_expert_count": OptionalRequirement(int),
             "total_helper_slots": OptionalRequirement(int),
+            # > 0: the token comm maps this many experts' ids to slots on the sending rank and counts them (adaptive
+            # load balancer; communication/nvlink_domain/adaptive_route.py). 0 (the default) builds the kernel without it.
+            "adaptive_route_experts": OptionalRequirement(int),
             # None = off; cluster_shape_mn is not declared here: it is checked by value below.
             "die_aware": OptionalRequirement(Optional[str]),
             **shared_kernel_impl_requirements(),
             # Die-aware forms with a shared expert: auto (default) / on split its tiles between the dies, off does not.
             "shared_die_aware": OptionalRequirement(Optional[str]),
+            "epilogue_warpgroups": OptionalRequirement(int),
+            "start_prefetch_experts": OptionalRequirement(Optional[int]),
+            "weight_layout": OptionalRequirement(Optional[str]),
+            "weight_evict": OptionalRequirement(Optional[str]),
+            "epilogue_entry_prefetch_mb": OptionalRequirement(Optional[int]),
+            "peer_ring_order": OptionalRequirement(bool),
+            "peer_split_pushers": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -219,6 +267,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         problem_desc, impl_desc = resolve_dlb_expert_counts(
             problem_desc, impl_desc, world_size=problem_desc["world_size"]
         )
+        self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
+        if self.adaptive_route_experts and impl_desc.get("helper_expert_count", 0):
+            # The helper READY gate holds FC1 until the helper slots' weights are published; the route's tables name
+            # slots on their own schedule and the gate does not cover them.
+            raise NotImplementedError("The adaptive route is not implemented together with DLB helper slots.")
         schedule_policy = impl_desc["schedule_policy"]
         if len(schedule_policy) != 2 or schedule_policy[0] != "decode":
             raise ValueError(
@@ -246,7 +299,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             ("mma_k_mode", self.mma_k_mode, impl_desc.get("mma_k_mode")),
             ("a_major_mode", self.a_major_mode, problem_desc.get("a_major_mode")),
             ("b_major_mode", self.b_major_mode, problem_desc.get("b_major_mode")),
-            ("epilogue_warpgroups", 1, impl_desc.get("epilogue_warpgroups")),
         ):
             if supplied_value is not None and supplied_value != fixed_value:
                 raise ValueError(
@@ -276,12 +328,37 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.topk_index_dtype = problem_desc["topk_index_dtype"]
         self.max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
+        # fc2_bias: the kernel takes a (local_experts, hidden) fp32 operand and the FC2 epilogue adds it to the
+        # scaled FC2 accumulator ahead of the BF16 conversion, weighted by the token's score when the scores are
+        # applied at FC1. The epilogue supports it on the BF16 bulk FC2 store only and says so when it is built.
+        self.fc2_bias = bool(problem_desc.get("fc2_bias", False))
+        # fc1_bias: the kernel takes a (local_experts, FC1 output rows) fp32 operand in its FC1 row order (blocks of
+        # 16 gate rows and their 16 up rows) and the FC1 epilogue adds it to the scaled FC1 accumulator ahead of
+        # the clamp and the activation.
+        self.fc1_bias = bool(problem_desc.get("fc1_bias", False))
+        self.rms_norm = bool(problem_desc.get("rms_norm", False))
+        # The FC1 token operand keeps the width the caller gives it; its gather TMA returns zeros past that width.
+        self.activation_hidden_size = problem_desc.get("activation_hidden_size", self.hidden_size)
 
         self.mma_instruction_mnk = impl_desc["mma_instruction_mnk"]
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
+        self.epilogue_warpgroups = impl_desc.get("epilogue_warpgroups", 1)
+        if type(self.epilogue_warpgroups) is not int or self.epilogue_warpgroups not in (1, 2):
+            raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {self.epilogue_warpgroups!r}.")
+        self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
+        if self.two_epilogue_warpgroups:
+            self.epilogue_warp_ids = tuple(range(8))
+            self.mma_warp_id = 8
+            self.tma_a_warp_id = 9
+            self.tma_b_warp_id = 10
+            self.scheduler_warp_id = 11
+            self.gather_b_warp_ids = (12, 13, 14, 15)
+            self.epilogue_register_count = 176
+            self.other_warp_register_count = min(type(self).other_warp_register_count, 72)
+            self.tail_barrier_id = 10
         self.active_gather_b_warp_count = 2 if self.mma_tiler_mnk[1] == 64 and self.cluster_shape_mn == (4, 1) else 4
-        self.scheduler_consumer_thread_count = (7 + self.active_gather_b_warp_count) * 32
+        self.scheduler_consumer_thread_count = (len(self.epilogue_warp_ids) + 3 + self.active_gather_b_warp_count) * 32
         self.schedule_policy = schedule_policy
         # ("decode", L) with the static FC1 lead L (None: every FC1 tile of a stream before its FC2 tiles).
         self.decode_lead = schedule_policy[1]
@@ -296,6 +373,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # False: do not wait. (FC1, FC2), die-blind builds only: once TMA-A starts the load of the k tile that many k
         # tiles before the end of the previous FC1 / FC2 unit (0: before its first k tile).
         self.claim_gate_on_tma_a = impl_desc.get("claim_gate_on_tma_a", True)
+        self.pusher_cta_count = impl_desc.get("pusher_cta_count", type(self).pusher_cta_count)
         gate = self.claim_gate_on_tma_a
         if not (type(gate) is bool or (
             type(gate) is tuple and len(gate) == 2 and all(type(k_tiles) is int and k_tiles >= 0 for k_tiles in gate)
@@ -309,19 +387,35 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
         self.die_aware = impl_desc.get("die_aware") or "off"
+        _sp_exp = impl_desc.get("start_prefetch_experts")
+        if _sp_exp is not None and (type(_sp_exp) is not int or _sp_exp < 0):
+            raise ValueError(f"start_prefetch_experts must be a non-negative int or None, got {_sp_exp!r}.")
+        self.start_prefetch_experts = _sp_exp
+        self.weight_layout = impl_desc.get("weight_layout") or "kmajor"
+        self.weight_evict = impl_desc.get("weight_evict") or "normal"
+        _epf_mb = impl_desc.get("epilogue_entry_prefetch_mb")
+        if _epf_mb is not None and (type(_epf_mb) is not int or _epf_mb < 0):
+            raise ValueError(f"epilogue_entry_prefetch_mb must be a non-negative int or None, got {_epf_mb!r}.")
+        self.epilogue_entry_prefetch_mb = _epf_mb
+        if self.weight_evict not in ("normal", "first", "adaptive"):
+            raise ValueError(f"weight_evict must be normal/first/adaptive, got {self.weight_evict!r}.")
+        if self.weight_layout not in ("kmajor", "blockmajor"):
+            raise ValueError(f"weight_layout must be 'kmajor' or 'blockmajor', got {self.weight_layout!r}.")
         if self.die_aware not in ("off", "on", "expert_half"):
             raise ValueError(f"die_aware must be off, on or expert_half, got {self.die_aware!r}.")
         # on: each expert's weight rows are halved between the dies (die-major weights, n_split);
         # expert_half: the local expert list is halved between the dies (standard weights).
         self.n_split = self.die_aware == "on"
         self.expert_half = self.die_aware == "expert_half"
+        if self.expert_half and self.start_prefetch_experts:
+            raise ValueError("start_prefetch_experts is not supported with die_aware='expert_half'.")
         if self.die_aware != "off" and self.helper_expert_count > 0:
             # The per-die placement covers this rank's local experts; DLB helper slots are not placed or owned.
             raise ValueError("die_aware is not supported together with DLB helper slots (helper_expert_count > 0).")
 
         self.occupancy = 1
         self.architecture = "sm_107"
-        self.threads_per_cta = 12 * 32
+        self.threads_per_cta = (16 if self.two_epilogue_warpgroups else 12) * 32
         self.local_expert_count = self.expert_count // self.world_size
         if self.helper_expert_count > 0:
             self.home_expert_count = derive_helper_weight_ready_topology(
@@ -376,6 +470,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 "pusher_cta_count": self.pusher_cta_count,
                 "refine_participant_groups": self.refine_participant_groups,
                 "refine_output_stages": self.refine_output_stages,
+                "strided_n192": self.cta_tile_n == 192,
+                **({"pinned_expert_count": self.start_prefetch_experts, "pin_max_tokens_per_rank": 512} if self.start_prefetch_experts is not None else {}),
             }
         )
         self.token_comm = GenphaseTokenComm(problem_desc, token_comm_impl_desc)
@@ -398,6 +494,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 "max_tokens": self.max_routed_rows,
                 "num_scheduler_consumer_threads": self.scheduler_consumer_thread_count,
                 "num_accumulator_consumer_warps_per_cta": len(self.epilogue_warp_ids),
+                "epilogue_warpgroups": self.epilogue_warpgroups,
                 "communication_enabled": True,
                 # No token-back path exists in this component, so results never
                 # take the local route and the FC2 store is always the peer-facing
@@ -418,6 +515,22 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.shared_die_boundary_rows = getattr(self.scheduler, "shared_die_boundary_rows", None)
         self.shared_die_split_reason = getattr(self.scheduler, "shared_die_split_reason", None)
         self.epilogue = SwapABGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
+        refuse_unsupported_expert_bias(
+            fc1_bias=self.fc1_bias,
+            fc2_bias=self.fc2_bias,
+            shared_expert=self.shared_expert,
+            bf16_bulk_fc2_store=(
+                self.epilogue.fc2_use_ublk
+                and not self.epilogue.fc2_use_tma
+                and not self.epilogue.combine_format.is_quantized
+            ),
+            adaptive_route=self.adaptive_route_experts > 0,
+        )
+        refuse_unsupported_narrow_tokens(
+            narrow=self.activation_hidden_size != self.hidden_size,
+            shared_expert=self.shared_expert,
+            adaptive_route=self.adaptive_route_experts > 0,
+        )
         if self.epilogue.fc1_output_dtype is not self.b_dtype:
             raise ValueError("Epilogue FC1 output dtype must match the Mainloop B dtype.")
         if self.epilogue.fc1_output_sf_dtype is not self.sf_dtype:
@@ -445,11 +558,22 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 self.topk,
                 self.combine_format,
                 ll_encoded=True,
-                num_experts=self.expert_count,
+                # The reduce reads the caller's ids: with the adaptive route those are expert ids, of which the
+                # token comm routes [0, adaptive_route_experts) only, so the rest are dropped on both sides.
+                num_experts=self.adaptive_route_experts or self.expert_count,
                 shared_term=self.reduce_shared_output,
                 outlive_producer=self.shared_expert,
+                rms_norm=self.rms_norm,
+                # Small buckets spread a token over a CTA cluster (more SMs per token); from 256 tokens per rank one
+                # CTA per token wins: the reduce starts under the producer tail, where a cluster waits for a GPC to
+                # free all its SMs at once (measured on Rubin, K3.1 gen-phase: EP16 t512 -5.8 us with the cluster).
+                rms_cluster=None if self.max_tokens_per_rank <= 128 else 1,
             )
         )
+        if self.adaptive_route_experts and not self.reduce_topk_in_kernel:
+            # The polled reduce waits for every pick whose id is routed; one a malformed table entry drops has no
+            # producer, so the comm completes its cell (GenphaseTokenComm.dropped_pick_cells_region).
+            self.token_comm.dropped_pick_cells_region = self.pre_reduced_activation_region
 
     # ------------------------------------------------------------------
     # Construction-time validation
@@ -477,6 +601,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # in at FC1 is the only way an in-kernel reduction can be correct. The
         # alternative costs a (token, topk, hidden) symmetric plane and a second
         # launch -- see the pre-reduced region in _build_device_workspace.
+        if self.rms_norm and self.reduce_topk_in_kernel:
+            raise ValueError(
+                "rms_norm runs in the standalone top-k reduce: the in-kernel reduction never holds a token's whole "
+                "sum. Set reduce_topk_in_kernel=False."
+            )
+        if self.rms_norm and not self.supports_rms_norm(self.max_tokens_per_rank):
+            raise ValueError(
+                f"rms_norm is offered up to {self.rms_norm_max_tokens_per_rank} tokens per rank (got "
+                f"{self.max_tokens_per_rank}): above it keep the tuned reduce and a separate RMSNorm."
+            )
+        if self.rms_norm and self.reduce_shared_output:
+            raise ValueError("rms_norm normalizes the routed sum only; it cannot be combined with reduce_shared_output.")
         if self.reduce_topk_in_kernel and not self.apply_topk_at_fc1:
             raise ValueError(
                 "In-kernel top-k reduction requires apply_topk_at_fc1=True. Applying the weight at FC2 instead "
@@ -504,8 +640,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError("A late claim gate (claim_gate_on_tma_a = (FC1, FC2)) needs the die-blind build.")
         if len(self.epi_flag_batches) != 2:
             raise ValueError("epi_flag_batches must contain FC1 and FC2 batch sizes.")
-        if any(batch < 1 or batch > len(self.epilogue_warp_ids) for batch in self.epi_flag_batches):
-            raise ValueError(f"epi_flag_batches values must be in [1, {len(self.epilogue_warp_ids)}].")
+        if any(batch < 1 or batch > SwapABGatedActEpilogue._EpilogueWarpCnt for batch in self.epi_flag_batches):
+            raise ValueError(f"epi_flag_batches values must be in [1, {SwapABGatedActEpilogue._EpilogueWarpCnt}].")
         if self.sf_vec_size <= 0:
             raise ValueError("sf_vec_size must be positive.")
 
@@ -542,13 +678,13 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         n64_tile = (256, 64, 128 * 8 // int(self.quant_kind.activation_dtype.width))
         # N64 is qualified on 4x1 clusters only (two gather warps, B multicast across both CTA
         # pairs); the (2, 1) decode cluster keeps the N128 / N256 tiles.
-        if self.mma_tiler_mnk[1] == 64 and self.cluster_shape_mn != (4, 1):
-            raise ValueError(f"GenPhase N64 runs on 4x1 clusters, got {self.cluster_shape_mn}.")
+        if self.mma_tiler_mnk[1] == 64 and self.cluster_shape_mn not in ((2, 1), (4, 1)):
+            raise ValueError(f"GenPhase N64 runs on 2x1 or 4x1 clusters, got {self.cluster_shape_mn}.")
         if self.mma_tiler_mnk[1] == 64 and not (self.mma_tiler_mnk == n64_tile and self.use_2cta_instrs):
             raise ValueError(
                 f"GenPhase N64 requires tile {n64_tile} for {self.quant_kind.value} with two-CTA MMA."
             )
-        if mma_n not in (64, 128, 256):
+        if mma_n not in (64, 128, 192, 256):
             raise ValueError(f"mma_tiler N must be 64, 128, or 256, got {mma_n}.")
         if mma_k % instruction_k != 0:
             raise ValueError("mma_tiler K must be divisible by instruction K.")
@@ -659,7 +795,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         if mainloop_smem_budget_bytes <= 0:
             raise ValueError("Fixed kernel components leave no SMEM budget for the Mainloop.")
 
-        mainloop_impl_desc = ImplDesc({**resolved_impl_desc, "mainloop_smem_budget_bytes": mainloop_smem_budget_bytes})
+        mainloop_impl_desc = ImplDesc({**resolved_impl_desc, "mainloop_smem_budget_bytes": mainloop_smem_budget_bytes, **({"weight_evict": self.weight_evict} if self.weight_evict != "normal" else {})})
         mainloop = BlockScaledSwapAbFc12MainloopGenSpecialized(problem_desc, mainloop_impl_desc)
 
         mainloop.register_smem_regions(smem_workspace)
@@ -672,6 +808,11 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     @property
     def require_zero_workspace_leading_bytes(self) -> Tuple[int, int]:
         return self._device_workspace.require_zero_workspace_leading_bytes
+
+    def _n_split_half_rows(self, total_rows: int) -> int:
+        """Die-0 weight rows per expert for n_split: ceil(F / 2) * feature_tile (== total_rows // 2 when F is even)."""
+        feature_tile = self.cta_tile_m * self.cluster_size
+        return ((total_rows // feature_tile + 1) // 2) * feature_tile
 
     def name(self) -> str:
         """Canonical encoding of every constexpr: the compiled-kernel cache key.
@@ -714,10 +855,24 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_reduce' if self.reduce_topk_in_kernel else 'separate_reduce'}_"
             f"claimgate{claim_gate_tag}_sfplain{int(self.token_comm.sf_plain_transport)}_"
-            f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
+            + ("sfpf_" if self.token_comm.sf_push_prefetch else "")
+            + ("rbr_" if self.token_comm.refine_batch_reload else "")
+            + (
+                f"sfpusher{self.token_comm.sf_pusher_cta_count}_"
+                if self.token_comm.sf_pusher_cta_count != type(self.token_comm).sf_pusher_cta_count
+                else ""
+            )
+            + f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
             + self._shared_name_suffix()
             + ("_shareddiesplit" if self.shared_die_split else "")
+            + ("_rmsnorm" if self.rms_norm else "")
+            + (f"_sp{self.start_prefetch_experts}" if self.start_prefetch_experts is not None else "")
+            + ("_blkmaj" if self.weight_layout == "blockmajor" else "")
+            + (f"_ev{self.weight_evict[0]}" if self.weight_evict != "normal" else "")
+            + (f"_epipf{self.epilogue_entry_prefetch_mb}" if self.epilogue_entry_prefetch_mb is not None else "")
+            + ("_ring" if self.token_comm.peer_ring_order else "")
+            + ("_ps" if self.token_comm.peer_split_pushers else "")
             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the
             # compiled kernel; only non-default values change the name, so SwiGLU kernels keep their keys.
             + (
@@ -726,6 +881,21 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 else ""
             )
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
+            # The SwiGLU constants are codegen-time constants too; plain SwiGLU kernels keep their names.
+            + (
+                f"_swiglu{self.epilogue.swiglu_alpha}x{self.epilogue.swiglu_beta}"
+                if self.epilogue.swiglu_alpha is not None
+                else ""
+            )
+            + ("_epi2wg" if self.two_epilogue_warpgroups else "")
+            + ("" if self.other_warp_register_count == (72 if self.two_epilogue_warpgroups else 80) else f"_oreg{self.other_warp_register_count}")
+            # A bias is one more operand, an ABI change: each keys the compiled kernel.
+            + ("_fc1bias" if self.fc1_bias else "")
+            + ("_fc2bias" if self.fc2_bias else "")
+            + (f"_acth{self.activation_hidden_size}" if self.activation_hidden_size != self.hidden_size else "")
+            # Off keeps the name: its seven trailing adaptive-route operands are None and the token comm compiles no
+            # route.
+            + (f"_aroute{self.adaptive_route_experts}_v1" if self.adaptive_route_experts else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -756,8 +926,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         sf_vec_size = self.sf_vec_size
         # n_split: die-major weight (2E, K, N/2) and SF (2E, cols/2) tensors, expert' = half * E + e.
         weight_experts = 2 * experts if self.n_split else experts
-        fc1_weight_rows = intermediate_gateup // 2 if self.n_split else intermediate_gateup
-        fc2_weight_rows = hidden // 2 if self.n_split else hidden
+        fc1_weight_rows = self._n_split_half_rows(intermediate_gateup) if self.n_split else intermediate_gateup
+        fc2_weight_rows = self._n_split_half_rows(hidden) if self.n_split else hidden
         # Weight SF is atom-swizzled and opaque, so its extent is whatever the caller staged.
         fc1_weight_sf_columns = round_up(fc1_weight_rows, 128) * round_up(hidden // sf_vec_size, 4)
         fc2_weight_sf_columns = round_up(fc2_weight_rows, 128) * round_up(intermediate_downproj // sf_vec_size, 4)
@@ -811,7 +981,23 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc2_alpha=fake_tensor(cutlass.Float32, (experts,), (0,), set(), 4),
                 fc1_norm_const=fake_tensor(cutlass.Float32, (experts,), (0,), set(), 4),
             )
+        if self.fc1_bias:
+            fake_arguments.update(
+                fc1_bias=fake_tensor(cutlass.Float32, (experts, intermediate_gateup), (1, 0), set(), 4)
+            )
+        if self.fc2_bias:
+            fake_arguments.update(fc2_bias=fake_tensor(cutlass.Float32, (experts, hidden), (1, 0), set(), 4))
         fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
+        if self.rms_norm:
+            fake_arguments.update(
+                rms_weight=fake_tensor(cutlass.BFloat16, (hidden,), (0,), set(), 16), rms_eps=Float32(0.0)
+            )
+        if self.adaptive_route_experts:
+            fake_arguments.update(
+                {f"adaptive_route_{name}": Int64(0) for name in ("tables", "stats", "forwards", "stats_enabled", "live_word")},
+                adaptive_route_stats_tokens=Int32(0),
+                adaptive_route_stats_first=Int32(1),
+            )
 
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
@@ -833,11 +1019,33 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     # Host entry
     # ------------------------------------------------------------------
 
+    def _block_major_weight_view(
+        self, weight: cute.Tensor, rows: int, cols: int, experts: int
+    ) -> cute.Tensor:
+        """(rows, cols, experts) A view of block-major weights stored in (expert, row_block, k_block, 128, tile_k)."""
+        block_rows = 128
+        block_k = self.mma_tiler_mnk[2]
+        if rows % block_rows or cols % block_k:
+            raise ValueError(f"blockmajor weights need ({rows}, {cols}) divisible by ({block_rows}, {block_k}).")
+        return cute.make_tensor(
+            weight.iterator,
+            cute.make_layout(
+                ((block_rows, rows // block_rows), (block_k, cols // block_k), experts),
+                stride=(
+                    (block_k, block_rows * cols),
+                    (1, block_rows * block_k),
+                    weight.stride[0],
+                ),
+            ),
+        )
+
     @cute.jit
     def __call__(
         self,
-        activation: cute.Tensor,  # (max_tokens_per_rank, padded hidden), padded row stride
-        activation_sf: cute.Tensor,  # (max_tokens_per_rank, padded hidden / sf_vec_size)
+        activation: cute.Tensor,  # (max_tokens_per_rank, padded activation_hidden_size), padded row stride
+        # (max_tokens_per_rank, padded activation_hidden_size / sf_vec_size). With tokens narrower than hidden, FC1
+        # takes the scales of the missing columns from the row padding: it must hold finite scales (zero bytes do).
+        activation_sf: cute.Tensor,
         topk_indices: cute.Tensor,  # (max_tokens_per_rank, topk)
         topk_scores: cute.Tensor,  # (max_tokens_per_rank, topk)
         # n_split: die-major tensors instead, (2 * local_experts, ...) with the last extent halved
@@ -862,9 +1070,52 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        # Adaptive route (iff adaptive_route_experts > 0; GenphaseTokenCommArgs.adaptive_route): device addresses of the
+        # layer's packed route table row, statistics row, forward count, statistics-enabled flag and live-row word,
+        # then the forward's token rows to count and whether this is its first call. The route itself always runs
+        # in a kernel built with adaptive_route_experts > 0; the stats_* operands and the live-row word only
+        # control the statistics.
+        adaptive_route_tables: Optional[Int64] = None,
+        adaptive_route_stats: Optional[Int64] = None,
+        adaptive_route_forwards: Optional[Int64] = None,
+        adaptive_route_stats_enabled: Optional[Int64] = None,
+        adaptive_route_live_word: Optional[Int64] = None,
+        adaptive_route_stats_tokens: Optional[Int32] = None,
+        adaptive_route_stats_first: Optional[Int32] = None,
+        fc1_bias: Optional[cute.Tensor] = None,  # (local_experts, FC1 output rows) fp32; iff the problem has an FC1 bias
+        fc2_bias: Optional[cute.Tensor] = None,  # (local_experts, hidden) fp32; iff the problem has an FC2 bias
+        rms_weight: Optional[cute.Tensor] = None,  # (hidden,) BF16 or FP32; iff the problem has rms_norm
+        rms_eps: Optional[Float32] = None,  # iff the problem has rms_norm
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
+        if cutlass.const_expr(self.rms_norm != (rms_weight is not None) or self.rms_norm != (rms_eps is not None)):
+            raise ValueError("rms_weight and rms_eps come exactly with a kernel built with rms_norm=True.")
+        check_expert_bias_operands(
+            fc1_bias,
+            fc2_bias,
+            expects_fc1_bias=self.fc1_bias,
+            expects_fc2_bias=self.fc2_bias,
+            local_experts=self.local_expert_count,
+            fc1_rows=self.intermediate_gateup_size,
+            hidden=self.hidden_size,
+        )
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
+        # The seven adaptive-route operands come exactly with a kernel built with the route, as the READY pair does:
+        # without it the token comm would drop them unread, with it a missing one would reach it as None.
+        adaptive_route_mismatch: cutlass.Constexpr = any(
+            (operand is None) == (self.adaptive_route_experts > 0)
+            for operand in (
+                adaptive_route_tables,
+                adaptive_route_stats,
+                adaptive_route_forwards,
+                adaptive_route_stats_enabled,
+                adaptive_route_live_word,
+                adaptive_route_stats_tokens,
+                adaptive_route_stats_first,
+            )
+        )
+        if cutlass.const_expr(adaptive_route_mismatch):
+            raise ValueError("The seven adaptive_route_* operands are passed iff adaptive_route_experts > 0.")
 
         helper_ready_bundle = (hot_expert_weight_ready_flags, hot_expert_weight_ready_generation)
         if cutlass.const_expr(
@@ -924,6 +1175,19 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 topk_scores=router_topk_scores,
                 activation=activation,
                 activation_sf=activation_sf,
+                adaptive_route=(
+                    (
+                        adaptive_route_tables,
+                        adaptive_route_stats,
+                        adaptive_route_forwards,
+                        adaptive_route_stats_enabled,
+                        adaptive_route_live_word,
+                        adaptive_route_stats_tokens,
+                        adaptive_route_stats_first,
+                    )
+                    if self.adaptive_route_experts > 0
+                    else None
+                ),
             ),
             local_rank,
             local_workspace,
@@ -948,8 +1212,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # n_split: die-major weight and SF views; the extension adds half * E to the expert coordinate and rebases the
         # row block into the half, so the scheduler and epilogues still address the full (E, N) problem.
         weight_experts = 2 * experts if self.n_split else experts
-        fc1_weight_rows = intermediate_gateup // 2 if self.n_split else intermediate_gateup
-        fc2_weight_rows = hidden // 2 if self.n_split else hidden
+        fc1_weight_rows = self._n_split_half_rows(intermediate_gateup) if self.n_split else intermediate_gateup
+        fc2_weight_rows = self._n_split_half_rows(hidden) if self.n_split else hidden
         fc1_weight = rewrite_tensor_shape(fc1_weight, (weight_experts, hidden, fc1_weight_rows))
         fc2_weight = rewrite_tensor_shape(fc2_weight, (weight_experts, intermediate_downproj, fc2_weight_rows))
 
@@ -957,13 +1221,16 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         sf_vec_size = self.sf_vec_size
 
-        fc1_a = cute.make_tensor(
-            fc1_weight.iterator,
-            cute.make_layout(
-                (cutlass.Int32(fc1_weight_rows), cutlass.Int32(hidden), cutlass.Int32(weight_experts)),
-                stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
-            ),
-        )
+        if cutlass.const_expr(self.weight_layout == "blockmajor"):
+            fc1_a = self._block_major_weight_view(fc1_weight, fc1_weight_rows, hidden, weight_experts)
+        else:
+            fc1_a = cute.make_tensor(
+                fc1_weight.iterator,
+                cute.make_layout(
+                    (cutlass.Int32(fc1_weight_rows), cutlass.Int32(hidden), cutlass.Int32(weight_experts)),
+                    stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
+                ),
+            )
         # FC1's B is the dense (source rank, source token) plane the communication
         # kernel filled, indexed by `gather_index` rather than by a pool row, so it
         # carries no per-expert offset.
@@ -976,7 +1243,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc1_b = cute.make_tensor(
             dense_activation.iterator,
             cute.make_layout(
-                (gather_rows, cutlass.Int32(hidden), singleton),
+                (gather_rows, cutlass.Int32(self.activation_hidden_size), singleton),
                 stride=(dense_activation.stride[0], dense_activation.stride[1], 0),
             ),
         )
@@ -1019,13 +1286,16 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
 
         experts_fc2, intermediate_fc2, hidden_fc2 = fc2_weight.shape
-        fc2_a = cute.make_tensor(
-            fc2_weight.iterator,
-            cute.make_layout(
-                (cutlass.Int32(hidden_fc2), cutlass.Int32(intermediate_fc2), cutlass.Int32(experts_fc2)),
-                stride=(fc2_weight.stride[2], fc2_weight.stride[1], fc2_weight.stride[0]),
-            ),
-        )
+        if cutlass.const_expr(self.weight_layout == "blockmajor"):
+            fc2_a = self._block_major_weight_view(fc2_weight, hidden_fc2, intermediate_fc2, experts_fc2)
+        else:
+            fc2_a = cute.make_tensor(
+                fc2_weight.iterator,
+                cute.make_layout(
+                    (cutlass.Int32(hidden_fc2), cutlass.Int32(intermediate_fc2), cutlass.Int32(experts_fc2)),
+                    stride=(fc2_weight.stride[2], fc2_weight.stride[1], fc2_weight.stride[0]),
+                ),
+            )
         padded_fc2_hidden = cute.round_up(hidden_fc2, 128)
         padded_fc2_intermediate = cute.round_up(intermediate_fc2, sf_vec_size * 4)
         expected_fc2_weight_sf_columns = padded_fc2_hidden * padded_fc2_intermediate // sf_vec_size
@@ -1156,6 +1426,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             fc1_alpha,
             fc2_alpha,
             fc1_norm_const,
+            fc1_bias,
+            fc2_bias,
             hot_expert_weight_ready_flags,
             hot_expert_weight_ready_generation,
             (fc1_weight.iterator.toint(), fc1_weight_sf.iterator.toint()),
@@ -1185,6 +1457,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 stream,
                 topk_indices=topk_indices,
                 shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
+                rms_weight=rms_weight,
+                rms_eps=rms_eps,
             )
 
     @property
@@ -1230,6 +1504,14 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
     @property
     def _start_prefetch_enabled(self) -> bool:
+        if self.start_prefetch_experts is not None:
+            return (
+                self.start_prefetch_experts > 0
+                and self.l2_prefetch_budget_bytes > 0
+                and not self.lazy_comm_waits
+                and self.token_comm.pins_experts > 0
+                and (self.die_aware == "off" or self.n_split)
+            )
         return (
             self.l2_prefetch_budget_bytes > 0 and not self.lazy_comm_waits and self.token_comm.pins_experts > 0
             and self.die_aware == "off" and not self.n_split
@@ -1244,26 +1526,79 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     tma_a_progress_region: ClassVar[str] = "genphase.smem.tma_a_progress"
 
     @cute.jit
-    def _prefetch_leading_experts(self, linear_cta_idx: Int32, weight_bases: Tuple[Int64, Int64]) -> None:
-        """Warm L2 with the FC1 weights + SFA of local experts 0 .. start_prefetch_expert_count-1 (one warp per CTA).
-
-        Issued at the kernel start: these experts are the first slots of the processing order (the routing kernel
-        pins them there), so the first claim wave's weights are known before any size is. Each expert's FC1 entry is
-        one contiguous span, so the leading experts are one span split evenly over the CTAs (a remainder below one
-        CTA share is left to the regular prefetch / the stream).
-        """
+    def _prefetch_entry_from_epilogue(
+        self, linear_cta_idx: Int32, warp_idx: Int32, weight_bases: Tuple[Int64, Int64]
+    ) -> None:
+        """Issue 32 KiB bulk L2 prefetch of die-local FC1 weights + SF from idle Epilogue warps."""
+        budget = int(self.epilogue_entry_prefetch_mb) << 20
+        if cutlass.const_expr(budget <= 0):
+            return
         lane_idx = cute.arch.lane_idx()
-        experts = min(self.token_comm.pins_experts, self.start_prefetch_expert_count, self.local_expert_count)
+        num_warps = len(self.epilogue_warp_ids)
         row_bytes = self.hidden_size * int(self.a_dtype.width) // 8
-        entry_rows = self.intermediate_gateup_size
+        entry_rows = self._n_split_half_rows(self.intermediate_gateup_size) if self.n_split else self.intermediate_gateup_size
+        sf_block_bytes = 128 * round_up(self.hidden_size // self.sf_vec_size, 4)
+        exp_w_bytes = entry_rows * row_bytes
+        exp_sf_bytes = (round_up(entry_rows, 128) // 128) * sf_block_bytes
+        ctas = self.launch_cluster_count * self.cluster_size
+        chunk = 32768
+        if cutlass.const_expr(self.n_split):
+            die = cute.arch.make_warp_uniform(cute.arch.locality_domain_id())
+            per_die_budget = min(budget // 2, self.local_expert_count * exp_w_bytes)
+            per_die_sf = min((per_die_budget // exp_w_bytes + 1) * exp_sf_bytes, self.local_expert_count * exp_sf_bytes)
+            half_ctas = max(ctas // 2, 1)
+            cta_slot = linear_cta_idx % Int32(half_ctas)
+            w_die_stride = self.local_expert_count * exp_w_bytes
+            sf_die_stride = self.local_expert_count * exp_sf_bytes
+            for base, die_stride, total in (
+                (weight_bases[0], w_die_stride, per_die_budget),
+                (weight_bases[1], sf_die_stride, per_die_sf),
+            ):
+                w_share = (total // (half_ctas * num_warps)) // 16 * 16
+                if cutlass.const_expr(w_share > 0):
+                    slot = cta_slot * Int32(num_warps) + warp_idx
+                    prefetch_span(base + Int64(die) * Int64(die_stride) + Int64(slot) * Int64(w_share), w_share, lane_idx, chunk)
+        else:
+            tot_w = min(budget, self.local_expert_count * exp_w_bytes)
+            w_share = (tot_w // (ctas * num_warps)) // 16 * 16
+            if cutlass.const_expr(w_share > 0):
+                slot = linear_cta_idx * Int32(num_warps) + warp_idx
+                prefetch_span(weight_bases[0] + Int64(slot) * Int64(w_share), w_share, lane_idx, chunk)
+
+    @cute.jit
+    def _prefetch_leading_experts(
+        self, linear_cta_idx: Int32, weight_bases: Tuple[Int64, Int64], warp_slot: Int32 = Int32(0), num_warps: int = 1
+    ) -> None:
+        """Warm L2 with the FC1 weights + SFA of local experts 0 .. experts-1 (1 or active_gather_b_warp_count warps)."""
+        lane_idx = cute.arch.lane_idx()
+        pref_cnt = self.start_prefetch_experts if self.start_prefetch_experts is not None else self.start_prefetch_expert_count
+        experts = min(self.token_comm.pins_experts, pref_cnt, self.local_expert_count)
+        row_bytes = self.hidden_size * int(self.a_dtype.width) // 8
+        entry_rows = self._n_split_half_rows(self.intermediate_gateup_size) if self.n_split else self.intermediate_gateup_size
         sf_block_bytes = 128 * round_up(self.hidden_size // self.sf_vec_size, 4)
         ctas = self.launch_cluster_count * self.cluster_size
         chunk = self.l2_prefetch_chunk_bytes
-        for base, total in ((weight_bases[0], experts * entry_rows * row_bytes),
-                            (weight_bases[1], experts * (round_up(entry_rows, 128) // 128) * sf_block_bytes)):
-            share = (total // ctas) // 16 * 16
-            if cutlass.const_expr(share > 0):
-                prefetch_span(base + Int64(linear_cta_idx) * Int64(share), share, lane_idx, chunk)
+        if cutlass.const_expr(self.n_split):
+            die = cute.arch.make_warp_uniform(cute.arch.locality_domain_id())
+            half_ctas = ctas // 2
+            cta_slot = linear_cta_idx % Int32(half_ctas)
+            w_die_stride = self.local_expert_count * entry_rows * row_bytes
+            sf_die_stride = self.local_expert_count * (round_up(entry_rows, 128) // 128) * sf_block_bytes
+            for base, die_stride, total in (
+                (weight_bases[0], w_die_stride, experts * entry_rows * row_bytes),
+                (weight_bases[1], sf_die_stride, experts * (round_up(entry_rows, 128) // 128) * sf_block_bytes),
+            ):
+                w_share = (total // (half_ctas * num_warps)) // 16 * 16
+                if cutlass.const_expr(w_share > 0):
+                    slot = cta_slot * Int32(num_warps) + warp_slot
+                    prefetch_span(base + Int64(die) * Int64(die_stride) + Int64(slot) * Int64(w_share), w_share, lane_idx, chunk)
+        else:
+            for base, total in ((weight_bases[0], experts * entry_rows * row_bytes),
+                                (weight_bases[1], experts * (round_up(entry_rows, 128) // 128) * sf_block_bytes)):
+                w_share = (total // (ctas * num_warps)) // 16 * 16
+                if cutlass.const_expr(w_share > 0):
+                    slot = linear_cta_idx * Int32(num_warps) + warp_slot
+                    prefetch_span(base + Int64(slot) * Int64(w_share), w_share, lane_idx, chunk)
 
     @cute.jit
     def _prefetch_first_waves(self, linear_cta_idx: Int32, weight_bases: Tuple[Int64, Int64]) -> None:
@@ -1289,7 +1624,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         unit_rows = slice_rows * cluster_size
         die_aware = self.die_aware != "off"
         # Weight rows of one weight entry: n_split's die-major entries hold half an expert's rows.
-        entry_rows = gateup // 2 if self.n_split else gateup
+        entry_rows = self._n_split_half_rows(gateup) if self.n_split else gateup
         blocks_fc1 = ceil_div(entry_rows, unit_rows)
         token_block = self.cta_tile_n
         # Weight row in bytes for this quant kind (NVFP4: hidden / 2, MXFP8: hidden).
@@ -1423,6 +1758,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc1_alpha: Optional[cute.Tensor],
         fc2_alpha: Optional[cute.Tensor],
         fc1_norm_const: Optional[cute.Tensor],
+        fc1_bias: Optional[cute.Tensor],
+        fc2_bias: Optional[cute.Tensor],
         hot_expert_weight_ready_flags: Optional[cute.Pointer],
         hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
         weight_bases: Tuple[Int64, Int64],
@@ -1552,13 +1889,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             expert_remap=expert_remap,
             n_split=self.n_split,
             local_expert_count=self.local_expert_count,
-            fc1_half_cta_tiles=(self.intermediate_gateup_size // 2) // self._mainloop.cta_tile_m,
-            fc2_half_cta_tiles=(self.hidden_size // 2) // self._mainloop.cta_tile_m,
+            fc1_half_cta_tiles=(self._n_split_half_rows(self.intermediate_gateup_size) if self.n_split else self.intermediate_gateup_size // 2) // self._mainloop.cta_tile_m,
+            fc2_half_cta_tiles=(self._n_split_half_rows(self.hidden_size) if self.n_split else self.hidden_size // 2) // self._mainloop.cta_tile_m,
             shared_fc1_done_counter_pointer=shared_fc1_done_counter_pointer,
             shared_fc2_spin_threshold=shared_fc2_spin_threshold,
         )
         optional_epilogue_args = GatedActEpilogueArgs(
-            fc1_alpha=fc1_alpha, fc2_alpha=fc2_alpha, fc1_norm_const=fc1_norm_const, topk_scores=pool_topk_scores
+            fc1_alpha=fc1_alpha,
+            fc2_alpha=fc2_alpha,
+            fc1_norm_const=fc1_norm_const,
+            topk_scores=pool_topk_scores,
+            fc1_bias=fc1_bias,
+            fc2_bias=fc2_bias,
         )
         shared_kernel_extension, shared_epilogue_bindings = self._shared_device_bindings(
             kernel_extension,
@@ -1729,17 +2071,26 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         if warp_idx < len(self.epilogue_warp_ids):
             cute.arch.warpgroup_reg_alloc(self.epilogue_register_count)
             iket.range_push("genphase.epilogue")
-            # Lazy-wait builds acquire metadata_ready on the first routed tile instead.
             epilogue_ready_kwargs = {}
-            if cutlass.const_expr(self.lazy_comm_waits):
-                epilogue_ready_kwargs = dict(routed_ready_flag=self._metadata_ready_flag())
+            if cutlass.const_expr(self.epilogue_entry_prefetch_mb is not None):
+                tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
+                barrier_sync_unaligned(self._mainloop.tmem_allocation_barrier_id, 32 * (1 + self._mainloop.num_accumulator_consumer_warps_per_cta))
+                self._prefetch_entry_from_epilogue(linear_cta_idx, warp_idx, weight_bases)
+                if cutlass.const_expr(self.lazy_comm_waits):
+                    epilogue_ready_kwargs = dict(routed_ready_flag=self._metadata_ready_flag())
+                else:
+                    wait_ready(self._metadata_ready_flag())
+                sched_consumer = scheduler.make_consumer()
             else:
-                iket.range_push("epilogue.wait_metadata_ready")
-                wait_ready(self._metadata_ready_flag())
-                iket.range_pop()
-            sched_consumer = scheduler.make_consumer()
-            tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
-            barrier_sync_unaligned(self._mainloop.tmem_allocation_barrier_id, 32 * (1 + self._mainloop.num_accumulator_consumer_warps_per_cta))
+                if cutlass.const_expr(self.lazy_comm_waits):
+                    epilogue_ready_kwargs = dict(routed_ready_flag=self._metadata_ready_flag())
+                else:
+                    iket.range_push("epilogue.wait_metadata_ready")
+                    wait_ready(self._metadata_ready_flag())
+                    iket.range_pop()
+                sched_consumer = scheduler.make_consumer()
+                tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
+                barrier_sync_unaligned(self._mainloop.tmem_allocation_barrier_id, 32 * (1 + self._mainloop.num_accumulator_consumer_warps_per_cta))
             tmem_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
             self.epilogue.run(
                 self._smem_workspace,
@@ -1771,7 +2122,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         if (warp_idx >= Int32(self.gather_b_warp_ids[0])) & (warp_idx <= Int32(self.gather_b_warp_ids[-1])):
             cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
-            if cutlass.const_expr(self._start_prefetch_enabled and self._start_prefetch_on_idle_warp):
+            if cutlass.const_expr(self.epilogue_entry_prefetch_mb is None and self._start_prefetch_enabled and self._start_prefetch_on_idle_warp):
                 # An inactive Gather-B warp issues the start prefetch, so the L2-prefetch / gather warp is not
                 # delayed by it on its way to the sizes / metadata / payload waits.
                 if warp_idx == Int32(self.gather_b_warp_ids[-1]):
@@ -1780,11 +2131,24 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             # tile N 64, four otherwise) consume work and issue Gather4.
             if warp_idx < Int32(self.gather_b_warp_ids[0] + self.active_gather_b_warp_count):
                 iket.range_push("genphase.gather_b1")
+                if cutlass.const_expr(
+                    self.epilogue_entry_prefetch_mb is None
+                    and self._start_prefetch_enabled
+                    and not self._start_prefetch_on_idle_warp
+                    and self.start_prefetch_experts is not None
+                ):
+                    self._prefetch_leading_experts(
+                        linear_cta_idx, weight_bases, warp_idx - Int32(self.gather_b_warp_ids[0]), self.active_gather_b_warp_count
+                    )
                 if warp_idx == Int32(self.gather_b_warp_ids[0]) and cutlass.const_expr(
-                    self.l2_prefetch_budget_bytes > 0 and not self.lazy_comm_waits
+                    self.epilogue_entry_prefetch_mb is None and self.l2_prefetch_budget_bytes > 0 and not self.lazy_comm_waits
                 ):
                     iket.range_push("gather_b1.l2_prefetch")
-                    if cutlass.const_expr(self._start_prefetch_enabled and not self._start_prefetch_on_idle_warp):
+                    if cutlass.const_expr(
+                        self._start_prefetch_enabled
+                        and not self._start_prefetch_on_idle_warp
+                        and self.start_prefetch_experts is None
+                    ):
                         self._prefetch_leading_experts(linear_cta_idx, weight_bases)
                     spin_wait(
                         self._device_workspace.ptr(self.token_comm.sizes_ready_region),

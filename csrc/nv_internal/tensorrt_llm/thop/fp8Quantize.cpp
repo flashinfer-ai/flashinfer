@@ -30,6 +30,13 @@ void mxfp8_quantize(TensorView input, TensorView valMxFP8, TensorView scaleFP8SF
                     int64_t sfSwizzleLayout, int64_t alignment, bool enable_pdl) {
   CHECK_CUDA(input);
   CHECK_CONTIGUOUS(input);
+  CHECK_CUDA(valMxFP8);
+  CHECK_CONTIGUOUS(valMxFP8);
+  CHECK_CUDA(scaleFP8SF);
+  CHECK_CONTIGUOUS(scaleFP8SF);
+  CHECK_DEVICE(input, valMxFP8);
+  CHECK_DEVICE(input, scaleFP8SF);
+  ffi::CUDADeviceGuard device_guard(input.device().device_id);
 
   // Fixed SF_VEC_SIZE as 32
   static constexpr int SF_VEC_SIZE = 32;
@@ -48,7 +55,7 @@ void mxfp8_quantize(TensorView input, TensorView valMxFP8, TensorView scaleFP8SF
   TVM_FFI_ICHECK_EQ(k % SF_VEC_SIZE, 0) << "k must be divisible by SF_VEC_SIZE = 32";
   auto const padded_k = ((k + alignment - 1) / alignment) * alignment;
 
-  const thread_local int mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+  int const mMultiProcessorCount = getCachedMultiProcessorCount(input.device().device_id);
 
   auto const layout = static_cast<tensorrt_llm::QuantizationSFLayout>(sfSwizzleLayout);
 
@@ -117,7 +124,7 @@ void silu_and_mul_mxfp8_experts_quantize(TensorView input, TensorView mask, Tens
   TVM_FFI_ICHECK_EQ(scaleFP8SF.size(1), padded_m);
   TVM_FFI_ICHECK_EQ(scaleFP8SF.size(2), padded_k / SF_VEC_SIZE);
 
-  const thread_local int mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+  int const mMultiProcessorCount = getCachedMultiProcessorCount(input.device().device_id);
 
 #define LAUNCH_SILU_AND_MUL_MXFP8_EXPERTS_QUANTIZE_KERNEL(T)                                \
   tensorrt_llm::kernels::invokeSiluAndMulMxFP8Quantization(                                 \

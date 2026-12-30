@@ -9,6 +9,7 @@ from .gemm_base import mm_bf16 as mm_bf16
 from .gemm_base import ragged_bmm as ragged_bmm
 from .gemm_base import ragged_block_scaled_bmm as ragged_block_scaled_bmm
 from .gemm_base import ragged_scaled_bmm as ragged_scaled_bmm
+from .fp4_gelu import mm_fp4_gelu_quantize as mm_fp4_gelu_quantize
 from .gemm_base import mm_fp4 as mm_fp4
 from .gemm_base import mm_fp8 as mm_fp8
 from .gemm_base import mm_mxfp8 as mm_mxfp8

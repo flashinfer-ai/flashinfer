@@ -7,6 +7,8 @@ import os
 
 import pytest
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 from .test_mxfp4_megamoe_batch_invariant import _config as _mx4_config
 from .test_mxfp4_megamoe_batch_invariant import _device as _mx4_device
 from .test_mxfp4_megamoe_batch_invariant import _plans
@@ -18,7 +20,7 @@ from .test_nvfp4_megamoe_batch_invariant import (
     _problem,
 )
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.megamoe_bi]
 
 CASES = (
     ("nvfp4", "aligned"),
@@ -143,11 +145,11 @@ def test_quantized_batch_invariant_across_k_stages(
     _run_k_tiles(kind, shape_kind, early, 0, 1, request.config.getoption("--full"))
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("kind,shape_kind", CASES)
 @pytest.mark.parametrize("early", (False, True))
 def test_quantized_batch_invariant_k_stages_expert_parallel(
-    kind, shape_kind, early, monkeypatch, request
+    ep_world_size, kind, shape_kind, early, monkeypatch, request
 ):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel

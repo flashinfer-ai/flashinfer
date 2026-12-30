@@ -454,12 +454,15 @@ def test_generated_source_is_published_whole(tmp_path):
     from flashinfer.jit.cake_locality import _publish_if_different
 
     path = tmp_path / "gen" / "cake_locality_probe.cu"
+    plain = tmp_path / "plain_open.cu"
     previous = os.umask(0o027)
     try:
         _publish_if_different(path, "first")
+        plain.write_text("first")
     finally:
         os.umask(previous)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+    # 0o640 on POSIX; Windows has no group or other bits and reports 0o666.
+    assert stat.S_IMODE(os.stat(path).st_mode) == stat.S_IMODE(os.stat(plain).st_mode)
     assert path.read_text() == "first"
     stamp = os.stat(path).st_mtime_ns
     inode = os.stat(path).st_ino

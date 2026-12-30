@@ -168,12 +168,19 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True, scope="module")
-def warmup_jit():
+def warmup_jit(request):
     # Build the local architecture's libraries that have no prebuilt file before
     # the first test, through the spec objects the package's loader itself builds
     # on first use (``cake_build.load_library``); a prebuilt or already cached
-    # library loads without compiling.
-    if _supported():
+    # library loads without compiling.  A session holding only this module's
+    # multi-GPU test (its own scheduler batch) launches one program, which
+    # builds its library on first use.
+    single_gpu = any(
+        item.get_closest_marker("gpu_resources") is None
+        for item in request.session.items
+        if getattr(item, "module", None) is request.module
+    )
+    if _supported() and single_gpu:
         arch = loader.arch_for_capability(_capability())
         for spec in loader.specs_for_arch(arch):
             spec.build_and_load()

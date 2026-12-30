@@ -207,6 +207,7 @@ def pytest_configure(config):
         "gpu_resources(count, launcher='self', ranks=None): physical GPUs and process launcher",
     )
     config.addinivalue_line("markers", "gpu: requires at least one CUDA GPU")
+    config.addinivalue_line("markers", "megamoe_bi: strict MegaMoE BI qualification")
     config.addinivalue_line("markers", "arch_blackwell: requires sm_100 or sm_103")
     config.addinivalue_line("markers", "arch_hopper: requires sm_90 (Hopper)")
     config.addinivalue_line("markers", "arch_rubin: requires sm_107 (Rubin)")
@@ -305,15 +306,31 @@ def pytest_collection_modifyitems(config, items):
     )
 
     mode = config.getoption("gpu_resources_mode")
-    selected, excluded = [], []
-    for item in items:
-        (selected if matches_gpu_mode(item, mode) else excluded).append(item)
-    if excluded:
-        config.hook.pytest_deselected(items=excluded)
-        items[:] = selected
     collecting_resources = (
         config.getoption("--flashinfer-collection-json", default=None) is not None
     )
+    native_batch = config.getoption("--flashinfer-node-file", default=None) is not None
+    native_run = collecting_resources or native_batch
+    has_bi = any(item.get_closest_marker("megamoe_bi") for item in items)
+    direct_ep_world = (
+        launched_rank_count("torchrun") if has_bi and not native_run else 0
+    )
+    selected, excluded = [], []
+    for item in items:
+        matches_mode = matches_gpu_mode(item, mode)
+        if direct_ep_world > 1 and item.get_closest_marker("megamoe_bi"):
+            params = getattr(getattr(item, "callspec", None), "params", {})
+            matches_mode = matches_mode and (
+                params.get("ep_world_size", direct_ep_world) == direct_ep_world
+            )
+        (selected if matches_mode else excluded).append(item)
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
+        items[:] = selected
+    if native_run and has_bi:
+        from tests.moe_ep.qualify_batch_invariant import configure_native_qualification
+
+        configure_native_qualification(config, items, cc, collecting_resources)
     for item in items:
         if "nvep" in item.keywords and not nvep_built:
             item.add_marker(

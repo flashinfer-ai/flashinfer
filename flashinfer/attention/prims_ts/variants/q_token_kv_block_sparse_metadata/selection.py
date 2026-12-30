@@ -263,7 +263,7 @@ def cap_nvfp4_prims_cluster_splits(
         split_kv
         and group_size >= 8
         and work_tokens > 4096
-        and (cap_2 < logical_routes <= 128)
+        and (cap_2 < logical_routes <= min(128, max(2 * multi_processor_count, 64)))
     ):
         # Multi-wave Cluster-2 DSMEM eliminates wave-quantization stragglers.
         return maximum, 2

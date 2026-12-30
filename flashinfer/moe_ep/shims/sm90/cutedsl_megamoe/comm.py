@@ -244,14 +244,23 @@ def _zero_local_workspace_preserving_phase(mega: _CompiledMega) -> None:
 
     ``nvlink_barrier_counter`` (NVLink barrier phase) and, on the internode
     path, ``gin_epoch`` (compared against the never-reset payload flags of the
-    node peers) must survive a host reset.
+    node peers) must survive a host reset.  Push-dispatch kernels keep
+    ``tail_epoch`` and ``call_sync`` on ``kernel.push_comm``.
     """
     kernel = mega.kernel
     keep = []
-    for name in _PERSISTENT_LOCAL_REGIONS:
-        if name in kernel._local_offsets:
-            off = int(kernel._local_offsets[name])
-            keep.append((off, off + int(kernel._local_region_by_name[name].nbytes)))
+    if hasattr(kernel, "push_comm"):
+        for name in ("tail_epoch", "call_sync"):
+            try:
+                off, nbytes, _, _ = kernel.region_view(name, shared=False)
+                keep.append((int(off), int(off) + int(nbytes)))
+            except KeyError:
+                pass
+    else:
+        for name in _PERSISTENT_LOCAL_REGIONS:
+            if name in kernel._local_offsets:
+                off = int(kernel._local_offsets[name])
+                keep.append((off, off + int(kernel._local_region_by_name[name].nbytes)))
     if not keep:
         mega.local_workspace.zero_()
         return
@@ -274,3 +283,90 @@ def reset_compiled_mega_workspaces(mega: _CompiledMega) -> None:
     else:
         mega.shared_workspace.zero_()
         mega.local_workspace.zero_()
+
+
+_STREAM_MAX_CLUSTERS_CACHE: dict[tuple[int, int, int, int, int], int] = {}
+
+
+def _stream_green_ctx_cache_key(stream_ptr: int) -> Optional[Tuple[int, int]]:
+    """Return a stable Green-Context identity for ``stream_ptr``, or ``None``.
+
+    Regular streams (including the default stream 0) map to ``(0, 0)`` so
+    switching between ordinary PyTorch streams never re-invokes
+    ``HardwareInfo`` (whose probe kernel loads a module via ``cuModuleLoadData``
+    and implicitly synchronizes the device).  Green Context streams return
+    ``(int(gctx), gctx_id)`` so each SM partition gets its own cached entry.
+    """
+    if stream_ptr == 0:
+        return (0, 0)
+    try:
+        import cuda.bindings.driver as cuda_drv
+
+        err, gctx = cuda_drv.cuStreamGetGreenCtx(cuda_drv.CUstream(stream_ptr))
+        if err != cuda_drv.CUresult.CUDA_SUCCESS:
+            return None
+        gctx_int = int(gctx)
+        if gctx_int == 0:
+            return (0, 0)
+    except Exception:
+        return None
+    try:
+        err_id, gctx_id = cuda_drv.cuGreenCtxGetId(gctx)
+        if err_id == cuda_drv.CUresult.CUDA_SUCCESS:
+            return (gctx_int, int(gctx_id))
+    except Exception:
+        pass
+    # The handle identifies a partition but may later be reused. Skip caching.
+    return (gctx_int, -1)
+
+
+def get_stream_max_active_clusters(cluster_size: int) -> int:
+    """Query occupancy-limited active clusters on the current CUDA stream.
+
+    Passing the current stream handle enables CUDA Green Context SM-partition
+    awareness (``cuOccupancyMaxActiveClusters`` reflects the stream's SM
+    partition) so persistent Pull and static Push kernels never oversubscribe
+    partitioned SMs.  On a standard full-GPU stream (or when stream handle == 0)
+    the returned value matches ``stream=None`` identically with zero runtime
+    overhead on steady-state cached launches.
+    """
+    import cutlass.utils as cutlass_utils
+
+    cuda_ready = torch.cuda.is_available() and torch.cuda.is_initialized()
+    device_id = torch.cuda.current_device() if cuda_ready else 0
+    stream_ptr = int(torch._C._cuda_getCurrentRawStream(device_id)) if cuda_ready else 0
+    gc_key = _stream_green_ctx_cache_key(stream_ptr) if cuda_ready else None
+    cache_key = (
+        (id(cutlass_utils.HardwareInfo), device_id, int(cluster_size), *gc_key)
+        if gc_key is not None and gc_key[1] >= 0
+        else None
+    )
+    if cache_key is not None:
+        cached = _STREAM_MAX_CLUSTERS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    try:
+        hw = cutlass_utils.HardwareInfo(device_id=device_id)
+    except TypeError:
+        hw = cutlass_utils.HardwareInfo()
+    result: Optional[int] = None
+    if stream_ptr != 0:
+        try:
+            import cuda.bindings.driver as cuda_drv
+
+            result = int(
+                hw.get_max_active_clusters(
+                    cluster_size, stream=cuda_drv.CUstream(stream_ptr)
+                )
+            )
+        except TypeError as exc:
+            if gc_key is not None and gc_key[0] != 0:
+                raise RuntimeError(
+                    "Green Context occupancy requires stream-aware CUTLASS HardwareInfo"
+                ) from exc
+    if result is None:
+        result = int(hw.get_max_active_clusters(cluster_size))
+    if cache_key is not None:
+        _STREAM_MAX_CLUSTERS_CACHE[cache_key] = result
+    return result

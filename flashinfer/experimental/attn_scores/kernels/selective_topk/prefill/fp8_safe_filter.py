@@ -183,6 +183,7 @@ class FP8PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         h4_fast: bool = False,
+        fp16_acc: bool = False,
         static_main_loop: bool = False,
         monotone_starts: bool = False,
     ):
@@ -192,6 +193,10 @@ class FP8PrefillMQALogitsKernel:
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
         assert not (native_bf16 and native_fp16)
         assert not self.native_lowp or (num_heads in (4, 32, 64))
+        # fp16_acc: FP16 MMA accumulators, read as packed pairs by the FP16 head math (H4 / H32 / H64, FP16 logits).
+        # Standard 448/amax callers rescale each Q tile by 2**-9 in shared memory first (skipped for unit-scale Qwen),
+        # so no partial sum exceeds 128 * 0.875 * 448 = 50,176 < 65,504.
+        self.fp16_acc = bool(fp16_acc)
         self.lean_tma = mode != "sample"
         # static_main_loop: unrolled main loop with compile-time TMEM stages
         # (same arithmetic and candidate order as the per-tile loop).
@@ -202,7 +207,18 @@ class FP8PrefillMQALogitsKernel:
         # when n is not a multiple of 128 (same values; the last tiles go through the per-tile loops, which clamp).
         self.unclamped_scale64 = self.static_loop64 and not dsv4_aligned_k
         self.unclamped_scale32 = self.static_loop32 and not dsv4_aligned_k
-        if (acc_dtype, epi_dtype) not in (
+        # H64 reads the FP16 accumulators in the static main loop, its leading tile and its tail; the per-tile main
+        # loop has no FP16 form. The max_kv_pipeline shared-memory budget does not count the Q rescale barriers.
+        assert not self.fp16_acc or (
+            acc_dtype == cutlass.Float16
+            and num_heads in (4, 32, 64)
+            and native_fp16
+            and dsv4_integer_period == 0
+            and not (dsv4_full_tiles or dsv4_direct_sync or max_kv_pipeline)
+            and (num_heads in (4, 32) or self.static_loop64)
+        )
+        # fp16_acc keeps FP32 weights in shared memory beside its FP16 accumulators.
+        if not self.fp16_acc and (acc_dtype, epi_dtype) not in (
             (cutlass.Float32, cutlass.Float32),
             (cutlass.Float32, cutlass.Float16),
             (cutlass.Float16, cutlass.Float16),
@@ -248,6 +264,9 @@ class FP8PrefillMQALogitsKernel:
         )
         self.qsa_weights = qsa_weights
         self.qsa_unit_scale = qsa_unit_scale
+        # Rescale Q by 2**-9 in shared memory for 448/amax FP8 callers; unit-scale Qwen inputs already stay
+        # far below FP16 overflow (|Q|, |K| ~ 6) and would lose precision under 2**-9.
+        self.rescale_q = self.fp16_acc and not bool(qsa_unit_scale)
         # At H4, one 16-column TMEM load covers four queries. Cache their weights per Q block.
         self.h4_wide = (
             bool(h4_fast) and num_heads == 4 and umma_n // num_heads * num_heads == 64
@@ -328,6 +347,14 @@ class FP8PrefillMQALogitsKernel:
         self.glm_two_math_wg = glm_two_math_wg
         assert not glm_two_math_wg or (num_heads == 32 and umma_n == 128)
         self.num_math_threads = 256 if glm_two_math_wg else 512
+        # The FP16 accumulators have no pair-query or interleaved-query epilogue (those read FP32 fragments).
+        assert not self.fp16_acc or not (glm_pair_queries or self.interleaved_queries)
+        # The Q rescale covers a Q stage in whole steps: 16 bytes per math thread for the first tile of a CTA, 2048
+        # bytes per iteration of the two rescale warps for the later ones.
+        assert not self.rescale_q or (
+            (umma_n * head_dim) % (16 * self.num_math_threads) == 0
+            and (umma_n * head_dim) % 2048 == 0
+        )
         self.num_specialized_threads = 128
         self.threads_per_cta = self.num_math_threads + 128
         self.num_math_warps = self.num_math_threads // 32
@@ -353,6 +380,9 @@ class FP8PrefillMQALogitsKernel:
             self.num_q_stages = 1
         if q_stage_override:
             self.num_q_stages = q_stage_override
+        if self.rescale_q:
+            # The rescale needs the next Q tile in shared memory one Q block ahead of its use.
+            self.num_q_stages = max(self.num_q_stages, 2)
         arch = BaseDSL._get_dsl().get_arch_enum()
         TMEM_COLS = get_max_tmem_alloc_cols(f"sm_{arch.major}{arch.minor}")
         if max_umma_pipeline:
@@ -848,7 +878,7 @@ class FP8PrefillMQALogitsKernel:
         is_tma_warp_1 = warp_idx == self.num_math_warps + 1
         is_tma_warp = is_tma_warp_0 | is_tma_warp_1
         is_umma_warp_0 = warp_idx == self.num_math_warps + 2
-        _is_umma_warp_1 = warp_idx == self.num_math_warps + 3
+        is_umma_warp_1 = warp_idx == self.num_math_warps + 3
 
         NUM_MATH_WG = 1
         block_kv_val = self.block_kv
@@ -909,6 +939,29 @@ class FP8PrefillMQALogitsKernel:
             cpasync.prefetch_descriptor(tma_atom_s)
 
         storage = smem.allocate(SharedStorage)
+        if cutlass.const_expr(self.rescale_q):
+            # One more barrier per Q stage: the Q tile of the stage has been rescaled.
+            # This is not a second pipeline and needs no "empty" side: the rescale is in place, inside the lifetime
+            # of the stage that q_pipeline guards.
+            #   write:  the rescaling threads wait for the stage's full barrier first (the load is complete), store,
+            #           fence, and only then are the 64 arrivals made.
+            #   read:   the MMA warp waits for the full barrier and then for this one before the first MMA of the
+            #           Q block.
+            #   reload: the next load into the stage needs q_pipeline's empty barrier, i.e. every math thread has
+            #           released the block. A math warp releases only after it has waited for a UMMA barrier of a
+            #           tile of the block (the dummy tile of an empty block included), and that MMA came after this
+            #           barrier.
+            # The barrier completes once per load of the stage and starts in the phase of the full barrier, so the
+            # MMA warp waits for it with the phase of its Q consumer state.
+            qs_mbar = smem.allocate_tensor(
+                element_type=cutlass.Int64,
+                layout=cute.make_layout(self.num_q_stages),
+                byte_alignment=8,
+            )
+            qs_bars = qs_mbar.iterator
+            if warp_idx == 0:
+                for qs_stage in cutlass.range_constexpr(self.num_q_stages):
+                    cute.arch.mbarrier_init(qs_bars + qs_stage, 64)
 
         # === Pipelines ===
         prod_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
@@ -936,6 +989,12 @@ class FP8PrefillMQALogitsKernel:
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
         _q_cons_state_umma_1 = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_q_stages
+        )
+        q_cons_state_qs = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_q_stages
+        )
+        q_cons_state_m = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, self.num_q_stages
         )
 
@@ -1219,9 +1278,58 @@ class FP8PrefillMQALogitsKernel:
 
         # H64 native math needs 112 registers: producers release to 32 first.
         # 512 * 112 + 128 * 32 fits the SM register file without spills.
-        if cutlass.const_expr(self.num_heads == 32 or self.native_lowp):
+        # H4 FP16 accumulation uses <=75 registers (42 on Qwen N=64, 2 CTAs/SM) and skips this.
+        if cutlass.const_expr(
+            self.num_heads == 32
+            or (self.native_lowp and not (self.num_heads == 4 and self.fp16_acc))
+        ):
             if not is_math_warp:
                 cute.arch.warpgroup_reg_dealloc(32)
+        if cutlass.const_expr(self.rescale_q):
+            if is_tma_warp_1 | is_umma_warp_1:
+                # Q rescale warps (no other work): for each Q tile after the CTA's first, in load order, wait for its
+                # load, scale every E4M3 value by 2**-9 (nearest even) and arrive on the qs barrier that gates the MMA.
+                q_tile_words = self.N * self.head_dim // 4  # one Q stage, as 32-bit words
+                qs_lane = (
+                    warp_idx - (self.num_math_warps + 1)
+                ) * 16 + cute.arch.lane_idx()
+                qs_atom = smem_atom_i32_128()
+                qs_base = sQ.iterator.toint()
+                qs_frag = [cute.make_rmem_tensor((4,), cutlass.Int32) for _ in range(2)]
+                qs_block = cutlass.Int32(num_q_blocks - 1 - sm_idx)
+                qs_first = cutlass.Int32(1)
+                while qs_block >= 0:
+                    q_pipeline.consumer_wait(q_cons_state_qs)
+                    qs_end = (q_cons_state_qs.index + 1) * q_tile_words
+                    # 16 bytes per load / store, two chunks per iteration; the 64 lanes of the two warps cover one
+                    # Q stage.
+                    qs_byte = (q_cons_state_qs.index * q_tile_words + 4 * qs_lane) * 4
+                    if qs_first != 0:
+                        # The math warps rescale the first Q tile of the CTA; wait for them and only signal the barrier.
+                        subset_barrier(
+                            barrier_id=5, number_of_threads=self.num_math_threads + 64
+                        )
+                        qs_byte = qs_end * 4
+                        qs_first = cutlass.Int32(0)
+                    while qs_byte < qs_end * 4:
+                        for qs_u in cutlass.range_constexpr(2):
+                            lds128_i32(
+                                qs_atom, qs_base, qs_byte + 1024 * qs_u, qs_frag[qs_u]
+                            )
+                        for qs_u in cutlass.range_constexpr(2):
+                            for qs_j in cutlass.range_constexpr(4):
+                                qs_frag[qs_u][qs_j] = cutlass.Int32(
+                                    e4m3x4_shift9(cutlass.Uint32(qs_frag[qs_u][qs_j]))
+                                )
+                        for qs_u in cutlass.range_constexpr(2):
+                            sts128_i32(
+                                qs_atom, qs_frag[qs_u], qs_base, qs_byte + 1024 * qs_u
+                            )
+                        qs_byte = qs_byte + 2048
+                    cute.arch.fence_view_async_shared()
+                    cute.arch.mbarrier_arrive(qs_bars + q_cons_state_qs.index)
+                    q_cons_state_qs.advance()
+                    qs_block = qs_block - cute.arch.grid_dim()[2] // self.splits
         if is_tma_warp_0:
             # TMA warp 0: loads Q+Weights (on Q-block change) + KV group 0
 
@@ -1303,6 +1411,24 @@ class FP8PrefillMQALogitsKernel:
                                 tma_bar_ptr=kv_pipeline_0.producer_get_barrier(tma_st),
                                 mcast_mask=a_mcast_mask,
                             )
+                        if cutlass.const_expr(self.fp16_acc and not self.qsa_unit_scale):
+                            # The K-tile stream evicts the per-key scales the math warps read from L2: prefetch those of
+                            # the tile group two groups ahead, by 128-byte lines (32 scales), inside the scale buffer.
+                            pf_lane = cute.arch.lane_idx()
+                            pf_tile = self.block_kv // 32  # lines per tile
+                            pf_first = (kv_idx + 2 * self.num_kv_stages * tma_step) * pf_tile
+                            pf_lines = self.num_kv_stages * tma_step * pf_tile
+                            for pf_c in cutlass.range_constexpr((pf_lines + 31) // 32):
+                                pf_line = pf_first + pf_c * 32 + pf_lane
+                                if (
+                                    (pf_line < pf_first + pf_lines)
+                                    & (pf_line // pf_tile < num_kv)
+                                    & (pf_line * 32 < num_kv_tokens)
+                                ):
+                                    _prefetch_l2(
+                                        mS_raw.iterator.toint()
+                                        + cutlass.Int64(pf_line) * 128
+                                    )
                         for grp_j in cutlass.range_constexpr(self.num_kv_stages):
                             kv_prod_state_0.advance()
                         kv_idx = kv_idx + self.num_kv_stages * tma_step
@@ -1396,6 +1522,12 @@ class FP8PrefillMQALogitsKernel:
                         if q_block_idx_old < num_q_blocks:
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
+                        if cutlass.const_expr(self.rescale_q):
+                            cute.arch.mbarrier_wait(
+                                qs_bars + q_cons_state_umma_0.index,
+                                q_cons_state_umma_0.phase,
+                            )
+                            cute.arch.fence_view_async_shared()
                         q_stage_0 = q_cons_state_umma_0.index
 
                     if cutlass.const_expr(self._umma_group() > 0):
@@ -1492,7 +1624,10 @@ class FP8PrefillMQALogitsKernel:
                     has_work = next_q_block_idx >= 0
 
         elif is_math_warp:
-            if cutlass.const_expr(self.num_heads == 32 or self.native_lowp):
+            if cutlass.const_expr(
+                self.num_heads == 32
+                or (self.native_lowp and not (self.num_heads == 4 and self.fp16_acc))
+            ):
                 cute.arch.warpgroup_reg_alloc(104 if self.glm_two_math_wg else 112)
             tmem.allocate(num_tmem_alloc_cols_total)
             subset_barrier(barrier_id=1, number_of_threads=self.num_math_threads + 32)
@@ -1500,6 +1635,30 @@ class FP8PrefillMQALogitsKernel:
             if cutlass.const_expr(self.num_heads in (4, 32)):
                 tmem.relinquish_alloc_permit()
             tCtAcc_base_0 = cute.make_tensor(tmem_ptr, tCtAcc_fake_staged.layout)
+            if cutlass.const_expr(self.rescale_q):
+                # First Q tile of the CTA: the math warps are idle until the first MMA, so every math thread rescales
+                # its share and then meets the rescale warps on barrier 5.
+                if num_q_blocks - 1 - sm_idx >= 0:
+                    q_pipeline.consumer_wait(q_cons_state_m)
+                    qm_atom = smem_atom_i32_128()
+                    qm_frag = cute.make_rmem_tensor((4,), cutlass.Int32)
+                    for qm_u in cutlass.range_constexpr(
+                        self.N * self.head_dim // 16 // self.num_math_threads
+                    ):
+                        qm_byte = (
+                            q_cons_state_m.index * (self.N * self.head_dim)
+                            + (tidx + qm_u * self.num_math_threads) * 16
+                        )
+                        lds128_i32(qm_atom, sQ.iterator.toint(), qm_byte, qm_frag)
+                        for qm_j in cutlass.range_constexpr(4):
+                            qm_frag[qm_j] = cutlass.Int32(
+                                e4m3x4_shift9(cutlass.Uint32(qm_frag[qm_j]))
+                            )
+                        sts128_i32(qm_atom, qm_frag, sQ.iterator.toint(), qm_byte)
+                    cute.arch.fence_view_async_shared()
+                    subset_barrier(
+                        barrier_id=5, number_of_threads=self.num_math_threads + 64
+                    )
             local_tidx = tidx % 128
             query_slot = warpgroup_idx
             cC = cute.make_identity_tensor(epi_sub_mn)
@@ -1513,6 +1672,11 @@ class FP8PrefillMQALogitsKernel:
             m_coord = tTR_cC[0][0]
             tTR_rAcc = cute.make_fragment_like(tTR_cC, self.acc_dtype)
             w_cache = cute.make_rmem_tensor((64,), cutlass.Float32)
+            if cutlass.const_expr(self.fp16_acc and self.num_heads == 64):
+                tTR_pk = cute.make_tensor(
+                    cute.recast_ptr(tTR_rAcc.iterator, dtype=cutlass.Uint32),
+                    cute.make_layout(64 // num_epi_subtiles // 2),
+                )
             zero4 = cute.full((4,), 0.0, dtype=cutlass.Float32)
             if cutlass.const_expr(self.num_heads == 64):
                 while has_work:
@@ -1668,7 +1832,15 @@ class FP8PrefillMQALogitsKernel:
                                 else:
                                     umma_pipeline_0.consumer_release(umma_cons_state_0)
                                 umma_cons_state_0.advance()
-                            if cutlass.const_expr(self.native_lowp):
+                            if cutlass.const_expr(self.fp16_acc):
+                                s_acc = weighted_h64_fp16_dots(
+                                    tTR_pk,
+                                    native_weights,
+                                    i * (64 // num_epi_subtiles),
+                                    64 // num_epi_subtiles,
+                                    s_acc,
+                                )
+                            elif cutlass.const_expr(self.native_lowp):
                                 for h in cutlass.range_constexpr(
                                     0, 64 // num_epi_subtiles, 4
                                 ):
@@ -1716,7 +1888,9 @@ class FP8PrefillMQALogitsKernel:
                                     s_acc = indexer_fma_packed_f32x2(
                                         a4, w4, s_acc, rnd=_RND_RN
                                     )
-                        if cutlass.const_expr(self.native_lowp):
+                        if cutlass.const_expr(self.fp16_acc):
+                            score = fp16_dots_sum(s_acc) * scale_val
+                        elif cutlass.const_expr(self.native_lowp):
                             reduced = native_add(self.native_dtype, s_acc[0], s_acc[1])
                             score = (
                                 native_sum_fp32(self.native_dtype, reduced) * scale_val
@@ -1992,8 +2166,10 @@ class FP8PrefillMQALogitsKernel:
                                             stage_a[kv_unroll].phase,
                                         )
                                     else:
-                                        umma_ready = umma_pipeline_0.consumer_try_wait(
-                                            stage_a[kv_unroll]
+                                        umma_ready = (
+                                            umma_pipeline_0.consumer_try_wait(
+                                                stage_a[kv_unroll]
+                                            )
                                         )
                                         scale_val = mS_raw[
                                             kv_pos
@@ -2054,7 +2230,15 @@ class FP8PrefillMQALogitsKernel:
                                                     stage_a[kv_unroll]
                                                 )
                                             stage_a[kv_unroll].advance()
-                                        if cutlass.const_expr(self.native_lowp):
+                                        if cutlass.const_expr(self.fp16_acc):
+                                            s_acc = weighted_h64_fp16_dots(
+                                                tTR_pk,
+                                                native_weights,
+                                                i * (64 // num_epi_subtiles),
+                                                64 // num_epi_subtiles,
+                                                s_acc,
+                                            )
+                                        elif cutlass.const_expr(self.native_lowp):
                                             for h in cutlass.range_constexpr(
                                                 0, 64 // num_epi_subtiles, 4
                                             ):
@@ -2117,7 +2301,9 @@ class FP8PrefillMQALogitsKernel:
                                                 s_acc = indexer_fma_packed_f32x2(
                                                     a4, w4, s_acc, rnd=_RND_RN
                                                 )
-                                    if cutlass.const_expr(self.native_lowp):
+                                    if cutlass.const_expr(self.fp16_acc):
+                                        score = fp16_dots_sum(s_acc) * scale_val
+                                    elif cutlass.const_expr(self.native_lowp):
                                         reduced = native_add(
                                             self.native_dtype, s_acc[0], s_acc[1]
                                         )
@@ -2202,8 +2388,10 @@ class FP8PrefillMQALogitsKernel:
                                             stage_b[kv_unroll].phase,
                                         )
                                     else:
-                                        umma_ready = umma_pipeline_0.consumer_try_wait(
-                                            stage_b[kv_unroll]
+                                        umma_ready = (
+                                            umma_pipeline_0.consumer_try_wait(
+                                                stage_b[kv_unroll]
+                                            )
                                         )
                                         scale_val = mS_raw[
                                             kv_pos
@@ -2264,7 +2452,15 @@ class FP8PrefillMQALogitsKernel:
                                                     stage_b[kv_unroll]
                                                 )
                                             stage_b[kv_unroll].advance()
-                                        if cutlass.const_expr(self.native_lowp):
+                                        if cutlass.const_expr(self.fp16_acc):
+                                            s_acc = weighted_h64_fp16_dots(
+                                                tTR_pk,
+                                                native_weights,
+                                                i * (64 // num_epi_subtiles),
+                                                64 // num_epi_subtiles,
+                                                s_acc,
+                                            )
+                                        elif cutlass.const_expr(self.native_lowp):
                                             for h in cutlass.range_constexpr(
                                                 0, 64 // num_epi_subtiles, 4
                                             ):
@@ -2327,7 +2523,9 @@ class FP8PrefillMQALogitsKernel:
                                                 s_acc = indexer_fma_packed_f32x2(
                                                     a4, w4, s_acc, rnd=_RND_RN
                                                 )
-                                    if cutlass.const_expr(self.native_lowp):
+                                    if cutlass.const_expr(self.fp16_acc):
+                                        score = fp16_dots_sum(s_acc) * scale_val
+                                    elif cutlass.const_expr(self.native_lowp):
                                         reduced = native_add(
                                             self.native_dtype, s_acc[0], s_acc[1]
                                         )
@@ -2646,7 +2844,15 @@ class FP8PrefillMQALogitsKernel:
                                 else:
                                     umma_pipeline_0.consumer_release(umma_cons_state_0)
                                 umma_cons_state_0.advance()
-                            if cutlass.const_expr(self.native_lowp):
+                            if cutlass.const_expr(self.fp16_acc):
+                                s_acc = weighted_h64_fp16_dots(
+                                    tTR_pk,
+                                    native_weights,
+                                    i * (64 // num_epi_subtiles),
+                                    64 // num_epi_subtiles,
+                                    s_acc,
+                                )
+                            elif cutlass.const_expr(self.native_lowp):
                                 for h in cutlass.range_constexpr(
                                     0, 64 // num_epi_subtiles, 4
                                 ):
@@ -2694,7 +2900,9 @@ class FP8PrefillMQALogitsKernel:
                                     s_acc = indexer_fma_packed_f32x2(
                                         a4, w4, s_acc, rnd=_RND_RN
                                     )
-                        if cutlass.const_expr(self.native_lowp):
+                        if cutlass.const_expr(self.fp16_acc):
+                            score = fp16_dots_sum(s_acc) * scale_val
+                        elif cutlass.const_expr(self.native_lowp):
                             reduced = native_add(self.native_dtype, s_acc[0], s_acc[1])
                             score = (
                                 native_sum_fp32(self.native_dtype, reduced) * scale_val
@@ -2814,14 +3022,40 @@ class FP8PrefillMQALogitsKernel:
                             if self.packed_native_weights
                             else cutlass.Float32,
                         )
-                    if cutlass.const_expr(self.qsa_weights == 1):
+                    if cutlass.const_expr(
+                        self.qsa_weights == 1
+                        and not (self.num_heads == 4 and self.fp16_acc)
+                    ):
                         uniform_cache = cute.make_rmem_tensor(
                             (queries_per_wg,), cutlass.Float32
                         )
-                    if cutlass.const_expr(self.h4_wcache):
+                    if cutlass.const_expr(self.h4_wcache and not self.fp16_acc):
                         h4_w = cute.make_rmem_tensor(
                             (queries_per_wg * 4,), cutlass.Float32
                         )
+                    if cutlass.const_expr(self.num_heads == 4 and self.fp16_acc):
+                        if cutlass.const_expr(self.qsa_weights == 2):
+                            h4_w_const = (
+                                native_fp8_pack(
+                                    cutlass.Float16,
+                                    cutlass.Float32(0.0883883461356163),
+                                    cutlass.Float32(0.0883883461356163),
+                                )
+                                if cutlass.const_expr(self.rescale_q)
+                                else native_pack(
+                                    cutlass.Float16,
+                                    cutlass.Float32(0.0883883461356163),
+                                    cutlass.Float32(0.0883883461356163),
+                                )
+                            )
+                        elif cutlass.const_expr(self.qsa_weights == 1):
+                            h4_w_pk = cute.make_rmem_tensor(
+                                (queries_per_wg,), cutlass.Uint32
+                            )
+                        else:
+                            h4_w_pk = cute.make_rmem_tensor(
+                                (queries_per_wg * 2,), cutlass.Uint32
+                            )
                     for local_q in cutlass.range_constexpr(
                         self.block_q // (self.num_math_threads // 128)
                     ):
@@ -2879,9 +3113,12 @@ class FP8PrefillMQALogitsKernel:
                                                 q_stage_local,
                                             )
                                         ]
-                        if cutlass.const_expr(self.qsa_weights == 1):
+                        if cutlass.const_expr(
+                            self.qsa_weights == 1
+                            and not (self.num_heads == 4 and self.fp16_acc)
+                        ):
                             uniform_cache[local_q] = sW[(slot * 4, q_stage_local)]
-                        if cutlass.const_expr(self.h4_wcache):
+                        if cutlass.const_expr(self.h4_wcache and not self.fp16_acc):
                             for h4_h in cutlass.range_constexpr(4):
                                 w_h4 = cutlass.Float32(
                                     sW[(slot * 4 + h4_h, q_stage_local)]
@@ -2891,6 +3128,23 @@ class FP8PrefillMQALogitsKernel:
                                 ):
                                     w_h4 = w_h4 * 0.5
                                 h4_w[local_q * 4 + h4_h] = w_h4
+                        if cutlass.const_expr(self.num_heads == 4 and self.fp16_acc):
+                            if cutlass.const_expr(self.qsa_weights == 1):
+                                w_u = cutlass.Float32(sW[(slot * 4, q_stage_local)])
+                                h4_w_pk[local_q] = (
+                                    native_fp8_pack(cutlass.Float16, w_u, w_u)
+                                    if cutlass.const_expr(self.rescale_q)
+                                    else native_pack(cutlass.Float16, w_u, w_u)
+                                )
+                            elif cutlass.const_expr(self.qsa_weights == 0):
+                                for h4_p in cutlass.range_constexpr(2):
+                                    h4_w_pk[local_q * 2 + h4_p] = native_weight_pair(
+                                        sW,
+                                        slot * 4 + 2 * h4_p,
+                                        q_stage_local,
+                                        cutlass.Float16,
+                                        fp8=self.rescale_q,
+                                    )
                     kv_idx = _kv_lo_for_block(q_block_idx)
                     # Retire empty producer tiles after Q/weight setup so the
                     # empty-range branch does not affect scoring-loop scheduling.
@@ -3157,32 +3411,53 @@ class FP8PrefillMQALogitsKernel:
                                                                 stage_a[kv_unroll]
                                                             )
                                                             stage_a[kv_unroll].advance()
-                                                        head_acc = weighted_partial_cached(
-                                                            tTR_rAcc,
-                                                            sW,
-                                                            glm_weights,
-                                                            slot,
-                                                            local_q,
-                                                            q_stage_local,
-                                                            epi_i
-                                                            * (32 // num_epi_subtiles),
-                                                            32 // num_epi_subtiles,
-                                                            32,
-                                                            head_acc,
-                                                            self.use_relu_trick,
-                                                            self.weights_prepared,
-                                                            integer_period=self.glm_integer_period,
-                                                            native_dtype=self.native_dtype
-                                                            if self.native_lowp
-                                                            else None,
-                                                            fp8=True,
+                                                        head_acc = (
+                                                            weighted_partial_fp16_dots(
+                                                                tTR_rAcc,
+                                                                glm_weights,
+                                                                local_q,
+                                                                epi_i
+                                                                * (
+                                                                    32
+                                                                    // num_epi_subtiles
+                                                                ),
+                                                                32 // num_epi_subtiles,
+                                                                32,
+                                                                head_acc,
+                                                            )
+                                                            if cutlass.const_expr(
+                                                                self.fp16_acc
+                                                            )
+                                                            else weighted_partial_cached(
+                                                                tTR_rAcc,
+                                                                sW,
+                                                                glm_weights,
+                                                                slot,
+                                                                local_q,
+                                                                q_stage_local,
+                                                                epi_i
+                                                                * (
+                                                                    32
+                                                                    // num_epi_subtiles
+                                                                ),
+                                                                32 // num_epi_subtiles,
+                                                                32,
+                                                                head_acc,
+                                                                self.use_relu_trick,
+                                                                self.weights_prepared,
+                                                                integer_period=self.glm_integer_period,
+                                                                native_dtype=self.native_dtype
+                                                                if self.native_lowp
+                                                                else None,
+                                                                fp8=True,
+                                                            )
                                                         )
                                                     score = (
-                                                        head_sum(
+                                                        fp16_dots_sum(head_acc)
+                                                        if cutlass.const_expr(self.fp16_acc)
+                                                        else head_sum(
                                                             head_acc,
-                                                            self.native_dtype
-                                                            if self.native_lowp
-                                                            else None,
+                                                            self.native_dtype if self.native_lowp else None,
                                                         )
                                                     ) * scale_val
                                                 else:
@@ -3730,32 +4005,53 @@ class FP8PrefillMQALogitsKernel:
                                                                 stage_b[kv_unroll]
                                                             )
                                                             stage_b[kv_unroll].advance()
-                                                        head_acc = weighted_partial_cached(
-                                                            tTR_rAcc,
-                                                            sW,
-                                                            glm_weights,
-                                                            slot,
-                                                            local_q,
-                                                            q_stage_local,
-                                                            epi_i
-                                                            * (32 // num_epi_subtiles),
-                                                            32 // num_epi_subtiles,
-                                                            32,
-                                                            head_acc,
-                                                            self.use_relu_trick,
-                                                            self.weights_prepared,
-                                                            integer_period=self.glm_integer_period,
-                                                            native_dtype=self.native_dtype
-                                                            if self.native_lowp
-                                                            else None,
-                                                            fp8=True,
+                                                        head_acc = (
+                                                            weighted_partial_fp16_dots(
+                                                                tTR_rAcc,
+                                                                glm_weights,
+                                                                local_q,
+                                                                epi_i
+                                                                * (
+                                                                    32
+                                                                    // num_epi_subtiles
+                                                                ),
+                                                                32 // num_epi_subtiles,
+                                                                32,
+                                                                head_acc,
+                                                            )
+                                                            if cutlass.const_expr(
+                                                                self.fp16_acc
+                                                            )
+                                                            else weighted_partial_cached(
+                                                                tTR_rAcc,
+                                                                sW,
+                                                                glm_weights,
+                                                                slot,
+                                                                local_q,
+                                                                q_stage_local,
+                                                                epi_i
+                                                                * (
+                                                                    32
+                                                                    // num_epi_subtiles
+                                                                ),
+                                                                32 // num_epi_subtiles,
+                                                                32,
+                                                                head_acc,
+                                                                self.use_relu_trick,
+                                                                self.weights_prepared,
+                                                                integer_period=self.glm_integer_period,
+                                                                native_dtype=self.native_dtype
+                                                                if self.native_lowp
+                                                                else None,
+                                                                fp8=True,
+                                                            )
                                                         )
                                                     score = (
-                                                        head_sum(
+                                                        fp16_dots_sum(head_acc)
+                                                        if cutlass.const_expr(self.fp16_acc)
+                                                        else head_sum(
                                                             head_acc,
-                                                            self.native_dtype
-                                                            if self.native_lowp
-                                                            else None,
+                                                            self.native_dtype if self.native_lowp else None,
                                                         )
                                                     ) * scale_val
                                                 else:
@@ -4273,31 +4569,47 @@ class FP8PrefillMQALogitsKernel:
                                                         umma_cons_state_0
                                                     )
                                                     umma_cons_state_0.advance()
-                                                head_acc = weighted_partial_cached(
-                                                    tTR_rAcc,
-                                                    sW,
-                                                    glm_weights,
-                                                    slot,
-                                                    local_q,
-                                                    q_stage_local,
-                                                    epi_i * (32 // num_epi_subtiles),
-                                                    32 // num_epi_subtiles,
-                                                    32,
-                                                    head_acc,
-                                                    self.use_relu_trick,
-                                                    self.weights_prepared,
-                                                    integer_period=self.glm_integer_period,
-                                                    native_dtype=self.native_dtype
-                                                    if self.native_lowp
-                                                    else None,
-                                                    fp8=True,
+                                                head_acc = (
+                                                    weighted_partial_fp16_dots(
+                                                        tTR_rAcc,
+                                                        glm_weights,
+                                                        local_q,
+                                                        epi_i
+                                                        * (32 // num_epi_subtiles),
+                                                        32 // num_epi_subtiles,
+                                                        32,
+                                                        head_acc,
+                                                    )
+                                                    if cutlass.const_expr(
+                                                        self.fp16_acc
+                                                    )
+                                                    else weighted_partial_cached(
+                                                        tTR_rAcc,
+                                                        sW,
+                                                        glm_weights,
+                                                        slot,
+                                                        local_q,
+                                                        q_stage_local,
+                                                        epi_i
+                                                        * (32 // num_epi_subtiles),
+                                                        32 // num_epi_subtiles,
+                                                        32,
+                                                        head_acc,
+                                                        self.use_relu_trick,
+                                                        self.weights_prepared,
+                                                        integer_period=self.glm_integer_period,
+                                                        native_dtype=self.native_dtype
+                                                        if self.native_lowp
+                                                        else None,
+                                                        fp8=True,
+                                                    )
                                                 )
                                             score = (
-                                                head_sum(
+                                                fp16_dots_sum(head_acc)
+                                                if cutlass.const_expr(self.fp16_acc)
+                                                else head_sum(
                                                     head_acc,
-                                                    self.native_dtype
-                                                    if self.native_lowp
-                                                    else None,
+                                                    self.native_dtype if self.native_lowp else None,
                                                 )
                                             ) * scale_val
                                         else:
@@ -4572,6 +4884,301 @@ class FP8PrefillMQALogitsKernel:
                                                     True,
                                                 )
                                 kv_idx = kv_idx + self.splits
+                    elif cutlass.const_expr(
+                        self.num_heads == 4
+                        and self.fp16_acc
+                        and self.num_umma_stages == 2
+                        and (self.qsa_unit_scale or self.N == 128)
+                    ):
+                        # Four tiles per iteration return the two-stage TMEM ring to the same stage and phase,
+                        # so TMEM offsets and barriers are compile-time constants and K-scale loads need no clamp.
+                        # Skipped for N=64 with per-key scales (qsa_unit_scale=False), where unrolling hurts scale scheduling.
+                        while (
+                            (kv_idx + self.splits * 3 < num_kv)
+                            & ((kv_idx + self.splits * 3 + 1) * 128 <= num_kv_tokens)
+                            if cutlass.const_expr(not self.qsa_unit_scale)
+                            else (kv_idx + self.splits * 3 < num_kv)
+                        ):
+                            phase0 = umma_cons_state_0.phase
+                            phase1 = phase0 ^ 1
+                            stage_a = _fixed_stages(phase0, phase1, 0)
+                            stage_b = _fixed_stages(phase0, phase1, 1)
+                            if umma_cons_state_0.index == 0:
+                                for kv_unroll in cutlass.range_constexpr(4):
+                                    kv_pos = kv_idx * 128 + m_coord
+                                    scale_val = (
+                                        cutlass.Float32(1)
+                                        if cutlass.const_expr(self.qsa_unit_scale)
+                                        else mS_raw[kv_pos]
+                                    )
+                                    umma_pipeline_0.consumer_wait(stage_a[kv_unroll])
+                                    tAcc = tCtAcc_base_0[
+                                        (None, None, None, stage_a[kv_unroll].index)
+                                    ][((None, None), 0, 0)]
+                                    tTR = thr_copy_ref.partition_S(
+                                        cute.flat_divide(tAcc, epi_sub_mn)
+                                    )
+                                    for local_q in cutlass.range_constexpr(
+                                        self.block_q // (self.num_math_threads // 128)
+                                    ):
+                                        slot = query_slot * queries_per_wg + local_q
+                                        if cutlass.const_expr(
+                                            self.N == 64 and not self.h4_wide
+                                        ):
+                                            cute.copy(
+                                                tiled_copy_ref,
+                                                tTR[(None, None, None, 0, slot)],
+                                                tTR_rAcc,
+                                            )
+                                            cute.arch.fence_view_async_tmem_load()
+                                            if cutlass.const_expr(
+                                                local_q == queries_per_wg - 1
+                                            ):
+                                                umma_pipeline_0.consumer_release(
+                                                    stage_a[kv_unroll]
+                                                )
+                                        else:
+                                            if cutlass.const_expr(local_q % 4 == 0):
+                                                cute.copy(
+                                                    tiled_copy_ref,
+                                                    tTR[
+                                                        (
+                                                            None,
+                                                            None,
+                                                            None,
+                                                            0,
+                                                            slot // 4,
+                                                        )
+                                                    ],
+                                                    tTR_rAcc,
+                                                )
+                                                cute.arch.fence_view_async_tmem_load()
+                                                if cutlass.const_expr(
+                                                    local_q == queries_per_wg - 4
+                                                ):
+                                                    umma_pipeline_0.consumer_release(
+                                                        stage_a[kv_unroll]
+                                                    )
+                                        if cutlass.const_expr(self.qsa_weights == 2):
+                                            h4_w0 = h4_w_const
+                                            h4_w1 = h4_w_const
+                                        elif cutlass.const_expr(self.qsa_weights == 1):
+                                            h4_w0 = h4_w_pk[local_q]
+                                            h4_w1 = h4_w0
+                                        else:
+                                            h4_w0 = h4_w_pk[local_q * 2]
+                                            h4_w1 = h4_w_pk[local_q * 2 + 1]
+                                        scores[local_q] = (
+                                            weighted_h4_fp16_dots(
+                                                tTR_rAcc,
+                                                h4_w0,
+                                                h4_w1,
+                                                0
+                                                if (self.N == 64 and not self.h4_wide)
+                                                else (local_q % 4) * 2,
+                                                2
+                                                if (self.N == 64 and not self.h4_wide)
+                                                else 8,
+                                            )
+                                            * scale_val
+                                        )
+                                    for local_q in cutlass.range_constexpr(
+                                        self.block_q // (self.num_math_threads // 128)
+                                    ):
+                                        slot = query_slot * queries_per_wg + local_q
+                                        outrow = q_block_idx * self.block_q + slot
+                                        if (
+                                            cutlass.const_expr(self.full_q_blocks)
+                                            or outrow < num_q_tokens
+                                        ):
+                                            kv_start = start_cache[local_q]
+                                            bank_span = (candidates.shape[1] - 8) // (
+                                                4 * self.splits
+                                            )
+                                            bank_id = (
+                                                bidz % self.splits
+                                            ) * 4 + local_tidx // 32
+                                            bank_rows = cute.make_tensor(
+                                                candidates.iterator
+                                                + (
+                                                    (
+                                                        outrow
+                                                        * cutlass.Int32(
+                                                            candidates.stride[0]
+                                                        )
+                                                        + 8
+                                                        + bank_id * bank_span
+                                                    )
+                                                    if cutlass.const_expr(
+                                                        self.offsets32
+                                                    )
+                                                    else (
+                                                        cutlass.Int64(outrow)
+                                                        * candidates.stride[0]
+                                                        + 8
+                                                        + bank_id * bank_span
+                                                    )
+                                                ),
+                                                cute.make_layout(
+                                                    (1, bank_span),
+                                                    stride=(bank_span, 1),
+                                                ),
+                                            )
+                                            cursors[local_q] = publish_bank(
+                                                scores[local_q],
+                                                _within_length(
+                                                    kv_pos,
+                                                    kv_start,
+                                                    len_cache[local_q],
+                                                ),
+                                                tau_cache[local_q],
+                                                0,
+                                                kv_pos,
+                                                cursors[local_q],
+                                                bank_rows,
+                                                self.output_dtype,
+                                                True,
+                                                True,
+                                            )
+                                    kv_idx = kv_idx + self.splits
+                            else:
+                                for kv_unroll in cutlass.range_constexpr(4):
+                                    kv_pos = kv_idx * 128 + m_coord
+                                    scale_val = (
+                                        cutlass.Float32(1)
+                                        if cutlass.const_expr(self.qsa_unit_scale)
+                                        else mS_raw[kv_pos]
+                                    )
+                                    umma_pipeline_0.consumer_wait(stage_b[kv_unroll])
+                                    tAcc = tCtAcc_base_0[
+                                        (None, None, None, stage_b[kv_unroll].index)
+                                    ][((None, None), 0, 0)]
+                                    tTR = thr_copy_ref.partition_S(
+                                        cute.flat_divide(tAcc, epi_sub_mn)
+                                    )
+                                    for local_q in cutlass.range_constexpr(
+                                        self.block_q // (self.num_math_threads // 128)
+                                    ):
+                                        slot = query_slot * queries_per_wg + local_q
+                                        if cutlass.const_expr(
+                                            self.N == 64 and not self.h4_wide
+                                        ):
+                                            cute.copy(
+                                                tiled_copy_ref,
+                                                tTR[(None, None, None, 0, slot)],
+                                                tTR_rAcc,
+                                            )
+                                            cute.arch.fence_view_async_tmem_load()
+                                            if cutlass.const_expr(
+                                                local_q == queries_per_wg - 1
+                                            ):
+                                                umma_pipeline_0.consumer_release(
+                                                    stage_b[kv_unroll]
+                                                )
+                                        else:
+                                            if cutlass.const_expr(local_q % 4 == 0):
+                                                cute.copy(
+                                                    tiled_copy_ref,
+                                                    tTR[
+                                                        (
+                                                            None,
+                                                            None,
+                                                            None,
+                                                            0,
+                                                            slot // 4,
+                                                        )
+                                                    ],
+                                                    tTR_rAcc,
+                                                )
+                                                cute.arch.fence_view_async_tmem_load()
+                                                if cutlass.const_expr(
+                                                    local_q == queries_per_wg - 4
+                                                ):
+                                                    umma_pipeline_0.consumer_release(
+                                                        stage_b[kv_unroll]
+                                                    )
+                                        if cutlass.const_expr(self.qsa_weights == 2):
+                                            h4_w0 = h4_w_const
+                                            h4_w1 = h4_w_const
+                                        elif cutlass.const_expr(self.qsa_weights == 1):
+                                            h4_w0 = h4_w_pk[local_q]
+                                            h4_w1 = h4_w0
+                                        else:
+                                            h4_w0 = h4_w_pk[local_q * 2]
+                                            h4_w1 = h4_w_pk[local_q * 2 + 1]
+                                        scores[local_q] = (
+                                            weighted_h4_fp16_dots(
+                                                tTR_rAcc,
+                                                h4_w0,
+                                                h4_w1,
+                                                0
+                                                if (self.N == 64 and not self.h4_wide)
+                                                else (local_q % 4) * 2,
+                                                2
+                                                if (self.N == 64 and not self.h4_wide)
+                                                else 8,
+                                            )
+                                            * scale_val
+                                        )
+                                    for local_q in cutlass.range_constexpr(
+                                        self.block_q // (self.num_math_threads // 128)
+                                    ):
+                                        slot = query_slot * queries_per_wg + local_q
+                                        outrow = q_block_idx * self.block_q + slot
+                                        if (
+                                            cutlass.const_expr(self.full_q_blocks)
+                                            or outrow < num_q_tokens
+                                        ):
+                                            kv_start = start_cache[local_q]
+                                            bank_span = (candidates.shape[1] - 8) // (
+                                                4 * self.splits
+                                            )
+                                            bank_id = (
+                                                bidz % self.splits
+                                            ) * 4 + local_tidx // 32
+                                            bank_rows = cute.make_tensor(
+                                                candidates.iterator
+                                                + (
+                                                    (
+                                                        outrow
+                                                        * cutlass.Int32(
+                                                            candidates.stride[0]
+                                                        )
+                                                        + 8
+                                                        + bank_id * bank_span
+                                                    )
+                                                    if cutlass.const_expr(
+                                                        self.offsets32
+                                                    )
+                                                    else (
+                                                        cutlass.Int64(outrow)
+                                                        * candidates.stride[0]
+                                                        + 8
+                                                        + bank_id * bank_span
+                                                    )
+                                                ),
+                                                cute.make_layout(
+                                                    (1, bank_span),
+                                                    stride=(bank_span, 1),
+                                                ),
+                                            )
+                                            cursors[local_q] = publish_bank(
+                                                scores[local_q],
+                                                _within_length(
+                                                    kv_pos,
+                                                    kv_start,
+                                                    len_cache[local_q],
+                                                ),
+                                                tau_cache[local_q],
+                                                0,
+                                                kv_pos,
+                                                cursors[local_q],
+                                                bank_rows,
+                                                self.output_dtype,
+                                                True,
+                                                True,
+                                            )
+                                    kv_idx = kv_idx + self.splits
                     while kv_idx < num_kv:
                         kv_pos = kv_idx * 128 + m_coord
                         scale_val = (
@@ -4747,31 +5354,43 @@ class FP8PrefillMQALogitsKernel:
                                                 umma_cons_state_0
                                             )
                                             umma_cons_state_0.advance()
-                                        head_acc = weighted_partial_cached(
-                                            tTR_rAcc,
-                                            sW,
-                                            glm_weights,
-                                            slot,
-                                            local_q,
-                                            q_stage_local,
-                                            epi_i * (32 // num_epi_subtiles),
-                                            32 // num_epi_subtiles,
-                                            32,
-                                            head_acc,
-                                            self.use_relu_trick,
-                                            self.weights_prepared,
-                                            integer_period=self.glm_integer_period,
-                                            native_dtype=self.native_dtype
-                                            if self.native_lowp
-                                            else None,
-                                            fp8=True,
+                                        head_acc = (
+                                            weighted_partial_fp16_dots(
+                                                tTR_rAcc,
+                                                glm_weights,
+                                                local_q,
+                                                epi_i * (32 // num_epi_subtiles),
+                                                32 // num_epi_subtiles,
+                                                32,
+                                                head_acc,
+                                            )
+                                            if cutlass.const_expr(self.fp16_acc)
+                                            else weighted_partial_cached(
+                                                tTR_rAcc,
+                                                sW,
+                                                glm_weights,
+                                                slot,
+                                                local_q,
+                                                q_stage_local,
+                                                epi_i * (32 // num_epi_subtiles),
+                                                32 // num_epi_subtiles,
+                                                32,
+                                                head_acc,
+                                                self.use_relu_trick,
+                                                self.weights_prepared,
+                                                integer_period=self.glm_integer_period,
+                                                native_dtype=self.native_dtype
+                                                if self.native_lowp
+                                                else None,
+                                                fp8=True,
+                                            )
                                         )
                                     score = (
-                                        head_sum(
+                                        fp16_dots_sum(head_acc)
+                                        if cutlass.const_expr(self.fp16_acc)
+                                        else head_sum(
                                             head_acc,
-                                            self.native_dtype
-                                            if self.native_lowp
-                                            else None,
+                                            self.native_dtype if self.native_lowp else None,
                                         )
                                     ) * scale_val
                                 else:
@@ -4784,6 +5403,14 @@ class FP8PrefillMQALogitsKernel:
                                             tTR_rAcc,
                                         )
                                         cute.arch.fence_view_async_tmem_load()
+                                        if cutlass.const_expr(
+                                            self.fp16_acc
+                                            and local_q == queries_per_wg - 1
+                                        ):
+                                            umma_pipeline_0.consumer_release(
+                                                umma_cons_state_0
+                                            )
+                                            umma_cons_state_0.advance()
                                     else:
                                         if cutlass.const_expr(local_q % 4 == 0):
                                             cute.copy(
@@ -4792,67 +5419,105 @@ class FP8PrefillMQALogitsKernel:
                                                 tTR_rAcc,
                                             )
                                             cute.arch.fence_view_async_tmem_load()
-                                    x4 = _subview(
-                                        tTR_rAcc,
-                                        0
-                                        if (self.N == 64 and not self.h4_wide)
-                                        else (local_q % 4) * 4,
-                                        4,
-                                    )
-                                    if cutlass.const_expr(self.use_relu_trick):
-                                        a4 = indexer_add_packed_f32x2(
-                                            x4, abs(x4), rnd=_RND_RN
-                                        )
-                                    else:
-                                        a4 = cute.max(x4, zero4, propagate_nan=True)
-                                    shared_w = cute.make_rmem_tensor(
-                                        (4,), cutlass.Float32
-                                    )
-                                    for h in cutlass.range_constexpr(4):
+                                            if cutlass.const_expr(
+                                                self.fp16_acc
+                                                and local_q == queries_per_wg - 4
+                                            ):
+                                                umma_pipeline_0.consumer_release(
+                                                    umma_cons_state_0
+                                                )
+                                                umma_cons_state_0.advance()
+                                    if cutlass.const_expr(self.fp16_acc):
                                         if cutlass.const_expr(self.qsa_weights == 2):
-                                            w = cutlass.Float32(
-                                                0.04419417306780815
-                                                if self.use_relu_trick
-                                                else 0.0883883461356163
-                                            )
+                                            h4_w0 = h4_w_const
+                                            h4_w1 = h4_w_const
                                         elif cutlass.const_expr(self.qsa_weights == 1):
-                                            w = uniform_cache[local_q]
-                                        elif cutlass.const_expr(self.h4_wcache):
-                                            w = h4_w[local_q * 4 + h]
+                                            h4_w0 = h4_w_pk[local_q]
+                                            h4_w1 = h4_w0
                                         else:
-                                            w = cutlass.Float32(
-                                                sW[(slot * 4 + h, q_stage_local)]
-                                            )
-                                        if cutlass.const_expr(
-                                            self.use_relu_trick
-                                            and not self.weights_prepared
-                                            and not self.h4_wcache
-                                        ):
-                                            w = w * 0.5
-                                        shared_w[h] = w
-                                    if cutlass.const_expr(self.native_lowp):
+                                            h4_w0 = h4_w_pk[local_q * 2]
+                                            h4_w1 = h4_w_pk[local_q * 2 + 1]
                                         score = (
-                                            head_sum(
-                                                native_head_fma4(
-                                                    x4,
-                                                    shared_w.load(),
-                                                    head_zero(self.native_dtype),
-                                                    self.native_dtype,
-                                                    True,
-                                                ),
-                                                self.native_dtype,
+                                            weighted_h4_fp16_dots(
+                                                tTR_rAcc,
+                                                h4_w0,
+                                                h4_w1,
+                                                0
+                                                if (self.N == 64 and not self.h4_wide)
+                                                else (local_q % 4) * 2,
+                                                2
+                                                if (self.N == 64 and not self.h4_wide)
+                                                else 8,
                                             )
                                             * scale_val
                                         )
                                     else:
-                                        acc4 = indexer_fma_packed_f32x2(
-                                            a4, shared_w.load(), zero4, rnd=_RND_RN
+                                        x4 = _subview(
+                                            tTR_rAcc,
+                                            0
+                                            if (self.N == 64 and not self.h4_wide)
+                                            else (local_q % 4) * 4,
+                                            4,
                                         )
-                                        score = (
-                                            acc4[0] + acc4[1] + acc4[2] + acc4[3]
-                                        ) * scale_val
+                                        if cutlass.const_expr(self.use_relu_trick):
+                                            a4 = indexer_add_packed_f32x2(
+                                                x4, abs(x4), rnd=_RND_RN
+                                            )
+                                        else:
+                                            a4 = cute.max(x4, zero4, propagate_nan=True)
+                                        shared_w = cute.make_rmem_tensor(
+                                            (4,), cutlass.Float32
+                                        )
+                                        for h in cutlass.range_constexpr(4):
+                                            if cutlass.const_expr(self.qsa_weights == 2):
+                                                w = cutlass.Float32(
+                                                    0.04419417306780815
+                                                    if self.use_relu_trick
+                                                    else 0.0883883461356163
+                                                )
+                                            elif cutlass.const_expr(
+                                                self.qsa_weights == 1
+                                            ):
+                                                w = uniform_cache[local_q]
+                                            elif cutlass.const_expr(self.h4_wcache):
+                                                w = h4_w[local_q * 4 + h]
+                                            else:
+                                                w = cutlass.Float32(
+                                                    sW[(slot * 4 + h, q_stage_local)]
+                                                )
+                                            if cutlass.const_expr(
+                                                self.use_relu_trick
+                                                and not self.weights_prepared
+                                                and not self.h4_wcache
+                                            ):
+                                                w = w * 0.5
+                                            shared_w[h] = w
+                                        if cutlass.const_expr(self.native_lowp):
+                                            score = (
+                                                head_sum(
+                                                    native_head_fma4(
+                                                        x4,
+                                                        shared_w.load(),
+                                                        head_zero(self.native_dtype),
+                                                        self.native_dtype,
+                                                        True,
+                                                    ),
+                                                    self.native_dtype,
+                                                )
+                                                * scale_val
+                                            )
+                                        else:
+                                            acc4 = indexer_fma_packed_f32x2(
+                                                a4, shared_w.load(), zero4, rnd=_RND_RN
+                                            )
+                                            score = (
+                                                acc4[0] + acc4[1] + acc4[2] + acc4[3]
+                                            ) * scale_val
                                 scores[local_q] = score
-                        if cutlass.const_expr(self.num_heads != 32):
+                        if cutlass.const_expr(
+                            self.num_heads != 32
+                            and not (self.num_heads == 4 and self.fp16_acc)
+                        ):
                             umma_pipeline_0.consumer_release(umma_cons_state_0)
                             umma_cons_state_0.advance()
                         if cutlass.const_expr(
@@ -5112,6 +5777,9 @@ def publish_bank(
 
 
 from .weighted_heads import weighted_partial_cached
+from .weighted_heads import weighted_partial_fp16_dots
+from .weighted_heads import weighted_h64_fp16_dots, weighted_h4_fp16_dots, fp16_dots_sum
+
 from .qsa_publish import publish_pair as fused_publish_pair
 
 from .weighted_heads import weighted_pair_partial_cached
@@ -5153,7 +5821,10 @@ from .native_lowp_math import (
     native_sum_fp32,
 )
 
-from .native_lowp_math import native_fp8_pack_relu
+from .native_lowp_math import native_pack, native_fp8_pack, native_fp8_pack_relu
+from .native_lowp_math import e4m3x4_shift9
+from .candidate_publication import _prefetch_l2
+from .candidate_publication import smem_atom_i32_128, lds128_i32, sts128_i32
 
 from .native_heads import head_zero, head_sum, native_head_fma4
 

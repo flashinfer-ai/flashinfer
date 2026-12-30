@@ -144,9 +144,11 @@ def test_manifest_writer_upgrades_v2_and_does_not_replace_on_invalid_input(
     path = tmp_path / MANIFEST_FILENAME
     path.write_text(json.dumps(payload))
     path.chmod(0o644)
+    # 0o644 on POSIX; Windows keeps only the read-only bit and reports 0o666.
+    mode = path.stat().st_mode & 0o777
     assert read_manifest(path) == payload
     write_manifest(path, read_manifest(path))
-    assert path.stat().st_mode & 0o777 == 0o644
+    assert path.stat().st_mode & 0o777 == mode
     assert json.loads(path.read_text())["schema_version"] == 3
     assert read_manifest(path) == payload
     before = path.read_bytes()

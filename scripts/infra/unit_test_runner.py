@@ -314,6 +314,12 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
             "SAMPLE_OFFSET (defaults: SAMPLE_RATE=5, SAMPLE_OFFSET=0)"
         ),
     )
+    parser.add_argument(
+        "--pack-gpu-groups",
+        action="store_true",
+        default=os.environ.get("UNIT_TEST_PACK_GPU_GROUPS", "0") == "1",
+        help="pack independent distributed groups onto disjoint GPUs (UNIT_TEST_PACK_GPU_GROUPS)",
+    )
     worker_options = parser.add_mutually_exclusive_group()
     worker_options.add_argument(
         "--workers",
@@ -546,11 +552,16 @@ def _execute_command(args: argparse.Namespace, operation_started_at: float) -> i
             )
     if args.command == "plan":
         return 0
-    _configure_jit_parallelism(args.workers)
+    _configure_jit_parallelism(
+        max(args.workers, len(visible_devices()))
+        if args.pack_gpu_groups
+        else args.workers
+    )
     execution = ExecutionSettings(
         workers=args.workers,
         shard_index=args.shard_index,
         attempt=attempt,
+        pack_gpu_groups=args.pack_gpu_groups,
         monitor_memory=os.environ.get("MONITOR_TEST_MEMORY", "true").lower()
         not in {"0", "false", "no"},
         memory_interval=_env_positive_float("MEMORY_MONITOR_INTERVAL", 2),

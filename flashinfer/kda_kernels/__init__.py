@@ -72,13 +72,20 @@ except (ImportError, RuntimeError):
 
 try:
     if _torch.cuda.is_available():
-        from ..compilation_context import get_visible_device_capabilities
+        from ..compilation_context import (
+            get_visible_device_capabilities,
+            get_visible_device_capabilities_by_ordinal,
+        )
         from ..cute_dsl.availability import is_cute_dsl_arch_supported as _dsl_arch_ok
 
-        # NVML path when CUDA is not yet initialized (#4889); [0] keeps the
-        # previous "first visible device" semantics.
-        _caps = get_visible_device_capabilities()
-        if _caps and not _dsl_arch_ok(*_caps[0]):
+        # NVML path when CUDA is not yet initialized (#4889); [:1] keeps the
+        # previous "first visible device" semantics. On mixed GPUs in an order
+        # only CUDA knows, device 0 could be any of them, so all must pass.
+        _caps = get_visible_device_capabilities_by_ordinal()
+        _candidates = (
+            set(get_visible_device_capabilities()) if _caps is None else _caps[:1]
+        )
+        if not all(_dsl_arch_ok(*_cap) for _cap in _candidates):
             raise ImportError(
                 "installed CuTe DSL does not support this GPU architecture"
             )

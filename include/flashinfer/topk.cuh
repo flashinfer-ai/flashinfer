@@ -2289,13 +2289,42 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
 // ==================== FilteredTopK Implementation ====================
 // Based on sgl-kernel's filter algorithm with multi-dtype support
 
-// FilteredTopK traits for different data types
-template <typename DType>
+/*!
+ * \brief Map the IEEE bits of a floating-point value to an unsigned key with the same order.
+ *
+ * Negative values are complemented, which leaves -0.0 one below +0.0. With TIE_SIGNED_ZEROS
+ * they are negated instead. That moves every negative key up by one, so -0.0 gets the key of
+ * +0.0 and the order of all other keys is unchanged.
+ */
+template <typename UnsignedType, bool TIE_SIGNED_ZEROS>
+__device__ __forceinline__ UnsignedType FilteredTopKOrderedBits(UnsignedType bits) {
+  constexpr int SIGN_SHIFT = sizeof(UnsignedType) * 8 - 1;
+  constexpr UnsignedType SIGN_BIT = static_cast<UnsignedType>(UnsignedType{1} << SIGN_SHIFT);
+  if constexpr (TIE_SIGNED_ZEROS) {
+    // 0 for non-negative values, all ones for negative values.
+    const UnsignedType neg_mask =
+        static_cast<UnsignedType>(UnsignedType{0} - static_cast<UnsignedType>(bits >> SIGN_SHIFT));
+    // (bits - 1) ^ ~0 == -bits for negative values, bits ^ SIGN_BIT otherwise. Kept as
+    // add-then-xor: a select between -bits and bits | SIGN_BIT compiles to more instructions
+    // and measurably slower tie-break kernels.
+    return static_cast<UnsignedType>(static_cast<UnsignedType>(bits + neg_mask) ^
+                                     static_cast<UnsignedType>(neg_mask | SIGN_BIT));
+  } else {
+    return (bits & SIGN_BIT) ? static_cast<UnsignedType>(~bits)
+                             : static_cast<UnsignedType>(bits | SIGN_BIT);
+  }
+}
+
+// FilteredTopK traits for different data types.
+// TIE_SIGNED_ZEROS gives -0.0 and +0.0 the same ordered and coarse key. The tie-break modes use
+// it, so that the index preference decides between the two zeros as it does for any other pair
+// of equal values.
+template <typename DType, bool TIE_SIGNED_ZEROS>
 struct FilteredTopKTraits;
 
 // Specialization for float (32-bit): coarse histogram uses FP16 high 8 bits, 4 refinement rounds
-template <>
-struct FilteredTopKTraits<float> {
+template <bool TIE_SIGNED_ZEROS>
+struct FilteredTopKTraits<float, TIE_SIGNED_ZEROS> {
   using OrderedType = uint32_t;
   static constexpr int NUM_REFINE_ROUNDS = 4;
   static constexpr int FIRST_REFINE_SHIFT = 24;
@@ -2303,57 +2332,46 @@ struct FilteredTopKTraits<float> {
   __device__ __forceinline__ static uint8_t ToCoarseKey(float x) {
     // Convert to FP16 representation and extract high 8 bits
     __half h = __float2half_rn(x);
-    uint16_t bits = __half_as_ushort(h);
-    uint16_t key =
-        (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
+    uint16_t key = FilteredTopKOrderedBits<uint16_t, TIE_SIGNED_ZEROS>(__half_as_ushort(h));
     return static_cast<uint8_t>(key >> 8);
   }
 
   __device__ __forceinline__ static OrderedType ToOrdered(float x) {
-    uint32_t bits = __float_as_uint(x);
-    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+    return FilteredTopKOrderedBits<uint32_t, TIE_SIGNED_ZEROS>(__float_as_uint(x));
   }
 };
 
 // Specialization for half (16-bit): coarse histogram uses high 8 bits, only need low 8 bits for
 // refinement Since coarse key = high 8 bits, refinement only needs to look at low 8 bits (no
 // additional rounds needed if we can determine topk from coarse pass alone)
-template <>
-struct FilteredTopKTraits<half> {
+template <bool TIE_SIGNED_ZEROS>
+struct FilteredTopKTraits<half, TIE_SIGNED_ZEROS> {
   using OrderedType = uint16_t;
   static constexpr int NUM_REFINE_ROUNDS = 1;   // Only 1 round for low 8 bits
   static constexpr int FIRST_REFINE_SHIFT = 0;  // Start from bit 0 (low 8 bits)
 
   __device__ __forceinline__ static uint8_t ToCoarseKey(half x) {
-    uint16_t bits = __half_as_ushort(x);
-    uint16_t key =
-        (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
-    return static_cast<uint8_t>(key >> 8);
+    return static_cast<uint8_t>(ToOrdered(x) >> 8);
   }
 
   __device__ __forceinline__ static OrderedType ToOrdered(half x) {
-    uint16_t bits = __half_as_ushort(x);
-    return (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
+    return FilteredTopKOrderedBits<uint16_t, TIE_SIGNED_ZEROS>(__half_as_ushort(x));
   }
 };
 
 // Specialization for nv_bfloat16 (16-bit): same as half
-template <>
-struct FilteredTopKTraits<nv_bfloat16> {
+template <bool TIE_SIGNED_ZEROS>
+struct FilteredTopKTraits<nv_bfloat16, TIE_SIGNED_ZEROS> {
   using OrderedType = uint16_t;
   static constexpr int NUM_REFINE_ROUNDS = 1;
   static constexpr int FIRST_REFINE_SHIFT = 0;
 
   __device__ __forceinline__ static uint8_t ToCoarseKey(nv_bfloat16 x) {
-    uint16_t bits = __bfloat16_as_ushort(x);
-    uint16_t key =
-        (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
-    return static_cast<uint8_t>(key >> 8);
+    return static_cast<uint8_t>(ToOrdered(x) >> 8);
   }
 
   __device__ __forceinline__ static OrderedType ToOrdered(nv_bfloat16 x) {
-    uint16_t bits = __bfloat16_as_ushort(x);
-    return (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
+    return FilteredTopKOrderedBits<uint16_t, TIE_SIGNED_ZEROS>(__bfloat16_as_ushort(x));
   }
 };
 
@@ -2490,7 +2508,7 @@ __global__ void __launch_bounds__(FILTERED_TOPK_BLOCK_THREADS)
   // Dynamic shared memory for input double buffer
   extern __shared__ int s_input_idx[][SMEM_INPUT_SIZE];
 
-  using Traits = FilteredTopKTraits<DType>;
+  using Traits = FilteredTopKTraits<DType, TIE_BREAK != TopKTieBreak::None>;
   using OrderedType = typename Traits::OrderedType;
   int topk = top_k;
   if (tx == 0) s_refine_overflow = 0;

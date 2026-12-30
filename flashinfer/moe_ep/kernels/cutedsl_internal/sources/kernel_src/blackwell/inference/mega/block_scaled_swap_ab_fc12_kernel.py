@@ -14,6 +14,7 @@ from cutlass.cutlass_dsl import Boolean
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+from .....helpers.expert_operands import refuse_optional_expert_operands
 from .....helpers.cute_py_helpers import Tcgen05MmaInstruction, make_tcgen05_tmem_plan, tcgen05_block_scaled_acc_dtype
 from .....helpers.device_workspace import DeviceWorkspace
 from .....helpers.smem_workspace import SmemWorkspace
@@ -84,6 +85,7 @@ class BlockScaledSwapAbFc12Kernel(KernelClass):
 
         self.expert_count = problem_desc["expert_count"]
         self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
+        refuse_optional_expert_operands(problem_desc, "The Blackwell FC12 kernel")
         self.hidden_size = problem_desc["hidden_size"]
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
         self.a_dtype = self.quant_kind.weight_dtype

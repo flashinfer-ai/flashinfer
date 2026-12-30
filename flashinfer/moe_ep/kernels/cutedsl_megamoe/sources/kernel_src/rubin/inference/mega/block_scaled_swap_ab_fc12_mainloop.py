@@ -13,7 +13,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cutlass_dsl import Boolean, Int32
 
 from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from .....helpers.ptx_helpers import barrier_sync_unaligned
+from .....helpers.ptx_helpers import barrier_sync_unaligned, red_add_relaxed_gpu_s32
 from .....helpers.cute_py_helpers import (
     Tcgen05MmaInstruction,
     make_smem_layouts,
@@ -1688,8 +1688,15 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
         ab_pipeline_state: pipeline.PipelineState,
         acc_pipeline: pipeline.PipelineAsync,
         sched_consumer: SchedulerConsumer,
+        ring_device_workspace=None,
+        ring_retire_region: Optional[str] = None,
     ) -> None:
-        """Execute SM107 dynamic-N MMA across K tiles; a heterogeneous shared expert's tiles use the shared views."""
+        """Execute SM107 dynamic-N MMA across K tiles; a heterogeneous shared expert's tiles use the shared views.
+
+        With a ring workspace whose blocks are retired by the FC2 operand load (``ring_retire_region`` names the
+        retire counter in ``ring_device_workspace``) the leader CTA also counts every routed FC2 tile inside the
+        FC2 output width for its pool token block.
+        """
         tiled_mma = self.make_tiled_mma()
         barrier_sync_unaligned(self.tmem_allocation_barrier_id, 32 * (1 + self.num_accumulator_consumer_warps_per_cta))
         accumulator_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
@@ -1744,6 +1751,18 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
                 accumulator = accumulator_base[(None, None, accumulator_stage_index)]
                 accumulator = cute.tiled_divide(accumulator, accumulator.shape)
                 acc_pipeline.producer_acquire(acc_producer_state)
+                if cutlass.const_expr(ring_retire_region is not None):
+                    # Ring workspace: the pool token block this tile counts for after its MMAs, held by lane 0;
+                    # -1 in the other lanes and for a tile that does not count (not a routed FC2 tile, or beyond
+                    # the FC2 output). Taken before the K loop, and per lane on purpose: a lane-dependent value
+                    # lives in a general register, which this warp barely uses, while a warp-uniform one would take
+                    # a uniform register across the loop. This region is at the limit of those (later warp roles
+                    # keep theirs live through it), and one more pushes the kernel's warp index to the stack.
+                    ring_retire_block = Int32(-1)
+                    if cute.arch.lane_idx() == Int32(0):
+                        if work_tile.phase == Int32(BlockPhase.Linear2):
+                            if work_tile.tile_m_idx * Int32(self.cta_tile_m) < Int32(self.hidden_size):
+                                ring_retire_block = work_tile.cumulative_token_block_count + work_tile.tile_n_idx
                 if cutlass.const_expr(self.heterogeneous_shared):
                     if self._is_shared_phase(phase):
                         ab_pipeline_state = self._mma_tile(
@@ -1787,6 +1806,24 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
                         ab_pipeline_state,
                         self.num_mma_instructions_per_ab_stage,
                     )
+                if cutlass.const_expr(ring_retire_region is not None):
+                    # Ring workspace: count this FC2 MMA tile for its token block. The K loop waited for every
+                    # operand stage of the tile, so every operand byte bound for this CTA (with two-CTA
+                    # instructions: for this CTA pair) has landed and the tile no longer reads the block's
+                    # FC1-output rows; a copy multicast to another pair is covered by that pair's count. When
+                    # every in-bound FC2 MMA tile of the block has counted, the block is retired: nothing reads
+                    # its ring slot any more, and token_in may write the next block of that slot (the slot
+                    # lease). This warp counts and not the epilogue: it is idle until the epilogue frees an
+                    # accumulator, the epilogue is not. It counts before the commit: the epilogue of this tile,
+                    # the finalize barrier and the tail reset of the counter all follow the commit, so the count
+                    # of the last tile cannot land after the reset. The add is relaxed: it makes no write of this
+                    # thread visible. Lane 0 alone holds a block. The address is formed here from the buffer
+                    # base (element_ptr), not from a counter pointer made at the kernel entry, which would be
+                    # one more value this region has to carry.
+                    if ring_retire_block >= Int32(0):
+                        red_add_relaxed_gpu_s32(
+                            ring_device_workspace.element_ptr(ring_retire_region, ring_retire_block), Int32(1)
+                        )
                 acc_pipeline.producer_commit(acc_producer_state)
 
             acc_producer_state.advance()

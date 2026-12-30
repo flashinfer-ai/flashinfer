@@ -51,3 +51,35 @@ def unchunk_gate_up(w13: torch.Tensor, chunk: int) -> tuple[torch.Tensor, torch.
     gate = blocks[..., :chunk].reshape(g, d, two_i // 2)
     up = blocks[..., chunk:].reshape(g, d, two_i // 2)
     return gate.contiguous(), up.contiguous()
+
+
+# Both the trace schema and runtime validation consume these physical layouts.
+# Scaled dot products group 128 rows of scales into 32 x 4 x 4 byte tiles.
+def quantized_layout(backend, precision, *, gate_bound=False):
+    """Yield (name, physical shape, dtype) in prepared tensor order."""
+    groups, dim, inter = 2 * 256, 512, 2048
+    projections = (("gate_up", 2 * inter, dim), ("down", dim, inter))
+    if precision == "fp8":
+        for name, rows, width in projections:
+            yield name, (groups, rows, width), torch.float8_e4m3fn
+        for name, rows, _ in projections:
+            shape = (groups,) if backend == "sm100" else (groups, rows)
+            yield name + "_scales", shape, torch.float32
+        if backend == "sm120" and gate_bound:
+            yield "gate_bound", (groups,), torch.float32
+        return
+    if precision == "nvfp4":
+        pack, block, code, scale = 2, 16, torch.uint8, torch.float8_e4m3fn
+    elif precision == "mxfp8":
+        pack, block, code, scale = 1, 32, torch.float8_e4m3fn, torch.uint8
+    else:
+        raise ValueError(f"unsupported quantized layout {precision!r}")
+    for name, rows, width in projections:
+        yield name + "_codes", (groups * rows, width // pack), code
+        yield (
+            name + "_scales",
+            (groups * rows // 128, width // (block * 4), 32, 4, 4),
+            scale,
+        )
+    if precision == "nvfp4":
+        yield "gate_bound", (1,), torch.float32

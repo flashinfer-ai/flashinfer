@@ -16,6 +16,7 @@ import cutlass
 import cutlass.cute as cute
 from ...api import DTYPES
 from .scoring import SparseScore
+from ....._compile_cache import disk_cached_compile
 
 
 def compile_call(kernel_type, args, *config, sms=None, **kwargs):
@@ -31,6 +32,7 @@ def compile_call(kernel_type, args, *config, sms=None, **kwargs):
 
 
 @lru_cache(maxsize=128)
+@disk_cached_compile("sparse_call")
 def _compile_call(device, kernel_type, signature, config, kwargs, sms):
     kernel = kernel_type(*config, **dict(kwargs))
     if sms is not None:
@@ -85,6 +87,7 @@ def compile_score(
 
 
 @lru_cache(maxsize=64)
+@disk_cached_compile("sparse_score", call=SparseScore.__call__)
 def _compile_score(
     device, sms, stage, pdl, math_mode, weight_bytes, args, pointers, request_kv, bounds
 ):

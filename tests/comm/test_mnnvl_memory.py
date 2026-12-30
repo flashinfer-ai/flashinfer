@@ -14,7 +14,6 @@
 # limitations under the License.
 import socket
 
-import pynvml
 import pytest
 import torch
 
@@ -25,9 +24,9 @@ from flashinfer.moe_ep.backends.split.comm.nvlink_two_sided.kernels import (
     comm_workspace_size_per_rank,
 )
 
-from .conftest import mnnvl_available
+from .conftest import init_nvml, mnnvl_available
 
-pynvml.nvmlInit()
+init_nvml()
 
 
 @pytest.mark.skipif(
@@ -69,7 +68,15 @@ class TestMnnvlMemory:
         not mnnvl_available(),
         reason="Mnnvl memory is not supported on this platform",
     )
-    def test_mnnvl_memory(self):
+    @pytest.mark.parametrize("preexisting_bytes", [0, 58 * 1024 * 1024])
+    def test_mnnvl_memory(self, preexisting_bytes):
+        # Other distributed tests can leave the shared arena partly occupied.
+        # Keep a prior allocation alive to cover that order, but reserve this
+        # test's own arena so its offset and rollover checks remain meaningful.
+        prior_allocation = (
+            MnnvlMemory(self.mapping, preexisting_bytes) if preexisting_bytes else None
+        )
+        MnnvlMemory.new_mnnvl_memory_address(self.mapping, MnnvlMemory.fabric_page_size)
         # allocate un-aligned memory
         allocate0_size = 4 * 1024 * 1024 - 3 * 1024
         mnnvl_memory0 = MnnvlMemory(self.mapping, allocate0_size)
@@ -121,7 +128,7 @@ class TestMnnvlMemory:
         assert MnnvlMemory.current_mem_offset == allocate2_size_aligned
         assert large_mnnvl_memory2.rank_stride == (1 << 30)
 
-        del tensor1
+        del tensor1, mnnvl_memory1, large_mnnvl_memory2, prior_allocation
 
     @pytest.mark.skipif(
         not mnnvl_available(),

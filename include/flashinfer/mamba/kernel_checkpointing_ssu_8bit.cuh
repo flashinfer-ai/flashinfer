@@ -516,6 +516,12 @@ __device__ __forceinline__ void replay_state_mma_8bit_chain(
       denominator = (a < MINIMUM_AMAX) ? MINIMUM_AMAX : a;
     }
     encode_scale_per_row[i] = (a == 0.f) ? 1.f : (QUANT_MAX / denominator);
+    if constexpr (std::is_same_v<state_t, int8_t>) {
+      // INT8's smallest nonzero code is 1. Bound the actual reciprocal input
+      // so the decoded unit remains normal FP32 under FTZ, including when
+      // approximate division overflows or rounds past the boundary.
+      encode_scale_per_row[i] = fminf(encode_scale_per_row[i], 0x1p126f);
+    }
   }
 
   // ── STG decode_scale (one writer per (cache, head, d_row)).
@@ -1417,6 +1423,12 @@ __global__ void checkpointing_ssu_kernel_8bit(CheckpointingSsuParams params) {
   int64_t const z_seq_base = outer * params.z_stride_seq;
   int64_t const out_seq_base = outer * params.out_stride_seq;
 
+  // ── Draft tree (TREE_MASK): same as the generic kernel. ──
+  uint32_t tree_mask_row = 0;
+  if constexpr (TREE_MASK) {
+    tree_mask_row = load_tree_mask_row<NPREDICTED>(params, seq, lane, seq_len);
+  }
+
   bool const must_checkpoint = (prev_k + seq_len > MAX_WINDOW);
   int const write_offset = prev_k;  // ring: appends at (start + prev_k + i) % L on BOTH branches
 
@@ -1435,16 +1447,16 @@ __global__ void checkpointing_ssu_kernel_8bit(CheckpointingSsuParams params) {
   // the binary (no register pressure leak from the unused path).
   if constexpr (ENABLE_PDL) {
     load_pre_pdl_wait_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE,
-                           NUM_WARPS>(smem, params, lane, warp, d_tile, head, group_idx, cache_slot,
-                                      ring_start, A_val, dt_bias_val, dt_seq_base, z_seq_base,
-                                      seq_len);
-    cudaGridDependencySynchronize();
+                           NUM_WARPS, TREE_MASK>(smem, params, lane, warp, d_tile, head, group_idx,
+                                                 cache_slot, ring_start, prev_k, A_val, dt_bias_val,
+                                                 dt_seq_base, z_seq_base, seq_len, tree_mask_row);
+    gdc_wait();
     load_post_pdl_wait_data<input_t, NPREDICTED, DIM, D_PER_CTA, DSTATE>(
         smem, params, lane, warp, d_tile, head, group_idx, outer, seq_len);
   } else {
-    load_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE, NUM_WARPS>(
-        smem, params, lane, warp, d_tile, head, group_idx, cache_slot, ring_start, A_val,
-        dt_bias_val, outer, seq_len);
+    load_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE, NUM_WARPS,
+              TREE_MASK>(smem, params, lane, warp, d_tile, head, group_idx, cache_slot, ring_start,
+                         prev_k, A_val, dt_bias_val, outer, seq_len, tree_mask_row);
   }
 
   // ── store_old_B hoist (warps 0,1 only, d_tile == 0) ──
@@ -1458,7 +1470,8 @@ __global__ void checkpointing_ssu_kernel_8bit(CheckpointingSsuParams params) {
   // the bf16 path's dispatch — warps 2,3 stay idle in checkpoint mode and
   // pick up work below inside `ssu_checkpoint_8bit`'s replay. ──
   if (warp < 2) {
-    compute_CB_scaled_2warp<input_t, NPREDICTED, DSTATE>(smem, warp, lane, seq_len);
+    compute_CB_scaled_2warp<input_t, NPREDICTED, DSTATE, TREE_MASK>(smem, warp, lane, seq_len,
+                                                                    tree_mask_row);
   } else if (!must_checkpoint) {
     compute_CB_old_2warp<input_t, NPREDICTED, MAX_WINDOW, DSTATE>(smem, warp, lane, prev_k,
                                                                   seq_len);
@@ -1485,7 +1498,7 @@ __global__ void checkpointing_ssu_kernel_8bit(CheckpointingSsuParams params) {
   // target tensors only the next SSU step reads, not the immediate
   // downstream kernel — safe to signal first. ──
   if constexpr (ENABLE_PDL) {
-    cudaTriggerProgrammaticLaunchCompletion();
+    gdc_launch_dependents();
   }
 
   // ── Phase 3: cache writes (old_x, dt_proc, cumAdt) ──

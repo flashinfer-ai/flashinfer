@@ -52,14 +52,21 @@ from .common import (
     validate_contiguous_route_mode,
     validate_dense_contiguous_plan_inputs,
 )
-from .config import CAPACITY_UNSET, validate_block_sparse_static_profile
+from .config import (
+    CAPACITY_UNSET,
+    resolve_block_sparse_launch_spec,
+    validate_block_sparse_static_profile,
+)
 from .inspection import inspect_block_sparse_bsr, inspect_paged_block_sparse_metadata
 from .plan import (
     BlockSparsePlanState,
+    block_sparse_route_capacity,
     build_block_sparse_plan_state,
+    resolve_block_sparse_workspace_sections,
     serialize_plan,
     wait_and_record_block_sparse_plan,
 )
+from .prepared import BlockSparseRouteLayout
 from .launch import (
     BlockSparseRunArgs,
     ContiguousKVStorage,
@@ -74,7 +81,7 @@ from .launch import (
 from ...common.paged_kv import PagedKVCache
 from ...common.tensors import resolve_cuda_device, validate_runtime_device
 from ...common.attention_args import resolve_kv_dtypes
-from ..decode.kernel.device.constants import SOFTMAX_RESCALE_THRESHOLD_LOG2
+from ...common.tuning import AttentionTuning
 from ..sage.config import SageAttentionConfig, SageAttentionParams
 
 
@@ -98,12 +105,22 @@ class BlockSparseWrapperBase:
         run_stream: torch.cuda.Stream,
     ) -> torch.Tensor:
         with torch.cuda.device(state.device), torch.cuda.stream(run_stream):
-            if torch.cuda.is_current_stream_capturing():
+            if state.owns_workspace and torch.cuda.is_current_stream_capturing():
                 with self.capture_pin_lock:
                     self.captured_plan_states.setdefault(id(state), state)
             wait_and_record_block_sparse_plan(state, run_stream)
             record_block_sparse_run_args(run_args, run_stream)
             return launch_block_sparse(run_args, state=state)
+
+    def release_captured_plans(self) -> None:
+        """Drop plan states pinned for previously captured CUDA graphs.
+
+        Call only after every CUDA graph captured against wrapper-owned
+        workspaces has been destroyed. Plans using caller-owned
+        ``workspace_buffer`` are never pinned here.
+        """
+        with self.capture_pin_lock:
+            self.captured_plan_states.clear()
 
     def published_state(self) -> BlockSparsePlanState:
         state = self.plan_state
@@ -142,10 +159,12 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
         q_data_type: torch.dtype = torch.float16,
         kv_data_type: torch.dtype | None = None,
         o_data_type: torch.dtype | None = None,
-        softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+        softmax_rescale_threshold_log2: float | None = None,
         sm_scale: GlobalScale | None = None,
         output_scale: GlobalScale = 1.0,
         enable_pdl: bool | None = None,
+        workspace_buffer: torch.Tensor | None = None,
+        tuning: AttentionTuning | None = None,
     ) -> None:
         """Plan fixed-Q geometry and a maximum variable-K capacity.
 
@@ -172,9 +191,10 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
         ``kv_block_size`` remains restricted to 8, 16, 32, or a positive
         multiple of 64.
 
-        ``softmax_rescale_threshold_log2`` (0 to 8, default 8) is the number of
-        binades a row maximum may rise on the Q64/KV256 and Q128/KV128
-        profiles before the output is rescaled; see
+        ``tuning`` (an :class:`AttentionTuning`) or the legacy
+        ``softmax_rescale_threshold_log2`` keyword sets the number of binades a
+        row maximum may rise on the Q64/KV256 and Q128/KV128 profiles before the
+        output is rescaled (default ``0.0``); see
         :meth:`BlockSparseTSWrapper.plan`.
 
         ``enable_pdl`` launches the route prepare and attention with
@@ -203,6 +223,7 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
             output_dtype=o_data_type,
             max_blocks_per_row=max_blocks_per_row,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
         )
         assert static.page_size is not None
         device, device_index = resolve_cuda_device(device)
@@ -221,6 +242,7 @@ class BlockSparsePagedTSWrapper(BlockSparseWrapperBase):
                 sm_scale=sm_scale,
                 output_scale=output_scale,
                 enable_pdl=resolve_enable_pdl(enable_pdl, device),
+                workspace_buffer=workspace_buffer,
             )
         self.plan_state = candidate
 
@@ -402,10 +424,12 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
         kv_data_type: torch.dtype | None = None,
         o_data_type: torch.dtype | None = None,
         sage_config: SageAttentionConfig | None = None,
-        softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+        softmax_rescale_threshold_log2: float | None = None,
         sm_scale: GlobalScale | None = None,
         output_scale: GlobalScale = 1.0,
         enable_pdl: bool | None = None,
+        workspace_buffer: torch.Tensor | None = None,
+        tuning: AttentionTuning | None = None,
     ) -> None:
         """Choose a legal profile and allocate reusable routing capacity.
 
@@ -482,16 +506,19 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
         ``torch.float16``. Every :meth:`run` then supplies the scale tensors as
         :class:`SageAttentionParams`.
 
-        ``softmax_rescale_threshold_log2`` (0 to 8, default 8) applies to the
-        Q64/KV256 and Q128/KV128 profiles of dense and block-sparse plans: a
-        row keeps its softmax exponent anchor while a tile raises the row
-        maximum by at most this many binades, which skips the rescale of the
-        accumulated output. Probabilities then reach ``2**threshold``, so Sage
-        FP8 P is quantized at ``448 * 2**-threshold`` and probabilities far
-        below the anchor lose E4M3 precision; rows whose largest scores come
-        first, such as attention sinks in the first blocks, are the most
-        exposed. 0 rescales on every new row maximum and quantizes FP8 P at
-        448.
+        ``tuning`` (an :class:`AttentionTuning`) or the legacy
+        ``softmax_rescale_threshold_log2`` keyword (default ``0.0``; up to ``8.0``
+        for FP8/FP16 P and ``32.0`` for BF16 P) applies to the Q64/KV256 and
+        Q128/KV128 profiles of dense and block-sparse plans: a row keeps its
+        softmax exponent anchor while a tile raises the row maximum by at most
+        this many binades, which skips the rescale of the accumulated output.
+        Probabilities then reach ``2**threshold``, so Sage FP8 P is quantized at
+        ``448 * 2**-threshold`` and probabilities far below the anchor lose E4M3
+        precision; rows whose largest scores come first, such as attention sinks
+        in the first blocks, are the most exposed. ``0.0`` (default) rescales on
+        every new row maximum and quantizes FP8 P at 448. Pass at most one of
+        ``tuning.softmax_rescale_threshold_log2`` and
+        ``softmax_rescale_threshold_log2``.
 
         ``enable_pdl`` launches a Sage plan's scale prepare, a block-sparse
         plan's route prepare and attention with programmatic dependent launch
@@ -547,6 +574,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
             sage=sage_config,
             use_block_sparse=use_block_sparse,
             softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
         )
         if use_proxy_routes and static.mask_type != "dense":
             raise ValueError("block-sparse proxy routes require mask_type='dense'")
@@ -568,6 +596,7 @@ class BlockSparseTSWrapper(BlockSparseWrapperBase):
                 sparse_format=sparse_format,
                 use_proxy_routes=use_proxy_routes,
                 enable_pdl=resolve_enable_pdl(enable_pdl, device),
+                workspace_buffer=workspace_buffer,
             )
         # This is the only wrapper mutation. Every failure above leaves the
         # previously published revision intact and runnable.
@@ -736,8 +765,9 @@ def block_sparse_attention(
     out: torch.Tensor | None = None,
     sage: SageAttentionParams | None = None,
     sage_config: SageAttentionConfig | None = None,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float | None = None,
     enable_pdl: bool | None = None,
+    tuning: AttentionTuning | None = None,
 ) -> torch.Tensor:
     """Plan and run one compact-BSHD block-sparse or dense attention launch.
 
@@ -806,8 +836,13 @@ def block_sparse_attention(
         The Sage recipe to plan. Defaults to :class:`SageAttentionConfig` with
         ``v_mean`` set when ``sage.v_mean`` is present.
     softmax_rescale_threshold_log2 : float, optional
-        Binades a row maximum may rise before the output is rescaled, 0 to 8
-        (default 8); see :meth:`BlockSparseTSWrapper.plan`.
+        Legacy alias for ``tuning=AttentionTuning(softmax_rescale_threshold_log2=...)``.
+        Binades a row maximum may rise before the output is rescaled (default
+        ``0.0``); see :meth:`BlockSparseTSWrapper.plan`.
+    tuning : AttentionTuning, optional
+        Optional compile-time attention tuning. Defaults to exact softmax
+        rescaling (``0.0``). Cannot be combined with a non-None
+        ``softmax_rescale_threshold_log2``.
 
     share_pattern_across_kv_heads : bool
         False (default) uses one pattern per KV head. True requires a singleton
@@ -862,6 +897,8 @@ def block_sparse_attention(
         output_dtype=None if out is None else out.dtype,
         sage=sage_config,
         use_block_sparse=use_block_sparse,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        tuning=tuning,
     )
     if use_proxy_routes and static.mask_type != "dense":
         raise ValueError("block-sparse proxy routes require mask_type='dense'")
@@ -928,6 +965,7 @@ def block_sparse_attention(
         sm_scale=sm_scale,
         output_scale=output_scale,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,
@@ -964,8 +1002,9 @@ def block_sparse_attention_with_paged_kv_cache(
     sm_scale: GlobalScale | None = None,
     output_scale: GlobalScale = 1.0,
     out: torch.Tensor | None = None,
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    softmax_rescale_threshold_log2: float | None = None,
     enable_pdl: bool | None = None,
+    tuning: AttentionTuning | None = None,
 ) -> torch.Tensor:
     """Plan and run one fixed-Q paged block-sparse attention launch.
 
@@ -1017,8 +1056,13 @@ def block_sparse_attention_with_paged_kv_cache(
         Caller-owned compact output buffer ``[B, Sq, Hq, D]``.
         Must not overlap any live input; storage overlap is not checked.
     softmax_rescale_threshold_log2 : float, optional
-        Binades a row maximum may rise before the output is rescaled, 0 to 8
-        (default 8); see :meth:`BlockSparseTSWrapper.plan`.
+        Legacy alias for ``tuning=AttentionTuning(softmax_rescale_threshold_log2=...)``.
+        Binades a row maximum may rise before the output is rescaled (default
+        ``0.0``); see :meth:`BlockSparseTSWrapper.plan`.
+    tuning : AttentionTuning, optional
+        Optional compile-time attention tuning. Defaults to exact softmax
+        rescaling (``0.0``). Cannot be combined with a non-None
+        ``softmax_rescale_threshold_log2``.
 
     share_pattern_across_kv_heads : bool
         False (default) uses one pattern per KV head. True requires a singleton
@@ -1078,6 +1122,8 @@ def block_sparse_attention_with_paged_kv_cache(
         q_dtype=q.dtype,
         kv_dtype=paged.k.dtype,
         output_dtype=q.dtype if out is None else out.dtype,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        tuning=tuning,
     )
     validate_block_sparse_metadata(
         sparse_format="bsr",
@@ -1130,6 +1176,7 @@ def block_sparse_attention_with_paged_kv_cache(
         sm_scale=sm_scale,
         output_scale=output_scale,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,
@@ -1145,9 +1192,193 @@ def block_sparse_attention_with_paged_kv_cache(
     )
 
 
+@flashinfer_experimental_api
+def get_prims_ts_block_sparse_workspace_size(
+    batch_size: int,
+    seq_len_q: int,
+    seq_len_kv: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_block_size: int | None = None,
+    kv_block_size: int | None = None,
+    *,
+    device: torch.device | str | int | None = None,
+    page_size: int | None = None,
+    max_blocks_per_row: int | None = None,
+    use_kv_valid_bits: bool = False,
+    sparse_format: Literal["bsr", "bitmask"] = "bsr",
+    use_proxy_routes: bool = False,
+    use_block_sparse: bool = True,
+    share_pattern_across_kv_heads: bool = False,
+    mask_type: Literal["dense", "causal"] = "dense",
+    q_data_type: torch.dtype = torch.float16,
+    k_data_type: torch.dtype | None = None,
+    v_data_type: torch.dtype | None = None,
+    kv_data_type: torch.dtype | None = None,
+    o_data_type: torch.dtype | None = None,
+    sage_config: SageAttentionConfig | None = None,
+    softmax_rescale_threshold_log2: float | None = None,
+    tuning: AttentionTuning | None = None,
+) -> int:
+    """Return mutable caller-workspace bytes for a contiguous or paged block-sparse plan.
+
+    Covers per-run route scratch and Sage prepared scales (0 bytes for a dense,
+    non-Sage plan). Read-only ABI placeholders and uniform route offsets use
+    process-lifetime immutable caches, so passing a caller-owned
+    ``workspace_buffer`` of at least this size to ``plan()`` leaves no
+    plan-owned GPU buffers pinned by captured CUDA graphs. Workspace bytes are
+    monotonic in ``batch_size``, ``seq_len_q``, ``seq_len_kv``, and
+    ``max_blocks_per_row``, so sizing at maximum capacities bounds all smaller
+    plans sharing one buffer on one stream.
+    """
+    if page_size is not None:
+        if not use_block_sparse or sparse_format != "bsr" or use_proxy_routes:
+            raise ValueError(
+                "paged block-sparse plans require use_block_sparse=True, "
+                "sparse_format='bsr', and use_proxy_routes=False"
+            )
+        if sage_config is not None:
+            raise ValueError("paged block-sparse plans do not accept sage_config")
+        if max_blocks_per_row is None:
+            raise ValueError("max_blocks_per_row is required by a block-sparse plan")
+        k_data_type, v_data_type = resolve_kv_dtypes(
+            q_data_type, k_data_type, v_data_type, kv_data_type
+        )
+        static = validate_block_sparse_static_profile(
+            batch_size=batch_size,
+            seq_len_q=seq_len_q,
+            seq_len_kv=seq_len_kv,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            q_block_size=q_block_size,
+            kv_block_size=kv_block_size,
+            page_size=page_size,
+            use_kv_valid_bits=use_kv_valid_bits,
+            share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+            mask_type=mask_type,
+            q_dtype=q_data_type,
+            kv_dtype=k_data_type,
+            v_dtype=v_data_type,
+            output_dtype=o_data_type,
+            max_blocks_per_row=max_blocks_per_row,
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
+        )
+    else:
+        if use_block_sparse:
+            if max_blocks_per_row is None:
+                raise ValueError(
+                    "max_blocks_per_row is required by a block-sparse plan"
+                )
+            validate_contiguous_route_mode(sparse_format, use_proxy_routes)
+        else:
+            validate_dense_contiguous_plan_inputs(
+                (
+                    ("max_blocks_per_row", max_blocks_per_row, None),
+                    ("use_kv_valid_bits", use_kv_valid_bits, False),
+                    ("sparse_format", sparse_format, "bsr"),
+                    ("use_proxy_routes", use_proxy_routes, False),
+                    (
+                        "share_pattern_across_kv_heads",
+                        share_pattern_across_kv_heads,
+                        False,
+                    ),
+                )
+            )
+        k_data_type, v_data_type = resolve_kv_dtypes(
+            q_data_type, k_data_type, v_data_type, kv_data_type
+        )
+        static = validate_block_sparse_static_profile(
+            batch_size=batch_size,
+            seq_len_q=seq_len_q,
+            seq_len_kv=seq_len_kv,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            q_block_size=q_block_size,
+            kv_block_size=kv_block_size,
+            use_kv_valid_bits=use_kv_valid_bits,
+            share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+            mask_type=mask_type,
+            q_dtype=q_data_type,
+            kv_dtype=k_data_type,
+            v_dtype=v_data_type,
+            output_dtype=o_data_type,
+            max_blocks_per_row=(
+                max_blocks_per_row if use_block_sparse else CAPACITY_UNSET
+            ),
+            sage=sage_config,
+            use_block_sparse=use_block_sparse,
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+            tuning=tuning,
+        )
+        if use_proxy_routes and static.mask_type != "dense":
+            raise ValueError("block-sparse proxy routes require mask_type='dense'")
+
+    resolved_device, device_index = resolve_cuda_device(device)
+    validate_runtime_device(resolved_device)
+    num_rows, max_row_route_capacity = block_sparse_route_capacity(
+        static, use_proxy_routes=use_proxy_routes
+    )
+    with torch.cuda.device(device_index):
+        spec = resolve_block_sparse_launch_spec(
+            device_index=device_index,
+            batch_size=static.batch_size,
+            seq_len_q=static.seq_len_q,
+            seq_len_kv=static.seq_len_kv,
+            num_qo_heads=static.num_qo_heads,
+            num_kv_heads=static.num_kv_heads,
+            share_pattern_across_kv_heads=static.share_pattern_across_kv_heads,
+            head_dim=static.head_dim,
+            q_block_size=static.q_block_size,
+            kv_block_size=static.kv_block_size,
+            kv_route_size=static.kv_route_size,
+            page_size=static.page_size,
+            dtype_key=static.dtype_key,
+            mask_type=static.mask_type,
+            use_kv_valid_bits=static.use_kv_valid_bits,
+            max_row_route_capacity=max_row_route_capacity,
+            sparse_format=sparse_format,
+            use_proxy_routes=use_proxy_routes,
+            use_block_sparse=static.use_block_sparse,
+            out_dtype_key=static.out_dtype_key,
+            v_dtype_key=static.v_dtype_key,
+            sage=static.sage,
+            scale_types=(False, False),
+            softmax_rescale_threshold_log2=static.softmax_rescale_threshold_log2,
+            enable_pdl=False,
+        )
+    route_words = (
+        BlockSparseRouteLayout.create(
+            kv_route_size=static.kv_route_size,
+            kv_block_size=static.kv_block_size,
+            page_size=static.page_size,
+            has_token_bits=spec.prepares_score_words,
+            route_metadata_capacity=num_rows * max_row_route_capacity,
+            num_rows=num_rows,
+        ).workspace_size_words
+        if static.use_block_sparse
+        else 0
+    )
+    sage_words = (
+        spec.sage_scales.total_words(static.batch_size * static.num_kv_heads)
+        if spec.sage_scales is not None
+        else 0
+    )
+    _, _, total_bytes = resolve_block_sparse_workspace_sections(
+        route_words=route_words,
+        sage_words=sage_words,
+    )
+    del resolved_device
+    return total_bytes
+
+
 __all__ = [
     "BlockSparsePagedTSWrapper",
     "BlockSparseTSWrapper",
     "block_sparse_attention",
     "block_sparse_attention_with_paged_kv_cache",
+    "get_prims_ts_block_sparse_workspace_size",
 ]

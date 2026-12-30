@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 from datetime import timedelta
 
 import pytest
@@ -12,12 +11,7 @@ import torch.multiprocessing as mp
 from b12x.comm.pcie.pcie_dcp_a2a import PCIeDCPA2A
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReduce
 from b12x.comm.pcie.pcie_twoshot import PCIeTwoShotSP
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 def _expect_collective_rejection(operation) -> None:
@@ -27,12 +21,12 @@ def _expect_collective_rejection(operation) -> None:
     dist.barrier()
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=90),
@@ -100,9 +94,10 @@ def test_asymmetric_argument_failures_reject_all_ranks_before_ipc() -> None:
     world_size = 2
     if torch.cuda.device_count() < world_size:
         pytest.skip("two CUDA devices are required")
-    mp.spawn(
-        _worker,
-        args=(world_size, _free_port()),
-        nprocs=world_size,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(world_size, init_method),
+            nprocs=world_size,
+            join=True,
+        )

@@ -12,6 +12,7 @@ modular kernel.
 """
 
 import functools
+import hashlib
 from typing import Callable, Optional, Tuple, Union
 
 import cutlass
@@ -36,6 +37,8 @@ from ..fusion.variant import AttentionVariant, AttentionWithSink, StandardAttent
 from ..mla_decode import BlackwellMultiLatentAttentionForward
 from ..mla_decode_fp8 import BlackwellMultiLatentAttentionForwardFP8
 from ..mla_config import MLAConfig
+from ....gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from ....jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +243,78 @@ def _make_mla_config(
     )
 
 
+_CUTE_DSL_MODULE = "cute_dsl_mla_decode_modular"
+
+
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    import flashinfer.cute_dsl.utils as cute_dsl_utils
+
+    from .. import (
+        collective_builder,
+        compat,
+        config,
+        mainloop_spec,
+        mla_config,
+        mla_decode,
+        mla_decode_fp8,
+        mla_warp_schedule,
+        pipeline_topology,
+        tmem_layout,
+        warp_schedule,
+    )
+    from ..fusion import mask, variant
+    from ..roles import (
+        mla_compute,
+        mla_correction,
+        mla_loader,
+        mla_loader_fp8,
+        mla_mma,
+        mla_mma_fp8,
+        mla_pt_loader,
+    )
+    from ..scheduler import mla_persistent
+
+    modules = (
+        collective_builder,
+        compat,
+        config,
+        mainloop_spec,
+        mla_config,
+        mla_decode,
+        mla_decode_fp8,
+        mla_warp_schedule,
+        pipeline_topology,
+        tmem_layout,
+        warp_schedule,
+        mask,
+        variant,
+        mla_compute,
+        mla_correction,
+        mla_loader,
+        mla_loader_fp8,
+        mla_mma,
+        mla_mma_fp8,
+        mla_pt_loader,
+        mla_persistent,
+        cute_dsl_utils,
+    )
+    return (__file__, *(m.__file__ for m in modules))
+
+
+def _builtin_variant_tag(variant: AttentionVariant) -> Optional[str]:
+    """Cache-name tag of a variant defined in ``fusion/variant.py``, else None.
+
+    Only those variants have their traced source in the key files; a user
+    subclass compiles in process only.
+    """
+    if type(variant).__module__ != AttentionVariant.__module__:
+        return None
+    _, ep_descriptor, scalar_state = variant._cache_key()
+    digest = hashlib.sha256(repr((ep_descriptor, scalar_state)).encode()).hexdigest()
+    return f"{type(variant).__name__}_{digest[:16]}"
+
+
 @functools.cache
 def _compile_mla_kernel(
     torch_dtype: torch.dtype,
@@ -332,27 +407,57 @@ def _compile_mla_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        q_latent_fake,
-        q_rope_fake,
-        c_latent_fake,
-        c_rope_fake,
-        page_table_fake,
-        o_fake,
-        lse_fake,
-        workspace_fake,
-        Int32(1),  # split_kv placeholder
-        cache_seqs_fake,
-        block_split_kvs_fake,
-        Float32(1.0),  # softmax_scale placeholder
-        Float32(1.0),  # output_scale placeholder
-        params_fake,
-        stream_fake,
-        options="--enable-tvm-ffi --opt-level 2",
-    )
+    def compile_fn():
+        return cute.compile(
+            kernel_obj,
+            q_latent_fake,
+            q_rope_fake,
+            c_latent_fake,
+            c_rope_fake,
+            page_table_fake,
+            o_fake,
+            lse_fake,
+            workspace_fake,
+            Int32(1),  # split_kv placeholder
+            cache_seqs_fake,
+            block_split_kvs_fake,
+            Float32(1.0),  # softmax_scale placeholder
+            Float32(1.0),  # output_scale placeholder
+            params_fake,
+            stream_fake,
+            options="--enable-tvm-ffi --opt-level 2",
+        )
 
-    return compiled_kernel
+    variant_tag = _builtin_variant_tag(variant)
+    if variant_tag is None:
+        return compile_fn()
+    # The kernel reads the device arch at trace time and bakes
+    # config.max_active_clusters into the persistent grid.
+    kernel_name = make_kernel_name(
+        "mla",
+        torch.cuda.get_device_capability(),
+        torch_dtype,
+        torch_out_dtype,
+        page_size,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        is_persistent,
+        is_var_seq,
+        is_var_split_kv,
+        skip_correction_threshold,
+        is_workspace_size_zero,
+        enable_pdl,
+        variant_tag,
+        params_shape,
+        "mac",
+        config.max_active_clusters,
+    )
+    return build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        kernel_name,
+        compile_fn,
+        extra_key_files=_kernel_source_files(),
+    )
 
 
 # ---------------------------------------------------------------------------

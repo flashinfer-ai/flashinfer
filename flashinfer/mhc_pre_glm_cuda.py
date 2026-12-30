@@ -1,7 +1,18 @@
 """CUDA (tvm_ffi) fast path for the GLM mHC PRE (hyper-connections) op at the
-GLM-5.3 geometry: HC=4, H=4096, 24 projection rows, sinkhorn_repeat=20 and all
-epsilons 1e-6. It computes the FULL op (projection GEMM included) in one fused
-launch sequence and writes ``post_mix``/``comb``/``layer_input`` directly.
+GLM-5.3 geometry: HC=4, H=4096, 24 projection rows, sinkhorn_repeat=20 and
+pre/sinkhorn epsilons 1e-6. It computes the FULL op (projection GEMM included)
+in one fused launch sequence and writes ``post_mix``/``comb``/``layer_input``
+directly. The RMS epsilon and the post multiplier are launch arguments
+(allowlisted values below); an optional output RMSNorm of ``layer_input`` is
+folded into the last kernel or runs as one trailing launch, whichever is
+faster for the token count.
+
+Token counts: the launch configurations are tuned at ``T <= 64`` and at the
+powers of two from 128 to 16384. Every other ``T`` in range runs the nearest
+tuned configuration on a grid sized for ``T`` (with a partial last projection
+tile when ``T`` is not a multiple of the tile), so cost grows smoothly with
+``T``. A call with the output norm can run a different configuration than a
+call without it at the same ``T``.
 
 Scope: ``residual`` of shape ``(T, 4, 4096)`` bfloat16 with ``1 <= T <= 16384``
 (the validated range) on SM103; everything else stays on the composable
@@ -9,12 +20,24 @@ big-fuse path. Kill switch: FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1.
 
 Numerics contract: the fused projection runs on tensor cores with
 reduced-precision operands (the fp32 ``fn`` weights are converted to
-bf16/tf32 depending on the token-count arm) and fp32 accumulation, and some
-epilogues accumulate in bf16. The backend is validated against an fp32
+bf16/tf32 depending on the token-count arm) and fp32 accumulation.
+``layer_input`` is formed in fp32 and rounded to bf16 once, at every token
+count, with or without the output norm. The kernels dedicated to a token
+count (``T`` in 1, 2, 4, ..., 64, 128 and the powers of two up to 16384,
+except 2048) can instead use a packed bf16 chain, which rounds the gates and
+each partial sum to bf16: it is up to 13% faster there, differs from the
+correctly rounded result on about a third of the elements, mostly by one bf16
+step and on a few by several, and on tokens with large activations
+(``|layer_input|`` of 8 or more, where one bf16 step is at least 0.0625)
+exceeds the max-error cap below. It is used only without the output norm and
+only when ``FLASHINFER_MHC_PRE_PACKED_COLLAPSE=1`` is set in the environment.
+The backend is validated against an fp32
 reference at the audited tolerance (atol 4e-3, rtol 1e-2, matched ratio
 >= 0.995, max-error cap 0.05) on GLM-5.3 workload statistics; fp32 weight
 structure below bf16/tf32 resolution is not preserved. Callers that need
 strict fp32 projection semantics should select ``backend="big-fuse"``.
+The absolute terms of that tolerance are stated for the unnormalized
+``layer_input``; the optional output norm scales its error by the norm gain.
 Automatic selection inherits this reduced-precision contract. Fixed-shape
 repeatability does not imply batch invariance: changing the token count can
 change the kernel, operand precision, split-K count and accumulation
@@ -42,6 +65,11 @@ _H = 4096
 _NF = _HC * (_HC + 2)  # 24 projection rows
 _EPS = 1e-6
 _SINK = 20
+# Runtime scalars the kernel takes as launch arguments, restricted to the
+# values it is validated at.
+_RMS_EPS_ALLOWED = (1e-6, 1e-5)
+_POST_MULT_ALLOWED = (1.0, 2.0)
+_NORM_EPS_ALLOWED = (1e-6, 1e-5)
 _MAX_TOKENS = 16384  # validated workload range upper bound
 
 KILL_SWITCH_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
@@ -77,6 +105,8 @@ def supported_with_reasons(
     mhc_post_mult_value,
     sinkhorn_repeat,
     _ignore_residual_layout=False,
+    norm_weight=None,
+    norm_eps=_EPS,
 ):
     """Guard order: GPU-free (kill switch, scalar-parameter pins, dtype,
     geometry allowlist) -> layout guards -> device guards. Returns [] when
@@ -90,13 +120,15 @@ def supported_with_reasons(
     if _os.environ.get(KILL_SWITCH_ENV, "0") == "1":
         return ["kill_switch:" + KILL_SWITCH_ENV + "=1"]
     r = []
-    # The kernel bakes in the GLM-5.3 scalar parameters.
+    # The kernel bakes in the pre/sinkhorn epsilons and the iteration count;
+    # the RMS epsilon and post multiplier are allowlisted launch arguments.
     for name, ok in (
-        ("rms_eps_pinned", rms_eps == _EPS),
+        ("rms_eps_pinned", rms_eps in _RMS_EPS_ALLOWED),
         ("mhc_pre_eps_pinned", mhc_pre_eps == _EPS),
         ("mhc_sinkhorn_eps_pinned", mhc_sinkhorn_eps == _EPS),
-        ("post_mult_pinned", mhc_post_mult_value == 1.0),
+        ("post_mult_pinned", mhc_post_mult_value in _POST_MULT_ALLOWED),
         ("sinkhorn_repeat_pinned", sinkhorn_repeat == _SINK),
+        ("norm_eps_pinned", norm_weight is None or norm_eps in _NORM_EPS_ALLOWED),
     ):
         if not ok:
             r.append(name)
@@ -132,15 +164,40 @@ def supported_with_reasons(
         or not hc_base.is_contiguous()
     ):
         r.append("hc_base_geometry")
+    if norm_weight is not None and (
+        norm_weight.dim() != 1
+        or norm_weight.shape[0] != _H
+        or norm_weight.dtype != torch.bfloat16
+        or not norm_weight.is_contiguous()
+    ):
+        r.append("norm_weight_geometry")
+    # The kernel reads raw storage, which holds the opposite sign of a lazy
+    # negative view (torch._neg_view): such a tensor has the right dtype,
+    # shape and layout and the wrong bytes. This holds for the residual with
+    # or without the layout checks. The dtypes above are real, so no tensor
+    # that passes them can carry the conjugate bit.
+    for _name, _t in (
+        ("residual", residual),
+        ("fn", fn),
+        ("hc_scale", hc_scale),
+        ("hc_base", hc_base),
+        ("norm_weight", norm_weight),
+    ):
+        if _t is not None and _t.is_neg():
+            r.append(_name + "_lazy_negative_view")
     if r:
         return r
     if residual.device.type != "cuda" or any(
-        t.device != residual.device for t in (fn, hc_scale, hc_base)
+        t.device != residual.device
+        for t in (fn, hc_scale, hc_base, norm_weight)
+        if t is not None
     ):
         return ["devices_not_same_cuda"]
     # the kernel's vectorized/TMA paths need 16-byte-aligned bases;
     # contiguity alone does not establish that (e.g. backing[1:].view(...))
-    for _name, _t in (("residual", residual), ("fn", fn)):
+    for _name, _t in (("residual", residual), ("fn", fn), ("norm_weight", norm_weight)):
+        if _t is None:
+            continue
         if _t.data_ptr() % 16 and not (_ignore_residual_layout and _name == "residual"):
             r.append(_name + "_not_16B_aligned")
     if r:
@@ -177,6 +234,8 @@ def rejects_before_flatten(
     mhc_sinkhorn_eps,
     mhc_post_mult_value,
     sinkhorn_repeat,
+    norm_weight=None,
+    norm_eps=_EPS,
 ):
     """Layout-independent eligibility pre-screen for an "auto" call whose
     residual flatten would materialize a copy (ndim != 3 and non-contiguous).
@@ -202,6 +261,8 @@ def rejects_before_flatten(
         mhc_post_mult_value,
         sinkhorn_repeat,
         _ignore_residual_layout=True,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
     )
     if reasons:
         LAST_FALLBACK_REASONS[:] = reasons
@@ -221,6 +282,8 @@ def maybe_dispatch_specialized(
     mhc_sinkhorn_eps,
     mhc_post_mult_value,
     sinkhorn_repeat,
+    norm_weight=None,
+    norm_eps=_EPS,
 ):
     """Route for backend in ("auto", "specialized"). Returns the output tuple
     when served; None when "auto" should continue on the big-fuse composition.
@@ -243,6 +306,8 @@ def maybe_dispatch_specialized(
             mhc_post_mult_value,
             sinkhorn_repeat,
             _ignore_residual_layout=True,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
         )
         if reasons:
             LAST_FALLBACK_REASONS[:] = reasons
@@ -264,6 +329,8 @@ def maybe_dispatch_specialized(
         mhc_sinkhorn_eps,
         mhc_post_mult_value,
         sinkhorn_repeat,
+        norm_weight=norm_weight,
+        norm_eps=norm_eps,
     )
     LAST_FALLBACK_REASONS[:] = reasons
     if not reasons:
@@ -289,7 +356,16 @@ def maybe_dispatch_specialized(
             DISPATCH_STATS["fallback"] += 1
             return None
         DISPATCH_STATS["specialized"] += 1
-        return _run_specialized(residual, fn, hc_scale, hc_base)
+        return _run_specialized(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            mhc_post_mult_value,
+            norm_weight,
+            norm_eps,
+        )
     if backend == "specialized":
         raise ValueError(
             "backend='specialized' cannot serve this call and is never "
@@ -299,7 +375,16 @@ def maybe_dispatch_specialized(
     return None
 
 
-def _run_specialized(residual, fn, hc_scale, hc_base):
+def _run_specialized(
+    residual,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps=_EPS,
+    post_mult=1.0,
+    norm_weight=None,
+    norm_eps=_EPS,
+):
     tokens = residual.shape[0]
     post_mix = torch.empty(
         (tokens, _HC, 1), dtype=torch.float32, device=residual.device
@@ -309,5 +394,17 @@ def _run_specialized(residual, fn, hc_scale, hc_base):
         (tokens, _H), dtype=torch.bfloat16, device=residual.device
     )
     mod = get_mhc_pre_glm_module()
-    mod.run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input)
+    mod.run(
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        post_mix,
+        comb,
+        layer_input,
+        float(rms_eps),
+        float(post_mult),
+        norm_weight,
+        float(norm_eps),
+    )
     return post_mix, comb, layer_input

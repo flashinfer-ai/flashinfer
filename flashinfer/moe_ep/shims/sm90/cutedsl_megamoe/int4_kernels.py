@@ -17,6 +17,9 @@ from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.ke
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.megamoe_kernel_fp8 import (
     Sm90MegaMoESwapABMxfp4Fp8Kernel,
 )
+from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_megamoe_kernel_fp8 import (
+    Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+)
 
 from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.int4_conversion import (
     INT4_FOLD_BLOCK_BYTES,
@@ -180,3 +183,27 @@ class Sm90MegaMoESwapABInt4Fp8Kernel(
 
     # Dispatch-only rank dedup keeps source-major rows and the serial scatter.
     _SPLIT_RANK_DEDUP = False
+
+
+class Sm90MegaMoESwapABInt4Fp8PushKernel(
+    Sm90MegaMoESwapABMxfp4Fp8PushKernel, Sm90SwapABSwigluInt4Fp8Fc12Kernel
+):
+    """Hopper SM90 signed INT4-weight x FP8-activation Swap-AB Push MegaMoE."""
+
+    def __init__(
+        self,
+        *args,
+        mxfp4_fc2_tail_n8: bool = False,
+        mxfp4_fc1_ready_mode: str = "tile",
+        mxfp4_fc2_row_store: bool = False,
+        **kwargs,
+    ) -> None:
+        super().__init__(
+            *args,
+            mxfp4_fc2_tail_n8=mxfp4_fc2_tail_n8,
+            mxfp4_fc1_ready_mode=mxfp4_fc1_ready_mode,
+            mxfp4_fc2_row_store=mxfp4_fc2_row_store,
+            **kwargs,
+        )
+        if self.fp8_scale_mode != "mxfp4_hybrid":
+            raise NotImplementedError("INT4 requires fp8_scale_mode='mxfp4_hybrid'")

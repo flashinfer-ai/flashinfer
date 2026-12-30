@@ -24,9 +24,11 @@ from flashinfer.testing.utils import bench_gpu_time
 
 from .flashinfer_benchmark_utils import (
     blank_unused_mode_columns,
+    check_batch_invariance,
     dtype_str_to_torch_dtype,
     get_device,
     print_perf_metrics,
+    probe_backends,
     is_close_stats,
     filter_backends_by_compute_capability,
     warn_if_pdl_unsupported,
@@ -213,8 +215,9 @@ def parse_norm_args(line, parser):
         required=False,
         nargs="+",
         default=["cuda"],
-        choices=["cuda", "cute-dsl"],
-        help="Backend to test. Default: cuda. Use cute-dsl for FP4 quantization.",
+        choices=["cuda", "cute-dsl", "batch_invariant"],
+        help="Backend to test. Default: cuda. Use cute-dsl for FP4 quantization; batch_invariant runs "
+        "rmsnorm(batch_invariant=True), the cuDNN Frontend's batch-invariant class (rmsnorm only).",
     )
     # FP4 quantization specific arguments (for rmsnorm_fp4quant, add_rmsnorm_fp4quant)
     parser.add_argument(
@@ -416,8 +419,23 @@ def testRmsnorm(args):
             return flashinfer.rmsnorm(
                 input_tensor, weight, eps=eps, enable_pdl=enable_pdl
             )
+        elif backend == "batch_invariant":
+            return flashinfer.rmsnorm(
+                input_tensor,
+                weight,
+                eps=eps,
+                enable_pdl=enable_pdl,
+                batch_invariant=True,
+            )
         else:
             raise ValueError(f"Unsupported backend: {backend}")
+
+    backends = probe_backends(
+        backends, run_backend, input_tensor, weight, only=("batch_invariant",)
+    )
+    if len(backends) == 0:
+        print("[ERROR] No backends to test. Exiting.")
+        return res
 
     # Reference: PyTorch implementation of RMSNorm
     has_reference_output = False
@@ -467,6 +485,21 @@ def testRmsnorm(args):
                             f"[ERROR] Backend {tested_backends[i]} output mismatch with {num_different_elements} elements"
                         )
 
+    if run_refcheck and "batch_invariant" in outputs:
+        # Bitwise: the same rows (tokens) alone / in a sub-batch / permuted give the same bits.
+        def run_rows(rows):
+            return run_backend(
+                "batch_invariant", input_tensor.index_select(0, rows), weight
+            )
+
+        check_batch_invariance(
+            "rmsnorm/batch_invariant",
+            run_rows,
+            batch_size,
+            outputs["batch_invariant"],
+            verbose=args.verbose,
+        )
+
     for backend in backends:
         if len(backend_times[backend]) > 0:
             median_time = np.median(backend_times[backend])
@@ -502,7 +535,11 @@ def testRmsnorm(args):
                 cur_res["eps"] = eps
                 cur_res["enable_pdl"] = enable_pdl
                 cur_res["backend"] = backend
-                cur_res["resolved_backend"] = _resolved_norm_backend(device)
+                cur_res["resolved_backend"] = (
+                    backend
+                    if backend == "batch_invariant"
+                    else _resolved_norm_backend(device)
+                )
                 cur_res["case_tag"] = args.case_tag
                 res.append(cur_res)
     return res

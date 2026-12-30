@@ -47,9 +47,17 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
     return result;
 }
 
-#define LAUNCH_MIN_BLOCKS 1
+#define LAUNCH_MIN_BLOCKS 2
 
 #include <math_constants.h>
+
+
+__device__ __forceinline__ __half2 __as_f16x2(unsigned int v) {
+    __half2_raw raw;
+    raw.x = static_cast<unsigned short>(v);
+    raw.y = static_cast<unsigned short>(v >> 16);
+    return __half2(raw);
+}
 
 extern "C" {
 
@@ -77,8 +85,10 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
     // Prologue
     float* g_smem = reinterpret_cast<float*>(smem_raw + 0);
     const int g_addr = smem + 0;
-    float* x_smem = reinterpret_cast<float*>(smem_raw + 65536);
-    const int x_addr = smem + 65536;
+    unsigned int* x_hi_smem = reinterpret_cast<unsigned int*>(smem_raw + 65536);
+    const int x_hi_addr = smem + 65536;
+    unsigned int* x_lo_smem = reinterpret_cast<unsigned int*>(smem_raw + 83968);
+    const int x_lo_addr = smem + 83968;
     float* b_smem = reinterpret_cast<float*>(smem_raw + 65536);
     const int b_addr = smem + 65536;
     float* y_smem = reinterpret_cast<float*>(smem_raw + 82432);
@@ -105,6 +115,8 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
     float sgn_hi = (((105 >> sub & 1) == 1) ? -1.0f : 1.0f);
     int tr = tid >> 4;
     int tc = tid & 15;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
     alignas(8) float mk[16];
     #pragma unroll
     for (int quad = 0; quad < 4; quad++) {
@@ -133,16 +145,11 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
         int base_off = ((is_k == 1) ? k_batch_base : q_batch_base);
         long long tot_rows = (long long)s_len * (long long)h_cnt;
         int n_s = ((tot_rows < 64ll) ? (int)tot_rows : 64);
-        alignas(8) float g_acc[64];
+        alignas(8) float r_vals[32];
         alignas(8) float tmp[16];
         alignas(8) float row_buf[16];
-        alignas(8) float a_reg[8];
-        alignas(8) float b_reg[8];
+        float amax = 0.0f;
         #pragma unroll
-        for (int z = 0; z < 64; z++) {
-            g_acc[z] = 0.0f;
-        }
-        #pragma unroll 1
         for (int ps = 0; ps < 2; ps++) {
             int r_idx = ps * 32 + trow;
             int valid = ((r_idx < n_s) ? 1 : 0);
@@ -227,53 +234,210 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
             }
             #pragma unroll
             for (int e_4 = 0; e_4 < 16; e_4++) {
-                x_smem[r_idx * 128 + col_e + e_4] = ((valid == 1) ? row_buf[e_4] : 0.0f);
+                float rv = ((valid == 1) ? row_buf[e_4] : 0.0f);
+                r_vals[ps * 16 + e_4] = rv;
+                amax = fmaxf(amax, fabsf(rv));
             }
         }
+        #pragma unroll
+        for (int st = 0; st < 5; st++) {
+            float _shfl_xor_sync_4 = __shfl_xor_sync(0xFFFFFFFF, amax, 16 >> st);
+            amax = fmaxf(amax, _shfl_xor_sync_4);
+        }
+        if (lane == 0) {
+            red_smem[warp] = amax;
+        }
         __syncthreads();
-        #pragma unroll 4
-        for (int t = 0; t < 64; t++) {
-            int row_off = t * 128;
+        amax = red_smem[lane & 7];
+        #pragma unroll
+        for (int st_1 = 0; st_1 < 3; st_1++) {
+            float _shfl_xor_sync_5 = __shfl_xor_sync(0xFFFFFFFF, amax, 4 >> st_1);
+            amax = fmaxf(amax, _shfl_xor_sync_5);
+        }
+        float _fdiv_6 = __fdiv_rn(64.0f, amax);
+        float inv_ax = ((amax > 1e-12f) ? _fdiv_6 : 0.0f);
+        float sq_sum = 0.0f;
+        #pragma unroll
+        for (int e_5 = 0; e_5 < 16; e_5++) {
+            float x0_s = r_vals[e_5] * inv_ax;
+            float x1_s = r_vals[16 + e_5] * inv_ax;
+            sq_sum = __fmaf_rn(x0_s, x0_s, __fmaf_rn(x1_s, x1_s, sq_sum));
+            uint32_t h_hi;
+            asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(h_hi) : "f"(x1_s), "f"(x0_s));
+            float2 f_hi = __half22float2(__as_f16x2(h_hi));
+            uint32_t h_lo;
+            asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(h_lo) : "f"(x1_s - f_hi.y), "f"(x0_s - f_hi.x));
+            x_hi_smem[(col_e + e_5) * 36 + trow] = h_hi;
+            x_lo_smem[(col_e + e_5) * 36 + trow] = h_lo;
+        }
+        #pragma unroll
+        for (int st_2 = 0; st_2 < 5; st_2++) {
+            float _shfl_xor_sync_7 = __shfl_xor_sync(0xFFFFFFFF, sq_sum, 16 >> st_2);
+            sq_sum = sq_sum + _shfl_xor_sync_7;
+        }
+        if (lane == 0) {
+            red_smem[8 + warp] = sq_sum;
+        }
+        __syncthreads();
+        float tr_cur = 0.0f;
+        #pragma unroll
+        for (int wi = 0; wi < 8; wi++) {
+            tr_cur = tr_cur + red_smem[8 + wi];
+        }
+        float inv_tr_cur = __fdiv_rn(1.0f, fmaxf(tr_cur, 1e-12f));
+        int w_m = ((1) ? warp : warp & 3);
+        int w_half_base = ((1) ? 0 : (warp >> 2) * 32);
+        unsigned int a_x_byte = (unsigned int)(((w_m * 16 + (lane & 15)) * 36 + (lane >> 4) * 4) * 4);
+        int b_x_lane = (((lane >> 4) * 8 + (lane & 7)) * 36 + (lane >> 3 & 1) * 4) * 4;
+        int row0_g = w_m * 16 + gid;
+        int row1_g = row0_g + 8;
+        #pragma unroll 1
+        for (int hh = 0; hh < 2; hh++) {
+            int col_base_g = w_half_base + hh * 64;
+            alignas(8) float g_acc[32];
             #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                a_reg[i] = x_smem[row_off + tr + 16 * i];
-                b_reg[i] = x_smem[row_off + tc + 16 * i];
+            for (int z = 0; z < 32; z++) {
+                g_acc[z] = 0.0f;
             }
             #pragma unroll
-            for (int i_1 = 0; i_1 < 8; i_1++) {
-                float ai = a_reg[i_1];
+            for (int k16 = 0; k16 < 4; k16++) {
+                unsigned int k_byte = (unsigned int)(k16 * 32);
+                alignas(8) unsigned int a_hi[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(a_hi[0]), "=r"(a_hi[1]), "=r"(a_hi[2]), "=r"(a_hi[3])
+                    : "r"(x_hi_addr + a_x_byte + k_byte)
+                    : "memory");
+                alignas(8) unsigned int b_hi[16];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_hi[0]), "=r"(b_hi[1]), "=r"(b_hi[2]), "=r"(b_hi[3])
+                    : "r"(x_hi_addr + (unsigned int)(col_base_g * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_hi[4]), "=r"(b_hi[5]), "=r"(b_hi[6]), "=r"(b_hi[7])
+                    : "r"(x_hi_addr + (unsigned int)((col_base_g + 16) * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_hi[8]), "=r"(b_hi[9]), "=r"(b_hi[10]), "=r"(b_hi[11])
+                    : "r"(x_hi_addr + (unsigned int)((col_base_g + 32) * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_hi[12]), "=r"(b_hi[13]), "=r"(b_hi[14]), "=r"(b_hi[15])
+                    : "r"(x_hi_addr + (unsigned int)((col_base_g + 48) * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[0]), "+f"(g_acc[1]), "+f"(g_acc[2]), "+f"(g_acc[3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[0]), "r"(b_hi[1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[4]), "+f"(g_acc[(4) + 1]), "+f"(g_acc[(4) + 2]), "+f"(g_acc[(4) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[2]), "r"(b_hi[(2) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[8]), "+f"(g_acc[(8) + 1]), "+f"(g_acc[(8) + 2]), "+f"(g_acc[(8) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[4]), "r"(b_hi[(4) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[12]), "+f"(g_acc[(12) + 1]), "+f"(g_acc[(12) + 2]), "+f"(g_acc[(12) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[6]), "r"(b_hi[(6) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[16]), "+f"(g_acc[(16) + 1]), "+f"(g_acc[(16) + 2]), "+f"(g_acc[(16) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[8]), "r"(b_hi[(8) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[20]), "+f"(g_acc[(20) + 1]), "+f"(g_acc[(20) + 2]), "+f"(g_acc[(20) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[10]), "r"(b_hi[(10) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[24]), "+f"(g_acc[(24) + 1]), "+f"(g_acc[(24) + 2]), "+f"(g_acc[(24) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[12]), "r"(b_hi[(12) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[28]), "+f"(g_acc[(28) + 1]), "+f"(g_acc[(28) + 2]), "+f"(g_acc[(28) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_hi[14]), "r"(b_hi[(14) + 1]));
+                alignas(8) unsigned int a_lo[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(a_lo[0]), "=r"(a_lo[1]), "=r"(a_lo[2]), "=r"(a_lo[3])
+                    : "r"(x_lo_addr + a_x_byte + k_byte)
+                    : "memory");
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[0]), "+f"(g_acc[1]), "+f"(g_acc[2]), "+f"(g_acc[3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[0]), "r"(b_hi[1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[4]), "+f"(g_acc[(4) + 1]), "+f"(g_acc[(4) + 2]), "+f"(g_acc[(4) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[2]), "r"(b_hi[(2) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[8]), "+f"(g_acc[(8) + 1]), "+f"(g_acc[(8) + 2]), "+f"(g_acc[(8) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[4]), "r"(b_hi[(4) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[12]), "+f"(g_acc[(12) + 1]), "+f"(g_acc[(12) + 2]), "+f"(g_acc[(12) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[6]), "r"(b_hi[(6) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[16]), "+f"(g_acc[(16) + 1]), "+f"(g_acc[(16) + 2]), "+f"(g_acc[(16) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[8]), "r"(b_hi[(8) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[20]), "+f"(g_acc[(20) + 1]), "+f"(g_acc[(20) + 2]), "+f"(g_acc[(20) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[10]), "r"(b_hi[(10) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[24]), "+f"(g_acc[(24) + 1]), "+f"(g_acc[(24) + 2]), "+f"(g_acc[(24) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[12]), "r"(b_hi[(12) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[28]), "+f"(g_acc[(28) + 1]), "+f"(g_acc[(28) + 2]), "+f"(g_acc[(28) + 3])
+                    : "r"(a_lo[0]), "r"(a_lo[1]), "r"(a_lo[2]), "r"(a_lo[3]), "r"(b_hi[14]), "r"(b_hi[(14) + 1]));
+                alignas(8) unsigned int b_lo[16];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_lo[0]), "=r"(b_lo[1]), "=r"(b_lo[2]), "=r"(b_lo[3])
+                    : "r"(x_lo_addr + (unsigned int)(col_base_g * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_lo[4]), "=r"(b_lo[5]), "=r"(b_lo[6]), "=r"(b_lo[7])
+                    : "r"(x_lo_addr + (unsigned int)((col_base_g + 16) * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_lo[8]), "=r"(b_lo[9]), "=r"(b_lo[10]), "=r"(b_lo[11])
+                    : "r"(x_lo_addr + (unsigned int)((col_base_g + 32) * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b_lo[12]), "=r"(b_lo[13]), "=r"(b_lo[14]), "=r"(b_lo[15])
+                    : "r"(x_lo_addr + (unsigned int)((col_base_g + 48) * 36 * 4 + b_x_lane) + k_byte)
+                    : "memory");
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[0]), "+f"(g_acc[1]), "+f"(g_acc[2]), "+f"(g_acc[3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[0]), "r"(b_lo[1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[4]), "+f"(g_acc[(4) + 1]), "+f"(g_acc[(4) + 2]), "+f"(g_acc[(4) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[2]), "r"(b_lo[(2) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[8]), "+f"(g_acc[(8) + 1]), "+f"(g_acc[(8) + 2]), "+f"(g_acc[(8) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[4]), "r"(b_lo[(4) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[12]), "+f"(g_acc[(12) + 1]), "+f"(g_acc[(12) + 2]), "+f"(g_acc[(12) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[6]), "r"(b_lo[(6) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[16]), "+f"(g_acc[(16) + 1]), "+f"(g_acc[(16) + 2]), "+f"(g_acc[(16) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[8]), "r"(b_lo[(8) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[20]), "+f"(g_acc[(20) + 1]), "+f"(g_acc[(20) + 2]), "+f"(g_acc[(20) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[10]), "r"(b_lo[(10) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[24]), "+f"(g_acc[(24) + 1]), "+f"(g_acc[(24) + 2]), "+f"(g_acc[(24) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[12]), "r"(b_lo[(12) + 1]));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(g_acc[28]), "+f"(g_acc[(28) + 1]), "+f"(g_acc[(28) + 2]), "+f"(g_acc[(28) + 3])
+                    : "r"(a_hi[0]), "r"(a_hi[1]), "r"(a_hi[2]), "r"(a_hi[3]), "r"(b_lo[14]), "r"(b_lo[(14) + 1]));
+            }
+            if (is_k == 0) {
                 #pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    g_acc[8 * i_1 + j] = __fmaf_rn(ai, b_reg[j], g_acc[8 * i_1 + j]);
+                for (int nt = 0; nt < 8; nt++) {
+                    int c0 = col_base_g + nt * 8 + tid4 * 2;
+                    g_smem[row0_g * 128 + c0] = g_acc[4 * nt] * inv_tr_cur;
+                    g_smem[row0_g * 128 + c0 + 1] = g_acc[4 * nt + 1] * inv_tr_cur;
+                    g_smem[row1_g * 128 + c0] = g_acc[4 * nt + 2] * inv_tr_cur;
+                    g_smem[row1_g * 128 + c0 + 1] = g_acc[4 * nt + 3] * inv_tr_cur;
                 }
-            }
-        }
-        __syncthreads();
-        if (tr == tc) {
-            float dsum = 0.0f;
-            #pragma unroll
-            for (int i_2 = 0; i_2 < 8; i_2++) {
-                dsum = dsum + g_acc[8 * i_2 + i_2];
-            }
-            red_smem[tr] = dsum;
-        }
-        __syncthreads();
-        float tr_tot = 0.0f;
-        #pragma unroll
-        for (int i_3 = 0; i_3 < 16; i_3++) {
-            tr_tot = tr_tot + red_smem[i_3];
-        }
-        float inv_tr = __fdiv_rn(1.0f, fmaxf(tr_tot, 1e-12f));
-        #pragma unroll
-        for (int i_4 = 0; i_4 < 8; i_4++) {
-            int gr = (tr + 16 * i_4) * 128;
-            #pragma unroll
-            for (int j_1 = 0; j_1 < 8; j_1++) {
-                int gc = gr + tc + 16 * j_1;
-                if (is_k == 1) {
-                    g_smem[gc] = __fmaf_rn(g_acc[8 * i_4 + j_1], inv_tr, g_smem[gc]);
-                } else {
-                    g_smem[gc] = g_acc[8 * i_4 + j_1] * inv_tr;
+            } else {
+                #pragma unroll
+                for (int nt_1 = 0; nt_1 < 8; nt_1++) {
+                    int c0_1 = col_base_g + nt_1 * 8 + tid4 * 2;
+                    int i00 = row0_g * 128 + c0_1;
+                    int i10 = row1_g * 128 + c0_1;
+                    g_smem[i00] = __fmaf_rn(g_acc[4 * nt_1], inv_tr_cur, g_smem[i00]);
+                    g_smem[i00 + 1] = __fmaf_rn(g_acc[4 * nt_1 + 1], inv_tr_cur, g_smem[i00 + 1]);
+                    g_smem[i10] = __fmaf_rn(g_acc[4 * nt_1 + 2], inv_tr_cur, g_smem[i10]);
+                    g_smem[i10 + 1] = __fmaf_rn(g_acc[4 * nt_1 + 3], inv_tr_cur, g_smem[i10 + 1]);
                 }
             }
         }
@@ -304,28 +468,28 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
                 alignas(8) float av[8];
                 alignas(8) float bv[2];
                 #pragma unroll
-                for (int i_5 = 0; i_5 < 8; i_5++) {
-                    av[i_5] = g_smem[(tr + 16 * i_5) * 128 + kk];
+                for (int i = 0; i < 8; i++) {
+                    av[i] = g_smem[(tr + 16 * i) * 128 + kk];
                 }
                 #pragma unroll
-                for (int j_2 = 0; j_2 < 2; j_2++) {
-                    bv[j_2] = b_smem[kk * 33 + tc + 16 * j_2];
+                for (int j = 0; j < 2; j++) {
+                    bv[j] = b_smem[kk * 33 + tc + 16 * j];
                 }
                 #pragma unroll
-                for (int i_6 = 0; i_6 < 8; i_6++) {
-                    float ai_1 = av[i_6];
+                for (int i_1 = 0; i_1 < 8; i_1++) {
+                    float ai = av[i_1];
                     #pragma unroll
-                    for (int j_3 = 0; j_3 < 2; j_3++) {
-                        y_acc[i_6 * 2 + j_3] = __fmaf_rn(ai_1, bv[j_3], y_acc[i_6 * 2 + j_3]);
+                    for (int j_1 = 0; j_1 < 2; j_1++) {
+                        y_acc[i_1 * 2 + j_1] = __fmaf_rn(ai, bv[j_1], y_acc[i_1 * 2 + j_1]);
                     }
                 }
             }
             #pragma unroll
-            for (int i_7 = 0; i_7 < 8; i_7++) {
-                int yr = (tr + 16 * i_7) * 33;
+            for (int i_2 = 0; i_2 < 8; i_2++) {
+                int yr = (tr + 16 * i_2) * 33;
                 #pragma unroll
-                for (int j_4 = 0; j_4 < 2; j_4++) {
-                    y_smem[yr + tc + 16 * j_4] = y_acc[i_7 * 2 + j_4];
+                for (int j_2 = 0; j_2 < 2; j_2++) {
+                    y_smem[yr + tc + 16 * j_2] = y_acc[i_2 * 2 + j_2];
                 }
             }
         } else {
@@ -356,8 +520,8 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
         if (warp == 0) {
             alignas(8) float s_row[32];
             #pragma unroll
-            for (int j_5 = 0; j_5 < 32; j_5++) {
-                s_row[j_5] = ((lane < 32 && j_5 <= lane) ? s_smem[lane * 33 + j_5] : 0.0f);
+            for (int j_3 = 0; j_3 < 32; j_3++) {
+                s_row[j_3] = ((lane < 32 && j_3 <= lane) ? s_smem[lane * 33 + j_3] : 0.0f);
             }
             float s_diag_self = ((lane < 32) ? s_smem[lane * 33 + lane] : 0.0f);
             float s_diag0 = __shfl_sync(0xFFFFFFFF, s_diag_self, 0);
@@ -365,8 +529,8 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
             for (int k_1 = 0; k_1 < 32; k_1++) {
                 float piv = __shfl_sync(0xFFFFFFFF, s_row[k_1], k_1);
                 int valid_k = ((piv > 1e-14f && piv > s_diag0 * 1e-10f) ? 1 : 0);
-                float _rsqrt_4 = rsqrtf(piv);
-                float inv_d = ((valid_k == 1) ? _rsqrt_4 : 0.0f);
+                float _rsqrt_8 = rsqrtf(piv);
+                float inv_d = ((valid_k == 1) ? _rsqrt_8 : 0.0f);
                 float l_ik = ((lane >= k_1 && lane < 32 && valid_k == 1) ? s_row[k_1] * inv_d : 0.0f);
                 if (lane < 32) {
                     s_smem[lane * 33 + k_1] = l_ik;
@@ -375,11 +539,11 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
                     red_smem[k_1] = inv_d;
                 }
                 #pragma unroll
-                for (int j_6 = 0; j_6 < 32; j_6++) {
-                    if (j_6 > k_1) {
-                        float l_jk = __shfl_sync(0xFFFFFFFF, l_ik, j_6);
-                        if (lane >= j_6 && lane < 32) {
-                            s_row[j_6] = __fmaf_rn(-l_ik, l_jk, s_row[j_6]);
+                for (int j_4 = 0; j_4 < 32; j_4++) {
+                    if (j_4 > k_1) {
+                        float l_jk = __shfl_sync(0xFFFFFFFF, l_ik, j_4);
+                        if (lane >= j_4 && lane < 32) {
+                            s_row[j_4] = __fmaf_rn(-l_ik, l_jk, s_row[j_4]);
                         }
                     }
                 }
@@ -389,14 +553,14 @@ kernel_cake_deco_fp8_attention_e8f8e18e17d3e281c8ce(__nv_bfloat16* __restrict__ 
         if (tid < 128) {
             int y_row_off = tid * 33;
             #pragma unroll 1
-            for (int j_7 = 0; j_7 < 32; j_7++) {
-                float val = y_smem[y_row_off + j_7];
-                int l_off = j_7 * 33;
+            for (int j_5 = 0; j_5 < 32; j_5++) {
+                float val = y_smem[y_row_off + j_5];
+                int l_off = j_5 * 33;
                 #pragma unroll 4
-                for (int kk_1 = 0; kk_1 < j_7; kk_1++) {
+                for (int kk_1 = 0; kk_1 < j_5; kk_1++) {
                     val = __fmaf_rn(-s_smem[l_off + kk_1], b_smem[y_row_off + kk_1], val);
                 }
-                b_smem[y_row_off + j_7] = val * red_smem[j_7];
+                b_smem[y_row_off + j_5] = val * red_smem[j_5];
             }
         }
         __syncthreads();

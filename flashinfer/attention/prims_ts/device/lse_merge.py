@@ -17,7 +17,7 @@
 Every producer using this interface publishes the same mathematical state:
 
 * one FP32 log2-LSE value per split and output row; and
-* one normalized 16-bit partial-O vector for that split and row.
+* one normalized partial-O vector for that split and row.
 
 Reducer policies still own row addressing, active-split discovery, cluster
 topology, PDL ordering, and final-output stores. Those details differ between

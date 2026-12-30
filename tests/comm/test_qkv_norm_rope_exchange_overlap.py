@@ -47,18 +47,20 @@ from __future__ import annotations
 
 import math
 import os
-import random
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from flashinfer.comm import cake_qkv_exchange_plan as plans
 from flashinfer.comm import cake_qkv_norm_rope_exchange_overlap as backend
 from flashinfer.comm.qkv_norm_rope_exchange_overlap import validate_request
 from flashinfer.jit import cake_qkv_norm_rope_exchange_overlap as loader
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 
 HEAD_DIM = 128
 EPS = 1e-6
@@ -2248,14 +2250,14 @@ def _operands(device, *, batch, s_local, hidden, seed):
     return x, w_qkv, q_scale, k_scale, cos_sin
 
 
-def _run_worker(rank, world_size, port):
+def _run_worker(rank, world_size, init_method):
     from flashinfer.comm import QkvNormRopeExchangeOverlap
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -3111,32 +3113,12 @@ def _run_worker(rank, world_size, port):
 
 
 def _spawn(world_size, target=_run_worker):
-    mp.set_start_method("spawn", force=True)
-    port = random.randint(30000, 60000)
-    processes = [
-        mp.Process(
-            target=target,
-            args=(rank, world_size, port),
-            name=f"qkv-exchange-{rank}",
+    with file_rendezvous() as init_method:
+        run_processes(
+            target,
+            [(rank, world_size, init_method) for rank in range(world_size)],
+            timeout=WORKER_TIMEOUT_SECONDS,
         )
-        for rank in range(world_size)
-    ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(timeout=WORKER_TIMEOUT_SECONDS)
-    alive = [process.name for process in processes if process.is_alive()]
-    for process in processes:
-        if process.is_alive():
-            process.kill()
-            process.join()
-    assert not alive, f"workers timed out after {WORKER_TIMEOUT_SECONDS} s: {alive}"
-    failed = [
-        (process.name, process.exitcode)
-        for process in processes
-        if process.exitcode != 0
-    ]
-    assert not failed, f"workers failed: {failed}"
 
 
 def _supported_device():
@@ -3148,7 +3130,7 @@ def _supported_device():
 ODD_BAND_HIDDEN = 768
 
 
-def _run_odd_band_worker(rank, world_size, port):
+def _run_odd_band_worker(rank, world_size, init_method):
     """The default session of a three-head destination band (hidden 768, 6 heads over 2 ranks: ``block_n=128``):
     it constructs with the default build where that build is delivered for the tile width and with the baseline
     build otherwise (the two-rank ``fma`` defaults are delivered at ``block_n=256`` only), binds exactly the programs
@@ -3161,7 +3143,7 @@ def _run_odd_band_worker(rank, world_size, port):
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,

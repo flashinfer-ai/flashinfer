@@ -10,6 +10,7 @@ from contextlib import nullcontext
 import hashlib
 import importlib
 import json
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -69,6 +70,34 @@ MXFP8_ROOT = mxfp8.runtime.artifact_root("mxfp8")
 MXFP8_RECORDS = read_manifest(MXFP8_ROOT / "cudnn_frost_selected_kernels.json")[
     "kernels"
 ]
+
+
+def _pr_cases_per_path(cases, key):
+    """Take a fixed prefix within each path of an explicitly sampled sweep."""
+    raw = os.environ.get("FLASHINFER_FROST_MOE_CASES_PER_PATH")
+    if raw is None:
+        return cases
+    if not raw.isascii() or not raw.isdecimal() or int(raw) < 1:
+        raise pytest.UsageError(
+            "FLASHINFER_FROST_MOE_CASES_PER_PATH must be a positive integer"
+        )
+    count = int(raw)
+    seen = {}
+    selected = []
+    for case in cases:
+        path = key(case)
+        taken = seen.get(path, 0)
+        if taken < count:
+            selected.append(case)
+            seen[path] = taken + 1
+    return selected
+
+
+def _source_samples(records):
+    # Each dtype has its own manifest. A source template is shared by many geometries.
+    return _pr_cases_per_path(
+        records, lambda r: (r["arch"], r["op"], r["source"]["path"])
+    )
 
 
 # Every dtype packages SM107a sources and SM120a sources of the warp-MMA templates.
@@ -678,6 +707,7 @@ def test_bf16_source_distribution_has_no_binary_or_cudnn_frost_dependency():
     assert not list(root.rglob("*.o"))
     for record in manifest["kernels"]:
         assert "object" not in record and "symbol" not in record
+    for record in _source_samples(manifest["kernels"]):
         path, digest = runtime._read_source(root, record)
         assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
         tree = ast.parse(path.read_text())
@@ -814,6 +844,7 @@ def test_sm120_sources_roundtrip_without_cudnn(dtype, monkeypatch):
     block_scale = dtype != "bf16"
     prefix = "block_scale_" if block_scale else ""
     families = {}
+    sampled_ids = {r["id"] for r in _source_samples(records)}
     for record in records:
         entry = record["source"]
         template = (root / entry["path"]).read_text()
@@ -840,14 +871,6 @@ def test_sm120_sources_roundtrip_without_cudnn(dtype, monkeypatch):
         )
         assert "first_token_arr[my_group + 1]" in template
         assert "gemm_s" not in template
-        # Unreached helpers (e.g. SM100 tcgen05 wrappers) are not frozen in.
-        assert not any(
-            isinstance(node, ast.FunctionDef)
-            and node.name.startswith("tcgen05")
-            or isinstance(node, ast.Attribute)
-            and node.attr.startswith("tcgen05")
-            for node in ast.walk(ast.parse(concrete))
-        )
         assert "# @@FROST_TMA_STORE@@" not in template
         # PTX setmaxnreg is .sync.aligned over the warpgroup: the producer
         # warpgroup (TMA, scheduler and donor warps) releases registers once,
@@ -881,6 +904,16 @@ def test_sm120_sources_roundtrip_without_cudnn(dtype, monkeypatch):
         # The host zeroes the tile-scheduler counter before every launch, so
         # the exported TVM-FFI function needs no caller-side reset.
         assert "_dynamic_scheduler_counter_initialization(" in concrete
+        if record["id"] not in sampled_ids:
+            continue
+        # Unreached helpers (e.g. SM100 tcgen05 wrappers) are not frozen in.
+        assert not any(
+            isinstance(node, ast.FunctionDef)
+            and node.name.startswith("tcgen05")
+            or isinstance(node, ast.Attribute)
+            and node.attr.startswith("tcgen05")
+            for node in ast.walk(ast.parse(concrete))
+        )
         first = entry["parameters"]["constants"][0][0]
         header = "# Block-scale config:" if block_scale else "# Tile config:"
         produced = concrete.replace(
@@ -1646,6 +1679,7 @@ def _assert_block_scale_geometry_roundtrip(
 ):
     families, by_source, source_families = {}, {}, {}
     identities = set()
+    sampled_ids = {r["id"] for r in _source_samples(records)}
     for record in records:
         assert record["id"] not in identities
         identities.add(record["id"])
@@ -1654,14 +1688,6 @@ def _assert_block_scale_geometry_roundtrip(
         assert source.count("# @@FROST_GEOMETRY@@") == 1
         assert hashlib.sha256(source.encode()).hexdigest() == entry["sha256"]
         concrete = render_source(source, entry["parameters"])
-        tree = ast.parse(concrete)
-        assert not any(
-            isinstance(node, ast.ImportFrom)
-            and (node.module or "").startswith("cudnn")
-            or isinstance(node, ast.Import)
-            and any(a.name.startswith("cudnn") for a in node.names)
-            for node in ast.walk(tree)
-        )
         constants = dict(entry["parameters"]["constants"])
         operands = (data_dtype, weight_dtype or data_dtype)
         if record["tactic"]["swap_ab"]:
@@ -1696,6 +1722,16 @@ def _assert_block_scale_geometry_roundtrip(
         source_families.setdefault(entry["path"], set()).add(family)
         by_source.setdefault(entry["path"], set()).add(
             hashlib.sha256(concrete.encode()).hexdigest()
+        )
+        if record["id"] not in sampled_ids:
+            continue
+        tree = ast.parse(concrete)
+        assert not any(
+            isinstance(node, ast.ImportFrom)
+            and (node.module or "").startswith("cudnn")
+            or isinstance(node, ast.Import)
+            and any(a.name.startswith("cudnn") for a in node.names)
+            for node in ast.walk(tree)
         )
         # Reintroduce the producer's section header for the extraction roundtrip.
         header = "# Block-scale config: test\n"
@@ -2176,8 +2212,23 @@ def test_mxfp8_reject_incompatible_scale_contract(change, tmp_path, schema_versi
         mxfp8.discover(tmp_path)
 
 
+def _mxfp8_replay_indices():
+    kernels = mxfp8.discover()
+
+    def path(index):
+        kernel = kernels[index]
+        return (
+            kernel.arch,
+            kernel.op,
+            kernel.swap_ab,
+            kernel.tactic_metadata["store_mode"],
+        )
+
+    return _pr_cases_per_path(range(len(kernels)), path)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("index", range(len(mxfp8.discover())))
+@pytest.mark.parametrize("index", _mxfp8_replay_indices())
 def test_mxfp8_grouped_kernel_and_graph_replay(index, monkeypatch):
     kernel = mxfp8.discover()[index]
     if kernel.arch != _device_arch():

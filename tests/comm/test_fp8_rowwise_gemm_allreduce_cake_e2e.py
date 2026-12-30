@@ -24,7 +24,6 @@ multicast) follows the loader's table for that world size.
 """
 
 import gc
-import random
 import weakref
 
 import pytest
@@ -41,7 +40,7 @@ from flashinfer.comm.fp8_rowwise_gemm_allreduce import (
 )
 from flashinfer.jit import cake_fp8_rowwise_gemm_allreduce as loader
 from flashinfer.utils import get_compute_capability
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 N = 3072
 K_L = 768
@@ -211,14 +210,14 @@ def _lever_cases(world_size, arch, sm_count):
     return cases
 
 
-def _run_cake_group(rank: int, world_size: int, port: int, symm_backend: str):
+def _run_cake_group(rank: int, world_size: int, init_method: str, symm_backend: str):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     if symm_backend == "NVSHMEM":
         symm_mem.set_backend("NVSHMEM")
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -472,10 +471,10 @@ def test_fp8_rowwise_gemm_allreduce_cake_visible_ranks(world_size, symm_backend)
         pytest.skip(f"requires {world_size} GPUs")
     if not _world_size_delivered(world_size):
         pytest.skip(f"world size {world_size} is not delivered on this architecture")
-    port = random.randint(30000, 60000)
-    mp.spawn(
-        _run_cake_group,
-        args=(world_size, port, symm_backend),
-        nprocs=world_size,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _run_cake_group,
+            args=(world_size, init_method, symm_backend),
+            nprocs=world_size,
+            join=True,
+        )

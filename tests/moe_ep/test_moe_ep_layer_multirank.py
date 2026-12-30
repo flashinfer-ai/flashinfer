@@ -16,7 +16,9 @@ from datetime import timedelta
 
 import pytest
 
-pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
+
+pytestmark = pytest.mark.usefixtures("require_split_backend")
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
@@ -97,17 +99,7 @@ def test_moe_ep_roundtrip_ll_bf16_h4096(comm_backend):
         torch.randn(num_tokens, topk, device="cuda", generator=g), dim=-1
     )
 
-    if comm_backend == "nixl_ep":
-        master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-        master_port = int(os.environ.get("MASTER_PORT", "29500"))
-        tcp_store = dist.TCPStore(
-            host_name=master_addr,
-            port=master_port + 1,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
-    else:
-        tcp_store = None
+    tcp_store = new_rank_tcp_store() if comm_backend == "nixl_ep" else None
 
     comm = NvepConfig() if comm_backend == "nixl_ep" else NCCLEPConfig()
     layer = MoEEpLayer(

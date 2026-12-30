@@ -1551,3 +1551,143 @@ def test_compact_n64_grouped_prefill_honors_swiglu_limit() -> None:
             dim=0,
         ).item()
         assert cosine > 0.998, cosine
+
+
+def test_compact_n64_micro_int64_route_ids_out_of_range_contribute_zero() -> None:
+    """The compact W4A8 micro path (projection, activation, top-k sum) checks
+    int64 route ids at their stored width: 1 << 32 (expert 0 if narrowed
+    first) and an id equal to the expert count contribute zero, like -1."""
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.w4a8_compact_micro import (
+        launch_w4a8_compact_micro,
+        micro_scratch_nbytes,
+    )
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    n, m = 192, 8
+
+    # FC2 per-route rows, before the reduction: a valid run fills every row,
+    # then the invalid routes of the next run must leave zero rows.
+    direct = _weights(n=n, seed=143)
+    runtime = _prepare(direct, n=n).representation_for("w4a8_mx")
+    x, ids32, topk_weights = _routed_inputs(m, 144)
+    scratch = torch.empty(
+        micro_scratch_nbytes(m, _K, n, _TOPK), dtype=torch.uint8, device=device
+    )
+
+    def fc2_rows(ids: torch.Tensor) -> torch.Tensor:
+        rows = launch_w4a8_compact_micro(
+            scratch=scratch,
+            a=x,
+            topk_ids=ids,
+            topk_weights=topk_weights,
+            w13=runtime.w13_rp,
+            w13_scales=runtime.w13_sfb,
+            w2=runtime.w2_rp,
+            w2_scales=runtime.w2_sfb,
+            alpha1=direct["alphas"],
+            alpha2=direct["alphas"],
+            input_scale=direct["input_scale"],
+            down_scale=direct["input_scale"],
+            max_tokens=m,
+            num_topk=_TOPK,
+            swiglu_limit=None,
+            fast_math=False,
+        )
+        torch.cuda.synchronize()
+        return rows.view(m, _TOPK, -1).clone()
+
+    valid_ids = ids32.to(torch.int64)
+    assert bool((fc2_rows(valid_ids)[:, 2] != 0).any().item())
+    invalid_ids = valid_ids.clone()
+    even = torch.arange(m, device=device) % 2 == 0
+    invalid_ids[:, 2] = torch.where(even, 1 << 32, _E)
+    rows = fc2_rows(invalid_ids)
+    assert bool((rows[:, 2] == 0).all().item())
+    assert bool((rows[:, :2] != 0).any().item())
+    weights = _weights(n=n, seed=141)
+    x, ids32, topk_weights = _routed_inputs(m, 142)
+    topk_ids = ids32.to(torch.int64)
+    rows = torch.arange(m, device=device)
+    topk_ids[:, 2] = torch.where(rows % 2 == 0, 1 << 32, _E)
+    dropped = topk_ids.clone()
+    dropped[:, 2] = -1
+    declaration = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=fused_moe.ActivationSpec(
+            mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=_E, hidden_size=_K, intermediate_size=n
+        ),
+    )
+    experts = fused_moe.prepare_weights(
+        plan=declaration,
+        weights=fused_moe.PackedWeights(
+            w13=weights["w13_fp4"],
+            w2=weights["w2_fp4"],
+            w13_block_scales=weights["w13_mx"],
+            w2_block_scales=weights["w2_mx"],
+            w13_global_scales=weights["alphas"],
+            w2_global_scales=weights["alphas"],
+            input_scale=weights["input_scale"],
+            intermediate_scale=weights["input_scale"],
+        ),
+    )
+    plan = fused_moe.plan_execution(
+        experts=experts,
+        capacity=fused_moe.ExecutionCapacity(max_tokens=m, top_k=_TOPK),
+        invocation={"fast_math": False},
+        override=MoeDecodeConfig(
+            backend="micro", route_planner="internal", max_active_clusters=None
+        ),
+    )
+    output = torch.empty_like(x)
+
+    def prepare(state):
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in state.scratch.scratch_specs()
+        )
+        binding = state.bind(
+            scratch=scratch,
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=output,
+            input_scales_static=True,
+        )
+        return PreparedCall(
+            run=lambda: state.run(binding), output=output, owners=(scratch, binding)
+        )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare((plan.request(name="compact-int64", prepare_call=prepare),))
+        assert plan.prepared.state.scratch.launch_plan.implementation == "micro"
+        scratch = tuple(
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in plan.scratch_specs()
+        )
+        binding = fused_moe.bind(
+            plan,
+            scratch=scratch,
+            a=x,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            output=output,
+            input_scales_static=True,
+        )
+        fused_moe.run(binding=binding)
+        torch.cuda.synchronize()
+        got = output.clone()
+        topk_ids.copy_(dropped)
+        fused_moe.run(binding=binding)
+        torch.cuda.synchronize()
+    assert got.isfinite().all() and output.abs().sum() > 0
+    diff = (got.float() - output.float()).abs().max()
+    assert diff <= 0.02 * output.float().abs().max(), diff

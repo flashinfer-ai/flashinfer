@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -34,6 +35,7 @@ def test_missing_gpu_does_not_lose_host_samples_or_report_zero(
     assert snapshot["process_memory_mib"] is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="sources Linux CI bash scripts")
 def test_nested_shell_reuses_sampler_and_preserves_failure(tmp_path: Path) -> None:
     helper = Path(telemetry.__file__).parents[1] / "test_resource_monitor.sh"
     env = os.environ.copy()

@@ -40,10 +40,11 @@ def _w4a16_route_count_kernel(
     Writes ``counts[NUM_EXPERTS]``."""
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-        tl.int32
-    )
-    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+    # Check the range at the stored width (int32 or int64): narrowing first
+    # would wrap an id such as 1 << 32 to a valid expert.
+    stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+    valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+    raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
     ids = raw_ids
     if HAS_EXPERT_MAP:
         safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
@@ -211,10 +212,11 @@ def _pack_topk_routes_small_prefix_kernel(
     route_offsets = tl.arange(0, BLOCK_T)
     for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
         offsets = start + route_offsets
-        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-            tl.int32
-        )
-        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+        # Check the range at the stored width (int32 or int64): narrowing first
+        # would wrap an id such as 1 << 32 to a valid expert.
+        stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+        valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+        raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
         ids = raw_ids
         if HAS_EXPERT_MAP:
             safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
@@ -282,10 +284,11 @@ def _pack_topk_routes_sort_kernel(
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-        tl.int32
-    )
-    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+    # Check the range at the stored width (int32 or int64): narrowing first
+    # would wrap an id such as 1 << 32 to a valid expert.
+    stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+    valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+    raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
     ids = raw_ids
     if HAS_EXPERT_MAP:
         safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)

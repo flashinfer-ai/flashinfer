@@ -175,6 +175,10 @@ def test_hc_jit_sources_are_kept(
     hc_sources = (
         "flashinfer/experimental/hc_sum_sm100/csrc/binding.cu",
         "flashinfer/experimental/hc_sum_sm100/csrc/kernels.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_binding.cu",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_down_nt.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_up.cuh",
     )
     extra = "flashinfer/experimental/hc_sum_sm100/csrc/unused.cu"
     files = dict(FILES)

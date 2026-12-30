@@ -23,7 +23,6 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass.experimental import primitives as prims
 
 from .config import (
-    LAZY_REBASE_MARGIN_LOG2,
     MB_CLC,
     MB_CLC_GO,
     MB_O_EMPTY,
@@ -532,6 +531,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 )
                                 s_phase1 = s_phase1 ^ Int32(1)
                                 s_tmem_col = Int32(TMEM_S1_COL)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             num_s_regs = 64
                             s_base = tmem_base + s_tmem_col
                             s_vals = cutlass.Array(
@@ -591,15 +591,22 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 if not has_valid_mass:
                                     m_log2 = t_max_log2
                                     has_valid_mass = cutlass.Boolean(True)
-                                elif t_max_log2 > m_log2 + Float32(
-                                    LAZY_REBASE_MARGIN_LOG2
-                                ):
-                                    alpha = cute.math.exp2(
-                                        m_log2 - t_max_log2, fastmath=True
-                                    )
-                                    m_log2 = t_max_log2
-                                    acc_sum = acc_sum * alpha
-                                    need_rescale = cutlass.Boolean(True)
+                                else:
+                                    if cutlass.const_expr(
+                                        cfg.softmax_rescale_threshold_log2 == 0.0
+                                    ):
+                                        should_rescale = t_max_log2 > m_log2
+                                    else:
+                                        should_rescale = (
+                                            t_max_log2 - m_log2
+                                        ) > Float32(cfg.softmax_rescale_threshold_log2)
+                                    if should_rescale:
+                                        alpha = cute.math.exp2(
+                                            m_log2 - t_max_log2, fastmath=True
+                                        )
+                                        m_log2 = t_max_log2
+                                        acc_sum = acc_sum * alpha
+                                        need_rescale = cutlass.Boolean(True)
                             any_rescale = prims.vote_sync(
                                 0xFFFFFFFF, need_rescale, prims.VoteSync.ANY
                             )
@@ -617,6 +624,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                         mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                         prev_phase,
                                     )
+                                prims.tcgen05_fence(
+                                    prims.Tcgen05Fence.AFTER_THREAD_SYNC
+                                )
                                 scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
                             neg_m = Float32(0.0) - m_log2
                             if not has_valid_mass:
@@ -693,6 +703,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 )
                             acc_sum = acc_sum + (a0 + a1) + (a2 + a3)
                             cute.arch.fence_view_async_tmem_store()
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
                                     mbar_arr.subview(MB_P_FULL + 0).data_ptr()
@@ -713,6 +724,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             mbar_wait(
                                 mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                             )
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         acc_sum = acc_sum + Float32(
                             prims.shfl_sync(
                                 thread_mask=0xFFFFFFFF,
@@ -770,6 +782,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 )
                                 for k in cutlass.range_constexpr(8):
                                     packed_o[blk * 8 + k] = p_lo[k]
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             prims.mbarrier_arrive(
                                 mbar_arr.subview(MB_O_EMPTY).data_ptr()
                             )
@@ -962,6 +975,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 )
                                 s_phase1 = s_phase1 ^ Int32(1)
                                 s_tmem_col = Int32(TMEM_S1_COL)
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             keep_word = next_keep
                             if local_t + Int32(1) < n_tiles:
                                 next_keep = load_membership_keep_word(
@@ -1072,15 +1086,22 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 if not has_valid_mass:
                                     m_log2 = t_max_log2
                                     has_valid_mass = cutlass.Boolean(True)
-                                elif t_max_log2 > m_log2 + Float32(
-                                    LAZY_REBASE_MARGIN_LOG2
-                                ):
-                                    alpha = cute.math.exp2(
-                                        m_log2 - t_max_log2, fastmath=True
-                                    )
-                                    m_log2 = t_max_log2
-                                    acc_sum = acc_sum * alpha
-                                    need_rescale = cutlass.Boolean(True)
+                                else:
+                                    if cutlass.const_expr(
+                                        cfg.softmax_rescale_threshold_log2 == 0.0
+                                    ):
+                                        should_rescale = t_max_log2 > m_log2
+                                    else:
+                                        should_rescale = (
+                                            t_max_log2 - m_log2
+                                        ) > Float32(cfg.softmax_rescale_threshold_log2)
+                                    if should_rescale:
+                                        alpha = cute.math.exp2(
+                                            m_log2 - t_max_log2, fastmath=True
+                                        )
+                                        m_log2 = t_max_log2
+                                        acc_sum = acc_sum * alpha
+                                        need_rescale = cutlass.Boolean(True)
                             any_rescale = prims.vote_sync(
                                 0xFFFFFFFF, need_rescale, prims.VoteSync.ANY
                             )
@@ -1098,6 +1119,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                         mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                         prev_phase,
                                     )
+                                prims.tcgen05_fence(
+                                    prims.Tcgen05Fence.AFTER_THREAD_SYNC
+                                )
                                 scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
                             neg_m = Float32(0.0) - m_log2
                             if not has_valid_mass:
@@ -1174,6 +1198,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 )
                             acc_sum = acc_sum + (a0 + a1) + (a2 + a3)
                             cute.arch.fence_view_async_tmem_store()
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
                                     mbar_arr.subview(MB_P_FULL + 0).data_ptr()
@@ -1194,6 +1219,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             mbar_wait(
                                 mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                             )
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         acc_sum = acc_sum + Float32(
                             prims.shfl_sync(
                                 0xFFFFFFFF, acc_sum, 16, 0x1F, prims.Shfl.BFLY
@@ -1247,6 +1273,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 )
                                 for k in cutlass.range_constexpr(8):
                                     packed_o[blk * 8 + k] = p_lo[k]
+                            prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                             prims.mbarrier_arrive(
                                 mbar_arr.subview(MB_O_EMPTY).data_ptr()
                             )
@@ -1314,6 +1341,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             )
                             s_phase1 = s_phase1 ^ Int32(1)
                             s_tmem_col = Int32(TMEM_S1_COL)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                         keep_word = next_keep
                         if local_t + Int32(1) < n_tiles:
@@ -1428,7 +1456,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             )
                             t_max = cute.math.max(t_max, peer_max, ftz=True)
 
-                        # Lazy online softmax rebase check (inline scale_o only if > +16 log2 jump!)
+                        # Online softmax rescale check (inline scale_o only when max rises past threshold).
                         tile_has_valid = t_max > Float32(-1.0e37)
                         t_max_log2 = t_max * softmax_scale_log2
                         need_rescale = cutlass.Boolean(False)
@@ -1437,13 +1465,22 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             if not has_valid_mass:
                                 m_log2 = t_max_log2
                                 has_valid_mass = cutlass.Boolean(True)
-                            elif t_max_log2 > m_log2 + Float32(LAZY_REBASE_MARGIN_LOG2):
-                                alpha = cute.math.exp2(
-                                    m_log2 - t_max_log2, fastmath=True
-                                )
-                                m_log2 = t_max_log2
-                                acc_sum = acc_sum * alpha
-                                need_rescale = cutlass.Boolean(True)
+                            else:
+                                if cutlass.const_expr(
+                                    cfg.softmax_rescale_threshold_log2 == 0.0
+                                ):
+                                    should_rescale = t_max_log2 > m_log2
+                                else:
+                                    should_rescale = (t_max_log2 - m_log2) > Float32(
+                                        cfg.softmax_rescale_threshold_log2
+                                    )
+                                if should_rescale:
+                                    alpha = cute.math.exp2(
+                                        m_log2 - t_max_log2, fastmath=True
+                                    )
+                                    m_log2 = t_max_log2
+                                    acc_sum = acc_sum * alpha
+                                    need_rescale = cutlass.Boolean(True)
 
                         any_rescale = prims.vote_sync(
                             0xFFFFFFFF,
@@ -1464,6 +1501,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                     mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
                                     prev_phase,
                                 )
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             scale_tmem_o_inline(tmem_base, alpha, tile_q=cfg.tile_q)
 
                         # Fused Softmax exp2 + BF16x2 pack + in-place TMEM P store
@@ -1546,6 +1584,9 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 # 2x64 P streaming: release first 64 keys to MMA while Softmax
                                 # computes exp2 on keys 64..127!
                                 cute.arch.fence_view_async_tmem_store()
+                                prims.tcgen05_fence(
+                                    prims.Tcgen05Fence.BEFORE_THREAD_SYNC
+                                )
                                 if s_slot == Int32(0):
                                     prims.mbarrier_arrive(
                                         mbar_arr.subview(MB_P_FULL + 0).data_ptr()
@@ -1557,6 +1598,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
 
                         acc_sum = acc_sum + (a0 + a1) + (a2 + a3)
                         cute.arch.fence_view_async_tmem_store()
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         if cutlass.const_expr(cfg.tile_q == 128):
                             if s_slot == Int32(0):
                                 prims.mbarrier_arrive(
@@ -1589,6 +1631,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                         mbar_wait(
                             mbar_arr.subview(MB_PV_DONE + 1).data_ptr(), last_phase
                         )
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
 
                     if cutlass.const_expr(cfg.tile_q == 64):
                         acc_sum = acc_sum + Float32(
@@ -1654,6 +1697,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             for k in cutlass.range_constexpr(8):
                                 packed_o[blk * 8 + k] = p_lo[k]
 
+                        prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
                         prims.mbarrier_arrive(mbar_arr.subview(MB_O_EMPTY).data_ptr())
 
                         if cutlass.const_expr(cfg.use_split_kv):
@@ -2622,6 +2666,37 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                             group=prims.CTAGroup.CTA_1,
                         )
+                    # On persistent work items after the first, ensure both prior
+                    # double-buffered MB_PV_DONE slots have flipped phase before
+                    # publishing S(0) so neither MMA slot reuse nor WG0's next
+                    # parity wait can observe a stale phase.
+                    if pv_global_idx >= Int32(2):
+                        prev_pv_g2 = pv_global_idx - Int32(2)
+                        prev_pv_phase2 = (prev_pv_g2 >> Int32(1)) & Int32(1)
+                        if (prev_pv_g2 & Int32(1)) == Int32(0):
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
+                                prev_pv_phase2,
+                            )
+                        else:
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
+                                prev_pv_phase2,
+                            )
+                    if pv_global_idx >= Int32(1):
+                        prev_pv_g1 = pv_global_idx - Int32(1)
+                        prev_pv_phase1 = (prev_pv_g1 >> Int32(1)) & Int32(1)
+                        if (prev_pv_g1 & Int32(1)) == Int32(0):
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
+                                prev_pv_phase1,
+                            )
+                        else:
+                            mbar_wait(
+                                mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
+                                prev_pv_phase1,
+                            )
+                    if prims.elect_sync():
                         prims.tcgen05_commit(
                             mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
                             group=prims.CTAGroup.CTA_1,
@@ -2718,6 +2793,26 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                 mbar_arr.subview(MB_XF_EMPTY + xf_slot).data_ptr(),
                                 group=prims.CTAGroup.CTA_1,
                             )
+                        # Wait for PV(g-1)'s MB_PV_DONE arrival before publishing
+                        # S(t+1): QK(t+1) MMAs are already queued on the Tensor
+                        # Core behind PV(t-1), and observing PV(g-1) establishes a
+                        # happens-before edge for the previous use of slot
+                        # (g+1)&1 before WG0 can wait on its next parity or MMA
+                        # can reuse that slot for PV(g+1).
+                        if t > Int32(0):
+                            prev_pv_g = pv_global_idx - Int32(1)
+                            prev_pv_phase = (prev_pv_g >> Int32(1)) & Int32(1)
+                            if (prev_pv_g & Int32(1)) == Int32(0):
+                                mbar_wait(
+                                    mbar_arr.subview(MB_PV_DONE + 0).data_ptr(),
+                                    prev_pv_phase,
+                                )
+                            else:
+                                mbar_wait(
+                                    mbar_arr.subview(MB_PV_DONE + 1).data_ptr(),
+                                    prev_pv_phase,
+                                )
+                        if prims.elect_sync():
                             if next_s_slot == Int32(0):
                                 prims.tcgen05_commit(
                                     mbar_arr.subview(MB_S_FULL + 0).data_ptr(),
@@ -2761,6 +2856,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             )
                             p_phase1 = p_phase1 ^ Int32(1)
                             p_tmem_col = Int32(TMEM_S1_COL)
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         accum_o = t != Int32(0)
 
                         # PV_d0(t) -> O[0..127]
@@ -2796,6 +2892,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                     mbar_arr.subview(MB_P_HI + 1).data_ptr(),
                                     cur_p_phase,
                                 )
+                            prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                             if prims.elect_sync():
                                 for ki in cutlass.range_constexpr(4):
                                     p_op = prims.make_tmem_ptr(
@@ -2902,6 +2999,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                         mbar_wait(mbar_arr.subview(MB_P_FULL + 1).data_ptr(), p_phase1)
                         p_phase1 = p_phase1 ^ Int32(1)
                         p_tmem_col = Int32(TMEM_S1_COL)
+                    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                     accum_tail = n_tiles != Int32(1)
 
                     # PV_d0(tail)
@@ -2935,6 +3033,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             mbar_wait(
                                 mbar_arr.subview(MB_P_HI + 1).data_ptr(), tail_p_phase
                             )
+                        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
                         if prims.elect_sync():
                             for ki in cutlass.range_constexpr(4):
                                 p_op = prims.make_tmem_ptr(

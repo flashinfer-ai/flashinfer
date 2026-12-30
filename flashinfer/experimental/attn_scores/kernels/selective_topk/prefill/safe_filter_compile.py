@@ -13,9 +13,11 @@ import functools
 import cutlass
 import cutlass.cute as cute
 from ..api import DTYPES
+from ...._compile_cache import disk_cached_compile
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("filter")
 def compile_filter(
     qkv,
     k,
@@ -61,6 +63,8 @@ def compile_filter(
     pair_unaligned=False,
     monotone_starts=False,
     split_block_epilogue=False,
+    fp16_acc=False,
+    gpu_arch=None,
 ):
     block_fp8 = qkv == "mxfp8"
     if block_fp8:
@@ -403,6 +407,34 @@ def compile_filter(
         heads == 64 or (heads == 32 and (native_bf16 or native_fp16))
     ):
         attrs.update(static_main_loop=True)
+    # fp16_acc (acc_dtype=torch.float16 of the wrapper): the QK dots accumulate in FP16 TMEM and feed the packed FP16
+    # head math directly. FP8; H4 (top_k 512, 1024 or 2048), H32 (top_k 2048 or 512), or H64 (top_k 2048).
+    if fp16_acc:
+        if not (
+            qkv == "fp8"
+            and native_fp16
+            and heads in (4, 32, 64)
+            and (
+                (heads == 4 and k in (512, 1024, 2048))
+                or (heads == 32 and k in (512, 2048))
+                or (heads == 64 and k == 2048)
+            )
+            and dtype == cutlass.Float16
+            and GEMM.__module__.endswith(".fp8_safe_filter")
+        ):
+            raise ValueError(
+                "fp16_acc requires the FP8 safe filter with native_fp16, FP16 logits and H4 (top_k 512, 1024 or 2048), "
+                "H32 (top_k 2048 or 512) or H64 (top_k 2048)"
+            )
+        # Standard 448/amax callers rescale Q tiles by 2**-9 (unit-scale Qwen skips the rescale).
+        # Clear dsv4_integer_period: FP16 accumulation uses the packed FP16 head-math pipe, not the FP32 ALU ReLU pipe.
+        attrs.update(acc_dtype=cutlass.Float16, fp16_acc=True, dsv4_integer_period=0)
+        # n is a multiple of 128: the K-scale index needs no clamp (same values).
+        if heads == 64 and aligned_k:
+            attrs.update(dsv4_aligned_k=True)
+        # H64 reads the whole tile in one TMEM load.
+        if heads == 64:
+            attrs.update(num_epi_subtiles=1)
     tensors = []
     for i, (d, shape) in enumerate(signature):
         dims = tuple(cute.sym_int() if x < 0 else x for x in shape)
@@ -445,5 +477,6 @@ def compile_filter(
             " --ptxas-options=--maxrregcount=96"
             if qkv == "fp8" and heads != 32 and not (native_bf16 or native_fp16)
             else ""
-        ),
+        )
+        + (f" --gpu-arch {gpu_arch}" if gpu_arch is not None else ""),
     )

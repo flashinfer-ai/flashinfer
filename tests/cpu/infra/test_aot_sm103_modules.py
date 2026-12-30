@@ -17,6 +17,7 @@ limitations under the License.
 from types import SimpleNamespace
 
 import pytest
+import torch
 from packaging.version import Version
 
 # SM100-named modules that SM103 loads at runtime, so a jit-cache built only for
@@ -281,6 +282,107 @@ def test_tinygemm2_is_prebuilt_for_every_arch_that_loads_it(monkeypatch, arch):
     registered = _registered_generators(monkeypatch, {arch: True})
 
     assert "gen_tinygemm2_module" in registered
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "arch",
+    ["sm80", "sm89", "sm90", "sm100", "sm103", "sm107", "sm110", "sm120", "sm121"],
+)
+def test_trtllm_utils_is_prebuilt_for_every_arch(monkeypatch, arch):
+    # The autotuner loads it (delay_kernel) on every arch.
+    registered = _registered_generators(monkeypatch, {arch: True})
+
+    assert "gen_trtllm_utils_module" in registered
+
+
+@pytest.mark.cpu_only
+def test_sm107_provider_ships_the_sm100_named_modules_it_loads(monkeypatch):
+    registered = _registered_generators(
+        monkeypatch, {"sm107": True, "sm107a_exact": True}
+    )
+
+    assert {
+        "gen_gemm_sm100_module",
+        "gen_gemm_sm100_module_cutlass_fp4",
+        "gen_gemm_sm100_module_cutlass_mxfp8",
+        "gen_mxfp8_quantization_sm100_module",
+        "gen_fp4_kv_quantization_module",
+        "gen_trtllm_comm_module",
+        "gen_trtllm_mnnvl_comm_module",
+        "gen_dcp_alltoall_module",
+    } <= registered
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["sm100", "sm103", "sm107", "sm110", "sm120", "sm121"])
+def test_mxfp8_quantize_is_prebuilt_for_every_sm10x_and_newer(monkeypatch, arch):
+    # mxfp8_quantize(backend="auto") loads this SM100-named module on SM >= 10.
+    registered = _registered_generators(monkeypatch, {arch: True})
+
+    assert "gen_mxfp8_quantization_sm100_module" in registered
+
+
+def _xqa_stub(*args, q_seq_len=1, use_ragged_q=False, **kwargs):
+    names = (
+        "input_dtype",
+        "kv_cache_dtype",
+        "page_size",
+        "head_dim",
+        "head_group_ratio",
+        "use_sliding_window",
+        "output_dtype",
+    )
+    a = {**dict(zip(names[: len(args)], args, strict=True)), **kwargs}
+    name = f"xqa:{a['head_dim']}:{a['head_group_ratio']}:{a['use_sliding_window']}"
+    if a["kv_cache_dtype"] is torch.uint8:
+        name += f":nvfp4:q{q_seq_len}:p{a['page_size']}"
+        return SimpleNamespace(name=name)
+    if q_seq_len > 1:
+        name += f":q{q_seq_len}:p{a['page_size']}"
+    return SimpleNamespace(name=name)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("arch", "expected"),
+    [("sm90", True), ("sm120", True), ("sm121", True), ("sm100", False)],
+)
+def test_xqa_extra_head_group_ratios(monkeypatch, arch, expected):
+    from flashinfer import aot
+
+    registered = _registered_generators(
+        monkeypatch, {arch: True}, overrides={"gen_xqa_module": _xqa_stub}
+    )
+
+    extra = {
+        f"xqa:{head_dim}:{ratio}:False"
+        for head_dim, ratio in aot.XQA_EXTRA_HEAD_DIM_GROUP_RATIOS
+    }
+    assert "xqa:256:6:False" in extra
+    if expected:
+        assert extra <= registered
+    else:
+        assert not extra & registered
+    spec_dec = {f"xqa:256:6:False:q{q}:p{p}" for q in (2, 3, 4) for p in (16, 32, 64)}
+    if expected:
+        assert spec_dec <= registered
+    else:
+        assert not spec_dec & registered
+    nvfp4 = {
+        f"xqa:{hd}:{r}:False:nvfp4:q{q}:p{p}"
+        for hd, r in aot.XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS
+        for q in (1, 2, 3, 4)
+        for p in (16, 32, 64)
+    }
+    assert "xqa:128:4:False:nvfp4:q4:p64" in nvfp4
+    # NVFP4 KV runs only on SM12x.
+    if arch in ("sm120", "sm121"):
+        assert nvfp4 <= registered
+    else:
+        assert not nvfp4 & registered
+    # The 1/2/4/8 product is unchanged.
+    assert "xqa:256:8:False" in registered
 
 
 @pytest.mark.cpu_only

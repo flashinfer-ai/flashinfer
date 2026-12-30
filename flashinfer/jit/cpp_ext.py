@@ -29,9 +29,6 @@ _WINDOWS_OBJECT_PATH_BUDGET = 230
 is_windows = platform.system() == "Windows"
 logger = logging.getLogger(__name__)
 
-_CCCL_TCGEN05_HEADER = Path("cuda/__ptx/instructions/generated/tcgen05_ld.h")
-_EXPECTED_CCCL_OUT_TOKENS = 6736
-
 
 def parse_env_flags(env_var_name) -> List[str]:
     env_flags = os.environ.get(env_var_name)
@@ -163,61 +160,6 @@ def get_cuda_include_overlay(cuda_home: str) -> Optional[Path]:
     return overlay_dir
 
 
-@functools.cache
-def _get_cccl_include_overlay(source_header: Path, overlay_dir: Path) -> Path:
-    original = source_header.read_bytes()
-    content = original.decode("utf-8")
-    if re.search(r"^\s*#\s*define\s+__out\b", content, re.MULTILINE):
-        raise RuntimeError(f"Unexpected __out macro definition in {source_header}")
-    if re.search(r"\b__cccl_out\b", content):
-        raise RuntimeError(f"Replacement identifier already exists in {source_header}")
-
-    count = len(re.findall(r"\b__out\b", content))
-    if count != _EXPECTED_CCCL_OUT_TOKENS:
-        raise RuntimeError(
-            f"Expected {_EXPECTED_CCCL_OUT_TOKENS} __out tokens in {source_header}, "
-            f"found {count}"
-        )
-    patched = re.sub(r"\b__out\b", "__cccl_out", content).encode("utf-8")
-    overlay_header = overlay_dir / _CCCL_TCGEN05_HEADER
-    if not overlay_header.exists() or overlay_header.read_bytes() != patched:
-        overlay_header.parent.mkdir(parents=True, exist_ok=True)
-        temporary_header = overlay_header.with_name(
-            f"{overlay_header.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
-        try:
-            temporary_header.write_bytes(patched)
-            os.replace(temporary_header, overlay_header)
-        finally:
-            temporary_header.unlink(missing_ok=True)
-    return overlay_dir
-
-
-def get_cccl_include_overlay() -> Optional[Path]:
-    """Create a writable Windows overlay for CCCL's SAL-conflicting header."""
-    if not is_windows:
-        return None
-
-    source_header = next(
-        (
-            include_dir / _CCCL_TCGEN05_HEADER
-            for include_dir in jit_env.CCCL_INCLUDE_DIRS
-            if (include_dir / _CCCL_TCGEN05_HEADER).is_file()
-        ),
-        None,
-    )
-    if source_header is None:
-        raise RuntimeError(
-            f"CCCL header {_CCCL_TCGEN05_HEADER} was not found under "
-            f"{jit_env.CCCL_INCLUDE_DIRS}"
-        )
-
-    overlay_dir = jit_env.FLASHINFER_GEN_SRC_DIR / "_cccl_include_overlay"
-    if not (overlay_dir / _CCCL_TCGEN05_HEADER).is_file():
-        _get_cccl_include_overlay.cache_clear()
-    return _get_cccl_include_overlay(source_header.resolve(), overlay_dir.resolve())
-
-
 def _write_if_changed(target: Path, data: bytes) -> None:
     if target.exists() and target.read_bytes() == data:
         return
@@ -346,9 +288,6 @@ def build_common_cflags(
     cuda_include_overlay = get_cuda_include_overlay(cuda_home)
     if cuda_include_overlay is not None:
         common_cflags.append(f'-I"{cuda_include_overlay}"')
-    cccl_include_overlay = get_cccl_include_overlay()
-    if cccl_include_overlay is not None:
-        common_cflags.append(f'-I"{cccl_include_overlay}"')
     spdlog_include_overlay = get_spdlog_include_overlay()
     if spdlog_include_overlay is not None:
         common_cflags.append(f'-I"{spdlog_include_overlay}"')

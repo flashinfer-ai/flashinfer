@@ -167,15 +167,17 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
     # Rail barrier spin bound before trapping (about 30 s at 2 GHz): a hang here means a remote node
     # never reached its tail, which is a protocol error, not a slow peer.
     rail_barrier_timeout_cycles: ClassVar[int] = 60_000_000_000
-    # Hidden elements reduced per warp pass (32 per lane).
+    # Combine gather-reduce chunk: hidden elements per pass of one warp (32 per lane, 64 B BF16 per
+    # top-k slot). 512 and 256 were measured neutral to worse at N2R4 and N4R8.
     combine_chunk_elements: ClassVar[int] = 1024
     # Per-CTA SMEM cache of the owners' fc2_done targets and "seen done" flags, indexed by node
     # expert (owner in node x experts + local expert): the gather decodes a route with SMEM reads
-    # instead of two NVLink round trips per top-k slot.
+    # instead of two NVLink round trips per top-k slot (phase stamps: 69 us of gather after the last
+    # FC2 tile at N4R8 against legacy's 8 us before the cache).
     relay_fc2_target_smem_region: ClassVar[str] = "internode.relay_smem.fc2_targets"
     relay_fc2_done_smem_region: ClassVar[str] = "internode.relay_smem.fc2_done"
     # Chunk groups per message in the gather: work item = (message, group); more groups = more NVLink
-    # round trips in flight per message across warps.
+    # round trips in flight per message across warps (IKET: about 3 us per 1024-element chunk).
     combine_gather_groups: ClassVar[int] = 4
     # Named barrier on which the relay warps arrive after the SMEM cache build and the epilogue warps
     # wait before joining the gather. Id 11 is the NVLink component's standalone_size_barrier_id,
@@ -769,7 +771,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         iket.range_push("relay.copy_intra_records")
         # Copy the intra records (and scores) from the router's staging layout into the final layout:
         # one pass over the intra positions of the rank, the expert of a position found against the
-        # running prefix of the intra counts held in registers, four positions in flight per thread.
+        # running prefix of the intra counts held in registers, four positions in flight per thread
+        # (the per-expert loop with its dependent base loads took 16 us at N2R4 T=256 under IKET).
         intra_count = router.intra_count_tensor(workspace)
         final_bases = router.final_pool_base_tensor(workspace)
         staging_bases = router.pool_expert_base_tensor(workspace)
@@ -885,10 +888,12 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
     def epilogue_tail_body(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer, epilogue_warp: Int32) -> None:
         """Epilogue warp after its last tile: join the gather as combine worker ``relay_warp_count + epilogue_warp``.
 
-        Epilogue warps join the gather after their last FC2 tile. With
-        phase interleaving, the items become ready at the end of FC2.
-        The join barrier orders the relay warps' shared-memory cache before
-        the first epilogue-warp read. The relay warps only arrive.
+        The epilogue warps are idle from their last FC2 tile to the kernel end, which is exactly the
+        window in which the gather runs (phase_interleave finishes every expert together, so the items
+        become ready only at the end of FC2): joining doubles the worker warps (N4R8 phase stamps
+        before the join: 32 us after the last FC2 tile for about 4.3 items per relay warp). The join
+        barrier orders the relay warps' SMEM cache build before the first epilogue-warp read; the
+        relay warps only arrive on it.
         """
         if cutlass.const_expr(self.relays):
             thread_idx, _, _ = cute.arch.thread_idx()
@@ -1037,8 +1042,12 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                 # since layout_ready); the gather reads no message bytes.
                 header_address = self._relay_header_address(Int32(src_slot), message)
                 partial_row = partial_address + Int64(src_slot) * Int64(router.combine_range_bytes) + Int64(message) * Int64(router.combine_row_bytes)
-                # Decode routes once per message. Load all route words and
-                # weights before use, then check the top-k owners in parallel.
+                # Route decode once per message (warp-uniform values). Every route word and weight
+                # is loaded before any dependent use (one round trip for the message instead of one per
+                # slot), and the owners' completion is checked by one lane per top-k slot at the same
+                # time (one round trip instead of four in sequence): the decode used to cost more
+                # than the row gather itself (N4R8 phase stamps: 39 us after FC2 for about 4.3 items
+                # per warp).
                 iket.range_push("relay.gather_route_decode")
                 route_words = []
                 raw_weights = []
@@ -1122,7 +1131,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
                     for element in cutlass.range_constexpr(lane_elements):
                         acc[element] = cutlass.Float32(0.0)
                     # Latency-bound gather (NVLink loads from the owners): issue every slot's vectors of
-                    # the chunk before the first FMA so the chunk costs one round trip, not one per slot.
+                    # the chunk before the first FMA so the chunk costs one round trip, not one per slot
+                    # (2026-09-28 IKET: 25-30 us per message with per-slot load -> FMA -> load).
                     chunk_values = []
                     for topk_slot in cutlass.range_constexpr(self.topk):
                         values = cute.make_rmem_tensor((lane_elements,), cutlass.BFloat16)
@@ -1218,7 +1228,7 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         cute.arch.sync_warp()
         iket.range_pop()
         iket.range_push("relay.return_put")
-        # One lane per source node issues its return put.
+        # One lane per source node; a sequential node-rotated issue order was measured to land no earlier.
         if lane < Int32(slots):
             self._issue_return_put(lane)
         cute.arch.sync_warp()
@@ -1337,7 +1347,8 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         """Every relay warp of every CTA (but SM0 warp 0): push the relay records of this rank's landed messages to their owners.
 
         Thread ``g`` of the grid-wide scanner space handles messages ``g, g + G, ...`` of every
-        source slot landed at this rank. The route words and weights are read from the header
+        source slot landed at THIS rank (the pull-style scan of every node message by every rank
+        took up to 340 us at N4R8 under IKET). The route words and weights are read from the header
         plane that landed with the Step 3 row, so the scan overlaps the payload flight. A route word naming an expert of node-local
         owner ``o`` becomes one record at the next free row of the owner's (expert, slot, this rank)
         bucket: the owner's published ``relay_base`` plus this rank's fill counter of the (owner,
@@ -1368,8 +1379,9 @@ class TokenCommInternodeGin(TokenCommNonDeterministic):
         push_fill = workspace.tensor(router.layout_push_fill_region)
         records_address = workspace.ptr(router.final_records_region).toint()
         written_address = workspace.ptr(router.relay_written_region).toint()
-        # Flatten (slot, message) so each thread can serve consecutive messages
-        # without serializing one message per source slot.
+        # One flattened (slot, message) index space: at T=256 the 525 messages of a rank at N4R8 fit one
+        # per thread (the per-slot loop gave the same threads one message per slot, serially: SM0's
+        # scan took 43 us in the N4R8 phase stamps against 17 us at N2R4).
         slot_counts = []
         total_messages = Int32(0)
         for slot_index in cutlass.range_constexpr(slots):

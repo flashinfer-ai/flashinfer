@@ -57,10 +57,11 @@ requantization. Hidden and intermediate sizes must be multiples of 128.
 BF16 inputs use fused quantization and route staging; `quantize_input=False`
 accepts packed FP4 input and E8M0 scales in `MoEEpTensors.scales`.
 
-W4A4 defaults to tile K256 with standard inference or GenPhase. GenPhase retains
-its N128/N256, uniform CGA4, BF16-combine and capacity constraints; the N64
-FP8 decode path is not admitted. Native tuning and caches distinguish W4A4
-from NVFP4 and mixed MXFP4/MXFP8. The benchmark accepts `--quant-kind mxfp4`.
+W4A4 defaults to tile K256 with standard inference or GenPhase. W4A4 GenPhase
+uses N128 or N256, BF16 combine, and a capacity of at most 1,024 tokens per
+rank. Cluster options are listed under [Decode scheduling](#explicit-decode-scheduling).
+Native tuning and caches distinguish W4A4 from NVFP4 and mixed MXFP4/MXFP8.
+The benchmark accepts `--quant-kind mxfp4`.
 
 Routing value checks are disabled by default. With
 `FLASHINFER_SM107_MEGA_CHECK_ROUTES=1`, contiguous BF16 inputs and top-k up to 32
@@ -211,6 +212,15 @@ and a dictionary overrides fields. `knobs="auto"` also permits collective
 tuning during a FlashInfer `autotune_v2()` warmup. It uses the same candidates
 and sampled numerical checks as the offline tuner.
 
+Distributed NVFP4, MXFP8, MXFP4 and MXFP8 × MXFP4 SwiGLU inference uses the
+cache-miss schedule when launch controls are omitted, with BF16, NVFP4 or
+MXFP8 combine. It uses 4×1 preferred clusters with a 2×1 fallback and runs
+without a cache lookup. With `in_kernel_fc2_reduce=True` it uses the same
+schedule and keeps in-kernel reduction, which a cache miss under
+`knobs="cache"` does not. An explicit schedule, work assignment, bulk FC2
+setting, epilogue flags, or fixed knob dictionary keeps the manual defaults
+for the remaining controls.
+
 Automatic selection checks FlashInfer records first, then the MegaMoE cache
 file, using the same capacity/live-token buckets and numerical compatibility
 rules. Replay can import a compatible file record into memory. Tuning requires
@@ -249,9 +259,12 @@ are not read or written by the v1 JSON API.
 and raise before cache lookup or tuning. Prepare workspaces with the desired
 capacities instead; selection retains MegaMoE's capacity/live-token lookup.
 
-The default measurement preserves the native CUDA-event loop. Explicit
-`MeasurementPolicy(execution_mode="eager")` includes per-call host overhead;
-`execution_mode="cuda_graph"` captures and replays the prepared candidate.
+The default measurement captures eight launches of the prepared candidate in
+one CUDA graph and, after eight warm-up replays, times replays with CUDA events.
+A sample then holds no Python launch code. Explicit
+`MeasurementPolicy(execution_mode="eager")` times eager launches and includes
+per-call host overhead; `execution_mode="cuda_graph"` replays one launch per
+sample.
 `cold_l2=True` flushes L2 before each measured invocation, outside its timed
 interval. Every mode measures the kernel boundary without input staging and
 takes the median of matched maximum-rank samples. Policies have separate cache
@@ -435,8 +448,8 @@ timeout --kill-after=15s 3600s torchrun --standalone --nproc_per_node=4 \
 
 The tuner verifies collective candidate agreement, rejects invalid geometry
 before symmetric allocation, prepares each candidate on every rank before
-launching, checks sampled outputs against a Torch oracle, then measures isolated
-CUDA-event launches. Preparation failures are reported across the EP group. It reduces each iteration with
+launching, checks sampled outputs against a Torch oracle, then times CUDA graph
+replays of the candidate with CUDA events. Preparation failures are reported across the EP group. It reduces each iteration with
 MAX across ranks before taking the median. Only a candidate passing the
 numerical checks can enter the cache. Runtime failures stop the job;
 relaunch in fresh workers instead of continuing on a failed CUDA context.
@@ -491,11 +504,11 @@ the number of live tokens.
 Gather4 issuance follows the live rows in each tile, including partially
 filled tiles, while retaining matching barrier transaction counts.
 
-For N64 with `world_size > 1`, use `schedule_policy=("grouped", None)`.
-Multirank phase-interleave is rejected before allocation or compilation after
-an EP2 liveness failure. `is_valid_sm107` applies this same restriction when
-filtering the candidate menu for a concrete configuration. EP1 phase-interleave
-remains admitted; the N128/N256 schedule rules are unchanged.
+For N64 with `world_size > 1`, use grouped scheduling or routed Decode with a
+uniform `(4, 1)` cluster. That Decode geometry also admits MXFP8 E5M2 and
+MXFP4 activations with the tile K for their format. Multirank N64
+phase-interleave is unsupported. The same restrictions apply to tuner
+candidates. EP1 phase-interleave remains available.
 
 Retune to compare the additional candidates for your workload. The default
 kernel family remains `inference`; these candidates do not automatically
@@ -512,16 +525,93 @@ rebuilding execution state. GenPhase keeps its existing workspace interface.
 
 ### Explicit decode scheduling
 
-GenPhase accepts `schedule_policy=('decode', None)` with
-`work_id_mode='atomic_counter'`. The second value is an optional positive FC1
-lead; `None` schedules all FC1 tiles of a stream before its FC2 tiles. Shared
-experts and batch-invariant execution are not supported with this schedule.
-Multirank N64 retains grouped scheduling.
+GenPhase Decode uses the atomic work allocator. It supports uniform `(4, 1)`
+and `(2, 1)` clusters at N128 and N256. In `schedule_policy=("decode", lead)`,
+set the FC1 lead to an integer from 0 to 65535 or use `None` to issue all
+FC1 tiles in a stream before its FC2 tiles. Shared experts can use Decode
+with separate BF16 reduction. Multirank Decode with shared experts requires
+N128 or N256. Batch-invariant GenPhase uses grouped scheduling.
 
 Select this schedule explicitly when comparing a provider integration that used
 it. Match `epi_flag_batches` too: `(1, 4)` and the default `(4, 2)` have different
-completion schedules. Defaults and the automatic tuning menu are unchanged;
-validate the chosen settings on the application's routing and full decode graph.
+completion schedules. The automatic search tries `("decode", None)` on N128 and
+N256 in addition to grouped and phase-interleave. Select N64 Decode explicitly.
+
+Set `knobs={"genphase_pusher_ctas": (43, 24)}` to use 43 communication
+pushers, including 24 for scales. Callers of
+`get_symm_buffer_for_sm107_block_scaled_mega_moe` pass
+`genphase_pusher_ctas=(43, 24)` directly. The default is 27 pushers,
+including 8 for scales. The default search does not vary these counts.
+An override must fit the entire communication grid on the device in one
+resident wave, including one CTA per rank, the helper CTA, and cluster padding.
+
+### Die-aware decode (`die_aware`)
+
+A Rubin GPU has two dies (locality domains), each reading its own memory at
+about twice the bandwidth of the other's; ordinary allocations interleave both.
+The decode schedule has two die-aware forms, selected with `die_aware` on the
+NVFP4 backend config:
+
+- `"on"` halves every expert's weight rows between the dies' memory (die-major:
+  entry `half * E + e` holds expert `e`'s half) and has each die's clusters claim
+  their own half first; each half must be a whole number of 128-row scale blocks
+  and of cluster tiles (512 rows at cluster `(4, 1)`, 256 at `(2, 1)`; tuning
+  tries both clusters, `(4, 1)` first).
+- `"expert_half"` homes the first and the second half of the local experts on
+  one die each; it needs an even local expert count, and when few experts are
+  routed the two dies get unequal work.
+
+Pass standard-layout weights as usual: the backend copies them into the
+placement when it prepares them. Weights it already placed for the mode, in the
+mode's layout, such as another layer's `get_transformed_weights()`, are used as
+they are (one copy shared by the layers). The ranks prepare their weights
+together, as part of the layer's construction: if the validation of the weight
+pack or of the config's NVFP4 scalars (`fc1_alpha`, `fc2_alpha`,
+`fc1_norm_const`, tensors of each rank's experts), the preprocessing or the
+placement fails on any rank (e.g. a pack with the wrong expert count, a weight
+of the wrong shape, no locality-domain memory left), every rank raises. The
+layer then runs GenPhase with `schedule_policy=('decode', lead)` (a cached or
+explicit non-decode schedule is replaced by `('decode', None)`, and under `"on"`
+a `(4, 1)` cluster whose tiles do not fit the dies' halves by `(2, 1)`), so
+`kernel_variant="genphase"`, no shared expert and `batch_invariant=False` are
+required, and automatic tuning searches the decode tiles (workspace tuning
+searches GenPhase only, for `kernel_variant="auto"` too). Each CTA's die comes
+from `cute.arch.locality_domain_id`; where the CuTe DSL lacks it, from `%smid`
+and the SM-to-die table probed once per device. With separate top-k reduction
+(the default), outputs are bit-identical to the die-blind decode schedule's; the
+opt-in in-kernel reduction (`in_kernel_fc2_reduce=True`) accumulates in an order
+that varies between runs, so its outputs are not.
+
+Both forms launch more CTAs than the larger die has SMs, so an SM budget
+(`max_sm_count`) must leave that many; the kernel refuses a smaller one. `"on"`
+needs a resident cluster on each die, because a die never takes the other's FC1
+work: it refuses a launching stream that cannot use every SM (a green context,
+an MPS share) or whose SM count the driver cannot report; work running
+concurrently on one die delays its launch until that work ends. The ranks agree
+on each launching stream at their first eager launch on it, with that launch's
+preparation (the workspace's compile, at its first launch): a collective step,
+so they must take up their launch streams in the same order. A stream is told
+by the driver's stream ID (`cuStreamGetId`), as a new stream can get a destroyed
+one's handle. If any rank's stream falls short, its ID cannot be reported or its
+preparation fails, every rank raises before any launches. A first launch under
+CUDA graph capture checks the rank's own stream (nothing executes during
+capture). `"expert_half"` has no such requirement.
+
+The placed weights are driver memory (`flashinfer.locality_domain`), outside
+PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the
+layer's own copy, after a device synchronize, so call it while no CUDA graph
+capture is underway on the device on any stream; memory that other references
+kept alive (aliases from `get_transformed_weights()`) returns at the next
+placement on the device, or with
+`flashinfer.locality_domain.release_deferred(device)` once those references are
+gone and the CUDA graphs reading them have retired.
+
+On DeepSeek-V3-sized experts at EP4, `"on"` ran 5-14% faster than the tuned
+GenPhase configuration from 1 to 512 tokens per rank. Placed weights slow the
+die-blind schedules by about 5% (each tile's weights then sit in one die's
+memory), and the standard kernel does not read the die-major layout, so the
+option suits layers that run GenPhase decode only, such as dedicated decode
+instances.
 
 ## Quantized combine selection
 
@@ -542,3 +632,6 @@ The peer-facing bulk store does not support FP4 payloads. With
 when `standalone_warps` or `reuse_dispatch_warps` returns the data from a local
 buffer. The NVFP4 combine cache fallback keeps epilogue warps and disables bulk
 stores. MXFP8 combine supports the peer-facing bulk store.
+
+With NVFP4 combine and a local bulk store, set `knobs={"fc2_scale_tma": True}`
+to store the scales with TMA. It defaults to off.

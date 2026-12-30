@@ -1091,6 +1091,19 @@ class GmemCResource(MemoryResource):
             )
 
         if cutlass.const_expr(
+            (self.cfg.has_per_token_sf_a and self.sPerTokenSfA is not None)
+            or (self.cfg.has_per_token_sf_b and self.sPerTokenSfB is not None)
+            or (self.cfg.has_bias_m and self.sBias is not None)
+        ):
+            # The previous tile's epilogue may still read the old per-token scale and bias
+            # rows (a thread reads rows other lanes wrote), as in _load_fused_finalize_rows.
+            # Each refill below ends with a barrier, so one leading barrier covers all three.
+            prims.barrier_cta_sync(
+                barrier_id=6,
+                thread_count=self.cfg.warp_layout.num_epilogue_warps * WARP_SIZE,
+            )
+
+        if cutlass.const_expr(
             self.cfg.has_per_token_sf_a and self.sPerTokenSfA is not None
         ):
             tidx, _, _ = cute.arch.thread_idx()

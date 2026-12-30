@@ -18,6 +18,8 @@ import cutlass.cute as cute
 @cute.jit
 def pdl_prologue(enabled: cutlass.Constexpr):
     if cutlass.const_expr(enabled):
+        # K2 may read Q/W/K and metadata before its wait: keep this wait
+        # before the trigger so those inputs are already visible to K2.
         # Every thread waits before global reads, writes or arena reuse.
         cute.arch.griddepcontrol_wait()
         # This permits launch overlap, not early access to this kernel's data.

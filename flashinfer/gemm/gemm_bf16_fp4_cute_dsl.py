@@ -22,23 +22,15 @@ from ..fused_moe.utils import (
 from ..utils import _get_stream_cache_buf, get_compute_capability, get_device_sm_count
 from .gemm_base import _check_cute_dsl_availability
 from .gemm_bf16_fp4 import _cute_dsl_uses_sm100_layout, _unswizzle_sf_128x4
-
-_BF16_FP4_ALPHA_ONE_CACHE: dict = {}
+from .gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 
 
 def _prepare_bf16_fp4_alpha(
     alpha: Optional[torch.Tensor], device: torch.device
 ) -> torch.Tensor:
     """Normalize ``alpha`` to a ``(1,) float32`` tensor for the kernel."""
-    if alpha is None:
-        cached = _BF16_FP4_ALPHA_ONE_CACHE.get(device)
-        if cached is None:
-            cached = torch.tensor([1.0], dtype=torch.float32, device=device)
-            _BF16_FP4_ALPHA_ONE_CACHE[device] = cached
-        return cached
-    if alpha.dim() == 0:
-        return alpha.to(device=device, dtype=torch.float32).unsqueeze(0)
-    return alpha.to(device=device, dtype=torch.float32).reshape(1)
+    # The cached 1.0 lives in _prepare_alpha_for_launch.
+    return _prepare_alpha_for_launch(alpha, device)
 
 
 def _select_bf16_fp4_tile_shape(
@@ -89,7 +81,10 @@ def _select_bf16_fp4_k_splits(
         # Split only the tile shapes that the tactic space pairs with splits.
         return 1
     tiles = -(-m // tile_m) * -(-n // tile_n)
-    if tiles * 3 > sm_count:
+    # For multi-row decode with a long K, halving the mainloop pays for the
+    # reduction launch even when the unsplit grid occupies half a wave.
+    max_tiles = sm_count // (2 if m > 1 and k >= 2048 else 3)
+    if tiles > max_tiles:
         return 1
     k_tiles = k // tile_k
     for splits in (8, 4, 2):

@@ -2937,11 +2937,14 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "max_kv_len",
         "validate",
         "out_scale",
+        "tuning",
         "enable_pdl",
     )
     one_shot_parameters = inspect.signature(batch_decode_with_paged_kv_cache).parameters
     assert one_shot_parameters["out_scale"].kind is inspect.Parameter.KEYWORD_ONLY
     assert one_shot_parameters["out_scale"].default is None
+    assert one_shot_parameters["tuning"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert one_shot_parameters["tuning"].default is None
     assert tuple(inspect.signature(BatchDecodePagedTSWrapper.__init__).parameters) == (
         "self",
         "kv_layout",
@@ -2975,11 +2978,14 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "softmax_scale",
         "output_scale",
         "out_scale_dtype",
+        "tuning",
         "enable_pdl",
     )
     plan_parameters = inspect.signature(BatchDecodePagedTSWrapper.plan).parameters
     assert plan_parameters["out_scale_dtype"].kind is inspect.Parameter.KEYWORD_ONLY
     assert plan_parameters["out_scale_dtype"].default is None
+    assert plan_parameters["tuning"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert plan_parameters["tuning"].default is None
     run_parameters = inspect.signature(BatchDecodePagedTSWrapper.run).parameters
     assert tuple(run_parameters) == (
         "self",
@@ -3669,17 +3675,29 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
         mask_type="causal",
         page_size=4,
     )
-    # This BS8/Hkv1 geometry resolves to fused split-KV on GB300. Starting
-    # from nonzero workspace bytes proves preparation owns the sole explicit
-    # counter initialization.
-    assert plan.workspace.split_kv_counter.numel() > 1
+    # Starting from nonzero workspace bytes proves preparation owns the sole
+    # explicit zero-at-rest state initialization across the entire tail-anchored
+    # control slice. Standalone-reducer plans do not touch split_kv_counter
+    # (keeping its view at (1, 1, 1)).
+    assert plan.requested_splits > 1
+    if plan.compiled_reducer is not None:
+        assert plan.workspace.split_kv_counter.shape == (1, 1, 1)
+    state_offset = plan.workspace.cu_seqlens_q.data_ptr() - workspace.data_ptr()
+    assert 0 <= state_offset < workspace.numel()
+    state_tail = workspace[state_offset:]
+    assert state_tail.numel() > 1
+    assert not torch.count_nonzero(state_tail).item()
     assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(plan.workspace.cu_seqlens_q).item()
+    assert not torch.count_nonzero(plan.workspace.attention_sinks).item()
+    assert not torch.count_nonzero(plan.workspace.route_order_counter).item()
 
     dynamic_q = case.q.clone()
     eager_out = torch.empty_like(representative_out)
     assert (
         plan.run(
             dynamic_q,
+            packed_cache,
             out=eager_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3687,13 +3705,14 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
         is eager_out
     )
     _assert_case_correct(eager_out, case)
-    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(state_tail).item()
 
     graph_out = torch.empty_like(representative_out)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = plan.run(
             dynamic_q,
+            packed_cache,
             out=graph_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3702,11 +3721,12 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     graph.replay()
     torch.cuda.synchronize()
     _assert_case_correct(graph_out, case)
-    assert not torch.count_nonzero(plan.workspace.split_kv_counter).item()
+    assert not torch.count_nonzero(state_tail).item()
 
     with pytest.raises(ValueError, match="query must preserve"):
         plan.run(
             dynamic_q[:4],
+            packed_cache,
             out=graph_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -4019,6 +4039,7 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
         )
         result = plan.run(
             case.q,
+            packed_cache,
             out=prepared_output,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -4221,6 +4242,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
         )
         plan.run(
             case.q,
+            packed_cache,
             out=prepared_output,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -5249,7 +5271,9 @@ def _check_workspace_and_graph(
     def run_plan():
         return plan.run(
             case.q,
+            case.paged_kv_cache,
             out=explicit_out,
+            kv_scale_factors=kv_scale_factors,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
         )
@@ -7423,8 +7447,31 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
                         128,
                     )
                 specs.append(spec)
-        # FP8 page-4 subpage plans always split with the separate reducer.
-        # At batch 160 / Hkv 2, their 320 counters exceed the reserve but still plan.
+        # FP8 page-4 subpage plans always split with the separate reducer;
+        # standalone reducers never touch split_kv_counter, so batch 160 / Hkv 2
+        # keeps counter_shape=(1, 1, 1) and the same tail layout as other plans.
+        fp8_subpage_spec = decode_launch.resolve_decode_launch_spec(
+            0,
+            160,
+            16,
+            2,
+            128,
+            4,
+            4096,
+            1,
+            "float8_e4m3fn",
+            "float8_e4m3fn",
+            "float8_e4m3fn",
+            "bfloat16",
+            "HND",
+            "causal",
+            False,
+            -1,
+            16,
+        )
+        assert fp8_subpage_spec.config.use_separate_reduction_kernel
+        assert fp8_subpage_spec.scratch_shapes[2] == (1, 1, 1)
+        specs.append(fp8_subpage_spec)
         assert (
             decode_module.get_prims_ts_batch_decode_workspace_size(
                 batch_size=160,
@@ -7453,22 +7500,43 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
     layouts = [
         decode_launch.make_decode_workspace_layout(
             spec.scratch_shapes,
-            torch.float16,
+            torch.bfloat16 if spec is fp8_subpage_spec else torch.float16,
             use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
             use_split_kv=spec.config.use_split_kv,
             scratch_reserve=spec.scratch_reserve,
         )
         for spec in specs
     ]
-    buffer = torch.zeros(
-        max(layout.total_bytes for layout in layouts), dtype=torch.uint8
+    buffer = torch.full(
+        (max(layout.total_bytes for layout in layouts),), 0x5A, dtype=torch.uint8
     )
     views = [decode_launch.bind_decode_workspace(buffer, layout) for layout in layouts]
+    assert len({view.cu_seqlens_q.data_ptr() for view in views}) == 1
+    assert len({view.attention_sinks.data_ptr() for view in views}) == 1
     assert len({view.split_kv_counter.data_ptr() for view in views}) == 1
+    assert len({view.route_order_counter.data_ptr() for view in views}) == 1
+    state_slices = [
+        decode_launch.decode_workspace_state_slice(buffer, layout) for layout in layouts
+    ]
+    assert len({(s.data_ptr(), s.numel()) for s in state_slices}) == 1
+    state_slices[0].zero_()
+    for view in views:
+        for state_tensor in (
+            view.cu_seqlens_q,
+            view.attention_sinks,
+            view.split_kv_counter,
+            view.route_order_counter,
+        ):
+            assert not torch.any(state_tensor)
     state_begin = min(
         tensor.data_ptr()
         for view in views
-        for tensor in (view.split_kv_counter, view.cu_seqlens_q, view.attention_sinks)
+        for tensor in (
+            view.split_kv_counter,
+            view.cu_seqlens_q,
+            view.attention_sinks,
+            view.route_order_counter,
+        )
     )
     for view in views:
         for partial in (view.partial_o, view.partial_stats):
@@ -10818,13 +10886,38 @@ def test_attention_ts_decode_final_statistics(
 
     out, lse = run(return_lse=True)
     state = wrapper.plan_state
-    counts = (1, state.config.splits_kv, 2) if state.config.use_split_kv else (1,)
+    # Compact runtime split-KV plans size partial buffers for
+    # ``state.requested_splits``, while ``state.config.splits_kv`` carries the
+    # compiled kernel's SM-wide capacity bound. Keep runtime fanout overrides
+    # within the planned workspace capacity so extra splits cannot write past
+    # ``partial_o`` / ``partial_stats``.
+    can_override_splits = state.config.use_split_kv and state.config.runtime_split_kv
+    planned_splits = state.requested_splits
+    counts = (
+        tuple(dict.fromkeys((1, planned_splits, min(2, planned_splits))))
+        if can_override_splits
+        else (planned_splits,)
+    )
     for count in counts:
-        if state.config.use_split_kv:
+        if can_override_splits:
             wrapper.plan_state = replace(state, requested_splits=count)
+        out.fill_(torch.nan)
+        lse.fill_(torch.nan)
         run(out=out, lse=lse)
-        torch.testing.assert_close(out.float(), ref, atol=0.02, rtol=0.05)
-        torch.testing.assert_close(lse, expected, atol=0.015, rtol=0.002)
+        torch.testing.assert_close(
+            out.float(),
+            ref,
+            atol=0.02,
+            rtol=0.05,
+            msg=lambda m, c=count: f"requested_splits={c}\n{m}",
+        )
+        torch.testing.assert_close(
+            lse,
+            expected,
+            atol=0.015,
+            rtol=0.002,
+            msg=lambda m, c=count: f"requested_splits={c}\n{m}",
+        )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run(out=out, lse=lse, validate=False)
@@ -11203,11 +11296,14 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
         )
         prepared_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(prepared_graph):
-            prepared.run(q, out=out, validate=False)
+            prepared.run(q, (k, v), out=out, validate=False)
         for scale in scales.values():
             scale.mul_(0.5)
         prepared_graph.replay()
         check(0.09375, 0.5625)
+        # The checked run rejects per-run K/V that differ from the prepared ones.
+        with pytest.raises(ValueError, match="prepared dtype"):
+            prepared.run(q, (k, v.half()), out=out)
     finally:
         resolve_decode_launch_spec.cache_clear()
 
