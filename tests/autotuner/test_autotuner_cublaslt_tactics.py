@@ -23,6 +23,8 @@ from flashinfer import autotune, bmm_fp8, mm_bf16
 from flashinfer.autotune_cache import autotune_v2
 from flashinfer.autotuner import (
     AutoTuner,
+    OptimizationProfile,
+    StaticDim,
     TuningConfig,
     _json_to_tactic,
     _tactic_to_json,
@@ -31,6 +33,7 @@ from flashinfer.autotuner.autotuner import _profile_measurement_scope
 from flashinfer.gemm import gemm_base
 from flashinfer.gemm.gemm_base import (
     _BF16_GEMM_SM100_TUNING_CONFIG,
+    _FP8_GEMM_SM100_TUNING_CONFIG,
     _check_cublaslt_descriptor_ran,
     _cublaslt_algo_tensor,
     _cublaslt_algos_to_tactics,
@@ -588,6 +591,54 @@ def test_same_identity_different_descriptor_bytes(backend, tuner):
                 )
                 assert runner.resolve_tactic(inputs, opaque) == tactic
                 assert runner.resolve_tactic(inputs, identity) == tactic
+
+
+_TUNING_CONFIGS = {
+    "cublas": _FP8_GEMM_SM100_TUNING_CONFIG,
+    "cublaslt": _BF16_GEMM_SM100_TUNING_CONFIG,
+}
+
+
+@pytest.mark.parametrize("backend", ["cublas", "cublaslt"])
+def test_resolve_uses_one_bucket_lookup(backend, tuner, monkeypatch):
+    _skip_unless_backend(backend)
+    problem, runner, inputs = _runner_and_inputs(backend, 16)
+    tactics, identities = runner._get_algos_and_identities(inputs)
+    lookups = []
+    original = runner._get_algos_and_identities
+
+    def lookup(inputs, *, algo_m=None):
+        lookups.append(algo_m)
+        return original(inputs, algo_m=algo_m)
+
+    monkeypatch.setattr(runner, "_get_algos_and_identities", lookup)
+    assert tactics
+    assert runner.resolve_tactic(inputs, tactics[0]) == tactics[0]
+    assert lookups == [None]
+    pid_tag = (os.getpid() & 0xFFFF) or 0x1234
+    for tactic in identities:
+        opaque = (*tactic[:4], tactic[4] ^ pid_tag, *tactic[5:])
+        if opaque != tactic and opaque not in identities:
+            lookups.clear()
+            assert runner.resolve_tactic(inputs, opaque) == tactic
+            assert lookups == [None]
+
+    # The autotuner's cached-hit path resolves through the profile's bucket.
+    bucket_of = AutoTuner.get().get_effective_map_to_tuning_buckets(
+        _TUNING_CONFIGS[backend]
+    )
+    profile_m = 8
+    assert bucket_of(profile_m) != bucket_of(problem.a.shape[-2])
+    profile_tactics, profile_identities = original(inputs, algo_m=profile_m)
+    assert profile_tactics
+    local = profile_tactics[0]
+    assert local in profile_identities
+    profile = OptimizationProfile(
+        [[StaticDim(profile_m), StaticDim(problem.a.shape[-1])]], [None]
+    )
+    lookups.clear()
+    assert runner.resolve_tactic_for_profile(inputs, local, profile) == local
+    assert lookups == [profile_m]
 
 
 @pytest.mark.parametrize("backend", ["cublas", "cublaslt"])

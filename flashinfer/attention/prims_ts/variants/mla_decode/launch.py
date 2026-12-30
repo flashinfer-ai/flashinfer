@@ -326,9 +326,14 @@ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
 
     # Task objects carry loop-local state through generated control flow, so
     # select the public staged frontend for this compilation.
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL
+
+    from flashinfer.jit.cute_dsl_core import _require_cute_dsl_compile_target
+
     from .kernel.device.diagnostics import mla_build_diagnostics
 
     with mla_build_diagnostics():
+        _require_cute_dsl_compile_target(CuTeDSL._get_dsl().envar, COMPILE_OPTIONS)
         return cute.compile[cute.FrontendNext](
             kernel,
             q_latent_fake,
@@ -354,8 +359,15 @@ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
 
 
 def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL
+
+    from flashinfer.jit.cute_dsl_core import _require_cute_dsl_compile_target
+
     from .kernel.row_persistent.kernel import compile_row_persistent
 
+    _require_cute_dsl_compile_target(
+        CuTeDSL._get_dsl().envar, ROW_PERSISTENT_COMPILE_OPTIONS
+    )
     return compile_row_persistent(
         compile_spec.max_topk,
         compile_spec.softmax_rescale_threshold_log2,

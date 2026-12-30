@@ -838,6 +838,8 @@ def gen_all_modules(
             jit_specs.append(gen_cake_sdsa_nvfp4_module("sm100"))
         if has_sm103a_exact:
             jit_specs.append(gen_cake_sdsa_nvfp4_module("sm103"))
+        if has_sm107a_exact:
+            jit_specs.append(gen_cake_sdsa_nvfp4_module("sm107"))
     # Fused MLA context K/V pack (attention side, not MoE), two backends behind
     # concat_mla_kv_quant_fp8: the Cake programs, one per head group, one
     # library each per exact target (the loader spells the targets "sm_100a" /

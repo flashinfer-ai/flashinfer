@@ -96,7 +96,8 @@ def zx_probe(
     """The probe launch on the raw CUDA stream ``stream`` of device ``device_index`` (capturable), from device
     addresses (no tensor per call): ``out`` (int32, ``out_words`` words) receives the C program's item table (words
     ``0 .. ctab_words`` of ``ctab``, on a slow call with the CTA list offsets, words ``csr_at .. csr_at + csr_words``,
-    zero). With ``record_cuts``, eligible SM103 H40 calls may use three rows per head in this copy.
+    zero). Eligible SM100 and SM103 H40 calls (with ``record_cuts``, or SM100 seven-piece two-wave plans) may use
+    three rows per head in this copy.
     With ``isolate``, a checkpoint plan can also select mode 2, removing one head from the regular work
     and assigning it to the two single-head tables packed after the regular table.
     The int32 word at ``mode`` receives the call's mode (1 all-head scan, 0 regular, 2 single-head scan) from ``windows`` windows of ``window`` tokens

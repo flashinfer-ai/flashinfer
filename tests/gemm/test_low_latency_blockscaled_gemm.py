@@ -5,6 +5,7 @@ import torch
 
 cutlass = pytest.importorskip("cutlass")
 
+from flashinfer import mm_fp4, mm_mxfp8, tgv_gemm_sm100
 from flashinfer.gemm.gemm_base import _cutedsl_low_latency_blockscaled_gemm_runner
 from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import (
     LowLatencyBlockscaledGemmKernel,
@@ -330,3 +331,177 @@ def test_low_latency_blockscaled_gemm_all_tactics_correctness(fmt, monkeypatch):
     ]
     for shape in model_shapes[:1] + model_shapes[-1:] + edge_shapes[:1]:
         _run_all_tactics_and_check(runner, shape, fmt, workspace, alpha)
+
+
+def _at_byte_offset(x: torch.Tensor, offset: int) -> torch.Tensor:
+    """Place ``x``'s bytes ``offset`` bytes past a 256-byte boundary inside a
+    larger buffer: contiguous, with ``x``'s shape, dtype, and values."""
+    raw = x.contiguous().view(torch.uint8).reshape(-1)
+    buf = torch.zeros(raw.numel() + 512, dtype=torch.uint8, device=x.device)
+    start = -buf.data_ptr() % 256 + offset
+    placed = buf[start : start + raw.numel()]
+    placed.copy_(raw)
+    return placed.view(x.dtype).view(x.shape)
+
+
+def _public_blockscaled_inputs(m, n, k, a_dtype, b_dtype, sf_dtype, sf_vec_size):
+    torch.manual_seed(0)
+    kernel_a, kernel_b, sfa, sfb, _, _, _ = make_blockscaled_tensors(
+        (n, m, k, 1),
+        b_dtype,
+        a_dtype,
+        sf_dtype,
+        sf_vec_size,
+        cutlass.BFloat16,
+    )
+    return kernel_b[:, :, 0], kernel_a[:, :, 0].T, sfb.contiguous(), sfa.contiguous()
+
+
+def _assert_misaligned_refused_and_16b_exact(run, a_sf, b_sf, scale):
+    def placed(off):
+        if scale == "a_descale":
+            return _at_byte_offset(a_sf, off), b_sf
+        return a_sf, _at_byte_offset(b_sf, off)
+
+    expected = run(a_sf, b_sf)
+    for off in (1, 4, 8):
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            run(*placed(off))
+    torch.testing.assert_close(run(*placed(16)), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_nvfp4", [True, False], ids=["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+def test_mm_fp4_cutedsl_low_latency_rejects_misaligned_block_scales(use_nvfp4, scale):
+    """mm_fp4(backend='cutedsl_low_latency') refuses scales off a 16-byte boundary
+    and produces bit-identical output at a 16-byte offset."""
+    _require_supported_gpu()
+    sf_dtype = cutlass.Float8E4M3FN if use_nvfp4 else cutlass.Float8E8M0FNU
+    block_size = 16 if use_nvfp4 else 32
+    a, b, a_sf, b_sf = _public_blockscaled_inputs(
+        4, 256, 512, cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, sf_dtype, block_size
+    )
+    a_sf = a_sf.reshape(-1)
+    b_sf = b_sf.reshape(-1)
+    if not use_nvfp4:
+        a_sf = a_sf.view(torch.uint8)
+        b_sf = b_sf.view(torch.uint8)
+    alpha = torch.tensor(1.0, device="cuda", dtype=torch.float32)
+
+    def run(a_scale, b_scale):
+        return mm_fp4(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            alpha,
+            torch.bfloat16,
+            block_size=block_size,
+            use_nvfp4=use_nvfp4,
+            backend="cutedsl_low_latency",
+        )
+
+    _assert_misaligned_refused_and_16b_exact(run, a_sf, b_sf, scale)
+
+
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+def test_mm_mxfp8_cutedsl_low_latency_rejects_misaligned_block_scales(scale):
+    """mm_mxfp8(backend='cutedsl_low_latency') refuses scales off a 16-byte boundary
+    and produces bit-identical output at a 16-byte offset."""
+    _require_supported_gpu()
+    a, b, a_sf, b_sf = _public_blockscaled_inputs(
+        4,
+        256,
+        512,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        32,
+    )
+    a_sf = a_sf.view(torch.uint8).reshape(-1)
+    b_sf = b_sf.view(torch.uint8).reshape(-1)
+
+    def run(a_scale, b_scale):
+        return mm_mxfp8(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            out_dtype=torch.bfloat16,
+            backend="cutedsl_low_latency",
+        )
+
+    _assert_misaligned_refused_and_16b_exact(run, a_sf, b_sf, scale)
+
+
+@pytest.mark.parametrize(
+    "a_dtype,b_dtype,sf_dtype,sf_vec_size",
+    [
+        (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.Float8E4M3FN, 16),
+        (cutlass.Float8E4M3FN, cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, 32),
+    ],
+    ids=["nvfp4", "mxfp8"],
+)
+@pytest.mark.parametrize("scale", ["a_descale", "b_descale"])
+def test_tgv_gemm_sm100_blockscaled_rejects_misaligned_block_scales(
+    a_dtype, b_dtype, sf_dtype, sf_vec_size, scale
+):
+    """Block-scaled tgv_gemm_sm100 refuses scales off a 16-byte boundary and
+    produces bit-identical output at a 16-byte offset."""
+    _require_supported_gpu()
+    a, b, a_sf, b_sf = _public_blockscaled_inputs(
+        4, 256, 512, a_dtype, b_dtype, sf_dtype, sf_vec_size
+    )
+    bias = torch.linspace(-0.5, 0.5, 256, dtype=torch.bfloat16, device="cuda")
+
+    def run(a_scale, b_scale):
+        return tgv_gemm_sm100(a, b, bias, a_descale=a_scale, b_descale=b_scale)
+
+    _assert_misaligned_refused_and_16b_exact(run, a_sf, b_sf, scale)
+
+
+@pytest.mark.parametrize(
+    "a_dtype,b_dtype,sf_dtype,sf_vec_size",
+    [
+        (cutlass.Float4E2M1FN, cutlass.Float4E2M1FN, cutlass.Float8E4M3FN, 16),
+        (cutlass.Float8E4M3FN, cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, 32),
+    ],
+    ids=["nvfp4", "mxfp8"],
+)
+def test_runner_ragged_split_k_16b_offset_scales(
+    monkeypatch, a_dtype, b_dtype, sf_dtype, sf_vec_size
+):
+    """Ragged N=129 across split_k tactics (1, 2, 4, 8) matches the aligned
+    reference bit-for-bit when both sfa and sfb start at a 16-byte offset."""
+    _require_supported_gpu()
+    monkeypatch.setenv("FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS", "0")
+    runner = _make_runner()
+    workspace = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    mnkl = (129, 7, 256, 1)
+    torch.manual_seed(0)
+    a, b, sfa, sfb, out, _, _ = make_blockscaled_tensors(
+        mnkl, a_dtype, b_dtype, sf_dtype, sf_vec_size, cutlass.BFloat16
+    )
+    alpha = torch.tensor(0.25, dtype=torch.float32, device="cuda")
+    bias = torch.linspace(-0.5, 0.5, mnkl[0], dtype=torch.bfloat16, device="cuda")
+    aligned_inputs = [a, b, sfa, sfb, out, workspace, mnkl, alpha, bias]
+
+    tactics = runner.get_valid_tactics(aligned_inputs, None)
+    by_split_k = {}
+    for tactic in tactics:
+        by_split_k.setdefault(tactic[3], tactic)
+    assert {1, 2, 4, 8}.issubset(by_split_k)
+
+    sfa_16 = _at_byte_offset(sfa, 16)
+    sfb_16 = _at_byte_offset(sfb, 16)
+    assert sfa_16.data_ptr() % 32 == 16 and sfb_16.data_ptr() % 32 == 16
+    out_16 = torch.empty_like(out)
+    offset_inputs = [a, b, sfa_16, sfb_16, out_16, workspace, mnkl, alpha, bias]
+
+    for split_k in (1, 2, 4, 8):
+        tactic = by_split_k[split_k]
+        out.zero_()
+        out_16.zero_()
+        runner.forward(aligned_inputs, tactic=tactic)
+        runner.forward(offset_inputs, tactic=tactic)
+        torch.testing.assert_close(out_16, out, rtol=0, atol=0)
