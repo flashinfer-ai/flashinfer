@@ -214,7 +214,7 @@ void fp4_gemm(TensorView mat1, TensorView mat2, TensorView mat1Scale, TensorView
   fp4_bmm_impl(mat1, mat2, mat1Scale, mat2Scale, globalScale, out, workspace_buffer, tactic);
 }
 
-// Report the untuned CTA width without depending on tactic enumeration order.
+// Test-only helper for checking the untuned CTA width independently of tactic enumeration order.
 int64_t fp4_gemm_default_tile_n(TensorView a, TensorView b, TensorView aScale, TensorView bScale,
                                 TensorView out) {
   TVM_FFI_ICHECK_EQ(a.ndim(), 2);
