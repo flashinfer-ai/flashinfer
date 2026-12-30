@@ -522,6 +522,7 @@ def test_bf16_form_list_is_current():
         ("sm100a", (10, 0), 148),
         ("sm103a", (10, 3), 160),
         ("sm120a", (12, 0), 36),
+        ("sm120a", (12, 0), 70),
         ("sm120a", (12, 0), 110),
         ("sm120a", (12, 0), 170),
         ("sm120a", (12, 0), 188),
@@ -588,23 +589,29 @@ def test_bf16_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
         buckets = set(get_hybrid_num_tokens_buckets(_CUTE_DSL_BF16_MAX_M))
         requested_direct = set()
         requested_warp = set()
-        # Llama-3.1-8B TP1 and Qwen3-8B TP1 dense projections.
+        # Llama-3.1-8B TP1, Qwen3-8B TP1, and Gemma-3-27B TP2/TP8 dense projections.
         for n, k in (
             (6144, 4096),
             (4096, 4096),
             (28672, 4096),
             (4096, 14336),
             (4096, 12288),
+            (5376, 2688),
+            (5376, 10752),
         ):
             for m in (1, 2, 3, 4, 8, 16, 17, 32):
                 tune = m in buckets
                 if kd.is_direct_bf16_gemm_candidate_sm100(m, n):
-                    default = kd.default_tactic(m, n, k)
-                    tactics = kd.autotune_tactics(m, n, k) if tune else []
-                    for t in (*tactics, default):
-                        requested_direct.add(
-                            kd._disk_kernel_name(torch.bfloat16, k, t, True)
-                        )
+                    try:
+                        default = kd.default_tactic(m, n, k)
+                    except ValueError:
+                        default = None
+                    if default is not None:
+                        tactics = kd.autotune_tactics(m, n, k) if tune else []
+                        for t in (*tactics, default):
+                            requested_direct.add(
+                                kd._disk_kernel_name(torch.bfloat16, k, t, True)
+                            )
                 default = kw.default_tactic(m, n, k)
                 tactics = [astuple(t) for t in kw.autotune_tactics(m, n, k)]
                 tactics = _deepest_stage_per_config(tactics, 3) if tune else []
