@@ -577,5 +577,28 @@ def test_bmm_mxfp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatc
     )
 
 
+@pytest.mark.parametrize("cc", [(8, 0), (8, 9)])
+def test_bmm_mxfp8_cudnn_sm8x_emulation_allows_strided_out_without_override_shape(
+    monkeypatch, cc
+):
+    """SM8x dispatch goes to sm8x_mxfp8_runner for every backend, so a strided
+    out stays eligible without the override-shape path (#10789)."""
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: cc)
+    A = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    Bq = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    B = Bq.transpose(1, 2)
+    A_scale = torch.full((2048,), 127, dtype=torch.uint8, device="cuda")
+    B_scale = torch.full((2048,), 127, dtype=torch.uint8, device="cuda")
+    buf = torch.empty((2, 128, 320), dtype=torch.bfloat16, device="cuda")
+    assert gemm_base._cudnn_bmm_mxfp8_requirement(  # pyright: ignore[reportPrivateUsage]
+        A, B, A_scale, B_scale, torch.bfloat16, out=buf[..., :128], backend="cudnn"
+    )
+    assert gemm_base._cudnn_bmm_mxfp8_requirement(  # pyright: ignore[reportPrivateUsage]
+        A, B, A_scale, B_scale, torch.bfloat16, out=buf[..., :128], backend="auto"
+    )
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

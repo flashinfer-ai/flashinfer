@@ -1640,3 +1640,25 @@ def test_mm_mxfp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatch
     assert gemm_base._cudnn_mm_mxfp8_requirement(
         a, b, sf, sf, out=out, use_8x4_sf_layout=False, backend="cudnn"
     )
+
+
+@pytest.mark.parametrize("cc", [(8, 0), (8, 9)])
+def test_mm_mxfp8_cudnn_sm8x_emulation_allows_strided_out_without_override_shape(
+    monkeypatch, cc
+):
+    """SM8x dispatches mm_mxfp8 to sm8x_mxfp8_runner for every backend, so a
+    strided out stays eligible without the cuDNN override-shape path (#10789)."""
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: cc)
+    a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
+    b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
+    # E8M0 127 is 1.0; the length is the 128x4 swizzled length for 128 rows, k=128.
+    sf = torch.full((512,), 127, dtype=torch.uint8, device="cuda")
+    buf = torch.zeros(128, 192, device="cuda", dtype=torch.bfloat16)
+    assert gemm_base._cudnn_mm_mxfp8_requirement(
+        a, b, sf, sf, out=buf[:, :128], use_8x4_sf_layout=False, backend="cudnn"
+    )
+    assert gemm_base._cudnn_mm_mxfp8_requirement(
+        a, b, sf, sf, out=buf[:, :128], use_8x4_sf_layout=False, backend="auto"
+    )

@@ -492,5 +492,37 @@ def test_bmm_fp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatch)
     )
 
 
+def test_bmm_fp8_cudnn_sm8x_emulation_allows_strided_out_without_override_shape(
+    monkeypatch,
+):
+    """SM80/86/87 route cuDNN FP8 through stride-aware emulation, so a strided
+    out stays eligible without the override-shape path; SM89 runs native cuDNN
+    and keeps the refusal (#10789)."""
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", True)
+    cc = (8, 0)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: cc)
+    A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
+    Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    buf = torch.zeros([2, 128, 320], device="cuda", dtype=torch.bfloat16)
+    assert gemm_base._cudnn_bmm_fp8_requirement(
+        A, B, scale, scale, torch.bfloat16, out=buf[..., :192], backend="cudnn"
+    )
+    assert gemm_base._cudnn_bmm_fp8_requirement(
+        A, B, scale, scale, torch.bfloat16, out=buf[..., :192], backend="auto"
+    )
+
+    cc = (8, 9)
+    with pytest.raises(ValueError, match="requires a contiguous out"):
+        gemm_base._cudnn_bmm_fp8_requirement(
+            A, B, scale, scale, torch.bfloat16, out=buf[..., :192], backend="cudnn"
+        )
+    assert not gemm_base._cudnn_bmm_fp8_requirement(
+        A, B, scale, scale, torch.bfloat16, out=buf[..., :192], backend="auto"
+    )
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

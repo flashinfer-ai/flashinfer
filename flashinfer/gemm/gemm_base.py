@@ -5735,6 +5735,14 @@ def _cudnn_out_is_honored(
     return out is None or out.is_contiguous() or override_shape_available
 
 
+def _cudnn_requirement_is_sm8x_emulation(device, *, native_on_sm89: bool) -> bool:
+    """Whether the cuDNN requirement runs on the SM8x emulation GEMM."""
+    if device.type != "cuda":
+        return False
+    major, minor = get_compute_capability(device)
+    return major == 8 and (not native_on_sm89 or minor != 9)
+
+
 def _cudnn_strided_out_error(ops: str) -> ValueError:
     return ValueError(
         f"{ops} with backend='cudnn' requires a contiguous out when the cuDNN "
@@ -8296,10 +8304,11 @@ def _cudnn_mm_fp8_requirement(
     **_,
 ):
     _check_mm_fp8_unprocessed_weight(a, b)
-    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
-        if backend == "cudnn":
-            raise _cudnn_strided_out_error("mm_fp8")
-        return False
+    if not _cudnn_requirement_is_sm8x_emulation(a.device, native_on_sm89=True):
+        if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+            if backend == "cudnn":
+                raise _cudnn_strided_out_error("mm_fp8")
+            return False
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -8443,6 +8452,7 @@ def mm_fp8(
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
         and ``backend="auto"`` skips cuDNN.
+        On SM80/86/87 the call runs on the SM8x emulation GEMM, which honors a strided out, so the refusal does not apply there.
 
     backend: Literal["trtllm_low_latency", "cutedsl_low_latency", "cublas", "cudnn", "cutlass", "cake", "auto"]
         Backend to use for computation. Default is "trtllm_low_latency".
@@ -9015,10 +9025,11 @@ def _cudnn_mm_mxfp8_requirement(
         return False
     if a_descale.ndim != 1 or b_descale.ndim != 1:
         return False
-    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
-        if backend == "cudnn":
-            raise _cudnn_strided_out_error("mm_mxfp8")
-        return False
+    if not _cudnn_requirement_is_sm8x_emulation(a.device, native_on_sm89=False):
+        if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+            if backend == "cudnn":
+                raise _cudnn_strided_out_error("mm_mxfp8")
+            return False
     if _match_sm_version(a.device, ["120", "121"]):
         _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return _cudnn_available_or_raise_for_backend(backend)
@@ -10550,6 +10561,7 @@ def mm_mxfp8(
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
         and ``backend="auto"`` skips cuDNN.
+        On SM8x the call runs on the SM8x emulation GEMM, which honors a strided out, so the refusal does not apply there.
         Defaults to ``None``.
 
     out_dtype: torch.dtype
@@ -13866,10 +13878,11 @@ def _cudnn_bmm_fp8_requirement(
 ):
     if bias is not None:
         raise ValueError("bmm_fp8 supports a bias only with the cublas backend.")
-    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
-        if backend == "cudnn":
-            raise _cudnn_strided_out_error("bmm_fp8")
-        return False
+    if not _cudnn_requirement_is_sm8x_emulation(A.device, native_on_sm89=True):
+        if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+            if backend == "cudnn":
+                raise _cudnn_strided_out_error("bmm_fp8")
+            return False
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -14152,6 +14165,7 @@ def bmm_fp8(
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
         and ``backend="auto"`` skips cuDNN.
+        On SM80/86/87 the call runs on the SM8x emulation GEMM, which honors a strided out, so the refusal does not apply there.
 
     backend: Literal["cudnn", "cublas", "cutlass", "cute-dsl", "auto"]
         The backend to use for the operation. Defaults to ``"cublas"``.
@@ -17308,10 +17322,11 @@ def _cudnn_bmm_mxfp8_requirement(
 ):
     if dtype == torch.float8_e4m3fn or out_scale is not None:
         return False
-    if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
-        if backend == "cudnn":
-            raise _cudnn_strided_out_error("bmm_mxfp8")
-        return False
+    if not _cudnn_requirement_is_sm8x_emulation(A.device, native_on_sm89=False):
+        if not _cudnn_out_is_honored(out, _is_cudnn_override_shape_available()):
+            if backend == "cudnn":
+                raise _cudnn_strided_out_error("bmm_mxfp8")
+            return False
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -17531,6 +17546,7 @@ def bmm_mxfp8(
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
         and ``backend="auto"`` skips cuDNN.
+        On SM8x the call runs on the SM8x emulation GEMM, which honors a strided out, so the refusal does not apply there.
 
     backend: Literal["cudnn", "cutlass", "cute-dsl", "auto"]
         The backend to use for the operation. Defaults to ``"auto"``.
