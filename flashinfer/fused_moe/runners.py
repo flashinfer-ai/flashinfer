@@ -10781,6 +10781,9 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
         self._fc2_module = moe_fp4_fc2_finalize
         self._route_module = moe_fp4_q0_route_triton
         self._num_sms = get_device_sm_count(self.device)
+        self._zero_stream = torch.cuda.Stream(device=self.device)
+        self._zero_fork_event = torch.cuda.Event()
+        self._zero_join_event = torch.cuda.Event()
 
     def _requires_native(self) -> bool:
         activation = self.config.activation
@@ -10884,24 +10887,76 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
             enable_pdl = self.config.execution.enable_pdl is not False
             if work is not None:
                 out.zero_()
-            offsets, token_map, route_weights, q, sf = (
-                self._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
-                    x,
-                    ids,
-                    topk_weights,
-                    w1,
-                    s1,
-                    a1,
-                    g1,
-                    a2,
-                    tile=fc1_tile,
-                    workspace=workspace,
-                    enable_pdl=enable_pdl,
-                    out_q=q,
-                    out_sf=sf,
-                    **_sm12x_nvfp4_activation_kwargs(self.config.activation),
+            overlap_zero = (
+                work is None
+                and not self._fc1_module.is_swapab(fc1_tile)
+                and out.is_contiguous()
+                and out.device == self.device
+                and x.device == self.device
+                and not any(
+                    self._route_module._overlaps(out, tensor)
+                    for tensor in (
+                        x,
+                        ids,
+                        topk_weights,
+                        q,
+                        sf,
+                        w1,
+                        s1,
+                        g1,
+                        w2,
+                        s2,
+                        g2,
+                        a1,
+                        a2,
+                        *vars(workspace).values(),
+                    )
+                    if isinstance(tensor, torch.Tensor)
                 )
             )
+            main_stream = torch.cuda.current_stream(x.device)
+            zero_forked = False
+            before_fc1: Optional[Callable[[], None]] = None
+            if overlap_zero:
+
+                def _fork_zero_out() -> None:
+                    nonlocal zero_forked
+                    capturing = torch.cuda.is_current_stream_capturing()
+                    self._zero_fork_event.record(main_stream)
+                    with torch.cuda.stream(self._zero_stream):
+                        self._zero_stream.wait_event(self._zero_fork_event)
+                        try:
+                            out.zero_()
+                            if not capturing:
+                                out.record_stream(self._zero_stream)
+                        finally:
+                            self._zero_join_event.record(self._zero_stream)
+                            zero_forked = True
+
+                before_fc1 = _fork_zero_out
+            try:
+                offsets, token_map, route_weights, q, sf = (
+                    self._fc1_module.cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
+                        x,
+                        ids,
+                        topk_weights,
+                        w1,
+                        s1,
+                        a1,
+                        g1,
+                        a2,
+                        tile=fc1_tile,
+                        workspace=workspace,
+                        enable_pdl=enable_pdl,
+                        out_q=q,
+                        out_sf=sf,
+                        before_fc1=before_fc1,
+                        **_sm12x_nvfp4_activation_kwargs(self.config.activation),
+                    )
+                )
+            finally:
+                if zero_forked:
+                    main_stream.wait_event(self._zero_join_event)
             work_args = {}
             if work is not None:
                 worklist, workcount = work
@@ -10915,7 +10970,8 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
                     )
                 work_args = dict(worklist=worklist, workcount=workcount)
             else:
-                out.zero_()
+                if not overlap_zero:
+                    out.zero_()
                 if self._route_module.uses_prefill_smem_route_meta(
                     workspace, ids.numel(), w1.shape[0]
                 ):

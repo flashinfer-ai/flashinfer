@@ -16,6 +16,7 @@
 import functools
 import math
 import os
+from collections.abc import Callable
 
 import cutlass
 import cutlass.cute as cute
@@ -733,6 +734,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
     out_q: torch.Tensor | None = None,
     out_sf: torch.Tensor | None = None,
     fastmath: bool = False,
+    before_fc1: Callable[[], None] | None = None,
 ):
     from ....quantization import fp4_quantize
     from . import moe_fp4_q0_route_triton as route
@@ -839,6 +841,8 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             backend="cuda",
             nvfp4_4over6=None,
         )
+        if before_fc1 is not None:
+            before_fc1()
         use_dyn_wc = not decode and route.uses_prefill_smem_route_meta(
             workspace, topk_ids.numel(), experts
         )
