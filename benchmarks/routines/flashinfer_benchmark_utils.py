@@ -362,6 +362,7 @@ benchmark_apis = {
         "mm_mxfp8",
         "mm_bf16",
         "mm_tf32",
+        "linear_swiglu",
         "bmm_bf16",
         "tinygemm_bf16",
         "router_gemm",
@@ -1388,6 +1389,20 @@ routine_cc_to_supported_backends = {
         "11.0": [],
         "12.0": [],
         "12.1": [],
+    },
+    # flashinfer/gemm/gated_mlp.py; "unfused" is mm_bf16(auto) + silu_and_mul.
+    "linear_swiglu": {
+        "7.5": ["torch", "auto"],
+        "8.0": ["torch", "auto", "unfused"],
+        "8.6": ["torch", "auto", "unfused"],
+        "8.9": ["torch", "auto", "unfused"],
+        "9.0": ["torch", "auto", "unfused"],
+        "10.0": ["cudnn", "torch", "auto", "unfused"],
+        "10.3": ["cudnn", "torch", "auto", "unfused"],
+        "10.7": ["torch", "auto", "unfused"],
+        "11.0": ["torch", "auto", "unfused"],
+        "12.0": ["torch", "auto", "unfused"],
+        "12.1": ["torch", "auto", "unfused"],
     },
     # flashinfer/prims_ts/gemm/api.py (fp8/fp4 linear, swiglu, qkv_qknorm_rope).
     "fused_linear": {
