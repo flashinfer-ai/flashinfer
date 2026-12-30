@@ -685,6 +685,41 @@ def test_gvr2_cuda_graph():
 
 
 @requires_gvr2
+def test_gvr2_sm107_verify_capture():
+    rows, next_n, k, cr = 298, 2, 2048, 4
+    if _host._arch_token() != "sm107" or _host._sm_count() != 212:
+        pytest.skip("requires SM107 with 212 SMs")
+    width = 1 << 20
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        _host.warmup_varlen(
+            k,
+            width * cr,
+            compress_ratio=cr,
+            next_n=next_n,
+            num_rows_list=(148, rows),
+            row_stride=width,
+        )
+    # The larger batch should reuse the 1024-thread kernel used at 148 rows.
+    wide = _launcher_key(148, width, k, next_n, cr, hint_free=True)
+    actual = _launcher_key(rows, width, k, next_n, cr, hint_free=True)
+    assert _host._VARLEN_CACHE[actual][1] is _host._VARLEN_CACHE[wide][1]
+    kv = [width * cr, 123456 * cr, k * cr + 1, 128] * ((rows // next_n + 3) // 4)
+    logits, lens, _, valid, _ = _make_varlen_case(
+        kv[: rows // next_n], next_n, cr, k, seed=29, msl_c=width
+    )
+    out = torch.empty((rows, k), dtype=torch.int32, device=_DEV)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        _run_gvr2(
+            logits, lens, k, None, next_n=next_n, compress_ratio=cr, out_indices=out
+        )
+    graph.replay()
+    _check_varlen_rows(logits, out, valid, k)
+
+
+@requires_gvr2
 def test_gvr2_warmup_then_capture():
     """warmup_varlen must pre-compile the launcher so capture works without an
     eager call at the captured geometry (row_stride pinned to the logits
