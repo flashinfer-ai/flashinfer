@@ -5,7 +5,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
 from cutlass.cute.runtime import make_ptr
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.mem import (
+from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
     load_invariant,
     sptr,
 )

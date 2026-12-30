@@ -28,23 +28,23 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.expmath import RN
+from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import RN
 from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
     RESCALE_THRESHOLD,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.mem import (
+from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
     gptr,
     load_invariant,
     load_vector,
     sptr,
     store_vector,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.valid_len import (
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.valid_len import (
     valid_len,
 )
 from .layout import EP, KT, NTHR, QT
 from cutlass import dsl_user_op
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
+from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
     asm,
     f32,
     i32,

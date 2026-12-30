@@ -15,7 +15,7 @@
 from cutlass.cute.typing import Float32, Int32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
+from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
     asm,
     early,
     f32,
@@ -25,7 +25,7 @@ from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
 from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
     RESCALE_THRESHOLD,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.shared import (
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
     f32_literal,
 )
 

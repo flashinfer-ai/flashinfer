@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from cutlass.cute.typing import Int32
 from cutlass.cutlass_dsl import dsl_user_op
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.ptx import (
+from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
     asm,
     early,
     i32,

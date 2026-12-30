@@ -49,7 +49,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.common.expmath import (
+from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
     RN,
     scale_bf16x2,
 )

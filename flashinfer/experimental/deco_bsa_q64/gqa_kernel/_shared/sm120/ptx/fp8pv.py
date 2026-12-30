@@ -26,9 +26,21 @@ One of the three modules of the package, see its docstring. Sections:
 from cutlass.cute.typing import Float32, Int32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ...common.ptx import asm, early, f32, i32, i64, operand, tied, u32
+from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
+    asm,
+    early,
+    f32,
+    i32,
+    i64,
+    operand,
+    tied,
+    u32,
+)
 from ...constants import RESCALE_THRESHOLD, SUBNORMAL_ULPS
-from .shared import f32_literal, ldsm
+from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import (
+    f32_literal,
+    ldsm,
+)
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
