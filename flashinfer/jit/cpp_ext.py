@@ -697,18 +697,22 @@ def _get_num_workers() -> Optional[int]:
 def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]:
     """Extract the first useful diagnostic and a targeted recovery hint."""
     first_diagnostic = None
+    error_code_pattern = r"(?:#\d+(?:-D)?|[A-Z][A-Z0-9]*\d+)"
     diagnostic_patterns = (
-        re.compile(r"^.+:\d+(?::\d+)?:\s*(?:fatal )?error:.*$"),
         re.compile(
-            r"^.+\(\d+(?:,\d+)?\):\s*(?:fatal )?error(?:\s+[A-Z][A-Z0-9]*\d+)?\s*:.*$"
+            rf"^.+:\d+(?::\d+)?:\s*(?:fatal )?error(?:\s+{error_code_pattern})?\s*:.*$"
         ),
         re.compile(
-            r"^(?:.*:\s+)?(?:fatal error(?:\s+[A-Z][A-Z0-9]*\d+)?|error(?:\s+[A-Z][A-Z0-9]*\d+)?|"
-            r"nvcc (?:fatal|error)\s*|(?:.*[\\/])?ld(?:\.exe)?)\s*:.*?$"
+            rf"^.+\(\d+(?:,\d+)?\):\s*(?:fatal )?error(?:\s+{error_code_pattern})?\s*:.*$"
+        ),
+        re.compile(
+            rf"^(?:.*:\s+)?(?:fatal error(?:\s+{error_code_pattern})?|error(?:\s+{error_code_pattern})?|"
+            rf"nvcc (?:fatal|error)(?:\s+{error_code_pattern}|\s*)|(?:.*[\\/])?ld(?:\.exe)?)\s*:.*?$"
         ),
     )
+    ansi_escape = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
     for raw_line in output.splitlines():
-        line = raw_line.strip()
+        line = ansi_escape.sub("", raw_line).strip()
         if not line or line.startswith(("[", "ninja:", "sh -c ")):
             continue
         ld_match = re.match(

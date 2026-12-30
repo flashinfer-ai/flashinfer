@@ -244,7 +244,7 @@ def test_run_ninja_surfaces_first_diagnostic_and_header_hint(monkeypatch, tmp_pa
     output = (
         "ninja: Entering directory `build`\n"
         "[1/1] nvcc kernel.cu\n"
-        "kernel.cu:12:10: fatal error: curand_kernel.h: No such file or directory\n"
+        "\x1b[31mkernel.cu:12:10: fatal error: curand_kernel.h: No such file or directory\x1b[0m\n"
         "ninja: build stopped: subcommand failed.\n"
     )
 
@@ -260,7 +260,7 @@ def test_run_ninja_surfaces_first_diagnostic_and_header_hint(monkeypatch, tmp_pa
     assert "First diagnostic: kernel.cu:12:10: fatal error: curand_kernel.h" in message
     assert "FLASHINFER_EXTRA_CUDAFLAGS" in message
     assert "site-packages/nvidia/*/include" in message
-    assert "Full Ninja output:" in message
+    assert f"Full Ninja output:\n{output}" in message
 
 
 @pytest.mark.cpu_only
@@ -312,6 +312,28 @@ def test_run_ninja_surfaces_cuda_linker_hint(monkeypatch, tmp_path):
 
     assert "First diagnostic: /usr/bin/ld: cannot find -lcuda" in str(exc_info.value)
     assert "FLASHINFER_EXTRA_LDFLAGS" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        "kernel.cu:12:10: error #177-D: some nvcc error",
+        "nvcc error #177-D: some nvcc error",
+    ],
+)
+def test_run_ninja_surfaces_numbered_nvcc_diagnostic(monkeypatch, tmp_path, diagnostic):
+    output = diagnostic + "\n"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert f"First diagnostic: {diagnostic}" in str(exc_info.value)
 
 
 @pytest.mark.cpu_only
