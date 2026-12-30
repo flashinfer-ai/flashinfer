@@ -613,7 +613,7 @@ def _mm_fp4_check(
     # cosine only) passes both.
     # default_check checks shapes here. Its cosine similarity is computed in
     # float32, where values near 1e20 overflow: a NaN passes any min_cos_sim
-    # and an infinite norm fails an exact match. So the cosine is computed
+    # and an infinite norm fails a parallel output. So the cosine is computed
     # below in float64 instead.
     # default_check's share of mismatches is a float32 mean.
     # That rounds one mismatch among more than 2**24 elements to none, and

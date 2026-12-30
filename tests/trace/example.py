@@ -954,7 +954,7 @@ try:
 except Exception:
     pass  # Requires Blackwell (SM100+)
 
-# ── GEMM fp4 (Blackwell SM100+: M×7168@2048×7168, block=16) ─────────────────
+# ── GEMM fp4 (SM8x or SM100+: M×7168@2048×7168, block=16) ─────────────────
 try:
     M, K, N, BS4 = 128, 7168, 2048, 16
     # Packed codes [M, K/2] and [N, K/2]. M and N are multiples of 128 and K/16
@@ -968,7 +968,7 @@ try:
     alpha4 = torch.ones(1, dtype=torch.float32, device=device)
     flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, alpha4, block_size=BS4)
 except Exception:
-    pass  # Requires Blackwell (SM100+)
+    pass  # Requires SM8x or SM100+
 
 # Dense NVFP4 GEMM with a tanh-GELU and NVFP4 output epilogue (SM120/SM121).
 try:
