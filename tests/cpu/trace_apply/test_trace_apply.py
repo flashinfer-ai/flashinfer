@@ -961,6 +961,78 @@ def test_ssd_combined_positional_dps_dense_solution_keeps_main_positions():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("dps", (True, False))
+@pytest.mark.parametrize("provide_out", (False, True))
+def test_bmm_mxfp8_mxfp8_out_trace_apply(dps, provide_out):
+    """Trace Apply fills caller out_scale (and out when given) and returns out only;
+    non-contiguous out views bypass Trace Apply."""
+    from flashinfer.gemm import gemm_base
+    from flashinfer.trace.templates.gemm import bmm_mxfp8_trace_dispatch
+
+    b, m, n, k = 2, 128, 384, 512
+    a = torch.zeros((b, m, k), dtype=torch.float8_e4m3fn)
+    b_t = torch.zeros((b, n, k), dtype=torch.float8_e4m3fn).transpose(-2, -1)
+    a_scale = torch.full((b * 128 * (k // 32),), 127, dtype=torch.uint8)
+    b_scale = torch.full((b * 384 * (k // 32),), 127, dtype=torch.uint8)
+    out_scale = torch.zeros((b * m * n // 32,), dtype=torch.uint8)
+    caller_out = (
+        torch.zeros((b, m, n), dtype=torch.float8_e4m3fn) if provide_out else None
+    )
+    expected_out = torch.full((b, m, n), 1.5, dtype=torch.float8_e4m3fn)
+    expected_sf = torch.full_like(out_scale, 130)
+
+    if dps:
+
+        def sol(*, A, B, A_scale, B_scale, dtype, out, out_scale):
+            out.copy_(expected_out)
+            out_scale.copy_(expected_sf)
+
+        namespace = {
+            "A": a,
+            "B": b_t,
+            "A_scale": a_scale,
+            "B_scale": b_scale,
+            "dtype": torch.float8_e4m3fn,
+            "out": caller_out,
+            "out_scale": out_scale,
+        }
+        template = bmm_mxfp8_trace_dispatch(**namespace)
+        result = adapt.adapt_and_call(
+            template=template,
+            fn=sol,
+            namespace=namespace,
+            dps=True,
+            is_inplace=False,
+            dests=adapt.output_dests(template),
+        )
+    else:
+
+        def sol(*, A, B, A_scale, B_scale, dtype):
+            return expected_out.clone(), expected_sf.clone()
+
+        ta.enable_apply({"bmm_mxfp8_mxfp8_out_N384_K512": sol})
+        result = gemm_base.bmm_mxfp8(
+            a,
+            b_t,
+            a_scale,
+            b_scale,
+            torch.float8_e4m3fn,
+            out=caller_out,
+            out_scale=out_scale,
+        )
+
+    assert isinstance(result, torch.Tensor)
+    if provide_out:
+        assert result is caller_out
+    assert torch.equal(result.view(torch.uint8), expected_out.view(torch.uint8))
+    assert torch.equal(out_scale, expected_sf)
+
+    # Interleaved [m, b, n].transpose(0, 1) uses a different scale pitch -> bypassed.
+    interleaved = torch.empty((m, b, n), dtype=torch.float8_e4m3fn).transpose(0, 1)
+    assert bmm_mxfp8_trace_dispatch(out=interleaved, out_scale=out_scale) is None
+
+
+@pytest.mark.cpu_only
 def test_python_solution_loader(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     sol = Solution.from_dict(

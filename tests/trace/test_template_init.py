@@ -129,6 +129,11 @@ _SMOKE_CONST_OVERRIDES: Dict[str, int] = {
 
 # Coupled dimensions that cannot use the generic tiny smoke values.
 _SMOKE_TEMPLATE_OVERRIDES: Dict[str, Dict[str, int]] = {
+    "bmm_mxfp8_mxfp8_out": {
+        "M": 128,
+        "N": 128,
+        "K": 128,
+    },
     "group_gemm_fp8_nt_groupwise_contiguous": {
         "N": 128,
         "K_div_128": 1,
