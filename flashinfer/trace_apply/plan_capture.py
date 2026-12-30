@@ -80,6 +80,7 @@ STATEFUL_ADAPTERS: dict[str, StatefulAdapter] = {
             "kv_indices": "paged_kv_indices",
             "sm_scale": "sm_scale",
         },
+        self_attrs={"sm_scale": "_sm_scale"},
         device_attrs={
             "qo_indptr": "_qo_indptr_buf",
             "kv_indptr": "_paged_kv_indptr_buf",
@@ -93,6 +94,7 @@ STATEFUL_ADAPTERS: dict[str, StatefulAdapter] = {
             "kv_indptr": "kv_indptr",
             "sm_scale": "sm_scale",
         },
+        self_attrs={"sm_scale": "_sm_scale"},
         device_attrs={
             "qo_indptr": "_qo_indptr_buf",
             "kv_indptr": "_kv_indptr_buf",
@@ -148,16 +150,24 @@ def is_stateful(fi_api: str) -> bool:
 # ---------------------------------------------------------------------------
 
 _plan_lock = Lock()
-_plan_by_instance: "weakref.WeakKeyDictionary[Any, dict[str, Any]]" = (
+_plan_by_instance: "weakref.WeakKeyDictionary[Any, tuple[Any, dict[str, Any]]]" = (
     weakref.WeakKeyDictionary()
 )
+
+
+def _own_planner(instance: Any) -> Any:
+    """A weak reference to the planner set on the instance itself, as in
+    ``wrapper.plan = partial(fast_decode_plan, wrapper)``, or None. Weak, as
+    the planner may hold the instance."""
+    planner = getattr(instance, "__dict__", {}).get("plan")
+    return None if planner is None else weakref.ref(planner)
 
 
 def stash_plan_kwargs(instance: Any, kwargs: dict[str, Any]) -> None:
     """Record the bound kwargs seen at ``plan()`` time for this instance."""
     try:
         with _plan_lock:
-            _plan_by_instance[instance] = dict(kwargs)
+            _plan_by_instance[instance] = (_own_planner(instance), dict(kwargs))
     except TypeError:
         # Instance not weak-referenceable (unusual); skip rather than leak/crash
         # — run() will fall back to reading instance attributes.
@@ -165,8 +175,31 @@ def stash_plan_kwargs(instance: Any, kwargs: dict[str, Any]) -> None:
 
 
 def fetch_plan_kwargs(instance: Any) -> dict[str, Any]:
+    """The recorded kwargs, or {} while a planner set later on the instance is in
+    place: its plans are recorded only if it calls the wrapped ``plan()``."""
     with _plan_lock:
-        return dict(_plan_by_instance.get(instance, {}))
+        planner, kwargs = _plan_by_instance.get(instance, (None, {}))
+    return dict(kwargs) if planner == _own_planner(instance) else {}
+
+
+def plan_is_wrapped(instance: Any) -> bool:
+    """True while Trace Apply wraps an adapter's plan method (``plan_attr``) on
+    the instance's class or a base."""
+    names = {adapter.plan_attr for adapter in STATEFUL_ADAPTERS.values()}
+    return any(
+        getattr(vars(cls).get(name), "_trace_apply", False)
+        for cls in type(instance).__mro__
+        for name in names
+    )
+
+
+def forget_unwrapped_plans() -> None:
+    """Drop the kwargs of each instance whose class ``plan()`` is not wrapped now:
+    its next ``plan()`` would not be recorded, and would leave them out of date."""
+    with _plan_lock:
+        for instance in list(_plan_by_instance):
+            if not plan_is_wrapped(instance):
+                del _plan_by_instance[instance]
 
 
 def _ns_key(template: Any, json_key: str) -> str:
@@ -202,6 +235,12 @@ def augment_namespace(
             namespace[_ns_key(template, json_key)] = val
     plan_bound = fetch_plan_kwargs(self_obj)
     for json_key, plan_param in adapter.plan_inputs.items():
+        if json_key == "sm_scale" and hasattr(
+            self_obj, adapter.self_attrs.get(json_key, "")
+        ):
+            # None is the current plan's scale: fast_decode_plan() sets the
+            # attribute, but its kwargs are not recorded.
+            continue
         key = _ns_key(template, json_key)
         if namespace.get(key) is None:
             val = plan_bound.get(plan_param)
@@ -284,7 +323,9 @@ __all__ = [
     "augment_namespace",
     "device_plan_inputs",
     "fetch_plan_kwargs",
+    "forget_unwrapped_plans",
     "is_stateful",
+    "plan_is_wrapped",
     "plan_namespace_keys",
     "stash_plan_kwargs",
 ]

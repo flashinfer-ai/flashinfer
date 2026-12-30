@@ -14,6 +14,7 @@ Two layers, one file:
 
 from __future__ import annotations
 
+import functools
 import importlib
 
 import pytest
@@ -211,7 +212,7 @@ def test_stateful_plan_run_namespace_and_candidate_kwargs():
 
 @pytest.mark.cpu_only
 def test_mla_stateful_adapter_recovers_moved_wrapper_plan_state():
-    from flashinfer.trace_apply.plan_capture import adapter_for
+    from flashinfer.trace_apply.plan_capture import adapter_for, stash_plan_kwargs
 
     moved = "flashinfer.mla._batch_mla._wrapper.BatchMLAPagedAttentionWrapper.run"
     import flashinfer.mla  # noqa: F401  # Registers the moved wrapper trace.
@@ -239,6 +240,14 @@ def test_mla_stateful_adapter_recovers_moved_wrapper_plan_state():
     assert candidate_kwargs["kv_indptr"].tolist() == [0, 1, 2]
     assert candidate_kwargs["kv_indices"].tolist() == [3, 4]
     assert candidate_kwargs["sm_scale"] == 0.125
+
+    # A replan that sets the attributes without a recorded plan(), as
+    # fast_decode_plan() does: its scale of None is not an earlier plan's scale.
+    wrapper = _Wrapper()
+    wrapper._sm_scale = None
+    stash_plan_kwargs(wrapper, {"sm_scale": 0.5})
+    namespace = build_ns((wrapper, q_nope, q_pe, ckv_cache, kpe_cache), {})
+    assert "sm_scale" not in adapt.build_candidate_kwargs(template, namespace)
 
 
 @pytest.mark.cpu_only
@@ -2697,3 +2706,106 @@ def test_host_plan_tensor_without_device_copy_keeps_original(monkeypatch):
     finally:
         ta.unregister_preloaded(name, "cuda_uncopied_plan")
     assert calls == ["original"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("replanned_while_disabled", "original"),
+        ("replanned_after_empty_enable", "original"),
+        ("planned_before_enable", "original"),
+        ("failed_plan", "original"),
+        ("kept_run", "original"),
+        ("kept_plan_and_run", "original"),
+        ("kept_run_after_solution_switch", "original"),
+        ("enabled_again_without_disable", 0.125),
+        ("replanned_while_enabled", 0.5),
+        ("scale_set_without_plan", 0.5),
+        ("planner_set_on_the_wrapper", "original"),
+        ("planner_that_calls_plan", 0.5),
+        ("mla_plan_without_index_inputs", 0.125),
+    ],
+)
+def test_solution_gets_only_the_current_plan(monkeypatch, tmp_path, case, expected):
+    """A solution gets the arguments of the wrapper's current plan(). If that
+    plan() ran while Apply was off, or the last plan() raised, the call keeps
+    the original API instead of using an earlier plan's arguments."""
+    from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper as Wrapper
+
+    indptr = torch.tensor([0, 4], dtype=torch.int32)
+    plan_args = (indptr, indptr)
+    operands = dict.fromkeys("qkv", torch.zeros(4, 2, 8))
+    if case == "mla_plan_without_index_inputs":
+        # plan(metadata=...) names no index input, and a dense backend keeps
+        # none on the wrapper. The plan was recorded, so the solution is served.
+        from flashinfer.mla import BatchMLAPagedAttentionWrapper as Wrapper
+
+        plan_args = ()
+        operands = {
+            "q_nope": torch.zeros(1, 2, 8),
+            "q_pe": torch.zeros(1, 2, 4),
+            "ckv_cache": torch.zeros(3, 4, 8),
+            "kpe_cache": torch.zeros(3, 4, 4),
+        }
+
+    received = []
+
+    def plan(self, qo_indptr=None, kv_indptr=None, sm_scale=None):
+        if sm_scale == "bad":
+            raise ValueError("bad plan")
+
+    live_run = Wrapper.run
+    monkeypatch.setattr(Wrapper, "plan", plan)
+    monkeypatch.setattr(
+        Wrapper,
+        "run",
+        functools.wraps(live_run)(lambda *_a, **_k: received.append("original")),
+    )
+
+    def solution(**kwargs):
+        received.append(kwargs.get("sm_scale"))
+
+    wrapper = object.__new__(Wrapper)
+    name = live_run.fi_trace(save_dir=tmp_path, **operands)["name"]
+    solutions = {name: solution}
+    if case == "planned_before_enable":
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    assert ta.enable_apply(solutions)
+    kept_plan, run = Wrapper.plan, Wrapper.run
+    if case != "planned_before_enable":
+        wrapper.plan(*plan_args, sm_scale=0.125)
+    if case in ("replanned_while_disabled", "replanned_after_empty_enable"):
+        if case == "replanned_while_disabled":
+            ta.disable_apply()
+        else:
+            ta.enable_apply({})
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+        assert ta.enable_apply(solutions)
+    elif case.startswith("kept"):
+        # A wrapper the caller kept still serves the solution it has cached.
+        run(wrapper, **operands)
+        assert received.pop() == 0.125
+        if case == "kept_run_after_solution_switch":
+            assert ta.enable_apply({"rmsnorm_h1536": solution})
+        else:
+            ta.disable_apply()
+        if case == "kept_plan_and_run":
+            kept_plan(wrapper, indptr, indptr, sm_scale=0.25)
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    elif case == "enabled_again_without_disable":
+        assert ta.enable_apply(solutions)
+    elif case == "failed_plan":
+        with pytest.raises(ValueError, match="bad plan"):
+            wrapper.plan(indptr, indptr, sm_scale="bad")
+    elif case == "replanned_while_enabled":
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    elif case == "scale_set_without_plan":
+        wrapper._sm_scale = 0.5
+    elif case.startswith("planner"):
+        # As callers set partial(fast_decode_plan, wrapper).
+        planner = Wrapper.plan if case == "planner_that_calls_plan" else plan
+        wrapper.plan = functools.partial(planner, wrapper)
+        wrapper.plan(indptr, indptr, sm_scale=0.5)
+    (run if case.startswith("kept") else Wrapper.run)(wrapper, **operands)
+    assert received == [expected]

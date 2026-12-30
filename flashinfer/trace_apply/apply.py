@@ -448,6 +448,23 @@ def _make_wrapper(
         except Exception:  # noqa: BLE001 — never let extraction break the engine
             return original(*args, **kwargs)
 
+        if (
+            stateful_adapter is not None
+            and not (args and plan_capture.fetch_plan_kwargs(args[0]))
+            and any(
+                namespace.get(getattr(desc, "param", None) or key) is None
+                for key, desc in template.inputs.items()
+                if key in stateful_adapter.plan_inputs and not isinstance(desc, Scalar)
+            )
+        ):
+            # The current plan() was not recorded: it ran while Apply was off,
+            # or it raised. The solution would miss its inputs. A recorded MLA
+            # plan(metadata=...) may name none of them, so it is served.
+            if solutions_by_name.get(name) is not None:
+                _mark_fired(name)
+            bump_stat(fi_api, "fallback_no_recorded_plan")
+            return original(*args, **kwargs)
+
         if _is_gpu_kernel(solutions_by_name.get(name)):
             gpu_kernel_names.add(name)
         off_gpu = name in gpu_kernel_names and _has_non_cuda_operand(
@@ -600,13 +617,20 @@ def _stateful_namespace_builder(
 def _make_plan_wrapper(plan_original: Callable) -> Callable:
     @functools.wraps(plan_original)
     def plan_wrapper(self, *args, **kwargs):
+        # Recorded only once plan() has returned. If it raises, neither its
+        # arguments nor an earlier plan's are left for the next run().
+        plan_capture.stash_plan_kwargs(self, {})
+        result = plan_original(self, *args, **kwargs)
         try:
             bound = bind_namespace(plan_original, (self,) + args, kwargs)
             bound.pop("self", None)
             plan_capture.stash_plan_kwargs(self, bound)
+            if not plan_capture.plan_is_wrapped(self):
+                # disable_apply() ran meanwhile, or the caller kept this wrapper.
+                plan_capture.stash_plan_kwargs(self, {})
         except Exception:  # noqa: BLE001 — stashing must never break plan()
             _log.debug("Trace Apply: failed to stash plan kwargs", exc_info=True)
-        return plan_original(self, *args, **kwargs)
+        return result
 
     plan_wrapper._trace_apply = True  # type: ignore[attr-defined]
     return plan_wrapper
@@ -824,6 +848,7 @@ def enable_apply(solutions: dict[str, Any] | None = None) -> int:
             solutions = _solutions_from_env()
         sol_map = {str(k): v for k, v in dict(solutions).items()}
         if not sol_map:
+            plan_capture.forget_unwrapped_plans()
             _log.info("Trace Apply: no solutions provided; nothing to apply.")
             return 0
         registry = _registry_by_fi_api()
@@ -898,6 +923,7 @@ def enable_apply(solutions: dict[str, Any] | None = None) -> int:
                 _patches.append(_Patch(owner=o, attr=a, original=current))
                 wrapped += 1
 
+        plan_capture.forget_unwrapped_plans()
         _solutions = sol_map
         with _unfired_lock:
             _unfired = set(sol_map)
@@ -913,6 +939,7 @@ def enable_apply(solutions: dict[str, Any] | None = None) -> int:
 def disable_apply() -> None:
     with _install_lock:
         _disable_locked()
+        plan_capture.forget_unwrapped_plans()
 
 
 def _disable_locked() -> None:
