@@ -118,6 +118,7 @@ def _make_attention_launcher(kernel, pv_mass_skip):
         n_tail: Int32,
         parts: Int32,
         stream: cuda.CUstream,
+        lse_ptr=None,
     ):
         order_by_count(counts_ptr, order_ptr, n_full, bucket_shift).launch(
             grid=[1, 1, 1], block=[NTHR, 1, 1], smem=ORDER_BUCKETS * 4, stream=stream
@@ -144,6 +145,7 @@ def _make_attention_launcher(kernel, pv_mass_skip):
             counts_ptr,
             order_ptr,
             pv_mass_skip,
+            lse_ptr,
         ).launch(
             grid=[n_full + n_tail * parts, 1, 1],
             block=[NTHR, 1, 1],
@@ -186,6 +188,7 @@ def run(
     sorted_unique=False,
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
+    lse=None,
 ):
     """Run experimental Q64/K64 DeCo for finite MHA inputs.
 
@@ -292,6 +295,7 @@ def run(
     if sorted_unique and valid_tokens is not None and S - valid_tokens < 64:
         tail_tile = nq - 1
     tail_arg = None if tail_tile is None else Int32(tail_tile)
+    lse_ptr = None if lse is None else gmem_ptr(cutlass.Float32, lse, 4)
     args = (
         *ptrs,
         partial,
@@ -304,6 +308,7 @@ def run(
         Int32(bucket_shift),
         *(Int32(n) for n in sizes),
         stream,
+        lse_ptr,
     )
     launch = _ATTENTION_LAUNCHERS[pv_mass_skip, skip_v_mean_compensation]
     key = (
@@ -313,6 +318,7 @@ def run(
         valid_arg is not None,
         tail_arg is not None,
         sink_dtype,
+        lse is not None,
     )
     compiled(_compiled, key, lambda: launch, *args)(
         *ptrs,
@@ -326,4 +332,5 @@ def run(
         bucket_shift,
         *sizes,
         stream,
+        lse_ptr,
     )

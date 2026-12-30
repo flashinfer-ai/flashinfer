@@ -77,6 +77,7 @@ from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     stage_next,
 )
 from .epilogue import inv_row_sums, store_partials, store_rows, store_zero_rows
+from .._lse import store_lse
 from .layout import (
     BAR_OFF,
     CNT_OFF,
@@ -779,6 +780,7 @@ def run_unit(
     sink_ptr,
     kv=None,
     prologue=None,
+    lse_ptr=None,
 ):
     """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (those from the
     length on as zeros) or the FP32 partials of piece `slot` for the merge."""
@@ -793,6 +795,8 @@ def run_unit(
             )
         else:
             f = inv_row_sums(l0, l1, st.q)
+        if cutlass.const_expr(lse_ptr is not None):
+            store_lse(lse_ptr, st, S, H, valid_tokens, anc0, anc1, l0, l1)
         # the warp pairs run independently: every warp must be past its last stage read before the stages are reused
         barrier_cta_sync(Int32(0), thread_count=NTHR)
         store_rows(

@@ -54,6 +54,7 @@ def _attention_body(
     cached,
     pv_mass_skip: cutlass.Constexpr,
     skip_v_mean_compensation: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     slot, _, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
@@ -177,6 +178,7 @@ def _attention_body(
             None,
             (hkv, kv_head, nk // 2),
             (row, cache, first_tiles),
+            lse_ptr,
         )
     else:
         store_zero_rows(st.lane, st.warp, qt, out.toint(), batch, head, sq, hq)
@@ -203,6 +205,7 @@ def gqa_attention_kernel(
     cap: Int32,
     pv_mass_skip: cutlass.Constexpr,
     skip_v_mean_compensation: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     _attention_body(
         q,
@@ -225,6 +228,7 @@ def gqa_attention_kernel(
         False,
         pv_mass_skip,
         skip_v_mean_compensation,
+        lse_ptr,
     )
 
 
@@ -249,6 +253,7 @@ def gqa_attention_kernel_cached(
     cap: Int32,
     pv_mass_skip: cutlass.Constexpr,
     skip_v_mean_compensation: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     _attention_body(
         q,
@@ -271,6 +276,7 @@ def gqa_attention_kernel_cached(
         True,
         pv_mass_skip,
         skip_v_mean_compensation,
+        lse_ptr,
     )
 
 
@@ -297,6 +303,7 @@ def _attend(
     stream: cuda.CUstream,
     pv_mass_skip: cutlass.Constexpr,
     skip_v_mean_compensation: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     gqa_attention_kernel(
         q,
@@ -318,6 +325,7 @@ def _attend(
         cap,
         pv_mass_skip,
         skip_v_mean_compensation,
+        lse_ptr,
     ).launch(
         grid=(units, 1, 1),
         block=(NTHR, 1, 1),
@@ -351,6 +359,7 @@ def _attend_cached(
     stream: cuda.CUstream,
     pv_mass_skip: cutlass.Constexpr,
     skip_v_mean_compensation: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     gqa_attention_kernel_cached(
         q,
@@ -372,6 +381,7 @@ def _attend_cached(
         cap,
         pv_mass_skip,
         skip_v_mean_compensation,
+        lse_ptr,
     ).launch(
         grid=(units, 1, 1),
         block=(NTHR, 1, 1),
@@ -397,7 +407,11 @@ _pointer_types = (
 
 @cache
 def _compile_attention(
-    device, cached=False, pv_mass_skip=False, skip_v_mean_compensation=False
+    device,
+    cached=False,
+    pv_mass_skip=False,
+    skip_v_mean_compensation=False,
+    return_lse=False,
 ):
     not_under_capture(torch.device("cuda", device), "GQA attention kernel")
     pointers = [
@@ -411,4 +425,7 @@ def _compile_attention(
         cute.runtime.make_fake_stream(),
         pv_mass_skip,
         skip_v_mean_compensation,
+        make_ptr(cutlass.Float32, 0, cute.AddressSpace.gmem, assumed_align=4)
+        if return_lse
+        else None,
     )

@@ -72,6 +72,7 @@ from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     stage_next,
 )
 from .epilogue import inv_row_sums, store_partials, store_rows, store_zero_rows
+from .._lse import store_lse
 from .layout import (
     BAR_OFF,
     CNT_OFF,
@@ -572,6 +573,7 @@ def run_unit(
     tail_tile,
     sink_ptr,
     pv_mass_skip: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     """Run the phases of the CTA over its range rng, then store the final BF16 rows of a whole unit (those from the
     length on as zeros) or the FP32 partials of piece `slot` for the merge."""
@@ -586,6 +588,10 @@ def run_unit(
             )
         else:
             f, sink_scale = inv_row_sums(l0, l1, st.q)
+        if cutlass.const_expr(lse_ptr is not None):
+            upper = S if valid_tokens is None else valid_tokens
+            sink_log2 = None if sink_ptr is None else sink * Float32(math.log2(math.e))
+            store_lse(lse_ptr, st, S, H, upper, anc0, anc1, l0, l1, sink_log2)
         # the warp pairs run independently: every warp must be past its last stage read before the stages are reused
         barrier_cta_sync(Int32(0), thread_count=NTHR)
         store_rows(
@@ -634,6 +640,7 @@ def unit_body(
     tail_tile,
     sink_ptr,
     pv_mass_skip: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     nq = (S + 63) // 64
     tidx = Int32(cute.arch.thread_idx()[0])
@@ -668,6 +675,7 @@ def unit_body(
             tail_tile,
             sink_ptr,
             pv_mass_skip,
+            lse_ptr,
         )
     else:
         store_zero_rows(st.lane, st.warp, st.qt, o_ptr.toint(), st.bb, st.hh, S, H)
@@ -697,6 +705,7 @@ def attn_kernel(
     counts_ptr: cute.Pointer,
     order_ptr: cute.Pointer,
     pv_mass_skip: cutlass.Constexpr,
+    lse_ptr=None,
 ):
     """Run the attention: CTAs 0 .. n_full - 1 take whole query tiles, the others key-range pieces of the split tail.
 
@@ -730,4 +739,5 @@ def attn_kernel(
         tail_tile,
         sink_ptr,
         pv_mass_skip,
+        lse_ptr,
     )

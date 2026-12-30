@@ -23,6 +23,7 @@ typedef struct __align__(128) { uint64_t opaque[16]; } CUtensorMap;
 
 static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 bytes");
 #include <cuda_bf16.h>
+#include "deco_lse.cuh"
 #include <cuda_fp8.h>
 
 __device__ __forceinline__ int make_warp_uniform(int x) {
@@ -37,7 +38,7 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_deco_q64_attention_uncentered(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, float* __restrict__ partial, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int seq, int heads, int units, int capacity, int valid, int tail, __nv_bfloat16* __restrict__ sinks, int* __restrict__ membership, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order)
+kernel_deco_q64_attention_uncentered(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, float* __restrict__ partial, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int seq, int heads, int units, int capacity, int valid, int tail, __nv_bfloat16* __restrict__ sinks, int* __restrict__ membership, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order DECO_LSE_KERNEL_PARAM)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -5373,6 +5374,7 @@ kernel_deco_q64_attention_uncentered(uint8_t* __restrict__ q4, uint8_t* __restri
         "\tex2.approx.ftz.f32 deco_ptx_r2118, deco_ptx_r2118;\n"
         "\tmul.rn.f32 deco_ptx_r2133, deco_ptx_r2129, deco_row_scale1;\n"
         "\tadd.f32 deco_ptx_r2133, deco_ptx_r2133, deco_ptx_r2118;\n"
+        DECO_MHA_LSE(kernel_deco_q64_attention_uncentered_param_20, kernel_deco_q64_attention_uncentered_param_9, kernel_deco_q64_attention_uncentered_param_10, deco_ptx_r2, deco_ptx_r3, deco_ptx_r4, kernel_deco_q64_attention_uncentered_param_13, deco_ptx_r2121, deco_ptx_r2516, deco_ptx_r2517, deco_ptx_r2127, deco_ptx_r2129)
         "\tmax.f32 \tdeco_ptx_r2134, deco_ptx_r2131, 0f0DA24260;\n"
         "\trcp.rn.f32 \tdeco_ptx_r2135, deco_ptx_r2134;\n"
         "\tmax.f32 \tdeco_ptx_r2136, deco_ptx_r2133, 0f0DA24260;\n"

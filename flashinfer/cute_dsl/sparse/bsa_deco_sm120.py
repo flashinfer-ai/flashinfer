@@ -25,6 +25,7 @@ def bsa_attn_sm120_blk64_deco_fwd(
     kv_block_sizes=None,
     gqa_block_plan=None,
     softmax_scale=None,
+    return_lse=False,
 ):
     """Run NVFP4 QK and FP8 PV with BF16 BSHD inputs on SM120.
 
@@ -44,6 +45,10 @@ def bsa_attn_sm120_blk64_deco_fwd(
     valid_tokens can mask its last block or padded rows. It supports
     optional sinks. Enable sorted_unique only when every active index row is
     strictly increasing. It applies to MHA.
+
+    When return_lse is True, return (out, lse) with natural-log FP32
+    normalization statistics of shape [B, Hq, Sq]. LSE includes the MHA
+    attention sink when supplied. Masked query rows have LSE -inf.
 
     The default backend="auto" prefers Cake for supported inputs and uses
     CuTe DSL for other inputs. Select either backend explicitly with
@@ -88,6 +93,7 @@ def bsa_attn_sm120_blk64_deco_fwd(
         kv_block_sizes=kv_block_sizes,
         gqa_block_plan=gqa_block_plan,
         softmax_scale=softmax_scale,
+        return_lse=return_lse,
     )
 
 

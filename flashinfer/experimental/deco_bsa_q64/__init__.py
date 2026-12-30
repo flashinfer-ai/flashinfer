@@ -25,6 +25,7 @@ def run(
     gqa_block_plan,
     softmax_scale,
     backend,
+    return_lse=False,
 ):
     if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
         raise ValueError("expected Q [B, Sq, Hq, 128] and K/V [B, Sk, Hkv, 128]")
@@ -100,6 +101,7 @@ def run(
                 indices,
                 counts,
                 backend=backend,
+                return_lse=return_lse,
                 q_block_sizes=q_block_sizes,
                 kv_block_sizes=kv_block_sizes,
                 valid_tokens=valid_tokens,
@@ -153,11 +155,22 @@ def run(
         )
         if out is None:
             out = torch.empty(q.shape, device=device, dtype=torch.bfloat16)
+        lse = None
+        if return_lse:
+            if sinks is None:
+                lse = torch.full(
+                    (batch, hq, sq), -math.inf, device=device, dtype=torch.float32
+                )
+            else:
+                lse = sinks.float().reshape(1, hq, 1).expand(batch, hq, sq).clone()
+                if valid_tokens is not None:
+                    lse[..., valid_tokens:].fill_(-math.inf)
         launch(
             prep.run(),
             out,
             indices,
             counts,
+            lse=lse,
             **options,
         )
-        return out
+        return (out, lse) if return_lse else out

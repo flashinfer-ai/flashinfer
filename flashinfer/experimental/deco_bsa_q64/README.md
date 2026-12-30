@@ -100,3 +100,10 @@ The Cake attention sources contain the SM120a kernel device instructions
 in inline PTX and build with NVCC and TVM-FFI through FlashInfer JIT.
 The two paths use separate NVCC flags to retain the tuned register
 allocation. The source-export files and both launchers are under cake/.
+
+Set return_lse=True to return (out, lse) with FP32 natural-log normalization
+statistics in contiguous [B, Hq, Sq] layout. LSE is derived from the
+kernel's approximate FP8 softmax denominator and includes the MHA sink.
+Masked queries and empty rows without a sink have LSE -inf. Empty valid
+MHA rows with a sink return the sink logit as their LSE. The default
+return_lse=False returns only out and uses the original no-LSE path.

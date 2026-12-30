@@ -23,6 +23,7 @@ typedef struct __align__(128) { uint64_t opaque[16]; } CUtensorMap;
 
 static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 bytes");
 #include <cuda_bf16.h>
+#include "deco_lse.cuh"
 #include <cuda_fp8.h>
 
 __device__ __forceinline__ int make_warp_uniform(int x) {
@@ -37,7 +38,7 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_deco_q64_attention_t800(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, float* __restrict__ partial, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int seq, int heads, int units, int capacity, int valid, int tail, __nv_bfloat16* __restrict__ sinks, int* __restrict__ membership, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order)
+kernel_deco_q64_attention_t800(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, float* __restrict__ partial, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int seq, int heads, int units, int capacity, int valid, int tail, __nv_bfloat16* __restrict__ sinks, int* __restrict__ membership, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order DECO_LSE_KERNEL_PARAM)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -5134,6 +5135,7 @@ kernel_deco_q64_attention_t800(uint8_t* __restrict__ q4, uint8_t* __restrict__ q
         "\tex2.approx.ftz.f32 deco_ptx_r1944, deco_ptx_r1944;\n"
         "\tmul.rn.f32 deco_ptx_r1959, deco_ptx_r1955, deco_row_scale1;\n"
         "\tadd.f32 deco_ptx_r1959, deco_ptx_r1959, deco_ptx_r1944;\n"
+        DECO_MHA_LSE(kernel_deco_q64_attention_t800_param_20, kernel_deco_q64_attention_t800_param_9, kernel_deco_q64_attention_t800_param_10, deco_ptx_r2, deco_ptx_r3, deco_ptx_r4, kernel_deco_q64_attention_t800_param_13, deco_ptx_r1947, deco_ptx_r2335, deco_ptx_r2336, deco_ptx_r1953, deco_ptx_r1955)
         "\tmax.f32 \tdeco_ptx_r1960, deco_ptx_r1957, 0f0DA24260;\n"
         "\trcp.rn.f32 \tdeco_ptx_r1961, deco_ptx_r1960;\n"
         "\tmax.f32 \tdeco_ptx_r1962, deco_ptx_r1959, 0f0DA24260;\n"

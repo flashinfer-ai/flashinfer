@@ -23,6 +23,7 @@ typedef struct __align__(128) { uint64_t opaque[16]; } CUtensorMap;
 
 static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 bytes");
 #include <cuda_bf16.h>
+#include "deco_lse.cuh"
 #include <cuda_fp8.h>
 
 __device__ __forceinline__ int make_warp_uniform(int x) {
@@ -37,7 +38,7 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 extern "C" {
 
 __global__ __launch_bounds__(128) void
-kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order, int* __restrict__ q_sizes, int* __restrict__ kv_sizes, int sq, int sk, int hq, int hkv, int capacity)
+kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order, int* __restrict__ q_sizes, int* __restrict__ kv_sizes, int sq, int sk, int hq, int hkv, int capacity DECO_LSE_KERNEL_PARAM)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -56,6 +57,7 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
     asm volatile(
         "{\n"
         "\t// Keep the CUDA shared allocation referenced: %0\n"
+        DECO_GQA_LSE_ANCHORS
         "\t.reg .pred \tgqa_predicate_<288>;\n"
         "\t.reg .b16 \tgqa_ptx_rs<43>;\n"
         "\t.reg .b32 \tgqa_ptx_r<6532>;\n"
@@ -851,7 +853,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r934;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r934)
         "neg.f32 nm1, gqa_ptx_r934;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r934)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -1202,7 +1206,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -1568,7 +1574,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r809;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r809)
         "neg.f32 nm1, gqa_ptx_r809;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r809)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r810, LP_T;\n"
         "LP_FAST:\n"
@@ -1995,7 +2003,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -2540,7 +2550,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r672;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r672)
         "neg.f32 nm1, gqa_ptx_r672;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r672)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r673, LP_T;\n"
         "LP_FAST:\n"
@@ -2967,7 +2979,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -4808,7 +4822,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -5359,7 +5375,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r70;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r70)
         "neg.f32 nm1, gqa_ptx_r71;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r71)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -7365,7 +7383,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -7917,7 +7937,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r81;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r81)
         "neg.f32 nm1, gqa_ptx_r82;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r82)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -9650,7 +9672,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -10063,7 +10087,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r5508;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r5508)
         "neg.f32 nm1, gqa_ptx_r5509;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r5509)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r5510, LP_T;\n"
         "LP_FAST:\n"
@@ -11928,7 +11954,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r6367;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r6367)
         "neg.f32 nm1, gqa_ptx_r6368;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r6368)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r6369, LP_T;\n"
         "LP_FAST:\n"
@@ -12342,7 +12370,9 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         ".reg .b32 t0, t1;\n"
         ".reg .b64 xx, zz, aa, bb0, bb1, cc, dd;\n"
         "neg.f32 nm0, gqa_ptx_r4531;\n"
+        DECO_GQA_SAVE_ANCHOR(0, gqa_ptx_r4531)
         "neg.f32 nm1, gqa_ptx_r4532;\n"
+        DECO_GQA_SAVE_ANCHOR(1, gqa_ptx_r4532)
         "LP_T: .branchtargets LP_FAST, LP_SLOW;\n"
         "brx.idx.uni gqa_ptx_r4533, LP_T;\n"
         "LP_FAST:\n"
@@ -13380,6 +13410,7 @@ kernel_deco_gqa_q64_off(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, fl
         "\tadd.f32 \tgqa_ptx_r6072, gqa_ptx_r6068, gqa_ptx_r6071;\n"
         "\tshfl.sync.bfly.b32 \tgqa_ptx_r6073, gqa_ptx_r6070, 2, 31, -1;\n"
         "\tadd.f32 \tgqa_ptx_r6074, gqa_ptx_r6070, gqa_ptx_r6073;\n"
+        DECO_GQA_LSE(kernel_deco_gqa_q64_off_param_18, kernel_deco_gqa_q64_off_param_13, kernel_deco_gqa_q64_off_param_15, gqa_ptx_r4, gqa_ptx_r5, gqa_ptx_r7, kernel_deco_gqa_q64_off_param_11, gqa_ptx_r6072, gqa_ptx_r6074)
         "\tmax.f32 \tgqa_ptx_r6075, gqa_ptx_r6072, 0f0DA24260;\n"
         "\trcp.rn.f32 \tgqa_ptx_r6076, gqa_ptx_r6075;\n"
         "\tmax.f32 \tgqa_ptx_r6077, gqa_ptx_r6074, 0f0DA24260;\n"

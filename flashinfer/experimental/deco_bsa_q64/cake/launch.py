@@ -30,7 +30,7 @@ _GQA_EXPORTS = {
 
 
 @cache
-def _load(name):
+def _load(name, return_lse=False):
     paths = [_CSRC / f"{name}_{suffix}.cu" for suffix in ("kernel", "binding")]
     digest = sha256()
     for path in paths:
@@ -48,13 +48,19 @@ def _load(name):
             f"--register-usage-level={register_usage}"
         )
     digest.update(ptxas.encode())
+    options = [ptxas]
+    if name in _MHA_EXPORTS.values() or name in _GQA_EXPORTS.values():
+        digest.update((_CSRC / "deco_lse.cuh").read_bytes())
+    if return_lse:
+        options.append("-DFLASHINFER_DECO_RETURN_LSE")
+        digest.update(b"return_lse")
     return (
         gen_jit_spec(
             f"{name}_{digest.hexdigest()[:16]}",
             paths,
             extra_cuda_cflags=[
                 "-gencode=arch=compute_120a,code=sm_120a",
-                ptxas,
+                *options,
             ],
             extra_include_paths=[_FFI_INCLUDE],
             use_fast_math=False,
@@ -74,6 +80,7 @@ def run_mha(
     sinks,
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
+    lse=None,
 ):
     """Run MHA on inputs accepted by support.mha_unsupported_reason."""
     q4 = buffers["q4"]
@@ -85,11 +92,12 @@ def run_mha(
     units = heads * tiles
     order = torch.empty(units, device=device, dtype=torch.int32)
     export = _MHA_EXPORTS[pv_mass_skip, skip_v_mean_compensation]
+    lse_args = (lse,) if lse is not None else ()
     with torch.cuda.device(device), tvm_ffi.use_torch_stream():
         _load("deco_blk64_order")(
             counts, order, units, max(0, capacity.bit_length() - 5), 1, 1, 1
         )
-        _load(export)(
+        _load(export, lse is not None)(
             q4.view(torch.uint8),
             buffers["q_sf"].view(torch.uint8),
             buffers["score_scale"],
@@ -110,6 +118,7 @@ def run_mha(
             indices,
             counts,
             order,
+            *lse_args,
             units,
             1,
             1,
@@ -126,6 +135,7 @@ def run_gqa(
     *,
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
+    lse=None,
 ):
     """Run GQA on shapes accepted by support.gqa_unsupported_reason."""
     q4, k4 = buffers["q4"], buffers["k4"]
@@ -135,9 +145,10 @@ def run_gqa(
     units = batch * hq * q_tiles
     order = torch.empty(units, device=q4.device, dtype=torch.int32)
     export = _GQA_EXPORTS[pv_mass_skip, skip_v_mean_compensation]
+    lse_args = (lse,) if lse is not None else ()
     with torch.cuda.device(q4.device), tvm_ffi.use_torch_stream():
         _load("deco_gqa_order")(order, q_tiles, hq // hkv)
-        _load(export)(
+        _load(export, lse is not None)(
             q4,
             buffers["q_sf"],
             buffers["score_scale"],
@@ -156,6 +167,7 @@ def run_gqa(
             hq,
             hkv,
             indices.shape[-1],
+            *lse_args,
             units,
             1,
             1,

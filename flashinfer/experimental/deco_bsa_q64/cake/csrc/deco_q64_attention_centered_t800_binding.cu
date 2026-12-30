@@ -4,10 +4,11 @@
 #include <cuda_bf16.h>
 
 #include "cake_ffi_checks.h"
+#include "deco_lse.cuh"
 
 #include <cstdint>
 
-extern "C" __global__ void kernel_deco_q64_attention_centered_t800(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, float* __restrict__ partial, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int seq, int heads, int units, int capacity, int valid, int tail, __nv_bfloat16* __restrict__ sinks, int* __restrict__ membership, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order);
+extern "C" __global__ void kernel_deco_q64_attention_centered_t800(uint8_t* __restrict__ q4, uint8_t* __restrict__ q_sf, float* __restrict__ score_scale, float* __restrict__ v_scale, __nv_bfloat16* __restrict__ output, float* __restrict__ partial, int* __restrict__ v_flags, uint8_t* __restrict__ k4, uint8_t* __restrict__ v8, int seq, int heads, int units, int capacity, int valid, int tail, __nv_bfloat16* __restrict__ sinks, int* __restrict__ membership, int* __restrict__ indices, int* __restrict__ counts, int* __restrict__ order DECO_LSE_KERNEL_PARAM);
 
 namespace cake_binding_kernel_deco_q64_attention_centered_t800 {
 
@@ -22,7 +23,7 @@ void CheckCuda(cudaError_t status, const char* what) {
 
 void* DataPtr(const TensorView& t) { return static_cast<char*>(t.data_ptr()) + t.byte_offset(); }
 
-void Run(TensorView a_q4, TensorView a_q_sf, TensorView a_score_scale, TensorView a_v_scale, TensorView a_output, TensorView a_partial, TensorView a_v_flags, TensorView a_k4, TensorView a_v8, int64_t a_seq, int64_t a_heads, int64_t a_units, int64_t a_capacity, int64_t a_valid, int64_t a_tail, TensorView a_sinks, TensorView a_membership, TensorView a_indices, TensorView a_counts, TensorView a_order, int64_t grid_x, int64_t grid_y, int64_t grid_z) {
+void Run(TensorView a_q4, TensorView a_q_sf, TensorView a_score_scale, TensorView a_v_scale, TensorView a_output, TensorView a_partial, TensorView a_v_flags, TensorView a_k4, TensorView a_v8, int64_t a_seq, int64_t a_heads, int64_t a_units, int64_t a_capacity, int64_t a_valid, int64_t a_tail, TensorView a_sinks, TensorView a_membership, TensorView a_indices, TensorView a_counts, TensorView a_order DECO_LSE_TENSOR_PARAM, int64_t grid_x, int64_t grid_y, int64_t grid_z) {
   DLDevice dev = a_q4.device();
   tvm::ffi::CUDADeviceGuard device_guard(dev.device_id);
   check_cuda_tensor(a_q4, "q4");
@@ -123,7 +124,8 @@ void Run(TensorView a_q4, TensorView a_q_sf, TensorView a_score_scale, TensorVie
   void* v_indices = DataPtr(a_indices);
   void* v_counts = DataPtr(a_counts);
   void* v_order = DataPtr(a_order);
-  void* kernel_args[] = {&v_q4, &v_q_sf, &v_score_scale, &v_v_scale, &v_output, &v_partial, &v_v_flags, &v_k4, &v_v8, &v_seq, &v_heads, &v_units, &v_capacity, &v_valid, &v_tail, &v_sinks, &v_membership, &v_indices, &v_counts, &v_order};
+  DECO_LSE_TENSOR_ARG(a_q4)
+  void* kernel_args[] = {&v_q4, &v_q_sf, &v_score_scale, &v_v_scale, &v_output, &v_partial, &v_v_flags, &v_k4, &v_v8, &v_seq, &v_heads, &v_units, &v_capacity, &v_valid, &v_tail, &v_sinks, &v_membership, &v_indices, &v_counts, &v_order DECO_LSE_KERNEL_ARG};
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y), static_cast<unsigned>(grid_z));
   config.blockDim = dim3(128, 1, 1);
