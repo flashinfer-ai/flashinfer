@@ -2724,6 +2724,9 @@ def test_host_plan_tensor_without_device_copy_keeps_original(monkeypatch):
         ("scale_set_without_plan", 0.5),
         ("planner_set_on_the_wrapper", "original"),
         ("planner_that_calls_plan", 0.5),
+        ("begin_forward_after_plan", 0.5),
+        ("begin_forward_alone", 0.5),
+        ("begin_forward_set_on_the_wrapper", "original"),
         ("mla_plan_without_index_inputs", 0.125),
     ],
 )
@@ -2757,6 +2760,8 @@ def test_solution_gets_only_the_current_plan(monkeypatch, tmp_path, case, expect
 
     live_run = Wrapper.run
     monkeypatch.setattr(Wrapper, "plan", plan)
+    # The prefill wrappers bind plan() to begin_forward too.
+    monkeypatch.setattr(Wrapper, "begin_forward", plan, raising=False)
     monkeypatch.setattr(
         Wrapper,
         "run",
@@ -2773,7 +2778,7 @@ def test_solution_gets_only_the_current_plan(monkeypatch, tmp_path, case, expect
         wrapper.plan(indptr, indptr, sm_scale=0.5)
     assert ta.enable_apply(solutions)
     kept_plan, run = Wrapper.plan, Wrapper.run
-    if case != "planned_before_enable":
+    if case not in ("planned_before_enable", "begin_forward_alone"):
         wrapper.plan(*plan_args, sm_scale=0.125)
     if case in ("replanned_while_disabled", "replanned_after_empty_enable"):
         if case == "replanned_while_disabled":
@@ -2807,5 +2812,11 @@ def test_solution_gets_only_the_current_plan(monkeypatch, tmp_path, case, expect
         planner = Wrapper.plan if case == "planner_that_calls_plan" else plan
         wrapper.plan = functools.partial(planner, wrapper)
         wrapper.plan(indptr, indptr, sm_scale=0.5)
+    elif case.startswith("begin_forward"):
+        if case == "begin_forward_set_on_the_wrapper":
+            wrapper.begin_forward = functools.partial(plan, wrapper)
+        wrapper.begin_forward(indptr, indptr, sm_scale=0.5)
     (run if case.startswith("kept") else Wrapper.run)(wrapper, **operands)
     assert received == [expected]
+    ta.disable_apply()
+    assert Wrapper.plan is Wrapper.begin_forward is plan

@@ -885,18 +885,15 @@ def enable_apply(solutions: dict[str, Any] | None = None) -> int:
                 if hasattr(owner, stateful_adapter.plan_attr):
                     plan_current = getattr(owner, stateful_adapter.plan_attr)
                     if not getattr(plan_current, "_trace_apply", False):
-                        setattr(
-                            owner,
-                            stateful_adapter.plan_attr,
-                            _make_plan_wrapper(plan_current),
-                        )
-                        _patches.append(
-                            _Patch(
-                                owner=owner,
-                                attr=stateful_adapter.plan_attr,
-                                original=plan_current,
+                        plan_wrapper = _make_plan_wrapper(plan_current)
+                        # A class may bind plan() to a second name, as in
+                        # ``begin_forward = plan``. A call to it is recorded too.
+                        names = [n for n, v in vars(owner).items() if v is plan_current]
+                        for name in {stateful_adapter.plan_attr, *names}:
+                            setattr(owner, name, plan_wrapper)
+                            _patches.append(
+                                _Patch(owner=owner, attr=name, original=plan_current)
                             )
-                        )
 
             wrapper = _make_wrapper(
                 fi_api=fi_api,

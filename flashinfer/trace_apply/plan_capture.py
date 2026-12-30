@@ -176,9 +176,13 @@ def stash_plan_kwargs(instance: Any, kwargs: dict[str, Any]) -> None:
 
 def fetch_plan_kwargs(instance: Any) -> dict[str, Any]:
     """The recorded kwargs, or {} while a planner set later on the instance is in
-    place: its plans are recorded only if it calls the wrapped ``plan()``."""
+    place: its plans are recorded only if it calls the wrapped ``plan()``.
+    A ``begin_forward`` set on the instance leaves ``plan()`` callable. Either one
+    may have made the current plan, so the record is not used then."""
     with _plan_lock:
         planner, kwargs = _plan_by_instance.get(instance, (None, {}))
+    if "begin_forward" in getattr(instance, "__dict__", {}):
+        return {}
     return dict(kwargs) if planner == _own_planner(instance) else {}
 
 
