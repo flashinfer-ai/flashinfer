@@ -448,3 +448,114 @@ def test_mpi_backend_real_collectives() -> None:
     assert sub.Get_rank() == peers.index(rank)
     # Split must not mutate the parent communicator.
     assert b.Get_size() == world_size
+
+
+def _nested_split_checks(rank: int) -> dict[str, Any]:
+    """Split WORLD into two disjoint subgroups, then Split each subgroup again."""
+    b = TorchDistBackend()
+    # First split: ranks [0, 1] (color 0) and ranks [2, 3] (color 1).
+    sub1 = b.Split(rank // 2, key=rank)
+    # Second split keeping each subgroup intact with the SAME color=0 on both
+    # parent subgroups: ranks [2, 3] must stay in [2, 3], not collide with [0, 1]
+    # or fall back to WORLD (group=None).
+    sub2_same = sub1.Split(0, key=sub1.Get_rank())
+    sub2_same.barrier()
+    # Third split subdividing each parent subgroup by local rank parity.
+    sub2_div = sub1.Split(sub1.Get_rank() % 2, key=sub1.Get_rank())
+    sub2_div.barrier()
+    return {
+        "sub1_peers": sub1.allgather(rank),
+        "sub2_same_is_none": sub2_same._group is None,
+        "sub2_same_size": sub2_same.Get_size(),
+        "sub2_same_rank": sub2_same.Get_rank(),
+        "sub2_same_peers": sub2_same.allgather(rank),
+        "sub2_div_is_none": sub2_div._group is None,
+        "sub2_div_size": sub2_div.Get_size(),
+        "sub2_div_rank": sub2_div.Get_rank(),
+        "sub2_div_peers": sub2_div.allgather(rank),
+    }
+
+
+def _nested_dist_entry(
+    rank: int, world_size: int, store_path: str, q: Any, log_dir: str
+) -> None:
+    fd = os.open(
+        os.path.join(log_dir, f"rank{rank}.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    )
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        q.put((rank, _nested_split_checks(rank)))
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_nested_dist(world_size: int) -> dict[int, dict[str, Any]]:
+    ctx = mp.get_context("spawn")
+    tmpdir = tempfile.mkdtemp(prefix="tdb_nested_")
+    store_path = os.path.join(tmpdir, "store")
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_nested_dist_entry, args=(r, world_size, store_path, q, tmpdir)
+        )
+        for r in range(world_size)
+    ]
+    try:
+        for p in procs:
+            p.start()
+        results: dict[int, dict[str, Any]] = {}
+        deadline = time.monotonic() + 30.0
+        while len(results) < world_size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                rank, res = q.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                if all(p.exitcode is not None for p in procs):
+                    break
+                continue
+            results[rank] = res
+        for p in procs:
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        codes = [p.exitcode for p in procs]
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+        bad = [r for r, c in enumerate(codes) if c != 0]
+        if bad or len(results) != world_size:
+            report = _worker_report(procs, codes, tmpdir, results)
+            assert not bad, f"workers {bad} did not exit cleanly:\n{report}"
+            raise AssertionError(
+                f"expected {world_size} results, got {sorted(results)}:\n{report}"
+            )
+        return results
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@pytest.mark.skipif(_gloo_unavailable, reason="torch.distributed gloo backend required")
+def test_torch_dist_backend_nested_split_on_disjoint_subgroups() -> None:
+    results = _run_nested_dist(4)
+    for rank in range(4):
+        res = results[rank]
+        expected_parent = (0, 1) if rank < 2 else (2, 3)
+        assert res["sub1_peers"] == expected_parent
+        assert not res["sub2_same_is_none"]
+        assert res["sub2_same_size"] == 2
+        assert res["sub2_same_rank"] == expected_parent.index(rank)
+        assert res["sub2_same_peers"] == expected_parent
+        assert not res["sub2_div_is_none"]
+        assert res["sub2_div_size"] == 1
+        assert res["sub2_div_rank"] == 0
+        assert res["sub2_div_peers"] == (rank,)

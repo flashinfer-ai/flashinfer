@@ -86,7 +86,7 @@ class MPIBackend:
         return split
 
 
-def _split_partition(all_info: Sequence[tuple[int, int, int]]) -> list[list[int]]:
+def _split_partition(all_info: Sequence[tuple[Any, int, int]]) -> list[list[int]]:
     """Full color partition for an MPI-style ``Split``.
 
     ``all_info`` is the allgathered ``(color, key, global_rank)`` from every rank.
@@ -175,7 +175,22 @@ class TorchDistBackend:
         # Gather (color, key, global_rank) from every rank, then create the full
         # color partition on *every* rank (see _split_partition) and let
         # new_subgroups_by_enumeration hand back the sub-group this rank is in.
-        all_info = self.allgather((color, key, self.Get_rank()))
+        global_rank = self._dist.get_rank()
+        if self._group is None or self.Get_size() == self._dist.get_world_size():
+            all_info = self.allgather((color, key, global_rank))
+        else:
+            # torch.distributed.new_group / new_subgroups_by_enumeration is a
+            # collective over WORLD: every rank must create the same sequence of
+            # sub-groups in the same order, or store prefixes collide. Tag each
+            # rank's color with its parent group's sorted global-rank tuple and
+            # gather across WORLD so disjoint parent sub-groups build a single
+            # globally consistent partition without merging colors across parents.
+            parent_members = tuple(sorted(self.allgather(global_rank)))
+            world_info: list[Any] = [None] * self._dist.get_world_size()
+            self._dist.all_gather_object(
+                world_info, ((parent_members, color), key, global_rank), group=None
+            )  # pyright: ignore[reportUnknownMemberType]
+            all_info = tuple(world_info)
         cur_group, _ = self._dist.new_subgroups_by_enumeration(
             _split_partition(all_info)
         )  # pyright: ignore
