@@ -711,12 +711,15 @@ def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]
         line = raw_line.strip()
         if not line or line.startswith(("[", "ninja:", "sh -c ")):
             continue
-        if re.match(
-            r"^(?:.*[\\/])?ld(?:\.exe)?:",
+        ld_match = re.match(
+            r"^(?:.*[\\/])?ld(?:\.exe)?:\s*(.*)$",
             line,
             re.IGNORECASE,
-        ) and re.search(
-            r"(?:\bwarning\s*:|\bskipping incompatible\b)", line, re.IGNORECASE
+        )
+        if ld_match and re.match(
+            r"(?:warning\s*:|skipping incompatible\b)",
+            ld_match.group(1),
+            re.IGNORECASE,
         ):
             continue
         if any(pattern.match(line) for pattern in diagnostic_patterns):

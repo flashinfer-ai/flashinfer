@@ -271,7 +271,9 @@ def test_run_ninja_surfaces_oom_hint(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="MAX_JOBS") as exc_info:
+    with pytest.raises(
+        RuntimeError, match=r"(?<![A-Z0-9_])MAX_JOBS(?![A-Z0-9_])"
+    ) as exc_info:
         cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
 
     assert "FLASHINFER_JIT_PREBUILD_MAX_JOBS" in str(exc_info.value)
@@ -286,7 +288,9 @@ def test_run_ninja_surfaces_signal_oom_hint(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
 
-    with pytest.raises(RuntimeError, match="MAX_JOBS") as exc_info:
+    with pytest.raises(
+        RuntimeError, match=r"(?<![A-Z0-9_])MAX_JOBS(?![A-Z0-9_])"
+    ) as exc_info:
         cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
 
     assert "killed by a signal" in str(exc_info.value)
@@ -391,6 +395,25 @@ def test_run_ninja_skips_ld_warning_before_linker_error(monkeypatch, tmp_path):
     message = str(exc_info.value)
     assert "First diagnostic: /usr/bin/ld: cannot find -lcudart" in message
     assert "FLASHINFER_EXTRA_LDFLAGS" in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_keeps_linker_error_with_warning_symbol(monkeypatch, tmp_path):
+    output = (
+        "/usr/bin/ld: /tmp/kernel.o: in function `warning::value()': "
+        "undefined reference to `missing_symbol'\n"
+        "collect2: error: ld returned 1 exit status\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "First diagnostic: /usr/bin/ld: /tmp/kernel.o" in str(exc_info.value)
 
 
 @pytest.mark.cpu_only
