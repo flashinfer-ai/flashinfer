@@ -34,6 +34,16 @@ BOT_ID = 236526959  # Stable GitHub account ID; never rely on copied display tex
 PUBLIC_NOTE = "<!-- flashinfer-bot:ci-bot-commands-note -->"
 # Python source is compared locally and does not consume model context.
 MAX_PYTHON_DOC_SOURCE_BYTES = 1_000_000
+OPEN_HEADS_QUERY = """
+query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(first: 100, after: $cursor, states: OPEN, baseRefName: "main") {
+      nodes { number headRefOid }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
 
 
 def is_run_command(body):
@@ -270,11 +280,11 @@ class Client(GitHub):
         finally:
             self.deadline = deadline
 
-    def request(self, endpoint, method="GET", data=None):
+    def request(self, endpoint, method="GET", data=None, *, retry_safe=False):
         args = ["gh", "api", "--method", method, endpoint]
         if data is not None:
             args += ["--input", "-"]
-        max_attempts = 3 if method.upper() in ("GET", "HEAD") else 1
+        max_attempts = 3 if retry_safe or method.upper() in ("GET", "HEAD") else 1
         last_error = None
         for attempt in range(max_attempts):
             try:
@@ -339,12 +349,51 @@ class Client(GitHub):
         return self.pages(f"repos/{self.repository}/issues/{number}/comments")
 
     def shared_head(self, pr):
-        pulls = self.pages(f"repos/{self.repository}/pulls?state=open&base=main")
-        return any(
-            other.get("number") != pr["number"]
-            and (other.get("head") or {}).get("sha") == pr["head"]["sha"]
-            for other in pulls
-        )
+        owner, repo = self.repository.split("/", 1)
+        cursor = None
+        seen = set()
+        found_current_head = False
+        for _ in range(100):
+            response = self.request(
+                "graphql",
+                method="POST",
+                data={
+                    "query": OPEN_HEADS_QUERY,
+                    "variables": {"owner": owner, "repo": repo, "cursor": cursor},
+                },
+                retry_safe=True,
+            )
+            try:
+                if response.get("errors"):
+                    raise ValueError("partial GraphQL response")
+                page = response["data"]["repository"]["pullRequests"]
+                nodes = page["nodes"]
+                if not isinstance(nodes, list):
+                    raise ValueError("missing PR heads")
+                for other in nodes:
+                    number, sha = other["number"], other["headRefOid"]
+                    if type(number) is not int or not isinstance(sha, str) or not sha:
+                        raise ValueError("missing PR head")
+                    if sha == pr["head"]["sha"]:
+                        if number != pr["number"]:
+                            return True
+                        found_current_head = True
+                info = page["pageInfo"]
+                if info["hasNextPage"] is False:
+                    if not found_current_head:
+                        raise ValueError("current PR head missing from open PRs")
+                    return False
+                cursor = info["endCursor"]
+                if info["hasNextPage"] is not True or not isinstance(cursor, str):
+                    raise ValueError("missing next page")
+                if not cursor or cursor in seen:
+                    raise ValueError("repeated page")
+                seen.add(cursor)
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                raise TargetSelectionError(
+                    "GitHub open-PR head lookup returned incomplete evidence"
+                ) from error
+        raise TargetSelectionError("GitHub open-PR head lookup exceeds 100 pages")
 
     def set_status(
         self,
@@ -516,10 +565,18 @@ def run_pr(
                         verify_base=verify_base,
                     )
                     # Repair a success if a peer PR appeared between preflight and write.
-                    if result.conclusion == "success" and client.shared_head(pr):
-                        result = shared_head_result()
+                    if result.conclusion == "success":
                         client.deadline = time.monotonic() + 45
-                        client.set_status(pr, result.conclusion, result.title, run_url)
+                        try:
+                            if client.shared_head(pr):
+                                result = shared_head_result()
+                        except TargetSelectionError as error:
+                            result = evidence_error(error)
+                        if result.conclusion != "success":
+                            client.deadline = time.monotonic() + 45
+                            client.set_status(
+                                pr, result.conclusion, result.title, run_url
+                            )
                 except PublicationBaseError as error:
                     retry = error.changed
                     result = (
