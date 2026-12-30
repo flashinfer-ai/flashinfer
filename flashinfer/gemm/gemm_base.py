@@ -712,6 +712,17 @@ def _require_cutlass_bf16_alignment(k: int, n: int, out_dtype: torch.dtype) -> N
         )
 
 
+def _require_cublaslt_bf16_n_alignment(n: int, out_dtype: torch.dtype) -> None:
+    # cuBLASLt's heuristic can return a miscomputing algorithm for output rows
+    # that are not 16-byte aligned (e.g. N=12 with bf16 output).
+    alignment = 16 // out_dtype.itemsize
+    if n % alignment != 0:
+        raise ValueError(
+            "The cuBLASLt backend requires N divisible by "
+            f"{alignment} for {out_dtype} output, got N={n}."
+        )
+
+
 @supported_compute_capability([100, 103, 107])
 def _cutlass_mm_bf16_requirement(
     a: torch.Tensor,
@@ -778,6 +789,9 @@ def _cublaslt_mm_bf16_requirement(
         )
     _require_contiguous_a_column_major_b(a, b, "cuBLASLt")
     _validate_bf16_output_dtype(out_dtype)
+    _require_cublaslt_bf16_n_alignment(
+        b.shape[1], out.dtype if out is not None else out_dtype
+    )
 
     return True
 
