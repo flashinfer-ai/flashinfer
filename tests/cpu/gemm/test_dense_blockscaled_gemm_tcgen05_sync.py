@@ -31,8 +31,31 @@ host (no GPU needed) and inspects the PTX.
 """
 
 import re
+import sys
+from pathlib import Path
 
 import pytest
+
+if not __package__:
+    for checkout in Path(__file__).resolve().parents:
+        if (checkout / "tests/cpu/gemm/tcgen05_ptx.py").is_file():
+            sys.path.insert(0, str(checkout))
+            break
+    else:
+        raise ImportError("Could not locate the FlashInfer checkout for this test")
+
+from tests.cpu.gemm.tcgen05_ptx import (
+    _FENCE_AFTER,
+    _FENCE_BEFORE,
+    _LD,
+    _WAIT,
+    _WAIT_LD,
+    _compile_ptx,
+    _find,
+    _is,
+    _paths_violating,
+    _require_cute_dsl,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -74,16 +97,9 @@ def _make_kernel(kernel, tactic):
     scope="module", params=_CASES, ids=lambda c: f"{c[0]}-{c[2][0]}-{c[2][1]}"
 )
 def ptx(request, tmp_path_factory) -> list[str]:
-    from flashinfer.cute_dsl.availability import (
-        is_cute_dsl_available,
-        is_rubin_cute_dsl_available,
-    )
-
     kernel, arch, tactic = request.param
-    if not is_cute_dsl_available():
-        pytest.skip("nvidia-cutlass-dsl is not available.")
-    if kernel == "sm107" and not is_rubin_cute_dsl_available():
-        pytest.skip("The SM107 kernel needs nvidia-cutlass-dsl >= 4.8.")
+    _require_cute_dsl(arch)
+
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_ptr
@@ -111,7 +127,9 @@ def ptx(request, tmp_path_factory) -> list[str]:
         cutlass.Float32, (1,), assumed_align=4
     )
     dump_dir = tmp_path_factory.mktemp(f"{kernel}_{arch}")
-    compiled = cute.compile(
+    return _compile_ptx(
+        arch,
+        dump_dir,
         gemm.wrapper,
         a,
         b,
@@ -126,80 +144,12 @@ def ptx(request, tmp_path_factory) -> list[str]:
         148 // cluster_size,  # max_active_clusters
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         swap_ab,
-        options=f"--opt-level 2 --enable-tvm-ffi --gpu-arch {arch} "
-        f"--keep-ptx --dump-dir {dump_dir}",
     )
-    assert compiled.__ptx__ is not None
-    # Instruction lines only, in program text order.
-    return [
-        line.strip()
-        for line in compiled.__ptx__.splitlines()
-        if line.strip() and not line.strip().startswith("//")
-    ]
 
 
-_PRED = r"(@!?%\w+\s+)?"
-_LD = r"tcgen05\.ld\."
 _MMA_OR_CP = r"tcgen05\.(mma|cp)\."
 _TMA_LOAD = r"cp\.async\.bulk\.tensor\."
-_WAIT = r"mbarrier\.try_wait\."
 _HAND_OFF = r"(mbarrier\.arrive\.|tcgen05\.dealloc\.)"
-# Matched with re.match, not _is: a predicated one may be skipped, so it orders nothing.
-_WAIT_LD = r"tcgen05\.wait::ld\b"
-_FENCE_BEFORE = r"tcgen05\.fence::before_thread_sync;"
-_FENCE_AFTER = r"tcgen05\.fence::after_thread_sync;"
-
-
-def _is(pattern, line):
-    return re.match(_PRED + pattern, line) is not None
-
-
-def _find(lines, pattern, start=0, stop=None):
-    stop = len(lines) if stop is None else stop
-    return [i for i in range(start, stop) if _is(pattern, lines[i])]
-
-
-def _successors(lines):
-    """Control-flow successors of every instruction. Only branches to PTX
-    labels are followed; the spin loops inside inline-asm blocks (local labels)
-    fall through."""
-    labels = {}
-    for i, line in enumerate(lines):
-        m = re.match(r"(\$L__\w+):$", line)
-        if m:
-            labels[m.group(1)] = i
-    succ = []
-    for i, line in enumerate(lines):
-        branch = re.match(_PRED + r"bra(?:\.uni)?\s+(\$L__\w+);", line)
-        if branch:
-            nxt = [labels[branch.group(2)]] + ([i + 1] if branch.group(1) else [])
-        elif re.match(r"(ret|exit|trap);", line):
-            nxt = []
-        else:
-            nxt = [i + 1]
-        succ.append([j for j in nxt if j < len(lines)])
-    return succ
-
-
-def _paths_violating(lines, starts, step):
-    """Walks every control-flow path from starts; step(line, state) returns the
-    next state, "ok" to end the path, or "bad" to report the line."""
-    succ = _successors(lines)
-    worklist = [(i, 0) for i in starts]
-    seen, bad = set(worklist), set()
-    while worklist:
-        i, state = worklist.pop()
-        state = step(lines[i], state)
-        if state == "bad":
-            bad.add(lines[i])
-            continue
-        if state == "ok":
-            continue
-        for j in succ[i]:
-            if (j, state) not in seen:
-                seen.add((j, state))
-                worklist.append((j, state))
-    return sorted(bad)
 
 
 def test_epilogue_tmem_loads_follow_a_fenced_wait(ptx):
@@ -207,7 +157,7 @@ def test_epilogue_tmem_loads_follow_a_fenced_wait(ptx):
     # published through the accumulator-full mbarrier: on every path from an
     # mbarrier wait to a tcgen05.ld, tcgen05.fence::after_thread_sync comes
     # after the wait.
-    def step(line, state):
+    def step(_, line, state):
         if re.match(_FENCE_AFTER, line):
             return "ok"
         if _is(_LD, line):
@@ -223,7 +173,7 @@ def test_epilogue_waits_and_fences_its_loads_before_the_hand_off(ptx):
     # that returns the accumulator stage to the MMA warp, the 2-CTA rendezvous
     # before the dealloc, or the dealloc itself -- the thread executes
     # tcgen05.wait::ld and then tcgen05.fence::before_thread_sync.
-    def step(line, state):
+    def step(_, line, state):
         if _is(_LD, line):
             return 0
         if re.match(_WAIT_LD, line):

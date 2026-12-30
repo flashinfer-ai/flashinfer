@@ -25,8 +25,31 @@ control-flow path in the generated PTX.
 """
 
 import re
+import sys
+from pathlib import Path
 
 import pytest
+
+if not __package__:
+    for checkout in Path(__file__).resolve().parents:
+        if (checkout / "tests/cpu/gemm/tcgen05_ptx.py").is_file():
+            sys.path.insert(0, str(checkout))
+            break
+    else:
+        raise ImportError("Could not locate the FlashInfer checkout for this test")
+
+from tests.cpu.gemm.tcgen05_ptx import (
+    _FENCE_AFTER,
+    _FENCE_BEFORE,
+    _LD,
+    _WAIT,
+    _WAIT_LD,
+    _compile_ptx,
+    _find,
+    _is,
+    _paths_violating,
+    _require_cute_dsl,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -45,15 +68,19 @@ _CASES = [
 ]
 
 
-def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
+@pytest.fixture(
+    scope="module",
+    params=_CASES,
+    ids=lambda c: f"{c[0]}-{c[2][0]}-{c[2][-1]}",
+)
+def ptx(request, tmp_path_factory) -> list[str]:
+    kernel, arch, tactic = request.param
+    _require_cute_dsl(arch)
+    dump_dir = tmp_path_factory.mktemp(f"{kernel}_{arch}")
+
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_ptr
-
-    opts = (
-        f"--opt-level 2 --enable-tvm-ffi --gpu-arch {arch} "
-        f"--keep-ptx --dump-dir {dump_dir}"
-    )
 
     if kernel == "sm103":
         from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm103 import (
@@ -85,7 +112,9 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             cutlass.Float32, (1,), assumed_align=4
         )
         cluster_size = cluster[0] * cluster[1]
-        compiled = cute.compile(
+        return _compile_ptx(
+            arch,
+            dump_dir,
             gemm.wrapper,
             a,
             b,
@@ -100,7 +129,6 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             148 // cluster_size,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             swap_ab,
-            options=opts,
         )
     elif kernel == "sm100_splitk":
         from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm100_splitk import (
@@ -128,7 +156,9 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
         alpha = cute.runtime.make_fake_compact_tensor(
             cutlass.Float32, (1,), assumed_align=4
         )
-        compiled = cute.compile(
+        return _compile_ptx(
+            arch,
+            dump_dir,
             gemm.wrapper,
             a,
             b,
@@ -143,7 +173,6 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             148 // slices,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             swap_ab,
-            options=opts,
         )
     elif kernel == "bmm_fp8_sm100":
         from flashinfer.gemm.kernels.bmm_fp8_blackwell import (
@@ -185,7 +214,9 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
         gemm = PersistentDenseGemmKernel(
             cutlass.Float32, use_2cta, tile, cluster, use_tma_store
         )
-        compiled = cute.compile(
+        return _compile_ptx(
+            arch,
+            dump_dir,
             gemm,
             a_f,
             b_f,
@@ -195,7 +226,6 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             as_f,
             bs_f,
             lambda x: x,
-            options=opts,
         )
     else:
         from flashinfer.gemm.kernels.bmm_fp8_rubin import (
@@ -242,7 +272,9 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             cluster,
             use_tma_store,
         )
-        compiled = cute.compile(
+        return _compile_ptx(
+            arch,
+            dump_dir,
             gemm,
             a_f,
             b_f,
@@ -252,141 +284,16 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             as_f,
             bs_f,
             lambda x: x,
-            options=opts,
         )
 
-    assert compiled.__ptx__ is not None
-    return [
-        line.strip()
-        for line in compiled.__ptx__.splitlines()
-        if line.strip() and not line.strip().startswith("//")
-    ]
 
-
-@pytest.fixture(
-    scope="module",
-    params=_CASES,
-    ids=lambda c: f"{c[0]}-{c[2][0]}-{c[2][-1]}",
-)
-def ptx(request, tmp_path_factory) -> list[str]:
-    from flashinfer.cute_dsl.availability import (
-        is_cute_dsl_available,
-        is_rubin_cute_dsl_available,
-    )
-
-    kernel, arch, tactic = request.param
-    if not is_cute_dsl_available():
-        pytest.skip("nvidia-cutlass-dsl is not available.")
-    if kernel == "bmm_fp8_sm107" and not is_rubin_cute_dsl_available():
-        pytest.skip("The SM107 kernel needs nvidia-cutlass-dsl >= 4.8.")
-    from cutlass.base_dsl.common import DSLRuntimeError
-
-    dump_dir = tmp_path_factory.mktemp(f"{kernel}_{arch}")
-    try:
-        return _compile_ptx(kernel, arch, tactic, dump_dir)
-    except DSLRuntimeError as exc:
-        # DSL 4.9 exposes rubin_helpers even when its bundled toolkit rejects SM107.
-        if arch == "sm_107a" and (
-            f"Unsupported GPU architecture '{arch}' with CUDA toolkit version"
-            in str(exc)
-        ):
-            pytest.skip("The installed CuTe DSL toolkit cannot target SM107.")
-        raise
-
-
-_PRED = r"(@!?%\w+\s+)?"
-_LD = r"tcgen05\.ld\."
 _MMA = r"tcgen05\.mma\."
-_WAIT = r"mbarrier\.try_wait\."
-_HAND_OFF = r"(mbarrier\.arrive\.(?!expect_tx)|tcgen05\.dealloc\.)"
-_WAIT_LD = r"tcgen05\.wait::ld\b"
-_FENCE_BEFORE = r"tcgen05\.fence::before_thread_sync;"
-_FENCE_AFTER = r"tcgen05\.fence::after_thread_sync;"
-
-
-def _is(pattern: str, line: str) -> bool:
-    return re.match(_PRED + pattern, line) is not None
-
-
-def _find(lines: list[str], pattern: str, start: int = 0, stop: int | None = None):
-    stop = len(lines) if stop is None else stop
-    return [i for i in range(start, stop) if _is(pattern, lines[i])]
-
-
-def _successors(lines: list[str]) -> list[list[int]]:
-    labels = {}
-    for i, line in enumerate(lines):
-        m = re.match(r"(\$L__\w+):$", line)
-        if m:
-            labels[m.group(1)] = i
-    succ = []
-    for i, line in enumerate(lines):
-        branch = re.match(_PRED + r"bra(?:\.uni)?\s+(\$L__\w+);", line)
-        if branch:
-            nxt = [labels[branch.group(2)]] + ([i + 1] if branch.group(1) else [])
-        elif re.match(r"(ret|exit|trap);", line):
-            nxt = []
-        else:
-            nxt = [i + 1]
-        succ.append([j for j in nxt if j < len(lines)])
-    return succ
-
-
-def _predicate_edges(line, edges, facts, guards):
-    # SM103 guards the accumulator acquire with is_first_iteration. The bypass
-    # edge is impossible on entry (mov.pred true, then not.pred). Keep both
-    # edges for unknown predicates.
-    known = dict(facts)
-    branch = re.match(r"@(!?)(%p\d+)\s+bra", line)
-    if branch and len(edges) == 2 and branch[2] in known:
-        taken = known[branch[2]] != bool(branch[1])
-        return [edges[0 if taken else 1]], facts
-    write = re.match(_PRED + r"(\S+)\s+(%p\d+),\s*([^,;\s]+)", line)
-    if write and write[3] in guards:
-        pred, op, dst, src = write.groups()
-        value = known.get(src)
-        known.pop(dst, None)
-        if not pred and op == "mov.pred" and src in ("-1", "1", "0"):
-            known[dst] = src != "0"
-        elif not pred and op == "not.pred" and value is not None:
-            known[dst] = not value
-    return edges, frozenset(known.items())
-
-
-def _paths_violating(lines: list[str], step) -> list[str]:
-    succ = _successors(lines)
-    # Don't fork the traversal state for predicates used only as MMA operands.
-    guards = set(re.findall(r"@!?(%\w+)", "\n".join(lines)))
-    guards.update(re.findall(r"not\.pred\s+%\w+,\s*(%\w+)", "\n".join(lines)))
-    worklist = [(0, 0, frozenset())]
-    seen, bad = set(worklist), set()
-
-    def enqueue(edges, state, facts):
-        for j in edges:
-            if (j, state, facts) not in seen:
-                seen.add((j, state, facts))
-                worklist.append((j, state, facts))
-
-    while worklist:
-        i, state, facts = worklist.pop()
-        # Branch predicates select edges. For predicated instructions a false
-        # guard skips the instruction itself, including its synchronization.
-        guard = re.match(r"@(!?)(%\w+)\b(?!\s+bra\b)", lines[i])
-        if guard:
-            value = dict(facts).get(guard[2])
-            if value is None or value == bool(guard[1]):
-                enqueue(succ[i], state, facts)
-                if value is not None:
-                    continue
-        edges, facts = _predicate_edges(lines[i], succ[i], facts, guards)
-        state = step(i, lines[i], state)
-        if state == "bad":
-            bad.add(lines[i])
-            continue
-        if state == "ok":
-            continue
-        enqueue(edges, state, facts)
-    return sorted(bad)
+# Only the allocating warp executes dealloc. Other direct-store warps hand
+# off their loads at barrier 3, distinct from the epilogue loop barriers.
+_HAND_OFF = (
+    r"(mbarrier\.arrive\.(?!expect_tx)|tcgen05\.dealloc\."
+    r"|bar(?:rier)?\.sync(?:\.aligned)?\s+3(?=\s*[,;]))"
+)
 
 
 def _unfenced_loads(ptx):
@@ -399,7 +306,7 @@ def _unfenced_loads(ptx):
             return "bad"
         return state
 
-    return _paths_violating(ptx, step)
+    return _paths_violating(ptx, [0], step, track_predicates=True)
 
 
 def test_epilogue_tmem_loads_follow_a_fenced_wait(ptx):
@@ -419,7 +326,7 @@ def _unfenced_releases(ptx):
             return "bad"
         return state
 
-    return _paths_violating(ptx, step)
+    return _paths_violating(ptx, [0], step, track_predicates=True)
 
 
 def test_epilogue_waits_and_fences_its_loads_before_the_hand_off(ptx):
@@ -471,7 +378,7 @@ def _unfenced_first_mmas(ptx):
         assert blocking, "no accumulator wait before MMA"
         sm103 = any(line.startswith(".target sm_103") for line in path)
         acc_wait = blocking[-1] if sm103 else blocking[0]
-        bad.extend(_paths_violating(path, step))
+        bad.extend(_paths_violating(path, [0], step, track_predicates=True))
     assert reached_mma, "no reachable tcgen05.mma"
     return bad
 
@@ -515,6 +422,26 @@ def test_predicated_sync(init):
         sync = ["tcgen05.wait::ld.sync.aligned;", "tcgen05.fence::before_thread_sync;"]
         sync[guarded] = "@%p0 " + sync[guarded]
         assert bool(_unfenced_releases([init, load, *sync, release])) != enabled
+
+
+@pytest.mark.parametrize("guard", ["@%p0", "@!%p0"])
+def test_reused_predicate(guard):
+    wait = "mbarrier.try_wait.parity.shared.b64 P1, [%r1], 0;"
+    fence = f"{guard} tcgen05.fence::after_thread_sync;"
+    load = f"{guard} tcgen05.ld.sync.aligned.32x32b.x1.b32;"
+    # A skipped fence also skips the load, unless the predicate was rewritten.
+    assert _unfenced_loads([wait, fence, load]) == []
+    for write in ("setp.ne.b32 %p0, %r1, 0;", "elect.sync %r0|%p0, -1;"):
+        assert _unfenced_loads([wait, fence, write, load]) == [load]
+
+
+@pytest.mark.parametrize("barrier", ["bar.sync 3, 128;", "barrier.sync.aligned 3;"])
+def test_tmem_dealloc_barrier(barrier):
+    # A non-allocating warp ends here without executing tcgen05.dealloc.
+    loads = ["tcgen05.ld.sync.aligned.32x32b.x1.b32;", "tcgen05.wait::ld.sync.aligned;"]
+    fence = "tcgen05.fence::before_thread_sync;"
+    assert _unfenced_releases([*loads, barrier, "ret;"]) == [barrier]
+    assert _unfenced_releases([*loads, "bar.sync 1, 128;", fence, barrier]) == []
 
 
 @pytest.mark.parametrize("bypass", ["wait", "fence", "both", "first_iteration", None])
