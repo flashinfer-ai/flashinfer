@@ -23,7 +23,7 @@ from tests.jit.test_helpers.jit_utils import (
 )
 
 import flashinfer
-from flashinfer.utils import has_flashinfer_jit_cache
+from flashinfer.utils import get_alibi_slopes, has_flashinfer_jit_cache
 
 
 @pytest.fixture(
@@ -52,6 +52,20 @@ def warmup_jit():
         verbose=False,
     )
     yield
+
+
+@pytest.mark.parametrize("num_heads", [32, 96])
+@pytest.mark.parametrize("default_dtype", [torch.float16, torch.bfloat16])
+def test_alibi_slopes_ignore_default_dtype(num_heads, default_dtype):
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float32)
+        expected = get_alibi_slopes(num_heads, torch.device("cuda:0"))
+        torch.set_default_dtype(default_dtype)
+        actual = get_alibi_slopes(num_heads, torch.device("cuda:0"))
+    finally:
+        torch.set_default_dtype(previous)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("seq_len", [1, 9, 81, 729])
