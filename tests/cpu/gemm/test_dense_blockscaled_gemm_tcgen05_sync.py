@@ -144,6 +144,7 @@ _MMA_OR_CP = r"tcgen05\.(mma|cp)\."
 _TMA_LOAD = r"cp\.async\.bulk\.tensor\."
 _WAIT = r"mbarrier\.try_wait\."
 _HAND_OFF = r"(mbarrier\.arrive\.|tcgen05\.dealloc\.)"
+# Matched with re.match, not _is: a predicated one may be skipped, so it orders nothing.
 _WAIT_LD = r"tcgen05\.wait::ld\b"
 _FENCE_BEFORE = r"tcgen05\.fence::before_thread_sync;"
 _FENCE_AFTER = r"tcgen05\.fence::after_thread_sync;"
@@ -207,7 +208,7 @@ def test_epilogue_tmem_loads_follow_a_fenced_wait(ptx):
     # mbarrier wait to a tcgen05.ld, tcgen05.fence::after_thread_sync comes
     # after the wait.
     def step(line, state):
-        if _is(_FENCE_AFTER, line):
+        if re.match(_FENCE_AFTER, line):
             return "ok"
         if _is(_LD, line):
             return "bad"
@@ -225,9 +226,9 @@ def test_epilogue_waits_and_fences_its_loads_before_the_hand_off(ptx):
     def step(line, state):
         if _is(_LD, line):
             return 0
-        if _is(_WAIT_LD, line):
+        if re.match(_WAIT_LD, line):
             return 1
-        if state == 1 and _is(_FENCE_BEFORE, line):
+        if state == 1 and re.match(_FENCE_BEFORE, line):
             return "ok"
         if _is(_HAND_OFF, line):
             return "bad"
@@ -247,7 +248,7 @@ def test_mma_follows_a_fenced_accumulator_wait(ptx):
     start = max(_find(ptx, _TMA_LOAD, 0, first))
     waits = _find(ptx, _WAIT, start, first)
     assert waits, "no mbarrier wait before the first tcgen05.mma / tcgen05.cp"
-    assert _find(ptx, _FENCE_AFTER, waits[0], first), ptx[first]
+    assert any(re.match(_FENCE_AFTER, line) for line in ptx[waits[0] : first])
 
 
 if __name__ == "__main__":

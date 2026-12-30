@@ -40,6 +40,7 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
     split_peer_store_config,
     store_tile_to_peers,
 )
+from flashinfer.gemm.kernels.epilogue_utils import tcgen05_fence as _tcgen05_fence
 
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
 _SMEM_CAPACITY_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
@@ -529,23 +530,6 @@ def _mbarrier_wait_acquire_cluster(
         "P1, [$0], $1, 10000000;\n\t"
         "@P1 bra DONE;\n\tbra LAB_WAIT;\n\tDONE:\n\t}",
         "r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
-    """``tcgen05.fence::{before,after}_thread_sync`` around an mbarrier hand-off of
-    tcgen05 work (PTX ISA canonical tcgen05 synchronization patterns)."""
-    llvm.inline_asm(
-        None,
-        [],
-        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
-        "",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1401,10 +1385,14 @@ def _make_compile_fn(
 
 def _cache_key_files() -> tuple[str, ...]:
     # The kernel reuses helpers of the warp split-K module, whose key files
-    # include the precompile module.
-    from . import dense_bf16_gemm_warp_splitk
+    # include the precompile module, and tcgen05_fence of epilogue_utils.
+    from . import dense_bf16_gemm_warp_splitk, epilogue_utils
 
-    return (__file__, *dense_bf16_gemm_warp_splitk._cache_key_files())
+    return (
+        __file__,
+        epilogue_utils.__file__,
+        *dense_bf16_gemm_warp_splitk._cache_key_files(),
+    )
 
 
 def _leading_dims(a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor):
