@@ -239,6 +239,57 @@ def test_run_ninja_uses_max_jobs(monkeypatch, tmp_path):
     ]
 
 
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_first_diagnostic_and_header_hint(monkeypatch, tmp_path):
+    output = (
+        "ninja: Entering directory `build`\n"
+        "[1/1] nvcc kernel.cu\n"
+        "kernel.cu:12:10: fatal error: curand_kernel.h: No such file or directory\n"
+        "ninja: build stopped: subcommand failed.\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cu:12:10: fatal error: curand_kernel.h" in message
+    assert "FLASHINFER_EXTRA_CUDAFLAGS" in message
+    assert "Full Ninja output:" in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_oom_hint(monkeypatch, tmp_path):
+    output = "FAILED: kernel.o\n/bin/sh: killed (code=137)\nninja: build stopped"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="MAX_JOBS"):
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_surfaces_cuda_linker_hint(monkeypatch, tmp_path):
+    output = "ld: cannot find -lcuda\nninja: build stopped: subcommand failed"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    assert "FLASHINFER_EXTRA_LDFLAGS" in str(exc_info.value)
+
+
 def _read_coff_object(obj):
     machine, sections, _, symbol_table, symbol_count, _, _ = struct.unpack_from(
         "<HHIIIHH", obj, 0

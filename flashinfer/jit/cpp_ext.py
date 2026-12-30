@@ -694,6 +694,35 @@ def _get_num_workers() -> Optional[int]:
     return None
 
 
+def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]:
+    """Extract the first useful diagnostic and a targeted recovery hint."""
+    first_diagnostic = None
+    diagnostic_patterns = (
+        re.compile(r"^.+:\d+(?::\d+)?:\s*(?:fatal )?error:.*$"),
+        re.compile(r"^(?:fatal error:|error:|nvcc fatal:|ld:).*?$"),
+    )
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("[", "ninja:", "sh -c ")):
+            continue
+        if any(pattern.match(line) for pattern in diagnostic_patterns):
+            first_diagnostic = line
+            break
+
+    hint = None
+    if re.search(r"(?:exit|code)\s*[=:]?\s*137\b", output, re.IGNORECASE):
+        hint = "the compiler was killed with exit 137, which usually means an out-of-memory build; try setting MAX_JOBS to a smaller value."
+    elif (
+        re.search(r"(?:fatal )?error:.*(?:No such file or directory|file not found)", output, re.IGNORECASE)
+        and re.search(r"\.(?:h|hh|hpp|cuh)\b", output, re.IGNORECASE)
+    ):
+        hint = "a header file is missing; check the CUDA include path or set FLASHINFER_EXTRA_CUDAFLAGS or FLASHINFER_EXTRA_CFLAGS to add its include directory."
+    elif re.search(r"\bld(?:\.exe)?:\s+cannot find -l(?:cuda|cudart)\b", output, re.IGNORECASE):
+        hint = "the CUDA driver/runtime library is missing from the linker search path; check LIBRARY_PATH or set FLASHINFER_EXTRA_LDFLAGS."
+
+    return first_diagnostic, hint
+
+
 def run_ninja(
     workdir: Path,
     ninja_file: Path,
@@ -725,7 +754,13 @@ def run_ninja(
             text=True,
         )
     except subprocess.CalledProcessError as e:
+        output = e.output if isinstance(e.output, str) else str(e.output or "")
+        first_diagnostic, hint = _summarize_ninja_failure(output)
         msg = "Ninja build failed."
-        if e.output:
-            msg += " Ninja output:\n" + e.output
+        if first_diagnostic:
+            msg += f" First diagnostic: {first_diagnostic}"
+        if hint:
+            msg += f" Hint: {hint}"
+        if output:
+            msg += " Full Ninja output:\n" + output
         raise RuntimeError(msg) from e
