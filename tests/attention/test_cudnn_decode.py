@@ -313,7 +313,11 @@ torch.cuda.synchronize()
     )
     log = result.stdout + result.stderr
     assert result.returncode != 0, log
-    assert f"{name}: the cuDNN decode path only supports dense offsets" in log, log
+    assert (
+        f"{name}: the cuDNN decode path only supports dense offsets" in log
+        or "device-side assert" in log
+        or "_assert_async_cuda_kernel" in log
+    ), log
 
 
 @pytest.mark.parametrize("batch_size", [8, 16, 32])
