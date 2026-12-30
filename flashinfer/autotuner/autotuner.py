@@ -32,7 +32,10 @@ from typing import (
 import torch
 from packaging.version import InvalidVersion, Version
 
-from flashinfer.api_logging import cake_auto_candidates_enabled
+from flashinfer.api_logging import (
+    _warn_from_external_caller,
+    cake_auto_candidates_enabled,
+)
 from flashinfer.autotune_cache import _ManagedCacheRecord
 from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
 from flashinfer.utils import (
@@ -1542,6 +1545,16 @@ def _log_cold_cache_hint(location: str) -> None:
     )
 
 
+def _warn_v1_cache_file(api: str) -> None:
+    """Point the caller of a v1 cache-file *api* to the managed v2 store."""
+    _warn_from_external_caller(
+        f"{api} is deprecated: it uses the v1 autotune cache file, which "
+        "supports only one writer. Use flashinfer.autotune_v2() instead; see "
+        "'Moving from a v1 Cache File to v2' in docs/autotuning.rst.",
+        DeprecationWarning,
+    )
+
+
 @contextlib.contextmanager
 def autotune(
     tune_mode: bool = True,
@@ -1567,8 +1580,10 @@ def autotune(
     tuning-enabled context exits, including when tuning raises an exception.
 
     .. note::
-        The ``cache`` parameter is **experimental**. Concurrent readers are
-        supported. Namespaced product records use single-writer semantics and
+        The ``cache`` parameter is **deprecated**; use
+        :func:`flashinfer.autotune_v2`, whose managed store supports
+        concurrent writers. Only one process at a time may write a v1 cache
+        file; concurrent readers are supported. Namespaced product records
         reject a changed on-disk generation instead of losing either writer's
         update. Ordinary tactic records keep their historical merge
         behavior, except that an entry loaded from the file does not
@@ -1577,7 +1592,7 @@ def autotune(
     Args:
         tune_mode: If ``True``, profile uncovered shapes during execution.
             If ``False``, only use cached/loaded configs (no profiling).
-        cache: Optional path to a JSON config file.
+        cache: Deprecated. Optional path to a JSON config file.
             On entry, configs are loaded from this file (if it exists) and
             added to those already loaded in this process; for a key
             present in several files, the file loaded last wins. Entries
@@ -1826,6 +1841,7 @@ def autotune(
     # re-reads the file, so a heal or replacement by another process is
     # re-evaluated).
     if cache is not None:
+        _warn_v1_cache_file("autotune(cache=...)")
         with tuner._lock:
             tuner._namespaced_records.clear()
             tuner._dirty_namespaces.clear()
@@ -1949,7 +1965,7 @@ def autotune(
         # different environment, and replaces one whose recorded
         # environment is indeterminate.
         if cache is not None and tune_mode and tuner._dirty:
-            tuner.save_configs(cache)
+            tuner._save_configs(cache)
 
 
 # Thread-local "currently inside the per-tactic measurement window" flag.
@@ -5346,18 +5362,31 @@ class AutoTuner:
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
-            # Retire both the lookup key and the synthesized bucket's key.
-            keys = {
-                self._get_cache_key(
+            # Retire both the lookup key and the synthesized bucket's key. In
+            # the managed store, a group rejection also covers the read-only
+            # legacy alias keys, so a restart cannot revive them. A retune
+            # leaves those: other configurations may share them, and the new
+            # entry comes first.
+            keys = set()
+            legacy = (
+                getattr(runner, "legacy_cache_key_extras", None)
+                if record_group_rejection and store is not None
+                else None
+            )
+            for tensors in (inputs, profile_inputs):
+                if tensors is None:
+                    continue
+                key = self._get_cache_key(
                     custom_op,
                     runner,
                     input_shapes,
                     tuning_config,
                     runner.get_cache_key_extras(tensors),
                 )
-                for tensors in (inputs, profile_inputs)
-                if tensors is not None
-            }
+                keys.add(key)
+                if legacy is not None:
+                    for extras in legacy(tensors):
+                        keys.add(replace(key, extras=extras))
             for key in keys:
                 winners.pop(key, None)
                 ranked.pop(key, None)
@@ -6741,6 +6770,11 @@ class AutoTuner:
     def save_configs(self, path: str) -> None:
         """Save the current profiling cache to a JSON file.
 
+        .. deprecated:: 0.7.9
+            Use :func:`flashinfer.autotune_v2`, whose managed store supports
+            concurrent writers. Only one process at a time may write a v1
+            cache file.
+
         Serializes all cached (runner, tactic) results so they can be loaded
         later via ``load_configs()`` or ``autotune(cache=...)``, avoiding the
         need to re-run autotuning.
@@ -6791,6 +6825,11 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
+        _warn_v1_cache_file("AutoTuner.save_configs()")
+        self._save_configs(path)
+
+    def _save_configs(self, path: str) -> None:
+        """:meth:`save_configs` for FlashInfer's own callers, no warning."""
         with self._lock:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
