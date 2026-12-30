@@ -186,6 +186,7 @@ class MegaMoESm120W4A8Workspace:
     _control_group: Any = None
     _storages: dict[int, _ExecutionStorage] = field(default_factory=dict)
     _execution_plans: dict[int, tuple[Any, Any]] = field(default_factory=dict)
+    _green_resources: dict[tuple[int, int, int], Any] = field(default_factory=dict)
     _compiled_k12: dict[int, tuple[Any, Any]] = field(default_factory=dict)
     _executions: dict[int, _ExecutionBuffers] = field(default_factory=dict)
     _compile_bucket: int = 0
@@ -206,12 +207,34 @@ class MegaMoESm120W4A8Workspace:
         frontend = self._frontends.get(key)
         return frontend is not None and frontend._compiled is not None
 
+    def _green_resources_for(self, k1_sms: int, k2_sms: int):
+        from moe_sm120_mxfp4mxfp8_split.runtime.green_context import (
+            NativeGreenContextPair,
+        )
+
+        device = torch.cuda.current_device()
+        key = (device, k1_sms, k2_sms)
+        pair = self._green_resources.get(key)
+        if pair is None:
+            pair = NativeGreenContextPair.create(k1_sm_count=k1_sms, device=device)
+            if (pair.k1_sm_count, pair.k2_sm_count) != (k1_sms, k2_sms):
+                pair.close()
+                raise RuntimeError(
+                    "Green Context partition differs from the kernel spec"
+                )
+            self._green_resources[key] = pair
+        return pair
+
     def destroy(self) -> None:
         if self._destroyed:
             return
         for frontend in self._frontends.values():
             frontend.release()
         self._frontends.clear()
+        # Every layer graph must release its executable before its contexts.
+        for pair in self._green_resources.values():
+            pair.close()
+        self._green_resources.clear()
         self._executions.clear()
         self._compiled_k12.clear()
         self._execution_plans.clear()
@@ -683,6 +706,9 @@ class MegaMoESm120W4A8Frontend:
         )
         all_kernels_ready = time.monotonic()
         graph = NativeGreenContextGraph.capture(
+            green_resources=self.workspace._green_resources_for(
+                spec.kernel.k1_sms, spec.kernel.k2_sms
+            ),
             root_stream=root_stream,
             k1_stream=k1_stream,
             k2_stream=k2_stream,

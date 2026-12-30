@@ -39,6 +39,11 @@ def query_green_context_sm_counts(
     device: Optional[int] = None,
 ) -> tuple[int, int]:
     """Return the actual CUDA-aligned K1/K2 partition sizes."""
+    _, _, counts = _split_sm_resources(k1_sm_count, device)
+    return counts
+
+
+def _split_sm_resources(k1_sm_count: int, device: Optional[int]):
     from cuda.bindings import driver as cuda
 
     torch.cuda.init()
@@ -68,7 +73,60 @@ def query_green_context_sm_counts(
     counts = (int(groups[0].sm.smCount), int(remainder.sm.smCount))
     if min(counts) <= 0:
         raise RuntimeError(f"CUDA produced an empty SM partition: {counts}.")
-    return counts
+    return cuda_device, (groups[0], remainder), counts
+
+
+@dataclass
+class NativeGreenContextPair:
+    """The two compute partitions of a direct-P2P split, without graph state."""
+
+    k1_sm_count: int
+    k2_sm_count: int
+    green_contexts: tuple[Any, Any]
+    execution_contexts: tuple[Any, Any]
+    _closed: bool = False
+
+    @classmethod
+    def create(cls, *, k1_sm_count: int, device: int) -> "NativeGreenContextPair":
+        from cuda.bindings import driver as cuda
+
+        cuda_device, resources, counts = _split_sm_resources(k1_sm_count, device)
+        green_contexts = []
+        execution_contexts = []
+        try:
+            for index, resource in enumerate(resources):
+                (descriptor,) = _check_cuda(
+                    cuda.cuDevResourceGenerateDesc([resource], 1),
+                    f"cuDevResourceGenerateDesc(K{index + 1})",
+                )
+                (green_context,) = _check_cuda(
+                    cuda.cuGreenCtxCreate(
+                        descriptor,
+                        cuda_device,
+                        cuda.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM,
+                    ),
+                    f"cuGreenCtxCreate(K{index + 1})",
+                )
+                green_contexts.append(green_context)
+                (execution_context,) = _check_cuda(
+                    cuda.cuCtxFromGreenCtx(green_context),
+                    f"cuCtxFromGreenCtx(K{index + 1})",
+                )
+                execution_contexts.append(execution_context)
+        except Exception:
+            for context in reversed(green_contexts):
+                cuda.cuGreenCtxDestroy(context)
+            raise
+        return cls(*counts, tuple(green_contexts), tuple(execution_contexts))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        from cuda.bindings import driver as cuda
+
+        for context in reversed(self.green_contexts):
+            _check_cuda(cuda.cuGreenCtxDestroy(context), "cuGreenCtxDestroy")
+        self._closed = True
 
 
 @dataclass
@@ -274,7 +332,7 @@ class NativeGreenContextGraph:
     k2_sm_count: int
     _graph: Any
     _graph_exec: Any
-    _green_contexts: tuple[Any, Any]
+    _green_resources: NativeGreenContextResources | NativeGreenContextPair
     _owns_green_contexts: bool
     _launch_ready: torch.cuda.Event
     _launch_done: torch.cuda.Event
@@ -312,7 +370,9 @@ class NativeGreenContextGraph:
         k1_sm_count: int,
         k1_grid_blocks: Optional[tuple[int, ...]] = None,
         k2_grid_blocks: Optional[int] = None,
-        green_resources: Optional[NativeGreenContextResources] = None,
+        green_resources: Optional[
+            NativeGreenContextResources | NativeGreenContextPair
+        ] = None,
         device: Optional[int] = None,
     ) -> "NativeGreenContextGraph":
         """Capture on ordinary streams, then rebind K1/K2 graph nodes."""
@@ -394,78 +454,27 @@ class NativeGreenContextGraph:
             _check_cuda(cuda.cuGraphDestroy(graph), "cuGraphDestroy")
             raise RuntimeError("K1 and K2 CUfunction handle sets overlap.")
 
-        _check_cuda(cuda.cuInit(0), "cuInit")
-        (cuda_device,) = _check_cuda(cuda.cuDeviceGet(device), "cuDeviceGet")
         owns_green_contexts = green_resources is None
-        if green_resources is None:
-            (sm_resource,) = _check_cuda(
-                cuda.cuDeviceGetDevResource(
-                    cuda_device,
-                    cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM,
-                ),
-                "cuDeviceGetDevResource",
-            )
-            total_sms = int(sm_resource.sm.smCount)
-            min_partition = max(1, int(sm_resource.sm.minSmPartitionSize))
-            if not min_partition <= k1_sm_count <= total_sms - min_partition:
-                raise ValueError(
-                    f"invalid K1 SM count {k1_sm_count} for {total_sms} SMs"
-                )
-            groups, num_groups, remainder = _check_cuda(
-                cuda.cuDevSmResourceSplitByCount(
-                    1, sm_resource, 0, k1_sm_count
-                ),
-                "cuDevSmResourceSplitByCount",
-            )
-            if int(num_groups) != 1 or len(groups) != 1:
-                _check_cuda(cuda.cuGraphDestroy(graph), "cuGraphDestroy")
-                raise RuntimeError("CUDA did not produce one K1 SM partition.")
-            resources = (groups[0], remainder)
-            k1_sm_count = int(resources[0].sm.smCount)
-            k2_sm_count = int(resources[1].sm.smCount)
-            green_contexts = []
-            execution_contexts = []
-        else:
-            resources = None
-            k1_sm_count = green_resources.k1_sm_count
-            k2_sm_count = green_resources.k2_sm_count
-            green_contexts = [
-                green_resources.green_contexts[0],
-                green_resources.green_contexts[3],
-            ]
-            execution_contexts = [
-                green_resources.execution_contexts[0],
-                green_resources.execution_contexts[3],
-            ]
-        if k1_grid_blocks is None:
-            k1_grid_blocks = (k1_sm_count,)
-        if not k1_grid_blocks or min(k1_grid_blocks) <= 0:
-            raise ValueError("k1_grid_blocks must contain positive grid sizes")
-        if k2_grid_blocks is None:
-            k2_grid_blocks = k2_sm_count
-        if k2_grid_blocks <= 0:
-            raise ValueError("k2_grid_blocks must be positive")
         try:
             if green_resources is None:
-                for index, resource in enumerate(resources):
-                    (descriptor,) = _check_cuda(
-                        cuda.cuDevResourceGenerateDesc([resource], 1),
-                        f"cuDevResourceGenerateDesc(K{index + 1})",
-                    )
-                    (green_context,) = _check_cuda(
-                        cuda.cuGreenCtxCreate(
-                            descriptor,
-                            cuda_device,
-                            cuda.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM,
-                        ),
-                        f"cuGreenCtxCreate(K{index + 1})",
-                    )
-                    green_contexts.append(green_context)
-                    (execution_context,) = _check_cuda(
-                        cuda.cuCtxFromGreenCtx(green_context),
-                        f"cuCtxFromGreenCtx(K{index + 1})",
-                    )
-                    execution_contexts.append(execution_context)
+                green_resources = NativeGreenContextPair.create(
+                    k1_sm_count=k1_sm_count, device=device
+                )
+            k1_sm_count = green_resources.k1_sm_count
+            k2_sm_count = green_resources.k2_sm_count
+            # The four-context transport inserts TX and RX between K1 and K2.
+            execution_contexts = (
+                green_resources.execution_contexts[0],
+                green_resources.execution_contexts[-1],
+            )
+            if k1_grid_blocks is None:
+                k1_grid_blocks = (k1_sm_count,)
+            if not k1_grid_blocks or min(k1_grid_blocks) <= 0:
+                raise ValueError("k1_grid_blocks must contain positive grid sizes")
+            if k2_grid_blocks is None:
+                k2_grid_blocks = k2_sm_count
+            if k2_grid_blocks <= 0:
+                raise ValueError("k2_grid_blocks must be positive")
 
             nodes, num_nodes = _check_cuda(
                 cuda.cuGraphGetNodes(graph, 0),
@@ -552,10 +561,9 @@ class NativeGreenContextGraph:
                 "cuGraphInstantiateWithParams",
             )
         except Exception:
-            if owns_green_contexts:
-                for green_context in reversed(green_contexts):
-                    cuda.cuGreenCtxDestroy(green_context)
             cuda.cuGraphDestroy(graph)
+            if owns_green_contexts and green_resources is not None:
+                green_resources.close()
             raise
 
         return cls(
@@ -564,7 +572,7 @@ class NativeGreenContextGraph:
             k2_sm_count=k2_sm_count,
             _graph=graph,
             _graph_exec=graph_exec,
-            _green_contexts=(green_contexts[0], green_contexts[1]),
+            _green_resources=green_resources,
             _owns_green_contexts=owns_green_contexts,
             _launch_ready=torch.cuda.Event(),
             _launch_done=torch.cuda.Event(),
@@ -641,11 +649,5 @@ class NativeGreenContextGraph:
         )
         _check_cuda(cuda.cuGraphDestroy(self._graph), "cuGraphDestroy")
         if self._owns_green_contexts:
-            for index, green_context in reversed(
-                list(enumerate(self._green_contexts))
-            ):
-                _check_cuda(
-                    cuda.cuGreenCtxDestroy(green_context),
-                    f"cuGreenCtxDestroy(K{index + 1})",
-                )
+            self._green_resources.close()
         self._closed = True

@@ -555,6 +555,11 @@ def test_sm120_w4a8_workspace_capacity_is_independent_of_compile_bucket() -> Non
         assert set(workspace._executions) == {7, 16}
         assert set(workspace._storages) == {7, 16}
         assert {key[-1] for key in workspace._frontends} == {7, 16}
+        # Buckets may select different partitions on different devices.
+        for frontend in workspace._frontends.values():
+            graph = frontend._compiled.graph
+            key = (torch.cuda.current_device(), graph.k1_sm_count, graph.k2_sm_count)
+            assert graph._green_resources is workspace._green_resources[key]
         for bucket in (7, 16):
             storage = workspace._storages[bucket]
             execution = workspace._executions[bucket]
@@ -601,7 +606,11 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
         layer1.warmup(first["inputs"])
         layer2.warmup(second["inputs"])
         assert layer1._workspace is layer2._workspace
-        assert len(layer1._workspace._frontends) == 2
+        workspace = layer1._workspace
+        graph1, graph2 = (f._compiled.graph for f in workspace._frontends.values())
+        assert graph1 is not graph2
+        (pair,) = workspace._green_resources.values()
+        assert graph1._green_resources is graph2._green_resources is pair
 
         output1 = layer1(first["inputs"]).clone()
         output2 = layer2(second["inputs"]).clone()
@@ -614,6 +623,7 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
             assert rel_l2.item() < 0.03
 
         layer1.destroy()
+        assert not pair._closed
         output2_after_release = layer2(second["inputs"]).clone()
         torch.cuda.synchronize()
         torch.testing.assert_close(
@@ -625,6 +635,8 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
     finally:
         layer1.destroy()
         layer2.destroy()
+    assert pair._closed
+    assert not workspace._green_resources
 
 
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")
