@@ -538,12 +538,12 @@ def test_blackwell_bf16_fp4_rejects_invalid_operands(blackwell_device, backend):
 
     a, b, s = _operands(blackwell_device, backend)
     f32 = dict(dtype=torch.float32, device=blackwell_device)
-    contiguous_b = f"{backend} requires contiguous b and b_descale"
+    contiguous = f"{backend} bf16 x fp4 requires a contiguous "
     alpha_message = "alpha must be a contiguous float32 tensor with shape (1,)"
     cases = [
-        ("a, b, and b_descale must be contiguous", a.t().contiguous().t(), b, s),
-        (contiguous_b, a, b.t().contiguous().t(), s),
-        (contiguous_b, a, b, s.t().contiguous().t()),
+        (contiguous + "a", a.t().contiguous().t(), b, s),
+        (contiguous + "b", a, b.t().contiguous().t(), s),
+        (contiguous + "b_descale", a, b, s.t().contiguous().t()),
         ("a, b, and b_descale must be on the same device", a, b.cpu(), s),
         ("K=1016 must be a multiple of block_size=16", a[:, :1016], b, s),
         ("a.shape[1]=512 but prepared b encodes K=1024", a[:, :512], b, s),
@@ -560,11 +560,12 @@ def test_blackwell_bf16_fp4_rejects_invalid_operands(blackwell_device, backend):
     )
     out = torch.empty((16, 64), dtype=torch.bfloat16, device=blackwell_device)
     out_message = (
-        "out must be contiguous, on the same device, and have shape/dtype "
-        "(16, 64)/torch.bfloat16"
+        "out must be on the same device and have shape/dtype (16, 64)/torch.bfloat16"
     )
-    for bad_out in (out[:, :32], out.to(torch.float16), out.t().contiguous().t()):
+    for bad_out in (out[:, :32], out.to(torch.float16)):
         _rejects(ValueError, out_message, a, b, s, backend=backend, out=bad_out)
+    bad_out = out.t().contiguous().t()
+    _rejects(ValueError, contiguous + "out", a, b, s, backend=backend, out=bad_out)
 
 
 def test_blackwell_bf16_fp4_rejects_wrong_layout(blackwell_device):

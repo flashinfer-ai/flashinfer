@@ -4012,6 +4012,83 @@ class TestCuteDslMoEWrapper:
 
     pytestmark = _requires_dsl_arch
 
+    def test_main_and_aux_streams(self, monkeypatch):
+        """Resolve the main stream per call and zero on the auxiliary stream."""
+        from flashinfer import CuteDslMoEWrapper
+        from flashinfer.fused_moe.cute_dsl import fused_moe
+
+        config = dict(num_experts=256, top_k=2, hidden_size=256, intermediate_size=512)
+        moe = CuteDslMoEWrapper(**config, use_cuda_graph=True, quant_mode="w4a4")
+        tensors = create_moe_tensors(**config, num_tokens=16, num_local_experts=256)
+        kwargs, _ = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+        for key in (
+            "token_selected_experts",
+            "token_final_scales",
+            "w1_weight",
+            "w1_weight_sf",
+            "w1_alpha",
+            "w2_weight",
+            "w2_weight_sf",
+            "w2_alpha",
+        ):
+            kwargs[key] = tensors[key]
+        from flashinfer.fused_moe.cute_dsl.tuner import (
+            DEFAULT_BLACKWELL_MOE_TACTIC,
+            DEFAULT_RUBIN_MOE_TACTIC,
+        )
+
+        tactic = (
+            DEFAULT_RUBIN_MOE_TACTIC if is_sm107() else DEFAULT_BLACKWELL_MOE_TACTIC
+        )
+        launches = []
+
+        def trace(name):
+            launch = getattr(fused_moe, name)
+
+            def wrapped(*args, **kw):
+                launches.append((name, kw["_main_stream"]))
+                return launch(*args, **kw)
+
+            monkeypatch.setattr(fused_moe, name, wrapped)
+
+        stages = (
+            "moe_sort",
+            "blockscaled_contiguous_gather_grouped_gemm_act_fusion",
+            "blockscaled_contiguous_grouped_gemm_finalize_fusion",
+        )
+        for name in stages:
+            trace(name)
+
+        original = fused_moe._moe_output_memset_on_stream
+        seen = []
+
+        def observe(x, ptr):
+            seen.append((torch.cuda.current_stream().cuda_stream, ptr))
+            return original(x, ptr)
+
+        monkeypatch.setattr(fused_moe, "_moe_output_memset_on_stream", observe)
+        owner = torch.cuda.Stream()
+        streams = [
+            torch.cuda.default_stream(),
+            torch.cuda.Stream(),
+            torch.cuda.ExternalStream(owner.cuda_stream),
+        ]
+        torch.cuda.synchronize()
+        outputs = []
+        for stream in streams:
+            with torch.cuda.stream(stream):
+                launches.clear()
+                outputs.append(moe.run(**kwargs, tactic=tactic))
+                assert tuple(name for name, _ in launches) == stages
+                main = launches[0][1]
+                assert main == stream
+                assert all(s is main for _, s in launches)
+                assert torch.cuda.current_stream() == stream
+        torch.cuda.synchronize()
+        assert seen == [(s.cuda_stream, moe._aux_stream.cuda_stream) for s in streams]
+        for output in outputs[1:]:
+            _assert_moe_quant_mode_reference(output, outputs[0], "w4a4")
+
     @pytest.mark.parametrize("num_tokens", [128, 256, 512])
     @pytest.mark.parametrize(
         "quant_mode,use_per_token_activation,use_fused_finalize,swap_ab",
@@ -5356,6 +5433,25 @@ class TestMoeOutputMemsetInplaceContract:
     getter), so it runs everywhere and catches the highest-priority
     Python-side regressions deterministically.
     """
+
+    @pytest.mark.parametrize("ptr", [0, 12345])
+    def test_explicit_memset_stream_ptr(self, monkeypatch, ptr):
+        from flashinfer.fused_moe.cute_dsl import moe_utils
+
+        calls = []
+        tensor = torch.empty((3, 16), dtype=torch.bfloat16)
+        monkeypatch.setattr(
+            moe_utils,
+            "_get_moe_utils_module",
+            lambda: {
+                "flashinfer_moe_output_memset_inplace_bf16": lambda *a: calls.append(a)
+            },
+        )
+        monkeypatch.setattr(
+            moe_utils, "_get_cuda_stream_ptr", lambda: pytest.fail("unexpected lookup")
+        )
+        moe_utils._moe_output_memset_on_stream(tensor, ptr)
+        assert calls == [(tensor.data_ptr(), 3, 16, ptr)]
 
     def test_passes_current_torch_stream_ptr_to_binding(self, monkeypatch):
         """

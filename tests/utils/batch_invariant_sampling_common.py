@@ -105,17 +105,11 @@ def precompile(
     with the failures) that inherit this process's environment unchanged -- the same visible device, the same
     ``CUTE_DSL_ARCH`` / ``FLASHINFER_CUDA_ARCH_LIST`` -- so they compile what this process would, into its module directory,
     and a CI that validates the compiler environment of every process sees no change; asserts no failure and a filled
-    module cache (``<module>_sm<cc>_cute_dsl``). ``<workers_env>`` sets the pool size (default 8; 0 disables the pool and
+    module cache. ``<workers_env>`` sets the pool size (default 8; 0 disables the pool and
     the tests compile in-process); ``BI_SAMPLING_PRECOMPILE_DEVICE_FREE=1`` (a development host with many cores and no
     such validation) compiles with no device visible and the device's architecture passed explicitly instead."""
-    from flashinfer.compilation_context import CompilationContext
-    from flashinfer.jit import env as jit_env
-    from flashinfer.jit.cute_dsl_core import _get_compile_arch
+    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
 
-    archs = sorted(CompilationContext().TARGET_CUDA_ARCHS)
-    # the module directory's segment is the JIT's own compile target (``CUTE_DSL_ARCH`` when set, else the current
-    # device's architecture with its suffix: ``sm107a``), never the lowest target of a multi-architecture list
-    arch = _get_compile_arch()
     specs = list(dict.fromkeys(specs))
     random.Random(0).shuffle(
         specs
@@ -125,16 +119,14 @@ def precompile(
         print(f"{label} precompile pool off: the tests compile in-process", flush=True)
         return
     workers = max(1, min(workers, len(specs)))
+    cache_spec = JitSpecCuteDsl(module, "precompile", lambda: None, "")
     env = dict(os.environ)
     if os.environ.get("BI_SAMPLING_PRECOMPILE_DEVICE_FREE") == "1":
-        # no device in the workers: the device's architecture explicitly, so the module directory
-        # (FLASHINFER_CUDA_ARCH_LIST decides the workspace's segment, CUTE_DSL_ARCH the kernel target) is the one this
-        # process loads from
-        env.update(
-            CUDA_VISIBLE_DEVICES="",
-            CUTE_DSL_ARCH=os.environ.get("CUTE_DSL_ARCH") or f"sm_{arch[2:]}",
-            FLASHINFER_CUDA_ARCH_LIST=" ".join(f"{a}.{b}" for a, b in archs),
-        )
+        import torch
+
+        from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_env
+
+        env = _worker_env(torch.cuda.current_device())
     chunks = [specs[i::workers] for i in range(workers)]
 
     def run(chunk):
@@ -160,7 +152,7 @@ def precompile(
         flush=True,
     )
     assert not bad, bad[:3]
-    module_dir = jit_env.FLASHINFER_JIT_DIR / f"{module}_{arch}_cute_dsl"
+    module_dir = cache_spec.module_dir
     n_cached = len(list(module_dir.glob("*.o"))) if module_dir.exists() else 0
     print(f"{label} {n_cached} kernels in {module_dir}", flush=True)
     assert n_cached >= len(specs) // 2, (

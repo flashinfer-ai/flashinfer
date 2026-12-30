@@ -801,3 +801,22 @@ def validate_tf32_gemm_inputs(a, b, out=None) -> tuple[int, int, int]:
     if out is not None and out.shape != (m, n):
         raise ValueError(f"out must have shape {(m, n)}, got {tuple(out.shape)}")
     return m, n, k
+
+
+def _check_sm12x_blockscaled_alignment(backend, a, b, a_descale, b_descale, out):
+    # b12x declares 32B payloads in TVM-FFI and reads scales via raw 16B pointers.
+    payload_align = 32 if backend == "b12x" else 16
+    for name, tensor, align in (
+        ("a", a, payload_align),
+        ("b", b, payload_align),
+        ("a_descale", a_descale, 16),
+        ("b_descale", b_descale, 16),
+        ("out", out, 16),
+    ):
+        if tensor is None:
+            continue
+        ptr = tensor.data_ptr()
+        if not ptr:
+            raise ValueError(f"{backend} requires nonempty {name}.")
+        if ptr % align:
+            raise ValueError(f"{backend} requires {align}-byte aligned {name}.")
