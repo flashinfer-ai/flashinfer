@@ -454,3 +454,27 @@ The other cases retain structural checks and all numerical assertions. Nightly
 CI uses `--full` to check every case in both matrices exhaustively. A scoped run
 can set `FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS=1`. Both options skip prefill and
 compile each selected case in those matrices from scratch.
+
+#### Timing Rubin graph replay
+
+On a Rubin GPU, use pytest's duration report to measure each case's wall-clock
+time. To compare cold and warm runs, start with `FLASHINFER_WORKSPACE_BASE`
+pointing to a fresh directory and repeat the command in a new process with the
+same directory.
+
+```bash
+test_file=tests/prims_ts/test_batched_gemm_rubin_shuffled.py
+scope="$test_file::test_preloaded_epilogue_scale_graph_replay_gpu"
+python -m pytest --durations=0 "$scope"
+```
+
+Run `cProfile` separately to inspect where time goes in the pytest process. Use a
+fresh workspace for a compilation profile. In `pstats`, enter `sort cumulative`,
+then use `stats _compile_gemm` or `stats exhaustive_checker.py` to find the
+compiler and schedule-checker entries. Cumulative times include nested calls
+and can overlap.
+
+```bash
+python -m cProfile -o rubin-graph.prof -m pytest "$scope"
+python -m pstats rubin-graph.prof
+```
