@@ -900,11 +900,10 @@ class CuteDslFusedMoERunner(TunableRunner):
 
             if _is_rubin_tactic(tactic):
                 # The Rubin (SM107) gather kernel implements SwiGLU (and its
-                # SiTU variant) plus Relu2, but not GeGLU-tanh or ClampedRelu2;
-                # skip Rubin tactics for the unimplemented activations.
+                # SiTU variant), Relu2 and ClampedRelu2, but not GeGLU-tanh;
+                # skip Rubin tactics for the unimplemented activation.
                 if ActivationType(int(self.activation_type)) in (
                     ActivationType.GegluTanh,
-                    ActivationType.ClampedRelu2,
                 ):
                     return False
 
