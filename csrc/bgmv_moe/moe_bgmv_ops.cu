@@ -93,6 +93,14 @@ void bgmv_moe_shrink(TensorView y, TensorView x, TensorView w_ptr, TensorView so
   int64_t num_experts = w_ptr.size(1);
 
   TVM_FFI_ICHECK_EQ(w_ptr.size(0), num_slices) << "w_ptr slice dim mismatch";
+  // y is cast to x's dtype and indexed with num_pairs rows; validate both before
+  // launching, otherwise a fp32 y or a short y silently corrupts memory.
+  TVM_FFI_ICHECK(y.dtype() == x.dtype()) << "y must have the dtype of x";
+  TVM_FFI_ICHECK_EQ(y.size(1), num_pairs) << "y must have one row for each pair";
+  TVM_FFI_ICHECK_EQ(expert_ids.size(0), num_pairs)
+      << "expert_ids must have one entry for each pair";
+  TVM_FFI_ICHECK_EQ(x.size(0), per_pair_input ? num_pairs : num_tokens)
+      << "x must have one row for each token (per_pair_input=false) or pair (per_pair_input=true)";
   TVM_FFI_ICHECK(sorted_token_ids.dtype() == dl_int64) << "sorted_token_ids must be int64";
   TVM_FFI_ICHECK(expert_ids.dtype() == dl_int64) << "expert_ids must be int64";
   TVM_FFI_ICHECK(w_ptr.dtype() == dl_int64) << "w_ptr must be int64";
