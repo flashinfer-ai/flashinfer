@@ -213,7 +213,12 @@ def test_reject_pool_metadata(name):
         (lengths, 64, False, torch.int64)
         for lengths in ((100,), (64, 32), (200, 200), (32,))
     ]
-    + [((200, 450), 192, cp, torch.int32) for cp in ("auto", True)],
+    # Only the 2048-token sequence is long enough to be split into CP segments.
+    + [
+        (lengths, 192, cp, torch.int32)
+        for lengths in ((200, 450), (200, 2048))
+        for cp in ("auto", True)
+    ],
 )
 @torch.inference_mode()
 def test_public_checkpoint_remainders(
@@ -243,7 +248,8 @@ def test_public_checkpoint_remainders(
     original = _api.chunk_gated_delta_rule
 
     def capture(*a, **kw):
-        calls.append(kw["checkpoint_every_n_tokens"])
+        split = kw["plan"].segments.shape[0] > len(lengths)
+        calls.append((kw["checkpoint_every_n_tokens"], split))
         return original(*a, **kw)
 
     monkeypatch.setattr(_api, "chunk_gated_delta_rule", capture)
@@ -252,12 +258,18 @@ def test_public_checkpoint_remainders(
     )
     kwargs["state_checkpoints"] = actual_checkpoints
     actual = fi.chunk_gated_delta_rule(*args, backend="sm120_cute", **kwargs)
-    expected_calls = (
-        [every]
-        if torch.cuda.get_device_properties(args[0].device).multi_processor_count == 156
-        else []
+    native = (
+        torch.cuda.get_device_properties(args[0].device).multi_processor_count == 156
     )
-    assert calls == expected_calls
+    split = max(lengths) >= 2048
+    assert calls == ([(every, split)] if native else [])
+    if native and split and checkpoint_dtype == torch.float32:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = fi.chunk_gated_delta_rule(*args, backend="sm120_cute", **kwargs)
+        actual_checkpoints.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
     for x, y in zip(actual, expected, strict=True):
         _assert_relative(x, y.double())
     if sum(counts) > 0:
