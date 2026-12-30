@@ -12,5 +12,6 @@ mixing with a fixed ``HC=4`` sub-head layout.
     :toctree: ../generated
 
     mhc_post
+    mhc_pre
     mhc_pre_big_fuse
     mhc_pre_big_fuse_with_prenorm

@@ -446,6 +446,13 @@ void launch_tinygemm2_impl(__nv_bfloat16* gA, __nv_bfloat16* gB, __nv_bfloat16* 
   static int const TILE_K = 64;
   static int const STAGE_UNROLL = 4;
 
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(gA) % 16 == 0)
+      << "input must be 16-byte aligned for TMA";
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(gB) % 16 == 0)
+      << "weight must be 16-byte aligned for TMA";
+  TVM_FFI_ICHECK(input_features % 8 == 0)
+      << "input_features (" << input_features << ") must be a multiple of 8 for TMA";
+
   CUtensorMap weight_map{};
   CUtensorMap activation_map{};
 

@@ -138,8 +138,10 @@ prims_ts_q_token_kv_block_sparse_wrapper_packed_shared_bf16_q_bf16_kv_h32_kv4_d1
 mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
+gemv_bf16_fp4_gather_r215552_k2048_K_packed1024_K_sf128_n248320.json
 mono_moe_topk8_h2048_i512.json
 multi_head_latent_moe_sm90_h8_e32_d256_k4_i128.json
+multi_head_latent_moe_sm120_d512_h2_e8_d512_k4_i2048.json
 moe_fp4_block_scale_default_routing_topk8_e32_h7168_i2048.json
 moe_fp4_block_scale_ds_routing_topk8_e32_h7168_i2048_ng8_kg4.json
 moe_fp4_block_scale_ds_shared_experts_s1_e33_topk8_h256_i128_act3_ng8_kg4.json
@@ -233,6 +235,7 @@ softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
 """
 
 import contextlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -1056,6 +1059,25 @@ if torch.cuda.is_available() and torch.cuda.get_device_capability(device) in (
     sf_native = torch.ones(256 * 64, dtype=torch.float8_e4m3fn, device=device)
     flashinfer.mm_bf16_fp4(a_native, b_native, sf_native, backend="cute-dsl-native")
 
+# ── Gathered-row GEMV: gemv_bf16_fp4_gather (sparse draft LM head) ───────────
+# SM120/121: a Qwen3.6-35B-A3B-sized drafter head (K=2048, vocab 248320) whose
+# first 32768 logits come from a dense GEMM; 16384 of the remaining rows are
+# picked per token and scattered into the full-vocabulary logits.
+if torch.cuda.is_available() and torch.cuda.get_device_capability(device) in (
+    (12, 0),
+    (12, 1),
+):
+    M, J, K, R, OFF = 4, 16384, 2048, 215552, 32768
+    flashinfer.gemv_bf16_fp4_gather(
+        torch.zeros(M, K, dtype=torch.bfloat16, device=device),
+        torch.zeros(R, K // 2, dtype=torch.uint8, device=device),
+        torch.ones(R, K // 16, dtype=torch.float8_e4m3fn, device=device),
+        torch.ones(1, dtype=torch.float32, device=device),
+        torch.arange(J, dtype=torch.int32, device=device).repeat(M, 1),
+        torch.zeros(M, OFF + R, dtype=torch.bfloat16, device=device),
+        out_col_offset=OFF,
+    )
+
 # ── GQA paged decode (Llama-3.1-8B, h=32/kv=8/d=128) ────────────────────────
 num_qo, num_kv, head_dim, batch_size = 32, 8, 128, 32
 
@@ -1835,13 +1857,17 @@ with contextlib.suppress(Exception):
     )
 
 # ── BF16 multi-head latent MoE ────────────────────────────────────────────
-if torch.cuda.get_device_capability(device) == (9, 0):
+_mh_arch = torch.cuda.get_device_capability(device)[0]
+if _mh_arch == 9 or (_mh_arch == 12 and importlib.util.find_spec("triton") is not None):
     from flashinfer.fused_moe.multi_head_latent_moe import (
         multi_head_latent_moe,
         prepare_multi_head_latent_moe_weights,
     )
 
-    _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
+    if _mh_arch == 12:
+        _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 2, 8, 512, 2048
+    else:
+        _mh_t, _mh_h, _mh_e, _mh_d, _mh_i = 128, 8, 32, 256, 128
     _mh_g = _mh_h * _mh_e
     _mh_weight = prepare_multi_head_latent_moe_weights(
         torch.randn(_mh_g, _mh_d, _mh_i, device=device, dtype=torch.bfloat16),

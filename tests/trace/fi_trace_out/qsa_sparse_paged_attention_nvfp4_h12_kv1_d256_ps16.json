@@ -135,6 +135,11 @@
       "dtype": "float8_e4m3fn",
       "optional": true
     },
+    "sm_scale": {
+      "shape": null,
+      "dtype": "float32",
+      "optional": true
+    },
     "backend": {
       "shape": null,
       "dtype": "string",

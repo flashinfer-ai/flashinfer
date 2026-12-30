@@ -2114,8 +2114,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         Under ``batch_invariant=True`` the size is that of the split-KV plan of
         the mask mode :meth:`plan` will run, so pass the same ``q_len_per_req``,
         ``is_causal`` and ``window_left`` as to :meth:`plan`: the two classes
-        plan different units for the same batch, and an input :meth:`plan`
-        refuses raises the same
+        plan different units for the same batch, and inputs rejected by :meth:`plan`
+        trigger the same
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` here.
 
         Parameters
