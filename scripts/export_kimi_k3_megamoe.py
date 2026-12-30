@@ -237,18 +237,22 @@ def export(base, overlay, destination, check=False):
         for p in (base / KERNEL_ROOT).rglob("*.py")
     }
     require(bool(source_map), "base kernel tree is empty")
+    kernel_root = KERNEL_ROOT.as_posix()
+    host_source = HOST_SOURCE.as_posix()
     for rel, expected in manifest["replaced"].items():
-        if rel.startswith(str(KERNEL_ROOT) + "/") or rel == str(HOST_SOURCE):
+        rel = Path(rel).as_posix()
+        if rel.startswith(kernel_root + "/") or rel == host_source:
             require(
                 digest((base / rel).read_bytes()) == expected,
                 f"base hash mismatch: {rel}",
             )
     for rel, expected in manifest["overlay_sha256"].items():
-        if rel.startswith(str(KERNEL_ROOT) + "/") or rel == str(HOST_SOURCE):
+        rel = Path(rel).as_posix()
+        if rel.startswith(kernel_root + "/") or rel == host_source:
             payload = (overlay / "overlay" / rel).read_bytes()
             require(digest(payload) == expected, f"overlay hash mismatch: {rel}")
-            if rel.startswith(str(KERNEL_ROOT) + "/"):
-                source_map[Path(rel).relative_to(KERNEL_ROOT).as_posix()] = payload
+            if rel.startswith(kernel_root + "/"):
+                source_map[Path(rel).relative_to(kernel_root).as_posix()] = payload
     chosen = source_closure(source_map)
     outputs = {name: transform(name, source_map[name]) for name in chosen}
     outputs["helpers/codegen_options.py"] = OPTIONS_SOURCE.encode()
