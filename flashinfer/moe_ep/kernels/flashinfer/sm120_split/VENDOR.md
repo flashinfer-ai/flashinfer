@@ -58,3 +58,36 @@ model's MoE layer count.
 child node when an outer CUDA stream capture is active. CUDA does not permit a
 plain `cuGraphLaunch` during capture; child-node injection keeps vLLM/FlashInfer
 CUDA Graph capture compatible while preserving the K1/K2 SM partitions.
+
+## W4A8 Green Context reuse
+
+The direct-P2P adapter follows the SM120 NVFP4 backend's workspace ownership
+model. Within one workspace, sequential layer graphs on the same device share
+one K1/K2 Green Context pair per SM split. Layers and compile buckets keep
+their own graph executables, streams and events. Different SM splits get
+separate pairs. The last workspace user releases all graphs before closing
+the pairs. A failed post-capture barrier closes the unpublished graph without
+invalidating other layers.
+
+### Device memory on RTX 6000D
+
+A single-GPU test compared per-graph allocation with workspace reuse in
+separate processes. Each process kept 26 layers with independent weights
+alive. Both used FlashInfer 0.7.8, PyTorch 2.13.0+cu130 and the synthetic
+W4A8 test shape (hidden 1024, intermediate 1024, 8 experts, top-4).
+
+| Workload | Live graphs | Context pairs before → after | Free MiB before | Free MiB after | MiB saved |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One 64-row bucket | 26 | 26 → 1 | 80,094.12 | 80,344.12 | 250 |
+| 12 buckets through 2048 rows | 312 | 312 → 2 | 77,104.12 | 80,204.12 | 3,100 |
+
+The 12-bucket run staged seven live rows per layer with an explicit compile
+bucket of 7, 16, 32, 64, 128, 168, 256, 320, 384, 512, 1024 or 2048.
+The selected K1/K2 splits were 104/52 and 112/44. Output byte hashes matched
+across revisions for both workloads.
+
+The probe synchronized the device and sampled `torch.cuda.mem_get_info()`
+with all graphs live, once per configuration. The observed saving was 10 MiB
+per avoided pair on this setup. Driver and device differences can change this
+cost. These measurements cover retained memory only. They do not establish
+peak memory or end-to-end throughput.
