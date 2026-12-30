@@ -419,6 +419,7 @@ class MoEWeightsE4M3BS:
         ] = None,
         block: int = QBLOCK,
         device: Optional[torch.device] = None,
+        gate_first: bool = False,
     ) -> "MoEWeightsE4M3BS":
         """Quantize the experts (``fc1 [E, 2I, H]`` rows ``[up, gate]``, or ``[E, I, H]`` (``gated=False``), ``fc2 [E, H, I]``;
         bf16, or a wider floating dtype cast to bf16 one expert at a time) per ``block x block`` block with the ``fp8bs.quant``
@@ -515,7 +516,13 @@ class MoEWeightsE4M3BS:
                 s1 = src1_sf[e].to(device=dev, dtype=torch.float32, copy=True)
                 s2 = src2_sf[e].to(device=dev, dtype=torch.float32, copy=True)
             # the interleave is a row permutation of the quantized rows: no arithmetic, the scales the canonical rows'
-            w1q[e] = interleave_fc1(q1.unsqueeze(0))[0] if gated else q1
+            if gated:
+                w1q[e] = interleave_fc1(q1.unsqueeze(0), gate_first=gate_first)[0]
+                if gate_first:
+                    half = s1.shape[0] // 2
+                    s1 = torch.cat([s1[half:], s1[:half]], dim=0)
+            else:
+                w1q[e] = q1
             w1s[e], w2q[e], w2s[e] = s1, q2, s2
         if quantized is None:
             check_block_scales(w1s, "w1", name, own=True)

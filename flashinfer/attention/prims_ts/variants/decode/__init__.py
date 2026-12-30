@@ -26,6 +26,7 @@ from ...common.scales import (
     resolve_scale,
     scale_types,
 )
+from ...common.tuning import AttentionTuning
 
 from flashinfer.api_logging import flashinfer_api, flashinfer_experimental_api
 from flashinfer.utils import resolve_enable_pdl
@@ -37,6 +38,7 @@ from flashinfer.trace.templates.attention import (
 
 from ..q_token_kv_block_sparse_metadata import selection as sparse_selection
 from ...common.quant_output import implied_quant_out_dtype, prepare_out_scale
+from ...common.tuning import DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
 from ...common.tensors import (
     attention_dtype_key,
     resolve_cuda_device,
@@ -85,6 +87,7 @@ from .validation import (
 )
 from .launch import (
     DecodeWorkspaceViews,
+    apply_decode_softmax_rescale_threshold,
     bind_decode_workspace,
     decode_scratch_shapes,
     decode_workspace_state_slice,
@@ -422,6 +425,7 @@ class PrimsTSBatchDecodePlan:
     direct_model_capacity: int = 0
     direct_page_capacity: int = 0
     direct_fixed_query_len: int = 0
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
 
     def run(
         self,
@@ -929,6 +933,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
     lse_mode: Literal["none", "base2"] = "none",
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
+    tuning: Optional[AttentionTuning] = None,
     enable_pdl: Optional[bool] = None,
 ) -> PrimsTSBatchDecodePlan:
     """Validate and prepare a reusable dense-block-table PrimTS launch.
@@ -1041,6 +1046,7 @@ def prepare_prims_ts_batch_decode_with_kv_cache(
         use_pdl=resolve_enable_pdl(enable_pdl, query.device),
         lse_mode=lse_mode,
         use_attention_sinks=use_attention_sinks,
+        tuning=tuning,
     )
     return plan
 
@@ -1104,6 +1110,7 @@ class BatchDecodePagedTSWrapper:
         softmax_scale: Optional[GlobalScale] = None,
         output_scale: GlobalScale = 1.0,
         out_scale_dtype: Optional[torch.dtype] = None,
+        tuning: Optional[AttentionTuning] = None,
         enable_pdl: Optional[bool] = None,
     ) -> None:
         """Select/cache a bounded paged-decode execution and bind reusable scratch.
@@ -1162,6 +1169,10 @@ class BatchDecodePagedTSWrapper:
             raise TypeError("validate must be a bool")
         if not isinstance(initialize_workspace, bool):
             raise TypeError("initialize_workspace must be a bool")
+        if tuning is not None and not isinstance(tuning, AttentionTuning):
+            raise TypeError(
+                f"tuning must be an AttentionTuning or None, got {type(tuning).__name__}"
+            )
         if validate:
             if not isinstance(packed_query, bool):
                 raise TypeError("packed_query must be a bool")
@@ -1247,6 +1258,9 @@ class BatchDecodePagedTSWrapper:
             split_kv=split_kv,
             use_attention_sinks=use_attention_sinks,
             out_scale_dtype_key=out_scale_dtype_key(out_dtype, out_scale_dtype),
+        )
+        spec, softmax_rescale_threshold_log2 = apply_decode_softmax_rescale_threshold(
+            spec, tuning
         )
         kv_prefix_mode: Literal["dynamic", "planned_full"] = "dynamic"
         kv_lengths_mode: Literal["dynamic", "planned_uniform_max"] = "dynamic"
@@ -1435,6 +1449,7 @@ class BatchDecodePagedTSWrapper:
             storage_page_size=storage_page_size,
             use_attention_sinks=use_attention_sinks,
             requested_splits=spec.requested_splits or int(spec.config.splits_kv),
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
             fixed_q_offsets=None,
         )
         # This is the only wrapper mutation. Any failure above leaves the
@@ -1709,6 +1724,7 @@ def batch_decode_with_paged_kv_cache(
     max_kv_len: Optional[int] = None,
     validate: bool = True,
     out_scale: Optional[torch.Tensor] = None,
+    tuning: Optional[AttentionTuning] = None,
     enable_pdl: Optional[bool] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """One-shot fixed or packed-Q paged decode from fixed page tables.
@@ -1970,6 +1986,7 @@ def batch_decode_with_paged_kv_cache(
         initialize_workspace=allocate_workspace,
         softmax_scale=softmax_scale,
         output_scale=output_scale,
+        tuning=tuning,
         enable_pdl=enable_pdl,
     )
     return wrapper.run(

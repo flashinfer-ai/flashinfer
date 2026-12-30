@@ -74,8 +74,8 @@ def test_bmm_fp8_batch_invariant_scale_rejected():
     from flashinfer import batch_invariant as bi
     from flashinfer.gemm.batch_invariant.api import BMM_FP8_ARCHS
 
-    if not bi.is_supported_device(torch.device("cuda"), BMM_FP8_ARCHS):
-        pytest.skip("batch_invariant bmm_fp8 requires SM100/SM103/SM107 with CuTe DSL")
+    if get_compute_capability(torch.device("cuda")) not in BMM_FP8_ARCHS:
+        pytest.skip("batch_invariant bmm_fp8 requires SM100/SM103/SM107")
 
     A, B = _make_bmm_inputs()
     scalar = torch.tensor(1.0, dtype=torch.float32, device="cuda")

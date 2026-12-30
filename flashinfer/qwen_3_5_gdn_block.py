@@ -3,8 +3,9 @@
 """Experimental: the Qwen 3.5 GDN (gated delta net) block.
 
 The linear-attention sub-layer of a Qwen3.5-style model between its QKVZ projection and its out projection, in one
-launch per step: BA projection, causal conv + SiLU, gated delta rule over the SSM state pool, gated RMSNorm and static
-FP8 quantization of the output. Two forms:
+launch per step: BA projection, causal conv + SiLU, gated delta rule over the SSM state pool, gated RMSNorm (output
+gate SiLU(z) or sigmoid(z), ``Qwen35GdnGeometry.output_gate``), and one output: the BF16 normed value or its static FP8
+quantization. Two forms:
 
 * ``qwen_3_5_gdn_block_decode``: one token per request;
 * ``qwen_3_5_gdn_block_verify``: an MTP verify step, T tokens per request (the per-token state layout).
@@ -78,6 +79,7 @@ def qwen_3_5_gdn_block_support(
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
 ) -> "Qwen35GdnSupport":
     """Whether ``backend`` serves ``form`` of the block for this geometry on this device -- a serving stack's init-time
     dispatch predicate. Never raises.
@@ -94,6 +96,8 @@ def qwen_3_5_gdn_block_support(
         A registered backend name (``"frost"`` is built in).
     requests, tokens_per_request : Optional[int]
         The step shape, when the caller wants it judged too (``tokens_per_request`` is 1 for decode).
+    ba_input : bool
+        Whether the steps pass ``b`` and ``a`` precomputed (``ba``) instead of ``hidden`` and ``ba_weight``.
 
     Returns
     -------
@@ -111,6 +115,7 @@ def qwen_3_5_gdn_block_support(
         backend,
         requests=requests,
         tokens_per_request=tokens_per_request,
+        ba_input=ba_input,
     )
 
 
@@ -124,6 +129,7 @@ def prepare_qwen_3_5_gdn_block(
     tokens_per_request: int = 1,
     backend: str = "frost",
     param_dtypes=(torch.float32, torch.bfloat16, torch.bfloat16),
+    ba_input: bool = False,
 ) -> "Qwen35GdnPlan":
     """Build a plan for one step shape, outside CUDA-graph capture (not cached; the functional entries keep their own
     LRU). Pass it as ``plan=`` to the entry points, or call ``plan.run(**tensors)``.
@@ -143,6 +149,8 @@ def prepare_qwen_3_5_gdn_block(
     param_dtypes : tuple of torch.dtype
         The dtypes of ``(A_log, dt_bias, norm_weight)`` the steps will pass, each ``torch.float32`` or
         ``torch.bfloat16``.
+    ba_input : bool
+        The steps pass ``b`` and ``a`` precomputed (``ba``) instead of ``hidden`` and ``ba_weight``.
 
     Returns
     -------
@@ -160,6 +168,7 @@ def prepare_qwen_3_5_gdn_block(
         tokens_per_request=tokens_per_request,
         backend=backend,
         param_dtypes=param_dtypes,
+        ba_input=ba_input,
     )
 
 
@@ -167,14 +176,14 @@ def prepare_qwen_3_5_gdn_block(
 def qwen_3_5_gdn_block_decode(
     qkv: torch.Tensor,
     z: torch.Tensor,
-    hidden: torch.Tensor,
-    ba_weight: torch.Tensor,
+    hidden: Optional[torch.Tensor],
+    ba_weight: Optional[torch.Tensor],
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     ssm_state: torch.Tensor,
     state_indices: torch.Tensor,
     norm_weight: torch.Tensor,
-    out_scale: torch.Tensor,
+    out_scale: Optional[torch.Tensor],
     conv_state: torch.Tensor,
     conv_weight: torch.Tensor,
     *,
@@ -183,12 +192,13 @@ def qwen_3_5_gdn_block_decode(
     out: Optional[torch.Tensor] = None,
     out_bf16: Optional[torch.Tensor] = None,
     plan: Optional["Qwen35GdnPlan"] = None,
+    ba: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """One decode step (one token per request) of the GDN block; updates ``conv_state`` and ``ssm_state`` in place.
 
     ``Hv, Hk, Dv, Dk, K`` are ``geometry.num_v_heads, num_k_heads, head_v_dim, head_k_dim, conv_kernel``;
     ``C = geometry.conv_dim = 2 * Hk * Dk + Hv * Dv``. Row ``r`` reads and writes slot ``state_indices[r]`` of both
-    pools; a slot ``<= 0`` marks a padding row (zero outputs, no state touched).
+    pools; a slot ``<= 0`` marks a padding row (zero outputs, no state written).
 
     Parameters
     ----------
@@ -197,10 +207,11 @@ def qwen_3_5_gdn_block_decode(
         row stride).
     z : torch.Tensor
         ``[rows, Hv, Dv]`` bf16, the output gate (heads contiguous, any 16-byte-multiple row stride).
-    hidden : torch.Tensor
-        ``[rows, d_model]`` bf16 contiguous, the normed layer input the BA projection reads.
-    ba_weight : torch.Tensor
-        ``[2 * Hv, d_model]`` bf16 contiguous: rows ``[0, Hv)`` give ``b``, rows ``[Hv, 2 Hv)`` give ``a``.
+    hidden : Optional[torch.Tensor]
+        ``[rows, d_model]`` bf16 contiguous, the normed layer input the BA projection reads; ``None`` with ``ba``.
+    ba_weight : Optional[torch.Tensor]
+        ``[2 * Hv, d_model]`` bf16 contiguous: rows ``[0, Hv)`` give ``b``, rows ``[Hv, 2 Hv)`` give ``a``; ``None``
+        with ``ba``.
     A_log, dt_bias : torch.Tensor
         ``[Hv]``, float32 or bfloat16.
     ssm_state : torch.Tensor
@@ -209,8 +220,9 @@ def qwen_3_5_gdn_block_decode(
         ``[rows]`` int32.
     norm_weight : torch.Tensor
         ``[Dv]`` gated-RMSNorm weight, float32 or bfloat16.
-    out_scale : torch.Tensor
-        One-element float32 static FP8 scale: ``out = fp8(normed / out_scale)``.
+    out_scale : Optional[torch.Tensor]
+        One-element float32 static FP8 scale, ``out = fp8(normed / out_scale)``: required for an FP8 ``out``, unused
+        (may be ``None``) for a BF16 ``out``.
     conv_state : torch.Tensor
         ``[num_slots, C, K - 1]`` bf16 view of the conv-state pool, oldest column first (any strides).
     conv_weight : torch.Tensor
@@ -219,16 +231,25 @@ def qwen_3_5_gdn_block_decode(
     backend : Optional[str]
         ``None``: the plan's backend, else ``"frost"``.
     out : Optional[torch.Tensor]
-        ``[rows, Hv, Dv]`` float8_e4m3fn contiguous; default: the plan's buffer (overwritten by its next run).
+        ``[rows, Hv, Dv]`` contiguous, the one output: bfloat16 receives the normed value, float8_e4m3fn its static
+        quantization; default: the plan's FP8 buffer (overwritten by its next run).
     out_bf16 : Optional[torch.Tensor]
-        ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value before quantization.
+        Deprecated, prefer a BF16 ``out``. ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value next
+        to an FP8 ``out``. ``"frost"`` writes both in one launch; ``"cutedsl"`` writes one output and raises
+        ``NotImplementedError``.
     plan : Optional[Qwen35GdnPlan]
         A prepared plan; default: the cached plan of this shape.
+    ba : Optional[torch.Tensor]
+        ``[rows, 2 * Hv]`` bf16, ``b`` and ``a`` precomputed (columns ``[0, Hv)`` give ``b``, ``[Hv, 2 Hv)`` give
+        ``a``; columns contiguous, any 16-byte-multiple row stride), in place of ``hidden`` and ``ba_weight`` (pass
+        those as ``None``). Selects a plan built with ``ba_input=True``. It does not select the backend: pass
+        ``backend="cutedsl"`` (or a ``plan=`` prepared with ``ba_input=True``), since the default, ``"frost"``,
+        declines ``ba``.
 
     Returns
     -------
     torch.Tensor
-        The FP8 output ``[rows, Hv, Dv]``.
+        The output ``[rows, Hv, Dv]`` (``out``, or the plan's FP8 buffer).
     """
     from .experimental.qwen_3_5_gdn_block import api as _impl
 
@@ -250,6 +271,7 @@ def qwen_3_5_gdn_block_decode(
         out=out,
         out_bf16=out_bf16,
         plan=plan,
+        ba=ba,
     )
 
 
@@ -266,7 +288,7 @@ def qwen_3_5_gdn_block_verify(
     cu_seqlens: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
     norm_weight: torch.Tensor,
-    out_scale: torch.Tensor,
+    out_scale: Optional[torch.Tensor],
     conv_state: torch.Tensor,
     conv_weight: torch.Tensor,
     *,
@@ -300,7 +322,7 @@ def qwen_3_5_gdn_block_verify(
     Returns
     -------
     torch.Tensor
-        The FP8 output ``[rows, Hv, Dv]``.
+        The output ``[rows, Hv, Dv]`` (``out``, or the plan's FP8 buffer).
     """
     from .experimental.qwen_3_5_gdn_block import api as _impl
 

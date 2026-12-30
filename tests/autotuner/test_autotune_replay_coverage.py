@@ -4,6 +4,7 @@
 
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,6 +12,7 @@ import torch
 from flashinfer import ReplayCoverage
 from flashinfer.autotune_cache import autotune_v2
 from flashinfer.autotuner import AutoTuner, autotune
+from flashinfer.gemm import gemm_base
 
 from .test_autotune_cache_scope import (
     _CONFIG,
@@ -57,6 +59,46 @@ def test_strict_hit_reports_managed_then_memory(scoped):
     assert all(r["requested_policy"] == r["stored_policy"] for r in report.records)
     assert not calls
     json.dumps(report.records)
+
+
+@pytest.mark.parametrize("op", ["fp4_gemm", "mxfp8_gemm"])
+def test_cutlass_replay_requires_the_tuned_output_dtype(scoped, op):
+    tuner, calls = scoped
+    # Keep the real runners and cache path, replacing only the CUDA module.
+    module = SimpleNamespace(
+        fp4_gemm=lambda *args: None,
+        mxfp8_gemm=lambda *args: None,
+        fp4_gemm_tactic_num=lambda: 3,
+        mxfp8_gemm_tactic_num=lambda: 3,
+    )
+    if op == "fp4_gemm":
+        runner = gemm_base._create_cutlass_fp4_gemm_module(
+            module, op, op
+        ).cutlass_fp4_gemm_runner()
+    else:
+        runner = gemm_base._create_cutlass_mxfp8_gemm_module(
+            module, op, op
+        ).cutlass_mxfp8_gemm_runner()
+
+    def choose(dtype):
+        x = torch.zeros(4, 4)
+        out = torch.empty_like(x, dtype=dtype)
+        inputs = [x, x.T, x, x.T]
+        if op == "fp4_gemm":
+            inputs.extend([None, dtype, out, 16, True, None])
+        else:
+            inputs.extend([dtype, out, None])
+        return tuner.choose_one(op, [runner], _CONFIG, inputs)[1]
+
+    with autotune_v2(cache_scope="context", measurement_policy=_GRAPH):
+        assert choose(torch.bfloat16) == 2
+    tuner.clear_cache()
+    calls.clear()
+    with _strict(), pytest.raises(RuntimeError, match="strict replay miss"):
+        choose(torch.float16)
+    with _strict():
+        assert choose(torch.bfloat16) == 2
+    assert not calls
 
 
 def test_cached_default_is_a_hit_not_fallback(scoped, monkeypatch):

@@ -1,9 +1,9 @@
-"""Dense PRQ K tail: K % 64 == 0 with K % 256 != 0 (P1, P2, P3 at G128, G32, G16).
+"""Dense PRQ K tail: K % 64 == 0 with K % 256 != 0 (P1, P2, P3).
 
 pack_weight keeps every whole K256 block in the layout of K % 256 == 0 and
 stores the tail of each B-row block (B = 128 if N % 128 == 0, else 8) as K64
-units [B, row_bytes / 4]. The scales are [N, ceil(K / G)]; the metadata is the
-whole units followed by one partial unit [N, ceil((K % unit) / G)]. Nothing is
+units [B, row_bytes / 4]. The scales are [N, K / G]; the metadata is the
+whole units followed by one partial unit [N, (K % unit) / G]. Nothing is
 padded. Kernels load the whole blocks as before and the tail in K64 units.
 
 The CPU cases model the stored layout and the GEMV and kernel offsets. The GPU
@@ -28,21 +28,25 @@ from .test_prq2 import (
 )
 
 FAMILIES = ("prq2", "prq1", "prq3")
-GROUPS = (128, 32, 16)
+GROUPS = (64, 32, 16)
 CASES = [(family, group) for family in FAMILIES for group in GROUPS]
 CASE_IDS = [f"{family}_g{group}" for family, group in CASES]
 TAIL_K = (64, 192, 320, 384, 2112)
-# GPU oracle cells: every codec and group, each at two (K, N) pairs that together
-# cover every tail (64, 128, 192 mod 256) and both B-row blocks (B 128, B 8).
+# All K64 tails use complete scale groups. Also check G128 and G256.
 TAIL_KN = [(64, 256), (192, 136), (320, 256), (2112, 136), (384, 136)]
-# Regular runs: two cells per codec and group; --full: every codec x (K, N) cell.
-ORACLE_REGULAR = [
-    (case, TAIL_KN[(i + j) % 5]) for i, case in enumerate(CASES) for j in (0, 2)
-]
+LARGE_GROUPS = [(128, 384, 136), (256, 512, 136)]
 oracle_grid = parametrize_product(
-    {"family,group": CASES, "k,n": TAIL_KN},
-    regular=ORACLE_REGULAR,
-    ids=lambda case: f"{case[0][0]}_g{case[0][1]}-k{case[1][0]}-n{case[1][1]}",
+    {
+        "family": FAMILIES,
+        "group,k,n": [(g, k, n) for g in GROUPS for k, n in TAIL_KN] + LARGE_GROUPS,
+    },
+    regular=[
+        (family, (group, *TAIL_KN[(i + j) % len(TAIL_KN)]))
+        for i, (family, group) in enumerate(CASES)
+        for j in (0, 2)
+    ]
+    + [("prq2", LARGE_GROUPS[0]), ("prq3", LARGE_GROUPS[1])],
+    ids=lambda case: f"{case[0]}_g{case[1][0]}-k{case[1][1]}-n{case[1][2]}",
 )
 ROW_BYTES = {"prq2": 64, "prq1": 32, "prq3": 96}  # seed bytes per row and K256
 
@@ -75,9 +79,9 @@ def _seeds(family, n, k):
 
 
 def _weights(family, n, k, group, *, all_scales=False):
-    """Seeds over every seed value, [N, ceil(K/G)] signed scales, BF16 reference."""
+    """Seeds over every seed value, [N, K/G] signed scales, BF16 reference."""
     seeds = _seeds(family, n, k)
-    groups = (k + group - 1) // group
+    groups = k // group
     index = torch.arange(n * groups).reshape(n, groups)
     if all_scales:
         raw = ((index % 127) | (((index // 127) % 2) << 7)).to(torch.uint8)
@@ -87,7 +91,7 @@ def _weights(family, n, k, group, *, all_scales=False):
         scales = values[index % 4].to(torch.float8_e4m3fn)
     unit = torch.ones(n, k // 16).to(torch.float8_e4m3fn)
     codes = decode(_codec(family), seeds, unit, 16)
-    reference = codes * scales.float().repeat_interleave(group, dim=1)[:, :k]
+    reference = codes * scales.float().repeat_interleave(group, dim=1)
     return seeds, scales, reference.bfloat16()
 
 
@@ -129,28 +133,22 @@ def _metadata(scales, group, k):
 
 
 @pytest.mark.parametrize("family", FAMILIES)
-@pytest.mark.parametrize("group", GROUPS)
-def test_decode_trims_partial_group(family, group):
-    """prq_codec.decode at K 192 with ceil(K/G) scales equals per-group scaling."""
-    k = 192
-    seeds = _seeds(family, 4, k)
-    scales = (torch.arange(4 * ((k + group - 1) // group)) % 7 - 3).float()
-    scales = (scales.reshape(4, -1) * 0.125).to(torch.float8_e4m3fn)
-    unit = torch.ones(4, k // 16).to(torch.float8_e4m3fn)
-    codes = decode(_codec(family), seeds, unit, 16)
-    per_k = scales.float()[:, torch.arange(k) // group]
-    assert torch.equal(decode(_codec(family), seeds, scales, group), codes * per_k)
-    extra = torch.cat((scales, scales[:, :1]), dim=1)
-    with pytest.raises(ValueError, match="ceil"):
-        decode(_codec(family), seeds, extra, group)
+def test_decode_rejects_partial_group(family):
+    scales = torch.ones(4, 2).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="divisible"):
+        decode(_codec(family), _seeds(family, 4, 192), scales, 128)
 
 
-@pytest.mark.parametrize("group", GROUPS)
+@pytest.mark.parametrize("group", GROUPS + (128,))
 @pytest.mark.parametrize("k", TAIL_K + (512,))
 def test_metadata_shape(group, k):
     module = _block_codec_module()
     name = module.prq_codec_name("prq2", group)
-    scales = torch.zeros(24, (k + group - 1) // group, dtype=torch.uint8)
+    if k % group:
+        with pytest.raises(ValueError, match="divisible"):
+            module.prq_metadata_shape(name, 24, k)
+        return
+    scales = torch.zeros(24, k // group, dtype=torch.uint8)
     assert module.prq_metadata_shape(name, 24, k) == tuple(
         _metadata(scales, group, k).shape
     )
@@ -199,13 +197,13 @@ def test_gemv_seed_offset_model(family, k, n):
 def test_tail_scale_model(group, k):
     """DenseGemmKernel._prq_tail_scale and PRQGemv._prq_scale: one byte per group."""
     n = 24
-    raw = torch.arange(n * ((k + group - 1) // group)) % 251
+    raw = torch.arange(n * (k // group)) % 251
     raw = raw.reshape(n, -1).to(torch.uint8)
     flat = _metadata(raw.view(torch.float8_e4m3fn), group, k).reshape(-1)
     unit_k = 256 if group == 128 else 128
     unit_bytes = unit_k // group
     full = k // unit_k
-    partial = (k % unit_k + group - 1) // group
+    partial = k % unit_k // group
     for column in range(n):
         for kk in range(0, k, 8):
             if kk // unit_k < full:
@@ -296,7 +294,7 @@ def test_storage_has_no_padding(family, group, k, n):
         weight.values.cpu(), _layout(seed_bytes, n, k, ROW_BYTES[family])
     )
     assert torch.equal(weight.metadata.cpu(), _metadata(scales, group, k))
-    assert weight.metadata.numel() == n * ((k + group - 1) // group)
+    assert weight.metadata.numel() == n * (k // group)
 
 
 def _a16_tiles(family):
@@ -314,6 +312,7 @@ def test_a16_and_gemv_match_oracle(family, group, k, n):
 
     seeds, scales, reference = _weights(family, n, k, group, all_scales=True)
     weight = _pack(family, seeds, scales, device)
+    assert weight.metadata.numel() == scales.numel()
     source = torch.eye(k, dtype=torch.bfloat16, device=device)
     for tile_m, tile_n, tile_k in _a16_tiles(family):
         with prepared(
@@ -355,14 +354,14 @@ def _expanded_fp4(family, seeds, scales, group, k):
     words = expand_words(_codec(family), seeds)
     n = words.shape[0]
     raw = scales.view(torch.uint8).to(torch.int64)
-    sign = (raw >> 7).repeat_interleave(group // 8, dim=1)[:, : k // 8]
+    sign = (raw >> 7).repeat_interleave(group // 8, dim=1)
     words = words ^ (sign * 0x88888888)
     packed = ((words[..., None] >> (8 * torch.arange(4))) & 255).to(torch.uint8)
     metadata = torch.zeros(
         ((n + 127) // 128) * ((k // 16 + 3) // 4) * 512, dtype=torch.uint8
     )
     metadata[_fp4_scale_offsets(n, k, "cpu")] = (
-        (raw & 127).to(torch.uint8).repeat_interleave(group // 16, dim=1)[:, : k // 16]
+        (raw & 127).to(torch.uint8).repeat_interleave(group // 16, dim=1)
     )
     return packed.reshape(n, k // 2), metadata
 
@@ -557,7 +556,7 @@ def test_native_nvfp4_k_tail(m, n, k):
     torch.testing.assert_close(serialized, oracle, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("family,group", [("prq2", 128), ("prq1", 32), ("prq3", 16)])
+@pytest.mark.parametrize("family,group", [("prq2", 64), ("prq1", 32), ("prq3", 16)])
 @pytest.mark.parametrize("m", [1, 128])
 def test_mm_nvfp4_input_k_tail(family, group, m):
     """A producer-quantized activation at the Gemma 4 down K (2112) gives the bits of mm."""

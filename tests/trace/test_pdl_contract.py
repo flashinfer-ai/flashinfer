@@ -158,6 +158,26 @@ _PDL_APIS = [
         required=("out",),
         compute_capabilities=_FP4_QUANTIZE_CCS,
     ),
+    PdlApi(
+        "mm_nvfp4_svdquant",
+        flashinfer.mm_nvfp4_svdquant,
+        gemm_templates.mm_nvfp4_svdquant_trace,
+        axes=tuple(dict(M=m) for m in (16, 128)),
+        variants=({"backend": "cutlass-sm120"},),
+        extra_inputs={"bias": lambda inputs: _bias(inputs, ("b", 0))},
+        required=("out",),
+        compute_capabilities=(120,),
+    ),
+    PdlApi(
+        "mm_nvfp4_svdquant",
+        flashinfer.mm_nvfp4_svdquant,
+        gemm_templates.mm_nvfp4_svdquant_trace,
+        axes=tuple(dict(M=m) for m in (16, 128)),
+        variants=({"backend": "cutlass"},),
+        extra_inputs={"bias": lambda inputs: _bias(inputs, ("b", 0))},
+        required=("out",),
+        compute_capabilities=(100, 103, 107),
+    ),
     *(
         PdlApi(
             template.name_prefix,
@@ -242,9 +262,7 @@ _PDL_APIS = [
 # Kernels known to break the declared contract: (api, backend, operand) -> why.
 # Not strict: whether a run hits the race depends on the GPU and the launch mode,
 # so an entry is removed by hand once its kernel is fixed.
-_KNOWN_RACES = {
-    ("mm_fp4", "cutlass", "alpha"): "NVIDIA/cutlass#3786",
-}
+_KNOWN_RACES: Dict[Tuple[str, str, str], str] = {}
 
 # Calls that fail when the optional operands are left out: (api, backend) -> why.
 _FAILS_WITHOUT_OPTIONAL = {

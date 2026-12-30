@@ -26,6 +26,8 @@ from datetime import timedelta
 
 import pytest
 
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
+
 pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
 
 _PG_TIMEOUT = timedelta(minutes=60)
@@ -68,7 +70,6 @@ def _init_dist():
 
 def _build_layer(comm_backend, rank, world_size, num_tokens, num_experts, hidden):
     import torch
-    import torch.distributed as dist
 
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -84,14 +85,7 @@ def _build_layer(comm_backend, rank, world_size, num_tokens, num_experts, hidden
         dummy_moe_weights,
     )
 
-    tcp_store = None
-    if comm_backend == "nixl_ep":
-        tcp_store = dist.TCPStore(
-            host_name=os.environ.get("MASTER_ADDR", "127.0.0.1"),
-            port=int(os.environ.get("MASTER_PORT", "29500")) + 1,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
+    tcp_store = new_rank_tcp_store() if comm_backend == "nixl_ep" else None
 
     knobs = [FleetAlgoKnobFaultTolerance(timeout_ms=_FT_TIMEOUT_MS)]
     if comm_backend == "nixl_ep":

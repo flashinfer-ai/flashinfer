@@ -12,20 +12,16 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import pytest
-
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tests.comm.test_helpers.distributed import gpu_cases
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.comm.test_helpers.distributed import gpu_cases
 import flashinfer.comm as comm
 from flashinfer import mxfp8_quantize
 from flashinfer.comm.mnnvl import TorchDistBackend

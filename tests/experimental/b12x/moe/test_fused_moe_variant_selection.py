@@ -972,7 +972,7 @@ def test_prq_a4_fused_loop_refuses_dynamic_down_scale(scale_format):
         validate_moe_decode_config(query, config, None)
 
 
-@pytest.mark.parametrize("scale_format", ["prq2_r128_w2g64", "prq1_r128", "prq2_r32"])
+@pytest.mark.parametrize("scale_format", ["prq2_r64", "prq1_r128", "prq2_r32"])
 def test_micro_policy_excludes_prq_a4_formats_it_cannot_read(scale_format):
     """The micro kernel reads only P2 seeds with G128 FC2 scales: with dynamic
     down scaling (no fused loop) the planner must pick another kernel."""

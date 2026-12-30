@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import pytest
-import torch
-
-from b12x.gemm import block_fp8_linear as bfl
 from contextlib import contextmanager
 
+import pytest
+import torch
+from b12x.gemm import block_fp8_linear as bfl
 from b12x.preparation import Plan, PreparationSession, PreparedCall
 from b12x.testing.reference.helpers import require_b12x
 

@@ -136,10 +136,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
     #
     # Six leaves the weights nine stages, two more than the shared plan's seven
     # and one short of what the 128 tile gets. The trade runs the other way too:
-    # Five token stages would leave ten for weights, four would leave eleven,
-    # and three would leave thirteen. Six token stages cover the L2 reads.
+    # five would give the weights ten, four eleven, three thirteen. Six is where
+    # profiling put it -- the token operand is read out of L2, so a handful of
+    # stages covers its latency, but not as few as the L2 latency alone suggests.
     asymmetric_token_stages: ClassVar[int] = 6
-    # This specialization uses a different stage plan for the 256-wide token tile.
+    # The token tile this specialization applies to. At 128 the shared plan
+    # already reaches 93% of DRAM peak and is left alone.
     asymmetric_token_tile: ClassVar[int] = 256
 
     @classmethod
@@ -270,7 +272,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         if self.sf_in_accumulator and self.heterogeneous_shared:
             raise NotImplementedError("Scale factors inside the accumulator buffers are routed-only.")
 
-        # The 128-wide token tile uses the shared stage plan.
+        # Only the 256-wide token tile is specialized: at 128 the shared plan
+        # already reaches 93% of DRAM peak, so it stays byte-for-byte as it was.
         self.uses_asymmetric_ab_stages = self.cta_tile_n == self.asymmetric_token_tile
         # Token-stage depth of the split-depth plan (0 uses the shared plan).
         _asym_token_stages = None

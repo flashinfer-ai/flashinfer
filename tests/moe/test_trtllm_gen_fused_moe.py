@@ -20,13 +20,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 
-from flashinfer import mxfp8_dequantize_host, mxfp8_quantize
+from flashinfer import autotune, mxfp8_dequantize_host, mxfp8_quantize
 from flashinfer.utils import get_compute_capability, is_sm100a_supported
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from flashinfer.fused_moe import (
+    convert_to_block_layout,
     prims_ts_fp4_block_scale_moe,
     prims_ts_fp4_block_scale_routed_moe,
     fill_w_ptr,
@@ -3381,6 +3384,181 @@ def test_mxfp8_block_scale_moe_routing_replay_out(routing_method_type, num_token
     )
 
 
+def test_minimax2_single_cta_routing_replay_and_inverse_map(cache_permute_indices):
+    """MiniMax2 128-expert top-4 at 16 tokens exercises mPtrRoutingReplayOut and
+    mPtrPermutedIdxToExpandedIdx (via NVFP4 fused-finalize staged routing)."""
+    from flashinfer.jit.fused_moe import gen_trtllm_gen_fused_moe_sm100_module
+
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability not in [(10, 0), (10, 3)]:
+        pytest.skip("MiniMax2 single-CTA routing specialization targets SM100/SM103.")
+
+    torch.manual_seed(0)
+    device = torch.device("cuda:0")
+    num_tokens, hidden_size, intermediate_size = 16, 512, 512
+    num_experts, top_k = 128, 4
+
+    planted = torch.rand((num_tokens, num_experts), device=device).argsort(dim=-1)[
+        :, :top_k
+    ]
+    routing_logits = -6.0 * torch.ones(
+        (num_tokens, num_experts), device=device, dtype=torch.float32
+    )
+    routing_logits.scatter_(
+        -1, planted, torch.full(planted.shape, 6.0, device=device, dtype=torch.float32)
+    )
+    routing_bias = torch.zeros(num_experts, device=device, dtype=torch.float32)
+
+    hidden_states = torch.randn(
+        (num_tokens, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    gemm1_weights = torch.randn(
+        (num_experts, intermediate_size, hidden_size),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    gemm2_weights = torch.randn(
+        (num_experts, hidden_size, intermediate_size),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    quant_impl = FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8)
+    quant_weights = quant_impl.quantize_weights(
+        gemm1_weights, gemm2_weights, hidden_states
+    )
+    quant_inputs = quant_impl.quantize_inputs(hidden_states)
+
+    routing_replay_out = torch.full(
+        (num_tokens, top_k), -1, device=device, dtype=torch.int16
+    )
+    output = trtllm_fp8_block_scale_moe(
+        routing_logits=routing_logits,
+        routing_bias=routing_bias,
+        hidden_states=quant_inputs["hidden_states"],
+        hidden_states_scale=quant_inputs["hidden_states_scale"],
+        gemm1_weights=quant_weights["gemm1_weights"],
+        gemm1_weights_scale=quant_weights["gemm1_scales"],
+        gemm2_weights=quant_weights["gemm2_weights"],
+        gemm2_weights_scale=quant_weights["gemm2_scales"],
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=0,
+        local_num_experts=num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.MiniMax2.value,
+        use_shuffled_weight=True,
+        weight_layout=WeightLayout.MajorK.value,
+        enable_pdl=True,
+        fp8_quantization_type=Fp8QuantizationType.MxFp8,
+        activation_type=ActivationType.Relu2.value,
+        routing_replay_out=routing_replay_out,
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(
+        routing_replay_out.long().sort(dim=-1).values,
+        planted.sort(dim=-1).values,
+        rtol=0,
+        atol=0,
+    )
+
+    # Staged NVFP4 fused-finalize routing allocates permuted_idx_to_expanded_idx from logits
+    # and returns it as the final element of the routing output list.
+    packed_hs = torch.zeros(
+        (num_tokens, hidden_size // 2), device=device, dtype=torch.uint8
+    )
+    hs_scale = torch.ones(
+        (num_tokens, hidden_size // 16), device=device, dtype=torch.float8_e4m3fn
+    )
+    empty_idx = torch.empty(0, device=device, dtype=torch.int32)
+    empty_w = torch.empty(0, device=device, dtype=torch.bfloat16)
+    one_scalar = torch.ones(num_experts, device=device, dtype=torch.float32)
+    staged_replay = torch.full(
+        (num_tokens, top_k), -1, device=device, dtype=torch.int16
+    )
+    staged = (
+        gen_trtllm_gen_fused_moe_sm100_module()
+        .build_and_load()
+        .trtllm_moe_run_routing_fp4_nvfp4_fused_finalize(
+            routing_logits,
+            routing_bias,
+            empty_idx,
+            empty_w,
+            packed_hs,
+            hs_scale,
+            None,
+            None,
+            None,
+            None,
+            one_scalar,
+            one_scalar,
+            one_scalar,
+            num_experts,
+            top_k,
+            None,
+            None,
+            intermediate_size,
+            0,
+            num_experts,
+            1.0,
+            RoutingMethodType.MiniMax2.value,
+            True,
+            [-1, -1],
+            WeightLayout.MajorK.value,
+            ActivationType.Swiglu.value,
+            True,
+            [],
+            staged_replay,
+        )
+    )
+    e2p = staged[1].flatten().long()
+    padded_count = int(staged[6].item())
+    p2e = staged[-1].long()
+    assert torch.equal(
+        p2e[e2p], torch.arange(num_tokens * top_k, device=device, dtype=torch.long)
+    )
+    unused = torch.ones(padded_count, device=device, dtype=torch.bool)
+    unused[e2p] = False
+    assert (p2e[:padded_count][unused] == -1).all()
+    torch.testing.assert_close(
+        staged_replay.long().sort(dim=-1).values,
+        planted.sort(dim=-1).values,
+        rtol=0,
+        atol=0,
+    )
+
+    run_moe_test(
+        num_tokens=num_tokens,
+        hidden_size=1024,
+        intermediate_size=intermediate_size,
+        moe_impl=FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
+        routing_config={
+            "num_experts": num_experts,
+            "top_k": top_k,
+            "padding": 8,
+            "n_groups": None,
+            "top_k_groups": None,
+            "routed_scaling": 1.0,
+            "has_routing_bias": True,
+            "routing_method_type": RoutingMethodType.MiniMax2,
+            "compatible_moe_impls": [FP4Moe],
+            "compatible_intermediate_size": [intermediate_size],
+            "enable_autotune": False,
+        },
+        weight_processing={
+            "use_shuffled_weight": True,
+            "layout": WeightLayout.MajorK,
+            "compatible_moe_impls": [FP4Moe],
+        },
+        activation_type=ActivationType.Swiglu,
+        cache_permute_indices=cache_permute_indices,
+        routing_logits_dtype=torch.float32,
+        routing_bias_dtype=torch.float32,
+    )
+
+
 def test_fp8_block_scale_moe_swiglu_oa_activation_param_validation():
     """FP8 block-scale OA params are scoped to the block-scale recipes with SwiGLU.
 
@@ -4590,3 +4768,405 @@ def test_moe_situ_lora_large_token_bucket(cache_permute_indices, activation_type
         moe_gemm_backend=MoeGemmBackend.TRTLLM,
         cache_permute_indices=cache_permute_indices,
     )
+
+
+# ---------------------------------------------------------------------------
+# Device-side token count (num_active_tokens) on the FP8 block-scale and BF16 MoE
+# ---------------------------------------------------------------------------
+_NAT_FILL = 7.0
+_NAT_QUANTS = ["mxfp8", "bf16"]
+
+
+def _skip_unless_sm100_family():
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] not in [10]:
+        pytest.skip("These tests are only guaranteed to work on SM100 and SM103 GPUs.")
+
+
+def _routed_num_active_tokens_case(
+    quant, num_tokens, num_active, *, num_experts=64, top_k=8, seed=0, routing="ids"
+):
+    """A case for the device token count on the MXFP8 op (ReLU²), the DeepSeek FP8 op (SwiGLU)
+    or the BF16 op (SwiGLU): ``num_experts`` experts with 16 local on this rank. ``routing`` is
+    "ids" for the routed entries; "renormalize", "deepseek" or "deepseek_grouped" for the
+    entries that route from logits. Rows at or beyond ``num_active`` carry stale routing that
+    names a local expert, so a kernel that reads them does extra work and writes their rows. The
+    last live row routes only to remote experts, so the finalize has to produce the zero row of
+    a live token without a local expert."""
+    torch.manual_seed(seed)
+    device = torch.device("cuda:0")
+    hidden_size, intermediate_size = 512, 512
+    local_expert_offset, local_num_experts = 16, 16
+    assert top_k <= local_expert_offset, "the remote-only row uses experts 0 .. top_k-1"
+
+    routing_logits = torch.randn((num_tokens, num_experts), device=device).to(
+        torch.bfloat16
+    )
+    hidden_states = torch.randn((num_tokens, hidden_size), device=device).to(
+        torch.bfloat16
+    )
+    common = dict(
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=intermediate_size,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.Renormalize.value,
+        use_shuffled_weight=True,
+        enable_pdl=True,
+    )
+    columnar = {}  # tensors whose tokens run along dim 1
+    if quant in ("mxfp8", "deepseek_fp8"):
+        mxfp8 = quant == "mxfp8"
+        # FC1 is [E, I, H] for ReLU² and [E, 2I, H] for the DeepSeek op's SwiGLU.
+        gemm1_weights = torch.randn(
+            (
+                num_experts,
+                intermediate_size if mxfp8 else 2 * intermediate_size,
+                hidden_size,
+            ),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        gemm2_weights = torch.randn(
+            (num_experts, hidden_size, intermediate_size),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        quant_impl = FP8BlockScaleMoe(
+            fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_MXFP8
+            if mxfp8
+            else QuantMode.FP8_BLOCK_SCALE_DEEPSEEK
+        )
+        quant_weights = quant_impl.quantize_weights(
+            gemm1_weights, gemm2_weights, hidden_states
+        )
+        quant_inputs = quant_impl.quantize_inputs(hidden_states)
+        local_slice = slice(
+            local_expert_offset, local_expert_offset + local_num_experts
+        )
+        ops = (trtllm_fp8_block_scale_routed_moe, trtllm_fp8_block_scale_moe)
+        rows = dict(hidden_states=quant_inputs["hidden_states"])
+        # MXFP8 scales are [tokens, hidden / 32], DeepSeek FP8 scales [hidden / 128, tokens].
+        (rows if mxfp8 else columnar)["hidden_states_scale"] = quant_inputs[
+            "hidden_states_scale"
+        ]
+        common.update(
+            routing_bias=None,
+            gemm1_weights=quant_weights["gemm1_weights"][local_slice].contiguous(),
+            gemm1_weights_scale=quant_weights["gemm1_scales"][local_slice].contiguous(),
+            gemm2_weights=quant_weights["gemm2_weights"][local_slice].contiguous(),
+            gemm2_weights_scale=quant_weights["gemm2_scales"][local_slice].contiguous(),
+            weight_layout=WeightLayout.MajorK.value,
+        )
+        if mxfp8:
+            common.update(
+                fp8_quantization_type=Fp8QuantizationType.MxFp8,
+                activation_type=ActivationType.Relu2.value,
+            )
+        else:
+            common.update(
+                fp8_quantization_type=Fp8QuantizationType.DeepSeekFp8,
+                use_shuffled_weight=False,
+            )
+    else:
+        # The BF16 kernels take the block layout (128-byte blocks along K). The weight values are
+        # arbitrary: every check below compares the op with itself.
+        def block_layout_weights(rows_per_expert, cols):
+            weights = torch.randn(
+                (local_num_experts, rows_per_expert, cols), device=device
+            ).to(torch.bfloat16)
+            return torch.stack(
+                [convert_to_block_layout(w.view(torch.uint8), 128) for w in weights]
+            ).view(torch.bfloat16)
+
+        ops = (trtllm_bf16_routed_moe, trtllm_bf16_moe)
+        rows = dict(hidden_states=hidden_states)
+        common.update(
+            gemm1_weights=block_layout_weights(2 * intermediate_size, hidden_size),
+            gemm2_weights=block_layout_weights(hidden_size, intermediate_size),
+        )
+
+    if routing == "ids":
+        op = ops[0]
+        permute_info, expert_weights_full = routing_reference_renormalize(
+            routing_logits, top_k, num_experts, 8
+        )
+        topk_ids = permute_info["topKIndices"].to(torch.int32)
+        expert_weights = expert_weights_full.view(num_tokens, num_experts)[
+            torch.arange(num_tokens, device=device).unsqueeze(1), topk_ids
+        ].to(torch.bfloat16)
+        # The last live row routes to experts 0 .. top_k-1, all on another rank.
+        topk_ids[num_active - 1] = torch.arange(top_k, device=device, dtype=torch.int32)
+        # Stale rows beyond the live prefix route to a local expert; they must not be read.
+        topk_ids[num_active:] = local_expert_offset
+        rows["topk_ids"] = pack_topk_for_routed_moe(topk_ids, expert_weights)
+    else:
+        op = ops[1]
+        common.setdefault("routing_bias", None)
+        if routing != "renormalize":
+            # DeepSeek-V3 routing: without groups it is the sigmoid-and-bias policy of the
+            # custom routing kernels, with 8 groups the DeepSeek routing kernel. A zero bias
+            # keeps the scores the logits' sigmoid.
+            grouped = routing == "deepseek_grouped"
+            routing_logits = routing_logits.float()
+            common.update(
+                routing_method_type=RoutingMethodType.DeepSeekV3.value,
+                n_group=8 if grouped else 1,
+                topk_group=4 if grouped else 1,
+                routed_scaling_factor=2.5,
+                routing_bias=torch.zeros(
+                    num_experts, device=device, dtype=torch.bfloat16
+                ),
+            )
+        # The same two rows as with ids, stated in logits: the last live row prefers experts
+        # 0 .. top_k-1, the stale rows the first top_k local experts.
+        routing_logits[num_active - 1] = -50.0
+        routing_logits[num_active - 1, :top_k] = 50.0
+        routing_logits[num_active:] = -50.0
+        routing_logits[
+            num_active:, local_expert_offset : local_expert_offset + top_k
+        ] = 50.0
+        rows["routing_logits"] = routing_logits
+
+    return dict(
+        op=op,
+        rows=rows,
+        columnar=columnar,
+        num_tokens=num_tokens,
+        num_active=num_active,
+        hidden_size=hidden_size,
+        count=torch.tensor([num_active], dtype=torch.int32, device=device),
+        common=common,
+        device=device,
+    )
+
+
+def _routed_call(case, output_dtype, rows=None, **overrides):
+    """Run the case's kernel on its first ``rows`` rows (all when None) into a pre-filled output
+    of ``output_dtype``."""
+    n = case["num_tokens"] if rows is None else rows
+    out = torch.full(
+        (n, case["hidden_size"]), _NAT_FILL, dtype=output_dtype, device=case["device"]
+    )
+    result = case["op"](
+        **{name: tensor[:n].contiguous() for name, tensor in case["rows"].items()},
+        **{
+            name: tensor[:, :n].contiguous()
+            for name, tensor in case["columnar"].items()
+        },
+        output=out,
+        **dict(case["common"], **overrides),
+    )
+    assert result is out
+    return out
+
+
+def _routed_check(case, out, ref):
+    """The contract: live rows match the unbounded kernel, rows past the count are untouched,
+    and a live row without a local expert is zeroed. A zero or negative count has no live row,
+    so every row is untouched."""
+    n = max(case["num_active"], 0)
+    if n > 0:
+        live = out[:n].to(torch.bfloat16).to(torch.float)
+        close = torch.isclose(ref.to(torch.float), live, atol=1e-2, rtol=1e-2)
+        mismatch_pct = (~close).float().mean().item() * 100
+        assert mismatch_pct < 10, f"Mismatch percentage is {mismatch_pct:.2f}%"
+        assert torch.equal(out[n - 1], torch.zeros_like(out[n - 1])), (
+            "live row without a local expert"
+        )
+    assert torch.equal(out[n:], torch.full_like(out[n:], _NAT_FILL)), (
+        "rows past the count written"
+    )
+
+
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
+@pytest.mark.parametrize(
+    "num_tokens,num_active,num_experts,top_k,use_autotune",
+    [
+        (64, 40, 64, 8, False),
+        (64, 40, 64, 12, False),
+        (1024, 700, 64, 8, False),
+        (1024, 700, 64, 8, True),
+        (64, 0, 64, 8, False),
+        (64, -5, 64, 8, False),
+        (12, 7, 256, 8, False),
+        (40, 30, 256, 8, False),
+        (40, 12, 256, 8, False),
+        (40, 0, 256, 8, False),
+    ],
+)
+def test_routed_moe_num_active_tokens(
+    quant, num_tokens, num_active, num_experts, top_k, use_autotune
+):
+    """Routed MXFP8 and BF16 MoE with a device token count: rows at or beyond it carry stale
+    local ids and are ignored and left untouched, the live rows match the unbounded call, and
+    the fp32 output is the bf16 output's accumulation before its final rounding.
+
+    With 64 experts: (64, 40) runs the ordered small-batch finalize at top-k 8 and the split
+    small-batch finalize at top-k 12; (1024, 700) the warp-per-token finalize on its persistent
+    grid, once plain and once under autotuning, which runs the tuner's runner with the count; a
+    zero count (a rank without live tokens inside a replayed graph) and a negative one, clamped
+    to zero, leave every row untouched.
+
+    With 256 experts and top-k 8 the routing is one of the single-launch small-batch kernels:
+    (12, 7) the single-CTA kernel; 40 rows the 2-CTA cluster kernel, whose second CTA owns rows
+    20 .. 39, with live rows in both CTAs (30), in the first only (12) and in neither (0)."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(
+        quant, num_tokens, num_active, num_experts=num_experts, top_k=top_k
+    )
+    n = max(num_active, 0)
+    ref = _routed_call(case, torch.bfloat16, rows=n) if n > 0 else None
+    with autotune(True) if use_autotune else nullcontext():
+        out_bf16 = _routed_call(case, torch.bfloat16, num_active_tokens=case["count"])
+        out_fp32 = _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    torch.cuda.synchronize()
+    _routed_check(case, out_bf16, ref)
+    _routed_check(case, out_fp32, ref)
+    assert torch.equal(out_fp32[:n].to(torch.bfloat16), out_bf16[:n])
+
+
+@pytest.mark.parametrize(
+    "quant,routing,num_tokens,num_active,num_experts",
+    [
+        ("mxfp8", "renormalize", 64, 40, 64),
+        ("bf16", "renormalize", 1024, 700, 64),
+        ("mxfp8", "deepseek", 40, 30, 256),
+        ("bf16", "deepseek", 12, 7, 256),
+        ("bf16", "deepseek_grouped", 40, 30, 256),
+        ("deepseek_fp8", "ids", 64, 40, 64),
+    ],
+)
+def test_moe_num_active_tokens_from_logits_and_deepseek_fp8(
+    quant, routing, num_tokens, num_active, num_experts
+):
+    """The same contract on the entries that route from logits and on the DeepSeek FP8 op.
+
+    From logits the routing kernels score the live rows only: Renormalize at 64 and at 1024
+    rows; DeepSeek-V3 routing without groups at the 256-expert, top-8 shape of the single-launch
+    small-batch kernels (40 rows the 2-CTA kernel, 12 rows the single-CTA one) and with 8
+    groups, which runs the DeepSeek routing kernel. The routed DeepSeek FP8 case runs the
+    activation kernel that requantizes the live rows between the two GEMMs."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(
+        quant, num_tokens, num_active, num_experts=num_experts, routing=routing
+    )
+    ref = _routed_call(case, torch.bfloat16, rows=num_active)
+    out_bf16 = _routed_call(case, torch.bfloat16, num_active_tokens=case["count"])
+    out_fp32 = _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    torch.cuda.synchronize()
+    _routed_check(case, out_bf16, ref)
+    _routed_check(case, out_fp32, ref)
+    assert torch.equal(out_fp32[:num_active].to(torch.bfloat16), out_bf16[:num_active])
+
+
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
+@pytest.mark.parametrize(
+    "num_tokens,first,second,num_experts",
+    [(1024, 700, 300, 64), (40, 30, 12, 256)],
+)
+def test_routed_moe_num_active_tokens_cuda_graph_replay(
+    quant, num_tokens, first, second, num_experts
+):
+    """One captured graph replayed at two counts over rewritten inputs: each replay equals the
+    eager bounded call, rows between the second and the first count keep the first replay's
+    values, rows past the first count keep the fill. The count is the fixed-address int32 scalar
+    the API is for. The 40-row shape replays the 2-CTA small-batch routing kernel, whose second
+    CTA has live rows at the first count and none at the second."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(
+        quant, num_tokens, first, num_experts=num_experts
+    )
+    out = torch.full(
+        (num_tokens, case["hidden_size"]), _NAT_FILL, dtype=torch.float32, device="cuda"
+    )
+
+    def captured_call():
+        result = case["op"](
+            **case["rows"],
+            output=out,
+            num_active_tokens=case["count"],
+            **case["common"],
+        )
+        assert result is out
+
+    for _ in range(2):  # runner construction and allocator warm-up outside the capture
+        captured_call()
+    torch.cuda.synchronize()
+    out.fill_(_NAT_FILL)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_call()
+    torch.cuda.synchronize()
+
+    def rewrite_inputs(seed, num_active):
+        fresh = _routed_num_active_tokens_case(
+            quant, num_tokens, num_active, num_experts=num_experts, seed=seed
+        )
+        for name, tensor in case["rows"].items():
+            tensor.copy_(fresh["rows"][name])
+        case["count"].fill_(num_active)
+        case["num_active"] = num_active
+
+    rewrite_inputs(1, first)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(
+        out, _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    )
+    after_first = out.clone()
+
+    rewrite_inputs(2, second)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected = _routed_call(case, torch.float32, num_active_tokens=case["count"])
+    assert torch.equal(out[:second], expected[:second])
+    assert torch.equal(out[second:], after_first[second:])
+
+
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
+def test_routed_moe_num_active_tokens_zero_dim_count(quant):
+    """A zero-dimensional count is the same scalar as a one-element vector."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(quant, 64, 40)
+    expected = _routed_call(case, torch.bfloat16, num_active_tokens=case["count"])
+    out = _routed_call(
+        case, torch.bfloat16, num_active_tokens=case["count"].reshape(())
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("quant", _NAT_QUANTS)
+@pytest.mark.parametrize(
+    "bad_count,message",
+    [
+        (lambda count: count.cpu(), "Invalid device of num_active_tokens"),
+        (lambda count: count.to(torch.int64), "Invalid dtype of num_active_tokens"),
+        (lambda count: count.repeat(2), "Invalid shape of num_active_tokens"),
+    ],
+    ids=["cpu", "int64", "two_elements"],
+)
+def test_routed_moe_num_active_tokens_rejections(quant, bad_count, message):
+    """The count is validated before any kernel work."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case(quant, 64, 40)
+    with pytest.raises(ValueError, match=message):
+        _routed_call(case, torch.bfloat16, num_active_tokens=bad_count(case["count"]))
+
+
+def test_moe_num_active_tokens_rejects_num_sms():
+    """The SM-capped Cake MXFP8 route does not take num_active_tokens."""
+    _skip_unless_sm100_family()
+    case = _routed_num_active_tokens_case("mxfp8", 64, 40, routing="renormalize")
+    with pytest.raises(ValueError, match="num_sms does not take num_active_tokens"):
+        case["op"](
+            **case["rows"],
+            num_active_tokens=case["count"],
+            num_sms=64,
+            **case["common"],
+        )

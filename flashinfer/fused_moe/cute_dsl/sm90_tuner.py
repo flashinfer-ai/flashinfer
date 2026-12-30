@@ -78,6 +78,117 @@ DEFAULT_SM90_MOE_TACTIC = (
     ((128, 128), (1, 1), False),
 )
 
+# Candidates profiled first under the autotuner's candidate budget, keyed by
+# routed rows per expert: (bound, entries), an entry being
+# (tile_m, gemm1_tile_n, swizzle, gemm2_tile_n, gemm2_cluster_n, raster_along_m).
+# Greedy cover of exhaustive H200 sweeps over 11 BF16 MoE shapes.
+_RANKED_SM90_MOE_TACTICS: Tuple[Tuple[float, Tuple[Tuple[Any, ...], ...]], ...] = (
+    (
+        32,
+        (
+            (64, 128, 1, 128, 1, False),
+            (64, 64, 1, 64, 2, False),
+            (64, 192, 1, 128, 2, False),
+            (64, 128, 1, 128, 2, False),
+            (64, 256, 1, 128, 2, False),
+            (64, 64, 1, 128, 1, False),
+            (64, 128, 1, 64, 2, False),
+            (64, 192, 1, 64, 1, False),
+            (64, 192, 1, 128, 1, False),
+            (64, 64, 1, 64, 1, False),
+            (64, 64, 1, 128, 2, False),
+            (64, 128, 8, 128, 2, False),
+            (64, 256, 1, 64, 2, False),
+            (64, 256, 1, 128, 1, False),
+            (64, 192, 1, 64, 2, False),
+            (64, 128, 1, 64, 1, False),
+        ),
+    ),
+    (
+        256,
+        (
+            (128, 256, 1, 256, 1, False),
+            (128, 192, 8, 256, 1, False),
+            (64, 128, 1, 128, 1, False),
+            (128, 256, 8, 256, 1, False),
+            (128, 192, 1, 128, 1, False),
+            (128, 128, 1, 256, 1, False),
+            (64, 256, 1, 128, 2, False),
+            (128, 256, 1, 128, 1, False),
+            (128, 256, 16, 256, 1, False),
+            (128, 192, 1, 256, 1, False),
+            (128, 256, 8, 256, 2, False),
+            (128, 192, 8, 256, 2, False),
+            (64, 128, 1, 128, 2, False),
+            (128, 256, 1, 256, 2, False),
+            (64, 192, 1, 128, 1, False),
+            (128, 192, 1, 256, 2, False),
+        ),
+    ),
+    (
+        float("inf"),
+        (
+            (128, 256, 1, 256, 1, False),
+            (128, 192, 8, 256, 2, False),
+            (128, 256, 8, 256, 2, False),
+            (128, 256, 8, 256, 1, False),
+            (128, 256, 8, 128, 2, False),
+            (128, 192, 16, 256, 2, False),
+            (128, 256, 16, 64, 2, False),
+            (128, 256, 16, 256, 2, False),
+            (128, 192, 8, 256, 1, False),
+            (128, 192, 1, 256, 1, False),
+            (128, 256, 16, 256, 1, False),
+            (128, 192, 16, 256, 2, True),
+            (128, 256, 1, 256, 2, False),
+            (128, 192, 16, 256, 1, False),
+            (128, 192, 8, 256, 2, True),
+            (128, 256, 1, 128, 1, False),
+        ),
+    ),
+)
+
+
+def ranked_sm90_moe_tactics(rows_per_expert: float) -> List[Tuple[Any, ...]]:
+    """Preferred tactics for ``num_tokens * top_k / num_experts`` routed rows."""
+    entries = next(
+        entries
+        for bound, entries in _RANKED_SM90_MOE_TACTICS
+        if rows_per_expert < bound
+    )
+    return [
+        (tm, ((tm, n1), swizzle), ((tm, n2), (1, cluster_n), raster))
+        for tm, n1, swizzle, n2, cluster_n, raster in entries
+    ]
+
+
+def gemm1_kernel_params() -> List[Tuple[Tuple[int, int], int]]:
+    """Every GEMM1 ``(tile_shape_mn, swizzle_size)`` a tactic can name."""
+    return [
+        ((tile_size, tile_n), swizzle)
+        for tile_size in TILE_SIZES
+        for tile_n in GEMM1_TILE_NS
+        if Sm90ContiguousGatherGroupedGemmActFusionKernel.is_valid_tile_and_cluster_shape(
+            (tile_size, tile_n), (1, 1)
+        )
+        for swizzle in GEMM1_SWIZZLE_SIZES
+    ]
+
+
+def gemm2_kernel_params() -> List[Tuple[Tuple[int, int], Tuple[int, int], bool]]:
+    """Every GEMM2 ``(tile_shape_mn, cluster_shape_mn, raster_along_m)`` a
+    tactic can name."""
+    return [
+        ((tile_size, tile_n), cluster, raster)
+        for tile_size in TILE_SIZES
+        for tile_n in GEMM2_TILE_NS
+        for cluster in GEMM2_CLUSTER_SHAPES
+        if Sm90ContiguousGroupedGemmFinalizeFusionKernel.is_valid_tile_and_cluster_shape(
+            (tile_size, tile_n), cluster
+        )
+        for raster in (GEMM2_RASTER_ALONG_MS if tile_size == 128 else (False,))
+    ]
+
 
 def _extract_tactic_params(tactic: Any) -> Dict[str, Any]:
     """Extract the kernel parameters from an SM90 MoE tactic tuple."""
@@ -424,6 +535,22 @@ class CuteDslFusedMoESm90Runner(TunableRunner):
             "situ_linear_beta",
             self.situ_linear_beta,
         )
+
+    def rank_tactics_heuristic(
+        self,
+        inputs: List[torch.Tensor],
+        profile: OptimizationProfile,
+        tactics: List[Any],
+    ) -> List[Any]:
+        """Measured preferences first, then the enumeration order.
+
+        Uses the global expert count, so expert-parallel ranks agree.
+        """
+        rows_per_expert = inputs[0].shape[0] * self.top_k / self.num_experts
+        valid = set(tactics)
+        preferred = [t for t in ranked_sm90_moe_tactics(rows_per_expert) if t in valid]
+        chosen = set(preferred)
+        return preferred + [t for t in tactics if t not in chosen]
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> Tuple[Any, ...]:
         """Extra autotune cache-key fields beyond the input shapes."""

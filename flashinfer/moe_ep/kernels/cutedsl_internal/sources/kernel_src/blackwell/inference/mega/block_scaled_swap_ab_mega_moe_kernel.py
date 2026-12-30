@@ -15,7 +15,11 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Boolean, Int32, Int64
 
 from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from .....communication.nvlink_domain.token_comm import TokenCommArgs, TokenCommNonDeterministic
+from .....communication.nvlink_domain.token_comm import (
+    DEFAULT_POOL_SOURCE_INTERLEAVE,
+    TokenCommArgs,
+    TokenCommNonDeterministic,
+)
 from .....communication.nvlink_domain.token_comm_dedup import TokenCommDedup
 from .....communication.token_protocol import TokenSrcMetadata
 from .....helpers.expert_operands import (
@@ -174,6 +178,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "dedup_copies_per_fill": OptionalRequirement(int),
             # Combine dedup: maximum delay between fc2_done polls, in nanoseconds.
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
+            # > 0: source ranks take turns inside an expert in blocks of this many tokens (default: 128 on NVLink domain; 0: off).
+            "pool_source_interleave": OptionalRequirement(int),
             "ring_token_blocks": OptionalRequirement(Optional[int]),
         }
 
@@ -316,6 +322,17 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             fallback_cluster_count=impl_desc.get("fallback_cluster_count"),
         )
         self.fallback_cluster_shape_mn = self.mixed_cga_config.fallback_cluster_shape
+        default_interleave = 0 if self.internode else DEFAULT_POOL_SOURCE_INTERLEAVE
+        raw_interleave = impl_desc.get("pool_source_interleave", default_interleave)
+        if raw_interleave is None:
+            raw_interleave = default_interleave
+        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
+            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
+        if raw_interleave < 0:
+            raise ValueError("pool_source_interleave must not be negative.")
+        if raw_interleave > 0 and self.internode:
+            raise NotImplementedError("pool_source_interleave is implemented for one NVLink domain only.")
+        self.pool_source_interleave = raw_interleave
         self.preferred_cluster_count = self.mixed_cga_config.preferred_cluster_count
         self.fallback_cluster_count = self.mixed_cga_config.fallback_cluster_count
         self.resolved_fallback_cluster_shape_mn = (
@@ -422,6 +439,11 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     else {}
                 ),
                 "token_back_ready_granularity": self.fc2_ready_granularity,
+                **(
+                    {"pool_source_interleave": self.pool_source_interleave}
+                    if not self.internode
+                    else {}
+                ),
                 **self._ring_lease_impl_fields(tokens_per_fc1_ready_slot),
             }
         )
@@ -461,6 +483,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         # hybrid_warps (dedup only): the standalone combine warps 12-15 plus the dispatch warps after token_in.
         wide_layout = self.token_back_mode in ("standalone_warps", "hybrid_warps") or self.relay_warp_count > 0
         self.threads_per_cta = 16 * 32 if wide_layout else 12 * 32
+        # 12-warp layout: 4 x 256 (epilogue) + 8 x 72 (scheduler and the other seven warps) registers per thread
+        # slot, well inside the 12 x 168 launch pool, so the eight can keep up to 120 each. With 72 ptxas spills a
+        # few entry values to the stack in common configurations (8 to 16 bytes).
         self.other_warp_register_count = 64 if wide_layout else 72
         self.other_warp_register_token = ""
         self.max_tokens = self.token_comm.worst_case_token_count
@@ -851,6 +876,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 combine_stage_depth=self.comm_stage_depths[1],
                 token_back_schedule_mode=self.token_back_schedule_mode,
                 token_back_mode=self.token_back_mode,
+                tokens_per_block=self.tokens_per_token_block,
             )
         token_tile = self.tokens_per_token_block
         if round_up(token_tile, 128) % token_tile != 0:
@@ -1080,6 +1106,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # Off keeps the name: its seven trailing adaptive-route operands are None, as num_valid_tokens is
             # without the persistent reduce, and the router compiles no route.
             + (f"_aroute{self.adaptive_route_experts}_v1" if self.adaptive_route_experts else "")
+            + (f"_poolil{self.pool_source_interleave}" if getattr(self, "pool_source_interleave", 0) else "")
             # Every build takes the tmp_buffer operand (None with the internode component): an ABI change, so it
             # keys the compiled kernel and its AOT symbol.
             + "_tmpbuf_v1"

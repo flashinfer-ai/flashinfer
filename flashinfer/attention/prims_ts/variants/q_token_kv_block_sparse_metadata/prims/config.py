@@ -25,15 +25,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ....common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    canonicalize_softmax_rescale_threshold_log2,
+)
+
 
 # ---------------------------------------------------------------------------
 # Softmax and TMEM layout constants
 # ---------------------------------------------------------------------------
-
-# Lazy online-softmax rescaling margin in log2 units (2^16 = 65,536). Skipping
-# O rescaling when the running row max rises by less than this margin keeps
-# BF16/FP32 products well within dynamic range while avoiding extra TMEM passes.
-LAZY_REBASE_MARGIN_LOG2 = 16.0
 
 # Masked-out attention logit sentinel (-FLT_MAX) used instead of -inf so
 # exp2(score - row_max) produces zero without NaN when an entire row is masked.
@@ -185,6 +185,18 @@ class Nvfp4PrimsConfig:
     # True for the dynamic Cluster-DSMEM split-KV specialization (launched with
     # runtime cluster=(runtime_splits, 1, 1) for all S in {2..8, 16}).
     use_cluster_dsmem: bool = False
+    # Log2-unit deferred online-softmax rescaling threshold (0.0 = exact rescaling).
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "softmax_rescale_threshold_log2",
+            canonicalize_softmax_rescale_threshold_log2(
+                self.softmax_rescale_threshold_log2,
+                p_dtype="bfloat16",
+            ),
+        )
 
     @property
     def subpages_per_page(self) -> int:
@@ -351,7 +363,7 @@ def supports_nvfp4_prims(
     """
     from ...decode.kernel.device.kv_transform import has_direct_bf16_fp4_fp8_cvt
 
-    if not has_direct_bf16_fp4_fp8_cvt():
+    if cfg.fp32_partial_o or not has_direct_bf16_fp4_fp8_cvt():
         return False
     heads_q_per_kv = compile_spec.num_qo_heads // compile_spec.num_kv_heads
     if not (
@@ -439,4 +451,5 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
         ),
         is_fixed_q1=(dq1 is not None and bool(dq1.fixed_query_layout)),
         is_packed_q1=(dq1 is not None and bool(cfg.use_variable_seqlens_q)),
+        softmax_rescale_threshold_log2=cfg.softmax_anchor_headroom_log2,
     )

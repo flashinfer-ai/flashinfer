@@ -14,6 +14,7 @@ from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm107_block_scaled_runtime_requirements
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ......core.validation.common import (
     MoEEpConfigError,
     validate_mega_arch_sm107,
@@ -32,7 +33,11 @@ from ..validation import (
     validate_routing_values,
     validate_unit_scalars,
 )
-from .config import Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig, Sm107Mxfp8Kind
+from .config import (
+    _MANUAL_LAUNCH_DEFAULTS,
+    Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+    Sm107Mxfp8Kind,
+)
 from .staging import stage_mega_moe_inputs, validate_sm107_forward_inputs
 from .weights import (
     TransformedMegaWeights,
@@ -222,6 +227,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
         return dict(
+            provider=provider_from_kernel_name(k.kernel_name),
             dtype=k.kind,
             world_size=self.ep_world_size,
             hidden=fleet_params.token_hidden_size,
@@ -276,6 +282,50 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
     def _knob_overrides(self, fleet_params: FleetParams) -> dict:
+        """Resolve the launch controls that override the configured fields."""
+        k = self._kernel_config
+        if (
+            k.kernel_variant == "genphase"
+            and provider_from_kernel_name(k.kernel_name) == "cutedsl_internal"
+        ):
+            # The internal GenPhase provider fills unset controls from its own defaults.
+            return self._configured_knobs(fleet_params)
+        manual_defaults = {
+            name: value
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
+            if getattr(k, name) is None
+        }
+        if (
+            k.knobs is None
+            and k.kernel_variant == "inference"
+            and self.ep_world_size > 1
+            and k.activation == "swiglu"
+            and not k.batch_invariant
+            and not k.combine_dedup
+            and k.epilogue_warpgroups == 1
+            and k.token_back_mode == "epi_warps"
+            and k.token_in_flag_batch == 1
+            and k.max_sm_count is None
+            and k.mma_tiler_mnk is None
+            and k.cluster_shape_mn is None
+            and k.fallback_cluster_shape_mn is None
+            and k.fc2_tma_stages is None
+            and manual_defaults == _MANUAL_LAUNCH_DEFAULTS
+        ):
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
+
+            knobs = default_knobs(
+                fleet_params.max_tokens_per_rank,
+                quant_kind=k.kind,
+                kernel_variant=k.kernel_variant,
+                combine_dtype=k.combine_dtype,
+            )
+            # The schedule selects separate reduction; keep the configured choice.
+            knobs["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
+            return knobs
+        return manual_defaults | self._configured_knobs(fleet_params)
+
+    def _configured_knobs(self, fleet_params: FleetParams) -> dict:
         """Resolve fixed overrides or the automatic workspace's initial heuristic."""
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
@@ -324,6 +374,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 quant_kind=k.kind,
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
+                provider=provider_from_kernel_name(k.kernel_name),
             )
             if k.combine_dedup:
                 selected.update(

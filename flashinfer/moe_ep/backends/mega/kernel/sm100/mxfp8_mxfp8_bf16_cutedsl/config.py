@@ -6,7 +6,13 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
-from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
+from flashinfer.moe_ep.config import (
+    FinalizeMode,
+    Sm100SharedExpertConfig,
+    validate_finalize_mode,
+)
+
+from ..shared_expert import validate_shared_config
 
 if TYPE_CHECKING:
     import torch
@@ -85,7 +91,11 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     swiglu_beta: float | None = field(default=None, kw_only=True)
     apply_routing_weights_before_fc2: bool = field(default=True, kw_only=True)
 
+    shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
+        validate_shared_config(self)
+        standard_kernel = self.kernel_name.removesuffix("_internal")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError("unsupported combine_dtype")
         if self.combine_dtype != "bf16" and self.kernel_variant == "genphase":
@@ -101,6 +111,8 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
 
             if self.kind not in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"):
                 raise ValueError("unsupported batch_invariant MX quantization kind")
+            if standard_kernel != self.kernel_name:
+                raise ValueError("cutedsl_internal does not support batch invariance.")
             if self.kernel_name not in (
                 "sm100_mxfp8_mxfp4_bf16_cutedsl",
                 "sm100_mxfp8_mxfp8_bf16_cutedsl",
@@ -119,7 +131,7 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
         if (
             self.kind == "mxfp4_mxfp8"
             and self.kernel_variant != "genphase"
-            and self.kernel_name
+            and standard_kernel
             not in (
                 "sm100_mxfp8_mxfp8_bf16_cutedsl",
                 "sm100_mxfp8_mxfp4_bf16_cutedsl",
@@ -171,7 +183,7 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "finalize_mode=NONE requires enable_in_kernel_fc2_reduce=False."
                 )
-            if self.knobs == "auto" and self.kernel_name not in (
+            if self.knobs == "auto" and standard_kernel not in (
                 "sm100_mxfp8_mxfp8_bf16_cutedsl",
                 "sm100_mxfp8_mxfp4_bf16_cutedsl",
             ):

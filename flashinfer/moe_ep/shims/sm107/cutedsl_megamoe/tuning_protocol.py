@@ -79,10 +79,14 @@ def tuning_contract(cfg, execution):
     from flashinfer.autotuner.autotuner import _collect_metadata
 
     config = dataclasses.asdict(cfg)
+    provider = config.pop("provider", "cutedsl_megamoe")
     if cfg.shared_expert is None:
         config.pop("shared_expert", None)
     if not cfg.combine_dedup:
         config.pop("combine_dedup", None)
+    if cfg.die_aware == "off":
+        # absent in records made before the field existed
+        config.pop("die_aware", None)
     for key in (*KNOB_KEYS, "rank", "max_tokens_per_rank"):
         config.pop(key, None)
     if getattr(cfg, "batch_invariant", False):
@@ -102,7 +106,7 @@ def tuning_contract(cfg, execution):
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
         device = [props.name, props.major, props.minor, props.multi_processor_count]
     return {
-        "backend_revision": knob_cache.BACKEND_REVISION,
+        "backend_revision": knob_cache.backend_revision(provider),
         "environment": _collect_metadata(),
         "config": config,
         "device": device,
@@ -142,10 +146,12 @@ class RubinTuningProtocol:
         self.candidates = (
             sm107_candidates(
                 self.cfg.quant_kind,
+                provider=self.cfg.provider,
                 kernel_variant=self.cfg.kernel_variant,
                 batch_invariant=getattr(self.cfg, "batch_invariant", False),
                 combine_dedup=self.cfg.combine_dedup,
                 token_back_mode=self.cfg.token_back_mode,
+                die_aware=self.cfg.die_aware,
             )
             if candidates is None
             else candidates
@@ -175,6 +181,7 @@ class RubinTuningProtocol:
         cfg = self.cfg
         return dict(
             dtype=cfg.quant_kind,
+            provider=cfg.provider,
             kernel_variant=cfg.kernel_variant,
             combine_dtype=cfg.combine_dtype,
             world_size=cfg.world_size,
@@ -195,6 +202,7 @@ class RubinTuningProtocol:
             epilogue_warpgroups=cfg.epilogue_warpgroups,
             shared_expert=cfg.shared_expert,
             combine_dedup=cfg.combine_dedup,
+            die_aware=cfg.die_aware,
             gate_up_clamp=cfg.gate_up_clamp,
             batch_invariant=getattr(cfg, "batch_invariant", False),
             input_norm_const=getattr(cfg, "input_norm_const", 1.0),

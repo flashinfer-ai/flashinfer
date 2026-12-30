@@ -1,0 +1,24 @@
+name: Bot Run Request Trigger
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions: {}
+
+jobs:
+  trigger:
+    if: github.event.action != 'edited' || github.event.changes.base.ref != null
+    name: Trigger bot run request evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: bot-run-request-trigger-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # Unprivileged pull_request trigger for the trusted default-branch
+      # workflow_run evaluator (bot-run-request-check.yml). Requires no write
+      # permissions, secrets, or PR checkout.
+      - name: Notify trusted evaluator
+        run: echo "Triggering Bot Run Request evaluation"

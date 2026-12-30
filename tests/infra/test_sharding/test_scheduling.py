@@ -223,7 +223,7 @@ def test_gpu_groups_reserve_matching_architectures_concurrently():
 
 
 @pytest.mark.parametrize("barrier", ["explicit", "oversized", "unknown-architecture"])
-def test_gpu_group_barrier_drains_active_groups_before_next_unit(barrier):
+def test_gpu_group_barrier_waits_for_packable_groups_then_drains(barrier):
     from scripts.infra.test_sharding.scheduling import GPUGroupQueue
 
     queue = GPUGroupQueue(
@@ -241,17 +241,40 @@ def test_gpu_group_barrier_drains_active_groups_before_next_unit(barrier):
         if barrier == "explicit"
         else frozenset(),
     )
-    with queue.reserve(0):
+    assert [unit.id for unit in queue.pending] == ["first", "last", "barrier"]
+    with queue.reserve(0), queue.reserve(1) as (unit, devices):
+        assert (unit.id, devices) == ("last", ("6", "7"))
         with queue.condition:
-            assert queue._take(1) is None
-        assert [unit.id for unit in queue.pending] == ["barrier", "last"]
+            assert queue._take(2) is None
     with queue.reserve(1) as (unit, devices):
         assert unit.id == "barrier"
         assert devices == tuple("4567")
         with queue.condition:
             assert queue._take(0) is None
-    with queue.reserve(0) as (unit, devices):
-        assert unit.id == "last"
+
+
+def test_gpu_group_queue_orders_unplaceable_then_explicit_barriers_last():
+    from scripts.infra.test_sharding.scheduling import GPUGroupQueue
+
+    queue = GPUGroupQueue(
+        tuple("4567"),
+        [
+            _gpu_group("exclusive", 2),
+            _gpu_group("oversized", 8),
+            _gpu_group("long", 4),
+            _gpu_group("sm107", 2, 107),
+            _gpu_group("short", 2),
+        ],
+        exclusive_sources=frozenset({"exclusive.py"}),
+        device_architectures={device: 90 for device in "4567"},
+    )
+    assert [unit.id for unit in queue.pending] == [
+        "long",
+        "short",
+        "oversized",
+        "sm107",
+        "exclusive",
+    ]
 
 
 def test_gpu_group_queue_preserves_host_heavy_serialization():

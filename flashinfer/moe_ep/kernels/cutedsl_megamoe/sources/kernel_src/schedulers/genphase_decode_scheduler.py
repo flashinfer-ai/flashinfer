@@ -51,9 +51,10 @@ that depends on a peeked counter. The kernel's scheduler warp blocks only at W:
       claims and publishes its shared prologue units before it;
   W4  die-blind DLB builds only: the helper-weight READY gate in the publish loop (the external weight transport,
       never a tile of this launch);
-  W5  the claim gate (kernel ``claim_gate_on_tma_a``, default on): after publishing its n-th unit the scheduler warp
-      waits on a CTA-local mbarrier until this CTA's TMA-A has taken that unit (K7), then claims the next one; Done is
-      published without it.
+  W5  the claim gate (kernel ``claim_gate_on_tma_a``, default True, False: no gate): after publishing its n-th unit
+      the scheduler warp waits on a CTA-local mbarrier until this CTA's TMA-A has taken that unit (K7), or, with a
+      late gate ``claim_gate_on_tma_a`` = (FC1, FC2) N, until it starts the load of k tile max(k_tiles - N, 0) of that
+      unit (N of the unit's phase; N = 0: k tile 0), then claims the next one; Done is published without it.
 W1, W2 and W5 depend on in-kernel progress, but only on units this cluster claimed earlier. W1 (publishing unit j) waits
 for every consumer warp of this CTA to have taken unit j - 2 (two-stage queue; each consumer warp takes a unit after its
 part of the previous one, e.g. TMA-B after the previous unit's FC2 fc1_done spin, the MMA warp after the previous unit's
@@ -61,9 +62,13 @@ k-tiles). W2 waits for the leader's broadcast and, at the leader, for every CTA'
 previous broadcast, i.e. for the cluster's own W1 / W5 on earlier units. W5 (after publishing unit j) waits for this
 CTA's TMA-A to have taken j, which it does once it has issued every weight load of unit j - 1, i.e. once AB stages are
 free; each weight stage is released by the MMAs of every MMA pair of the cluster, which can need an earlier FC2 unit's
-TMA-B fc1_done wait (K3) and the TMEM accumulators the epilogue releases inside each unit. So W1, W2 and W5 are open
-once the cluster has finished every unit claimed before the one being claimed or published; W3 waits only for the
-communication grid, W4 only for the external weight transport.
+TMA-B fc1_done wait (K3) and the TMEM accumulators the epilogue releases inside each unit. With
+a late gate W5 also waits for the weight loads of unit j's first k tiles, i.e. for AB stages released
+by the MMAs of unit j's own first k tiles; those need unit j's B operand only: tokens for an FC1 unit (K2), for an FC2
+unit the fc1_done slot of its token block, completed by FC1 tiles with smaller ids (K3, K4, K5), so W5 still waits
+for nothing claimed after unit j. So W1, W2 and W5 are open once the cluster has finished every unit claimed before
+the one being claimed or published (with a late gate: and the first k tiles of the last one); W3
+waits only for the communication grid, W4 only for the external weight transport.
 
 Liveness relies on these kernel invariants; changing any of them needs a new argument:
   K1  Every consumer warp of a CTA takes tiles in queue order, queue order is claim order, and ``consume_work``
@@ -85,17 +90,20 @@ Liveness relies on these kernel invariants; changing any of them needs a new arg
       n_split cluster claims its own die's FC1 first and leaves only at Done). Premise, which the kernel's host guard
       assumes and nothing checks at run time (green contexts, MPS): more CTAs than the larger die has SMs are resident
       at once, and a cluster lies within one die. It holds when this grid and the communication grid fit on the GPU
-      (184 + 28 <= 212 SMs on the target GPU) and everything that can hold SMs when the launch starts (the previous
+      together, and everything that can hold SMs when the launch starts (the previous
       call's tail stragglers and top-k reduce, the communication grid) finishes without waiting for this launch, so
       the whole grid becomes resident. off / expert_half do not need it: a die without clusters is drained by the
       other die's later sources.
   K7  TMA-A arrives on the W5 mbarrier once per unit it takes (Done included), right after ``consume_work`` and before
-      any load of that unit; it never waits on it.
+      any load of that unit; it never waits on it. With a late gate it arrives once per routed or
+      shared unit instead, right before the load of k tile max(k_tiles - N, 0) of the unit (k tile 0 for N = 0), and
+      not for Done.
 Liveness. K1 orders each cluster's consumers by claim order. FC1 has no tile dependency (K2), and its delayed/batched
 increment can flush once the next tile is published and taken (K4). W1/W2 permit that lookahead once earlier cluster
-units progress. W5 waits only until this CTA's TMA-A takes the unit just claimed and published, requiring weight stages
-freed by MMAs of units this cluster claimed earlier; it adds no wait for a later claim or directly for another cluster's
-tile. W3/W4 depend only on external producers.
+units progress. W5 waits only until this CTA's TMA-A takes the unit just claimed and published (with a late gate: until
+it reaches that unit's gate k tile), requiring weight stages freed by MMAs of units this cluster claimed earlier (and of
+that unit's own first k tiles); it adds no wait for a later claim or directly for another cluster's tile. W3/W4 depend
+only on external producers.
   off / expert_half: FC2 depends only on its owner's FC1 tiles. Without a lead, that owner's FC1 counter is observed
   exhausted before FC2 is claimed; with a lead, the dependencies have smaller IDs on the same counter. The earliest
   unfinished claim can progress, including the lookahead needed to release its FC1 increment; induction gives
@@ -117,7 +125,7 @@ waits for nothing (S1) and releases its done increment before its epilogue takes
 tile waits only on its token block's shared fc1_done slot (S3).
 
 Tail. Every form ends with the gen-phase kernel's last-arriver tail (``GenphaseTail``): the last CTA to arrive resets
-the tail_reset span (these claim counters and fc1_done included), then advances the epoch and signals the peers.
+the tail_reset span (these claim counters and fc1_done included), then advances the epoch (in-kernel reduce: after the cross-rank barrier).
 ``finish_claim_channel`` drains the claim channel because that tail has no grid sync; it relies on every CTA consuming
 every broadcast, past-the-end ids included (all CTAs of a cluster run the same claim sequence), which W5 does not
 change. After its loop each warp finishes its post-loop waits, each of which ends once the cluster's own units are
@@ -127,7 +135,7 @@ handshake. Every warp then meets the CTA-local join (sync_threads) and one relea
 the CTA's shared memory alive until its cluster peers' remote arrives have landed. The epilogue warps meet their tail
 barrier and make the CTA's tail arrival (which never waits; only the last arriver waits: in shared-expert builds for
 the communication grid's ready flags, then, with the in-kernel reduce, in the cross-rank barrier for the other ranks'
-last arrivers). The Rubin kernel puts the cluster barrier right after the join in every schedule, before the tail,
+last arrivers). The Rubin kernel puts the cluster barrier right after the join in every build, before the tail,
 which touches global memory only; the Blackwell kernel has it in decode builds only, after the tail. In both kernels
 none of these steps waits for a later step or for a CTA's exit: the cluster barrier waits for the peers' joins
 (Blackwell: their tails), the tail for arrivals, the communication grid and the other ranks' last arrivers. No tile
@@ -162,6 +170,7 @@ from .fc12_mapping import (
     create_phase_interleaved_fc12_mapping_state,
     make_fc12_done_tile,
     map_phase_interleaved_fc12_work_id,
+    cursor_owner_blocks,
     reset_phase_interleaved_cursors_for_owner,
 )
 from .fc12_scheduler import (
@@ -186,7 +195,7 @@ _DIE_FC1_OWN, _DIE_FC1_OTHER, _DIE_FC2_OWN, _DIE_FC2_OTHER, _DIE_SHARED_DONE = r
 
 @cute.jit
 def _decode_lead(
-    work_id: Int32, token_blocks: Int32, blocks_fc1: int, blocks_fc2: int, lead: int
+    work_id: Int32, token_blocks: Int32, blocks_fc1: Int32, blocks_fc2: Int32, lead: int
 ) -> Tuple[Int32, Int32]:
     """Exact lead layout of one die's counter over its ``token_blocks`` (K) token blocks (module docstring):
     ``(is_fc2 as 0 / 1, phase-local id)``. Signed Int32 math: a stream with K = 0 gives L' = -1, P = M = 0, so
@@ -278,9 +287,14 @@ def _seek_cursor_in_batches(work_id: Int32, cursor, mapping):
                 if _lead_slot_owner(mapping, slot) != Int32(mapping.owner_index):
                     owns_slot = Int32(0)
         token_blocks = (tokens + Int32(tile_m - 1)) // Int32(tile_m)
-        tiles = token_blocks * owns_slot * Int32(cursor.blocks_per_token_block)
-        data_rows = padded_expert_rows(tokens, Int32(mapping.token_padding_block))
-        sf_rows = padded_expert_rows(tokens, Int32(mapping.sf_padding_block))
+        tiles = token_blocks * owns_slot * cursor_owner_blocks(cursor, mapping)
+        if cutlass.const_expr(tile_m == 192):
+            strided_n192_rows = token_blocks * Int32(256)
+            data_rows = strided_n192_rows
+            sf_rows = strided_n192_rows
+        else:
+            data_rows = padded_expert_rows(tokens, Int32(mapping.token_padding_block))
+            sf_rows = padded_expert_rows(tokens, Int32(mapping.sf_padding_block))
         tiles_through = _warp_inclusive_sum(tiles, lane)
         data_before = _warp_inclusive_sum(data_rows, lane) - data_rows
         sf_before = _warp_inclusive_sum(sf_rows, lane) - sf_rows
@@ -293,16 +307,21 @@ def _seek_cursor_in_batches(work_id: Int32, cursor, mapping):
         if target < Int32(0):
             target = Int32(31)  # 32 more slots and none stops the walk: the cursor moves to the last of them
         target_tile_end = expert_tile_end + Int32(cute.arch.shuffle_sync(tiles_through, target))
-        cursor.data_cumulative = (
-            cursor.data_cumulative
-            + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.token_padding_block))
-            + Int32(cute.arch.shuffle_sync(data_before, target))
-        )
-        cursor.sf_cumulative = (
-            cursor.sf_cumulative
-            + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.sf_padding_block))
-            + Int32(cute.arch.shuffle_sync(sf_before, target))
-        )
+        if cutlass.const_expr(tile_m == 192):
+            cur_strided = cursor.current_token_block_count * Int32(256)
+            cursor.data_cumulative = cursor.data_cumulative + cur_strided + Int32(cute.arch.shuffle_sync(data_before, target))
+            cursor.sf_cumulative = cursor.sf_cumulative + cur_strided + Int32(cute.arch.shuffle_sync(sf_before, target))
+        else:
+            cursor.data_cumulative = (
+                cursor.data_cumulative
+                + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.token_padding_block))
+                + Int32(cute.arch.shuffle_sync(data_before, target))
+            )
+            cursor.sf_cumulative = (
+                cursor.sf_cumulative
+                + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.sf_padding_block))
+                + Int32(cute.arch.shuffle_sync(sf_before, target))
+            )
         cursor.token_block_cumulative = (
             cursor.token_block_cumulative
             + cursor.current_token_block_count
@@ -549,14 +568,22 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             if type(value) is not int or not 0 < value < (1 << 31):
                 raise ValueError(f"{name} must be a positive Python int below 2**31, got {value!r}.")
         feature_tile = self.feature_tile
+        mma_tile_m = self.mma_tiler_mnk[0]
         if self.die_aware == "on" and (
-            self.intermediate_gateup_size % (2 * feature_tile) or self.hidden_size % (2 * feature_tile)
+            self.intermediate_gateup_size % feature_tile
+            or self.hidden_size % feature_tile
+            or self.intermediate_gateup_size < 2 * feature_tile
+            or self.hidden_size < 2 * feature_tile
+            or (self.intermediate_gateup_size // 2) % mma_tile_m
+            or (self.hidden_size // 2) % mma_tile_m
         ):
-            # each die's half must be whole cluster tiles, so a block never straddles the dies
+            # Each die's half must be whole cluster tiles, so a block never straddles the dies, and whole MMA
+            # tiles, so the two CTAs of a two-CTA MMA stay paired inside one die.
             raise ValueError(
-                f"n_split halves every expert's weight rows between the dies: intermediate "
-                f"{self.intermediate_gateup_size} and hidden {self.hidden_size} must be multiples of two cluster "
-                f"feature tiles ({2 * feature_tile} rows)."
+                f"n_split splits every expert's weight rows across the two dies: intermediate "
+                f"{self.intermediate_gateup_size} and hidden {self.hidden_size} must be multiples of a cluster "
+                f"feature tile ({feature_tile} rows) and at least two cluster feature tiles ({2 * feature_tile} rows), "
+                f"and each half must be a multiple of the MMA tile ({mma_tile_m} rows)."
             )
         if self.die_aware == "expert_half" and self.expert_count % 2:
             raise ValueError("die_aware expert_half needs an even local expert count (each die owns an expert half).")
@@ -764,8 +791,8 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                     is_fc2, work_id = _decode_lead(
                         work_id,
                         token_blocks,
-                        mapping.fc1_cursor.blocks_per_token_block,
-                        mapping.fc2_cursor.blocks_per_token_block,
+                        cursor_owner_blocks(mapping.fc1_cursor, mapping),
+                        cursor_owner_blocks(mapping.fc2_cursor, mapping),
                         self.decode_lead,
                     )
                     ends_source = is_fc2 == Int32(1)  # FC1 local ids stay below K * b1; FC2 past the end ends it

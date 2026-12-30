@@ -1,9 +1,13 @@
 """Dependency-free GitHub REST client used only by trusted workflow code."""
 
 import json
-from urllib.error import HTTPError
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+RETRYABLE_HTTP_METHODS = frozenset({"GET", "HEAD"})
 
 
 class GitHubError(RuntimeError):
@@ -43,21 +47,36 @@ class GitHub:
                 "Content-Type": "application/json",
             },
         )
-        try:
-            with self.opener.open(request, timeout=60) as response:
-                body = response.read()
-                return json.loads(body) if body else None
-        except HTTPError as error:
+        max_attempts = 3 if method.upper() in RETRYABLE_HTTP_METHODS else 1
+        for attempt in range(max_attempts):
             try:
-                details = json.load(error)
-            except (ValueError, TypeError):
-                details = {}
-            finally:
-                error.close()
-            errors = details.get("errors", []) if isinstance(details, dict) else []
-            raise GitHubError(
-                error.code, f"GitHub {method} {path} failed (HTTP {error.code})", errors
-            ) from error
+                with self.opener.open(request, timeout=60) as response:
+                    body = response.read()
+                    return json.loads(body) if body else None
+            except HTTPError as error:
+                if error.code in TRANSIENT_HTTP_CODES and attempt + 1 < max_attempts:
+                    error.close()
+                    time.sleep(2**attempt)
+                    continue
+                try:
+                    details = json.load(error)
+                except (ValueError, TypeError, OSError):
+                    details = {}
+                finally:
+                    error.close()
+                errors = details.get("errors", []) if isinstance(details, dict) else []
+                raise GitHubError(
+                    error.code,
+                    f"GitHub {method} {path} failed (HTTP {error.code})",
+                    errors,
+                ) from error
+            except (URLError, TimeoutError, OSError) as error:
+                if attempt + 1 < max_attempts:
+                    time.sleep(2**attempt)
+                    continue
+                raise GitHubError(
+                    0, f"GitHub {method} {path} failed ({error})"
+                ) from error
 
     def paginate(self, path: str) -> list:
         result = []

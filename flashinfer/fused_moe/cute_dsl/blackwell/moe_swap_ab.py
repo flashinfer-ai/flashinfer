@@ -14,6 +14,7 @@
 
 """Host launchers for SM100 split MoE with activations on MMA operand B."""
 
+from functools import partial
 from typing import Any, Dict, Optional, Tuple, Union
 
 import cutlass
@@ -29,6 +30,7 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -256,7 +258,13 @@ def _run_blockscaled_gemm(
         _blockscaled_ptr(clamped_relu2_limit, cutlass.Float32, 4),
         _blockscaled_ptr(sched_counter, cutlass.Int32, 8),
     )
-    with torch.cuda.device(activation.device):
+
+    dev_idx = activation.device.index
+    prev_dev = torch.cuda.current_device()
+    switch_dev = dev_idx is not None and dev_idx != prev_dev
+    if switch_dev:
+        torch.cuda.set_device(dev_idx)
+    try:
         stream = current_cuda_stream()
         if compiled is None:
             if (
@@ -313,13 +321,17 @@ def _run_blockscaled_gemm(
                 max_active_clusters=max_active_clusters,
             )
             args = (*pointers, channels, routes, reduction, experts, num_tokens)
-            compiled = cute.compile(kernel.wrapper, *args, stream=stream)
+            compile_fn = partial(cute.compile, kernel.wrapper, *args, stream=stream)
+            compiled = _compile_in_process(compile_fn)
             _blockscaled_kernel_cache[key] = compiled
         # Channels, reduction, and experts already specialize the cache entry.
         # Only routed capacity and token count remain runtime shape arguments.
         compiled(*pointers, routes, num_tokens, stream=stream)
         if sched_counter_event is not None:
             sched_counter_event.record(torch.cuda.current_stream(activation.device))
+    finally:
+        if switch_dev:
+            torch.cuda.set_device(prev_dev)
 
 
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
