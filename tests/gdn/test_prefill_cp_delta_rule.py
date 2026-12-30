@@ -1116,6 +1116,34 @@ def test_cp_delta_rule_external_state_dtype(
 
 
 @torch.inference_mode()
+def test_cp_delta_rule_refuses_non_1d_cu_seqlens_with_warm_plan():
+    """A cached plan must not let a non-1D cu_seqlens bypass rank validation."""
+    _skip_if_cp_unsupported()
+    device = torch.device("cuda")
+    seq_len = 128
+    q = torch.zeros(seq_len, 1, 128, dtype=torch.bfloat16, device=device)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    o = torch.empty_like(q)
+    state = torch.empty(1, 1, 128, 128, dtype=torch.float32, device=device)
+    alpha = torch.ones(seq_len, 1, dtype=torch.float32, device=device)
+    beta = torch.ones(seq_len, 1, dtype=torch.float32, device=device)
+    cu_seqlens = _make_cu_seqlens([seq_len], device)
+
+    cp_delta_rule_dsl(o, state, q, k, v, alpha, beta, cu_seqlens, 1.0)
+    torch.cuda.synchronize()
+
+    for bad_cu_seqlens in (
+        torch.tensor(
+            [[0, 0], [seq_len, seq_len]], dtype=cu_seqlens.dtype, device=device
+        ),
+        torch.tensor(0, dtype=cu_seqlens.dtype, device=device),
+    ):
+        with pytest.raises(RuntimeError, match="cu_seqlens must be 1D"):
+            cp_delta_rule_dsl(o, state, q, k, v, alpha, beta, bad_cu_seqlens, 1.0)
+
+
+@torch.inference_mode()
 def test_cp_delta_rule_public_wrapper_refuses_a_misaligned_gate():
     """A contiguous gate off its 16-byte boundary is refused."""
     device = torch.device("cuda")

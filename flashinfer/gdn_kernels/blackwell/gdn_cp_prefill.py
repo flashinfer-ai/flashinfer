@@ -1240,6 +1240,8 @@ def cp_delta_rule_dsl_sm100(
     device = q.device
     stream = current_cu_stream(device)
 
+    if cu_seqlens.ndim != 1:
+        raise RuntimeError(f"cu_seqlens must be 1D, got {tuple(cu_seqlens.shape)}")
     total_seqlen = q.shape[0]
     num_seqs = cu_seqlens.shape[0] - 1
     if max_seqlen is None and num_seqs == 1:
