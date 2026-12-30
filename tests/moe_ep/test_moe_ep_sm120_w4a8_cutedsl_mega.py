@@ -62,6 +62,30 @@ def test_sm120_w4a8_green_context_requirements(
         _require_sm120_w4a8_green_context()
 
 
+def test_sm120_w4a8_context_close_retries_only_live_handles(monkeypatch):
+    from cuda.bindings import driver
+    from flashinfer.moe_ep.shims.sm120.split_cutedsl import bootstrap_paths
+
+    bootstrap_paths()
+    from moe_sm120_mxfp4mxfp8_split.runtime.green_context import NativeGreenContextPair
+
+    calls = []
+
+    def destroy(handle):
+        calls.append(handle)
+        return (1 if len(calls) == 2 else 0,)
+
+    monkeypatch.setattr(driver, "cuGreenCtxDestroy", destroy)
+    pair = NativeGreenContextPair(104, 52, ["K1", "K2"], (None, None))
+    with pytest.raises(RuntimeError, match="cuGreenCtxDestroy"):
+        pair.close()
+    assert not pair._closed
+    pair.close()
+    pair.close()
+    assert pair._closed
+    assert calls == ["K2", "K1", "K1"]
+
+
 def test_sm120_w4a8_graph_compile_bucket_selection() -> None:
     from flashinfer.moe_ep.shims.sm120.split_cutedsl import (
         select_graph_compile_bucket,
@@ -622,6 +646,19 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
             )
             assert rel_l2.item() < 0.03
 
+        outer = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(outer):
+                captured1 = layer1(first["inputs"]).clone()
+                captured2 = layer2(second["inputs"]).clone()
+            for _ in range(16):
+                outer.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(captured1, output1, atol=0, rtol=0)
+                torch.testing.assert_close(captured2, output2, atol=0, rtol=0)
+        finally:
+            outer.reset()
+
         layer1.destroy()
         assert not pair._closed
         output2_after_release = layer2(second["inputs"]).clone()
@@ -637,6 +674,54 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
         layer2.destroy()
     assert pair._closed
     assert not workspace._green_resources
+
+
+@pytest.mark.usefixtures("require_sm120_w4a8_green_context")
+@pytest.mark.arch_sm120
+def test_sm120_w4a8_post_capture_barrier_failure(monkeypatch):
+    if not torch.cuda.is_available() or int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        pytest.skip("single-rank CUDA test")
+
+    from flashinfer.moe_ep.shims.sm120.split_cutedsl.runtime import (
+        MegaMoESm120W4A8Frontend,
+    )
+
+    problem = _problem(0, 1)
+    inputs = problem["inputs"]
+    layer = _make_layer(0, 1, problem)
+    try:
+        first_output = torch.empty_like(inputs.hidden_states)
+        inputs.output = first_output
+        expected = layer(inputs).clone()
+        (frontend,) = layer._workspace._frontends.values()
+        original = frontend._compiled.graph
+        closed = []
+        close = type(original).close
+
+        def track_close(graph):
+            close(graph)
+            closed.append(graph)
+
+        def fail_barrier(self):
+            raise RuntimeError("injected barrier failure")
+
+        # A new output address needs another graph on the same partition.
+        inputs.output = torch.empty_like(inputs.hidden_states)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(original), "close", track_close)
+            patch.setattr(MegaMoESm120W4A8Frontend, "_barrier", fail_barrier)
+            for _ in range(3):
+                with pytest.raises(RuntimeError, match="injected barrier failure"):
+                    layer(inputs)
+        assert len(closed) == 3
+        assert all(graph._closed for graph in closed)
+        assert not original._closed and not original._green_resources._closed
+        torch.testing.assert_close(layer(inputs), expected, atol=0, rtol=0)
+        inputs.output = first_output
+        first_output.zero_()
+        torch.testing.assert_close(layer(inputs), expected, atol=0, rtol=0)
+    finally:
+        layer.destroy()
 
 
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")

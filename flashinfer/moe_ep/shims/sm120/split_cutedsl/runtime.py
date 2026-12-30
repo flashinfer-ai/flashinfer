@@ -744,37 +744,42 @@ class MegaMoESm120W4A8Frontend:
             k1_grid_blocks=tuple(k1_graph_grid_blocks),
             k2_grid_blocks=k2_launch_clusters,
         )
-        graph_captured = time.monotonic()
-        if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
-            print(
-                "[FlashInfer MegaMoE frontend] "
-                f"rank={self.config.rank} "
-                f"bucket={self.compile_bucket} "
-                f"k2_launch_ctas={k2_launch_clusters} "
-                f"k2_drain_launch_ctas={k2_drain_launch_clusters} "
-                f"layer={len(self.workspace._frontends)} "
-                f"k12_compile={kernels_compiled - profile_start:.3f}s "
-                f"k3_compile={all_kernels_ready - kernels_compiled:.3f}s "
-                f"graph={graph_captured - all_kernels_ready:.3f}s "
-                f"total={graph_captured - profile_start:.3f}s",
-                flush=True,
+        # release() can only close graphs registered in self._compiled.
+        try:
+            graph_captured = time.monotonic()
+            if os.environ.get("FLASHINFER_MEGAMOE_LOG_COMPILE_SPEC") == "1":
+                print(
+                    "[FlashInfer MegaMoE frontend] "
+                    f"rank={self.config.rank} "
+                    f"bucket={self.compile_bucket} "
+                    f"k2_launch_ctas={k2_launch_clusters} "
+                    f"k2_drain_launch_ctas={k2_drain_launch_clusters} "
+                    f"layer={len(self.workspace._frontends)} "
+                    f"k12_compile={kernels_compiled - profile_start:.3f}s "
+                    f"k3_compile={all_kernels_ready - kernels_compiled:.3f}s "
+                    f"graph={graph_captured - all_kernels_ready:.3f}s "
+                    f"total={graph_captured - profile_start:.3f}s",
+                    flush=True,
+                )
+            self._barrier()
+            self._compiled = _CompiledSplit(
+                execution=execution,
+                k1=compiled_k1,
+                k2=compiled_k2,
+                k2_drain=compiled_drain,
+                k2_finalizer=compiled_finalizer,
+                k3=compiled_k3,
+                streams=(root_stream, k1_stream, k2_stream),
+                graph=graph,
+                runtime_k1=runtime_k1,
+                runtime_k2=runtime_k2,
+                runtime_k2_drain=runtime_drain,
+                runtime_k2_finalizer=runtime_finalizer,
+                graph_owns_epoch_reset=graph_owns_epoch_reset,
             )
-        self._barrier()
-        self._compiled = _CompiledSplit(
-            execution=execution,
-            k1=compiled_k1,
-            k2=compiled_k2,
-            k2_drain=compiled_drain,
-            k2_finalizer=compiled_finalizer,
-            k3=compiled_k3,
-            streams=(root_stream, k1_stream, k2_stream),
-            graph=graph,
-            runtime_k1=runtime_k1,
-            runtime_k2=runtime_k2,
-            runtime_k2_drain=runtime_drain,
-            runtime_k2_finalizer=runtime_finalizer,
-            graph_owns_epoch_reset=graph_owns_epoch_reset,
-        )
+        except BaseException:
+            graph.close()
+            raise
         return self._compiled
 
     def _reset_execution(

@@ -82,9 +82,12 @@ class NativeGreenContextPair:
 
     k1_sm_count: int
     k2_sm_count: int
-    green_contexts: tuple[Any, Any]
+    green_contexts: list[Any]
     execution_contexts: tuple[Any, Any]
-    _closed: bool = False
+
+    @property
+    def _closed(self) -> bool:
+        return not self.green_contexts
 
     @classmethod
     def create(cls, *, k1_sm_count: int, device: int) -> "NativeGreenContextPair":
@@ -117,16 +120,19 @@ class NativeGreenContextPair:
             for context in reversed(green_contexts):
                 cuda.cuGreenCtxDestroy(context)
             raise
-        return cls(*counts, tuple(green_contexts), tuple(execution_contexts))
+        return cls(*counts, green_contexts, tuple(execution_contexts))
 
     def close(self) -> None:
         if self._closed:
             return
         from cuda.bindings import driver as cuda
 
-        for context in reversed(self.green_contexts):
-            _check_cuda(cuda.cuGreenCtxDestroy(context), "cuGreenCtxDestroy")
-        self._closed = True
+        # Leave only live handles for a retry if a later destroy fails.
+        while self.green_contexts:
+            _check_cuda(
+                cuda.cuGreenCtxDestroy(self.green_contexts[-1]), "cuGreenCtxDestroy"
+            )
+            self.green_contexts.pop()
 
 
 @dataclass
