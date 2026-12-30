@@ -750,7 +750,12 @@ def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]
         output,
         re.IGNORECASE,
     ):
-        hint = "a header file is missing; check the CUDA include path or set FLASHINFER_EXTRA_CUDAFLAGS or FLASHINFER_EXTRA_CFLAGS to add its include directory."
+        hint = (
+            "a header file is missing; check the CUDA include path, including "
+            "site-packages/nvidia/*/include for pip-installed CUDA wheels, or set "
+            "FLASHINFER_EXTRA_CUDAFLAGS or FLASHINFER_EXTRA_CFLAGS to add its include "
+            "directory."
+        )
     elif re.search(
         r"\bld(?:\.exe)?:\s+cannot find -l(?:cuda|cudart)\b", output, re.IGNORECASE
     ):

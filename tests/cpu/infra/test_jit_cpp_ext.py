@@ -259,6 +259,7 @@ def test_run_ninja_surfaces_first_diagnostic_and_header_hint(monkeypatch, tmp_pa
     message = str(exc_info.value)
     assert "First diagnostic: kernel.cu:12:10: fatal error: curand_kernel.h" in message
     assert "FLASHINFER_EXTRA_CUDAFLAGS" in message
+    assert "site-packages/nvidia/*/include" in message
     assert "Full Ninja output:" in message
 
 
