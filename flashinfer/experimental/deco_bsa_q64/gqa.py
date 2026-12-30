@@ -29,6 +29,7 @@ from ._gqa_prep.encode import encode_kernel
 from ._gqa_prep.gqa_basis import GQANativeBasis
 from ._gqa_prep.qk_pass import qk_kernel
 from ._gqa_prep.v_pass import scan_blocked_v, v_kernel
+from .cake.support import gqa_unsupported_reason, use_cake
 from .prep.basis_stacked import EIG_THREADS
 from .prep.encode import ENCODE_THREADS, TILE_CHUNKS
 from .prep.layout import K_BYTES, MIN_SCORE_LOG2, V_PAYLOAD_BYTES
@@ -516,7 +517,7 @@ def run(
     gqa_block_plan=None,
     softmax_scale,
     out,
-    backend="cute_dsl",
+    backend,
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
 ):
@@ -539,18 +540,10 @@ def run(
             "GQA index capacity must fit in the KV grid and be at most 4096"
         )
 
-    launch = _launch_prepared
-    if backend != "cute_dsl":
-        from .cake.launch import run_gqa as launch_cake
-        from .cake.launch import supports_gqa
-
-        supported = supports_gqa(k.shape[1], cap)
-        if backend == "cake" and not supported:
-            raise ValueError(
-                "Cake GQA requires capacity <= 400 and at most 32768 padded KV tiles"
-            )
-        if supported:
-            launch = launch_cake
+    if use_cake(backend, gqa_unsupported_reason, k.shape[1], cap):
+        from .cake.launch import run_gqa as launch
+    else:
+        launch = _launch_prepared
 
     prep = GQAPrep(
         q,

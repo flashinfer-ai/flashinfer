@@ -18,7 +18,7 @@ def test_cake_default_routes_and_flags(
     q_heads, kv_heads, pv_mass_skip, skip_v_mean_compensation
 ):
     from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
-    from flashinfer.experimental.deco_bsa_q64.cake import launch
+    from flashinfer.experimental.deco_bsa_q64.cake import support
 
     rng = torch.Generator(device="cuda").manual_seed(482)
     dtype = torch.bfloat16
@@ -44,9 +44,12 @@ def test_cake_default_routes_and_flags(
         options.update(
             valid_tokens=valid, sorted_unique=True, sinks=q.new_zeros(q_heads)
         )
-        assert launch.supports_mha(q, indices, counts, valid, options["sinks"], True)
+        reason = support.mha_unsupported_reason(
+            q, indices, counts, valid, options["sinks"], True
+        )
     else:
-        assert launch.supports_gqa(sk, indices.shape[-1])
+        reason = support.gqa_unsupported_reason(sk, indices.shape[-1])
+    assert reason is None
 
     explicit = bsa_attn_sm120_blk64_deco_fwd(
         q, k, v, indices, counts, backend="cake", **options

@@ -24,7 +24,7 @@ def run(
     kv_block_sizes,
     gqa_block_plan,
     softmax_scale,
-    backend="cute_dsl",
+    backend,
 ):
     if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
         raise ValueError("expected Q [B, Sq, Hq, 128] and K/V [B, Sk, Hkv, 128]")
@@ -120,17 +120,29 @@ def run(
             softmax_scale, scale, rel_tol=1e-12, abs_tol=0.0
         ):
             raise ValueError("MHA requires the default scale 1/sqrt(128)")
-        use_cake = backend == "cake"
-        if backend == "auto":
-            from .cake.launch import supports_mha
+        from .cake.support import mha_unsupported_reason, use_cake
 
-            use_cake = supports_mha(
-                q, indices, counts, valid_tokens, sinks, sorted_unique
-            )
-        if use_cake:
-            from .cake.launch import run as launch
+        options = dict(
+            valid_tokens=valid_tokens,
+            sinks=sinks,
+            pv_mass_skip=pv_mass_skip,
+            skip_v_mean_compensation=skip_v_mean_compensation,
+        )
+        if use_cake(
+            backend,
+            mha_unsupported_reason,
+            q,
+            indices,
+            counts,
+            valid_tokens,
+            sinks,
+            sorted_unique,
+        ):
+            from .cake.launch import run_mha as launch
         else:
             from .cutedsl.launch import run as launch
+
+            options["sorted_unique"] = sorted_unique
 
         prep = CompactPrep(
             q,
@@ -146,10 +158,6 @@ def run(
             out,
             indices,
             counts,
-            valid_tokens=valid_tokens,
-            sinks=sinks,
-            sorted_unique=sorted_unique,
-            pv_mass_skip=pv_mass_skip,
-            skip_v_mean_compensation=skip_v_mean_compensation,
+            **options,
         )
         return out
