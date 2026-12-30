@@ -6,11 +6,11 @@
 // buffered with per-buffer mbarrier pairs, static grid (num_tokens × HBLOCKS
 // × num_splits). Reuses decode-dsv4's merge kernel for split combine.
 //
-// Supports the V32-family dispatch grid: dedicated instantiations at
-//   num_heads ∈ {8, 16, 32, 64, 128}
-// plus one runtime-H instantiation (any num_heads <= 128 off the grid) and
-// GLM53_NOPE dedicated 8/16/32/64 + runtime-H. topk is a runtime argument — one
-// instantiation serves every indices-row width.
+// Supports the legacy V32-family dispatch grid (DSV3_2 / GLM_NSA): dedicated
+// instantiations at num_heads ∈ {8, 16, 32, 64, 128} plus one runtime-H
+// instantiation (any num_heads <= 128 off the grid). GLM53_NOPE is served by
+// the CuTe split-KV decode pipeline in decode_dispatch.cu. topk is a runtime
+// argument — one instantiation serves every indices-row width.
 
 #include <cuda_runtime.h>
 
@@ -37,7 +37,7 @@ static bool launch_decode_dsv3_2_impl(
     float sm_scale, size_t stride_kv_block, size_t stride_indices_token, int stride_kv_row,
     size_t stride_out_lse, int page_size, cudaStream_t stream, float lse_scale) {
   using KV = KVCacheTraits<MT>;
-  static_assert(KV::D_QK == 576 || (MT == ModelType::GLM53_NOPE && KV::D_QK == 512));
+  static_assert(KV::D_QK == 576);
   // NUM_HEADS == 0 is the runtime-head-count instantiation: num_heads (<= 128)
   // comes from the argument and the mid scratch is HPB-aligned.
   const int h_blocks = (NUM_HEADS == 0) ? (num_heads + HPB - 1) / HPB : (NUM_HEADS + HPB - 1) / HPB;
@@ -109,8 +109,6 @@ cudaError_t dispatch_dsv32(const execution::AttentionParams& params,
       return dispatch_dsv32_heads<ModelType::DSV3_2>(params, plan, stream);
     case ModelType::GLM_NSA:
       return dispatch_dsv32_heads<ModelType::GLM_NSA>(params, plan, stream);
-    case ModelType::GLM53_NOPE:
-      return dispatch_dsv32_heads<ModelType::GLM53_NOPE>(params, plan, stream);
     default:
       return cudaErrorInvalidValue;
   }

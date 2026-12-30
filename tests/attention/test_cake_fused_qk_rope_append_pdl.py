@@ -43,6 +43,7 @@ capped build's first call may be inside a CUDA graph capture.
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -821,7 +822,7 @@ class _EdgeData(ctypes.Structure):
 def _graph_edges(graph_handle: int) -> list[tuple[int, int, int]]:
     """``(source node, target node, CUgraphDependencyType)`` of every edge, read
     with ``cuGraphGetEdges_v2`` of the driver library itself."""
-    driver = ctypes.CDLL("libcuda.so.1")
+    driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
     get_edges = driver.cuGraphGetEdges_v2
     get_edges.restype = ctypes.c_int
     get_edges.argtypes = (

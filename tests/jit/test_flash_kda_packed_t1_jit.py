@@ -308,6 +308,19 @@ def test_aot_registers_flash_kda_packed_t1_portfolio(
     monkeypatch.setattr(
         aot, "gen_cudnn_fmha_module", lambda: SimpleNamespace(name="cudnn")
     )
+    # The mocked SM103 capability also enables unrelated GEMM providers.
+    monkeypatch.setattr(
+        aot, "gen_tinygemm2_module", lambda: SimpleNamespace(name="tinygemm2")
+    )
+    monkeypatch.setattr(aot, "tinygemm2_sm100_has_targets", lambda: False)
+    monkeypatch.setattr(
+        aot, "gen_mm_bf16_cublaslt_module", lambda: SimpleNamespace(name="cublaslt")
+    )
+    monkeypatch.setattr(
+        aot,
+        "gen_gemm_sm100_module_cutlass_bf16",
+        lambda: SimpleNamespace(name="cutlass_bf16"),
+    )
 
     specs = aot.gen_all_modules(
         [],
@@ -338,21 +351,23 @@ def test_aot_registers_flash_kda_packed_t1_portfolio(
     ]
     assert legacy_calls == expected_legacy_calls
     assert cake_calls == expected_cake_calls
-    assert [spec.name for spec in specs] == [
-        "spdlog",
-        *[
-            name
-            for target in expected_targets
-            for name in [
-                *(
-                    f"flash_kda_packed_t1_{variant}_{target}"
-                    for variant in flash_kda_packed_t1.FLASH_KDA_PACKED_T1_VARIANTS
-                ),
-                *(
-                    f"cake_kda_packed_t1_{variant}_{target}"
-                    for variant in cake_kda_packed_t1.CAKE_KDA_PACKED_T1_VARIANTS
-                ),
-            ]
-        ],
-        "cudnn",
+    # Other AOT providers register modules independently of the KDA portfolio.
+    portfolio_names = [
+        spec.name
+        for spec in specs
+        if spec.name.startswith(("flash_kda_packed_t1_", "cake_kda_packed_t1_"))
+    ]
+    assert portfolio_names == [
+        name
+        for target in expected_targets
+        for name in [
+            *(
+                f"flash_kda_packed_t1_{variant}_{target}"
+                for variant in flash_kda_packed_t1.FLASH_KDA_PACKED_T1_VARIANTS
+            ),
+            *(
+                f"cake_kda_packed_t1_{variant}_{target}"
+                for variant in cake_kda_packed_t1.CAKE_KDA_PACKED_T1_VARIANTS
+            ),
+        ]
     ]

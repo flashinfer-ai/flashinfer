@@ -14,25 +14,30 @@ from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm107_block_scaled_runtime_requirements
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ......core.validation.common import (
     MoEEpConfigError,
     validate_mega_arch_sm107,
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
+from ..shared_expert import (
+    bind_shared_weights,
+    prepare_shared_weights,
+    stage_shared_inputs,
+    validate_shared_inputs,
+    validate_shared_weights,
+)
 from ..validation import (
     validate_eplb_staging,
     validate_routing_values,
     validate_unit_scalars,
 )
-from ..shared_expert import (
-    bind_shared_weights,
-    prepare_shared_weights,
-    validate_shared_weights,
-    stage_shared_inputs,
-    validate_shared_inputs,
+from .config import (
+    _MANUAL_LAUNCH_DEFAULTS,
+    Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+    Sm107Mxfp8Kind,
 )
-from .config import Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig, Sm107Mxfp8Kind
 from .staging import stage_mega_moe_inputs, validate_sm107_forward_inputs
 from .weights import (
     TransformedMegaWeights,
@@ -41,12 +46,13 @@ from .weights import (
 )
 
 if TYPE_CHECKING:
-    from ..mxfp4_mxfp4_bf16_cutedsl.config import (
-        Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
-    )
-    from ......tensors import EplbRouting, MoEEpTensors
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
+    )
+
+    from ......tensors import EplbRouting, MoEEpTensors
+    from ..mxfp4_mxfp4_bf16_cutedsl.config import (
+        Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
     from ..mxfp8_mxfp4_bf16_cutedsl.config import (
         Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
@@ -71,6 +77,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
     supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(
         self,
@@ -115,7 +122,11 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         return cls(config)
 
     def coordinate_workspace_replacement(
-        self, workspace: Sm107BlockScaledSymmBuffer
+        self,
+        workspace: Sm107BlockScaledSymmBuffer,
+        *,
+        num_tokens=None,
+        output_mode=None,
     ) -> bool:
         from ..automatic import coordinate_workspace_replacement
 
@@ -168,6 +179,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
             kind=cast(Sm107Mxfp8Kind, self._kernel_config.kind),
+            activation=self._kernel_config.activation,
         )
         return prepare_shared_weights(
             self._kernel_config, weights, routed, fleet_params
@@ -187,6 +199,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
             kind=cast(Sm107Mxfp8Kind, self._kernel_config.kind),
+            activation=self._kernel_config.activation,
             world_size=self.ep_world_size,
             num_experts=fleet_params.num_experts,
         )
@@ -214,6 +227,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
         return dict(
+            provider=provider_from_kernel_name(k.kernel_name),
             dtype=k.kind,
             world_size=self.ep_world_size,
             hidden=fleet_params.token_hidden_size,
@@ -268,6 +282,50 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
     def _knob_overrides(self, fleet_params: FleetParams) -> dict:
+        """Resolve the launch controls that override the configured fields."""
+        k = self._kernel_config
+        if (
+            k.kernel_variant == "genphase"
+            and provider_from_kernel_name(k.kernel_name) == "cutedsl_internal"
+        ):
+            # The internal GenPhase provider fills unset controls from its own defaults.
+            return self._configured_knobs(fleet_params)
+        manual_defaults = {
+            name: value
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
+            if getattr(k, name) is None
+        }
+        if (
+            k.knobs is None
+            and k.kernel_variant == "inference"
+            and self.ep_world_size > 1
+            and k.activation == "swiglu"
+            and not k.batch_invariant
+            and not k.combine_dedup
+            and k.epilogue_warpgroups == 1
+            and k.token_back_mode == "epi_warps"
+            and k.token_in_flag_batch == 1
+            and k.max_sm_count is None
+            and k.mma_tiler_mnk is None
+            and k.cluster_shape_mn is None
+            and k.fallback_cluster_shape_mn is None
+            and k.fc2_tma_stages is None
+            and manual_defaults == _MANUAL_LAUNCH_DEFAULTS
+        ):
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
+
+            knobs = default_knobs(
+                fleet_params.max_tokens_per_rank,
+                quant_kind=k.kind,
+                kernel_variant=k.kernel_variant,
+                combine_dtype=k.combine_dtype,
+            )
+            # The schedule selects separate reduction; keep the configured choice.
+            knobs["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
+            return knobs
+        return manual_defaults | self._configured_knobs(fleet_params)
+
+    def _configured_knobs(self, fleet_params: FleetParams) -> dict:
         """Resolve fixed overrides or the automatic workspace's initial heuristic."""
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
@@ -316,6 +374,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 quant_kind=k.kind,
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
+                provider=provider_from_kernel_name(k.kernel_name),
             )
             if k.combine_dedup:
                 selected.update(
@@ -425,15 +484,24 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         num_tokens = t.hidden_states.shape[0]
         capacity = workspace.x.shape[0]
         if num_tokens > 0:
+            from ..routing_staging import stage_packed_inputs, stage_routes
+
+            scales = t.scales
+            assert scales is not None
+            sf_cols = scales.shape[1]
+            if stage_packed_inputs(
+                t, workspace, scale_cols=sf_cols, eplb_routing=eplb_routing
+            ):
+                workspace.note_staged_tokens(num_tokens)
+                return
+
             workspace.x[:num_tokens].view(torch.uint8).copy_(
                 t.hidden_states.view(torch.uint8)
             )
-            sf_cols = t.scales.shape[1]
             workspace.x_sf[:num_tokens].view(torch.uint8).zero_()
             workspace.x_sf[:num_tokens, :sf_cols].view(torch.uint8).copy_(
-                t.scales.view(torch.uint8)
+                scales.view(torch.uint8)
             )
-            from ..routing_staging import stage_routes
 
             stage_routes(
                 t.topk_ids,
@@ -458,7 +526,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             sm107_block_scaled_mega_moe,
         )
 
-        if output is not None:
+        if output is not None and self._kernel_config.shared_expert is None:
             num_tokens = int(output.shape[0])
         else:
             num_tokens = workspace.staged_tokens()
@@ -466,6 +534,8 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 raise RuntimeError(
                     "compute() called before stage_inputs(); no token count is staged."
                 )
+            if output is not None:
+                num_tokens = min(num_tokens, int(output.shape[0]))
 
         from ..automatic import prepare_auto_configuration
 

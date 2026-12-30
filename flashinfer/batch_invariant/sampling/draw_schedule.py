@@ -17,9 +17,9 @@ from .schedule import (
     LANES,
     LSEConfig,
     all_valid_configs,
-    default_config,
     max_vec_elems,
     padded_blocks,
+    shared_default_config,
 )
 
 #: The throughput regime's target share per thread (the crossing pass unrolls per element).
@@ -54,7 +54,7 @@ def _one_row(cfg: LSEConfig) -> LSEConfig:
 
 def draw_config(N: int, M: int, elem_bytes: int, sm_count: int) -> LSEConfig:
     """The default of ``sample.icdf.v1`` for ``M`` output rows of vocabulary ``N``: the latency regime (fewer rows than
-    SMs) takes the row class's two-pass pick (``default_config(..., row_output=False)``: a cluster of CTAs per row, ~256
+    SMs) takes the row class's two-pass pick (``shared_default_config(..., row_output=False)``: a cluster of CTAs per row, ~256
     input bytes per thread) at one row per CTA -- at twice the threads per row, same cluster, while its register share
     exceeds ``REGS_SHARE_MAX`` elements and that member exists (the 1-byte-vector rows of an odd long vocabulary); the
     throughput regime re-reads the row block by block (``reread``) with 256 to 512 threads per row, so a thread's share
@@ -77,7 +77,8 @@ def _rule(N: int, M: int, elem_bytes: int, sm: int) -> LSEConfig:
             f"no configuration of the class covers a vocabulary of {N} with {elem_bytes}-byte elements"
         )
     members = set(space)
-    two_pass = _one_row(default_config(N, M, elem_bytes, sm, row_output=False))
+    # the row class's two-pass pick WITHOUT its lse-only rules: a member of the shared space, unmoved by changes of those
+    two_pass = _one_row(shared_default_config(N, M, elem_bytes, sm, row_output=False))
     if sm > M:
         cand = two_pass
         while (

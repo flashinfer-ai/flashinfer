@@ -36,6 +36,10 @@ reference in the end-to-end test use the promoted operands.
 
 `nvfp4_kperm=64` is the default. Preparation reorders weights inside each K64 block;
 input staging applies the corresponding permutation to natural-order inputs.
+Eligible BF16 inputs are quantized, permuted and staged with their routing by
+one fused kernel (shared with the SM90 MXFP4 backend, which keeps the natural
+order); other layouts, or `FLASHINFER_MEGA_FUSED_STAGE=0`, use Torch staging
+and write the same bytes.
 The prepared two-leg tuple carries a read-only `nvfp4_kperm` layout tag.
 Backend validation rejects a tag that differs from the config, and rejects
 untagged tuples. Keep the returned container intact with
@@ -116,7 +120,10 @@ above 4096; on H200 it measured 0.61-0.98x the N64 default at nine of these
 capacities, from 1152 to 32768 tokens. Clamp and SM90 product name do not
 gate it. Other model shapes, routing or K layouts use a shape-compatible
 fallback. These are legal starting configurations, not measured performance
-guarantees for other capacities or hardware.
+guarantees for other capacities or hardware. At 8 ranks, K64, the three
+shapes with an MXFP4 8-rank table (TUNING.md) take that table's entry for the
+workspace capacity with lockstep scales and no FC1 overlap;
+`NVFP4_EP8_OVERRIDES` lists the differences.
 
 `knobs=None` first reads the separate NV tuning cache, then uses the default
 heuristic on a miss. `knobs="auto"` performs a collective bounded search on

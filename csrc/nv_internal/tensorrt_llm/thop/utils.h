@@ -24,3 +24,16 @@
   CHECK_CPU(x)                 \
   CHECK_CONTIGUOUS(x)          \
   CHECK_INPUT_TYPE(x, st)
+
+inline int getCachedMultiProcessorCount(int device_id) {
+  static thread_local int cached_device_id = -1;
+  static thread_local int cached_sm_count = 0;
+  if (device_id != cached_device_id) {
+    cudaError_t const status =
+        cudaDeviceGetAttribute(&cached_sm_count, cudaDevAttrMultiProcessorCount, device_id);
+    TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+        << "cudaDeviceGetAttribute failed: " << cudaGetErrorString(status);
+    cached_device_id = device_id;
+  }
+  return cached_sm_count;
+}

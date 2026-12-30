@@ -656,10 +656,10 @@ def gather_nvfp4_kv_cache_by_position(
         Launch tuning (powers of two): the tokens each program converts, and
         its warps.
 
-    Graph safe: one launch, no host synchronization.
-
     Notes
     -----
+    Graph safe: one launch, no host synchronization.
+
     All tensors must be on the same CUDA device. Outputs are written in place.
     An FP8 row holds the token's decoded NVFP4 values (each E2M1 value times its
     E4M3 block scale) divided by six, excluding the global scales: multiply
@@ -880,10 +880,10 @@ def compact_nvfp4_kv_cache(
         Launch tuning (powers of two): the region rows each conversion program
         converts at a time, and its warps.
 
-    Graph safe: four launches, no host synchronization.
-
     Notes
     -----
+    Graph safe: four launches, no host synchronization.
+
     All tensors must be on the same CUDA device. Outputs are written in place.
     An FP8 row holds the token's decoded NVFP4 values (each E2M1 value times its
     E4M3 block scale) divided by six, excluding the global scales: multiply

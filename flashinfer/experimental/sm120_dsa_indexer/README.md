@@ -128,9 +128,12 @@ spot checks keep the same picture.
   long-row state is allocated and zeroed eagerly.
 - `max_seqlen_k`, when given, must bound every segment's keys. Rows longer
   than the bound are left unwritten.
-- Candidate rows and source rows are decode-only (the paged form).
-- Rows whose candidates cover all their blocks still take the per-block loads,
-  so up to 16K keys they run slower than the same rows without candidates.
+- Candidate rows work differently in the two forms. The paged form scans only
+  a row's listed blocks. The ragged form scores a consumer row's whole visible
+  range with unlisted keys at `-inf`, so its cost grows with the context.
+- Paged rows whose candidates cover all their blocks still take the per-block
+  loads, so up to 16K keys they run slower than the same rows without
+  candidates.
 - A source row costs one launch more than a plain row: the block selection.
   `candidate_out` takes blocks of 8 or 16 keys.
 - Tested on SM120 (188 and 170 SMs) and SM121 (GB10, 48 SMs). Routing

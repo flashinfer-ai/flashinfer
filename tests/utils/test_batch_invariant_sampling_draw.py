@@ -378,6 +378,29 @@ def test_fingerprint_terms_share_the_row_maximum():
     assert f.startswith("sample-icdf-") and time.time() - t0 < 120
 
 
+def test_dispatcher_borrows_the_shared_space_pick():
+    """The draw's dispatcher borrows the row class's two-pass pick WITHOUT that class's lse-only rules
+    (``shared_default_config``): a rule added for softmax / log_softmax / log_probs must not move a draw's pick. Pinned
+    where the draw depends on the borrowed pick in the throughput regime -- vocabularies over 2^19, whose own re-read
+    candidate exceeds ``SHARE_MAX`` (with ``default_config`` there, the long-row rule's re-reading cluster is not a member
+    of the shared space and the draw fell through to its lightest member)."""
+    pins = {  # (N, elem_bytes) -> the pick at rows >= SMs
+        (1000000, 2): "T512_R1_V8_C8",
+        (1000000, 4): "T1024_R1_V4_C8",
+        (1000001, 2): "T512_R1_V1_C8",
+        (1000001, 4): "T1024_R1_V1_C8",
+        (1048576, 2): "T512_R1_V8_C8",
+        (1048576, 4): "T1024_R1_V4_C8",
+        (2097152, 2): "T1024_R1_V8_C8",
+    }
+    for sm in SM_COUNTS:
+        for (N, eb), want in pins.items():
+            two = C.shared_default_config(N, 4096, eb, sm, row_output=False)
+            assert two in set(C.all_valid_configs(N, eb))
+            for M in (sm, 1024, 4096, 16384):
+                assert DS.draw_config(N, M, eb, sm).describe() == want, (N, eb, M, sm)
+
+
 def test_dispatcher_picks_are_members_of_the_space():
     """R3 membership: every pick of the draw's closed-form dispatcher, over the grid, both element widths and the SM
     counts of the SM100 / SM103 / SM107 parts, is a member of the enumerated space at one row per CTA, never a heavy

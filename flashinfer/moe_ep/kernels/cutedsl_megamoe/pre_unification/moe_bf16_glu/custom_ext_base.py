@@ -18,7 +18,12 @@ from ..moe_nvfp4_swapab.custom_ext import (
     SwapABSwigluFp4Fc12SchedExtension,
     SwapABSwigluFp4Fc12WorkTileInfo,
 )
-from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import BlockPhase, TailSplitBit
+from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import (
+    BlockPhase,
+    SegmentLevelMask,
+    SegmentLevelShift,
+    TailSplitBit,
+)
 from ..moe_nvfp4_swapab.moe_utils import rewrite_tensor_shape, spin_wait
 from ..moe_nvfp4_swapab.moe_persistent_scheduler import MoEWorkTileInfo
 
@@ -81,6 +86,14 @@ class GluMxFp8WorkTileInfo(MoEWorkTileInfo):
     @property
     def peek_ready(self):
         return ((self.phase_and_peek >> Int32(PhaseBits)) & Int32(1)) != Int32(0)
+
+    @property
+    def segment_level(self):
+        """Slot 7 bits 18-19: the tile's early-return signal level
+        (``defer_local_fc2`` in ``fc1_fc2_fuse_sched``)."""
+        return (self.phase_and_peek >> Int32(SegmentLevelShift)) & Int32(
+            SegmentLevelMask
+        )
 
     @property
     def valid_tokens_in_cta_tile(self) -> Int32:

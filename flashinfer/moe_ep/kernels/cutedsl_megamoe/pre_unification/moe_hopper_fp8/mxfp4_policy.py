@@ -16,8 +16,8 @@ from .fused_comm_policy import resolve_fused_comm_optimizations
 # Register-A fence ordering is part of the compiled implementation. v4: K128
 # paired FC2 stores, the N64-N80 next-stage prefetch and the shared epilogue
 # copy change compiled packed-FP4 code, so MXFP4 and NVFP4 tuning caches
-# re-tune.
-MXFP4_OPTIMIZATION_VERSION = "fused_local_v4"
+# re-tune. v5: one dispatch protocol.
+MXFP4_OPTIMIZATION_VERSION = "fused_local_v5"
 MXFP4_READY_MODES = ("tile", "k256")
 
 
@@ -66,7 +66,6 @@ def resolve_mxfp4_optimizations(
     fc2_in_kernel_topk_reduce: bool = False,
     fc1_early_done_publish: bool = False,
     fc1_store_offload: bool = False,
-    dedup_dispatch: bool = False,
     fc2_tail_n8: bool = False,
     fc1_ready_mode: str = "tile",
     local_optimizations: bool = True,
@@ -78,7 +77,7 @@ def resolve_mxfp4_optimizations(
     retaining their default settings keep a legal original implementation.
     ``local_optimizations`` and ``skip_zero_counts`` are host diagnostic inputs,
     not independent dimensions of the online candidate product. Zero-count
-    skipping is derived for fused MXFP4 without dispatch deduplication.
+    skipping is derived for fused MXFP4.
     """
     validate_mxfp4_optional_optimizations(
         fc2_tail_n8=fc2_tail_n8, fc1_ready_mode=fc1_ready_mode
@@ -103,7 +102,6 @@ def resolve_mxfp4_optimizations(
         and shape[2] == 7168
         and not token_back_by_dispatch
         and not fc2_in_kernel_topk_reduce
-        and not dedup_dispatch
     )
     shared = resolve_fused_comm_optimizations(
         mma_tiler_mnk=tile,
@@ -114,7 +112,6 @@ def resolve_mxfp4_optimizations(
         bf16_output=True,
         token_back_by_dispatch=token_back_by_dispatch,
         fc2_in_kernel_topk_reduce=fc2_in_kernel_topk_reduce,
-        dedup_dispatch=dedup_dispatch,
         paired_stores=local_optimizations and tile[2] in (128, 256),
         skip_zero_counts=skip_zero_counts,
     )

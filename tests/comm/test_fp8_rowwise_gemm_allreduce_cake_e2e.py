@@ -24,7 +24,6 @@ multicast) follows the loader's table for that world size.
 """
 
 import gc
-import random
 import weakref
 
 import pytest
@@ -41,6 +40,7 @@ from flashinfer.comm.fp8_rowwise_gemm_allreduce import (
 )
 from flashinfer.jit import cake_fp8_rowwise_gemm_allreduce as loader
 from flashinfer.utils import get_compute_capability
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 N = 3072
 K_L = 768
@@ -72,9 +72,9 @@ def _visible_arch():
     return arch if arch in loader.ROUTES else None
 
 
-def _world_size_delivered():
+def _world_size_delivered(world_size):
     arch = _visible_arch()
-    return arch is not None and torch.cuda.device_count() in loader.COMM_MODES[arch]
+    return arch is not None and world_size in loader.COMM_MODES[arch]
 
 
 def _inputs(m, n, k_l, device, generator):
@@ -210,14 +210,14 @@ def _lever_cases(world_size, arch, sm_count):
     return cases
 
 
-def _run_cake_group(rank: int, world_size: int, port: int, symm_backend: str):
+def _run_cake_group(rank: int, world_size: int, init_method: str, symm_backend: str):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     if symm_backend == "NVSHMEM":
         symm_mem.set_backend("NVSHMEM")
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -448,13 +448,10 @@ def _run_cake_group(rank: int, world_size: int, port: int, symm_backend: str):
     dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.skipif(
     _visible_arch() is None,
     reason="Cake fused FP8 GEMM + all-reduce e2e requires GPUs of a delivered architecture",
-)
-@pytest.mark.skipif(
-    not _world_size_delivered(),
-    reason="Cake fused FP8 GEMM + all-reduce e2e requires a delivered world size of visible GPUs",
 )
 @pytest.mark.parametrize(
     "symm_backend",
@@ -469,12 +466,15 @@ def _run_cake_group(rank: int, world_size: int, port: int, symm_backend: str):
         ),
     ],
 )
-def test_fp8_rowwise_gemm_allreduce_cake_visible_ranks(symm_backend):
-    world_size = torch.cuda.device_count()
-    port = random.randint(30000, 60000)
-    mp.spawn(
-        _run_cake_group,
-        args=(world_size, port, symm_backend),
-        nprocs=world_size,
-        join=True,
-    )
+def test_fp8_rowwise_gemm_allreduce_cake_visible_ranks(world_size, symm_backend):
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires {world_size} GPUs")
+    if not _world_size_delivered(world_size):
+        pytest.skip(f"world size {world_size} is not delivered on this architecture")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _run_cake_group,
+            args=(world_size, init_method, symm_backend),
+            nprocs=world_size,
+            join=True,
+        )

@@ -267,7 +267,16 @@ class TopkReduce:
         num_experts_per_rank: int = 1,
         combine_slot_indexed: bool = False,
         f4cvt_use_manual: bool = False,
+        dprob_cols: int = 0,
+        # "sequential" sums in top-k order. "four_chain" (SM90 static BF16
+        # reduction of unweighted terms only) accumulates term k in chain
+        # k % 4 and combines the chains once at the end, for ILP.
+        sum_order: str = "sequential",
     ) -> None:
+        if sum_order not in ("four_chain", "sequential"):
+            raise ValueError("sum_order must be four_chain or sequential")
+        self.sum_order = sum_order
+        self.dprob_cols = dprob_cols
         self.hidden = int(hidden)
         self.num_remote_nodes = int(num_remote_nodes)
         self.ranks_per_node = int(ranks_per_node)
@@ -398,6 +407,15 @@ class TopkReduce:
             )
             self.num_ctas = self.ctas_per_sm * self.num_sms
             self.warps_per_cta = self._threads // self._Lanes
+        if self.sum_order == "four_chain" and not (
+            self.use_scalar_math and not combine_format.is_quantized
+            and self.num_topk <= 32 and not self.persistent
+            and not self.num_remote_nodes and not self.batch_invariant
+        ):
+            raise ValueError(
+                "sum_order='four_chain' requires SM90 static BF16 reduction "
+                "with num_topk <= 32."
+            )
 
     # -- arch-dispatched packed math -------------------------------------------
 
@@ -462,8 +480,12 @@ class TopkReduce:
         token_node_slot: Optional[cute.Tensor] = None,
         counters: Optional[cute.Tensor] = None,  # persistent only: int32 x1 work cursor, caller-zeroed per launch
         num_tokens_dev: Optional[cute.Tensor] = None,  # persistent only: int32 x1 in gmem
+        *,
         topk_indices: Optional[cute.Tensor] = None,  # (token, topk); BF16 only, masks invalid routes
         slot_mask: Optional[cute.Tensor] = None,  # SM90 static: live rank-slot bits
+        shared_term: Optional[cute.Tensor] = None,  # (token, hidden) shared-expert output
+        shared_gate: Optional[cute.Tensor] = None,  # (token,) gate of shared_term
+        shared_extra: Optional[cute.Tensor] = None,  # (token, hidden) ungated extra term
     ):
         """Launch the reduce.
 
@@ -474,7 +496,8 @@ class TopkReduce:
         kernel never modifies. The kernel clamps it to the output extent, so a
         stale or garbage value can never index past the workspace.
         """
-        if cutlass.const_expr(
+        shared = shared_term is not None or shared_extra is not None
+        sm90_static = (
             (
                 self._use_sm90_static
                 or (
@@ -482,19 +505,34 @@ class TopkReduce:
                     and not self.persistent
                     and not self.num_remote_nodes
                     and not self.batch_invariant
-                    and topk_idx is not None
+                    and (topk_idx is not None or shared)
                 )
             )
             and internode_combine is None
             and topk_indices is None
+        )
+        if cutlass.const_expr(
+            self.sum_order == "four_chain"
+            and (topk_score is not None or not sm90_static)
         ):
+            raise ValueError(
+                "sum_order='four_chain' requires unweighted SM90 static reduction"
+            )
+        if cutlass.const_expr(shared_gate is not None and shared_term is None):
+            raise ValueError("A shared gate requires a shared MLP output")
+        if cutlass.const_expr(shared and self.combine_format.is_quantized):
+            raise ValueError("Shared output reduction currently requires BF16 combine")
+        if cutlass.const_expr(sm90_static):
             if cutlass.const_expr(num_tokens_dev is not None):
                 raise ValueError("num_tokens_dev requires persistent=True.")
             self._launch_sm90(
                 combine_quant, combine_sf, reduced_output, topk_score, stream,
-                slot_mask=slot_mask, topk_idx=topk_idx,
+                slot_mask=slot_mask, topk_idx=topk_idx, shared_term=shared_term,
+                shared_gate=shared_gate, shared_extra=shared_extra,
             )
             return
+        if cutlass.const_expr(shared):
+            raise ValueError("Shared output reduction requires the SM90 static path.")
         if cutlass.const_expr(slot_mask is not None):
             raise ValueError("slot_mask requires SM90 static reduction.")
         if cutlass.const_expr(internode_combine is not None):
@@ -652,6 +690,9 @@ class TopkReduce:
         stream: cuda.CUstream,
         slot_mask: Optional[cute.Tensor] = None,  # (token,) Int32 bitmask
         topk_idx: Optional[cute.Tensor] = None,  # (token, topk), -1 masks a route
+        shared_term: Optional[cute.Tensor] = None,
+        shared_gate: Optional[cute.Tensor] = None,
+        shared_extra: Optional[cute.Tensor] = None,
     ):
         # slot_mask: bit k set <=> slot k of this token carries a live term.
         # Used by the grouped (rank-indexed) combine, where a token only
@@ -689,6 +730,7 @@ class TopkReduce:
         if cutlass.const_expr(not self.combine_format.is_quantized):
             self._reduce_bf16_sm90(
                 combine_quant, topk_score, reduced_output, slot_mask, topk_idx,
+                shared_term, shared_gate, shared_extra,
             ).launch(
                 grid=grid, block=block, stream=stream,
             )
@@ -744,6 +786,9 @@ class TopkReduce:
         reduced_output: cute.Tensor,
         slot_mask: Optional[cute.Tensor] = None,
         topk_idx: Optional[cute.Tensor] = None,
+        shared_term: Optional[cute.Tensor] = None,
+        shared_gate: Optional[cute.Tensor] = None,
+        shared_extra: Optional[cute.Tensor] = None,
     ):
         threads = self._threads
         hidden_per_thread = self.hidden_per_thread
@@ -752,6 +797,7 @@ class TopkReduce:
         needs_guard = self.require_predicate
         prefetch = self.prefetch
         out_dtype = reduced_output.element_type
+        four_chain = self.sum_order == "four_chain"
 
         worker_idx = cute.arch.block_idx()[0] * Int32(threads) + cute.arch.thread_idx()[0]
         token_idx = worker_idx // hidden_tiles
@@ -795,7 +841,32 @@ class TopkReduce:
                 for i in cutlass.range_constexpr(hidden_per_thread):
                     acc[i] = Float32(0.0)
 
-            for k in cutlass.range_constexpr(0, num_topk, 1):
+            if cutlass.const_expr(four_chain):
+                # Four independent FMA chains (term k feeds chain k % 4).
+                partial = cute.make_rmem_tensor((hidden_per_thread, 4), cutlass.Float32)
+                partial.fill(0.0)
+                for k in cutlass.range_constexpr(0, num_topk, 1):
+                    slot_is_live = cutlass.Boolean(True)
+                    if cutlass.const_expr(slot_mask is not None):
+                        slot_is_live = (
+                            ((mask_bits >> Int32(k)) & Int32(1)) == Int32(1)
+                        )
+                    elif cutlass.const_expr(topk_idx is not None):
+                        slot_is_live = topk_idx[token_idx, Int32(k)] >= Int64(0)
+                    if slot_is_live:
+                        term = cute.make_rmem_tensor(
+                            (hidden_per_thread,), cutlass.BFloat16,
+                        )
+                        cute.copy(load_atom, terms[k, None], term)
+                        for i in cutlass.range_constexpr(hidden_per_thread):
+                            partial[i, k % 4] = self._fma(
+                                Float32(term[i]), Float32(1.0), partial[i, k % 4]
+                            )
+                for i in cutlass.range_constexpr(hidden_per_thread):
+                    value = self._fma(partial[i, 1], Float32(1.0), partial[i, 0])
+                    value = self._fma(partial[i, 2], Float32(1.0), value)
+                    acc[i] = self._fma(partial[i, 3], Float32(1.0), value)
+            for k in cutlass.range_constexpr(0, 0 if four_chain else num_topk, 1):
                 if cutlass.const_expr(slot_mask is not None or topk_idx is not None):
                     if cutlass.const_expr(slot_mask is not None):
                         slot_is_live = (
@@ -864,6 +935,52 @@ class TopkReduce:
                                     acc[i] = value_pair[0]
                                     acc[i + 1] = value_pair[1]
 
+            if cutlass.const_expr(shared_term is not None):
+                shared_slice = cute.zipped_divide(
+                    shared_term[token_idx, None], (hidden_per_thread,)
+                )[(None,), (hidden_tile_idx,)]
+                shared_values = cute.make_rmem_tensor(
+                    (hidden_per_thread,), shared_term.element_type
+                )
+                cute.copy(
+                    cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(), shared_term.element_type,
+                        num_bits_per_copy=128,
+                    ),
+                    self._mark_alignment(
+                        shared_slice,
+                        hidden_per_thread * shared_term.element_type.width // 8,
+                    ),
+                    shared_values,
+                )
+                for i in cutlass.range_constexpr(hidden_per_thread):
+                    value = Float32(shared_values[i])
+                    if cutlass.const_expr(shared_gate is not None):
+                        # Match BF16 shared-output multiplication before summing.
+                        value = (
+                            value * Float32(shared_gate[token_idx])
+                        ).to(cutlass.BFloat16).to(Float32)
+                    acc[i] = acc[i] + value
+            if cutlass.const_expr(shared_extra is not None):
+                extra_slice = cute.zipped_divide(
+                    shared_extra[token_idx, None], (hidden_per_thread,)
+                )[(None,), (hidden_tile_idx,)]
+                extra_values = cute.make_rmem_tensor(
+                    (hidden_per_thread,), shared_extra.element_type
+                )
+                cute.copy(
+                    cute.make_copy_atom(
+                        cute.nvgpu.CopyUniversalOp(), shared_extra.element_type,
+                        num_bits_per_copy=128,
+                    ),
+                    self._mark_alignment(
+                        extra_slice,
+                        hidden_per_thread * shared_extra.element_type.width // 8,
+                    ),
+                    extra_values,
+                )
+                for i in cutlass.range_constexpr(hidden_per_thread):
+                    acc[i] = acc[i] + Float32(extra_values[i])
             out = cute.make_rmem_tensor((hidden_per_thread,), out_dtype)
             out.store(acc.load().to(out_dtype))
             cute.copy(

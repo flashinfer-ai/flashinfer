@@ -26,10 +26,11 @@ Hopper-specific deltas vs the SM100 MXFP8 frontend:
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Literal, Optional, Tuple  # noqa: F401
+from typing import Any, Callable, ClassVar, Dict, Literal, Optional, Tuple  # noqa: F401
 
 import torch
 
@@ -46,12 +47,31 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
     free_sym_tensor,
     reset_compiled_mega_workspaces,
     resolve_gate_up_clamp,
+    restore_persistent_local_counters,
+    save_persistent_local_counters,
     sym_zeros,
 )
 from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.tuner import (
     PULL_KNOB_DEFAULTS,
     validate_dispatch_pull,
 )
+
+try:
+    from torch._C import _cuda_getCurrentRawStream as _raw_stream
+except ImportError:  # pragma: no cover - older torch
+    _raw_stream = None
+
+
+def _current_stream_handle(device_index: int) -> int:
+    """Raw handle of the current stream (compared, never dereferenced).
+
+    ``torch.cuda.current_stream()`` builds a Stream object through several
+    Python frames (~20 us); the launch-cache key reads it on every launch.
+    """
+    if _raw_stream is not None:
+        return _raw_stream(device_index)
+    return torch.cuda.current_stream(device_index).cuda_stream
+
 
 _KIND_TO_TORCH_DTYPE = {
     "fp8_e4m3": torch.float8_e4m3fn,
@@ -69,7 +89,7 @@ _E8M0_SCALE_DTYPE = torch.float8_e8m0fnu
 # them fails loudly instead of silently mis-sizing staging buffers.
 _FP8_E8M0_SF_VEC_SIZE = 32  # Fp8E8M0SfVecSize: elements per E8M0 SF byte
 _FP8_BLOCK_SCALE_K = 128  # Fp8BlockScaleK: elements per blockwise FP32 act scale
-_FP8_FC2_ACTIVATION_SCALE_K = 64
+_FP8_FC2_ACTIVATION_SCALE_K = 128  # Fp8Fc2ActivationScaleK: h channels per scale
 _FP8_WEIGHT_SCALE_BLOCK_N = 128  # Fp8WeightScaleBlockN
 _FP8_WEIGHT_SCALE_BLOCK_K = 128  # Fp8WeightScaleBlockK
 _FP8_DISPATCH_SCALE_ATOM_K = 128  # Fp8DispatchScaleAtomK = 4 * Fp8E8M0SfVecSize
@@ -80,9 +100,12 @@ _FP8_DISPATCH_SCALE_ATOM_K = 128  # Fp8DispatchScaleAtomK = 4 * Fp8E8M0SfVecSize
 _NONSWAP_TILE_M_CHOICES = (64,)
 _NONSWAP_TILE_N_CHOICES = (128, 256)
 _SWAPAB_TILE_M_CHOICES = (128, 256)
-_SWAPAB_TILE_N_CHOICES = (8, 16, 32, 64, 128)
-# Blockwise also takes N72/N80 with M=256: one task for an expert's 65-80 rows.
-_SWAPAB_BLOCKWISE_TILE_N_CHOICES = (8, 16, 32, 64, 72, 80, 128)
+# FP8 swap-AB takes every multiple of eight through 256 (provider
+# SwapABTokenTileNChoices); the shims pad the token / SF pools to the tile.
+_SWAPAB_TILE_N_CHOICES = tuple(range(8, 257, 8))
+# The fused MXFP4 / NVFP4 hybrid (1x64 FC2 activation blocks) keeps the
+# power-of-two tiles plus N72/N80 with M=256.
+_SWAPAB_HYBRID_TILE_N_CHOICES = (8, 16, 32, 64, 72, 80, 128)
 
 # CGA shapes accepted by the drop's _validate_mma_tiler_and_cluster_shape
 # (both geometries).  Cluster K must stay 1; peers only cooperate through
@@ -125,6 +148,11 @@ class MegaMoEHopperFp8Config:
     ``problem.intermediate``).
     """
 
+    # FC1-output (FC2 activation) channels per blockwise scale block.  The
+    # fused MXFP4 / NVFP4 x FP8 configs run this validation through a
+    # blockwise proxy whose hybrid FC2 activation keeps 1x64 blocks.
+    _fc2_activation_scale_k: ClassVar[int] = _FP8_FC2_ACTIVATION_SCALE_K
+
     rank: int
     world_size: int
     num_tokens_per_rank: int
@@ -145,6 +173,8 @@ class MegaMoEHopperFp8Config:
     use_2cta_instrs: bool = False
     load_balance_mode: Literal["static", "atomic_counter"] = "static"
     group_hint: Optional[int] = None
+    # Load-aware FC1 grouping with group_hint as the fallback (grouping_policy).
+    adaptive_grouping: bool = False
     force_static_sched: bool = True
     clc_bundle_size: Optional[int] = None
     num_sched_stages: Optional[int] = None
@@ -161,10 +191,10 @@ class MegaMoEHopperFp8Config:
     token_back_mode: Optional[
         Literal["epi_warps", "standalone_warps", "reuse_dispatch_warps"]
     ] = None
-    # Wire-level top-k dedup on dispatch: a token routed to several experts
-    # on the same remote rank crosses NVLink once; the duplicate pool rows
-    # are re-materialized locally from the carrier row.  Bit-exact with the
-    # non-dedup path (same payload bytes end up in every pool row).
+    # Dispatch-side top-k dedup: each (source rank, token) crosses NVLink
+    # once and is fanned out to the local expert rows.  Alias of
+    # rank_dedup="dispatch" (one implementation); bit-exact with the
+    # non-dedup path.
     dedup_dispatch: bool = False
     # Combine dedup: all fc2 rows of one (src_rank, src_token) group are
     # pre-reduced in fp32 on the expert rank and ONE row per contributing
@@ -177,6 +207,27 @@ class MegaMoEHopperFp8Config:
     # receiver dequantizes to fp32 before accumulating).  Quantized formats
     # require grouped_token_back (the encoder lives in the group reduce).
     combine_format: str = "bf16"
+    # Provider rank deduplication: "dispatch" sends each source
+    # token once per expert rank and fans the row out to that rank's
+    # experts; "both" also folds an expert rank's FC2 rows of one token into
+    # one rank partial before the return (top-k weights applied in FC1), and
+    # the source reduces the partials instead of the top-k rows.  Requires
+    # the separate top-k reduction, E4M3 and the single-node path; "both"
+    # needs reuse_dispatch_warps token-back.  rank_return_dtype selects the
+    # partial's wire type; rank_combine_min_copies (3-5) the copy count from
+    # which a rank folds; rank_ragged_stripe_rows (0/1/2/4) the
+    # source-stripe interleave of a rank's rows; whole_token_inference
+    # returns only complete tokens (balanced EP8 inference); the caller sets
+    # balanced_rank_routes when routing is balanced across ranks.
+    rank_dedup: str = "off"
+    rank_return_dtype: str = "bf16"
+    rank_combine_min_copies: int = 3
+    rank_ragged_stripe_rows: int = 0
+    whole_token_inference: bool = False
+    balanced_rank_routes: bool = False
+    # FC1 weight storage (see the backend config): "interleaved" or
+    # "canonical_tma" (online TMA gate/up gather).
+    fc1_weight_layout: str = "interleaved"
     # How many of the 4 dispatch warps do token-comm work at all (1/2/4):
     # prep, barrier, pull, and the reuse token-back.  The physical layout
     # stays at 4 (setmaxnreg is warpgroup-granular); warps beyond this count
@@ -196,6 +247,17 @@ class MegaMoEHopperFp8Config:
     # epi_warps token-back (see tuner.validate_dispatch_pull).
     dispatch_pull_batch: int = 1
     dispatch_pull_rotate: bool = False
+    # Single-warp pull ring (provider ``dispatch_pull_depth``): this many rows
+    # in flight on the one active dispatch warp, retired in order (or in
+    # batches with dispatch_pull_retire_batch); the auxiliary TMA brings each
+    # row's SF and routing weight with it.  Depth > 1 needs deterministic
+    # slots and excludes the multi-row dispatch_pull_batch above.
+    dispatch_pull_depth: int = 1
+    dispatch_pull_aux_tma: bool = True
+    dispatch_pull_retire_batch: bool = False
+    # Fraction of the occupancy-limited cluster count launched (the workload
+    # policy's ``cluster_scale``).  Output-invariant.
+    cluster_scale: float = 1.0
     # FC1 store offload to the empty warp (S2G + fc1_done publish leave the
     # epilogue warps).  Self-gating: active only for non-swap non-ping-pong
     # kernels with register headroom for the store server; elsewhere it
@@ -228,6 +290,13 @@ class MegaMoEHopperFp8Config:
     # 1-CTA weight cluster: swap-AB cga (1, 2, 1) or non-swap cga (2, 1, 1).
     # Output-invariant; the heuristic table turns it on per bucket.
     tail_split_pairs: bool = False
+    # Bitwise-reproducible dispatch pool: slots are assigned by (token, topk)
+    # rank instead of arrival-order atomics, so the expert-major pool row
+    # order (and ``fc1_c`` under generate_c) is identical on every launch.
+    # The output is already reproducible without it unless the in-kernel
+    # topk reduce is on, which this rejects.  Single-node only; does not
+    # combine with dedup_dispatch / grouped_token_back.
+    deterministic: bool = False
     # deepgemm compute graph: routing weights folded into the SwiGLU output
     # before FC1-output quantization (the driver's ref_compute_graph switch).
     # False leaves the staged FC2 terms unweighted and applies scores in the
@@ -235,6 +304,19 @@ class MegaMoEHopperFp8Config:
     apply_routing_weights_before_fc2: bool = True
     gate_up_clamp: Optional[float] = None
     enable_iket: bool = False
+    # Internode (NCCL GIN rail proxy pull): ranks per NVLink domain (None =
+    # one domain spanning the world) and the GIN transport switch.
+    ranks_per_node: Optional[int] = None
+    enable_nccl_gin: bool = False
+    # Intranode inference dispatch transport ("pull" or "push"). Push uses
+    # PDL-overlapped push communication + SM90 row TMA gather for low-density
+    # single-node decode; internode and training always use "pull".
+    dispatch_mode: Literal["pull", "push"] = "pull"
+    push_compact_activation: bool = False
+    push_data_pushers: int = 2
+    push_sf_pushers: int = 1
+    push_sm_reserve: Literal["all", "resident", "none"] = "resident"
+    push_use_pdl: bool = True
 
     def __post_init__(self) -> None:
         if self.kind not in _KIND_TO_TORCH_DTYPE:
@@ -336,11 +418,33 @@ class MegaMoEHopperFp8Config:
                     "apply_routing_weights_before_fc2=True "
                     "(the group pre-reduce is a plain sum)."
                 )
+        if self.enable_nccl_gin and (
+            self.dedup_dispatch
+            or self.grouped_token_back
+            or self.combine_format != "bf16"
+        ):
+            raise ValueError(
+                "the internode (NCCL GIN) path supports the plain bf16 combine "
+                "only: dedup_dispatch, grouped_token_back and quantized "
+                "combine formats are single-node features."
+            )
         if self.in_kernel_fc2_reduce and not self.apply_routing_weights_before_fc2:
             # Kernel invariant: the Form B REDG path collapses topk before a
             # separate reducer could apply routing weights.
             raise ValueError(
                 "in_kernel_fc2_reduce requires apply_routing_weights_before_fc2=True."
+            )
+        if self.deterministic and self.in_kernel_fc2_reduce:
+            raise ValueError(
+                "deterministic requires the separate TopkReduce: the in-kernel "
+                "reduce adds the topk terms in arrival order."
+            )
+        if self.deterministic and (
+            self.enable_nccl_gin or self.dedup_dispatch or self.grouped_token_back
+        ):
+            raise ValueError(
+                "deterministic is single-node only and does not combine with "
+                "dedup_dispatch / grouped_token_back."
             )
         if not self.force_static_sched:
             raise ValueError(
@@ -375,11 +479,22 @@ class MegaMoEHopperFp8Config:
                     "native Hopper FP8 ping-pong requires mma_tiler N=128; "
                     f"got mma_tiler_mnk={self.mma_tiler_mnk}."
                 )
+        scale_k = self._fc2_activation_scale_k
+        if self.blockwise and ((m if self.swap_ab else n) // 2) % scale_k != 0:
+            # The FC1 epilogue forms each FC2-activation scale block from the
+            # channels of one task tile (tile N / 2 native, M / 2 swap-AB; a
+            # ping-pong warpgroup owns a whole N=128 / M=128 tile).  At 1x128
+            # that leaves N=256 native / M=256 swap-AB without ping-pong.
+            raise ValueError(
+                f"blockwise FP8 needs a multiple of {scale_k} output channels "
+                "per task tile (mma_tiler N / 2 native, M / 2 swap-AB); got "
+                f"mma_tiler_mnk={self.mma_tiler_mnk}, swap_ab={self.swap_ab}, "
+                f"pingpong={self.pingpong}."
+            )
         if self.swap_ab:
+            hybrid = scale_k == 64
             n_choices = (
-                _SWAPAB_BLOCKWISE_TILE_N_CHOICES
-                if self.blockwise
-                else _SWAPAB_TILE_N_CHOICES
+                _SWAPAB_HYBRID_TILE_N_CHOICES if hybrid else _SWAPAB_TILE_N_CHOICES
             )
             if m not in _SWAPAB_TILE_M_CHOICES or n not in n_choices:
                 raise ValueError(
@@ -387,15 +502,10 @@ class MegaMoEHopperFp8Config:
                     f"{_SWAPAB_TILE_M_CHOICES} and N in {n_choices}; "
                     f"got mma_tiler_mnk={self.mma_tiler_mnk}."
                 )
-            if n in (72, 80) and m != 256:
+            if hybrid and n in (72, 80) and m != 256:
                 raise ValueError(
-                    "swap-AB Hopper FP8 token tiles N72/N80 require M=256; "
+                    "swap-AB hybrid FP4 token tiles N72/N80 require M=256; "
                     f"got mma_tiler_mnk={self.mma_tiler_mnk}."
-                )
-            if self.blockwise and n in (72, 80) and self.generate_c:
-                raise ValueError(
-                    "blockwise swap-AB Hopper FP8 token tiles N72/N80 require "
-                    "generate_c=False."
                 )
         else:
             if m not in _NONSWAP_TILE_M_CHOICES or n not in _NONSWAP_TILE_N_CHOICES:
@@ -444,6 +554,76 @@ class MegaMoEHopperFp8Config:
                 raise ValueError(
                     f"epi_flag_batch[{leg}] must be in [1, 32], got {val}."
                 )
+        if self.dispatch_pull_depth not in (1, 2, 4, 8):
+            raise ValueError(
+                f"dispatch_pull_depth must be 1, 2, 4 or 8; got {self.dispatch_pull_depth}."
+            )
+        if self.dispatch_pull_depth > 1 and (
+            not self.deterministic
+            or self.active_dispatch_warps != 1
+            or self.dispatch_pull_batch != 1
+            or self.dispatch_pull_rotate
+            or self.dedup_dispatch
+            or self.grouped_token_back
+            or self.enable_nccl_gin
+        ):
+            raise ValueError(
+                "dispatch_pull_depth > 1 needs deterministic=True, one active "
+                "dispatch warp, no dispatch_pull_batch / dispatch_pull_rotate, "
+                "no dedup_dispatch / grouped_token_back and the single-node path."
+            )
+        if self.dispatch_pull_retire_batch and (
+            self.dispatch_pull_depth == 1 or self.flag_batch != 1
+        ):
+            raise ValueError(
+                "dispatch_pull_retire_batch needs dispatch_pull_depth > 1 and flag_batch=1."
+            )
+        if self.fc1_weight_layout not in ("interleaved", "canonical_tma"):
+            raise ValueError(
+                "fc1_weight_layout must be 'interleaved' or 'canonical_tma'; "
+                f"got {self.fc1_weight_layout!r}."
+            )
+        if self.rank_dedup not in ("off", "dispatch", "both"):
+            raise ValueError(
+                f"rank_dedup must be 'off', 'dispatch' or 'both'; got {self.rank_dedup!r}."
+            )
+        if self.rank_return_dtype not in ("bf16", "fp32"):
+            raise ValueError(
+                f"rank_return_dtype must be 'bf16' or 'fp32'; got {self.rank_return_dtype!r}."
+            )
+        if self.dedup_dispatch and self.rank_dedup not in ("off", "dispatch"):
+            raise ValueError(
+                "dedup_dispatch is rank_dedup='dispatch'; it does not combine "
+                f"with rank_dedup={self.rank_dedup!r}."
+            )
+        if self.effective_rank_dedup != "off":
+            if (
+                self.in_kernel_fc2_reduce
+                or self.kind != "fp8_e4m3"
+                or self.enable_nccl_gin
+                or self.grouped_token_back
+                or self.combine_format != "bf16"
+                or self.resolved_token_back_mode == "standalone_warps"
+            ):
+                raise ValueError(
+                    "rank_dedup / dedup_dispatch need E4M3, the separate top-k "
+                    "reduction, the single-node path, a BF16 combine, no "
+                    "grouped_token_back and token-back in the epilogue or "
+                    "dispatch warps."
+                )
+            if (
+                self.rank_dedup == "both"
+                and self.resolved_token_back_mode != "reuse_dispatch_warps"
+            ):
+                raise ValueError(
+                    "rank_dedup='both' needs token_back_mode='reuse_dispatch_warps'."
+                )
+        elif self.whole_token_inference:
+            raise ValueError("whole_token_inference needs rank_dedup='both'.")
+        if not 0 < self.cluster_scale <= 1:
+            raise ValueError(
+                f"cluster_scale must be in (0, 1]; got {self.cluster_scale}."
+            )
         validate_dispatch_pull(
             compact_pull_buffer=self.compact_pull_buffer,
             dispatch_pull_batch=self.dispatch_pull_batch,
@@ -469,6 +649,13 @@ class MegaMoEHopperFp8Config:
     @property
     def blockwise(self) -> bool:
         return self.fp8_scale_mode == "blockwise"
+
+    @property
+    def effective_rank_dedup(self) -> str:
+        """Kernel rank-dedup mode; ``dedup_dispatch`` is its "dispatch" alias."""
+        if self.dedup_dispatch and self.rank_dedup == "off":
+            return "dispatch"
+        return self.rank_dedup
 
     @property
     def resolved_token_back_mode(self) -> str:
@@ -528,6 +715,14 @@ class MegaMoEHopperFp8Frontend:
         self._gate_up_clamp = config.gate_up_clamp
         self._mega_key: Optional[tuple] = None
         self._mega: Optional[_CompiledMega] = None
+        # Internode: the session's NCCL GIN arena and the shared-workspace
+        # slice carved from it (set by get_symm_buffer_for_hopper_fp8_mega_moe).
+        self._gin_arena: Optional[Any] = None
+        self._gin_shared_workspace: Optional[torch.Tensor] = None
+        # Internode: the persistent local counters of the last released
+        # compile (the arena's flags and NVLink phase keep counting across a
+        # recompile, so the next local workspace must continue from them).
+        self._gin_persistent_counters: dict = {}
 
     @property
     def config(self) -> MegaMoEHopperFp8Config:
@@ -591,9 +786,20 @@ class MegaMoEHopperFp8Frontend:
         mega = self._ensure_mega_compiled(inputs)
         if mega.launch_key == key:
             return None
+        self._cache_launch(mega, launch_inputs, key)
+
+    def _cache_launch(
+        self,
+        mega: _CompiledMega,
+        launch_inputs: MegaMoEHopperFp8Inputs,
+        key: tuple,
+    ) -> None:
+        # The executor args are built from launch_kwargs, so they go stale
+        # together: drop them whenever the kwargs are rebuilt.
         mega.launch_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
         mega.launch_key = key
         mega.launch_output = launch_inputs.output_activation
+        mega.launch_exe = None
 
     def validate_launch(
         self,
@@ -647,9 +853,7 @@ class MegaMoEHopperFp8Frontend:
             if launch_inputs is None:
                 return None
             mega = self._ensure_mega_compiled(inputs)
-            mega.launch_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
-            mega.launch_key = key
-            mega.launch_output = launch_inputs.output_activation
+            self._cache_launch(mega, launch_inputs, key)
         if reset_counters:
             reset_compiled_mega_workspaces(mega)
         if self.config.in_kernel_fc2_reduce:
@@ -658,7 +862,11 @@ class MegaMoEHopperFp8Frontend:
             # every launch.  Zero the full raw buffer so stale rows beyond a
             # partial num_tokens can't leak from an earlier, larger launch.
             inputs.output_activation.zero_()
-        mega.compiled(**mega.launch_kwargs)
+        if mega.launch_exe is None:
+            mega.launch_exe = mega.compiled.generate_execution_args(
+                **mega.launch_kwargs
+            )
+        mega.compiled.run_compiled_program(mega.launch_exe[0])
         # Zero-break capture gate: a device synchronize would abort stream
         # capture, so skip it there (the graph replays under stream semantics).
         if sync and not torch.cuda.is_current_stream_capturing():
@@ -689,18 +897,23 @@ class MegaMoEHopperFp8Frontend:
         mega = self._ensure_mega_compiled(inputs)
         runtime_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
         compiled = mega.compiled
+        # The thunk holds the adapted args, which own what exe_args points at.
+        exe_args, adapted_args = compiled.generate_execution_args(**runtime_kwargs)
 
         if self.config.in_kernel_fc2_reduce:
             output_activation = inputs.output_activation
 
             def thunk() -> None:
                 output_activation.zero_()
-                compiled(**runtime_kwargs)
+                compiled.run_compiled_program(exe_args)
 
         else:
 
             def thunk() -> None:
-                compiled(**runtime_kwargs)
+                compiled.run_compiled_program(exe_args)
+
+        thunk.adapted_args = adapted_args  # type: ignore[attr-defined]
+        thunk.runtime_kwargs = runtime_kwargs  # type: ignore[attr-defined]
 
         return thunk
 
@@ -724,8 +937,9 @@ class MegaMoEHopperFp8Frontend:
             t.fc2_activation_dequant_scale.data_ptr(),
             t.fc2_weight_dequant_scale.data_ptr(),
             t.output_activation.data_ptr(),
+            t.output_activation.shape[0],
             num_tokens,
-            torch.cuda.current_stream().cuda_stream,
+            _current_stream_handle(t.activation.device.index),
         )
 
     def _mega_compile_key(self) -> tuple:
@@ -755,6 +969,7 @@ class MegaMoEHopperFp8Frontend:
             c.use_2cta_instrs,
             c.load_balance_mode,
             c.group_hint,
+            c.adaptive_grouping,
             c.force_static_sched,
             c.clc_bundle_size,
             c.num_sched_stages,
@@ -767,16 +982,36 @@ class MegaMoEHopperFp8Frontend:
             c.dedup_dispatch,
             c.grouped_token_back,
             c.combine_format,
+            c.rank_dedup,
+            c.rank_return_dtype,
+            c.rank_combine_min_copies,
+            c.rank_ragged_stripe_rows,
+            c.whole_token_inference,
+            c.balanced_rank_routes,
+            c.fc1_weight_layout,
             c.active_dispatch_warps,
             c.compact_pull_buffer,
             c.dispatch_pull_batch,
             c.dispatch_pull_rotate,
+            c.dispatch_pull_depth,
+            c.dispatch_pull_aux_tma,
+            c.dispatch_pull_retire_batch,
+            c.cluster_scale,
             c.fc1_store_offload,
             c.fc1_early_done_publish,
             c.fold_producer_warps,
             c.generate_c,
             self._gate_up_clamp,
             c.enable_iket,
+            c.ranks_per_node,
+            c.enable_nccl_gin,
+            c.deterministic,
+            c.dispatch_mode,
+            c.push_compact_activation,
+            c.push_data_pushers,
+            c.push_sf_pushers,
+            c.push_sm_reserve,
+            c.push_use_pdl,
         )
 
     @staticmethod
@@ -786,6 +1021,7 @@ class MegaMoEHopperFp8Frontend:
             Fp8BlockScaleK,
             Fp8DispatchScaleAtomK,
             Fp8E8M0SfVecSize,
+            Fp8Fc2ActivationScaleK,
             Fp8WeightScaleBlockK,
             Fp8WeightScaleBlockN,
         )
@@ -793,6 +1029,11 @@ class MegaMoEHopperFp8Frontend:
         mirrored = (
             ("Fp8E8M0SfVecSize", Fp8E8M0SfVecSize, _FP8_E8M0_SF_VEC_SIZE),
             ("Fp8BlockScaleK", Fp8BlockScaleK, _FP8_BLOCK_SCALE_K),
+            (
+                "Fp8Fc2ActivationScaleK",
+                Fp8Fc2ActivationScaleK,
+                _FP8_FC2_ACTIVATION_SCALE_K,
+            ),
             ("Fp8WeightScaleBlockN", Fp8WeightScaleBlockN, _FP8_WEIGHT_SCALE_BLOCK_N),
             ("Fp8WeightScaleBlockK", Fp8WeightScaleBlockK, _FP8_WEIGHT_SCALE_BLOCK_K),
             (
@@ -810,16 +1051,12 @@ class MegaMoEHopperFp8Frontend:
                     "shapes."
                 )
 
-    def _ensure_mega_compiled(self, inputs: MegaMoEHopperFp8Inputs) -> _CompiledMega:
-        key = self._mega_compile_key()
-        if self._mega is not None and self._mega_key == key:
-            return self._mega
+    def _build_kernel(self, *, max_active_clusters: Optional[int] = None):
+        """Instantiate the mega kernel object for the current config.
 
-        ensure_not_capturing("cute.compile + symmetric-heap allocation")
-        self._release_workspace()
-
-        import cutlass.cute as cute
-        import cutlass.utils as cutlass_utils
+        Returns ``(kernel, max_active_clusters)``; no compile, no allocation
+        (the internode arena sizes the shared workspace from it).
+        """
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.common.megamoe_constants import (
             Fp8E8M0SfVecSize,
             SfPaddingBlock,
@@ -841,20 +1078,127 @@ class MegaMoEHopperFp8Frontend:
         )
 
         cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        # Driver recipe: occupancy-aware count from the DSL (not the SM100
-        # shim's sm_count // cluster_size heuristic).
-        max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
-        )
-        group_hint = c.group_hint if c.group_hint is not None else max_active_clusters
+        # Driver recipe: occupancy-aware count from the DSL, scoped to the
+        # current stream so Green Context SM partitions are respected.
+        if max_active_clusters is None:
+            from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+                get_stream_max_active_clusters,
+            )
+
+            max_active_clusters = get_stream_max_active_clusters(cluster_size)
 
         # Keep the dispatch pool and scheduler on the physical token tile: M
-        # for the native layout and N after swapping A/B (driver recipe).
-        token_padding_block = c.mma_tiler_mnk[1] if c.swap_ab else c.mma_tiler_mnk[0]
-        if c.generate_c:
-            # fc1_c consumers (weight-gradient GEMMs) want 128-aligned expert
-            # segments; the drop runner uses the same round-up.
-            token_padding_block = 128
+        # for the native layout and N after swapping A/B (driver recipe).  A
+        # non-power-of-two tile must not write through the end of an expert
+        # segment, and fc1_c consumers (weight-gradient GEMMs) also keep
+        # 128-aligned expert segments.
+        token_tile = c.mma_tiler_mnk[1] if c.swap_ab else c.mma_tiler_mnk[0]
+        token_padding_block = math.lcm(128, token_tile) if c.generate_c else token_tile
+
+        if c.dispatch_mode == "push":
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                validate_hopper_dispatch_mode,
+                wave_aligned_swapab_group_hint,
+            )
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_megamoe_kernel_fp8 import (
+                Sm90MegaMoESwapABFp8PushKernel,
+            )
+
+            validate_hopper_dispatch_mode(
+                "push", generate_c=c.generate_c, deterministic=c.deterministic
+            )
+            if not c.swap_ab or c.enable_nccl_gin:
+                raise ValueError(
+                    "dispatch_mode='push' requires intranode swap_ab inference."
+                )
+            eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+            if c.push_sm_reserve in ("all", "resident"):
+                eff_sf_pushers = (
+                    c.push_sf_pushers if c.fp8_scale_mode == "blockwise" else 0
+                )
+                comm_ctas = (
+                    (c.world_size + 1 + eff_sf_pushers + c.push_data_pushers)
+                    if c.push_sm_reserve == "all"
+                    else (1 + eff_sf_pushers + c.push_data_pushers)
+                )
+                avail_sms = max(
+                    cluster_size, max_active_clusters * cluster_size - comm_ctas
+                )
+                eff_clusters = min(eff_clusters, avail_sms // cluster_size)
+            if c.group_hint is not None:
+                group_hint = c.group_hint
+            else:
+                routed_per_rank = c.num_tokens_per_rank * c.num_topk
+                group_hint = wave_aligned_swapab_group_hint(
+                    max_active_clusters=eff_clusters,
+                    intermediate_gateup=c.fc1_out,
+                    tile_m=c.mma_tiler_mnk[0],
+                    token_tile=c.mma_tiler_mnk[1],
+                    cluster_m=c.cluster_shape_mnk[0],
+                    experts_per_rank=c.num_experts_per_rank,
+                    mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                    routed_tokens_per_rank=routed_per_rank,
+                )
+            kernel = Sm90MegaMoESwapABFp8PushKernel(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                adaptive_grouping=c.adaptive_grouping,
+                token_padding_block=token_padding_block,
+                sf_padding_block=math.lcm(SfPaddingBlock, token_tile),
+                static_expert_shape=static_expert_shape,
+                ab_dtype=_kind_to_cutlass_dtype(c.kind),
+                fp8_scale_mode=c.fp8_scale_mode,
+                fp8_accum_mode=c.fp8_accum_mode,
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_routing_weights_before_fc2,
+                epi_flag_batch=c.epi_flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                sf_pusher_cta_count=c.push_sf_pushers,
+                data_pusher_cta_count=c.push_data_pushers,
+                compact_activation=c.push_compact_activation,
+                use_pdl=c.push_use_pdl,
+                load_balance_mode=c.load_balance_mode,
+            )
+            kernel.set_fc1_weight_layout(c.fc1_weight_layout)
+            return kernel, eff_clusters
+
+        eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+        internode = c.enable_nccl_gin or (
+            c.ranks_per_node is not None and c.ranks_per_node < c.world_size
+        )
+        group_hint = c.group_hint
+        if (
+            group_hint is None
+            and c.swap_ab
+            and not internode
+            and not c.generate_c
+            and not c.deterministic
+            and c.fp8_scale_mode in ("blockwise", "per_tensor")
+        ):
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                wave_aligned_swapab_group_hint,
+            )
+
+            routed_per_rank = c.num_tokens_per_rank * c.num_topk
+            group_hint = wave_aligned_swapab_group_hint(
+                max_active_clusters=eff_clusters,
+                intermediate_gateup=c.fc1_out,
+                tile_m=c.mma_tiler_mnk[0],
+                token_tile=c.mma_tiler_mnk[1],
+                cluster_m=c.cluster_shape_mnk[0],
+                experts_per_rank=c.num_experts_per_rank,
+                mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                routed_tokens_per_rank=routed_per_rank,
+            )
+        elif group_hint is None:
+            group_hint = max_active_clusters
 
         kernel_cls = Sm90MegaMoESwapABFp8Kernel if c.swap_ab else Sm90MegaMoEFp8Kernel
         kernel = kernel_cls(
@@ -862,11 +1206,12 @@ class MegaMoEHopperFp8Frontend:
             cluster_shape_mnk=c.cluster_shape_mnk,
             use_2cta_instrs=c.use_2cta_instrs,
             group_hint=group_hint,
+            adaptive_grouping=c.adaptive_grouping,
             token_padding_block=token_padding_block,
             # The activation-SF TMA addresses token tile t of an expert as
-            # (expert SF base + t * N) // N: pad each expert to a multiple of
-            # the token tile (128 for every power-of-two tile, as before).
-            sf_padding_block=_round_up(SfPaddingBlock, token_padding_block),
+            # (expert SF base + t * N) // N: keep each expert's SF base on the
+            # token tile and the 128-row scale boundary.
+            sf_padding_block=math.lcm(SfPaddingBlock, token_tile),
             load_balance_mode=c.load_balance_mode,
             static_expert_shape=static_expert_shape,
             force_static_sched=c.force_static_sched,
@@ -875,7 +1220,7 @@ class MegaMoEHopperFp8Frontend:
             ab_dtype=_kind_to_cutlass_dtype(c.kind),
             sf_vec_size=Fp8E8M0SfVecSize,
             fp8_scale_mode=c.fp8_scale_mode,
-            fc2_activation_scale_k=64,
+            fc2_activation_scale_k=_FP8_FC2_ACTIVATION_SCALE_K,
             fp8_accum_mode=c.fp8_accum_mode,
             pingpong=c.pingpong,
             world_size=c.world_size,
@@ -889,9 +1234,14 @@ class MegaMoEHopperFp8Frontend:
             epi_flag_batch=c.epi_flag_batch,
             flag_batch=c.flag_batch,
             gate_up_clamp=self._gate_up_clamp,
-            dedup_dispatch=c.dedup_dispatch,
             grouped_token_back=c.grouped_token_back,
             combine_format=c.combine_format,
+            rank_dedup=c.effective_rank_dedup,
+            rank_return_dtype=c.rank_return_dtype,
+            balanced_rank_routes=c.balanced_rank_routes,
+            rank_combine_min_copies=c.rank_combine_min_copies,
+            rank_ragged_stripe_rows=c.rank_ragged_stripe_rows,
+            whole_token_inference=c.whole_token_inference,
             active_dispatch_warps=c.active_dispatch_warps,
             compact_pull_buffer=c.compact_pull_buffer,
             fc1_store_offload=c.fc1_store_offload,
@@ -899,8 +1249,41 @@ class MegaMoEHopperFp8Frontend:
             fold_producer_warps=c.fold_producer_warps,
             generate_c=c.generate_c,
             tail_split_pairs=c.tail_split_pairs,
-            dispatch_pull_batch=c.dispatch_pull_batch,
+            ranks_per_node=c.ranks_per_node,
+            enable_nccl_gin=c.enable_nccl_gin,
+            deterministic=c.deterministic,
+            dispatch_pull_rows=c.dispatch_pull_batch,
             dispatch_pull_rotate=c.dispatch_pull_rotate,
+            dispatch_pull_depth=c.dispatch_pull_depth,
+            dispatch_pull_aux_tma=c.dispatch_pull_aux_tma,
+            dispatch_pull_batch=c.dispatch_pull_retire_batch,
+        )
+        kernel.set_fc1_weight_layout(c.fc1_weight_layout)
+
+        return kernel, max_active_clusters
+
+    def _ensure_mega_compiled(self, inputs: MegaMoEHopperFp8Inputs) -> _CompiledMega:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        c = self.config
+        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+        stream_max_clusters = get_stream_max_active_clusters(cluster_size)
+        key = (
+            *self._mega_compile_key(),
+            ("stream_max_active_clusters", stream_max_clusters),
+        )
+        if self._mega is not None and self._mega_key == key:
+            return self._mega
+
+        ensure_not_capturing("cute.compile + symmetric-heap allocation")
+        self._release_workspace()
+
+        import cutlass.cute as cute
+
+        kernel, max_active_clusters = self._build_kernel(
+            max_active_clusters=stream_max_clusters
         )
 
         local_ws_bytes, shared_ws_bytes = kernel.get_workspace_sizes()
@@ -909,7 +1292,30 @@ class MegaMoEHopperFp8Frontend:
             dtype=torch.uint8,
             device="cuda",
         )
-        shared_workspace = sym_zeros((shared_ws_bytes,), torch.uint8)
+        if c.enable_nccl_gin and self._gin_persistent_counters:
+            # A recompile on the same arena: continue the launch / phase
+            # counts its never-reset flags and the NVLink phase expect.
+            restore_persistent_local_counters(
+                kernel, local_workspace, self._gin_persistent_counters
+            )
+        if c.enable_nccl_gin:
+            # Internode: the shared workspace is a slice of the session's
+            # registered NCCL arena (pre-sized at symm-buffer creation; the
+            # shared regions do not depend on the launch geometry).
+            arena = self._gin_arena
+            shared_workspace = self._gin_shared_workspace
+            if arena is None or shared_workspace is None:
+                raise RuntimeError(
+                    "enable_nccl_gin sessions must be created with "
+                    "get_symm_buffer_for_hopper_fp8_mega_moe(enable_nccl_gin=True)."
+                )
+            if shared_workspace.numel() < shared_ws_bytes:
+                raise RuntimeError(
+                    f"GIN arena shared workspace too small: {shared_workspace.numel()} "
+                    f"< {shared_ws_bytes} bytes."
+                )
+        else:
+            shared_workspace = sym_zeros((shared_ws_bytes,), torch.uint8)
         # Publish ownership immediately after the collective allocation. If
         # peer-offset discovery or compilation fails on one rank, the shared
         # autotuner can still release this tensor in all-rank order.
@@ -923,10 +1329,14 @@ class MegaMoEHopperFp8Frontend:
         )
         self._mega = mega
         self._mega_key = None
-        symmetric_base, peer_offsets_list = _compute_peer_offsets(
-            shared_workspace,
-            c.world_size,
-        )
+        if c.enable_nccl_gin:
+            symmetric_base = arena.base
+            peer_offsets_list = arena.peer_offsets
+        else:
+            symmetric_base, peer_offsets_list = _compute_peer_offsets(
+                shared_workspace,
+                c.world_size,
+            )
 
         mega.symmetric_base = symmetric_base
         mega.peer_offsets_list = tuple(peer_offsets_list)
@@ -939,7 +1349,15 @@ class MegaMoEHopperFp8Frontend:
                 device="cuda",
             )
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
-        compile_kwargs["max_active_clusters"] = max_active_clusters
+        # cluster_scale launches a fraction of the occupancy-limited grid; the
+        # default group_hint above keeps the full count (provider runner).
+        # Push kernels already applied cluster_scale and SM reservation inside
+        # _build_kernel().
+        compile_kwargs["max_active_clusters"] = (
+            max_active_clusters
+            if c.dispatch_mode == "push"
+            else max(1, int(max_active_clusters * self.config.cluster_scale))
+        )
         if c.enable_iket:
             compile_kwargs["options"] = "iket"
 
@@ -968,7 +1386,15 @@ class MegaMoEHopperFp8Frontend:
     def _release_workspace(self) -> None:
         if self._mega is not None:
             ensure_not_capturing("workspace release (symmetric-heap free)")
-            free_sym_tensor(self._mega.shared_workspace)
+            # Internode: the shared workspace belongs to the GIN arena.
+            if not self._config.enable_nccl_gin:
+                free_sym_tensor(self._mega.shared_workspace)
+            else:
+                # The arena outlives this compile: keep the counters its flags
+                # are compared against for the next local workspace.
+                self._gin_persistent_counters = save_persistent_local_counters(
+                    self._mega
+                )
         # The cache entry dies with the workspace: if a recompile fails after
         # the free, a stale (_mega, _mega_key) hit would launch against freed
         # symmetric memory.
@@ -1086,7 +1512,6 @@ class MegaMoEHopperFp8Frontend:
             ("activation_sf", inputs.activation_sf),
             ("topk_idx", inputs.topk_idx),
             ("topk_weights", inputs.topk_weights),
-            ("output_activation", inputs.output_activation),
         )
         for name, tensor in token_tensors:
             _require_cuda(name, tensor)
@@ -1096,7 +1521,23 @@ class MegaMoEHopperFp8Frontend:
                     f"activation.shape[0] ({buf_tokens})."
                 )
 
-        if inputs.output_activation.shape != (buf_tokens, c.hidden):
+        _require_cuda("output_activation", inputs.output_activation)
+        out_shape = tuple(inputs.output_activation.shape)
+        allow_partial_output = (
+            not c.in_kernel_fc2_reduce
+            and not c.enable_nccl_gin
+            and c.effective_rank_dedup == "off"
+            and not c.whole_token_inference
+        )
+        if (
+            allow_partial_output
+            and len(out_shape) == 2
+            and 0 < out_shape[0] <= buf_tokens
+        ):
+            # Direct output: the standalone TopkReduce grid follows
+            # output_activation.shape[0], so a partial-batch caller buffer is valid.
+            out_shape = (buf_tokens, out_shape[1])
+        if out_shape != (buf_tokens, c.hidden):
             raise ValueError(
                 "output_activation must have shape "
                 f"({buf_tokens}, {c.hidden}), "
@@ -1294,12 +1735,25 @@ class MegaMoEHopperFp8Frontend:
             )
 
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        # The offset table covers this NVLink domain only (= the world on a
+        # single node); internode traffic goes through the GIN arena.
+        node_ranks = c.ranks_per_node if c.enable_nccl_gin else c.world_size
         peer_rank_ptr_mapper_host = SymBufferHost(
             base_addr=mega.symmetric_base,
             offsets=tuple(mega.peer_offsets_list),
-            rank_idx=c.rank,
-            num_max_ranks=c.world_size,
+            rank_idx=c.rank % node_ranks,
+            num_max_ranks=node_ranks,
         )
+        gin_kwargs = {}
+        if c.enable_nccl_gin:
+            import cutlass
+
+            gin_dev_comm, gin_window = self._gin_arena.kernel_handles()
+            gin_kwargs = dict(
+                gin_dev_comm=gin_dev_comm,
+                gin_window=gin_window,
+                gin_window_base=cutlass.Int64(self._gin_arena.base),
+            )
 
         return dict(
             activation=self._to_cute(inputs.activation),
@@ -1330,6 +1784,7 @@ class MegaMoEHopperFp8Frontend:
             shared_workspace=self._to_cute_ptr(mega.shared_workspace),
             peer_rank_ptr_mapper_host=peer_rank_ptr_mapper_host,
             stream=stream,
+            **gin_kwargs,
         )
 
 
@@ -1417,6 +1872,8 @@ class MegaMoEHopperFp8SymmBuffer:
     # launch cache keys (data_ptrs) stay stable across launches.
     _unit_scales: Dict[Tuple[str, int], torch.Tensor] = field(default_factory=dict)
     _destroyed: bool = False
+    # Internode: the registered NCCL GIN arena every buffer above lives in.
+    _gin_arena: Optional[Any] = None
 
     @property
     def fc1_c(self) -> Optional[torch.Tensor]:
@@ -1432,6 +1889,9 @@ class MegaMoEHopperFp8SymmBuffer:
             free_sym_tensor(root)
         self._sym_roots.clear()
         self._unit_scales.clear()
+        if self._gin_arena is not None:
+            self._gin_arena.close()
+            self._gin_arena = None
         self._destroyed = True
 
     @property
@@ -1475,6 +1935,13 @@ def resolve_hopper_fp8_mega_moe_config(
     dedup_dispatch: bool = False,
     grouped_token_back: bool = False,
     combine_format: str = "bf16",
+    rank_dedup: str = "off",
+    rank_return_dtype: str = "bf16",
+    rank_combine_min_copies: int = 3,
+    rank_ragged_stripe_rows: int = 0,
+    whole_token_inference: bool = False,
+    balanced_rank_routes: bool = False,
+    fc1_weight_layout: str = "interleaved",
     active_dispatch_warps: int = 1,
     compact_pull_buffer: bool = True,
     dispatch_pull_batch: Optional[int] = None,
@@ -1483,6 +1950,7 @@ def resolve_hopper_fp8_mega_moe_config(
     fc1_early_done_publish: bool = False,
     fold_producer_warps: bool = True,
     generate_c: bool = False,
+    deterministic: bool = False,
     apply_routing_weights_before_fc2: bool = True,
     load_balance_mode: Literal["static", "atomic_counter"] = "static",
     # None = the heuristic table's per-bucket value (manual geometry: the
@@ -1493,6 +1961,10 @@ def resolve_hopper_fp8_mega_moe_config(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
+    ranks_per_node: Optional[int] = None,
+    enable_nccl_gin: bool = False,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperFp8Config:
     """Resolve the complete constructor config without GPU work or allocation."""
     if hidden % 64 != 0 or intermediate % 64 != 0:
@@ -1531,7 +2003,10 @@ def resolve_hopper_fp8_mega_moe_config(
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mnk=cluster_shape_mnk,
             accum_mode=fp8_accum_mode,
-            fc2_activation_scale_k=64,
+            world_size=world_size,
+            num_experts=num_total_experts,
+            num_topk=num_topk,
+            fc2_activation_scale_k=_FP8_FC2_ACTIVATION_SCALE_K,
         )
         launch = selection.config
         swap_ab = launch.swap_ab
@@ -1555,7 +2030,18 @@ def resolve_hopper_fp8_mega_moe_config(
             default_knobs,
         )
 
-        geometry = default_knobs(num_max_tokens, fp8_scale_mode=fp8_scale_mode)
+        geometry = default_knobs(
+            num_max_tokens,
+            fp8_scale_mode=fp8_scale_mode,
+            world_size=world_size,
+            num_experts=num_total_experts,
+            num_topk=num_topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            generate_c=generate_c,
+            deterministic=deterministic,
+            ranks_per_node=ranks_per_node,
+        )
         if isinstance(knobs, dict):
             resolved = dict(knobs)
         else:
@@ -1569,6 +2055,9 @@ def resolve_hopper_fp8_mega_moe_config(
                 topk=num_topk,
                 max_tokens=num_max_tokens,
                 gate_up_clamp=clamp,
+                generate_c=generate_c,
+                deterministic=deterministic,
+                ranks_per_node=ranks_per_node,
             )
         # The table row's scheduler companions (group_hint / tail_split_pairs)
         # were tuned together with its geometry: keep them only while the
@@ -1578,6 +2067,17 @@ def resolve_hopper_fp8_mega_moe_config(
             "group_hint": geometry.pop("group_hint"),
             "tail_split_pairs": geometry.pop("tail_split_pairs"),
         }
+        if geometry.pop("adaptive_grouping", False):
+            table_defaults["adaptive_grouping"] = True
+        # The workload policy's scheduling companions travel the same way.
+        for name in (
+            "epi_flag_batch",
+            "active_dispatch_warps",
+            "cluster_scale",
+            "dispatch_pull_depth",
+        ):
+            if name in geometry:
+                table_defaults[name] = geometry.pop(name)
         cached_geometry = {k: resolved[k] for k in GEOMETRY_KNOBS if k in resolved}
         if any(geometry[k] != v for k, v in cached_geometry.items()):
             table_defaults = {}
@@ -1597,8 +2097,15 @@ def resolve_hopper_fp8_mega_moe_config(
             knob_overrides.pop("token_back_mode", None)
         if group_hint is not None:
             knob_overrides.pop("group_hint", None)
+        # The load-aware mode belongs to the hint it was selected with: keep it
+        # only from the source that supplies the hint, never with a caller's.
+        hint_source = resolved if "group_hint" in resolved else table_defaults
+        if group_hint is not None or not hint_source.get("adaptive_grouping"):
+            knob_overrides.pop("adaptive_grouping", None)
         if tail_split_pairs is not None:
             knob_overrides.pop("tail_split_pairs", None)
+        if cluster_scale is not None:
+            knob_overrides.pop("cluster_scale", None)
         # The combine wire (dedup + format) is a collective correctness
         # setting the caller passes explicitly; a cached sweep entry must not
         # silently switch it.
@@ -1620,9 +2127,11 @@ def resolve_hopper_fp8_mega_moe_config(
         tactic_batch = knob_overrides.get("dispatch_pull_batch", 1)
         if tactic_batch > 1 and (
             caller_dispatch_token_back
-            or (dedup_dispatch and "dedup_dispatch" not in knob_overrides)
+            or (dedup_dispatch and "dedup_dispatch" not in resolved)
             or (
-                "active_dispatch_warps" not in knob_overrides
+                # The tactic's own dispatch-warp count (the heuristic's
+                # scheduling companion does not set the tactic's layout).
+                "active_dispatch_warps" not in resolved
                 and tactic_batch * active_dispatch_warps > 4
             )
         ):
@@ -1633,6 +2142,167 @@ def resolve_hopper_fp8_mega_moe_config(
         # An explicit batch keeps its rows in the 4-slot pull buffer.
         compact_pull_buffer = False
         knob_overrides.pop("compact_pull_buffer", None)
+
+    env_dispatch_mode = (
+        os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    )
+    requested_dispatch_mode = (
+        env_dispatch_mode
+        if (dispatch_mode == "auto" and env_dispatch_mode in ("auto", "pull", "push"))
+        else dispatch_mode
+    )
+    if requested_dispatch_mode not in ("auto", "pull", "push"):
+        raise ValueError(
+            f"dispatch_mode must be 'auto', 'pull', or 'push', got {requested_dispatch_mode!r}"
+        )
+
+    internode = enable_nccl_gin or (
+        ranks_per_node is not None and ranks_per_node < world_size
+    )
+    if rank_dedup == "auto":
+        rank_dedup = "off"
+        if (
+            not internode
+            and balanced_rank_routes
+            and kind == "fp8_e4m3"
+            and fp8_scale_mode in ("blockwise", "per_tensor")
+            and not manual_geometry
+            and not isinstance(knobs, dict)
+            and knobs != "auto"
+            and not dedup_dispatch
+            and not grouped_token_back
+            and combine_format == "bf16"
+            and not in_kernel_fc2_reduce
+            and not token_back_by_dispatch
+            and token_back_mode is None
+            and knob_overrides.get("token_back_mode", "epi_warps") == "epi_warps"
+            and group_hint is None
+            and fold_producer_warps
+            and active_dispatch_warps == 1
+            and dispatch_pull_batch is None
+            and generate_c == deterministic
+        ):
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                workload_from_forward_context,
+            )
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+                select_hopper_fp8_comm_policy,
+            )
+
+            comm_wl = workload_from_forward_context(
+                num_max_tokens,
+                num_topk=num_topk,
+                world_size=world_size,
+                num_total_experts=num_total_experts,
+                hidden=hidden,
+                intermediate_gateup=2 * intermediate,
+            )
+            dev_name = (
+                torch.cuda.get_device_name(torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else ""
+            )
+            comm_policy = select_hopper_fp8_comm_policy(
+                comm_wl,
+                scale_mode=fp8_scale_mode,
+                device_name=dev_name,
+                automatic_rank_dedup=True,
+                rank_return_dtype=rank_return_dtype,
+                generate_c=generate_c,
+                deterministic=deterministic,
+                gate_up_clamp=clamp,
+            )
+            if comm_policy.rank_dedup != "off":
+                rank_dedup = comm_policy.rank_dedup
+            if comm_policy.token_back_mode is not None:
+                token_back_mode = comm_policy.token_back_mode
+                knob_overrides.pop("token_back_mode", None)
+
+    resolved_dispatch_mode: Literal["pull", "push"] = "pull"
+    push_compact_activation = False
+    push_data_pushers = 1 if num_max_tokens <= 4 else (2 if num_max_tokens <= 16 else 4)
+    push_sf_pushers = 1 if fp8_scale_mode == "blockwise" else 0
+    push_sm_reserve: Literal["all", "resident", "none"] = (
+        "all" if num_max_tokens <= 2 else "resident"
+    )
+    push_use_pdl = True
+
+    if requested_dispatch_mode in ("auto", "push"):
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            select_hopper_fp8_push_policy,
+            validate_hopper_dispatch_mode,
+            workload_from_forward_context,
+        )
+
+        push_workload = workload_from_forward_context(
+            num_max_tokens,
+            num_topk=num_topk,
+            world_size=world_size,
+            num_total_experts=num_total_experts,
+            hidden=hidden,
+            intermediate_gateup=2 * intermediate,
+        )
+        push_policy = select_hopper_fp8_push_policy(
+            push_workload,
+            scale_mode=fp8_scale_mode,
+            generate_c=generate_c,
+            deterministic=deterministic,
+        )
+        effective_tb = (
+            knob_overrides.get("token_back_mode", token_back_mode)
+            if not token_back_by_dispatch
+            else "reuse_dispatch_warps"
+        )
+        push_eligible = (
+            not internode
+            and not generate_c
+            and not deterministic
+            and not manual_geometry
+            and not isinstance(knobs, dict)
+            and knobs != "auto"
+            and fp8_scale_mode in ("blockwise", "per_tensor")
+            and not dedup_dispatch
+            and not grouped_token_back
+            and rank_dedup == "off"
+            and combine_format == "bf16"
+            and not in_kernel_fc2_reduce
+            and effective_tb in (None, "epi_warps")
+            and fold_producer_warps
+            and active_dispatch_warps == 1
+            and dispatch_pull_batch is None
+            and dispatch_pull_rotate is None
+        )
+        if requested_dispatch_mode == "push":
+            validate_hopper_dispatch_mode(
+                "push", generate_c=generate_c, deterministic=deterministic
+            )
+            if internode:
+                raise ValueError("dispatch_mode='push' is intranode-only.")
+            resolved_dispatch_mode = "push"
+        elif push_eligible and push_policy is not None:
+            resolved_dispatch_mode = "push"
+
+        if resolved_dispatch_mode == "push":
+            if push_policy is not None and not manual_geometry:
+                swap_ab = True
+                pingpong = False
+                mma_tiler_mnk = push_policy.mma_tiler_mnk
+                cluster_shape_mnk = push_policy.cluster_shape_mnk
+                tail_split_pairs = False
+                push_sm_reserve = push_policy.sm_reserve
+                push_data_pushers = push_policy.data_pushers
+                push_sf_pushers = push_policy.sf_pushers
+                knob_overrides.pop("group_hint", None)
+                knob_overrides.pop("tail_split_pairs", None)
+                knob_overrides.pop("adaptive_grouping", None)
+                knob_overrides.pop("token_back_mode", None)
+                knob_overrides.pop("dispatch_pull_depth", None)
+                knob_overrides.pop("dispatch_pull_batch", None)
+                knob_overrides.pop("dispatch_pull_rotate", None)
+                knob_overrides.pop("dispatch_pull_aux_tma", None)
+                knob_overrides.pop("dispatch_pull_retire_batch", None)
+                if group_hint is None:
+                    group_hint = None
 
     cfg = MegaMoEHopperFp8Config(
         rank=rank,
@@ -1656,6 +2326,13 @@ def resolve_hopper_fp8_mega_moe_config(
         dedup_dispatch=dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
+        rank_dedup=rank_dedup,
+        rank_return_dtype=rank_return_dtype,
+        rank_combine_min_copies=rank_combine_min_copies,
+        rank_ragged_stripe_rows=rank_ragged_stripe_rows,
+        whole_token_inference=whole_token_inference,
+        balanced_rank_routes=balanced_rank_routes,
+        fc1_weight_layout=fc1_weight_layout,
         active_dispatch_warps=active_dispatch_warps,
         compact_pull_buffer=compact_pull_buffer,
         dispatch_pull_batch=1,
@@ -1664,6 +2341,7 @@ def resolve_hopper_fp8_mega_moe_config(
         fc1_early_done_publish=fc1_early_done_publish,
         fold_producer_warps=fold_producer_warps,
         generate_c=generate_c,
+        deterministic=deterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
         load_balance_mode=load_balance_mode,
         group_hint=group_hint,
@@ -1672,6 +2350,15 @@ def resolve_hopper_fp8_mega_moe_config(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
+        ranks_per_node=ranks_per_node,
+        enable_nccl_gin=enable_nccl_gin,
+        dispatch_mode=resolved_dispatch_mode,
+        push_compact_activation=push_compact_activation,
+        push_data_pushers=push_data_pushers,
+        push_sf_pushers=push_sf_pushers,
+        push_sm_reserve=push_sm_reserve,
+        push_use_pdl=push_use_pdl,
     )
     # Validate explicit pull settings together with the tactic's final layout.
     if dispatch_pull_batch is not None:
@@ -1720,6 +2407,13 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
     dedup_dispatch: bool = False,
     grouped_token_back: bool = False,
     combine_format: str = "bf16",
+    rank_dedup: str = "off",
+    rank_return_dtype: str = "bf16",
+    rank_combine_min_copies: int = 3,
+    rank_ragged_stripe_rows: int = 0,
+    whole_token_inference: bool = False,
+    balanced_rank_routes: bool = False,
+    fc1_weight_layout: str = "interleaved",
     active_dispatch_warps: int = 1,
     compact_pull_buffer: bool = True,
     dispatch_pull_batch: Optional[int] = None,
@@ -1728,6 +2422,7 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
     fc1_early_done_publish: bool = False,
     fold_producer_warps: bool = True,
     generate_c: bool = False,
+    deterministic: bool = False,
     apply_routing_weights_before_fc2: bool = True,
     load_balance_mode: Literal["static", "atomic_counter"] = "static",
     group_hint: Optional[int] = None,
@@ -1736,6 +2431,10 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
+    ranks_per_node: Optional[int] = None,
+    enable_nccl_gin: bool = False,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperFp8SymmBuffer:
     """Allocate symmetric-heap inputs + combine staging for one SM90 FP8 session.
 
@@ -1753,8 +2452,9 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
     ``num_max_tokens``) when ALL four are ``None``.  Setting any one of them
     switches to manual mode: unset knobs fall back to the drop driver's
     defaults (``swap_ab=False``, ``pingpong=False``, tiler (64, 128, 128)
-    native / (256, 32, 128) swap-AB / (128, 32, 128) swap-AB ping-pong,
-    cluster (1, 1, 1)).
+    native ((64, 256, 128) blockwise) / (256, 32, 128) swap-AB / (128, 32,
+    128) swap-AB ping-pong, cluster (1, 1, 1)).  Blockwise needs N=256
+    native / M=256 swap-AB tiles and no ping-pong.
     ``gate_up_clamp`` sets the kernel gate-up clamp.  ``activation_clamp`` is
     a deprecated alias for ``gate_up_clamp``.
     ``intermediate`` is the post-SwiGLU width, matching the SM100 frontends
@@ -1792,6 +2492,13 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
         dedup_dispatch=dedup_dispatch,
         grouped_token_back=grouped_token_back,
         combine_format=combine_format,
+        rank_dedup=rank_dedup,
+        rank_return_dtype=rank_return_dtype,
+        rank_combine_min_copies=rank_combine_min_copies,
+        rank_ragged_stripe_rows=rank_ragged_stripe_rows,
+        whole_token_inference=whole_token_inference,
+        balanced_rank_routes=balanced_rank_routes,
+        fc1_weight_layout=fc1_weight_layout,
         active_dispatch_warps=active_dispatch_warps,
         compact_pull_buffer=compact_pull_buffer,
         dispatch_pull_batch=dispatch_pull_batch,
@@ -1800,6 +2507,7 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
         fc1_early_done_publish=fc1_early_done_publish,
         fold_producer_warps=fold_producer_warps,
         generate_c=generate_c,
+        deterministic=deterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
         load_balance_mode=load_balance_mode,
         group_hint=group_hint,
@@ -1808,6 +2516,10 @@ def get_symm_buffer_for_hopper_fp8_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=cluster_scale,
+        ranks_per_node=ranks_per_node,
+        enable_nccl_gin=enable_nccl_gin,
+        dispatch_mode=dispatch_mode,
     )
     return _get_symm_buffer_for_hopper_fp8_mega_moe_from_resolved_config(cfg)
 
@@ -1826,6 +2538,8 @@ def _get_symm_buffer_for_hopper_fp8_mega_moe_from_resolved_config(
     intermediate = cfg.intermediate
     rank = cfg.rank
     world_size = cfg.world_size
+    if cfg.enable_nccl_gin:
+        return _get_internode_symm_buffer(cfg, frontend)
 
     sym_roots: list[torch.Tensor] = []
     x, x_root = _sym_zeros_byte_view_1b((num_max_tokens, hidden), data_dtype)
@@ -1880,6 +2594,89 @@ def _get_symm_buffer_for_hopper_fp8_mega_moe_from_resolved_config(
         output_activation=output_activation,
         _frontend=frontend,
         _sym_roots=sym_roots,
+    )
+
+
+def _get_internode_symm_buffer(
+    cfg: MegaMoEHopperFp8Config,
+    frontend: MegaMoEHopperFp8Frontend,
+) -> MegaMoEHopperFp8SymmBuffer:
+    """Internode session: carve every peer-visible buffer out of one GIN arena.
+
+    The arena is registered once (window registration is collective), so it is
+    sized here for the inputs, the output and the kernel's shared workspace
+    (whose regions depend only on the problem shape, not on the launch
+    geometry a later knob change may pick).  NVSHMEM is never initialised.
+    """
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.token_comm import (
+        TokenInPullTokenBackPush,
+    )
+
+    from .gin_arena import GinArena
+
+    if cfg.ranks_per_node is None:
+        raise ValueError("enable_nccl_gin requires ranks_per_node.")
+    if cfg.in_kernel_fc2_reduce:
+        raise NotImplementedError(
+            "enable_nccl_gin requires the separate (internode) TopkReduce."
+        )
+    num_nodes = cfg.world_size // cfg.ranks_per_node
+    t_max = cfg.num_tokens_per_rank
+    hidden = cfg.hidden
+    kernel, _ = frontend._build_kernel()
+    _, shared_ws_bytes = kernel.get_workspace_sizes()
+    if cfg.blockwise:
+        sf_shape = (t_max, _round_up(hidden // _FP8_BLOCK_SCALE_K, 4))
+        sf_dtype = torch.float32
+    else:
+        sf_shape = (t_max, _round_up(_ceil_div(hidden, _FP8_E8M0_SF_VEC_SIZE), 4))
+        sf_dtype = torch.uint8
+    plan = [
+        ((t_max, hidden), torch.uint8),
+        (sf_shape, sf_dtype),
+        ((t_max, cfg.num_topk), torch.int64),
+        ((t_max, cfg.num_topk), torch.float32),
+        ((t_max, hidden), torch.bfloat16),
+        ((shared_ws_bytes,), torch.uint8),
+    ]
+    capacity = sum(GinArena.padded_bytes(sh, dt) for sh, dt in plan) + 4096
+    arena = GinArena(
+        rank=cfg.rank,
+        world_size=cfg.world_size,
+        ranks_per_node=cfg.ranks_per_node,
+        capacity_bytes=capacity,
+        signal_count=TokenInPullTokenBackPush.internode_signal_count(num_nodes),
+    )
+    x = arena.alloc((t_max, hidden), torch.uint8).view(cfg.torch_ab_dtype)
+    if cfg.blockwise:
+        x_sf = arena.alloc(sf_shape, torch.float32)
+    else:
+        x_sf = arena.alloc(sf_shape, torch.uint8).view(_E8M0_SCALE_DTYPE)
+    topk_idx = arena.alloc((t_max, cfg.num_topk), torch.int64)
+    topk_idx.fill_(-1)
+    topk_weights = arena.alloc((t_max, cfg.num_topk), torch.float32)
+    output_activation = arena.alloc((t_max, hidden), torch.bfloat16)
+    frontend._gin_arena = arena
+    frontend._gin_shared_workspace = arena.alloc((shared_ws_bytes,), torch.uint8)
+    torch.cuda.synchronize()
+    return MegaMoEHopperFp8SymmBuffer(
+        num_total_experts=cfg.num_total_experts,
+        num_max_tokens=t_max,
+        num_topk=cfg.num_topk,
+        hidden=hidden,
+        intermediate=cfg.intermediate,
+        rank=cfg.rank,
+        world_size=cfg.world_size,
+        kind=cfg.kind,
+        fp8_scale_mode=cfg.fp8_scale_mode,
+        x=x,
+        x_sf=x_sf,
+        topk_idx=topk_idx,
+        topk_weights=topk_weights,
+        output_activation=output_activation,
+        _frontend=frontend,
+        _sym_roots=[],
+        _gin_arena=arena,
     )
 
 
@@ -1950,6 +2747,36 @@ def _build_inputs(
     )
 
 
+def _fp8_reducer_can_write(
+    y: Optional[torch.Tensor],
+    n: int,
+    frontend: MegaMoEHopperFp8Frontend,
+) -> bool:
+    """Whether the standalone top-k reducer may store directly into ``y``."""
+    c = frontend.config
+    return (
+        y is not None
+        and n > 0
+        and not c.in_kernel_fc2_reduce
+        and not c.enable_nccl_gin
+        and c.effective_rank_dedup == "off"
+        and not c.whole_token_inference
+        and y.is_cuda
+        and y.device.index == torch.cuda.current_device()
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+
+
+def _forget_fp8_caller_output_launch(frontend: MegaMoEHopperFp8Frontend) -> None:
+    mega = frontend._mega
+    if mega is not None:
+        mega.launch_key = None
+        mega.launch_kwargs = None
+        mega.launch_output = None
+        mega.launch_exe = None
+
+
 def hopper_fp8_mega_moe(
     y: Optional[torch.Tensor],
     transformed_l1: TransformedFp8Weights,
@@ -1961,6 +2788,7 @@ def hopper_fp8_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     sync: bool = False,
+    direct_output: bool = False,
 ) -> Optional[torch.Tensor]:
     """Launch the fused SM90 FP8 MegaMoE kernel (dispatch + fc1 + fc2 + combine).
 
@@ -2028,18 +2856,35 @@ def hopper_fp8_mega_moe(
 
     inputs = _build_inputs(symm_buffer, transformed_l1, transformed_l2)
 
-    # The kernel reduces the top-k combine internally and writes the final 2D
-    # (T, hidden) output; no host-side reduction is needed.  Launch the full
-    # padded buffer (topk_idx[n:] == -1 marks the pad rows) and copy the live
-    # [:n] rows out -- matches the reference driver, which does not slice.
-    out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+    direct = direct_output and _fp8_reducer_can_write(y, n, symm_buffer._frontend)
+    if direct:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+            adopt_launch,
+            launch_cached,
+        )
+
+        inputs.output_activation = y
+        if launch_cached(symm_buffer._frontend, inputs):
+            out = y
+        else:
+            try:
+                out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+                adopt_launch(symm_buffer._frontend, inputs)
+            finally:
+                _forget_fp8_caller_output_launch(symm_buffer._frontend)
+    else:
+        # The kernel reduces the top-k combine internally and writes the final 2D
+        # (T, hidden) output; no host-side reduction is needed.  Launch the full
+        # padded buffer (topk_idx[n:] == -1 marks the pad rows) and copy the live
+        # [:n] rows out -- matches the reference driver, which does not slice.
+        out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
     if y is None:
         # Zero-copy: the caller consumes the workspace view under stream
         # ordering (valid until the next launch on this session's buffers).
         result = out[:n] if out is not None else symm_buffer.output_activation[:0]
     else:
         result = None
-        if out is not None:
+        if not direct and out is not None:
             y.copy_(out[:n])
     if sync and not torch.cuda.is_current_stream_capturing():
         torch.cuda.synchronize()

@@ -66,16 +66,26 @@ def row_normaliser(
     c: Float32,
     sinks: cutlass.Constexpr,
     partial=None,
+    *,
+    zero_empty: cutlass.Constexpr = False,
 ):
     """``(inv, m, l)`` of a row from its final ``(m, l)``: ``div(1, l)`` and the pair as given in a kernel without sinks
     (``sinks`` False: no sink code is emitted) and for a row stored as a partial (``partial``, a run-time flag; ``None`` at
     a site that only completes rows); otherwise the sink step with ``mSink[head]`` -- ``mul(a, div(1, l'))`` and the merged
-    ``(m', l')`` that the LSE member reads."""
+    ``(m', l')`` that the LSE member reads. ``zero_empty`` (the mask modes whose keys are data, which have no sink member): a
+    row without a visible key (``l == +0``) takes ``+0`` in the place of the reciprocal, so it stores ``+0``
+    (``spec.output_elem_or_zero``); its ``(m, l) = (-inf, +0)`` give the LSE member ``-inf`` (``spec.lse_term_or_empty``)."""
+    assert not (sinks and zero_empty), (
+        "a mask mode whose keys are data has no sink member"
+    )
     m_s = m
     l_s = l
     inv = Float32(0.0)
     if cutlass.const_expr(not sinks):
         inv = CuteF32.div(Float32(1.0), l)
+        if cutlass.const_expr(zero_empty):
+            if l == Float32(0.0):
+                inv = Float32(0.0)
     else:
         if cutlass.const_expr(partial is None):
             m_s, l_s, inv = _sink_row(m, l, mSink[head], c)

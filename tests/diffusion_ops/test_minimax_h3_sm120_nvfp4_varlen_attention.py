@@ -691,6 +691,7 @@ def test_minimax_h3_sm120_owner_asks_cuda_when_the_call_device_is_not_current(
     assert quant_ops._owner(0, raw) == (0, raw)
 
 
+@pytest.mark.gpu_resources(count=2)
 @requires_sm120
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_minimax_h3_sm120_varlen_attention_nvfp4_capture_on_another_device(

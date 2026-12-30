@@ -23,9 +23,12 @@ They do not generate selections or register an autograd function.
      - 12 / 1
      - SM100, SM103
 
-Both require head dimension 256. Outputs are BF16 ``[T, Hq, 256]``, FP32
-output before casting with the same shape, and FP32 **natural-log** LSE
-``[Hq, T]``. Empty selections produce zero output and negative-infinity LSE.
+Both require head dimension 256 and return ``(out, out_fp32, lse)``.
+``out`` is BF16 ``[T, Hq, 256]`` and ``lse`` is FP32 **natural-log** LSE
+``[Hq, T]``. ``out_fp32`` is the FP32 output before the BF16 cast, with the
+same shape as ``out``. When cuDNN Frontend omits it, FlashInfer returns
+``None`` in its place rather than casting ``out`` back to FP32.
+Empty selections produce zero output and negative-infinity LSE.
 All tensors must be contiguous on one CUDA device. cuDNN validates tensor
 metadata and compiler support; packed sequence boundaries and selection values
 are caller contracts and are not copied to the host for validation.

@@ -43,6 +43,7 @@ from ...cute_dsl.fp4_common import (
     st_global_u64,
 )
 from ...cute_dsl.utils import get_num_sm
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ..quantization_cute_dsl_utils import (
     # MXFP4 Constants
     MXFP4_SF_VEC_SIZE,
@@ -980,6 +981,17 @@ class MXFP4QuantizeTile128x4Kernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_CUTE_DSL_MODULE = "mxfp4_quantize"
+
+
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    from ...cute_dsl import fp4_common
+    from .. import quantization_cute_dsl_utils
+
+    return (__file__, fp4_common.__file__, quantization_cute_dsl_utils.__file__)
+
+
 @functools.cache
 def _get_compiled_kernel_mxfp4_tile128x4(
     is_bfloat16: bool,
@@ -1004,16 +1016,21 @@ def _get_compiled_kernel_mxfp4_tile128x4(
         cutlass.Uint8, (sym_scale_size,), assumed_align=16
     )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        input_fake,
-        output_fake,
-        scales_fake,
-        Int32(1),  # Dummy M
-        Int32(128),  # Dummy padded_M
-        Int32(1),  # Dummy num_blocks
-        stream_fake,
-        options="--enable-tvm-ffi",
+    compiled_kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        f"tile128x4g{col_groups}_bf16{int(is_bfloat16)}_k{K}_pdl{int(enable_pdl)}",
+        lambda: cute.compile(
+            kernel_obj,
+            input_fake,
+            output_fake,
+            scales_fake,
+            Int32(1),  # Dummy M
+            Int32(128),  # Dummy padded_M
+            Int32(1),  # Dummy num_blocks
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
     return compiled_kernel, kernel_obj.col_tiles
 
@@ -1059,16 +1076,21 @@ def _get_compiled_kernel_mxfp4(
             cutlass_dtype, K, enable_pdl, use_4t_per_sf
         )
 
-        compiled_kernel = cute.compile(
-            linear_obj,
-            input_fake,
-            output_fake,
-            scales_fake,
-            Int32(1),  # Dummy M
-            Int32(1),  # Dummy total_sf_blocks
-            Int32(1),  # Dummy num_blocks
-            stream_fake,
-            options="--enable-tvm-ffi",
+        compiled_kernel = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE,
+            f"linear_bf16{int(is_bfloat16)}_k{K}_pdl{int(enable_pdl)}_4t{int(use_4t_per_sf)}",
+            lambda: cute.compile(
+                linear_obj,
+                input_fake,
+                output_fake,
+                scales_fake,
+                Int32(1),  # Dummy M
+                Int32(1),  # Dummy total_sf_blocks
+                Int32(1),  # Dummy num_blocks
+                stream_fake,
+                options="--enable-tvm-ffi",
+            ),
+            extra_key_files=_kernel_source_files(),
         )
 
         return compiled_kernel, linear_obj.SF_BLOCKS_PER_TB
@@ -1077,16 +1099,22 @@ def _get_compiled_kernel_mxfp4(
             cutlass_dtype, K, enable_pdl, use_4t_per_sf, sf_layout=sf_layout
         )
 
-        compiled_kernel = cute.compile(
-            swizzled_obj,
-            input_fake,
-            output_fake,
-            scales_fake,
-            Int32(1),  # Dummy M
-            Int32(128),  # Dummy padded_M
-            Int32(1),  # Dummy num_blocks
-            stream_fake,
-            options="--enable-tvm-ffi",
+        compiled_kernel = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE,
+            f"swizzled_bf16{int(is_bfloat16)}_k{K}_sf{sf_layout}"
+            f"_pdl{int(enable_pdl)}_4t{int(use_4t_per_sf)}",
+            lambda: cute.compile(
+                swizzled_obj,
+                input_fake,
+                output_fake,
+                scales_fake,
+                Int32(1),  # Dummy M
+                Int32(128),  # Dummy padded_M
+                Int32(1),  # Dummy num_blocks
+                stream_fake,
+                options="--enable-tvm-ffi",
+            ),
+            extra_key_files=_kernel_source_files(),
         )
 
         return compiled_kernel, swizzled_obj.rows_per_block
@@ -1177,57 +1205,57 @@ def mxfp4_quantize_cute_dsl(
     # On GPUs with few SMs (DGX Spark), 4T/SF's coalesced access is needed.
     use_4t = num_sm <= _LOW_SM_THRESHOLD
 
-    # Get or compile kernel (device-independent)
-    kernel_fn, block_unit = _get_compiled_kernel_mxfp4(
-        is_bfloat16, k, sf_layout, enable_pdl, use_4t
-    )
-
-    if sf_layout == SF_LAYOUT_LINEAR:
-        total_sf_blocks = m * num_sf_blocks_per_row
-        scale_output_size = total_sf_blocks
-
-        sf_blocks_per_tb = block_unit
-        num_blocks = min(
-            (total_sf_blocks + sf_blocks_per_tb - 1) // sf_blocks_per_tb,
-            target_grid,
+    with torch.cuda.device(input.device):
+        kernel_fn, block_unit = _get_compiled_kernel_mxfp4(
+            is_bfloat16, k, sf_layout, enable_pdl, use_4t
         )
 
-        fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
-        scale_output = torch.empty(
-            scale_output_size, dtype=torch.uint8, device=input.device
-        )
+        if sf_layout == SF_LAYOUT_LINEAR:
+            total_sf_blocks = m * num_sf_blocks_per_row
+            scale_output_size = total_sf_blocks
 
-        kernel_fn(input, fp4_output, scale_output, m, total_sf_blocks, num_blocks)
-    else:
-        scale_output_size = padded_m * padded_sf_cols
-
-        use_tile = (
-            is_sm107
-            and sf_layout == SF_LAYOUT_128x4
-            and _use_sm107_tile128x4(m, k, input.element_size())
-        )
-        if use_tile:
-            # SM107 only: 128-row tiles with shared-memory-staged scales.
-            kernel_fn, col_tiles = _get_compiled_kernel_mxfp4_tile128x4(
-                is_bfloat16, k, enable_pdl, _TILE128X4_COL_GROUPS
-            )
+            sf_blocks_per_tb = block_unit
             num_blocks = min(
-                (padded_m // ROW_TILE_SIZE) * col_tiles,
-                num_sm * _TILE128X4_BLOCKS_PER_SM,
-            )
-        else:
-            rows_per_block = block_unit
-            num_blocks = min(
-                (padded_m + rows_per_block - 1) // rows_per_block,
+                (total_sf_blocks + sf_blocks_per_tb - 1) // sf_blocks_per_tb,
                 target_grid,
             )
 
-        fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
-        scale_output = torch.empty(
-            scale_output_size, dtype=torch.uint8, device=input.device
-        )
+            fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
+            scale_output = torch.empty(
+                scale_output_size, dtype=torch.uint8, device=input.device
+            )
 
-        kernel_fn(input, fp4_output, scale_output, m, padded_m, num_blocks)
+            kernel_fn(input, fp4_output, scale_output, m, total_sf_blocks, num_blocks)
+        else:
+            scale_output_size = padded_m * padded_sf_cols
+
+            use_tile = (
+                is_sm107
+                and sf_layout == SF_LAYOUT_128x4
+                and _use_sm107_tile128x4(m, k, input.element_size())
+            )
+            if use_tile:
+                # SM107 only: 128-row tiles with shared-memory-staged scales.
+                kernel_fn, col_tiles = _get_compiled_kernel_mxfp4_tile128x4(
+                    is_bfloat16, k, enable_pdl, _TILE128X4_COL_GROUPS
+                )
+                num_blocks = min(
+                    (padded_m // ROW_TILE_SIZE) * col_tiles,
+                    num_sm * _TILE128X4_BLOCKS_PER_SM,
+                )
+            else:
+                rows_per_block = block_unit
+                num_blocks = min(
+                    (padded_m + rows_per_block - 1) // rows_per_block,
+                    target_grid,
+                )
+
+            fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
+            scale_output = torch.empty(
+                scale_output_size, dtype=torch.uint8, device=input.device
+            )
+
+            kernel_fn(input, fp4_output, scale_output, m, padded_m, num_blocks)
 
     scale_output = scale_output.reshape(padded_m, padded_sf_cols)
 

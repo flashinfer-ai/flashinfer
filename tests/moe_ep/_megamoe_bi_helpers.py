@@ -209,7 +209,9 @@ def autotune_disk_reload(
         autotune_v2_reload()
         before_replay = tried()
         if provider == "legacy":
-            with layer_factory(make_config(None), weights, 0, 1, 257, hidden) as layer:
+            with layer_factory(
+                make_config("cache"), weights, 0, 1, 257, hidden
+            ) as layer:
                 cache = importlib.import_module(layer._kernel._knob_cache_module)
                 selected, source = cache.resolve_knobs(
                     **layer._kernel._tuning_key(layer._fleet_params)

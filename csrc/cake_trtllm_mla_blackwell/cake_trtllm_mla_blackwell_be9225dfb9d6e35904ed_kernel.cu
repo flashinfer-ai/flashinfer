@@ -125,11 +125,11 @@ kernel_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed(__nv_bfloat16* __restrict_
     if (enable_sink != 0) {
         sink_value = sinks[head_idx];
     }
-    float prefetched[32];
+    alignas(8) float prefetched[32];
     #pragma unroll
     for (int ps = 0; ps < 8; ps++) {
         if (ps < num_split) {
-            float _vec_load_2[4];
+            alignas(8) float _vec_load_2[4];
             {
                 uint2 _vld_0;
                 _vld_0 = *reinterpret_cast<const uint2*>(partial_O + ((stat_base + ps) * 512 + tid * 4) + 0);
@@ -147,8 +147,8 @@ kernel_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed(__nv_bfloat16* __restrict_
         }
     }
     if (warp == 0) {
-        float local_m[1];
-        float local_w[1];
+        alignas(8) float local_m[1];
+        alignas(8) float local_w[1];
         float thread_max = -CUDART_INF_F;
         #pragma unroll
         for (int i = 0; i < 1; i++) {
@@ -202,7 +202,7 @@ kernel_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed(__nv_bfloat16* __restrict_
     }
     int po_head_base = stat_base * 512;
     int o_head_base = (batch_idx * num_q_heads + head_idx) * 512;
-    float acc[4];
+    alignas(8) float acc[4];
     int d_base = tid * 4;
     #pragma unroll
     for (int e = 0; e < 4; e++) {
@@ -221,7 +221,7 @@ kernel_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed(__nv_bfloat16* __restrict_
     #pragma unroll 4
     for (int s = 8; s < num_split; s++) {
         float split_weight = split_weights[s];
-        float _vec_load_0[4];
+        alignas(8) float _vec_load_0[4];
         {
             uint2 _vld_5;
             _vld_5 = *reinterpret_cast<const uint2*>(partial_O + (po_head_base + s * 512 + d_base) + 0);
@@ -237,12 +237,12 @@ kernel_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed(__nv_bfloat16* __restrict_
             acc[e_2] = __fmaf_rn(split_weight, _vec_load_0[e_2], acc[e_2]);
         }
     }
-    float _scaled_0[4];
+    alignas(8) float _scaled_0[4];
     const float2 _scale2_6 = {output_scale, output_scale};
     #pragma unroll
     for (int _ls = 0; _ls < 2; _ls++)
         reinterpret_cast<float2*>(_scaled_0)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(acc)[_ls], _scale2_6);
-    unsigned int _packed_0[2];
+    alignas(8) unsigned int _packed_0[2];
     #pragma unroll
     for (int _lp = 0; _lp < 1; _lp++) {
         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(_scaled_0[_lp*2 + 0], _scaled_0[_lp*2+1 + 0]));

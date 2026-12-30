@@ -1,6 +1,6 @@
-import pytest
-
 from types import SimpleNamespace
+
+import pytest
 
 from flashinfer.gemm.kernels.cutile._tune_select import TIE_REL_TOL, rank_measurements
 

@@ -340,7 +340,11 @@ def test_cutile_single_runner_precompiles_bucket_before_caching(
         side_effect=AssertionError("single runner must not be benchmarked")
     )
     monkeypatch.setattr(testing_utils, "bench_gpu_time", benchmark)
-    activations = SimpleNamespace(num_tokens=17, routing_input_mode="pre_routed")
+    activations = SimpleNamespace(
+        hidden_states_q=inputs[0],
+        num_tokens=17,
+        routing_input_mode="pre_routed",
+    )
     weights = object()
 
     if precompile_fails:
@@ -3190,6 +3194,7 @@ def test_sm12x_nvfp4_reads_the_shared_cutile_view(activation):
     _assert_w4a4_close(runner.forward(inputs), reference(act))
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("num_tokens", (8, 257))
 def test_sm12x_nvfp4_native_layer_on_noncurrent_device(monkeypatch, num_tokens):
     if torch.cuda.device_count() < 2:

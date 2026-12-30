@@ -9,19 +9,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Same stratified hash; explicit S must match the actual sampled GEMM tiles."""
+"""Map each sampled GEMM row to a key in its stratum."""
+
 import cutlass
 import cutlass.cute as cute
-from .policy_dsv4 import model_sample_key as native_key
 from .policy_qwen import sample_hash_u32
+
+
 @cute.jit
-def shape_sample_key(sample_count:cutlass.Constexpr,pos,qb,lower,upper,k:cutlass.Constexpr=512,heads:cutlass.Constexpr=64,coverage:cutlass.Constexpr=8,common:cutlass.Constexpr=False):
-    if cutlass.const_expr(sample_count==0):
-        return native_key(pos,qb,lower,upper,k,heads,coverage,common)
+def stratified_sample_key(
+    pos, seed, lower, upper, samples, fixed_samples: cutlass.Constexpr = 0
+):
+    width = cutlass.Int64(max(1, upper - lower))
+    lo = cutlass.Int64(pos) * width
+    hi = cutlass.Int64(pos + 1) * width
+    if cutlass.const_expr(fixed_samples > 0):
+        begin, finish = (
+            cutlass.Int32(lo // fixed_samples),
+            cutlass.Int32(hi // fixed_samples),
+        )
     else:
-        width=max(1,upper-lower)
-        h=sample_hash_u32(pos,cutlass.Int32(0) if cutlass.const_expr(common and k==2048) else qb)
-        begin=cutlass.Int32(cutlass.Int64(pos)*cutlass.Int64(width)//sample_count)
-        finish=cutlass.Int32(cutlass.Int64(pos+1)*cutlass.Int64(width)//sample_count)
-        offset=begin+cutlass.Int32((cutlass.Uint64(h)*cutlass.Uint64(max(1,finish-begin)))>>32)
-        return max(cutlass.Int32(0),min(upper-1,lower+offset))
+        shift = 31 - cutlass.Int32(cute.arch.clz(cutlass.Uint32(samples)))
+        begin, finish = cutlass.Int32(lo >> shift), cutlass.Int32(hi >> shift)
+    h = sample_hash_u32(pos, seed)
+    offset = begin + cutlass.Int32(
+        (cutlass.Uint64(h) * cutlass.Uint64(max(1, finish - begin))) >> 32
+    )
+    return max(cutlass.Int32(0), min(upper - 1, lower + offset))

@@ -1142,3 +1142,81 @@ def test_cp_delta_rule_public_wrapper_refuses_a_misaligned_gate():
             use_qk_l2norm_in_kernel=False,
             use_cp=True,
         )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "seq_lens, enters_cp_without_host_copy",
+    [
+        ([8192], True),
+        ([8191], False),
+        ([8192, 8192], True),
+        ([20000, 4000], True),
+        # The longest sequence is 9000 tokens but ceil(9100 / 2) is 4550, so the
+        # rule without a host copy keeps the fused route.
+        ([9000, 100], False),
+    ],
+)
+def test_sm80_auto_cp_without_host_copy(
+    qkv_factory, monkeypatch, seq_lens, enters_cp_without_host_copy
+):
+    """On compute capability 8.0, `use_cp="auto"` enters CP without `cu_seqlens_cpu`
+    exactly when ceil(total / num_seqs) reaches 8192 tokens, never for a batch
+    whose longest sequence is shorter, and it matches the run with the host copy."""
+    device = torch.device("cuda")
+    if get_compute_capability(device) != (8, 0):
+        pytest.skip("the SM8x auto CP rule applies on compute capability 8.0 only")
+    from flashinfer import gdn_prefill
+
+    cp_kernel = gdn_prefill.cp_delta_rule_dsl_sm80
+    cp_calls = []
+    monkeypatch.setattr(
+        gdn_prefill,
+        "cp_delta_rule_dsl_sm80",
+        lambda *args, **kwargs: cp_calls.append(1) or cp_kernel(*args, **kwargs),
+    )
+    _seed_all(0)
+    head_size = 128
+    num_heads = 1
+    total_seqlen = sum(seq_lens)
+    cu_seqlens = _make_cu_seqlens(seq_lens, device)
+    with device:
+        q, k, v = qkv_factory(
+            seq_lens, num_heads, num_heads, num_heads, head_size, torch.bfloat16
+        )
+    k = torch.nn.functional.normalize(k.float(), p=2.0, dim=-1).to(torch.bfloat16)
+    alpha = _make_gates(total_seqlen, num_heads, 0.99, device)
+    beta = _make_gates(total_seqlen, num_heads, 0.99, device)
+
+    def run(**kwargs):
+        cp_calls.clear()
+        out = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            1.0,
+            None,
+            True,
+            cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            **kwargs,
+        )
+        torch.cuda.synchronize()
+        return bool(cp_calls), out
+
+    without_copy_cp, (without_copy_o, without_copy_state) = run(use_cp="auto")
+    with_copy_cp, (with_copy_o, with_copy_state) = run(
+        use_cp="auto", cu_seqlens_cpu=cu_seqlens.tolist()
+    )
+    _, (fused_o, fused_state) = run(use_cp=False)
+
+    assert without_copy_cp is enters_cp_without_host_copy
+    # The longest sequence is at least 8192 tokens for every case but [8191].
+    assert with_copy_cp is (max(seq_lens) >= 8192)
+    if without_copy_cp == with_copy_cp:
+        assert torch.equal(without_copy_o, with_copy_o)
+        assert torch.equal(without_copy_state, with_copy_state)
+    torch.testing.assert_close(without_copy_o, fused_o, atol=4e-2, rtol=4e-2)
+    torch.testing.assert_close(without_copy_state, fused_state, atol=4e-2, rtol=4e-2)

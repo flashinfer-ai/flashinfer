@@ -24,7 +24,10 @@ from tests.moe_ep.test_nccl_ep_release_multirank import (
     released_runtime as released_runtime,
 )
 
-pytestmark = [pytest.mark.nvep, pytest.mark.gpu_4]
+pytestmark = [
+    pytest.mark.nvep,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+]
 
 
 @pytest.mark.parametrize("adopted", [False, True])

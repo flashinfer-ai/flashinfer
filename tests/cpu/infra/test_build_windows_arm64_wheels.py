@@ -207,8 +207,8 @@ def test_provider_tag_rejects_garbage(driver):
 @pytest.mark.cpu_only
 def test_cuda_config_comes_from_the_shared_matrix(driver):
     config = driver.load_cuda_config("cu134", REPO_ROOT / "ci" / "cuda-versions.json")
-    assert (config.version, config.nightly) == ("13.4", True)
-    assert config.pytorch_index_url == "https://download.pytorch.org/whl/nightly/cu134"
+    assert (config.version, config.nightly) == ("13.4", False)
+    assert config.pytorch_index_url == "https://download.pytorch.org/whl/cu134"
     with pytest.raises(driver.BuildError, match="Unknown JIT-cache CUDA label"):
         driver.load_cuda_config("cu999", REPO_ROOT / "ci" / "cuda-versions.json")
 
@@ -580,7 +580,7 @@ def test_main_builds_all_targets_into_output_dir(driver, fake_repo):
         assert call["cwd"] == fake_repo / "flashinfer-jit-cache-provider"
         assert call["env"]["FLASHINFER_JIT_CACHE_PROVIDER_ARCH"] == arch
         assert call["env"]["FLASHINFER_LOCAL_VERSION"] == "cu134"
-        assert call["env"]["PIP_PRE"] == "1"
+        assert "PIP_PRE" not in call["env"]
         assert call["env"]["FLASHINFER_DEV_RELEASE_SUFFIX"] == "20261113"
         assert Path(call["env"]["PIP_CONSTRAINT"]).name == "torch-constraint.txt"
         expected_jobs = driver.compute_parallelism(256, os.cpu_count() or 1, {})

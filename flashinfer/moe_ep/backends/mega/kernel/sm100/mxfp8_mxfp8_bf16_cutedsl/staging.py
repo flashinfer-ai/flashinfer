@@ -61,18 +61,19 @@ def stage_mega_moe_inputs(
 ) -> None:
     """bf16 ``hidden_states`` → MXFP8 activation + E8M0 block scales.
 
-    Default path is the fused single-launch ``DataPreprocess`` staging kernel
-    (quant + routing repack in one launch); ``FLASHINFER_MEGA_FUSED_STAGE=0``
-    falls back to the original torch-composed staging below.
+    The fused stager quantizes activations and repacks routes in one launch.
+    ``FLASHINFER_MEGA_FUSED_STAGE=0`` selects Torch staging.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         Mxfp8BlockSize,
         ceil_div,
+        mxfp8_quantize_per_block_32,
+        round_up,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
         fused_quant_stage,
         fused_quant_stage_supported,
         note_staged_tokens,
-        mxfp8_quantize_per_block_32,
-        round_up,
     )
 
     num_tokens, hidden = hidden_states.shape
@@ -297,7 +298,7 @@ def stage_genphase_inputs(t, workspace, *, quantize_input: bool) -> None:
             batch_invariant=getattr(workspace.config, "batch_invariant", False),
         )
     else:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
             note_staged_tokens,
         )
 
