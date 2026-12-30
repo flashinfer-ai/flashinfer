@@ -1320,10 +1320,9 @@ def fingerprint(op: str, **dims) -> str:
     32-wide fp8 step from +0 and the block partials in block order with ``fma.rn(mul.rn(s_a, s_b), P, acc)``; the scales'
     values, like the operands, are inputs, and N enters nothing (no split variant).
 
-    ``chunk_gated_delta_rule`` takes no dimension: the class ``gdn.bf16.c64`` is the native SM100 / SM103 / SM107 chunked GDN
-    prefill kernel without context parallelism (64-token chunks, fp32 state, log-domain gates and the Q / K l2-norm)
-    and the decode step kernel that computes its rows; the head counts, the batch, the slot and the position are not
-    dimensions of the per-head term, and the receipt digests the kernel sources that are the term.
+    ``chunk_gated_delta_rule`` takes no dimension. cuDNN Frontend's ``gdn.bf16.c64`` fingerprint covers the class
+    constants and kernel sources for 64-token chunks, fp32 state, log-domain gates, Q / K normalization and decode.
+    It is independent of the head counts, batch, slot and position.
 
     ``recurrent_kda`` takes no dimension: the class ``kda.bf16.c16`` is the native SM100 / SM103 / SM107 chunked KDA prefill
     kernel on its pinned route (16-token chunks, fp32 state, the fused gate and Q / K normalization) and the decode

@@ -88,12 +88,14 @@ backend does not retain a process-lifetime descriptor arena.
 Batch-invariant mode
 --------------------
 
-``chunk_gated_delta_rule(..., batch_invariant=True)`` runs the batch-invariant
-class ``gdn.bf16.c64`` of :mod:`flashinfer.batch_invariant` for prefill, chunked
-prefill, decode and multi-token steps on an fp32 state pool: every output row is
-the native SM100 / SM103 / SM107 chunked prefill kernel's without context
-parallelism,
-so a token's decode output is bit for bit its prefill output whatever the batch.
+With ``backend="auto"`` and ``batch_invariant=True``,
+``chunk_gated_delta_rule`` uses cuDNN Frontend 1.36.0 or later for the
+``gdn.bf16.c64`` class of :mod:`flashinfer.batch_invariant`. Every output row
+matches native SM100 / SM103 / SM107 chunked prefill without context parallelism
+across prefill, chunked prefill, decode and multi-token steps. Pass the full
+fp32 state pool on first use. Later calls may use a shorter prefix of that
+pool. Keep the pool and ``output`` disjoint from each other and from the inputs.
+
 A call with one token per sequence is a decode step; it runs a step kernel that
 computes the prefill's row from rows cached since the last 64-token boundary,
 and costs more than the regular decode kernels. The contract (fp32 pool

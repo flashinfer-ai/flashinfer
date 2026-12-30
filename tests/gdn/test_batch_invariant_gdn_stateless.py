@@ -13,7 +13,6 @@ import torch
 
 import flashinfer
 from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-from flashinfer.batch_invariant.gdn import pool as gdn_pool
 from flashinfer.batch_invariant.gdn import training_state_rows, training_state_slots
 from flashinfer.batch_invariant.gdn import spec
 from flashinfer.utils import get_compute_capability
@@ -208,7 +207,6 @@ def test_output_buffer_no_pool_and_nothing_kept():
     ref = _stateless(x, lens)
     out = torch.full_like(x[2], float("nan"))
     gc.collect()
-    pools = set(gdn_pool._POOLS)
     got = flashinfer.chunk_gated_delta_rule(*x, cu_seqlens=cu, output=out, **_KW)
     assert got is out and torch.equal(out, ref)
     torch.cuda.synchronize()
@@ -219,10 +217,7 @@ def test_output_buffer_no_pool_and_nothing_kept():
     assert torch.cuda.memory_allocated() <= held
     transient = torch.cuda.max_memory_allocated() - held
     assert transient <= 2 * (x[0].nbytes + x[1].nbytes) + (1 << 20)
-    assert set(gdn_pool._POOLS) <= pools
     assert torch.equal(out, ref)
-    state, _ = gdn_pool._ZERO[(out.device, HV)]
-    assert torch.count_nonzero(state) == 0
 
 
 @needs_device
@@ -573,23 +568,24 @@ def test_rows_follow_the_host_offsets_when_given():
 def test_a_float64_default_dtype_does_not_enter_the_call():
     lens = [130, 70]
     x = _inputs(200, 2, 38, 19)
-    ref, ref_states = _with_states(x, lens)
-    gdn_pool._ZERO.pop((x[2].device, 38), None)
+    original_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float64)
     try:
         got = _stateless(x, lens)
-        states = torch.zeros_like(ref_states)
+        states = torch.zeros(
+            training_state_slots(lens), 38, D, D, dtype=torch.float32, device="cuda"
+        )
         with_states = _stateless(x, lens, train_states=states)
     finally:
-        torch.set_default_dtype(torch.float32)
-    assert gdn_pool._ZERO[(x[2].device, 38)][0].dtype == torch.float32
+        torch.set_default_dtype(original_dtype)
+    ref, ref_states = _with_states(x, lens)
     assert torch.equal(got, ref) and torch.equal(with_states, ref)
     assert torch.equal(states, ref_states)
     assert torch.equal(_stateless(x, lens), ref)
 
 
 @needs_device
-def test_repeated_host_offsets_copy_nothing():
+def test_repeated_host_offsets_use_stable_memory_and_preserve_results():
     a, b = [0, 130, 200, 264], [0, 64, 200, 264]
     x = _inputs(264, 4, 8, 18)
     refs = {
@@ -610,8 +606,7 @@ def test_repeated_host_offsets_copy_nothing():
         want = refs[tuple(offs)][1]
         assert torch.equal(states[: want.shape[0]], want)
     torch.cuda.synchronize()
-    held, kept = torch.cuda.memory_allocated(), dict(gdn_pool._INDEX)
-    assert sum(key[3] == tuple(a) for key in kept) == 2
+    held = torch.cuda.memory_allocated()
     for offs in (a, b):
         flashinfer.chunk_gated_delta_rule(*x, cu_seqlens_cpu=offs, output=out, **_KW)
         flashinfer.chunk_gated_delta_rule(
@@ -619,11 +614,8 @@ def test_repeated_host_offsets_copy_nothing():
         )
     torch.cuda.synchronize()
     assert torch.cuda.memory_allocated() == held
-    assert all(gdn_pool._INDEX[key] is entry for key, entry in kept.items())
     for n in range(1, 40):
         flashinfer.chunk_gated_delta_rule(*_cut(x, 0, n), cu_seqlens_cpu=[0, n], **_KW)
-    assert len(gdn_pool._INDEX) <= 16
-    assert not any(key[3] == tuple(a) for key in gdn_pool._INDEX)
     flashinfer.chunk_gated_delta_rule(
         *x, cu_seqlens_cpu=a, output=out, train_states=states, **_KW
     )
@@ -634,19 +626,13 @@ def test_repeated_host_offsets_copy_nothing():
 
 
 @needs_device
-def test_replaced_index_rows_are_kept():
+def test_changing_the_number_of_sequences_preserves_rows():
     x = _inputs(4 * 9001, 2, 34, 16)
-    key = (x[2].device, 34)
-    gdn_pool._ZERO.pop(key, None)
     small = _stateless(_cut(x, 0, 12), [4, 4, 4])
-    first = gdn_pool._ZERO[key][1]
-    retired = len(gdn_pool._RETIRED)
     out = _stateless(_cut(x, 0, 36000), [4] * 9000)
-    assert first.numel() == 64 and gdn_pool._ZERO[key][1].numel() == 18000
-    assert len(gdn_pool._RETIRED) == retired + 1 and gdn_pool._RETIRED[-1] is first
-    assert torch.equal(out[:12], small) and bool((first == -1).all())
-    _stateless(x, [4] * 9001)
-    assert len(gdn_pool._RETIRED) == retired + 1
+    assert torch.equal(out[:12], small)
+    larger = _stateless(x, [4] * 9001)
+    assert torch.equal(larger[:36000], out)
 
 
 @needs_device
