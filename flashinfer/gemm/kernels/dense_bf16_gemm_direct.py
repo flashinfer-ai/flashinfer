@@ -361,7 +361,14 @@ def _disk_kernel_name(dtype, k: int, tactic: DirectTactic, use_pdl: bool) -> str
 
 
 def _make_compile_fn(dtype, k: int, tactic: DirectTactic, use_pdl: bool):
+    from cutlass.cutlass_dsl.cutlass import CuteExperimentalDSL
+
+    from ...jit.cute_dsl_core import _require_cute_dsl_compile_target
+
     def compile_fn():
+        _require_cute_dsl_compile_target(
+            CuteExperimentalDSL._get_dsl().envar, _COMPILE_OPTIONS
+        )
         if dtype != _torch.bfloat16:
             raise ValueError(f"direct GEMM supports BF16; got {dtype}")
         return cute_ext.compile(

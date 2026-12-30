@@ -106,7 +106,7 @@ class _RouterSm100:
         epi_wgs=2,
         chains=1,
         queue=True,
-        sub_unroll=1,
+        sub_unroll=0,
         ftz=True,
     ):
         self.D, self.E, self.K = dim, experts, top_k
