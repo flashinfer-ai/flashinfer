@@ -9,7 +9,7 @@ import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
 import torch
-from cutlass import Int32, Int64
+from cutlass import Constexpr, Int32, Int64
 from torch.nn.functional import pad
 
 from flashinfer.cute_dsl.attention.deco_attention.constants import (
@@ -60,13 +60,23 @@ def _pack(
     v_ctas: Int32,
     enc_ctas: Int32,
     stream: cuda.CUstream,
+    skip_v_mean_compensation: Constexpr,
 ):
     tq, tk = sq // 128, sk // 128
     group = hq // hkv
     qmap = make_input_map(q, batch, sq, hq, 256 * hq, 256)
     kmap = make_input_map(k, batch, sk, hkv, 256 * hkv, 256)
     scan_blocked_v(
-        v, v_maxima, batch, sk, hkv, 256 * hkv, 256, v_ctas, kv_sizes
+        v,
+        v_maxima,
+        batch,
+        sk,
+        hkv,
+        256 * hkv,
+        256,
+        v_ctas,
+        kv_sizes,
+        skip_v_mean_compensation,
     ).launch(
         grid=(v_ctas, 1, 1),
         block=(EIG_THREADS, 1, 1),
@@ -89,6 +99,7 @@ def _pack(
         v_ctas,
         None,
         kv_sizes,
+        skip_v_mean_compensation,
     ).launch(
         grid=(v_ctas, 1, 1),
         block=(V_THREADS, 1, 1),
@@ -170,7 +181,7 @@ def _pack(
 
 
 @cache
-def _compile_pack(device):
+def _compile_pack(device, skip_v_mean_compensation=False):
     args = []
     for parameter in inspect.signature(_pack).parameters.values():
         annotation = parameter.annotation
@@ -178,6 +189,8 @@ def _compile_pack(device):
             args.append(annotation(1))
         elif annotation is cute.Pointer:
             args.append(make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4))
+        elif annotation is Constexpr:
+            args.append(skip_v_mean_compensation)
         else:
             args.append(cute.runtime.make_fake_stream())
     return cute.compile(_pack, *args)
@@ -275,7 +288,15 @@ class GQAPrep:
     """
 
     def __init__(
-        self, q, k, v, *, q_block_sizes=None, kv_block_sizes=None, native_basis=False
+        self,
+        q,
+        k,
+        v,
+        *,
+        q_block_sizes=None,
+        kv_block_sizes=None,
+        native_basis=False,
+        skip_v_mean_compensation=False,
     ):
         if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
             raise ValueError("expected Q [B,Sq,Hq,128] and K/V [B,Sk,Hkv,128]")
@@ -297,11 +318,15 @@ class GQAPrep:
             raise ValueError("Q/K/V must be BF16 tensors on the same CUDA device")
 
         self.sq, self.sk = sq, sk
+        self.skip_v_mean_compensation = skip_v_mean_compensation
         q, self.q_sizes = _pad_rows(q, q_block_sizes)
         raw_kv_sizes = kv_block_sizes
         k, self.kv_sizes = _pad_rows(k, raw_kv_sizes)
         spk = k.shape[1]
         v = (pad(v, (0, 0, 0, 0, 0, spk - sk)) if spk != sk else v).contiguous()
+        # Both V encoders issue 16-byte vector loads from valid rows.
+        if v.data_ptr() % 16:
+            v = v.clone()
         self.q, self.k, self.v = q, k, v
         q_lengths, kv_lengths = _sampling_lengths(
             self.q_sizes,
@@ -399,7 +424,7 @@ class GQAPrep:
             self.maxima,
             self.v_maxima,
         ]
-        _compile_pack(q.device.index)(
+        _compile_pack(q.device.index, self.skip_v_mean_compensation)(
             *(x.data_ptr() for x in arrays),
             gmem_ptr(Int32, self.q_sizes, 4),
             gmem_ptr(Int32, self.kv_sizes, 4),
@@ -419,7 +444,20 @@ class GQAPrep:
         return bf
 
 
-def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scale, out):
+def run(
+    q,
+    k,
+    v,
+    indices,
+    counts,
+    *,
+    q_block_sizes,
+    kv_block_sizes,
+    softmax_scale,
+    out,
+    pv_mass_skip=False,
+    skip_v_mean_compensation=False,
+):
     batch, q_len, q_heads, _ = q.shape
     k_blocks = (k.shape[1] + 63) // 64
     q_blocks = (q_len + 63) // 64
@@ -446,6 +484,7 @@ def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scal
         q_block_sizes=q_block_sizes,
         kv_block_sizes=kv_block_sizes,
         native_basis=True,
+        skip_v_mean_compensation=skip_v_mean_compensation,
     )
     b = prep.run(softmax_scale)
     sq = prep.q.shape[1]
@@ -461,6 +500,8 @@ def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scal
         counts.contiguous(),
         prep.q_sizes,
         prep.kv_sizes,
+        pv_mass_skip=pv_mass_skip,
+        skip_v_mean_compensation=skip_v_mean_compensation,
     )
     if storage is out:
         return out
@@ -471,7 +512,17 @@ def run(q, k, v, indices, counts, *, q_block_sizes, kv_block_sizes, softmax_scal
     return result
 
 
-def _launch_prepared(buffers, out, indices, counts, q_sizes, kv_sizes):
+def _launch_prepared(
+    buffers,
+    out,
+    indices,
+    counts,
+    q_sizes,
+    kv_sizes,
+    *,
+    pv_mass_skip=False,
+    skip_v_mean_compensation=False,
+):
     from .gqa_kernel._shared.runtime import gmem_ptr as kernel_ptr
     from .gqa_kernel.gqa_core import (
         CACHE_CAP,
@@ -503,7 +554,10 @@ def _launch_prepared(buffers, out, indices, counts, q_sizes, kv_sizes):
         for i, (kind, tensor) in enumerate(zip(_pointer_types, arrays, strict=True))
     ]
     launch = _compile_attention(
-        q4.device.index, cap <= CACHE_CAP and k_tiles <= CACHE_TILES
+        q4.device.index,
+        cap <= CACHE_CAP and k_tiles <= CACHE_TILES,
+        pv_mass_skip,
+        skip_v_mean_compensation,
     )
     launch(
         *pointers,

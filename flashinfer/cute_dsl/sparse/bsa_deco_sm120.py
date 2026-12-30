@@ -39,9 +39,13 @@ def bsa_attn_sm120_blk64_deco_fwd(
 
     MHA uses a common sequence length already padded to a multiple of 128.
     valid_tokens can mask its last block or padded rows. It supports
-    optional sinks and the independently opt-in pv_mass_skip and
-    skip_v_mean_compensation flags. Enable sorted_unique only when every
-    active index row is strictly increasing. It applies to MHA.
+    optional sinks. Enable sorted_unique only when every active index row is
+    strictly increasing. It applies to MHA.
+
+    Both paths accept the independent pv_mass_skip and
+    skip_v_mean_compensation options, which default to False. pv_mass_skip
+    may skip low-mass 32-key FP8 PV fragments. skip_v_mean_compensation
+    quantizes uncentered V directly and omits the BF16 mean correction.
 
     GQA pads separate Q and KV lengths internally. For partial blocks supply
     the optional device int32 per-block valid prefix sizes [blocks] or

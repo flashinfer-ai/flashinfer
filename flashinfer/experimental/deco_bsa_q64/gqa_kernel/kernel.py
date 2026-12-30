@@ -122,7 +122,9 @@ def take_turn(st, sw):
     mbar_wait(sw[0], sw[1])
 
 
-def cta_state(tidx, qt, hh, bb, dist):
+def cta_state(
+    tidx, qt, hh, bb, dist, pv_mass_skip=False, skip_v_mean_compensation=False
+):
     """Return the state st of thread tidx of the CTA of unit (query tile qt, head hh, batch bb); dist: its lookahead.
 
     The steps of a CTA body share st; start_ring and load_operands complete it, then no step assigns a field. Fields:
@@ -157,6 +159,8 @@ def cta_state(tidx, qt, hh, bb, dist):
         q=q,
         grp=grp,
         dist=dist,
+        pv_mass_skip=pv_mass_skip,
+        skip_v_mean_compensation=skip_v_mean_compensation,
     )
     st.turn = None
     st.turn_held = None
@@ -317,35 +321,42 @@ def issue_tile(st, stage, ktile, vtile, has_k, has_v, ptile, elect=False):
 
 @cute.jit
 def _issue_tile_body(st, stage, ktile, vtile, has_k, has_v, ptile):
-    if True:
-        barrier = st.fbar + stage * 8
-        dst = st.smem + stage * STAGE_BYTES
-        vsrc = st.v_base + Int64(vtile) * V_PAYLOAD_BYTES
-        if stage == 0:
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                sptr(Int64, barrier),
-                has_k * K_BYTES + has_v * (V_PAYLOAD_BYTES + VM_BYTES),
+    barrier = st.fbar + stage * 8
+    dst = st.smem + stage * STAGE_BYTES
+    vsrc = st.v_base + Int64(vtile) * V_PAYLOAD_BYTES
+    if cutlass.const_expr(st.skip_v_mean_compensation):
+        cute.arch.mbarrier_arrive_and_expect_tx(
+            sptr(Int64, barrier), has_k * K_BYTES + has_v * V_BYTES
+        )
+        if has_k != 0:
+            copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
+        if has_v != 0:
+            copy_vonly_bulk(dst + V_OFF, vsrc, barrier)
+    elif stage == 0:
+        cute.arch.mbarrier_arrive_and_expect_tx(
+            sptr(Int64, barrier),
+            has_k * K_BYTES + has_v * (V_PAYLOAD_BYTES + VM_BYTES),
+        )
+        if has_k != 0:
+            copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
+        if has_v != 0:
+            copy_v_bulk(dst + V_OFF, vsrc, barrier)
+            copy_vm_bulk(
+                st.smem + VM_PREV_OFF,
+                st.v_base + Int64(ptile) * V_PAYLOAD_BYTES + V_BYTES,
+                barrier,
             )
-            if has_k != 0:
-                copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
-            if has_v != 0:
-                copy_v_bulk(dst + V_OFF, vsrc, barrier)
-                copy_vm_bulk(
-                    st.smem + VM_PREV_OFF,
-                    st.v_base + Int64(ptile) * V_PAYLOAD_BYTES + V_BYTES,
-                    barrier,
-                )
-        else:
-            cute.arch.mbarrier_arrive_and_expect_tx(
-                sptr(Int64, barrier),
-                has_k * K_BYTES + has_v * (V_BYTES + (1 - has_k) * VM_BYTES),
-            )
-            if has_k != 0:
-                copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
-            if has_v != 0:
-                if has_k == 0:
-                    copy_vm_bulk(dst, vsrc + V_BYTES, barrier)
-                copy_vonly_bulk(dst + V_OFF, vsrc, barrier)
+    else:
+        cute.arch.mbarrier_arrive_and_expect_tx(
+            sptr(Int64, barrier),
+            has_k * K_BYTES + has_v * (V_BYTES + (1 - has_k) * VM_BYTES),
+        )
+        if has_k != 0:
+            copy_k_bulk(dst, st.k_base + Int64(ktile) * K_BYTES, barrier)
+        if has_v != 0:
+            if has_k == 0:
+                copy_vm_bulk(dst, vsrc + V_BYTES, barrier)
+            copy_vonly_bulk(dst + V_OFF, vsrc, barrier)
 
 
 # The key range of a CTA is rng = (t0, n, rot, lim), four functions of no argument: the n() >= 1 tiles from t0(), step
@@ -430,6 +441,8 @@ def softmax_step(
         allowed,
         mask_if,
         after_release,
+        st.pv_mass_skip,
+        not st.skip_v_mean_compensation,
     )
 
 
@@ -466,15 +479,23 @@ def loop_phase(st, k, stage, ph, nzp, sm, refill, tile, lim, kv_len=None):
     sw = (st.fbar + stage * 8, ph)
     pv_mask = P[20]
     nz = Int32(0)
-    if pv_mask != 0:
-        nz = Int32(1)
-    # even phase: the means of the step pair (k - 2, k - 1), skipped when both steps' P are zero
-    mpar = k & 1
-    mcond = (mpar ^ 1) & (nz | nzp)
-    mbase = stk + st.vm_pair
+    mcond = Int32(0)
+    if cutlass.const_expr(not st.skip_v_mean_compensation):
+        # Use the exact nonzero bits for the mean MMA, even when T800 drops PV.
+        if cutlass.const_expr(st.pv_mass_skip):
+            nz = Int32((pv_mask & 12) != 0)
+        elif pv_mask != 0:
+            nz = Int32(1)
+        mpar = k & 1
+        mcond = (mpar ^ 1) & (nz | nzp)
+        mbase = stk + st.vm_pair
+    if cutlass.const_expr(st.pv_mass_skip):
+        pv_mask = pv_mask & 3
     A2 = cute.make_rmem_tensor(cute.make_layout(32), Float32)
     if pv_mask == 3:
-        if mpar == 0:
+        if cutlass.const_expr(st.skip_v_mean_compensation):
+            pv_qk_two_quarters(st, A2, stk, sw, allowed)
+        elif mpar == 0:
             pv_qk_two_quarters(st, A2, stk, sw, allowed, (mbase,))
         else:
             pv_qk_two_quarters(st, A2, stk, sw, allowed)
@@ -484,7 +505,8 @@ def loop_phase(st, k, stage, ph, nzp, sm, refill, tile, lim, kv_len=None):
         take_turn(st, sw)
         if pv_mask != 0:
             pv_sparse_quarters(P, O, stk + V_OFF, st.voff, pv_mask)
-        means_pair_guarded(mcond, P, O, mbase, st.vmoff)
+        if cutlass.const_expr(not st.skip_v_mean_compensation):
+            means_pair_guarded(mcond, P, O, mbase, st.vmoff)
         store32(A2, qk_phase(st, stk, None, st.turn_held, allowed))
     acc2 = [[A2[4 * n + e] for e in range(4)] for n in range(8)]
     if cutlass.const_expr(kv_len is not None):
@@ -507,15 +529,24 @@ def last_qk_phase(st, kl, nzp, sm, lim, tile, tail_tile):
     allowed = Int32(1) << (tile & 1)
     stk = st.smem + (kl % STAGES) * STAGE_BYTES
     sw = (st.fbar + (kl % STAGES) * 8, (kl // STAGES) & 1)
-    pvn = Int32((P[20] | st.vnan) != 0)
-    mpar3 = kl & 1
-    mcond3 = (mpar3 ^ 1) & (pvn | nzp)
-    mbase3 = stk + st.vm_pair
+    pvn = Int32(0)
     pv_mask3 = P[20]
+    if cutlass.const_expr(not st.skip_v_mean_compensation):
+        exact_mask = (
+            (pv_mask3 & 12) if cutlass.const_expr(st.pv_mass_skip) else pv_mask3
+        )
+        pvn = Int32((exact_mask | st.vnan) != 0)
+        mpar3 = kl & 1
+        mcond3 = (mpar3 ^ 1) & (pvn | nzp)
+        mbase3 = stk + st.vm_pair
+    if cutlass.const_expr(st.pv_mass_skip):
+        pv_mask3 = pv_mask3 & 3
     A3 = cute.make_rmem_tensor(cute.make_layout(32), Float32)
     if pv_mask3 == 3:
         # every quarter of P nonzero: the dense phase of the loop (the means of the pair for an even kl)
-        if mpar3 == 0:
+        if cutlass.const_expr(st.skip_v_mean_compensation):
+            pv_qk_two_quarters(st, A3, stk, sw, allowed)
+        elif mpar3 == 0:
             pv_qk_two_quarters(st, A3, stk, sw, allowed, (mbase3,))
         else:
             pv_qk_two_quarters(st, A3, stk, sw, allowed)
@@ -523,7 +554,8 @@ def last_qk_phase(st, kl, nzp, sm, lim, tile, tail_tile):
         take_turn(st, sw)
         if pv_mask3 != 0:
             pv_sparse_quarters(P, O, stk + V_OFF, st.voff, pv_mask3)
-        means_pair_guarded(mcond3, P, O, mbase3, st.vmoff)
+        if cutlass.const_expr(not st.skip_v_mean_compensation):
+            means_pair_guarded(mcond3, P, O, mbase3, st.vmoff)
         store32(A3, qk_phase(st, stk, None, st.turn_held, allowed))
     acc3 = [[A3[4 * n + e] for e in range(4)] for n in range(8)]
     sm = softmax_step(st, acc3, sm, lim, tile, tail_tile=tail_tile)
@@ -536,8 +568,9 @@ def last_pv_phase(st, n, nzp):
     PV(n - 1) from the stage, skipped for a zero P, and the means of the last step pair (even n; nzp: the nonzero-P
     flag of its first step) or of the unpaired last step."""
     take_turn(st, (st.fbar + (n % STAGES) * 8, (n // STAGES) & 1))
-    pvl = Int32((st.P[20] | st.vnan) != 0)
     pv_mask = st.P[20]
+    if cutlass.const_expr(st.pv_mass_skip):
+        pv_mask = pv_mask & 3
     stk = st.smem + (n % STAGES) * STAGE_BYTES
     if pv_mask == 3:
         # every quarter of P nonzero: the PV MMAs of the dense phase
@@ -546,16 +579,21 @@ def last_pv_phase(st, n, nzp):
         pv_sparse_quarters(st.P, st.O, stk + V_OFF, st.voff, pv_mask)
     # an even n: the pair (n - 2, n - 1) from stage 0; an odd n: the unpaired step n - 1, its v_mean rows in the K'
     # region of stage 1
-    means_last(
-        (n & 1) ^ 1,
-        pvl,
-        nzp,
-        st.P,
-        st.O,
-        stk + st.vm_pair,
-        stk,
-        st.vmoff,
-    )
+    if cutlass.const_expr(not st.skip_v_mean_compensation):
+        exact_mask = (
+            (st.P[20] & 12) if cutlass.const_expr(st.pv_mass_skip) else st.P[20]
+        )
+        pvl = Int32((exact_mask | st.vnan) != 0)
+        means_last(
+            (n & 1) ^ 1,
+            pvl,
+            nzp,
+            st.P,
+            st.O,
+            stk + st.vm_pair,
+            stk,
+            st.vmoff,
+        )
 
 
 # ------------------------------------------------------------------------------------------------ CTA body

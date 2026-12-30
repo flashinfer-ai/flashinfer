@@ -57,9 +57,11 @@ from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
     RESCALE_THRESHOLD,
 )
 from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
+    _block_sums_ptx_gather,
     compare,
     expcast_guard,
 )
+from ..cutedsl.narrow_ptx import finish64 as finish64_with_pv_options
 from .layout import KT, key_grp, key_rot
 from .narrow_ptx import pack64, flags64, finish64
 
@@ -141,6 +143,8 @@ def softmax_tile(
     allowed,
     mask_if=None,
     after_release=None,
+    pv_mass_skip: cutlass.Constexpr = False,
+    keep_mean: cutlass.Constexpr = True,
 ):
     """Run the online softmax of one S tile (rows g and g + 8 of the warp); return the anchors, row sums and path.
 
@@ -203,17 +207,32 @@ def softmax_tile(
         l1 = l1 * al1
         rescale_o(O, al0, al1, q)
         # block sums still waiting for their means MMA (the first step of a pair) are not in O yet: same rescale
-        P[16] = scale_bf16x2(P[16], al0)
-        P[17] = scale_bf16x2(P[17], al1)
+        if cutlass.const_expr(keep_mean):
+            P[16] = scale_bf16x2(P[16], al0)
+            P[17] = scale_bf16x2(P[17], al1)
         xs = pack64(acc64, sc, na0, na1, exp_path)
     # the block sums of the last two steps: P[18..19] (k - 1, the first of a pair), P[16..17] (this step)
-    P[18] = P[16]
-    P[19] = P[17]
-    packed, l0, l1, sb, pmask = finish64(xs, l0, l1, q, half)
+    if cutlass.const_expr(keep_mean):
+        P[18] = P[16]
+        P[19] = P[17]
+    if cutlass.const_expr(pv_mass_skip or not keep_mean):
+        packed, l0, l1, sb, pmask = finish64_with_pv_options(
+            xs,
+            l0,
+            l1,
+            q,
+            half,
+            pv_mass_skip,
+            keep_mean,
+            block_sums=_block_sums_ptx_gather,
+        )
+    else:
+        packed, l0, l1, sb, pmask = finish64(xs, l0, l1, q, half)
     for e in cutlass.range_constexpr(8):
         P[e] = packed[e]
-    P[16] = sb[0]
-    P[17] = sb[1]
+    if cutlass.const_expr(keep_mean):
+        P[16] = sb[0]
+        P[17] = sb[1]
     P[20] = pmask
     if cutlass.const_expr(after_release is not None):
         return (na0, na1, l0, l1, exp_path), extra

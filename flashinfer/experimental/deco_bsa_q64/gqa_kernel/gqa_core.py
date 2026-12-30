@@ -50,6 +50,8 @@ def _attention_body(
     hkv,
     cap,
     cached,
+    pv_mass_skip: cutlass.Constexpr,
+    skip_v_mean_compensation: cutlass.Constexpr,
 ):
     slot, _, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
@@ -59,7 +61,9 @@ def _attention_body(
     nk = sk // 64
     qt, head, batch = unit % nq, unit // nq % hq, unit // (nq * hq)
     kv_head = head // (hq // hkv)
-    st = cta_state(Int32(tid), qt, head, batch, DIST)
+    st = cta_state(
+        Int32(tid), qt, head, batch, DIST, pv_mass_skip, skip_v_mean_compensation
+    )
     # the Q' fragments and scale words of the thread go out first, right behind the unit (load_operands takes them):
     # the 64 query rows of a head are H * 128 bytes apart, and nothing else of the CTA start waits on them
     st.pre_q = load_q(
@@ -195,6 +199,8 @@ def gqa_attention_kernel(
     hq: Int32,
     hkv: Int32,
     cap: Int32,
+    pv_mass_skip: cutlass.Constexpr,
+    skip_v_mean_compensation: cutlass.Constexpr,
 ):
     _attention_body(
         q,
@@ -215,6 +221,8 @@ def gqa_attention_kernel(
         hkv,
         cap,
         False,
+        pv_mass_skip,
+        skip_v_mean_compensation,
     )
 
 
@@ -237,6 +245,8 @@ def gqa_attention_kernel_cached(
     hq: Int32,
     hkv: Int32,
     cap: Int32,
+    pv_mass_skip: cutlass.Constexpr,
+    skip_v_mean_compensation: cutlass.Constexpr,
 ):
     _attention_body(
         q,
@@ -257,6 +267,8 @@ def gqa_attention_kernel_cached(
         hkv,
         cap,
         True,
+        pv_mass_skip,
+        skip_v_mean_compensation,
     )
 
 
@@ -281,6 +293,8 @@ def _attend(
     cap: Int32,
     units: Int32,
     stream: cuda.CUstream,
+    pv_mass_skip: cutlass.Constexpr,
+    skip_v_mean_compensation: cutlass.Constexpr,
 ):
     gqa_attention_kernel(
         q,
@@ -300,6 +314,8 @@ def _attend(
         hq,
         hkv,
         cap,
+        pv_mass_skip,
+        skip_v_mean_compensation,
     ).launch(
         grid=(units, 1, 1),
         block=(NTHR, 1, 1),
@@ -331,6 +347,8 @@ def _attend_cached(
     cap: Int32,
     units: Int32,
     stream: cuda.CUstream,
+    pv_mass_skip: cutlass.Constexpr,
+    skip_v_mean_compensation: cutlass.Constexpr,
 ):
     gqa_attention_kernel_cached(
         q,
@@ -350,6 +368,8 @@ def _attend_cached(
         hq,
         hkv,
         cap,
+        pv_mass_skip,
+        skip_v_mean_compensation,
     ).launch(
         grid=(units, 1, 1),
         block=(NTHR, 1, 1),
@@ -374,7 +394,9 @@ _pointer_types = (
 
 
 @cache
-def _compile_attention(device, cached=False):
+def _compile_attention(
+    device, cached=False, pv_mass_skip=False, skip_v_mean_compensation=False
+):
     pointers = [
         make_ptr(kind, 0, cute.AddressSpace.gmem, assumed_align=4 if i >= 8 else 16)
         for i, kind in enumerate(_pointer_types)
@@ -384,4 +406,6 @@ def _compile_attention(device, cached=False):
         *pointers,
         *[Int32(1)] * 6,
         cute.runtime.make_fake_stream(),
+        pv_mass_skip,
+        skip_v_mean_compensation,
     )

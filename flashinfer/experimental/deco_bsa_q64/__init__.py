@@ -67,10 +67,8 @@ def run(
                 raise ValueError("DeCo GQA with quantization requires eager execution")
             from .gqa import run as run_gqa
 
-            if sinks is not None or pv_mass_skip or skip_v_mean_compensation:
-                raise ValueError(
-                    "GQA does not support sinks, pv_mass_skip or skip_v_mean_compensation"
-                )
+            if sinks is not None:
+                raise ValueError("GQA does not support attention sinks")
             if valid_tokens is not None:
                 if q_block_sizes is not None or kv_block_sizes is not None:
                     raise ValueError("use valid_tokens or explicit block sizes")
@@ -97,6 +95,8 @@ def run(
                 kv_block_sizes=kv_block_sizes,
                 softmax_scale=scale if softmax_scale is None else softmax_scale,
                 out=out,
+                pv_mass_skip=pv_mass_skip,
+                skip_v_mean_compensation=skip_v_mean_compensation,
             )
 
         from .cutedsl.launch import run as launch

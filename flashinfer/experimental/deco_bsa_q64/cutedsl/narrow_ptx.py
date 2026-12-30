@@ -140,7 +140,19 @@ RELATIVE_P_CUTOFF = 0.0008
 
 
 @dsl_user_op
-def finish64(xs, l0, l1, qsel, half, pv_mass_skip, keep_mean, *, loc=None, ip=None):
+def finish64(
+    xs,
+    l0,
+    l1,
+    qsel,
+    half,
+    pv_mass_skip,
+    keep_mean,
+    *,
+    block_sums=_block_sums_ptx,
+    loc=None,
+    ip=None,
+):
     """Pack P, producing the PV mask and optional BF16 mean block sums."""
     # $0 .. $15: the P words; then the results: the sums (li), the block sums (bsi) and the mask; then the operands:
     # xs (xi) and, behind the two tied sums, qsel
@@ -230,7 +242,7 @@ def finish64(xs, l0, l1, qsel, half, pv_mass_skip, keep_mean, *, loc=None, ip=No
                 row_sum(row)
 
     if keep_mean:
-        body += _block_sums_ptx(
+        body += block_sums(
             ["y0", "y1", "0", "0", "y2", "y3", "0", "0"],
             [f"${bsi}", f"${bsi + 1}"],
             f"${qseli}",

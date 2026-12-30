@@ -9,12 +9,14 @@ NVFP4 QK, FP8 PV and BF16 output. Each sparse index addresses a 64-key block.
 | Head counts | Hq equals Hkv | Hq exceeds Hkv and is divisible by Hkv |
 | Sequence lengths | Equal and padded to a multiple of 128 | Separate Q/KV lengths, padded internally |
 | Valid lengths | Common valid_tokens prefix | Common prefix or per-block Q/KV lengths |
-| Sinks and PV flags | Supported, both PV flags default off | Unsupported |
+| Attention sinks | Supported | Unsupported |
+| T800 and uncentered V | Supported, both default off | Supported, both default off |
 | CUDA Graph | Supported after warm-up | Full preparation requires eager mode |
 
-For MHA, pv_mass_skip enables T800 thresholding of 32-key FP8 PV fragments.
+For either head layout, pv_mass_skip enables T800 thresholding of 32-key FP8 PV fragments.
 skip_v_mean_compensation quantizes the original V to FP8 and omits the V
 mean correction. These options are independent and default to False.
+T800 leaves softmax normalization and any enabled V mean correction intact.
 
 Both routes consume caller-supplied int32 block indices and counts. Counts
 must be between zero and the index-row capacity. Every active index must

@@ -126,7 +126,13 @@ def test_deco_blk64_gqa_rejects_invalid_block_sizes(side, invalid):
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
     reason="DeCo Q64 requires SM120",
 )
-def test_deco_blk64_gqa_batched_multiblock_reference():
+@pytest.mark.parametrize(
+    ("pv_mass_skip", "skip_v_mean_compensation"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_deco_blk64_gqa_batched_multiblock_reference(
+    pv_mass_skip, skip_v_mean_compensation
+):
     from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
 
     device = torch.device("cuda")
@@ -169,6 +175,8 @@ def test_deco_blk64_gqa_batched_multiblock_reference():
         q_block_sizes=sizes(q_lengths),
         kv_block_sizes=sizes(kv_lengths),
         softmax_scale=scale,
+        pv_mass_skip=pv_mass_skip,
+        skip_v_mean_compensation=skip_v_mean_compensation,
     )
     actual, reference = [], []
     for batch, batch_routes in enumerate(routes):
@@ -213,7 +221,11 @@ def test_deco_blk64_gqa_batched_multiblock_reference():
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
     reason="DeCo Q64 requires SM120",
 )
-def test_deco_blk64_gqa_cached_direct_parity():
+@pytest.mark.parametrize(
+    ("pv_mass_skip", "skip_v_mean_compensation"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_deco_blk64_gqa_cached_direct_parity(pv_mass_skip, skip_v_mean_compensation):
     from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
 
     device = torch.device("cuda")
@@ -231,10 +243,16 @@ def test_deco_blk64_gqa_cached_direct_parity():
         .expand(1, 4, 1, 401)
     )
     counts = torch.full((1, 4, 1), 400, device=device, dtype=torch.int32)
-    cached = bsa_attn_sm120_blk64_deco_fwd(
-        q, k, v, indices[..., :400].contiguous(), counts
+    options = dict(
+        pv_mass_skip=pv_mass_skip,
+        skip_v_mean_compensation=skip_v_mean_compensation,
     )
-    direct = bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices.contiguous(), counts)
+    cached = bsa_attn_sm120_blk64_deco_fwd(
+        q, k, v, indices[..., :400].contiguous(), counts, **options
+    )
+    direct = bsa_attn_sm120_blk64_deco_fwd(
+        q, k, v, indices.contiguous(), counts, **options
+    )
     assert torch.isfinite(cached).all()
     assert torch.equal(cached.view(torch.uint8), direct.view(torch.uint8))
 
@@ -407,3 +425,50 @@ def test_deco_blk64_gqa_contiguous_qk_with_unaligned_storage_offset():
     expected = bsa_attn_sm120_blk64_deco_fwd(q.clone(), k.clone(), v, indices, counts)
     out = bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices, counts)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="DeCo Q64 requires SM120",
+)
+def test_deco_blk64_gqa_t800_drops_nonzero_pv():
+    from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import bsa_attn_sm120_blk64_deco_fwd
+
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    generator = torch.Generator(device=device).manual_seed(513)
+    q = (
+        torch.randn((1, 64, 4, 128), generator=generator, device=device, dtype=dtype)
+        * 0.05
+    )
+    k = (
+        torch.randn((1, 128, 1, 128), generator=generator, device=device, dtype=dtype)
+        * 0.05
+    )
+    q[..., :8] += 2.0
+    k[:, :64, :, :8] += 2.5
+    k[:, 64:, :, :8] -= 2.5
+    # A nonzero V storage offset also exercises the vector-load alignment
+    # requirement on the raw and centered encoding paths.
+    v = torch.empty(128 * 128 + 1, device=device, dtype=dtype)[1:].view(1, 128, 1, 128)
+    v[:, :64].fill_(0.25)
+    v[:, 64:].fill_(4.0)
+    ids = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    ids = ids.view(1, 1, 1, 2).expand(1, 4, 1, 2).contiguous()
+    counts = torch.full(ids.shape[:-1], 2, dtype=torch.int32, device=device)
+
+    for skip_mean in (False, True):
+        outputs = [
+            bsa_attn_sm120_blk64_deco_fwd(
+                q,
+                k,
+                v,
+                ids,
+                counts,
+                pv_mass_skip=skip_pv,
+                skip_v_mean_compensation=skip_mean,
+            )
+            for skip_pv in (False, True)
+        ]
+        assert all(torch.isfinite(x).all() for x in outputs)
+        assert not torch.equal(*outputs)
