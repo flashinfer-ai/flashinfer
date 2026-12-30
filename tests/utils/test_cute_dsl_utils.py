@@ -73,12 +73,11 @@ def test_current_cuda_stream_under_torch_compile(monkeypatch, preinitialized):
 
     @torch.compile
     def fn(x):
-        stream_ptr = int(current_cuda_stream())
-        return x + 1, stream_ptr
+        return x + 1, current_cuda_stream()
 
     custom_stream = torch.cuda.Stream()
     with torch.cuda.stream(custom_stream):
         x = torch.ones(4, device="cuda")
-        y, stream_ptr = fn(x)
-        assert stream_ptr == custom_stream.cuda_stream
+        y, stream = fn(x)
+        assert int(stream) == custom_stream.cuda_stream
         torch.testing.assert_close(y, x + 1)
