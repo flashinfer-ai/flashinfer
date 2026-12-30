@@ -95,7 +95,7 @@ def _assert_non_unit_alpha_close(
         abs_diff = (ref.float() - out.float()).abs()
         cancel_tol = 1e-6 * max(abs(alpha_val), 1.0)
         bad = neq & (ulp > 1) & (abs_diff > cancel_tol)
-        if bad.any() or frac >= 1e-3:
+        if bad.any() or frac > 1e-3:
             pytest.fail(
                 f"Non-unit alpha check failed for {ctx} "
                 f"alpha={alpha_val}: mismatch={cnt}/{ref.numel()} ({frac:.4%}), "
@@ -359,8 +359,8 @@ def test_runner_eligibility_and_default_order():
         )
 
 
-@pytest.mark.parametrize("cc", [(8, 6), (8, 9), (9, 0)])
-def test_sm86_sm89_include_dequant_without_pruning(monkeypatch, cc):
+@pytest.mark.parametrize("cc", [(8, 0), (8, 6), (8, 9), (9, 0)])
+def test_sm8x_runner_eligibility_by_capability(monkeypatch, cc):
     import flashinfer.gemm.fp4_dense_sm8x as fp4_sm8x
 
     monkeypatch.setattr(fp4_sm8x, "get_compute_capability", lambda device: cc)
@@ -372,7 +372,6 @@ def test_sm86_sm89_include_dequant_without_pruning(monkeypatch, cc):
         a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, False, False, True
     )
     assert isinstance(runners[0], Sm8xMmFp4Runner)
-    assert runners[0].prune_high_occ_small_r is False
     if cc[0] == 8:
         assert len(runners) == 2
         assert isinstance(runners[1], Sm8xMmFp4DequantCublasRunner)
@@ -596,8 +595,9 @@ def test_autotuner_selection_and_kernel_launch(tmp_path, monkeypatch):
 def test_chunk_tactics_helper():
     assert _dequant_chunk_tactics(6656, 39936) == [9984]
     assert _dequant_chunk_tactics(19968, 6656) == [3328]
-    assert _dequant_chunk_tactics(4096, 4096) == [4096]
-    # 128 MiB budget boundary: 128 * 2 * 524288 == 128 MiB fits; larger K returns []
+    assert _dequant_chunk_tactics(4096, 4096) == [16384]
+    assert _dequant_chunk_tactics(28672, 6656) == [2304]
+    # 128 MiB per-operand budget boundary: 128 * 2 * 524288 == 128 MiB fits; larger K returns []
     assert _dequant_chunk_tactics(524288, 128) == [128]
     assert _dequant_chunk_tactics(524320, 128) == []
     assert _dequant_chunk_tactics(1048576, 128) == []
@@ -892,59 +892,148 @@ def test_large_mlp_shapes_bit_exact(m, k, n, chunk_rows):
     )
 
 
-def test_sm80_tactics_occupancy_pruning(monkeypatch):
-    import flashinfer.gemm.fp4_dense_sm8x as fp4_sm8x
-    from flashinfer.gemm.fp4_dense_sm8x import _tactics
-
-    monkeypatch.setattr(fp4_sm8x, "get_compute_capability", lambda device: (8, 0))
-
-    dev = torch.device("cuda")
-    # Default _tactics keeps all row tiles unchanged for shared / non-eligible paths
-    t_default = _tactics(dev, 1024, 4096, 28672, True)
-    for r in (8, 16, 32, 64):
-        assert r in t_default
-
-    # Opt-in pruning at high occupancy (>= 2 resident R=64 waves) prunes (8, 16, 32)
-    t_hi = _tactics(dev, 1024, 4096, 28672, True, prune_high_occ_small_r=True)
-    assert 64 in t_hi
-    for r in (8, 16, 32):
-        assert r not in t_hi
-        assert all(not (isinstance(t, tuple) and t[0] == r) for t in t_hi)
-
-    # Low/moderate occupancy retains all row tiles even with opt-in enabled
-    for m, n in ((16, 4096), (64, 4096)):
-        t_lo = _tactics(dev, m, 4096, n, True, prune_high_occ_small_r=True)
-        for r in (8, 16, 32, 64):
-            assert r in t_lo
-
-    # Runner list enables pruning ONLY on eligible SM80 BF16 unshuffled 128x4 NVFP4 calls
-    k, n = 4096, 4096
-    a, a_sf = _make_nvfp4(16, k, 951)
-    w, b_sf = _make_nvfp4(n, k, 952)
-    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
-    out = torch.empty((16, n), device="cuda", dtype=torch.bfloat16)
-
-    r_elig = sm8x_mm_fp4_runners(
-        a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, False, False, True
-    )
-    assert len(r_elig) == 2 and r_elig[0].prune_high_occ_small_r is True
-
-    for kwargs in (
-        dict(use_8x4_sf_layout=True, use_shuffled_weight=False, use_nvfp4=True),
-        dict(use_8x4_sf_layout=False, use_shuffled_weight=True, use_nvfp4=True),
-        dict(use_8x4_sf_layout=False, use_shuffled_weight=False, use_nvfp4=False),
-    ):
-        r_non = sm8x_mm_fp4_runners(
-            a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, **kwargs
+@pytest.mark.parametrize(
+    "m,k,n,chunk_rows,alpha_val",
+    [
+        # M-chunked only with non-128 tail (outer N, inner M)
+        (300, 4096, 128, 128, None),
+        # 2D M+N chunked: outer N, inner M ((3-1)*640 > (5-1)*300)
+        (300, 4096, 640, 128, None),
+        (300, 4096, 640, 128, 0.375),
+        # 2D M+N chunked: outer M, inner N ((2-1)*640 <= (5-1)*200)
+        (200, 4096, 640, 128, None),
+        (200, 4096, 640, 128, 0.375),
+    ],
+)
+def test_2d_m_and_n_chunking_both_loop_orders(m, k, n, chunk_rows, alpha_val):
+    ref, out = _run_pair(m, k, n, alpha_val, chunk_rows, seed=940 + m + n)
+    if alpha_val is None:
+        assert torch.equal(ref, out), (
+            f"2D chunk mismatch M={m} K={k} N={n} cr={chunk_rows}"
         )
-        assert len(r_non) == 1 and r_non[0].prune_high_occ_small_r is False
+    else:
+        _assert_non_unit_alpha_close(
+            ref, out, alpha_val, f"2D chunk M={m} K={k} N={n} cr={chunk_rows}"
+        )
 
-    w_odd, bsf_odd = _make_nvfp4(4092, k, 953)
-    out_odd = torch.empty((16, 4092), device="cuda", dtype=torch.bfloat16)
-    r_odd = sm8x_mm_fp4_runners(
-        a, w_odd.t(), a_sf, bsf_odd, alpha, torch.bfloat16, out_odd, False, False, True
+
+def test_2d_multichunk_cuda_graph_replay_and_bounded_scratch():
+    # Exercises BOTH m_chunk_rows < M (tail 300 = 128+128+44) and n_chunk_rows < N (640 = 5*128)
+    m, k, n, chunk_rows = 300, 4096, 640, 128
+    a_fp4, a_sf = _make_nvfp4(m, k, 951)
+    w_fp4, b_sf = _make_nvfp4(n, k, 952)
+    b_fp4 = w_fp4.t()
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    out_graph = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out_eager = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out_ref = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+
+    runner = _dequant_cublas_runner(True)
+    ref_runner = _runner(False, False, False)
+
+    # Eager call reuses a bounded 2D workspace sized to 2 * chunk_rows * K * 2 (<< (M+N)*K*2)
+    def _align256(x: int) -> int:
+        return (x + 255) & ~255
+
+    ws_bytes = _align256(min(m, chunk_rows) * k * 2) + _align256(
+        min(n, chunk_rows) * k * 2
     )
-    assert len(r_odd) == 1 and r_odd[0].prune_high_occ_small_r is False
+    assert ws_bytes < (m + n) * k * 2
+    ws = torch.empty((ws_bytes,), device="cuda", dtype=torch.uint8)
+    runner(
+        inputs=[
+            a_fp4,
+            b_fp4,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out_eager,
+            16,
+            True,
+            ws,
+        ],
+        tactic=chunk_rows,
+    )
+    ref_runner(
+        inputs=[
+            a_fp4,
+            b_fp4,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out_ref,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    torch.cuda.synchronize()
+    _assert_non_unit_alpha_close(
+        out_ref, out_eager, 0.5, "2D bounded workspace eager check"
+    )
+
+    inputs_g = [
+        a_fp4,
+        b_fp4,
+        a_sf,
+        b_sf,
+        alpha,
+        torch.bfloat16,
+        out_graph,
+        16,
+        True,
+        None,
+    ]
+    runner(inputs=inputs_g, tactic=chunk_rows)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        runner(inputs=inputs_g, tactic=chunk_rows)
+
+    a_fp4_2, a_sf_2 = _make_nvfp4(m, k, 953)
+    a_fp4.copy_(a_fp4_2)
+    a_sf.copy_(a_sf_2)
+    alpha.fill_(3.25)
+
+    g.replay()
+    runner(
+        inputs=[
+            a_fp4,
+            b_fp4,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out_eager,
+            16,
+            True,
+            None,
+        ],
+        tactic=chunk_rows,
+    )
+    ref_runner(
+        inputs=[
+            a_fp4,
+            b_fp4,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out_ref,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, out_eager), "2D CUDA graph replay != eager"
+    _assert_non_unit_alpha_close(
+        out_ref, out_graph, 3.25, "2D graph replay M=300 K=4096 N=640 cr=128"
+    )
 
 
 def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path, monkeypatch):

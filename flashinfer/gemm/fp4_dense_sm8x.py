@@ -627,39 +627,22 @@ def _grouped_split(device: torch.device, m: int, n: int, k: int, split: int) -> 
     return 2 if tiles <= resident // 2 else 1
 
 
-def _tactics(
-    device: torch.device,
-    m: int,
-    k: int,
-    n: int,
-    splittable,
-    prune_high_occ_small_r: bool = False,
-) -> List:
+def _tactics(device: torch.device, m: int, k: int, n: int, splittable) -> List:
     """The row tiles, then with ``splittable`` and K % 128 == 0 the (row tile, split) pairs
-    whose CTAs fit 8 per SM.
-
-    When ``prune_high_occ_small_r`` is enabled (opt-in for the SM80 BF16 unshuffled 128x4
-    NVFP4 dequant-eligible path), ``m >= 64`` with at least two full resident ``R=64``
-    waves prunes smaller row tiles (8, 16, 32), which lost 19/19 paired cold-L2 comparisons
-    against ``R=64`` (1.07x-1.82x slower). All other paths keep ``(8, 16, 32, 64)`` unchanged."""
-    resident = _r64_resident(device)
-    tiles = -(-m // 64) * -(-n // 128)
-    row_tiles = (
-        (64,)
-        if (prune_high_occ_small_r and m >= 64 and tiles >= 2 * resident)
-        else (8, 16, 32, 64)
-    )
-    tactics: List = list(row_tiles)
+    whose CTAs fit 8 per SM."""
+    tactics: List = [8, 16, 32, 64]
     if splittable and k % 128 == 0 and m != 0:
         sms = get_device_sm_count(device)
-        for r in row_tiles:
-            r_tiles = -(-m // r) * -(-n // 128)
+        for r in (8, 16, 32, 64):
+            tiles = -(-m // r) * -(-n // 128)
             tactics += [
-                (r, s) for s in _FP4_SPLITS if s <= k // 128 and r_tiles * s <= 8 * sms
+                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= 8 * sms
             ]
         # the grouped splits of R 64 (split -2: groups of tiles of the last wave of all resident CTAs,
         # the whole waves before it a tile a CTA; -3: all tiles one group, up to twice all, a tile on
         # at most 2 CTAs): the (last wave's) tiles over half the resident CTAs
+        resident = _r64_resident(device)
+        tiles = -(-m // 64) * -(-n // 128)
         if k >= 256 and resident * tiles * (k // 128) + resident <= 2**31 - 1:
             last = _last_wave(tiles, resident)
             # -2 on 2 CTAs an SM (an A100) at K 5120, the one K measured: the last wave's idle
@@ -692,25 +675,15 @@ class Sm8xMmFp4Runner(TunableRunner):
         sf_8x4: bool,
         f16_acc: bool = False,
         f32_acc_rival: bool = False,
-        prune_high_occ_small_r: bool = False,
     ):
         self.shuffled = shuffled
         self.sf_8x4 = sf_8x4
         self.f16_acc = f16_acc
         self.f32_acc_rival = f32_acc_rival
-        self.prune_high_occ_small_r = prune_high_occ_small_r
 
     def __hash__(self) -> int:
         # the value ``TunableRunner.__hash__`` computes over ``__dict__``, without the walk
-        return hash(
-            (
-                self.shuffled,
-                self.sf_8x4,
-                self.f16_acc,
-                self.f32_acc_rival,
-                self.prune_high_occ_small_r,
-            )
-        )
+        return hash((self.shuffled, self.sf_8x4, self.f16_acc, self.f32_acc_rival))
 
     def _acc_tag(self) -> tuple:
         return ("f32_acc",) if self.f32_acc_rival else ()
@@ -729,7 +702,6 @@ class Sm8xMmFp4Runner(TunableRunner):
             2 * int(a.shape[1]),
             int(b.shape[1]),
             inputs[8] and not self.shuffled,
-            prune_high_occ_small_r=self.prune_high_occ_small_r,
         )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
@@ -767,19 +739,13 @@ class Sm8xMmFp4Runner(TunableRunner):
 
 @functools.cache
 def _runner(
-    shuffled: bool,
-    sf_8x4: bool,
-    f16_acc: bool,
-    f32_acc_rival: bool = False,
-    prune_high_occ_small_r: bool = False,
+    shuffled: bool, sf_8x4: bool, f16_acc: bool, f32_acc_rival: bool = False
 ) -> Sm8xMmFp4Runner:
     """One runner per layout and accumulator: its attributes are read-only, so calls share it."""
-    return Sm8xMmFp4Runner(
-        shuffled, sf_8x4, f16_acc, f32_acc_rival, prune_high_occ_small_r
-    )
+    return Sm8xMmFp4Runner(shuffled, sf_8x4, f16_acc, f32_acc_rival)
 
 
-_DEQUANT_W_BUDGET_BYTES = 128 << 20
+_DEQUANT_CHUNK_BUDGET_BYTES = 128 << 20
 
 
 @functools.cache
@@ -788,17 +754,17 @@ def _dequant_cublas_module():
 
 
 def _dequant_chunk_tactics(k: int, n: int) -> List[int]:
-    """Single N-chunk row count (multiple of 128) bounding the BF16 weight workspace.
+    """Single chunk row count (multiple of 128) bounding each BF16 dequant workspace.
 
-    A fixed 128 MiB budget bounds transient weight scratch above L2 while keeping large
-    cuBLAS N-tiles, avoiding sub-chunk heuristic non-monotonicity and extra tuning cost.
-    Returns an empty list when even a single 128-row tile exceeds the budget."""
+    A fixed 128 MiB per-operand budget bounds both ``a_ws`` and ``w_ws`` (<= 256 MiB total
+    peak scratch for any M and N) while keeping large cuBLAS tiles. Returns an empty list
+    when even a single 128-row tile exceeds the budget."""
     if k <= 0 or n <= 0:
         return []
-    rows = (_DEQUANT_W_BUDGET_BYTES // (2 * k)) // 128 * 128
+    rows = (_DEQUANT_CHUNK_BUDGET_BYTES // (2 * k)) // 128 * 128
     if rows < 128:
         return []
-    return [min(rows, round_up(n, 128))]
+    return [rows]
 
 
 class Sm8xMmFp4DequantCublasRunner(TunableRunner):
@@ -806,7 +772,7 @@ class Sm8xMmFp4DequantCublasRunner(TunableRunner):
     (FP32 compute, ``CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION``; matches
     ``Sm8xMmFp4Runner`` bit-exact on tested ``alpha=None`` shapes, and within 1 BF16 ULP for
     non-unit alpha except rare near-zero points within ``1e-6 * max(|alpha|, 1)``).
-    Tactic: N-chunk row count (multiple of 128)."""
+    Tactic: chunk row count (multiple of 128) bounding both M and N dequant buffers."""
 
     def __init__(self, disallow_rpr: bool = True):
         self.disallow_rpr = disallow_rpr
@@ -833,11 +799,11 @@ class Sm8xMmFp4DequantCublasRunner(TunableRunner):
             if not tactics:
                 raise ValueError(
                     f"Sm8xMmFp4DequantCublasRunner: K={k} exceeds the "
-                    f"{_DEQUANT_W_BUDGET_BYTES // (1 << 20)} MiB weight chunk budget"
+                    f"{_DEQUANT_CHUNK_BUDGET_BYTES // (1 << 20)} MiB chunk budget"
                 )
-            n_chunk_rows = tactics[0]
+            chunk_rows = tactics[0]
         else:
-            n_chunk_rows = int(tactic)
+            chunk_rows = int(tactic)
         if alpha is None:
             alpha = _ones(a.device)
         elif not alpha.is_contiguous():
@@ -856,7 +822,7 @@ class Sm8xMmFp4DequantCublasRunner(TunableRunner):
             beta_zero,
             out,
             cublas_handle,
-            n_chunk_rows,
+            chunk_rows,
             self.disallow_rpr,
             workspace,
         ):
@@ -884,7 +850,7 @@ class Sm8xMmFp4DequantCublasRunner(TunableRunner):
             beta_zero,
             target,
             cublas_handle,
-            n_chunk_rows,
+            chunk_rows,
             self.disallow_rpr,
             workspace,
         ):
@@ -921,8 +887,7 @@ def sm8x_mm_fp4_runners(
     FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it.
     On SM8x a BF16 output of unshuffled NVFP4 operands with 128x4 scales, scalar alpha, and
     N % 8 == 0 also offers ``Sm8xMmFp4DequantCublasRunner`` as an autotuner candidate after
-    the default ``Sm8xMmFp4Runner``; high-occupancy small-R pruning stays SM80-only because
-    R=16/R=32 outperform R=64 on SM86/SM89."""
+    the default ``Sm8xMmFp4Runner``."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -969,7 +934,7 @@ def sm8x_mm_fp4_runners(
             if not capturing:
                 _zeros(device)
         return [
-            _runner(False, False, False, False, cc == (8, 0)),
+            _runner(False, False, False),
             _dequant_cublas_runner(True),
         ]
     return runners

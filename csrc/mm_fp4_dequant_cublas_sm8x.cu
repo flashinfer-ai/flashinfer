@@ -135,15 +135,15 @@ char* get_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice dev,
 //   a_sf, b_sf: 128x4-swizzled E4M3 scales (contiguous or 2D transpose-contiguous)
 //   alpha, beta_zero: CUDA FP32 scalar device pointers
 //   out: [M, N] BF16 contiguous, 16 B aligned, N % 8 == 0
-//   n_chunk_rows: positive multiple of 128 bounding the weight dequantization workspace
+//   chunk_rows: positive multiple of 128 bounding both M- and N-chunk dequant workspaces
 // Returns false (launching nothing) when operand layout or alignment needs normalization.
 // Note: `cublas_handle` is passed from `torch.cuda.current_blas_handle()`, sharing the
 // toolkit's `libcublas` (`-lcublas`, same precedent as FlashInfer's cublaslt modules).
-// Transient `a_ws` (M * K * 2 bytes) matches `w4a16_moe_sm80_mm_fp4`'s existing BF16 `act`
-// buffer; the net workspace delta over `Sm8xMmFp4Runner` is bounded by `w_ws` (<= 128 MiB).
+// Both `a_ws` and `w_ws` are bounded by `chunk_rows * K * 2` bytes (<= 128 MiB each,
+// <= 256 MiB total peak scratch for any M and N).
 bool mm_fp4_dequant_cublas_sm8x(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
                                 TensorView alpha, TensorView beta_zero, TensorView out,
-                                int64_t cublas_handle, int64_t n_chunk_rows,
+                                int64_t cublas_handle, int64_t chunk_rows,
                                 bool disallow_reduced_precision_reduction,
                                 tvm::ffi::Optional<TensorView> workspace) {
   CHECK_CUDA(a);
@@ -164,8 +164,8 @@ bool mm_fp4_dequant_cublas_sm8x(TensorView a, TensorView b, TensorView a_sf, Ten
   TVM_FFI_ICHECK(beta_zero.dtype() == dl_float32 && beta_zero.numel() == 1 &&
                  beta_zero.IsContiguous())
       << "mm_fp4_dequant_cublas_sm8x: beta_zero must be contiguous float32 scalar";
-  TVM_FFI_ICHECK(n_chunk_rows > 0 && n_chunk_rows % 128 == 0)
-      << "mm_fp4_dequant_cublas_sm8x: n_chunk_rows must be positive multiple of 128";
+  TVM_FFI_ICHECK(chunk_rows > 0 && chunk_rows % 128 == 0)
+      << "mm_fp4_dequant_cublas_sm8x: chunk_rows must be positive multiple of 128";
   TVM_FFI_ICHECK(cublas_handle != 0) << "mm_fp4_dequant_cublas_sm8x: null cublas handle";
 
   const int64_t M = a.size(0);
@@ -201,8 +201,9 @@ bool mm_fp4_dequant_cublas_sm8x(TensorView a, TensorView b, TensorView a_sf, Ten
   ffi::CUDADeviceGuard device_guard(dev.device_id);
   const cudaStream_t stream = get_stream(dev);
 
-  const int64_t chunk_n = std::min(N, n_chunk_rows);
-  const int64_t a_ws_bytes = align_up_256(M * K * 2);
+  const int64_t chunk_m = std::min(M, chunk_rows);
+  const int64_t chunk_n = std::min(N, chunk_rows);
+  const int64_t a_ws_bytes = align_up_256(chunk_m * K * 2);
   const int64_t w_ws_bytes = align_up_256(chunk_n * K * 2);
   ffi::Tensor own;
   char* base = get_scratch(workspace, dev, a_ws_bytes + w_ws_bytes, own, stream);
@@ -217,27 +218,46 @@ bool mm_fp4_dequant_cublas_sm8x(TensorView a, TensorView b, TensorView a_sf, Ten
   const auto* alpha_ptr = static_cast<const float*>(alpha.data_ptr());
   const auto* beta_ptr = static_cast<const float*>(beta_zero.data_ptr());
 
-  launch_dequant(a_ptr, asf_ptr, a_ws_ptr, M, K, stream);
-
   auto handle = reinterpret_cast<cublasHandle_t>(cublas_handle);
   StreamGuard st_guard(handle, stream);
   PointerModeGuard pm_guard(handle, CUBLAS_POINTER_MODE_DEVICE);
   MathModeGuard mm_guard(handle, disallow_reduced_precision_reduction);
 
-  for (int64_t n0 = 0; n0 < N; n0 += n_chunk_rows) {
-    const int64_t ns = std::min(n_chunk_rows, N - n0);
-    const uint8_t* b_chunk = b_ptr + n0 * kh;
-    const uint8_t* bsf_chunk = bsf_ptr + (n0 / 128) * nka * 512;
-    launch_dequant(b_chunk, bsf_chunk, w_ws_ptr, ns, K, stream);
-
+  auto run_tile = [&](int64_t m0, int64_t ms, int64_t n0, int64_t ns) {
     cublasStatus_t st = cublasGemmEx(
-        handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(ns), static_cast<int>(M),
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(ns), static_cast<int>(ms),
         static_cast<int>(K), alpha_ptr, w_ws_ptr, CUDA_R_16BF, static_cast<int>(K), a_ws_ptr,
-        CUDA_R_16BF, static_cast<int>(K), beta_ptr, out_ptr + n0, CUDA_R_16BF, static_cast<int>(N),
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        CUDA_R_16BF, static_cast<int>(K), beta_ptr, out_ptr + m0 * N + n0, CUDA_R_16BF,
+        static_cast<int>(N), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     TVM_FFI_ICHECK(st == CUBLAS_STATUS_SUCCESS)
         << "mm_fp4_dequant_cublas_sm8x: cublasGemmEx failed: " << (int)st << " at M=" << M
-        << " N=" << N << " K=" << K << " n0=" << n0 << " ns=" << ns;
+        << " N=" << N << " K=" << K << " m0=" << m0 << " ms=" << ms << " n0=" << n0 << " ns=" << ns;
+  };
+
+  // Pick outer loop order to minimize total dequantized rows:
+  //   outer M: M + m_chunks * N, outer N: N + n_chunks * M.
+  const int64_t m_chunks = (M + chunk_rows - 1) / chunk_rows;
+  const int64_t n_chunks = (N + chunk_rows - 1) / chunk_rows;
+  if ((m_chunks - 1) * N <= (n_chunks - 1) * M) {
+    for (int64_t m0 = 0; m0 < M; m0 += chunk_rows) {
+      const int64_t ms = std::min(chunk_rows, M - m0);
+      launch_dequant(a_ptr + m0 * kh, asf_ptr + (m0 / 128) * nka * 512, a_ws_ptr, ms, K, stream);
+      for (int64_t n0 = 0; n0 < N; n0 += chunk_rows) {
+        const int64_t ns = std::min(chunk_rows, N - n0);
+        launch_dequant(b_ptr + n0 * kh, bsf_ptr + (n0 / 128) * nka * 512, w_ws_ptr, ns, K, stream);
+        run_tile(m0, ms, n0, ns);
+      }
+    }
+  } else {
+    for (int64_t n0 = 0; n0 < N; n0 += chunk_rows) {
+      const int64_t ns = std::min(chunk_rows, N - n0);
+      launch_dequant(b_ptr + n0 * kh, bsf_ptr + (n0 / 128) * nka * 512, w_ws_ptr, ns, K, stream);
+      for (int64_t m0 = 0; m0 < M; m0 += chunk_rows) {
+        const int64_t ms = std::min(chunk_rows, M - m0);
+        launch_dequant(a_ptr + m0 * kh, asf_ptr + (m0 / 128) * nka * 512, a_ws_ptr, ms, K, stream);
+        run_tile(m0, ms, n0, ns);
+      }
+    }
   }
   return true;
 }
