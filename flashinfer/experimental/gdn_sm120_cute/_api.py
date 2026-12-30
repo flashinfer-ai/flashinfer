@@ -2,7 +2,8 @@
 """Inference forward port of FlashQLA5538c35 SM120; all GPU work is CuTe.
 
 Autocp model and coefficients retain the reference policy, not tuned CuTe values.
-Only intra-card CP and D=128. No backward/inter-card collectives/checkpoints.
+Only intra-card CP and D=128. Supports checkpoints every multiple of 32 tokens.
+No backward or inter-card collectives.
 Cached sequence metadata must remain immutable; pass a new tensor after edits.
 """
 

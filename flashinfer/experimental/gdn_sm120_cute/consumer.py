@@ -478,27 +478,26 @@ def fused_forward(
         and state_checkpoints is not None
         and state_checkpoints.shape[0] > 0
     )
+    from .preprocess import checkpoint_placeholders, wrap
+
     if store_checkpoints:
         ckpt_cutlass_dtype = {
             torch.float32: cutlass.Float32,
             torch.bfloat16: cutlass.BFloat16,
             torch.float16: cutlass.Float16,
         }[state_checkpoints.dtype]
-        ckpt_buf = state_checkpoints
-        ckpt_starts_buf = checkpoint_cu_starts
-        seq_starts_buf = seq_starts
+        ckpt_args = tuple(
+            map(wrap, (state_checkpoints, checkpoint_cu_starts, seq_starts))
+        )
         total_checkpoints = int(state_checkpoints.shape[0])
         ckpt_interval = int(checkpoint_every_n_tokens)
     else:
         ckpt_cutlass_dtype = cutlass.Float32
-        ckpt_buf = torch.empty((1,), device=k.device, dtype=torch.float32)
-        ckpt_starts_buf = torch.empty((1,), device=k.device, dtype=segments.dtype)
-        seq_starts_buf = torch.empty((1,), device=k.device, dtype=segments.dtype)
+        _buffers, ckpt_args = checkpoint_placeholders(k.device, segments.dtype)
         total_checkpoints = 0
         ckpt_interval = 0
     # Scale is a one-element device tensor here so the shared launch helper stays tensor-only.
     # Main launch wraps scale as a native Float32 scalar separately.
-    from .preprocess import wrap
     from flashinfer.gdn_kernels.delta_rule_dsl.custom_compile_cache import (
         cached_compile,
     )
@@ -519,33 +518,36 @@ def fused_forward(
         b.dtype,
         store_checkpoints=store_checkpoints,
         ckpt_dtype=ckpt_cutlass_dtype,
-        ckpt_index_dtype=ckpt_starts_buf.dtype,
+        ckpt_index_dtype=checkpoint_cu_starts.dtype
+        if store_checkpoints
+        else segments.dtype,
     )
-    args = tuple(
-        map(
-            wrap,
-            (
-                q,
-                k,
-                v,
-                a,
-                g,
-                b,
-                segments,
-                initial,
-                output,
-                final,
-                ckpt_buf,
-                ckpt_starts_buf,
-                seq_starts_buf,
-            ),
+    args = (
+        tuple(
+            map(
+                wrap,
+                (
+                    q,
+                    k,
+                    v,
+                    a,
+                    g,
+                    b,
+                    segments,
+                    initial,
+                    output,
+                    final,
+                ),
+            )
         )
-    ) + (
-        cutlass.Float32(scale if scale is not None else 128**-0.5),
-        cutlass.Int32(ckpt_interval),
-        cutlass.Int32(total_checkpoints),
-        segments.shape[0],
-        driver.CUstream(torch.cuda.current_stream(k.device).cuda_stream),
+        + ckpt_args
+        + (
+            cutlass.Float32(scale if scale is not None else 128**-0.5),
+            cutlass.Int32(ckpt_interval),
+            cutlass.Int32(total_checkpoints),
+            segments.shape[0],
+            driver.CUstream(torch.cuda.current_stream(k.device).cuda_stream),
+        )
     )
     fn = cached_compile(kernel, *args, compile_options=(cute.GPUArch("sm_120a"),))
     fn(*args)

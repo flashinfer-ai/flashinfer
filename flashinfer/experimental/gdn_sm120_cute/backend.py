@@ -32,6 +32,12 @@ def _warn_plan_cache_full():
 def run(q, k, v, **kwargs):
     from flashinfer.gdn_prefill import chunk_gated_delta_rule as official
 
+    for name in ("prefix_lens", "checkpoint_state_indices", "output_state_indices"):
+        if kwargs.get(name) is not None:
+            raise ValueError(
+                f"{name} requires the native non-CP kernels (backend='auto' or 'flashinfer')"
+            )
+
     fallback = lambda: official(q, k, v, backend="flashinfer", **kwargs)
     g, beta = kwargs["g"], kwargs["beta"]
     cu = kwargs["cu_seqlens"]

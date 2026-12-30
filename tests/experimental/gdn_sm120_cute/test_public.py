@@ -13,7 +13,10 @@ from .test_cute import _assert_relative
 
 @pytest.fixture(autouse=True)
 def sm120(request):
-    if request.node.name == "test_import_isolation":
+    if request.function.__name__ in (
+        "test_import_isolation",
+        "test_reject_pool_metadata",
+    ):
         return
     if not torch.cuda.is_available() or get_compute_capability(
         torch.device("cuda")
@@ -191,22 +194,42 @@ def test_public_plan_cache_overflow_preserves_capture(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "name", ["prefix_lens", "checkpoint_state_indices", "output_state_indices"]
+)
+def test_reject_pool_metadata(name):
+    x = torch.empty(1, 1, 128, dtype=torch.bfloat16, device="cpu")
+    with pytest.raises(ValueError, match=name):
+        fi.chunk_gated_delta_rule(
+            x, x, x, backend="sm120_cute", **{name: torch.tensor([0], device="cpu")}
+        )
+
+
+@pytest.mark.parametrize(
     "checkpoint_dtype", [torch.float32, torch.bfloat16, torch.float16]
 )
-@pytest.mark.parametrize("lengths", [(100,), (64, 32), (200, 200), (32,)])
+@pytest.mark.parametrize(
+    "lengths,every,use_cp,index_dtype",
+    [
+        (lengths, 64, False, torch.int64)
+        for lengths in ((100,), (64, 32), (200, 200), (32,))
+    ]
+    + [((200, 450), 192, cp, torch.int32) for cp in ("auto", True)],
+)
 @torch.inference_mode()
-def test_public_checkpoint_remainders(lengths, checkpoint_dtype, monkeypatch):
+def test_public_checkpoint_remainders(
+    lengths, every, use_cp, index_dtype, checkpoint_dtype, monkeypatch
+):
     from flashinfer.experimental.gdn_sm120_cute import _api
 
     args, kwargs = inputs(lengths)
     kwargs["use_cp"] = False
-    counts = [n // 64 for n in lengths]
+    counts = [n // every for n in lengths]
     starts = [0]
     for n in counts:
         starts.append(starts[-1] + n)
     kwargs.update(
-        checkpoint_every_n_tokens=64,
-        checkpoint_cu_starts=torch.tensor(starts, device="cuda", dtype=torch.int64),
+        checkpoint_every_n_tokens=every,
+        checkpoint_cu_starts=torch.tensor(starts, device="cuda", dtype=index_dtype),
     )
     shape = (sum(counts), 6, 128, 128)
     reference_checkpoints = torch.full(
@@ -215,6 +238,7 @@ def test_public_checkpoint_remainders(lengths, checkpoint_dtype, monkeypatch):
     kwargs["state_checkpoints"] = reference_checkpoints
     expected = fi.chunk_gated_delta_rule(*args, backend="flashinfer", **kwargs)
 
+    kwargs["use_cp"] = use_cp
     calls = []
     original = _api.chunk_gated_delta_rule
 
@@ -229,7 +253,7 @@ def test_public_checkpoint_remainders(lengths, checkpoint_dtype, monkeypatch):
     kwargs["state_checkpoints"] = actual_checkpoints
     actual = fi.chunk_gated_delta_rule(*args, backend="sm120_cute", **kwargs)
     expected_calls = (
-        [64]
+        [every]
         if torch.cuda.get_device_properties(args[0].device).multi_processor_count == 156
         else []
     )

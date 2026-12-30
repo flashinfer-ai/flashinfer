@@ -399,7 +399,14 @@ def _reference_with_checkpoints(
 
 @pytest.mark.parametrize(
     "lengths,every",
-    [((100,), 64), ((64, 32), 64), ((200, 200), 64), ((32,), 64), ((65, 130), 32)],
+    [
+        ((200, 450), 192),
+        ((100,), 64),
+        ((64, 32), 64),
+        ((200, 200), 64),
+        ((32,), 64),
+        ((65, 130), 32),
+    ],
 )
 @pytest.mark.parametrize("ckpt_dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("cp", [False, True])
@@ -438,7 +445,9 @@ def test_qla_cute_checkpoints(lengths, every, ckpt_dtype, cp, consumer_v_tile):
     starts = [0]
     for c in counts:
         starts.append(starts[-1] + c)
-    ckpt_cu_starts = torch.tensor(starts, device="cuda", dtype=torch.int64)
+    ckpt_cu_starts = torch.tensor(
+        starts, device="cuda", dtype=torch.int32 if every == 192 else torch.int64
+    )
     # NaN-fill ensures any skipped checkpoint write fails immediately.
     ckpts = torch.full(
         (sum(counts), hv, 128, 128), float("nan"), device="cuda", dtype=ckpt_dtype
@@ -452,9 +461,11 @@ def test_qla_cute_checkpoints(lengths, every, ckpt_dtype, cp, consumer_v_tile):
         for seq, length in enumerate(lengths):
             first = len(segments)
             end = offset + length
-            for token in range(offset, end, 32):
+            # The checkpoint at 192 falls inside the second 128-token segment.
+            step = 128 if every == 192 else 32
+            for token in range(offset, end, step):
                 segments.append(
-                    (token, min(token + 32, end), seq, int(token + 32 >= end))
+                    (token, min(token + step, end), seq, int(token + step >= end))
                 )
             ranges.append((first, len(segments)))
             offset = end
@@ -462,22 +473,33 @@ def test_qla_cute_checkpoints(lengths, every, ckpt_dtype, cp, consumer_v_tile):
         plan.ranges = torch.tensor(ranges, device=q.device, dtype=torch.int64)
         plan.use_cp = True
 
-    actual, final = chunk_gated_delta_rule(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        initial_state=initial,
-        output_final_state=True,
-        cu_seqlens=cu,
-        state_v_first=True,
-        plan=plan,
-        consumer_v_tile=consumer_v_tile,
-        state_checkpoints=ckpts,
-        checkpoint_cu_starts=ckpt_cu_starts,
-        checkpoint_every_n_tokens=every,
-    )
+    def run():
+        return chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=initial,
+            output_final_state=True,
+            cu_seqlens=cu,
+            state_v_first=True,
+            plan=plan,
+            consumer_v_tile=consumer_v_tile,
+            state_checkpoints=ckpts,
+            checkpoint_cu_starts=ckpt_cu_starts,
+            checkpoint_every_n_tokens=every,
+        )
+
+    actual, final = run()
+    if cp and every == 192 and ckpt_dtype == torch.float32 and consumer_v_tile == 128:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual, final = run()
+        ckpts.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+
     expected_o, expected_s, expected_ckpts = _reference_with_checkpoints(
         q[0],
         k[0],

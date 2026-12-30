@@ -18,6 +18,26 @@ def wrap(a):
     ).mark_layout_dynamic()
 
 
+_checkpoint_placeholders: dict[tuple[torch.device, torch.dtype], tuple] = {}
+
+
+def checkpoint_placeholders(device, index_dtype):
+    # Both consumers compile out all accesses to these arguments.
+    key = (device, index_dtype)
+    cached = _checkpoint_placeholders.get(key)
+    if cached is None:
+        with torch.cuda.device(device):
+            buffers = tuple(
+                torch.empty(1, device=device, dtype=dtype)
+                for dtype in (torch.float32, index_dtype, index_dtype)
+            )
+            cached = buffers, tuple(map(wrap, buffers))
+            # Never retain allocations from a graph-private pool globally.
+            if not torch.cuda.is_current_stream_capturing():
+                _checkpoint_placeholders[key] = cached
+    return cached
+
+
 def launch(kernel, args, device):
     import cuda.bindings.driver as driver
 
