@@ -40,7 +40,8 @@ def _window_partials(
     Lengths,
     Starts,
     Partial,
-    Lse,
+    Peak,
+    Norm,
     scale,
     page_stride,
     head_stride,
@@ -69,7 +70,8 @@ def _window_partials(
     live = row // 4 < count
     offset = idx * SPLITS + split
     if (count == 0) | (start >= stop):
-        tl.store(Lse + offset, -float("inf"), mask=live)
+        tl.store(Peak + offset, -float("inf"), mask=live)
+        tl.store(Norm + offset, 0.0, mask=live)
         return
 
     d = tl.arange(0, 256)
@@ -111,14 +113,18 @@ def _window_partials(
         peak = top
 
     denom = tl.where(norm == 0.0, 1.0, norm)
-    tl.store(Lse + offset, peak + tl.log2(denom), mask=live)
+    # Keep the peak and the normalizer apart: with a large qk scale, the
+    # peak would absorb log2(norm) in FP32.
+    tl.store(Peak + offset, peak, mask=live)
+    tl.store(Norm + offset, norm, mask=live)
     dst = Partial + offset[:, None] * 256 + d[None, :]
     tl.store(dst, acc / denom[:, None], mask=live[:, None])
 
 
 @triton.jit
 def _merge_window(
-    Lse,
+    Peak,
+    Norm,
     Partial,
     Out,
     Starts,
@@ -133,13 +139,14 @@ def _merge_window(
     j = tl.arange(0, BLOCK)
     d = tl.program_id(1) * 64 + tl.arange(0, 64)
     offset = row * SPLITS + j
-    lse = tl.load(Lse + offset, mask=j < SPLITS, other=-float("inf"))
-    peak = tl.max(lse, 0)
+    peaks = tl.load(Peak + offset, mask=j < SPLITS, other=-float("inf"))
+    norms = tl.load(Norm + offset, mask=j < SPLITS, other=0.0)
+    peak = tl.max(peaks, 0)
     if peak == -float("inf"):
         return
-    weight = tl.exp2(lse - peak)
+    weight = tl.where(norms > 0.0, tl.exp2(peaks - peak) * norms, 0.0)
     src = Partial + offset[:, None] * 256 + d[None, :]
-    value = tl.load(src, mask=(lse != -float("inf"))[:, None], other=0.0)
+    value = tl.load(src, mask=(weight > 0.0)[:, None], other=0.0)
     total = tl.sum(value * weight[:, None], 0)
     tl.store(Out + row * 256 + d, total * (scale / tl.sum(weight, 0)))
 
@@ -154,7 +161,8 @@ def short_window(
     splits = triton.cdiv(triton.cdiv(left + max_q_len + 63, 64), tiles)
     shape = (query.size(0) * 8, splits)
     partial = torch.empty((*shape, 256), device=query.device, dtype=torch.float32)
-    lse = torch.empty(shape, device=query.device, dtype=torch.float32)
+    peak = torch.empty(shape, device=query.device, dtype=torch.float32)
+    norm = torch.empty_like(peak)
     _window_partials[(splits, 2, batch)](
         query,
         *kv,
@@ -163,7 +171,8 @@ def short_window(
         lengths,
         starts,
         partial,
-        lse,
+        peak,
+        norm,
         qk_scale,
         *kv[0].stride()[:2],
         *scales[0].stride()[:2],
@@ -176,7 +185,8 @@ def short_window(
         num_stages=1,
     )
     _merge_window[(shape[0], 4)](
-        lse,
+        peak,
+        norm,
         partial,
         out,
         starts,

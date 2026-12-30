@@ -251,3 +251,50 @@ def test_short_nvfp4_window_routing(change, routed, monkeypatch):
         change = {"bmm2_scale": torch.tensor([2.0], device="cuda")}
     _window_context(*inputs, 4, **change)
     assert bool(called) == routed
+
+
+@requires_sm103
+@pytest.mark.parametrize("qk_scale", [1 / 16, 1e6])
+def test_short_nvfp4_window_large_qk_scale(qk_scale, monkeypatch):
+    """Uneven splits keep their weights when a large scale inflates the peak."""
+    pytest.importorskip("triton")
+    import flashinfer.triton.short_window as sw
+
+    called = []
+    original = sw.short_window
+
+    def record(*args):
+        called.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(sw, "short_window", record)
+    device = "cuda"
+    fp8 = torch.float8_e4m3fn
+    # Uniform scores over 65 keys: a full 64-token page with V = 0 and one
+    # token on the next page with V = 2.
+    kv = torch.zeros((3, 2, 2, 64, 128), dtype=torch.uint8, device=device)
+    kv[1:, 0].fill_(0x22)  # K: E2M1 ones.
+    kv[2, 1, :, 0].fill_(0x44)  # V: E2M1 twos at token 64.
+    sf = torch.ones((3, 2, 2, 64, 16), dtype=fp8, device=device)
+    query = torch.ones((2, 8, 256), dtype=fp8, device=device)
+    out = flashinfer.prefill.trtllm_batch_context_with_kv_cache(
+        query=query,
+        kv_cache=kv.unbind(1),
+        kv_cache_sf=sf.unbind(1),
+        workspace_buffer=torch.zeros(128 << 20, dtype=torch.uint8, device=device),
+        block_tables=torch.tensor([[1, 2]], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([65], dtype=torch.int32, device=device),
+        max_q_len=2,
+        max_kv_len=128,
+        bmm1_scale=qk_scale,
+        bmm2_scale=1.0,
+        batch_size=1,
+        cum_seq_lens_q=torch.tensor([0, 2], dtype=torch.int32, device=device),
+        cum_seq_lens_kv=torch.tensor([0, 2], dtype=torch.int32, device=device),
+        causal=False,
+        window_left=8191,
+        window_right=8191,
+    )
+    assert called
+    expected = torch.full(out.shape, 2 / 65, device=device)
+    torch.testing.assert_close(out.float(), expected, rtol=0.07, atol=0)
