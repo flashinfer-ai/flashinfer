@@ -9,7 +9,6 @@ from typing import Optional, Tuple, Type, Union
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from ...cute_dsl.utils import barrier_unaligned
 
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
@@ -19,6 +18,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from cutlass.cute.arch import griddepcontrol_launch_dependents, griddepcontrol_wait
 from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
+
+from ...cute_dsl.utils import barrier_unaligned
 
 
 class Sm100BlockScaledPersistentDenseGemmKernel:

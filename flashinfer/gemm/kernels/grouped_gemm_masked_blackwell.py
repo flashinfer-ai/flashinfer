@@ -31,7 +31,6 @@ from typing import Optional, Tuple, Type, Union
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from ...cute_dsl.utils import barrier_unaligned
 import cutlass.pipeline as pipeline
 import cutlass.torch as cutlass_torch
 import cutlass.utils as utils
@@ -78,6 +77,7 @@ from flashinfer.quantization.nvfp4_quantization_utils import (
 )
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 from flashinfer.cute_dsl.utils import (
+    barrier_unaligned,
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
     get_num_sm,

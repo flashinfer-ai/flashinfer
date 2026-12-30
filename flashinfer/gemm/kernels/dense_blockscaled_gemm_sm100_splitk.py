@@ -34,7 +34,6 @@ from typing import Optional, Tuple, Union
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from ...cute_dsl.utils import barrier_unaligned
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -47,7 +46,7 @@ from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from .dense_blockscaled_gemm_sm100 import _per_token_fragment_plan
 from .dense_blockscaled_gemm_sm100_common import _Sm100BlockScaledGemmCommon
-from flashinfer.cute_dsl.utils import mbarrier_wait_acquire_cluster
+from flashinfer.cute_dsl.utils import barrier_unaligned, mbarrier_wait_acquire_cluster
 
 from cutlass.cutlass_dsl import (
     T,

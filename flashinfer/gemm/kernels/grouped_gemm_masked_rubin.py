@@ -13,7 +13,6 @@ import torch
 
 import cutlass
 import cutlass.cute as cute
-from ...cute_dsl.utils import barrier_unaligned
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05.mma import CollectorOp
@@ -25,6 +24,7 @@ import cutlass.utils.rubin_helpers as sm107_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 
 from flashinfer.cute_dsl.utils import (
+    barrier_unaligned,
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
     get_num_sm,

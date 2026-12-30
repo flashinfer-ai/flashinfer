@@ -5,7 +5,6 @@ import torch.distributed as dist
 
 import cutlass
 import cutlass.cute as cute
-from .utils import barrier_unaligned
 import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -21,6 +20,8 @@ from cutlass.cute.typing import (
     Float8E4M3FN,
     Float8E5M2,
 )
+
+from .utils import barrier_unaligned
 
 
 def spin_lock_multimem_arrive(lock_ptr: Pointer, loc=None, ip=None) -> None:

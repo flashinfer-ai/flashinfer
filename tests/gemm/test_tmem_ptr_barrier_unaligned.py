@@ -103,3 +103,82 @@ def test_barrier_unaligned_emits_unaligned_ptx(gpu_arch, tmp_path):
     )
     assert len(barriers) == 1
     assert barriers[0] in ("barrier.sync", "barrier.cta.sync"), barriers
+
+
+@pytest.mark.parametrize("gpu_arch", ["sm_100a", "sm_107a"])
+def test_grouped_masked_tmem_ptr_barrier_is_unaligned(gpu_arch, monkeypatch, tmp_path):
+    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        pytest.skip("nvidia-cutlass-dsl is not available.")
+
+    import cutlass
+    from cutlass import cute
+    from cutlass.cute.runtime import make_fake_stream
+
+    # Occupancy only affects the launch grid. Keep compilation independent of a GPU.
+    class FakeHardwareInfo:
+        @staticmethod
+        def get_max_active_clusters(size):
+            return 148 // size
+
+    if gpu_arch == "sm_107a":
+        from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+
+        if not is_rubin_cute_dsl_available():
+            pytest.skip("Requires CuTe DSL with SM107 support.")
+        from flashinfer.gemm.kernels import grouped_gemm_masked_rubin as grouped
+
+        monkeypatch.setattr(cutlass.utils, "HardwareInfo", FakeHardwareInfo)
+        build = grouped.get_cute_dsl_compiled_masked_gemm_kernel_sm107
+        config = dict(
+            mma_tiler=(256, 128, 128),
+            mma_inst_shape=(256, 128, 64),
+            cluster_shape_mn=(2, 1),
+        )
+    else:
+        from flashinfer.gemm.kernels import grouped_gemm_masked_blackwell as grouped
+
+        monkeypatch.setattr(
+            grouped, "get_max_active_clusters", FakeHardwareInfo.get_max_active_clusters
+        )
+        build = grouped.get_cute_dsl_compiled_masked_gemm_kernel
+        config = dict(
+            mma_tiler_mn=(128, 128),
+            cluster_shape_mn=(1, 1),
+            sm_version="sm_100",
+            num_ranks=1,
+        )
+
+    # Use the production wrapper's dummy pointers without caching a fake-stream kernel.
+    compile_kernel = cute.compile
+    ptx = []
+
+    def compile_with_ptx(*args):
+        compiled = compile_kernel(
+            *args, options=f"--gpu-arch {gpu_arch} --keep-ptx --dump-dir {tmp_path}"
+        )
+        ptx.append(compiled.__ptx__)
+        return compiled
+
+    monkeypatch.setattr(grouped.cutlass_torch, "current_stream", make_fake_stream)
+    monkeypatch.setattr(cute, "compile", compile_with_ptx)
+    build.__wrapped__(
+        m=256,
+        n=256,
+        k=256,
+        l=2,
+        a_major="k",
+        b_major="k",
+        c_major="n",
+        ab_dtype=cutlass.Float8E4M3FN,
+        sf_dtype=cutlass.Float8E8M0FNU,
+        c_dtype=cutlass.BFloat16,
+        alpha_dtype=None,
+        sf_vec_size=32,
+        sm_count=148,
+        **config,
+        enable_dst_signals=False,
+    )
+    # Barrier 2 joins one MMA warp and four epilogue warps.
+    _assert_unaligned_barrier(ptx[0], barrier_id=2, threads=5 * 32)
