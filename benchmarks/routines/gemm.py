@@ -16,6 +16,7 @@ from flashinfer.testing.utils import (
 )
 
 from .flashinfer_benchmark_utils import (
+    benchmark_autotune,
     check_batch_invariance,
     dtype_str_to_torch_dtype,
     get_device,
@@ -587,7 +588,7 @@ def testGemmFp8NtGroupwise(args):
                     print(
                         f"[INFO] Autotune warmup for gemm_fp8_nt_groupwise: {warmup_iters} iters"
                     )
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_backend(
                             cur_backend, a_fp8, b_fp8, a_scale, b_scale_for(cur_backend)
@@ -595,7 +596,7 @@ def testGemmFp8NtGroupwise(args):
             else:
                 print(f"[INFO] {cur_backend} backend does not support autotune")
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -1113,13 +1114,13 @@ def testBmmFp8(args):
             if cur_backend in autotune_supported_backends:
                 if args.verbose >= 1:
                     print(f"[INFO] Autotune warmup for bmm_fp8: {warmup_iters} iters")
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_backend(
                             cur_backend, input_fp8, mat2_fp8, input_inv_s, mat2_inv_s
                         )
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -1384,7 +1385,7 @@ def testMmFp8(args):
             if cur_backend in autotune_supported_backends:
                 if args.verbose >= 1:
                     print(f"[INFO] Autotune warmup for mm_fp8: {warmup_iters} iters")
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_backend(
                             cur_backend,
@@ -1393,7 +1394,7 @@ def testMmFp8(args):
                             scale_for(cur_backend),
                         )
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -1629,7 +1630,7 @@ def testBmmMxfp8(args):
             if cur_backend in autotune_supported_backends:
                 if args.verbose >= 1:
                     print(f"[INFO] Autotune warmup for bmm_mxfp8: {warmup_iters} iters")
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_backend(
                             cur_backend,
@@ -1639,7 +1640,7 @@ def testBmmMxfp8(args):
                             mat2_scale,
                         )
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -1974,7 +1975,7 @@ def testMmFp4(args):
                 continue
             if args.verbose >= 1:
                 print(f"[INFO] Autotune warmup for mm_fp4: {warmup_iters} iters")
-            with autotune(True, cache=cache_path):
+            with benchmark_autotune(True, cache_path):
                 for _ in range(warmup_iters):
                     run_backend(
                         cur_backend,
@@ -1986,7 +1987,7 @@ def testMmFp4(args):
                         mat2_inv_s_trtllm,
                     )
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -2261,11 +2262,11 @@ def testMmBf16Fp4(args):
                         f"[INFO] Autotune warmup for mm_bf16_fp4 {cur_backend}: "
                         f"{warmup_iters} iters"
                     )
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         backend_runners[cur_backend](a)
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     ref = None
@@ -2510,14 +2511,14 @@ def testMmMxfp8(args):
             if cur_backend in autotune_supported_backends:
                 if args.verbose >= 1:
                     print(f"[INFO] Autotune warmup for mm_mxfp8: {warmup_iters} iters")
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_backend(
                             cur_backend,
                             inputs[cur_backend],
                         )
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -2777,11 +2778,11 @@ def testMmBf16(args):
             if cur_backend in autotune_supported_backends:
                 if args.verbose >= 1:
                     print(f"[INFO] Autotune warmup for mm_bf16: {warmup_iters} iters")
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_backend(cur_backend, a, b, bias, use_pdl, out_dtype)
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Storage for timing results and outputs
@@ -2984,11 +2985,11 @@ def _run_mm_tf32(args):
         for cur_backend in backends:
             if args.verbose >= 1:
                 print(f"[INFO] Autotune warmup for mm_tf32: {warmup_iters} iters")
-            with autotune(True, cache=cache_path):
+            with benchmark_autotune(True, cache_path):
                 for _ in range(warmup_iters):
                     run_backend(cur_backend, a, b, use_pdl)
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     backend_times = {backend: [] for backend in backends}
@@ -3497,11 +3498,11 @@ def _bench_and_report(
         )
         for backend in backends:
             if backend in autotune_backends:
-                with autotune(True, cache=cache_path):
+                with benchmark_autotune(True, cache_path):
                     for _ in range(warmup_iters):
                         run_fns[backend]()
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     backend_times = {}

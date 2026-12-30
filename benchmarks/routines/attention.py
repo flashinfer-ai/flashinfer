@@ -24,7 +24,6 @@ except OSError as e:
     is_lib_missing = any(ext in error_msg for ext in [".so", ".dll"])
     if not is_lib_missing:
         raise
-from flashinfer import autotune
 from flashinfer.fp4_quantization import nvfp4_quantize_paged_kv_cache
 from flashinfer.prefill import trtllm_fmha_v2_prefill
 from flashinfer.utils import (
@@ -40,6 +39,7 @@ from flashinfer.testing.utils import (
 )
 
 from .flashinfer_benchmark_utils import (
+    benchmark_autotune,
     dtype_str_to_torch_dtype,
     get_device,
     print_perf_metrics,
@@ -5322,7 +5322,7 @@ def testBatchMLAPagedAttentionWrapper(args):
     enable_autotune = getattr(args, "autotune", False)
     cache_path = getattr(args, "autotune_cache", None)
     if cache_path and not enable_autotune:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     def prepare_backend(backend, runtime_args):
@@ -5333,7 +5333,7 @@ def testBatchMLAPagedAttentionWrapper(args):
                     "[INFO] Autotune warmup for BatchMLAPagedAttentionWrapper "
                     f"backend={backend}: {warmup_iters} iters"
                 )
-            with autotune(True, cache=cache_path):
+            with benchmark_autotune(True, cache_path):
                 for _ in range(warmup_iters):
                     run_backend_wrapper(backend, *runtime_args)
             workspace_buffer.zero_()

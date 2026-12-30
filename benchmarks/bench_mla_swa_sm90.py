@@ -99,8 +99,12 @@ def benchmark(args, b, sq):
             out=out,
         )
 
-    if args.autotune:
-        with flashinfer.autotune(True, cache=args.autotune_cache):
+    if args.autotune or args.autotune_cache:
+        with flashinfer.autotune_v2(
+            mode="tune" if args.autotune else "replay",
+            persistent_cache=bool(args.autotune_cache),
+            cache_root=args.autotune_cache,
+        ):
             native()
     functions = {
         "flashinfer": native,
@@ -149,7 +153,12 @@ def main():
     parser.add_argument("--replays", type=int, default=200)
     parser.add_argument("--refcheck", action="store_true")
     parser.add_argument("--autotune", action="store_true")
-    parser.add_argument("--autotune-cache", default=None)
+    parser.add_argument(
+        "--autotune-cache",
+        metavar="DIR",
+        help="Managed v2 cache directory. Tune with --autotune or replay without it. "
+        "Existing v1 JSON files are not imported.",
+    )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
     if any(b not in (1, 2, 4, 8, 16) for b in args.batch_sizes):

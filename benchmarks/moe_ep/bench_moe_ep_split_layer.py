@@ -220,20 +220,25 @@ def _time_layer(
 
     One eager forward first builds the expert kernels, picks their tactics
     and warms the transport; it is never timed. With ``tune`` it runs inside
-    ``flashinfer.autotune``, which profiles the tactics of the step's
+    ``flashinfer.autotune_v2``, which profiles the tactics of the step's
     ``expert_rows`` (the token rows the experts receive) unless
-    ``autotune_cache`` (a tactic file, read and then extended) covers them;
+    ``autotune_cache`` (a shared v2 cache directory) covers them;
     without it the kernels take their cached or fallback tactics.
     Returns what :func:`moe_ep_bench_utils.time_windows` returns.
     """
-    from flashinfer.autotuner import autotune
+    from flashinfer import autotune_v2
 
     l2_buffer = l2_flush_buffer(t.hidden_states.device)
     graph_state = layer.create_graph_state(t) if use_cuda_graph else None
     forward_kwargs = {"graph_state": graph_state} if use_cuda_graph else {}
     # Only the step's own row count is profiled, not every bucket up to the
     # layer's tuning ceiling.
-    with autotune(tune, cache=autotune_cache, tuning_buckets=(expert_rows,)):
+    with autotune_v2(
+        mode="tune" if tune else "replay",
+        persistent_cache=bool(autotune_cache),
+        cache_root=autotune_cache,
+        tuning_buckets=(expert_rows,),
+    ):
         layer.forward(t, **forward_kwargs)
     sync()
 
@@ -391,8 +396,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--autotune_cache",
         default=None,
-        help="Tactic file prefix; rank r reads and extends <prefix>.rank<r>.json, "
-        "so repeated runs skip the profiling.",
+        metavar="DIR",
+        help="Managed v2 autotune cache directory shared by all ranks. "
+        "Use --no_autotune to replay. Existing v1 JSON files are not imported.",
     )
     parser.add_argument(
         "--timing_scope",
@@ -474,9 +480,6 @@ def main() -> None:
         device,
     )
     results: List[Dict[str, Any]] = []
-    autotune_cache = (
-        f"{args.autotune_cache}.rank{rank}.json" if args.autotune_cache else None
-    )
 
     layer, error = None, None
     try:
@@ -532,7 +535,7 @@ def main() -> None:
                 use_cuda_graph=use_cuda_graph,
                 cupti_ctx=cupti_ctx,
                 tune=not args.no_autotune,
-                autotune_cache=autotune_cache,
+                autotune_cache=args.autotune_cache,
                 # The rank-major exchange hands the experts every rank's rows.
                 expert_rows=step_max_tokens * ep_size,
             )

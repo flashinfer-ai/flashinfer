@@ -40,6 +40,7 @@ from flashinfer.testing.utils import (
 )
 
 from .flashinfer_benchmark_utils import (
+    benchmark_autotune,
     dtype_str_to_torch_dtype,
     enum_type,
     get_device,
@@ -1168,11 +1169,11 @@ def _run_trtllm_moe_backends(
             label = f"{backend}_autotune"
             if args.verbose >= 1:
                 print(f"[INFO] Autotune warmup for {api_name}: {warmup_iters} iters")
-            with autotune(True, cache=cache_path):
+            with benchmark_autotune(True, cache_path):
                 for _ in range(warmup_iters):
                     run_moe(*input_args)
         elif cache_path:
-            with autotune(False, cache=cache_path):
+            with benchmark_autotune(False, cache_path):
                 pass
 
         times = bench_gpu_time(
@@ -2122,11 +2123,11 @@ def testCutlassFusedMoe(args):
         backend = "cutlass_autotune"
         if args.verbose >= 1:
             print(f"[INFO] Autotune warmup for CUTLASS fused MoE: {warmup_iters} iters")
-        with autotune(True, cache=cache_path):
+        with benchmark_autotune(True, cache_path):
             for _ in range(warmup_iters):
                 run_cutlass(*input_args_for_bench)
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Measure
@@ -3293,11 +3294,11 @@ def testCuteDslBf16Moe(args):
         autotune_args = tuple(
             t.clone() if isinstance(t, torch.Tensor) else t for t in input_args
         )
-        with autotune(True, cache=cache_path):
+        with benchmark_autotune(True, cache_path):
             run_cute_dsl_bf16_moe(*autotune_args)
         del autotune_args
     elif cache_path:
-        with autotune(False, cache=cache_path):
+        with benchmark_autotune(False, cache_path):
             pass
 
     # Benchmark timing

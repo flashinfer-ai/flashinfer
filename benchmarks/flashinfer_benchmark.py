@@ -203,12 +203,11 @@ def parse_args(line=sys.argv[1:]):
         type=str,
         required=False,
         default=None,
-        metavar="PATH",
+        metavar="DIR",
         help=(
-            "Path to a JSON file for autotuner config caching. "
-            "When used with --autotune, loads cached configs on entry and "
-            "saves newly tuned configs on exit. Without --autotune, loads "
-            "cached configs for inference without profiling."
+            "Managed v2 autotune cache directory. With --autotune, tune missing "
+            "configurations and store winners. Otherwise replay without profiling. "
+            "Existing v1 JSON files are not imported."
         ),
     )
     parser.add_argument(

@@ -59,7 +59,8 @@ import torch
 
 import flashinfer
 from flashinfer.artifacts import ArtifactPath, CheckSumHash
-from flashinfer.autotuner import AutoTuner, autotune
+from flashinfer import autotune_v2
+from flashinfer.autotuner import AutoTuner
 from flashinfer.experimental.cake_stepfun_moe import cake_build
 from flashinfer.jit.env import FLASHINFER_CUBIN_DIR
 from flashinfer.fused_moe import (
@@ -433,7 +434,7 @@ def make_candidate(
         cuda_graph_profile_replays=args.tuning_graph_replays,
         profiling_repeat=args.tuning_repeat,
     )
-    with autotune(tuning_buckets=(tokens,)):
+    with autotune_v2(cache_root=args.output_dir / "autotune", tuning_buckets=(tokens,)):
         _, tactic = tuner.choose_one(
             custom_op=f"moe_swiglu_stepfun_{runner.backend_key}",
             runners=[runner],
@@ -864,7 +865,6 @@ def main():
     (args.output_dir / "metadata.json").write_text(
         json.dumps(metadata, indent=2, default=json_default) + "\n"
     )
-    AutoTuner.get().save_configs(str(args.output_dir / "autotune.json"))
     if args.check_performance and any(row["status"] != "pass" for row in rows):
         raise SystemExit(1)
 
