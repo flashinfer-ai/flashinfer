@@ -287,6 +287,9 @@ void rope_quantize(TensorView q_rope_in, TensorView k_rope_in, TensorView q_nope
 
   // Extract dimensions from tensor shapes (flexible)
   uint32_t rope_dim = q_rope_in.size(-1);
+  CHECK_DIM(2, cos_sin_cache);
+  TVM_FFI_ICHECK_EQ(cos_sin_cache.size(1), rope_dim)
+      << "cos_sin_cache must have shape (max_seq_len, rope_dim)";
   uint32_t no_rope_dim = q_nope_in.size(-1);
 
   // Validate rope and no_rope dimensions are consistent
@@ -475,6 +478,9 @@ void rope_quantize_append_paged_kv_cache(
 
   // Extract dimensions
   uint32_t rope_dim = q_rope_in.size(-1);
+  CHECK_DIM(2, cos_sin_cache);
+  TVM_FFI_ICHECK_EQ(cos_sin_cache.size(1), rope_dim)
+      << "cos_sin_cache must have shape (max_seq_len, rope_dim)";
   uint32_t no_rope_dim = q_nope_in.size(-1);
   uint32_t nnz = q_rope_in.size(0);
   uint32_t num_qo_heads = q_rope_in.size(1);
