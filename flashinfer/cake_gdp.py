@@ -56,6 +56,7 @@ from typing import Optional
 import torch
 
 from . import cake_gdp_backend as _backend
+from .cake_gdp_backend import _conv_l2norm
 from .api_logging import flashinfer_api
 from .cake_gdp_backend import (  # noqa: F401
     ARCHES,
@@ -275,6 +276,86 @@ def cake_gated_delta_product_mtp(
     )
 
 
+@flashinfer_api
+def cake_gdp_prefill_conv_l2norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    cache_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    null_slot: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""The front end of a GDP prefill: causal conv (width 4, SiLU), head split and q / k L2 norm in one kernel.
+
+    For the layer shape the kernels are built for (120 value heads of 64, 120 key and 40 query heads of 128 conv
+    channels, BF16), returns value ``[T, 120, 64]``, key ``[T, 120, 128]`` and query ``[T, 40, 128]`` as a causal
+    conv1d with SiLU over each sequence (continuing from its conv state window when it has one), followed by the
+    split and ``x * rsqrt(sum(x^2) + 1e-6)`` on each key and query head.  Then writes each non-empty sequence's new
+    window (its last three conv inputs) to ``conv_state``, as ``causal_conv1d_fn`` does.  SM100 / SM103 only.
+
+    Not bit-identical to that sequence of kernels: SiLU uses the hardware tanh approximation and the norm an
+    approximate rsqrt; every output is within one BF16 step of the exact form.  The conv state is updated exactly.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        The conv input ``[T, CHANNELS]`` (bfloat16), a column slice of projection rows ``ROW_STRIDE`` elements
+        apart (``x.stride() == (ROW_STRIDE, 1)``), 16-byte aligned.
+    weight : torch.Tensor
+        The conv taps ``[CHANNELS, 4]`` (bfloat16, contiguous).
+    conv_state : torch.Tensor
+        The state pool ``[slots, CHANNELS, >= 3]`` (bfloat16, any strides); positions 0 .. 2 of a slot are the
+        conv window.  Updated in place.
+    cache_indices : torch.Tensor
+        The slot of each sequence ``[B]`` (int32).  Sequences on ``null_slot`` or a negative slot neither read nor
+        write a window.
+    has_initial_state : torch.Tensor
+        ``[B]`` (bool): whether a sequence continues from its slot's window (else from zeros).
+    query_start_loc : torch.Tensor
+        ``[B + 1]`` (int32) token offsets of the sequences in ``x``.
+    null_slot : int
+        A slot that is never read or written (for example a padding block), ``-1`` for none.
+
+    Returns
+    -------
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        Dense bfloat16 value, key and query.
+    """
+
+    c, row = _conv_l2norm.CHANNELS, _conv_l2norm.ROW_STRIDE
+    if x.dtype != torch.bfloat16 or x.dim() != 2 or x.size(1) != c:
+        raise ValueError(f"x must be bfloat16 [T, {c}], got {x.dtype} {tuple(x.shape)}")
+    if (x.size(0) > 1 and x.stride(0) != row) or x.stride(1) != 1 or x.data_ptr() % 16:
+        raise ValueError(f"x must have strides ({row}, 1) and a 16-byte aligned start")
+    if (
+        weight.dtype != torch.bfloat16
+        or weight.shape != (c, 4)
+        or not weight.is_contiguous()
+    ):
+        raise ValueError(f"weight must be contiguous bfloat16 [{c}, 4]")
+    if (
+        conv_state.dtype != torch.bfloat16
+        or conv_state.dim() != 3
+        or conv_state.size(1) != c
+        or conv_state.size(2) < 3
+    ):
+        raise ValueError(f"conv_state must be bfloat16 [slots, {c}, >= 3]")
+    if cache_indices.dtype != torch.int32 or query_start_loc.dtype != torch.int32:
+        raise ValueError("cache_indices and query_start_loc must be int32")
+    if has_initial_state.dtype != torch.bool:
+        raise ValueError("has_initial_state must be bool")
+    return _conv_l2norm.conv_l2norm(
+        x,
+        weight,
+        conv_state,
+        cache_indices,
+        has_initial_state,
+        query_start_loc,
+        null_slot,
+    )
+
+
 __all__ = [
     "ARCHES",
     "HEAD_SIZE_K",
@@ -282,6 +363,7 @@ __all__ = [
     "NUM_HOUSEHOLDER",
     "SUPPORTED_COMPUTE_CAPABILITIES",
     "cake_gated_delta_product_mtp",
+    "cake_gdp_prefill_conv_l2norm",
     "is_cake_gdp_supported",
     "route_key",
 ]
