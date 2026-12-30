@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
 import warnings
 
 import pytest
@@ -35,6 +36,16 @@ def test_deco_blk64_selected_values_and_graph():
     expected = v.clone()
     expected[:, 127:].zero_()
     torch.testing.assert_close(eager, expected, atol=2e-2, rtol=0)
+
+    default_scale = 1 / math.sqrt(q.shape[-1])
+    bsa_attn_sm120_blk64_deco_fwd(
+        q, k, v, indices, counts, softmax_scale=default_scale, **opts
+    )
+    assert torch.equal(out.view(torch.uint8), eager.view(torch.uint8))
+    with pytest.raises(ValueError, match="MHA requires the default scale"):
+        bsa_attn_sm120_blk64_deco_fwd(
+            q, k, v, indices, counts, softmax_scale=default_scale * 1.01, **opts
+        )
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

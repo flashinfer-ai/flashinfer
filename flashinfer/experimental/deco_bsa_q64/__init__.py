@@ -115,7 +115,9 @@ def run(
             raise ValueError("gqa_block_plan is only supported for GQA")
         if q_block_sizes is not None or kv_block_sizes is not None:
             raise ValueError("MHA accepts valid_tokens rather than per-block lengths")
-        if softmax_scale is not None and softmax_scale != scale:
+        if softmax_scale is not None and not math.isclose(
+            softmax_scale, scale, rel_tol=1e-12, abs_tol=0.0
+        ):
             raise ValueError("MHA requires the default scale 1/sqrt(128)")
         prep = CompactPrep(
             q,
