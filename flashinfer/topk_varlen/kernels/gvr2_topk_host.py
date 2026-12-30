@@ -88,18 +88,50 @@ def _device():
     return _dev_mod
 
 
-_SM_COUNT = {}
+_DEVICE_CAPS = {}
+
+# Dynamic SMEM required by the unsplit (R == 1) big-regime main slab exceeds
+# the 99 KiB (101,376 B) opt-in shared-memory cap of SM120/SM121 GPUs:
+#   k > 1024: (16384 + 4) * 8 + (4096 + 1) * 8 = 163,880 B (+ static ~1.5 KiB)
+#   k <= 1024: (16384 + 4) * 8 + (2048 + 1) * 8 = 147,496 B (+ static ~1.5 KiB)
+_BIG_R1_MIN_OPTIN_SMEM = 170000
+
+
+def _device_caps() -> tuple[int, int, bool]:
+    """SM count, opt-in shared memory per block in bytes, and whether the cluster
+    kernels are used, for the CURRENT device. One cached tuple per device, so that
+    a launcher cache key costs one lookup."""
+    d = torch.cuda.current_device()
+    caps = _DEVICE_CAPS.get(d)
+    if caps is None:
+        props = torch.cuda.get_device_properties(d)
+        try:
+            from ...utils import get_shared_bytes_per_block_optin
+
+            smem = get_shared_bytes_per_block_optin(torch.device("cuda", d))
+        except ImportError:  # standalone dir fallback
+            smem = props.shared_memory_per_block_optin
+        # reg_clus and clus are not tested on SM120/SM121, so they are off there
+        clusters = torch.cuda.get_device_capability(d)[0] in (9, 10)
+        caps = _DEVICE_CAPS[d] = (int(props.multi_processor_count), int(smem), clusters)
+    return caps
 
 
 def _sm_count() -> int:
-    """SM count of the CURRENT device (per-device cache). FlashInfer-local
-    knob of ``route()``'s register-resident band (``wide`` / one-wave tests);
-    the streaming-path constants stay at upstream's 148 — see route()."""
-    d = torch.cuda.current_device()
-    v = _SM_COUNT.get(d)
-    if v is None:
-        v = _SM_COUNT[d] = int(torch.cuda.get_device_properties(d).multi_processor_count)
-    return v
+    """SM count of the CURRENT device. FlashInfer-local knob of ``route()``'s
+    register-resident band (``wide`` / one-wave tests); the streaming-path
+    constants stay at upstream's 148 — see route()."""
+    return _device_caps()[0]
+
+
+def _smem_optin() -> int:
+    """Opt-in shared memory per block (bytes) of the CURRENT device."""
+    return _device_caps()[1]
+
+
+def _supports_cluster() -> bool:
+    """Whether the cluster kernels are used on the CURRENT device."""
+    return _device_caps()[2]
 
 
 def _arch_token() -> str:
@@ -173,7 +205,7 @@ CMPC = 4096  # crossing-bin slots per CTA, clustered register path
 BLKC = 1024  # CTA size of the clustered register path
 
 
-def _big_regime(b: int, R: int, n4: int) -> bool:
+def _big_regime(b: int, R: int, n4: int, max_smem: int | None = None) -> bool:
     """Streaming-slab regime selector (one place for route / route_dynamic /
     route_streaming / the varlen launcher).
 
@@ -189,7 +221,13 @@ def _big_regime(b: int, R: int, n4: int) -> bool:
     its BLK-derived caps. Outside that band it is not a win: 33-74 unsplit rows
     (K = 2048 only reaches the slab there) lose at 64K (0.75x at 37 rows) and
     rows above 64K are mixed to bad (0.5x at 75-148 rows x 256K), so both keep
-    upstream's regime, as do the split slab (R > 1) and b > 148."""
+    upstream's regime, as do the split slab (R > 1) and b > 148.
+
+    When ``max_smem`` is given and below ``_BIG_R1_MIN_OPTIN_SMEM`` (e.g.
+    99 KiB on SM120/SM121), unsplit (R == 1) rows cannot fit the SCAP=16384
+    big-slab shared memory footprint and take the 512-thread slab instead."""
+    if R == 1 and max_smem is not None and max_smem < _BIG_R1_MIN_OPTIN_SMEM:
+        return False
     return b * R <= 148 and not (R == 1 and b >= 75 and n4 <= 16384)
 
 
@@ -217,7 +255,15 @@ def _small_row_sample(k: int, big: bool, R: int, aim: int, hint_free: bool) -> i
     return aim if R == 1 else 0
 
 
-def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object]:
+def route(
+    b: int,
+    n: int,
+    npad: int,
+    k: int,
+    sms: int = 148,
+    max_smem: int | None = None,
+    allow_cluster: bool = True,
+) -> dict[str, object]:
     """Mirror of the CUDA gvr_topk_launch dispatch. Pure. See module doc.
 
     FlashInfer-local deviations, marked inline: the register-resident band
@@ -327,7 +373,7 @@ def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object
     # above 32K: b * cs <= 7/8 of the SM count (129 on B200/B300-148: 32 x 4
     # admitted, 37 x 4 not; 182 on Rubin-208: 37-44 x 4 admitted, measured
     # 2.1-2.3x vs the slab there, 52 x 4 not, 1.2-1.35x, left on the slab).
-    if n4 > 4096 and n4 <= 8 * BLKC * 4 and k <= 2 * BLKC:
+    if allow_cluster and n4 > 4096 and n4 <= 8 * BLKC * 4 and k <= 2 * BLKC:
         # FlashInfer-local: cluster availability from the real SM count on
         # parts with >= 148 SMs (Rubin 208: 4-CTA instead of 2-CTA clusters at
         # b 38-48, and reg_clus instead of main/clus at b 80-104 / 48K-64K,
@@ -414,7 +460,7 @@ def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object
         R = 2
 
     useclus = False
-    if 2 <= R <= 8 and k <= 1024:
+    if allow_cluster and 2 <= R <= 8 and k <= 1024:
         p2 = 1
         while (p2 << 1) <= R:
             p2 <<= 1
@@ -425,7 +471,7 @@ def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object
         R = p2
         useclus = True
 
-    big = _big_regime(b, R, n >> 2)
+    big = _big_regime(b, R, n >> 2, max_smem=max_smem)
     SCAP = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
     CMP = (4096 if k > 1024 else 2048) if big else 1024
 
@@ -624,11 +670,19 @@ _DYN_RT = {
 _DYN_SMEM = ("reg", "regimg")  # smem depends on CMP/IMGW -> recomputed per n
 
 
-def route_static(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object]:
+def route_static(
+    b: int,
+    n: int,
+    npad: int,
+    k: int,
+    sms: int = 148,
+    max_smem: int | None = None,
+    allow_cluster: bool = True,
+) -> dict[str, object]:
     """route() with the n-continuous fields redacted (see _DYN_RT/_DYN_SMEM).
     Constant on maximal n-intervals ("bands"); every redacted field is
     reconstructible from (static, n) by route_dynamic."""
-    plan = route(b, n, npad, k, sms=sms)
+    plan = route(b, n, npad, k, sms=sms, max_smem=max_smem, allow_cluster=allow_cluster)
     st = {key: (dict(val) if isinstance(val, dict) else val) for key, val in plan.items()}
     for f in _DYN_RT[st["kernel"]]:
         st["rt"].pop(f)
@@ -717,10 +771,18 @@ def route_dynamic(static: dict[str, object], n: int) -> tuple[dict[str, object],
     )
 
 
-def route_split(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object]:
+def route_split(
+    b: int,
+    n: int,
+    npad: int,
+    k: int,
+    sms: int = 148,
+    max_smem: int | None = None,
+    allow_cluster: bool = True,
+) -> dict[str, object]:
     """route_static + route_dynamic recombined — must equal route() exactly
     (the factorization fuzz in the unit tests asserts this)."""
-    st = route_static(b, n, npad, k, sms=sms)
+    st = route_static(b, n, npad, k, sms=sms, max_smem=max_smem, allow_cluster=allow_cluster)
     dyn, smem = route_dynamic(st, n)
     plan = {key: (dict(val) if isinstance(val, dict) else val) for key, val in st.items()}
     plan["rt"].update(dyn)
@@ -729,7 +791,13 @@ def route_split(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, 
 
 
 def route_streaming(
-    b: int, n: int, npad: int, k: int, force_main: bool = False
+    b: int,
+    n: int,
+    npad: int,
+    k: int,
+    force_main: bool = False,
+    max_smem: int | None = None,
+    allow_cluster: bool = True,
 ) -> dict[str, object]:
     """route() restricted to its STREAMING half (main / clus) — the varlen
     capture policy: per-row kernels must be picked from the families that are
@@ -748,7 +816,7 @@ def route_streaming(
     elif b <= 74 and (n >> 2) >= 16384 and k <= 1024:
         R = 2
     useclus = False
-    if not force_main and 2 <= R <= 8 and k <= 1024:
+    if allow_cluster and not force_main and 2 <= R <= 8 and k <= 1024:
         p2 = 1
         while (p2 << 1) <= R:
             p2 <<= 1
@@ -756,7 +824,7 @@ def route_streaming(
             p2 = 4
         R = p2
         useclus = True
-    big = _big_regime(b, R, n >> 2)
+    big = _big_regime(b, R, n >> 2, max_smem=max_smem)
     scap = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
     cmp_ = (4096 if k > 1024 else 2048) if big else 1024
     aim = (
@@ -859,6 +927,23 @@ def route_streaming(
 
 
 _VARLEN_CACHE = {}
+
+
+def _varlen_cache_key(num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift):
+    """Launcher cache key of a decode launch on the CURRENT device."""
+    return (
+        num_rows,
+        npad,
+        k,
+        n_env,
+        next_n,
+        cr,
+        hint_free,
+        page_shift,
+        _arch_token(),
+        *_device_caps(),
+    )
+
 
 # ---------------------------------------------------------------------------
 # first-call gate for compiled DSL kernel objects
@@ -980,7 +1065,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     ``page_shift`` (log2 page size, hint-free only) selects the PAGED engines: the
     page table rides in the dead pre_idx slot and every emitted index leaves the
     kernel as a physical KV slot (see ``_pt_xf`` in the device module)."""
-    sms = _sm_count()
+    sms, max_smem, allow_cluster = _device_caps()
     hint_free = bool(hint_free)
     paged = page_shift is not None
     if paged and not hint_free:
@@ -993,7 +1078,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    key = _varlen_cache_key(num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1014,7 +1099,15 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     # admission window (n4 <= 32768) fits capture-frozen envelopes. The
     # choice is a pure function of this cache key, so CUDA-graph replay
     # safety is unchanged; per-row n / short-row handling lives in-kernel.
-    plan_free = route(num_rows, n_route, npad, k, sms=sms)
+    plan_free = route(
+        num_rows,
+        n_route,
+        npad,
+        k,
+        sms=sms,
+        max_smem=max_smem,
+        allow_cluster=allow_cluster,
+    )
     if plan_free["kernel"] == "reg_clus":
         # Paged output: winners staged into rank 0's smem and mapped in one
         # coalesced epilogue, which reads the page table from global (L2-hot
@@ -1110,24 +1203,37 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         )
         _VARLEN_CACHE[key] = lc
         return lc
-    plan = route_streaming(num_rows, n_route, npad, k, force_main=True)
+    plan = route_streaming(
+        num_rows,
+        n_route,
+        npad,
+        k,
+        force_main=True,
+        max_smem=max_smem,
+        allow_cluster=allow_cluster,
+    )
     tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
     rt = plan["rt"]
     r_const = rt["R"]
     # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
     # machinery in whenever SPLIT); normalize it out of the compile key so
-    # row counts differing only in that slot share one engine
+    # row counts differing only in that slot share one engine.
+    # Drop SMEM page-table staging if main's static (~1.5 KiB) + dynamic blob +
+    # pt_smem would exceed opt-in SMEM (e.g. BLK=1024, KPT=2, SPLIT on 99 KiB SM120).
+    main_pt_smem = pt_smem
+    if main_pt_smem > 0 and plan["smem"] + 2048 + 4 * main_pt_smem > max_smem:
+        main_pt_smem = 0
     fn = _gate_first_call(
         dev.get_compiled(
             tpl[:6] + (False,) + (next_n, cr_shift, r_const),
             hint_free=hint_free,
-            pt_smem=pt_smem,
+            pt_smem=main_pt_smem,
             pdl=_DECODE_PDL,
             reg_vpt=_main_reg_vpt(tpl[0], tpl[5], n_kernel),
             **pg,
         )
     )
-    big = _big_regime(num_rows, r_const, n_route >> 2)
+    big = _big_regime(num_rows, r_const, n_route >> 2, max_smem=max_smem)
     # FlashInfer-local: the one-CTA slabs (R == 1) aim at 7k/4, except the
     # 1024-thread one-wave slab at K = 512, which keeps upstream's 2k (upstream:
     # 11k/8 at K >= 1024 and 3k/2 below off the big regime, 4k at K >= 1024 on
@@ -1173,9 +1279,9 @@ _PREFILL_DSL_OK: bool | None = None
 
 def _prefill_env_error() -> str | None:
     """Why the windowed engines cannot run on the CURRENT device, or None.
-    Mirrors the public gvr_2 admission (the CuTe DSL importable; a compute-
-    capability-10 part, i.e. SM100 / SM103 / SM107 = the ``_GVR_CCS`` list of
-    the ``top_k_varlen`` checker) so ``warmup_prefill`` fails with one sentence
+    Mirrors the public gvr_2 admission (the CuTe DSL importable; a supported
+    Blackwell/Rubin part, i.e. SM100 / SM103 / SM107 / SM120 / SM121 = the
+    ``_GVR2_CCS`` list of the ``top_k_varlen`` checker) so ``warmup_prefill`` fails with one sentence
     instead of an opaque compile or launch error and ``prefill_ready`` can
     answer without compiling anything."""
     global _PREFILL_DSL_OK
@@ -1193,10 +1299,10 @@ def _prefill_env_error() -> str | None:
     if not torch.cuda.is_available():
         return "CUDA is not available"
     major, minor = torch.cuda.get_device_capability()
-    if major != 10:
+    if major * 10 + minor not in (100, 103, 107, 120, 121):
         return (
             f"compute capability {major}.{minor} is outside the gvr_2 support set "
-            "(SM100 / SM103 / SM107)"
+            "(SM100 / SM103 / SM107 / SM120 / SM121)"
         )
     return None
 
@@ -1213,14 +1319,13 @@ def _prefill_env_error() -> str | None:
 _PREFILL_CACHE: dict = {}
 _PREFILL_ROW_SLAB = 32768  # gridDim.y <= 65535; slab so keys stay bounded
 _PREFILL_TIER_ROWS = (75, 149, 297)  # (rows<=148, 149..296, >296) band reps
-# The tier-0 plan is the BLK=1024 non-split slab, whose compile-time pair-sample
-# gate is n > 16384, so under an envelope <= 16384 every row runs the unsampled
-# path. The tier-1 BLK=512 plan samples above its own gate (4096 for k <= 1024,
-# 8192 for k > 1024); <= 148-row launches take it when the envelope is above
-# that gate by a margin (just above the gate the freshly sampling BLK=512 plan
-# is slower than the unsampled BLK=1024 plan for b >= 32) and at most 16384
-# (above that the BLK=1024 plan samples too and is the better slab). Upstream
-# TRT-LLM refinement of #18702.
+# Tiers 0 and 1 run the same BLK=512 engine: the envelope bucket is at most 32768,
+# where _big_regime keeps the 75-row representative off the BLK=1024 slab. Only
+# the tuning scalars of _prefill_launcher differ: tier 0 aims at more survivors
+# and, for k > 1024, does not sample rows of at most 8192 columns. <= 148-row
+# launches take tier 1 when the envelope is above the sample gate (4096 for
+# k <= 1024, 8192 for k > 1024) by a margin and at most 16384. Upstream TRT-LLM
+# refinement of #18702, which set these bounds when tier 0 was the BLK=1024 slab.
 _PREFILL_T1_MARGIN = 256
 _PREFILL_T1_MAX = 16384
 
@@ -1616,7 +1721,7 @@ def warmup_prefill(
     ------
     RuntimeError
         If the windowed engines cannot run on the current device: no CuTe
-        DSL, no CUDA, or a compute capability outside SM100 / SM103 / SM107.
+        DSL, no CUDA, or a compute capability outside SM100 / SM103 / SM107 / SM120 / SM121.
     """
     err = _prefill_env_error()
     if err is not None:
@@ -1726,7 +1831,7 @@ def prefill_ready(
         streaming one, the current stream already has its default workspace
         slab; ``False`` otherwise, and whenever the current device cannot run
         the windowed engines (no CuTe DSL, no CUDA, or a compute capability
-        outside SM100 / SM103 / SM107). ``warmup_prefill`` covering the
+        outside SM100 / SM103 / SM107 / SM120 / SM121). ``warmup_prefill`` covering the
         geometry, or one eager windowed call of this geometry on this
         stream, turns it ``True``.
     """
@@ -1756,6 +1861,8 @@ def route_bands(
     n_lo: int | None = None,
     n_hi: int | None = None,
     sms: int = 148,
+    max_smem: int | None = None,
+    allow_cluster: bool = True,
 ) -> list[tuple[int, int, dict[str, object]]]:
     """Enumerate maximal n-intervals on which route_static is constant.
     Dense O(n_hi - n_lo) scan of the pure host dispatch — an offline /
@@ -1768,7 +1875,15 @@ def route_bands(
     bands = []
     cur_key, cur_lo, cur_plan = None, lo, None
     for n in range(lo, hi + 1):
-        st = route_static(b, n, npad, k, sms=sms)
+        st = route_static(
+            b,
+            n,
+            npad,
+            k,
+            sms=sms,
+            max_smem=max_smem,
+            allow_cluster=allow_cluster,
+        )
         key = repr(st)
         if key != cur_key:
             if cur_key is not None:
@@ -2038,7 +2153,8 @@ _GVR_MAX_DEV = GVR_MAX_DEV
 # per-family launcher builders (cold path: once per distinct shape key)
 # ---------------------------------------------------------------------------
 def _build_launcher(b, n, npad, k):
-    rd = route(b, n, npad, k, sms=_sm_count())
+    sms, max_smem, allow_cluster = _device_caps()
+    rd = route(b, n, npad, k, sms=sms, max_smem=max_smem, allow_cluster=allow_cluster)
     fam = rd["kernel"]
     tpl = tuple(rd["tpl"])
     rt = rd["rt"]
@@ -2219,7 +2335,7 @@ def _run_impl(logits, pre_idx, n_valid, indices, ws, values=None):
                 values[:, n:] = torch.finfo(_F32).min  # -FLT_MAX pad
         return
 
-    key = (b, n, npad, k, _arch_token(), _sm_count())
+    key = (b, n, npad, k, _arch_token(), *_device_caps())
     lc = _LAUNCH_CACHE.get(key)
     if lc is None:
         lc = _build_launcher(b, n, npad, k)
@@ -2647,7 +2763,7 @@ def run_varlen(
                 vals.copy_(lg.gather(1, idx64.clamp_min(0).clamp_max(npad - 1)))
                 vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
             return
-        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count())
+        key = _varlen_cache_key(num_rows, npad, k, n_env, nn, cr, hint_free, page_shift)
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
             if _is_capturing():
@@ -2845,10 +2961,16 @@ def warmup_varlen(
     rows_list = []
     r = nn
     r_max = req_rows[-1]
-    sms = _sm_count()
+    sms, max_smem, allow_cluster = _device_caps()
     while r <= r_max:
         plan_free = route(
-            r, max(min(n_env_c, npad_c), int(top_k) + 1), npad_c, int(top_k), sms=sms
+            r,
+            max(min(n_env_c, npad_c), int(top_k) + 1),
+            npad_c,
+            int(top_k),
+            sms=sms,
+            max_smem=max_smem,
+            allow_cluster=allow_cluster,
         )
         if plan_free["kernel"] == "reg_clus":
             ekey = (
@@ -2865,6 +2987,8 @@ def warmup_varlen(
                 npad_c,
                 int(top_k),
                 force_main=True,
+                max_smem=max_smem,
+                allow_cluster=allow_cluster,
             )
             ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
         if ekey not in seen_keys:

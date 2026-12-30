@@ -15,10 +15,11 @@
 """Top-K kernels for FlashInfer: per-row top-K over decode rows and over
 per-row windows of a packed prefill-indexer layout.
 
-The CuTe-DSL kernel source (the GVR and self-sampling GVR V2 kernels for
-SM100, SM103 and SM107; the single-pass multi-CTA radix kernel for SM100,
-SM103, SM107, SM110, SM120 and SM121; the filtered-radix kernel for SM100,
-SM103 and SM107) lives in ``flashinfer.topk_varlen.kernels``.  The public
+The CuTe-DSL kernel source (the GVR kernel for SM100, SM103 and SM107; the
+self-sampling GVR V2 kernel for SM100, SM103, SM107, SM120 and SM121; the
+single-pass multi-CTA radix kernel for SM100, SM103, SM107, SM110, SM120 and
+SM121; the filtered-radix kernel for SM100, SM103 and SM107) lives in
+``flashinfer.topk_varlen.kernels``.  The public
 ``top_k_varlen`` API is defined in
 ``flashinfer.topk_varlen.topk_varlen`` and re-exported from the top-level
 ``flashinfer`` namespace. ``release_gvr2_resources`` frees the ``gvr_2``
