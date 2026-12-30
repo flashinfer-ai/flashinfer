@@ -354,6 +354,8 @@ if __name__ == "__main__":
         with open(testlist_args.testlist, "r") as f:
             import shlex
 
+            from flashinfer import autotune_v2
+
             for line in f.readlines():
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -361,7 +363,12 @@ if __name__ == "__main__":
                 try:
                     line_args = parse_args(shlex.split(line))
                     line_args.output_path = testlist_args.output_path
-                    run_test(line_args)
+                    if line_args.autotune_cache:
+                        run_test(line_args)
+                    else:
+                        # Keep a previous row's store out of both warmup and timing.
+                        with autotune_v2(mode="replay", persistent_cache=False):
+                            run_test(line_args)
                 except Exception as e:
                     print(f"[ERROR] Error running test: {line}")
                     print(f"[ERROR] Error: {e}")

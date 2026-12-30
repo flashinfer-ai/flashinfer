@@ -226,7 +226,7 @@ def _time_layer(
     without it the kernels take their cached or fallback tactics.
     Returns what :func:`moe_ep_bench_utils.time_windows` returns.
     """
-    from flashinfer import autotune_v2
+    from flashinfer import autotune_v2, autotune_v2_reload
 
     l2_buffer = l2_flush_buffer(t.hidden_states.device)
     graph_state = layer.create_graph_state(t) if use_cuda_graph else None
@@ -241,6 +241,9 @@ def _time_layer(
     ):
         layer.forward(t, **forward_kwargs)
     sync()
+    if tune and autotune_cache:
+        # All ranks have published. Time the same winners on every rank.
+        autotune_v2_reload()
 
     windows, hook, around = _scope_windows(scope, stage_breakdown, stages, iters)
 
