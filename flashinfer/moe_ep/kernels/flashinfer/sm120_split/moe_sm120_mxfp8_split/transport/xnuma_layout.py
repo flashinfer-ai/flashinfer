@@ -107,6 +107,15 @@ def select_xnuma_direct_ret(
     return bool(req and tile_fwd and not rlc and not ocomb and not pack)
 
 
+def select_xnuma_fp8_combine(
+    rlc: bool = False, direct_ret: bool = False, hidden: int = 0
+) -> bool:
+    """Opt-in FP8 (E4M3 + FP32 scale per 32 elems) quantized cross-NUMA RLC combine."""
+    env = os.environ.get("MEGAMOE_XNUMA_FP8_COMBINE", "0").strip().lower()
+    req = env in ("1", "true", "yes", "on")
+    return bool(req and rlc and not direct_ret and hidden > 0 and hidden % 32 == 0)
+
+
 def _up(value: int, align: int) -> int:
     return (value + align - 1) // align * align
 
@@ -143,6 +152,8 @@ class XnumaLayout:
     # Opt-in P1-b low-VRAM direct RDMA return: puts rows directly into remote combine_output,
     # eliminating both ret and stage buffers (ret_stride == 0).
     direct_ret: bool = False
+    # Opt-in FP8 quantized cross-NUMA RLC combine: E4M3 payload + FP32 scale per 32 elems.
+    fp8_combine: bool = False
 
     def __post_init__(self):
         if self.fsplit not in (1, 2, 4):
@@ -153,6 +164,8 @@ class XnumaLayout:
             raise ValueError("rlc and ocomb are exclusive")
         if self.direct_ret and (not self.tile_fwd or self.rlc or self.ocomb or self.pack):
             raise ValueError("xnuma direct_ret requires tile_fwd=True without rlc, ocomb, or pack")
+        if self.fp8_combine and (not self.rlc or self.direct_ret or self.hidden % 32 != 0):
+            raise ValueError("xnuma fp8_combine requires rlc=True, direct_ret=False, and hidden % 32 == 0")
         if self.experts_per_rank > 128:
             raise ValueError("xnuma forwarder tracks completed experts in up to 128 bits (experts_per_rank <= 128)")
         if self.ocomb and self.experts_per_rank > 128:
@@ -235,8 +248,15 @@ class XnumaLayout:
         return self.hidden * 2  # BF16 combine row
 
     @property
+    def ret_row_bytes(self) -> int:
+        if self.fp8_combine:
+            # E4M3 data [hidden] + FP32 block-32 scales [hidden // 32], 16 B aligned.
+            return _up(self.hidden + (self.hidden // 32) * 4, 16)
+        return self.row_bytes
+
+    @property
     def slot_bytes(self) -> int:
-        return 16 + self.row_bytes
+        return 16 + self.ret_row_bytes
 
     @property
     def max_routes(self) -> int:
@@ -339,4 +359,4 @@ class XnumaLayout:
         return _up(self.offsets["end"], 4096)
 
 
-__all__ = ["XnumaLayout", "select_xnuma_tile_fwd", "select_xnuma_direct_ret"]
+__all__ = ["XnumaLayout", "select_xnuma_tile_fwd", "select_xnuma_direct_ret", "select_xnuma_fp8_combine"]

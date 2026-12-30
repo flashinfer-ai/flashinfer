@@ -210,3 +210,11 @@ dispatch, owner combine, owner_bf16 default.
     (with shadowed `rank_combine_ready` buffer and `XnumaLayout(..., rlc=...)`) alongside
     single-session auto Bridge P2P, VRAM P0 (`support/src/ptx_helpers.py` `shared::cta`),
     and the shared `sm120_nvfp4_nvfp4_cutedsl` knob cache & offline tuner.
+
+### Standalone sync `8b158f8b` -> `37eea512` (2026-12-31)
+- Synced standalone SM120 NVFP4 (`ef95ad92`, `37eea512`):
+  - **Opt-in FP8 cross-NUMA RLC combine (`MEGAMOE_XNUMA_FP8_COMBINE=1`, default off)**:
+    - `transport/xnuma_layout.py` & `transport/xnuma.py`: E4M3 + FP32 block-32 scale cross-NUMA RLC combine (`5,760 B` vs `10,240 B` BF16, `-43.7%` wire bytes & ret/stage VRAM), MLP-hoisted RB_COPY batch quantization + hardware `rcp.approx`, fused dequant in `scatter_k3` / `scatter_k3_stream`.
+    - Wired into `shims/sm120/nvfp4_split_cutedsl/runtime.py` (`XnumaLayout(..., fp8_combine=...)` on per-bucket layouts and all-RLC shared regions) and fixed `XnumaTransport.__init__` shared-region `rlc` guard (`layout.rlc and not region.rlc`).
+  - **Vectorized `scatter_k3_stream_kernel` (`transport/xnuma.py`)**:
+    - `K3S_VEC=16` (`H_BLOCKS=1` for `H=5120`) + 128-bit FP8 `_load128_cg`, `K3_WORKERS=2*(sm_count-N)`, warp-0 parallel metadata & `WORLD`-way `RET_PTRS`/`rlc_ready` polling + ballot compaction, hardware `_f32x2_to_bf16x2` + `_store128_cs`, gpu-scope `READY_TOKS` + warp-aggregated `READY_TAIL` + `_load_i64_cg`.

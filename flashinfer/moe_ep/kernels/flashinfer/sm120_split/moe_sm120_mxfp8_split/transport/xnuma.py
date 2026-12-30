@@ -125,6 +125,242 @@ def _bf16x2_to_f32x2(packed: Int32, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _f32x2_to_bf16x2(f0: Float32, f1: Float32, *, loc=None, ip=None):
+    """Pack two FP32 values into bf16x2 (low 16 bits = f0, high 16 bits = f1)."""
+    value = llvm.inline_asm(
+        mlir_T.i32(),
+        [f0.ir_value(loc=loc, ip=ip), f1.ir_value(loc=loc, ip=ip)],
+        "cvt.rn.bf16x2.f32 $0, $2, $1;",
+        "=r,f,f",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(value)
+
+
+@dsl_user_op
+def _store128_cs(addr: Int64, v0: Int32, v1: Int32, v2: Int32, v3: Int32, *, loc=None, ip=None):
+    """128-bit cache-streaming global store (avoids polluting L1/L2 with write-only output)."""
+    llvm.inline_asm(
+        None,
+        [
+            addr.ir_value(loc=loc, ip=ip),
+            v0.ir_value(loc=loc, ip=ip),
+            v1.ir_value(loc=loc, ip=ip),
+            v2.ir_value(loc=loc, ip=ip),
+            v3.ir_value(loc=loc, ip=ip),
+        ],
+        "st.global.cs.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _load_i64_cg(addr: Int64, *, loc=None, ip=None):
+    """64-bit cache-global load (bypasses L1, coherent with L2 after sys fence)."""
+    value = llvm.inline_asm(
+        mlir_T.i64(),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.b64 $0, [$1];",
+        "=l,l",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Int64(value)
+
+
+@dsl_user_op
+def _lanemask_lt(*, loc=None, ip=None):
+    """Bitmask of lanes strictly less than current lane (%lanemask_lt)."""
+    value = llvm.inline_asm(
+        mlir_T.i32(),
+        [],
+        "mov.u32 $0, %lanemask_lt;",
+        "=r",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(value)
+
+
+@dsl_user_op
+def _load64_cg(addr: Int64, *, loc=None, ip=None):
+    """64-bit cache-global load (``ld.global.cg.v2.b32``), bypassing L1."""
+    value = llvm.inline_asm(
+        llvm.StructType.get_literal([mlir_T.i32(), mlir_T.i32()]),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Int32(llvm.extractvalue(mlir_T.i32(), value, [0])),
+        Int32(llvm.extractvalue(mlir_T.i32(), value, [1])),
+    )
+
+
+@dsl_user_op
+def _load_f32_cg(addr: Int64, *, loc=None, ip=None):
+    """32-bit float cache-global load (``ld.global.cg.f32``), bypassing L1."""
+    value = llvm.inline_asm(
+        mlir_T.f32(),
+        [addr.ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.f32 $0, [$1];",
+        "=f,l",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(value)
+
+
+@dsl_user_op
+def _store64(addr: Int64, v0: Int32, v1: Int32, *, loc=None, ip=None):
+    """64-bit global store (``st.global.v2.b32``)."""
+    llvm.inline_asm(
+        mlir_T.i32(),
+        [addr.ir_value(loc=loc, ip=ip), v0.ir_value(loc=loc, ip=ip), v1.ir_value(loc=loc, ip=ip)],
+        "st.global.v2.b32 [$1], {$2, $3}; mov.b32 $0, 0;",
+        "=r,l,r,r",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _store_f32(addr: Int64, val: Float32, *, loc=None, ip=None):
+    """32-bit float global store (``st.global.f32``)."""
+    llvm.inline_asm(
+        mlir_T.i32(),
+        [addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+        "st.global.f32 [$1], $2; mov.b32 $0, 0;",
+        "=r,l,f",
+        has_side_effects=True,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _f32x4_to_e4m3x4(f0: Float32, f1: Float32, f2: Float32, f3: Float32, *, loc=None, ip=None):
+    """Pack 4 FP32 values into 4 E4M3 bytes (byte 0=f0, 1=f1, 2=f2, 3=f3)."""
+    value = llvm.inline_asm(
+        mlir_T.i32(),
+        [
+            f0.ir_value(loc=loc, ip=ip),
+            f1.ir_value(loc=loc, ip=ip),
+            f2.ir_value(loc=loc, ip=ip),
+            f3.ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .b16 p01, p23; cvt.rn.satfinite.e4m3x2.f32 p01, $2, $1; cvt.rn.satfinite.e4m3x2.f32 p23, $4, $3; mov.b32 $0, {p01, p23}; }",
+        "=r,f,f,f,f",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Int32(value)
+
+
+@dsl_user_op
+def _e4m3x4_to_f32x4(packed: Int32, *, loc=None, ip=None):
+    """Unpack 4 E4M3 bytes (byte 0..3) into (f0, f1, f2, f3) FP32."""
+    value = llvm.inline_asm(
+        llvm.StructType.get_literal([mlir_T.f32(), mlir_T.f32(), mlir_T.f32(), mlir_T.f32()]),
+        [packed.ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 p01, p23, h0, h1, h2, h3; .reg .b32 f01, f23; mov.b32 {p01, p23}, $4; cvt.rn.f16x2.e4m3x2 f01, p01; cvt.rn.f16x2.e4m3x2 f23, p23; mov.b32 {h0, h1}, f01; mov.b32 {h2, h3}, f23; cvt.f32.f16 $0, h0; cvt.f32.f16 $1, h1; cvt.f32.f16 $2, h2; cvt.f32.f16 $3, h3; }",
+        "=f,=f,=f,=f,r",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(mlir_T.f32(), value, [0])),
+        Float32(llvm.extractvalue(mlir_T.f32(), value, [1])),
+        Float32(llvm.extractvalue(mlir_T.f32(), value, [2])),
+        Float32(llvm.extractvalue(mlir_T.f32(), value, [3])),
+    )
+
+
+@dsl_user_op
+def _f32_abs_max2(a: Float32, b: Float32, *, loc=None, ip=None):
+    value = llvm.inline_asm(
+        mlir_T.f32(),
+        [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+        "{ .reg .f32 aa, bb; abs.f32 aa, $1; abs.f32 bb, $2; max.f32 $0, aa, bb; }",
+        "=f,f,f",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(value)
+
+
+@dsl_user_op
+def _f32_max2(a: Float32, b: Float32, *, loc=None, ip=None):
+    value = llvm.inline_asm(
+        mlir_T.f32(),
+        [a.ir_value(loc=loc, ip=ip), b.ir_value(loc=loc, ip=ip)],
+        "max.f32 $0, $1, $2;",
+        "=f,f,f",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(value)
+
+
+@dsl_user_op
+def _shfl_xor_f32(val: Float32, mask: Int32, *, loc=None, ip=None):
+    value = llvm.inline_asm(
+        mlir_T.f32(),
+        [val.ir_value(loc=loc, ip=ip), mask.ir_value(loc=loc, ip=ip)],
+        "shfl.sync.bfly.b32 $0, $1, $2, 31, 0xffffffff;",
+        "=f,f,r",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(value)
+
+
+@dsl_user_op
+def _rcp_approx_f32(val: Float32, *, loc=None, ip=None):
+    value = llvm.inline_asm(
+        mlir_T.f32(),
+        [val.ir_value(loc=loc, ip=ip)],
+        "rcp.approx.ftz.f32 $0, $1;",
+        "=f,f",
+        has_side_effects=False,
+        asm_dialect=0,
+        loc=loc,
+        ip=ip,
+    )
+    return Float32(value)
+
+
 @dataclass(frozen=True)
 class XnumaK1Config:
     """Compile-time constants for the K1 hooks in ``token_comm``."""
@@ -578,6 +814,8 @@ class XnumaTransport:
         COMPACT_REC = bool(L.compact_rec)
         REC_S = RG.record_stride  # inbox / txrec stride (record + map + aux if chunked)
         ROW, SLOT, MAXR = L.row_bytes, L.slot_bytes, L.max_routes
+        FP8_COMBINE = bool(L.fp8_combine)
+        FP8_NBLK = L.hidden // 32
         STRIDE = RG.ret_stride
         DIRECT_RET = bool(L.direct_ret)
         REGIONS = self.input_regions
@@ -730,6 +968,142 @@ class XnumaTransport:
         ROW16 = ROW // 16
         UNROLL16 = ROW16 // 128 if ROW16 % 128 == 0 else 0
         FWD_MIN_BATCH = 16
+
+
+        @cute.jit
+        def quant_row_bf16_to_fp8(dst, src, tid):
+            # 128 threads = 32 groups of 4 lanes; each 4-lane group quantizes
+            # one 32-element block (8 BF16 elements per lane -> 8 E4M3 bytes,
+            # plus 1 FP32 scale at dst + H + blk * 4).
+            lane4 = tid & Int32(3)
+            blk0 = tid >> Int32(2)
+            elem0 = blk0 * Int32(32) + lane4 * Int32(8)
+            if cutlass.const_expr(FP8_NBLK % 32 == 0):
+                NSTEPS = FP8_NBLK // 32
+                ws = []
+                for step in cutlass.range_constexpr(NSTEPS):
+                    elem = Int32(step * 1024) + elem0
+                    ws.append(_load128_cg(src + Int64(elem) * Int64(2)))
+                for step in cutlass.range_constexpr(NSTEPS):
+                    blk = Int32(step * 32) + blk0
+                    elem = Int32(step * 1024) + elem0
+                    w0, w1, w2, w3 = ws[step]
+                    f0, f1 = _bf16x2_to_f32x2(w0)
+                    f2, f3 = _bf16x2_to_f32x2(w1)
+                    f4, f5 = _bf16x2_to_f32x2(w2)
+                    f6, f7 = _bf16x2_to_f32x2(w3)
+                    m01 = _f32_abs_max2(f0, f1)
+                    m23 = _f32_abs_max2(f2, f3)
+                    m45 = _f32_abs_max2(f4, f5)
+                    m67 = _f32_abs_max2(f6, f7)
+                    mx = _f32_max2(_f32_max2(m01, m23), _f32_max2(m45, m67))
+                    mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(1)))
+                    mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(2)))
+                    sc = mx * Float32(1.0 / 448.0)
+                    inv = Float32(0.0)
+                    if mx > Float32(0.0):
+                        inv = Float32(448.0) * _rcp_approx_f32(mx)
+                    if lane4 == Int32(0):
+                        _store_f32(dst + Int64(H) + Int64(blk) * Int64(4), sc)
+                    p0 = _f32x4_to_e4m3x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv)
+                    p1 = _f32x4_to_e4m3x4(f4 * inv, f5 * inv, f6 * inv, f7 * inv)
+                    _store64(dst + Int64(elem), p0, p1)
+            else:
+                blk = blk0
+                while blk < Int32(FP8_NBLK):
+                    elem = blk * Int32(32) + lane4 * Int32(8)
+                    w0, w1, w2, w3 = _load128_cg(src + Int64(elem) * Int64(2))
+                    f0, f1 = _bf16x2_to_f32x2(w0)
+                    f2, f3 = _bf16x2_to_f32x2(w1)
+                    f4, f5 = _bf16x2_to_f32x2(w2)
+                    f6, f7 = _bf16x2_to_f32x2(w3)
+                    m01 = _f32_abs_max2(f0, f1)
+                    m23 = _f32_abs_max2(f2, f3)
+                    m45 = _f32_abs_max2(f4, f5)
+                    m67 = _f32_abs_max2(f6, f7)
+                    mx = _f32_max2(_f32_max2(m01, m23), _f32_max2(m45, m67))
+                    mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(1)))
+                    mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(2)))
+                    sc = mx * Float32(1.0 / 448.0)
+                    inv = Float32(0.0)
+                    if mx > Float32(0.0):
+                        inv = Float32(448.0) * _rcp_approx_f32(mx)
+                    if lane4 == Int32(0):
+                        _store_f32(dst + Int64(H) + Int64(blk) * Int64(4), sc)
+                    p0 = _f32x4_to_e4m3x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv)
+                    p1 = _f32x4_to_e4m3x4(f4 * inv, f5 * inv, f6 * inv, f7 * inv)
+                    _store64(dst + Int64(elem), p0, p1)
+                    blk = blk + Int32(32)
+
+        @cute.jit
+        def _quant_store_step(d_addr, blk, elem, lane4, w0, w1, w2, w3):
+            f0, f1 = _bf16x2_to_f32x2(w0)
+            f2, f3 = _bf16x2_to_f32x2(w1)
+            f4, f5 = _bf16x2_to_f32x2(w2)
+            f6, f7 = _bf16x2_to_f32x2(w3)
+            m01 = _f32_abs_max2(f0, f1)
+            m23 = _f32_abs_max2(f2, f3)
+            m45 = _f32_abs_max2(f4, f5)
+            m67 = _f32_abs_max2(f6, f7)
+            mx = _f32_max2(_f32_max2(m01, m23), _f32_max2(m45, m67))
+            mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(1)))
+            mx = _f32_max2(mx, _shfl_xor_f32(mx, Int32(2)))
+            sc = mx * Float32(1.0 / 448.0)
+            inv = Float32(448.0) * _rcp_approx_f32(_f32_max2(mx, Float32(1e-20)))
+            if lane4 == Int32(0):
+                _store_f32(d_addr + Int64(H) + Int64(blk) * Int64(4), sc)
+            p0 = _f32x4_to_e4m3x4(f0 * inv, f1 * inv, f2 * inv, f3 * inv)
+            p1 = _f32x4_to_e4m3x4(f4 * inv, f5 * inv, f6 * inv, f7 * inv)
+            _store64(d_addr + Int64(elem), p0, p1)
+
+        def quant_rows_bf16_to_fp8(dsts, srcs, tid):
+            """Trace-time helper: batch-quantize len(srcs) rows with hoisted loads for max MLP."""
+            if len(srcs) == 1 or FP8_NBLK % 32 != 0:
+                for d_addr, s_addr in zip(dsts, srcs):
+                    quant_row_bf16_to_fp8(d_addr, s_addr, tid)
+                return
+            lane4 = tid & Int32(3)
+            blk0 = tid >> Int32(2)
+            elem0 = blk0 * Int32(32) + lane4 * Int32(8)
+            NSTEPS = FP8_NBLK // 32
+            all_ws = []
+            for s_addr in srcs:
+                for step in range(NSTEPS):
+                    elem = Int32(step * 1024) + elem0
+                    all_ws.append(_load128_cg(s_addr + Int64(elem) * Int64(2)))
+            for r, d_addr in enumerate(dsts):
+                for step in range(NSTEPS):
+                    blk = Int32(step * 32) + blk0
+                    elem = Int32(step * 1024) + elem0
+                    w0, w1, w2, w3 = all_ws[r * NSTEPS + step]
+                    _quant_store_step(d_addr, blk, elem, lane4, w0, w1, w2, w3)
+
+        @cute.jit
+        def dequant_row_fp8_to_bf16(dst, src, tid):
+            copy_atom_out = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16, num_bits_per_copy=128
+            )
+            out_regs = cute.make_rmem_tensor((8,), cutlass.BFloat16)
+            base_h = tid * Int32(8)
+            while base_h < Int32(H):
+                p0, p1 = _load64_cg(src + Int64(base_h))
+                sc = _load_f32_cg(src + Int64(H) + Int64(base_h >> Int32(5)) * Int64(4))
+                f0, f1, f2, f3 = _e4m3x4_to_f32x4(p0)
+                f4, f5, f6, f7 = _e4m3x4_to_f32x4(p1)
+                out_regs[0] = (f0 * sc).to(cutlass.BFloat16)
+                out_regs[1] = (f1 * sc).to(cutlass.BFloat16)
+                out_regs[2] = (f2 * sc).to(cutlass.BFloat16)
+                out_regs[3] = (f3 * sc).to(cutlass.BFloat16)
+                out_regs[4] = (f4 * sc).to(cutlass.BFloat16)
+                out_regs[5] = (f5 * sc).to(cutlass.BFloat16)
+                out_regs[6] = (f6 * sc).to(cutlass.BFloat16)
+                out_regs[7] = (f7 * sc).to(cutlass.BFloat16)
+                out_t = cute.make_tensor(
+                    ptr(cutlass.BFloat16, dst + Int64(base_h) * Int64(2), 16),
+                    cute.make_layout(8),
+                )
+                cute.copy(copy_atom_out, out_regs, out_t)
+                base_h = base_h + Int32(1024)
 
         @cute.jit
         def copy_row128(dst, src, tid):
@@ -1058,7 +1432,7 @@ class XnumaTransport:
             # (max_peer_routes > 1.35 * expected_uniform_peer_routes).
             FWD_WAIT_DISP_QUIET = (
                 RLC and FS == 1 and CHUNK_PACE and not L.rflags
-                and N >= 4 and not (N >= 8 and T <= 1024)
+                and N >= 4 and not (N >= 8 and T != 1024)
             )
             FWD_DISP_QUIET_DYNAMIC = bool(FWD_WAIT_DISP_QUIET)
         AVG_PEER_ROUTES = max(1, (T * TOPK) // WORLD)
@@ -2378,26 +2752,48 @@ class XnumaTransport:
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 n_all = s_scr[RLC_SMEM_B]
                 k = Int32(0)
-                if cutlass.const_expr(RB_COPY > 1):
-                    while k + Int32(RB_COPY) <= n_all:
-                        dsts = []
-                        srcs = []
-                        for rr in cutlass.range_constexpr(RB_COPY):
-                            v = Int64(s_scr[k + Int32(rr)])
-                            slot = stage + Int64(i + k + Int32(rr)) * Int64(SLOT)
-                            if tid == Int32(0):
-                                cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
-                            dsts.append(slot + Int64(16))
-                            srcs.append(shadow_comb + v * Int64(ROW))
-                        copy_rows128(dsts, srcs, tid)
-                        k = k + Int32(RB_COPY)
-                while k < n_all:
-                    v = Int64(s_scr[k])
-                    slot = stage + Int64(i + k) * Int64(SLOT)
-                    if tid == Int32(0):
-                        cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
-                    copy_row128(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
-                    k = k + Int32(1)
+                if cutlass.const_expr(FP8_COMBINE):
+                    if cutlass.const_expr(RB_COPY > 1):
+                        while k + Int32(RB_COPY) <= n_all:
+                            dsts = []
+                            srcs = []
+                            for rr in cutlass.range_constexpr(RB_COPY):
+                                v = Int64(s_scr[k + Int32(rr)])
+                                slot = stage + Int64(i + k + Int32(rr)) * Int64(SLOT)
+                                if tid == Int32(0):
+                                    cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
+                                dsts.append(slot + Int64(16))
+                                srcs.append(shadow_comb + v * Int64(ROW))
+                            quant_rows_bf16_to_fp8(dsts, srcs, tid)
+                            k = k + Int32(RB_COPY)
+                    while k < n_all:
+                        v = Int64(s_scr[k])
+                        slot = stage + Int64(i + k) * Int64(SLOT)
+                        if tid == Int32(0):
+                            cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
+                        quant_row_bf16_to_fp8(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
+                        k = k + Int32(1)
+                else:
+                    if cutlass.const_expr(RB_COPY > 1):
+                        while k + Int32(RB_COPY) <= n_all:
+                            dsts = []
+                            srcs = []
+                            for rr in cutlass.range_constexpr(RB_COPY):
+                                v = Int64(s_scr[k + Int32(rr)])
+                                slot = stage + Int64(i + k + Int32(rr)) * Int64(SLOT)
+                                if tid == Int32(0):
+                                    cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
+                                dsts.append(slot + Int64(16))
+                                srcs.append(shadow_comb + v * Int64(ROW))
+                            copy_rows128(dsts, srcs, tid)
+                            k = k + Int32(RB_COPY)
+                    while k < n_all:
+                        v = Int64(s_scr[k])
+                        slot = stage + Int64(i + k) * Int64(SLOT)
+                        if tid == Int32(0):
+                            cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
+                        copy_row128(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
+                        k = k + Int32(1)
                 if n_all > Int32(0):  # CTA-uniform
                     nbytes = Int64(n_all) * Int64(SLOT)
                     if cutlass.const_expr(STREAM_RET):
@@ -3105,21 +3501,28 @@ class XnumaTransport:
                                 n = n + rec[e]
                     ret = Int64(A["ret"]) + (Int64(j) * Int64(FS) + Int64(hh)) * Int64(STRIDE)
                     k = q4
-                    while k < n:
-                        # RB_COPY rows (k, k+4, ...) per pass; rows past the end
-                        # repeat row k (identical rewrite).
-                        srcs = []
-                        dsts = []
-                        for r in cutlass.range_constexpr(RB_COPY):
-                            kk = k + Int32(4 * r)
-                            if kk >= n:
-                                kk = k
-                            rslot = ret + Int64(kk) * Int64(SLOT)
+                    if cutlass.const_expr(FP8_COMBINE):
+                        while k < n:
+                            rslot = ret + Int64(k) * Int64(SLOT)
                             vv = cute.arch.load(ptr(Int64, rslot, 8), Int64, sem="relaxed", scope="gpu")
-                            srcs.append(rslot + Int64(16))
-                            dsts.append(Int64(CO) + vv * Int64(ROW))
-                        copy_rows(dsts, srcs, tid)
-                        k = k + Int32(4 * RB_COPY)
+                            dequant_row_fp8_to_bf16(Int64(CO) + vv * Int64(ROW), rslot + Int64(16), tid)
+                            k = k + Int32(4)
+                    else:
+                        while k < n:
+                            # RB_COPY rows (k, k+4, ...) per pass; rows past the end
+                            # repeat row k (identical rewrite).
+                            srcs = []
+                            dsts = []
+                            for r in cutlass.range_constexpr(RB_COPY):
+                                kk = k + Int32(4 * r)
+                                if kk >= n:
+                                    kk = k
+                                rslot = ret + Int64(kk) * Int64(SLOT)
+                                vv = cute.arch.load(ptr(Int64, rslot, 8), Int64, sem="relaxed", scope="gpu")
+                                srcs.append(rslot + Int64(16))
+                                dsts.append(Int64(CO) + vv * Int64(ROW))
+                            copy_rows(dsts, srcs, tid)
+                            k = k + Int32(4 * RB_COPY)
             cute.arch.fence_acq_rel_gpu()
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
             if cutlass.const_expr(FUSE_BUMP):
@@ -3184,16 +3587,22 @@ class XnumaTransport:
             )
             H_BLOCKS = (H + K3_THREADS * 8 - 1) // (K3_THREADS * 8)
             K3_GRID = T * H_BLOCKS
+            K3S_VEC = 16 if (H % (K3_THREADS * 16) == 0) else 8
+            K3S_H_BLOCKS = (H + K3_THREADS * K3S_VEC - 1) // (K3_THREADS * K3S_VEC)
+            K3S_GRID = T * K3S_H_BLOCKS
+            K3_CTA_MULT = max(
+                1, int(os.environ.get("MEGAMOE_XNUMA_K3_CTA_MULT", "2"))
+            )
             RET_PTRS = int(self.ret_ptrs.data_ptr())
             TOK_LANDED = int(self.tok_landed.data_ptr()) if STREAM_RET else 0
             READY_TOKS = int(self.ready_toks.data_ptr()) if STREAM_RET else 0
             READY_TAIL = int(self.ready_tail.data_ptr()) if STREAM_RET else 0
             IDX_DONE_CNT = int(self.idx_done_cnt.data_ptr()) if STREAM_RET else 0
             K3_WORK = int(self.k3_work.data_ptr()) if STREAM_RET else 0
-            # Persistent K3 worker count under STREAM_RET: leave room for all N
-            # co-resident scatter_index CTAs (dynamically sized from SM count).
+            # Persistent K3 worker count under STREAM_RET: 2 CTAs/SM saturates
+            # GDDR7 bandwidth while scatter_index stays resident on its N SMs.
             K3_WORKERS = (
-                min(K3_GRID, max(1, int(self._sm_count) - N))
+                min(K3S_GRID, K3_CTA_MULT * max(1, int(self._sm_count) - N))
                 if STREAM_RET
                 else K3_GRID
             )
@@ -3326,22 +3735,36 @@ class XnumaTransport:
                     )
                     # CTA 0 immediately pushes tokens with 0 cross-NUMA routes
                     if j == Int32(0):
-                        t0 = tid
-                        while t0 < Int32(T):
-                            if _count_cross_owners(topk_si, t0) == Int32(0):
-                                pos0 = cute.arch.atomic_add(
-                                    ptr(Int32, Int64(READY_TAIL), 4),
-                                    Int32(1),
-                                    sem="relaxed",
-                                    scope="gpu",
+                        t0_base = Int32(0)
+                        while t0_base < Int32(T):
+                            t0 = t0_base + tid
+                            zero_hit = Int32(0)
+                            if t0 < Int32(T):
+                                if _count_cross_owners(topk_si, t0) == Int32(0):
+                                    zero_hit = Int32(1)
+                            m_z = Int32(cute.arch.vote_ballot_sync(zero_hit == Int32(1)))
+                            cnt_z = Int32(cute.arch.popc(m_z))
+                            if cnt_z > Int32(0):
+                                bpos0 = Int32(0)
+                                if (tid & Int32(31)) == Int32(0):
+                                    bpos0 = cute.arch.atomic_add(
+                                        ptr(Int32, Int64(READY_TAIL), 4),
+                                        cnt_z,
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                                bpos0 = cute.arch.shuffle_sync(
+                                    bpos0, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31
                                 )
-                                cute.arch.store(
-                                    ptr(Int64, Int64(READY_TOKS) + Int64(pos0) * Int64(8), 8),
-                                    (epoch << Int64(32)) | Int64(t0),
-                                    sem="release",
-                                    scope="sys",
-                                )
-                            t0 = t0 + Int32(128)
+                                if zero_hit == Int32(1):
+                                    pos0 = bpos0 + Int32(cute.arch.popc(m_z & _lanemask_lt()))
+                                    cute.arch.store(
+                                        ptr(Int64, Int64(READY_TOKS) + Int64(pos0) * Int64(8), 8),
+                                        (epoch << Int64(32)) | Int64(t0),
+                                        sem="release",
+                                        scope="gpu",
+                                    )
+                            t0_base = t0_base + Int32(128)
                     ret = Int64(A["ret"]) + Int64(j) * Int64(STRIDE)
                     sig_addr = Int64(A["done"]) + Int64(j) * Int64(8)
                     indexed = Int32(0)
@@ -3359,44 +3782,54 @@ class XnumaTransport:
                         cute.arch.barrier(barrier_id=0, number_of_threads=128)
                         avail = s_avail[Int32(0)]
                         cute.arch.fence_acq_rel_sys()
-                        kk = indexed + tid
-                        while kk < avail:
-                            rslot = ret + Int64(kk) * Int64(SLOT)
-                            vv = cute.arch.load(
-                                ptr(Int64, rslot, 8),
-                                Int64,
-                                sem="acquire",
-                                scope="sys",
-                            )
-                            vvi = Int32(vv)
-                            cute.arch.store(
-                                ptr(Int64, Int64(RET_PTRS) + Int64(vvi) * Int64(8), 8),
-                                rslot + Int64(16),
-                                sem="release",
-                                scope="gpu",
-                            )
-                            tok = vvi // Int32(TOPK)
-                            need = _count_cross_owners(topk_si, tok)
-                            prev = cute.arch.atomic_add(
-                                ptr(Int32, Int64(TOK_LANDED) + Int64(tok) * Int64(4), 4),
-                                Int32(1),
-                                sem="acq_rel",
-                                scope="gpu",
-                            )
-                            if prev + Int32(1) == need:
-                                pos = cute.arch.atomic_add(
-                                    ptr(Int32, Int64(READY_TAIL), 4),
-                                    Int32(1),
-                                    sem="relaxed",
+                        kk_base = indexed
+                        while kk_base < avail:
+                            kk = kk_base + tid
+                            tok_done = Int32(0)
+                            tok_val = Int32(0)
+                            if kk < avail:
+                                rslot = ret + Int64(kk) * Int64(SLOT)
+                                vv = _load_i64_cg(rslot)
+                                vvi = Int32(vv)
+                                cute.arch.store(
+                                    ptr(Int64, Int64(RET_PTRS) + Int64(vvi) * Int64(8), 8),
+                                    rslot + Int64(16),
+                                    sem="release",
                                     scope="gpu",
                                 )
-                                cute.arch.store(
-                                    ptr(Int64, Int64(READY_TOKS) + Int64(pos) * Int64(8), 8),
-                                    (epoch << Int64(32)) | Int64(tok),
-                                    sem="release",
-                                    scope="sys",
+                                tok_val = vvi // Int32(TOPK)
+                                need = _count_cross_owners(topk_si, tok_val)
+                                prev = cute.arch.atomic_add(
+                                    ptr(Int32, Int64(TOK_LANDED) + Int64(tok_val) * Int64(4), 4),
+                                    Int32(1),
+                                    sem="acq_rel",
+                                    scope="gpu",
                                 )
-                            kk = kk + Int32(128)
+                                if prev + Int32(1) == need:
+                                    tok_done = Int32(1)
+                            m_d = Int32(cute.arch.vote_ballot_sync(tok_done == Int32(1)))
+                            cnt_d = Int32(cute.arch.popc(m_d))
+                            if cnt_d > Int32(0):
+                                bpos = Int32(0)
+                                if (tid & Int32(31)) == Int32(0):
+                                    bpos = cute.arch.atomic_add(
+                                        ptr(Int32, Int64(READY_TAIL), 4),
+                                        cnt_d,
+                                        sem="relaxed",
+                                        scope="gpu",
+                                    )
+                                bpos = cute.arch.shuffle_sync(
+                                    bpos, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31
+                                )
+                                if tok_done == Int32(1):
+                                    pos = bpos + Int32(cute.arch.popc(m_d & _lanemask_lt()))
+                                    cute.arch.store(
+                                        ptr(Int64, Int64(READY_TOKS) + Int64(pos) * Int64(8), 8),
+                                        (epoch << Int64(32)) | Int64(tok_val),
+                                        sem="release",
+                                        scope="gpu",
+                                    )
+                            kk_base = kk_base + Int32(128)
                         cute.arch.barrier(barrier_id=0, number_of_threads=128)
                         indexed = avail
                     if tid == Int32(0):
@@ -3693,75 +4126,152 @@ class XnumaTransport:
                                             1 if ((cross_mask >> rk) & 1) else 0
                                         )
                                 nact = nact + Int32(1)
-                        rk_regs = [
-                            cute.make_rmem_tensor((8,), cutlass.BFloat16)
-                            for _ in range(TOPK)
-                        ]
-                        if cutlass.const_expr(PDL_SCATTER_K3):
-                            for ci in cutlass.range_constexpr(TOPK):
-                                if Int32(ci) < nact and act_cross[ci] == Int32(0):
-                                    raddr = (
-                                        Int64(CO)
-                                        + Int64(token_idx * Int32(TOPK) + act_slot[ci])
-                                        * Int64(ROW)
-                                    )
-                                    in_t = cute.make_tensor(
-                                        ptr(
-                                            cutlass.BFloat16,
-                                            raddr + Int64(base_h) * Int64(2),
-                                            16,
-                                        ),
-                                        cute.make_layout(8),
-                                    )
-                                    cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
-                            cute.arch.griddepcontrol_wait()
-                            for ci in cutlass.range_constexpr(TOPK):
-                                if Int32(ci) < nact and act_cross[ci] != Int32(0):
-                                    raddr = ret_ptrs_r[
-                                        token_idx * Int32(TOPK) + act_slot[ci]
-                                    ]
-                                    in_t = cute.make_tensor(
-                                        ptr(
-                                            cutlass.BFloat16,
-                                            raddr + Int64(base_h) * Int64(2),
-                                            16,
-                                        ),
-                                        cute.make_layout(8),
-                                    )
-                                    cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
-                        else:
-                            for ci in cutlass.range_constexpr(TOPK):
-                                if Int32(ci) < nact:
-                                    if act_cross[ci] != Int32(0):
-                                        raddr = ret_ptrs_r[
-                                            token_idx * Int32(TOPK) + act_slot[ci]
-                                        ]
-                                    else:
+                        if cutlass.const_expr(FP8_COMBINE):
+                            rk_regs = [
+                                cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                                for _ in range(TOPK)
+                            ]
+                            fp8_w0 = cute.make_rmem_tensor((TOPK,), Int32)
+                            fp8_w1 = cute.make_rmem_tensor((TOPK,), Int32)
+                            fp8_sc = cute.make_rmem_tensor((TOPK,), cutlass.Float32)
+                            off_fp8 = Int64(base_h)
+                            off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(4)
+                            if cutlass.const_expr(PDL_SCATTER_K3):
+                                for ci in cutlass.range_constexpr(TOPK):
+                                    if Int32(ci) < nact and act_cross[ci] == Int32(0):
                                         raddr = (
                                             Int64(CO)
                                             + Int64(token_idx * Int32(TOPK) + act_slot[ci])
                                             * Int64(ROW)
                                         )
-                                    in_t = cute.make_tensor(
-                                        ptr(
-                                            cutlass.BFloat16,
-                                            raddr + Int64(base_h) * Int64(2),
-                                            16,
-                                        ),
-                                        cute.make_layout(8),
-                                    )
-                                    cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
-                        for ci in cutlass.range_constexpr(TOPK):
-                            if Int32(ci) < nact:
-                                for pi in cutlass.range_constexpr(4):
-                                    vp = (
-                                        Float32(rk_regs[ci][2 * pi]),
-                                        Float32(rk_regs[ci][2 * pi + 1]),
-                                    )
-                                    op = (acc[2 * pi], acc[2 * pi + 1])
-                                    np = cute.arch.add_packed_f32x2(vp, op)
-                                    acc[2 * pi] = np[0]
-                                    acc[2 * pi + 1] = np[1]
+                                        in_t = cute.make_tensor(
+                                            ptr(cutlass.BFloat16, raddr + Int64(base_h) * Int64(2), 16),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
+                                cute.arch.griddepcontrol_wait()
+                                for ci in cutlass.range_constexpr(TOPK):
+                                    if Int32(ci) < nact and act_cross[ci] != Int32(0):
+                                        raddr = ret_ptrs_r[token_idx * Int32(TOPK) + act_slot[ci]]
+                                        v0, v1 = _load64_cg(raddr + off_fp8)
+                                        fp8_w0[ci] = v0
+                                        fp8_w1[ci] = v1
+                                        fp8_sc[ci] = _load_f32_cg(raddr + off_sf)
+                            else:
+                                for ci in cutlass.range_constexpr(TOPK):
+                                    if Int32(ci) < nact:
+                                        if act_cross[ci] != Int32(0):
+                                            raddr = ret_ptrs_r[token_idx * Int32(TOPK) + act_slot[ci]]
+                                            v0, v1 = _load64_cg(raddr + off_fp8)
+                                            fp8_w0[ci] = v0
+                                            fp8_w1[ci] = v1
+                                            fp8_sc[ci] = _load_f32_cg(raddr + off_sf)
+                                        else:
+                                            raddr = (
+                                                Int64(CO)
+                                                + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                                * Int64(ROW)
+                                            )
+                                            in_t = cute.make_tensor(
+                                                ptr(cutlass.BFloat16, raddr + Int64(base_h) * Int64(2), 16),
+                                                cute.make_layout(8),
+                                            )
+                                            cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
+                            for ci in cutlass.range_constexpr(TOPK):
+                                if Int32(ci) < nact:
+                                    if act_cross[ci] != Int32(0):
+                                        f0, f1, f2, f3 = _e4m3x4_to_f32x4(fp8_w0[ci])
+                                        f4, f5, f6, f7 = _e4m3x4_to_f32x4(fp8_w1[ci])
+                                        sc = fp8_sc[ci]
+                                        sp = (sc, sc)
+                                        q0 = cute.arch.fma_packed_f32x2((f0, f1), sp, (acc[0], acc[1]))
+                                        q1 = cute.arch.fma_packed_f32x2((f2, f3), sp, (acc[2], acc[3]))
+                                        q2 = cute.arch.fma_packed_f32x2((f4, f5), sp, (acc[4], acc[5]))
+                                        q3 = cute.arch.fma_packed_f32x2((f6, f7), sp, (acc[6], acc[7]))
+                                        acc[0], acc[1] = q0[0], q0[1]
+                                        acc[2], acc[3] = q1[0], q1[1]
+                                        acc[4], acc[5] = q2[0], q2[1]
+                                        acc[6], acc[7] = q3[0], q3[1]
+                                    else:
+                                        for pi in cutlass.range_constexpr(4):
+                                            vp = (
+                                                Float32(rk_regs[ci][2 * pi]),
+                                                Float32(rk_regs[ci][2 * pi + 1]),
+                                            )
+                                            op = (acc[2 * pi], acc[2 * pi + 1])
+                                            np = cute.arch.add_packed_f32x2(vp, op)
+                                            acc[2 * pi] = np[0]
+                                            acc[2 * pi + 1] = np[1]
+                        else:
+                            rk_regs = [
+                                cute.make_rmem_tensor((8,), cutlass.BFloat16)
+                                for _ in range(TOPK)
+                            ]
+                            if cutlass.const_expr(PDL_SCATTER_K3):
+                                for ci in cutlass.range_constexpr(TOPK):
+                                    if Int32(ci) < nact and act_cross[ci] == Int32(0):
+                                        raddr = (
+                                            Int64(CO)
+                                            + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                            * Int64(ROW)
+                                        )
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
+                                cute.arch.griddepcontrol_wait()
+                                for ci in cutlass.range_constexpr(TOPK):
+                                    if Int32(ci) < nact and act_cross[ci] != Int32(0):
+                                        raddr = ret_ptrs_r[
+                                            token_idx * Int32(TOPK) + act_slot[ci]
+                                        ]
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
+                            else:
+                                for ci in cutlass.range_constexpr(TOPK):
+                                    if Int32(ci) < nact:
+                                        if act_cross[ci] != Int32(0):
+                                            raddr = ret_ptrs_r[
+                                                token_idx * Int32(TOPK) + act_slot[ci]
+                                            ]
+                                        else:
+                                            raddr = (
+                                                Int64(CO)
+                                                + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                                * Int64(ROW)
+                                            )
+                                        in_t = cute.make_tensor(
+                                            ptr(
+                                                cutlass.BFloat16,
+                                                raddr + Int64(base_h) * Int64(2),
+                                                16,
+                                            ),
+                                            cute.make_layout(8),
+                                        )
+                                        cute.copy(copy_atom_bf16, in_t, rk_regs[ci])
+                            for ci in cutlass.range_constexpr(TOPK):
+                                if Int32(ci) < nact:
+                                    for pi in cutlass.range_constexpr(4):
+                                        vp = (
+                                            Float32(rk_regs[ci][2 * pi]),
+                                            Float32(rk_regs[ci][2 * pi + 1]),
+                                        )
+                                        op = (acc[2 * pi], acc[2 * pi + 1])
+                                        np = cute.arch.add_packed_f32x2(vp, op)
+                                        acc[2 * pi] = np[0]
+                                        acc[2 * pi + 1] = np[1]
                     else:
                         in_regs = cute.make_rmem_tensor((8,), cutlass.BFloat16)
                         if cutlass.const_expr(PDL_SCATTER_K3):
@@ -4011,12 +4521,13 @@ class XnumaTransport:
             @cute.kernel
             def scatter_k3_stream_kernel(reduced_addr: Int64):
                 # Persistent streaming K3 workers co-resident with scatter_index
-                # under PDL: consume tokens from ready_toks[] in exact arrival
-                # order (zero head-of-line blocking), use TOPK-parallel L1-bypass
-                # 128-bit loads (_load128_cg) for RDMA coherence, and parallelize
-                # the epilogue counter reset across all K3_THREADS threads.
+                # under PDL: H_BLOCKS=1 (16 elems/thread when H % (320*16)==0),
+                # warp-0 parallel metadata & RET_PTRS/rlc_ready resolution,
+                # branchless intra-BF16 / cross-FP8 128-bit L1-bypass loads,
+                # and cache-streaming 128-bit BF16 stores.
                 _smem_ks = cutlass.utils.SmemAllocator()
-                s_work = _smem_ks.allocate_array(Int32, 4)   # [work, tok, nact, is_last]
+                s_work = _smem_ks.allocate_array(Int32, 5)   # [w, tok, n_intra/nact, nact, is_last]
+                s_topk = _smem_ks.allocate_array(Int32, TOPK)
                 s_raddr = _smem_ks.allocate_array(Int64, TOPK)
                 tid, _, _ = cute.arch.thread_idx()
                 epoch = cute.arch.load(
@@ -4025,14 +4536,6 @@ class XnumaTransport:
                 topk_t = cute.make_tensor(
                     ptr(Int64, Int64(TOPK_ADDR), 8),
                     cute.make_layout((T, TOPK), stride=(TOPK, 1)),
-                )
-                ret_ptrs_r = cute.make_tensor(
-                    ptr(Int64, Int64(RET_PTRS), 8), cute.make_layout(MAXR)
-                )
-                copy_atom_bf16 = cute.make_copy_atom(
-                    cute.nvgpu.CopyUniversalOp(),
-                    cutlass.BFloat16,
-                    num_bits_per_copy=128,
                 )
                 exp_ep = Int32(0)
                 if cutlass.const_expr(RLC_READY_ADDR != 0):
@@ -4044,133 +4547,418 @@ class XnumaTransport:
                     )
                 go = Int32(1)
                 while go == Int32(1):
-                    if tid == Int32(0):
-                        w = cute.arch.atomic_add(
-                            ptr(Int32, Int64(K3_WORK), 4),
-                            Int32(1),
-                            sem="relaxed",
-                            scope="gpu",
-                        )
-                        s_work[Int32(0)] = w
-                        if w < Int32(K3_GRID):
-                            qpos = w // Int32(H_BLOCKS)
-                            rp = ptr(Int64, Int64(READY_TOKS) + Int64(qpos) * Int64(8), 8)
-                            ent = cute.arch.load(rp, Int64, sem="acquire", scope="sys")
-                            while (ent >> Int64(32)) != epoch:
-                                ent = cute.arch.load(rp, Int64, sem="acquire", scope="sys")
-                            tok = Int32(ent & Int64(0xFFFFFFFF))
-                            s_work[Int32(1)] = tok
-                            # Find first slot per owner in ascending rk order (bit-exact)
-                            owner_slot = cute.make_rmem_tensor((WORLD,), Int32)
-                            for rk in cutlass.range_constexpr(WORLD):
-                                owner_slot[rk] = Int32(-1)
-                            for rslot in cutlass.range_constexpr(TOPK):
-                                sl = TOPK - 1 - rslot
-                                ex = Int32(topk_t[tok, Int32(sl)])
-                                if ex >= Int32(0):
-                                    own = ex // Int32(E)
-                                    for rk in cutlass.range_constexpr(WORLD):
-                                        if own == Int32(rk):
-                                            owner_slot[rk] = Int32(sl)
-                            nact = Int32(0)
-                            for rk in cutlass.range_constexpr(WORLD):
-                                sl_rk = owner_slot[rk]
-                                if sl_rk >= Int32(0):
-                                    if cutlass.const_expr((cross_mask >> rk) & 1):
-                                        raddr = cute.arch.load(
-                                            ptr(
+                    if cutlass.const_expr(WORLD <= 32):
+                        if tid < Int32(32):
+                            w_loc = Int32(0)
+                            tok_loc = Int32(0)
+                            if tid == Int32(0):
+                                w_loc = cute.arch.atomic_add(
+                                    ptr(Int32, Int64(K3_WORK), 4),
+                                    Int32(1),
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+                                if w_loc < Int32(K3S_GRID):
+                                    qpos = (
+                                        w_loc
+                                        if cutlass.const_expr(K3S_H_BLOCKS == 1)
+                                        else (w_loc // Int32(K3S_H_BLOCKS))
+                                    )
+                                    rp = ptr(
+                                        Int64,
+                                        Int64(READY_TOKS) + Int64(qpos) * Int64(8),
+                                        8,
+                                    )
+                                    ent = cute.arch.load(
+                                        rp, Int64, sem="acquire", scope="gpu"
+                                    )
+                                    while (ent >> Int64(32)) != epoch:
+                                        ent = cute.arch.load(
+                                            rp, Int64, sem="acquire", scope="gpu"
+                                        )
+                                    tok_loc = Int32(ent & Int64(0xFFFFFFFF))
+                            w_loc = cute.arch.shuffle_sync(
+                                w_loc, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31
+                            )
+                            tok_loc = cute.arch.shuffle_sync(
+                                tok_loc, offset=0, mask=0xFFFFFFFF, mask_and_clamp=31
+                            )
+                            if w_loc < Int32(K3S_GRID):
+                                if tid < Int32(TOPK):
+                                    s_topk[tid] = Int32(topk_t[tok_loc, tid])
+                                cute.arch.sync_warp()
+                                sl_rk = Int32(-1)
+                                raddr_rk = Int64(0)
+                                is_cross_rk = Int32(0)
+                                if tid < Int32(WORLD):
+                                    for rslot in cutlass.range_constexpr(TOPK):
+                                        sl = TOPK - 1 - rslot
+                                        ex = s_topk[Int32(sl)]
+                                        if ex >= Int32(0):
+                                            if (ex // Int32(E)) == tid:
+                                                sl_rk = Int32(sl)
+                                    if sl_rk >= Int32(0):
+                                        is_cross_rk = (Int32(cross_mask) >> tid) & Int32(1)
+                                        if is_cross_rk != Int32(0):
+                                            raddr_rk = cute.arch.load(
+                                                ptr(
+                                                    Int64,
+                                                    Int64(RET_PTRS)
+                                                    + Int64(tok_loc * Int32(TOPK) + sl_rk)
+                                                    * Int64(8),
+                                                    8,
+                                                ),
                                                 Int64,
-                                                Int64(RET_PTRS)
-                                                + Int64(tok * Int32(TOPK) + sl_rk) * Int64(8),
-                                                8,
-                                            ),
-                                            Int64,
-                                            sem="acquire",
-                                            scope="gpu",
-                                        )
-                                    else:
-                                        if cutlass.const_expr(RLC_READY_ADDR != 0):
-                                            rfp = ptr(
-                                                Int32,
-                                                Int64(RLC_READY_ADDR)
-                                                + Int64(tok * Int32(WORLD) + Int32(rk)) * Int64(4),
-                                                4,
+                                                sem="acquire",
+                                                scope="gpu",
                                             )
-                                            rv = cute.arch.load(rfp, Int32, sem="acquire", scope="sys")
-                                            while rv != exp_ep:
-                                                rv = cute.arch.load(rfp, Int32, sem="acquire", scope="sys")
-                                        raddr = (
-                                            Int64(CO)
-                                            + Int64(tok * Int32(TOPK) + sl_rk) * Int64(ROW)
+                                        else:
+                                            if cutlass.const_expr(RLC_READY_ADDR != 0):
+                                                rfp = ptr(
+                                                    Int32,
+                                                    Int64(RLC_READY_ADDR)
+                                                    + Int64(tok_loc * Int32(WORLD) + tid)
+                                                    * Int64(4),
+                                                    4,
+                                                )
+                                                rv = cute.arch.load(
+                                                    rfp, Int32, sem="acquire", scope="sys"
+                                                )
+                                                while rv != exp_ep:
+                                                    rv = cute.arch.load(
+                                                        rfp,
+                                                        Int32,
+                                                        sem="acquire",
+                                                        scope="sys",
+                                                    )
+                                            raddr_rk = (
+                                                Int64(CO)
+                                                + Int64(tok_loc * Int32(TOPK) + sl_rk)
+                                                * Int64(ROW)
+                                            )
+                                if cutlass.const_expr(FP8_COMBINE):
+                                    hit_i = Int32(0)
+                                    hit_c = Int32(0)
+                                    if sl_rk >= Int32(0):
+                                        if is_cross_rk == Int32(0):
+                                            hit_i = Int32(1)
+                                        else:
+                                            hit_c = Int32(1)
+                                    m_i = Int32(cute.arch.vote_ballot_sync(hit_i == Int32(1)))
+                                    m_c = Int32(cute.arch.vote_ballot_sync(hit_c == Int32(1)))
+                                    n_i = Int32(cute.arch.popc(m_i))
+                                    n_c = Int32(cute.arch.popc(m_c))
+                                    if hit_i == Int32(1):
+                                        pos_i = Int32(cute.arch.popc(m_i & _lanemask_lt()))
+                                        s_raddr[pos_i] = raddr_rk
+                                    elif hit_c == Int32(1):
+                                        pos_c = n_i + Int32(
+                                            cute.arch.popc(m_c & _lanemask_lt())
                                         )
-                                    s_raddr[nact] = raddr
-                                    nact = nact + Int32(1)
-                            s_work[Int32(2)] = nact
+                                        s_raddr[pos_c] = raddr_rk
+                                    if tid == Int32(0):
+                                        s_work[Int32(0)] = w_loc
+                                        s_work[Int32(1)] = tok_loc
+                                        s_work[Int32(2)] = n_i
+                                        s_work[Int32(3)] = n_i + n_c
+                                else:
+                                    m_a = Int32(
+                                        cute.arch.vote_ballot_sync(sl_rk >= Int32(0))
+                                    )
+                                    n_a = Int32(cute.arch.popc(m_a))
+                                    if sl_rk >= Int32(0):
+                                        pos_a = Int32(cute.arch.popc(m_a & _lanemask_lt()))
+                                        s_raddr[pos_a] = raddr_rk
+                                    if tid == Int32(0):
+                                        s_work[Int32(0)] = w_loc
+                                        s_work[Int32(1)] = tok_loc
+                                        s_work[Int32(2)] = n_a
+                                        s_work[Int32(3)] = n_a
+                            else:
+                                if tid == Int32(0):
+                                    s_work[Int32(0)] = w_loc
+                    else:
+                        if tid == Int32(0):
+                            w_loc = cute.arch.atomic_add(
+                                ptr(Int32, Int64(K3_WORK), 4),
+                                Int32(1),
+                                sem="relaxed",
+                                scope="gpu",
+                            )
+                            s_work[Int32(0)] = w_loc
+                            if w_loc < Int32(K3S_GRID):
+                                qpos = (
+                                    w_loc
+                                    if cutlass.const_expr(K3S_H_BLOCKS == 1)
+                                    else (w_loc // Int32(K3S_H_BLOCKS))
+                                )
+                                rp = ptr(
+                                    Int64,
+                                    Int64(READY_TOKS) + Int64(qpos) * Int64(8),
+                                    8,
+                                )
+                                ent = cute.arch.load(rp, Int64, sem="acquire", scope="gpu")
+                                while (ent >> Int64(32)) != epoch:
+                                    ent = cute.arch.load(
+                                        rp, Int64, sem="acquire", scope="gpu"
+                                    )
+                                tok_loc = Int32(ent & Int64(0xFFFFFFFF))
+                                s_work[Int32(1)] = tok_loc
+                                owner_slot = cute.make_rmem_tensor((WORLD,), Int32)
+                                for rk in cutlass.range_constexpr(WORLD):
+                                    owner_slot[rk] = Int32(-1)
+                                for rslot in cutlass.range_constexpr(TOPK):
+                                    sl = TOPK - 1 - rslot
+                                    ex = Int32(topk_t[tok_loc, Int32(sl)])
+                                    if ex >= Int32(0):
+                                        own = ex // Int32(E)
+                                        for rk in cutlass.range_constexpr(WORLD):
+                                            if own == Int32(rk):
+                                                owner_slot[rk] = Int32(sl)
+                                n_i = Int32(0)
+                                for rk in cutlass.range_constexpr(WORLD):
+                                    sl_rk = owner_slot[rk]
+                                    if sl_rk >= Int32(0):
+                                        if cutlass.const_expr(
+                                            (not FP8_COMBINE)
+                                            or (((cross_mask >> rk) & 1) == 0)
+                                        ):
+                                            if cutlass.const_expr((cross_mask >> rk) & 1):
+                                                ra = cute.arch.load(
+                                                    ptr(
+                                                        Int64,
+                                                        Int64(RET_PTRS)
+                                                        + Int64(
+                                                            tok_loc * Int32(TOPK) + sl_rk
+                                                        )
+                                                        * Int64(8),
+                                                        8,
+                                                    ),
+                                                    Int64,
+                                                    sem="acquire",
+                                                    scope="gpu",
+                                                )
+                                            else:
+                                                if cutlass.const_expr(RLC_READY_ADDR != 0):
+                                                    rfp = ptr(
+                                                        Int32,
+                                                        Int64(RLC_READY_ADDR)
+                                                        + Int64(
+                                                            tok_loc * Int32(WORLD)
+                                                            + Int32(rk)
+                                                        )
+                                                        * Int64(4),
+                                                        4,
+                                                    )
+                                                    rv = cute.arch.load(
+                                                        rfp,
+                                                        Int32,
+                                                        sem="acquire",
+                                                        scope="sys",
+                                                    )
+                                                    while rv != exp_ep:
+                                                        rv = cute.arch.load(
+                                                            rfp,
+                                                            Int32,
+                                                            sem="acquire",
+                                                            scope="sys",
+                                                        )
+                                                ra = (
+                                                    Int64(CO)
+                                                    + Int64(
+                                                        tok_loc * Int32(TOPK) + sl_rk
+                                                    )
+                                                    * Int64(ROW)
+                                                )
+                                            s_raddr[n_i] = ra
+                                            n_i = n_i + Int32(1)
+                                n_tot = n_i
+                                if cutlass.const_expr(FP8_COMBINE):
+                                    for rk in cutlass.range_constexpr(WORLD):
+                                        if cutlass.const_expr((cross_mask >> rk) & 1):
+                                            sl_rk = owner_slot[rk]
+                                            if sl_rk >= Int32(0):
+                                                ra = cute.arch.load(
+                                                    ptr(
+                                                        Int64,
+                                                        Int64(RET_PTRS)
+                                                        + Int64(
+                                                            tok_loc * Int32(TOPK) + sl_rk
+                                                        )
+                                                        * Int64(8),
+                                                        8,
+                                                    ),
+                                                    Int64,
+                                                    sem="acquire",
+                                                    scope="gpu",
+                                                )
+                                                s_raddr[n_tot] = ra
+                                                n_tot = n_tot + Int32(1)
+                                s_work[Int32(2)] = n_i
+                                s_work[Int32(3)] = n_tot
                     cute.arch.barrier(barrier_id=0, number_of_threads=K3_THREADS)
                     w = s_work[Int32(0)]
-                    if w >= Int32(K3_GRID):
+                    if w >= Int32(K3S_GRID):
                         go = Int32(0)
                     else:
-                        h_block = w - (w // Int32(H_BLOCKS)) * Int32(H_BLOCKS)
                         token_idx = s_work[Int32(1)]
-                        nact = s_work[Int32(2)]
-                        base_h = (h_block * Int32(K3_THREADS) + tid) * Int32(8)
-                        if base_h < Int32(H):
-                            # Issue all <= TOPK 128-bit L1-bypass loads in parallel (MLP = TOPK)
-                            w0 = cute.make_rmem_tensor((TOPK,), Int32)
-                            w1 = cute.make_rmem_tensor((TOPK,), Int32)
-                            w2 = cute.make_rmem_tensor((TOPK,), Int32)
-                            w3 = cute.make_rmem_tensor((TOPK,), Int32)
-                            off_b = Int64(base_h) * Int64(2)
-                            for ci in cutlass.range_constexpr(TOPK):
-                                if Int32(ci) < nact:
-                                    v0, v1, v2, v3 = _load128_cg(s_raddr[Int32(ci)] + off_b)
-                                    w0[ci] = v0
-                                    w1[ci] = v1
-                                    w2[ci] = v2
-                                    w3[ci] = v3
-                            acc = cute.make_rmem_tensor((8,), cutlass.Float32)
-                            for ii in cutlass.range_constexpr(8):
-                                acc[ii] = Float32(0.0)
-                            for ci in cutlass.range_constexpr(TOPK):
-                                if Int32(ci) < nact:
-                                    f0, f1 = _bf16x2_to_f32x2(w0[ci])
-                                    f2, f3 = _bf16x2_to_f32x2(w1[ci])
-                                    f4, f5 = _bf16x2_to_f32x2(w2[ci])
-                                    f6, f7 = _bf16x2_to_f32x2(w3[ci])
+                        n_intra = s_work[Int32(2)]
+                        nact = s_work[Int32(3)]
+                        if cutlass.const_expr(K3S_VEC == 16):
+                            h_block = (
+                                Int32(0)
+                                if cutlass.const_expr(K3S_H_BLOCKS == 1)
+                                else (w - (w // Int32(K3S_H_BLOCKS)) * Int32(K3S_H_BLOCKS))
+                            )
+                            base_h = (
+                                tid * Int32(16)
+                                if cutlass.const_expr(K3S_H_BLOCKS == 1)
+                                else (h_block * Int32(K3_THREADS) + tid) * Int32(16)
+                            )
+                            if base_h < Int32(H):
+                                off_b = Int64(base_h) * Int64(2)
+                                acc = cute.make_rmem_tensor((16,), cutlass.Float32)
+                                for ii in cutlass.range_constexpr(16):
+                                    acc[ii] = Float32(0.0)
+                                ci = Int32(0)
+                                while ci < n_intra:
+                                    ra = s_raddr[ci]
+                                    v0, v1, v2, v3 = _load128_cg(ra + off_b)
+                                    v4, v5, v6, v7 = _load128_cg(ra + off_b + Int64(16))
+                                    f0, f1 = _bf16x2_to_f32x2(v0)
+                                    f2, f3 = _bf16x2_to_f32x2(v1)
+                                    f4, f5 = _bf16x2_to_f32x2(v2)
+                                    f6, f7 = _bf16x2_to_f32x2(v3)
+                                    f8, f9 = _bf16x2_to_f32x2(v4)
+                                    f10, f11 = _bf16x2_to_f32x2(v5)
+                                    f12, f13 = _bf16x2_to_f32x2(v6)
+                                    f14, f15 = _bf16x2_to_f32x2(v7)
                                     p0 = cute.arch.add_packed_f32x2((f0, f1), (acc[0], acc[1]))
                                     p1 = cute.arch.add_packed_f32x2((f2, f3), (acc[2], acc[3]))
                                     p2 = cute.arch.add_packed_f32x2((f4, f5), (acc[4], acc[5]))
                                     p3 = cute.arch.add_packed_f32x2((f6, f7), (acc[6], acc[7]))
-                                    acc[0] = p0[0]
-                                    acc[1] = p0[1]
-                                    acc[2] = p1[0]
-                                    acc[3] = p1[1]
-                                    acc[4] = p2[0]
-                                    acc[5] = p2[1]
-                                    acc[6] = p3[0]
-                                    acc[7] = p3[1]
-                            out_regs = cute.make_rmem_tensor((8,), cutlass.BFloat16)
-                            for ii in cutlass.range_constexpr(8):
-                                out_regs[ii] = acc[ii].to(cutlass.BFloat16)
-                            out_t = cute.make_tensor(
-                                ptr(
-                                    cutlass.BFloat16,
+                                    p4 = cute.arch.add_packed_f32x2((f8, f9), (acc[8], acc[9]))
+                                    p5 = cute.arch.add_packed_f32x2((f10, f11), (acc[10], acc[11]))
+                                    p6 = cute.arch.add_packed_f32x2((f12, f13), (acc[12], acc[13]))
+                                    p7 = cute.arch.add_packed_f32x2((f14, f15), (acc[14], acc[15]))
+                                    acc[0], acc[1] = p0[0], p0[1]
+                                    acc[2], acc[3] = p1[0], p1[1]
+                                    acc[4], acc[5] = p2[0], p2[1]
+                                    acc[6], acc[7] = p3[0], p3[1]
+                                    acc[8], acc[9] = p4[0], p4[1]
+                                    acc[10], acc[11] = p5[0], p5[1]
+                                    acc[12], acc[13] = p6[0], p6[1]
+                                    acc[14], acc[15] = p7[0], p7[1]
+                                    ci = ci + Int32(1)
+                                if cutlass.const_expr(FP8_COMBINE):
+                                    off_fp8 = Int64(base_h)
+                                    off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(4)
+                                    while ci < nact:
+                                        ra = s_raddr[ci]
+                                        v0, v1, v2, v3 = _load128_cg(ra + off_fp8)
+                                        sc = _load_f32_cg(ra + off_sf)
+                                        sp = (sc, sc)
+                                        f0, f1, f2, f3 = _e4m3x4_to_f32x4(v0)
+                                        f4, f5, f6, f7 = _e4m3x4_to_f32x4(v1)
+                                        f8, f9, f10, f11 = _e4m3x4_to_f32x4(v2)
+                                        f12, f13, f14, f15 = _e4m3x4_to_f32x4(v3)
+                                        p0 = cute.arch.fma_packed_f32x2((f0, f1), sp, (acc[0], acc[1]))
+                                        p1 = cute.arch.fma_packed_f32x2((f2, f3), sp, (acc[2], acc[3]))
+                                        p2 = cute.arch.fma_packed_f32x2((f4, f5), sp, (acc[4], acc[5]))
+                                        p3 = cute.arch.fma_packed_f32x2((f6, f7), sp, (acc[6], acc[7]))
+                                        p4 = cute.arch.fma_packed_f32x2((f8, f9), sp, (acc[8], acc[9]))
+                                        p5 = cute.arch.fma_packed_f32x2((f10, f11), sp, (acc[10], acc[11]))
+                                        p6 = cute.arch.fma_packed_f32x2((f12, f13), sp, (acc[12], acc[13]))
+                                        p7 = cute.arch.fma_packed_f32x2((f14, f15), sp, (acc[14], acc[15]))
+                                        acc[0], acc[1] = p0[0], p0[1]
+                                        acc[2], acc[3] = p1[0], p1[1]
+                                        acc[4], acc[5] = p2[0], p2[1]
+                                        acc[6], acc[7] = p3[0], p3[1]
+                                        acc[8], acc[9] = p4[0], p4[1]
+                                        acc[10], acc[11] = p5[0], p5[1]
+                                        acc[12], acc[13] = p6[0], p6[1]
+                                        acc[14], acc[15] = p7[0], p7[1]
+                                        ci = ci + Int32(1)
+                                o0 = _f32x2_to_bf16x2(acc[0], acc[1])
+                                o1 = _f32x2_to_bf16x2(acc[2], acc[3])
+                                o2 = _f32x2_to_bf16x2(acc[4], acc[5])
+                                o3 = _f32x2_to_bf16x2(acc[6], acc[7])
+                                o4 = _f32x2_to_bf16x2(acc[8], acc[9])
+                                o5 = _f32x2_to_bf16x2(acc[10], acc[11])
+                                o6 = _f32x2_to_bf16x2(acc[12], acc[13])
+                                o7 = _f32x2_to_bf16x2(acc[14], acc[15])
+                                out_base = (
                                     reduced_addr
                                     + (Int64(token_idx) * Int64(H) + Int64(base_h))
-                                    * Int64(2),
-                                    16,
-                                ),
-                                cute.make_layout(8),
+                                    * Int64(2)
+                                )
+                                _store128_cs(out_base, o0, o1, o2, o3)
+                                _store128_cs(out_base + Int64(16), o4, o5, o6, o7)
+                        else:
+                            h_block = (
+                                Int32(0)
+                                if cutlass.const_expr(K3S_H_BLOCKS == 1)
+                                else (w - (w // Int32(K3S_H_BLOCKS)) * Int32(K3S_H_BLOCKS))
                             )
-                            cute.copy(copy_atom_bf16, out_regs, out_t)
+                            base_h = (h_block * Int32(K3_THREADS) + tid) * Int32(8)
+                            if base_h < Int32(H):
+                                off_b = Int64(base_h) * Int64(2)
+                                acc = cute.make_rmem_tensor((8,), cutlass.Float32)
+                                for ii in cutlass.range_constexpr(8):
+                                    acc[ii] = Float32(0.0)
+                                ci = Int32(0)
+                                while ci < n_intra:
+                                    ra = s_raddr[ci]
+                                    v0, v1, v2, v3 = _load128_cg(ra + off_b)
+                                    f0, f1 = _bf16x2_to_f32x2(v0)
+                                    f2, f3 = _bf16x2_to_f32x2(v1)
+                                    f4, f5 = _bf16x2_to_f32x2(v2)
+                                    f6, f7 = _bf16x2_to_f32x2(v3)
+                                    p0 = cute.arch.add_packed_f32x2((f0, f1), (acc[0], acc[1]))
+                                    p1 = cute.arch.add_packed_f32x2((f2, f3), (acc[2], acc[3]))
+                                    p2 = cute.arch.add_packed_f32x2((f4, f5), (acc[4], acc[5]))
+                                    p3 = cute.arch.add_packed_f32x2((f6, f7), (acc[6], acc[7]))
+                                    acc[0], acc[1] = p0[0], p0[1]
+                                    acc[2], acc[3] = p1[0], p1[1]
+                                    acc[4], acc[5] = p2[0], p2[1]
+                                    acc[6], acc[7] = p3[0], p3[1]
+                                    ci = ci + Int32(1)
+                                if cutlass.const_expr(FP8_COMBINE):
+                                    off_fp8 = Int64(base_h)
+                                    off_sf = Int64(H) + Int64(base_h >> Int32(5)) * Int64(4)
+                                    while ci < nact:
+                                        ra = s_raddr[ci]
+                                        v0, v1 = _load64_cg(ra + off_fp8)
+                                        sc = _load_f32_cg(ra + off_sf)
+                                        sp = (sc, sc)
+                                        f0, f1, f2, f3 = _e4m3x4_to_f32x4(v0)
+                                        f4, f5, f6, f7 = _e4m3x4_to_f32x4(v1)
+                                        p0 = cute.arch.fma_packed_f32x2((f0, f1), sp, (acc[0], acc[1]))
+                                        p1 = cute.arch.fma_packed_f32x2((f2, f3), sp, (acc[2], acc[3]))
+                                        p2 = cute.arch.fma_packed_f32x2((f4, f5), sp, (acc[4], acc[5]))
+                                        p3 = cute.arch.fma_packed_f32x2((f6, f7), sp, (acc[6], acc[7]))
+                                        acc[0], acc[1] = p0[0], p0[1]
+                                        acc[2], acc[3] = p1[0], p1[1]
+                                        acc[4], acc[5] = p2[0], p2[1]
+                                        acc[6], acc[7] = p3[0], p3[1]
+                                        ci = ci + Int32(1)
+                                o0 = _f32x2_to_bf16x2(acc[0], acc[1])
+                                o1 = _f32x2_to_bf16x2(acc[2], acc[3])
+                                o2 = _f32x2_to_bf16x2(acc[4], acc[5])
+                                o3 = _f32x2_to_bf16x2(acc[6], acc[7])
+                                out_base = (
+                                    reduced_addr
+                                    + (Int64(token_idx) * Int64(H) + Int64(base_h))
+                                    * Int64(2)
+                                )
+                                _store128_cs(out_base, o0, o1, o2, o3)
                     cute.arch.barrier(barrier_id=0, number_of_threads=K3_THREADS)
 
                 if cutlass.const_expr(FUSE_BUMP):
                     cute.arch.fence_acq_rel_gpu()
                     cute.arch.barrier(barrier_id=0, number_of_threads=K3_THREADS)
                     if tid == Int32(0):
-                        s_work[Int32(3)] = Int32(0)
+                        s_work[Int32(4)] = Int32(0)
                         old_d = cute.arch.atomic_add(
                             ptr(Int32, Int64(SCATTER_DONE), 4),
                             Int32(1),
@@ -4202,9 +4990,9 @@ class XnumaTransport:
                             id_v = cute.arch.load(id_ptr, Int32, sem="acquire", scope="gpu")
                             while id_v < want_idx:
                                 id_v = cute.arch.load(id_ptr, Int32, sem="acquire", scope="gpu")
-                            s_work[Int32(3)] = Int32(1)
+                            s_work[Int32(4)] = Int32(1)
                     cute.arch.barrier(barrier_id=0, number_of_threads=K3_THREADS)
-                    if s_work[Int32(3)] != Int32(0):
+                    if s_work[Int32(4)] != Int32(0):
                         cnt = cute.make_tensor(
                             ptr(Int32, Int64(A["k2cnt"]), 4),
                             cute.make_layout(E),

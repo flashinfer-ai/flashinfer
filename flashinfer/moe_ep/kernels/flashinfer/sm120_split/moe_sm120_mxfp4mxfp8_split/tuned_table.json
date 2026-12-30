@@ -1394,7 +1394,9 @@
        30
       ],
       "k2_stages": 4,
-      "activation_eviction_policy": "evict_last"
+      "activation_eviction_policy": "evict_last",
+      "fused_single_kernel": "on",
+      "fused_tile_n": 32
      },
      "p50_us": 705.7,
      "default_us": 921.6,
@@ -1442,7 +1444,7 @@
        "default_us": 788.5
       }
      },
-     "note": "DSv4.1-Flash EP8 T=16 P3 w12_n16 K2 k2_stages=4 (80/30, b=1, p2p_split elision, evict_first/evict_last; NCU K2 DRAM 84.87%->90.05%, dual-route x dual-seed ABBA -0.52% bal)."
+     "note": "DSv4.1-Flash EP8 decode (2026-12-29): B3 fused single-kernel 64x32x128 s5 (755.7/603.1 us vs 755.7/620.5 B3 n=16; -2.81% on power_law, neutral balanced)."
     },
     {
      "tokens": 32,
@@ -1467,7 +1469,9 @@
       "weight_prefetch_ahead": 4,
       "k2_stages": 3,
       "weight_eviction_policy": "evict_first",
-      "activation_eviction_policy": "evict_last"
+      "activation_eviction_policy": "evict_last",
+      "fused_single_kernel": "on",
+      "fused_tile_n": 32
      },
      "p50_us": 910.8,
      "default_us": 1191.4,
@@ -1486,7 +1490,8 @@
         "incumbent_us": 837.8
        }
       }
-     }
+     },
+     "note": "DSv4.1-Flash EP8 decode (2026-12-29): B3 fused single-kernel 64x32x128 s5 (832.5/770.1 us vs 831.5/779.3 split base; -1.18% power_law, neutral balanced)."
     },
     {
      "tokens": 64,
@@ -1510,7 +1515,9 @@
       ],
       "weight_eviction_policy": "evict_first",
       "weight_prefetch_ahead": 4,
-      "activation_eviction_policy": "evict_last"
+      "activation_eviction_policy": "evict_last",
+      "fused_single_kernel": "on",
+      "fused_tile_n": 32
      },
      "p50_us": 950.3,
      "default_us": 1264.6,
@@ -1530,7 +1537,7 @@
        }
       }
      },
-     "note": "DSv4.1-Flash EP8 2026-12-06 opt (k2_ready_queue_bundle=1, tile_fwd_batch=8, linear t0_pf): 915.5/1051.6 us."
+     "note": "DSv4.1-Flash EP8 decode (2026-12-29): B3 fused single-kernel 64x32x128 s5 (871.4/930.8 us vs 880.6/972.8 split base; -1.05% balanced, -4.32% power_law)."
     },
     {
      "tokens": 128,
@@ -1575,9 +1582,18 @@
      "tokens": 256,
      "knobs": {
       "backend": "p2p_split",
-      "fc1_utility_postprocess": "on",
+      "k1_m": 128,
+      "k1_n": 64,
+      "k2_m": 128,
+      "k2_n": 64,
       "k1_stages": 3,
+      "k2_stages": 3,
+      "k1_ctas_per_sm": 1,
+      "k2_launch_factor": 1,
+      "k2_ready_queue_bundle": 2,
       "k2_tail_reclaim": "on",
+      "rank_local_combine": "on",
+      "dispatch_warps": 1,
       "sms": [
        80,
        0,
@@ -1585,9 +1601,8 @@
        30
       ],
       "weight_eviction_policy": "evict_first",
-      "weight_prefetch_ahead": 4,
       "activation_eviction_policy": "evict_last",
-      "k2_ready_queue_bundle": 1
+      "weight_prefetch_ahead": 4
      },
      "p50_us": 1670.8,
      "default_us": 2489.9,
@@ -1635,7 +1650,7 @@
        "default_us": 3074.0
       }
      },
-     "note": "DSv4.1-Flash EP8 2026-12-06 opt (k2_ready_queue_bundle=1, tile_fwd_batch=8): 1165.3/1754.1 us vs 1205.8/1764.3 inc."
+     "note": "DSv4.1-Flash EP8 prefill T=256 (2026-12-29): M=128 N=64 s=3 RLC=on 80/30 (1061.4/1385.5 us vs 1136.6/1620.0 M=64 base; -6.62% bal / -14.48% pl)."
     },
     {
      "tokens": 512,

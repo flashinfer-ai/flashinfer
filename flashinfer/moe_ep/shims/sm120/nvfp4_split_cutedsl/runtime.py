@@ -33,6 +33,11 @@ P2P_SPLIT_MAX_TOKENS_ENV = "FLASHINFER_MEGAMOE_P2P_SPLIT_MAX_TOKENS"
 _BRIDGE_AUTO_MAX_TOKENS = 4
 
 
+def _xnuma_fp8_combine_enabled() -> bool:
+    """Opt-in FP8 E4M3 + FP32 block-32 scale cross-NUMA RLC combine (MEGAMOE_XNUMA_FP8_COMBINE=1)."""
+    return os.environ.get("MEGAMOE_XNUMA_FP8_COMBINE", "0").strip() == "1"
+
+
 def _xnuma_bridge_p2p_mode(p2p_split: bool) -> str:
     """Bridge P2P policy for p2p_split (MEGAMOE_XNUMA_BRIDGE_P2P=auto|1|0)."""
     if not p2p_split:
@@ -861,6 +866,7 @@ class MegaMoESm120Nvfp4Frontend:
             tile_fwd=tile_fwd,
             direct_ret=region.direct_ret,
             compact_rec=compact_rec,
+            fp8_combine=_xnuma_fp8_combine_enabled() and rlc and (cfg.hidden % 32 == 0),
         )
         inputs = (
             workspace.x[:bucket],
@@ -1696,6 +1702,15 @@ def allocate_workspace(
             ocomb=any_ocomb,
             tile_fwd=region_tile_fwd,
             direct_ret=region_direct_ret,
+            fp8_combine=(
+                _xnuma_fp8_combine_enabled()
+                and bool(split_buckets)
+                and all(
+                    bool(planned._execution_plans[b][0].kernel.rank_local_combine)
+                    for b in split_buckets
+                )
+                and (config.hidden % 32 == 0)
+            ),
         )
         bridge_mode = _xnuma_bridge_p2p_mode(True)
         bridge_eligible = _is_single_node_symmetric_2numa(topology, shadow)

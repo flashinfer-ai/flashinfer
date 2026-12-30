@@ -585,3 +585,15 @@ kernel source.
   - **Both W4A8 & W8A8 (ABI 62)**: backported 2D `(source_j, local_expert)` warp-striped parallel cross-NUMA record unpack in `token_comm.py` (both `_use_dedicated_xwait` and `xnuma_wait_unpack`), eliminating serial per-source unpack bottlenecks across high expert/peer counts.
   - **W8A8 (`cab6f2ce`)**: synced `STREAM_RET` arrival-ordered `scatter_k3_stream_kernel` (guarded on `region is layout` for shared multi-bucket FlashInfer workspaces), 128-bit K1 landed-chunk mask (`n_cross * chunks <= 128`), `sender->B3` PDL (`fused_tile_n=32`), coalesced K2 progress fence, topology-driven `n_cross`-aware xnuma heuristics, and EP16 tuned table entries (`tuned_table.json`).
   - **W8A8 shim (`shims/sm120/split_mxfp8_cutedsl/runtime.py`)**: mirrored `split_cutedsl` `n_cross`-aware `select_xnuma_record_flags`, `fsplit`, `pack_fwd_sm` SM budget, `overlap_sender`, and `xnuma_progress_addr` `layout.rlc` guard.
+
+### 2026-12-31 Sync (W4A8 `963daa8e` & W8A8 `1c313ed1`)
+- Synced standalone W4A8 (`abc9b3fd` -> `963daa8e`: `62da3280`, `44f1bc75`, `e7d5dfba`, `963daa8e`) and W8A8 (`cfc6d86b` -> `1c313ed1`: `1eba5e08`, `893e807c`, `1c313ed1`):
+  - **EP8 DSv4.1-Flash tuned policies (`heuristic.py`, `tuned_table.json`)**:
+    - W4A8: B3 `fused_tile_n=32` for decode `T=16..64`, `M=128 N=64 s=3 RLC=on 80/30` for `T=256`, and `MEGAMOE_FUSED_TILE_N` diagnostic override.
+    - W8A8: EP8 DSv4.1-Flash tuned table (B3 `fused_tile_n=32` decode `T=16..64`, `M=128 N=64 s=3 RLC=on 72/38` for `T=256`, K1+K2 `M=128 N=128 dual-N64 s=2 RLC=on 72/38` for prefill `T=512..8192`).
+  - **Opt-in FP8 cross-NUMA RLC combine (`MEGAMOE_XNUMA_FP8_COMBINE=1`, default off)**:
+    - `transport/xnuma_layout.py` & `transport/xnuma.py`: E4M3 + FP32 block-32 scale cross-NUMA RLC combine (`5,760 B` vs `10,240 B` BF16, `-43.7%` wire bytes & ret/stage VRAM), MLP-hoisted RB_COPY batch quantization + hardware `rcp.approx`, fused dequant in `scatter_k3` / `scatter_k3_stream`.
+    - Wired into `shims/sm120/split_cutedsl/runtime.py` and `shims/sm120/split_mxfp8_cutedsl/runtime.py` (`XnumaLayout(..., fp8_combine=...)` on per-bucket layouts and all-RLC shared regions).
+  - **Vectorized `scatter_k3_stream_kernel` + EP16 `FWD_WAIT_DISP_QUIET` fix (`transport/xnuma.py`)**:
+    - `K3S_VEC=16` (`H_BLOCKS=1` for `H=5120`) + 128-bit FP8 `_load128_cg`, `K3_WORKERS=2*(sm_count-N)`, warp-0 parallel metadata & `WORLD`-way `RET_PTRS`/`rlc_ready` polling + ballot compaction, hardware `_f32x2_to_bf16x2` + `_store128_cs`, gpu-scope `READY_TOKS` + warp-aggregated `READY_TAIL` + `_load_i64_cg`.
+    - Fixed inverted EP16 `FWD_WAIT_DISP_QUIET` auto guard (`not (N >= 8 and T != 1024)`).

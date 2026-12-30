@@ -619,7 +619,8 @@ def test_p2p_split_xnuma_options_follow_the_vendored_defaults(
 
     monkeypatch.setenv("MEGAMOE_XNUMA_CHUNKS", "0")
     monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "1")
-    assert _xnuma_options(model, 256) == (0, True)
+    # DSv4.1 EP8 T=256 uses rank_local_combine=True; test forced owner_combine on non-RLC bucket 128.
+    assert _xnuma_options(model, 128) == (0, True)
     monkeypatch.setenv("MEGAMOE_XNUMA_CHUNKS", "4")
     monkeypatch.setenv("MEGAMOE_XNUMA_OWNER_COMBINE", "0")
     assert _xnuma_options(model, 16) == (4, False)
@@ -765,8 +766,8 @@ def test_p2p_split_fused_single_kernel_auto_switch(monkeypatch) -> None:
     )
 
     monkeypatch.delenv("MEGAMOE_FUSED_SINGLE_KERNEL", raising=False)
-    for num_sms in (110, 156):
-        for tokens in (1, 4, 8, 16):
+    for num_sms, max_fused_tokens in ((110, 64), (156, 16)):
+        for tokens in (1, 4, 8, 16, 32, 64, 128, 256):
             select_compile_spec.cache_clear()
             select_config_and_dispatch.cache_clear()
             spec = select_compile_spec(
@@ -779,21 +780,10 @@ def test_p2p_split_fused_single_kernel_auto_switch(monkeypatch) -> None:
                 ep_numa_split=True,
                 ep_split_domain_size=4,
             )
-            assert spec.kernel.fused_single_kernel, (num_sms, tokens)
-        for tokens in (32, 64, 128, 256):
-            select_compile_spec.cache_clear()
-            select_config_and_dispatch.cache_clear()
-            spec = select_compile_spec(
-                problem=_spec(DSV41, tokens, ep=8, same=7, cross=0, split=True).problem,
-                ep_same_numa_peer_count=7,
-                ep_cross_numa_peer_count=0,
-                num_sms=num_sms,
-                sm_min_partition=8,
-                sm_partition_alignment=8,
-                ep_numa_split=True,
-                ep_split_domain_size=4,
-            )
-            assert not spec.kernel.fused_single_kernel, (num_sms, tokens)
+            expected_fused = tokens <= max_fused_tokens
+            assert bool(spec.kernel.fused_single_kernel) is expected_fused, (num_sms, tokens)
+            if num_sms == 110 and tokens in (16, 32, 64):
+                assert spec.kernel.fused_tile_n == 32, (num_sms, tokens)
 
     # p2p_direct (EP4) stays split
     select_compile_spec.cache_clear()

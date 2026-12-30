@@ -1729,7 +1729,11 @@ def select_config_and_dispatch(shape, overrides=None, *, use_tuned_defaults=True
                      k1_t0_prefetch=(t0_explicit if t0_explicit is not None
                                      else _select_k1_t0_prefetch(shape, config)),
                      fused_single_kernel=fused,
-                     fused_tile_n=(int(fused_n_explicit) if fused_n_explicit is not None else 16))
+                     fused_tile_n=(
+                         int(os.environ["MEGAMOE_FUSED_TILE_N"])
+                         if os.environ.get("MEGAMOE_FUSED_TILE_N", "").strip()
+                         else (int(fused_n_explicit) if fused_n_explicit is not None else 16)
+                     ))
     check_launch_safety(shape, config)
     if table_dispatch is not None:
         dispatch = table_dispatch
