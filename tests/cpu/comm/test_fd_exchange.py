@@ -250,3 +250,214 @@ def test_extract_fd_ignores_unrelated_control_messages() -> None:
     assert _extract_fd([]) is None
     wrong = array.array("i", [123]).tobytes()
     assert _extract_fd([(socket.IPPROTO_IP, 0, wrong)]) is None
+
+
+def _open_fds() -> set[int]:
+    return {int(name) for name in os.listdir("/proc/self/fd")}
+
+
+class _SingleRankComm:
+    """In-process CommBackend double returning caller-supplied allgather paths."""
+
+    def __init__(self, rank: int, size: int, paths: list[str | None]):
+        self._rank = rank
+        self._size = size
+        self._paths = paths
+        self.own_sock_path: str | None = None
+
+    def Get_rank(self) -> int:
+        return self._rank
+
+    def Get_size(self) -> int:
+        return self._size
+
+    def allgather(self, data: Any) -> tuple[Any, ...]:
+        self.own_sock_path = data
+        return tuple(
+            data if i == self._rank else self._paths[i] for i in range(self._size)
+        )
+
+    def bcast(self, data: Any, root: int) -> Any:
+        raise NotImplementedError
+
+    def barrier(self) -> None:
+        pass
+
+    def Split(self, color: int, key: int) -> CommBackend:
+        raise NotImplementedError
+
+
+@pytest.mark.cpu_only
+def test_exchange_fds_closes_received_fds_on_send_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Already-received fds must be closed if an outgoing send fails."""
+    import threading
+    import time
+
+    from flashinfer.comm import fd_exchange
+
+    monkeypatch.setattr(fd_exchange, "_TIMEOUT_S", 0.3)
+
+    peer1_path = str(tmp_path / "peer1.sock")
+    dead_peer2_path = str(tmp_path / "missing_peer2.sock")
+
+    peer1_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    peer1_server.bind(peer1_path)
+    peer1_server.listen(1)
+    peer1_server.settimeout(5.0)
+
+    comm = _SingleRankComm(rank=0, size=3, paths=[None, peer1_path, dead_peer2_path])
+    local_fd, local_path = _make_file(0)
+    peer_fd, peer_path = _make_file(1)
+    peer_sent = threading.Event()
+
+    def peer1_actor() -> None:
+        deadline = time.monotonic() + 5.0
+        while comm.own_sock_path is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert comm.own_sock_path is not None
+        client = fd_exchange._connect_with_retry(comm.own_sock_path, 5.0)
+        try:
+            client.sendall((1).to_bytes(4, "little"))
+            fd_exchange._send_fd_stream(client, peer_fd)
+            peer_sent.set()
+        finally:
+            client.close()
+        conn, _ = peer1_server.accept()
+        try:
+            conn.settimeout(2.0)
+            conn.recv(4)
+            got = fd_exchange._recv_fd_stream(conn)
+            if got is not None:
+                os.close(got)
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=peer1_actor, daemon=True)
+    try:
+        fds_before = _open_fds()
+        t.start()
+        with pytest.raises(RuntimeError, match="timed out connecting"):
+            exchange_fds(comm, local_fd)
+        t.join(timeout=5.0)
+        assert peer_sent.is_set()
+        fds_after = _open_fds()
+        assert fds_after == fds_before, f"leaked fds: {sorted(fds_after - fds_before)}"
+        assert _read_fd(local_fd) == "rank-0"
+    finally:
+        peer1_server.close()
+        os.close(local_fd)
+        os.close(peer_fd)
+        os.unlink(local_path)
+        os.unlink(peer_path)
+
+
+@pytest.mark.cpu_only
+def test_exchange_fds_rejects_duplicate_sender_rank_without_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Duplicate sender rank must raise and close both received fds."""
+    import threading
+    import time
+
+    from flashinfer.comm import fd_exchange
+
+    monkeypatch.setattr(fd_exchange, "_TIMEOUT_S", 0.5)
+
+    peer1_path = str(tmp_path / "peer1.sock")
+    peer2_path = str(tmp_path / "peer2.sock")
+    servers = []
+    for p in (peer1_path, peer2_path):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(p)
+        s.listen(1)
+        s.settimeout(5.0)
+        servers.append(s)
+
+    comm = _SingleRankComm(rank=0, size=3, paths=[None, peer1_path, peer2_path])
+    local_fd, local_path = _make_file(0)
+    peer1_fd, peer1_file = _make_file(1)
+    peer2_fd, peer2_file = _make_file(2)
+
+    def peer_actor() -> None:
+        deadline = time.monotonic() + 5.0
+        while comm.own_sock_path is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert comm.own_sock_path is not None
+        # Both peers claim to be rank 1.
+        for pfd in (peer1_fd, peer2_fd):
+            client = fd_exchange._connect_with_retry(comm.own_sock_path, 5.0)
+            try:
+                client.sendall((1).to_bytes(4, "little"))
+                fd_exchange._send_fd_stream(client, pfd)
+            finally:
+                client.close()
+        for s in servers:
+            conn, _ = s.accept()
+            try:
+                conn.settimeout(2.0)
+                conn.recv(4)
+                got = fd_exchange._recv_fd_stream(conn)
+                if got is not None:
+                    os.close(got)
+            finally:
+                conn.close()
+
+    t = threading.Thread(target=peer_actor, daemon=True)
+    try:
+        fds_before = _open_fds()
+        t.start()
+        with pytest.raises(RuntimeError, match="duplicate"):
+            exchange_fds(comm, local_fd)
+        t.join(timeout=5.0)
+        fds_after = _open_fds()
+        assert fds_after == fds_before, f"leaked fds: {sorted(fds_after - fds_before)}"
+        assert _read_fd(local_fd) == "rank-0"
+    finally:
+        for s in servers:
+            s.close()
+        os.close(local_fd)
+        os.close(peer1_fd)
+        os.close(peer2_fd)
+        os.unlink(local_path)
+        os.unlink(peer1_file)
+        os.unlink(peer2_file)
+
+
+@pytest.mark.cpu_only
+def test_broadcast_fd_times_out_when_root_stalls_after_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accepted connection in broadcast_fd must enforce _TIMEOUT_S."""
+    import threading
+    import time
+
+    from flashinfer.comm import fd_exchange
+
+    monkeypatch.setattr(fd_exchange, "_TIMEOUT_S", 0.2)
+
+    comm = _SingleRankComm(rank=1, size=2, paths=["/unused_root", None])
+    release_root = threading.Event()
+
+    def stalled_root() -> None:
+        deadline = time.monotonic() + 5.0
+        while comm.own_sock_path is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert comm.own_sock_path is not None
+        sock = fd_exchange._connect_with_retry(comm.own_sock_path, 5.0)
+        try:
+            release_root.wait(timeout=5.0)
+        finally:
+            sock.close()
+
+    t = threading.Thread(target=stalled_root, daemon=True)
+    t.start()
+    try:
+        start = time.monotonic()
+        with pytest.raises((TimeoutError, OSError)):
+            broadcast_fd(comm, None, root=0)
+        assert time.monotonic() - start < 2.0
+    finally:
+        release_root.set()
+        t.join(timeout=5.0)

@@ -98,17 +98,20 @@ def _connect_with_retry(path: str, timeout: float) -> socket.socket:
     """Connect to a listening AF_UNIX socket, retrying until it is bound."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     deadline = time.monotonic() + timeout
-    while True:
-        try:
-            sock.connect(path)
-            return sock
-        except (ConnectionRefusedError, FileNotFoundError):
-            if time.monotonic() > deadline:
-                sock.close()
-                raise RuntimeError(
-                    f"[fd_exchange] timed out connecting to {path}"
-                ) from None
-            time.sleep(0.01)
+    try:
+        while True:
+            try:
+                sock.connect(path)
+                return sock
+            except (ConnectionRefusedError, FileNotFoundError):
+                if time.monotonic() > deadline:
+                    raise RuntimeError(
+                        f"[fd_exchange] timed out connecting to {path}"
+                    ) from None
+                time.sleep(0.01)
+    except BaseException:
+        sock.close()
+        raise
 
 
 # ============================================================================
@@ -137,37 +140,63 @@ def exchange_fds(comm: CommBackend, local_fd: int) -> list[int]:
         all_sock_paths = comm.allgather(sock_path)
 
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        received_fds: list[int | None] = [None] * comm_size
+        received_fds[comm_rank] = local_fd
+        accept_errors: list[Exception] = []
+        accept_lock = threading.Lock()
+        accept_thread: threading.Thread | None = None
+        success = False
         try:
             server.bind(sock_path)
             server.listen(comm_size)
             server.settimeout(_TIMEOUT_S)
-
-            received_fds: list[int | None] = [None] * comm_size
-            received_fds[comm_rank] = local_fd
-            accept_errors: list[Exception] = []
 
             def accept_loop():
                 for _ in range(comm_size - 1):
                     try:
                         conn, _ = server.accept()
                         try:
+                            conn.settimeout(_TIMEOUT_S)
                             rank_bytes = b""
                             while len(rank_bytes) < 4:
                                 chunk = conn.recv(4 - len(rank_bytes))
                                 if not chunk:
                                     break
                                 rank_bytes += chunk
+                            if len(rank_bytes) != 4:
+                                raise RuntimeError(
+                                    f"[fd_exchange] truncated sender rank header "
+                                    f"({len(rank_bytes)}/4 bytes)"
+                                )
                             sender_rank = int.from_bytes(rank_bytes, "little")
                             fd = _recv_fd_stream(conn)
+                            if (
+                                sender_rank < 0
+                                or sender_rank >= comm_size
+                                or sender_rank == comm_rank
+                            ):
+                                if fd is not None:
+                                    _close_fds((fd,))
+                                raise RuntimeError(
+                                    f"[fd_exchange] invalid sender rank {sender_rank} "
+                                    f"for rank {comm_rank} (world size {comm_size})"
+                                )
                             if fd is not None:
-                                received_fds[sender_rank] = fd
+                                with accept_lock:
+                                    if received_fds[sender_rank] is not None:
+                                        _close_fds((fd,))
+                                        raise RuntimeError(
+                                            f"[fd_exchange] duplicate fd received "
+                                            f"from rank {sender_rank}"
+                                        )
+                                    received_fds[sender_rank] = fd
                         finally:
                             conn.close()
                     except Exception as exc:
                         accept_errors.append(exc)
 
-            t = threading.Thread(target=accept_loop, daemon=True)
-            t.start()
+            accept_thread = threading.Thread(target=accept_loop, daemon=True)
+            accept_thread.start()
 
             for target_rank in range(comm_size):
                 if target_rank == comm_rank:
@@ -179,26 +208,32 @@ def exchange_fds(comm: CommBackend, local_fd: int) -> list[int]:
                 finally:
                     sock.close()
 
-            t.join(timeout=_TIMEOUT_S)
+            accept_thread.join(timeout=_TIMEOUT_S)
 
             if accept_errors:
-                _close_fds(
-                    fd for fd in received_fds if fd is not None and fd != local_fd
-                )
                 raise RuntimeError(
                     f"[fd_exchange] SCM_RIGHTS accept errors: {accept_errors}"
                 )
             missing = [i for i, fd in enumerate(received_fds) if fd is None]
             if missing:
-                _close_fds(
-                    fd for fd in received_fds if fd is not None and fd != local_fd
-                )
                 raise RuntimeError(
                     f"[fd_exchange] did not receive file descriptors from ranks: {missing}"
                 )
+            success = True
             return received_fds  # type: ignore[return-value]
         finally:
+            with contextlib.suppress(OSError):
+                server.shutdown(socket.SHUT_RDWR)
             server.close()
+            if accept_thread is not None and accept_thread.is_alive():
+                accept_thread.join(timeout=_TIMEOUT_S)
+            if not success:
+                with accept_lock:
+                    _close_fds(
+                        fd
+                        for i, fd in enumerate(received_fds)
+                        if fd is not None and i != comm_rank
+                    )
 
 
 def broadcast_fd(comm: CommBackend, local_fd: int | None, root: int) -> int:
@@ -240,6 +275,7 @@ def broadcast_fd(comm: CommBackend, local_fd: int | None, root: int) -> int:
             server.settimeout(_TIMEOUT_S)
             conn, _ = server.accept()
             try:
+                conn.settimeout(_TIMEOUT_S)
                 fd = _recv_fd_stream(conn)
             finally:
                 conn.close()
