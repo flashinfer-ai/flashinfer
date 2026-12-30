@@ -136,7 +136,9 @@ class GPUGroupQueue:
 
     Explicit node-exclusive units are barriers. Oversized groups reserve an
     otherwise idle allocation so execute_batch can record unavailable coverage.
-    Reservations last until rank/process cleanup has finished.
+    Barriers are queued after packable groups, so they drain the allocation
+    once instead of once per barrier. Reservations last until rank/process
+    cleanup has finished.
     """
 
     devices: tuple[str, ...]
@@ -148,6 +150,16 @@ class GPUGroupQueue:
     active: dict[int, tuple[Unit, tuple[str, ...]]] = field(default_factory=dict)
     device_architectures: dict[str, int] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        def rank(unit: Unit) -> int:
+            if self._marked(unit, self.exclusive_sources):
+                return 2
+            count, eligible = self._placement(unit)
+            return 1 if count > len(eligible) else 0
+
+        # Stable: each class keeps the caller's longest-first order.
+        self.pending.sort(key=rank)
+
     def request_stop(self) -> None:
         with self.condition:
             self.stop.set()
@@ -155,6 +167,28 @@ class GPUGroupQueue:
 
     def _marked(self, unit: Unit, sources: frozenset[str]) -> bool:
         return any(batch.source_file in sources for batch in unit.batches)
+
+    def _placement(self, unit: Unit) -> tuple[int, tuple[str, ...]]:
+        count = max(
+            (
+                batch.gpu_resources.count if batch.gpu_resources else 1
+                for batch in unit.batches
+            ),
+            default=1,
+        )
+        # Batches in a unit share their resource declaration.
+        resources = unit.batches[0].gpu_resources if unit.batches else None
+        architecture = resources.architecture if resources else None
+        eligible = (
+            self.devices
+            if architecture is None
+            else tuple(
+                device
+                for device in self.devices
+                if self.device_architectures.get(device) == architecture
+            )
+        )
+        return count, eligible
 
     def _take(self, worker: int) -> tuple[Unit, tuple[str, ...]] | None:
         if any(
@@ -169,25 +203,7 @@ class GPUGroupQueue:
         )
         for index, unit in enumerate(self.pending):
             exclusive = self._marked(unit, self.exclusive_sources)
-            count = max(
-                (
-                    batch.gpu_resources.count if batch.gpu_resources else 1
-                    for batch in unit.batches
-                ),
-                default=1,
-            )
-            # Batches in a unit share their resource declaration.
-            resources = unit.batches[0].gpu_resources if unit.batches else None
-            architecture = resources.architecture if resources else None
-            eligible = (
-                self.devices
-                if architecture is None
-                else tuple(
-                    device
-                    for device in self.devices
-                    if self.device_architectures.get(device) == architecture
-                )
-            )
+            count, eligible = self._placement(unit)
             if exclusive or count > len(eligible):
                 # Do not backfill beyond a whole-node barrier.
                 if self.active:

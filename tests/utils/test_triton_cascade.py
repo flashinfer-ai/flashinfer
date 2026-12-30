@@ -84,3 +84,42 @@ def test_variable_length_merge_states(seq_len, num_heads, head_dim):
         assert v_merged[i].shape == v_merged_std.shape
         assert torch.allclose(v_merged[i], v_merged_std, atol=1e-2)
         assert torch.allclose(s_merged[i], s_merged_std, atol=1e-2)
+
+
+def test_merge_states_kernel_large_offset():
+    """Regression test for #10811: int32 offset overflow in merge_states_kernel.
+
+    With seq_len=524289, num_index_sets=2, num_heads=16, head_dim=128 the
+    last program's element offset reaches 2**31, which wrapped negative in
+    int32 and faulted with an illegal memory access.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    seq_len, num_index_sets, num_heads, head_dim = 524289, 2, 16, 128
+    needed = seq_len * num_heads * head_dim * 2 * (num_index_sets + 1)
+    if torch.cuda.mem_get_info()[0] < needed:
+        pytest.skip("Not enough free GPU memory for the large-offset case")
+    from flashinfer.triton.kernels.cascade import merge_states_kernel
+
+    v = torch.ones(
+        (seq_len, num_index_sets, num_heads, head_dim),
+        device="cuda",
+        dtype=torch.float16,
+    )
+    s = torch.zeros(
+        (seq_len, num_index_sets, num_heads), device="cuda", dtype=torch.float32
+    )
+    v_merged = torch.empty(
+        (seq_len, num_heads, head_dim), device="cuda", dtype=torch.float16
+    )
+    s_merged = torch.empty((seq_len, num_heads), device="cuda", dtype=torch.float32)
+    merge_states_kernel[(seq_len,)](
+        v, s, v_merged, s_merged, num_index_sets, num_heads, head_dim, bdx=128, bdy=16
+    )
+    torch.cuda.synchronize()
+    # Equal states merge to the same value; check the rows past the 2**31 offset.
+    assert torch.all(v_merged[-1] == 1.0)
+    assert torch.allclose(
+        s_merged[-1],
+        torch.ones_like(s_merged[-1]),  # log2-domain lse of two equal states
+    )

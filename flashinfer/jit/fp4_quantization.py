@@ -16,7 +16,7 @@ limitations under the License.
 
 from typing import List
 
-from .core import JitSpec, gen_jit_spec
+from .core import JitSpec, current_compilation_context, gen_jit_spec
 from . import env as jit_env
 from .core import (
     sm100a_nvcc_flags,
@@ -76,6 +76,15 @@ def gen_fp4_quantization_sm107_module() -> JitSpec:
 
     nvcc_flags = sm107a_nvcc_flags if cutlass_supports_sm107() else sm100f_nvcc_flags
     return gen_fp4_quantization_module(nvcc_flags, "107")
+
+
+def software_cvt_nvcc_flags() -> List[str]:
+    sm8x = current_compilation_context.get_nvcc_flags_list(supported_major_versions=[8])
+    return sm8x + ["-DFLASHINFER_FP4_SOFTWARE_CVT", "-DFLASHINFER_FP4_QUANT_NO_TMA"]
+
+
+def gen_fp4_quantization_sm80_module() -> JitSpec:
+    return gen_fp4_quantization_module(software_cvt_nvcc_flags(), "80")
 
 
 def gen_fp4_quantization_sm90_module() -> JitSpec:

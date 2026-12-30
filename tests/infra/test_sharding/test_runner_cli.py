@@ -1657,21 +1657,19 @@ def test_worker_port():
 
 
 @pytest.mark.parametrize(
-    ("master_port", "extra", "expected_returncode"),
+    ("extra", "expected_returncode"),
     [
-        ("65534", (), 0),
-        ("65535", (), 4),
-        ("65535", ("--dist_init_method=tcp://localhost:41000",), 0),
+        ((), 0),
+        (("--num_nodes=2",), 4),
+        (("--num_nodes=2", "--dist_init_method=tcp://host:41000"), 0),
     ],
 )
 @pytest.mark.skipif(
     sys.platform == "win32", reason="tests/comm conftest requires POSIX multi-GPU stack"
 )
-def test_comm_conftest_validates_sibling_master_port(
-    master_port: str, extra: tuple[str, ...], expected_returncode: int
-) -> None:
-    environment = os.environ.copy()
-    environment["MASTER_PORT"] = master_port
+def test_comm_conftest_requires_explicit_multi_node_rendezvous(
+    extra, expected_returncode
+):
     result = subprocess.run(
         [
             sys.executable,
@@ -1683,16 +1681,15 @@ def test_comm_conftest_validates_sibling_master_port(
             *extra,
         ],
         cwd=REPO_ROOT,
-        env=environment,
+        env={**os.environ, "MASTER_PORT": "65535"},
         text=True,
         capture_output=True,
         check=False,
         timeout=30,
     )
-
-    assert result.returncode == expected_returncode
+    assert result.returncode == expected_returncode, result.stdout + result.stderr
     if expected_returncode:
-        assert "MASTER_PORT must be between" in result.stdout + result.stderr
+        assert "multi-node tests require --dist_init_method" in result.stderr
 
 
 def test_long_running_dispatches_first_and_node_exclusive_runs_after_non_node_exclusive_finalized(

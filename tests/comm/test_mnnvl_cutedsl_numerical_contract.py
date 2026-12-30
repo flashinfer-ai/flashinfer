@@ -47,6 +47,7 @@ from flashinfer.comm.mnnvl_cutedsl.kernel_ll import (
 from flashinfer.comm.mnnvl_cutedsl_ar import (
     MNNVLCuteDSLAllReduceFusionWorkspace,
 )
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
 
 RMS_EPS = 1e-6
@@ -103,12 +104,6 @@ def _sanitize_negative_zero(value: torch.Tensor) -> torch.Tensor:
     bits = value.view(torch.int16)
     bits.masked_fill_(bits == -32768, 0)
     return value
-
-
-def _rms_norm(prenorm: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
-    prenorm_f32 = prenorm.float()
-    inv_rms = torch.rsqrt(prenorm_f32.square().mean(dim=-1, keepdim=True) + RMS_EPS)
-    return (prenorm_f32 * inv_rms * (gamma.float() + WEIGHT_BIAS)).to(torch.bfloat16)
 
 
 def _ordered_reduce(local: torch.Tensor, group) -> torch.Tensor:
@@ -172,11 +167,15 @@ def _assert_norm_contract(
     reference_prenorm: torch.Tensor,
     gamma: torch.Tensor,
 ) -> None:
-    assert _max_bf16_ulp(actual, _rms_norm(actual_prenorm, gamma)) <= 1
-    end_to_end_limit = 1 if protocol == "ht" else 2
-    assert (
-        _max_bf16_ulp(actual, _rms_norm(reference_prenorm, gamma)) <= end_to_end_limit
+    from_actual = rms_norm_reference(
+        actual_prenorm, gamma, eps=RMS_EPS, weight_bias=WEIGHT_BIAS
     )
+    assert _max_bf16_ulp(actual, from_actual) <= 1
+    end_to_end_limit = 1 if protocol == "ht" else 2
+    from_reference = rms_norm_reference(
+        reference_prenorm, gamma, eps=RMS_EPS, weight_bias=WEIGHT_BIAS
+    )
+    assert _max_bf16_ulp(actual, from_reference) <= end_to_end_limit
 
 
 def _local_finalize(

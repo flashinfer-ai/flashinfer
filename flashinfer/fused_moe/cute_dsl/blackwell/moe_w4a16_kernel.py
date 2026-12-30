@@ -284,7 +284,6 @@ class Sm100W4A16GroupedGemmKernel:
         gather_input: bool = False,
         gather_top_k: int = 1,
         enable_iket: bool = False,
-        pdl_wait_sched_counter: bool = True,
     ):
         """Initialize the W4A16 grouped GEMM configuration."""
         self.enable_iket = enable_iket
@@ -354,7 +353,6 @@ class Sm100W4A16GroupedGemmKernel:
             )
         self.use_fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl
-        self.pdl_wait_sched_counter = pdl_wait_sched_counter
         self.short_k_acc = False
         # Group low-latency decode route tiles (N < 64) vs high-N prefill tiles:
         # - Low-latency tiles prune sparse 4-warp gather groups, keep predicated
@@ -2042,19 +2040,12 @@ class Sm100W4A16GroupedGemmKernel:
                             _iket.range_pop()
                     if use_dynamic_claim:
                         # Wave 0 is already published for weight TMA prefetch.
-                        # Wait before touching the counter on standalone calls
-                        # (for self-reset isolation) and prefill tiles (so early
-                        # FC2 clusters do not burst TMA weight loads during
-                        # FC1's compute-saturated tail). Low-latency FC2 inside
-                        # launch_w4a16_moe skips this wait to prefetch multiple
-                        # decode tiles during PDL overlap.
+                        # Wait before touching the self-resetting dynamic
+                        # counter so any prior kernel on the stream has finished
+                        # its counter reset (and prefill FC2 clusters do not
+                        # burst weight TMA loads during FC1's compute tail).
                         if cutlass.const_expr(
-                            self.enable_pdl
-                            and not self.gather_input
-                            and (
-                                self.pdl_wait_sched_counter
-                                or not self.is_low_latency_tile
-                            )
+                            self.enable_pdl and not self.gather_input
                         ):
                             griddepcontrol_wait()
                         # Acquire a tile_info slot before claiming from the

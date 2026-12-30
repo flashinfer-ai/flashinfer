@@ -397,6 +397,15 @@ class DeviceWorkspace:
         return cute.make_ptr(region.dtype, address, AddressSpace.gmem, assumed_align=element_bytes)
 
     @cute.jit
+    def byte_address(self, name: str, byte_index: Int64) -> Int64:
+        """Address of byte ``byte_index`` of a region, formed from the buffer base where it is used.
+
+        As element_ptr, for a region that is addressed by rows: the region offset joins the byte index first.
+        """
+        region = self._region_by_name[name]
+        return self._base[region.buffer_space].toint() + (byte_index + Int64(self._offset[name]))
+
+    @cute.jit
     def reset_tail(self, tid: Int32, total_threads: int) -> None:
         self.reset_tail_space("local", tid, total_threads)
         self.reset_tail_space("shared", tid, total_threads)

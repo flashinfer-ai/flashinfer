@@ -11,47 +11,11 @@ math; the GPU tests run on SM12x with the tolerance rules of
 test_prq2_small_groups.
 """
 
-import dataclasses
 import itertools
 
 import pytest
 
-from b12x.moe._shared.execution import make_moe_spec, plan_moe_weight_preparation
 from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
-
-
-def _spec(quant_mode, group, activation="relu2"):
-    return make_moe_spec(
-        quant_mode=quant_mode,
-        source_format="prq2",
-        activation=activation,
-        io_dtype="bfloat16",
-        w13_layout="w13",
-        prq2_group_size=group,
-    )
-
-
-@pytest.mark.parametrize("group", [16, 32])
-@pytest.mark.parametrize("activation", ["relu2", "silu"])
-def test_p1_a4_plan_selects_prq1_small_group_rows(group, activation):
-    plan = plan_moe_weight_preparation(
-        [_spec("nvfp4", group, activation), _spec("w4a16", group, activation)],
-        num_experts=2,
-        hidden_size=256,
-        intermediate_size=256,
-    )
-    assert plan.w4a16_scale_format == f"prq2_r{group}"
-    assert (
-        dataclasses.replace(plan, prq_codec="p1").w4a16_scale_format == f"prq1_r{group}"
-    )
-    # G128 P1 keeps prq1_r128.
-    g128 = plan_moe_weight_preparation(
-        [_spec("nvfp4", 128), _spec("w4a16", 128)],
-        num_experts=2,
-        hidden_size=256,
-        intermediate_size=256,
-    )
-    assert dataclasses.replace(g128, prq_codec="p1").w4a16_scale_format == "prq1_r128"
 
 
 def _plan(geometry, nonlinearity, group, cutoff=0, mode="a4", p1_codebook=None):
@@ -82,20 +46,18 @@ def _rows_format(group):
     the default dual32, prq1_<codebook>_r{G} under the B12X_PRQ1_PRNG override."""
     from b12x._lib.prq_codec import p1_default_codebook, p1_rows_scale_format
 
-    return p1_rows_scale_format(p1_default_codebook(), False, group)
+    return p1_rows_scale_format(p1_default_codebook(), group)
 
 
 @pytest.mark.parametrize("group", [16, 32])
-def test_p1_plans_admit_g32_g16_and_reject_g64_and_a16_mode(group):
+def test_p1_plans_admit_small_groups_in_both_modes(group):
     pytest.importorskip("cuda.bindings")  # b12x.moe.fused_moe imports the CUDA driver
     plan = _plan((2, 256, 256), "relu2", group, cutoff=8)._impl
     assert plan.w4a16_scale_format == _rows_format(group)
     # Gated I % 128 == 64 (Gemma 4 I 704 class) is admitted.
     _plan((2, 256, 192), "gelu_tanh", group)
-    with pytest.raises(ValueError, match="A4 mode"):
-        _plan((2, 256, 256), "relu2", group, mode="a16")
-    with pytest.raises(ValueError, match="G128"):
-        _plan((2, 256, 256), "relu2", 64)
+    a16 = _plan((2, 256, 256), "relu2", group, mode="a16")._impl
+    assert a16.w4a16_scale_format == _rows_format(group)
 
 
 @pytest.mark.parametrize("group", [16, 32])
@@ -626,7 +588,7 @@ def test_p1_small_group_a16_decode_on_the_a4_planes(
     _check_close(replayed, expected, f"A16 replay N={tokens}")
 
 
-@pytest.mark.parametrize("group", [32, 16])
+@pytest.mark.parametrize("group", [32, 16, 64, 256])
 @pytest.mark.parametrize("tokens", [8, 512])
 @pytest.mark.parametrize("case", [0, 2])
 def test_p1_small_group_a4_graph_replay_equals_eager(case, tokens, group):

@@ -238,8 +238,9 @@ class TokenCommProblemDesc:
     # per-expert balance on each full E-token block and randomized tails.
     # ``power_law``: select by a Zipf rank-frequency distribution.
     route_distribution: Literal["balanced", "power_law"] = "balanced"
-    # Exponent for power-law routing: 1 is Zipf, 0 is uniform, and larger
-    # values concentrate the routes on fewer experts.
+    # Only consulted when route_distribution == "power_law".  1.0 = classic
+    # Zipf (top ~10% experts absorb ~50% tokens); larger = more skewed; 0
+    # degenerates to uniform.
     power_law_exponent: float = 1.0
     # DeepSeek-V4 ``config.swiglu_limit``: asymmetric clamp on the real
     # (post-fc1_alpha) gate/up pre-activations before SiLU
@@ -408,8 +409,10 @@ def _generate_topk_idx_power_law(
 ) -> np.ndarray:
     """Power-law (Zipf-rank-frequency) routing.
 
-    The expert ranked ``r`` receives weight ``1 / r ** exponent``, with
-    ranks starting at one. Exponent zero gives uniform weights.
+    The expert with popularity rank ``r`` (1-indexed) receives
+    probability proportional to ``1 / r ** exponent``.  ``exponent = 1.0``
+    is the classic Zipf law (top ~10% experts absorb ~50% of tokens);
+    larger exponents skew further; ``exponent = 0`` degenerates to uniform.
 
     A random permutation of expert ids carries the popularity rank, so
     "which experts are hot" varies with the seed instead of always

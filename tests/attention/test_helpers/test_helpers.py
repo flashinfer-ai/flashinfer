@@ -1,11 +1,13 @@
-import torch
 import functools
+import gc
 import math
 import os
 from contextlib import contextmanager
-from flashinfer.utils import GPUArchitectureError
+
+import torch
 import pytest
-import gc
+
+from flashinfer.utils import GPUArchitectureError
 
 
 @functools.cache

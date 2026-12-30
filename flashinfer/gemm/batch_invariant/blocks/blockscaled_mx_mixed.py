@@ -1,34 +1,11 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The mixed MX operand plans: e2m1 weights (B) against e4m3 activations (A) on the block-scaled body (``blockscaled.py``),
-one UE8M0 scale per 32 elements on both operands.
-
-Classes ``gemm.mxfp4w8a.kfold`` / ``kchunk[C]`` (``in_fmt = "mxfp4w8a"``: the sm_100 / sm_103 ``kind::mxf8f6f4`` instruction
-with mixed operand formats, 32 elements per step, one scale per row and step) and ``gemm.mxfp4w8a.kfold64`` / ``kchunk64[C]``
-(``"mxfp4w8a_k64"``: the sm_107 instruction of the same kind, 64 per step, two scales per row and step): the dense K fold with
-a mixed-operand opaque step and the caller's ``alpha`` in the chain. The e2m1 x e4m3 product is exact in binary32, so the
-step's per-element function is the exact product; the fold over a step's products is the instruction's own and differs from
-the e4m3 x e4m3 step's on the same values (the tests pin it as an observation), which is why each class is its own fold.
-
-What differs from the one-format plans, all placements:
-
-* the operand containers: the sm_100 instruction reads a sub-byte operand of ``kind::mxf8f6f4`` from an 8-bit container
-  per element (CUTLASS's `float_e2m1_unpacksmem_t`); the TMA's unpacking tensor-map format fills it from the packed e2m1
-  weight (``B_SMEM_DT`` / ``B_TMA_INTERNAL``, and the transaction count stays the packed bytes), on every part that has the
-  instruction, and the unpacking runs over whole 64-byte runs of the global row, so K is a multiple of 128 for this class
-  (``spec.k_granule``). The sm_107 instruction reads the packed e2m1 operand directly (FlashInfer's sm107 block-scaled
-  kernel's mixed path), so the K = 64 plan keeps the packed container and the 32-element granule;
-* the swapped decode records (``Knobs.swap_ab``: the weight as the kernel's A, the tokens as its B) exchange the operand
-  formats, so they run on a twin plan with A = e2m1 / B = e4m3 (:func:`plan_for`): the instruction variant with the formats
-  exchanged joins the hardware hypothesis the swapped-record test checks bit for bit against the dense records;
-* the A operand ring bound and the TMEM budget are the one-format plans'.
-"""
+"""Mixed MX operand plans for the grouped and swapped MoE kernels."""
 
 from __future__ import annotations
 
 import cutlass
 
-from ..generator import Knobs
 from ..spec import SF_VEC
 from .blockscaled import E8M0_DTYPE, BlockScaledPlan, BlockScaledPlanSM107
 
@@ -88,9 +65,3 @@ SWAPPED_PLANS = {
     "mxfp4w8a": BlockScaledPlanMXW48Swapped,
     "mxfp4w8a_k64": BlockScaledPlanMXW48K64Swapped,
 }
-
-
-def plan_for(in_fmt: str, knobs: Knobs):
-    """The plan class of a record of a mixed class: the swapped decode records run the twin with the operand formats
-    exchanged (the kernel's A is the weight), every other record the class's plan."""
-    return (SWAPPED_PLANS if knobs.swap_ab else PLANS)[in_fmt]

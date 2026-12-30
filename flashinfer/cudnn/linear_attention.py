@@ -26,6 +26,7 @@ from typing import Optional, Union
 import torch
 
 from ..api_logging import flashinfer_api
+from ..gdp_checkpoint import check_disjoint, prepare_checkpoints
 from ..utils import _get_cache_buf, _configure_cudnn_compiled_cache, get_device_index
 
 try:
@@ -207,6 +208,7 @@ class UIDs(Enum):
 
     O_UID = 1000  # Output tensor
     FINAL_STATE_UID = 1001  # Outgoing recurrent state
+    STATE_CHECKPOINTS_UID = 1002  # Packed GDP checkpoint series
 
 
 def _la_graph_key_fn(
@@ -234,11 +236,14 @@ def _la_graph_key_fn(
     gate_domain: str = "log",
     overwrite_initial_state: bool = False,
     state_indices: Optional[torch.Tensor] = None,
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_after_block: bool = False,
 ):
     def layout(t):
         return None if t is None else (t.shape, t.stride(), t.dtype)
 
-    return (
+    key = (
         family,
         get_device_index(q.device),
         layout(q),
@@ -263,6 +268,13 @@ def _la_graph_key_fn(
         gate_domain,
         overwrite_initial_state,
         layout(state_indices),
+    )
+    if state_checkpoints is None:
+        return key
+    return key + (
+        layout(state_checkpoints),
+        checkpoint_every_n_tokens,
+        checkpoint_after_block,
     )
 
 
@@ -294,6 +306,9 @@ if CUDNN_AVAILABLE:
         gate_domain: str = "log",
         overwrite_initial_state: bool = False,
         state_indices: Optional[torch.Tensor] = None,
+        state_checkpoints: Optional[torch.Tensor] = None,
+        checkpoint_every_n_tokens: int = 0,
+        checkpoint_after_block: bool = False,
     ):
         handle = _create_cudnn_handle(torch.cuda.current_stream(q.device))
 
@@ -359,13 +374,18 @@ if CUDNN_AVAILABLE:
                 attrs["gate_lower_bound"] = gate_lower_bound
             if family == "gdp":
                 attrs["num_householder"] = num_householder
+                if state_checkpoints is not None:
+                    attrs["checkpoint_every_n_tokens"] = checkpoint_every_n_tokens
+                    if checkpoint_after_block:
+                        attrs["checkpoint_after_block"] = True
             attrs["gate_domain"] = gate_domain
             if overwrite_initial_state:
                 attrs["overwrite_initial_state"] = True
 
-            # Outputs come in a fixed order that FE releases extend at the end
-            # (1.33 appends composed_initial_state); only O and final_state are used.
-            O, fs = getattr(graph, family)(**ports, **attrs)[:2]
+            # FE releases append outputs. The first three GDP outputs are
+            # O, final_state and the optional checkpoint series.
+            results = getattr(graph, family)(**ports, **attrs)
+            O, fs = results[:2]
 
             O.set_uid(UIDs.O_UID.value).set_output(True).set_dim(
                 list(o.shape)
@@ -380,6 +400,18 @@ if CUDNN_AVAILABLE:
             tensors = [cudnn_q, cudnn_k, cudnn_v, O]
             if fs is not None:
                 tensors.append(fs)
+            if state_checkpoints is not None:
+                if len(results) < 3 or results[2] is None:
+                    raise NotImplementedError(
+                        "The cuDNN frontend did not provide GDP state checkpoints"
+                    )
+                ckpt = results[2]
+                ckpt.set_uid(UIDs.STATE_CHECKPOINTS_UID.value).set_output(True).set_dim(
+                    list(state_checkpoints.shape)
+                ).set_stride(list(state_checkpoints.stride())).set_data_type(
+                    dtype_of(state_checkpoints)
+                )
+                tensors.append(ckpt)
             # Only the binding order is cached. Operands, workspace and stream
             # are observed afresh on every execute, including graph capture.
             graph._fi_la_uids = tuple(
@@ -398,6 +430,7 @@ if CUDNN_AVAILABLE:
                     (UIDs.INITIAL_STATE_UID, initial_state),
                     (UIDs.FINAL_STATE_UID, final_state),
                     (UIDs.STATE_INDICES_UID, state_indices),
+                    (UIDs.STATE_CHECKPOINTS_UID, state_checkpoints),
                 )
                 if tensor is not None
             )
@@ -455,6 +488,9 @@ def _run_la_graph(
     gate_domain: str = "log",
     overwrite_initial_state: bool = False,
     state_indices: Optional[torch.Tensor] = None,
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_after_block: bool = False,
 ) -> Optional[torch.Tensor]:
     try:
         graph, _ = _build_la_graph(
@@ -481,6 +517,9 @@ def _run_la_graph(
             gate_domain=gate_domain,
             overwrite_initial_state=overwrite_initial_state,
             state_indices=state_indices,
+            state_checkpoints=state_checkpoints,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            checkpoint_after_block=checkpoint_after_block,
         )
     except (cudnn.cudnnGraphNotSupportedError, NotImplementedError) as exc:
         exc.__dict__["_fi_la_build_unsupported"] = True
@@ -505,6 +544,8 @@ def _run_la_graph(
         buffers += (final_state,)
     if state_indices is not None:
         buffers += (state_indices,)
+    if state_checkpoints is not None:
+        buffers += (state_checkpoints,)
 
     workspace_size = graph._fi_la_workspace_size
     stream = torch.cuda.current_stream(q.device)
@@ -859,7 +900,16 @@ def cudnn_chunk_gated_delta_product(
     output_state: Optional[torch.Tensor] = None,
     batch_invariant: bool = False,
     state_indices: Optional[torch.Tensor] = None,
-) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    *,
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_after_block: bool = False,
+    checkpoint_dtype: Optional[torch.dtype] = None,
+) -> Union[
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor],
+]:
     r"""Chunked Gated DeltaProduct prefill on cuDNN's fused SM100 engine.
 
     GDP applies ``n = num_householder`` beta-gated Householder updates per
@@ -898,12 +948,12 @@ def cudnn_chunk_gated_delta_product(
         Query scale; ``1 / sqrt(head_size)`` when ``None`` or ``0.0``,
         matching the native GDN path.
     initial_state, output_state : torch.Tensor, optional
-        State ``[num_seqs, num_sab_heads, head_size, head_size]``, V-major,
+        State ``[num_seqs, num_sab_heads, v_dim, head_size]``, V-major,
         float32 or bfloat16. Without ``state_indices``, ``output_state`` must
         not alias ``initial_state``; see :func:`cudnn_chunk_gated_delta_rule`.
     output_final_state : bool
-        Return the outgoing recurrent state alongside the output; when unset
-        no state is written at all.
+        Return the outgoing recurrent state alongside the output. This flag
+        does not control the intermediate checkpoint series.
     cu_seqlens : torch.Tensor
         ``[num_seqs + 1]`` int32 or int64, over the real tokens. Required.
     use_qk_l2norm_in_kernel : bool
@@ -923,10 +973,30 @@ def cudnn_chunk_gated_delta_product(
         Slots must be unique and in range; values are not read back.
         Unselected rows stay unchanged; no pool is written when
         ``output_final_state=False``. See :func:`cudnn_chunk_gated_delta_rule`.
+    state_checkpoints : torch.Tensor, optional
+        Preallocated contiguous ``[capacity, num_sab_heads, v_dim, head_size]``
+        buffer. Sequences are packed in order, independently of state pool
+        indices. With ``C = checkpoint_every_n_tokens > 0``, capacity is
+        ``max(total_seq_len * num_householder // C + extra, 1)``, where
+        ``extra`` is zero for after-block checkpoints and ``num_seqs``
+        otherwise. Trailing unused rows are undefined.
+    checkpoint_every_n_tokens : int
+        Interval in Householder updates (expanded sub-tokens). Zero disables
+        checkpointing. cuDNN requires a multiple of 64. For three updates
+        per token, 192 takes a checkpoint every 64 real tokens.
+    checkpoint_after_block : bool
+        When set, save the state after each complete interval, including
+        an aligned sequence end. Otherwise save the incoming state of each
+        interval, including a partial last interval.
+    checkpoint_dtype : torch.dtype, optional
+        Checkpoint storage dtype. Defaults to the supplied buffer's dtype
+        or ``q.dtype`` when allocating.
 
     Returns
     -------
-    torch.Tensor or Tuple[torch.Tensor, torch.Tensor]
+    torch.Tensor or tuple
+        With checkpointing, ``(output, final_state, state_checkpoints)`` with
+        ``final_state=None`` when ``output_final_state=False``. Otherwise
         ``output``, or ``(output, final_state)`` when ``output_final_state``.
     """
     _check_cudnn_frontend("chunk_gated_delta_product")
@@ -951,6 +1021,19 @@ def cudnn_chunk_gated_delta_product(
             q.device,
         )
     n = int(num_householder)
+    checkpoints = prepare_checkpoints(
+        q,
+        v,
+        cu_seqlens,
+        n,
+        checkpoint_every_n_tokens,
+        checkpoint_after_block,
+        checkpoint_dtype,
+        state_checkpoints,
+    )
+    check_disjoint(
+        checkpoints, k, g, beta, output, initial_state, output_state, state_indices
+    )
 
     g_in = _linear_gate(g, (total, num_sab_heads), q.dtype, q.device)
     if beta is None:
@@ -997,9 +1080,14 @@ def cudnn_chunk_gated_delta_product(
         gate_domain="linear",
         state_indices=state_indices,
         overwrite_initial_state=overwrite,
+        state_checkpoints=checkpoints,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        checkpoint_after_block=checkpoint_after_block,
     )
     if overwrite:
         torch.autograd.graph.increment_version(initial_state)
+    if checkpoints is not None:
+        return output, final_state, checkpoints
     if not output_final_state:
         return output
     return output, final_state

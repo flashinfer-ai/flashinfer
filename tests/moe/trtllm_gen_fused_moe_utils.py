@@ -16,10 +16,11 @@ limitations under the License.
 
 import itertools
 import math
-import pytest
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Dict, Optional, Union
+
+import pytest
 import torch
 from cuda.bindings import runtime
 from _pytest.mark.structures import ParameterSet
@@ -64,9 +65,7 @@ from flashinfer.fused_moe.core import (
     Fp8QuantizationType,
 )
 from tests.infra.test_helpers.parametrize import parametrize_product
-
 from .utils import is_gated_activation, skip_checks, static_skip_reason, QuantMode
-
 
 # Max num tokens to tune for trtllm-gen fused moe
 TUNE_MAX_NUM_TOKENS = 4096

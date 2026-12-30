@@ -7,16 +7,16 @@ with ``torch.distributed`` spawn workers (no MPI needed):
     pytest tests/comm/test_cake_dcp_alltoall.py -v
 """
 
-import pytest
-import torch
-import torch.distributed as dist
+import sys
+from pathlib import Path
 
 # Direct script execution puts tests/comm on sys.path instead of the checkout.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import pytest
+import torch
+import torch.distributed as dist
 
 from tests.comm.test_ulysses_a2a import multi_process_parallel
 from tests.comm.test_helpers.distributed import gpu_cases

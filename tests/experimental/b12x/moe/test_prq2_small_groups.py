@@ -9,6 +9,7 @@ that integer math and check that every read byte was copied and is the right
 group.  GPU numerics are checked by the kernel gates on GB10.
 """
 
+from dataclasses import replace
 import itertools
 
 import pytest
@@ -32,35 +33,45 @@ def _spec(quant_mode, group, activation="relu2"):
     )
 
 
-@pytest.mark.parametrize("group", [16, 32])
+@pytest.mark.parametrize("group", [16, 32, 64, 256])
 @pytest.mark.parametrize("activation", ["relu2", "silu"])
-def test_a4_plan_runs_p2_small_groups_on_row_planes(group, activation):
+def test_a4_plan_selects_prq_row_formats(group, activation):
     specs = [_spec("nvfp4", group, activation), _spec("w4a16", group, activation)]
     plan = plan_moe_weight_preparation(
         specs, num_experts=2, hidden_size=256, intermediate_size=256
     )
     assert specs[0].source_weight_scale is ScaleEncoding(f"prq2_g{group}")
     assert plan.w4a16_scale_format == f"prq2_r{group}"
+    for bits in (1, 3):
+        rows = replace(plan, prq_codec=f"p{bits}").w4a16_scale_format
+        assert rows == f"prq{bits}_r{group}"
 
 
-@pytest.mark.parametrize("group", [16, 32])
-def test_a16_only_plan_keeps_the_paired_format(group):
+@pytest.mark.parametrize("codec", ["p1", "p2", "p3"])
+@pytest.mark.parametrize("group", [16, 32, 64, 128, 256])
+def test_a16_uses_row_planes(codec, group):
     plan = plan_moe_weight_preparation(
-        _spec("w4a16", group), num_experts=2, hidden_size=128, intermediate_size=256
+        _spec("w4a16", group),
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=256,
+        prq_codec=codec,
     )
-    assert plan.w4a16_scale_format == f"prq2_g{group}"
+    assert plan.quant_modes == {"w4a16"}
+    assert plan.w4a16_scale_format == f"prq{codec[1]}_r{group}"
 
 
-def test_gated_a4_small_groups_admit_i_64_but_relu2_keeps_i_128():
+@pytest.mark.parametrize("mode", ["w4a16", "nvfp4"])
+def test_gated_small_groups_admit_i_64_but_relu2_keeps_i_128(mode):
     plan_moe_weight_preparation(
-        _spec("nvfp4", 32, "silu"),
+        _spec(mode, 32, "silu"),
         num_experts=2,
         hidden_size=256,
         intermediate_size=192,
     )
     with pytest.raises(ValueError, match="divisible by 128"):
         plan_moe_weight_preparation(
-            _spec("nvfp4", 32, "relu2"),
+            _spec(mode, 32, "relu2"),
             num_experts=2,
             hidden_size=256,
             intermediate_size=192,
@@ -83,10 +94,14 @@ def test_a4_small_groups_admit_an_a16_cutoff():
     )
 
 
-def test_a4_g64_stays_rejected():
-    with pytest.raises(ValueError, match="G128"):
+@pytest.mark.parametrize("h,i", [(384, 256), (256, 320)])
+def test_g256_requires_whole_groups_in_both_projections(h, i):
+    with pytest.raises(ValueError, match="H and I divisible by 256"):
         plan_moe_weight_preparation(
-            _spec("nvfp4", 64), num_experts=2, hidden_size=128, intermediate_size=256
+            _spec("nvfp4", 256, "silu"),
+            num_experts=2,
+            hidden_size=h,
+            intermediate_size=i,
         )
 
 
@@ -574,9 +589,7 @@ def test_small_group_a16_decode_on_the_a4_planes(
 
     e, h, i = geometry
     if group == 128 and i % 128:
-        pytest.skip(
-            "G128 at I % 128 == 64 needs the FC2 G64 planes (covered elsewhere)"
-        )
+        pytest.skip("G128 requires I divisible by 128")
     gen = torch.Generator().manual_seed(1600 + group)
     weights = _random_p2(
         e, (1 if activation == "relu2" else 2) * i, h, i, gen, device, group

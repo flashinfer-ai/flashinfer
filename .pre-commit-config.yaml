@@ -15,7 +15,9 @@
 # For linting consider using CI.
 # These manifest-authenticated generated sources must remain byte-exact.
 # Keep imported selective TopK CuTe DSL kernels byte-faithful to their source.
-files: ^(?!(?:flashinfer/moe_ep/kernels/flashinfer/bf16_rank_major/src/|csrc/cake_fmha/|flashinfer/experimental/attn_scores/kernels/selective_topk/))
+# The MOSCA package's vendored DeepGEMM headers are byte-identical to their pinned upstream commit
+# (vendor/deep_gemm.json), and its derived kernel header keeps upstream's layout; keep their bytes.
+files: ^(?!(?:flashinfer/moe_ep/kernels/flashinfer/bf16_rank_major/src/|csrc/cake_fmha/|flashinfer/experimental/attn_scores/kernels/selective_topk/|flashinfer/experimental/mosca/csrc/(?:vendor/|megamoe/sm100_fp8_fp4_mega_moe\.cuh$)))
 
 # Provider exports and manifest-sealed generated kernels keep their source bytes.
 # Maintained adapters under moe_ep/shims/ remain checked.
@@ -92,7 +94,7 @@ repos:
           # Geometry names in generated Frost templates are injected before JIT.
           # b12x (#5767) is excluded pending a typing pass over the migrated tree.
           # Generated Kimi sources retain their provider annotations.
-          exclude: ^(flashinfer/moe_ep/kernels/kimi_k3/|flashinfer/experimental/b12x/|flashinfer/fused_moe/backends/cudnn_frost/artifacts/[^/]+/sources/|flashinfer-cubin/|flashinfer/prims_ts/|flashinfer/attention/prims_ts/device/|flashinfer/attention/prims_ts/variants/[a-z_]+/kernel/|flashinfer/batch_invariant/mla/kernel/|3rdparty/|build/|flashinfer/cute_dsl/attention/fmha/(fmha\.py|fmha_blockscaled\.py|helpers/|rubin/|rubin_gqa/)|flashinfer/gemm/kernels/dense_blockscaled_gemm_sm107\.py|flashinfer/fused_moe/cute_dsl/rubin/(blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion\.py|blockscaled_contiguous_grouped_gemm_finalize_fusion\.py)|flashinfer/topk_varlen/kernels/filtered_topk_(util|decode)\.py|flashinfer/topk_varlen/kernels/(gvr2_topk_decode\.py|gvr2_topk_host\.py)|flashinfer/cute_dsl/attention/deco_attention/|flashinfer/fused_moe/cute_dsl/blackwell_sm12x/(?:kernel_moe|moe)_(?:fp8|mxfp8_mxfp4|fp4)_(?:gemm|fc1_act|fc1_act_q1|fc2_finalize)\.py)
+          exclude: ^(flashinfer/moe_ep/kernels/kimi_k3/|flashinfer/experimental/b12x/|flashinfer/fused_moe/backends/cudnn_frost/artifacts/[^/]+/sources/|flashinfer-cubin/|flashinfer/prims_ts/|flashinfer/attention/prims_ts/device/|flashinfer/attention/prims_ts/variants/[a-z_]+/kernel/|flashinfer/batch_invariant/mla/kernel/|3rdparty/|build/|flashinfer/cute_dsl/attention/fmha/(fmha\.py|fmha_blockscaled\.py|helpers/|rubin/|rubin_gqa/)|flashinfer/gemm/kernels/dense_blockscaled_gemm_sm107\.py|flashinfer/fused_moe/cute_dsl/rubin/(blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion\.py|blockscaled_contiguous_grouped_gemm_finalize_fusion\.py)|flashinfer/topk_varlen/kernels/filtered_topk_(util|decode)\.py|flashinfer/topk_varlen/kernels/(gvr2_topk_decode\.py|gvr2_topk_host\.py)|flashinfer/cute_dsl/attention/deco_attention/|flashinfer/gdp_conv_replay_kernels/|flashinfer/fused_moe/cute_dsl/blackwell_sm12x/(?:kernel_moe|moe)_(?:fp8|mxfp8_mxfp4|fp4)_(?:gemm|fc1_act|fc1_act_q1|fc2_finalize)\.py)
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     # Ruff version.
@@ -123,6 +125,13 @@ repos:
         language: system
         pass_filenames: false
         files: ^scripts/infra/pr_checks/experimental_test_scope\.py$
+      - id: forbid-raw-trtllm-namespace
+        name: forbid raw namespace tensorrt_llm
+        description: Use TRTLLM_NAMESPACE_BEGIN / TRTLLM_NAMESPACE_END from flashinfer/trtllm/common/config.h instead of opening namespace tensorrt_llm directly.
+        entry: ^\s*namespace\s+tensorrt_llm\b
+        language: pygrep
+        files: ^(csrc|include|flashinfer/jit)/
+        exclude: ^include/flashinfer/trtllm/common/config\.h$
       # Does nothing outside NVIDIA. For NVIDIA contributors it scans staged
       # changes for guardwords, and installs the guardword pre-push hook; see
       # "Guardword Hooks" in CONTRIBUTING.md. Its output shows even when it

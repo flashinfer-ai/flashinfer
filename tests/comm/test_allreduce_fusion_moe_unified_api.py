@@ -10,26 +10,24 @@ Usage:
     mpirun -np 4 pytest tests/comm/test_allreduce_fusion_moe_unified_api.py -v
 """
 
+import sys
+from pathlib import Path
 from typing import Any
-
-import numpy as np
-import pytest
 
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
 
 from tests.comm.test_helpers.distributed import (
     file_rendezvous,
     gpu_cases,
     run_processes,
 )
-import torch
-import torch.distributed as dist
-
 from flashinfer.comm import (
     AllReduceFusionPattern,
     MNNVLAllReduceFusionWorkspace,
@@ -37,6 +35,10 @@ from flashinfer.comm import (
     allreduce_fusion,
 )
 from flashinfer.comm.workspace_base import AllReduceFusionWorkspace
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 MAX_TOKEN_NUM = 2048
 HIDDEN_SIZE = 7168
@@ -271,18 +273,27 @@ def _run_moe_finalize_unified_worker(
         dist.destroy_process_group(group=group)
 
 
+# The kernel is templated on dtype and world size only; seq_len, top_k, the
+# shared expert and weight_bias are runtime arguments. Pairwise keeps every
+# (dtype, config) pair per world size.
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize(
-    "seq_len,top_k,use_shared_expert",
-    [
-        (1, 8, True),  # decode: single token
-        (16, 8, True),  # small batch with shared expert (DeepSeek)
-        (16, 8, False),  # small batch without shared expert
-        (128, 4, True),  # larger batch, different top_k
-    ],
+@parametrize_product(
+    {
+        "dtype": [torch.float16, torch.bfloat16],
+        "seq_len,top_k,use_shared_expert": [
+            (1, 8, True),  # decode: single token
+            (16, 8, True),  # small batch with shared expert (DeepSeek)
+            (16, 8, False),  # small batch without shared expert
+            (128, 4, True),  # larger batch, different top_k
+        ],
+        "weight_bias": [0.0, 1.0],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"{str(case[0]).removeprefix('torch.')}-s{case[1][0]}-k{case[1][1]}"
+        f"-{'shared' if case[1][2] else 'noshared'}-wb{case[2]}"
+    ),
 )
-@pytest.mark.parametrize("weight_bias", [0.0, 1.0])
 def test_moe_finalize_allreduce_unified_api(
     world_size, dtype, seq_len, top_k, use_shared_expert, weight_bias
 ):

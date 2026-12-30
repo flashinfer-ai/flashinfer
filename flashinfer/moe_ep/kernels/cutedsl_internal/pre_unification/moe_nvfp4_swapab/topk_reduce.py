@@ -38,7 +38,7 @@ from ..comm.token_comm import CombineFormat
 # fp4 (e2m1) -> fp32 register decode.
 #
 # Blackwell has no e2m1->f32 upconvert: the framework's ``term.load().to(f32)``
-# lowers to an ALU subnormal-normalization path. Both helpers
+# lowers to an ALU subnormal-normalization path (~60% DRAM SOL). Both helpers
 # below force a table-driven decode instead; ``e2m1_reg`` (N e2m1 codes, N % 8
 # == 0) is read as packed b32 words and N fp32 values are written into
 # ``fp32_reg`` in code order. The 16 e2m1 values are exact in fp32, so the two

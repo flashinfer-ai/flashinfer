@@ -160,6 +160,31 @@ def test_families_reuse_disk_cache_across_processes(tmp_path):
     assert second["builds"] == []
 
 
+_ANY_N = _SCRIPT_PRELUDE + textwrap.dedent(
+    """
+    direct, warp = d.default_tactic(M, N, K), w.default_tactic(M, N, K)
+    for n in (N, 1056, 256, 32):
+        b = (torch.randn(n, K, device="cuda", dtype=torch.bfloat16) * 0.05).t()
+        bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+        for name, run in (
+            ("direct", lambda out: d.run_direct_dense(a, b, out, True, direct)),
+            ("warp_bias", lambda out: w.run_warp_splitk_dense(a, b, out, True, warp, bias)),
+        ):
+            out = torch.full((M, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+            run(out)
+            torch.cuda.synchronize()
+            check(name, out)
+    print("RESULT " + json.dumps({"builds": builds}))
+    """
+)
+
+
+def test_one_kernel_serves_every_n(tmp_path):
+    """Direct and warp split-K take N at run time: one kernel per K and tactic."""
+    result = _run(_ANY_N, _env(tmp_path))
+    assert len(result["builds"]) == 2
+
+
 def test_disabled_cache_compiles_in_process_without_artifacts(tmp_path):
     """FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 keeps working and writes nothing."""
     env = _env(tmp_path, FLASHINFER_CUTE_DSL_DISABLE_CACHE="1")
@@ -296,7 +321,6 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
             "warp_splitk",
             dict(
                 dtype="torch.bfloat16",
-                n=N,
                 k=K,
                 tactic=dataclasses.astuple(t),
                 use_pdl=True,
@@ -314,9 +338,8 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
     [
         (
             "direct",
-            dict(n=N, k=K, tactic=(128, 2, 4), use_pdl=True),
+            dict(k=K, tactic=(128, 2, 4), use_pdl=True),
             [
-                dict(n=N + 8),
                 dict(k=K + 64),
                 dict(tactic=(64, 2, 4)),
                 dict(use_pdl=False),
@@ -324,9 +347,8 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
         ),
         (
             "warp_splitk",
-            dict(n=N, k=K, tactic=(32, 8, 256, 11, 2), use_pdl=True, has_bias=False),
+            dict(k=K, tactic=(32, 8, 256, 11, 2), use_pdl=True, has_bias=False),
             [
-                dict(n=N + 32),
                 dict(k=K + 256),
                 dict(tactic=(32, 8, 256, 10, 2)),
                 dict(use_pdl=False),
@@ -389,17 +411,35 @@ def _live_workers(parents):
 
 _GPU_FREE_COMPILE = textwrap.dedent(
     """
+    import os
+    from pathlib import Path
     import torch
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
     from flashinfer.gemm.kernels import dense_bf16_gemm_direct as d
     from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as s
     from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as w
     dt = torch.bfloat16
-    for fn in (
-        d._make_compile_fn(dt, 4096, 5120, d.DirectTactic(128, 2, 4), True),
-        w._make_compile_fn(dt, 4096, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, True),
-        s._make_compile_fn(dt, s.SplitKTactic(64, 8, 2, 12), True, True, (2, 1, 1), "sm_100"),
-    ):
-        assert fn().dump_to_object("k")
+    kernels = {
+        "direct": d._make_compile_fn(dt, 5120, d.DirectTactic(128, 2, 4), True),
+        "warp_splitk": w._make_compile_fn(dt, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, True),
+        "warp_splitk_fp32": w._make_compile_fn(
+            dt, 5120, w.WarpSplitKTactic(32, 8, 256, 11, 2), True, False, torch.float32,
+        ),
+        "splitk": s._make_compile_fn(dt, s.SplitKTactic(64, 8, 2, 12), True, True, (2, 1, 1), "sm_100"),
+    }
+    for name, fn in kernels.items():
+        out = Path(os.environ["FLASHINFER_WORKSPACE_BASE"]) / f"{name}.o"
+        try:
+            compiled = fn()
+        except ValueError as error:
+            assert os.environ["CUTE_EXPERIMENTAL_DSL_ARCH"] == "sm_100a", name
+            assert "cache target sm_103a" in str(error), (name, error)
+            continue
+        assert os.environ["CUTE_EXPERIMENTAL_DSL_ARCH"] == "sm_103a", name
+        assert compiled.capi_func is not None, name
+        out.write_bytes(compiled.dump_to_object(name))
+        for dsl in (CuTeDSL, CuteExperimentalDSL):
+            assert dsl._get_dsl().envar.arch == "sm_103a", name
     assert not torch.cuda.is_initialized()
     print("RESULT {}")
     """
@@ -407,30 +447,41 @@ _GPU_FREE_COMPILE = textwrap.dedent(
 
 
 def test_compilation_needs_no_gpu(tmp_path):
-    """The kernels compile from fake tensors: no device, no device memory."""
+    """Reject an incompatible target, then export for a matching one without a GPU."""
     env = _env(
         tmp_path,
         CUDA_VISIBLE_DEVICES="",
-        CUTE_DSL_ARCH="sm_100a",
-        FLASHINFER_CUDA_ARCH_LIST="10.0a",
+        CUTE_DSL_ARCH="sm_103a",
+        CUTE_EXPERIMENTAL_DSL_ARCH="sm_100a",
+        CUTE_EXPERIMENTAL_DSL_COMPILER_OPT="",
+        _FLASHINFER_CUTE_DSL_WORKER_TARGET_ARCH="sm_103a",
+        FLASHINFER_CUDA_ARCH_LIST="10.3a",
     )
     _run(_GPU_FREE_COMPILE, env)
+    assert not list(tmp_path.glob("*.o"))
+    env["CUTE_EXPERIMENTAL_DSL_ARCH"] = "sm_103a"
+    _run(_GPU_FREE_COMPILE, env)
+    for family in ("direct", "warp_splitk", "warp_splitk_fp32", "splitk"):
+        assert _object_sms(tmp_path / f"{family}.o") == {103}
 
 
 def test_workers_run_without_a_gpu():
     """Workers see no GPU but build for the caller's target and cache directory."""
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
     from flashinfer.compilation_context import CompilationContext
     from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+    from flashinfer.jit.cute_dsl_core import _WORKER_TARGET_ARCH_ENV, _get_compile_arch
 
     env = pre._worker_env(torch.cuda.current_device())
     assert env["CUDA_VISIBLE_DEVICES"] == ""
-    major, minor = torch.cuda.get_device_capability()
-    if "CUTE_DSL_ARCH" not in os.environ:
-        assert env["CUTE_DSL_ARCH"] == f"sm_{major}{minor}a"
     # The kernels compile with the experimental DSL, which reads its own
     # variable; without it a GPU-less worker probes the driver at length.
-    if "CUTE_EXPERIMENTAL_DSL_ARCH" not in os.environ:
-        assert env["CUTE_EXPERIMENTAL_DSL_ARCH"] == env["CUTE_DSL_ARCH"]
+    assert env[_WORKER_TARGET_ARCH_ENV].replace("_", "") == _get_compile_arch()
+    assert env["CUTE_DSL_ARCH"] == CuTeDSL._get_dsl().envar.arch
+    assert (
+        env["CUTE_EXPERIMENTAL_DSL_ARCH"] == CuteExperimentalDSL._get_dsl().envar.arch
+    )
     if "FLASHINFER_CUDA_ARCH_LIST" not in os.environ:
         archs = {tuple(a.split(".")) for a in env["FLASHINFER_CUDA_ARCH_LIST"].split()}
         assert archs == {

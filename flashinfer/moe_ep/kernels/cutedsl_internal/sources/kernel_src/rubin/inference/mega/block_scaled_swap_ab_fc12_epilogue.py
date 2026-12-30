@@ -1944,7 +1944,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         topk_score_tensor, _ = self.kernel_extension.get_gmem_tensor(
             "topk", self.optional_epi_args.topk_scores, work_tile_info
         )
-        token_base = work_tile_info.tile_n_idx * self.cta_tile_n + subtile_idx * self._EpilogueTokenTileSize
+        token_base = work_tile_info.tile_n_idx * (256 if self.cta_tile_n == 192 else self.cta_tile_n) + subtile_idx * self._EpilogueTokenTileSize
         if cutlass.const_expr(is_shared is None):
             return (topk_score_tensor[token_base + self.lane_idx], topk_score_tensor[token_base + self.lane_idx + 32])
         score_0 = cutlass.Float32(1.0)
@@ -2109,7 +2109,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # (token_64, intermeidate_64)
         fc1_smem = self.smem_tensor[None, None, subtile_idx]
         # (token, intermediate_down, l=1) -> (cta_token, cta_intermediate_down)
-        fc1_gmem_cta_view = cute.flat_divide(fc1_output, (self.cta_tile_n, self.cta_tile_m // 2))[
+        fc1_gmem_cta_view = cute.flat_divide(fc1_output, ((256 if self.cta_tile_n == 192 else self.cta_tile_n), self.cta_tile_m // 2))[
             None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0
         ]
         # (cta_token, cta_intermediate_down) -> (token_64, intermediate_64)
@@ -2155,7 +2155,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             topk_score_tensor = None
         token_col_base = self.warpgroup_idx * cutlass.Int32(32)
         token_idx = (
-            work_tile_info.tile_n_idx * self.cta_tile_n
+            work_tile_info.tile_n_idx * (256 if self.cta_tile_n == 192 else self.cta_tile_n)
             + subtile_idx * self._EpilogueTokenTileSize
             + token_col_base
             + self.lane_idx
@@ -2211,7 +2211,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         # Both warpgroups write their token rows of this subtile's stage; one TMA store takes the whole stage once
         # both are in (barrier 4 + subtile over the 256 threads of both warpgroups).
         fc1_smem = self.smem_tensor[None, None, subtile_idx]
-        fc1_gmem_cta_view = cute.flat_divide(fc1_output, (self.cta_tile_n, self.cta_tile_m // 2))[
+        fc1_gmem_cta_view = cute.flat_divide(fc1_output, ((256 if self.cta_tile_n == 192 else self.cta_tile_n), self.cta_tile_m // 2))[
             None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0
         ]
         fc1_gmem_subtile_view = cute.flat_divide(
@@ -2546,7 +2546,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             stores_scale_factor = self.warp_idx % 2 == 0
         else:
             stores_scale_factor = True
-        subtile_token_start = work_tile_info.tile_n_idx * self.cta_tile_n + subtile_idx * self._EpilogueTokenTileSize
+        subtile_token_start = work_tile_info.tile_n_idx * (256 if self.cta_tile_n == 192 else self.cta_tile_n) + subtile_idx * self._EpilogueTokenTileSize
         token_idx_pair = (subtile_token_start + self.lane_idx, subtile_token_start + self.lane_idx + 32)
 
         # This subtile's (token, intermediate) shared output stage, tiled into (1, 16) blocks so
@@ -2770,9 +2770,8 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         if cutlass.const_expr(self.fc2_output_ring_blocks > 0):
             block = work_tile_info.cumulative_token_block_count + work_tile_info.tile_n_idx
             return (block % cutlass.Int32(self.fc2_output_ring_blocks)) * cutlass.Int32(self.cta_tile_n)
-        return work_tile_info.cumulative_data_physical_row + work_tile_info.tile_n_idx * cutlass.Int32(
-            self.cta_tile_n
-        )
+        slot_stride = 256 if self.cta_tile_n == 192 else self.cta_tile_n
+        return work_tile_info.cumulative_data_physical_row + work_tile_info.tile_n_idx * cutlass.Int32(slot_stride)
 
     @cute.jit
     def _fc2_bias_val(self, work_tile_info: SwapAbFc12WorkTileInfo):
@@ -2805,7 +2804,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         expert_scores, _ = self.kernel_extension.get_gmem_tensor(
             "topk", self.optional_epi_args.topk_scores, work_tile_info
         )
-        score_token_base = work_tile_info.tile_n_idx * cutlass.Int32(self.cta_tile_n) + subtile_idx * cutlass.Int32(
+        score_token_base = work_tile_info.tile_n_idx * cutlass.Int32(256 if self.cta_tile_n == 192 else self.cta_tile_n) + subtile_idx * cutlass.Int32(
             self._EpilogueTokenTileSize
         )
         if cutlass.const_expr(self.two_epilogue_warpgroups):

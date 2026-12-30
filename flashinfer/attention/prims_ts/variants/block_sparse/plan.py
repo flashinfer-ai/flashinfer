@@ -134,6 +134,7 @@ class BlockSparsePlanState:
     sm_scale: GlobalScale = 1.0
     output_scale: GlobalScale = 1.0
     owns_workspace: bool = True
+    softmax_rescale_threshold_log2: float = 0.0
 
 
 class PlanLockOwner(Protocol):
@@ -430,6 +431,7 @@ def build_block_sparse_plan_state(
         ready_stream_handle=plan_stream.cuda_stream,
         share_pattern_across_kv_heads=static.share_pattern_across_kv_heads,
         owns_workspace=owns_workspace,
+        softmax_rescale_threshold_log2=static.softmax_rescale_threshold_log2,
     )
 
 
