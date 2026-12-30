@@ -174,14 +174,40 @@ __device__ __forceinline__ void hist_add(float x, int mode, int prefix, float sc
   }
 }
 
-// The radix path's rewrite predicate: x is at or above the threshold's bit prefix and is not a NaN.
-// A NaN has no mass anywhere in this kernel (it is never a head entry or in a histogram bin, and
-// the float32 slice sums add fmaxf(NaN, 0) = 0) and is never kept, as on the head paths (x >= thr
-// is false for it); its bit pattern sorts above every finite value, so the prefix test alone would
-// keep it.
+// The radix path's rewrite predicate: x is strictly positive (finite or +inf), at or above the
+// threshold's bit prefix, and not a NaN. Pass 1 already zero-filled `out`, so non-positive
+// entries (+0, -0, negative) and NaNs already hold +0.f in `out` and need not be rewritten.
 __device__ __forceinline__ bool radix_keep(float x, int kshift, int kprefix) {
   const int bits = __float_as_int(x);
-  return bits <= 0x7f800000 && (bits >> kshift) >= kprefix;
+  return bits > 0 && bits <= 0x7f800000 && (bits >> kshift) >= kprefix;
+}
+
+// Rewrite strictly positive kept entries (skipping all-zero writes already filled by Pass 1).
+template <bool VEC, int NT>
+__device__ __forceinline__ void rewrite_kept(const float* __restrict__ psrc,
+                                             float* __restrict__ odst, int len, int kshift,
+                                             int kprefix, float sumf, int t) {
+  if (VEC) {
+    const float4* sd4 = reinterpret_cast<const float4*>(psrc);
+    float4* o4 = reinterpret_cast<float4*>(odst);
+    const int len4 = len >> 2;
+    for (int i = t; i < len4; i += NT) {
+      const float4 x = sd4[i];
+      const bool kx = radix_keep(x.x, kshift, kprefix);
+      const bool ky = radix_keep(x.y, kshift, kprefix);
+      const bool kz = radix_keep(x.z, kshift, kprefix);
+      const bool kw = radix_keep(x.w, kshift, kprefix);
+      if (kx || ky || kz || kw) {
+        o4[i] = make_float4(kx ? x.x / sumf : 0.f, ky ? x.y / sumf : 0.f,
+                            kz ? x.z / sumf : 0.f, kw ? x.w / sumf : 0.f);
+      }
+    }
+  } else {
+    for (int i = t; i < len; i += NT) {
+      const float x = psrc[i];
+      if (radix_keep(x, kshift, kprefix)) odst[i] = x / sumf;
+    }
+  }
 }
 
 // A finite positive entry kept by the rewrite predicate, as float64 (0 otherwise).
@@ -350,9 +376,10 @@ __global__ void __launch_bounds__(NT, MINB)
   // The exact target lies in [tlo, thi]: an entry whose prefix sum is below tlo is in the
   // nucleus, one at or above thi is out, one in between makes the row ambiguous on the head path.
   const u64 tlo = s_tlo, thi = s_thi;
-  // For top_p >= 1, bypass head/radix selection and renormalize all finite positive
-  // entries via the float64 sum path below so sub-LSB tail entries are preserved
-  // (uniform across the cluster, matching AIR's p >= 1.0f bypass).
+  // For top_p >= 1, bypass head/radix selection and normalize all strictly positive
+  // entries (uniform across the cluster, matching AIR's p >= 1.0f bypass). When s_fmass
+  // is finite and safely away from the 1e-8f cutoff, reuse it directly instead of paying
+  // a second full-row float64 pass and cluster barrier.
   const bool bypass = (tp >= 1.f);
   bool fast = !bypass && !big && ntot <= CAP;
   if (!bypass && !big && ntot <= 32) {
@@ -399,6 +426,21 @@ __global__ void __launch_bounds__(NT, MINB)
   }
   __syncthreads();
   cl_arrive();  // DSMEM reads of the fast path are done (waited on before any further DSMEM use)
+  if (bypass) {
+    if (s_fmass == 0.f) {
+      cl_wait();
+      return;
+    }
+    const int per_thread = VEC ? 4 * ((chunk / 4 + NT - 1) / NT) : (chunk + NT - 1) / NT;
+    const float d = (float)(per_thread + 24) * 5.9604645e-8f;
+    // Bound s_fmass relative error below the kernel's rtol=1e-5 contract (max ~5.25e-6 on
+    // allowlisted shapes); fall through to the float64 recheck near 1e-8f or non-finite mass.
+    if (isfinite(s_fmass) && d <= 8e-6f && !(s_fmass >= 0.5e-8f && s_fmass <= 2.0e-8f)) {
+      rewrite_kept<VEC, NT>(psrc, odst, len, 0, 0, (s_fmass > 1e-8f) ? s_fmass : 1.0f, t);
+      cl_wait();
+      return;
+    }
+  }
 
   // One-entry nucleus (the common serving case): every CTA holds the same sole head entry,
   // so its exact fixed-point mass decides without further block reductions or atomics.
@@ -700,22 +742,7 @@ __global__ void __launch_bounds__(NT, MINB)
   }
   cl_arrive();  // all DSMEM traffic of this CTA is done
   if (!normalise) sumf = 1.0f;
-  if (VEC) {
-    float4* o4 = reinterpret_cast<float4*>(odst);
-    for (int i = t; i < len4; i += NT) {
-      float4 x = sd4[i], o = make_float4(0.f, 0.f, 0.f, 0.f);
-      if (radix_keep(x.x, kshift, kprefix)) o.x = x.x / sumf;
-      if (radix_keep(x.y, kshift, kprefix)) o.y = x.y / sumf;
-      if (radix_keep(x.z, kshift, kprefix)) o.z = x.z / sumf;
-      if (radix_keep(x.w, kshift, kprefix)) o.w = x.w / sumf;
-      o4[i] = o;
-    }
-  } else {
-    for (int i = t; i < len; i += NT) {
-      float x = psrc[i];
-      odst[i] = radix_keep(x, kshift, kprefix) ? x / sumf : 0.f;
-    }
-  }
+  rewrite_kept<VEC, NT>(psrc, odst, len, kshift, kprefix, sumf, t);
   cl_wait();  // keep this CTA's shared memory alive until the cluster is done with it
 }
 

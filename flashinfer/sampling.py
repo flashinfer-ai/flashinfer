@@ -721,9 +721,10 @@ def get_sampling_module():
             f"Unsupported dtype {probs.dtype}, expected float32, float16, or bfloat16"
         )
         if maybe_top_k_arr is not None:
-            if maybe_top_k_arr.dtype == torch.int64:
-                maybe_top_k_arr = maybe_top_k_arr.clamp(-1, probs.size(1))
-            maybe_top_k_arr = maybe_top_k_arr.int()
+            if maybe_top_k_arr.dtype not in (torch.int32, torch.int64):
+                maybe_top_k_arr = maybe_top_k_arr.int()
+            if not maybe_top_k_arr.is_contiguous():
+                maybe_top_k_arr = maybe_top_k_arr.contiguous()
         renorm_probs = torch.empty_like(probs)
         module.top_k_renorm_probs(
             probs,
@@ -761,9 +762,10 @@ def get_sampling_module():
             f"Unsupported dtype {logits.dtype}, expected float32, float16, or bfloat16"
         )
         if maybe_top_k_arr is not None:
-            if maybe_top_k_arr.dtype == torch.int64:
-                maybe_top_k_arr = maybe_top_k_arr.clamp(-1, logits.size(1))
-            maybe_top_k_arr = maybe_top_k_arr.int()
+            if maybe_top_k_arr.dtype not in (torch.int32, torch.int64):
+                maybe_top_k_arr = maybe_top_k_arr.int()
+            if not maybe_top_k_arr.is_contiguous():
+                maybe_top_k_arr = maybe_top_k_arr.contiguous()
         mask_logits = torch.empty_like(logits)
 
         module.top_k_mask_logits(
@@ -2258,11 +2260,7 @@ def _top_k_first_fast_path(
     values = values.float()
     if not isinstance(top_k, int):
         # As in the fallback: k < 0 means no top-k, k == 0 is greedy.
-        k = (
-            top_k.clamp(-1, select_k).int()
-            if top_k.dtype == torch.int64
-            else top_k.int()
-        )
+        k = top_k if top_k.dtype in (torch.int32, torch.int64) else top_k.int()
         row_k = torch.where(k < 0, select_k, k.clamp(min=1)).unsqueeze(-1)
         cols = torch.arange(select_k, device=x.device)
         mask = cols >= row_k

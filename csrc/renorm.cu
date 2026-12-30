@@ -67,23 +67,31 @@ void top_k_renorm_probs(TensorView probs, TensorView renorm_probs,
   unsigned int batch_size = probs.size(0);
   unsigned int vocab_size = probs.size(1);
   check_tensor_param(maybe_top_k_arr, probs);
+  CHECK_MAYBE_INPUT_TYPES(maybe_top_k_arr, dl_int32, dl_int64);
   bool has_top_k_arr = maybe_top_k_arr.has_value();
+  if (has_top_k_arr) {
+    CHECK_INPUT(maybe_top_k_arr.value());
+    CHECK_DEVICE(maybe_top_k_arr.value(), probs);
+  }
 
   ffi::CUDADeviceGuard device_guard(probs.device().device_id);
   auto stream = get_stream(probs.device());
 
-  cudaError_t status;
+  cudaError_t status = cudaSuccess;
   auto dtype = probs.dtype();
+  auto id_dtype = has_top_k_arr ? maybe_top_k_arr.value().dtype() : dl_int32;
 
-  // Use radix-based top-k with dtype dispatch for FP32/FP16/BF16
+  // Use radix-based top-k with dtype dispatch for FP32/FP16/BF16 and int32/int64 top_k_arr
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP32_FP16(dtype, c_type, [&] {
-    status = sampling::RadixTopKRenormProbMultiCTA<c_type, int>(
-        static_cast<c_type*>(probs.data_ptr()), static_cast<c_type*>(renorm_probs.data_ptr()),
-        has_top_k_arr ? static_cast<int*>(maybe_top_k_arr.value().data_ptr()) : nullptr, batch_size,
-        sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size,
-        static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()), is_deterministic,
-        stream);
-    return true;
+    return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(id_dtype, id_type, [&] {
+      status = sampling::RadixTopKRenormProbMultiCTA<c_type, id_type>(
+          static_cast<c_type*>(probs.data_ptr()), static_cast<c_type*>(renorm_probs.data_ptr()),
+          has_top_k_arr ? static_cast<id_type*>(maybe_top_k_arr.value().data_ptr()) : nullptr,
+          batch_size, sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size,
+          static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()), is_deterministic,
+          stream);
+      return true;
+    });
   });
 
   TVM_FFI_ICHECK(status == cudaSuccess)
@@ -99,23 +107,31 @@ void top_k_mask_logits(TensorView logits, TensorView mask_logits,
   unsigned int batch_size = logits.size(0);
   unsigned int vocab_size = logits.size(1);
   check_tensor_param(maybe_top_k_arr, logits);
+  CHECK_MAYBE_INPUT_TYPES(maybe_top_k_arr, dl_int32, dl_int64);
   bool has_top_k_arr = maybe_top_k_arr.has_value();
+  if (has_top_k_arr) {
+    CHECK_INPUT(maybe_top_k_arr.value());
+    CHECK_DEVICE(maybe_top_k_arr.value(), logits);
+  }
 
   ffi::CUDADeviceGuard device_guard(logits.device().device_id);
   auto stream = get_stream(logits.device());
 
-  cudaError_t status;
+  cudaError_t status = cudaSuccess;
   auto dtype = logits.dtype();
+  auto id_dtype = has_top_k_arr ? maybe_top_k_arr.value().dtype() : dl_int32;
 
   // Use radix-based top-k with auto-selection (single-CTA for small vocab, multi-CTA for large
-  // vocab)
+  // vocab) and int32/int64 top_k_arr
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP32_FP16(dtype, c_type, [&] {
-    status = sampling::RadixTopKMaskLogitsMultiCTA<c_type, int>(
-        static_cast<c_type*>(logits.data_ptr()), static_cast<c_type*>(mask_logits.data_ptr()),
-        has_top_k_arr ? static_cast<int*>(maybe_top_k_arr.value().data_ptr()) : nullptr, batch_size,
-        sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size,
-        static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()), stream);
-    return true;
+    return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(id_dtype, id_type, [&] {
+      status = sampling::RadixTopKMaskLogitsMultiCTA<c_type, id_type>(
+          static_cast<c_type*>(logits.data_ptr()), static_cast<c_type*>(mask_logits.data_ptr()),
+          has_top_k_arr ? static_cast<id_type*>(maybe_top_k_arr.value().data_ptr()) : nullptr,
+          batch_size, sampling::NormalizeTopK(top_k_val, vocab_size), vocab_size,
+          static_cast<sampling::RadixRowState*>(row_states_buffer.data_ptr()), stream);
+      return true;
+    });
   });
 
   if (status == cudaErrorNotSupported) {

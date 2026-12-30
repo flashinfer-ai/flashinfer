@@ -3252,17 +3252,22 @@ def test_top_p_renorm_probs_specialized_unlisted_shape_takes_the_stock_path(
 
 
 @pytest.mark.parametrize("batch_size,vocab_size", [(7, 248320), (54, 154880)])
+@pytest.mark.parametrize("top_p", [0.95, 1.0])
 def test_top_p_renorm_probs_specialized_uninitialised_output(
-    batch_size, vocab_size, top_p_specialized_enabled
+    batch_size, vocab_size, top_p, top_p_specialized_enabled
 ):
-    # The kernel must not rely on a zero-filled output: every element is written.
+    # The kernel must not rely on a zero-filled output: every element is written (including on
+    # top_p=1.0 where rewrite_kept skips writing zero lanes).
     _skip_unless_sm103()
-    probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=3)
+    probs, tp = _top_p_specialized_inputs(batch_size, vocab_size, seed=3, top_p=top_p)
+    if top_p == 1.0:
+        # Keep top_p == 1.0 directly (bypass _top_p_specialized_robust_top_p lowering it).
+        tp = torch.ones(batch_size, device="cuda", dtype=torch.float32)
     module = _top_p_renorm_specialized._get_module()
     assert module is not None
     out = torch.full_like(probs, float("nan"))
-    module.top_p_renorm_probs_specialized(probs, top_p, out)
-    _assert_top_p_specialized_contract(out, _top_p_specialized_reference(probs, top_p))
+    module.top_p_renorm_probs_specialized(probs, tp, out)
+    _assert_top_p_specialized_contract(out, _top_p_specialized_reference(probs, tp))
 
 
 @pytest.mark.parametrize("kind", [0, 1, 2, 3, 4])
@@ -3385,19 +3390,39 @@ def test_top_p_renorm_probs_specialized_top_p_ge_one_preserves_tail(
     top_p_specialized_enabled,
 ):
     _skip_unless_sm103()
-    batch_size, vocab_size = 4, 248320
+    batch_size, vocab_size = 12, 248320  # allowlisted shape
     probs = torch.zeros(batch_size, vocab_size, device="cuda:0", dtype=torch.float32)
-    probs[:, 0] = 1.0
-    probs[:, -1] = 1e-20
+    probs[:4, 0] = 1.0
+    probs[:4, -1] = 1e-20
     probs[2, 3] = 0.25
     probs[3, 5] = float("nan")
-    tp = torch.tensor([1.0, 1.5, 0.0, 1.0], device="cuda:0", dtype=torch.float32)
+    probs[3, 7] = -0.25
+    # Row 4: all zero (s_fmass == 0.f early exit).
+    # Row 5: all NaN / negative (s_fmass == 0.f early exit, must stay all zero).
+    probs[5, 11] = float("nan")
+    probs[5, 13] = -0.5
+    # Row 6: vanishing row below 0.5e-8f (unnormalised fast bypass).
+    probs[6, 17] = 1e-10
+    # Row 7: non-unit mass (s_fmass == 2.0f) exercising bypass_fast division.
+    probs[7, 0] = 1.5
+    probs[7, 1] = 0.5
+    probs[7, -1] = 1e-20
+    # Row 8: heavy mass (big == true, s_fmass == 100.0f) exercising bypass_fast division.
+    probs[8, 0] = 75.0
+    probs[8, 1] = 25.0
+    # Rows 9-11 stay zero.
+    tp = torch.tensor(
+        [1.0, 1.5, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        device="cuda:0",
+        dtype=torch.float32,
+    )
 
     before = _top_p_specialized_stats()["dispatch_count"]
     out = flashinfer.sampling.top_p_renorm_probs(probs, tp)
     assert _top_p_specialized_stats()["dispatch_count"] == before + 1
-    assert not torch.isnan(out).any()
+    assert torch.isfinite(out).all()
     assert out[3, 5].item() == 0.0
+    assert out[3, 7].item() == 0.0
     for r in (0, 1, 3):
         assert out[r, -1].item() > 0
         assert out[r, 0].item() == pytest.approx(1.0)
@@ -3409,6 +3434,18 @@ def test_top_p_renorm_probs_specialized_top_p_ge_one_preserves_tail(
     )
     assert (out[2] > 0).nonzero().squeeze(-1).tolist() == [0]
     assert out[2, 0].item() == pytest.approx(1.0)
+    assert not out[4].any()
+    assert not out[5].any()
+    assert (out[6] > 0).nonzero().squeeze(-1).tolist() == [17]
+    assert out[6, 17].item() == pytest.approx(1e-10)
+    assert out[7, 0].item() == pytest.approx(0.75)
+    assert out[7, 1].item() == pytest.approx(0.25)
+    torch.testing.assert_close(
+        out[7, -1], torch.tensor(5e-21, device="cuda:0"), atol=0.0, rtol=1e-5
+    )
+    assert out[8, 0].item() == pytest.approx(0.75)
+    assert out[8, 1].item() == pytest.approx(0.25)
+    assert not out[9:].any()
 
 
 def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
@@ -3417,7 +3454,8 @@ def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
     # Rows whose kept mass lies within the 2^-56 fixed-point rounding of the 1e-8 cutoff: the
     # kernel decides on the exact kept mass, not on the rounded fixed-point sum.
     _skip_unless_sm103()
-    batch_size, vocab_size = 5, 154880
+    # Pad to allowlisted shape (12, 154880) so SM103 dispatches the specialized kernel.
+    batch_size, vocab_size = 12, 154880
     below = 1.9531246411852443e-11  # 512 x = 9.999998e-9; its fixed-point sum rounds above 1e-8
     above = 3.300330148059416e-11  # 303 x = 1e-8 + 29.5 * 2^-56; its fixed-point sum rounds below
 
@@ -3433,9 +3471,16 @@ def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
     # row 4: the row-0 entries plus a tail outside the nucleus (top_p 5e-9 keeps the ties)
     probs[4, spread(512)] = below
     probs[4, torch.arange(1000) * 154 + 1] = 1e-15
+    # Rows 5-6 exercise the bypass && !bypass_fast float64 recheck path right around 1e-8f.
+    probs[5, spread(512)] = below
+    probs[6, spread(303)] = above
     probs = probs.float().cuda()
-    tp = torch.tensor([0.5, 0.5, 0.5, 0.5, 5e-9], device="cuda")
+    tp = torch.tensor(
+        [0.5, 0.5, 0.5, 0.5, 5e-9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], device="cuda"
+    )
+    before = _top_p_specialized_stats()["dispatch_count"]
     out = flashinfer.sampling.top_p_renorm_probs(probs, tp)
+    assert _top_p_specialized_stats()["dispatch_count"] == before + 1
 
     # float64 reference: keep the nucleus, divide by its mass unless that mass is <= 1e-8f
     p = probs.double().cpu()
@@ -3450,6 +3495,7 @@ def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
     mass = kept.sum(dim=-1, keepdim=True)
     cut = float(torch.tensor(1e-8, dtype=torch.float32))
     assert mass[0].item() <= cut < mass[1].item() and mass[4].item() <= cut
+    assert mass[5].item() <= cut < mass[6].item()
     ref = torch.where(mass > cut, kept / mass, kept).float()
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out.cpu(), ref, atol=0.0, rtol=1e-6)
@@ -3458,7 +3504,7 @@ def test_top_p_renorm_probs_specialized_unnormalised_cutoff_is_exact(
     # sum of these equal entries is exact).
     monkeypatch.setenv(_TOP_P_SPECIALIZED_KILL_SWITCH, "1")
     stock = flashinfer.sampling.top_p_renorm_probs(probs, tp)
-    torch.testing.assert_close(out[[0, 2]], stock[[0, 2]], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(out[[0, 2, 5]], stock[[0, 2, 5]], atol=0.0, rtol=0.0)
 
 
 def _top_p_specialized_non_unit_rows(vocab_size, g):
@@ -5394,6 +5440,150 @@ def test_top_p_renorm_non_positive_and_mixed(vocab_size, is_deterministic):
     assert (rf_mixed[1] > 0).nonzero().squeeze(-1).tolist() == [0]
     assert rf_mixed[1, 0].item() == pytest.approx(1.0)
     torch.testing.assert_close(rf_mixed[2], expected_full[2], atol=1e-6, rtol=1e-5)
+
+    if vocab_size >= 2048:
+        # On the AIR path (vocab_size >= 2048), top_p >= 1.0 must drop NaN and negative entries
+        # while keeping positive tail entries.
+        dirty_probs = torch.zeros(4, vocab_size, device="cuda:0", dtype=torch.float32)
+        dirty_probs[0, 0] = 0.75
+        dirty_probs[0, 2] = 0.25
+        dirty_probs[0, 5] = float("nan")
+        dirty_probs[0, 7] = -0.25
+        dirty_probs[0, vocab_size - 1] = 1e-9
+        dirty_probs[1] = float("nan")
+        dirty_probs[2] = -0.1
+        dirty_probs[3, 1] = 0.6
+        dirty_probs[3, 4] = 0.4
+        clean_row0 = torch.clamp(torch.nan_to_num(dirty_probs[0], nan=0.0), min=0.0)
+        expected_row0 = clean_row0 / clean_row0.sum()
+        for p_arg in (
+            1.0,
+            1.5,
+            torch.tensor([1.0, 1.5, 1.0, 1.0], device="cuda:0", dtype=torch.float32),
+        ):
+            rd = flashinfer.sampling.top_p_renorm_probs(
+                dirty_probs, p_arg, is_deterministic=is_deterministic
+            )
+            assert torch.isfinite(rd).all()
+            assert rd[0, 5].item() == 0.0
+            assert rd[0, 7].item() == 0.0
+            assert rd[0, vocab_size - 1].item() > 0
+            torch.testing.assert_close(
+                rd[0, vocab_size - 1],
+                expected_row0[vocab_size - 1],
+                atol=0.0,
+                rtol=1e-5,
+            )
+            torch.testing.assert_close(rd[0], expected_row0, atol=1e-6, rtol=1e-5)
+            assert not rd[1].any()
+            assert not rd[2].any()
+            torch.testing.assert_close(rd[3], dirty_probs[3], atol=1e-6, rtol=1e-5)
+        rd_mixed = flashinfer.sampling.top_p_renorm_probs(
+            dirty_probs,
+            torch.tensor([1.0, 1.5, 1.0, 0.0], device="cuda:0", dtype=torch.float32),
+            is_deterministic=is_deterministic,
+        )
+        assert torch.isfinite(rd_mixed).all()
+        assert rd_mixed[0, 5].item() == 0.0 and rd_mixed[0, 7].item() == 0.0
+        assert rd_mixed[0, vocab_size - 1].item() > 0
+        torch.testing.assert_close(
+            rd_mixed[0, vocab_size - 1],
+            expected_row0[vocab_size - 1],
+            atol=0.0,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(rd_mixed[0], expected_row0, atol=1e-6, rtol=1e-5)
+        assert not rd_mixed[1].any()
+        assert not rd_mixed[2].any()
+        assert (rd_mixed[3] > 0).nonzero().squeeze(-1).tolist() == [1]
+        assert rd_mixed[3, 1].item() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("vocab_size", [32, 4096, 65536])
+def test_top_k_renorm_and_mask_int64_top_k(dtype, vocab_size):
+    torch.manual_seed(101)
+    k_vals = [
+        -(1 << 63),
+        -(1 << 40),
+        -(1 << 32),
+        -1,
+        0,
+        1,
+        3,
+        1 << 32,
+        (1 << 32) + 1,
+        1 << 40,
+        (1 << 63) - 1,
+    ]
+    batch_size = len(k_vals)
+    logits = torch.randn(batch_size, vocab_size, device="cuda:0", dtype=dtype)
+    probs = torch.softmax(logits.float(), dim=-1).to(dtype)
+
+    top_k_i64 = torch.tensor(k_vals, device="cuda:0", dtype=torch.int64)
+    top_k_ref = torch.tensor(
+        [
+            vocab_size if k < 0 or k >= vocab_size else (1 if k == 0 else k)
+            for k in k_vals
+        ],
+        device="cuda:0",
+        dtype=torch.int32,
+    )
+    # Non-contiguous strided int64 slice.
+    top_k_wide = torch.zeros(batch_size * 2, device="cuda:0", dtype=torch.int64)
+    top_k_wide[::2] = top_k_i64
+    top_k_strided = top_k_wide[::2]
+    assert not top_k_strided.is_contiguous()
+
+    for k_arg in (top_k_i64, top_k_strided):
+        for is_deterministic in (False, True):
+            got_r = flashinfer.sampling.top_k_renorm_probs(
+                probs, k_arg, is_deterministic=is_deterministic
+            )
+            ref_r = flashinfer.sampling.top_k_renorm_probs(
+                probs, top_k_ref, is_deterministic=is_deterministic
+            )
+            if is_deterministic:
+                assert torch.equal(got_r, ref_r)
+            else:
+                torch.testing.assert_close(got_r, ref_r, rtol=1e-3, atol=1e-3)
+        got_m = flashinfer.sampling.top_k_mask_logits(logits, k_arg)
+        ref_m = flashinfer.sampling.top_k_mask_logits(logits, top_k_ref)
+        assert torch.equal(got_m, ref_m)
+
+    # CUDA graph capture and replay with in-place int64 top_k mutation (no extra clamp kernel).
+    k_graph = torch.zeros(batch_size, device="cuda:0", dtype=torch.int64)
+    out_r = torch.empty_like(probs)
+    out_m = torch.empty_like(logits)
+
+    def _run():
+        out_r.copy_(
+            flashinfer.sampling.top_k_renorm_probs(
+                probs, k_graph, is_deterministic=True
+            )
+        )
+        out_m.copy_(flashinfer.sampling.top_k_mask_logits(logits, k_graph))
+
+    _run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run()
+
+    for fill_val, ref_k in (
+        (0, 1),
+        (-(1 << 63), vocab_size),
+        (1 << 40, vocab_size),
+        (2, 2),
+    ):
+        k_graph.fill_(fill_val)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(
+            out_r,
+            flashinfer.sampling.top_k_renorm_probs(probs, ref_k, is_deterministic=True),
+        )
+        assert torch.equal(out_m, flashinfer.sampling.top_k_mask_logits(logits, ref_k))
 
 
 def test_sampling_degenerate_cuda_graph_capture_and_replay():
