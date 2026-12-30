@@ -14,7 +14,6 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 import torch
 
 from flashinfer.cute_dsl.utils import (
-    current_cuda_stream,
     make_ptr,
     torch_to_cutlass_dtype,
 )
@@ -473,39 +472,40 @@ def moe_unpermute(
         effective_pdl,
         input_is_expanded,
     )
-
+    mapping_ptr = expanded_idx_to_permuted_idx.data_ptr()
+    scales_ptr = topk_scales.data_ptr()
     prev_dev = torch.cuda.current_device()
     switch_dev = dev_idx is not None and dev_idx != prev_dev
     if switch_dev:
         torch.cuda.set_device(dev_idx)
     try:
-        stream = current_cuda_stream()
-        pointers = (
-            make_ptr(
-                cutlass.BFloat16,
-                in_ptr,
-                cute.AddressSpace.gmem,
-                assumed_align=ptr_align,
-            ),
-            make_ptr(
-                cutlass.BFloat16,
-                out_ptr,
-                cute.AddressSpace.gmem,
-                assumed_align=ptr_align,
-            ),
-            make_ptr(
-                cutlass.Int32,
-                expanded_idx_to_permuted_idx.data_ptr(),
-                cute.AddressSpace.gmem,
-            ),
-            make_ptr(
-                torch_to_cutlass_dtype(topk_scales.dtype),
-                topk_scales.data_ptr(),
-                cute.AddressSpace.gmem,
-            ),
-        )
+        stream = torch.cuda.current_stream(output.device).cuda_stream
         compiled = _kernel_cache.get(cache_key)
         if compiled is None:
+            pointers = (
+                make_ptr(
+                    cutlass.BFloat16,
+                    in_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=ptr_align,
+                ),
+                make_ptr(
+                    cutlass.BFloat16,
+                    out_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=ptr_align,
+                ),
+                make_ptr(
+                    cutlass.Int32,
+                    mapping_ptr,
+                    cute.AddressSpace.gmem,
+                ),
+                make_ptr(
+                    torch_to_cutlass_dtype(topk_scales.dtype),
+                    scales_ptr,
+                    cute.AddressSpace.gmem,
+                ),
+            )
             kernel = _MoeFinalizeKernel(
                 hidden_size,
                 top_k,
@@ -516,10 +516,17 @@ def moe_unpermute(
                 slot_batch,
                 vector_bits,
             )
-            compile_fn = partial(cute.compile, kernel, *pointers, num_tokens, stream)
+            compile_fn = partial(
+                cute.compile,
+                kernel,
+                *pointers,
+                num_tokens,
+                cuda.CUstream(stream),
+                options="--enable-tvm-ffi",
+            )
             compiled = _compile_in_process(compile_fn)
             _kernel_cache[cache_key] = compiled
-        compiled(*pointers, num_tokens, stream)
+        compiled(in_ptr, out_ptr, mapping_ptr, scales_ptr, num_tokens, stream)
     finally:
         if switch_dev:
             torch.cuda.set_device(prev_dev)
