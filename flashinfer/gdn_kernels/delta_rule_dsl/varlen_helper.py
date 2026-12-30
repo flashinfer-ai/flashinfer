@@ -306,9 +306,11 @@ def choose_cp_chunk_len_host(
 
     MN precompute launches one CTA per sequence chunk and state head. Pick the
     smallest granularity-aligned chunk length whose safely bounded CTA count is
-    at most one wave. For one sequence on SM12x, shorten that one-wave length
-    to `wave_tail_chunk_len_host` when that is shorter. Short workloads that
-    take the balanced length below return before this step.
+    at most one wave. For one sequence on SM120 (compute capability 12.0),
+    shorten that one-wave length to `wave_tail_chunk_len_host` when that is
+    shorter. SM121 (GB10) keeps the one-wave length; the tail measured slower
+    there. Short workloads that take the balanced length below return before
+    this step.
     """
     assert chunk_len_granularity % 64 == 0
     if total_seqlen is None:
@@ -355,12 +357,7 @@ def choose_cp_chunk_len_host(
         else:
             lo = mid + 1
     chunk_len = lo * chunk_len_granularity
-    if (
-        device_capability is not None
-        and device_capability[0] == 12
-        and num_seqs == 1
-        and total_seqlen == max_seqlen
-    ):
+    if device_capability == (12, 0) and num_seqs == 1 and total_seqlen == max_seqlen:
         tail_chunk_len = wave_tail_chunk_len_host(max_seqlen, num_heads, num_sms)
         if tail_chunk_len is not None:
             chunk_len = min(chunk_len, tail_chunk_len)

@@ -14,7 +14,7 @@
 
 """``use_cp="auto"`` boundaries of ``should_use_cp_host``,
 ``should_use_cp_sm80_host`` and ``should_use_cp_sm110_host``, the SM110 F/P
-ratio, and the SM12x wave-tail CP chunk length.
+ratio, and the SM120 wave-tail CP chunk length.
 
 No CI lane runs SM80 or SM110, so this pins their thresholds without hardware,
 and pins the SM100/SM107/SM120 thresholds of ``should_use_cp_host``.
@@ -146,10 +146,12 @@ def test_wave_tail_chunk_len_keeps_tail_within_half_chunk(num_heads, num_sms) ->
 @pytest.mark.parametrize(
     "cc, device_name, num_seqs, expected",
     [
-        # One sequence on SM12x takes the wave-tail length.
+        # One sequence on SM120 takes the wave-tail length.
         ((12, 0), _RTX_PRO_6000, 1, 4288),
-        # Several sequences, or another architecture, keep the one-wave length.
+        # Several sequences, SM121 (GB10) or another architecture keep the
+        # one-wave length.
         ((12, 0), _RTX_PRO_6000, 2, 15360),
+        ((12, 1), "NVIDIA GB10", 1, 5120),
         ((10, 0), "NVIDIA B200", 1, 5120),
     ],
 )
