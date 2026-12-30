@@ -4722,7 +4722,8 @@ def _mla_cake_memo_state(tuner: AutoTuner) -> Optional[tuple]:
     whether the Cake candidates are switched on). ``None`` when a lookup reads
     sources the generation does not cover, is recorded or is skipped: while
     tuning, with a managed ``autotune_v2`` store, inside an ``autotune_v2``
-    context, under replay diagnostics, with a measurement policy, or while the
+    context, under replay diagnostics, with a measurement policy, with
+    context-scoped tactic overrides, or while the
     thread's ``skip_ops`` names either stage's op.
 
     With a state, ``cake_auto_candidate_open`` is a function of it: not
@@ -4748,6 +4749,8 @@ def _mla_cake_memo_state(tuner: AutoTuner) -> Optional[tuple]:
         or local.strict_replay
         or local.measure is not None
     ):
+        return None
+    if getattr(tuner._override_local, "tactic_overrides_stack", None):
         return None
     stack = getattr(tuner._override_local, "stack", None)
     environ = os.environ

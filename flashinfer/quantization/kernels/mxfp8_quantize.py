@@ -1470,6 +1470,13 @@ def mxfp8_quantize_cute_dsl(
 
     padded_k = ((k + alignment - 1) // alignment) * alignment
 
+    # Both layouts would launch a zero-block grid for an empty batch.
+    if m == 0:
+        return (
+            input.new_empty((0, padded_k), dtype=torch.float8_e4m3fn),
+            input.new_empty((0,), dtype=torch.uint8),
+        )
+
     # The linear layout zero-fills the padding inside the kernel (see
     # `MXFP8QuantizeLinearKernel`), so the unpadded input goes in as it is. The swizzled
     # layouts still read a zero-padded copy.

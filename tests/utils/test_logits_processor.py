@@ -587,6 +587,73 @@ class TestLogitsPipeCompilation:
 class TestLogitsPipeVsSamplingOps:
     """Test LogitsPipe implementations against direct sampling operations"""
 
+    @pytest.mark.parametrize(
+        "processors, sampler, params",
+        [
+            ([], "sampling_from_logits", {}),
+            ([], "sampling_from_probs", {}),
+            ([TopK()], "top_k_sampling_from_probs", {"top_k": 32}),
+            ([TopP()], "top_p_sampling_from_probs", {"top_p": 0.9}),
+            ([MinP()], "min_p_sampling_from_probs", {"min_p": 0.1}),
+            (
+                [TopK(joint_topk_topp=True), TopP()],
+                "top_k_top_p_sampling_from_probs",
+                {"top_k": 32, "top_p": 0.9},
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("per_row", [False, True])
+    def test_sample_seed_offset(self, processors, sampler, params, per_row):
+        set_random_seed(42)
+        logits = torch.randn(3, 256, device="cuda")
+        from_logits = sampler == "sampling_from_logits"
+        x = logits if from_logits else logits.softmax(dim=-1)
+        pipe = LogitsPipe(
+            [*processors, Sample()],
+            input_type=TensorType.LOGITS if from_logits else TensorType.PROBS,
+        )
+        indices = torch.tensor([2, 0, 2, 1, 0], device="cuda", dtype=torch.int32)
+        rows = torch.arange(indices.numel(), device="cuda")
+        seed, offset = (rows + 42, rows * 128) if per_row else (42, 128)
+        kwargs = dict(params, indices=indices, seed=seed, offset=offset)
+        generator = torch.Generator("cuda").manual_seed(123)
+        state = generator.get_state()
+        actual = pipe(x, generator=generator, **kwargs)
+        assert torch.equal(generator.get_state(), state)
+
+        if sampler == "top_k_top_p_sampling_from_probs":
+            kwargs["filter_apply_order"] = "joint"
+        expected = getattr(flashinfer.sampling, sampler)(x, **kwargs)
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.parametrize("kwargs", [{"seed": 17}, {"offset": 128}])
+    def test_sample_incomplete_seed_offset_uses_generator(self, kwargs):
+        pipe = LogitsPipe([Sample()], input_type=TensorType.PROBS, compile=False)
+        probs = torch.full((8, 256), 1 / 256, device="cuda")
+        gen1, gen2 = get_generators()
+        actual = pipe(probs, generator=gen1, **kwargs)
+        expected = flashinfer.sampling.sampling_from_probs(probs, generator=gen2)
+        assert torch.equal(actual, expected)
+        assert torch.equal(gen1.get_state(), gen2.get_state())
+
+    def test_sample_seed_offset_graph_replay(self):
+        set_random_seed(42)
+        pipe = LogitsPipe([TopP(), Sample()])
+        probs = torch.randn(32, 256, device="cuda").softmax(dim=-1)
+        seed = torch.arange(32, device="cuda")
+        offset = torch.zeros_like(seed)
+        kwargs = dict(top_p=0.9, seed=seed, offset=offset)
+        pipe(probs, **kwargs)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = pipe(probs, **kwargs)
+
+        for value in (0, 128, 4096):
+            offset.fill_(value)
+            graph.replay()
+            expected = flashinfer.sampling.top_p_sampling_from_probs(probs, **kwargs)
+            assert torch.equal(actual, expected)
+
     @pytest.mark.parametrize("batch_size", [1, 99, 989])
     @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
     @pytest.mark.parametrize("temperature", [1.0, 0.5, 0.1])

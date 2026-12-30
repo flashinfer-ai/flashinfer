@@ -37,6 +37,7 @@ from .gemm_base import (
     _get_cudnn_plan_index_for_tactic,
     _get_cudnn_workspace_size,
     _cudnn_graph_engine_knob_tactics,
+    _is_valid_cudnn_engine_knob_tactic,
     _retain_cudnn_graph_if_capturing,
     _finalize_cudnn_graph_for_tactic,
     _get_cudnn_override_graph,
@@ -44,7 +45,7 @@ from .gemm_base import (
     _is_cudnn_override_shape_available,
     _check_cudnn_override_shape_availability,
 )
-from .gemm_bf16_fp4 import _unswizzle_sf_128x4
+from .gemm_bf16_fp4 import _check_bf16_fp4_dense_layout, _unswizzle_sf_128x4
 
 if CUDNN_AVAILABLE:
     import cudnn
@@ -553,6 +554,11 @@ def _cudnn_bf16_fp4_runner(tuning_config):
                 )
             return _cudnn_graph_engine_knob_tactics(graph)
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -671,7 +677,7 @@ def _prepare_cudnn(
     k_sf = k // block_size
     # (N, K_sf) uint8 bytes, each byte an FP8-E4M3 per-block scale.
     linear_sf = _unswizzle_sf_128x4(b_descale, n, k_sf).contiguous()
-    return b, linear_sf.view(torch.float8_e4m3fn), alpha
+    return b.contiguous(), linear_sf.view(torch.float8_e4m3fn), alpha
 
 
 def _compute_cudnn(
@@ -684,6 +690,7 @@ def _compute_cudnn(
     block_size: int,
 ) -> torch.Tensor:
     """cuDNN-backend compute with autotuning over the M (token) dimension."""
+    _check_bf16_fp4_dense_layout("cudnn", a=a, b=b, b_descale=b_descale, out=out)
     n = int(b.shape[0])
     k = int(b.shape[1]) * 2
     if a.shape[1] != k:

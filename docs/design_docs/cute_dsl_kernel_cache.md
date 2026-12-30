@@ -83,15 +83,17 @@ CuTe-DSL modules live in `cached_ops/` next to the nvcc modules, one directory p
 ├── fp4_quantization_100/                 # nvcc module (JitSpec + ninja)
 │   ├── fp4_quantization_100.so           #   one multi-function fatbin .so
 │   └── build.ninja, *.o
-├── nvfp4_quantize_sm100a_cute_dsl/        # CuTe-DSL module
+├── nvfp4_quantize_<environment>_sm100a_cute_dsl/  # CuTe-DSL module
 │   ├── meta.json                          #   one per module (invalidation)
 │   ├── swizzled_bfloat16_k4096_sf0_pdl0.o #   one .o per specialization
 │   └── linear_bfloat16_k4096_sf2_pdl1.o
 └── trtllm_gemm/ ...
 ```
 
-The module directory name is `{module_name}_{arch}_cute_dsl`:
+The module directory name is `{module_name}_{environment}_{arch}_cute_dsl`:
 
+- **`{environment}`** fingerprints both CuTe DSL compilers' code generation
+  settings. Each fingerprint has its own objects and metadata.
 - **`{arch}`** is the DSL's compile target — the `CUTE_DSL_ARCH` environment variable when set, else detected from the current device in the DSL's own format. It must be in the name because a `cute.compile` artifact contains code for exactly one architecture. Note that nvcc modules can omit it when they compile fatbins covering every arch.
 - **`_cute_dsl`** marks the toolchain and guarantees no collision with any `JitSpec` URI, following the existing backend-in-suffix convention (`bf16_gemm_cutlass`, `mxfp8_gemm_cutlass`). Nothing in the codebase enumerates `cached_ops/` expecting ninja modules, so co-location is safe, and cache management (`rm -rf ~/.cache/flashinfer/`, `clear_cache_dir()`) covers both kernel types through one root.
 
@@ -111,7 +113,8 @@ match:
 │                              #   depend on it — changing
 │                              #   FLASHINFER_CUDA_ARCH_LIST relocates the
 │                              #   cache and conservatively forces recompiles)
-└── <module>_<arch>_cute_dsl/  # module dir: same op family +
+└── <module>_<environment>_<arch>_cute_dsl/  # module dir: same op family +
+    │                          #   same compiler environment
     │                          #   same DSL compile target (CUTE_DSL_ARCH
     │                          #   else current device)
     ├── meta.json              # module meta: same arch (tripwire), same
@@ -128,6 +131,7 @@ Invalidation is **module-granular**, mirroring ninja's module rebuilds. The per-
 |---|---|
 | `cute_dsl_version` | any `nvidia-cutlass-dsl*` package changes — the fingerprint covers the whole compiler stack (`nvidia-cutlass-dsl==X;...-libs-base==X;...-libs-cu13==X`), since the codegen backend lives in the libs packages and the CUDA-family variant is encoded in the package *name* |
 | `source_sha256` | any file in `extra_key_files` changes (kernel-defining sources) |
+| `cute_dsl_compile_environment` | different compiler environment settings select a different directory |
 | `arch` | never, through normal operation — the compile target is already encoded in the directory name, so a target change routes to a different module dir. Kept as a tripwire against out-of-band directory copies across architectures (a cross-arch `.o` JITLinks fine and would otherwise only fail at kernel launch). |
 
 A kernel artifact is valid if and only if its `.o` exists **and** the module `meta.json` matches the expected values. On mismatch the whole module directory is wiped and repopulated lazily. FlashInfer version and nvcc-arch-list changes are already handled by the workspace path.

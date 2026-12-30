@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from . import env as jit_env
+from ._cuda_architecture import provider_cute_dsl_targets
 from .cute_dsl_core import JitSpecCuteDsl, sanitize_symbol_name
 
 _META_FILENAME = "meta.json"
@@ -60,6 +61,10 @@ def get_aot_operations() -> tuple:
     from ..cute_dsl.attention.monolithic.mla_decode_aot import MLA_MONO_AOT_OPERATIONS
     from ..cute_dsl.attention.wrappers.batch_hca_aot import HCA_DECODE_AOT_OPERATIONS
     from ..fused_moe.cute_dsl.sm90_moe_aot import SM90_MOE_AOT_OPERATIONS
+    from ..gdn_kernels.gdn_delta_rule_dsl_aot import (
+        GDN_DELTA_RULE_DSL_AOT_OPERATIONS,
+    )
+    from ..gdn_kernels.gdn_prefill_aot import GDN_PREFILL_AOT_OPERATIONS
     from ..gemm.gemm_mm_fp4_cute_dsl_aot import MM_FP4_CUTE_DSL_AOT_OPERATION
     from ..gemm.gemm_mm_mxfp8_cute_dsl_aot import MM_MXFP8_CUTE_DSL_AOT_OPERATION
     from ..gdn_kernels.gdn_decode_mtp_aot import GDN_MTP_AOT_OPERATIONS
@@ -77,6 +82,8 @@ def get_aot_operations() -> tuple:
         *HCA_DECODE_AOT_OPERATIONS,
         *SM90_MOE_AOT_OPERATIONS,
         *GDN_MTP_AOT_OPERATIONS,
+        *GDN_PREFILL_AOT_OPERATIONS,
+        *GDN_DELTA_RULE_DSL_AOT_OPERATIONS,
     )
 
 
@@ -125,10 +132,19 @@ def compile_and_package_cute_dsl(
 
     Returns ``{module_dir_name: number of kernels}``.
     """
-    from ..gemm.gemm_bf16_cute_dsl_precompile import cap_cute_dsl_compile_workers
-
     if operations is None:
         operations = get_aot_operations()
+    summary = {}
+    for target in provider_cute_dsl_targets(arch):
+        summary.update(
+            _compile_and_package_target(target, out_dir, operations, workers)
+        )
+    return summary
+
+
+def _compile_and_package_target(arch, out_dir, operations, workers):
+    from ..gemm.gemm_bf16_cute_dsl_precompile import cap_cute_dsl_compile_workers
+
     selected = [op for op in operations if arch in op.architectures]
     if len({op.module_name for op in selected}) != len(selected):
         raise ValueError("Duplicate CuTe-DSL AOT module names")
@@ -212,9 +228,10 @@ def main() -> None:
     if args.module:
         operations = tuple(op for op in operations if op.module_name in args.module)
     if args.list:
-        for op in operations:
-            if args.arch in op.architectures:
-                print(op.module_name, len(op.configs(args.arch)))
+        for target in provider_cute_dsl_targets(args.arch):
+            for op in operations:
+                if target in op.architectures:
+                    print(op.module_name, len(op.configs(target)))
         return
     if args.build_dir is not None:
         jit_env.FLASHINFER_JIT_DIR = args.build_dir

@@ -2,10 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blackwell low-M BF16/FP16 GEMM with an in-kernel cluster split-K reduction.
 
-Each cluster rank accumulates an exact K slice in FP32. Peers publish partials
-to rank 0 through DSMEM; rank 0 reduces, casts, and stores once. The public
+Each cluster rank accumulates an exact K slice in FP32. The public
 ``A[M, K] @ B[K, N]`` problem is swapped internally, so tile dimensions below
 use kernel coordinates: kernel-M carries public N and kernel-N carries public M.
+
+Split-K reduce-scatter epilogue:
+  * Each epilogue thread holds its TMEM fragment as 16 B chunks (4 FP32 values).
+    The chunks are split over min(split_k, chunks) owner ranks; shares differ by
+    at most one chunk, and each share is a contiguous token range of the tile.
+  * Every rank sends the other owners' chunks from registers (st.async.v4 into
+    the owner's mailbox slot, crediting its reduce mbarrier).
+  * Each owner waits on its mbarrier, starts from its own partial and adds the
+    peers' slots in rank order (FADD2; deterministic run-to-run, though the FP32
+    summation order differs per owner), casts, and stores its token range.
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
     split_peer_store_config,
     store_tile_to_peers,
 )
+from flashinfer.gemm.kernels.epilogue_utils import tcgen05_fence as _tcgen05_fence
 
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
 _SMEM_CAPACITY_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
@@ -41,20 +51,31 @@ _CTA_K = 128
 #: Kernel-M tiles; 64 increases CTA count for low-M decode shapes.
 _SUPPORTED_MMA_M = (64, 128)
 
-#: Kernel-N carries public M, which is limited to 32.
-_SUPPORTED_MMA_N = (8, 16, 32)
+#: Kernel-N carries public M; a larger M runs more token tiles.
+_SUPPORTED_MMA_N = tuple(range(8, 129, 8))
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
-_SUPPORTED_SPLIT_K = (1, 2, 3, 4)
+_SUPPORTED_SPLIT_K = (1, 2, 3, 4, 8)
 
-#: Additional cluster-K sizes autotuned on SM107, where they were measured.
-_SM107_SPLIT_K = (8,)
+#: Largest public M this split-K kernel serves.
+_MAX_M = 256
 
-#: Largest public M this low-M policy serves.
-_MAX_M = 32
+#: Largest public M profiled by the M <= 32 multi-stage sweep; larger M uses a
+#: tighter pruning rule in ``_prune_autotune_tactics`` (<= 4 token tiles, deepest
+#: SMEM stage per config).
+_LOW_M_SWEEP_MAX_M = 32
 
 #: Bytes per FP32 partial exchanged through DSMEM.
 _FP32_BYTES = 4
+
+#: Epilogue threads (warps 4-7), and FP32 values per 16 B DSMEM store of each.
+_EPILOG_THREADS = 128
+_CHUNK_VALUES = 4
+
+#: Named barrier ordering PDL launch_dependents after TMEM allocation (MMA warp + one DMA warp).
+# Uses ID 2 to stay distinct from barrier 0 (CTA sync) and barrier 1 (store_tile_to_peers).
+_PDL_TMEM_READY_BARRIER_ID = 2
+_PDL_TMEM_READY_THREADS = 64
 
 #: DSMEM mailbox base alignment, in bytes.
 _MAILBOX_ALIGN_BYTES = 128
@@ -77,6 +98,7 @@ _TMA_STRIDE_ALIGN_BYTES = 16
 #: A/B pipeline stage bounds. One stage is useful only for a single K tile.
 _MIN_AB_STAGES = 1
 _DEFAULT_MIN_AB_STAGES = 2
+_DEFAULT_MAX_AB_STAGES = 12
 _MAX_AB_STAGES = 18
 
 
@@ -94,11 +116,22 @@ def _align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+def _owner_chunks(tactic: SplitKTactic) -> tuple[tuple[int, int], ...]:
+    """(first, count) of each reduce owner's 16 B register chunks per epilogue thread."""
+    chunks = tactic.mma_m * tactic.mma_n // _EPILOG_THREADS // _CHUNK_VALUES
+    owners = min(tactic.split_k, chunks)
+    base, extra = divmod(chunks, owners)
+    return tuple((g * base + min(g, extra), base + (g < extra)) for g in range(owners))
+
+
+@functools.cache
 def _smem_bytes(
     tactic: SplitKTactic,
     ab_stages: int,
+    reduce_scatter: bool = False,
 ) -> int:
-    """Mirror the device allocator's shared-memory layout."""
+    """Mirror the device allocator's shared-memory layout; the reduce-scatter
+    mailbox holds only the largest owner share."""
     cursor = (
         _align_up(
             tactic.mma_m * _CTA_K * _AB_ELEMENT_BYTES * ab_stages,
@@ -119,7 +152,15 @@ def _smem_bytes(
     return (
         _align_up(
             _align_up(cursor, _MAILBOX_ALIGN_BYTES)
-            + (tactic.split_k - 1) * tactic.mma_m * tactic.mma_n * _FP32_BYTES,
+            + (tactic.split_k - 1)
+            * (
+                _EPILOG_THREADS
+                * _CHUNK_VALUES
+                * _FP32_BYTES
+                * max(count for _, count in _owner_chunks(tactic))
+                if reduce_scatter
+                else tactic.mma_m * tactic.mma_n * _FP32_BYTES
+            ),
             _MBARRIER_BYTES,
         )
         + _MBARRIER_BYTES
@@ -133,10 +174,16 @@ def _arch(device_index: int) -> str:
     return "sm_100"
 
 
+@functools.cache
+def _smem_capacity_bytes_for_arch(arch: str) -> int:
+    return utils.get_smem_capacity_in_bytes(arch)
+
+
 def _smem_capacity_bytes(device_index: int) -> int:
-    return utils.get_smem_capacity_in_bytes(_arch(device_index))
+    return _smem_capacity_bytes_for_arch(_arch(device_index))
 
 
+@functools.cache
 def _max_ab_stages_for(
     tactic: SplitKTactic,
     smem_capacity: int,
@@ -145,7 +192,7 @@ def _max_ab_stages_for(
         (
             stages
             for stages in range(_MAX_AB_STAGES, -1, -1)
-            if _smem_bytes(tactic, stages) <= smem_capacity
+            if _smem_bytes(tactic, stages, reduce_scatter=True) <= smem_capacity
         ),
         0,
     )
@@ -169,7 +216,7 @@ def validate_tactic(
         raise ValueError(f"unsupported mma_m={tactic.mma_m}")
     if tactic.mma_n not in _SUPPORTED_MMA_N:
         raise ValueError(f"unsupported mma_n={tactic.mma_n}")
-    if tactic.split_k not in _SUPPORTED_SPLIT_K + _SM107_SPLIT_K:
+    if tactic.split_k not in _SUPPORTED_SPLIT_K:
         raise ValueError(f"unsupported split_k={tactic.split_k}")
     if not _MIN_AB_STAGES <= tactic.ab_stages <= _MAX_AB_STAGES:
         raise ValueError(
@@ -177,7 +224,7 @@ def validate_tactic(
             f"got {tactic.ab_stages}"
         )
     if not 1 <= m <= _MAX_M:
-        raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
+        raise ValueError(f"requires 1 <= M <= {_MAX_M}, got {m}")
     if n <= 0:
         raise ValueError(f"N must be positive, got {n}")
     if k <= 0 or k % _CTA_K:
@@ -187,7 +234,7 @@ def validate_tactic(
             f"K={k} with CTA_K={_CTA_K} does not divide evenly across "
             f"split_k={tactic.split_k}"
         )
-    smem_bytes = _smem_bytes(tactic, tactic.ab_stages)
+    smem_bytes = _smem_bytes(tactic, tactic.ab_stages, reduce_scatter=True)
     if smem_bytes > smem_capacity:
         raise ValueError(
             f"tactic {tactic} needs {smem_bytes} B of shared memory but only "
@@ -203,20 +250,19 @@ def autotune_tactics(
     *,
     smem_capacity: int | None = None,
 ) -> list[SplitKTactic]:
-    """Return valid tactics in the shape-specific stage window.
+    """Return valid tactics in the shape-specific stage window (M <= 256).
 
     ``smem_capacity`` defaults to the current device's per-CTA capacity.
     """
+    if not 1 <= m <= _MAX_M:
+        return []
     device = _torch.cuda.current_device()
     if smem_capacity is None:
         smem_capacity = _smem_capacity_bytes(device)
-    split_ks: tuple[int, ...] = _SUPPORTED_SPLIT_K
-    if _arch(device) == "sm_107":
-        split_ks += _SM107_SPLIT_K
     tactics: list[SplitKTactic] = []
     for mma_m in _SUPPORTED_MMA_M:
         for mma_n in _SUPPORTED_MMA_N:
-            for split_k in split_ks:
+            for split_k in _SUPPORTED_SPLIT_K:
                 min_stages = _MIN_AB_STAGES if k == _CTA_K else _DEFAULT_MIN_AB_STAGES
                 base = SplitKTactic(mma_m, mma_n, split_k, min_stages)
                 try:
@@ -225,7 +271,7 @@ def autotune_tactics(
                     continue
                 max_stages = _max_ab_stages_for(base, smem_capacity)
                 # Short K favors shallow pipelines; for long K the in-flight
-                # floor in _keep_autotune_tactic prunes the shallow stages.
+                # floor in _prune_autotune_tactics prunes the shallow stages.
                 if k <= 4 * _CTA_K:
                     max_stages = min(max_stages, 6)
                 # Retain a non-wrapping power-of-two ring for cheap stage indexing.
@@ -241,19 +287,17 @@ def autotune_tactics(
         return tactics
     default = default_tactic(m, n, k)
     sm_count = _torch.cuda.get_device_properties(device).multi_processor_count
-    return [
-        t
-        for t in tactics
-        if t == default
-        or _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count)
-    ]
+    return _prune_autotune_tactics(tactics, default, m, n, k, device, sm_count)
 
 
 @functools.cache
 def _max_active_clusters(device_index: int, split_k: int) -> int:
     # HardwareInfo reads attributes of device_id (default 0) and loads its probe
-    # kernel in the current context, so both must name the same device.
+    # kernel in the current context, so both must name the same device and the
+    # primary context must already be initialized.
+    _torch.cuda.init()
     with _torch.cuda.device(device_index):
+        _torch.cuda.current_stream(device_index)
         return utils.HardwareInfo(device_id=device_index).get_max_active_clusters(
             split_k
         )
@@ -264,7 +308,15 @@ def _max_active_clusters(device_index: int, split_k: int) -> int:
 _WEIGHT_BYTES_IN_FLIGHT = 9 * 64 * _CTA_K * 2
 
 
-def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> bool:
+def _prune_autotune_tactics(
+    tactics: list[SplitKTactic],
+    default: SplitKTactic,
+    m: int,
+    n: int,
+    k: int,
+    device: int,
+    sm_count: int,
+) -> list[SplitKTactic]:
     """Keep the tactics that can beat the default; see the rules below.
 
     The rules are the same on every GPU; SM count and cluster capacity are
@@ -276,111 +328,147 @@ def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> boo
     target stage per config; the deeper stages only add tactics.
     """
 
-    def tiles(x):
-        return (m + x.mma_n - 1) // x.mma_n
+    def tiles(mma_n: int) -> int:
+        return (m + mma_n - 1) // mma_n
 
-    def grid(x):
-        return (n + x.mma_m - 1) // x.mma_m * tiles(x) * x.split_k
+    def grid(x: SplitKTactic) -> int:
+        return (n + x.mma_m - 1) // x.mma_m * tiles(x.mma_n) * x.split_k
 
-    def fits(x):
+    def fits(x: SplitKTactic) -> bool:
         capacity = (
             sm_count if x.split_k == 1 else _max_active_clusters(device, x.split_k)
         )
         return grid(x) // x.split_k <= capacity
 
-    def unpadded(x):
-        # A narrower mma_n covering M with as many token tiles is pure padding.
-        return not any(
-            w < x.mma_n and (m + w - 1) // w == tiles(x) for w in _SUPPORTED_MMA_N
-        )
+    # A narrower mma_n covering M with as many token tiles is pure padding.
+    # Above M=32, cap token_tiles at 4 to avoid excessive weight reloads and
+    # keep the autotune candidate set small (<= 8 tactics per shape).
+    kept_mma_n = {
+        mn
+        for mn in _SUPPORTED_MMA_N
+        if not any(w < mn and tiles(w) == tiles(mn) for w in _SUPPORTED_MMA_N)
+        and (m <= _LOW_M_SWEEP_MAX_M or tiles(mn) <= 4)
+    }
+    cands = [x for x in tactics if x.mma_n in kept_mma_n]
+    if not cands:
+        return [t for t in tactics if t == default]
 
-    if not unpadded(t):
-        return False
-    cands = [x for x in tactics if unpadded(x)]
-    # mma_m=128 halves the CTAs; it only won on long, wide shapes where the
-    # 64-row tile at the same (mma_n, split_k) cannot fit one wave.
-    if t.mma_m == 128 and (
-        n < 2048
-        or k < 2048
-        or any(
-            x.mma_m == 64 and (x.mma_n, x.split_k) == (t.mma_n, t.split_k) and fits(x)
-            for x in cands
-        )
-    ):
-        return False
+    min_mma_n = min(x.mma_n for x in cands)
+    fits_64 = {(x.mma_n, x.split_k) for x in cands if x.mma_m == 64 and fits(x)}
+    fullest: dict[int, int] = {}
+    same_n_map: dict[int, list[SplitKTactic]] = {}
+    for x in cands:
+        same_n_map.setdefault(x.mma_n, []).append(x)
+        if fits(x):
+            fullest[x.mma_n] = max(fullest.get(x.mma_n, 0), grid(x))
 
-    def fullest(mma_n):
-        return max((grid(x) for x in cands if x.mma_n == mma_n and fits(x)), default=0)
+    # Grid fill thresholds per mma_n.
+    min_grid_by_n: dict[int, int] = {}
+    best_fit_by_n: dict[int, tuple[int, float]] = {}
+    for mn, same_n in same_n_map.items():
+        fitting = [x for x in same_n if fits(x)]
+        if not fitting:
+            min_grid_by_n[mn] = min(grid(x) for x in same_n)
+        else:
+            best = max(grid(x) for x in fitting)
+            split = min(x.split_k for x in fitting if grid(x) == best)
+            alpha = 0.5 if k // _CTA_K // split <= 2 else 0.75
+            best_fit_by_n[mn] = (best, alpha)
 
-    # A coarser mma_n saves a weight pass but halves the CTAs; keep it only
-    # when its fullest one-wave grid still occupies >= 40% of the SMs.
-    if t.mma_n > min(x.mma_n for x in cands) and fullest(t.mma_n) < 0.4 * sm_count:
-        return False
-    # Grid fill per mma_n: one-wave grids within 0.75x of the fullest; split 1
-    # (no DSMEM reduction) down to 0.5x, and any split when the fullest grid
-    # leaves each CTA <= 2 K blocks.  Without a one-wave grid keep the smallest.
-    same_n = [x for x in cands if x.mma_n == t.mma_n]
-    fitting = [x for x in same_n if fits(x)]
-    if not fitting:
-        if grid(t) != min(grid(x) for x in same_n):
+    windows: dict[tuple[int, int, int], list[int]] = {}
+    for x in tactics:
+        windows.setdefault((x.mma_m, x.mma_n, x.split_k), []).append(x.ab_stages)
+    for w in windows.values():
+        w.sort()
+
+    def keep(t: SplitKTactic) -> bool:
+        if t.mma_n not in kept_mma_n:
             return False
-    else:
-        best = max(grid(x) for x in fitting)
-        split = min(x.split_k for x in fitting if grid(x) == best)
-        alpha = 0.5 if k // _CTA_K // split <= 2 else 0.75
-        if not fits(t) or not (
-            grid(t) >= alpha * best or (t.split_k == 1 and 2 * grid(t) >= best)
-        ):
+        # mma_m=128 halves the CTAs; it only won on long, wide shapes where the
+        # 64-row tile at the same (mma_n, split_k) cannot fit one wave.
+        if t.mma_m == 128 and (n < 2048 or k < 2048 or (t.mma_n, t.split_k) in fits_64):
             return False
-    # ab_stages: the shallowest window stage reaching the in-flight target and
-    # every deeper one, else the deepest stage the window allows.
-    window = sorted(
-        x.ab_stages
-        for x in tactics
-        if x.mma_m == t.mma_m and (x.mma_n, x.split_k) == (t.mma_n, t.split_k)
-    )
-    deep = [s for s in window if t.mma_m * _CTA_K * 2 * s >= _WEIGHT_BYTES_IN_FLIGHT]
-    return t.ab_stages >= (deep[0] if deep else window[-1])
+        # A coarser mma_n saves a weight pass but halves the CTAs; keep it only
+        # when its fullest one-wave grid still occupies >= 40% of the SMs.
+        if t.mma_n > min_mma_n and fullest.get(t.mma_n, 0) < 0.4 * sm_count:
+            return False
+        # Grid fill per mma_n: one-wave grids within 0.75x of the fullest; split 1
+        # (no DSMEM reduction) down to 0.5x, and any split when the fullest grid
+        # leaves each CTA <= 2 K blocks.  Without a one-wave grid keep the smallest.
+        if t.mma_n not in best_fit_by_n:
+            if grid(t) != min_grid_by_n[t.mma_n]:
+                return False
+        else:
+            best, alpha = best_fit_by_n[t.mma_n]
+            if not fits(t) or not (
+                grid(t) >= alpha * best or (t.split_k == 1 and 2 * grid(t) >= best)
+            ):
+                return False
+        # ab_stages: for M <= 32, keep the shallowest window stage reaching the
+        # in-flight target and every deeper one; for M > 32, keep only the deepest
+        # SMEM-fitting stage per (mma_m, mma_n, split_k) to bound autotune cost.
+        window = windows[(t.mma_m, t.mma_n, t.split_k)]
+        if m > _LOW_M_SWEEP_MAX_M:
+            return t.ab_stages == window[-1]
+        deep = [
+            s for s in window if t.mma_m * _CTA_K * 2 * s >= _WEIGHT_BYTES_IN_FLIGHT
+        ]
+        return t.ab_stages >= (deep[0] if deep else window[-1])
+
+    return [t for t in tactics if t == default or keep(t)]
 
 
 def default_tactic(m: int, n: int, k: int) -> SplitKTactic:
-    """Choose the default occupancy-oriented tactic."""
-    if n <= 512:
-        mma_m = 64
-        mma_n = 16 if n == 512 and m > 24 else 8
-        requested_split = 4
-    else:
-        mma_n = 8 if m <= 8 else 16 if m <= 16 else 32
-        if n <= 3072:
-            mma_m = 128 if m <= 16 else 64
-            requested_split = 4 if m <= 16 else 2
-        elif n < 8192:
-            mma_m = 64
-            requested_split = 2
-        else:
-            mma_m = 128 if k <= 1024 and m <= 24 else 64
-            requested_split = 1
+    """Choose the default tactic: the fullest one-wave grid.
 
-    if k <= 4 * _CTA_K:
-        requested_split = 1
-    split_k = next(
-        split_k
-        for split_k in reversed(_SUPPORTED_SPLIT_K)
-        if split_k <= requested_split and (k // _CTA_K) % split_k == 0
-    )
+    One token tile (the narrowest ``mma_n`` covering M) and 64-row weight
+    tiles, stepping up to 128-row tiles when 64-row tiles spill past one wave
+    and 128-row tiles fit; split K as far as the clusters still fit one
+    co-resident wave (the rule ``_prune_autotune_tactics`` keeps), on the current
+    device.
+    """
+    mma_n = next((w for w in _SUPPORTED_MMA_N if w >= m), _SUPPORTED_MMA_N[-1])
+    token_tiles = (m + mma_n - 1) // mma_n
+    device = _torch.cuda.current_device()
+    sm_count = _torch.cuda.get_device_properties(device).multi_processor_count
+    clusters_64 = (n + 63) // 64 * token_tiles
+    clusters_128 = (n + 127) // 128 * token_tiles
+    if k > 2 * _CTA_K and clusters_64 > sm_count and clusters_128 <= sm_count:
+        mma_m = 128
+        clusters = clusters_128
+    else:
+        mma_m = 64
+        clusters = clusters_64
+    split_k = 1
+    if k > 4 * _CTA_K:
+        split_k = next(
+            (
+                s
+                for s in reversed(_SUPPORTED_SPLIT_K[1:])
+                if (k // _CTA_K) % s == 0
+                and clusters <= _max_active_clusters(device, s)
+            ),
+            1,
+        )
     tactic = SplitKTactic(mma_m, mma_n, split_k, _MIN_AB_STAGES)
-    max_stages = _max_ab_stages_for(tactic, _SMEM_CAPACITY_BYTES)
+    max_stages = min(
+        _max_ab_stages_for(tactic, _smem_capacity_bytes(device)),
+        _DEFAULT_MAX_AB_STAGES,
+    )
+    min_stages = _MIN_AB_STAGES if k == _CTA_K else _DEFAULT_MIN_AB_STAGES
+    ab_stages = (
+        _MIN_AB_STAGES
+        if k == _CTA_K
+        else _DEFAULT_MIN_AB_STAGES
+        if k <= 2 * _CTA_K and m > 8
+        else min(max_stages, 6)
+        if k <= 4 * _CTA_K
+        else max_stages
+    )
+    k_tiles_per_rank = k // _CTA_K // split_k
     tactic = dataclasses.replace(
         tactic,
-        ab_stages=(
-            _MIN_AB_STAGES
-            if k == _CTA_K
-            else _DEFAULT_MIN_AB_STAGES
-            if k <= 2 * _CTA_K and m > 8
-            else min(max_stages, 6)
-            if k <= 4 * _CTA_K
-            else max_stages
-        ),
+        ab_stages=max(min_stages, min(ab_stages, k_tiles_per_rank)),
     )
     validate_tactic(tactic, m, n, k)
     return tactic
@@ -489,27 +577,6 @@ def _mbarrier_wait_acquire_cluster(
     )
 
 
-@dsl_user_op
-def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
-    """``tcgen05.fence::{before,after}_thread_sync`` around an mbarrier hand-off of
-    tcgen05 work (PTX ISA canonical tcgen05 synchronization patterns)."""
-    llvm.inline_asm(
-        None,
-        [],
-        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
-        "",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-#: Rank that gathers partials and stores the output.
-OWNER_RANK = 0
-
-
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
@@ -524,7 +591,6 @@ class SplitKDenseGemmKernel:
     ) -> None:
         self.peer_store = peer_store
         self.acc_dtype = cutlass.Float32
-        # Dynamic SMEM requested at launch: the capacity of ``arch``.
         self.arch = arch
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
@@ -535,7 +601,7 @@ class SplitKDenseGemmKernel:
         self.has_bias = has_bias
 
         self.threads_per_cta = 256
-        self.epilog_threads = 128
+        self.epilog_threads = _EPILOG_THREADS
         self.mma_tiler_mn = (tactic.mma_m, tactic.mma_n)
         self.cta_group = tcgen05.CtaGroup.ONE
         self.tma_op = cute_ext.OperationTypeEnum.SM90_TMA_LOAD
@@ -548,10 +614,14 @@ class SplitKDenseGemmKernel:
                 f"{values_per_thread} "
                 "values per epilogue thread; remote stores require a multiple of 4"
             )
-        self.mailbox_elements = (
-            (tactic.split_k - 1) * self.epilog_threads * values_per_thread
+        # Per owner rank: the (first, count) chunks it reduces and stores.
+        self.owner_chunks = _owner_chunks(tactic)
+        self.reduce_owners = len(self.owner_chunks)
+        # Compact dynamic SMEM sizing lets multiple CTAs share an SM when the
+        # pipeline and mailbox fit well under per-CTA capacity.
+        self.launch_smem_bytes = _smem_bytes(
+            tactic, tactic.ab_stages, reduce_scatter=True
         )
-        self.expected_transaction_bytes = self.mailbox_elements * _FP32_BYTES
 
     @cute.experimental.jit
     def __call__(
@@ -572,7 +642,7 @@ class SplitKDenseGemmKernel:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes(self.arch)),
+            smem=cute.Int64(self.launch_smem_bytes),
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -667,7 +737,12 @@ class SplitKDenseGemmKernel:
             mailbox = cute_ext.allocate(
                 cutlass.Float32,
                 cute.AddressSpace.smem,
-                cute.make_layout(self.mailbox_elements),
+                cute.make_layout(
+                    (self.split_k - 1)
+                    * self.epilog_threads
+                    * _CHUNK_VALUES
+                    * max(count for _, count in self.owner_chunks)
+                ),
                 alignment=_MAILBOX_ALIGN_BYTES,
             )
             bar_reduce = cute_ext.allocate(
@@ -687,10 +762,12 @@ class SplitKDenseGemmKernel:
             peer_store_operands = (sA, mC, bidx, n_idx, peer_args)
 
         if warp_idx == 0:
+            # Lane i initializes stage i (stages <= 32).
+            lane_idx = cute.arch.lane_idx()
+            if lane_idx < stages:
+                cute.arch.mbarrier_init(bar_full + lane_idx, 2)
+                cute.arch.mbarrier_init(bar_empty + lane_idx, 1)
             with cute.arch.elect_one():
-                for i in range(stages):
-                    cute.arch.mbarrier_init(bar_full + i, 2)
-                    cute.arch.mbarrier_init(bar_empty + i, 1)
                 cute.arch.mbarrier_init(bar_tma_epilog, 32)
                 cute.arch.mbarrier_init(bar_mma_epilog, 1)
                 cute.arch.mbarrier_init(bar_tmem_alloc, 160)
@@ -701,17 +778,14 @@ class SplitKDenseGemmKernel:
 
         cute.arch.mbarrier_init_fence()
         if cutlass.const_expr(self.split_k > 1):
-            # Publish peer barriers before cross-CTA stores.
+            # Publish peer barriers before cross-CTA stores; the epilogue waits
+            # on the cluster barrier while DMA/MMA proceed locally.
             cute.arch.cluster_arrive_relaxed()
-        else:
-            cute.arch.barrier()
+        cute.arch.barrier()
 
         # Host validation guarantees an equal, tail-free K partition.
         k_tile_count = cute.size(mA, mode=[1]) // self.cta_k // self.split_k
         k_tile_start = split_rank * k_tile_count
-
-        if cutlass.const_expr(self.split_k > 1):
-            cute.arch.cluster_wait()
 
         # Warp 3 is idle; warps 4-7 run the epilogue.
         if warp_idx == 0:
@@ -768,6 +842,10 @@ class SplitKDenseGemmKernel:
                 bar_reduce,
                 split_rank,
                 peer_store_operands=peer_store_operands,
+                residue_mn=(
+                    mC.layout.shape[0] - bidx * self.cta_m,
+                    mC.layout.shape[1] - n_idx * self.cta_n,
+                ),
             )
 
     @cute.experimental.jit
@@ -789,6 +867,10 @@ class SplitKDenseGemmKernel:
             if cutlass.const_expr(self.peer_store is not None):
                 # A pre-pushed consumer reads the epoch at launch: release it only after
                 # this wait, once every earlier push-plane kernel has finished.
+                cute.arch.barrier(
+                    barrier_id=_PDL_TMEM_READY_BARRIER_ID,
+                    number_of_threads=_PDL_TMEM_READY_THREADS,
+                )
                 cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)
@@ -815,6 +897,10 @@ class SplitKDenseGemmKernel:
                 empty_phase = empty_phase ^ 1
 
         if cutlass.const_expr(is_a and self.use_pdl and self.peer_store is None):
+            cute.arch.barrier(
+                barrier_id=_PDL_TMEM_READY_BARRIER_ID,
+                number_of_threads=_PDL_TMEM_READY_THREADS,
+            )
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -849,11 +935,19 @@ class SplitKDenseGemmKernel:
         mma_inst_tile_k: cutlass.Constexpr,
         k_tile_count: cutlass.Int32,
     ):
-        num_tmem_cols = 256
+        # Allocate the minimum power-of-two TMEM columns (>= 32) covering cta_n
+        num_tmem_cols = max(32, 1 << (self.cta_n - 1).bit_length())
         cute.arch.alloc_tmem(num_tmem_cols, tmem_base_ptr, is_two_cta=False)
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+        if cutlass.const_expr(self.use_pdl):
+            # Ensure TMEM allocation completes before a PDL-triggered dependent
+            # CTA can co-reside on this SM and claim TMEM columns.
+            cute.arch.barrier_arrive(
+                barrier_id=_PDL_TMEM_READY_BARRIER_ID,
+                number_of_threads=_PDL_TMEM_READY_THREADS,
+            )
 
         tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
         accumulator = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 0]
@@ -890,6 +984,12 @@ class SplitKDenseGemmKernel:
         _tcgen05_fence(before=False)
         cute.arch.dealloc_tmem(tmem_ptr, num_tmem_cols, is_two_cta=False)
 
+    def _slot(self, slot, value_idx, share, epi_tid):
+        # [slot][chunk][thread][4]: a warp's 16 B accesses are contiguous.
+        return (
+            (slot * (share // 4) + value_idx // 4) * self.epilog_threads + epi_tid
+        ) * 4 + value_idx % 4
+
     @cute.experimental.jit
     def epilog_warp(
         self,
@@ -907,6 +1007,7 @@ class SplitKDenseGemmKernel:
         bar_reduce,
         split_rank: cutlass.Int32,
         peer_store_operands=None,
+        residue_mn=None,
     ):
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
@@ -919,16 +1020,20 @@ class SplitKDenseGemmKernel:
         )[((None, None), 0, 0, 0)]
 
         epi_tile = (self.cta_m, self.cta_n)
-        tiled_copy_t2r = cute.nvgpu.tcgen05.make_tmem_copy(
-            sm100_utils.get_tmem_load_op(
-                (self.cta_m, self.cta_n, self.cta_k),
-                d_layout,
-                c_dtype,
-                self.acc_dtype,
-                epi_tile,
-                False,
-            ),
-            acc_view,
+        # mma_m 128: 32dp32b (one feature row per thread); mma_m 64: 16dp256bit.
+        # Repetition as get_tmem_load_op picks it.
+        tcgen05_copy = cute.nvgpu.tcgen05
+        loads = self.cta_n if self.cta_m == 128 else self.cta_n // 8
+        repeat = tcgen05_copy.Repetition(
+            min(loads & -loads, 128 if self.cta_m == 128 else 32)
+        )
+        t2r_op = (
+            tcgen05_copy.Ld32x32bOp(repeat=repeat)
+            if self.cta_m == 128
+            else tcgen05_copy.Ld16x256bOp(repeat=repeat)
+        )
+        tiled_copy_t2r = tcgen05_copy.make_tmem_copy(
+            cute.make_copy_atom(t2r_op, self.acc_dtype), acc_view
         )
         gD_epi = cute.flat_divide(gD_tile, epi_tile)
 
@@ -956,13 +1061,7 @@ class SplitKDenseGemmKernel:
                 rmem_layout,
                 alignment=32,
             )
-            rBiasAcc = cute_ext.allocate(
-                self.acc_dtype,
-                cute.AddressSpace.rmem,
-                rmem_layout,
-                alignment=32,
-            )
-            if split_rank == OWNER_RANK:
+            if split_rank < self.reduce_owners:
                 cute.arch.mbarrier_wait(bar_tma_epilog, 0)
                 cute_ext.partition_and_copy(
                     cute.make_tiled_copy_D(
@@ -972,7 +1071,10 @@ class SplitKDenseGemmKernel:
                     cute.flat_divide(gBias_tile, epi_tile)[None, None, 0, 0],
                     rBias,
                 )
-                rBiasAcc.store(rBias.load().to(self.acc_dtype))
+
+        if cutlass.const_expr(self.split_k > 1):
+            # Peer reduce mbarriers are ready before any cross-CTA store.
+            cute.arch.cluster_wait()
 
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _tcgen05_fence(before=False)
@@ -982,71 +1084,128 @@ class SplitKDenseGemmKernel:
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
 
-        # Peers publish FP32 partials; only rank 0 reduces and stores.
+        owners = self.reduce_owners
+        # A thread's chunks run over the tile's tokens in order, so an owner's chunk
+        # range is a token range: tokens per chunk = tile tokens / chunks per thread
+        # (8 at mma_m 64, 4 at mma_m 128). The peer store needs it as tokens.
+        tokens_per_chunk = self.cta_n // (cute.size(rmem_layout) // _CHUNK_VALUES)
         if cutlass.const_expr(self.split_k > 1):
-            assert cute.size(rmem_layout) == self.mailbox_elements // (
-                (self.split_k - 1) * self.epilog_threads
+            assert (
+                cute.size(rmem_layout)
+                == (self.cta_m * self.cta_n) // self.epilog_threads
             )
-            values_per_thread = cutlass.const_expr(cute.size(rmem_layout))
-            values_per_peer = cutlass.const_expr(
-                self.epilog_threads * values_per_thread
-            )
-            if split_rank != OWNER_RANK:
-                for value_idx in cutlass.range_constexpr(0, values_per_thread, 4):
-                    _store_shared_remote_v4(
-                        rAcc[value_idx],
-                        rAcc[value_idx + 1],
-                        rAcc[value_idx + 2],
-                        rAcc[value_idx + 3],
-                        mailbox.iterator
-                        + (split_rank - Int32(1)) * values_per_peer
-                        + epi_tid * values_per_thread
-                        + value_idx,
-                        bar_reduce,
-                        Int32(OWNER_RANK),
-                    )
-            else:
-                if epi_tid == 0:
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        bar_reduce, self.expected_transaction_bytes
-                    )
-                _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
-                for peer in cutlass.range_constexpr(self.split_k - 1):
-                    for value_idx in cutlass.range_constexpr(values_per_thread):
-                        rAcc[value_idx] = (
-                            rAcc[value_idx]
-                            + mailbox[
-                                peer * values_per_peer
-                                + epi_tid * values_per_thread
-                                + value_idx
-                            ]
+
+            # Send to remote DSMEM: this rank's partials of every other owner's chunks.
+            for owner in cutlass.range_constexpr(owners):
+                first, count = self.owner_chunks[owner]
+                if split_rank != owner:
+                    slot = split_rank - 1
+                    if split_rank < owner:
+                        slot = split_rank
+                    for c in cutlass.range_constexpr(count):
+                        v = (first + c) * 4
+                        _store_shared_remote_v4(
+                            rAcc[v],
+                            rAcc[v + 1],
+                            rAcc[v + 2],
+                            rAcc[v + 3],
+                            mailbox.iterator
+                            + self._slot(slot, c * 4, count * 4, epi_tid),
+                            bar_reduce,
+                            Int32(owner),
                         )
+            # Wait + reduction (owner only): own partial + peer slots in rank order.
+            for owner in cutlass.range_constexpr(owners):
+                first, count = self.owner_chunks[owner]
+                values = count * _CHUNK_VALUES
+                if split_rank == owner:
+                    if epi_tid == 0:
+                        cute.arch.mbarrier_arrive_and_expect_tx(
+                            bar_reduce,
+                            (self.split_k - 1)
+                            * self.epilog_threads
+                            * values
+                            * _FP32_BYTES,
+                        )
+                    _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
+                    for i in cutlass.range_constexpr(0, values, 2):
+                        v = first * _CHUNK_VALUES + i
+                        for slot in cutlass.range_constexpr(self.split_k - 1):
+                            p = self._slot(slot, i, values, epi_tid)
+                            rAcc[v], rAcc[v + 1] = cute.arch.add_packed_f32x2(
+                                (rAcc[v], rAcc[v + 1]), (mailbox[p], mailbox[p + 1])
+                            )
 
-        if split_rank == OWNER_RANK:
-            if cutlass.const_expr(self.has_bias):
-                rAcc.store(rAcc.load() + rBiasAcc.load())
-
-            rD.store(rAcc.load().to(c_dtype))
-            if cutlass.const_expr(self.peer_store is None):
-                # Preserve TMEM coordinates; the copy predicates output tails.
-                cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
-            else:
+        if split_rank < owners:
+            if cutlass.const_expr(self.peer_store is not None):
                 sA, mC, bidx, n_idx, peer_args = peer_store_operands
                 assert self.cta_n <= self.cta_k  # the tile fits in one A stage
-                store_tile_to_peers(
-                    bind_peer_store_args(self.peer_store, peer_args),
-                    rD,
-                    tiled_copy_t2r,
-                    epi_tid,
-                    d_layout,
-                    self.acc_dtype,
-                    sA,
-                    mC,
-                    bidx,
-                    n_idx,
-                    self.cta_m,
-                    self.cta_n,
-                )
+            # Single owner: convert and store the full tile directly.
+            if cutlass.const_expr(owners == 1):
+                if cutlass.const_expr(self.has_bias):
+                    rAcc.store(rAcc.load() + rBias.load().to(self.acc_dtype))
+                rD.store(rAcc.load().to(c_dtype))
+                if cutlass.const_expr(self.peer_store is None):
+                    # Preserve TMEM coordinates; the copy predicates output tails.
+                    cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+                else:
+                    store_tile_to_peers(
+                        bind_peer_store_args(self.peer_store, peer_args),
+                        rD,
+                        tiled_copy_t2r,
+                        epi_tid,
+                        d_layout,
+                        self.acc_dtype,
+                        sA,
+                        mC,
+                        bidx,
+                        n_idx,
+                        self.cta_m,
+                        self.cta_n,
+                        token_begin=0,
+                        tokens=self.cta_n,
+                    )
+            else:
+                # Multiple owners: convert and store only this owner's chunk slice.
+                if cutlass.const_expr(self.peer_store is None):
+                    gD = thr_t2r.partition_D(gD_epi[None, None, 0, 0])
+                    cD = thr_t2r.partition_D(cute.make_identity_tensor(epi_tile))
+                # Store this owner's chunks. New names: split 1 elides the reduce
+                # loops, so first/count are unbound there.
+                for store_owner in cutlass.range_constexpr(owners):
+                    store_first, store_count = self.owner_chunks[store_owner]
+                    if split_rank == store_owner:
+                        for i in cutlass.range_constexpr(store_count * _CHUNK_VALUES):
+                            v = store_first * _CHUNK_VALUES + i
+                            val = rAcc[v]
+                            if cutlass.const_expr(self.has_bias):
+                                val = val + rBias[v].to(self.acc_dtype)
+                            rD[v] = val.to(c_dtype)
+                        if cutlass.const_expr(self.peer_store is None):
+                            # TMEM coordinates, predicated on the output tails.
+                            for i in cutlass.range_constexpr(
+                                store_count * _CHUNK_VALUES
+                            ):
+                                v = store_first * _CHUNK_VALUES + i
+                                if cute.elem_less(cD[v], residue_mn):
+                                    gD[v] = rD[v]
+                        else:
+                            store_tile_to_peers(
+                                bind_peer_store_args(self.peer_store, peer_args),
+                                rD,
+                                tiled_copy_t2r,
+                                epi_tid,
+                                d_layout,
+                                self.acc_dtype,
+                                sA,
+                                mC,
+                                bidx,
+                                n_idx,
+                                self.cta_m,
+                                self.cta_n,
+                                token_begin=store_first * tokens_per_chunk,
+                                tokens=store_count * tokens_per_chunk,
+                            )
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
 
@@ -1241,7 +1400,12 @@ def _make_compile_fn(
     leading_dims: tuple[int, int, int],
     arch: str,
 ):
+    from cutlass.cutlass_dsl.cutlass import CuteExperimentalDSL
+
+    from ...jit.cute_dsl_core import _require_cute_dsl_compile_target
+
     def compile_fn():
+        _require_cute_dsl_compile_target(CuteExperimentalDSL._get_dsl().envar)
         compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
         return cute_ext.compile(
             _bmm_bias if has_bias else _bmm_no_bias,
@@ -1260,10 +1424,14 @@ def _make_compile_fn(
 
 def _cache_key_files() -> tuple[str, ...]:
     # The kernel reuses helpers of the warp split-K module, whose key files
-    # include the precompile module.
-    from . import dense_bf16_gemm_warp_splitk
+    # include the precompile module, and tcgen05_fence of epilogue_utils.
+    from . import dense_bf16_gemm_warp_splitk, epilogue_utils
 
-    return (__file__, *dense_bf16_gemm_warp_splitk._cache_key_files())
+    return (
+        __file__,
+        epilogue_utils.__file__,
+        *dense_bf16_gemm_warp_splitk._cache_key_files(),
+    )
 
 
 def _leading_dims(a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor):
@@ -1371,7 +1539,7 @@ def run_splitk_dense(
 ):
     """Run ``A[M,K] @ B[K,N]`` on dense row- or column-major BF16/FP16 tensors.
 
-    Row-major ``a`` supports any ``1 <= M <= 32`` and column-major ``b``
+    Row-major ``a`` supports any ``1 <= M <= 256`` and column-major ``b``
     supports any ``N >= 1``. Pure column-major ``a`` (``M > 1``) and pure
     row-major ``b`` (``N > 1``) require 16-byte-aligned TMA outer strides
     (``M % 8 == 0`` and ``N % 8 == 0`` respectively). ``out`` may be dense

@@ -36,7 +36,8 @@ from .moe_utils import (
     moe_unpermute,
 )
 
-_SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3))
+# SM107 runs the same SM100-family kernels; this path never selects a Rubin tactic.
+_SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 # Fused finalize: GEMM1's idle warp zeroes the output (after its grid-dependency
 # wait) and GEMM2 uses the constant router scale 1.0, instead of an output
@@ -185,7 +186,9 @@ def _validate_pre_fc2_inputs(
 ):
     """Validate packed NVFP4 operands and metadata consumed through raw pointers."""
     if get_compute_capability(x.device) not in _SUPPORTED_COMPUTE_CAPABILITIES:
-        raise NotImplementedError("Pre-FC2 routing weighting requires SM100 or SM103")
+        raise NotImplementedError(
+            "Pre-FC2 routing weighting requires SM100, SM103 or SM107"
+        )
     if x.dtype != torch.uint8 or w1.dtype != torch.uint8 or w2.dtype != torch.uint8:
         raise TypeError(
             "Pre-FC2 routing weighting requires packed NVFP4 inputs and weights"
