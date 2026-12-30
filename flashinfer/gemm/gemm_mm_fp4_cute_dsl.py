@@ -413,6 +413,19 @@ def _blockscaled_mxfp8_sm120_cache_key_files() -> tuple:
     )
 
 
+def _blockscaled_fp4_sm120_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk SM120 b12x mm_fp4 kernels."""
+    from ..cute_dsl import utils as cute_dsl_utils
+    from .kernels import dense_blockscaled_gemm_sm120_b12x
+
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
+    return (
+        __file__,
+        dense_blockscaled_gemm_sm120_b12x.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
 def _make_blockscaled_gemm_compile_fn(
     gemm,
     ab_cutlass_dtype,

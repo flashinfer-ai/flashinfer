@@ -1522,6 +1522,7 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
         inputs = [a, b.T, sa, sb, out.dtype, out, None]
     else:
         module = gemm_base
+        monkeypatch.setattr(module, "get_device_index", lambda device: 0)
         runner = module._b12x_gemm_fp4_runner(12, 0, False, out.dtype, True)
         a = torch.empty(m, k // 2, dtype=torch.uint8)
         b = torch.empty(n, k // 2, dtype=a.dtype)
@@ -1530,10 +1531,11 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
         inputs = [a, b.T, sa, sb.T, None, out.dtype, out, 16, True, None]
 
     calls = []
+    launch_args = []
 
     def fake_compile(cache, key, make_kernel, **kwargs):
         calls.append((key, make_kernel(), kwargs))
-        return (lambda *args: None), 110
+        return (lambda *args: launch_args.append(args)), 110
 
     monkeypatch.setattr(module, "get_device_sm_count", lambda device: 110)
     monkeypatch.setattr(module, "_compile_block_scaled_gemm", fake_compile)
@@ -1542,10 +1544,14 @@ def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
     ((key, kernel, kwargs),) = calls
     assert key[-1] is expected
     assert kernel.raster_along_m is expected
-    if op == "mxfp8":
-        assert kwargs["cache_module_name"] == "mm_mxfp8_sm120_raster"
-        name = kwargs["disk_kernel_name_fn"](key, 1, 110)
-        assert f"_rm{int(expected)}_" in name
+    expected_module = "mm_mxfp8_sm120_raster" if op == "mxfp8" else "mm_fp4_sm120_b12x"
+    assert kwargs["cache_module_name"] == expected_module
+    name = kwargs["disk_kernel_name_fn"](key, 1, 110)
+    assert f"_rm{int(expected)}_" in name
+    # Disk-reloaded kernels have no Python defaults; verify explicit SVDQuant None args.
+    (args,) = launch_args
+    assert len(args) == 12
+    assert args[-3:] == (None, None, None)
 
 
 def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
@@ -1554,6 +1560,18 @@ def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
 
     # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
     sources = _blockscaled_mxfp8_sm120_cache_key_files()
+    assert dense_blockscaled_gemm_sm120_b12x.__file__ in sources
+    assert cute_dsl_utils.__file__ in sources
+
+
+def test_mm_fp4_sm120_b12x_source_fingerprint_covers_kernel():
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (
+        _blockscaled_fp4_sm120_cache_key_files,
+    )
+    from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm120_b12x
+
+    sources = _blockscaled_fp4_sm120_cache_key_files()
     assert dense_blockscaled_gemm_sm120_b12x.__file__ in sources
     assert cute_dsl_utils.__file__ in sources
 

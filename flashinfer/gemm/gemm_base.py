@@ -83,12 +83,15 @@ from ..fused_moe.utils import (
 )
 from .gemm_mm_fp4_cute_dsl import (
     _SM100_SPLITK_KERNEL_TYPE,
+    _blockscaled_fp4_sm120_cache_key_files,
     _blockscaled_mxfp8_gemm_cache_key_files,
     _compile_block_scaled_gemm,
     _blockscaled_mxfp8_sm107_cache_key_files,
     _mm_mxfp8_sm107_cache_key,
+    _mm_mxfp8_sm120_cache_key,
     _mxfp8_blockscaled_kernel_disk_name,
     _mxfp8_sm107_kernel_disk_name,
+    _mxfp8_sm120_kernel_disk_name,
     _mm_fp4_cache_key,
     make_mm_fp4_kernel,
     mm_fp4_l2_policy,
@@ -13168,7 +13171,7 @@ def _b12x_gemm_fp4_runner(
 
             raster_along_m = _default_raster_along_m(m, n)
 
-            cache_key = (
+            cache_key = _mm_mxfp8_sm120_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
@@ -13211,6 +13214,10 @@ def _b12x_gemm_fp4_runner(
                 sf_n=sf_n,
                 sf_k=sf_k,
                 batch_size=batch_size,
+                cache_module_name="mm_fp4_sm120_b12x",
+                device_index=get_device_index(a.device),
+                disk_kernel_name_fn=_mxfp8_sm120_kernel_disk_name,
+                cache_key_files_fn=_blockscaled_fp4_sm120_cache_key_files,
             )
 
             alpha_for_launch = _prepare_alpha_for_launch(alpha_tensor, a.device)
@@ -13226,6 +13233,11 @@ def _b12x_gemm_fp4_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                # Optional SVDQuant operands: a kernel reloaded from the disk
+                # cache has no Python defaults, so pass them explicitly.
+                None,
+                None,
+                None,
             )
             return out
 
