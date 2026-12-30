@@ -227,6 +227,9 @@ struct Data {
   // layout) or 32 (vLLM's re-blocked TP shards). The CTA always spans 128
   // output elements; at 32 each warp owns one scale block.
   int32_t mDeepSeekSfBlockSize{128};
+  bool mUseSitu{false};
+  // Unfused BF16 SiTU retains the public [up0, gate0, up1, gate1, ...] weight layout.
+  bool mInterleavedInput{false};
 
   void* inPtr;
   void* outPtr;
@@ -242,10 +245,10 @@ struct Data {
 
   int32_t const* totalNumPaddedTokens;
 
-  // Optional per-local-expert SwiGLU OAI controls, [localNumExperts] each. Null means the
-  // neutral value (alpha=1, beta=0, no clamp), which reduces the epilogue to plain SwiGLU.
-  // The trtllm-gen cubins apply these in the fused FC1 epilogue; the unfused activation
-  // kernel below (DeepSeek FP8) has to apply them itself.
+  // Optional per-local-expert gated-activation controls, [localNumExperts] each. For SwiGLU,
+  // null means alpha=1, beta=0, no clamp. For SiTU, null means alpha=1, beta=1, no clamp.
+  // The trtllm-gen cubins apply these in the fused FC1 epilogue; the unfused activation kernel
+  // below (DeepSeek FP8) has to apply them itself.
   float const* gatedActAlphaPtr = nullptr;
   float const* gatedActBetaPtr = nullptr;
   float const* gatedActClampLimitPtr = nullptr;
@@ -287,6 +290,8 @@ struct KernelParams {
 
   int32_t const* totalNumPaddedTokens;
 
+  bool useSitu{false};
+  bool interleavedInput{false};
   float const* gatedActAlphaPtr = nullptr;
   float const* gatedActBetaPtr = nullptr;
   float const* gatedActClampLimitPtr = nullptr;
@@ -313,6 +318,8 @@ struct KernelParams {
     params.topK = data.topK;
     params.totalNumPaddedTokens = data.totalNumPaddedTokens;
 
+    params.useSitu = data.mUseSitu;
+    params.interleavedInput = data.mInterleavedInput;
     params.gatedActAlphaPtr = data.gatedActAlphaPtr;
     params.gatedActBetaPtr = data.gatedActBetaPtr;
     params.gatedActClampLimitPtr = data.gatedActClampLimitPtr;

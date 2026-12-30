@@ -41,10 +41,13 @@ def validate_bf16_gemm1_activation_params(
                 "ActivationType.SwigluStep accepts gemm1_clamp_limit only; "
                 "gemm1_alpha and gemm1_beta must be absent."
             )
-    elif int(activation_type) != int(ActivationType.Swiglu):
+    elif int(activation_type) not in (
+        int(ActivationType.Swiglu),
+        int(ActivationType.Situ),
+    ):
         raise ValueError(
             "gemm1_alpha, gemm1_beta, and gemm1_clamp_limit are only supported "
-            "for ActivationType.Swiglu, or gemm1_clamp_limit alone for "
+            "for ActivationType.Swiglu and ActivationType.Situ, or gemm1_clamp_limit alone for "
             "ActivationType.SwigluStep."
         )
     for name, tensor in (

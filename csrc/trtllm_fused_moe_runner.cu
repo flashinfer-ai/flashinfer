@@ -36,6 +36,12 @@ namespace trtllmgen_moe {
 namespace btg = batchedGemm::trtllm::gen;
 
 namespace {
+bool useUnfusedBf16Activation(btg::Dtype dtypeAct, btg::Dtype dtypeWeights,
+                              MoE::ActivationType activationType) {
+  return dtypeAct == btg::Dtype::Bfloat16 && dtypeWeights == btg::Dtype::Bfloat16 &&
+         activationType == MoE::ActivationType::Situ;
+}
+
 btg::Dtype getPerTokenScaleDtype(btg::Dtype dtypeAct, bool usePerTokenScaling,
                                  bool usePerChannelScaling) {
   if (usePerChannelScaling) {
@@ -186,8 +192,11 @@ tensorrt_llm::kernels::TrtllmGenBatchedGemmRunnerOptions getOptions(
         .dtypeC = dtypeOutput,
         .actType = actType,
         .deepSeekFp8 = useDeepSeekFp8,
-        .fusedAct = !useDeepSeekFp8,
-        .routeAct = true,
+        // The pinned package has no fused BF16 SiTU cubins. Keep the gated N
+        // geometry and apply SiTU to the interleaved FC1 output separately.
+        .fusedAct =
+            !useDeepSeekFp8 && !useUnfusedBf16Activation(dtypeAct, dtypeWeights, activationType),
+        .routeAct = !useUnfusedBf16Activation(dtypeAct, dtypeWeights, activationType),
         .staticBatch = false,
         .transposeMmaOutput = true,
         .tileSize = tileTokensDim,
@@ -512,7 +521,10 @@ void Runner::setOpsData(MoERunnerArgs const& args, MoEWorkspace const& workspace
   // Setup activation data
   activationData.mDtypeElt = args.mDtypeElt;
   activationData.mUsePdl = enablePdl;
-  activationData.mUseDeepSeekFp8 = true;
+  activationData.mUseDeepSeekFp8 = args.mUseDeepSeekFp8;
+  activationData.mInterleavedInput =
+      useUnfusedBf16Activation(args.mDtypeElt, mPermuteGemm1.mDtypeWeights, args.activation_type);
+  activationData.mUseSitu = args.activation_type == ActivationType::Situ;
   activationData.inPtr = workspace.gemm1_output;
   activationData.outPtr = workspace.activation_output;
   activationData.inDqSfsPtr = workspace.gemm1_output_scale;
@@ -526,8 +538,9 @@ void Runner::setOpsData(MoERunnerArgs const& args, MoEWorkspace const& workspace
 
   activationData.totalNumPaddedTokens = workspace.total_num_padded_tokens;
 
-  // SwiGLU OAI controls. The fused-epilogue paths get these through the FC1 GEMM instead; this
-  // kernel only runs for DeepSeek FP8, where FC1 has no fused activation to carry them.
+  // Per-expert gated-activation controls. The fused-epilogue paths get these through the FC1 GEMM
+  // instead; this kernel only runs for DeepSeek FP8, where FC1 has no fused activation to carry
+  // them.
   activationData.gatedActAlphaPtr = args.gemm1_alpha;
   activationData.gatedActBetaPtr = args.gemm1_beta;
   activationData.gatedActClampLimitPtr = args.gemm1_clamp_limit;
@@ -717,14 +730,32 @@ void Runner::run(MoERunnerArgs const& args, MoEWorkspace const& workspace, int d
   int32_t* permutedIdxToBiasRowIdx = args.gemm1_bias_type == batchedGemm::gemm::BiasType::Mn
                                          ? workspace.permuted_idx_to_expanded_idx
                                          : nullptr;
-  // DeepSeek FP8 activates in a separate kernel (see below), which owns the SwiGLU OAI controls.
-  // Keep them out of the FC1 GEMM there so they can only ever be applied once.
-  bool const useUnfusedActivation = args.mDtypeElt == btg::Dtype::E4m3 && args.mUseDeepSeekFp8;
+  // DeepSeek FP8 and BF16 SiTU activate separately; that kernel owns the gated-activation
+  // controls. Keep them out of the FC1 GEMM there so they can only ever be applied once.
+  bool const useUnfusedActivation =
+      (args.mDtypeElt == btg::Dtype::E4m3 && args.mUseDeepSeekFp8) ||
+      useUnfusedBf16Activation(args.mDtypeElt, mPermuteGemm1.mDtypeWeights, args.activation_type);
   float* const gemm1Alpha = useUnfusedActivation ? nullptr : args.gemm1_alpha;
   float* const gemm1Beta = useUnfusedActivation ? nullptr : args.gemm1_beta;
   float* const gemm1ClampLimit = useUnfusedActivation ? nullptr : args.gemm1_clamp_limit;
+  void* gemm1Input = args.hidden_states;
+  if (useUnfusedBf16Activation(args.mDtypeElt, mPermuteGemm1.mDtypeWeights, args.activation_type)) {
+    // Plain BF16 cubins consume already-permuted rows. Keep this gather in
+    // ordinary stream order before FC1, including when the GEMMs use PDL.
+    moe::dev::permute::Data permuteData{};
+    permuteData.mDtypeElt = args.mDtypeElt;
+    permuteData.inPtr = args.hidden_states;
+    permuteData.outPtr = workspace.permuted_hidden_states;
+    permuteData.expandedIdxToPermutedIdx = workspace.expanded_idx_to_permuted_idx;
+    permuteData.hiddenDim = args.hidden_size;
+    permuteData.numTokens = args.num_tokens;
+    permuteData.topK = totalExpertsPerToken;
+    permuteData.totalNumPaddedTokens = workspace.total_num_padded_tokens;
+    moe::dev::permute::run(permuteData, stream);
+    gemm1Input = workspace.permuted_hidden_states;
+  }
   mPermuteGemm1.run(
-      args.hidden_states, hidden_states_scale_linear, args.gemm1_weights, args.gemm1_weights_scale,
+      gemm1Input, hidden_states_scale_linear, args.gemm1_weights, args.gemm1_weights_scale,
       args.gemm1_per_channel_weight_scale == nullptr ? workspace.token_scales
                                                      : args.hidden_states_scale,
       args.gemm1_per_channel_weight_scale, args.output1_scales_scalar,
@@ -736,10 +767,10 @@ void Runner::run(MoERunnerArgs const& args, MoEWorkspace const& workspace, int d
       workspace.cta_idx_xy_to_mn_limit, workspace.bmm1_workspace, args.mUseRoutingScalesOnInput,
       device, stream, config.gemm1Config, enable_pdl, validHiddenSize, validIntermediateSize);
 
-  // We do not fuse activation with FC1 for DeepSeek FP8 due to the weights shuffling constraint.
+  // Unfused BF16 SiTU reads the interleaved FC1 rows; DeepSeek FP8 reads separate halves.
   void* gemm2_input = workspace.gemm1_output;
   void* gemm2_input_scale = workspace.gemm1_output_scale;
-  // We do activation only for DeepSeek FP8, as cubins do not have fused activation.
+  // These paths have no matching fused-activation cubins.
   if (useUnfusedActivation) {
     // Run activation
     moe::dev::activation::run(activationData, stream);
