@@ -552,6 +552,7 @@ def _launcher_key(
         page_shift,
         _host._arch_token(),
         _host._sm_count(),
+        _host._cluster_capacity(),
     )
 
 
@@ -2658,11 +2659,16 @@ def test_gvr2_route_reg_clus_k2048():
     above 32K only while the cluster grid fits one GPC wave (b * cs <= 7/8 of
     the SM count: 129 on B200, 182 on Rubin)."""
     r = _host.route
+    b200 = (74, 33, 15)  # co-resident 2/4/8-CTA clusters
     for n in (20480, 32768):
         assert r(1, n, _round64(n), 2048)["kernel"] == "reg_clus"
         assert (
-            r(37, n, _round64(n), 2048)["kernel"] == "reg_clus"
-        )  # 148 CTAs, still beats the slab here
+            r(37, n, _round64(n), 2048, clusters=b200)["kernel"] == "reg_clus"
+        )  # 2-CTA clusters: 37 x 4 do not fit one wave
+        assert r(37, n, _round64(n), 2048, clusters=b200)["tpl"] == (1024, 4, 2)
+        assert (
+            r(33, n, _round64(n), 2048, clusters=b200)["cluster"] == 4
+        )  # 132 CTAs fit
         assert r(64, n, _round64(n), 2048)["tpl"] == (1024, 4, 2)
         assert (
             r(75, n, _round64(n), 2048)["kernel"] == "main"
@@ -2685,23 +2691,233 @@ def test_gvr2_route_reg_clus_k2048():
         assert (
             r(52, n, _round64(n), 2048, sms=208)["kernel"] == "main"
         )  # Rubin: 208 CTAs do not
-    # K <= BLKC admission unchanged by the wave gate
-    assert r(37, 65536, 65536, 1024)["kernel"] == "reg_clus"
     assert (
         r(1, 16384, 16384, 2048)["kernel"] == "reg"
     )  # below the band: register rung as before
 
 
+@requires_gvr2
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("batch", [24, 48])
+def test_gvr2_clus_clumped_top_scores(batch, k):
+    """Cluster-split rows whose top scores sit in a few runs of adjacent
+    columns, where the block sample estimates the first rung worst: exact
+    whether or not a row needs a second attempt."""
+    n = 196608
+    gen = torch.Generator(device="cuda").manual_seed(batch + k)
+    scores = torch.randn(batch, n, device="cuda", generator=gen)
+    for i, run in enumerate((16, 64, 256)):  # columns per run, 2k raised per row
+        rows = torch.arange(i, batch, 3, device="cuda")
+        starts = torch.randint(
+            0, n // run, (rows.numel(), 2 * k // run), device="cuda", generator=gen
+        )
+        cols = (starts[..., None] * run + torch.arange(run, device="cuda")).flatten(1)
+        scores[rows[:, None], cols] += 4.0
+    lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
+    assert _host.route(batch, n, _round64(n), k)["kernel"] == "clus"
+    idx, _ = flashinfer.top_k_varlen(scores, lens, k, backend="gvr_2")
+    idx = idx.long()
+    assert (idx.sort(1).values.diff(dim=1) > 0).all()
+    got = scores.gather(1, idx).sort(1, descending=True).values
+    torch.testing.assert_close(got, scores.topk(k).values, rtol=0, atol=0)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("batch,n", [(80, 65536), (96, 196608), (160, 131072)])
+def test_gvr2_slab_clumped_top_scores(batch, n):
+    """Unsplit slab rows (one wave of 1024-thread CTAs, and above 148 rows) whose
+    top scores sit in a few runs of adjacent columns: exact whether or not a
+    row needs a second attempt."""
+    k = 512
+    gen = torch.Generator(device="cuda").manual_seed(batch)
+    scores = torch.randn(batch, n, device="cuda", generator=gen)
+    for i, run in enumerate((16, 64, 256)):  # columns per run, 2k raised per row
+        rows = torch.arange(i, batch, 3, device="cuda")
+        starts = torch.randint(
+            0, n // run, (rows.numel(), 2 * k // run), device="cuda", generator=gen
+        )
+        cols = (starts[..., None] * run + torch.arange(run, device="cuda")).flatten(1)
+        scores[rows[:, None], cols] += 4.0
+    lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
+    p = _host.route(batch, n, _round64(n), k)
+    assert p["kernel"] == "main" and p["rt"]["R"] == 1
+    idx, _ = flashinfer.top_k_varlen(scores, lens, k, backend="gvr_2")
+    idx = idx.long()
+    assert (idx.sort(1).values.diff(dim=1) > 0).all()
+    got = scores.gather(1, idx).sort(1, descending=True).values
+    torch.testing.assert_close(got, scores.topk(k).values, rtol=0, atol=0)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("mode", ["hint_free", "hinted", "paged"])
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("batch", [8, 24, 48, 96, 160])
+def test_gvr2_wide_launch_mixed_row_lengths(batch, k, mode):
+    """One launch at a 262144-column capacity whose rows sit on both sides of
+    every length bound a wide plan looks at: k, the register capacities (8K, 16K
+    and 32K columns), 64K and the capacity itself. Each row then changes length,
+    and with it its path, between replays of one captured graph."""
+    wide, ps = 262144, 64
+    marks = (k, 8192, 16384, 32768, 65536)
+    bounds = [m + d for m in marks for d in (-1, 0, 1)] + [1, wide - 1, wide]
+    gen = torch.Generator(device=_DEV).manual_seed(batch + k)
+    noise = torch.randn(batch, wide, device=_DEV, generator=gen)
+    col = torch.arange(wide, device=_DEV)
+    scores = torch.empty_like(noise)
+    seq_lens = torch.empty(batch, dtype=torch.int32, device=_DEV)
+    out = torch.empty(batch, k, dtype=torch.int32, device=_DEV)
+    hint, kw = None, {}
+    if mode == "hinted":
+        hint = torch.empty(batch, k, dtype=torch.int32, device=_DEV)
+    if mode == "paged":
+        table = torch.stack(
+            [
+                torch.randperm(wide // ps, device=_DEV, generator=gen)
+                for _ in range(batch)
+            ]
+        ).int()
+        inv = torch.argsort(table.long(), dim=1)
+        kw = dict(page_table=table, page_size=ps)
+
+    def load(turn):
+        lens = [bounds[(i + 7 * turn) % len(bounds)] for i in range(batch)]
+        seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
+        # past the row: never read
+        scores.copy_(noise.roll(turn, 0).masked_fill_(col >= seq_lens[:, None], 1e30))
+        if hint is not None:  # stale hints: any valid column
+            hint.copy_((torch.rand(hint.shape, device=_DEV) * seq_lens[:, None]).int())
+        out.fill_(-7)
+        return lens
+
+    def check(lens):
+        idx = out
+        if mode == "paged":
+            slot = out.long().clamp(min=0)
+            idx = torch.gather(inv, 1, slot // ps) * ps + slot % ps
+            idx = torch.where(out < 0, out.long(), idx).int()
+        _check_varlen_rows(scores, idx, lens, k)
+
+    def run():
+        _run_gvr2(scores, seq_lens, k, hint, out_indices=out, **kw)
+
+    stream = torch.cuda.Stream()
+    lens = load(0)
+    torch.cuda.synchronize()
+    with torch.cuda.stream(stream):  # also binds the stream's default workspace
+        run()
+    torch.cuda.synchronize()
+    check(lens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        run()
+    for turn in range(1, 4):
+        lens = load(turn)
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        check(lens)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("n", [3000, 8192, 16384, 32768, 65536])
+@pytest.mark.parametrize("batch", [8, 24, 33, 37, 96])
+def test_gvr2_register_rows_top_scores_off_the_start(batch, n):
+    """Register-resident rows whose first columns hold none of the top k, whose
+    top scores all fall between the bracket's samples, or are all sampled: exact
+    whatever the hint-free bracket saw. Launched at the row length and in a
+    262144-column buffer (the register bodies inside the streaming kernels)."""
+    k, wide = 512, 262144
+    gen = torch.Generator(device="cuda").manual_seed(batch * n)
+    scores = torch.full((batch, wide), 1e30, device="cuda")  # past the row: never read
+    scores[:, :n] = torch.randn(batch, n, device="cuda", generator=gen)
+    scores[0::3, :1024] -= 8.0
+    step = max(n // 1024, 1)
+    col = torch.arange(n, device="cuda")
+    sampled = (col // 16) % step == 0
+    scores[1::3, :n] -= 8.0 * sampled if step > 1 else 0.0
+    scores[2::3, :n] += 8.0 * sampled
+    lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
+    want = scores[:, :n].topk(k).values
+    for width in (n, wide):
+        idx, _ = flashinfer.top_k_varlen(scores[:, :width], lens, k, backend="gvr_2")
+        idx = idx.long()
+        assert ((idx >= 0) & (idx < n)).all()
+        assert (idx.sort(1).values.diff(dim=1) > 0).all()
+        got = scores.gather(1, idx).sort(1, descending=True).values
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_gvr2_route_regclus_cluster_capacity():
+    """With the device's co-resident cluster counts (B200: 74 / 33 / 15 for
+    2 / 4 / 8 CTAs), the clustered register path never plans a second wave:
+    34-37 rows take 2-CTA clusters up to 32K columns and a streaming family
+    above instead of 4-CTA clusters; up to 33 rows keep them (FlashInfer-local,
+    see route()). Without the counts the plan is unchanged."""
+    r = _host.route
+    b200 = (74, 33, 15)
+    for k in (512, 1024):
+        for n in (24576, 32768, 49152, 65536):
+            p = r(33, n, n, k, clusters=b200)
+            assert p["kernel"] == "reg_clus" and p["cluster"] == 4, (k, n, p["kernel"])
+            assert r(33, n, n, k) == p
+            for b in (34, 37):
+                p = r(b, n, n, k, clusters=b200)
+                assert r(b, n, n, k)["kernel"] == "reg_clus"
+                if n <= 32768:
+                    assert p["kernel"] == "reg_clus" and p["cluster"] == 2, (k, b, n)
+                else:
+                    assert p["kernel"] in ("main", "clus"), (k, b, n, p["kernel"])
+    # a part with more co-resident clusters keeps 4-CTA clusters further
+    assert r(36, 65536, 65536, 512, clusters=(80, 40, 18))["cluster"] == 4
+
+
+@requires_gvr2
+def test_gvr2_warmup_covers_cluster_capped_rows():
+    """warmup_varlen picks its band representatives with the same cluster cap
+    as the launches: 34-37 rows at 32K columns (B200: past the 33 co-resident
+    4-CTA clusters) get an eager first call before capture. next_n = 5 gives
+    this test compile keys no other test warms."""
+    top_k, msl, nn = 512, 32768, 5
+    rows = 35
+    _host.warmup_varlen(top_k, msl, next_n=nn, num_rows_list=(rows,))
+    torch.cuda.synchronize()
+    npad = _round64(msl)
+    hits = [
+        lc
+        for key, lc in _host._VARLEN_CACHE.items()
+        if key[:5] == (rows, npad, top_k, msl, nn)
+    ]
+    assert hits
+    for lc in hits:
+        assert _host._first_call_done(lc[1]), lc[0]
+    gen = torch.Generator(device=_DEV).manual_seed(37)
+    logits = torch.randn(rows, npad, generator=gen, device=_DEV)
+    seq_lens = torch.full((rows // nn,), msl, dtype=torch.int32, device=_DEV)
+    out = torch.empty(rows, top_k, dtype=torch.int32, device=_DEV)
+    s = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+        _run_gvr2(logits, seq_lens, top_k, None, out_indices=out, next_n=nn)
+    torch.cuda.current_stream().wait_stream(s)
+    g.replay()
+    torch.cuda.synchronize()
+    _check_varlen_rows(
+        logits, out, _row_valid_lens([msl] * (rows // nn), rows, nn, 1, msl), top_k
+    )
+
+
 def test_gvr2_route_unsplit_slab_regime():
-    """Unsplit slab rows (R == 1) in the 75-148 row band with rows of <= 64K
+    """Unsplit slab rows (R == 1) in the 75-148 row band with rows of <= 32K
     columns take the b > 148 configuration ((512, 8, 2): 512 threads, two CTAs
     per SM) instead of upstream's one-wave 1024-thread slab; the split slab
-    (R > 1), 33-74 rows and rows above 64K keep the big regime (FlashInfer-
+    (R > 1), 33-74 rows and rows above 32K keep the big regime (FlashInfer-
     local, see _big_regime)."""
     r = _host.route
     for k in (512, 1024, 2048):
         for b in (75, 104, 148):
-            for n in (32768, 49152, 65536):
+            for n in (20480, 24576, 32768):
                 p = r(b, n, _round64(n), k)
                 # tpl = (BLK, U, MINB, ...)
                 assert p["kernel"] == "main" and p["tpl"][:3] == (512, 8, 2), (
@@ -2713,10 +2929,14 @@ def test_gvr2_route_unsplit_slab_regime():
                 assert p["rt"]["R"] == 1 and p["rt"]["SCAP_"] == (
                     8192 if k > 1024 else 4096
                 )
-            # above 64K the band keeps the 1024-thread configuration
-            p = r(b, 65540, _round64(65540), k)
-            assert p["kernel"] == "main" and (p["tpl"][0], p["tpl"][2]) == (1024, 1)
-            assert p["rt"]["SCAP_"] == 16384
+            # above 32K the band keeps the 1024-thread configuration
+            for n in (32772, 49152, 65536, 65540):
+                p = r(b, n, _round64(n), k)
+                assert p["kernel"] == "main" and (p["tpl"][0], p["tpl"][2]) == (
+                    1024,
+                    1,
+                ), (k, b, n, p["tpl"])
+                assert p["rt"]["SCAP_"] == 16384
     # 33-74 unsplit rows (K = 2048 above 32K) keep the big configuration
     p = r(37, 65536, 65536, 2048)
     assert p["kernel"] == "main" and p["tpl"][0] == 1024 and p["rt"]["R"] == 1
@@ -2729,10 +2949,10 @@ def test_gvr2_route_unsplit_slab_regime():
     # b > 148 unchanged
     assert r(200, 65536, 65536, 512)["tpl"][:3] == (512, 8, 2)
     assert r(304, 65536, 65536, 1024)["tpl"][:3] == (256, 8, 4)
-    assert _host._big_regime(148, 1, 16384) is False
-    assert _host._big_regime(148, 1, 16385) is True
+    assert _host._big_regime(148, 1, 8192) is False
+    assert _host._big_regime(148, 1, 8193) is True
     assert (
-        _host._big_regime(74, 1, 16384) is True
+        _host._big_regime(74, 1, 8192) is True
         and _host._big_regime(74, 2, 8192) is True
     )
     assert _host._big_regime(149, 1, 8192) is False  # b > 148: never big
@@ -2750,10 +2970,9 @@ def test_gvr2_route_reg_clus_sm_count_aware():
         # reg_clus instead of main at b 80-104
         assert r(96, n, _round64(n), 512)["kernel"] == "main"
         assert r(96, n, _round64(n), 512, sms=208)["kernel"] == "reg_clus"
-    # Rubin/B300: reg_clus instead of main/clus at 48K-64K, b 38-48
-    for sms in (158, 160, 208):
-        assert r(38, 49152, 49152, 512, sms=sms)["kernel"] == "reg_clus"
-        assert r(38, 65536, 65536, 1024, sms=sms)["kernel"] == "reg_clus"
+    # Rubin: reg_clus instead of main/clus at 48K-64K, b 38-48
+    assert r(38, 49152, 49152, 512, sms=208)["kernel"] == "reg_clus"
+    assert r(38, 65536, 65536, 1024, sms=208)["kernel"] == "reg_clus"
     assert r(38, 49152, 49152, 512)["kernel"] == "main"
     assert r(38, 65536, 65536, 1024)["kernel"] == "clus"
     # below 148 SMs the upstream admission is kept
@@ -3033,3 +3252,93 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+# ---------------------------------------------------------------------------
+# SPLIT rows whose sampled rung overshoots (count(>= T) < k)
+# ---------------------------------------------------------------------------
+
+
+def _split_sample_blocks(n, top_k):
+    """First columns of the 8-column blocks the SPLIT sampler reads (the kernel's
+    ladder at R > 2, k <= 1024; +-1 drift there only shifts late blocks)."""
+    aim = min(max(2 * top_k, int((6 * n) ** 0.5 + 0.5), 7 * top_k // 2), 4096)
+    half = (n >> 2) >> 1
+    pairs = min(max(max(16 * n // aim, 256) >> 3, 1), half)
+    stride = max(half // pairs, 1)
+    return [j * stride * 8 for j in range(max(half // stride, 1))]
+
+
+@requires_gvr2
+@pytest.mark.parametrize("page_size", [None, 64], ids=["unpaged", "paged64"])
+@pytest.mark.parametrize("hot_blocks", [2, 3, 6], ids=lambda h: f"hot{h}")
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k",
+    [
+        (1, 262144, 512),
+        (8, 246001, 512),
+        (13, 231046, 512),
+        (16, 200003, 512),
+        (13, 139264, 512),
+        (8, 231046, 1024),
+        (4, 1048576, 512),
+        (16, 100000, 512),
+    ],
+)
+def test_gvr2_split_rung_overshoot(rows, n_valid, top_k, hot_blocks, page_size):
+    """A few sampled 8-column blocks hold far larger scores than the rest of the
+    row, so the sample's rung keeps fewer than k columns. With two or three hot
+    blocks the last CTA's retry at the lower rung finds the top-K; with six, that
+    rung overshoots as well and the whole-row narrowing must. Every other row is
+    plain noise, and row lengths differ in n % 4 (the scalar tails)."""
+    gen = torch.Generator(device=_DEV).manual_seed(n_valid + hot_blocks)
+    width = _round64(n_valid)
+    logits = torch.randn(rows, width, generator=gen, device=_DEV)
+    n_r = [n_valid - r % 4 for r in range(rows)]
+    for r, n in enumerate(n_r):
+        if r % 2 == 0:
+            for c in _split_sample_blocks(n, top_k)[:hot_blocks]:
+                logits[r, c : c + 8] += 20.0
+        logits[r, n - 1] = 30.0  # the last column is always in the top-K
+        logits[r, n:] = 3e38
+    seq_lens = torch.tensor(n_r, dtype=torch.int32, device=_DEV)
+    kw = {}
+    if page_size is not None:
+        pages = width // page_size
+        table = torch.stack(
+            [torch.randperm(pages, generator=gen, device=_DEV) for _ in range(rows)]
+        ).int()
+        kw = dict(page_table=table, page_size=page_size)
+    out, _ = _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    if page_size is not None:  # physical slots back to columns
+        assert int(out.min()) >= 0
+        inv = torch.argsort(table.long(), dim=1)
+        slot = out.long()
+        out = (
+            torch.gather(inv, 1, slot // page_size) * page_size + slot % page_size
+        ).int()
+    _check_varlen_rows(logits, out, n_r, top_k)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("hot_blocks", [2, 3])
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k",
+    [(1, 262144, 512), (13, 231046, 512), (8, 231046, 1024), (4, 1048576, 512)],
+)
+def test_gvr2_split_retry_overflows_on_ties(rows, n_valid, top_k, hot_blocks):
+    """The first rung overshoots as above, and the retry's rung lands on a value
+    that half of the row shares: far more columns than the last CTA can stage.
+    The retry must reject its truncated list, and the whole-row narrowing must
+    cut inside the tie."""
+    gen = torch.Generator(device=_DEV).manual_seed(n_valid + hot_blocks)
+    width = _round64(n_valid)
+    logits = (torch.rand(rows, width, generator=gen, device=_DEV) < 0.5).float()
+    n_r = [n_valid - r % 4 for r in range(rows)]
+    for r, n in enumerate(n_r):
+        for c in _split_sample_blocks(n, top_k)[:hot_blocks]:
+            logits[r, c : c + 8] += 20.0
+        logits[r, n:] = 3e38
+    seq_lens = torch.tensor(n_r, dtype=torch.int32, device=_DEV)
+    out, _ = _run_gvr2(logits, seq_lens, top_k, None)
+    _check_varlen_rows(logits, out, n_r, top_k)

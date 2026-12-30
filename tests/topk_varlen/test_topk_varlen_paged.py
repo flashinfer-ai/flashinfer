@@ -128,6 +128,7 @@ def _launcher_key(rows, ncols, top_k, page_shift, next_n=1):
         page_shift,
         _host._arch_token(),
         _host._sm_count(),
+        _host._cluster_capacity(),
     )
 
 
