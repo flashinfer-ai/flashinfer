@@ -699,7 +699,7 @@ def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]
     first_diagnostic = None
     diagnostic_patterns = (
         re.compile(r"^.+:\d+(?::\d+)?:\s*(?:fatal )?error:.*$"),
-        re.compile(r"^(?:fatal error:|error:|nvcc fatal:|ld:).*?$"),
+        re.compile(r"^(?:.*:\s+)?(?:fatal error:|error:|nvcc fatal:|(?:.*[\\/])?ld(?:\.exe)?:).*?$"),
     )
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -710,11 +710,12 @@ def _summarize_ninja_failure(output: str) -> tuple[Optional[str], Optional[str]]
             break
 
     hint = None
-    if re.search(r"(?:exit|code)\s*[=:]?\s*137\b", output, re.IGNORECASE):
+    if re.search(r"\b(?:exit(?:\s+status)?|code)\s*(?:=|:|\s)\s*137\b", output, re.IGNORECASE):
         hint = "the compiler was killed with exit 137, which usually means an out-of-memory build; try setting MAX_JOBS to a smaller value."
-    elif (
-        re.search(r"(?:fatal )?error:.*(?:No such file or directory|file not found)", output, re.IGNORECASE)
-        and re.search(r"\.(?:h|hh|hpp|cuh)\b", output, re.IGNORECASE)
+    elif re.search(
+        r"(?:fatal )?error:\s*['\"]?[^'\"\s]+?\.(?:h|hh|hpp|cuh)\b.*(?:No such file or directory|file not found)",
+        output,
+        re.IGNORECASE,
     ):
         hint = "a header file is missing; check the CUDA include path or set FLASHINFER_EXTRA_CUDAFLAGS or FLASHINFER_EXTRA_CFLAGS to add its include directory."
     elif re.search(r"\bld(?:\.exe)?:\s+cannot find -l(?:cuda|cudart)\b", output, re.IGNORECASE):

@@ -277,7 +277,7 @@ def test_run_ninja_surfaces_oom_hint(monkeypatch, tmp_path):
 
 @pytest.mark.cpu_only
 def test_run_ninja_surfaces_cuda_linker_hint(monkeypatch, tmp_path):
-    output = "ld: cannot find -lcuda\nninja: build stopped: subcommand failed"
+    output = "/usr/bin/ld: cannot find -lcuda\nninja: build stopped: subcommand failed"
 
     def fake_run(command, **kwargs):
         raise subprocess.CalledProcessError(1, command, output=output)
@@ -287,7 +287,47 @@ def test_run_ninja_surfaces_cuda_linker_hint(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError) as exc_info:
         cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
 
+    assert "First diagnostic: /usr/bin/ld: cannot find -lcuda" in str(exc_info.value)
     assert "FLASHINFER_EXTRA_LDFLAGS" in str(exc_info.value)
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_does_not_misclassify_code_identifier_as_oom(monkeypatch, tmp_path):
+    output = "kernel.cu:1:1: error: 'code137' was not declared in this scope"
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: kernel.cu:1:1: error: 'code137'" in message
+    assert "MAX_JOBS" not in message
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_does_not_misclassify_missing_compiler_as_missing_header(
+    monkeypatch, tmp_path
+):
+    output = (
+        "[1/1] c++ -include prelude.h kernel.cc\n"
+        "c++: fatal error: cannot execute 'cc1plus': execvp: No such file or directory\n"
+    )
+
+    def fake_run(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, output=output)
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        cpp_ext.run_ninja(tmp_path, tmp_path / "build.ninja", verbose=False)
+
+    message = str(exc_info.value)
+    assert "First diagnostic: c++: fatal error: cannot execute" in message
+    assert "FLASHINFER_EXTRA_CUDAFLAGS" not in message
 
 
 def _read_coff_object(obj):
