@@ -6551,6 +6551,11 @@ def _mla_with_kv_cache_impl(
             raise ValueError(
                 "seq_lens is required for trtllm-gen and cute-dsl MLA backends"
             )
+        for name, tensor in (("seq_lens", seq_lens), ("block_tables", block_tables)):
+            if tensor.dtype != torch.int32:
+                raise ValueError(
+                    f"{name} must have dtype torch.int32, got {tensor.dtype}"
+                )
 
         # Shared setup for the trtllm-gen / cute-dsl autotune dispatch.
         enable_pdl = (
