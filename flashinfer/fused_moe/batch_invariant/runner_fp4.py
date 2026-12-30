@@ -293,9 +293,6 @@ class BatchInvariantFp4Runner(MoERunner):
         self._method: Optional[S.RoutingMethod] = None
         self._grouped_other: bool = False
         self._logits_refusal: Optional[Tuple[Any, ...]] = None
-        # the intermediate's class (`per_token` / `static`): the bound backend config's field
-        cands = [c for c in config.backend if hasattr(c, "intermediate")]
-        self._intermediate: str = cands[0].intermediate if cands else "per_token"
         # the activation's chain, a function of the configuration: derived once, at the support check
         self._act: Optional[Any] = None
         # the ranked records per shape key, taken at the pick generation `_picks_gen` (`runner.pick_generation`)
@@ -340,6 +337,13 @@ class BatchInvariantFp4Runner(MoERunner):
         from .api_mxfp4w8a import mx_class_of
 
         return mx_class_of(self.device)
+
+    @functools.cached_property
+    def _intermediate(self) -> str:
+        """The intermediate's class (`per_token` / `static`): the bound backend config's field. Derived from the config,
+        so a support check needs no constructed runner."""
+        cands = [c for c in self.config.backend if hasattr(c, "intermediate")]
+        return cands[0].intermediate if cands else "per_token"
 
     def _check_support(self) -> None:
         from ...batch_invariant.support import compute_capability

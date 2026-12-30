@@ -208,6 +208,34 @@ def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
     )
 
 
+def _mm_mxfp8_use_clc_scheduler(
+    mma_tiler_mn,
+    cluster_shape_mn,
+    kernel_m,
+    kernel_n,
+    split_k_slices,
+    max_active_clusters,
+):
+    """Use CLC from ten cluster waves, where uncontended GEMM starts to benefit.
+    Its per-tile grid must fit CUDA's grid.y limit. Split-K uses its own kernel.
+    Never under an SM budget: CLC launches one cluster per tile, so only the
+    static scheduler's grid can be capped to the budget.
+    """
+    from ..utils import get_sm_budget
+
+    if split_k_slices > 1 or get_sm_budget() is not None:
+        return False
+    cta_tile_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
+    cluster_m, cluster_n = cluster_shape_mn
+    ctas_m = (kernel_m + cta_tile_m - 1) // cta_tile_m
+    ctas_n = (kernel_n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]
+    clusters_m = (ctas_m + cluster_m - 1) // cluster_m
+    clusters_n = (ctas_n + cluster_n - 1) // cluster_n
+    if clusters_n * cluster_n > 65535:
+        return False
+    return clusters_m * clusters_n >= 10 * max_active_clusters
+
+
 def _mm_mxfp8_cache_key(
     sf_vec_size,
     mma_tiler_mn,
@@ -217,6 +245,7 @@ def _mm_mxfp8_cache_key(
     enable_pdl,
     out_dtype,
     split_k_slices,
+    use_clc_scheduler,
 ):
     """In-memory and on-disk specialization key for SM100 mm_mxfp8."""
     return (
@@ -228,6 +257,7 @@ def _mm_mxfp8_cache_key(
         enable_pdl,
         out_dtype,
         split_k_slices,
+        use_clc_scheduler,
     )
 
 
@@ -245,6 +275,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         enable_pdl,
         out_dtype,
         split_k_slices,
+        use_clc_scheduler,
     ) = cache_key
     dtype = str(out_dtype).removeprefix("torch.")
     return (
@@ -252,6 +283,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
         f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
+        f"_clc{int(use_clc_scheduler)}"
         f"_b{batch_size}_mac{'dyn' if max_active_clusters is None else max_active_clusters}"
     )
 
@@ -281,6 +313,7 @@ def _mxfp8_sm107_kernel_disk_name(cache_key, batch_size, max_active_clusters):
 
 def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk SM107 mm_mxfp8 kernels."""
+    from ..quantization import quantization_cute_dsl_utils
     from . import gemm_base
     from .kernels import (
         dense_blockscaled_gemm_sm100,
@@ -291,6 +324,9 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     )
 
     # Include the SM100 base, epilogue helpers, and SM107 MMA K constants.
+    # epilogue_utils traced-imports the UE8M0 device helpers from
+    # quantization_cute_dsl_utils for the MXFP8-output epilogue, so that
+    # module must invalidate the cache too.
     return (
         __file__,
         dense_blockscaled_gemm_sm107.__file__,
@@ -299,6 +335,7 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
         epilogue_utils.__file__,
         kernel_utils.__file__,
         gemm_base.__file__,
+        quantization_cute_dsl_utils.__file__,
     )
 
 
@@ -312,6 +349,7 @@ def _mm_mxfp8_sm120_cache_key(
     use_tma_store,
     enable_pdl,
     out_dtype,
+    raster_along_m,
 ):
     """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
     return (
@@ -324,6 +362,7 @@ def _mm_mxfp8_sm120_cache_key(
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     )
 
 
@@ -339,6 +378,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     ) = cache_key
     tma = "x" if use_tma_store is None else int(use_tma_store)
     dtype = str(out_dtype).removeprefix("torch.")
@@ -347,6 +387,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
         f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
+        f"_rm{int(raster_along_m)}"
         f"_b{batch_size}_mac{max_active_clusters}"
     )
 
@@ -386,6 +427,18 @@ def _make_blockscaled_gemm_compile_fn(
     import cutlass.cute as cute
 
     from cutlass.cute.runtime import make_ptr
+
+    from .kernels.dense_blockscaled_gemm_sm103 import (
+        Sm103BlockScaledPersistentDenseGemmKernel,
+    )
+
+    c_assumed_align = (
+        32
+        if isinstance(gemm, Sm103BlockScaledPersistentDenseGemmKernel)
+        and not gemm.use_tma_store
+        and not swap_ab
+        else 16
+    )
 
     # The kernels type max_active_clusters as Constexpr (public classes, other
     # callers). Only the top-level annotation decides what becomes a launch
@@ -444,14 +497,14 @@ def _make_blockscaled_gemm_compile_fn(
                 c_cutlass_dtype,
                 (sym_n, sym_m),
                 stride_order=(0, 1),
-                assumed_align=16,
+                assumed_align=c_assumed_align,
             )
         else:
             c_fake = cute.runtime.make_fake_compact_tensor(
                 c_cutlass_dtype,
                 (sym_m, sym_n),
                 stride_order=(1, 0),
-                assumed_align=16,
+                assumed_align=c_assumed_align,
             )
 
         a_sf_ptr = make_ptr(sf_dtype, 16, cute.AddressSpace.gmem, 16)

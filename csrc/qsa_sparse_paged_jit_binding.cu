@@ -20,10 +20,10 @@ using tvm::ffi::Optional;
 void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_data,
                                 Optional<TensorView> k_sf, Optional<TensorView> v_sf,
                                 TensorView indices, TensorView block_table, TensorView token_to_req,
-                                TensorView gate, TensorView out, double score_scale,
+                                Optional<TensorView> gate, TensorView out, double score_scale,
                                 double output_scale, int64_t kv_format, int64_t num_splits);
 
-int64_t QsaSparsePagedAttentionCtasPerSm(int64_t kv_format);
+int64_t QsaSparsePagedAttentionCtasPerSm(int64_t kv_format, bool has_gate);
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, QsaSparsePagedAttentionRun);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(ctas_per_sm, QsaSparsePagedAttentionCtasPerSm);

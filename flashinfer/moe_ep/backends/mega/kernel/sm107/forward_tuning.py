@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from typing import TYPE_CHECKING
 
@@ -87,13 +86,9 @@ class ForwardExecution:
         }
 
     def make_trial(self, workspace):
-        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
+        from .automatic import ep_selected_config
 
-        config = dataclasses.replace(
-            self.backend._kernel_config,
-            kernel_variant=workspace.config.kernel_variant,
-            knobs={name: getattr(workspace.config, name) for name in KNOB_KEYS},
-        )
+        config = ep_selected_config(self.backend, workspace)
         backend = type(self.backend)(config)
         backend.bind_ep_bootstrap(self.backend._ep_bootstrap)
         if self.shared_weights is not None:

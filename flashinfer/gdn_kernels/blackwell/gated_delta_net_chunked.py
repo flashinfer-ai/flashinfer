@@ -205,8 +205,6 @@ class GatedDeltaNetChunkedKernel:
         mma_tiler_qs: Tuple[int, int, int],
         mma_tiler_qkv: Tuple[int, int, int],
         mma_tiler_kv: Tuple[int, int, int],
-        max_active_clusters: int,
-        num_sm: int,
         is_GQA: bool,
         use_initial_state: bool,
         inverse_dtype: Type[cutlass.Numeric] = cutlass.Float16,
@@ -238,8 +236,6 @@ class GatedDeltaNetChunkedKernel:
         self.mma_tiler_qs = mma_tiler_qs
         self.mma_tiler_qkv = mma_tiler_qkv
         self.mma_tiler_kv = mma_tiler_kv
-        self.max_active_clusters = max_active_clusters
-        self.num_sm = num_sm
         self.is_GQA = is_GQA
         self.inverse_dtype = inverse_dtype
         self.use_initial_state = use_initial_state
@@ -467,6 +463,7 @@ class GatedDeltaNetChunkedKernel:
         prefix_lens: Optional[cute.Tensor],
         checkpoint_every_n_tokens: cutlass.Int32,
         scale: cutlass.Float32,
+        max_active_clusters: cutlass.Int32,
         tensormap_workspace: cute.Tensor,
         stream: cuda.CUstream,
     ):
@@ -888,7 +885,7 @@ class GatedDeltaNetChunkedKernel:
             is_persistent=self.is_persistent,
         )
         grid_shape = GDNTileScheduler.get_grid_shape(
-            scheduler_params, self.max_active_clusters
+            scheduler_params, max_active_clusters
         )
 
         self.kernel(

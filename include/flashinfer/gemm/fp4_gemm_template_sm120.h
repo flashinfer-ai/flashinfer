@@ -184,8 +184,9 @@ inline size_t runFp4GemmImpl(void* D, void const* A, void const* B, void const* 
                              std::string(cutlass::cutlassGetStatusString(initStatus)));
   }
 
-  // Enable PDL — GDC flag (CUTLASS_ENABLE_GDC_FOR_SM100) is set at compile time
-  auto runStatus = gemm.run(stream, nullptr, /*enablePDL=*/true);
+  // No PDL: the epilogue reads *alpha_ptr at kernel entry, before griddepcontrol.wait, so with
+  // PDL it can read alpha before the previous kernel has written it.
+  auto runStatus = gemm.run(stream, nullptr, /*enablePDL=*/false);
   if (runStatus != cutlass::Status::kSuccess) {
     throw std::runtime_error(std::string("[FP4 gemm Runner") + scheduler_name + "] " +
                              "Failed to run cutlass FP4 gemm on sm120/sm121. Error: " +

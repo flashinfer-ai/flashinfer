@@ -1420,6 +1420,25 @@ def prepare_fp8_blockscale_operands(
     if out_dtype not in GEMM_FP8BS_OUT_DTYPES:
         raise unsupported(cls, f"out_dtype={out_dtype}", "bf16 or fp16 output")
     result = _prepare_out(out, M, N, out_dtype, a.device, cls)
+    # The kernel reads storage, where a lazy negative view holds the opposite sign. Refused whether or not the scale
+    # staging would copy the tensor, so that the layout and M do not decide it.
+    negated = [
+        name
+        for t, name in (
+            (a, "A"),
+            (b, "B"),
+            (sfa, "A's scales"),
+            (sfb, "B's scales"),
+            (result, "the output"),
+        )
+        if t.is_neg()
+    ]
+    if negated:
+        raise unsupported(
+            cls,
+            f"{' and '.join(negated)} with the negative bit set (a lazy negative view)",
+            "tensors without the negative bit: call .resolve_neg() first",
+        )
     if out is not None and M:
         # Check caller storage before row alignment or scale staging can copy it.
         _require_disjoint(

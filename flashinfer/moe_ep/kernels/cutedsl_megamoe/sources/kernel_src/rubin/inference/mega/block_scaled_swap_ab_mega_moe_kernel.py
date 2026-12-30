@@ -2,7 +2,7 @@
 
 import hashlib
 
-from typing import ClassVar, Optional, Tuple
+from typing import ClassVar, Optional, Tuple, Union
 
 import os
 
@@ -17,8 +17,18 @@ from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cutlass_dsl import Boolean, Int32
 
 from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
-from .....communication.nvlink_domain.token_comm import TokenCommArgs, TokenCommNonDeterministic
-from .....communication.nvlink_domain.token_comm_cta_mainloop import TokenCommCtaMainloop
+from .....communication.nvlink_domain.token_comm import (
+    DEFAULT_POOL_SOURCE_INTERLEAVE,
+    TokenCommArgs,
+    TokenCommNonDeterministic,
+)
+from .....helpers.ptx_helpers import mbarrier_inval, nanosleep
+from .....helpers.expert_operands import (
+    check_expert_bias_operands,
+    check_token_operand_width,
+    refuse_unsupported_expert_bias,
+    refuse_unsupported_narrow_tokens,
+)
 from .....helpers.helper_weight_ready_gate import (
     derive_helper_weight_ready_topology,
     make_helper_weight_ready_generation_gate,
@@ -34,13 +44,14 @@ from .....helpers.ptx_helpers import barrier_sync_unaligned
 from .....helpers.megamoe_aot import make_megamoe_aot_callable
 from .....helpers.smem_workspace import SmemWorkspace
 from .....helpers.topk_reduce import TopkReduce, check_reduce_operand_alignment
-from .....helpers.utils import ceil_div, round_up
+from .....helpers.utils import ceil_div, ring_token_blocks_in_effect, round_up
 from .....quant_def import CombineFormat, QuantKind
 from ....schedulers.base import WorkIdAcquisitionMode
 from ....schedulers.fc12_scheduler import (
     BlackwellFusedFc12Scheduler,
     PhaseInterleavedFc12Scheduler,
     minimum_phase_interleave_hint,
+    minimum_phase_interleave_ring_token_blocks,
 )
 from ....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
 from ....blackwell.custom_mix_cga_helpers import (
@@ -69,6 +80,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     fc1_output_region: ClassVar[str] = "rubin.mega_moe.fc1_output"
     fc1_output_sf_region: ClassVar[str] = "rubin.mega_moe.fc1_output_sf"
     fc1_done_counter_region: ClassVar[str] = "rubin.mega_moe.fc1_done_counter"
+    # comm_on_fallback_clusters: two counters (fallback clusters arrived, compute CTAs numbered), then three words per cluster.
+    comm_role_claim_region: ClassVar[str] = "rubin.mega_moe.comm_role_claim"
+    # Ring workspace only: the region of the retire counter, one element per pool token block. The last reader of
+    # a block adds to it: the MMA warp for every FC2 MMA tile, or the combine warps for every row they pushed out
+    # of the local FC2 output.
+    ring_retire_region: ClassVar[str] = "rubin.mega_moe.ring_retire_count"
     shared_fc1_output_region: ClassVar[str] = "rubin.mega_moe.shared_fc1_output"
     shared_fc1_output_sf_region: ClassVar[str] = "rubin.mega_moe.shared_fc1_output_sf"
     shared_fc1_done_counter_region: ClassVar[str] = "rubin.mega_moe.shared_fc1_done_counter"
@@ -82,6 +99,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     scheduler_consumer_thread_count: ClassVar[int] = 7 * 32
     epilogue_register_count: ClassVar[int] = 256
     scheduler_register_count: ClassVar[int] = 72
+    # Register count of the token transfer warps; None keeps other_warp_register_count.
+    transfer_warp_register_count: ClassVar[Optional[int]] = None
 
     @classmethod
     def problem_desc_require(cls) -> dict[str, object]:
@@ -97,11 +116,21 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "situ_beta": OptionalRequirement(Optional[float]),
             "situ_linear_beta": OptionalRequirement(Optional[float]),
             "use_tanh_sigmoid": OptionalRequirement(bool),
+            "swiglu_alpha": OptionalRequirement(Optional[float]),
+            "swiglu_beta": OptionalRequirement(Optional[float]),
             "world_size": int,
             "topk": int,
             "topk_index_dtype": type,
             "max_tokens_per_rank": int,
             "apply_topk_at_fc1": bool,
+            # Two more operands: the per-expert FC1 bias, added to the scaled FC1 accumulator in the FC1
+            # epilogue, and the per-expert FC2 bias, added in the FC2 epilogue.
+            "fc1_bias": OptionalRequirement(bool),
+            "fc2_bias": OptionalRequirement(bool),
+            # Columns of one input token row when the tokens are narrower than hidden_size (the K extent of the
+            # FC1 weight): FC1 reads the columns past it as zeros. The scale factors it consumes for those columns
+            # are the padding of the caller's 16-byte scale rows, which must hold finite scales (zero bytes do).
+            "activation_hidden_size": OptionalRequirement(int),
             **shared_kernel_problem_requirements(),
         }
 
@@ -118,6 +147,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "sf_padding_block": int,
             "work_id_mode": str,
             "fc2_use_bulk": bool,
+            "fc2_scale_tma": OptionalRequirement(bool),
             "epi_flag_batches": tuple,
             "launch_cluster_count": int,
             "fallback_cluster_shape_mn": OptionalRequirement(Optional[tuple]),
@@ -127,22 +157,33 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "token_back_mode": str,
             "comm_clusters": OptionalRequirement(int),
             "token_back_on_compute_ctas": OptionalRequirement(bool),
+            "comm_on_fallback_clusters": OptionalRequirement(bool),
+            "comm_cta_rejoin_compute": OptionalRequirement(bool),
+            "comm_cta_join_combine": OptionalRequirement(bool),
+            "combine_gated_warps": OptionalRequirement(int),
+            "combine_gate_release_percent": OptionalRequirement(int),
             "comm_warps": OptionalRequirement(tuple),
             "comm_stage_depths": OptionalRequirement(tuple),
             "token_back_chunk_bytes": OptionalRequirement(int),
             "dispatch_sf_group": OptionalRequirement(int),
+            "pool_source_interleave": OptionalRequirement(Optional[int]),
             "token_back_schedule_mode": OptionalRequirement(str),
             "token_back_ready_granularity": OptionalRequirement(str),
             "reduce_topk_in_kernel": bool,
             "helper_expert_count": OptionalRequirement(int),
             "total_helper_slots": OptionalRequirement(int),
+            # > 0: the router maps this many experts' staged ids to slots and counts them (adaptive load balancer;
+            # communication/nvlink_domain/adaptive_route.py). 0 (the default) builds the kernel without it.
+            "adaptive_route_experts": OptionalRequirement(int),
             "combine_dedup": OptionalRequirement(bool),
             # Combine-dedup knobs read by TokenCommDedup; a given one keys the kernel name (tail combine: default off).
             "dedup_copies_per_fill": OptionalRequirement(int),
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
             "dedup_epilogue_tail_combine": OptionalRequirement(bool),
+            "dedup_copy_slots": OptionalRequirement(Optional[int]),
             **shared_kernel_impl_requirements(),
             "epilogue_warpgroups": OptionalRequirement(int),
+            "ring_token_blocks": OptionalRequirement(Optional[int]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -173,6 +214,16 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.topk_index_dtype = problem_desc["topk_index_dtype"]
         self.max_tokens_per_rank = problem_desc["max_tokens_per_rank"]
         self.apply_topk_at_fc1 = problem_desc["apply_topk_at_fc1"]
+        # fc2_bias: the kernel takes a (local_experts, hidden) fp32 operand and the FC2 epilogue adds it to the
+        # scaled FC2 accumulator ahead of the BF16 conversion, weighted by the token's score when the scores are
+        # applied at FC1. Supported on the BF16 bulk FC2 store only (refuse_unsupported_expert_bias below).
+        self.fc2_bias = bool(problem_desc.get("fc2_bias", False))
+        # fc1_bias: the kernel takes a (local_experts, FC1 output rows) fp32 operand in its FC1 row order (blocks of
+        # 16 gate rows and their 16 up rows) and the FC1 epilogue adds it to the scaled FC1 accumulator ahead of
+        # the clamp and the activation.
+        self.fc1_bias = bool(problem_desc.get("fc1_bias", False))
+        # The FC1 token operand keeps the width the caller gives it; its TMA returns zeros past that width.
+        self.activation_hidden_size = problem_desc.get("activation_hidden_size", self.hidden_size)
 
         self.mma_instruction_mnk = impl_desc["mma_instruction_mnk"]
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
@@ -195,10 +246,35 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.token_back_mode = impl_desc["token_back_mode"]
         self.token_back_ready_granularity = impl_desc.get("token_back_ready_granularity", "expert")
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
+        # Ring workspace: the ring_token_blocks the caller asked for (None or 0: none). The ring in effect is
+        # self.ring_token_blocks, resolved below once the geometry is validated.
+        self.requested_ring_token_blocks = impl_desc.get("ring_token_blocks")
 
         self.comm_clusters = impl_desc.get("comm_clusters", 0)
         self.token_back_on_compute_ctas = impl_desc.get("token_back_on_compute_ctas", False)
-        self.compute_cluster_count = self.launch_cluster_count - self.comm_clusters
+        self.comm_on_fallback_clusters = bool(impl_desc.get("comm_on_fallback_clusters", False))
+        # The communication CTAs run the FC12 path once their token-in is done.
+        self.comm_cta_rejoin_compute = bool(impl_desc.get("comm_cta_rejoin_compute", False))
+        if self.comm_cta_rejoin_compute and not self.token_back_on_compute_ctas:
+            raise ValueError("comm_cta_rejoin_compute requires token_back_on_compute_ctas.")
+        # The dispatch warps of a communication CTA push combine rows once token-in is done.
+        self.comm_cta_join_combine = bool(impl_desc.get("comm_cta_join_combine", False))
+        # Rejoined communication CTAs also run combine warps; needs the shared claim counter (set once the schedule is known).
+        self._rejoined_ctas_combine = False
+        if self.comm_cta_join_combine and (self.comm_clusters == 0 or self.comm_cta_rejoin_compute):
+            raise ValueError("comm_cta_join_combine needs a CTA split and excludes comm_cta_rejoin_compute.")
+        self.combine_gated_warps = impl_desc.get("combine_gated_warps", 0)
+        if isinstance(self.combine_gated_warps, bool) or not isinstance(self.combine_gated_warps, int):
+            raise ValueError(f"combine_gated_warps must be a Python int, got {self.combine_gated_warps!r}.")
+        self.combine_gate_release_percent = impl_desc.get("combine_gate_release_percent", 100)
+        if isinstance(self.combine_gate_release_percent, bool) or not isinstance(self.combine_gate_release_percent, int):
+            raise ValueError(
+                f"combine_gate_release_percent must be a Python int, got {self.combine_gate_release_percent!r}."
+            )
+        # With comm_cta_rejoin_compute every cluster ends up on the FC12 path, so the scheduler sees all of them.
+        self.compute_cluster_count = self.launch_cluster_count - (
+            0 if self.comm_cta_rejoin_compute else self.comm_clusters
+        )
         # Left unbound rather than None when absent: the framework skips an optional field that was never
         # bound but type-checks one that was, and only a split reads this, so there is no fused tuple to
         # fall back to.
@@ -210,20 +286,34 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "token_back_chunk_bytes", TokenCommNonDeterministic.standalone_chunk_bytes
         )
         self.dispatch_sf_group = impl_desc.get("dispatch_sf_group", 1)
+        # Source ranks take turns inside an expert of the token pool, in blocks of this many tokens (default: 128; 0: off).
+        raw_interleave = impl_desc.get("pool_source_interleave")
+        # An unset interleave reaches the router unset, which lowers its default to 0 where the tables do not fit.
+        self._pool_source_interleave_defaulted = raw_interleave is None
+        if raw_interleave is None:
+            raw_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE
+        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
+            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
+        self.pool_source_interleave = raw_interleave
         # Dedicated communication CTAs use the static staged loop by default.
         # Fused kernels retain the original work-ID-dependent token-back schedule.
         default_schedule = (
             "static" if self.comm_clusters > 0 or self.work_id_mode != "atomic_counter" else "atomic_counter"
         )
         self.token_back_schedule_mode = impl_desc.get("token_back_schedule_mode", default_schedule)
+        self._rejoined_ctas_combine = self.comm_cta_rejoin_compute and self.token_back_schedule_mode == "atomic_counter"
 
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
         self.combine_dedup = bool(impl_desc.get("combine_dedup", False))
+        self.adaptive_route_experts = int(impl_desc.get("adaptive_route_experts", 0) or 0)
         self._dedup_knobs = {key: impl_desc[key] for key in self._dedup_knob_tags if key in impl_desc}
-        if self._dedup_knobs and not self.combine_dedup:
-            raise ValueError(f"{sorted(self._dedup_knobs)} apply to combine_dedup=True only.")
+        self.requested_dedup_copy_slots = impl_desc.get("dedup_copy_slots")
+        dedup_keys = sorted(self._dedup_knobs) + (["dedup_copy_slots"] if self.requested_dedup_copy_slots is not None else [])
+        if dedup_keys and not self.combine_dedup:
+            raise ValueError(f"{dedup_keys} apply to combine_dedup=True only.")
+        self._requested_copy_slots = TokenCommDedup.resolve_copy_slots(self.requested_dedup_copy_slots, self.topk)
         self.dedup_epilogue_tail_combine = self.combine_dedup and bool(impl_desc.get("dedup_epilogue_tail_combine"))
         # Diagnostic only (MEGA_DIAG_SKIP_TOKEN_BACK=1): combine warps do nothing, so the timed kernel is
         # MMA + epilogue + dispatch alone. Output is wrong; run with MEGA_TIMING_ONLY=1.
@@ -250,11 +340,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError(f"epilogue_warpgroups must be 1 or 2, got {self.epilogue_warpgroups!r}.")
         self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
         if self.two_epilogue_warpgroups and (
-            self.token_back_mode != "epi_warps" or self.combine_dedup or self.comm_clusters > 0
+            self.token_back_mode not in ("epi_warps", "reuse_dispatch_warps", "standalone_warps")
+            or (self.comm_clusters > 0 and not self.token_back_on_compute_ctas)
         ):
             raise ValueError(
-                "epilogue_warpgroups=2 requires token_back_mode epi_warps, no combine dedup and no communication "
-                "clusters."
+                "epilogue_warpgroups=2 requires token_back_mode epi_warps, reuse_dispatch_warps or standalone_warps, "
+                "and with communication clusters token_back_on_compute_ctas."
             )
         n_warps = 16 if self.token_back_mode in ("standalone_warps", "hybrid_warps") else 12
         # Two epilogue warpgroups share every accumulator tile (see SwapABGatedActEpilogue), which takes the CTA to
@@ -270,6 +361,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             self.token_in_end_warp_idx = 16
             self.scheduler_consumer_thread_count = 11 * 32
             self.epilogue_register_count = 176
+            if self.token_back_mode == "standalone_warps" and self.comm_clusters == 0:
+                # Warps 16-19 push the combine rows. 640 threads launch with at most about 61K registers in total,
+                # so the epilogue and the eight transfer warps take less than in the 16-warp layout.
+                n_warps = 20
+                self.epilogue_register_count = 160
+                self.transfer_warp_register_count = 40
         self.threads_per_cta = n_warps * 32
         # With fewer registers, cuTeDSL 4.10 spills the accumulator-barrier address here and reloads it every tile.
         self.other_warp_register_count = 80
@@ -295,7 +392,64 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         self._validate_geometry()
         self._validate_cta_partition()
+        if self.comm_on_fallback_clusters:
+            if self.work_id_mode != "atomic_counter":
+                raise ValueError("comm_on_fallback_clusters requires work_id_mode='atomic_counter'.")
+            fallback_slots = (
+                self.fallback_cluster_count // self.mixed_cga_config.split_factor
+                if self.mixed_cga_config.is_mixed
+                else 0
+            )
+            if not 0 < self.comm_clusters <= fallback_slots:
+                raise ValueError(
+                    f"comm_on_fallback_clusters takes comm_clusters in [1, {fallback_slots}], the preferred slots "
+                    f"this launch runs as fallback clusters; got {self.comm_clusters}."
+                )
+            if self.cluster_shape_mn[1] != self.fallback_cluster_shape_mn[1]:
+                raise ValueError("comm_on_fallback_clusters does not support a fallback that splits the N dimension.")
+        # Ring workspace (0: off). The per-launch pools on the way of a routed token are sized for
+        # ring_token_blocks token blocks instead of the worst-case routed tokens: the dispatched-token pool, the
+        # FC1 output and, where the kernel keeps the FC2 result in a local FC2 output for combine warps of its
+        # own, that output (ring_covers_fc2_output). Pool token block b lives in slot b % ring_token_blocks of
+        # each and keeps it until the block is retired, that is until its last reader is done (the slot lease).
+        # token_in alone waits for the ring: it writes a block once the block that held its slot before is
+        # retired. A requested ring that would not be smaller than the worst case is not in effect: the kernel
+        # is then the kernel without the key, in everything it sizes, generates and names.
+        self.ring_token_blocks = ring_token_blocks_in_effect(
+            self.requested_ring_token_blocks,
+            tokens_per_block=self.tokens_per_token_block,
+            source_tokens=self.world_size * self.max_tokens_per_rank,
+            local_experts=self.local_expert_count,
+            topk=self.topk,
+            token_padding_block=self.token_padding_block,
+            sf_padding_block=self.sf_padding_block,
+        )
+        # A requested ring is checked as a ring, in effect or not: what is supported does not depend on the
+        # problem size.
+        self._validate_ring_workspace()
+        # FC2 completion is counted per expert or per token tile. A local FC2 output in the ring workspace is
+        # read out block by block, so with it the count is per token tile whatever token_back_ready_granularity
+        # says. The ring neither needs the key nor changes its rules: the gate of the key applies to the
+        # caller's key as without a ring (_validate_geometry), and what the count needs is checked on the built
+        # components (_validate_token_tile_ready_contract).
+        self.fc2_ready_granularity = (
+            "token_tile" if self.ring_covers_fc2_output else self.token_back_ready_granularity
+        )
+        # The key never makes an invalid configuration valid: the caller's hint is validated against the
+        # caller's FC1 flag batch, as without the key, before the ring takes that batch over.
         self._resolve_schedule_hint()
+        # The ring in effect takes two tuning values over, and name() shows what is in effect. Everything else
+        # that conflicts with a ring is refused (_validate_ring_workspace).
+        if self.ring_token_blocks:
+            # A held FC1 completion flag could be the very one a ring slot waits for: publish each tile at once.
+            # The prologue of a caller who left the hint to the kernel is then the smallest safe one, not that
+            # one rounded up to the caller's batch; a hint the caller gave stays the caller's.
+            self.epi_flag_batches = (1, self.epi_flag_batches[1])
+            self.hint = self._ring_schedule()["hint"]
+        if self.ring_covers_fc2_output:
+            # Likewise for FC2: a held completion could be the one the combine warps need to push, and with
+            # that retire, the block a ring slot waits for.
+            self.epi_flag_batches = (self.epi_flag_batches[0], 1)
         mma_cta_count = 2 if self.use_2cta_instrs else 1
         mma_instruction = Tcgen05MmaInstruction(
             a_type=self.a_dtype,
@@ -311,7 +465,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.shared_expert and self.heterogeneous_shared:
             tmem_plan = self._merge_shared_tmem_plan(tmem_plan, mma_cta_count)
         self.cta_tile_m = self.mma_tiler_mnk[0] // mma_cta_count
-        if self.token_back_ready_granularity == "token_tile":
+        if self.fc2_ready_granularity == "token_tile":
             tokens_per_fc1_ready_slot, fc2_done_signals_per_token_tile = derive_fc2_ready_geometry(
                 hidden_size=self.hidden_size,
                 mma_tiler_mnk=self.mma_tiler_mnk,
@@ -320,7 +474,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fallback_cluster_shape_mn=self.fallback_cluster_shape_mn,
             )
         else:
-            tokens_per_fc1_ready_slot = self.mma_tiler_mnk[1] * self.cluster_shape_mn[1]
+            tokens_per_fc1_ready_slot = self.tokens_per_token_block
             instruction_cta_m = self.mma_instruction_mnk[0] // mma_cta_count
             instruction_m_repetitions = self.mma_tiler_mnk[0] // self.mma_instruction_mnk[0]
             hidden_per_fc2_cluster_tile = instruction_cta_m * instruction_m_repetitions * self.cluster_shape_mn[0]
@@ -329,6 +483,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 * self.cluster_shape_mn[0]
                 * self.cluster_shape_mn[1]
             )
+        self.dedup_copy_slots = self._resolve_dedup_copy_slots(tokens_per_fc1_ready_slot)
+        if self.dedup_copy_slots < self.topk:
+            self.epi_flag_batches = (self.epi_flag_batches[0], 1)
+        if self.combine_dedup and self._requested_copy_slots < self.topk and self._diag_skip_token_back:
+            raise ValueError('dedup_copy_slots below topk requires token-back communication.')
         token_comm_impl_desc = ImplDesc(
             {
                 **impl_desc,
@@ -336,7 +495,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 "fallback_cluster_shape_mn": self.fallback_cluster_shape_mn,
                 "preferred_cluster_count": self.preferred_cluster_count,
                 "fallback_cluster_count": self.fallback_cluster_count,
-                "token_back_ready_granularity": self.token_back_ready_granularity,
+                "token_back_ready_granularity": self.fc2_ready_granularity,
                 "tokens_per_fc1_ready_slot": tokens_per_fc1_ready_slot,
                 "fc2_done_signals_per_token_tile": fc2_done_signals_per_token_tile,
                 "promised_launchable_sm_count": self.mixed_cga_config.total_cta_cnt,
@@ -348,13 +507,42 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 # ll_route_exchange_blockers): token_in pulls a token as soon as its record lands, without the
                 # routers' system fences and the metadata_ready round trip.
                 "ll_route_exchange": True,
+                **(
+                    {"dedup_copy_slots": self.dedup_copy_slots, "dedup_epilogue_stores_by_layout": True}
+                    if self.combine_dedup
+                    else {}
+                ),
+                **self._ring_lease_impl_fields(tokens_per_fc1_ready_slot),
             }
         )
-        # One top-level assignment on purpose: tests/test_dlb_contracts.py replays the constructor's
-        # descriptor-forwarding statements and only sees top-level assignments to self.token_comm.
+        # Keep descriptor forwarding and the component choice in one top-level assignment.
         self.token_comm = (TokenCommDedup if self.combine_dedup else TokenCommNonDeterministic)(
             problem_desc, token_comm_impl_desc
         )
+        if self._pool_source_interleave_defaulted:
+            self.pool_source_interleave = self.token_comm._router.pool_source_interleave
+        if self.combine_dedup:
+            TokenCommDedup.validate_copy_slots(
+                copy_slots=self._requested_copy_slots,
+                topk=self.topk,
+                ring_token_blocks=self.requested_ring_token_blocks or 0,
+                epilogue_stores_by_layout=True,
+                token_back_mode=self.token_back_mode,
+                token_back_ready_granularity=self.token_back_ready_granularity,
+                epilogue_tail_combine=self.dedup_epilogue_tail_combine,
+                reduce_topk_in_kernel=self.reduce_topk_in_kernel,
+                stage_slots=self.token_comm.token_back_stage_slots,
+            )
+        refuse_unsupported_narrow_tokens(
+            narrow=self.activation_hidden_size != self.hidden_size,
+            shared_expert=self.shared_expert,
+            combine_dedup=self.combine_dedup,
+            comm_clusters=self.comm_clusters,
+            ring_token_blocks=self.ring_token_blocks,
+            token_back_mode=self.token_back_mode,
+            adaptive_route=self.adaptive_route_experts > 0,
+        )
+        self._validate_fused_token_in_stages()
         self.max_tokens = self.token_comm.worst_case_token_count
 
         fc12_problem_desc = ProblemDesc({**problem_desc, "expert_count": self.local_expert_count})
@@ -376,7 +564,10 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 "fc1_epi_flag_batch": self.epi_flag_batches[0],
                 "fc2_epi_flag_batch": self.epi_flag_batches[1],
                 "compute_cluster_count": self.compute_cluster_count,
-                "token_back_ready_granularity": self.token_back_ready_granularity,
+                "token_back_ready_granularity": self.fc2_ready_granularity,
+                # With the local FC2 output in the ring workspace a routed FC2 tile stores into the ring slot of
+                # its block.
+                "fc2_output_ring_blocks": self.ring_token_blocks if self.ring_covers_fc2_output else 0,
                 # The scheduler owns the shared tile stream and, with it, the wait for the expert sizes.
                 **self._shared_scheduler_impl_fields(
                     self._prefill_shared_l2_position(), self._prefill_shared_fc1_swizzle()
@@ -390,18 +581,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                     if self.shared_expert
                     else {}
                 ),
-                # Combine dedup: the dedup FC2 epilogue scatters rows into the local order buffer
-                # [T, R, chunks_per_row, K, chunk] whose geometry TokenCommDedup owns.
-                **(
-                    {
-                        "dedup_world_size": self.world_size,
-                        "dedup_topk": self.topk,
-                        "dedup_chunk_bytes": self.token_comm.order_chunk_bytes,
-                        "dedup_chunks_per_row": self.token_comm.order_chunks_per_row,
-                    }
-                    if self.combine_dedup
-                    else {}
-                ),
+                **({"dedup_copy_layout": self.token_comm.copy_layout} if self.combine_dedup else {}),
             }
         )
         scheduler_type = (
@@ -412,8 +592,24 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             self.epilogue = SwapABGatedActEpilogueDedup(fc12_problem_desc, resolved_impl_desc)
         else:
             self.epilogue = SwapABGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
+        refuse_unsupported_expert_bias(
+            fc1_bias=self.fc1_bias,
+            fc2_bias=self.fc2_bias,
+            shared_expert=self.shared_expert,
+            bf16_bulk_fc2_store=(
+                self.epilogue.fc2_use_ublk
+                and not self.epilogue.fc2_use_tma
+                and not self.epilogue.combine_format.is_quantized
+            ),
+            combine_dedup=self.combine_dedup,
+            ring_token_blocks=self.ring_token_blocks,
+            adaptive_route=self.adaptive_route_experts > 0,
+            token_tile_ready=self.token_back_ready_granularity == "token_tile",
+        )
+        if impl_desc.get("fc2_scale_tma", False) and not getattr(self.epilogue, "fc2_sf_use_tma", False):
+            raise ValueError("fc2_scale_tma requires local bulk FC2 stores with NVFP4 combine.")
         self._make_shared_epilogue(fc12_problem_desc, resolved_impl_desc)
-        if self.token_back_ready_granularity == "token_tile":
+        if self.fc2_ready_granularity == "token_tile":
             self._validate_token_tile_ready_contract()
         if self.epilogue.fc1_output_dtype is not self.b_dtype:
             raise ValueError("Epilogue FC1 output dtype must match the Mainloop B dtype.")
@@ -424,10 +620,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         self._device_workspace = self._build_device_workspace()
         if not self.combine_dedup and self.comm_clusters == 0:
             self.token_comm._configure_tail_reset_ownership(self._device_workspace)
-        self._comm_cta_mainloop = None
         self._comm_smem_workspace = None
         if self.comm_clusters > 0:
-            self._comm_cta_mainloop, self._comm_smem_workspace = self._build_comm_cta_and_smem()
+            self._comm_smem_workspace = self._build_comm_cta_smem()
         self._mainloop, self._smem_workspace = self._build_mainloop_and_smem(fc12_problem_desc, resolved_impl_desc)
         if self.dedup_epilogue_tail_combine:
             self._check_epilogue_tail_ring()
@@ -459,9 +654,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         elif self.combine_dedup:
             self._topk_reduce = TopkReduceDedup(self.hidden_size, self.world_size, self.combine_format)
         else:
+            # This reduce sums all topk combine slots of a token without looking at the route index: every slot of a
+            # prefill token is a valid route, so every slot is written. It does not mask dropped routes (index outside
+            # the experts, -1 included), whose slot nobody writes.
             self._topk_reduce = TopkReduce(
                 self.hidden_size, self.topk, self.combine_format,
-                num_experts=self.expert_count, shared_term=self.reduce_shared_output,
+                num_experts=self.adaptive_route_experts or self.expert_count, shared_term=self.reduce_shared_output,
                 batch_invariant=bool(problem_desc.get("batch_invariant", False))
             )
 
@@ -480,9 +678,21 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             raise ValueError("token_back_chunk_bytes must be a positive multiple of 16.")
         if self.dispatch_sf_group not in (1, 4):
             raise ValueError("dispatch_sf_group must be 1 or 4.")
+        if self.combine_gate_release_percent != 100 and self.combine_gated_warps == 0:
+            raise ValueError("combine_gate_release_percent requires combine_gated_warps > 0.")
         if self.comm_clusters == 0:
             if self.token_back_on_compute_ctas:
                 raise ValueError("token_back_on_compute_ctas requires a nonzero comm_clusters split.")
+            if self.comm_on_fallback_clusters:
+                raise ValueError("comm_on_fallback_clusters requires a nonzero comm_clusters split.")
+            if self.comm_cta_rejoin_compute:
+                raise ValueError("comm_cta_rejoin_compute requires a nonzero comm_clusters split.")
+            if self.comm_cta_join_combine:
+                raise ValueError("comm_cta_join_combine requires a nonzero comm_clusters split.")
+            if self.combine_gated_warps > 0:
+                raise ValueError("combine_gated_warps requires a nonzero comm_clusters split.")
+            if hasattr(self, "comm_warps"):
+                raise ValueError("comm_warps requires a nonzero comm_clusters split.")
             return
         warps = getattr(self, "comm_warps", None)
         if (
@@ -509,13 +719,101 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if dispatch_depth > 1 and (self.dispatch_sf_group != 4 or dispatch_depth % 4):
             raise ValueError("Multistage token-in needs dispatch_sf_group=4 and a depth divisible by four.")
 
+    def _validate_fused_token_in_stages(self) -> None:
+        """Refuse the multistage token-in combinations a fused kernel cannot run."""
+        dispatch_depth = self.comm_stage_depths[0]
+        if self.comm_clusters > 0 or dispatch_depth == 1:
+            return
+        if self.dispatch_sf_group != 4 or (4 % dispatch_depth and dispatch_depth % 4):
+            raise ValueError(
+                "Multistage token-in needs dispatch_sf_group=4 and a depth that divides four or is a multiple of it."
+            )
+
     def _transfer_impl_desc_fields(self) -> dict:
         return {
             "comm_cta_count": self.comm_clusters * self.cluster_shape_mn[0] * self.cluster_shape_mn[1],
             "comm_stage_depths": self.comm_stage_depths,
             "token_back_chunk_bytes": self.token_back_chunk_bytes,
             "dispatch_sf_group": self.dispatch_sf_group,
+            **(
+                {
+                    "pool_source_interleave": (
+                        None if self._pool_source_interleave_defaulted else self.pool_source_interleave
+                    )
+                }
+                if hasattr(self, "pool_source_interleave")
+                else {}
+            ),
+            **({"combine_gated_warps": self.combine_gated_warps} if getattr(self, "combine_gated_warps", 0) else {}),
+            **(
+                {"combine_gate_release_percent": self.combine_gate_release_percent}
+                if getattr(self, "combine_gate_release_percent", 100) != 100
+                else {}
+            ),
+            # A compute CTA of a split has no token-in warps, so its combine warps take the transfer slots.
+            **(
+                {"combine_warp_start": self.transfer_warp_idx_start}
+                if self.comm_clusters > 0 and self.transfer_warp_idx_start != 8
+                else {}
+            ),
+            **({"rejoined_ctas_combine": True} if getattr(self, "_rejoined_ctas_combine", False) else {}),
         }
+
+    @cute.jit
+    def _claim_cta_role(self, block_idx, cta_rank_in_cluster, is_fallback_cluster):
+        """Fallback clusters draw communication tickets in arrival order, every other cluster a run of compute CTA ordinals.
+
+        Relies on the same Mixed-CGA topology assumption as ``NonClcMixedCga`` fixed fallback groups: the launch must
+        schedule at least ``comm_clusters * split_factor`` fallback clusters (bound to the device's SM/GPC topology).
+        """
+        split_factor = self.mixed_cga_config.split_factor
+        comm_limit = Int32(self.comm_clusters * split_factor)
+        claims = self._device_workspace.ptr(self.comm_role_claim_region)
+        cluster_in_slot = Int32(0)
+        cluster_size = Int32(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
+        if is_fallback_cluster:
+            cluster_in_slot = block_idx[0] // Int32(self.fallback_cluster_shape_mn[0])
+            cluster_size = Int32(self.fallback_cluster_shape_mn[0] * self.fallback_cluster_shape_mn[1])
+        # Three words per cluster: the ticket plus one, the first compute CTA ordinal, the CTAs done with token-in.
+        claim_pointer = claims + (Int32(2) + (block_idx[2] * Int32(split_factor) + cluster_in_slot) * Int32(3))
+        thread_idx, _, _ = cute.arch.thread_idx()
+        if (cta_rank_in_cluster == Int32(0)) & (thread_idx == Int32(0)):
+            drawn = comm_limit
+            if is_fallback_cluster:
+                drawn = cute.arch.atomic_add(claims, Int32(1), sem="relaxed", scope="gpu")
+            compute_base = Int32(0)
+            if drawn >= comm_limit:
+                compute_base = cute.arch.atomic_add(claims + Int32(1), cluster_size, sem="relaxed", scope="gpu")
+            cute.arch.store(claim_pointer + Int32(1), compute_base, sem="relaxed", scope="gpu")
+            cute.arch.store(claim_pointer, drawn + Int32(1), sem="release", scope="gpu")
+        # Every thread of the cluster reads the pair its first thread published.
+        published = cute.arch.load(claim_pointer, Int32, sem="acquire", scope="gpu")
+        while published == Int32(0):
+            published = cute.arch.load(claim_pointer, Int32, sem="acquire", scope="gpu")
+        compute_cta_base = cute.arch.load(claim_pointer + Int32(1), Int32, sem="relaxed", scope="gpu")
+        return published - Int32(1), compute_cta_base
+
+    @cute.jit
+    def _wait_cluster_token_in_done(self, block_idx, is_fallback_cluster):
+        """Hold a communication CTA until every CTA of its cluster has drained its token-in."""
+        claims = self._device_workspace.ptr(self.comm_role_claim_region)
+        cluster_in_slot = Int32(0)
+        cluster_size = Int32(self.cluster_shape_mn[0] * self.cluster_shape_mn[1])
+        if is_fallback_cluster:
+            cluster_in_slot = block_idx[0] // Int32(self.resolved_fallback_cluster_shape_mn[0])
+            cluster_size = Int32(
+                self.resolved_fallback_cluster_shape_mn[0] * self.resolved_fallback_cluster_shape_mn[1]
+            )
+        cluster_key = block_idx[2] * Int32(self.mixed_cga_config.split_factor) + cluster_in_slot
+        done_pointer = claims + (Int32(4) + cluster_key * Int32(3))
+        thread_idx, _, _ = cute.arch.thread_idx()
+        if thread_idx == Int32(0):
+            cute.arch.atomic_add(done_pointer, Int32(1), sem="release", scope="gpu")
+        # The compute path writes its peers' shared memory, which a peer still in token-in uses as staging.
+        arrived = cute.arch.load(done_pointer, Int32, sem="acquire", scope="gpu")
+        while arrived < cluster_size:
+            nanosleep(50)
+            arrived = cute.arch.load(done_pointer, Int32, sem="acquire", scope="gpu")
 
     def _is_dispatch_cta(self, cluster_idx):
         # Partition preferred-shaped slots, keeping each actual MMA cluster intact.
@@ -544,7 +842,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         logical CTA coordinates. Using active-cluster dimensions here would
         permit token-back before the other fallback clusters finish their data.
         """
-        if not self.epilogue.fc2_use_tma:
+        if not (self.epilogue.fc2_use_tma or getattr(self, "combine_dedup", False)):
+            # The dedup epilogue drains its per-token bulk stores before it publishes a CTA tile.
             raise ValueError("token_tile return-ready requires FC2 TMA stores.")
         mapping_tile = self.scheduler.mapping_cta_tile_shape_mnk
         mapping_cluster = self.scheduler.mapping_cluster_shape_mn
@@ -564,20 +863,21 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.token_back_ready_granularity not in ("expert", "token_tile"):
             raise ValueError(f"Unsupported token_back_ready_granularity {self.token_back_ready_granularity!r}.")
         if self.token_back_ready_granularity == "token_tile":
+            quant_kinds = (QuantKind.nvfp4, QuantKind.mxfp4_mxfp8) if self.combine_dedup else (QuantKind.nvfp4,)
             if not (
                 self.schedule_mode in ("grouped", "phase_interleave")
                 and self.work_id_mode == "atomic_counter"
                 and self.token_back_mode in ("standalone_warps", "reuse_dispatch_warps")
                 and self.use_2cta_instrs
                 and self.fc2_use_bulk
-                and self.quant_kind == QuantKind.nvfp4
+                and self.quant_kind in quant_kinds
                 and not self.reduce_topk_in_kernel
             ):
                 raise ValueError(
                     "token_tile return-ready requires grouped or phase_interleave/atomic_counter, "
                     "standalone_warps or reuse_dispatch_warps, "
                     "two-CTA MMA with hidden-only preferred/fallback clusters, "
-                    "FC2 TMA stores, NVFP4, and separate top-k reduction."
+                    "FC2 TMA stores, NVFP4 (combine_dedup also accepts MXFP8 x MXFP4), and separate top-k reduction."
                 )
         static_expert_dimensions = (
             isinstance(self.expert_count, int),
@@ -622,11 +922,16 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 )
             if not self.fc2_use_bulk:
                 raise ValueError("combine_dedup stages FC2 subtiles in SMEM for per-token bulk stores; fc2_use_bulk must be on.")
-            if self.comm_clusters > 0:
-                raise ValueError("combine_dedup does not support the communication CTA split (comm_clusters must be 0).")
-            if self.token_back_ready_granularity != "expert":
-                # The dedup combine warps poll one fc2_done counter per local expert (expert-prefix wait).
-                raise ValueError("combine_dedup signals FC2 completion per expert; token_back_ready_granularity must be 'expert'.")
+            if self.comm_clusters > 0 and (
+                not self.token_back_on_compute_ctas
+                or self.token_back_mode != "standalone_warps"
+                or self.dedup_epilogue_tail_combine
+                or self.comm_cta_join_combine
+            ):
+                raise ValueError(
+                    "combine_dedup with a communication CTA split needs token_back_on_compute_ctas and "
+                    "standalone_warps, without dedup_epilogue_tail_combine or comm_cta_join_combine."
+                )
         if self.intermediate_gateup_size % 2 != 0:
             raise ValueError("The SwiGLU intermediate dimension must be even.")
         intermediate_downproj = self.intermediate_gateup_size // 2
@@ -750,6 +1055,162 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 f"minimum legal hint is {minimum_safe_hint}."
             )
 
+    def minimum_ring_token_blocks(self) -> int:
+        """Smallest ring_token_blocks a kernel of this configuration accepts (phase_interleave only).
+
+        It is the minimum a ring kernel enforces, also when this kernel was built without a ring.
+        """
+        if self.schedule_mode != "phase_interleave":
+            raise ValueError("The ring workspace requires schedule_policy phase_interleave.")
+        return minimum_phase_interleave_ring_token_blocks(**self._ring_schedule())
+
+    def _ring_schedule(self) -> dict:
+        """The phase_interleave schedule of a ring kernel of this configuration: the FC1 and FC2 cluster tiles of
+        a token block, the clusters that claim them and the FC1 prologue (hint).
+
+        A ring publishes every FC1 completion at once, so where the caller leaves the hint to the kernel the
+        prologue of a ring kernel is the smallest safe one, not that one rounded up to the caller's FC1 flag
+        batch. It is the same whether a ring is in effect or not.
+        """
+        mma_cta_count = 2 if self.use_2cta_instrs else 1
+        cluster_feature_tile = self.mma_tiler_mnk[0] // mma_cta_count * self.cluster_shape_mn[0]
+        blocks_fc1 = ceil_div(self.intermediate_gateup_size, cluster_feature_tile)
+        blocks_fc2 = ceil_div(self.hidden_size, cluster_feature_tile)
+        schedule = dict(
+            blocks_fc1=blocks_fc1,
+            blocks_fc2=blocks_fc2,
+            launch_cluster_cnt_merge_as_preferred=self.compute_cluster_count,
+        )
+        hint = self.schedule_policy[1]
+        if hint is None:
+            hint = minimum_phase_interleave_hint(**schedule)
+        return dict(schedule, hint=hint)
+
+    def _validate_ring_workspace(self) -> None:
+        """A requested ring is checked as a ring, whatever the problem size.
+
+        Everything the ring cannot work with is refused for the ring the caller asked for, also where that ring
+        would save nothing and the kernel runs without it (ring_token_blocks is 0 then): whether a configuration
+        is supported does not depend on max_tokens_per_rank. The value itself was checked when the ring in effect
+        was resolved. What the ring takes over instead of refusing is in the constructor.
+        """
+        ring_token_blocks = self.requested_ring_token_blocks
+        if not ring_token_blocks:
+            return
+        if self.schedule_mode != "phase_interleave":
+            # grouped runs the FC1 tiles of a whole expert group before its FC2 tiles: every block of the
+            # group is live at once, and a single expert can hold every routed token.
+            raise ValueError("The ring workspace requires schedule_policy phase_interleave.")
+        if self.comm_clusters > 0:
+            raise NotImplementedError("The ring workspace does not support the communication CTA split.")
+        if self.token_back_mode == "reuse_dispatch_warps":
+            # Not supported, with combine_dedup or without. Without it the local FC2 output of this mode, the
+            # largest pool, could never join the ring.
+            raise NotImplementedError(
+                "The ring workspace does not support token_back_mode reuse_dispatch_warps: its dispatch warps "
+                "start pushing only after they have received every token, while the one wait of the ring is in "
+                "token_in."
+            )
+        if self.ring_would_cover_fc2_output:
+            # The ring has the local FC2 output in it: FC2 TMA stores put a tile into the slot of its block, and
+            # the combine warps read the slots block by block.
+            if not self.fc2_use_bulk:
+                raise NotImplementedError(
+                    "The ring workspace with standalone_warps requires fc2_use_bulk (FC2 TMA stores into the "
+                    "local FC2 output)."
+                )
+            if self._diag_skip_token_back:
+                raise ValueError(
+                    'The ring workspace with standalone_warps requires combine warps to retire blocks.'
+                )
+        (TokenCommDedup if self.combine_dedup else TokenCommNonDeterministic).validate_ring_paths(
+            dispatch_stage_depth=self.comm_stage_depths[0],
+            combine_stage_depth=self.comm_stage_depths[1],
+            token_back_schedule_mode=self.token_back_schedule_mode,
+            token_back_mode=self.token_back_mode,
+            tokens_per_block=self.tokens_per_token_block,
+        )
+        token_tile = self.tokens_per_token_block
+        if round_up(token_tile, 128) % token_tile != 0:
+            # A ring slot is one token tile of data rows and that tile rounded up to whole 128-row scale atoms;
+            # the kernel extension derives the data row of a slot from its scale row (get_gmem_tensor).
+            raise ValueError(
+                f"The ring workspace needs a token tile that divides the scale rows of its slot, got {token_tile}."
+            )
+        # combine_dedup needs no check of its own: it inherits the single-stage token_in, with the ring
+        # rows and the admission, and what it adds (the order buffer, the rank mask) is addressed by source
+        # token and rank, never by a pool row. Nor do DLB helper experts: a helper slot is a physical expert
+        # of the rank, numbered in the pool like every other, and the scheduler warp's wait for its weights
+        # holds a claimed tile back without changing the claim order.
+        minimum = self.minimum_ring_token_blocks()
+        if ring_token_blocks < minimum:
+            raise ValueError(
+                f"ring_token_blocks {ring_token_blocks} cannot hold the FC1 lead of this schedule "
+                f"(hint {self._ring_schedule()['hint']}, {self.compute_cluster_count} clusters); "
+                f"the minimum is {minimum}."
+            )
+
+    @property
+    def ring_would_cover_fc2_output(self) -> bool:
+        """True when a ring of this kernel, of whatever size, has the local FC2 output in it: a property of the
+        caller's configuration, with a ring in effect or without. The checks of a requested ring read this one.
+
+        With token_back_mode standalone_warps and no combine_dedup the kernel keeps the FC2 result in a local
+        FC2 output for combine warps of its own: that output is on the way of a block, and the last reader of
+        the block is the combine. In every other mode a ring goes with, the last reader is the FC2 operand load.
+        """
+        return self.token_back_mode == "standalone_warps" and not self.combine_dedup
+
+    @property
+    def ring_covers_fc2_output(self) -> bool:
+        """True when the local FC2 output is in the ring in effect: a ring of the same token blocks as the other
+        pools. Everything that sizes a pool or generates code reads this one."""
+        return bool(self.ring_token_blocks) and self.ring_would_cover_fc2_output
+
+    def _resolve_dedup_copy_slots(self, tokens_per_block: int) -> int:
+        if not self.combine_dedup or self._requested_copy_slots == self.topk or not self.ring_token_blocks:
+            return self.topk
+        requested_rows = sum(
+            TokenCommDedup.copy_buffer_rows(
+                copy_slots=self._requested_copy_slots,
+                topk=self.topk,
+                world_size=self.world_size,
+                max_tokens_per_rank=self.max_tokens_per_rank,
+                ring_token_blocks=self.ring_token_blocks,
+                tokens_per_block=tokens_per_block,
+            )
+        )
+        full_rows = self.max_tokens_per_rank * self.world_size * self.topk
+        return self._requested_copy_slots if requested_rows < full_rows else self.topk
+
+    def _ring_lease_impl_fields(self, tokens_per_block: int) -> dict:
+        """token_comm's ring keys: the ring size, whether its local FC2 output is in the ring, the retire counter
+        and the count at which a block is retired.
+
+        The last reader of a block adds to the retire counter. Without the local FC2 output in the ring that is
+        the FC2 operand load: the MMA warp adds one for every in-bound FC2 MMA tile of the block (the mainloop's
+        run_mma). With it, it is the combine: the combine warps add the rows they have pushed out of that
+        output, a whole token block of rows per block, and the MMA warp adds nothing.
+        """
+        retire_region, retire_threshold = None, None
+        if self.ring_token_blocks:
+            retire_region = self.ring_retire_region
+            retire_threshold = ceil_div(self.hidden_size, self.mma_tiler_mnk[0])
+            if self.ring_covers_fc2_output:
+                retire_threshold = tokens_per_block
+            elif self.dedup_copy_slots < self.topk:
+                retire_threshold = retire_threshold + tokens_per_block
+        return {
+            "ring_token_blocks": self.ring_token_blocks,
+            "ring_retire_region": retire_region,
+            "ring_retire_threshold": retire_threshold,
+        }
+
+    @property
+    def tokens_per_token_block(self) -> int:
+        """Routed tokens of one token block: one token tile of one expert, the ready slot of the router."""
+        return self.mma_tiler_mnk[1] * self.cluster_shape_mn[1]
+
     @property
     def separate_tmp_buffer(self) -> bool:
         """True: the per-launch data lives in the caller-owned tmp buffer (third pointer operand)."""
@@ -758,14 +1219,15 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     def _build_device_workspace(self) -> DeviceWorkspace:
         intermediate_downproj = self.intermediate_gateup_size // 2
         sf_column_count = round_up(ceil_div(intermediate_downproj, self.sf_vec_size), 4)
-        max_sf_rows = self.token_comm.worst_case_sf_token_count
+        # The FC1 output has the rows of the router's dispatch pool: the worst case, or the ring.
+        max_sf_rows = self.token_comm.fc1_pool_sf_token_count
         counter_slot_count = self.token_comm.max_fc1_ready_slot_count
 
         device_workspace = DeviceWorkspace(separate_tmp=self.separate_tmp_buffer)
         device_workspace.register(
             self.fc1_output_region,
             self.epilogue.fc1_output_dtype,
-            (self.max_tokens, intermediate_downproj),
+            (self.token_comm.fc1_pool_token_count, intermediate_downproj),
             buffer_space="local",
             mem_order=(1, 0),
             byte_alignment=128,
@@ -786,6 +1248,26 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             byte_alignment=16,
             reset="tail_reset",
         )
+        # Read with a default: the contract tests build this workspace on kernels that skip the constructor.
+        if getattr(self, "comm_on_fallback_clusters", False) or getattr(self, "comm_cta_rejoin_compute", False):
+            device_workspace.register(
+                self.comm_role_claim_region,
+                cutlass.Int32,
+                (2 + 3 * self.launch_cluster_count * self.mixed_cga_config.split_factor,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="tail_reset",
+            )
+        if self.ring_token_blocks:
+            # One counter per pool token block, like the FC1 done counter: the ring reuses rows, not counters.
+            device_workspace.register(
+                self.ring_retire_region,
+                cutlass.Int32,
+                (counter_slot_count,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="tail_reset",
+            )
         self.scheduler.register_device_workspace(device_workspace)
         self.token_comm.register_device_workspace(device_workspace)
         self._register_shared_workspace(device_workspace)
@@ -856,12 +1338,25 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_redg' if self.reduce_topk_in_kernel else 'separate_reduce'}"
             "_dlb_v1"
-            + ("_fc2readytile_v1" if self.token_back_ready_granularity == "token_tile" else "")
+            # The key has no effect, and no tag, with the local FC2 output in the ring workspace.
+            + (
+                "_fc2readytile_v1"
+                if self.token_back_ready_granularity == "token_tile" and not self.ring_covers_fc2_output
+                else ""
+            )
             + f"_{'dedup' if self.combine_dedup else 'nodedup'}"
             # Only the non-default value changes the name, so existing compiled kernels keep their keys.
             + ("_epiwarpgroups2" if self.two_epilogue_warpgroups else "")
+            + ("_fc2sftma" if getattr(self.epilogue, "fc2_sf_use_tma", False) else "")
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
+            # The SwiGLU constants are codegen-time constants too; plain SwiGLU kernels keep their names.
+            + (
+                f"_swiglu{self.epilogue.swiglu_alpha}x{self.epilogue.swiglu_beta}"
+                if self.epilogue.swiglu_alpha is not None
+                else ""
+            )
             + ("_diagskiptb" if self._diag_skip_token_back else "")
+            + (f"_poolil{self.pool_source_interleave}" if getattr(self, "pool_source_interleave", 0) else "")
             # Explicit dedup knobs only, so the default kernels keep their names.
             + "".join(
                 f"_{self._dedup_knob_tags[key]}{int(value)}" for key, value in sorted(self._dedup_knobs.items())
@@ -888,8 +1383,33 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + self._shared_name_suffix()
             # The LL route exchange changes the router protocol and the workspace layout (tail-reset LL regions).
             + ("_llroutes" if self.token_comm.ll_route_exchange else "")
+            # Only non-default depths change the name; the scale group selects code only with a multistage token-in.
+            + (
+                f"_commdepth{self.comm_stage_depths[0]}x{self.comm_stage_depths[1]}_sfgroup{self.dispatch_sf_group}"
+                if self.comm_stage_depths != (1, 1)
+                else ""
+            )
+            # Off keeps the name: its seven trailing adaptive-route operands are None and the router compiles no route.
+            + (f"_aroute{self.adaptive_route_experts}_v1" if self.adaptive_route_experts else "")
+            + ("_commfallback" if self.comm_on_fallback_clusters else "")
+            + ("_commrejoin" if self.comm_cta_rejoin_compute else "")
+            + ("_rjcombine" if getattr(self, "_rejoined_ctas_combine", False) else "")
+            + ("_commjoin" if getattr(self, "comm_cta_join_combine", False) else "")
+            + (f"_combgate{self.combine_gated_warps}" if getattr(self, "combine_gated_warps", 0) else "")
+            + (
+                f"_gaterel{self.combine_gate_release_percent}"
+                if getattr(self, "combine_gate_release_percent", 100) != 100
+                else ""
+            )
             # The tmp buffer is a third pointer operand, an ABI change: it keys the compiled kernel and its AOT symbol.
             + ("_tmpbuf_v1" if self.separate_tmp_buffer else "")
+            # A bias is one more operand, an ABI change: each keys the compiled kernel.
+            + ("_fc1bias" if self.fc1_bias else "")
+            + ("_fc2bias" if self.fc2_bias else "")
+            + (f"_acth{self.activation_hidden_size}" if self.activation_hidden_size != self.hidden_size else "")
+            + (f"_dedupslots{self.dedup_copy_slots}_v1" if self.dedup_copy_slots < self.topk else "")
+            # The ring size is baked into the pool layouts and the slot arithmetic.
+            + (f"_ring{self.ring_token_blocks}_v1" if self.ring_token_blocks else "")
         )
 
     _dedup_knob_tags: ClassVar[dict] = {
@@ -948,7 +1468,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
 
         fake_arguments = dict(
             # Swap-AB puts the weights on the MMA A operand, so the token wire dtype is TokenComm's, not a_dtype.
-            activation=fake_tensor(self.token_comm.activation_dtype, (tokens, hidden), (1, 0), {0}, 16),
+            activation=fake_tensor(
+                self.token_comm.activation_dtype, (tokens, self.activation_hidden_size), (1, 0), {0}, 16
+            ),
             activation_sf=fake_tensor(
                 self.token_comm.activation_sf_dtype,
                 (tokens, self.token_comm.activation_sf_hidden_padded),
@@ -999,7 +1521,19 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc2_alpha=fake_tensor(cutlass.Float32, (experts,), (0,), set(), 4),
                 fc1_norm_const=fake_tensor(cutlass.Float32, (experts,), (0,), set(), 4),
             )
+        if self.fc1_bias:
+            fake_arguments.update(
+                fc1_bias=fake_tensor(cutlass.Float32, (experts, intermediate_gateup), (1, 0), set(), 4)
+            )
+        if self.fc2_bias:
+            fake_arguments.update(fc2_bias=fake_tensor(cutlass.Float32, (experts, hidden), (1, 0), set(), 4))
         fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
+        if self.adaptive_route_experts:
+            fake_arguments.update(
+                {f"adaptive_route_{name}": Int64(0) for name in ("tables", "stats", "forwards", "stats_enabled", "live_word")},
+                adaptive_route_stats_tokens=Int32(0),
+                adaptive_route_stats_first=Int32(1),
+            )
 
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
@@ -1021,14 +1555,16 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         function = getattr(load_module(path, enable_tvm_ffi=True), self._aot_symbol_name())
         return make_megamoe_aot_callable(function, self)
 
-    def _build_comm_cta_and_smem(self) -> Tuple[TokenCommCtaMainloop, SmemWorkspace]:
-        mainloop = TokenCommCtaMainloop(
-            self.token_comm, token_back_on_compute_ctas=self.token_back_on_compute_ctas
+    def _build_comm_cta_smem(self) -> SmemWorkspace:
+        """The communication CTA's own SMEM table; the token-comm component places the split."""
+        self.token_comm.configure_cta_split(
+            token_back_on_compute_ctas=self.token_back_on_compute_ctas,
+            join_token_back=self.comm_cta_join_combine,
         )
         workspace = SmemWorkspace()
-        mainloop.register_smem_regions(workspace)
+        self.token_comm.register_comm_cta_smem_regions(workspace)
         workspace.finalize()
-        return mainloop, workspace
+        return workspace
 
     def _build_mainloop_and_smem(
         self, problem_desc: ProblemDesc, resolved_impl_desc: ImplDesc
@@ -1038,7 +1574,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.comm_clusters == 0:
             self.token_comm.register_smem_regions(smem_workspace)
         elif self.token_back_on_compute_ctas:
-            self._comm_cta_mainloop.register_token_back_smem(smem_workspace)
+            self.token_comm.register_split_token_back_smem(smem_workspace)
         self.scheduler.register_smem_regions(smem_workspace)
         self.epilogue.register_smem_regions(smem_workspace, **self._shared_smem_kwargs())
         fixed_component_bytes = smem_workspace.estimate_total_bytes()
@@ -1058,8 +1594,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     @cute.jit
     def __call__(
         self,
-        activation: cute.Tensor,  # (tokens, hidden)
-        activation_sf: cute.Tensor,  # (tokens, hidden // activation_sf_vector_size)
+        activation: cute.Tensor,  # (tokens, activation_hidden_size), contiguous rows; hidden wide without that key
+        # (tokens, activation_hidden_size // activation_sf_vector_size), rows padded to 16 bytes. With tokens
+        # narrower than hidden, FC1 takes the scales of the missing columns from that padding: it must hold finite
+        # scales (zero bytes do).
+        activation_sf: cute.Tensor,
         topk_indices: cute.Tensor,  # (tokens, topk)
         topk_scores: cute.Tensor,  # (tokens, topk)
         fc1_weight: cute.Tensor,  # (local_experts, hidden, intermediate_gateup)
@@ -1086,9 +1625,50 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        # Adaptive route (iff adaptive_route_experts > 0; _MetadataPushRouter.launch_router): device addresses of the
+        # layer's packed route table row, statistics row, forward count, statistics-enabled flag and live-row word,
+        # then the forward's token rows to count and whether this is its first call. The route itself always runs
+        # in a kernel built with adaptive_route_experts > 0; the stats_* operands and the live-row word only
+        # control the statistics.
+        adaptive_route_tables: Optional[cutlass.Int64] = None,
+        adaptive_route_stats: Optional[cutlass.Int64] = None,
+        adaptive_route_forwards: Optional[cutlass.Int64] = None,
+        adaptive_route_stats_enabled: Optional[cutlass.Int64] = None,
+        adaptive_route_live_word: Optional[cutlass.Int64] = None,
+        adaptive_route_stats_tokens: Optional[Int32] = None,
+        adaptive_route_stats_first: Optional[Int32] = None,
+        fc1_bias: Optional[cute.Tensor] = None,  # (local_experts, FC1 output rows) fp32; iff the problem has an FC1 bias
+        fc2_bias: Optional[cute.Tensor] = None,  # (local_experts, hidden) fp32; iff the problem has an FC2 bias
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
+        check_expert_bias_operands(
+            fc1_bias,
+            fc2_bias,
+            expects_fc1_bias=self.fc1_bias,
+            expects_fc2_bias=self.fc2_bias,
+            local_experts=self.local_expert_count,
+            fc1_rows=self.intermediate_gateup_size,
+            hidden=self.hidden_size,
+        )
+        if cutlass.const_expr(self.activation_hidden_size != self.hidden_size):
+            check_token_operand_width(activation, self.activation_hidden_size)
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
+        # The seven adaptive-route operands come exactly with a kernel built with the route, as the READY pair does:
+        # without it the router would drop them unread, with it a missing one would reach the router as None.
+        adaptive_route_mismatch: cutlass.Constexpr = any(
+            (operand is None) == (self.adaptive_route_experts > 0)
+            for operand in (
+                adaptive_route_tables,
+                adaptive_route_stats,
+                adaptive_route_forwards,
+                adaptive_route_stats_enabled,
+                adaptive_route_live_word,
+                adaptive_route_stats_tokens,
+                adaptive_route_stats_first,
+            )
+        )
+        if cutlass.const_expr(adaptive_route_mismatch):
+            raise ValueError("The seven adaptive_route_* operands are passed iff adaptive_route_experts > 0.")
 
         helper_ready_bundle = (
             hot_expert_weight_ready_flags,
@@ -1166,6 +1746,22 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             self._device_workspace,
             stream,
             tmp_buffer=tmp_buffer,
+            # Only an adaptive-route kernel passes the argument: every other router keeps its signature.
+            **(
+                dict(
+                    adaptive_route=(
+                        adaptive_route_tables,
+                        adaptive_route_stats,
+                        adaptive_route_forwards,
+                        adaptive_route_stats_enabled,
+                        adaptive_route_live_word,
+                        adaptive_route_stats_tokens,
+                        adaptive_route_stats_first,
+                    )
+                )
+                if self.adaptive_route_experts > 0
+                else {}
+            ),
         )
 
         peer_rank_ptr_mapper = peer_rank_ptr_mapper_host.make_device_object()
@@ -1183,7 +1779,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc2_weight = rewrite_tensor_shape(fc2_weight, (experts, intermediate_downproj, hidden))
 
         singleton = cutlass.Int32(1)
-        token_rows = self.max_tokens
+        token_rows = self.token_comm.fc1_pool_token_count
 
         fc1_a = cute.make_tensor(
             fc1_weight.iterator,
@@ -1192,10 +1788,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 stride=(fc1_weight.stride[2], fc1_weight.stride[1], fc1_weight.stride[0]),
             ),
         )
+        # The K extent of the token operand is the tokens' own width: with narrower tokens the last K tiles
+        # reach past it and the TMA fills those columns with zeros.
         fc1_b = cute.make_tensor(
             activation_pool.iterator,
             cute.make_layout(
-                (token_rows, cutlass.Int32(hidden), singleton),
+                (token_rows, cutlass.Int32(self.activation_hidden_size), singleton),
                 stride=(activation_pool.stride[0], activation_pool.stride[1], 0),
             ),
         )
@@ -1208,7 +1806,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
 
         sf_vec_size = self.sf_vec_size
-        padded_token_rows = self.token_comm.worst_case_sf_token_count
+        padded_token_rows = self.token_comm.fc1_pool_sf_token_count
         padded_hidden = hidden
         fc1_sfb = cute.make_tensor(
             activation_sf_pool.iterator,
@@ -1317,7 +1915,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
 
         (fc1_output_tma_atom, fc1_output_tma_tensor, fc2_output_tma_atom, fc2_output_tma_tensor) = (
-            self.epilogue.prepare_tma_store_params(fc1_output_gemm, fc2_output)
+            self.epilogue.prepare_tma_store_params(fc1_output_gemm, fc2_output, fc2_output_sf)
         )
         (
             shared_tma_params,
@@ -1378,6 +1976,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             fc1_alpha,
             fc2_alpha,
             fc1_norm_const,
+            fc1_bias,
+            fc2_bias,
             hot_expert_weight_ready_flags,
             hot_expert_weight_ready_generation,
             # Shared FC1 then FC2 (A, SFA, B, SFB tensor/atom pairs), the shared TMA stores and the output view.
@@ -1470,8 +2070,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc2_tma_sfb_atom_or_pair: TmaAtomOrPair,
         fc1_output_tma_atom: cute.CopyAtom,
         fc1_output_tma_tensor: cute.Tensor,
-        fc2_output_tma_atom: Optional[cute.CopyAtom],
-        fc2_output_tma_tensor: Optional[cute.Tensor],
+        fc2_output_tma_atom: Union[cute.CopyAtom, Tuple[cute.CopyAtom, cute.CopyAtom], None],
+        fc2_output_tma_tensor: Union[cute.Tensor, Tuple[cute.Tensor, cute.Tensor], None],
         fc2_output: cute.Tensor,
         fc2_output_sf: Optional[cute.Tensor],
         actual_expert_shape: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
@@ -1487,6 +2087,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc1_alpha: Optional[cute.Tensor],
         fc2_alpha: Optional[cute.Tensor],
         fc1_norm_const: Optional[cute.Tensor],
+        fc1_bias: Optional[cute.Tensor],
+        fc2_bias: Optional[cute.Tensor],
         hot_expert_weight_ready_flags: Optional[cute.Pointer],
         hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
         # Shared expert operands (all None when disabled).
@@ -1612,6 +2214,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             fc1_ready_counter_pointer=self.token_comm.fc1_ready_counter_pointer(self._device_workspace),
             shared_fc1_done_counter_pointer=shared_fc1_done_counter_pointer,
             shared_fc2_spin_threshold=shared_fc2_spin_threshold,
+            ring_token_blocks=self.ring_token_blocks,
+            ring_data_rows_per_block=self.token_comm.tokens_per_fc1_ready_slot if self.ring_token_blocks else 0,
+            ring_sf_rows_per_block=self.token_comm.ring_sf_rows_per_block if self.ring_token_blocks else 0,
         )
         shared_kernel_extension, shared_epilogue_bindings = self._shared_device_bindings(
             kernel_extension,
@@ -1629,8 +2234,10 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc2_alpha=fc2_alpha,
                 fc1_norm_const=fc1_norm_const,
                 topk_scores=fc1_pool_topk_scores,
+                fc1_bias=fc1_bias,
                 fc2_remote_output=pre_reduced_activation,
                 local_rank=local_rank,
+                device_workspace=self._device_workspace if self.dedup_copy_slots < self.topk else None,
             )
         else:
             optional_epilogue_args = GatedActEpilogueArgs(
@@ -1638,6 +2245,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc2_alpha=fc2_alpha,
                 fc1_norm_const=fc1_norm_const,
                 topk_scores=fc1_pool_topk_scores,
+                fc1_bias=fc1_bias,
+                fc2_bias=fc2_bias,
             )
 
         pipeline_init_arrive_mixed_cga(
@@ -1651,6 +2260,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             if self.token_back_mode in ("standalone_warps", "hybrid_warps") or self.two_epilogue_warpgroups
             else 8 * 32
         )
+        if cutlass.const_expr(self.two_epilogue_warpgroups and self.token_back_mode == "standalone_warps"):
+            # Eight epilogue warps, four token-in warps and four token-back warps.
+            finalize_barrier_thread_count = 16 * 32
         finalize_barrier = pipeline.NamedBarrier(barrier_id=13, num_threads=finalize_barrier_thread_count)
 
         if warp_idx == self.scheduler_warp_id:
@@ -1759,6 +2371,13 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 ab_pipeline_state=mma_pipeline_state,
                 acc_pipeline=acc_pipeline,
                 sched_consumer=sched_consumer,
+                ring_device_workspace=self._device_workspace,
+                # The MMA warp retires the blocks unless the combine does.
+                ring_retire_region=(
+                    self.ring_retire_region
+                    if self.ring_token_blocks and not self.ring_covers_fc2_output
+                    else None
+                ),
             )
             iket.range_pop()
 
@@ -1803,7 +2422,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             finalize_barrier.arrive_unaligned()
 
         if warp_idx >= Int32(self.transfer_warp_idx_start):
-            cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
+            cute.arch.warpgroup_reg_dealloc(
+                self.other_warp_register_count
+                if self.transfer_warp_register_count is None
+                else self.transfer_warp_register_count
+            )
             if warp_idx < Int32(self.token_in_end_warp_idx):
                 iket.range_push("mega.token_in")
                 self.token_comm.token_in(self._smem_workspace, smem_base)
@@ -1859,8 +2482,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc2_tma_sfb_atom_or_pair: TmaAtomOrPair,
         fc1_output_tma_atom: cute.CopyAtom,
         fc1_output_tma_tensor: cute.Tensor,
-        fc2_output_tma_atom: Optional[cute.CopyAtom],
-        fc2_output_tma_tensor: Optional[cute.Tensor],
+        fc2_output_tma_atom: Union[cute.CopyAtom, Tuple[cute.CopyAtom, cute.CopyAtom], None],
+        fc2_output_tma_tensor: Union[cute.Tensor, Tuple[cute.Tensor, cute.Tensor], None],
         fc2_output: cute.Tensor,
         fc2_output_sf: Optional[cute.Tensor],
         actual_expert_shape: Tuple[cutlass.Int32, cutlass.Int32, cutlass.Int32],
@@ -1876,6 +2499,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         fc1_alpha: Optional[cute.Tensor],
         fc2_alpha: Optional[cute.Tensor],
         fc1_norm_const: Optional[cute.Tensor],
+        fc1_bias: Optional[cute.Tensor],
+        fc2_bias: Optional[cute.Tensor],
         hot_expert_weight_ready_flags: Optional[cute.Pointer],
         hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
         # Shared expert operands (all None when disabled).
@@ -1919,6 +2544,39 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
         cta_coord_in_cluster = (cta_rank_in_cluster, Int32(0), Int32(0))
         linear_cta_idx = block_idx[0] + block_idx[2] * Int32(self.cluster_shape_mn[0])
+        if cutlass.const_expr(self.comm_on_fallback_clusters):
+            # The first comm_clusters * split_factor fallback clusters to arrive carry the communication.
+            fallback_cluster_size = self.fallback_cluster_shape_mn[0] * self.fallback_cluster_shape_mn[1]
+            comm_ticket, compute_cta_base = self._claim_cta_role(block_idx, cta_rank_in_cluster, is_fallback_cluster)
+            is_comm_cta = comm_ticket < Int32(self.comm_clusters * self.mixed_cga_config.split_factor)
+            runs_combine = comm_ticket >= Int32(self.comm_clusters * self.mixed_cga_config.split_factor)
+            if cutlass.const_expr(self.comm_cta_rejoin_compute):
+                # Every CTA computes; a communication CTA gets there after its token-in.
+                is_compute_cta = block_idx[2] >= Int32(0)
+                if cutlass.const_expr(self._rejoined_ctas_combine):
+                    # With the shared claim counter a rejoined CTA's combine warps simply take tokens too.
+                    runs_combine = is_compute_cta
+            else:
+                is_compute_cta = runs_combine
+            dispatch_cta_ordinal = comm_ticket * Int32(fallback_cluster_size) + cta_rank_in_cluster
+            if cutlass.const_expr(self.token_back_on_compute_ctas):
+                combine_cta_ordinal = compute_cta_base + cta_rank_in_cluster
+            else:
+                combine_cta_ordinal = dispatch_cta_ordinal
+            compute_cluster_idx = block_idx[2]
+        else:
+            is_comm_cta = self._is_dispatch_cta(block_idx[2])
+            runs_combine = (block_idx[2] * self.comm_clusters) % self.launch_cluster_count >= self.comm_clusters
+            if cutlass.const_expr(self.comm_cta_rejoin_compute):
+                is_compute_cta = block_idx[2] >= Int32(0)
+                if cutlass.const_expr(self._rejoined_ctas_combine):
+                    runs_combine = is_compute_cta
+                compute_cluster_idx = block_idx[2]
+            else:
+                is_compute_cta = runs_combine
+                compute_cluster_idx = self._compute_cluster_ordinal(block_idx[2])
+            dispatch_cta_ordinal = self._dispatch_cta_ordinal(block_idx[2], block_idx[0])
+            combine_cta_ordinal = self._combine_cta_ordinal(block_idx[2], block_idx[0])
         token_comm_args = TokenCommArgs(
             activation=activation,
             activation_sf=activation_sf,
@@ -1931,13 +2589,26 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             token_comm_args=token_comm_args,
             local_rank=local_rank,
             linear_cta_idx=linear_cta_idx,
-            dispatch_cta_ordinal=self._dispatch_cta_ordinal(block_idx[2], block_idx[0]),
-            combine_cta_ordinal=self._combine_cta_ordinal(block_idx[2], block_idx[0]),
+            dispatch_cta_ordinal=dispatch_cta_ordinal,
+            combine_cta_ordinal=combine_cta_ordinal,
         )
-        if self._is_dispatch_cta(block_idx[2]):
-            self._comm_cta_mainloop.run(self._comm_smem_workspace, smem_base)
-        else:
-            compute_block_idx = (block_idx[0], block_idx[1], self._compute_cluster_ordinal(block_idx[2]))
+        if is_comm_cta:
+            self.token_comm.run_comm_cta(self._comm_smem_workspace, smem_base)
+            if cutlass.const_expr(self.comm_cta_rejoin_compute):
+                # token_in drained its copies; the compute layout takes over the shared-memory arena.
+                cute.arch.sync_threads()
+                self._wait_cluster_token_in_done(block_idx, is_fallback_cluster)
+                cute.arch.sync_threads()
+                # The compute layout puts other objects where the token-in mbarriers were.
+                token_in_mbarriers = self._comm_smem_workspace.ptr(self.token_comm.token_in_mbarrier_region, smem_base)
+                if thread_idx == 0:
+                    for stale_idx in cutlass.range_constexpr(
+                        self.token_comm.dispatch_warp_count * self.token_comm.dispatch_stage_depth
+                    ):
+                        mbarrier_inval(token_in_mbarriers + Int32(stale_idx))
+                cute.arch.sync_threads()
+        if is_compute_cta:
+            compute_block_idx = (block_idx[0], block_idx[1], compute_cluster_idx)
             self._mainloop.materialize_codegen_members()
             fc1_done_counter = self._device_workspace.tensor(self.fc1_done_counter_region)
             fc1_output_sf_storage = self._device_workspace.tensor(self.fc1_output_sf_region)
@@ -2006,12 +2677,25 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc2_spin_threshold=fc2_spin_threshold,
                 fc1_ready_counter_pointer=self.token_comm.fc1_ready_counter_pointer(self._device_workspace),
             )
-            optional_epilogue_args = GatedActEpilogueArgs(
-                fc1_alpha=fc1_alpha,
-                fc2_alpha=fc2_alpha,
-                fc1_norm_const=fc1_norm_const,
-                topk_scores=pool_topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None,
-            )
+            if cutlass.const_expr(self.combine_dedup):
+                optional_epilogue_args = GatedActEpilogueArgsDedup(
+                    fc1_alpha=fc1_alpha,
+                    fc2_alpha=fc2_alpha,
+                    fc1_norm_const=fc1_norm_const,
+                    topk_scores=pool_topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None,
+                    fc1_bias=fc1_bias,
+                    fc2_remote_output=pre_reduced_activation,
+                    local_rank=local_rank,
+                )
+            else:
+                optional_epilogue_args = GatedActEpilogueArgs(
+                    fc1_alpha=fc1_alpha,
+                    fc2_alpha=fc2_alpha,
+                    fc1_norm_const=fc1_norm_const,
+                    topk_scores=pool_topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None,
+                    fc1_bias=fc1_bias,
+                    fc2_bias=fc2_bias,
+                )
 
             pipeline_init_arrive_mixed_cga(
                 self.cluster_shape_mn, self.resolved_fallback_cluster_shape_mn, is_fallback_cluster, is_relaxed=True
@@ -2142,9 +2826,12 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             # Donate registers from complete warpgroups, including idle warps.
             if warp_idx >= Int32(self.transfer_warp_idx_start):
                 cute.arch.warpgroup_reg_dealloc(self.other_warp_register_count)
-            if cutlass.const_expr(self.token_back_on_compute_ctas):
-                if (warp_idx >= self.token_comm.combine_warp_start) & (
-                    warp_idx < self.token_comm.combine_warp_start + self.token_comm.combine_warp_count
+            if cutlass.const_expr(self.token_back_on_compute_ctas and not self._diag_skip_token_back):
+                # The combine rows are split over the CTAs that run combine warps.
+                if (
+                    runs_combine
+                    & (warp_idx >= self.token_comm.combine_warp_start)
+                    & (warp_idx < self.token_comm.combine_warp_start + self.token_comm.combine_warp_count)
                 ):
                     self.token_comm.token_back(self._smem_workspace, smem_base)
 

@@ -1450,6 +1450,9 @@ class LowLatencyBlockscaledGemmKernel:
 
         # Relinquish TMEM allocation lock early so that the next prefetch CTA can be launched
         cute.arch.relinquish_tmem_alloc_permit()
+        # tcgen05.alloc's smem write of the TMEM address must be ordered before the
+        # other lanes of this warp read it back.
+        cute.arch.sync_warp()
 
         # Retrieve TMEM ptr from SMEM and create the accumulator tensor view
         tmem_ptr = cute.arch.retrieve_tmem_ptr(
@@ -2119,7 +2122,7 @@ def to_cute_tensors(
 
     a_ = _gmem_ptr_from_torch(A, 16)
     b_ = _gmem_ptr_from_torch(B, 16)
-    sfa_ = _gmem_ptr_from_torch(SFA, 32)
+    sfa_ = _gmem_ptr_from_torch(SFA, 16)
     sfb_ = _gmem_ptr_from_torch(SFB, 16)
     c_ = _gmem_ptr_from_torch(C, 16)
     scale_ = _gmem_ptr_from_torch(scale, 4) if scale is not None else None
