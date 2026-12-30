@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from cutlass.cute.typing import Int32
 from cutlass.cutlass_dsl import dsl_user_op
-from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
+from flashinfer.cute_dsl.attention.deco_attention.common.ptx import (
     asm,
     early,
     i32,
@@ -29,20 +29,6 @@ def release_issue(addr, lane, *, loc=None, ip=None):
 def fence_acq_rel_cta(*, loc=None, ip=None):
     """fence.acq_rel.cta: the acquire side of the release count, before the warp that counted last refills."""
     asm("fence.acq_rel.cta;", [], side_effects=True, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def ld_shared_u16_keep(addr, *, loc=None, ip=None):
-    """Return the u16 at the shared address addr, zero-extended. Declared with side effects, so the compiler issues the
-    load where the kernel places it (ahead of its use) instead of sinking it to the use."""
-    return asm(
-        "{\n.reg .b16 h;\nld.shared.u16 h, [$1];\ncvt.u32.u16 $0, h;\n}",
-        [i32(addr)],
-        Int32,
-        side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
 
 
 @dsl_user_op

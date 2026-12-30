@@ -14,8 +14,9 @@ from flashinfer.cute_dsl.attention.deco_attention.runtime import (
     not_under_capture,
 )
 
-from .basis_stacked import EIG_THREADS, eig_gqa
-from .finish_basis import BASIS_STRIDE, FINISH_THREADS, finish_basis
+from ..prep.basis_stacked import EIG_THREADS
+from .basis_stacked import eig_gqa
+from ..prep.finish_basis import BASIS_STRIDE, FINISH_THREADS, finish_basis
 
 
 @cute.jit

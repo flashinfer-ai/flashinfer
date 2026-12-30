@@ -32,7 +32,7 @@ Key order:
       fragments become PV fragments without shuffles.
 """
 
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
     HEAD_DIM,
     QK_CHANNELS,
 )

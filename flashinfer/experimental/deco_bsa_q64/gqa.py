@@ -25,11 +25,15 @@ from flashinfer.cute_dsl.attention.deco_attention.runtime import (
     num_sms,
 )
 
-from ._gqa_prep.encode import ENCODE_THREADS, TILE_CHUNKS, encode_kernel
+from ._gqa_prep.encode import encode_kernel
 from ._gqa_prep.gqa_basis import GQANativeBasis
-from ._gqa_prep.layout import K_BYTES, MIN_SCORE_LOG2, V_PAYLOAD_BYTES
-from ._gqa_prep.qk_pass import QK_THREADS, TILE_SCALES, make_input_map, qk_kernel
-from ._gqa_prep.v_pass import EIG_THREADS, V_THREADS, scan_blocked_v, v_kernel
+from ._gqa_prep.qk_pass import qk_kernel
+from ._gqa_prep.v_pass import scan_blocked_v, v_kernel
+from .prep.basis_stacked import EIG_THREADS
+from .prep.encode import ENCODE_THREADS, TILE_CHUNKS
+from .prep.layout import K_BYTES, MIN_SCORE_LOG2, V_PAYLOAD_BYTES
+from .prep.qk_pass import QK_THREADS, TILE_SCALES, make_input_map
+from .prep.v_pass import V_THREADS
 
 
 @cute.jit
@@ -596,7 +600,6 @@ def _launch_prepared(
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
 ):
-    from .gqa_kernel._shared.runtime import gmem_ptr as kernel_ptr
     from .gqa_kernel.gqa_core import (
         CACHE_CAP,
         CACHE_TILES,
@@ -623,7 +626,7 @@ def _launch_prepared(
         kv_sizes,
     )
     pointers = [
-        kernel_ptr(kind, tensor, 4 if i >= 8 else 16)
+        gmem_ptr(kind, tensor, 4 if i >= 8 else 16)
         for i, (kind, tensor) in enumerate(zip(_pointer_types, arrays, strict=True))
     ]
     launch = _compile_attention(

@@ -12,15 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Encode launch of the sm_120 preparation: the Q/K group scales from the group maxima of the Q'/K' pass, the
-score-scale floor (2^msl, by growing the Q group scales), score_scale, and the UE4M3 Q'/K' block scales from the
-provisional BF16 scales."""
+"""Encode launch for GQA, whose Q and K passes have different CTA and chunk counts. See prep/encode.py."""
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
-
 from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
     e4m3x4,
     f2u,
@@ -34,11 +31,8 @@ from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     store_vector,
 )
 from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import bf16_f32
-from .qk_pass import TILE_SCALES
-from .layout import K_BYTES, K_CODE_BYTES
-
-ENCODE_THREADS = 256
-TILE_CHUNKS = TILE_SCALES // 8  # 8-scale chunks of a key tile
+from ..prep.layout import K_BYTES, K_CODE_BYTES
+from ..prep.encode import ENCODE_THREADS, TILE_CHUNKS
 
 
 @cute.kernel

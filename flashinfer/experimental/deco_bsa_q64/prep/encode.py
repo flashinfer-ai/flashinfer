@@ -21,19 +21,19 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
     e4m3x4,
     f2u,
     pow2_ceil_448,
     u2f,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
+from flashinfer.cute_dsl.attention.deco_attention.common.mem import (
     gptr,
     load_vector,
     sptr,
     store_vector,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import bf16_f32
+from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import bf16_f32
 from .qk_pass import TILE_SCALES
 from .layout import K_BYTES, K_CODE_BYTES
 

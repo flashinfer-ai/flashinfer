@@ -32,7 +32,7 @@ Key order:
       fragments become PV fragments without shuffles.
 """
 
-from flashinfer.experimental.deco_bsa_q64._shared.constants import HEAD_DIM, QK_CHANNELS
+from flashinfer.cute_dsl.attention.deco_attention.constants import HEAD_DIM, QK_CHANNELS
 
 KT = 128  # keys per tile
 QT = 64  # query rows per CTA

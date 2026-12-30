@@ -15,19 +15,19 @@
 from cutlass.cute.typing import Float32, Int32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.ptx import (
+from flashinfer.cute_dsl.attention.deco_attention.common.ptx import (
     asm,
     early,
     f32,
     i32,
     tied,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.constants import RESCALE_THRESHOLD
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.shared import f32_literal
+from flashinfer.cute_dsl.attention.deco_attention.constants import RESCALE_THRESHOLD
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.shared import f32_literal
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.ptx.fp8pv import (
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     TO_GRID,
     ULP,
     _block_sums_decl,

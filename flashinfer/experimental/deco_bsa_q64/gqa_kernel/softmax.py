@@ -49,21 +49,20 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32
 
-from flashinfer.experimental.deco_bsa_q64._shared.common.expmath import (
+from flashinfer.cute_dsl.attention.deco_attention.common.expmath import (
     RN,
     scale_bf16x2,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.constants import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
     RESCALE_THRESHOLD,
 )
-from flashinfer.experimental.deco_bsa_q64.gqa_kernel._shared.sm120.ptx.fp8pv import (
-    _block_sums_ptx_gather,
+from flashinfer.cute_dsl.attention.deco_attention.sm120.ptx.fp8pv import (
     compare,
     expcast_guard,
 )
 from ..cutedsl.narrow_ptx import finish64 as finish64_with_pv_options
 from .layout import KT, key_grp, key_rot
-from .narrow_ptx import pack64, flags64, finish64
+from .narrow_ptx import _block_sums_ptx_gather, finish64, flags64, pack64
 
 # The score-scale floor of this kernel: the preparation raises the score scale to a power of two of at least
 # 2^MIN_SCORE_LOG2, from which the one-FMA landing's multiplier is exact on the subnormal grid

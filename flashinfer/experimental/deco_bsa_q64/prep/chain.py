@@ -26,19 +26,19 @@ import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64
 
-from flashinfer.experimental.deco_bsa_q64._shared.constants import (
+from flashinfer.cute_dsl.attention.deco_attention.constants import (
     DEFAULT_RANK,
     HEAD_DIM,
     QK_CHANNELS,
     key_tiles,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.inputs import hadamard
-from flashinfer.experimental.deco_bsa_q64._shared.runtime import (
+from flashinfer.cute_dsl.attention.deco_attention.inputs import hadamard
+from flashinfer.cute_dsl.attention.deco_attention.runtime import (
     current_stream,
     num_sms,
     token_pitches,
 )
-from flashinfer.experimental.deco_bsa_q64._shared.sm120.prep.basis import EIG_THREADS
+from flashinfer.cute_dsl.attention.deco_attention.sm120.prep.basis import EIG_THREADS
 from .basis_stacked import eig_only
 from .gram_shards import GRAM_THREADS, gram_tiles
 from .finish_basis import FINISH_THREADS, finish_basis
