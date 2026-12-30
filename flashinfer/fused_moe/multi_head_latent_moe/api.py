@@ -15,7 +15,8 @@ from ...trace.templates.multi_head_latent_moe import multi_head_latent_moe_trace
 from . import _combine_cute, _route_cute
 from ._layout import quantized_layout
 
-BACKENDS = ("auto", "sm90", "sm100", "sm120")
+_SM120_OPTIN_BACKENDS = ("sm120_bf16_l2", "sm120_fp8", "sm120_nvfp4")
+BACKENDS = ("auto", "sm90", "sm100", "sm120", *_SM120_OPTIN_BACKENDS)
 _ARCH_BACKENDS = {
     9: "sm90",
     10: "sm100",
@@ -51,7 +52,7 @@ def _supports(backend: str, dim: int, inter: int, experts: int, device) -> bool:
         return getattr(_load(backend, dim), f"supports_{backend}")(
             dim, inter, experts, device
         )
-    except ImportError:  # no nvidia-cutlass-dsl or Triton
+    except (ImportError, AttributeError):  # no nvidia-cutlass-dsl or Triton
         return False
 
 
@@ -81,15 +82,21 @@ def _resolve_backend(backend: str, dim: int, inter: int, experts: int, device) -
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     arch = _device_backend(device)
-    if backend not in ("auto", arch):
+    target = arch if backend == "auto" else backend
+    if target in _SM120_OPTIN_BACKENDS:
+        if arch != "sm120":
+            raise ValueError(
+                f"backend {backend!r} requires SM120, got {device} ({arch!r})"
+            )
+    elif target != arch:
         raise ValueError(
             f"backend {backend!r} cannot run on {device} (its backend is {arch!r})"
         )
-    if not _supports(arch, dim, inter, experts, device):
+    if not _supports(target, dim, inter, experts, device):
         raise ValueError(
-            f"backend {arch!r} does not support D={dim}, I={inter}, E={experts} on {device}"
+            f"backend {target!r} does not support D={dim}, I={inter}, E={experts} on {device}"
         )
-    return arch
+    return target
 
 
 def _quantized_module(precision, device):
@@ -156,6 +163,10 @@ def prepare_weights(
     if localize_experts and (backend != "sm100" or quantization != "bf16"):
         raise ValueError("localize_experts requires bf16 weights on SM100")
     if quantization != "bf16":
+        if backend in _SM120_OPTIN_BACKENDS:
+            raise ValueError(
+                f"backend {backend!r} embeds its own precision; pass quantization='bf16'"
+            )
         if paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
             raise ValueError(
                 "quantized experts require H2 E256 D512 I2048 without paired"
@@ -234,16 +245,20 @@ def _check_weights(
         )
     experts = router3.shape[2]
     groups, inter = heads * experts, weights.inter
-    if weights.backend not in _ARCH_BACKENDS.values():
+    valid_backends = (*_ARCH_BACKENDS.values(), *_SM120_OPTIN_BACKENDS)
+    if weights.backend not in valid_backends:
         raise ValueError(
-            f"weights.backend must be one of {tuple(_ARCH_BACKENDS.values())}, got {weights.backend!r}"
+            f"weights.backend must be one of {valid_backends}, got {weights.backend!r}"
         )
     arch = _device_backend(device)
-    if weights.backend != arch:
+    expected_arch = (
+        "sm120" if weights.backend in _SM120_OPTIN_BACKENDS else weights.backend
+    )
+    if expected_arch != arch:
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {device} runs {arch!r}"
         )
-    if arch == "sm120" and dim == 512 and inter != 2048:
+    if weights.backend == "sm120" and dim == 512 and inter != 2048:
         raise ValueError("SM120 D=512 requires I=2048")
     if weights.quantization != "bf16":
         if (
@@ -263,6 +278,60 @@ def _check_weights(
             for t, (_, shape, dtype) in zip(weights.experts, layout, strict=True)
         ):
             raise ValueError("invalid quantized expert tensors")
+        for name, t in (
+            ("router3", router3),
+            *(("experts", w) for w in weights.experts),
+        ):
+            if t.device != device or not t.is_contiguous():
+                raise ValueError(f"{name} must be a contiguous tensor on {device}")
+    elif weights.backend == "sm120_fp8":
+        fp8_shapes: Tuple[Tuple[int, ...], ...] = (
+            (groups, 2 * inter, dim),
+            (groups,),
+            (groups, dim, inter),
+            (groups,),
+        )
+        fp8_dtypes = (
+            torch.float8_e4m3fn,
+            torch.float32,
+            torch.float8_e4m3fn,
+            torch.float32,
+        )
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        got_dt = tuple(w.dtype for w in weights.experts)
+        if got != fp8_shapes or got_dt != fp8_dtypes:
+            raise ValueError(
+                f"expert weights mismatch for 'sm120_fp8': got {got} / {got_dt}"
+            )
+        for name, t in (
+            ("router3", router3),
+            *(("experts", w) for w in weights.experts),
+        ):
+            if t.device != device or not t.is_contiguous():
+                raise ValueError(f"{name} must be a contiguous tensor on {device}")
+    elif weights.backend == "sm120_nvfp4":
+        nvfp4_shapes: Tuple[Tuple[int, ...], ...] = (
+            (groups, (2 * inter) // 128, dim // 128, 128, 64),
+            (groups, (2 * inter) // 128, dim // 128, 128, 8),
+            (groups,),
+            (groups, dim // 128, inter // 128, 128, 64),
+            (groups, dim // 128, inter // 128, 128, 8),
+            (groups,),
+        )
+        nvfp4_dtypes = (
+            torch.uint8,
+            torch.uint8,
+            torch.float32,
+            torch.uint8,
+            torch.uint8,
+            torch.float32,
+        )
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        got_dt = tuple(w.dtype for w in weights.experts)
+        if got != nvfp4_shapes or got_dt != nvfp4_dtypes:
+            raise ValueError(
+                f"expert weights mismatch for 'sm120_nvfp4': got {got} / {got_dt}"
+            )
         for name, t in (
             ("router3", router3),
             *(("experts", w) for w in weights.experts),
@@ -315,7 +384,7 @@ def _check_weights(
                         )
         if weights.experts or weights.localized_experts is None:
             shapes: Tuple[Tuple[int, int, int], ...]
-            if arch == "sm120" and dim != 512:
+            if weights.backend == "sm120" and dim != 512:
                 shapes = ((groups, inter // 16, 12288),)
             else:
                 shapes = ((groups, 2 * inter, dim), (groups, dim, inter))
