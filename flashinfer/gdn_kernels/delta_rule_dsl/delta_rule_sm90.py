@@ -6,6 +6,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import warp, warpgroup, cpasync
+from cutlass.utils.tensormap_manager import TensorMapManager, TensorMapUpdateMode
 from ...utils import _get_cache_buf
 from .alpha import AlphaProcessor
 from .collective_store_tma import CollectiveStoreTma
@@ -16,7 +17,10 @@ from .helpers import (
     get_device_nsmid,
     round_down,
     select_tensor_10,
+    smid,
     state_dtype_to_cutlass,
+    tensormap_replace_global_address,
+    tensormap_replace_global_dim_1,
 )
 from .schedule import WorkDesc
 from .varlen_helper import (
@@ -527,6 +531,81 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
     # ─── TMA load helpers ────────────────────────────────────────────────────
 
     @cute.jit
+    def create_load_tail_tensormaps(
+        self,
+        tma_atom_k: cute.CopyAtom,
+        tma_atom_v: cute.CopyAtom,
+        k_tail_ptr: cute.Pointer,
+        v_tail_ptr: cute.Pointer,
+        tok_end: cutlass.Int32,
+    ):
+        # Clip global dim 1 (token) of the K and V descriptors to tok_end so
+        # TMA zero-fills rows past the sequence end, preventing 0 * NaN/Inf
+        # contamination from adjacent sequences or CUDA-graph padding tails.
+        with cute.arch.elect_one():
+            cpasync.copy_tensormap(tma_atom_k, k_tail_ptr)
+            cpasync.copy_tensormap(tma_atom_v, v_tail_ptr)
+            tensormap_replace_global_dim_1(k_tail_ptr, tok_end)
+            tensormap_replace_global_dim_1(v_tail_ptr, tok_end)
+        cute.arch.sync_warp()
+        cpasync.fence_tma_desc_release()
+        cpasync.fence_tma_desc_acquire(k_tail_ptr)
+        cpasync.fence_tma_desc_acquire(v_tail_ptr)
+
+    @cute.jit
+    def create_load_left_padded_tensormaps(
+        self,
+        tma_atom_k: cute.CopyAtom,
+        tma_atom_v: cute.CopyAtom,
+        k_tail_ptr: cute.Pointer,
+        v_tail_ptr: cute.Pointer,
+        k_new_addr: cutlass.Int64,
+        v_new_addr: cutlass.Int64,
+        real_seq_len: cutlass.Int32,
+    ):
+        # Shift the K and V descriptors to start at load_tok_begin with token
+        # extent real_seq_len = tok_end - load_tok_begin. Negative coordinates
+        # [-pad, 0) in blk == 0 and coordinates >= real_seq_len in a partial
+        # final block both get TMA zero-fill from the same descriptor pair,
+        # without rewriting the slots between blocks.
+        with cute.arch.elect_one():
+            cpasync.copy_tensormap(tma_atom_k, k_tail_ptr)
+            cpasync.copy_tensormap(tma_atom_v, v_tail_ptr)
+            tensormap_replace_global_address(k_tail_ptr, k_new_addr)
+            tensormap_replace_global_address(v_tail_ptr, v_new_addr)
+            tensormap_replace_global_dim_1(k_tail_ptr, real_seq_len)
+            tensormap_replace_global_dim_1(v_tail_ptr, real_seq_len)
+        cute.arch.sync_warp()
+        cpasync.fence_tma_desc_release()
+        cpasync.fence_tma_desc_acquire(k_tail_ptr)
+        cpasync.fence_tma_desc_acquire(v_tail_ptr)
+
+    @cute.jit
+    def tma_load_tile(
+        self,
+        tma_atom: cute.CopyAtom,
+        src: cute.Tensor,
+        dst: cute.Tensor,
+        tma_bar_ptr: cute.Pointer,
+        is_tail,
+        tail_tensormap_ptr: cute.Pointer,
+    ):
+        manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+        tail_desc_ptr = manager.get_tensormap_ptr(
+            tail_tensormap_ptr, cute.AddressSpace.generic
+        )
+        if is_tail:
+            cute.copy(
+                tma_atom,
+                src,
+                dst,
+                tma_bar_ptr=tma_bar_ptr,
+                tma_desc_ptr=tail_desc_ptr,
+            )
+        else:
+            cute.copy(tma_atom, src, dst, tma_bar_ptr=tma_bar_ptr)
+
+    @cute.jit
     def load_qkv_tma(
         self,
         sQ_SD: cute.Tensor,
@@ -549,12 +628,41 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
         q_head_idx: cutlass.Int32,
         k_head_idx: cutlass.Int32,
         v_head_idx: cutlass.Int32,
+        tok_end: cutlass.Int32,
+        k_tail_tensormap_ptr: cute.Pointer,
+        v_tail_tensormap_ptr: cute.Pointer,
+        load_tok_begin=None,
+        has_left_pad=False,
     ):
         blk_tok = tok_start + blk * cutlass.Int32(self.BLK_KV)
+        is_tail = cutlass.Int32(blk_tok) > tok_end - cutlass.Int32(self.BLK_KV)
+        use_custom_kv = is_tail
+        kv_blk_tok = blk_tok
+        if cutlass.const_expr(self.use_prefix_lens):
+            if has_left_pad:
+                use_custom_kv = (blk == cutlass.Int32(0)) or is_tail
+                if use_custom_kv:
+                    kv_blk_tok = blk_tok - load_tok_begin
+            elif is_tail:
+                self.create_load_tail_tensormaps(
+                    tma_atom_k,
+                    tma_atom_v,
+                    k_tail_tensormap_ptr,
+                    v_tail_tensormap_ptr,
+                    tok_end,
+                )
+        elif is_tail:
+            self.create_load_tail_tensormaps(
+                tma_atom_k,
+                tma_atom_v,
+                k_tail_tensormap_ptr,
+                v_tail_tensormap_ptr,
+                tok_end,
+            )
 
         sK = sK_DS[None, None, k_producer_state.index]
         mK = cute.domain_offset(
-            (cutlass.Int32(0), blk_tok),
+            (cutlass.Int32(0), kv_blk_tok),
             tma_tensor_k[None, None, k_head_idx],
         )
         gK = cute.zipped_divide(mK, (self.D, self.BLK_KV))[
@@ -568,11 +676,13 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
             cute.group_modes(gK, 0, 2),
         )
         k_pipeline.producer_acquire(k_producer_state)
-        cute.copy(
+        self.tma_load_tile(
             tma_atom_k,
             tKgK,
             tKsK,
-            tma_bar_ptr=k_pipeline.producer_get_barrier(k_producer_state),
+            k_pipeline.producer_get_barrier(k_producer_state),
+            use_custom_kv,
+            k_tail_tensormap_ptr,
         )
         k_pipeline.producer_commit(k_producer_state)
         k_producer_state.advance()
@@ -604,7 +714,7 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
 
         sV = sV_DS[None, None, v_producer_state.index]
         mV = cute.domain_offset(
-            (cutlass.Int32(0), blk_tok),
+            (cutlass.Int32(0), kv_blk_tok),
             tma_tensor_v[None, None, v_head_idx],
         )
         gV = cute.zipped_divide(mV, (self.D, self.BLK_KV))[
@@ -618,11 +728,13 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
             cute.group_modes(gV, 0, 2),
         )
         v_pipeline.producer_acquire(v_producer_state)
-        cute.copy(
+        self.tma_load_tile(
             tma_atom_v,
             tVgV,
             tVsV,
-            tma_bar_ptr=v_pipeline.producer_get_barrier(v_producer_state),
+            v_pipeline.producer_get_barrier(v_producer_state),
+            use_custom_kv,
+            v_tail_tensormap_ptr,
         )
         v_pipeline.producer_commit(v_producer_state)
         v_producer_state.advance()
@@ -1279,6 +1391,13 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
         q_head_idx: cutlass.Int32,
         k_head_idx: cutlass.Int32,
         v_head_idx: cutlass.Int32,
+        tok_end,
+        g_load_tensormaps: cute.Tensor,
+        load_tok_begin=None,
+        g_k_plain=None,
+        g_v_plain=None,
+        num_k_heads=None,
+        num_v_heads=None,
     ):
         q_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.q_stage
@@ -1289,6 +1408,38 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
         v_producer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.v_stage
         )
+        manager = TensorMapManager(TensorMapUpdateMode.GMEM, 128)
+        slot = smid() * cutlass.Int32(256)
+        k_tail_tensormap_ptr = manager.get_tensormap_ptr(
+            g_load_tensormaps.iterator + slot
+        )
+        v_tail_tensormap_ptr = manager.get_tensormap_ptr(
+            g_load_tensormaps.iterator + (slot + cutlass.Int32(128))
+        )
+        tok_end_i32 = cutlass.Int32(tok_end)
+        has_left_pad = False
+        if cutlass.const_expr(self.use_prefix_lens):
+            has_left_pad = cutlass.Int32(tok_start) < cutlass.Int32(load_tok_begin)
+            if has_left_pad:
+                dtype_bytes = self.dtype.width // 8
+                k_base_addr = cutlass.Int64(g_k_plain.iterator.toint())
+                v_base_addr = cutlass.Int64(g_v_plain.iterator.toint())
+                k_new_addr = k_base_addr + cutlass.Int64(load_tok_begin) * (
+                    cutlass.Int64(num_k_heads) * cutlass.Int64(self.D * dtype_bytes)
+                )
+                v_new_addr = v_base_addr + cutlass.Int64(load_tok_begin) * (
+                    cutlass.Int64(num_v_heads) * cutlass.Int64(self.D * dtype_bytes)
+                )
+                real_seq_len = tok_end_i32 - cutlass.Int32(load_tok_begin)
+                self.create_load_left_padded_tensormaps(
+                    tma_atom_k,
+                    tma_atom_v,
+                    k_tail_tensormap_ptr,
+                    v_tail_tensormap_ptr,
+                    k_new_addr,
+                    v_new_addr,
+                    real_seq_len,
+                )
         for blk in cutlass.range(num_blocks, unroll=1):
             (
                 q_producer_state,
@@ -1315,6 +1466,11 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
                 q_head_idx,
                 k_head_idx,
                 v_head_idx,
+                tok_end_i32,
+                k_tail_tensormap_ptr,
+                v_tail_tensormap_ptr,
+                load_tok_begin,
+                has_left_pad,
             )
 
     @cute.jit
@@ -2088,6 +2244,7 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
         g_state_checkpoints: cute.Tensor,
         checkpoint_cu_starts: cute.Tensor,
         g_tensormaps: cute.Tensor,
+        g_load_tensormaps: cute.Tensor,
         cu_seqlens: cute.Tensor,
         scale: cutlass.Float32,
         num_q_heads: cutlass.Int32,
@@ -2234,11 +2391,15 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
 
         self.shared_storage = SharedStorage
 
-        # The O tensor itself is needed only for the plain stores of the first
-        # tile of a left-padded sequence.
+        # The O, K and V tensors themselves are needed only for left-padded
+        # sequences (plain O stores and shifted K/V TMA load descriptors).
         g_o_plain = None
+        g_k_plain = None
+        g_v_plain = None
         if cutlass.const_expr(self.use_prefix_lens):
             g_o_plain = g_o
+            g_k_plain = g_k
+            g_v_plain = g_v
 
         self.kernel(
             g_alpha,
@@ -2257,6 +2418,7 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
             g_state_checkpoints,
             checkpoint_cu_starts,
             g_tensormaps,
+            g_load_tensormaps,
             cu_seqlens,
             scale,
             num_q_heads,
@@ -2267,6 +2429,8 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
             total_checkpoints,
             checkpoint_every_n_tokens,
             g_o_plain,
+            g_k_plain,
+            g_v_plain,
             g_output_state_indices,
             g_checkpoint_rows,
             g_prefix_lens,
@@ -2297,6 +2461,7 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
         g_state_checkpoints: cute.Tensor,
         checkpoint_cu_starts: cute.Tensor,
         g_tensormaps: cute.Tensor,
+        g_load_tensormaps: cute.Tensor,
         cu_seqlens: cute.Tensor,
         scale: cutlass.Float32,
         num_q_heads: cutlass.Int32,
@@ -2307,6 +2472,8 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
         total_checkpoints: cutlass.Int32,
         checkpoint_every_n_tokens: cutlass.Int32,
         g_o: cute.Tensor,
+        g_k_plain: cute.Tensor,
+        g_v_plain: cute.Tensor,
         g_output_state_indices: cute.Tensor,
         g_checkpoint_rows: cute.Tensor,
         g_prefix_lens: cute.Tensor,
@@ -2559,6 +2726,13 @@ class _FullyFusedDeltaRuleSm90(KeyedCompileMixin):
                     work_desc.q_head_idx(),
                     work_desc.k_head_idx(num_q_heads, num_v_heads),
                     work_desc.v_head_idx(),
+                    tok_end,
+                    g_load_tensormaps,
+                    load_tok_begin,
+                    g_k_plain,
+                    g_v_plain,
+                    num_k_heads,
+                    num_v_heads,
                 )
             elif ldst_warp_role == LoadStoreWarpRole.STORE_O:
                 if cutlass.const_expr(self.use_prefix_lens):
@@ -2899,6 +3073,9 @@ def delta_rule_prefill_dsl_sm90(
 
     workspace_size = get_device_nsmid(device) * 128
     tensormaps_t = _get_cache_buf("gdn_prefill_tensormaps", workspace_size, device)
+    load_tensormaps_t = _get_cache_buf(
+        "gdn_prefill_load_tensormaps", 2 * workspace_size, device
+    )
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
 
     delta_rule_kernel = _get_prefill_kernel(
@@ -2990,6 +3167,7 @@ def delta_rule_prefill_dsl_sm90(
                 else None
             ),
             from_dlpack(tensormaps_t, assumed_align=128).mark_layout_dynamic(),
+            from_dlpack(load_tensormaps_t, assumed_align=128).mark_layout_dynamic(),
             from_dlpack(cu_seqlens, assumed_align=8).mark_layout_dynamic(),
             cutlass.Float32(scale),
             cutlass.Int32(num_q_heads),
@@ -3032,6 +3210,7 @@ def delta_rule_prefill_dsl_sm90(
         checkpoints_arg,
         checkpoint_cu_starts if needs_checkpointing else None,
         tensormaps_t,
+        load_tensormaps_t,
         cu_seqlens,
         scale,
         num_q_heads,

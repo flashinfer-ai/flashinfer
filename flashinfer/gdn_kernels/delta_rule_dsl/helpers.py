@@ -162,6 +162,23 @@ def tensormap_replace_global_dim_1(
 
 
 @cute.jit
+def tensormap_replace_global_address(
+    tensormap_ptr: cute.Pointer,
+    new_addr: cutlass.Int64,
+):
+    ptr_i64 = tensormap_ptr.toint().ir_value()
+    llvm.inline_asm(
+        None,
+        [ptr_i64, new_addr.ir_value()],
+        "tensormap.replace.tile.global_address.global.b1024.b64 [$0], $1;",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@cute.jit
 def load_tensor_as_c(
     sTensor: cute.Tensor,
     tiled_mma,
