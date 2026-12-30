@@ -418,6 +418,8 @@ def _routes_with_and_without_local_experts(num_tokens, top_k, device):
     [
         pytest.param(4, 2, False, id="scalar"),
         pytest.param(4, 8, False, id="small-batch"),
+        pytest.param(4, 10, False, id="small-batch-topk10"),
+        pytest.param(4, 64, True, id="small-batch-topk64"),
         pytest.param(1200, 2, False, id="warp-per-token"),
         pytest.param(1200, 2, True, id="vec-load"),
     ],
@@ -534,10 +536,8 @@ def test_multi_expert_finalize_leaves_rows_without_local_expert_unwritten():
 @pytest.mark.parametrize(
     "use_second_input",
     [
-        # Large batches go to finalizeKernelWarpPerToken with one input and to
-        # finalizeKernelVecLoad with two.
-        pytest.param(False, id="vs-warp-per-token"),
-        pytest.param(True, id="vs-vec-load"),
+        pytest.param(False, id="one-input"),
+        pytest.param(True, id="two-inputs"),
     ],
 )
 @pytest.mark.parametrize("weights_dtype", [torch.bfloat16, torch.float32, None])
@@ -550,7 +550,7 @@ def test_multi_expert_finalize_leaves_rows_without_local_expert_unwritten():
         pytest.param(2688, 2816, id="h2688-padded-2816"),
     ],
 )
-@pytest.mark.parametrize("top_k", [2, 4, 5, 6, 8])
+@pytest.mark.parametrize("top_k", [2, 4, 5, 6, 8, 9, 10, 16, 17, 32, 33, 64])
 def test_finalize_is_batch_size_invariant(
     top_k, hidden_size, hidden_size_padded, weights_dtype, use_second_input, enable_pdl
 ):
@@ -563,7 +563,7 @@ def test_finalize_is_batch_size_invariant(
 
     torch.manual_seed(0)
     device = torch.device("cuda")
-    big_tokens = 2048
+    big_tokens = 256  # Above the small-grid cutoff even at hidden_size=2048.
     total = big_tokens * top_k
     # Full-precision random values, so the summation order shows up in the
     # rounding.
@@ -619,6 +619,55 @@ def test_finalize_is_batch_size_invariant(
         )
 
 
+@pytest.mark.parametrize("top_k", [10, 17, 33, 64])
+def test_finalize_preserves_slot_order(top_k):
+    _require_finalize_runtime()
+
+    x, out, common = _make_finalize_case(
+        num_tokens=2, top_k=top_k, hidden_size=264, hidden_size_padded=384
+    )
+    # The unit contribution rounds away in FP32 if added before cancellation.
+    x.zero_()
+    x[0].fill_(2**25)
+    x[1].fill_(-(2**25))
+    x[8 if top_k <= 32 else 16].fill_(1)
+    x[-1].fill_(2)
+    expanded = common[1]
+    expanded[top_k:-1] = -1
+
+    _finalize_module().trtllm_moe_run_finalize(x, out, *common, None, False)
+    assert torch.all(out[0] == 1)
+    assert torch.all(out[1] == 2)
+
+
+@pytest.mark.parametrize("top_k", [10, 64])
+def test_finalize_masked_slots_preserve_signed_zero(top_k):
+    _require_finalize_runtime()
+
+    x, out, common = _make_finalize_case(num_tokens=1200, top_k=top_k)
+    weights, expanded, total = common[:3]
+    x.fill_(-(2**-80))
+    weights.fill_(2**-80)
+    expanded[1:top_k] = -1
+
+    # A negative product can underflow to -0. Adding +0 in a skipped slot flips its sign.
+    def run(n):
+        _finalize_module().trtllm_moe_run_finalize(
+            x,
+            out[:n],
+            weights[:n],
+            expanded[: n * top_k],
+            total,
+            n,
+            *common[4:],
+            None,
+            False,
+        )
+        return out[:2].view(torch.int16).clone()
+
+    assert torch.equal(run(2), run(len(out)))
+
+
 def _make_misaligned_view(tensor: torch.Tensor, elem_offset: int = 1) -> torch.Tensor:
     """Return a contiguous copy of ``tensor`` whose data_ptr() is not 16-byte aligned."""
     numel = tensor.numel()
@@ -635,7 +684,7 @@ def _make_misaligned_view(tensor: torch.Tensor, elem_offset: int = 1) -> torch.T
     [
         pytest.param(4, 6, False, "output", id="small-batch-ordered-output"),
         pytest.param(4, 6, False, "in0", id="small-batch-ordered-in0"),
-        pytest.param(4, 16, False, "output", id="small-batch-split-output"),
+        pytest.param(4, 16, False, "output", id="small-batch-topk16-output"),
         pytest.param(1200, 2, False, "output", id="warp-per-token-output"),
         pytest.param(1200, 2, False, "in0", id="warp-per-token-in0"),
         pytest.param(1200, 4, True, "output", id="vec-load-output"),
