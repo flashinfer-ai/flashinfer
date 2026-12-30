@@ -54,7 +54,6 @@ NOT_SHIPPED = {
     "mm_bf16": {"sm107a": TRACKER, "sm120f": TRACKER},
     "mm_mxfp8": {"sm107a": TRACKER},
     "mm_fp4": {
-        "sm107a": "flashinfer-ai/flashinfer#11073",
         "sm120f": TRACKER,
         "sm121a": TRACKER,
     },
