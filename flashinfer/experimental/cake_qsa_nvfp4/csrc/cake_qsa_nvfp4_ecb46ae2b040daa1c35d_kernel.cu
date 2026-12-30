@@ -158,7 +158,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
     // === Task calls (declaration order) ===
     int row = blockIdx.x;
     int kv_head = blockIdx.y;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
 #else
     int linear = blockIdx.x + gridDim.x * blockIdx.y;
     row = linear / gridDim.y;
@@ -488,7 +488,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned int entry_addr = addr_ring_addr + (unsigned int)(token0 * 16);
             unsigned int bits_sub = bits_1 >> (unsigned int)sub;
             unsigned long long col_off = (unsigned long long)(col * 16);
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             unsigned int dst0 = ((kv_addr + (unsigned int)((32 * warp_1 + sub) * 144 + col * 16)) < (kv_addr + 36848) ? (kv_addr + (unsigned int)((32 * warp_1 + sub) * 144 + col * 16)) : (kv_addr + 36848));
 #else
             unsigned int dst0 = kv_addr + (unsigned int)((32 * warp_1 + sub) * 144 + col * 16);
@@ -508,7 +508,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_0 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_0 = data_base + data_off_2_0 + col_off;
             unsigned int src_size_1_0 = (bits_sub & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0), "l"(src_1_0), "r"(src_size_1_0), "l"(0x12F0000000000000ULL));
 #else
@@ -529,7 +529,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_1 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_1 = data_base + data_off_2_1 + col_off;
             unsigned int src_size_1_1 = (bits_sub >> 4 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 576), "l"(src_1_1), "r"(src_size_1_1), "l"(0x12F0000000000000ULL));
 #else
@@ -550,7 +550,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_2 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_2 = data_base + data_off_2_2 + col_off;
             unsigned int src_size_1_2 = (bits_sub >> 8 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 1152), "l"(src_1_2), "r"(src_size_1_2), "l"(0x12F0000000000000ULL));
 #else
@@ -571,7 +571,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_3 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_3 = data_base + data_off_2_3 + col_off;
             unsigned int src_size_1_3 = (bits_sub >> 12 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 1728), "l"(src_1_3), "r"(src_size_1_3), "l"(0x12F0000000000000ULL));
 #else
@@ -592,7 +592,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_4 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_4 = data_base + data_off_2_4 + col_off;
             unsigned int src_size_1_4 = (bits_sub >> 16 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 2304), "l"(src_1_4), "r"(src_size_1_4), "l"(0x12F0000000000000ULL));
 #else
@@ -613,7 +613,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_5 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_5 = data_base + data_off_2_5 + col_off;
             unsigned int src_size_1_5 = (bits_sub >> 20 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 2880), "l"(src_1_5), "r"(src_size_1_5), "l"(0x12F0000000000000ULL));
 #else
@@ -634,7 +634,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_6 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_6 = data_base + data_off_2_6 + col_off;
             unsigned int src_size_1_6 = (bits_sub >> 24 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 3456), "l"(src_1_6), "r"(src_size_1_6), "l"(0x12F0000000000000ULL));
 #else
@@ -655,7 +655,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_7 = (unsigned long long)entry_0[0] | (unsigned long long)entry_0[1] << 32;
             unsigned long long src_1_7 = data_base + data_off_2_7 + col_off;
             unsigned int src_size_1_7 = (bits_sub >> 28 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0 + 4032), "l"(src_1_7), "r"(src_size_1_7), "l"(0x12F0000000000000ULL));
 #else
@@ -677,7 +677,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long sf_src = sf_base + sf_off_1;
             unsigned int sf_size = (bits_1 >> (unsigned int)lane_1 & 1) << 4;
             unsigned int sf_dst = kv_addr + (unsigned int)((32 * warp_1 + lane_1) * 144 + 128);
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(sf_dst), "l"(sf_src), "r"(sf_size), "l"(0x12F0000000000000ULL));
 #else
@@ -718,7 +718,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned int dst = kv_addr + (unsigned int)(tid_0 * 144);
             int nbytes = ((valid_0_2) ? 16 : 0);
             unsigned int src_size = (unsigned int)nbytes;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst), "l"(data_src), "r"(src_size), "l"(0x12F0000000000000ULL));
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
@@ -809,7 +809,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned int entry_addr_1 = addr_ring_addr + (unsigned int)(issue_slot * 1024 + token0_1 * 16);
             unsigned int bits_sub_1 = bits_4 >> (unsigned int)sub_1;
             unsigned long long col_off_1 = (unsigned long long)(col_1 * 16);
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             unsigned int dst0_1 = ((kv_addr + (unsigned int)(issue_stage * 18432 + (32 * warp_1 + sub_1) * 144 + col_1 * 16)) < (kv_addr + 36848) ? (kv_addr + (unsigned int)(issue_stage * 18432 + (32 * warp_1 + sub_1) * 144 + col_1 * 16)) : (kv_addr + 36848));
 #else
             unsigned int dst0_1 = kv_addr + (unsigned int)(issue_stage * 18432 + (32 * warp_1 + sub_1) * 144 + col_1 * 16);
@@ -829,7 +829,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_8 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_8 = data_base_2 + data_off_2_8 + col_off_1;
             unsigned int src_size_1_8 = (bits_sub_1 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1), "l"(src_1_8), "r"(src_size_1_8), "l"(0x12F0000000000000ULL));
 #else
@@ -850,7 +850,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_9 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_9 = data_base_2 + data_off_2_9 + col_off_1;
             unsigned int src_size_1_9 = (bits_sub_1 >> 4 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 576), "l"(src_1_9), "r"(src_size_1_9), "l"(0x12F0000000000000ULL));
 #else
@@ -871,7 +871,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_10 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_10 = data_base_2 + data_off_2_10 + col_off_1;
             unsigned int src_size_1_10 = (bits_sub_1 >> 8 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 1152), "l"(src_1_10), "r"(src_size_1_10), "l"(0x12F0000000000000ULL));
 #else
@@ -892,7 +892,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_11 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_11 = data_base_2 + data_off_2_11 + col_off_1;
             unsigned int src_size_1_11 = (bits_sub_1 >> 12 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 1728), "l"(src_1_11), "r"(src_size_1_11), "l"(0x12F0000000000000ULL));
 #else
@@ -913,7 +913,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_12 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_12 = data_base_2 + data_off_2_12 + col_off_1;
             unsigned int src_size_1_12 = (bits_sub_1 >> 16 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 2304), "l"(src_1_12), "r"(src_size_1_12), "l"(0x12F0000000000000ULL));
 #else
@@ -934,7 +934,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_13 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_13 = data_base_2 + data_off_2_13 + col_off_1;
             unsigned int src_size_1_13 = (bits_sub_1 >> 20 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 2880), "l"(src_1_13), "r"(src_size_1_13), "l"(0x12F0000000000000ULL));
 #else
@@ -955,7 +955,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_14 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_14 = data_base_2 + data_off_2_14 + col_off_1;
             unsigned int src_size_1_14 = (bits_sub_1 >> 24 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 3456), "l"(src_1_14), "r"(src_size_1_14), "l"(0x12F0000000000000ULL));
 #else
@@ -976,7 +976,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long data_off_2_15 = (unsigned long long)entry_0_1[0] | (unsigned long long)entry_0_1[1] << 32;
             unsigned long long src_1_15 = data_base_2 + data_off_2_15 + col_off_1;
             unsigned int src_size_1_15 = (bits_sub_1 >> 28 & 1) << 4;
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(dst0_1 + 4032), "l"(src_1_15), "r"(src_size_1_15), "l"(0x12F0000000000000ULL));
 #else
@@ -998,7 +998,7 @@ kernel_cake_qsa_nvfp4_ecb46ae2b040daa1c35d(__nv_bfloat16* __restrict__ q, uint8_
             unsigned long long sf_src_2 = sf_base_2 + sf_off_3;
             unsigned int sf_size_1 = (bits_4 >> (unsigned int)lane_1 & 1) << 4;
             unsigned int sf_dst_1 = kv_addr + (unsigned int)(issue_stage * 18432 + (32 * warp_1 + lane_1) * 144 + 128);
-#if __CUDA_ARCH__ == 1200
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210
             asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                 :: "r"(sf_dst_1), "l"(sf_src_2), "r"(sf_size_1), "l"(0x12F0000000000000ULL));
 #else

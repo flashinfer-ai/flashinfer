@@ -93,7 +93,7 @@ import tvm_ffi
 # so the ``mma.sync`` decode serves it, the SM80 program built for sm_120a).  No
 # other capability is a target: the table is capability-exact (12.1 is not in
 # it).  A record lists the subset it is delivered for (``record["arches"]``).
-ARCHES = ("sm_80", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a")
+ARCHES = ("sm_80", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a", "sm_121a")
 ARCH_BY_CAPABILITY: dict[tuple[int, int], str] = {
     (8, 0): "sm_80",
     (8, 6): "sm_80",
@@ -104,6 +104,7 @@ ARCH_BY_CAPABILITY: dict[tuple[int, int], str] = {
     (10, 3): "sm_103a",
     (10, 7): "sm_107a",
     (12, 0): "sm_120a",
+    (12, 1): "sm_121a",
 }
 PREFIX = "cake_qsa_nvfp4"
 
@@ -157,6 +158,7 @@ DECODE_THREADS = {
     "sm_103a": 512,
     "sm_107a": 512,
     "sm_120a": 128,
+    "sm_121a": 128,
 }
 DECODE_CTAS_PER_SM = {
     "sm_80": 2,
@@ -165,6 +167,7 @@ DECODE_CTAS_PER_SM = {
     "sm_103a": 1,
     "sm_107a": 1,
     "sm_120a": 2,
+    "sm_121a": 2,
 }
 DECODE_FUSED_CTAS_PER_SM = {
     "sm_90a": 2,
@@ -172,6 +175,7 @@ DECODE_FUSED_CTAS_PER_SM = {
     "sm_103a": 1,
     "sm_107a": 1,
     "sm_120a": 2,
+    "sm_121a": 2,
 }
 # The long-stream bound of the ``multi_wave_long`` grid class: the per-CTA tile
 # stream, ``ceil(tiles / splits)``, from which the whole-tile program measured
@@ -326,7 +330,7 @@ MERGE_PARAMETERS = (
 # with their own block (512 threads) and shared-memory pool.
 MODULES: dict[str, dict[str, Any]] = {
     "decode": {
-        "arches": ["sm_80", "sm_90a", "sm_120a"],
+        "arches": ["sm_80", "sm_90a", "sm_120a", "sm_121a"],
         "arg_plan": [
             ["buffer", "q"],
             ["buffer", "k_data"],
@@ -425,7 +429,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "workspace_rule": {"kind": "split_partials"},
     },
     "decode_whole_tile": {
-        "arches": ["sm_80", "sm_120a"],
+        "arches": ["sm_80", "sm_120a", "sm_121a"],
         "arg_plan": [
             ["buffer", "q"],
             ["buffer", "k_data"],
@@ -519,7 +523,7 @@ MODULES: dict[str, dict[str, Any]] = {
             "v_sf": "v_sf",
         },
         "select_rule": {
-            "grid": {"sm_80": "multi_wave_long", "sm_120a": "long_stream"},
+            "grid": {"sm_80": "multi_wave_long", "sm_120a": "long_stream", "sm_121a": "long_stream"},
             "kind": "form_grid",
             "value": "split",
         },
@@ -528,7 +532,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "workspace_rule": {"kind": "split_partials"},
     },
     "decode_coop": {
-        "arches": ["sm_80", "sm_90a", "sm_120a"],
+        "arches": ["sm_80", "sm_90a", "sm_120a", "sm_121a"],
         "arg_plan": [
             ["buffer", "q"],
             ["buffer", "k_data"],
@@ -928,7 +932,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "workspace_rule": {"kind": "split_partials"},
     },
     "merge": {
-        "arches": ["sm_80", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a"],
+        "arches": ["sm_80", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a", "sm_121a"],
         "arg_plan": [
             ["buffer", "partial_out"],
             ["buffer", "partial_lse"],

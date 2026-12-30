@@ -74,6 +74,7 @@ CTAS_PER_SM = {
     "sm_103a": 1,
     "sm_107a": 1,
     "sm_120a": 2,
+    "sm_121a": 2,
 }
 # The mma.sync decode's shared-memory pool, passed as dynamic shared memory by its binding;
 # two CTAs of it fit an SM (the launch bound).  The merge uses static shared memory alone.
@@ -462,14 +463,18 @@ def test_matches_reference(layout, rows, num_qo_heads, num_kv_heads):
 
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
 def test_thirty_three_splits(layout):
-    """Rows 1 and 2 at two KV heads take every tile as its own split (33 splits, 66 and
-    132 CTAs) on any device of at least 33 SMs."""
+    """Row 1 (and row 2 when resident capacity >= 132 CTAs) at two KV heads takes every
+    tile as its own split (33 splits, 66 / 132 CTAs)."""
     device = _device_or_skip()
-    if _sm_count(device) < math.ceil(WIDTH / TILE):
-        pytest.skip("a device of at least 33 SMs is needed for 33 splits")
+    arch = cake_jit.device_arch(device.index)
+    capacity = _sm_count(device) * CTAS_PER_SM[arch]
+    if capacity < 2 * math.ceil(WIDTH / TILE):
+        pytest.skip("a device of at least 66 resident CTAs is needed for 33 splits")
     assert math.ceil(WIDTH / TILE) == 33
-    assert _splits(1, 2, device) == _splits(2, 2, device) == 33
-    q, cache, selection, gate = _inputs(2, 24, 2, layout, 33)
+    assert _splits(1, 2, device) == 33
+    rows = 2 if capacity >= 4 * 33 else 1
+    assert _splits(rows, 2, device) == 33
+    q, cache, selection, gate = _inputs(rows, 24, 2, layout, 33)
     out = _run(q, cache, selection, gate).double()
     _check_contract(out, q, cache, selection, gate, 33)
 
@@ -1190,6 +1195,7 @@ def test_split_formula_fills_the_device_capacity():
         (212, "sm_107a"),
         (216, "sm_107a"),
         (190, "sm_120a"),
+        (48, "sm_121a"),
     ):
         assert [
             cake_backend.plain_splits(r, 2, WIDTH, sm_count, arch) for r in ROWS
@@ -1206,7 +1212,7 @@ def test_split_formula_fills_the_device_capacity():
         with pytest.raises(ValueError):
             num_splits(rows, num_kv_heads, WIDTH, sm_count, "sm_90a")
     with pytest.raises(ValueError, match="arch"):
-        num_splits(1, 2, WIDTH, 132, "sm_121a")
+        num_splits(1, 2, WIDTH, 132, "sm_122a")
 
 
 def test_host_rule_applies_the_measured_table_within_the_caps():
@@ -1361,6 +1367,7 @@ def test_capabilities_route_to_the_six_libraries():
         "sm_103a",
         "sm_107a",
         "sm_120a",
+        "sm_121a",
     )
     for capability in ((8, 0), (8, 6), (8, 7), (8, 9)):
         assert cake_jit.arch_for_capability(capability) == "sm_80"
@@ -1369,8 +1376,9 @@ def test_capabilities_route_to_the_six_libraries():
     assert cake_jit.arch_for_capability((10, 3)) == "sm_103a"
     assert cake_jit.arch_for_capability((10, 7)) == "sm_107a"
     assert cake_jit.arch_for_capability((12, 0)) == "sm_120a"
-    # Capability-exact: no library is delivered for 12.1.
-    for capability in ((7, 5), (12, 1)):
+    assert cake_jit.arch_for_capability((12, 1)) == "sm_121a"
+    # Capability-exact: no library is delivered for 12.2.
+    for capability in ((7, 5), (12, 2)):
         assert cake_jit.arch_for_capability(capability) is None
     assert set(cake_jit.ARCH_BY_CAPABILITY.values()) == set(cake_jit.ARCHES)
     # The per-architecture launch-bound tables cover every architecture; the fused table every one but sm_80, with
@@ -1382,6 +1390,7 @@ def test_capabilities_route_to_the_six_libraries():
         "sm_103a": 512,
         "sm_107a": 512,
         "sm_120a": 128,
+        "sm_121a": 128,
     }
     assert cake_jit.DECODE_CTAS_PER_SM == CTAS_PER_SM
     assert cake_jit.DECODE_FUSED_CTAS_PER_SM == {
@@ -1390,6 +1399,7 @@ def test_capabilities_route_to_the_six_libraries():
         "sm_103a": 1,
         "sm_107a": 1,
         "sm_120a": 2,
+        "sm_121a": 2,
     }
     assert cake_backend.FUSED_CTAS_PER_SM == cake_jit.DECODE_FUSED_CTAS_PER_SM
 
@@ -1414,13 +1424,13 @@ def test_registry_records_carry_the_launch_facts_and_the_argument_plans():
         "merge",
     }
     arches = {
-        "decode": ("sm_80", "sm_90a", "sm_120a"),
-        "decode_whole_tile": ("sm_80", "sm_120a"),
-        "decode_coop": ("sm_80", "sm_90a", "sm_120a"),
+        "decode": ("sm_80", "sm_90a", "sm_120a", "sm_121a"),
+        "decode_whole_tile": ("sm_80", "sm_120a", "sm_121a"),
+        "decode_coop": ("sm_80", "sm_90a", "sm_120a", "sm_121a"),
         "decode_tcgen05": ("sm_100a", "sm_103a", "sm_107a"),
         "decode_tcgen05_coop": ("sm_100a", "sm_103a", "sm_107a"),
         "decode_tcgen05_persistent": ("sm_103a", "sm_107a"),
-        "merge": ("sm_80", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a"),
+        "merge": ("sm_80", "sm_90a", "sm_100a", "sm_103a", "sm_107a", "sm_120a", "sm_121a"),
     }
     tcgen05 = ("decode_tcgen05", "decode_tcgen05_coop", "decode_tcgen05_persistent")
     assert cake_jit.SELECT_RULES == ("form", "form_grid")
@@ -1444,7 +1454,7 @@ def test_registry_records_carry_the_launch_facts_and_the_argument_plans():
     assert whole_tile["select_rule"] == {
         "kind": "form_grid",
         "value": "split",
-        "grid": {"sm_80": "multi_wave_long", "sm_120a": "long_stream"},
+        "grid": {"sm_80": "multi_wave_long", "sm_120a": "long_stream", "sm_121a": "long_stream"},
     }
     assert list(whole_tile["select_rule"]["grid"]) == whole_tile["arches"]
     for key in ("grid_rule", "workspace_rule", "launch", "arg_plan", "logical"):
@@ -1525,6 +1535,7 @@ def test_manifest_holds_one_entry_per_program_and_architecture():
         "sm_103a": ["-gencode=arch=compute_103a,code=sm_103a"],
         "sm_107a": ["-gencode=arch=compute_107a,code=sm_107a"],
         "sm_120a": ["-gencode=arch=compute_120a,code=sm_120a"],
+        "sm_121a": ["-gencode=arch=compute_121a,code=sm_121a"],
     }
     entries = {entry["name"]: entry for entry in manifest["libraries"]}
     assert len(entries) == len(manifest["libraries"])
