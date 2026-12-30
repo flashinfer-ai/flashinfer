@@ -1557,6 +1557,274 @@ def test_balanced_direct_publish_config_contracts():
         "raster_parts": 2,
     }
 
+    # CodeRabbit #4: direct-publish balanced layouts require MMA N = queries_per_epi_wg * num_heads % 16 == 0.
+    for heads, tile_q in ((4, 4), (4, 8), (8, 4)):
+        for q_streams in (1, 2):
+            with pytest.raises(TacticRejected):
+                prefill_binding.banked_raster_config(
+                    arch,
+                    heads,
+                    "relu_fast",
+                    True,
+                    tactic=AttnScoreTactic(
+                        sched_mode="balanced",
+                        tile_q=tile_q,
+                        raster_q_streams=q_streams,
+                        raster_direct_publish=True,
+                        raster_wide_tma=True,
+                        raster_parts=2,
+                    ),
+                )
+
+    # CodeRabbit #5: AttnScoreTactic.key() distinguishes all four raster_* fields.
+    base_key = AttnScoreTactic(sched_mode="balanced").key()
+    for field_name, value in (
+        ("raster_direct_publish", True),
+        ("raster_parts", 2),
+        ("raster_q_streams", 1),
+        ("raster_wide_tma", True),
+    ):
+        assert (
+            AttnScoreTactic(sched_mode="balanced", **{field_name: value}).key()
+            != base_key
+        )
+
+
+def test_banked_raster_caps_ctas_on_high_sm_count_devices():
+    """High-SM-count devices use the largest CTA count that respects piece/bank limits."""
+    from flashinfer.experimental.attn_scores.prims_ts import (
+        attn_score_prefill_binding as prefill_binding,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        TacticRejected,
+        attn_score_arch,
+    )
+
+    arch = attn_score_arch((10, 3))
+    cfg = prefill_binding.banked_raster_config(arch, 4, "relu_fast", True)
+    for high_sms in (224, 256, 512):
+        for max_banks in (None, 16):
+            table = prefill_binding._banked_raster(
+                cfg, 8192, 32768, high_sms, 4, max_num_banks=max_banks
+            )
+            active_ctas = len(table) - 1
+            assert 1 <= active_ctas <= high_sms
+            assert table[-1][0] == 64
+            assert all(row[0] >= 0 for row in table[:-1])
+            cuts = prefill_binding.raster_cuts(table)
+            assert len(cuts) == 64
+            assert all(
+                1 <= len(tile_cuts) <= cfg.selector_kv_parts for tile_cuts in cuts
+            )
+            cap = prefill_binding.raster_capacity(cfg, 512)
+            offsets = prefill_binding.raster_offsets(cfg, table, cap)
+            assert len(offsets) == 64
+
+    # Narrow bank budgets (< 2 pieces) still reject cleanly.
+    for too_few in (3, 4):
+        with pytest.raises(TacticRejected, match="max_num_banks"):
+            prefill_binding._banked_raster(
+                cfg, 8192, 32768, 224, 4, max_num_banks=too_few
+            )
+
+
+def test_decode_nonsharded_preserves_explicit_pipeline_overrides():
+    """Non-sharded single-stream decode honors explicit pipeline/register overrides."""
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        attn_score_arch,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        AttnScoreTactic,
+        use_tactic,
+    )
+    from flashinfer.experimental.attn_scores.selective_decode import (
+        decode_candidate_plan,
+    )
+
+    arch = attn_score_arch((10, 3))
+    override = AttnScoreTactic(
+        epi_wg_kv=1,
+        num_q_stages=1,
+        num_kv_stages=4,
+        tmem_ld_width=16,
+        math_registers=112,
+        weight_in_smem=True,
+        _auto_shards=False,
+    )
+    with use_tactic(override):
+        plan = decode_candidate_plan(
+            compression_ratio=1,
+            batch=8,
+            num_heads=8,
+            next_n=1,
+            page_size=64,
+            max_keys=8192,
+            top_k=512,
+            math_mode="relu_fast",
+            num_sms=148,
+            arch=arch,
+            global_pooled=True,
+            balanced_kv=True,
+            l2_raster=False,
+        )
+    cfg = plan.kernel.cfg
+    assert cfg.num_q_stages == 1
+    assert cfg.num_kv_stages == 4
+    assert cfg.tmem_ld_width == 16
+    assert cfg.math_registers == 112
+    assert cfg.weight_in_smem is True
+
+
+def test_decode_tuning_pool_limit_non_shortlisted_and_high_memory(monkeypatch):
+    """Non-shortlisted SM100-family probe offers and high-memory fraction bound both work."""
+    from types import SimpleNamespace
+
+    from flashinfer.experimental.attn_scores.paged_decode import _capacity_tuning_inputs
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        DecodeShape,
+        table_decode_offers,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        serving_key,
+        shortlist,
+        use_probe_table,
+    )
+
+    non_shortlisted_arch = next(
+        name
+        for name in (
+            __import__(
+                "flashinfer.experimental.attn_scores.prims_ts.attn_score_config",
+                fromlist=["AttnScoreArchitectures"],
+            ).AttnScoreArchitectures.targets
+        )
+        if name not in ("sm_100f", "sm_103a")
+    )
+    key = serving_key(
+        non_shortlisted_arch,
+        8,
+        128,
+        1 << 20,
+        rows=256,
+        sms=224,
+        top_k=512,
+        math_mode="relu_fast",
+        next_n=1,
+    )
+    assert shortlist(key) == ()
+    shape = DecodeShape(
+        arch=non_shortlisted_arch,
+        num_sms=224,
+        heads=8,
+        head_dim=128,
+        next_n=1,
+        rows=256,
+        keys=1 << 20,
+        page_size=64,
+        page_table_extent=(1 << 20) // 64,
+        top_k=512,
+        math_mode="relu_fast",
+        compression_ratio=1,
+        max_batch_size=256,
+        max_chunk_size=256,
+        l2_cache_bytes=128 << 20,
+        global_pooled=True,
+        balanced=True,
+        l2_raster=False,
+    )
+    probe_offers = (
+        {"route": "sampled", "k2_candidate": {"tile_kv": 128}},
+        {"route": "sampled", "k2_candidate": {"tile_kv": 128}, "inline_meta": False},
+    )
+    with use_probe_table({key: probe_offers}):
+        entries = list(table_decode_offers(shape, num_pages=4096, alternates=True))
+    assert len(entries) >= 2
+
+    # High-memory GPU simulation (1 TiB total where 0.05 * total > needed).
+    batch, keys, page = 256, 1 << 20, 64
+    needed = batch * keys * 132
+    total = 1 << 40
+    allocated = 1 << 30
+    fraction = min(1.0, 0.05, max(1e-4, (allocated + 0.5 * needed) / total))
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda dev=None: (total - allocated, total)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: allocated)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: allocated)
+    monkeypatch.setattr(
+        torch.cuda, "get_per_process_memory_fraction", lambda dev=None: fraction
+    )
+    fake_pages = torch.empty((1, page, 132), dtype=torch.uint8)
+    fake_inputs = SimpleNamespace(
+        weights=torch.ones(1),
+        seq_lens=torch.full((batch,), 1024, dtype=torch.int32),
+        block_table=torch.zeros((batch, keys // page), dtype=torch.int32),
+        pages=fake_pages,
+    )
+    with pytest.raises(
+        RuntimeError, match=rf"{needed} bytes.*batch={batch}.*max_keys={keys}"
+    ):
+        _capacity_tuning_inputs(fake_inputs, keys)
+
+
+def test_bench_decode_audit_uses_whole_row_capacity():
+    """Decode audit checks counts against whole-row capacity (args[-3]), not per-bank span (args[-2])."""
+    from types import SimpleNamespace
+
+    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
+        SamplerInspection,
+    )
+
+    counts = torch.tensor([600, -1, 1600, 1700], dtype=torch.int32)
+    queue = torch.zeros(8, dtype=torch.int32)
+    # args[-3]=1600 (whole-row capacity), args[-2]=400 (per-bank span), args[-1]=512 (kv_per_work_item)
+    k2_args = (
+        None,
+        None,
+        None,
+        None,
+        None,
+        counts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        1,
+        1,
+        1600,
+        400,
+        512,
+    )
+
+    class _FakeInspection(SamplerInspection):
+        @property
+        def row_bounds(self):
+            return (
+                torch.zeros(4, dtype=torch.int32),
+                torch.full((4,), 4096, dtype=torch.int32),
+            )
+
+    runner = object.__new__(_FakeInspection)
+    runner.phase = "decode"
+    runner.threshold_bits = lambda rows: torch.zeros(rows, dtype=torch.int32)
+    runner.engine = SimpleNamespace(
+        _reset=(None, None, None, None, None, queue),
+        _stages=[("K2", lambda *a: None, k2_args)],
+        _recovery=None,
+        out=torch.empty((4, 512), dtype=torch.int32),
+    )
+    old_sync = torch.cuda.synchronize
+    torch.cuda.synchronize = lambda: None
+    try:
+        report = runner.snapshot(4)
+    finally:
+        torch.cuda.synchronize = old_sync
+    assert report["candidate_capacity"] == 1600
+    # Row 0 (600 <= 1600) and Row 2 (1600 <= 1600) must NOT be flagged as overflow!
+    # Row 1 (-1 < 0, bank overflow) and Row 3 (1700 > 1600) MUST be flagged.
+    assert report["overflow_rows"] == [1, 3]
+
 
 @gpu
 def test_k2_reset_counters_keeps_memset_node_in_cuda_graph():

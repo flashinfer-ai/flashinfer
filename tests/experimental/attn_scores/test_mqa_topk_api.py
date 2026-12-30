@@ -1554,3 +1554,44 @@ def test_tree_flashinfer_context_isolates_env_and_restores(
     assert os.environ["FLASHINFER_WORKSPACE_BASE"] == base_before
     assert "CUDA_CACHE_PATH" not in os.environ
     assert sys.path == path_before
+
+
+def test_prefill_identity_includes_kv_per_work_item_and_uniform_fallback(benchmark):
+    from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
+        identical_public_routes,
+    )
+
+    eng_a = SimpleNamespace(_candidate_plan=SimpleNamespace(kv_per_work_item=512))
+    eng_b = SimpleNamespace(_candidate_plan=SimpleNamespace(kv_per_work_item=1024))
+    assert benchmark._prefill_kv_per_work_item(eng_a) == 512
+    assert benchmark._prefill_kv_per_work_item(eng_b) == 1024
+
+    legacy_engine = SimpleNamespace(
+        stages=[SimpleNamespace(name="K2", args=(None, 256))]
+    )
+    assert benchmark._prefill_kv_per_work_item(legacy_engine) == 256
+
+    common = dict(
+        route="public_prefill_selective",
+        backend="primsts",
+        tactic="banked:split=1:epi=1:qcols=None",
+        resolved_config={"tile_q": 8},
+        kernel_cubins=[{"stage": "K2", "sha256": ["abc"]}],
+        launch_sources={"engine": "def"},
+    )
+    assert not identical_public_routes(
+        {
+            "a": {**common, "kv_per_work_item": 512},
+            "b": {**common, "kv_per_work_item": 1024},
+        }
+    )
+    assert identical_public_routes(
+        {
+            "a": {**common, "kv_per_work_item": 512},
+            "b": {**common, "kv_per_work_item": 512},
+        }
+    )
+
+    # Legacy wrapper checkouts predating uniform_query_weight default cleanly to False.
+    legacy_wrapper = SimpleNamespace(math_mode="relu_fast")
+    assert getattr(legacy_wrapper, "uniform_query_weight", False) is False

@@ -1002,6 +1002,103 @@ def test_balanced_direct_publish_short_replay_graph():
         check_result(wrapper, indices, case, top_k=512, live_tokens=live)
 
 
+def test_wide_proposal_masks_stale_tail_elements():
+    """Wide standalone proposal ignores stale scores past a non-multiple-of-4 live draw count."""
+    import cuda.bindings.driver as cuda_driver
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        attn_score_arch,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_max_ctas_kernel import (
+        WideReferenceProposal,
+    )
+
+    arch = attn_score_arch(torch.cuda.get_device_capability())
+    kernel = WideReferenceProposal(top_k=512, threads=256, plane_width=2048)
+    kernel.sample_limit = 2048
+    starts = torch.zeros(1, dtype=torch.int32, device="cuda")
+    # 3 keys -> 2 live draws (not a multiple of 4).
+    ends = torch.tensor([3], dtype=torch.int32, device="cuda")
+    clean_vals = torch.full(
+        (1, 2048), float("-inf"), dtype=torch.float32, device="cuda"
+    )
+    clean_vals[0, 0] = 1.25
+    clean_vals[0, 1] = 2.50
+
+    stale_vals = clean_vals.clone()
+    stale_vals[0, 2] = 9999.0
+    stale_vals[0, 3] = 8888.0
+
+    upper_init = torch.zeros((1, 260), dtype=torch.float32, device="cuda")
+    thr_init = torch.zeros(1, dtype=torch.float32, device="cuda")
+    stream = cuda_driver.CUstream(torch.cuda.current_stream().cuda_stream)
+    compiled = cute.compile(
+        kernel,
+        from_dlpack(starts, assumed_align=16),
+        from_dlpack(ends, assumed_align=16),
+        from_dlpack(clean_vals, assumed_align=16),
+        from_dlpack(upper_init, assumed_align=16),
+        from_dlpack(thr_init, assumed_align=16),
+        None,
+        stream,
+        options=f"--gpu-arch {arch.name}",
+    )
+
+    def run_once(vals):
+        upper = torch.zeros((1, 260), dtype=torch.float32, device="cuda")
+        thresholds = torch.zeros(1, dtype=torch.float32, device="cuda")
+        compiled(
+            from_dlpack(starts, assumed_align=16),
+            from_dlpack(ends, assumed_align=16),
+            from_dlpack(vals, assumed_align=16),
+            from_dlpack(upper, assumed_align=16),
+            from_dlpack(thresholds, assumed_align=16),
+            None,
+            stream,
+        )
+        torch.cuda.synchronize()
+        return thresholds.clone(), upper.clone()
+
+    t_clean, u_clean = run_once(clean_vals)
+    t_stale, u_stale = run_once(stale_vals)
+    assert torch.equal(t_stale.view(torch.int32), t_clean.view(torch.int32))
+    assert torch.equal(u_stale.view(torch.int32), u_clean.view(torch.int32))
+
+
+def test_deterministic_h32_explicit_balanced_raster():
+    """Deterministic H=32 explicit balanced raster uses raster offsets without hitting det_cross."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(256, 8192, 32, seed=11)
+    tactic = AttnScoreTactic(
+        sched_mode="balanced",
+        tile_q=8,
+        tile_kv=128,
+        num_q_stages=2,
+        num_kv_stages=4,
+        num_umma_stages=2,
+        stage_unroll=2,
+        tmem_ld_wait="stage",
+        tmem_ld_width=32,
+        raster_q_streams=1,
+        raster_direct_publish=True,
+        raster_wide_tma=True,
+        raster_parts=2,
+    )
+    with use_tactic(tactic):
+        wrapper = make_wrapper(
+            "primsts",
+            case,
+            math_mode="relu_fast",
+            deterministic=True,
+            sort=True,
+        )
+        indices = run_eager(wrapper, case)
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    check_result(wrapper, indices, case, top_k=512)
+
+
 def test_uniform_cutoff_is_schedule_independent():
     """A one-ULP difference at rank 512 must not depend on K2 or recovery."""
     from flashinfer import ThrowawayTopKSpec

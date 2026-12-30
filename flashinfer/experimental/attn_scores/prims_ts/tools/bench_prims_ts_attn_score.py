@@ -3940,7 +3940,7 @@ class SamplerInspection:
         torch.cuda.synchronize()
         if self.phase == "decode":
             args = next(a for name, _, a in state._stages if name == "K2")
-            counts, capacity, top_k = args[5], args[-2], state.out.shape[1]
+            counts, capacity, top_k = args[5], args[-3], state.out.shape[1]
             if counts.ndim == 2:
                 counts = counts[:, 1]
         else:

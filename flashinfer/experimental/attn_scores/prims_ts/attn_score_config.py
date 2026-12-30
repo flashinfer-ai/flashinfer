@@ -680,6 +680,7 @@ class AttnScoreConfig:
                 and not self.packed_kv_origin
                 and self.mma_m == 128
                 and self.queries_per_epi_wg in allowed_queries
+                and (self.queries_per_epi_wg * self.num_heads) % 16 == 0
                 and (self.epi_wg_q, self.epi_wg_kv) == (4, 1)
                 and not self.epi_qi
                 and collector_ok

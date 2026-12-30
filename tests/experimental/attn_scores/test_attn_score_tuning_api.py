@@ -157,7 +157,17 @@ def test_tuned_decode_zero_then_nonzero(tmp_path):
 
 def test_decode_tuning_pool_limit_and_retry(tmp_path):
     """A sparse live pool can fit while a full-capacity profiling pool cannot."""
+    from contextlib import nullcontext
+
     from flashinfer.autotuner import AutoTuner, autotune
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        attn_score_arch,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        serving_key,
+        shortlist,
+        use_probe_table,
+    )
 
     batch, keys, page = 256, 1 << 20, 64
     case = decode_case([1024] * batch, 1, 8, page_size=page, max_keys=1024)
@@ -167,12 +177,44 @@ def test_decode_tuning_pool_limit_and_retry(tmp_path):
     wrapper.plan(case.seq_lens, table, next_n=1)
     needed = batch * keys * 132
     AutoTuner.get().clear_cache()
+
+    # Non-shortlisted SM100-family devices fall back to the single planner route
+    # unless a probe table provides multiple decode tactics to profile.
+    device = case.pool.device
+    props = torch.cuda.get_device_properties(device)
+    arch = attn_score_arch(torch.cuda.get_device_capability(device))
+    key = serving_key(
+        arch.name,
+        8,
+        128,
+        keys,
+        rows=batch,
+        sms=props.multi_processor_count,
+        top_k=512,
+        math_mode="relu_fast",
+        next_n=1,
+    )
+    probe_offers = (
+        {"route": "sampled", "k2_candidate": {"tile_kv": 128}},
+        {"route": "sampled", "k2_candidate": {"tile_kv": 128}, "inline_meta": False},
+    )
+    probe_ctx = (
+        use_probe_table({key: probe_offers})
+        if len(shortlist(key)) < 2
+        else nullcontext()
+    )
+
     original = torch.cuda.get_per_process_memory_fraction()
+    _, total = torch.cuda.mem_get_info(device)
+    allocated = torch.cuda.memory_allocated(device)
+    # Keep the allocator limit strictly below needed even on high-memory GPUs.
+    fraction = min(original, 0.05, max(1e-4, (allocated + 0.5 * needed) / total))
     try:
         # Bound the real allocator instead of consuming the device's free memory.
-        torch.cuda.set_per_process_memory_fraction(min(original, 0.05))
+        torch.cuda.set_per_process_memory_fraction(fraction)
         error = rf"{needed} bytes.*batch={batch}.*max_keys={keys}"
         with (
+            probe_ctx,
             autotune(True, cache=str(tmp_path / "tune.json")),
             pytest.raises(RuntimeError, match=error),
         ):
@@ -182,6 +224,6 @@ def test_decode_tuning_pool_limit_and_retry(tmp_path):
 
     small = decode_case([1024], 1, 8, page_size=page, max_keys=keys)
     wrapper.plan(small.seq_lens, small.block_table, next_n=1)
-    with autotune(True, cache=str(tmp_path / "retry.json")):
+    with probe_ctx, autotune(True, cache=str(tmp_path / "retry.json")):
         result = wrapper.run(small.q, small.weights, small.pool)
     check_decode(result, small, 512)

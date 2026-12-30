@@ -333,7 +333,14 @@ def candidate_tune_config(
     )
     explicit_pipeline = requested is not None and any(
         getattr(requested, field) is not None
-        for field in ("num_umma_stages", "weight_in_smem", "math_registers")
+        for field in (
+            "num_q_stages",
+            "num_kv_stages",
+            "num_umma_stages",
+            "tmem_ld_width",
+            "weight_in_smem",
+            "math_registers",
+        )
     )
     tune_store_rounds = False
     if (

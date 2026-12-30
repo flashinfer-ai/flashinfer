@@ -162,9 +162,14 @@ def _candidate_kernel(
         skip_popc=requested.skip_popc if requested is not None else None,
         stage_unroll=requested.stage_unroll if requested is not None else None,
         buffered_store=requested.buffered_store if requested is not None else None,
+        num_q_stages=requested.num_q_stages if requested is not None else None,
+        num_kv_stages=requested.num_kv_stages if requested is not None else None,
         num_umma_stages=(requested.num_umma_stages if requested is not None else None),
         num_w_stages=requested.num_w_stages if requested is not None else None,
         tmem_ld_wait=requested.tmem_ld_wait if requested is not None else None,
+        tmem_ld_width=requested.tmem_ld_width if requested is not None else None,
+        math_registers=requested.math_registers if requested is not None else None,
+        weight_in_smem=requested.weight_in_smem if requested is not None else None,
         epi_wg_q=query_warpgroups,
         query_interleaved=False,
         relu_alu_count=requested.relu_alu_count if requested is not None else None,
@@ -354,7 +359,9 @@ def _candidate_kernel(
                 paired,
                 publish_buffer_bytes=max(staging_bytes, minimum_buffer_bytes),
                 epi_ldtm_layout=None,
-                weight_in_smem=None,
+                weight_in_smem=(
+                    requested.weight_in_smem if requested is not None else None
+                ),
             ),
             num_sms,
         )

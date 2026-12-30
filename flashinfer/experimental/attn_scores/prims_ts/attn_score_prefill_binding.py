@@ -122,6 +122,33 @@ def raster_geometry(cfg):
     )
 
 
+def _try_raster_table(stages, prefix, total, active_ctas, max_pieces):
+    """Assign balanced causal pieces to ``active_ctas`` if each tile fits ``max_pieces``."""
+    table = []
+    q = part = 0
+    for cta in range(active_ctas):
+        start = cta * total // active_ctas
+        end = (cta + 1) * total // active_ctas
+        row = []
+        while start < end:
+            if part >= max_pieces:
+                return None
+            limit = min(end, prefix[q + 1])
+            row.extend((q, start - prefix[q], limit - prefix[q], part))
+            part += 1
+            start = limit
+            if start == prefix[q + 1]:
+                q += 1
+                part = 0
+        table.append(row)
+    table.append([q, 0, 0, 0])
+    # Rows list every piece a CTA runs; unused slots hold no query tile.
+    width = max(8, *(len(row) for row in table))
+    for row in table:
+        row.extend((-1, 0, 0, 0) * ((width - len(row)) // 4))
+    return table
+
+
 def _banked_raster(
     cfg, rows, keys, ctas, compression_ratio, *, max_partitions=None, max_num_banks=None
 ):
@@ -130,7 +157,8 @@ def _banked_raster(
     Each row lists a CTA's (query tile, first stage, exclusive limit, bank
     group) pieces, padded to the widest row. Consecutive CTA rows determine
     the final owner, including at the sentinel. Every CTA must therefore have
-    a nonempty first slot.
+    a nonempty first slot. When a high-SM-count device would slice a query
+    tile past its piece or bank limit, use the largest legal CTA count <= ctas.
     """
     if max_partitions is not None and cfg.num_count_segments > max_partitions:
         raise TacticRejected("banked raster exceeds max_partitions")
@@ -147,7 +175,7 @@ def _banked_raster(
     stages = [max(1, (end + cfg.tile_kv - 1) // cfg.tile_kv) for end in ends]
     prefix = list(accumulate(stages, initial=0))
     total = prefix[-1]
-    if total < ctas:
+    if total < 1 or ctas < 1:
         raise TacticRejected("banked raster needs a stage per CTA")
     # K2 assigns consecutive segments to each piece's writer warps.
     # The selector reserves space for all pieces, including unused ones.
@@ -155,31 +183,36 @@ def _banked_raster(
     if max_num_banks is not None:
         segments_per_piece = cfg.num_count_segments // cfg.selector_kv_parts
         piece_limit = max_num_banks // segments_per_piece
-    table = []
-    q = part = 0
-    for cta in range(ctas):
-        start = cta * total // ctas
-        end = (cta + 1) * total // ctas
-        row = []
-        while start < end:
-            if piece_limit is not None and part >= piece_limit:
-                raise TacticRejected("balanced raster exceeds max_num_banks")
-            if part == cfg.selector_kv_parts:
-                raise TacticRejected("banked raster exceeds query piece capacity")
-            limit = min(end, prefix[q + 1])
-            row.extend((q, start - prefix[q], limit - prefix[q], part))
-            part += 1
-            start = limit
-            if start == prefix[q + 1]:
-                q += 1
-                part = 0
-        table.append(row)
-    table.append([q, 0, 0, 0])
-    # Rows list every piece a CTA runs; unused slots hold no query tile.
-    width = max(8, *(len(row) for row in table))
-    for row in table:
-        row.extend((-1, 0, 0, 0) * ((width - len(row)) // 4))
-    return table
+        if piece_limit < 2:
+            raise TacticRejected("balanced raster exceeds max_num_banks")
+    max_pieces = (
+        cfg.selector_kv_parts
+        if piece_limit is None
+        else min(cfg.selector_kv_parts, piece_limit)
+    )
+    if max_pieces < 2:
+        raise TacticRejected("banked raster exceeds query piece capacity")
+    active_ctas = min(ctas, total)
+    table = _try_raster_table(stages, prefix, total, active_ctas, max_pieces)
+    if table is not None:
+        return table
+    max_stage = max(stages)
+    # Any CTA width >= ceil((max_stage - 1) / (max_pieces - 1)) guarantees at
+    # most max_pieces pieces per query tile; search downward from a tight upper
+    # bound to use the largest legal CTA count on high-SM-count devices.
+    min_width = max(1, (max_stage - 1 + max_pieces - 2) // (max_pieces - 1))
+    safe_ctas = max(1, total // min_width)
+    upper_ctas = min(
+        active_ctas - 1,
+        max(safe_ctas, total * max_pieces // max(1, max_stage - 1) + 1),
+    )
+    for candidate_ctas in range(upper_ctas, safe_ctas - 1, -1):
+        table = _try_raster_table(stages, prefix, total, candidate_ctas, max_pieces)
+        if table is not None:
+            return table
+    if piece_limit is not None and piece_limit < cfg.selector_kv_parts:
+        raise TacticRejected("balanced raster exceeds max_num_banks")
+    raise TacticRejected("banked raster exceeds query piece capacity")
 
 
 def fits_bank_limit(cfg, max_num_banks):

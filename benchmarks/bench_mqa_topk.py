@@ -374,6 +374,20 @@ def prefill_launch_sources(selective):
     return sources
 
 
+def _prefill_kv_per_work_item(engine):
+    """Extract the resolved runtime kv_per_work_item for prefill route identity."""
+    plan = getattr(engine, "_candidate_plan", None)
+    value = getattr(plan, "kv_per_work_item", None)
+    if value is not None:
+        return value
+    for stage in getattr(engine, "stages", ()):
+        if getattr(stage, "name", None) == "K2":
+            stage_args = getattr(stage, "args", ())
+            if stage_args and isinstance(stage_args[-1], int):
+                return stage_args[-1]
+    return None
+
+
 def prefill_tactic_label(selective, backend):
     """Concise deterministic label of the winning prefill tactic."""
     if backend != "primsts":
@@ -1137,7 +1151,7 @@ def run_row(kv_len, args):
             staged["q"].copy_(q)
             launch_weights = (
                 constant_weight
-                if selective.uniform_query_weight
+                if getattr(selective, "uniform_query_weight", False)
                 else staged["weights"].copy_(weights)
             )
             if fp4 or mxfp8:
@@ -1193,6 +1207,7 @@ def run_row(kv_len, args):
                 "resolved_config": asdict(resolved_local)
                 if resolved_local is not None
                 else None,
+                "kv_per_work_item": _prefill_kv_per_work_item(engine_local),
                 "partitions": prefill_partition_info(selective),
                 **(tree_source_info(tree) if tree is not None else {}),
             }
@@ -1580,7 +1595,7 @@ def run_row(kv_len, args):
             if model_inputs and weight_option is None and constant_weight is None
             else 1.0,
             "constant": constant_weight,
-            "uniform_query_weight": selective.uniform_query_weight,
+            "uniform_query_weight": getattr(selective, "uniform_query_weight", False),
         },
         "math_mode": selective.math_mode,
         "acc_dtype": str(selective.acc_dtype).removeprefix("torch."),

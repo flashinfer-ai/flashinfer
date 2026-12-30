@@ -611,7 +611,11 @@ class _PrimsTSCandidateKernelBase:
                 cute.rank(schedule_meta.shape) != 2
                 or (
                     isinstance(schedule_meta.shape[0], int)
-                    and schedule_meta.shape[0] != self.num_sms + 1
+                    and (
+                        not (2 <= schedule_meta.shape[0] <= self.num_sms + 1)
+                        if cfg.banked_raster
+                        else schedule_meta.shape[0] != self.num_sms + 1
+                    )
                 )
                 or (
                     schedule_meta.shape[1] not in (2, 8, raster_columns)
@@ -765,7 +769,9 @@ class _PrimsTSCandidateKernelBase:
             )
         grid = (self._launch_ctas(auxiliary), 1, 1)
         tile_sched_params = None
-        if cutlass.const_expr(cfg.cta_shards is not None):
+        if cutlass.const_expr(cfg.banked_raster):
+            grid = (Int32(schedule_meta.shape[0]) - Int32(1), 1, 1)
+        elif cutlass.const_expr(cfg.cta_shards is not None):
             grid = (num_tiles * Int32(cfg.cta_shards), 1, 1)
         elif cutlass.const_expr(cfg.clc_queue):
             tile_sched_params = cutlass_utils.ClcDynamicPersistentTileSchedulerParams(

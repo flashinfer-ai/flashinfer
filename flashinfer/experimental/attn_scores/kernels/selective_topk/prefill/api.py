@@ -1557,6 +1557,7 @@ class ThrowawayTopK:
             # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
             det_cross = (
                 deterministic
+                and raster is None
                 and n <= 1048576
                 and heads == 32
                 and compile_selection

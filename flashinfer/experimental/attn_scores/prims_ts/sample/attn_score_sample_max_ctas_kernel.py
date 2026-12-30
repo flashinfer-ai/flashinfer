@@ -1897,13 +1897,15 @@ class WideReferenceProposal(ParallelSampleProposal):
                 for element in cutlass.range_constexpr(vector):
                     cached[step, element] = scores[element]
         for step in cutlass.range_constexpr(rounds):
-            if step * round_size + tid * vector < samples:
+            base = step * round_size + tid * vector
+            if base < samples:
                 for element in cutlass.range_constexpr(vector):
-                    value = cached[step, element]
-                    if value != float("-inf"):
-                        key = score_key(value)
-                        minimum = min(minimum, key)
-                        maximum = max(maximum, key)
+                    if base + element < samples:
+                        value = cached[step, element]
+                        if value != float("-inf"):
+                            key = score_key(value)
+                            minimum = min(minimum, key)
+                            maximum = max(maximum, key)
         minimum = cute.arch.warp_redux_sync(minimum, "umin")
         maximum = cute.arch.warp_redux_sync(maximum, "umax")
         lane = cute.arch.lane_idx()
@@ -1929,17 +1931,19 @@ class WideReferenceProposal(ParallelSampleProposal):
             maximum = minimum
         low, high, scale, shift = _proposal_histogram_range(minimum, maximum)
         for step in cutlass.range_constexpr(rounds):
-            if step * round_size + tid * vector < samples:
+            base = step * round_size + tid * vector
+            if base < samples:
                 for element in cutlass.range_constexpr(vector):
-                    bucket = _proposal_bucket(
-                        cached[step, element],
-                        minimum,
-                        high,
-                        scale,
-                        shift,
-                        False,
-                    )
-                    _increment_histogram(row_hist, bucket)
+                    if base + element < samples:
+                        bucket = _proposal_bucket(
+                            cached[step, element],
+                            minimum,
+                            high,
+                            scale,
+                            shift,
+                            False,
+                        )
+                        _increment_histogram(row_hist, bucket)
         cute.arch.barrier()
         if tid < 256:
             count = cutlass.Int32(0)
