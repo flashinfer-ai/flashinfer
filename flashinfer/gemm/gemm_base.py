@@ -12251,6 +12251,7 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
                 )
                 from ..gdn_kernels.cute_dsl_cache_naming import make_kernel_name
                 from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+                from .kernels import epilogue_utils
                 from .kernels.cute_dsl import low_latency_blockscaled_gemm
 
                 # The on-disk name is the rest of cache_key: its device
@@ -12277,6 +12278,7 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
                         ),
                         extra_key_files=(
                             low_latency_blockscaled_gemm.__file__,
+                            epilogue_utils.__file__,
                             __file__,
                         ),
                         enable_tvm_ffi=False,
