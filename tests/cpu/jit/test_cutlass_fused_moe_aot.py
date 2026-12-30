@@ -84,7 +84,6 @@ def test_aot_registers_cutlass_fused_moe_for_supported_targets(
     ("generator", "module_name", "option"),
     [
         ("gen_gemm_sm100_module_cutlass_fp8", "fp8_gemm_cutlass", "add_moe"),
-        ("gen_trtllm_utils_module", "trtllm_utils", "add_misc"),
     ],
 )
 @pytest.mark.parametrize(

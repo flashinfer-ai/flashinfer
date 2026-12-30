@@ -99,6 +99,13 @@ def _run_correctness_worker(world_size, rank, init_method):
         dist.destroy_process_group(group=group)
 
 
+def _fp32_sum_reference(inp: torch.Tensor, world_size: int, group) -> torch.Tensor:
+    # NCCL sums in the input dtype; the kernel accumulates in fp32 and rounds once.
+    gathered = [torch.empty_like(inp) for _ in range(world_size)]
+    dist.all_gather(gathered, inp, group=group)
+    return torch.stack([t.float() for t in gathered]).sum(dim=0).to(inp.dtype)
+
+
 def _run_graph_buffer_ipc_meta_worker(world_size: int, rank: int, init_method: str):
     """Test get_graph_buffer_ipc_meta function with CUDA graph capture."""
 
@@ -176,11 +183,8 @@ def _run_graph_buffer_ipc_meta_worker(world_size: int, rank: int, init_method: s
         g.replay()
         torch.cuda.synchronize()
 
-        # Verify with NCCL reference
-        inp1_ref = inp1_test.clone()
-        inp2_ref = inp2_test.clone()
-        dist.all_reduce(inp1_ref, group=group)
-        dist.all_reduce(inp2_ref, group=group)
+        inp1_ref = _fp32_sum_reference(inp1_test, world_size, group)
+        inp2_ref = _fp32_sum_reference(inp2_test, world_size, group)
 
         torch.testing.assert_close(out1, inp1_ref, rtol=1e-3, atol=1e-3)
         torch.testing.assert_close(out2, inp2_ref, rtol=1e-3, atol=1e-3)

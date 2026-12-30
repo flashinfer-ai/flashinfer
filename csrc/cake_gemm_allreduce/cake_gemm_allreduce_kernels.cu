@@ -323,9 +323,12 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws2(const __grid_constant_
             }
             asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -468,6 +471,7 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws2(const __grid_constant_
                             unsigned int* _mlf_flags_6 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_6 = _mlf_flags_6 + 8;
                             while (*_mlf_access_6 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_6 = reinterpret_cast<uint4*>(_mlf_flags_6);
                             _mlf_vectors_6[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -547,6 +551,8 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws2(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -680,6 +686,8 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws2(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -1159,9 +1167,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws2(const __grid_constant_
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -1200,6 +1211,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws2(const __grid_constant_
                             unsigned int* _mlf_flags_8 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_8 = _mlf_flags_8 + 8;
                             while (*_mlf_access_8 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_8 = reinterpret_cast<uint4*>(_mlf_flags_8);
                             _mlf_vectors_8[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -1279,6 +1291,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws2(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -1412,6 +1426,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws2(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -2123,9 +2139,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws2(const __grid_constant_
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -2180,6 +2199,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws2(const __grid_constant_
                             unsigned int* _mlf_flags_12 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_12 = _mlf_flags_12 + 8;
                             while (*_mlf_access_12 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_12 = reinterpret_cast<uint4*>(_mlf_flags_12);
                             _mlf_vectors_12[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -2259,6 +2279,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws2(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -2392,6 +2414,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws2(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -3372,9 +3396,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws2(const __grid_constant
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -3461,6 +3488,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws2(const __grid_constant
                             unsigned int* _mlf_flags_20 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_20 = _mlf_flags_20 + 8;
                             while (*_mlf_access_20 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_20 = reinterpret_cast<uint4*>(_mlf_flags_20);
                             _mlf_vectors_20[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -3540,6 +3568,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws2(const __grid_constant
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -3673,6 +3703,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws2(const __grid_constant
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -3939,9 +3971,12 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws4(const __grid_constant_
             }
             asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -4164,6 +4199,7 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws4(const __grid_constant_
                             unsigned int* _mlf_flags_6 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_6 = _mlf_flags_6 + 8;
                             while (*_mlf_access_6 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_6 = reinterpret_cast<uint4*>(_mlf_flags_6);
                             _mlf_vectors_6[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -4243,6 +4279,8 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws4(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -4376,6 +4414,8 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws4(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -4935,9 +4975,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws4(const __grid_constant_
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -4976,6 +5019,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws4(const __grid_constant_
                             unsigned int* _mlf_flags_8 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_8 = _mlf_flags_8 + 8;
                             while (*_mlf_access_8 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_8 = reinterpret_cast<uint4*>(_mlf_flags_8);
                             _mlf_vectors_8[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -5055,6 +5099,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws4(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -5188,6 +5234,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws4(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -5863,9 +5911,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws4(const __grid_constant_
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -5920,6 +5971,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws4(const __grid_constant_
                             unsigned int* _mlf_flags_10 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_10 = _mlf_flags_10 + 8;
                             while (*_mlf_access_10 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_10 = reinterpret_cast<uint4*>(_mlf_flags_10);
                             _mlf_vectors_10[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -5999,6 +6051,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws4(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -6132,6 +6186,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws4(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -7040,9 +7096,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws4(const __grid_constant
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -7129,6 +7188,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws4(const __grid_constant
                             unsigned int* _mlf_flags_16 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_16 = _mlf_flags_16 + 8;
                             while (*_mlf_access_16 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_16 = reinterpret_cast<uint4*>(_mlf_flags_16);
                             _mlf_vectors_16[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -7208,6 +7268,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws4(const __grid_constant
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -7341,6 +7403,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws4(const __grid_constant
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -7607,9 +7671,12 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws8(const __grid_constant_
             }
             asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -7992,6 +8059,7 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws8(const __grid_constant_
                             unsigned int* _mlf_flags_6 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_6 = _mlf_flags_6 + 8;
                             while (*_mlf_access_6 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_6 = reinterpret_cast<uint4*>(_mlf_flags_6);
                             _mlf_vectors_6[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -8071,6 +8139,8 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws8(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -8204,6 +8274,8 @@ kernel_cake_blackwell_gemm_allreduce_oneshot_n16_bf16_ws8(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -8923,9 +8995,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws8(const __grid_constant_
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -8964,6 +9039,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws8(const __grid_constant_
                             unsigned int* _mlf_flags_8 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_8 = _mlf_flags_8 + 8;
                             while (*_mlf_access_8 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_8 = reinterpret_cast<uint4*>(_mlf_flags_8);
                             _mlf_vectors_8[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -9043,6 +9119,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws8(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -9176,6 +9254,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n32_bf16_ws8(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -10011,9 +10091,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws8(const __grid_constant_
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -10068,6 +10151,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws8(const __grid_constant_
                             unsigned int* _mlf_flags_10 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_10 = _mlf_flags_10 + 8;
                             while (*_mlf_access_10 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_10 = reinterpret_cast<uint4*>(_mlf_flags_10);
                             _mlf_vectors_10[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -10147,6 +10231,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws8(const __grid_constant_
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -10280,6 +10366,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n64_bf16_ws8(const __grid_constant_
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {
@@ -11152,9 +11240,12 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws8(const __grid_constant
                 }
             }
             if (warp == 0) {
-                asm volatile("barrier.sync 9, 128;" ::: "memory");
+                // Barrier 9 also holds the load and MMA warps (192 threads), so their buffer_flags reads
+                // are ordered before this CTA's arrival on buffer_flags[8]; CTA (0,0) rewrites the flags
+                // once every CTA has arrived.
+                asm volatile("barrier.sync 9, 192;" ::: "memory");
             } else {
-                asm volatile("barrier.arrive 9, 128;" ::: "memory");
+                asm volatile("barrier.arrive 9, 192;" ::: "memory");
             }
             if (tid_1 == 0) {
                 asm volatile("red.async.release.global.gpu.add.u32 [%0], %1;" :: "l"((reinterpret_cast<unsigned int*>(buffer_flags) + (8))), "r"(static_cast<unsigned int>(1)) : "memory");
@@ -11241,6 +11332,7 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws8(const __grid_constant
                             unsigned int* _mlf_flags_14 = reinterpret_cast<unsigned int*>(buffer_flags);
                             volatile unsigned int* _mlf_access_14 = _mlf_flags_14 + 8;
                             while (*_mlf_access_14 < static_cast<unsigned int>(gridDim.x * gridDim.y)) {}
+                            asm volatile("fence.acq_rel.gpu;" ::: "memory");  // acquire the CTAs' red.async.release arrivals
                             uint4* _mlf_vectors_14 = reinterpret_cast<uint4*>(_mlf_flags_14);
                             _mlf_vectors_14[0] = {
                                 (static_cast<unsigned int>(_vec_load_4[0]) + 1u) % 3u,
@@ -11320,6 +11412,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws8(const __grid_constant
                 _vec_load_1[0 + 2] = _uv4_1.z;
                 _vec_load_1[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_1 = _vec_load_0[3];
             unsigned int dirty_stage_bytes_1 = 0;
             if (dirty_num_stages_1 > 0) {
@@ -11453,6 +11547,8 @@ kernel_cake_blackwell_gemm_allreduce_twoshot_n128_bf16_ws8(const __grid_constant
                 _vec_load_3[0 + 2] = _uv4_1.z;
                 _vec_load_3[0 + 3] = _uv4_1.w;
             }
+            // Arrive on the epilogue's barrier 9: the flags must be read before CTA (0,0) rewrites them.
+            asm volatile("barrier.arrive 9, 192;" ::: "memory");
             unsigned int dirty_num_stages_2 = _vec_load_2[3];
             unsigned int dirty_stage_bytes_2 = 0;
             if (dirty_num_stages_2 > 0) {

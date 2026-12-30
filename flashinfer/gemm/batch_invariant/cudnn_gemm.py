@@ -9,6 +9,7 @@ import torch
 
 from .. import gemm_base
 from ..gemm_base import UIDs
+from ..gemm_mm_fp4_cute_dsl import _prepare_alpha_for_launch
 from ...batch_invariant.support import BatchInvariantUnsupportedError
 from .api import (
     CLASS,
@@ -132,21 +133,6 @@ _BLOCK_SCALED_UIDS = (
 )
 _BLOCK_SCALED_ALPHA_UIDS = (*_BLOCK_SCALED_UIDS, UIDs.ALPHA_UID.value)
 _PACKED_FP4 = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
-_UNIT_ALPHA: dict = {}
-
-
-def _unit_alpha(device):
-    # torch.tensor() copies from the host, which capture forbids, and a fill
-    # captured into a graph runs only on replay. Cache the 1.0 only outside
-    # capture, after its fill completes, so any stream may read it.
-    alpha = _UNIT_ALPHA.get(device)
-    if alpha is not None:
-        return alpha
-    alpha = torch.ones(1, dtype=torch.float32, device=device)
-    if torch.cuda.is_current_stream_capturing():
-        return alpha
-    torch.cuda.current_stream(device).synchronize()
-    return _UNIT_ALPHA.setdefault(device, alpha)
 
 
 def _batched(t):
@@ -275,7 +261,7 @@ def quantized_gemm(
             uids = _PER_TENSOR_UIDS
         elif b.dtype in _PACKED_FP4:
             if alpha is None:
-                alpha = _unit_alpha(a.device)
+                alpha = _prepare_alpha_for_launch(None, a.device)
             buffers += (alpha,)
             uids = _BLOCK_SCALED_ALPHA_UIDS
         else:

@@ -23,6 +23,7 @@ def _observation(
     *,
     outcome: str = "passed",
     first: bool = False,
+    synthetic: bool = False,
 ) -> ObservedCase:
     return ObservedCase(
         profile="profile",
@@ -32,7 +33,7 @@ def _observation(
         outcome=outcome,
         seconds=seconds,
         adjusted_seconds=seconds,
-        synthetic=False,
+        synthetic=synthetic,
         run_id="run",
         batch_id="batch",
         first_in_batch=first,
@@ -123,6 +124,92 @@ def test_refresh_is_byte_reproducible_and_decreases_gradually(tmp_path: Path) ->
         ),
     )
     assert second_file.read_bytes() == first_bytes
+
+
+def _write_durations(path: Path, rows: list[tuple[str, str, str]]) -> None:
+    with gzip.open(path, "wt", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["profile", "nodeid", "estimated_seconds", "sample_count"])
+        for nodeid, seconds, count in rows:
+            writer.writerow(["profile", nodeid, seconds, count])
+
+
+def _refresh_rows(
+    tmp_path: Path, observations: list[ObservedCase]
+) -> dict[str, dict[str, str]]:
+    duration_file = tmp_path / "estimates.csv.gz"
+    refresh_estimates(
+        observations,
+        [],
+        EstimateRefresh(
+            duration_file=duration_file,
+            overhead_file=tmp_path / "overhead.csv",
+            summary_file=tmp_path / "summary.csv",
+        ),
+    )
+    with gzip.open(duration_file, "rt", newline="", encoding="utf-8") as stream:
+        return {row["nodeid"]: row for row in csv.DictReader(stream)}
+
+
+def test_skipped_cases_are_estimated_from_measured_time(tmp_path: Path) -> None:
+    case = "tests/test_sample.py::test_case"
+    observations = [
+        # A skip from a marker or an early pytest.skip() costs almost nothing.
+        _observation(f"{case}[early-skip]", 0.01, outcome="skipped"),
+        _observation(f"{case}[early-skip]", 0.02, outcome="skipped"),
+        # A skip after setup work, or an xfail run, costs its whole duration.
+        _observation(f"{case}[late-skip]", 40, outcome="skipped"),
+        # A timed-out batch's synthetic skips were never executed.
+        _observation(f"{case}[synthetic]", 0, outcome="skipped", synthetic=True),
+        _observation(f"{case}[unknown]", 3, outcome="unknown"),
+    ]
+
+    rows = _refresh_rows(tmp_path, observations)
+
+    assert float(rows[f"{case}[early-skip]"]["estimated_seconds"]) == pytest.approx(
+        0.024
+    )
+    assert rows[f"{case}[early-skip]"]["sample_count"] == "2"
+    assert float(rows[f"{case}[late-skip]"]["estimated_seconds"]) == 48
+    assert f"{case}[synthetic]" not in rows
+    assert f"{case}[unknown]" not in rows
+
+
+def test_real_runs_take_precedence_over_skips_in_the_same_window(
+    tmp_path: Path,
+) -> None:
+    case = "tests/test_sample.py::test_case"
+    observations = [
+        _observation(f"{case}[sometimes-passes]", 10),
+        _observation(f"{case}[sometimes-passes]", 0.01, outcome="skipped"),
+        _observation(f"{case}[sometimes-fails]", 5, outcome="failed"),
+        _observation(f"{case}[sometimes-fails]", 100, outcome="skipped"),
+    ]
+
+    rows = _refresh_rows(tmp_path, observations)
+
+    assert float(rows[f"{case}[sometimes-passes]"]["estimated_seconds"]) == 12
+    assert rows[f"{case}[sometimes-passes]"]["sample_count"] == "1"
+    assert float(rows[f"{case}[sometimes-fails]"]["estimated_seconds"]) == 6
+    assert rows[f"{case}[sometimes-fails]"]["sample_count"] == "1"
+
+
+def test_skips_lower_an_existing_estimate_gradually(tmp_path: Path) -> None:
+    case = "tests/test_sample.py::test_case"
+    _write_durations(
+        tmp_path / "estimates.csv.gz",
+        [(f"{case}[ran-before]", "100", "3"), (f"{case}[slower-skip]", "1", "2")],
+    )
+    observations = [
+        _observation(f"{case}[ran-before]", 0.01, outcome="skipped"),
+        _observation(f"{case}[slower-skip]", 5, outcome="skipped"),
+    ]
+
+    rows = _refresh_rows(tmp_path, observations)
+
+    assert float(rows[f"{case}[ran-before]"]["estimated_seconds"]) == 90
+    assert rows[f"{case}[ran-before]"]["sample_count"] == "4"
+    assert float(rows[f"{case}[slower-skip]"]["estimated_seconds"]) == 6
 
 
 def test_prune_scope_resolves_test_path_from_repository_root(

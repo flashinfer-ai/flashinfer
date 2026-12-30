@@ -38,7 +38,7 @@ def precompile_cudnn_paged_prefill(
     dtype: torch.dtype = torch.bfloat16,
     kv_layout: str = "HND",
     causal: bool = True,
-    kv_len: int = 8192,
+    kv_len: int = 16384,
     steps: Sequence[Tuple[int, int]] = _REPRESENTATIVE_STEPS,
     device: Optional[torch.device] = None,
 ) -> Dict[Tuple[int, int], str]:
@@ -64,7 +64,9 @@ def precompile_cudnn_paged_prefill(
     causal : bool
         Whether the served attention is causal. Default ``True``.
     kv_len : int
-        KV length that short-chunk steps read. Default ``8192``.
+        KV length that short-chunk steps read. Default ``16384``: where trtllm-gen
+        also serves the plan, auto takes cuDNN for short chunks only over caches
+        longer than 8K.
     steps : Sequence[Tuple[int, int]]
         ``(batch, query tokens per request)`` pairs to plan and run. The default
         covers batch one and the short-chunk classes, then fresh prompts.

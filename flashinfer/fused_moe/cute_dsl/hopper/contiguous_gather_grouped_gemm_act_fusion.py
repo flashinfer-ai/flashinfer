@@ -97,7 +97,6 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         activations N counts interleaved up+gate columns and the C output has
         N/2 columns; non-gated C has N columns). M in {64, 128}; tile N % 64 == 0,
         N <= 256.
-    :param topk: MoE top-k (token id = ``token_id_mapping[row] // topk``).
     :param raster_along_m: Persistent walk order.
     :param activation_type: ``ActivationType.Swiglu`` (gated SwiGLU; the
         OAI variant via ``swiglu_alpha``/``swiglu_beta``/``swiglu_limit``,
@@ -197,7 +196,6 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         self,
         acc_dtype: type[cutlass.Numeric],
         tile_shape_mn: tuple[int, int],
-        topk: int,
         cluster_shape_mn: tuple[int, int] = (1, 1),
         swizzle_size: int = 1,
         raster_along_m: bool = False,
@@ -243,7 +241,6 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         self.situ_beta = situ_beta
         self.situ_linear_beta = situ_linear_beta
         self.acc_dtype = acc_dtype
-        self.topk = topk
         self.cluster_shape_mn = cluster_shape_mn
         self.swizzle_size = swizzle_size
         self.raster_along_m = raster_along_m
@@ -368,6 +365,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         tile_idx_to_mn_limit: cute.Tensor,
         token_id_mapping: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
+        topk: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -381,6 +379,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
             N/2 columns for gated activations, N for ``Relu2``.
         :param token_id_mapping: (permuted_m,) Int32
             ``permuted_idx_to_expanded_idx`` (garbage on padding rows).
+        :param topk: MoE top-k (token id = ``token_id_mapping[row] // topk``).
         """
         self.a_dtype = a.element_type
         self.b_dtype = b.element_type
@@ -455,6 +454,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
             tile_idx_to_mn_limit,
             token_id_mapping,
             num_non_exiting_tiles,
+            topk,
             self.tiled_mma,
             self.cta_layout_mnk,
             self.a_smem_layout_staged,
@@ -483,6 +483,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         tile_idx_to_mn_limit: cute.Tensor,
         token_id_mapping: cute.Tensor,
         num_non_exiting_tiles: cute.Tensor,
+        topk: cutlass.Int32,
         tiled_mma: cute.TiledMma,
         cta_layout_mnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -691,6 +692,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
             row_pred = cute.make_rmem_tensor(
                 cute.make_layout((m_iters,)), cutlass.Boolean
             )
+            topk_divisor = cute.fast_divmod_create_divisor(topk)
 
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
@@ -735,7 +737,9 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
                         is_valid_row = row_global < mn_limit
                         row_pred[i] = is_valid_row
                         token_offset[i] = (
-                            gToken_tile[row_in_tile] // self.topk if is_valid_row else 0
+                            gToken_tile[row_in_tile] // topk_divisor
+                            if is_valid_row
+                            else 0
                         )
 
                     a_producer_state.reset_count()
@@ -1140,6 +1144,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         n: cutlass.Int64,
         k: cutlass.Int64,
         l: cutlass.Int64,  # noqa: E741
+        topk: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -1184,6 +1189,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
             tile_idx_to_mn_limit,
             token_id_mapping,
             num_non_exiting_tiles,
+            topk,
             max_active_clusters=max_active_clusters,
             stream=stream,
         )

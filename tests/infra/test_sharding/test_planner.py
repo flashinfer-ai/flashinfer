@@ -399,6 +399,24 @@ def test_plan_records_each_fallback_source_and_worker_aware_capacity() -> None:
     assert one_worker["total_estimated_load_ms"] == 6000
     assert two_workers["estimated_makespan_ms"] < one_worker["estimated_makespan_ms"]
     assert one_worker["required_workers_by_shard"] == {"0": 2}
+    assert two_workers["units_by_shard"] == {"0": 2}
+    assert two_workers["batches_by_shard"] == {"0": 2}
+    assert two_workers["estimated_shard_makespan_ms"] == {"0": 4000}
+    assert two_workers["estimated_shard_overhead_ms"] == {"0": 0}
+
+
+def test_capacity_details_include_empty_shards_and_batch_overhead() -> None:
+    node = _node("tests/test_x.py::test_case", 0)
+    plan = build_plan([node], EstimateBook(), PlanningOptions(shard_count=2))
+    metrics = capacity_metrics(plan, {0: 4, 1: 4})
+    used = str(plan.units[0].shard_index)
+    empty = str(1 - plan.units[0].shard_index)
+
+    assert metrics["units_by_shard"] == {used: 1, empty: 0}
+    assert metrics["batches_by_shard"] == {used: 1, empty: 0}
+    assert metrics["estimated_shard_overhead_ms"] == {used: 30_000, empty: 0}
+    assert metrics["estimated_shard_makespan_ms"] == {used: 31_000, empty: 0}
+    assert metrics["configured_workers_by_shard"] == {"0": 4, "1": 4}
 
 
 def test_high_overhead_source_expands_checkpoint_to_avoid_process_churn() -> None:

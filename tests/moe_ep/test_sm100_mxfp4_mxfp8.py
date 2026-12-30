@@ -106,14 +106,11 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
         monkeypatch.setenv("MEGA_NO_DIST", "1")
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1" if fused else "0")
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import kernel_helpers
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import (
-        pre_unification as staging_pkg,
-    )
-    from flashinfer.moe_ep.backends.mega.kernel import routing_staging
+    from flashinfer.moe_ep.backends.mega.kernel import quant_stage, routing_staging
 
     calls = []
     original_quant, original_routes, original_packed = (
-        staging_pkg.fused_quant_stage,
+        quant_stage.fused_quant_stage,
         routing_staging.stage_routes,
         routing_staging.stage_packed_inputs,
     )
@@ -132,7 +129,7 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
             calls.append("packed")
         return staged
 
-    monkeypatch.setattr(staging_pkg, "fused_quant_stage", quant)
+    monkeypatch.setattr(quant_stage, "fused_quant_stage", quant)
     monkeypatch.setattr(routing_staging, "stage_packed_inputs", packed)
     monkeypatch.setattr(routing_staging, "stage_routes", routes)
     capacity, hidden, intermediate, topk, local_experts = 129, 384, 256, 3, 4

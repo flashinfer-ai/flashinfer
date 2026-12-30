@@ -147,11 +147,19 @@ def _problem(T, k, H, I, E, seed, gated=True, adversarial=False):
     return x.cuda(), logits.cuda(), w1.cuda(), w2.cuda()
 
 
-def _config(k, E, I, act=_SWIGLU, method=RoutingMethodType.Renormalize, tune_max=4096):
+def _config(
+    k,
+    E,
+    I,
+    act=_SWIGLU,
+    method=RoutingMethodType.Renormalize,
+    tune_max=4096,
+    hidden_size=None,
+):
     return MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k, method=method),
         quant=_QUANT,
-        experts=ExpertConfig(intermediate_size=I),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=hidden_size),
         activation=act,
         backend=BackendOptions((BatchInvariantFp8BlockConfig(),)),
         execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
@@ -160,7 +168,13 @@ def _config(k, E, I, act=_SWIGLU, method=RoutingMethodType.Renormalize, tune_max
 
 
 def _layer(*args, device="cuda", **kw):
-    return MoELayer(_config(*args, **kw), device=torch.device(device))
+    cfg = _config(*args, **kw)
+    dev = torch.device(device)
+    layer = MoELayer(cfg, device=dev)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(dev)
+        assert cfg.backend.candidates[0].supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _weights(w1, w2, act=_SWIGLU) -> MoEWeightPack:
@@ -1145,7 +1159,7 @@ def test_layer_matches_the_class_composition(act):
         T, k, H, I, E, seed=1, gated=chain.gated, adversarial=True
     )
     xq, xsf = _quant(x)
-    layer = _layer(k, E, I, act)
+    layer = _layer(k, E, I, act, hidden_size=H)
     out = layer(_logits_pack((xq, xsf), logits), _weights(w1, w2, act))
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     ref = _reference_ffn(xq, xsf, ids.cuda(), weights.cuda(), w1, w2, chain)

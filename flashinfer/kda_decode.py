@@ -132,6 +132,7 @@ def _dispatch_recurrent_kda_decode(
     disable_state_update: bool,
     correction_cache: Optional[torch.Tensor],
     kg_cache: Optional[torch.Tensor],
+    verify_parents: Optional[torch.Tensor],
     backend: Literal["cute-dsl", "cake", "auto"],
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """The one decode contract, shared by both public ``recurrent_kda`` facades.
@@ -166,6 +167,11 @@ def _dispatch_recurrent_kda_decode(
             raise ValueError(
                 "num_accepted_tokens applies to the state-updating fused "
                 "spec path, not the frozen-verify mode"
+            )
+        if verify_parents is not None:
+            raise ValueError(
+                "verify_parents applies to the state-updating fused spec path, "
+                "not the frozen-verify mode"
             )
         return _run_frozen_recurrent_kda(
             q=q,
@@ -215,6 +221,7 @@ def _dispatch_recurrent_kda_decode(
         initial_state_source=initial_state_source,
         initial_state_indices=initial_state_indices,
         beta_is_logit=beta_is_logit,
+        verify_parents=verify_parents,
         backend=backend,
     )
 
@@ -246,6 +253,7 @@ def recurrent_kda(
     disable_state_update: bool = False,
     correction_cache: Optional[torch.Tensor] = None,
     kg_cache: Optional[torch.Tensor] = None,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Optional[Literal["cute-dsl", "cake", "auto"]] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Recurrent KDA (Kimi Delta Attention) decode kernel.
@@ -264,18 +272,21 @@ def recurrent_kda(
 
     Args:
         q (torch.Tensor):
-            Current query of shape ``[B, 1, H, K]``, or ``[1, total_tokens, H, K]``
-            when using ``cu_seqlens``. Must be bfloat16.
+            Current query of shape ``[B, T, H, K]``, where ``T=1`` for standard
+            decode and ``T=1+S`` for speculative decode with ``num_spec_tokens=S``.
+            With ``cu_seqlens``, use packed shape ``[1, total_tokens, H, K]``;
+            k, v, g, beta, and output use the same packed leading dimensions.
+            Must be bfloat16.
         k (torch.Tensor):
-            Current key of shape ``[B, 1, H, K]``. Must be bfloat16.
+            Current key of shape ``[B, T, H, K]``. Must be bfloat16.
         v (torch.Tensor):
-            Current value of shape ``[B, 1, HV, V]``. Must be bfloat16.
+            Current value of shape ``[B, T, HV, V]``. Must be bfloat16.
             GQA is applied when ``HV != H``.
         g (torch.Tensor):
-            Per-K-dimension gate of shape ``[B, 1, HV, K]``. Must be bfloat16.
+            Per-K-dimension gate of shape ``[B, T, HV, K]``. Must be bfloat16.
             Log-space if pre-computed, raw input if ``use_gate_in_kernel=True``.
         beta (torch.Tensor):
-            Delta-rule learning rate of shape ``[B, 1, HV]``. Must be bfloat16.
+            Delta-rule learning rate of shape ``[B, T, HV]``. Must be bfloat16.
             Pre-sigmoided unless ``beta_is_logit=True``.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
@@ -317,9 +328,10 @@ def recurrent_kda(
             from ``ssm_state_indices[n, 0]``. Values above ``1+S`` are clamped
             to the final checkpoint slot.
         output (Optional[torch.Tensor]):
-            Pre-allocated output tensor. Shape ``[B, 1, HV, V]`` for standard
-            decode, ``[1, N*(1+S), HV, V]`` for spec decode with
-            ``cu_seqlens``. If ``None``, a new tensor is allocated.
+            Pre-allocated output tensor. Shape ``[B, T, HV, V]`` without
+            ``cu_seqlens``, or ``[1, total_tokens, HV, V]`` with ``cu_seqlens``.
+            For packed speculative decode, ``total_tokens=N*(1+S)``.
+            If ``None``, a new tensor is allocated.
         initial_state_source (Optional[torch.Tensor]):
             Optional read-only committed state pool ``[N0, HV, V, K]``. When
             provided, token 0 is loaded from this pool instead of
@@ -329,6 +341,10 @@ def recurrent_kda(
             with ``initial_state_source``.
         beta_is_logit (bool):
             If ``True``, apply sigmoid to ``beta`` inside the recurrent kernel.
+        verify_parents (Optional[torch.Tensor]):
+            State-updating spec decode only: int32 ``[N, 1+S]`` parent index of
+            each draft token for tree-structured drafts. See
+            :func:`flashinfer.kda_kernels.recurrent_kda.run_recurrent_kda`.
         disable_state_update (bool):
             Frozen / speculative-verify mode (mirrors GDN's
             ``gated_delta_rule_mtp`` flag): compute the outputs for up to 16
@@ -420,6 +436,7 @@ def recurrent_kda(
         disable_state_update=disable_state_update,
         correction_cache=correction_cache,
         kg_cache=kg_cache,
+        verify_parents=verify_parents,
         backend=backend,
     )
 

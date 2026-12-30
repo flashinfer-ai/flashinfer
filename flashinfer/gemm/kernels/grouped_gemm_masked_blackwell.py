@@ -2294,7 +2294,12 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                 tile_sched_params.dst_signals is not None
                             ):
                                 dsm_counter = (dsm_counter + 1).to(Uint8)
+                                # Only experts this CTA has already passed: the pending
+                                # byte of the others is still 0, which the 8-bit
+                                # counter equals again after 256 stores.
                                 will_write_signals = (
+                                    dsm_pending_idx < cur_tile_coord[2]
+                                ) and (
                                     read_byte(dsm_pending_packed, dsm_pending_idx)
                                     == dsm_counter
                                 )
@@ -2323,7 +2328,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     if cutlass.const_expr(tile_sched_params.dst_signals is not None):
                         lane_id = tidx % 32
                         if warp_idx == self.epilog_warp_id[0] and lane_id == 0:
-                            while (dsm_pending_idx < num_experts) and (
+                            while (dsm_pending_idx < cur_tile_coord[2]) and (
                                 read_byte(dsm_pending_packed, dsm_pending_idx)
                                 == dsm_counter
                             ):
@@ -3584,6 +3589,13 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
 ) -> Callable:
     """Compile the masked GEMM. With ``runtime_swiglu`` the returned callable
     takes ``swiglu_alpha/beta/limit`` per call; otherwise it bakes the defaults."""
+    if sm_version in ("sm_80", "sm_86", "sm_87", "sm_89"):
+        problem = dict(locals())
+        from .grouped_gemm_masked_sm8x import (
+            sm8x_get_cute_dsl_compiled_masked_gemm_kernel,
+        )
+
+        return sm8x_get_cute_dsl_compiled_masked_gemm_kernel(**problem)
     quantize_output = c_dtype == cutlass.Float4E2M1FN
 
     def get_cute_pointers(

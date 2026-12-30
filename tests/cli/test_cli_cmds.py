@@ -294,6 +294,7 @@ def test_show_config_cmd_mocked(monkeypatch):
     """
     Test that show-config command works as but with mocked cubin status
     """
+    monkeypatch.delenv("FLASHINFER_SHOW_CONFIG_OFFLINE", raising=False)
     # Don't check filesystem for cubins
     monkeypatch.setattr(
         "flashinfer.__main__.get_artifacts_status",
@@ -309,6 +310,47 @@ def test_show_config_cmd_mocked(monkeypatch):
 
     # Uses our monkeypatched data
     assert "Downloaded 1/2 cubins" in out
+
+
+@pytest.mark.parametrize(
+    "args,offline_env",
+    [
+        (["show-config", "--offline"], None),
+        (["show-config"], "1"),
+    ],
+)
+def test_show_config_cmd_offline_mocked(monkeypatch, tmp_path, args, offline_env):
+    """
+    Test that show-config --offline counts local cubins and contacts no server
+    """
+    if offline_env is None:
+        monkeypatch.delenv("FLASHINFER_SHOW_CONFIG_OFFLINE", raising=False)
+    else:
+        monkeypatch.setenv("FLASHINFER_SHOW_CONFIG_OFFLINE", offline_env)
+
+    def _network(*_args, **_kwargs):
+        raise AssertionError("show-config --offline must not reach the network")
+
+    # Listing the repository and registering modules can both download files.
+    monkeypatch.setattr("flashinfer.__main__.get_artifacts_status", _network)
+    monkeypatch.setattr("flashinfer.__main__._ensure_modules_registered", _network)
+
+    cubin_dir = tmp_path / "cubins"
+    (cubin_dir / "pin" / "include").mkdir(parents=True)
+    (cubin_dir / "pin" / "kernel.cubin").write_bytes(b"")
+    (cubin_dir / "pin" / "fmha.so").write_bytes(b"")
+    (cubin_dir / "pin" / "checksums.txt").write_text("")
+    (cubin_dir / "pin" / "include" / "flashinferMetaInfo.h").write_text("")
+    monkeypatch.setattr("flashinfer.__main__.FLASHINFER_CUBIN_DIR", cubin_dir)
+
+    out = _test_cmd_helper(args)
+
+    _assert_output_contains_all(
+        out,
+        "=== Environment Variables ===",
+        f"2 cubins in {cubin_dir} (offline: repository not listed)",
+        "=== Module Status ===\nSkipped (offline)",
+    )
 
 
 def test_cli_group_help_real():

@@ -18,7 +18,7 @@ import pytest
 
 from tests.comm.test_helpers.distributed import new_rank_tcp_store
 
-pytestmark = pytest.mark.usefixtures("require_ep_cuda13")
+pytestmark = pytest.mark.usefixtures("require_split_backend")
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a

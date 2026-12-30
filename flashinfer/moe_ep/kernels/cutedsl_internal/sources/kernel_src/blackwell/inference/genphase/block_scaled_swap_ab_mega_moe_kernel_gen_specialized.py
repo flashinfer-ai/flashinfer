@@ -147,8 +147,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     gather_b_warp_ids: ClassVar[Tuple[int, int, int, int]] = (8, 9, 10, 11)
     scheduler_consumer_thread_count: ClassVar[int] = 11 * 32
     epilogue_register_count: ClassVar[int] = 256
-    # Four epilogue warps take 256 registers each, leaving at most
-    # 120 per non-epilogue warp in the launch register pool.
+    # Register limit of the eight non-epilogue warps. The launch pool is 168 registers x 384 threads and the epilogue
+    # warps take 4 x 32 x 256 of it, so the others can keep up to 120 each. Rubin uses 80; on sm_100a ptxas cannot fit
+    # these warps into 80 registers and spills to the stack (24 to 32 bytes), while 104 and above give stack 0.
     other_warp_register_count: ClassVar[int] = int('104')
     if other_warp_register_count % 8 != 0 or not 24 <= other_warp_register_count <= 120:
         raise ValueError(f'The non-epilogue warp register count must be a multiple of 8 in [24, 120], got {other_warp_register_count}.')
@@ -325,7 +326,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             and not self.apply_topk_at_fc1
             and '0' == "1"
         )
-        # By default, scheduler claims wait for TMA-A to take the previous unit.
+        # Scheduler claims wait for TMA-A to take the previous unit (on by default; a few tuned entries run faster without).
         self.claim_gate_on_tma_a = impl_desc.get("claim_gate_on_tma_a", True)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
@@ -1393,8 +1394,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     # Weight prefetch
     # ------------------------------------------------------------------
 
-    # Total prefetch budget across all clusters once the payload flag is set.
-    # Recheck this budget when targeting devices with a different L2 capacity.
+    # Total across all clusters, issued once the payload flag is seen.
+    # 64 MiB is the Rubin value; the Blackwell L2 budget is still being tuned.
     l2_prefetch_budget_bytes: ClassVar[int] = int('64') << 20
     l2_prefetch_chunk_bytes: ClassVar[int] = 16384
     # Blind prefetch of the first FC2 weights at kernel entry (MiB over the whole grid; 0 = off).

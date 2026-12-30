@@ -135,6 +135,7 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         hidden: int,
         fc2_in_kernel_topk_reduce: bool = False,
         apply_topk_in_fc1: bool = True,
+        dispatch_input_dtype: str = "fp8",
         rank_dedup: str = "off",
         rank_return_dtype: str = "bf16",
         balanced_rank_routes: bool = False,
@@ -173,6 +174,11 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         # class (used by the backward dGLU wrapper, e.g. ``dfc2_recompute``).
         **base_kwargs,
     ) -> None:
+        if dispatch_input_dtype not in ("fp8", "bf16"):
+            raise ValueError("dispatch_input_dtype must be fp8 or bf16")
+        self.bf16_dispatch = dispatch_input_dtype == "bf16"
+        if self.bf16_dispatch and (fp8_scale_mode != "blockwise" or ab_dtype is not cutlass.Float8E4M3FN or rank_dedup != "off"):
+            raise ValueError("BF16 dispatch currently requires blockwise E4M3 and rank_dedup=off")
         # Folding TMA-A / TMA-B / scheduler into the idle dispatch slots is
         # only possible with a single active dispatch warp.  Without the
         # epi_aux warp there is no FC1 store server, so the offload is
@@ -379,7 +385,7 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             num_experts_per_rank=self.num_experts_per_rank,
             num_total_experts=self.num_total_experts,
             hidden=self.hidden,
-            fc1_token_dtype=self.ab_dtype,
+            fc1_token_dtype=cutlass.BFloat16 if self.bf16_dispatch else self.ab_dtype,
             token_back_by_dispatch=token_back_by_dispatch,
             fc2_publishes_per_token_cluster_tile=fc2_publishes,
             fc2_publishes_per_split_tail_tile=fc2_publishes_split_tail,
@@ -388,7 +394,7 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
                 token_back_by_dispatch and fc2_in_kernel_topk_reduce
             ),
             token_back_standalone=self.token_back_standalone,
-            sf_uint32_per_token=self.sf_uint32_per_token,
+            sf_uint32_per_token=0 if self.bf16_dispatch else self.sf_uint32_per_token,
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             cluster_tile_tokens=self.cluster_tile_tokens,
@@ -493,6 +499,9 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         # Region layout (same call drives both get_workspace_sizes() and the
         # __call__ partition).
         self._local_region_specs = self._build_local_region_specs()
+        if self.bf16_dispatch:
+            self._local_region_specs.append(_RegionSpec("dispatch_bf16", cutlass.Uint8,
+                (self.pool_token_capacity, self.hidden * 2), 128))
         self._shared_region_specs = self._build_shared_region_specs()
         self._local_offsets, self._local_total = _layout_regions(
             self._local_region_specs
@@ -506,10 +515,34 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
         self._shared_region_by_name: Dict[str, _RegionSpec] = {
             r.name: r for r in self._shared_region_specs
         }
+        if self.bf16_dispatch:
+            from ..hopper.bf16_dispatch import Bf16DispatchRowQuant
+            self.token_comm.dispatch_row_transform = Bf16DispatchRowQuant(
+                self.hidden, self.sf_uint32_per_token,
+                self._local_offsets["l1_token_buffer"] - self._local_offsets["dispatch_bf16"])
         local_leading = self._local_offsets["l1_token_buffer"]
         shared_leading = self._shared_offsets["src_token_topk_idx"]
         self.local_zero_i32_count = local_leading // 4
         self.shared_zero_i32_count = shared_leading // 4
+
+        if (
+            self.fp8_scale_mode in ("blockwise", "per_tensor")
+            and self.world_size > 1
+            and not getattr(self, "enable_nccl_gin", False)
+            and not getattr(self.token_comm, "enable_nccl_gin", False)
+            and not getattr(self, "rank_dedup", False)
+            and not self.generate_c
+            and not self.deterministic
+            and not getattr(self, "grouped_token_back", False)
+            and not self.fc2_in_kernel_topk_reduce
+            and not getattr(self, "bf16_dispatch", False)
+        ):
+            tc = self.token_comm
+            tc.single_barrier_tail = True
+            tc.pull_skip_empty_experts = True
+            tc.push_live_counts = True
+            self._sched_group_shortcut = True
+            self._skip_empty_epilogue = True
 
     def sched_ext_fc1_peek_threshold(self) -> int:
         # Peek threshold must match the spin threshold (physical token-N tile)
@@ -1194,7 +1227,7 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             expert_recv_count=expert_recv_count,
             expert_recv_count_sum=expert_recv_count_sum,
             src_token_topk_idx=src_token_topk_idx,
-            fc1_input_token_buffer=l1_token_buffer_u8,
+            fc1_input_token_buffer=self._view_local(local_workspace, "dispatch_bf16") if self.bf16_dispatch else l1_token_buffer_u8,
             fc1_input_sf_buffer=l1_sf_buffer_i32,
             fc1_input_topk_weights_buffer=l1_topk_weights_buffer,
             fc1_ready_counter=l1_arrival_count,
@@ -1213,8 +1246,8 @@ class Sm90MegaMoEFp8Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluFp8Fc
             num_total_experts=self.num_total_experts,
             num_experts_per_rank=self.num_experts_per_rank,
             num_topk=self.num_topk,
-            hidden_bytes=self.hidden_bytes,
-            sf_uint32_per_token=self.sf_uint32_per_token,
+            hidden_bytes=self.token_comm.hidden_bytes,
+            sf_uint32_per_token=0 if self.bf16_dispatch else self.sf_uint32_per_token,
             token_padding_block=self.token_padding_block,
             sf_padding_block=self.sf_padding_block,
             sm_count=sm_count,

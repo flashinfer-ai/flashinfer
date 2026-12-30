@@ -73,8 +73,9 @@ def gpu():
     if not torch.cuda.is_available() or get_compute_capability(device) not in [
         (10, 0),
         (10, 3),
+        (10, 7),
     ]:
-        pytest.skip("Requires SM100/SM103")
+        pytest.skip("Requires SM100/SM103/SM107")
     return device
 
 
@@ -247,6 +248,41 @@ def test_invalid_pre_fc2_configuration_rejected_without_cuda(invalid):
         kwargs["quant_mode"] = invalid
     with pytest.raises(ValueError):
         CuteDslMoEWrapper(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "quant_mode,routing_weights_before_fc2,supported",
+    [
+        ("w4a4", True, True),
+        ("w4a4", False, False),
+        ("mxfp8", False, True),
+    ],
+)
+def test_sm107_clamped_relu2_requires_mxfp8_or_pre_fc2(
+    quant_mode, routing_weights_before_fc2, supported, monkeypatch
+):
+    """On SM107 only MXFP8 and pre-FC2 W4A4 run SM100-family kernels; other
+    W4A4 ClampedRelu2 calls would select a Rubin GEMM1 without its epilogue."""
+    from flashinfer.fused_moe.cute_dsl import fused_moe
+
+    monkeypatch.setattr(fused_moe.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        fused_moe.torch.cuda, "get_device_capability", lambda device=None: (10, 7)
+    )
+
+    def check():
+        fused_moe._check_clamped_relu2_supported(
+            ActivationType.ClampedRelu2,
+            quant_mode,
+            "cuda",
+            routing_weights_before_fc2,
+        )
+
+    if supported:
+        check()
+    else:
+        with pytest.raises(ValueError, match="SM107"):
+            check()
 
 
 def test_pre_fc2_runner_cache_and_tactic_isolation():

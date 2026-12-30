@@ -15,6 +15,8 @@ def _component(
     group=1,
     mode="reuse_dispatch_warps",
     split=False,
+    dedup=False,
+    **overrides,
 ):
     pytest.importorskip("cutlass")
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
@@ -28,7 +30,14 @@ def _component(
         CombineFormat,
     )
 
-    return TokenCommNonDeterministic(
+    component_type = TokenCommNonDeterministic
+    if dedup:
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.token_comm_dedup import (
+            TokenCommDedup,
+        )
+
+        component_type = TokenCommDedup
+    return component_type(
         ProblemDesc(
             dict(
                 world_size=4,
@@ -57,22 +66,29 @@ def _component(
                 comm_cta_count=4 if split else 0,
                 comm_warps=(4, 4),
             )
+            | overrides
         ),
     )
 
 
 @pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("depth,group", [(2, 1), (4, 1), (2, 4), (6, 4), (8, 8)])
+@pytest.mark.parametrize("depth,group", [(2, 1), (4, 1), (6, 4), (8, 8)])
 def test_multistage_dispatch_rejects_incomplete_scale_groups(split, depth, group):
-    with pytest.raises(ValueError, match="dispatch_sf_group=4"):
+    with pytest.raises(ValueError, match="dispatch stage and scale group sizes"):
         _component(depths=(depth, 1), group=group, split=split)
 
 
-@pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("depth", [4, 8])
-def test_multistage_dispatch_accepts_complete_scale_groups(split, depth):
+@pytest.mark.parametrize(
+    "split,depth", [(False, 2), (False, 4), (False, 8), (True, 4), (True, 8)]
+)
+def test_multistage_dispatch_accepts_compatible_scale_groups(split, depth):
     component = _component(depths=(depth, 1), group=4, split=split)
     assert component.dispatch_stage_depth == depth
+
+
+def test_dedicated_dispatch_rejects_scale_groups_larger_than_ring():
+    with pytest.raises(ValueError, match="dispatch stage and scale group sizes"):
+        _component(depths=(2, 1), group=4, split=True)
 
 
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3"])
@@ -99,20 +115,35 @@ def test_token_back_chunks_fit_registered_stages(kind, hidden, mode, depth):
     )
 
 
+@pytest.mark.parametrize("chunk_bytes", [None, 1024])
+def test_dedup_order_chunk_respects_token_back_cap(chunk_bytes):
+    overrides = {} if chunk_bytes is None else {"token_back_chunk_bytes": chunk_bytes}
+    component = _component(
+        hidden=4096,
+        depths=(1, 1),
+        mode="standalone_warps",
+        dedup=True,
+        **overrides,
+    )
+    assert component.order_chunk_bytes == (2048 if chunk_bytes is None else chunk_bytes)
+
+
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.parametrize(
-    "kind,hidden,depths,mode",
+    "kind,hidden,depths,mode,dedup",
     [
-        ("nvfp4", 512, (1, 2), "reuse_dispatch_warps"),
-        ("nvfp4", 2048, (1, 3), "reuse_dispatch_warps"),
-        ("mxfp8_e4m3", 3072, (1, 2), "reuse_dispatch_warps"),
-        ("nvfp4", 512, (1, 2), "standalone_warps"),
-        ("nvfp4", 2048, (4, 2), "reuse_dispatch_warps"),
+        ("nvfp4", 512, (1, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 2048, (1, 3), "reuse_dispatch_warps", False),
+        ("mxfp8_e4m3", 3072, (1, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 512, (1, 2), "standalone_warps", False),
+        ("nvfp4", 2048, (2, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 2048, (4, 2), "reuse_dispatch_warps", False),
+        ("nvfp4", 2048, (4, 1), "reuse_dispatch_warps", True),
     ],
 )
 def test_native_multistage_copies_graph(
-    ep_runtime, monkeypatch, kind, hidden, depths, mode
+    ep_runtime, monkeypatch, kind, hidden, depths, mode, dedup
 ):
     from flashinfer.moe_ep.kernels import cutedsl_megamoe as src
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import ImplDesc
@@ -131,19 +162,23 @@ def test_native_multistage_copies_graph(
             ),
         )
         assert kernel.token_comm.comm_stage_depths == depths
+        assert kernel.token_comm.ll_route_exchange == (depths[0] == 1)
         return kernel
 
     monkeypatch.setattr(src, "RubinInferenceMegaMoE", staged)
+    # Every token routes to all four experts on the next rank. Expert row 64 reuses a stage.
+    experts, capacity, num_tokens = (8, 96, 65) if depths[0] == 2 else (32, 32, None)
     shared.test_public_shared_and_dedup_graph(
         ep_runtime,
         kind,
         "inference",
         False,
-        False,
+        dedup,
         False,
         False,
         "mxfp8_e4m3",
         "swiglu",
-        geometry=(hidden, 256, 32, 32, 4, 128),
+        geometry=(hidden, 256, experts, capacity, 4, 128),
         return_mode=mode,
+        num_tokens=num_tokens,
     )

@@ -163,7 +163,7 @@ theorem space_invariantKB32 (space : List GEMM.Config) :
   fun c₁ _ c₂ _ S₁ S₂ p q a b KB => config_invarianceKB32 c₁ c₂ S₁ S₂ p q a b KB
 
 /-- Through the chain (the conversion alone): the output element of a tile is the class's output. -/
-def outputKblock32 (fmt : String) (a : GEMM.RowData) (b : GEMM.ColData) (KB : Nat) : GEMM.GTerm := GEMM.outputElem false fmt (kblock32 a b KB)
+def outputKblock32 (fmt : String) (a : GEMM.RowData) (b : GEMM.ColData) (KB : Nat) : GEMM.GTerm := GEMM.outputElem fmt (kblock32 a b KB)
 
 theorem config_invarianceKB32_bits {α : Type} (P : GEMM.Prims α) (c₁ c₂ : GEMM.Config) (S₁ S₂ : Nat) (p q : GEMM.GTerm) (a : GEMM.RowData)
     (b : GEMM.ColData) (KB : Nat) :

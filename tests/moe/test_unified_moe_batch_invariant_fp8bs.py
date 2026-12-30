@@ -56,7 +56,7 @@ from flashinfer.fused_moe import (
     TrtllmFp8BlockConfig,
 )
 from flashinfer.fused_moe.api import ALL_BACKEND_CONFIGS, _DEFAULT_BACKEND
-from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp8_block import (
     BatchInvariantFp8BlockRunner,
 )
@@ -176,11 +176,12 @@ def _config(
     act=_SWIGLU,
     method=RoutingMethodType.Renormalize,
     tune_max: int = 4096,
+    hidden_size: int | None = None,
 ):
     return MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k, method=method),
         quant=QUANT,
-        experts=ExpertConfig(intermediate_size=I),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=hidden_size),
         activation=act,
         backend=BackendOptions((BatchInvariantFp8BlockConfig(),)),
         execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
@@ -189,7 +190,13 @@ def _config(
 
 
 def _layer(*args, device="cuda", **kw):
-    return MoELayer(_config(*args, **kw), device=torch.device(device))
+    cfg = _config(*args, **kw)
+    dev = torch.device(device)
+    layer = MoELayer(cfg, device=dev)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(dev)
+        assert cfg.backend.candidates[0].supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _weights(w1: torch.Tensor, w2: torch.Tensor, act=_SWIGLU) -> MoEWeightPack:
@@ -275,7 +282,7 @@ def test_backend_is_registered_and_never_a_default_candidate():
     assert not BatchInvariantFp8BlockRunner.supports_quant(QuantConfig())
     assert (
         set(BatchInvariantDeepSeekFp8Runner.supported_activation_classes)
-        == set(BatchInvariantMoeRunner.supported_activation_classes)
+        == set(BatchInvariantBf16Runner.supported_activation_classes)
         == {
             SwiGLU,
             SwiGLUStep,
@@ -1158,7 +1165,7 @@ def test_layer_matches_the_class_composition(act):
     )
     xq, sx = _xq(x)
     W = _weights(w1, w2, act)
-    layer = _layer(k, E, I, act)
+    layer = _layer(k, E, I, act, hidden_size=H)
     out = layer(_logits_pack(xq, sx, logits), W)
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     _ladder(

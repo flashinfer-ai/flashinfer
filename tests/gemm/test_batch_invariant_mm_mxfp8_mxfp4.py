@@ -560,9 +560,9 @@ def test_invalid_weight_dtype_reports_the_mixed_class():
 
 
 @needs_device
-def test_default_alpha_is_visible_to_a_call_on_another_stream():
+def test_default_alpha_is_visible_to_a_call_on_another_stream(monkeypatch):
     """An independent stream sees the same implicit unit scale as the explicit unit scale."""
-    from flashinfer.gemm.batch_invariant import cudnn_gemm
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     M, N, K = 64, 2048, 4096
     a, sfa = adv_mx8(M, K, 41)
@@ -572,7 +572,7 @@ def test_default_alpha_is_visible_to_a_call_on_another_stream():
     torch.cuda.synchronize()
 
     # Start the first implicit-alpha call with the unit-scalar cache cold.
-    cudnn_gemm._UNIT_ALPHA.clear()
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
     with torch.cuda.stream(s1):
         # Delay any initialization enqueued on the first stream.
@@ -587,9 +587,9 @@ def test_default_alpha_is_visible_to_a_call_on_another_stream():
 
 
 @needs_device
-def test_default_alpha_first_use_inside_graph_capture():
+def test_default_alpha_first_use_inside_graph_capture(monkeypatch):
     """The first implicit-alpha call may be the captured one: no host copy while capturing, and replay reads 1.0."""
-    from flashinfer.gemm.batch_invariant import cudnn_gemm
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     M, N, K = 64, 2048, 4096
     a, sfa = adv_mx8(M, K, 43)
@@ -597,18 +597,18 @@ def test_default_alpha_first_use_inside_graph_capture():
     # Builds the plan (never under capture); the implicit-alpha call shares it.
     ref = bits(mm(a, b, sfa, sfb, alpha_t(1.0))).clone()
     out = torch.empty(M, N, dtype=torch.bfloat16, device="cuda")
-    cudnn_gemm._UNIT_ALPHA.clear()
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
     torch.cuda.synchronize()
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         mm(a, b, sfa, sfb, None, out=out)
-    assert not cudnn_gemm._UNIT_ALPHA
+    assert not gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE
     out.zero_()
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(bits(out), ref)
     assert torch.equal(bits(mm(a, b, sfa, sfb, None)), ref)
-    assert cudnn_gemm._UNIT_ALPHA
+    assert gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE
 
 
 @needs_device

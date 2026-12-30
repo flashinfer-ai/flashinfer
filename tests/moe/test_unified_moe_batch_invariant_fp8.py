@@ -53,7 +53,7 @@ from flashinfer.fused_moe import (
 )
 from flashinfer.fused_moe.api import ALL_BACKEND_CONFIGS, _DEFAULT_BACKEND
 from flashinfer.fused_moe.batch_invariant.runner import (
-    BatchInvariantMoeRunner,
+    BatchInvariantBf16Runner,
     BatchInvariantMoeRunnerBase,
 )
 from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
@@ -157,13 +157,14 @@ def _config(
     act=_SWIGLU,
     method=RoutingMethodType.Renormalize,
     tune_max: int = 4096,
+    hidden_size: int | None = None,
 ):
     return MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k, method=method),
         quant=QuantConfig(
             weight=QuantFormat.FP8PerTensor, activation=QuantFormat.FP8PerTensor
         ),
-        experts=ExpertConfig(intermediate_size=I),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=hidden_size),
         activation=act,
         backend=BackendOptions((BatchInvariantFp8PerTensorConfig(),)),
         execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
@@ -172,7 +173,13 @@ def _config(
 
 
 def _layer(*args, device="cuda", **kw):
-    return MoELayer(_config(*args, **kw), device=torch.device(device))
+    cfg = _config(*args, **kw)
+    dev = torch.device(device)
+    layer = MoELayer(cfg, device=dev)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(dev)
+        assert cfg.backend.candidates[0].supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _weights(
@@ -259,12 +266,12 @@ def test_backend_is_registered_and_never_a_default_candidate():
     ] == [100, 103, 107]
     # both class runners are the shared base's (the pack / plan / launch flow with the format hooks)
     assert issubclass(BatchInvariantFp8PerTensorRunner, BatchInvariantMoeRunnerBase)
-    assert issubclass(BatchInvariantMoeRunner, BatchInvariantMoeRunnerBase)
-    assert not issubclass(BatchInvariantFp8PerTensorRunner, BatchInvariantMoeRunner)
+    assert issubclass(BatchInvariantBf16Runner, BatchInvariantMoeRunnerBase)
+    assert not issubclass(BatchInvariantFp8PerTensorRunner, BatchInvariantBf16Runner)
     assert (
         BatchInvariantFp8PerTensorRunner.backend_key
         == "batch_invariant_fp8_per_tensor"
-        != BatchInvariantMoeRunner.backend_key
+        != BatchInvariantBf16Runner.backend_key
     )
     assert BatchInvariantFp8PerTensorRunner.supported_quant_variants == (
         (QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),
@@ -276,7 +283,7 @@ def test_backend_is_registered_and_never_a_default_candidate():
     }
     assert (
         set(BatchInvariantFp8PerTensorRunner.supported_activation_classes)
-        == set(BatchInvariantMoeRunner.supported_activation_classes)
+        == set(BatchInvariantBf16Runner.supported_activation_classes)
         == {
             SwiGLU,
             SwiGLUStep,
@@ -973,7 +980,7 @@ def test_layer_matches_the_class_composition(act):
     )
     xq = _xq(x, m_x)
     W = _weights(w1, w2, m_x, act)
-    layer = _layer(k, E, I, act)
+    layer = _layer(k, E, I, act, hidden_size=H)
     out = layer(_logits_pack(xq, logits), W)
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     view = W.get_view(BatchInvariantFp8PerTensorRunner.backend_key)

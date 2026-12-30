@@ -165,6 +165,7 @@ class MoEWeightsE4M3:
         act: Optional[str] = None,
         params: Sequence[Optional[float]] = (),
         interleaved: bool = False,
+        gate_first: bool = False,
     ) -> "MoEWeightsE4M3":
         """Quantize the bf16 experts ``fc1 [E, 2I, H]`` (rows ``[up, gate]``; ``[E, I, H]`` ungated) and ``fc2 [E, H, I]`` to e4m3
         with one multiplier per expert and GEMM (``cvt_e4m3(mul(w, 448 / amax))``), interleave the gate / up rows, and form the
@@ -194,7 +195,11 @@ class MoEWeightsE4M3:
             )
         check_shape_e4m3(H, I, E)
         dev = fc1.device
-        w1i = fc1.contiguous() if (interleaved or not gated) else interleave_fc1(fc1)
+        w1i = (
+            fc1.contiguous()
+            if (interleaved or not gated)
+            else interleave_fc1(fc1, gate_first=gate_first)
+        )
         m_w1, m_w2 = weight_multipliers(w1i), weight_multipliers(fc2)
         # per expert: the vectorised rounding holds several fp32-sized temporaries, so a whole [E, N, K] at once would need
         # a multiple of the bf16 weights' memory
