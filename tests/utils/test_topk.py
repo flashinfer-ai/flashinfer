@@ -3888,6 +3888,36 @@ def test_topk_clusters_exact_correctness(
     assert accuracy >= acc, f"Accuracy {accuracy:.4f} < {acc}"
 
 
+@pytest.mark.parametrize("width,offset", [(1001, 0), (8192, 1)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_topk_clusters_unaligned_rows(width, offset, dtype):
+    """Exercise shifting row alignment and a misaligned contiguous storage view."""
+    _require_sm100_or_sm103()
+    rows, k = 4, 8
+    storage = torch.zeros(rows * width + offset, device="cuda", dtype=dtype)
+    scores = storage[offset:].view(rows, width)
+    # Unique winners include the first and last elements of each row.
+    winners = torch.linspace(0, width - 1, k, device="cuda", dtype=torch.long)
+    scores[:, winners] = torch.arange(1, k + 1, device="cuda", dtype=dtype)
+    indices, values = flashinfer.topk.topk_clusters_exact(scores, k, output_values=True)
+    ref = torch.topk(scores, k)
+    torch.testing.assert_close(indices.long().sort().values, ref.indices.sort().values)
+    torch.testing.assert_close(values, scores.gather(1, indices.long()), rtol=0, atol=0)
+
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    offsets = torch.arange(rows, device="cuda", dtype=torch.int32) * width
+    ragged = flashinfer.topk.topk_clusters_ragged_transform(scores, lengths, offsets, k)
+    pages = torch.arange(rows * width, device="cuda", dtype=torch.int32).view(
+        rows, width
+    )
+    paged = flashinfer.topk.topk_clusters_page_table_transform(
+        scores, lengths, pages, k
+    )
+    expected = (ref.indices.int() + offsets[:, None]).sort().values
+    torch.testing.assert_close(ragged.sort().values, expected)
+    torch.testing.assert_close(paged.sort().values, expected)
+
+
 @pytest.mark.parametrize("batch_size", [200, 252])
 def test_topk_clusters_exact_two_clusters_repeated(batch_size):
     """Repeated calls with two clusters per row (128 <= batch_size < 256) stay exact."""

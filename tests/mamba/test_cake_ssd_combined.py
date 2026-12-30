@@ -5468,7 +5468,8 @@ def test_active_source_package_declares_cuda_half_types_explicitly():
         assert "#include <cuda_bf16.h>\n#include <cuda_fp16.h>\n" in source, name
 
 
-def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path):
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
+def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path, arch):
     module = importlib.import_module("flashinfer.mamba.cake_ssd_combined")
     program = module._PROGRAMS["exact_bf16_varlen"]
     device_dir = tmp_path / module._DEVICE_DIR
@@ -5513,13 +5514,14 @@ def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path)
     monkeypatch.setattr(module, "load_inline_with_cubin", load_inline)
     module._load_generated_program.cache_clear()
 
-    actual = module._load_generated_program("exact_bf16_varlen", "sm_103a")
-    again = module._load_generated_program("exact_bf16_varlen", "sm_103a")
+    actual = module._load_generated_program("exact_bf16_varlen", arch)
+    again = module._load_generated_program("exact_bf16_varlen", arch)
     module._load_generated_program.cache_clear()
 
     assert actual is loaded and again is loaded
     assert len(calls) == 2
-    assert all("-arch=sm_103a" in command for command, _ in calls)
+    assert all(f"-arch={arch}" in command for command, _ in calls)
+    assert all("-O3" in command for command, _ in calls)
     assert "--use_fast_math" not in calls[0][0]
     assert "--use_fast_math" in calls[1][0]
     assert len(load_calls) == 1
@@ -5535,7 +5537,20 @@ def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path)
         program.preprocess.module,
         program.main.module,
     }
-    assert load_calls[0][0][0].startswith("cake_mamba_ssd_exact_bf16_varlen_sm_103a_")
+    assert load_calls[0][0][0].startswith(f"cake_mamba_ssd_exact_bf16_varlen_{arch}_")
+    assert [
+        flag for flag in load_calls[0][1]["extra_cflags"] if flag.startswith("-O")
+    ] == ["-O1"]
+
+    monkeypatch.setattr(module, "_HOST_OPTIMIZATION", "-O3")
+    try:
+        module._load_generated_program("exact_bf16_varlen", arch)
+    finally:
+        module._load_generated_program.cache_clear()
+    assert [
+        flag for flag in load_calls[1][1]["extra_cflags"] if flag.startswith("-O")
+    ] == ["-O3"]
+    assert load_calls[0][0][0] != load_calls[1][0][0]
 
 
 # ---------------------------------------------------------------------------
