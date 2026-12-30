@@ -78,7 +78,7 @@ __global__ void RMSNormKernel(T* __restrict__ input, T* __restrict__ weight, T* 
   float sum_sq = 0.f;
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
   for (uint32_t i = 0; i < rounds; i++) {
@@ -319,7 +319,7 @@ __global__ void QKRMSNormKernel(T* __restrict__ input, T* __restrict__ weight,
   const uint32_t rounds = ceil_div(d, VEC_SIZE * num_threads);
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
   for (uint32_t job_idx = worker_idx; job_idx < num_jobs; job_idx += num_workers) {
@@ -439,7 +439,7 @@ __global__ void FusedAddRMSNormKernel(T* __restrict__ input, T* __restrict__ res
 
   float sum_sq = 0.f;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
   for (uint32_t i = 0; i < rounds; i++) {
@@ -723,7 +723,7 @@ __global__ void FusedAddRMSNormFP8BlockQuantKernel(
   const uint32_t thread_id = tx + ty * warp_size;
   const uint32_t col = thread_id * VEC_SIZE;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
   // Pass 1: x = input + residual; write pre-norm residual in place; accumulate sum of squares.

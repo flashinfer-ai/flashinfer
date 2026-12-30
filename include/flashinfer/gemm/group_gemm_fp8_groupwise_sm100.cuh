@@ -46,7 +46,7 @@ __global__ void compute_sm100_cutlass_group_gemm_args(
   const int sf_n = (n + scale_granularity_n - 1) / scale_granularity_n;
   const int sf_k = (k + scale_granularity_k - 1) / scale_granularity_k;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;");
 #endif
   int m_offset = m_indptr[i];
