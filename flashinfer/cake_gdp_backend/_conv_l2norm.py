@@ -79,9 +79,23 @@ def _arch(device: torch.device) -> Optional[str]:
     return _ARCH_BY_CAPABILITY.get(tuple(torch.cuda.get_device_capability(device)))
 
 
-def is_supported(device: torch.device) -> bool:
-    """Whether the kernels run on ``device`` (SM100 or SM103)."""
-    return _arch(device) is not None
+def is_supported(
+    device: torch.device,
+    num_heads: tuple[int, int, int],
+    head_size_v: int,
+    head_size_k: int,
+    kernel_size: int,
+    row_stride: int,
+    dtype: torch.dtype,
+) -> bool:
+    """Whether the kernels serve a layer of these shapes on ``device``."""
+    return (
+        tuple(num_heads) == HEADS
+        and (head_size_v, head_size_k, kernel_size, row_stride)
+        == (HEAD_SIZE_V, HEAD_SIZE_K, WIDTH, ROW_STRIDE)
+        and dtype == torch.bfloat16
+        and _arch(device) is not None
+    )
 
 
 @functools.lru_cache(maxsize=4096)
@@ -237,3 +251,25 @@ def conv_l2norm(
         _STATE_BLOCK,
     )
     return value, key, query
+
+
+def warmup(device: torch.device) -> None:
+    """Build every kernel and launch each once on ``device``.  CUDA loads a kernel at its first launch, which would
+    otherwise happen inside the first prefill that takes it (or inside a CUDA graph capture)."""
+    weight = torch.zeros(CHANNELS, WIDTH, dtype=torch.bfloat16, device=device)
+    state = torch.zeros(2, CHANNELS, STATE_LEN, dtype=weight.dtype, device=device)
+    slots = torch.ones(1, dtype=torch.int32, device=device)
+    has_initial_state = torch.ones(1, dtype=torch.bool, device=device)
+    for num_tokens in (
+        1,
+        _DIRECT_SMALL_MAX_T + 1,
+        _DIRECT_MAX_T + 1,
+    ):  # direct_small, direct, staged
+        rows = torch.zeros(num_tokens, ROW_STRIDE, dtype=weight.dtype, device=device)
+        query_start_loc = torch.tensor(
+            [0, num_tokens], dtype=torch.int32, device=device
+        )
+        conv_l2norm(
+            rows[:, :CHANNELS], weight, state, slots, has_initial_state, query_start_loc
+        )
+    torch.cuda.synchronize(device)

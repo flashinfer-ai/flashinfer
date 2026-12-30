@@ -356,6 +356,32 @@ def cake_gdp_prefill_conv_l2norm(
     )
 
 
+def is_cake_gdp_prefill_conv_l2norm_supported(
+    device: torch.device,
+    num_heads: tuple[int, int, int],
+    head_size_v: int,
+    head_size_k: int,
+    kernel_size: int,
+    row_stride: int,
+    dtype: torch.dtype,
+) -> bool:
+    """Whether :func:`cake_gdp_prefill_conv_l2norm` serves a GDP layer of these shapes on ``device``: ``num_heads``
+    are its (value, key, query) conv heads, ``row_stride`` the width of the projection rows the conv input is
+    sliced from and ``dtype`` that of the activations and the conv state."""
+
+    return _conv_l2norm.is_supported(
+        device, num_heads, head_size_v, head_size_k, kernel_size, row_stride, dtype
+    )
+
+
+def cake_gdp_prefill_conv_l2norm_warmup(device: torch.device) -> None:
+    """Build the kernels of :func:`cake_gdp_prefill_conv_l2norm` and launch each once on ``device``, so that neither
+    the build nor CUDA's load of a kernel at its first launch happens in the first prefill (or a CUDA graph
+    capture) that uses it."""
+
+    _conv_l2norm.warmup(device)
+
+
 __all__ = [
     "ARCHES",
     "HEAD_SIZE_K",
@@ -364,6 +390,8 @@ __all__ = [
     "SUPPORTED_COMPUTE_CAPABILITIES",
     "cake_gated_delta_product_mtp",
     "cake_gdp_prefill_conv_l2norm",
+    "cake_gdp_prefill_conv_l2norm_warmup",
+    "is_cake_gdp_prefill_conv_l2norm_supported",
     "is_cake_gdp_supported",
     "route_key",
 ]

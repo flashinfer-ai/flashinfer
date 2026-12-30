@@ -23,7 +23,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flashinfer.cake_gdp import cake_gdp_prefill_conv_l2norm
+from flashinfer.cake_gdp import (
+    cake_gdp_prefill_conv_l2norm,
+    cake_gdp_prefill_conv_l2norm_warmup,
+    is_cake_gdp_prefill_conv_l2norm_supported,
+)
 from flashinfer.cake_gdp_backend import _conv_l2norm as m
 
 STATE_LEN = 3 + 7  # positions per slot: the conv's 3 and room for 7 draft tokens
@@ -31,7 +35,10 @@ PAD_SLOT = -1
 NULL_SLOT = 0
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not m.is_supported(torch.device("cuda")),
+    not torch.cuda.is_available()
+    or not is_cake_gdp_prefill_conv_l2norm_supported(
+        torch.device("cuda"), m.HEADS, 64, 128, 4, m.ROW_STRIDE, torch.bfloat16
+    ),
     reason="needs SM100 or SM103",
 )
 
@@ -190,3 +197,14 @@ def test_conv_l2norm_rejects_other_row_strides():
     x = operands[0].contiguous()
     with pytest.raises(ValueError, match="strides"):
         cake_gdp_prefill_conv_l2norm(x, *operands[1:])
+
+
+def test_warmup_and_support():
+    cake_gdp_prefill_conv_l2norm_warmup(torch.device("cuda"))
+    device = torch.device("cuda")
+    args = (m.HEADS, 64, 128, 4, m.ROW_STRIDE, torch.bfloat16)
+    assert is_cake_gdp_prefill_conv_l2norm_supported(device, *args)
+    assert not is_cake_gdp_prefill_conv_l2norm_supported(device, (8, 8, 4), *args[1:])
+    assert not is_cake_gdp_prefill_conv_l2norm_supported(
+        device, *args[:-1], torch.float16
+    )
