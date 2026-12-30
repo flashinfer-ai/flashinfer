@@ -35,6 +35,20 @@ def test_lowbit_row_body_builds_without_a_device(kv_fmt, page, options, monkeypa
         "build_and_load",
         lambda module, name, compile_fn: compile_fn(),
     )
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL
+
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    envar = CuTeDSL._get_dsl().envar
+    arch_field = "_arch" if "_arch" in vars(envar) else "arch"
+    monkeypatch.setattr(envar, arch_field, "sm_100a")
+    real_compile = row_compile.cute.compile
+
+    def compile_for_sm100a(fn, *args, **kwargs):
+        options_str = kwargs.get("options") or ""
+        kwargs["options"] = f"{options_str} --gpu-arch sm_100a".strip()
+        return real_compile(fn, *args, **kwargs)
+
+    monkeypatch.setattr(row_compile.cute, "compile", compile_for_sm100a)
     kernel = row_compile.get_compiled_attention.__wrapped__(
         128, 4, page, 4, 1, False, False, False, SMEM_CAP, kv_fmt=kv_fmt, **options
     )
