@@ -21,6 +21,7 @@ from flashinfer.cute_dsl.attention.deco_attention.inputs import hadamard, sample
 from flashinfer.cute_dsl.attention.deco_attention.runtime import (
     current_stream,
     gmem_ptr,
+    not_under_capture,
     num_sms,
 )
 
@@ -182,6 +183,7 @@ def _pack(
 
 @cache
 def _compile_pack(device, skip_v_mean_compensation=False):
+    not_under_capture(torch.device("cuda", device), "GQA quantization kernel")
     args = []
     for parameter in inspect.signature(_pack).parameters.values():
         annotation = parameter.annotation
@@ -196,11 +198,14 @@ def _compile_pack(device, skip_v_mean_compensation=False):
     return cute.compile(_pack, *args)
 
 
-def _pad_rows(x, sizes):
+def _block_sizes(x, sizes, valid_tokens=None):
     batch, seq, _, _ = x.shape
     blocks = (seq + 63) // 64
-    padded = (seq + 127) // 128 * 128
-    if sizes is None:
+    padded_blocks = (seq + 127) // 128 * 2
+    if valid_tokens is not None:
+        offsets = torch.arange(0, seq, 64, device=x.device, dtype=torch.int32)
+        sizes = (valid_tokens - offsets).clamp_(0, 64).expand(batch, -1)
+    elif sizes is None:
         sizes = torch.full((batch, blocks), 64, dtype=torch.int32, device=x.device)
         if seq % 64:
             sizes[:, -1] = seq % 64
@@ -213,16 +218,22 @@ def _pad_rows(x, sizes):
             or sizes.device != x.device
         ):
             raise ValueError("block sizes must be device int32 [K64] or [B, K64]")
-        sizes = sizes.contiguous()
+    sizes = sizes.contiguous()
+    if padded_blocks != blocks:
+        sizes = pad(sizes, (0, padded_blocks - blocks))
+    return sizes
+
+
+def _pad_input(x):
+    seq = x.shape[1]
+    padded = (seq + 127) // 128 * 128
     if padded != seq:
         x = pad(x, (0, 0, 0, 0, 0, padded - seq))
     x = x.contiguous()
     # A contiguous view can still have a storage offset that TMA cannot use.
     if x.data_ptr() % 16:
         x = x.clone()
-    if padded // 64 != blocks:
-        sizes = pad(sizes, (0, padded // 64 - blocks))
-    return x, sizes
+    return x
 
 
 def _sampling_lengths(q_sizes, kv_sizes, sq, sk, validate_q, validate_kv):
@@ -280,6 +291,43 @@ def _normalized_gram(rows, d):
     return gram / divisor[..., None, None]
 
 
+class GQABlockPlan:
+    """Snapshot of valid block prefixes and basis sampling rows on one device."""
+
+    def __init__(self, q, k, q_block_sizes, kv_block_sizes):
+        self.device = q.device
+        self.q_shape = q.shape
+        self.k_shape = k.shape
+        with torch.cuda.device(q.device):
+            not_under_capture(q.device, "GQA block-length plan")
+            self.q_sizes = _block_sizes(q, q_block_sizes).clone()
+            self.kv_sizes = _block_sizes(k, kv_block_sizes).clone()
+            lengths = _sampling_lengths(
+                self.q_sizes,
+                self.kv_sizes,
+                q.shape[1],
+                k.shape[1],
+                q_block_sizes is not None,
+                kv_block_sizes is not None,
+            )
+            self.q_rows = _sample_valid(self.q_sizes, lengths[0])
+            self.k_rows = _sample_valid(self.kv_sizes, lengths[1])
+            self.ready = torch.cuda.current_stream(q.device).record_event()
+
+    def metadata(self, q, k):
+        if (
+            q.device != self.device
+            or k.device != self.device
+            or q.shape != self.q_shape
+            or k.shape != self.k_shape
+        ):
+            raise ValueError("GQA block plan must match Q and K shapes and device")
+        # Eager warm-up orders any plan creation done on another stream.
+        if not torch.cuda.is_current_stream_capturing():
+            torch.cuda.current_stream(q.device).wait_event(self.ready)
+        return self.q_sizes, self.kv_sizes, self.q_rows, self.k_rows
+
+
 class GQAPrep:
     """Compact native GQA workspace. Block lengths count valid prefix rows in each K64.
 
@@ -295,6 +343,8 @@ class GQAPrep:
         *,
         q_block_sizes=None,
         kv_block_sizes=None,
+        valid_tokens=None,
+        gqa_block_plan=None,
         native_basis=False,
         skip_v_mean_compensation=False,
     ):
@@ -319,25 +369,30 @@ class GQAPrep:
 
         self.sq, self.sk = sq, sk
         self.skip_v_mean_compensation = skip_v_mean_compensation
-        q, self.q_sizes = _pad_rows(q, q_block_sizes)
-        raw_kv_sizes = kv_block_sizes
-        k, self.kv_sizes = _pad_rows(k, raw_kv_sizes)
+        if gqa_block_plan is None:
+            self.q_sizes = _block_sizes(q, q_block_sizes, valid_tokens)
+            self.kv_sizes = _block_sizes(k, kv_block_sizes, valid_tokens)
+            if valid_tokens is None:
+                q_lengths, kv_lengths = _sampling_lengths(
+                    self.q_sizes,
+                    self.kv_sizes,
+                    sq,
+                    sk,
+                    q_block_sizes is not None,
+                    kv_block_sizes is not None,
+                )
+            else:
+                q_lengths = kv_lengths = [valid_tokens] * b
+            self.q_rows = _sample_valid(self.q_sizes, q_lengths)
+            self.k_rows = _sample_valid(self.kv_sizes, kv_lengths)
+        else:
+            self.q_sizes, self.kv_sizes, self.q_rows, self.k_rows = (
+                gqa_block_plan.metadata(q, k)
+            )
+
+        q, k, v = _pad_input(q), _pad_input(k), _pad_input(v)
         spk = k.shape[1]
-        v = (pad(v, (0, 0, 0, 0, 0, spk - sk)) if spk != sk else v).contiguous()
-        # Both V encoders issue 16-byte vector loads from valid rows.
-        if v.data_ptr() % 16:
-            v = v.clone()
         self.q, self.k, self.v = q, k, v
-        q_lengths, kv_lengths = _sampling_lengths(
-            self.q_sizes,
-            self.kv_sizes,
-            sq,
-            sk,
-            q_block_sizes is not None,
-            kv_block_sizes is not None,
-        )
-        self.q_rows = _sample_valid(self.q_sizes, q_lengths)
-        self.k_rows = _sample_valid(self.kv_sizes, kv_lengths)
         self._native_basis = GQANativeBasis(b, hkv, q.device) if native_basis else None
 
         sqp = q.shape[1]
@@ -453,6 +508,8 @@ def run(
     *,
     q_block_sizes,
     kv_block_sizes,
+    valid_tokens=None,
+    gqa_block_plan=None,
     softmax_scale,
     out,
     pv_mass_skip=False,
@@ -483,6 +540,8 @@ def run(
         v,
         q_block_sizes=q_block_sizes,
         kv_block_sizes=kv_block_sizes,
+        valid_tokens=valid_tokens,
+        gqa_block_plan=gqa_block_plan,
         native_basis=True,
         skip_v_mean_compensation=skip_v_mean_compensation,
     )

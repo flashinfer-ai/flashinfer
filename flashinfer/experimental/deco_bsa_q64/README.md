@@ -11,7 +11,7 @@ NVFP4 QK, FP8 PV and BF16 output. Each sparse index addresses a 64-key block.
 | Valid lengths | Common valid_tokens prefix | Common prefix or per-block Q/KV lengths |
 | Attention sinks | Supported | Unsupported |
 | T800 and uncentered V | Supported, both default off | Supported, both default off |
-| CUDA Graph | Supported after warm-up | Full preparation requires eager mode |
+| CUDA Graph | Supported after warm-up | Supported after warm-up with fixed tensor shapes |
 
 For either head layout, pv_mass_skip enables T800 thresholding of 32-key FP8 PV fragments.
 skip_v_mean_compensation quantizes the original V to FP8 and omits the V
@@ -49,3 +49,34 @@ come from the CuTe DSL implementation under
 flashinfer/cute_dsl/attention/deco_attention. GQA uses a native rank-32 basis,
 a 16-bit shared-memory index cache for eligible rows, and direct index
 reads for larger rows.
+
+
+## GQA CUDA Graph replay
+
+Warm the same call eagerly on the destination device and order that work
+before capture. Keep Q/K/V and sparse metadata tensor addresses fixed
+during replay. Update Q/K/V with copy_ before replaying. The graph recomputes
+the low-rank basis, quantization, and attention from the updated data.
+
+Full lengths and a fixed valid_tokens prefix can use the public attention
+call as-is. For explicit per-block lengths, create a block plan eagerly.
+It snapshots the lengths and computes the sampling rows outside capture.
+
+    from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import (
+        prepare_deco_gqa_block_plan,
+    )
+
+    plan = prepare_deco_gqa_block_plan(q, k, kv_block_sizes=torch.tensor(
+        [64, 48], device=q.device, dtype=torch.int32
+    ))
+    kwargs = dict(gqa_block_plan=plan)
+    bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices, counts, **kwargs)
+    torch.cuda.synchronize(q.device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices, counts, **kwargs)
+    v.copy_(torch.randn_like(v))
+    graph.replay()
+
+Keep the plan and the graph input tensors alive for replay. Build a new
+plan and graph when changing the block lengths or input shapes.

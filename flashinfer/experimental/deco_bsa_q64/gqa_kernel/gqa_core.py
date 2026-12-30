@@ -3,8 +3,10 @@ from functools import cache
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import Int32, Int64
 from cutlass.cute.runtime import make_ptr
+from flashinfer.cute_dsl.attention.deco_attention.runtime import not_under_capture
 from flashinfer.experimental.deco_bsa_q64._shared.common.mem import (
     load_invariant,
     sptr,
@@ -397,6 +399,7 @@ _pointer_types = (
 def _compile_attention(
     device, cached=False, pv_mass_skip=False, skip_v_mean_compensation=False
 ):
+    not_under_capture(torch.device("cuda", device), "GQA attention kernel")
     pointers = [
         make_ptr(kind, 0, cute.AddressSpace.gmem, assumed_align=4 if i >= 8 else 16)
         for i, kind in enumerate(_pointer_types)

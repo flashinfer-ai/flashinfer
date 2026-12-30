@@ -9,7 +9,10 @@ from cutlass import Int32, Int64
 import torch
 
 from flashinfer.cute_dsl.attention.deco_attention.inputs import hadamard
-from flashinfer.cute_dsl.attention.deco_attention.runtime import current_stream
+from flashinfer.cute_dsl.attention.deco_attention.runtime import (
+    current_stream,
+    not_under_capture,
+)
 
 from .basis_stacked import EIG_THREADS, eig_gqa
 from .finish_basis import BASIS_STRIDE, FINISH_THREADS, finish_basis
@@ -36,6 +39,7 @@ def _solve(
 
 @cache
 def _compile(device_index):
+    not_under_capture(torch.device("cuda", device_index), "GQA basis kernel")
     return cute.compile(
         _solve, *[Int64(0)] * 4, Int32(1), cute.runtime.make_fake_stream()
     )

@@ -22,6 +22,7 @@ def run(
     skip_v_mean_compensation,
     q_block_sizes,
     kv_block_sizes,
+    gqa_block_plan,
     softmax_scale,
 ):
     if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
@@ -63,9 +64,23 @@ def run(
     scale = dim**-0.5
     with torch.cuda.device(device):
         if hq != hkv:
-            if torch.cuda.is_current_stream_capturing():
-                raise ValueError("DeCo GQA with quantization requires eager execution")
+            from .gqa import GQABlockPlan
             from .gqa import run as run_gqa
+
+            explicit_sizes = q_block_sizes is not None or kv_block_sizes is not None
+            if gqa_block_plan is not None:
+                if not isinstance(gqa_block_plan, GQABlockPlan):
+                    raise TypeError(
+                        "gqa_block_plan must be a prepared DeCo GQA block plan"
+                    )
+                if valid_tokens is not None or explicit_sizes:
+                    raise ValueError(
+                        "gqa_block_plan cannot be combined with other block lengths"
+                    )
+            if explicit_sizes and torch.cuda.is_current_stream_capturing():
+                raise ValueError(
+                    "prepare a gqa_block_plan before capturing explicit block sizes"
+                )
 
             if sinks is not None:
                 raise ValueError("GQA does not support attention sinks")
@@ -77,14 +92,6 @@ def run(
                 ):
                     raise ValueError("valid_tokens must fit both GQA sequence lengths")
 
-                def valid_sizes(length):
-                    offsets = torch.arange(
-                        0, length, 64, device=device, dtype=torch.int32
-                    )
-                    return (valid_tokens - offsets).clamp_(0, 64)
-
-                q_block_sizes = valid_sizes(sq)
-                kv_block_sizes = valid_sizes(sk)
             return run_gqa(
                 q,
                 k,
@@ -93,6 +100,8 @@ def run(
                 counts,
                 q_block_sizes=q_block_sizes,
                 kv_block_sizes=kv_block_sizes,
+                valid_tokens=valid_tokens,
+                gqa_block_plan=gqa_block_plan,
                 softmax_scale=scale if softmax_scale is None else softmax_scale,
                 out=out,
                 pv_mass_skip=pv_mass_skip,
@@ -102,6 +111,8 @@ def run(
         from .cutedsl.launch import run as launch
         from .prep import CompactPrep
 
+        if gqa_block_plan is not None:
+            raise ValueError("gqa_block_plan is only supported for GQA")
         if q_block_sizes is not None or kv_block_sizes is not None:
             raise ValueError("MHA accepts valid_tokens rather than per-block lengths")
         if softmax_scale is not None and softmax_scale != scale:

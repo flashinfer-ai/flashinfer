@@ -472,3 +472,89 @@ def test_deco_blk64_gqa_t800_drops_nonzero_pv():
         ]
         assert all(torch.isfinite(x).all() for x in outputs)
         assert not torch.equal(*outputs)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+    reason="DeCo Q64 requires SM120",
+)
+@pytest.mark.parametrize(
+    ("length_mode", "pv_mass_skip", "skip_v_mean_compensation"),
+    [
+        ("full", False, False),
+        ("prefix", False, True),
+        ("blocked", True, False),
+        ("blocked", True, True),
+        ("full", True, True),
+    ],
+)
+def test_deco_blk64_gqa_graph_replays_with_new_qkv(
+    length_mode, pv_mass_skip, skip_v_mean_compensation
+):
+    from flashinfer.cute_dsl.sparse.bsa_deco_sm120 import (
+        bsa_attn_sm120_blk64_deco_fwd,
+        prepare_deco_gqa_block_plan,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = torch.Generator(device=device).manual_seed(192)
+    batch, sq, sk, hq, hkv = 1, 133, 221, 4, 1
+
+    def make_qkv():
+        return tuple(
+            torch.randn(shape, device=device, dtype=torch.bfloat16, generator=rng)
+            for shape in (
+                (batch, sq, hq, 128),
+                (batch, sk, hkv, 128),
+                (batch, sk, hkv, 128),
+            )
+        )
+
+    q, k, v = make_qkv()
+    next_qkv = make_qkv()
+    indices = torch.tensor(
+        [[[[0, 1, 2], [1, 0, 2], [2, 0, 1]]]], device=device, dtype=torch.int32
+    )
+    indices = indices.expand(batch, hq, 3, 3).contiguous()
+    counts = torch.tensor([3, 2, 3], device=device, dtype=torch.int32)
+    counts = counts.view(1, 1, 3).expand(batch, hq, 3).contiguous()
+    tokens = torch.arange(sq, device=device)
+    options = dict(
+        pv_mass_skip=pv_mass_skip,
+        skip_v_mean_compensation=skip_v_mean_compensation,
+        softmax_scale=0.11,
+    )
+    eager_options = options.copy()
+    if length_mode == "prefix":
+        options["valid_tokens"] = eager_options["valid_tokens"] = 130
+        valid = tokens < 130
+    elif length_mode == "blocked":
+        qs = torch.tensor([64, 51, 3], device=device, dtype=torch.int32)
+        ks = torch.tensor([60, 64, 57, 12], device=device, dtype=torch.int32)
+        options["gqa_block_plan"] = prepare_deco_gqa_block_plan(
+            q, k, q_block_sizes=qs, kv_block_sizes=ks
+        )
+        eager_options.update(q_block_sizes=qs, kv_block_sizes=ks)
+        valid = tokens % 64 < qs[tokens // 64]
+    else:
+        valid = tokens < sq
+
+    out = torch.empty_like(q)
+    bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices, counts, out=out, **options)
+    eager_first = out[:, valid].clone()
+    torch.cuda.synchronize(device)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        bsa_attn_sm120_blk64_deco_fwd(q, k, v, indices, counts, out=out, **options)
+    graph.replay()
+    assert torch.equal(out[:, valid], eager_first)
+
+    for captured, new in zip((q, k, v), next_qkv, strict=True):
+        captured.copy_(new)
+    graph.replay()
+    result = out[:, valid].clone()
+    eager_next = bsa_attn_sm120_blk64_deco_fwd(
+        *next_qkv, indices, counts, **eager_options
+    )[:, valid]
+    assert not torch.equal(result, eager_first)
+    assert torch.equal(result, eager_next)
