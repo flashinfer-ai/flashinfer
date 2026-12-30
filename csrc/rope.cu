@@ -533,6 +533,9 @@ void rope_quantize_append_paged_kv_cache(
     CHECK_DIM(3, v_in);
     TVM_FFI_ICHECK_EQ(v_in.size(0), nnz);
     TVM_FFI_ICHECK_EQ(v_in.size(1), num_kv_heads);
+    TVM_FFI_ICHECK_EQ(v_in.size(2), rope_dim + no_rope_dim);
+    CHECK_SAME_DTYPE(v_in, q_rope_in);
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(v_in);
     // Validate GQA/MHA cache tensors are provided
     TVM_FFI_ICHECK(k_cache.data_ptr() != nullptr && v_cache.data_ptr() != nullptr)
         << "GQA/MHA requires k_cache and v_cache";

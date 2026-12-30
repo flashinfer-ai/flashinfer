@@ -2387,6 +2387,90 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+def test_rope_quantize_fp8_append_paged_kv_cache_validates_v():
+    device = "cuda"
+    nnz, num_heads, head_dim = 4, 2, 64
+    q = torch.ones((nnz, num_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k = torch.ones((nnz, num_heads, head_dim), dtype=torch.bfloat16, device=device)
+    cos_sin = torch.cat(
+        [
+            torch.ones((nnz, head_dim // 2), dtype=torch.float32, device=device),
+            torch.zeros((nnz, head_dim // 2), dtype=torch.float32, device=device),
+        ],
+        dim=-1,
+    )
+    pos = torch.arange(nnz, dtype=torch.int32, device=device)
+    kv_indices = torch.zeros(1, dtype=torch.int32, device=device)
+    kv_indptr = torch.arange(2, dtype=torch.int32, device=device)
+    batch_indices = torch.zeros(nnz, dtype=torch.int32, device=device)
+
+    def make_cache():
+        return tuple(
+            torch.zeros(
+                1, nnz, num_heads, head_dim, dtype=torch.uint8, device=device
+            ).view(torch.float8_e4m3fn)
+            for _ in range(2)
+        )
+
+    def run(v):
+        cache = make_cache()
+        flashinfer.rope.rope_quantize_fp8_append_paged_kv_cache(
+            q,
+            k,
+            None,
+            None,
+            v,
+            cos_sin,
+            pos,
+            cache,
+            kv_indices,
+            kv_indptr,
+            batch_indices,
+            pos,
+            page_size=nnz,
+        )
+        return cache[1]
+
+    base = torch.full(
+        (nnz, num_heads, 2 * head_dim), 5.0, dtype=torch.bfloat16, device=device
+    )
+    base[..., ::2] = 1.0
+    v_cache_ref = run(base[..., ::2].contiguous())
+    torch.testing.assert_close(
+        v_cache_ref[0, :, :, :].float(),
+        torch.ones(
+            (nnz, num_heads, head_dim), dtype=torch.float32, device=device
+        ),
+    )
+
+    # Outer-strided (padded row, contiguous last dim, 16B-aligned) v stays valid.
+    v_outer_buf = torch.full(
+        (nnz, num_heads, 2 * head_dim), 5.0, dtype=torch.bfloat16, device=device
+    )
+    v_outer_strided = v_outer_buf[:, :, :head_dim]
+    v_outer_strided.fill_(1.0)
+    v_cache_outer = run(v_outer_strided)
+    torch.testing.assert_close(
+        v_cache_outer.float(), v_cache_ref.float(), atol=0, rtol=0
+    )
+
+    with pytest.raises(RuntimeError, match=r"contiguous at last dimension"):
+        run(base[..., ::2])
+    with pytest.raises(RuntimeError, match=r"v_in dtype must match q_rope_in dtype"):
+        run(torch.ones((nnz, num_heads, head_dim), dtype=torch.float32, device=device))
+    with pytest.raises(RuntimeError, match=r"v_in dtype must match q_rope_in dtype"):
+        run(torch.ones((nnz, num_heads, head_dim), dtype=torch.float16, device=device))
+    with pytest.raises(RuntimeError, match=r"v_in\.size\(2\)"):
+        run(
+            torch.ones(
+                (nnz, num_heads, head_dim - 16), dtype=torch.bfloat16, device=device
+            )
+        )
+    with pytest.raises(RuntimeError, match=r"v_in must be a CUDA tensor"):
+        run(torch.ones((nnz, num_heads, head_dim), dtype=torch.bfloat16, device="cpu"))
+
+
 if __name__ == "__main__":
     # test_rope(2, 1, 8, 8, 1, 128, "llama", 1.0, False)
     # test_rope_pos_ids(2, 1, 8, 8, 1, 128, "llama31", 1.0, False)
