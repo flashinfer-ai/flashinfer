@@ -838,6 +838,8 @@ def gen_all_modules(
             jit_specs.append(gen_cake_sdsa_nvfp4_module("sm100"))
         if has_sm103a_exact:
             jit_specs.append(gen_cake_sdsa_nvfp4_module("sm103"))
+        if has_sm107a_exact:
+            jit_specs.append(gen_cake_sdsa_nvfp4_module("sm107"))
     # Fused MLA context K/V pack (attention side, not MoE), two backends behind
     # concat_mla_kv_quant_fp8: the Cake programs, one per head group, one
     # library each per exact target (the loader spells the targets "sm_100a" /
@@ -1106,6 +1108,8 @@ def gen_all_modules(
         if has_sm80 and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_w4a16_moe_sm80_module())
             jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
+            # MXFP4 weights beyond 30 binades of block scales (BF16 only)
+            jit_specs.append(gen_w4a16_moe_sm80_module(wide=True))
             jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())

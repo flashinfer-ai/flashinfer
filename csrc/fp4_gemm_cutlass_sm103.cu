@@ -133,11 +133,14 @@ void fp4_bmm_impl(TensorView mat1, TensorView mat2, TensorView mat1Scale, Tensor
     TVM_FFI_LOG_AND_THROW(NotImplementedError) << "mat1 must be a matrix or a batch of matrices";
   }
 
-  // No heuristic for now, we rely on the autotuner to select the best tactic.
-  if (tactic == -1) {
-    tactic = 0;
-  }
-  auto config = getFp4GemmConfig(m, n, k, tactic);
+  // Untuned: getConfigs()[0] (128x128x256 / 2x4x1) runs each tile on a 2-SM pair. For small M,
+  // most of the pair's 256 rows are padding; for short K, its setup is not amortized. There the
+  // 1-SM 128x128x256 / 1x4x1 is faster.
+  auto config = tactic == -1 && (m <= 128 || k <= 512 || (m <= 256 && k <= 1024))
+                    ? CutlassGemmConfig(CutlassTileConfigSM100::CtaShape128x128x256B,
+                                        MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
+                                        ClusterShape::ClusterShape_1x4x1)
+                    : getFp4GemmConfig(m, n, k, tactic == -1 ? 0 : tactic);
 
   constexpr int alignment = 32;
   TVM_FFI_ICHECK_EQ(k % alignment, 0)

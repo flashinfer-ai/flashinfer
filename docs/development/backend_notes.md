@@ -38,9 +38,10 @@ Both APIs take BF16 Q/K/V. `flashinfer.qsa_forward` selects blocks with a packed
 causal token IDs arranged in non-overlapping four-slot groups (a complete block,
 four `-1` padding slots, or a partial causal tail followed by `-1`). These
 device-value rules are a caller contract and are not checked on the host; see
-the docstrings in `flashinfer/qsa.py`. Both call
-`cudnn.ops`, return BF16 output and FP32 natural-log LSE, and do not
-register autograd. Keep imports lazy and preserve these input/output contracts.
+the docstrings in `flashinfer/qsa.py`. Both call `cudnn.ops` and return
+`(out, out_fp32, lse)`. Keep `out_fp32` as `None` when cuDNN omits it so the
+FP32 natural-log LSE stays at index 2. Neither API registers autograd. Keep
+imports lazy and preserve these input/output contracts.
 
 Validate dispatch changes during CUDA graph replay. Indexed forward is not
 bitwise repeatable because index compaction can change accumulation order.
@@ -48,11 +49,13 @@ On cuDNN Frontend 1.32, cover the bitmap boundary at 512/513 tokens.
 
 ## Autotuner cache changes
 
-The autotuner cache file (`load_configs` / `save_configs` /
-`autotune(cache=...)`) is shared by independent processes: `save_configs`
-re-reads the file and merges this process's entries over the on-disk ones
-instead of overwriting the file. Any change that drops, invalidates, or
-rewrites cached entries must respect that:
+The v1 autotuner cache file (`load_configs` / `save_configs` /
+`autotune(cache=...)`) is deprecated and single-writer. Support for concurrent
+writers belongs in the managed `autotune_v2` store. Processes that save one
+after another still share a v1 file: `save_configs` re-reads the file and
+merges this process's entries over the on-disk ones instead of overwriting the
+file. Any change that drops, invalidates, or rewrites cached entries must
+respect that:
 
 - Decide what to remove from disk at save time against the entry currently on
   disk, not from a load-time snapshot; another writer may have re-tuned the
