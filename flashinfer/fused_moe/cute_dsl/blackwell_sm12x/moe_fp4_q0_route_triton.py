@@ -52,6 +52,8 @@ NVFP4_SF_M_ALIGN = 128
 SF_COL_ALIGN = 4
 DECODE_BLOCK_N = 256
 PREFILL_FUSED_PREFIX_MAX_EXPERTS = 1024
+SMEM_ROUTE_NUM_BLOCKS = 32
+SMEM_ROUTE_MAX_EXPERTS = 512
 ALIGN_BYTES = 16
 
 
@@ -64,6 +66,12 @@ class Nvfp4RouteMetaWorkspace:
     token_weights: torch.Tensor
     dst_rows: torch.Tensor
     scale_dst_rows: torch.Tensor
+
+
+@dataclass
+class Nvfp4PrefillRouteMetaWorkspace(Nvfp4RouteMetaWorkspace):
+    block_counts: torch.Tensor
+    work_cnt: torch.Tensor
 
 
 @dataclass
@@ -279,14 +287,32 @@ def prepare_nvfp4_worklist(
 
 
 def make_nvfp4_route_meta_workspace(topk_ids, num_experts, *, tile_m=None):
-    slices, size = _route_meta_layout(topk_ids.numel(), num_experts)
+    total_pairs = topk_ids.numel()
+    slices, size = _route_meta_layout(total_pairs, num_experts)
+    use_prefill_smem = (
+        tile_m is None
+        and num_experts <= SMEM_ROUTE_MAX_EXPERTS
+        and total_pairs > DECODE_BLOCK_N
+    )
+    if use_prefill_smem:
+        bc_off = _align_bytes(size)
+        bc_bytes = SMEM_ROUTE_NUM_BLOCKS * num_experts * 4
+        wc_off = _align_bytes(bc_off + bc_bytes)
+        wc_bytes = 2 * 4
+        size = _align_bytes(wc_off + wc_bytes)
     raw = torch.empty((size,), dtype=torch.uint8, device=topk_ids.device)
     views = _route_meta_views(raw, slices, topk_ids, num_experts)
     if tile_m is not None:
         worklist, workcount = make_nvfp4_worklist_workspace(
-            topk_ids.numel(), num_experts, tile_m, topk_ids.device
+            total_pairs, num_experts, tile_m, topk_ids.device
         )
         return Nvfp4DecodeRouteMetaWorkspace(*views, worklist, workcount)
+    if use_prefill_smem:
+        block_counts = _view(
+            raw, (bc_off, bc_bytes), (SMEM_ROUTE_NUM_BLOCKS, num_experts), torch.int32
+        )
+        work_cnt = _view(raw, (wc_off, wc_bytes), (2,), torch.int32)
+        return Nvfp4PrefillRouteMetaWorkspace(*views, block_counts, work_cnt)
     return Nvfp4RouteMetaWorkspace(*views)
 
 
@@ -363,10 +389,61 @@ def _validate(x, topk_ids, topk_weights, num_experts, global_scale):
         raise ValueError("unsupported dimensions")
 
 
+def uses_prefill_smem_route_meta(workspace, total_pairs: int, num_experts: int) -> bool:
+    """True when workspace runs the CuTeDSL SMEM histogram route_meta and zeroes work_cnt[0:2]."""
+    return (
+        isinstance(workspace, Nvfp4PrefillRouteMetaWorkspace)
+        and num_experts <= SMEM_ROUTE_MAX_EXPERTS
+        and total_pairs > DECODE_BLOCK_N
+    )
+
+
+def validate_nvfp4_work_cnt(
+    work_cnt: torch.Tensor,
+    device: torch.device,
+    *,
+    tensors: tuple = (),
+) -> torch.Tensor:
+    """Validate a caller-owned pre-zeroed (1,) int32 dynamic scheduler counter.
+
+    Caller must ensure ``work_cnt`` is zeroed before each kernel launch
+    (automatically handled by ``CuteDslSm120RouteScanBlocks`` when using
+    ``Nvfp4PrefillRouteMetaWorkspace``).
+    """
+    if (
+        work_cnt.device != device
+        or work_cnt.dtype is not torch.int32
+        or tuple(work_cnt.shape) != (1,)
+        or not work_cnt.is_contiguous()
+        or work_cnt.data_ptr() % 4
+    ):
+        raise ValueError("work_cnt must be a contiguous aligned (1,) CUDA int32 tensor")
+    if any(_overlaps(work_cnt, source) for source in tensors if source is not None):
+        raise ValueError("work_cnt must not alias an input or output tensor")
+    work_cnt.record_stream(torch.cuda.current_stream(device))
+    return work_cnt
+
+
 def _route_meta(
-    topk_ids, topk_weights, num_experts, workspace, scale_out=None, worklist_bm=None
+    topk_ids,
+    topk_weights,
+    num_experts,
+    workspace,
+    scale_out=None,
+    worklist_bm=None,
+    *,
+    enable_pdl: bool = False,
 ):
     top_k, total_pairs = topk_ids.shape[1], topk_ids.numel()
+    if (
+        scale_out is None
+        and worklist_bm is None
+        and uses_prefill_smem_route_meta(workspace, total_pairs, num_experts)
+    ):
+        _run_cutedsl_smem_route_meta(
+            topk_ids, topk_weights, num_experts, workspace, enable_pdl=bool(enable_pdl)
+        )
+        return
     worklist_args = {}
     if worklist_bm is not None and num_experts <= PREFILL_FUSED_PREFIX_MAX_EXPERTS:
         worklist_args = dict(
@@ -469,6 +546,11 @@ def _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_expert
         ("dst_rows", topk_ids.shape, torch.int32),
         ("scale_dst_rows", topk_ids.shape, torch.int32),
     )
+    if isinstance(workspace, Nvfp4PrefillRouteMetaWorkspace):
+        expected += (
+            ("block_counts", (SMEM_ROUTE_NUM_BLOCKS, num_experts), torch.int32),
+            ("work_cnt", (2,), torch.int32),
+        )
     for name, shape, dtype in expected:
         value = getattr(workspace, name)
         if (
@@ -493,7 +575,13 @@ def _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_expert
 
 
 def nvfp4_route_meta_triton(
-    topk_ids, topk_weights, num_experts, workspace=None, *, tile_m=None
+    topk_ids,
+    topk_weights,
+    num_experts,
+    workspace=None,
+    *,
+    tile_m=None,
+    enable_pdl: bool = False,
 ):
     if (
         topk_ids.dtype is not torch.int32
@@ -528,11 +616,332 @@ def nvfp4_route_meta_triton(
             tile_m,
         )
     _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_experts)
-    _route_meta(topk_ids, topk_weights, num_experts, workspace, worklist_bm=tile_m)
+    _route_meta(
+        topk_ids,
+        topk_weights,
+        num_experts,
+        workspace,
+        worklist_bm=tile_m,
+        enable_pdl=enable_pdl,
+    )
     stream = torch.cuda.current_stream(topk_ids.device)
     for tensor in vars(workspace).values():
         tensor.record_stream(stream)
     return workspace.offsets, workspace.token_map, workspace.token_weights
+
+
+class CuteDslSm120RouteCountBlocks:
+    """Block-local SMEM histogram over topk_ids with zero global atomics."""
+
+    def __init__(self, num_experts: int, num_blocks: int, enable_pdl: bool = True):
+        self.num_experts = int(num_experts)
+        self.num_blocks = int(num_blocks)
+        self.enable_pdl = bool(enable_pdl)
+        self.threads = 256
+
+    @cute.jit
+    def __call__(self, topk_ids: cute.Tensor, block_counts: cute.Tensor, stream):
+        E = self.num_experts
+
+        @cute.struct
+        class SharedStorage:
+            scnt: cute.struct.Align[cute.struct.MemRange[Int32, E], 16]
+
+        self.storage = SharedStorage
+        self.kernel(topk_ids, block_counts).launch(
+            grid=[self.num_blocks, 1, 1],
+            block=[self.threads, 1, 1],
+            stream=stream,
+            use_pdl=self.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(self, topk_ids: cute.Tensor, block_counts: cute.Tensor):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        E = Int32(self.num_experts)
+        B = Int32(self.num_blocks)
+        N = Int32(cute.size(topk_ids, mode=[0]))
+
+        smem = cutlass.utils.SmemAllocator()
+        stg = smem.allocate(self.storage)
+        sCnt = stg.scnt.get_tensor(cute.make_layout(self.num_experts))
+
+        e = tidx
+        while e < E:
+            sCnt[e] = Int32(0)
+            e = e + Int32(self.threads)
+        cute.arch.sync_threads()
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+
+        chunk = ((N + B - Int32(1)) // B + Int32(255)) & Int32(-256)
+        begin = bidx * chunk
+        end = cute.min(begin + chunk, N)
+        idx = begin + tidx
+        while idx < end:
+            exp = topk_ids[idx]
+            if exp >= Int32(0) and exp < E:
+                cute.arch.atomic_add(sCnt.iterator + exp, Int32(1), scope="cta")
+            idx = idx + Int32(self.threads)
+        cute.arch.sync_threads()
+
+        e2 = tidx
+        while e2 < E:
+            block_counts[bidx, e2] = sCnt[e2]
+            e2 = e2 + Int32(self.threads)
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+class CuteDslSm120RouteScanBlocks:
+    """Single-CTA register-buffered scan over block_counts[B, E]; folds work_cnt[0:2]=0."""
+
+    def __init__(self, num_experts: int, num_blocks: int, enable_pdl: bool = True):
+        assert 0 < num_experts <= SMEM_ROUTE_MAX_EXPERTS
+        self.num_experts = int(num_experts)
+        self.num_blocks = int(num_blocks)
+        self.enable_pdl = bool(enable_pdl)
+        self.threads = 512 if num_experts > 256 else 256
+        self.warps = self.threads // 32
+
+    @cute.jit
+    def __call__(
+        self,
+        block_counts: cute.Tensor,
+        offsets: cute.Tensor,
+        work_cnt: cute.Tensor,
+        stream,
+    ):
+        W = self.warps
+
+        @cute.struct
+        class SharedStorage:
+            swarp: cute.struct.Align[cute.struct.MemRange[Int32, W], 16]
+
+        self.storage = SharedStorage
+        self.kernel(block_counts, offsets, work_cnt).launch(
+            grid=[1, 1, 1],
+            block=[self.threads, 1, 1],
+            stream=stream,
+            use_pdl=self.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        block_counts: cute.Tensor,
+        offsets: cute.Tensor,
+        work_cnt: cute.Tensor,
+    ):
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx == Int32(0):
+            work_cnt[0] = Int32(0)
+            work_cnt[1] = Int32(0)
+        lane = cute.arch.lane_idx()
+        warp = tidx >> 5
+        E = Int32(self.num_experts)
+        B = self.num_blocks
+
+        smem = cutlass.utils.SmemAllocator()
+        stg = smem.allocate(self.storage)
+        sWarp = stg.swarp.get_tensor(cute.make_layout(self.warps))
+
+        r_pref = cute.make_rmem_tensor(cute.make_layout(B), Int32)
+        run = Int32(0)
+        if tidx < E:
+            for b in cutlass.range_constexpr(B):
+                v = block_counts[b, tidx]
+                r_pref[b] = run
+                run = run + v
+
+        incl = run
+        for i in cutlass.range_constexpr(5):
+            d = 1 << i
+            up = cute.arch.shuffle_sync_up(incl, Int32(d), mask_and_clamp=0)
+            if lane >= Int32(d):
+                incl = incl + up
+        if lane == Int32(31):
+            sWarp[warp] = incl
+        cute.arch.sync_threads()
+
+        if warp == Int32(0):
+            wv = sWarp[lane] if lane < Int32(self.warps) else Int32(0)
+            for i in cutlass.range_constexpr(5):
+                d = 1 << i
+                up = cute.arch.shuffle_sync_up(wv, Int32(d), mask_and_clamp=0)
+                if lane >= Int32(d):
+                    wv = wv + up
+            if lane < Int32(self.warps):
+                sWarp[lane] = wv
+        cute.arch.sync_threads()
+
+        warp_off = sWarp[warp - Int32(1)] if warp > Int32(0) else Int32(0)
+        global_incl = incl + warp_off
+        global_excl = global_incl - run
+
+        if tidx < E:
+            offsets[tidx] = global_excl
+            if tidx == E - Int32(1):
+                offsets[E] = global_incl
+            for b in cutlass.range_constexpr(B):
+                block_counts[b, tidx] = r_pref[b] + global_excl
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+class CuteDslSm120RouteAssignBlocks:
+    """Block-local SMEM cursor scatter of token_map and token_weights (zero global atomics)."""
+
+    def __init__(
+        self, num_experts: int, num_blocks: int, top_k: int, enable_pdl: bool = True
+    ):
+        self.num_experts = int(num_experts)
+        self.num_blocks = int(num_blocks)
+        self.top_k = int(top_k)
+        self.enable_pdl = bool(enable_pdl)
+        self.threads = 256
+
+    @cute.jit
+    def __call__(
+        self,
+        topk_ids: cute.Tensor,
+        topk_weights: cute.Tensor,
+        block_counts: cute.Tensor,
+        token_map: cute.Tensor,
+        token_weights: cute.Tensor,
+        stream,
+    ):
+        E = self.num_experts
+
+        @cute.struct
+        class SharedStorage:
+            scur: cute.struct.Align[cute.struct.MemRange[Int32, E], 16]
+
+        self.storage = SharedStorage
+        self.kernel(
+            topk_ids, topk_weights, block_counts, token_map, token_weights
+        ).launch(
+            grid=[self.num_blocks, 1, 1],
+            block=[self.threads, 1, 1],
+            stream=stream,
+            use_pdl=self.enable_pdl,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        topk_ids: cute.Tensor,
+        topk_weights: cute.Tensor,
+        block_counts: cute.Tensor,
+        token_map: cute.Tensor,
+        token_weights: cute.Tensor,
+    ):
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_wait()
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        E = Int32(self.num_experts)
+        B = Int32(self.num_blocks)
+        N = Int32(cute.size(topk_ids, mode=[0]))
+
+        smem = cutlass.utils.SmemAllocator()
+        stg = smem.allocate(self.storage)
+        sCur = stg.scur.get_tensor(cute.make_layout(self.num_experts))
+
+        e = tidx
+        while e < E:
+            sCur[e] = block_counts[bidx, e]
+            e = e + Int32(self.threads)
+        cute.arch.sync_threads()
+
+        chunk = ((N + B - Int32(1)) // B + Int32(255)) & Int32(-256)
+        begin = bidx * chunk
+        end = cute.min(begin + chunk, N)
+        idx = begin + tidx
+        while idx < end:
+            exp = topk_ids[idx]
+            w = topk_weights[idx]
+            if exp >= Int32(0) and exp < E:
+                row = cute.arch.atomic_add(sCur.iterator + exp, Int32(1), scope="cta")
+                token_map[row] = idx // Int32(self.top_k)
+                token_weights[row] = w
+            idx = idx + Int32(self.threads)
+        if cutlass.const_expr(self.enable_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
+
+
+_SMEM_ROUTE_META_CACHE: dict = {}
+
+
+def _run_cutedsl_smem_route_meta(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    workspace: Nvfp4PrefillRouteMetaWorkspace,
+    *,
+    enable_pdl: bool = False,
+) -> None:
+    device = topk_ids.device
+    top_k = topk_ids.shape[1]
+    num_blocks = int(workspace.block_counts.shape[0])
+    with torch.cuda.device(device):
+        props = torch.cuda.get_device_properties(device)
+        key = (
+            int(num_experts),
+            num_blocks,
+            int(top_k),
+            bool(enable_pdl),
+            f"sm_{props.major}{props.minor}",
+        )
+        st = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
+        t_ids = from_dlpack(topk_ids.reshape(-1), assumed_align=4).mark_layout_dynamic()
+        t_w = from_dlpack(
+            topk_weights.reshape(-1), assumed_align=4
+        ).mark_layout_dynamic()
+        t_bc = from_dlpack(workspace.block_counts, assumed_align=4).mark_layout_dynamic(
+            leading_dim=1
+        )
+        t_offs = from_dlpack(workspace.offsets, assumed_align=4).mark_layout_dynamic()
+        t_tm = from_dlpack(workspace.token_map, assumed_align=4).mark_layout_dynamic()
+        t_tw = from_dlpack(
+            workspace.token_weights, assumed_align=4
+        ).mark_layout_dynamic()
+        t_wc = from_dlpack(workspace.work_cnt, assumed_align=4).mark_layout_dynamic()
+        entry = _SMEM_ROUTE_META_CACHE.get(key)
+        if entry is None:
+            k1 = cute.compile(
+                CuteDslSm120RouteCountBlocks(num_experts, num_blocks, enable_pdl),
+                t_ids,
+                t_bc,
+                st,
+            )
+            k2 = cute.compile(
+                CuteDslSm120RouteScanBlocks(num_experts, num_blocks, enable_pdl),
+                t_bc,
+                t_offs,
+                t_wc,
+                st,
+            )
+            k3 = cute.compile(
+                CuteDslSm120RouteAssignBlocks(
+                    num_experts, num_blocks, top_k, enable_pdl
+                ),
+                t_ids,
+                t_w,
+                t_bc,
+                t_tm,
+                t_tw,
+                st,
+            )
+            entry = (k1, k2, k3)
+            _SMEM_ROUTE_META_CACHE[key] = entry
+        k1, k2, k3 = entry
+        k1(t_ids, t_bc, st)
+        k2(t_bc, t_offs, t_wc, st)
+        k3(t_ids, t_w, t_bc, t_tm, t_tw, st)
 
 
 class CuteDslSm120Nvfp4Q0RouteKernel:
@@ -770,6 +1179,7 @@ def nvfp4_q0_route_triton(
 
 __all__ = [
     "Nvfp4RouteMetaWorkspace",
+    "Nvfp4PrefillRouteMetaWorkspace",
     "Nvfp4DecodeRouteMetaWorkspace",
     "Nvfp4Q0RouteWorkspace",
     "make_nvfp4_route_meta_workspace",

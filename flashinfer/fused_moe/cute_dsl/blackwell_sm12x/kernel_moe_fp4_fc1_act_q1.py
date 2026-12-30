@@ -698,6 +698,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         global_scale: cute.Tensor,
         stream,
         token_map=None,
+        work_cnt=None,
     ):
         cfg = self.cfg
         assert self.gather == (token_map is not None)
@@ -872,6 +873,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
             gA_u8,
             gSFA_u8,
             token_map,
+            work_cnt,
             g2s_a,
             tiled_copy_a,
             g2s_sfa,
@@ -910,6 +912,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         gA_u8: cute.Tensor,
         gSFA_u8: cute.Tensor,
         token_map,
+        work_cnt,
         g2s_a,
         tiled_copy_a,
         g2s_sfa,
@@ -962,6 +965,11 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         a_full_arrivals = 32 * self.num_gather_warps if self.gather else 1
         if warp_idx == 0:
             with cute.arch.elect_one():
+                if cutlass.const_expr(not self.gather):
+                    cpasync.prefetch_descriptor(tma_atom_a)
+                    cpasync.prefetch_descriptor(tma_atom_sfa)
+                cpasync.prefetch_descriptor(tma_atom_b)
+                cpasync.prefetch_descriptor(tma_atom_sfb)
                 for s in cutlass.range_constexpr(cfg.ab_stage):
                     cute.arch.mbarrier_init(a_full + s, a_full_arrivals)
                     cute.arch.mbarrier_init(a_empty + s, self.mma_threads)
@@ -1002,10 +1010,14 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                         )
                         has, dense_m, dense_n = sched.get_next_block()
                 else:
-                    sched = moe_scheduler.MoeTileScheduler.create(
-                        bm, num_groups, num_n_blocks, self.grid_x, bidx, offsets
+                    if cutlass.const_expr(cfg.enable_pdl):
+                        cute.arch.griddepcontrol_wait()
+                    sched = moe_scheduler.DynamicAtomicMoeTileScheduler.create(
+                        bm, num_groups, num_n_blocks, offsets
                     )
-                    has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(offsets)
+                    has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
+                        offsets, work_cnt
+                    )
                     while has:
                         prod.publish(
                             sWork,
@@ -1016,7 +1028,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             ),
                         )
                         has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
-                            offsets
+                            offsets, work_cnt
                         )
                 prod.publish_sentinel(sWork, sfull, sempty)
 
@@ -1026,11 +1038,11 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                 wstage, wphase = i32(0), i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
-                while tile.valid != i32(0):
-                    if cutlass.const_expr(self.gather):
-                        tAsA, gSFA_i32 = make_a_sfa_gather_partitions(
-                            tiled_copy_a, gSFA_u8, sA, tidx
-                        )
+                if cutlass.const_expr(self.gather):
+                    tAsA, gSFA_i32 = make_a_sfa_gather_partitions(
+                        tiled_copy_a, gSFA_u8, sA, tidx
+                    )
+                    while tile.valid != i32(0):
                         wstage, wphase = gather_a_sfa(
                             g2s_a,
                             g2s_sfa,
@@ -1051,7 +1063,11 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             num_gather_warps=self.num_gather_warps,
                             gw_id=0,
                         )
-                    else:
+                        tile = cons.get_next_tile(sWork, sfull, sempty)
+                    cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_wait_group(0)
+                else:
+                    while tile.valid != i32(0):
                         tAsA, tAgA, tAsSFA, tAgSFA, sfa_m_block = make_a_sfa_partitions(
                             tma_atom_a,
                             tma_atom_sfa,
@@ -1081,22 +1097,19 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             wstage,
                             wphase,
                         )
-                    tile = cons.get_next_tile(sWork, sfull, sempty)
-                if cutlass.const_expr(self.gather):
-                    cute.arch.cp_async_commit_group()
-                    cute.arch.cp_async_wait_group(0)
+                        tile = cons.get_next_tile(sWork, sfull, sempty)
 
             if cutlass.const_expr(self.num_gather_warps == 2):
                 if warp_idx == self.gather_warp_1:
                     if cutlass.const_expr(cfg.enable_pdl):
                         cute.arch.griddepcontrol_wait()
                     wstage, wphase = i32(0), i32(1)
+                    tAsA, gSFA_i32 = make_a_sfa_gather_partitions(
+                        tiled_copy_a, gSFA_u8, sA, tidx
+                    )
                     cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                     tile = cons.get_next_tile(sWork, sfull, sempty)
                     while tile.valid != i32(0):
-                        tAsA, gSFA_i32 = make_a_sfa_gather_partitions(
-                            tiled_copy_a, gSFA_u8, sA, tidx
-                        )
                         wstage, wphase = gather_a_sfa(
                             g2s_a,
                             g2s_sfa,
@@ -1126,8 +1139,8 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                 wstage, wphase = i32(0), i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
-                while tile.valid != i32(0):
-                    if cutlass.const_expr(not cfg.gated):
+                if cutlass.const_expr(not cfg.gated):
+                    while tile.valid != i32(0):
                         tBsB, tBgB, tBsSFB, tBgSFB, sfb_n_block = make_b_sfb_partitions(
                             tma_atom_b,
                             tma_atom_sfb,
@@ -1157,22 +1170,24 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             wstage,
                             wphase,
                         )
-                    else:
-                        (tBsB, tBgB, tGsG, tGgG, tBsSFB, tBgSFB, tGsSFG, tGgSFG) = (
-                            make_b_sfb_gate_partitions(
-                                tma_atom_b,
-                                tma_atom_sfb,
-                                tma_tensor_b,
-                                tma_tensor_sfb,
-                                sB,
-                                sG,
-                                sSFB,
-                                sSFG,
-                                cfg.TILE,
-                                tile,
-                                N,
-                            )
+                        tile = cons.get_next_tile(sWork, sfull, sempty)
+                else:
+                    (tBsB, tBgB, tGsG, tGgG, tBsSFB, tBgSFB, tGsSFG, tGgSFG) = (
+                        make_b_sfb_gate_partitions(
+                            tma_atom_b,
+                            tma_atom_sfb,
+                            tma_tensor_b,
+                            tma_tensor_sfb,
+                            sB,
+                            sG,
+                            sSFB,
+                            sSFG,
+                            cfg.TILE,
+                            tile,
+                            N,
                         )
+                    )
+                    while tile.valid != i32(0):
                         wstage, wphase = copy_b_sfb_gate(
                             tma_atom_b,
                             tma_atom_sfb,
@@ -1193,7 +1208,7 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             wstage,
                             wphase,
                         )
-                    tile = cons.get_next_tile(sWork, sfull, sempty)
+                        tile = cons.get_next_tile(sWork, sfull, sempty)
 
         else:
             cute.arch.setmaxregister_increase(self.reg_math)
@@ -2584,8 +2599,10 @@ def make_args(
     token_map=None,
     worklist=None,
     workcount=None,
+    work_cnt=None,
 ):
     assert (worklist is None) == (workcount is None)
+    assert worklist is None or work_cnt is None
     b_scale = b_scale.view(torch.uint8).view(
         int(b_q.shape[0]) * align(int(b_q.shape[1]), 128),
         ceil_div(int(b_q.shape[2]) * 2, 16),
@@ -2627,4 +2644,6 @@ def make_args(
             from_dlpack(worklist, assumed_align=4).mark_layout_dynamic(),
             from_dlpack(workcount, assumed_align=4).mark_layout_dynamic(),
         )
+    elif work_cnt is not None:
+        args += (from_dlpack(work_cnt, assumed_align=4).mark_layout_dynamic(),)
     return args

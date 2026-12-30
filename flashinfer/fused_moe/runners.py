@@ -10916,6 +10916,10 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
                 work_args = dict(worklist=worklist, workcount=workcount)
             else:
                 out.zero_()
+                if self._route_module.uses_prefill_smem_route_meta(
+                    workspace, ids.numel(), w1.shape[0]
+                ):
+                    work_args = dict(work_cnt=workspace.work_cnt[1:2])
             self._fc2_module.cute_dsl_sm12x_fc2_finalize_nvfp4(
                 q,
                 sf,

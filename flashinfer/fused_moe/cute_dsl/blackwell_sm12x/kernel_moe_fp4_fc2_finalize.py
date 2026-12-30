@@ -600,6 +600,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
         weight_global_scale: cute.Tensor,
         input_global_scale: cute.Tensor,
         stream,
+        work_cnt=None,
     ):
         cfg = self.cfg
         tiledmma = cfg.mma.make_tiled_mma(cfg.TILE)
@@ -732,6 +733,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             sfa_smem,
             sfb_smem,
             epi_smem,
+            work_cnt,
         ).launch(
             grid=[self.grid_x, 1, 1],
             block=[self.threads, 1, 1],
@@ -765,6 +767,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
         sfa_smem,
         sfb_smem,
         epi_smem,
+        work_cnt,
     ):
         cfg = self.cfg
         epi_empty_bars = cfg.epi.num_empty_barriers if cfg.union_smem else 0
@@ -817,6 +820,10 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
 
         if warp_idx == 0:
             with cute.arch.elect_one():
+                cpasync.prefetch_descriptor(tma_atom_a)
+                cpasync.prefetch_descriptor(tma_atom_b)
+                cpasync.prefetch_descriptor(tma_atom_sfa)
+                cpasync.prefetch_descriptor(tma_atom_sfb)
                 for s in cutlass.range_constexpr(cfg.ab_stage):
                     cute.arch.mbarrier_init(a_full + s, 1)
                     cute.arch.mbarrier_init(a_empty + s, self.mma_threads)
@@ -836,11 +843,15 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             cute.arch.setmaxregister_decrease(self.reg_prod)
 
             if warp_idx == self.sched_warp:
-                sched = moe_scheduler.MoeTileScheduler.create(
-                    bm, num_groups, num_n_blocks, self.grid_x, bidx, offsets
-                )
+                if cutlass.const_expr(cfg.enable_pdl):
+                    cute.arch.griddepcontrol_wait()
                 prod = moe_scheduler.MoeSchedProducer.create(cfg.sched_stages)
-                has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(offsets)
+                sched = moe_scheduler.DynamicAtomicMoeTileScheduler.create(
+                    bm, num_groups, num_n_blocks, offsets
+                )
+                has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
+                    offsets, work_cnt
+                )
                 while has:
                     prod.publish(
                         sWork,
@@ -850,7 +861,9 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                             m_tile, n_tile, e, m_off, m_bnd, i32(1)
                         ),
                     )
-                    has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(offsets)
+                    has, e, m_tile, n_tile, m_off, m_bnd = sched.get_next_block(
+                        offsets, work_cnt
+                    )
                 prod.publish_sentinel(sWork, sfull, sempty)
 
             if warp_idx == self.load_warp_0:
@@ -900,20 +913,20 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                 epi_empty_phase = i32(1)
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
                 tile = cons.get_next_tile(sWork, sfull, sempty)
+                tBsB, tBgB, tBsSFB, tBgSFB = make_b_sfb_partitions(
+                    tma_atom_b,
+                    tma_atom_sfb,
+                    tma_tensor_b,
+                    tma_tensor_sfb,
+                    sB,
+                    sSFB,
+                    cfg.TILE,
+                    sfb_tile_n,
+                )
                 while tile.valid != i32(0):
                     if cutlass.const_expr(cfg.union_smem):
                         cute.arch.mbarrier_wait(epi_empty, epi_empty_phase)
                         epi_empty_phase ^= 1
-                    tBsB, tBgB, tBsSFB, tBgSFB = make_b_sfb_partitions(
-                        tma_atom_b,
-                        tma_atom_sfb,
-                        tma_tensor_b,
-                        tma_tensor_sfb,
-                        sB,
-                        sSFB,
-                        cfg.TILE,
-                        sfb_tile_n,
-                    )
                     wstage, wphase = copy_b_sfb(
                         tma_atom_b,
                         tma_atom_sfb,
@@ -936,6 +949,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
             cute.arch.setmaxregister_increase(self.reg_math)
             thr_r2s = tiled_r2s.get_slice(tidx)
             thr_s2r = tiled_s2r.get_slice(tidx)
+            evict_last_policy = moe_epilogue.create_l2_evict_last_policy()
             if cutlass.const_expr(cfg.enable_pdl):
                 cute.arch.griddepcontrol_wait()
             rstage, rphase = i32(0), i32(0)
@@ -1011,6 +1025,7 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
                     cfg.mma_threads,
                     tidx,
                     evict_last=True,
+                    evict_last_policy=evict_last_policy,
                 )
                 tile = cons.get_next_tile(sWork, sfull, sempty)
 
@@ -1271,6 +1286,7 @@ def make_args(
     *,
     worklist=None,
     workcount=None,
+    work_cnt=None,
 ):
     sf = lambda tensor: from_dlpack(
         tensor.contiguous(), assumed_align=16
@@ -1284,6 +1300,7 @@ def make_args(
         )
     )
     assert (worklist is None) == (workcount is None)
+    assert worklist is None or work_cnt is None
     b_scale = b_scale.view(torch.uint8).view(
         int(b_q.shape[0]) * int(b_q.shape[1]), ceil_div(int(b_q.shape[2]) * 2, 16)
     )
@@ -1305,4 +1322,6 @@ def make_args(
             from_dlpack(worklist, assumed_align=4).mark_layout_dynamic(),
             from_dlpack(workcount, assumed_align=4).mark_layout_dynamic(),
         )
+    elif work_cnt is not None:
+        args += (from_dlpack(work_cnt, assumed_align=4).mark_layout_dynamic(),)
     return args

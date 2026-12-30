@@ -589,12 +589,53 @@ def ptr_as_int64(tensor: cute.Tensor, offset, *, loc=None, ip=None) -> cutlass.I
 
 
 @dsl_user_op
+def create_l2_evict_last_policy(*, loc=None, ip=None):
+    return cutlass.Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_last.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def scatter_add_v4_bf16x2(
-    addr, v0, v1, v2, v3, v4, v5, v6, v7, *, evict_last=False, loc=None, ip=None
+    addr,
+    v0,
+    v1,
+    v2,
+    v3,
+    v4,
+    v5,
+    v6,
+    v7,
+    *,
+    evict_last=False,
+    policy=None,
+    loc=None,
+    ip=None,
 ):
     prefix = "{ .reg .b32 p0,p1,p2,p3;"
+    args = [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)] + [
+        v.ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3, v4, v5, v6, v7)
+    ]
+    constraints = "l,f,f,f,f,f,f,f,f"
     reduction = " red.global.add.noftz.v4.bf16x2 [$0], {p0, p1, p2, p3}; }"
-    if evict_last:
+    if evict_last and policy is not None:
+        args.append(cutlass.Int64(policy).ir_value(loc=loc, ip=ip))
+        constraints += ",l"
+        reduction = (
+            " red.global.add.noftz.L2::cache_hint.v4.bf16x2"
+            " [$0], {p0, p1, p2, p3}, $9; }"
+        )
+    elif evict_last:
         prefix += " .reg .b64 policy;"
         reduction = (
             " createpolicy.fractional.L2::evict_last.b64 policy, 1.0;"
@@ -602,13 +643,12 @@ def scatter_add_v4_bf16x2(
         )
     llvm.inline_asm(
         None,
-        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
-        + [v.ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3, v4, v5, v6, v7)],
+        args,
         prefix + " cvt.rn.satfinite.bf16x2.f32 p0, $2, $1;"
         " cvt.rn.satfinite.bf16x2.f32 p1, $4, $3;"
         " cvt.rn.satfinite.bf16x2.f32 p2, $6, $5;"
         " cvt.rn.satfinite.bf16x2.f32 p3, $8, $7;" + reduction,
-        "l,f,f,f,f,f,f,f,f",
+        constraints,
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -619,24 +659,42 @@ def scatter_add_v4_bf16x2(
 
 @cute.jit
 def emit_scatter(
-    gOut, base, v0, v1, v2, v3, v4, v5, v6, v7, evict_last: cutlass.Constexpr = False
+    gOut,
+    base,
+    v0,
+    v1,
+    v2,
+    v3,
+    v4,
+    v5,
+    v6,
+    v7,
+    evict_last: cutlass.Constexpr = False,
+    policy=None,
 ):
     scatter_add_v4_bf16x2(
-        ptr_as_int64(gOut, base), v0, v1, v2, v3, v4, v5, v6, v7, evict_last=evict_last
+        ptr_as_int64(gOut, base),
+        v0,
+        v1,
+        v2,
+        v3,
+        v4,
+        v5,
+        v6,
+        v7,
+        evict_last=evict_last,
+        policy=policy,
     )
 
 
 @cute.jit
 def stage_scatter_meta(sTok, sWt, gTok, gWt, m_base, m_valid, tidx, bm):
     i32 = cutlass.Int32
-    assert bm & (bm - 1) == 0, (
-        f"bm={bm} is not a power of two, so the mask below is not a modulo"
-    )
-    slot = tidx & (bm - 1)
-    safe = min(slot, max(m_valid - i32(1), i32(0)))
-    keep = min(max(m_valid - slot, i32(0)), i32(1))
-    sTok[slot] = gTok[m_base + safe]
-    sWt[slot] = gWt[m_base + safe] * keep.to(cutlass.Float32)
+    if tidx < i32(bm):
+        safe = min(tidx, max(m_valid - i32(1), i32(0)))
+        keep = min(max(m_valid - tidx, i32(0)), i32(1))
+        sTok[tidx] = gTok[m_base + safe]
+        sWt[tidx] = gWt[m_base + safe] * keep.to(cutlass.Float32)
 
 
 @cute.jit
@@ -651,29 +709,45 @@ def smem_to_gmem_scatter(
     hidden,
     m_valid,
     evict_last: cutlass.Constexpr = False,
+    evict_last_policy=None,
 ):
     bm, bn = tile_mn
     f32 = cutlass.Float32
     tDsC = thr_s2r.partition_S(sC)
     tDcD = thr_s2r.partition_S(cute.make_identity_tensor((bm, bn)))
     m_iters, n_iters = cute.size(tDsC, mode=[1]), cute.size(tDsC, mode=[2])
+    policy = evict_last_policy
+    if cutlass.const_expr(evict_last and policy is None):
+        policy = create_l2_evict_last_policy()
     for mi in cutlass.range_constexpr(m_iters):
         local = tDcD[0, mi, 0][0]
-        tok = sTok[local].to(cutlass.Int64)
-        w = sWt[local].to(f32)
-        for ni in cutlass.range_constexpr(n_iters):
-            src = tDsC[None, mi, ni]
-            reg = cute.make_fragment_like(src)
-            cute.autovec_copy(src, reg)
-            col = n_base + tDcD[0, mi, ni][1]
-            base = tok * hidden.to(cutlass.Int64) + col.to(cutlass.Int64)
-            v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
-            v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
-            v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
-            v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
-            if local < m_valid:
+        if local < m_valid:
+            tok = sTok[local].to(cutlass.Int64)
+            w = sWt[local].to(f32)
+            row_off = tok * hidden.to(cutlass.Int64)
+            for ni in cutlass.range_constexpr(n_iters):
+                src = tDsC[None, mi, ni]
+                reg = cute.make_fragment_like(src)
+                cute.autovec_copy(src, reg)
+                col = n_base + tDcD[0, mi, ni][1]
+                base = row_off + col.to(cutlass.Int64)
+                v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
+                v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
+                v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
+                v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
                 emit_scatter(
-                    gOut, base, v0, v1, v2, v3, v4, v5, v6, v7, evict_last=evict_last
+                    gOut,
+                    base,
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    v4,
+                    v5,
+                    v6,
+                    v7,
+                    evict_last=evict_last,
+                    policy=policy,
                 )
 
 
@@ -697,8 +771,12 @@ def store_wg_scatter(
     mma_threads,
     tidx,
     evict_last: cutlass.Constexpr = False,
+    evict_last_policy=None,
 ):
     bm, bn = tile_mn
+    assert bm <= mma_threads, (
+        f"stage_scatter_meta requires bm={bm} <= mma_threads={mma_threads}"
+    )
     i32 = cutlass.Int32
     cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
     rmem_to_smem(convert_acc(acc, out_dtype), thr_r2s, sC)
@@ -717,9 +795,10 @@ def store_wg_scatter(
         hidden,
         m_valid,
         evict_last=evict_last,
+        evict_last_policy=evict_last_policy,
     )
-    cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
     if cutlass.const_expr(epi_empty is not None):
+        cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
         cute.arch.mbarrier_arrive(epi_empty)
 
 

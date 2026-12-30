@@ -559,6 +559,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
     token_map: torch.Tensor | None = None,
     worklist: torch.Tensor | None = None,
     workcount: torch.Tensor | None = None,
+    work_cnt: torch.Tensor | None = None,
     fastmath: bool = False,
 ):
     _validate_inputs(
@@ -676,6 +677,18 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
         worklist, workcount = _prepare_worklist(
             op, inputs, (q, sf), worklist, workcount
         )
+        if work_cnt is not None:
+            if is_swapab(op.tile) or worklist is not None:
+                raise ValueError(
+                    "work_cnt is supported only on persistent prefill FC1 without worklist"
+                )
+            from . import moe_fp4_q0_route_triton as route
+
+            route.validate_nvfp4_work_cnt(
+                work_cnt, a_q.device, tensors=(*inputs, q, sf)
+            )
+        elif not is_swapab(op.tile) and worklist is None:
+            work_cnt = torch.zeros((1,), dtype=torch.int32, device=a_q.device)
         args = make_args(
             a_q,
             a_scale,
@@ -692,6 +705,7 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
             token_map=token_map,
             worklist=worklist,
             workcount=workcount,
+            work_cnt=work_cnt,
         )
         grid_x = op.get_grid_size(total_rows, int(b_q.shape[0]), grid_x)
         compiled_kernel(args, op=op, grid_x=grid_x, sm_version=sm_version)(*args)
@@ -807,7 +821,11 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             )
         else:
             offsets, token_map, token_weights = route.nvfp4_route_meta_triton(
-                topk_ids, topk_weights, experts, workspace=workspace
+                topk_ids,
+                topk_weights,
+                experts,
+                workspace=workspace,
+                enable_pdl=enable_pdl,
             )
         a_q, a_scale = fp4_quantize(
             x,
@@ -820,6 +838,9 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             enable_pdl=enable_pdl,
             backend="cuda",
             nvfp4_4over6=None,
+        )
+        use_dyn_wc = not decode and route.uses_prefill_smem_route_meta(
+            workspace, topk_ids.numel(), experts
         )
         q, sf = cute_dsl_sm12x_fc1_act_q1_nvfp4(
             a_q,
@@ -843,6 +864,7 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             token_map=token_map,
             worklist=workspace.worklist if decode else None,
             workcount=workspace.workcount if decode else None,
+            work_cnt=workspace.work_cnt[0:1] if use_dyn_wc else None,
             fastmath=fastmath,
         )
         return offsets, token_map, token_weights, q, sf

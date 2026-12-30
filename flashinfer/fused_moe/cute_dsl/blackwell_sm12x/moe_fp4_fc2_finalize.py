@@ -281,6 +281,7 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
     out: torch.Tensor | None = None,
     worklist: torch.Tensor | None = None,
     workcount: torch.Tensor | None = None,
+    work_cnt: torch.Tensor | None = None,
 ):
     assert not enable_pdl or out is not None, "PDL requires caller-owned out"
     _validate_inputs(
@@ -351,6 +352,18 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
         worklist, workcount = _prepare_worklist(
             op, inputs[:-1], out, offsets, worklist, workcount
         )
+        if work_cnt is not None:
+            if is_swapab(op.tile) or worklist is not None:
+                raise ValueError(
+                    "work_cnt is supported only on persistent prefill FC2 without worklist"
+                )
+            from . import moe_fp4_q0_route_triton as route
+
+            route.validate_nvfp4_work_cnt(
+                work_cnt, a_q.device, tensors=(*inputs[:-1], offsets, out)
+            )
+        elif not is_swapab(op.tile) and worklist is None:
+            work_cnt = torch.zeros((1,), dtype=torch.int32, device=a_q.device)
         args = make_args(
             a_q,
             a_scale,
@@ -366,6 +379,7 @@ def cute_dsl_sm12x_fc2_finalize_nvfp4(
             op.cfg.TILE,
             worklist=worklist,
             workcount=workcount,
+            work_cnt=work_cnt,
         )
         compiled_kernel(args, op=op, grid_x=grid_x, sm_version=sm_version)(*args)
         return out
