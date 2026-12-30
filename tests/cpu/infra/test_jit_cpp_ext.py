@@ -89,6 +89,32 @@ def test_generate_ninja_propagates_cuda_arch_flags_to_nvcc_link(monkeypatch, tmp
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("needs_device_linking", [False, True])
+def test_generate_ninja_binds_module_symbols_locally_on_linux(
+    monkeypatch, tmp_path, needs_device_linking
+):
+    monkeypatch.setattr(cpp_ext, "is_windows", False)
+    monkeypatch.setattr(cpp_ext, "get_cuda_path", lambda: "/usr/local/cuda")
+    monkeypatch.setattr(cpp_ext.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "8.0")
+
+    ninja = cpp_ext.generate_ninja_build_for_op(
+        name="test_module",
+        sources=[tmp_path / "generated" / "kernel.cu"],
+        extra_cflags=None,
+        extra_cuda_cflags=None,
+        extra_ldflags=None,
+        extra_include_dirs=None,
+        needs_device_linking=needs_device_linking,
+    )
+
+    ldflags = ninja.split("\nldflags = ", 1)[1].split("\n\n", 1)[0]
+    # nvcc rejects the -Wl, spelling.
+    assert "-Xlinker -Bsymbolic" in ldflags
+    assert "-Wl," not in ldflags
+
+
+@pytest.mark.cpu_only
 def test_generate_ninja_forwards_libpath_to_host_linker_on_windows(
     monkeypatch, tmp_path
 ):
