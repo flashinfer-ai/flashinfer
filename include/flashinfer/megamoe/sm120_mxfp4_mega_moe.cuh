@@ -21,11 +21,13 @@
 // Row-major shared weights: [EL, 2I, H/2] (FC1, gate/up interleaved by 8 per 16-row block) and
 // [EL, H, I/2] (FC2), shared directly with the cake / cutedsl SM120 backends.
 //   - NT <= 2 and W4A4 NT == 8: 16 KB XOR-swizzled SMEM weight transpose (4 STS.128, 0 SHFL).
-//   - NT == 3, 4 and W4A8 NT == 8: warp-shuffle 4x4 weight transpose (`swap_pair_u4` + `transpose4x4`).
+//   - NT == 3, 4 and W4A8 NT == 8: warp-shuffle 4x4 weight transpose (`swap_pair_u4` +
+//   `transpose4x4`).
 //   - W4A8 activations use even/odd K256 `aperm` order paired with branchless `expand()`.
 //   - Multi-stage mbarrier `cp.async` activation ring (`XRing`), conflict-free quad FC1 epilogue,
-//     per-tile FC1 completion (`kCtrL1[tile_g]`), warp-packed BF16 FC2 epilogue with `st.global.wt`,
-//     early-stop L2 weight prefetch, symmetric pair-context GIN, and streaming peer combine.
+//     per-tile FC1 completion (`kCtrL1[tile_g]`), warp-packed BF16 FC2 epilogue with
+//     `st.global.wt`, early-stop L2 weight prefetch, symmetric pair-context GIN, and streaming peer
+//     combine.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -63,9 +65,9 @@ constexpr int kRowsPerItem = kWarps * kNbPerWarp * 16;  // 128 weight rows per w
 constexpr int kTile = 8;                                // tokens per MMA (N)
 constexpr int kMaxNt = 8;                               // max tile width = 64 tokens
 constexpr size_t kPf0Bytes = size_t(64) << 20;          // t=0 L2 prefetch budget
-constexpr size_t kFirstPfBytes = size_t(32) << 20;      // first-item L2 prefetch cap under kNicWaitPf
-constexpr size_t kWaitPfBytes = size_t(80) << 20;       // wait-window L2 prefetch budget
-constexpr int kUnroll = 4;                              // K64 steps per K256 block
+constexpr size_t kFirstPfBytes = size_t(32) << 20;  // first-item L2 prefetch cap under kNicWaitPf
+constexpr size_t kWaitPfBytes = size_t(80) << 20;   // wait-window L2 prefetch budget
+constexpr int kUnroll = 4;                          // K64 steps per K256 block
 #ifndef FLASHINFER_MEGAMOE_SM120_MAX_WORLD
 #define FLASHINFER_MEGAMOE_SM120_MAX_WORLD 8
 #endif
@@ -75,29 +77,31 @@ constexpr int kMaxEl = 2048 / kMaxWorld;  // Map::cnt keeps 2048 uint16 entries 
 constexpr int kMaxTokens = 224;
 constexpr int kMaxTopk = 8;
 constexpr int kMaxTiles = kMaxEl + kMaxWorld * kMaxTokens * kMaxTopk / kTile;
-constexpr int kRtRoutes = kMaxTokens * kMaxTopk;  // 1792 = 7 * 256: covers all T <= 224, TOPK <= 8 in SMEM
+constexpr int kRtRoutes =
+    kMaxTokens * kMaxTopk;  // 1792 = 7 * 256: covers all T <= 224, TOPK <= 8 in SMEM
 constexpr int kDispChunks = 4;
-constexpr size_t kChunkBytesW = size_t(512) * (5120 + 5120 / 32 + 16);      // 512 W4A8 rows of H=5120
-constexpr size_t kChunkBytesF = size_t(512) * (5120 / 2 + 5120 / 32 + 16);  // 512 W4A4 rows of H=5120
+constexpr size_t kChunkBytesW = size_t(512) * (5120 + 5120 / 32 + 16);  // 512 W4A8 rows of H=5120
+constexpr size_t kChunkBytesF =
+    size_t(512) * (5120 / 2 + 5120 / 32 + 16);  // 512 W4A4 rows of H=5120
 constexpr uint64_t kSpinNs = 30ull * 1000 * 1000 * 1000;
 
 // Physical NIC policy flags (computed on host from link topology & traffic volume, EP-agnostic).
-constexpr uint8_t kNicMultiWarp = 1u << 0;      // nic_peers <= nctx: 1 warp per peer
-constexpr uint8_t kNicGinFirst = 1u << 1;       // p2p_peers >= nic_peers: GIN peers first in dispatch
-constexpr uint8_t kNicWaitPf = 1u << 2;         // !gate: prefetch during dispatch wait
-constexpr uint8_t kNicFastDisp = 1u << 3;       // !gate, nic_peers <= 16: fast dispatch path
-constexpr uint8_t kNicHighFanout = 1u << 4;     // gate, nic_peers > 16: pace chunked GIN puts
+constexpr uint8_t kNicMultiWarp = 1u << 0;   // nic_peers <= nctx: 1 warp per peer
+constexpr uint8_t kNicGinFirst = 1u << 1;    // p2p_peers >= nic_peers: GIN peers first in dispatch
+constexpr uint8_t kNicWaitPf = 1u << 2;      // !gate: prefetch during dispatch wait
+constexpr uint8_t kNicFastDisp = 1u << 3;    // !gate, nic_peers <= 16: fast dispatch path
+constexpr uint8_t kNicHighFanout = 1u << 4;  // gate, nic_peers > 16: pace chunked GIN puts
 constexpr uint8_t kNicSingleSigComb = 1u << 5;  // gate: single strong signal per peer for combine
 constexpr uint8_t kNicGateWaitPf = 1u << 6;     // gate: prefetch during chunk-0 wait window
 constexpr int kNicMaxQps = 32;
 constexpr int kNicHighFanoutPeers = 16;
-constexpr int kNicUnchunkedMaxCommBps = 116;              // 1.16% comm/weight ceiling
-constexpr int kNicSmallFanoutUnchunkedMaxCommBps = 90;    // 0.90% for W4A4 small fanout
-constexpr int kNicHighFanoutW4A8MaxCommBps = 200;         // 2.00% for high-fanout W4A8
-constexpr int kNicGateWaitPfMaxCommBps = 380;             // 3.80% for gated wait-window prefetch
-constexpr size_t kNicWaitPfMaxBytes = 2816ull << 10;      // 2.75 MiB
+constexpr int kNicUnchunkedMaxCommBps = 116;            // 1.16% comm/weight ceiling
+constexpr int kNicSmallFanoutUnchunkedMaxCommBps = 90;  // 0.90% for W4A4 small fanout
+constexpr int kNicHighFanoutW4A8MaxCommBps = 200;       // 2.00% for high-fanout W4A8
+constexpr int kNicGateWaitPfMaxCommBps = 380;           // 3.80% for gated wait-window prefetch
+constexpr size_t kNicWaitPfMaxBytes = 2816ull << 10;    // 2.75 MiB
 constexpr size_t kNicWaitPfSmallFanoutMaxBytes = 3072ull << 10;  // 3.00 MiB
-constexpr size_t kNicSingleSigMinCombBytes = 6ull << 20;  // 6 MiB
+constexpr size_t kNicSingleSigMinCombBytes = 6ull << 20;         // 6 MiB
 
 // Activation format: 0 = MXFP8 (W4A8), 1 = MXFP4 (W4A4), 2 = NVFP4 (W4A4 + UE4M3/16 + alpha)
 #ifndef FLASHINFER_MEGAMOE_SM120_ACT
@@ -107,9 +111,9 @@ constexpr int kAct = FLASHINFER_MEGAMOE_SM120_ACT;
 static_assert(kAct >= 0 && kAct <= 2, "FLASHINFER_MEGAMOE_SM120_ACT must be 0, 1 or 2");
 constexpr bool kA4 = kAct != 0;
 constexpr bool kNv = kAct == 2;
-constexpr int kSfPer = kNv ? 64 : 128;  // channels per 4-byte scale word
-constexpr int kXB = kA4 ? 2 : 1;        // channels per quantized value byte
-constexpr int kSfVec = kNv ? 16 : 32;   // channels per activation scale byte
+constexpr int kSfPer = kNv ? 64 : 128;        // channels per 4-byte scale word
+constexpr int kXB = kA4 ? 2 : 1;              // channels per quantized value byte
+constexpr int kSfVec = kNv ? 16 : 32;         // channels per activation scale byte
 constexpr int kQW = kA4 ? (kNv ? 2 : 4) : 8;  // 32-bit value words per kSfVec group
 
 __host__ __device__ constexpr size_t act_bytes(int n) { return kA4 ? size_t(n) / 2 : size_t(n); }
@@ -196,11 +200,11 @@ enum : int {
   kCtrPfGo = 16,
   kCtrQuant = 17,
   kCtrGinDisp = 18,
-  kCtrNcopy = 19,                         // [kMaxWorld] GIN: routes sent to d; P2P: chunk count from w
-  kCtrCombSent = kCtrNcopy + kMaxWorld,   // [kMaxWorld] combine rows staged for single-sig peer
-  kCtrL1 = kCtrCombSent + kMaxWorld,      // [kMaxTiles] per-tile FC1 completion count
-  kCtrTile = kCtrL1 + kMaxTiles,          // [kMaxTiles] per-tile FC2 completion count
-  kGinCounts = 3 + kDispChunks,           // 0: route, 1: dispatch, 2: combine, 3..6: chunks 0..3
+  kCtrNcopy = 19,  // [kMaxWorld] GIN: routes sent to d; P2P: chunk count from w
+  kCtrCombSent = kCtrNcopy + kMaxWorld,  // [kMaxWorld] combine rows staged for single-sig peer
+  kCtrL1 = kCtrCombSent + kMaxWorld,     // [kMaxTiles] per-tile FC1 completion count
+  kCtrTile = kCtrL1 + kMaxTiles,         // [kMaxTiles] per-tile FC2 completion count
+  kGinCounts = 3 + kDispChunks,          // 0: route, 1: dispatch, 2: combine, 3..6: chunks 0..3
   kCtrCum = ((kCtrTile + kMaxTiles) + 1) & ~1,  // 8B aligned [kGinCounts * kMaxWorld] u64
   kCtrInts = kCtrCum + 2 * kGinCounts * kMaxWorld,
 };
@@ -258,7 +262,8 @@ enum : uint32_t {
 };
 
 struct Args {
-  const __nv_bfloat16* x_bf16;  // non-null -> quantize in kernel; null -> repack pre-quantized x/x_sf
+  const __nv_bfloat16*
+      x_bf16;  // non-null -> quantize in kernel; null -> repack pre-quantized x/x_sf
   const uint8_t *x, *x_sf;
   const int64_t* topk_ids;
   const float* topk_w;
@@ -385,7 +390,8 @@ constexpr bool kGinGpiBuild = false;
 #else
 constexpr bool kGinGpiBuild = true;
 #endif
-#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION) && NCCL_VERSION_CODE >= NCCL_VERSION(2, 32, 0)
+#if defined(NCCL_VERSION_CODE) && defined(NCCL_VERSION) && \
+    NCCL_VERSION_CODE >= NCCL_VERSION(2, 32, 0)
 #define MEGAMOE_SM120_NCCL_232 1
 #else
 #define MEGAMOE_SM120_NCCL_232 0
@@ -459,8 +465,8 @@ __device__ __forceinline__ void gin_sig_strong(const Args& a, int peer, int sig,
 #endif
 }
 
-__device__ __forceinline__ bool gin_wait(const Args& a, int sig, int src,
-                                         unsigned long long target, int ctx = -1) {
+__device__ __forceinline__ bool gin_wait(const Args& a, int sig, int src, unsigned long long target,
+                                         int ctx = -1) {
   const uint64_t t0 = gtime();
   ncclGin gin(gin_comm(a), ctx >= 0 ? ctx : gin_pair_ctx(a, src));
   while (true) {
@@ -539,13 +545,25 @@ __device__ __forceinline__ uint32_t cvt_e2m1x8(const float (&v)[8]) {
 // 4x4 word transpose across quad lanes c = lane % 4.
 __device__ __forceinline__ uint4 transpose4x4_u32(uint4 v, int c) {
   const uint32_t x0 = __shfl_xor_sync(0xffffffffu, (c & 1) ? v.x : v.y, 1);
-  if (c & 1) v.x = x0; else v.y = x0;
+  if (c & 1)
+    v.x = x0;
+  else
+    v.y = x0;
   const uint32_t x1 = __shfl_xor_sync(0xffffffffu, (c & 1) ? v.z : v.w, 1);
-  if (c & 1) v.z = x1; else v.w = x1;
+  if (c & 1)
+    v.z = x1;
+  else
+    v.w = x1;
   const uint32_t y0 = __shfl_xor_sync(0xffffffffu, (c & 2) ? v.x : v.z, 2);
-  if (c & 2) v.x = y0; else v.z = y0;
+  if (c & 2)
+    v.x = y0;
+  else
+    v.z = y0;
   const uint32_t y1 = __shfl_xor_sync(0xffffffffu, (c & 2) ? v.y : v.w, 2);
-  if (c & 2) v.y = y1; else v.w = y1;
+  if (c & 2)
+    v.y = y1;
+  else
+    v.w = y1;
   return v;
 }
 
@@ -591,7 +609,7 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
   constexpr bool kDb = (!kA4 && NT <= 2);
   constexpr bool kInPlace = !kDb;
   const int r = lane / 8, col = lane % 8;
-  const int ws1 = K / 32;      // +1 row in uint4 units (K/2 bytes = K/32 uint4)
+  const int ws1 = K / 32;        // +1 row in uint4 units (K/2 bytes = K/32 uint4)
   const int wsr = 8 * (K / 32);  // +8 rows in uint4 units
 
   const uint4* wp[kNbPerWarp];
@@ -617,11 +635,12 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
           ? ((!kA4 ? sm_u32(xg.st + xring_bytes(NT)) : st_base + uint32_t(xring_bytes(NT))) +
              uint32_t(warp * (16 * 1024 / kWarps)))
           : 0u;
-  const uint32_t sw_w0 = (kRmSmem == 16) ? sw_sm + uint32_t((2 * r) * 128 + (col ^ (2 * r)) * 16) : 0u;
+  const uint32_t sw_w0 =
+      (kRmSmem == 16) ? sw_sm + uint32_t((2 * r) * 128 + (col ^ (2 * r)) * 16) : 0u;
   const uint32_t sw_w1 =
       (kRmSmem == 16) ? sw_sm + uint32_t((2 * r + 1) * 128 + (col ^ (2 * r + 1)) * 16) : 0u;
 
-  auto load = [&](int k0, uint4 (&w)[kNbPerWarp][kUnroll], uint32_t (&sf)[kNbPerWarp][kSwL]) {
+  auto load = [&](int k0, uint4(&w)[kNbPerWarp][kUnroll], uint32_t(&sf)[kNbPerWarp][kSwL]) {
 #pragma unroll
     for (int u = 0; u < kUnroll; ++u)
 #pragma unroll
@@ -657,7 +676,8 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
       const int k = (lane + 32 * m) / kCpr;
       const int row_idx = warp * NT + k;
       const bool valid = (k < NT) && (row_idx < ntok_eff);
-      src[m] = valid ? reinterpret_cast<const char*>(s_xrow[row_idx]) + (lane % kCpr) * 16 : nullptr;
+      src[m] =
+          valid ? reinterpret_cast<const char*>(s_xrow[row_idx]) + (lane % kCpr) * 16 : nullptr;
       doff[m] = uint32_t(row_idx * kXPad + (lane % kCpr) * 16);
       real[m] = valid;
     }
@@ -699,9 +719,9 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
           asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + doff[m]),
                        "l"(src[m] + size_t(i) * kXRowB)
                        : "memory");
-      asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(
-                       sm_u32(xg.full + slot))
-                   : "memory");
+      asm volatile(
+          "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(sm_u32(xg.full + slot))
+          : "memory");
     } else {
       if (u >= uint32_t(kS)) mbar_wait(mbar_base + uint32_t(kS + slot) * 8u, (u / kS - 1) & 1);
       const uint32_t base = st_base + slot * uint32_t(kT * kXPad);
@@ -711,9 +731,9 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
           asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + doff[m]),
                        "l"(src[m] + size_t(i) * kXRowB)
                        : "memory");
-      asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(
-                       mbar_base + slot * 8u)
-                   : "memory");
+      asm volatile(
+          "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(mbar_base + slot * 8u)
+          : "memory");
     }
   };
 
@@ -738,7 +758,8 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
         if constexpr (kDb) {
 #pragma unroll
           for (int q = 0; q < kSwL; ++q)
-            sfn[0][q] = __ldcs(sp[0] + ((k0 + kUnroll) * kSw / kUnroll + (kCoalSf ? 2 * q : q)) * 16);
+            sfn[0][q] =
+                __ldcs(sp[0] + ((k0 + kUnroll) * kSw / kUnroll + (kCoalSf ? 2 * q : q)) * 16);
         }
       }
     } else if constexpr (kDb) {
@@ -923,9 +944,9 @@ __device__ __forceinline__ void item_gemm_ring(float (&acc)[kNbPerWarp][NT][4], 
                      : "memory");
     } else {
       if (lane == 0)
-        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(
-                         mbar_base + uint32_t(kS + slot) * 8u)
-                     : "memory");
+        asm volatile(
+            "mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(mbar_base + uint32_t(kS + slot) * 8u)
+            : "memory");
     }
     if (i + kS - 1 < nst) issue(i + kS - 1);
     if constexpr (kDb) {
@@ -997,7 +1018,7 @@ __device__ __forceinline__ void item_gemm(float (&acc)[kNbPerWarp][NT][4], const
   const uint32_t sw_w0 = sw_sm + uint32_t((2 * r) * 128 + (col ^ (2 * r)) * 16);
   const uint32_t sw_w1 = sw_sm + uint32_t((2 * r + 1) * 128 + (col ^ (2 * r + 1)) * 16);
 
-  auto load = [&](int k0, uint4 (&w)[kNbPerWarp][kUnroll], uint32_t (&sf)[kNbPerWarp][kSwL]) {
+  auto load = [&](int k0, uint4(&w)[kNbPerWarp][kUnroll], uint32_t(&sf)[kNbPerWarp][kSwL]) {
 #pragma unroll
     for (int u = 0; u < kUnroll; ++u)
 #pragma unroll
@@ -1111,7 +1132,8 @@ __host__ __device__ constexpr int ctas_per_sm() {
   return kTileN >= 64 ? 1 : 2;
 }
 
-// ---------------- Routing, Quantization, Map, Queue, Prefetch, P2P-Chunked & GIN Helpers ----------------
+// ---------------- Routing, Quantization, Map, Queue, Prefetch, P2P-Chunked & GIN Helpers
+// ----------------
 
 constexpr int kDispGroups = kA4 ? (kNv ? 512 : 256) : 256;
 
@@ -1126,12 +1148,12 @@ struct Map {
   uint32_t rx_nctx2_mask;  // bit w: sender w used nctx=2 for dispatch & combine
 #endif
 #if FLASHINFER_MEGAMOE_SM120_MAX_WORLD > 16
-  uint16_t gin_prefix[kMaxEl + 1];     // exclusive prefix sum of GIN-token tiles per expert
-  uint16_t p2p_prefix[kMaxEl + 1];     // exclusive prefix sum of pure-P2P tail tiles per expert
-  int defer_p2p;                       // 1: schedule all GIN tiles before pure-P2P tail tiles
+  uint16_t gin_prefix[kMaxEl + 1];  // exclusive prefix sum of GIN-token tiles per expert
+  uint16_t p2p_prefix[kMaxEl + 1];  // exclusive prefix sum of pure-P2P tail tiles per expert
+  int defer_p2p;                    // 1: schedule all GIN tiles before pure-P2P tail tiles
 #endif
-  int lag;                             // FC1 lead tiles before first FC2
-  int drain;                           // drain cadence (0 = interleaved 1:1, >0 = drain)
+  int lag;    // FC1 lead tiles before first FC2
+  int drain;  // drain cadence (0 = interleaved 1:1, >0 = drain)
 };
 
 #if MEGAMOE_SM120_GIN_DEVICE
@@ -1235,8 +1257,7 @@ __device__ __forceinline__ void quant_group(const float (&in)[kSfVec], float gin
 #pragma unroll
     for (int j = 0; j < kSfVec; ++j) v[j] = in[j] * inv;
 #pragma unroll
-    for (int p = 0; p < kQW; ++p)
-      q[p] = cvt_e2m1x8(reinterpret_cast<const float (&)[8]>(v[8 * p]));
+    for (int p = 0; p < kQW; ++p) q[p] = cvt_e2m1x8(reinterpret_cast<const float(&)[8]>(v[8 * p]));
   } else {
     const unsigned ab = static_cast<unsigned>(__float_as_int(amax));
     const int e = max(-126, min(127, int((ab + 0x3fffffu) >> 23) - 129));
@@ -1246,16 +1267,14 @@ __device__ __forceinline__ void quant_group(const float (&in)[kSfVec], float gin
 #pragma unroll
     for (int j = 0; j < kSfVec; ++j) v[j] = in[j] * inv;
 #pragma unroll
-    for (int p = 0; p < kQW; ++p)
-      q[p] = cvt_e2m1x8(reinterpret_cast<const float (&)[8]>(v[8 * p]));
+    for (int p = 0; p < kQW; ++p) q[p] = cvt_e2m1x8(reinterpret_cast<const float(&)[8]>(v[8 * p]));
   }
 }
 
 // Store one group's kQW quantized words in the row-major GEMM's K256 aperm/MMA layout.
 __device__ __forceinline__ void store_q_perm(uint8_t* s_q, int g, const uint32_t (&q)[kQW]) {
   if constexpr (!kA4) {
-    uint32_t* d =
-        reinterpret_cast<uint32_t*>(s_q) + (g / 8) * 64 + ((g % 8) / 2) * 4 + (g % 2) * 2;
+    uint32_t* d = reinterpret_cast<uint32_t*>(s_q) + (g / 8) * 64 + ((g % 8) / 2) * 4 + (g % 2) * 2;
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
       d[p * 16] = q[2 * p];
@@ -1594,8 +1613,7 @@ __device__ __forceinline__ void prefetch_wait_pass(const void* wptr, size_t per,
       if (threadIdx.x == 0) {
         const bool rows_done = epoch_ge(ld_acquire_gpu(ctr + kCtrFlag + kFlagRows), epoch);
         const bool rdy_done = !kWaitRdy || !wait_rdy || ld_acquire_gpu(ctr + kCtrRdy) >= 1;
-        s_stop =
-            ((rows_done && rdy_done) || *reinterpret_cast<volatile int*>(ctr + kCtrErr) != 0);
+        s_stop = ((rows_done && rdy_done) || *reinterpret_cast<volatile int*>(ctr + kCtrErr) != 0);
       }
       __syncthreads();
       if (s_stop) {
@@ -1645,9 +1663,8 @@ SM120_NOINLINE void prefetch_wait_fc1(const Args& a, const Map& m, int epoch, in
 // `epoch` on `ctr[kCtrFlag + kind]`. Uses symmetric pair context for GIN peers (1 read per peer).
 template <class Target>
 __device__ __forceinline__ bool wait_peers(const Args& a, const int* flags, int epoch, int kind,
-                                           int sig, int err, uint32_t gin_mask,
-                                           uint32_t nctx2_mask, int default_nctx, Target target,
-                                           bool pre_ok = true) {
+                                           int sig, int err, uint32_t gin_mask, uint32_t nctx2_mask,
+                                           int default_nctx, Target target, bool pre_ok = true) {
   int* local = a.ctr + kCtrFlag + kind;
   if (blockIdx.x != gridDim.x - 1) {
     if (threadIdx.x != 0) return true;
@@ -1681,8 +1698,8 @@ __device__ __forceinline__ bool wait_peers(const Args& a, const int* flags, int 
 #if !FLASHINFER_MEGAMOE_SM120_GIN
 // Pure-P2P chunked dispatch helpers: CTAs W..W+nqcta-1 quantize/repack local tokens into qbuf;
 // CTAs 0..W-1 push 256B-aligned coalesced PCIe bursts to each peer in p2p_nchunks chunks.
-SM120_NOINLINE void p2p_quant_tokens(const Args& a, float ginv1, int q_id, int nqcta,
-                                     uint8_t* s_q, uint8_t* s_sc) {
+SM120_NOINLINE void p2p_quant_tokens(const Args& a, float ginv1, int q_id, int nqcta, uint8_t* s_q,
+                                     uint8_t* s_sc) {
   const int H = a.H, XB = int(act_bytes(H));
   const int ng = H / kSfVec;
   const size_t rx = pool_row_bytes(H);
@@ -1814,8 +1831,8 @@ SM120_NOINLINE void p2p_push_peer(const Args& a, const int16_t* s_rt, int d, int
   const int row_q4 = int(rx / 16);
   const int nq4 = (XB + int(sf_rx(H))) / 16;  // == row_q4 - 1
   const int ntot = a.T * TOPK, e_lo = d * EL, e_hi = e_lo + EL;
-  int* s_pk = reinterpret_cast<int*>(s_dyn);          // [EL + 1] <= 257 ints = 1028 B
-  int* s_cur = s_pk + (kMaxEl + 4);                   // [EL] <= 256 ints = 1024 B
+  int* s_pk = reinterpret_cast<int*>(s_dyn);                      // [EL + 1] <= 257 ints = 1028 B
+  int* s_cur = s_pk + (kMaxEl + 4);                               // [EL] <= 256 ints = 1024 B
   uint16_t* s_src = reinterpret_cast<uint16_t*>(s_cur + kMaxEl);  // 5120 uint16 = 10 KB (< 16 KB)
   constexpr int kBatch = 5120;
   for (int e = int(threadIdx.x); e <= EL; e += blockDim.x) s_pk[e] = 0;
@@ -1859,8 +1876,8 @@ SM120_NOINLINE void p2p_push_peer(const Args& a, const int16_t* s_rt, int d, int
     const int el1 = p2p_chunk_first(1, EL, nc);
     const int pk1 = s_pk[el1];
     if (pk1 > 0) {
-      p2p_stream_range(a, s_rt, pool_d, s_pk, s_cur, s_src, kBatch, all_in_smem, e_lo, ntot, 0,
-                       pk1, 0, el1, rx, row_q4, nq4, false);
+      p2p_stream_range(a, s_rt, pool_d, s_pk, s_cur, s_src, kBatch, all_in_smem, e_lo, ntot, 0, pk1,
+                       0, el1, rx, row_q4, nq4, false);
       __threadfence();
     }
     __syncthreads();
@@ -1976,8 +1993,7 @@ SM120_NOINLINE void route_cta(const Args& a, const int16_t* s_rt, float* s_dyn, 
                                  static_cast<uint32_t>(rcnt[dst * EL + e0 + 2]),
                                  static_cast<uint32_t>(rcnt[dst * EL + e0 + 3]));
 #if MEGAMOE_SM120_GIN_DEVICE
-      if (is_gin(a, dst))
-        *reinterpret_cast<uint4*>(a.gin.stage_route + rhalf + dst * EL + e0) = v;
+      if (is_gin(a, dst)) *reinterpret_cast<uint4*>(a.gin.stage_route + rhalf + dst * EL + e0) = v;
       if (is_base_gin(a, dst)) continue;
 #endif
       *reinterpret_cast<uint4*>(a.peers.route[dst] + rhalf + a.rank * EL + e0) = v;
@@ -2012,8 +2028,7 @@ SM120_NOINLINE void route_cta(const Args& a, const int16_t* s_rt, float* s_dyn, 
       if (is_base_gin(a, dst))
         gin_put<false>(a, dst, a.gin.off_route + size_t(rhalf + a.rank * EL) * sizeof(int),
                        a.gin.off_stage_route + size_t(rhalf + dst * EL) * sizeof(int),
-                       size_t(EL) * sizeof(int), kSigRoute + a.rank, 1,
-                       gin_pair_ctx_base(a, dst));
+                       size_t(EL) * sizeof(int), kSigRoute + a.rank, 1, gin_pair_ctx_base(a, dst));
       else
         st_release_sys(a.peers.route_flag[dst] + a.rank, epoch);
     }
@@ -2255,9 +2270,8 @@ SM120_NOINLINE void gin_first_p2p_ni(const Args& a, const uint8_t* s_q, const ui
 // Under kNicMultiWarp, assigns 1 warp per peer using __ballot_sync/__ffs/__popc (O(1) per warp).
 // Under NCCL >= 2.32 with kNicSingleSigComb, uses nosig puts + one strong signal per peer.
 template <int kT>
-__device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map& m,
-                                                       const int* s_tw, const int* s_tp,
-                                                       int ntok) {
+__device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map& m, const int* s_tw,
+                                                       const int* s_tp, int ntok) {
   const int H = a.H, TCAP = a.TCAP, TOPK = a.TOPK, EL = a.EL;
   if (a.gin.flags & kNicMultiWarp) {
     const int warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) & 31, W = a.W;
@@ -2273,8 +2287,7 @@ __device__ __forceinline__ void send_tile_combine_impl(const Args& a, const Map&
         const size_t r = size_t(s_tp[i0]);
         const size_t dst_off =
             a.gin.off_comb_gin + (size_t(a.rank) * TCAP * TOPK + r) * size_t(H) * 2;
-        const size_t src_off =
-            a.gin.off_stage_comb + (size_t(w) * TCAP * TOPK + r) * size_t(H) * 2;
+        const size_t src_off = a.gin.off_stage_comb + (size_t(w) * TCAP * TOPK + r) * size_t(H) * 2;
         const size_t bytes = size_t(n) * size_t(H) * 2;
         gin_put<false>(a, w, dst_off, src_off, bytes, kSigComb + a.rank, uint64_t(n),
                        rx_gin_ctx(a, m, w));
@@ -2605,8 +2618,8 @@ __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const
       const int single_wave_cap = async_nic_comb ? max_w0_groups : (2 * nworkers - 1);
       if (nwarp > single_wave_cap) {
         constexpr int kHiB = NT >= 8 ? 8 : 4;
-        int step = min(kHiB,
-                       min(hw, max(2, (nwarp + (async_nic_comb ? nworkers - 1 : 0)) / nworkers)));
+        int step =
+            min(kHiB, min(hw, max(2, (nwarp + (async_nic_comb ? nworkers - 1 : 0)) / nworkers)));
         if (async_nic_comb) {
           while (step < kHiB && step < hw && a.T * ((hw + step - 1) / step) > max_w0_groups) ++step;
         }
@@ -2665,7 +2678,8 @@ __device__ __forceinline__ void stream_combine_workers_impl(const Args& a, const
           __shfl_sync(0xffffffffu, reinterpret_cast<unsigned long long>(my_src), k);
       if (!p) continue;
       const int dk = __shfl_sync(0xffffffffu, my_d, k);
-      if (!wait_comb_peer_pf<1>(ctr, dk, k, TOPK, my_src, my_d, h8, 1, lane, rmask, pf_done, s_ok)) {
+      if (!wait_comb_peer_pf<1>(ctr, dk, k, TOPK, my_src, my_d, h8, 1, lane, rmask, pf_done,
+                                s_ok)) {
         timed_out = true;
         break;
       }
@@ -2738,8 +2752,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
   __shared__ unsigned long long s_st[16];
   if (__builtin_expect(a.stamps != nullptr, 0) && threadIdx.x < 16)
     s_st[threadIdx.x] = (threadIdx.x == 0) ? gtime() : 0ull;
-#define SM120_STAMP(idx)                                                                 \
-  do {                                                                                   \
+#define SM120_STAMP(idx)                                                                   \
+  do {                                                                                     \
     if (__builtin_expect(a.stamps != nullptr, 0) && threadIdx.x == 0) s_st[idx] = gtime(); \
   } while (0)
 
@@ -2802,11 +2816,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
   const int nsm = NT >= 8 ? int(gridDim.x) : int(gridDim.x) / 2;
 
   const int nfree_pf = nsm - ndisp;
-  const bool do_pf0 =
-      !p2p_ch && kPf0Bytes > 0 && EL <= 64 && nfree_pf > 0 &&
-      ((!a.gin.mask && a.T <= 16) ||
-       (a.gin.mask && (a.T <= 16 || ((a.gin.flags & kNicWaitPf) && a.T <= 128)))) &&
-      int(blockIdx.x) >= ndisp && int(blockIdx.x) < nsm && !poller;
+  const bool do_pf0 = !p2p_ch && kPf0Bytes > 0 && EL <= 64 && nfree_pf > 0 &&
+                      ((!a.gin.mask && a.T <= 16) ||
+                       (a.gin.mask && (a.T <= 16 || ((a.gin.flags & kNicWaitPf) && a.T <= 128)))) &&
+                      int(blockIdx.x) >= ndisp && int(blockIdx.x) < nsm && !poller;
   const bool need_rt_early =
       int(blockIdx.x) == route_block || do_pf0 ||
       (p2p_ch ? (int(blockIdx.x) < npush ||
@@ -2906,8 +2919,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
           }
           __syncthreads();
         }
-        if (int(blockIdx.x) < disp_ctas)
-          gin_first_p2p_ni(a, s_q, s_sc, s_rowk, s_dstk, disp_ctas);
+        if (int(blockIdx.x) < disp_ctas) gin_first_p2p_ni(a, s_q, s_sc, s_rowk, s_dstk, disp_ctas);
       }
     }
 #endif
@@ -2940,9 +2952,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
               s_dstk[warp] = dst;
 #if MEGAMOE_SM120_GIN_DEVICE
               if (is_gin(a, dst)) a.gin.cidx[t * TOPK + warp] = pk;
-              uint8_t* rec = is_gin(a, dst)
-                                 ? a.gin.stage_row + (size_t(dst) * PS + pk) * RX
-                                 : a.peers.pool[dst] + (sender_off + size_t(pk)) * RX;
+              uint8_t* rec = is_gin(a, dst) ? a.gin.stage_row + (size_t(dst) * PS + pk) * RX
+                                            : a.peers.pool[dst] + (sender_off + size_t(pk)) * RX;
 #else
               uint8_t* rec = a.peers.pool[dst] + (sender_off + size_t(pk)) * RX;
 #endif
@@ -2971,8 +2982,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 #endif
             uint8_t* ds = dx + XB;
             if (q < nq)
-              st_p2p_v4(reinterpret_cast<uint4*>(dx) + oq + q, reinterpret_cast<const uint4*>(s_q)[q],
-                        wt);
+              st_p2p_v4(reinterpret_cast<uint4*>(dx) + oq + q,
+                        reinterpret_cast<const uint4*>(s_q)[q], wt);
             else
               st_p2p_v4(reinterpret_cast<uint4*>(ds) + os + (q - nq),
                         reinterpret_cast<const uint4*>(s_sc)[q - nq], wt);
@@ -3013,9 +3024,9 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
 
   // ---------------- Phase 3: Wait for routing & build compact per-expert map
   {
-    const bool ok = wait_peers(
-        a, a.peers.route_flag[a.rank], epoch, kFlagRoute, kSigRoute, kErrRouteWait, a.gin.base_mask,
-        0u, a.gin.base_nctx, [ctr](int w) { return gin_cum(ctr)[w] + 1ull; });
+    const bool ok = wait_peers(a, a.peers.route_flag[a.rank], epoch, kFlagRoute, kSigRoute,
+                               kErrRouteWait, a.gin.base_mask, 0u, a.gin.base_nctx,
+                               [ctr](int w) { return gin_cum(ctr)[w] + 1ull; });
     if (threadIdx.x == 0) s_ok = ok;
   }
   __syncthreads();
@@ -3131,11 +3142,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
       const int nblk1 = 2 * I / kRowsPerItem, nblk2 = H / kRowsPerItem;
       const int lag0 = min(tiles_sum, (int(gridDim.x) + nblk1 - 1) / nblk1);
       const bool p2p_lag = p2p_ch && (45ll * a.T * TOPK * (1 + 2 * kXB) <= 3ll * kXB * EL * I);
-      const int lag1 = min(
-          lag0,
-          max(1, max(p2p_lag ? (int(gridDim.x) + nblk1 + nblk2 - 1) / (nblk1 + nblk2) + 1
-                             : int(gridDim.x) / (nblk1 + nblk2),
-                     int(gridDim.x) / (2 * nblk2))));
+      const int lag1 =
+          min(lag0, max(1, max(p2p_lag ? (int(gridDim.x) + nblk1 + nblk2 - 1) / (nblk1 + nblk2) + 1
+                                       : int(gridDim.x) / (nblk1 + nblk2),
+                               int(gridDim.x) / (2 * nblk2))));
       m.tiles_prefix[0] = 0;
 #if FLASHINFER_MEGAMOE_SM120_MAX_WORLD > 16
       m.gin_prefix[0] = 0;
@@ -3176,8 +3186,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     if (!poller &&
         ((a.gin.flags & (kNicWaitPf | kNicGateWaitPf)) || (!p2p_ch && !a.gin.mask && a.T >= 2)) &&
         int(blockIdx.x) >= int(gridDim.x) - 1 - nsm_pf) {
-      prefetch_wait_fc1(a, m, epoch, nsm_pf,
-                        !a.gin.mask || (!kGate && (a.gin.flags & kNicWaitPf)),
+      prefetch_wait_fc1(a, m, epoch, nsm_pf, !a.gin.mask || (!kGate && (a.gin.flags & kNicWaitPf)),
                         kGate && (a.gin.flags & kNicGateWaitPf) != 0);
     }
 #else
@@ -3222,8 +3231,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         [ctr, EL](int w) {
 #if MEGAMOE_SM120_GIN_DEVICE
           const int n = int(m.pk_off[w][EL - 1]) + int(m.cnt[w][EL - 1]);
-          return gin_cum(ctr)[kMaxWorld + w] +
-                 (is_rx_ch(m, w) ? 0ull : (unsigned long long)n);
+          return gin_cum(ctr)[kMaxWorld + w] + (is_rx_ch(m, w) ? 0ull : (unsigned long long)n);
 #else
           (void)ctr;
           (void)m;
@@ -3351,9 +3359,9 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             s_tok.c.p[tk] = pk;
           } else
 #endif
-          if (meta_ready) {
-            const int meta = *reinterpret_cast<const int*>(
-                pool + (size_t(w) * PS + pk) * RX + XB + sf_rx(H));
+              if (meta_ready) {
+            const int meta =
+                *reinterpret_cast<const int*>(pool + (size_t(w) * PS + pk) * RX + XB + sf_rx(H));
             s_tok.c.p[tk] = (meta / 8) * TOPK + (meta % 8);
           } else {
             s_tok.c.p[tk] = pk;
@@ -3369,8 +3377,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         if (!meta_ready && tk >= 0 && tk < ntok) {
           const int w = s_tok.c.w[tk];
           const int pk = s_tok.c.p[tk];
-          const int meta = ld_acquire_gpu(reinterpret_cast<const int*>(
-              pool + (size_t(w) * PS + pk) * RX + XB + sf_rx(H)));
+          const int meta = ld_acquire_gpu(
+              reinterpret_cast<const int*>(pool + (size_t(w) * PS + pk) * RX + XB + sf_rx(H)));
           s_tok.c.p[tk] = (meta / 8) * TOPK + (meta % 8);
         }
       }
@@ -3444,14 +3452,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             uint8_t sc0, sc1;
             const float inv0 = ue8m0_inv(am0, 448.f, sc0);
             const float inv1 = ue8m0_inv(am1, 448.f, sc1);
-            const uint32_t e0 =
-                cvt_e4m3x4(v0[0] * inv0, v0[2] * inv0, v0[4] * inv0, v0[6] * inv0);
-            const uint32_t o0 =
-                cvt_e4m3x4(v0[1] * inv0, v0[3] * inv0, v0[5] * inv0, v0[7] * inv0);
-            const uint32_t e1 =
-                cvt_e4m3x4(v1[0] * inv1, v1[2] * inv1, v1[4] * inv1, v1[6] * inv1);
-            const uint32_t o1 =
-                cvt_e4m3x4(v1[1] * inv1, v1[3] * inv1, v1[5] * inv1, v1[7] * inv1);
+            const uint32_t e0 = cvt_e4m3x4(v0[0] * inv0, v0[2] * inv0, v0[4] * inv0, v0[6] * inv0);
+            const uint32_t o0 = cvt_e4m3x4(v0[1] * inv0, v0[3] * inv0, v0[5] * inv0, v0[7] * inv0);
+            const uint32_t e1 = cvt_e4m3x4(v1[0] * inv1, v1[2] * inv1, v1[4] * inv1, v1[6] * inv1);
+            const uint32_t o1 = cvt_e4m3x4(v1[1] * inv1, v1[3] * inv1, v1[5] * inv1, v1[7] * inv1);
             uint32_t* d = reinterpret_cast<uint32_t*>(a.inter + r * size_t(I)) + (rb & ~3) * 16 +
                           q * 16 + (rb & 3) * 4;
             *reinterpret_cast<uint4*>(d) = make_uint4(e0, o0, e1, o1);
@@ -3462,10 +3466,10 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             uint8_t sc0, sc1;
             float inv0, inv1;
             if constexpr (kNv) {
-              const __nv_fp8_storage_t f0 = __nv_cvt_float_to_fp8(
-                  __fdiv_rn(am0, 6.f) * ginv2, __NV_SATFINITE, __NV_E4M3);
-              const __nv_fp8_storage_t f1 = __nv_cvt_float_to_fp8(
-                  __fdiv_rn(am1, 6.f) * ginv2, __NV_SATFINITE, __NV_E4M3);
+              const __nv_fp8_storage_t f0 =
+                  __nv_cvt_float_to_fp8(__fdiv_rn(am0, 6.f) * ginv2, __NV_SATFINITE, __NV_E4M3);
+              const __nv_fp8_storage_t f1 =
+                  __nv_cvt_float_to_fp8(__fdiv_rn(am1, 6.f) * ginv2, __NV_SATFINITE, __NV_E4M3);
               const float s0 = __half2float(__half(__nv_cvt_fp8_to_halfraw(f0, __NV_E4M3)));
               const float s1 = __half2float(__half(__nv_cvt_fp8_to_halfraw(f1, __NV_E4M3)));
               inv0 = s0 > 0.f ? __fdiv_rn(ginv2, s0) : 0.f;
@@ -3489,8 +3493,8 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
               const uint32_t sc0_hi = __shfl_xor_sync(qmask, uint32_t(sc0), 2);
               const uint32_t sc1_hi = __shfl_xor_sync(qmask, uint32_t(sc1), 2);
               if (q == 0)
-                a.inter_s[r * (I / 64) + rb] = uint32_t(sc0) | (sc0_hi << 8) |
-                                               (uint32_t(sc1) << 16) | (sc1_hi << 24);
+                a.inter_s[r * (I / 64) + rb] =
+                    uint32_t(sc0) | (sc0_hi << 8) | (uint32_t(sc1) << 16) | (sc1_hi << 24);
             } else {
               if (q == 0)
                 reinterpret_cast<uint16_t*>(a.inter_s + r * (I / 128))[rb] =
@@ -3570,14 +3574,12 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
               const int w = s_tok.c.w[tk];
               if (!is_rx_gin(m, w)) continue;
               const uint4 out4 = reinterpret_cast<const uint4*>(&s_fc2[tk][0])[q];
-              __nv_bfloat16* dst =
-                  a.gin.stage_comb + (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H;
+              __nv_bfloat16* dst = a.gin.stage_comb + (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H;
               st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4, true);
             }
             __threadfence_system();
             __syncthreads();
-            if (threadIdx.x == 0)
-              s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
+            if (threadIdx.x == 0) s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
             __syncthreads();
             if (s_last) send_tile_combine<kTileN, kGate>(a, m, s_tok.c.w, s_tok.c.p, ntok);
 #endif
@@ -3621,10 +3623,9 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             }
             __nv_bfloat16* dst =
 #if MEGAMOE_SM120_GIN_DEVICE
-                is_rx_gin(m, w) ? a.gin.stage_comb + (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H
-                                :
+                is_rx_gin(m, w) ? a.gin.stage_comb + (size_t(w) * TCAP * TOPK + s_tok.c.p[tk]) * H :
 #endif
-                                  a.peers.comb[w] + size_t(s_tok.c.p[tk]) * H;
+                                a.peers.comb[w] + size_t(s_tok.c.p[tk]) * H;
             st_p2p_v4(reinterpret_cast<uint4*>(dst + rb * kRowsPerItem + q * 8), out4, w != a.rank);
           }
           if (!rx_gin_mask_of(m)) {
@@ -3633,13 +3634,11 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
             __threadfence_system();
             __syncthreads();
 #if MEGAMOE_SM120_GIN_DEVICE
-            if (threadIdx.x == 0)
-              s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
+            if (threadIdx.x == 0) s_last = (atomicAdd(ctr + kCtrTile + tile_g, 1) == nblk2 - 1);
             __syncthreads();
             if (s_last) send_tile_combine<kTileN, kGate>(a, m, s_tok.c.w, s_tok.c.p, ntok);
 #endif
-            if (threadIdx.x == 0)
-              s_item = (atomicAdd(ctr + kCtrL2Done, 1) == n2 - 1);
+            if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrL2Done, 1) == n2 - 1);
             __syncthreads();
             if (s_item && int(threadIdx.x) < W && !is_rx_gin(m, int(threadIdx.x))) {
               st_release_sys(a.peers.comb_flag[threadIdx.x] + a.rank, epoch);
@@ -3654,8 +3653,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
     if (kSplitFc2 || !rx_gin_mask_of(m)) {
       if (did_p2p_comb) __threadfence_system();
       __syncthreads();
-      if (threadIdx.x == 0)
-        s_item = (atomicAdd(ctr + kCtrL2Done, 1) == int(gridDim.x) - 1);
+      if (threadIdx.x == 0) s_item = (atomicAdd(ctr + kCtrL2Done, 1) == int(gridDim.x) - 1);
       __syncthreads();
       if (s_item && int(threadIdx.x) < W) {
         const int d = (a.rank + 1 + int(threadIdx.x)) % W;
@@ -3700,8 +3698,7 @@ __global__ void __launch_bounds__(kWarps * 32, ctas_per_sm<kTileN>())
         }
         __syncthreads();
       }
-      if (s_ok && (!comb_poller_cta || warp > 0))
-        stream_combine_workers<NT, kGate>(a, s_rt, &s_ok);
+      if (s_ok && (!comb_poller_cta || warp > 0)) stream_combine_workers<NT, kGate>(a, s_rt, &s_ok);
     }
     if (s_ok && !(comb_poller_cta && warp == 0) && threadIdx.x == 0) {
       if ((static_cast<uint32_t>(ld_acquire_gpu(ctr + kCtrCombMask)) & all_mask) != all_mask) {

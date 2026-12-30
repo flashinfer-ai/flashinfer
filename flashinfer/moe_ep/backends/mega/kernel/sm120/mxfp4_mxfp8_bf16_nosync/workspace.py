@@ -455,9 +455,7 @@ class NosyncWorkspace:
                 inter_scale,
             )
             return
-        force_all_gin = (
-            self._all_gin_min_t > 0 and uniform_t >= self._all_gin_min_t
-        )
+        force_all_gin = self._all_gin_min_t > 0 and uniform_t >= self._all_gin_min_t
         self.module.megamoe_sm120_mxfp4_fused(
             y,
             x_bf16,

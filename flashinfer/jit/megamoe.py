@@ -349,7 +349,9 @@ def gen_megamoe_sm90_mxfp4_module(
     )
 
 
-_SM120_MIN_NCCL_VERSION = 23007  # NCCL >= 2.30.7 (2.32.7+ recommended for multi-conn GIN)
+_SM120_MIN_NCCL_VERSION = (
+    23007  # NCCL >= 2.30.7 (2.32.7+ recommended for multi-conn GIN)
+)
 
 
 def _sm120_nccl() -> tuple[Path, Path, int]:

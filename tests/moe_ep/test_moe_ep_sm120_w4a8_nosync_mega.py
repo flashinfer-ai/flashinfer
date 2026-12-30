@@ -967,6 +967,7 @@ def _standalone_worker(rank, args, init_method):
 
     ep = args.ep
     torch.cuda.set_device(rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
     dist.init_process_group(
         "nccl",
         init_method=init_method,

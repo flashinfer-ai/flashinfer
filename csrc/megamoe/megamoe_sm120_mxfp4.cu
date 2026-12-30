@@ -97,34 +97,33 @@ static int select_auto_nt(int W, int H, int I, bool has_gin, float e) {
     if (W <= 8) {
       if (!has_gin) {
         if (H >= 5120) return e <= 4.f ? 1 : e < 16.f ? 2 : e <= 32.f ? 4 : 8;
-        if (I >= 2048)
-          return e <= 8.f ? 1 : e <= 16.f ? 2 : (e > 32.f && e < 60.f) ? 8 : 4;
+        if (I >= 2048) return e <= 8.f ? 1 : e <= 16.f ? 2 : (e > 32.f && e < 60.f) ? 8 : 4;
         return e <= 4.f ? 1 : e <= 16.f ? 2 : (e >= 24.f && e < 40.f) ? 8 : 4;
       }
-      return H >= 5120 ? (e <= 8.f ? 1 : e < 16.f ? 2 : e <= 32.f ? 4 : 8)
-                       : (e <= 4.f ? 1 : e <= 16.f ? 2 : e <= 32.f ? 4 : 8);
+      return H >= 5120 ? (e <= 8.f    ? 1
+                          : e < 16.f  ? 2
+                          : e <= 32.f ? 4
+                                      : 8)
+                       : (e <= 4.f    ? 1
+                          : e <= 16.f ? 2
+                          : e <= 32.f ? 4
+                                      : 8);
     }
     if (W <= 16) {
       if (I >= 2048) {
         if (H >= 5120) return e <= 8.f ? 1 : e <= 16.f ? 2 : e <= 32.f ? 4 : 8;
-        return e < 8.f ? 1
-               : e <= 16.f ? 2
-               : e < 24.f ? 4
+        return e < 8.f                                        ? 1
+               : e <= 16.f                                    ? 2
+               : e < 24.f                                     ? 4
                : (e <= 64.f || e >= (s::kNv ? 120.f : 110.f)) ? 8
-                                                               : 4;
+                                                              : 4;
       }
       return e < 5.f ? 1 : e < 60.f ? 2 : e < (s::kNv ? 80.f : 70.f) ? 4 : 8;
     }
     if (I >= 2048) {
       if (H >= 5120)
-        return e < 8.f ? 1
-               : e < 16.f ? 2
-               : (!s::kNv || e <= 96.f || e >= 120.f) ? 8
-                                                      : 4;
-      return e <= 16.f ? 1
-             : e <= 64.f ? 2
-             : (e <= 104.f || e >= (s::kNv ? 240.f : 220.f)) ? 8
-                                                             : 4;
+        return e < 8.f ? 1 : e < 16.f ? 2 : (!s::kNv || e <= 96.f || e >= 120.f) ? 8 : 4;
+      return e <= 16.f ? 1 : e <= 64.f ? 2 : (e <= 104.f || e >= (s::kNv ? 240.f : 220.f)) ? 8 : 4;
     }
     return e <= 12.f ? 1 : (e <= (s::kNv ? 140.f : 160.f) ? 2 : 8);
   }
@@ -154,9 +153,8 @@ static int sm120_grid_size(int dev) {
 
 template <int kTileN, bool kGate = false>
 static void sm120_launch(s::Args& a, int dev, cudaStream_t stream) {
-  s::sm120_mega_moe_kernel<kTileN, kGate>
-      <<<sm120_grid_size<kTileN, kGate>(dev), s::kWarps * 32, s::tile_smem_bytes<kTileN>(),
-         stream>>>(a);
+  s::sm120_mega_moe_kernel<kTileN, kGate><<<sm120_grid_size<kTileN, kGate>(dev), s::kWarps * 32,
+                                            s::tile_smem_bytes<kTileN>(), stream>>>(a);
   TVM_FFI_ICHECK_EQ(cudaGetLastError(), cudaSuccess);
 }
 
@@ -178,19 +176,16 @@ static void sm120_launch_gated(s::Args& a, int dev, cudaStream_t stream, bool gi
   }
 }
 
-void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf16,
-                               tvm::ffi::TensorView x_q, tvm::ffi::TensorView x_sf,
-                               tvm::ffi::TensorView topk_ids, tvm::ffi::TensorView topk_weights,
-                               tvm::ffi::TensorView symm_buffer,
-                               tvm::ffi::Array<int64_t> symm_buffer_ptrs, int64_t rank_idx,
-                               tvm::ffi::TensorView l1_weights, tvm::ffi::TensorView l2_weights,
-                               tvm::ffi::TensorView l1_scales, tvm::ffi::TensorView l2_scales,
-                               tvm::ffi::TensorView l1_alpha, tvm::ffi::TensorView l2_alpha,
-                               double input_scale, double inter_scale,
-                               tvm::ffi::Array<int64_t> offsets, tvm::ffi::Array<int64_t> dims,
-                               int64_t num_tokens, int64_t uniform_t, double activation_clamp,
-                               tvm::ffi::Array<int64_t> gin, int64_t tokens_per_item,
-                               bool force_all_gin) {
+void megamoe_sm120_mxfp4_fused(
+    tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf16, tvm::ffi::TensorView x_q,
+    tvm::ffi::TensorView x_sf, tvm::ffi::TensorView topk_ids, tvm::ffi::TensorView topk_weights,
+    tvm::ffi::TensorView symm_buffer, tvm::ffi::Array<int64_t> symm_buffer_ptrs, int64_t rank_idx,
+    tvm::ffi::TensorView l1_weights, tvm::ffi::TensorView l2_weights,
+    tvm::ffi::TensorView l1_scales, tvm::ffi::TensorView l2_scales, tvm::ffi::TensorView l1_alpha,
+    tvm::ffi::TensorView l2_alpha, double input_scale, double inter_scale,
+    tvm::ffi::Array<int64_t> offsets, tvm::ffi::Array<int64_t> dims, int64_t num_tokens,
+    int64_t uniform_t, double activation_clamp, tvm::ffi::Array<int64_t> gin,
+    int64_t tokens_per_item, bool force_all_gin) {
   TVM_FFI_ICHECK_EQ(offsets.size(), kNumSm120Offsets);
   TVM_FFI_ICHECK_EQ(dims.size(), 5);
   const int world = static_cast<int>(symm_buffer_ptrs.size());
@@ -262,8 +257,7 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf
     max_nic_peers = (gin.size() >= 5 && gin[4] > 0) ? static_cast<int>(gin[4]) : local_nic_peers;
     TVM_FFI_ICHECK(max_nic_peers >= local_nic_peers);
     TVM_FFI_ICHECK(!((base_gin_mask >> rank_idx) & 1u)) << "a rank cannot reach itself over GIN";
-    const uint32_t all_gin_mask =
-        ((world == 32 ? ~0u : ((1u << world) - 1u)) ^ (1u << rank_idx));
+    const uint32_t all_gin_mask = ((world == 32 ? ~0u : ((1u << world) - 1u)) ^ (1u << rank_idx));
     const bool use_all_gin =
         force_all_gin && (max_nic_peers != 0) && (a.gin.comm != nullptr) && (raw_nctx > 0);
     eff_gin_mask = use_all_gin ? all_gin_mask : base_gin_mask;
@@ -293,7 +287,8 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf
   }
   for (int w = 0; w < world; ++w) {
     char* b = reinterpret_cast<char*>(symm_buffer_ptrs[w]);
-    if (b == nullptr || ((base_gin_mask >> w) & 1u)) continue;  // base GIN peer: no load/store mapping
+    if (b == nullptr || ((base_gin_mask >> w) & 1u))
+      continue;  // base GIN peer: no load/store mapping
     a.peers.pool[w] = reinterpret_cast<uint8_t*>(b + offsets[kOffPool]);
     a.peers.recv_flag[w] = reinterpret_cast<int*>(b + offsets[kOffRecvFlag]);
     a.peers.comb[w] = reinterpret_cast<__nv_bfloat16*>(b + offsets[kOffComb]);
@@ -308,11 +303,10 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf
 
   // Rank-uniform batch size for host-side tile width, chunk threshold, and NIC policy decisions.
   const int nt_t = static_cast<int>(uniform_t >= 0 ? uniform_t : num_tokens);
-  const int width = tokens_per_item
-                        ? static_cast<int>(tokens_per_item)
-                        : select_auto_nt(world, hidden, inter, eff_gin_mask != 0,
-                                         static_cast<float>(nt_t) * a.TOPK / a.EL) *
-                              s::kTile;
+  const int width = tokens_per_item ? static_cast<int>(tokens_per_item)
+                                    : select_auto_nt(world, hidden, inter, eff_gin_mask != 0,
+                                                     static_cast<float>(nt_t) * a.TOPK / a.EL) *
+                                          s::kTile;
   const int nt = width / s::kTile;
 
   // Dynamic chunk threshold + physical NIC policy (all ranks agree via eff_max_nic_peers & nt_t).
@@ -321,13 +315,11 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf
       static_cast<size_t>(a.EL) * 3 * static_cast<size_t>(hidden) * static_cast<size_t>(inter) / 2;
   if (eff_gin_mask) {
     if (!s::kA4 && nt != 4 && eff_max_nic_peers > s::kNicHighFanoutPeers) {
-      const size_t max_by_weight =
-          (weight_bytes * size_t(s::kNicHighFanoutW4A8MaxCommBps)) / 10000;
+      const size_t max_by_weight = (weight_bytes * size_t(s::kNicHighFanoutW4A8MaxCommBps)) / 10000;
       if (max_by_weight < chunk_bytes) chunk_bytes = max_by_weight;
     } else if (s::kA4 || eff_max_nic_peers <= raw_nctx) {
       const size_t max_by_weight = (weight_bytes * size_t(s::kNicUnchunkedMaxCommBps)) / 10000;
-      const size_t max_by_nic =
-          (s::kNicWaitPfMaxBytes * size_t(world)) / size_t(eff_max_nic_peers);
+      const size_t max_by_nic = (s::kNicWaitPfMaxBytes * size_t(world)) / size_t(eff_max_nic_peers);
       size_t dyn_bytes = std::min(max_by_weight, max_by_nic);
       if (s::kA4 && eff_max_nic_peers <= s::kWarps) {
         const size_t sf_weight =
@@ -351,9 +343,9 @@ void megamoe_sm120_mxfp4_fused(tvm::ffi::TensorView y, tvm::ffi::TensorView x_bf
         (static_cast<size_t>(nt_t) * a.TOPK * size_t(nic_peers) * size_t(hidden) * 2) /
         size_t(world);
     int eff_nctx = raw_nctx;
-    a.gin.flags = compute_nic_policy(nic_peers, eff_max_nic_peers, p2p_peers, disp_bytes,
-                                     nic_disp_bytes, nic_comb_bytes, weight_bytes, raw_nctx,
-                                     gin_gate, eff_nctx);
+    a.gin.flags =
+        compute_nic_policy(nic_peers, eff_max_nic_peers, p2p_peers, disp_bytes, nic_disp_bytes,
+                           nic_comb_bytes, weight_bytes, raw_nctx, gin_gate, eff_nctx);
     a.gin.nctx = eff_nctx;
   }
   const bool want_p2p_ch = (eff_gin_mask == 0) && (max_nic_peers == 0) &&
