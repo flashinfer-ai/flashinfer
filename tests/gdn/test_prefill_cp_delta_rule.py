@@ -1117,7 +1117,7 @@ def test_cp_delta_rule_external_state_dtype(
 
 @torch.inference_mode()
 def test_cp_delta_rule_public_wrapper_refuses_a_misaligned_gate():
-    """A contiguous gate off its 16-byte boundary is refused despite `_skip_check`."""
+    """A contiguous gate off its 16-byte boundary is refused."""
     device = torch.device("cuda")
     if get_compute_capability(device)[0] != 8:
         pytest.skip("the SM8x CP stages check their pointer alignment")
