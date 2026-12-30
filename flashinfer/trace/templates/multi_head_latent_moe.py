@@ -135,6 +135,11 @@ _TRACES = {
 
 
 def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
+    # Localized-only SM100 weights hold sharded domain tuples with no contiguous
+    # (w13, w2) tensors matching this schema; skip Apply/trace rather than
+    # synthesizing metadata-only placeholders.
+    if isinstance(weights, tuple) or not weights.experts:
+        return None
     backend = weights.backend
     precision = getattr(weights, "quantization", "bf16")
     if precision != "bf16":

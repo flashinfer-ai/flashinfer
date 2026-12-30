@@ -113,7 +113,7 @@ before it; `benchmarks/bench_mega_gate_sm12x.py` measures without PDL unless
 `--pdl` is given.
 
 Kernels are compiled once per schedule and input signature through
-FlashInfer's persistent CuTe DSL cache (`cached_ops/sm12x_mega_gate_v1_sm120a_cute_dsl/`);
+FlashInfer's persistent CuTe DSL cache (`cached_ops/sm12x_mega_gate_v1_<environment>_sm120a_cute_dsl/`);
 the token count is a runtime argument.
 
 ## Workspace

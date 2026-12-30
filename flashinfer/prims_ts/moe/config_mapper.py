@@ -1611,8 +1611,8 @@ def _ensure_config_task_manager_buildable(
 ) -> None:
     validation_top_k = max(1, int(top_k or 1))
     validation_num_experts = max(validation_top_k, int(num_experts or 2))
-    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
-        _exhaustive_deadlock_race_check_enabled,
+    from flashinfer.prims_ts.batched_gemm.compile_settings import (
+        gemm_exhaustive_checks_enabled,
     )
 
     # The validation schedule must not depend on num_tokens. The builder only
@@ -1622,7 +1622,7 @@ def _ensure_config_task_manager_buildable(
         tuple(sorted(spec.kwargs.items())),
         validation_top_k,
         validation_num_experts,
-        _exhaustive_deadlock_race_check_enabled(),
+        gemm_exhaustive_checks_enabled(),
     )
     cached = _TASK_MANAGER_VALIDATION_CACHE.get(key, _VALIDATION_CACHE_MISS)
     if cached is not _VALIDATION_CACHE_MISS:
