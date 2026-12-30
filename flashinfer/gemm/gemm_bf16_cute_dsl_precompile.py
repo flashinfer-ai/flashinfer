@@ -189,7 +189,13 @@ class _CompileWorkers:
     """
 
     _ENTRY = (
-        "import pickle, sys; sys.path = pickle.load(sys.stdin.buffer); "
+        "import os, pickle, sys; "
+        f"os.name == 'nt' and os.environ.get({_WORKER_ENV!r}) == '1' and ("
+        "sys.stdout and sys.stdout.flush(), "
+        f"os.environ.__setitem__({_WORKER_ENV!r}, str(os.dup(1))), "
+        "os.dup2(2, 1)"
+        "); "
+        "sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_main; "
         "_worker_main()"
     )
@@ -206,26 +212,45 @@ class _CompileWorkers:
         self._busy_lock = busy_lock
         try:
             for _ in range(workers):
-                read_fd, write_fd = os.pipe()
-                try:
+                if os.name == "nt":
+                    # Windows Popen does not support pass_fds; carry the result
+                    # stream on stdout and move it off fd 1 in _ENTRY before
+                    # importing FlashInfer or compiling.
                     proc = subprocess.Popen(
                         [sys.executable, "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
-                        pass_fds=(write_fd,),
+                        stdout=subprocess.PIPE,
                         env=dict(
                             env,
                             **{
-                                _WORKER_ENV: str(write_fd),
+                                _WORKER_ENV: "1",
                                 _PARENT_ENV: str(os.getpid()),
                             },
                         ),
                     )
-                except BaseException:
-                    os.close(read_fd)
-                    raise
-                finally:
-                    os.close(write_fd)
-                self._workers.append((proc, os.fdopen(read_fd, "rb")))
+                    out = proc.stdout
+                else:
+                    read_fd, write_fd = os.pipe()
+                    try:
+                        proc = subprocess.Popen(
+                            [sys.executable, "-c", self._ENTRY],
+                            stdin=subprocess.PIPE,
+                            pass_fds=(write_fd,),
+                            env=dict(
+                                env,
+                                **{
+                                    _WORKER_ENV: str(write_fd),
+                                    _PARENT_ENV: str(os.getpid()),
+                                },
+                            ),
+                        )
+                    except BaseException:
+                        os.close(read_fd)
+                        raise
+                    finally:
+                        os.close(write_fd)
+                    out = os.fdopen(read_fd, "rb")
+                self._workers.append((proc, out))
                 # The caller's import paths: editable/source installs load the
                 # same FlashInfer in the workers. A worker that already exited
                 # is noticed by its driver thread.

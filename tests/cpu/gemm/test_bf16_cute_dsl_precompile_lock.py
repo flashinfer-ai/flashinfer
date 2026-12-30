@@ -112,6 +112,8 @@ def test_busy_lock_retries_when_the_holder_unlinks_the_path(echo_workers):
     """A holder whose release unlinks the lock file (as some filelock versions
     do) must not leave the busy lock on the deleted inode: it would no longer
     exclude a process that opens the path afresh."""
+    if os.name == "nt":
+        pytest.skip("unlinking an open lock file is not supported on Windows")
     import fcntl
 
     path = pre._precompile_lock_path()
