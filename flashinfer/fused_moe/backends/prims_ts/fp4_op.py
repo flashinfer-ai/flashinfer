@@ -570,6 +570,8 @@ def prims_ts_fp4_block_scale_moe(
         Precomputed expert indices when not routing from logits.
     topk_weights : Optional[torch.Tensor]
         Precomputed routing weights when not routing from logits.
+        Separate and deferred finalization preserve unpacked FP32 or BF16
+        weights. Fused FC2 finalization uses BF16 weights.
     num_fused_shared_experts : Optional[int]
         Number of fused shared experts (default ``None`` / ``0``).
 

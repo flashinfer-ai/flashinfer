@@ -296,6 +296,8 @@ def test_fused_finalize_replay(
         torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
     partials = run(do_finalize=False)
     assert len(partials) == 3 and partials[0].numel() > 0
+    # A deferred reduction consumes the caller's weights in the router dtype.
+    torch.testing.assert_close(partials[1], router_weights, rtol=0, atol=0)
 
     if layout == "BlockMajorK" and tactic == [1024, 0]:
         # Retain two captures and replay them on independent caller streams.
