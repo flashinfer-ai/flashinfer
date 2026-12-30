@@ -1556,3 +1556,39 @@ def test_balanced_direct_publish_config_contracts():
         "raster_wide_tma": True,
         "raster_parts": 2,
     }
+
+
+@gpu
+def test_k2_reset_counters_keeps_memset_node_in_cuda_graph():
+    from flashinfer.experimental.attn_scores.prims_ts.tools import (
+        bench_prims_ts_attn_score as bench,
+    )
+
+    dummy = torch.ones((64,), dtype=torch.float32, device="cuda")
+    pitched = torch.full((1, 64), 0x5A, dtype=torch.int64, device="cuda")
+    cases = [
+        (torch.full((256,), 7, dtype=torch.int32, device="cuda"), None),
+        (torch.full((1, 2), 7, dtype=torch.int32, device="cuda"), None),
+        (pitched[:, :8], pitched[:, 8:]),
+    ]
+    for target, untouched in cases:
+        bench._reset_counters(target)
+        dummy.add_(1.0)
+        torch.cuda.synchronize()
+        target.fill_(7)
+        if untouched is not None:
+            untouched.fill_(0x5A)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            bench._reset_counters(target)
+            dummy.add_(1.0)
+
+        guard = bench.K2ResetGuard.from_graph(graph)
+        assert guard.captured == {"K2": 1, "memset": 1}
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.all(target == 0)
+        if untouched is not None:
+            assert torch.all(untouched == 0x5A)

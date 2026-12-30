@@ -2467,12 +2467,19 @@ def _reset_counters(tensor):
     A memset is a completion dependency for the following scorer, including
     PDL launches. A reset kernel can overlap K2 and charge its wait to K2's
     CUPTI interval. Row headers use a pitched memset to preserve the records.
+    Single-row resets split even byte widths across two contiguous rows so
+    PyTorch's CUDA graph capture keeps them as memset nodes instead of
+    rewriting 1D memsets into ATen fill kernels.
     """
     from cuda.bindings import runtime
 
     width = tensor.shape[-1] * tensor.element_size()
     height = tensor.numel() // tensor.shape[-1]
     pitch = tensor.stride(0) * tensor.element_size() if tensor.ndim > 1 else width
+    if height == 1 and width >= 2 and width % 2 == 0:
+        width //= 2
+        pitch = width
+        height = 2
     stream = torch.cuda.current_stream(tensor.device).cuda_stream
     (status,) = runtime.cudaMemset2DAsync(
         tensor.data_ptr(), pitch, 0, width, height, stream
