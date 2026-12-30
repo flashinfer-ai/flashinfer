@@ -20,7 +20,8 @@ import functools
 
 from ..jit.cute_dsl_aot import CuteDslAOTOperation
 
-_ARCHS = frozenset({"sm100a", "sm103a"})
+_ARCHS = frozenset({"sm100a", "sm103a", "sm120a"})
+_SPLITK_ARCHS = frozenset({"sm100a", "sm103a"})
 _MODULES = {
     "direct": "bf16_gemm_direct",
     "warp_splitk": "bf16_gemm_warp_splitk",
@@ -110,5 +111,7 @@ BF16_CUTE_DSL_AOT_OPERATIONS = (
     CuteDslAOTOperation(
         _MODULES["warp_splitk"], _ARCHS, _warp_splitk_configs, make_bf16_spec
     ),
-    CuteDslAOTOperation(_MODULES["splitk"], _ARCHS, _splitk_configs, make_bf16_spec),
+    CuteDslAOTOperation(
+        _MODULES["splitk"], _SPLITK_ARCHS, _splitk_configs, make_bf16_spec
+    ),
 )

@@ -516,6 +516,128 @@ def test_bf16_form_list_is_current():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "arch,cc,sm_count",
+    [
+        ("sm100a", (10, 0), 148),
+        ("sm103a", (10, 3), 160),
+        ("sm120a", (12, 0), 36),
+        ("sm120a", (12, 0), 110),
+        ("sm120a", (12, 0), 170),
+        ("sm120a", (12, 0), 188),
+    ],
+)
+def test_bf16_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
+    """For covered dense model shapes, every direct and warp_splitk kernel
+    mm_bf16's cute-dsl runners launch untuned or profile (BF16, PDL, no bias)
+    is packaged under the name and source hash the runtime looks up."""
+    pytest.importorskip("cutlass")
+    import contextlib
+    import types
+    from dataclasses import astuple
+
+    import torch
+
+    from flashinfer.fused_moe.utils import get_hybrid_num_tokens_buckets
+    from flashinfer.gemm.gemm_base import (
+        _CUTE_DSL_BF16_MAX_M,
+        _deepest_stage_per_config,
+    )
+    from flashinfer.gemm.gemm_bf16_cute_dsl_aot import (
+        BF16_CUTE_DSL_AOT_OPERATIONS as operations,
+    )
+    from flashinfer.gemm.kernels import dense_bf16_gemm_direct as kd
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as kw
+
+    smem_optin = 101376 if cc[0] == 12 else 232448
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: types.SimpleNamespace(
+            multi_processor_count=sm_count,
+            major=cc[0],
+            minor=cc[1],
+            shared_memory_per_block_optin=smem_optin,
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: cc)
+    monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    kw._smem_capacity_of.cache_clear()
+    try:
+        ops_by_name = {op.module_name: op for op in operations}
+        direct_op = ops_by_name["bf16_gemm_direct"]
+        warp_op = ops_by_name["bf16_gemm_warp_splitk"]
+        splitk_op = ops_by_name["bf16_gemm_splitk"]
+        assert arch in direct_op.architectures
+        assert arch in warp_op.architectures
+        assert (arch in splitk_op.architectures) == (cc[0] != 12)
+
+        direct_configs = direct_op.configs(arch)
+        warp_configs = warp_op.configs(arch)
+        assert direct_configs and warp_configs
+
+        if cc[0] == 12:
+            assert not splitk_op.configs(arch)
+            assert cute_dsl_aot.provider_cute_dsl_targets("sm120f") == ("sm120a",)
+            # Every SM120 warp_splitk form must fit SM120's 99 KB SMEM bound.
+            for _, params in warp_configs.values():
+                tactic = kw.WarpSplitKTactic(*params["tactic"])
+                assert kw._smem_bytes(tactic) <= 101376
+
+        buckets = set(get_hybrid_num_tokens_buckets(_CUTE_DSL_BF16_MAX_M))
+        requested_direct = set()
+        requested_warp = set()
+        # Llama-3.1-8B TP1 and Qwen3-8B TP1 dense projections.
+        for n, k in (
+            (6144, 4096),
+            (4096, 4096),
+            (28672, 4096),
+            (4096, 14336),
+            (4096, 12288),
+        ):
+            for m in (1, 2, 3, 4, 8, 16, 17, 32):
+                tune = m in buckets
+                if kd.is_direct_bf16_gemm_candidate_sm100(m, n):
+                    default = kd.default_tactic(m, n, k)
+                    tactics = kd.autotune_tactics(m, n, k) if tune else []
+                    for t in (*tactics, default):
+                        requested_direct.add(
+                            kd._disk_kernel_name(torch.bfloat16, k, t, True)
+                        )
+                default = kw.default_tactic(m, n, k)
+                tactics = [astuple(t) for t in kw.autotune_tactics(m, n, k)]
+                tactics = _deepest_stage_per_config(tactics, 3) if tune else []
+                for t in (*tactics, astuple(default)):
+                    requested_warp.add(
+                        kw._disk_kernel_name(
+                            torch.bfloat16,
+                            k,
+                            kw.WarpSplitKTactic(*t),
+                            True,
+                            False,
+                        )
+                    )
+        assert requested_direct <= set(direct_configs), sorted(
+            requested_direct - set(direct_configs)
+        )[:5]
+        assert requested_warp <= set(warp_configs), sorted(
+            requested_warp - set(warp_configs)
+        )[:5]
+
+        direct_spec = direct_op.make_spec(next(iter(direct_configs.values())))
+        assert direct_spec.expected_meta[
+            "source_sha256"
+        ] == cute_dsl_core._hash_source_files(kd._cache_key_files())
+        warp_spec = warp_op.make_spec(next(iter(warp_configs.values())))
+        assert warp_spec.expected_meta[
+            "source_sha256"
+        ] == cute_dsl_core._hash_source_files(kw._cache_key_files())
+    finally:
+        kw._smem_capacity_of.cache_clear()
+
+
+@pytest.mark.cpu_only
 def test_sparse_mla_row_plans_mirror_prepare():
     from flashinfer.attention.prims_ts_mla_decode_aot import _row_plans
 

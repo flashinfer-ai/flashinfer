@@ -100,8 +100,12 @@ for _name, _dims in _DENSE_MODELS.items():
         MODEL_SHAPES[f"{_name}/tp{_tp}"] = _dense_tp(*_dims, _tp)
 
 #: Blackwell parts the provider targets; tactic pruning depends on the count.
-SM_COUNTS = (148, 152, 160)
-ARCHS = {"sm100a": (10, 0), "sm103a": (10, 3)}
+SM_COUNTS = {
+    "sm100a": (148, 152, 160),
+    "sm103a": (148, 152, 160),
+    "sm120a": (36, 84, 110, 170, 188),
+}
+ARCHS = {"sm100a": (10, 0), "sm103a": (10, 3), "sm120a": (12, 0)}
 
 OUT = (
     Path(__file__).resolve().parents[1]
@@ -110,12 +114,13 @@ OUT = (
 
 
 def _fake_device(cc, sm_count):
+    smem_optin = 101376 if cc[0] == 12 else 232448
     torch.cuda.get_device_properties = lambda *a, **k: types.SimpleNamespace(
         multi_processor_count=sm_count,
         major=cc[0],
         minor=cc[1],
         name="fake",
-        shared_memory_per_block_optin=232448,
+        shared_memory_per_block_optin=smem_optin,
         total_memory=180 << 30,
         L2_cache_size=128 << 20,
     )
@@ -135,8 +140,13 @@ def _forms_for(cc, sm_count, shapes):
     from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as ks
     from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as kw
 
-    ks._max_active_clusters = lambda device_index, split_k: sm_count // split_k
-    arch = ks._arch(0)
+    # _smem_capacity_of caches per device index; clear across fake architectures
+    # so SM120 uses its 99 KB per-CTA SMEM bound instead of SM100's 227 KB.
+    kw._smem_capacity_of.cache_clear()
+    has_splitk = cc[0] != 12
+    if has_splitk:
+        ks._max_active_clusters = lambda device_index, split_k: sm_count // split_k
+        arch = ks._arch(0)
     # Row-major A and out, column-major B (mm_bf16(a, w.t())).
     leading_dims = (2, 1, 1)
     buckets = set(get_hybrid_num_tokens_buckets(_CUTE_DSL_BF16_MAX_M))
@@ -162,38 +172,49 @@ def _forms_for(cc, sm_count, shapes):
             except ValueError:
                 default = None
             if default is not None:
-                tactics = [astuple(t) for t in kw.autotune_tactics(m, n, k)]
-                tactics = _deepest_stage_per_config(tactics, 3) if tune else []
+                tactics = (
+                    _deepest_stage_per_config(
+                        [astuple(t) for t in kw.autotune_tactics(m, n, k)], 3
+                    )
+                    if tune
+                    else []
+                )
                 for t in (*tactics, astuple(default)):
                     forms["warp_splitk"].add((k, t))
-        for m in range(1, ks._MAX_M + 1):
-            tune = m in splitk_buckets
-            try:
-                default = ks.default_tactic(m, n, k)
-            except ValueError:
-                continue
-            tactics = []
-            if tune:
-                tactics = list(
-                    dict.fromkeys(
-                        astuple(t) for t in (default, *ks.autotune_tactics(m, n, k))
+        if has_splitk:
+            for m in range(1, ks._MAX_M + 1):
+                tune = m in splitk_buckets
+                try:
+                    default = ks.default_tactic(m, n, k)
+                except ValueError:
+                    continue
+                tactics = []
+                if tune:
+                    tactics = list(
+                        dict.fromkeys(
+                            astuple(t) for t in (default, *ks.autotune_tactics(m, n, k))
+                        )
                     )
-                )
-                tactics = _deepest_stage_per_config(tactics, 3)
-            for t in (*tactics, astuple(default)):
-                forms["splitk"].add((t, leading_dims, arch))
+                    tactics = _deepest_stage_per_config(tactics, 3)
+                for t in (*tactics, astuple(default)):
+                    forms["splitk"].add((t, leading_dims, arch))
     return forms
 
 
 def generate():
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as kw
+
     shapes = sorted({s for model in MODEL_SHAPES.values() for s in model})
     result = {}
-    for arch, cc in ARCHS.items():
-        union = {"direct": set(), "warp_splitk": set(), "splitk": set()}
-        for sm_count in SM_COUNTS:
-            for family, forms in _forms_for(cc, sm_count, shapes).items():
-                union[family] |= forms
-        result[arch] = {family: sorted(forms) for family, forms in union.items()}
+    try:
+        for arch, cc in ARCHS.items():
+            union = {"direct": set(), "warp_splitk": set(), "splitk": set()}
+            for sm_count in SM_COUNTS[arch]:
+                for family, forms in _forms_for(cc, sm_count, shapes).items():
+                    union[family] |= forms
+            result[arch] = {family: sorted(forms) for family, forms in union.items()}
+    finally:
+        kw._smem_capacity_of.cache_clear()
     return result
 
 
