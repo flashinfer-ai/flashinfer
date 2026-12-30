@@ -2249,9 +2249,9 @@ class GvrMainKernel:
             if tidx < SMP:
                 shas = cutlass.Int32(1)
             if shas != cutlass.Int32(0):
-                p4 = tidx * SS2 * cutlass.Int32(2)
-                C.ld_g_f32x4(atom128, x_addr, p4, fsa)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fsb)
+                sample_line = tidx * SS2 * cutlass.Int32(2)
+                C.ld_g_f32x4(atom128, x_addr, sample_line, fsa)
+                C.ld_g_f32x4(atom128, x_addr, sample_line + cutlass.Int32(1), fsb)
                 if cutlass.const_expr(self.prefill):
                     # only thread 0's float4 0 holds the <=3 lead lanes; substitute
                     # lane 3 (a -inf would drive f2s_rz to INT_MIN and index the
