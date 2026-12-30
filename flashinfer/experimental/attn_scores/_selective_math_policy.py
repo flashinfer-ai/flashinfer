@@ -30,6 +30,11 @@ def _validate_math_mode(math_mode):
     return math_mode
 
 
+def base_relu_math_mode(math_mode):
+    """Map PrimsTS ``native_fp16`` to the base FP8 ReLU mode (``relu_fast``) for shared helpers and shortlists."""
+    return "relu_fast" if math_mode == "native_fp16" else math_mode
+
+
 _FP16_ACC_TOP_K = {4: (512, 1024, 2048), 32: (512, 2048), 64: (2048,)}
 _PRIMS_TS_FP16_ACC_TOP_K = {**_FP16_ACC_TOP_K, 8: (512, 2048)}
 

@@ -18,6 +18,7 @@ import functools
 from cutlass import testing
 from ...._selective_math_policy import (
     acc_math_mode_resolved,
+    base_relu_math_mode,
     is_h64_short_route,
     resolve_acc_math_mode,
     resolve_prefill_backend,
@@ -255,10 +256,8 @@ class ThrowawayTopK:
         use_banked = self._prims_banked_candidates = backend == "primsts"
         packed_acc = use_banked and acc_dtype == torch.float16
         fp16_rescale = (not unit_scale) if packed_acc else None
-        # Match K2's FP16 arithmetic in K1/K4 while keeping the FP32 arena and serving geometry.
-        self._geometry_math_mode = geometry_mode = (
-            "relu_fast" if packed_acc else math_mode
-        )
+        # Reuse the base FP8 ReLU mode for PrimsTS shortlists/helpers while K1/K2/K4 use FP16 math.
+        relu_mode = base_relu_math_mode(math_mode) if packed_acc else math_mode
         if packed_acc:
             self._unit_scale = unit_scale
         sample_dtype = torch.float32 if packed_acc else logits_dtype
@@ -329,7 +328,7 @@ class ThrowawayTopK:
         if (
             candidate_k_block_ids is not None
             or (_filter_config or {}).get("publish_blocks")
-        ) and geometry_mode == "relu_fast":
+        ) and relu_mode == "relu_fast":
             raise ValueError(
                 "candidate publication and consumption require strict or native head reduction"
             )
@@ -641,7 +640,7 @@ class ThrowawayTopK:
             heads,
             self.qkv_dtype,
             sample_dtype,
-            policy.get("strict_interleave") and geometry_mode == "relu_strict",
+            policy.get("strict_interleave") and relu_mode == "relu_strict",
             dsv4,
         )
         if policy.get("ds41") and self.qkv_dtype == "mxfp4":
@@ -744,7 +743,7 @@ class ThrowawayTopK:
                         "FP32 logits or native FP16 accumulation"
                     )
                 raster_cfg = prefill_binding.banked_raster_config(
-                    candidate_arch, heads, geometry_mode, self.pdl, uniform_query_weight,
+                    candidate_arch, heads, relu_mode, self.pdl, uniform_query_weight,
                     tactic=explicit_candidate_tactic,
                 )
                 table = prefill_binding._banked_raster(
@@ -754,7 +753,7 @@ class ThrowawayTopK:
                 self.max_partitions = max_partitions or raster_cfg.num_count_segments
             elif explicit_candidate_tactic is None and supports_raster:
                 offered_raster, table, exchange_cluster = prefill_binding.raster_offer(
-                    candidate_arch, heads, m, n, top_k, geometry_mode, sms, compression_ratio,
+                    candidate_arch, heads, m, n, top_k, relu_mode, sms, compression_ratio,
                     self.pdl, uniform_query_weight, max_partitions,
                     max_num_banks=max_num_banks,
                     rescale_q=packed_acc and not unit_scale,
@@ -841,13 +840,13 @@ class ThrowawayTopK:
             (rows // qtile + 2,), device=q.device, dtype=torch.int32
         )
         kb, qb = k.view(torch.uint8), q.view(torch.uint8)
-        safe = geometry_mode == "relu_fast" and self.qkv_dtype != "mxfp8"
+        safe = relu_mode == "relu_fast" and self.qkv_dtype != "mxfp8"
         # Block-scaled MXFP8 uses strict ReLU. Unscaled D128 E4M3 dots can double safely,
         # and BF16 weights, including subnormals, halve exactly in FP32.
         prepare_filter_weights = (
             sm100
             and self.qkv_dtype == "fp8"
-            and geometry_mode == "relu_strict"
+            and relu_mode == "relu_strict"
             and weights_dtype == torch.bfloat16
             and heads in (32, 64)
         )
@@ -1106,7 +1105,7 @@ class ThrowawayTopK:
                 top_k=top_k,
             )
             default_split = prefill_binding.default_split(
-                heads, m, sms, geometry_mode, candidate_arch.name
+                heads, m, sms, relu_mode, candidate_arch.name
             )
             # The incumbent must itself bind before we can build the shortlist.
             if self._max_candidates is not None and candidate_cols % (8 * default_split):
@@ -1141,7 +1140,7 @@ class ThrowawayTopK:
                     heads,
                     m,
                     sms,
-                    math_mode=geometry_mode,
+                    math_mode=relu_mode,
                     arch=candidate_arch.name,
                     tactic=candidate_tactic,
                 )
@@ -1347,7 +1346,7 @@ class ThrowawayTopK:
                 ends,
                 k_scale,
                 _score_ends,
-                geometry_mode,
+                relu_mode,
                 sms,
                 split_kv=candidate_split_kv,
                 tile_q=candidate_tile,
@@ -1880,7 +1879,7 @@ class ThrowawayTopK:
                     rows=m,
                     keys=n,
                     top_k=top_k,
-                    math_mode=geometry_mode,
+                    math_mode=relu_mode,
                     capacity=candidate_cols,
                     spec=spec,
                     pdl=self.pdl,
@@ -2030,7 +2029,7 @@ class ThrowawayTopK:
                             choice,
                             heads,
                             128,
-                            geometry_mode,
+                            relu_mode,
                             self.pdl,
                             uniform_query_weight=uniform_query_weight,
                         )
@@ -2110,7 +2109,7 @@ class ThrowawayTopK:
                         ends,
                         k_scale,
                         _score_ends,
-                        geometry_mode,
+                        relu_mode,
                         sms,
                         split_kv=choice.split_kv,
                         tactic=tactic,

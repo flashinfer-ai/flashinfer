@@ -10,6 +10,7 @@ from functools import cache, partial
 from operator import attrgetter
 from typing import TYPE_CHECKING
 
+from .._selective_math_policy import base_relu_math_mode
 from . import attn_score_prefill_binding as prefill_binding
 from .attn_score_config import (
     AttnScoreArchitectures,
@@ -804,7 +805,7 @@ def resolve_bound_decode(
         page_size=cfg.page_size,
         next_n=next_n,
         top_k=plan.top_k,
-        math_mode="relu_fast" if cfg.math_mode == "native_fp16" else cfg.math_mode,
+        math_mode=base_relu_math_mode(cfg.math_mode),
         fp16_rescale=cfg.rescale_q if cfg.math_mode == "native_fp16" else None,
         uniform_query_weight=cfg.uniform_query_weight,
         sms=num_sms,
