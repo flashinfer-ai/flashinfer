@@ -512,6 +512,7 @@ def run(
     gqa_block_plan=None,
     softmax_scale,
     out,
+    backend="cute_dsl",
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
 ):
@@ -534,6 +535,19 @@ def run(
             "GQA index capacity must fit in the KV grid and be at most 4096"
         )
 
+    launch = _launch_prepared
+    if backend != "cute_dsl":
+        from .cake.launch import run_gqa as launch_cake
+        from .cake.launch import supports_gqa
+
+        supported = supports_gqa(k.shape[1], cap)
+        if backend == "cake" and not supported:
+            raise ValueError(
+                "Cake GQA requires capacity <= 400 and at most 32768 padded KV tiles"
+            )
+        if supported:
+            launch = launch_cake
+
     prep = GQAPrep(
         q,
         k,
@@ -552,7 +566,7 @@ def run(
         indices = pad(indices, (0, 0, 0, pad_blocks))
         counts = pad(counts, (0, pad_blocks))
     storage = out if out is not None and q_len == sq else torch.empty_like(prep.q)
-    _launch_prepared(
+    launch(
         b,
         storage,
         indices.contiguous(),

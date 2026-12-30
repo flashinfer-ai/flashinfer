@@ -52,7 +52,8 @@ repos:
         # Required Frost catalogs; retain other checks.
         # The vendored cuDNN Frontend block API module exceeds the size limit; its bytes are digest-checked by VENDOR_MANIFEST.json.
         # The generated Lean case modules hold whole spec terms as literals; tests/batch_invariant/test_lean.py checks them against the generator.
-        exclude: ^flashinfer/(?:fused_moe/backends/cudnn_frost/artifacts/[^/]+/cudnn_frost_selected_kernels\.json|experimental/qwen_3_5_block/_cudnn_frost/gated_attention_block/api\.py|batch_invariant/lean/BIKernels/Cases/[^/]+\.lean)$
+        # The Cake GQA exports contain the full SM120 inline PTX kernel.
+        exclude: ^flashinfer/(?:fused_moe/backends/cudnn_frost/artifacts/[^/]+/cudnn_frost_selected_kernels\.json|experimental/qwen_3_5_block/_cudnn_frost/gated_attention_block/api\.py|batch_invariant/lean/BIKernels/Cases/[^/]+\.lean|experimental/deco_bsa_q64/cake/csrc/deco_gqa_q64_(?:off|t800|raw_v|both)_kernel\.cu)$
       - id: check-case-conflict
       - id: check-merge-conflict
       - id: check-symlinks
@@ -83,7 +84,7 @@ repos:
         # formatting them would break their static source-registry identities.
         exclude: |
           (?x)^(3rdparty/.*|csrc/cake_device_helpers/.*|csrc/cake_bf16_bmm/.*|csrc/cake_batch_deepgemm_fp8/.*|csrc/fused_moe/warp_decode/.*|flashinfer/jit/aot_config.py|csrc/cake_concat_mla_k/.*|csrc/cake_deco_fp8_attention/.*|csrc/cake_fmha_aligned/.*|csrc/cake_fmha_aligned_hd64/.*|csrc/cake_fmha_aligned_hd256/.*|csrc/cake_fmha_aligned_mtp_q32/.*|csrc/cake_vsa/.*|csrc/cake_vsa_balanced/.*|csrc/cake_vsa_sm120/.*|csrc/cake_vsa_sm90/.*|csrc/cake_grouped_mxfp8_quantize/.*|csrc/gdn/cake/.*|csrc/dcp/.*|csrc/generated/.*|csrc/kda/(?:tf32|bf16)/.*|csrc/alphamoe_nvfp4_(?:sm100|c[0-9]+_[a-z_]+)\.cu)$
-          |^csrc/cake_sdsa_nvfp4/sm10[03]/[a-z0-9]+/cake_generated/.*$
+          |^csrc/cake_sdsa_nvfp4/sm10[03]/[a-z0-9]+/cake_generated/.*$|^flashinfer/experimental/deco_bsa_q64/cake/csrc/deco_(?:blk64_order|q64_attention\w*|gqa_q64_\w+)_(?:kernel|binding)\.cu$
 
   -   repo: https://github.com/pre-commit/mirrors-mypy
       rev: 'v1.17.1'  # Use the sha / tag you want to point at

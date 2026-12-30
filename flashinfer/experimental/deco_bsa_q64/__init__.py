@@ -24,6 +24,7 @@ def run(
     kv_block_sizes,
     gqa_block_plan,
     softmax_scale,
+    backend="cute_dsl",
 ):
     if q.ndim != 4 or k.ndim != 4 or v.shape != k.shape:
         raise ValueError("expected Q [B, Sq, Hq, 128] and K/V [B, Sk, Hkv, 128]")
@@ -98,6 +99,7 @@ def run(
                 v,
                 indices,
                 counts,
+                backend=backend,
                 q_block_sizes=q_block_sizes,
                 kv_block_sizes=kv_block_sizes,
                 valid_tokens=valid_tokens,
@@ -108,7 +110,6 @@ def run(
                 skip_v_mean_compensation=skip_v_mean_compensation,
             )
 
-        from .cutedsl.launch import run as launch
         from .prep import CompactPrep
 
         if gqa_block_plan is not None:
@@ -119,6 +120,18 @@ def run(
             softmax_scale, scale, rel_tol=1e-12, abs_tol=0.0
         ):
             raise ValueError("MHA requires the default scale 1/sqrt(128)")
+        use_cake = backend == "cake"
+        if backend == "auto":
+            from .cake.launch import supports_mha
+
+            use_cake = supports_mha(
+                q, indices, counts, valid_tokens, sinks, sorted_unique
+            )
+        if use_cake:
+            from .cake.launch import run as launch
+        else:
+            from .cutedsl.launch import run as launch
+
         prep = CompactPrep(
             q,
             k,

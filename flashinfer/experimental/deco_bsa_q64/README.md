@@ -80,3 +80,23 @@ It snapshots the lengths and computes the sampling rows outside capture.
 
 Keep the plan and the graph input tensors alive for replay. Build a new
 plan and graph when changing the block lengths or input shapes.
+
+## Cake CUDA backend
+
+The experimental Q64 API defaults to backend="auto". It selects the Cake
+CUDA kernels for supported inputs and uses the CuTe DSL kernels for other
+inputs. Set backend="cake" to require Cake, or backend="cute_dsl" to select
+CuTe DSL. Both backends use the same DeCo quantization and independent
+pv_mass_skip and skip_v_mean_compensation flags, which default to False.
+
+Cake MHA requires a single packed document, a contiguous BF16 sink for
+each head, sorted unique active indices, at most 908 entries per row,
+and fewer than 128 tokens of padding. Cake GQA uses a shared-memory cache
+for up to 400 entries per row and addresses up to 32768 physical K64
+tiles. The standard GQA block plan and CUDA Graph warmup procedure are
+the same for either backend.
+
+The Cake attention sources contain the SM120a kernel device instructions
+in inline PTX and build with NVCC and TVM-FFI through FlashInfer JIT.
+The two paths use separate NVCC flags to retain the tuned register
+allocation. The source-export files and both launchers are under cake/.

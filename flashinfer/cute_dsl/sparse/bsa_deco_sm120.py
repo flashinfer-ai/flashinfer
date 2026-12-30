@@ -18,7 +18,7 @@ def bsa_attn_sm120_blk64_deco_fwd(
     valid_tokens=None,
     sinks=None,
     sorted_unique=False,
-    backend="cute_dsl",
+    backend="auto",
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
     q_block_sizes=None,
@@ -45,6 +45,13 @@ def bsa_attn_sm120_blk64_deco_fwd(
     optional sinks. Enable sorted_unique only when every active index row is
     strictly increasing. It applies to MHA.
 
+    The default backend="auto" prefers Cake for supported inputs and uses
+    CuTe DSL for other inputs. Select either backend explicitly with
+    backend="cake" or backend="cute_dsl". Cake MHA requires a single document,
+    sorted unique indices with capacity at most 908, fewer than 128 padding
+    tokens, and a contiguous BF16 sink per head. Cake GQA supports up to 400
+    selected KV blocks per row and up to 32768 padded KV tiles.
+
     Both paths accept the independent pv_mass_skip and
     skip_v_mean_compensation options, which default to False. pv_mass_skip
     may skip low-mass 32-key FP8 PV fragments. skip_v_mean_compensation
@@ -60,8 +67,8 @@ def bsa_attn_sm120_blk64_deco_fwd(
     prepare_deco_gqa_block_plan instead of q_block_sizes or kv_block_sizes.
     Keep tensor addresses fixed for replay and update their contents in place.
     """
-    if backend != "cute_dsl":
-        raise ValueError("DeCo blk64 supports backend='cute_dsl'")
+    if backend not in ("auto", "cake", "cute_dsl"):
+        raise ValueError("DeCo blk64 supports backend='auto', 'cake' or 'cute_dsl'")
     from ...experimental.deco_bsa_q64 import run
 
     return run(
@@ -70,6 +77,7 @@ def bsa_attn_sm120_blk64_deco_fwd(
         v,
         indices,
         counts,
+        backend=backend,
         out=out,
         valid_tokens=valid_tokens,
         sinks=sinks,
