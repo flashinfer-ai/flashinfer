@@ -166,9 +166,22 @@ def test_fp32_recurrence(sm):
 def test_nan_gate_propagation(sm):
     kw = inputs(2048, 8)
     kw["g"][300, 4] = float("nan")
+    ref_out, _ = fi.chunk_gated_delta_rule(
+        **(
+            kw
+            | {
+                "output": torch.empty_like(kw["v"]),
+                "output_state": kw["initial_state"].clone(),
+            }
+        ),
+        backend="flashinfer",
+    )
     out, final = run(kw, True)
     # NaN in g at token 300 (chunk 9, starting at token 288) must propagate to
-    # the head's final state and all outputs from that chunk onward, matching native.
+    # the head's final state and all outputs from that chunk onward without
+    # corrupting earlier chunks or other heads.
+    assert torch.isfinite(out[:288, 4]).all()
+    close(out[:288, 4], ref_out[:288, 4])
     assert torch.isnan(final[2, 4]).all()
     assert torch.isnan(out[288:, 4]).all()
     other_heads = [i for i in range(16) if i != 4]
