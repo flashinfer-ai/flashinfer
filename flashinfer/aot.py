@@ -239,7 +239,7 @@ from .jit.rmsnorm_silu import (
     _SUPPORTED_TOKENS,
 )
 from .jit.page import gen_page_module
-from .jit.quantization import gen_quantization_module
+from .jit.quantization import gen_bsr_packbits_module, gen_quantization_module
 from .jit.q_token_kv_block_sparse_metadata import (
     gen_prims_ts_q_token_kv_block_sparse_metadata_module,
 )
@@ -1392,6 +1392,7 @@ def gen_all_modules(
             gen_fused_qk_norm_rope_module(),
             gen_norm_module(),
             gen_page_module(),
+            gen_bsr_packbits_module(),
             gen_quantization_module(),
             gen_rope_module(),
             gen_sampling_module(),

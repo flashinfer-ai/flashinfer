@@ -34,6 +34,7 @@ from .trace.templates.attention import (
 from .trace.templates.qsa import qsa_sparse_paged_attention_trace
 from .decode import get_batch_decode_module
 from .prefill import _compute_page_mask_indptr, get_batch_prefill_module
+from .jit.quantization import gen_bsr_packbits_module
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .quantization import segment_packbits
 from .utils import (
@@ -173,6 +174,41 @@ def _block_mask_to_vsa_index(
     return (
         q2k_index.unsqueeze(0).to(device, non_blocking=non_blocking),
         q2k_num.unsqueeze(0).to(device, non_blocking=non_blocking),
+    )
+
+
+@functools.cache
+def _get_bsr_packbits_module():
+    return gen_bsr_packbits_module().build_and_load()
+
+
+def _pack_bsr_mask(mask: torch.Tensor, indptr: torch.Tensor):
+    # Byte-aligned strips have no per-segment padding. The kernel also
+    # converts block offsets to byte offsets without a host scalar read.
+    packed = torch.empty(mask.numel() // 8, device=mask.device, dtype=torch.uint8)
+    offsets = torch.empty_like(indptr)
+    with torch.cuda.device(mask.device):
+        _get_bsr_packbits_module().bsr_packbits(mask, indptr, packed, offsets)
+    return packed, offsets
+
+
+def _can_pack_bsr_mask(mask, indptr, M, R, C):
+    return (
+        mask.is_cuda
+        and mask.dtype == torch.bool
+        and mask.is_contiguous()
+        and mask.ndim == 3
+        and mask.shape[1:] == (R, C)
+        and 0 < mask.numel() <= 2**31 - 33
+        and C % 8 == 0
+        and R <= 65535 * 8
+        and mask.data_ptr() % 8 == 0
+        and indptr.device == mask.device
+        and indptr.dtype == torch.int32
+        and indptr.is_contiguous()
+        and indptr.ndim == 1
+        and len(indptr) > 1
+        and (len(indptr) - 1) * R == M
     )
 
 
@@ -1178,7 +1214,13 @@ class BlockSparseAttentionWrapper:
             (num_blocks_row,), C, dtype=torch.int32, device=indptr.device
         )
 
-        if mask is not None or packed_mask is not None:
+        if (
+            packed_mask is None
+            and mask is not None
+            and _can_pack_bsr_mask(mask, indptr, M, R, C)
+        ):
+            packed_mask, mask_indptr = _pack_bsr_mask(mask, indptr)
+        elif mask is not None or packed_mask is not None:
             mask_indptr = _compute_page_mask_indptr(
                 qo_indptr,
                 indptr,  # paged_kv_indptr
