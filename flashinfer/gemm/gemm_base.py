@@ -24,7 +24,7 @@ import struct
 import threading
 import warnings
 import weakref
-from dataclasses import astuple, replace
+from dataclasses import astuple, fields, replace
 from enum import Enum
 from types import SimpleNamespace
 from typing import (
@@ -38,6 +38,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    Union,
 )
 
 from packaging.version import Version
@@ -89,7 +90,7 @@ from .gemm_mm_fp4_cute_dsl import (
     _mxfp8_blockscaled_kernel_disk_name,
     _mxfp8_sm107_kernel_disk_name,
     _mm_fp4_cache_key,
-    make_mm_fp4_sm100_kernel,
+    make_mm_fp4_kernel,
     mm_fp4_l2_policy,
     _mm_mxfp8_cache_key,
     _mm_mxfp8_use_clc_scheduler,
@@ -813,6 +814,47 @@ def _require_tma_bf16_k_alignment(backend: str, k: int) -> None:
         )
 
 
+def _check_tgv_bf16_available(device: torch.device) -> None:
+    """Verify the TGV CuTeDSL backend dependency and architecture support."""
+    if _TGV_DEBUG_USE_CPP:
+        return
+    from ..cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    if not is_cute_dsl_available():
+        raise LibraryError(
+            "TGV backend defaults to the CuTeDSL (cute_ext) implementation, "
+            "which requires nvidia-cutlass-dsl. Install it with "
+            "`pip install 'nvidia-cutlass-dsl[cu13]'` or flip "
+            "_TGV_DEBUG_USE_CPP in flashinfer/gemm/gemm_base.py."
+        )
+    major, minor = get_compute_capability(device)
+    if not is_cute_dsl_arch_supported(major, minor):
+        raise LibraryError(
+            "TGV CuTeDSL backend requires nvidia-cutlass-dsl with "
+            f"SM{major * 10 + minor} support."
+        )
+
+
+def _validate_tgv_bf16_tactic(k: int, device: torch.device, tactic: Any) -> None:
+    """Validate an explicit ``backend="tgv"`` tactic without allocating tensors."""
+    _require_tma_bf16_k_alignment("TGV", k)
+    _check_tgv_bf16_available(device)
+    if not isinstance(tactic, int) or isinstance(tactic, bool) or tactic < 0:
+        raise ValueError(f"TGV tactic {tactic!r} is not valid on {device}.")
+    try:
+        from .kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
+    except ImportError as e:
+        raise LibraryError(
+            "TGV CuTeDSL backend requires nvidia-cutlass-dsl with cutlass.experimental."
+        ) from e
+
+    if tactic not in get_tgv_cute_ext_valid_tactics(device):
+        raise ValueError(f"TGV tactic {tactic} is not valid on {device}.")
+
+
 @supported_compute_capability([100, 103, 107])
 def _tgv_gemm_requirement(
     a: torch.Tensor,
@@ -834,27 +876,206 @@ def _tgv_gemm_requirement(
         raise ValueError(
             "The TGV backend supports bfloat16 output, and float32 output with backend='tgv'. Use the CUTLASS or cuDNN backend instead."
         )
-    _require_tma_bf16_k_alignment("TGV", a.shape[-1])
-    # The TGV backend dispatches to the CuTeDSL (cute_ext) implementation
-    # by default (see ``_TGV_DEBUG_USE_CPP`` in this module), which requires
-    # nvidia-cutlass-dsl. Surface a clear error here when cute_ext is the
-    # active path and the dependency is missing.
-    if not _TGV_DEBUG_USE_CPP:
-        from flashinfer.cute_dsl.availability import is_cute_dsl_available
-
-        if not is_cute_dsl_available():
-            raise LibraryError(
-                "TGV backend defaults to the CuTeDSL (cute_ext) implementation, "
-                "which requires nvidia-cutlass-dsl. Install it with "
-                "`pip install 'nvidia-cutlass-dsl[cu13]'` or flip "
-                "_TGV_DEBUG_USE_CPP in flashinfer/gemm/gemm_base.py."
-            )
-    if tactic is not None:
-        from .kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
-
-        if tactic not in get_tgv_cute_ext_valid_tactics(a.device):
-            raise ValueError(f"TGV tactic {tactic} is not valid on {a.device}.")
+    try:
+        if tactic is not None:
+            _validate_tgv_bf16_tactic(a.shape[-1], a.device, tactic)
+            return True
+        _require_tma_bf16_k_alignment("TGV", a.shape[-1])
+        _check_tgv_bf16_available(a.device)
+    except LibraryError:
+        if backend == "auto":
+            return False
+        raise
     return True
+
+
+def _cute_dsl_bf16_tactic_families(device: torch.device) -> frozenset[str]:
+    """Return the low-M CuTe-DSL BF16 tactic families served on ``device``.
+
+    Single source of truth shared by ``_cute_dsl_bf16_runners``,
+    ``_cute_dsl_mm_bf16_requirement``, explicit-tactic dispatch, and
+    ``is_mm_bf16_tactic_supported``.
+    """
+    from .. import utils as _utils
+    from ..cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    major, minor = _utils.get_compute_capability(device)
+    if not mm_bf16.is_backend_supported("cute-dsl", major * 10 + minor):
+        return frozenset()
+    if not is_cute_dsl_available() or not is_cute_dsl_arch_supported(major, minor):
+        return frozenset()
+    if is_sm100a_supported(device):
+        return frozenset({"direct", "warp_splitk", "splitk"})
+    if is_sm120a_supported(device):
+        # Cluster Split-K needs tcgen05, which SM120 lacks.
+        return frozenset({"direct", "warp_splitk"})
+    return frozenset()
+
+
+def _parse_cute_dsl_bf16_tactic(tactic: Any, device: torch.device):
+    """Parse an explicit ``backend="cute-dsl"`` tactic into ``(family, module, parsed)``.
+
+    Accepts ``SplitKTactic`` (4-tuple, M <= 256), ``WarpSplitKTactic``
+    (5-tuple, M <= 32), or ``DirectTactic`` (3-tuple, M <= 32), and verifies
+    that ``device`` serves that tactic family.
+    """
+    from ..cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        raise LibraryError("CuTeDSL BF16 explicit tactics require nvidia-cutlass-dsl.")
+
+    supported_families = _cute_dsl_bf16_tactic_families(device)
+    if not supported_families:
+        raise ValueError(
+            f"CuTeDSL BF16 explicit tactics are not supported on {device}."
+        )
+
+    try:
+        from .kernels import (
+            dense_bf16_gemm_direct as direct,
+            dense_bf16_gemm_sm100_splitk as cluster,
+            dense_bf16_gemm_warp_splitk as warp,
+        )
+    except ImportError as exc:
+        raise LibraryError(
+            f"CuTeDSL BF16 explicit tactics require a compatible nvidia-cutlass-dsl: {exc}"
+        ) from exc
+
+    is_int_seq = isinstance(tactic, (tuple, list)) and all(
+        isinstance(x, int) and not isinstance(x, bool) for x in tactic
+    )
+
+    families: tuple[tuple[str, int, Any, Any], ...] = (
+        ("direct", 3, direct, direct.DirectTactic),
+        ("splitk", 4, cluster, cluster.SplitKTactic),
+        ("warp_splitk", 5, warp, warp.WarpSplitKTactic),
+    )
+    matched: Optional[tuple[str, Any, Any]] = None
+    for name, arity, mod, tactic_cls in families:
+        if isinstance(tactic, tactic_cls):
+            values = tuple(getattr(tactic, f.name) for f in fields(tactic))
+            if not all(isinstance(x, int) and not isinstance(x, bool) for x in values):
+                raise ValueError(
+                    f"CuTeDSL BF16 {tactic_cls.__name__} fields must be ints, got {tactic!r}."
+                )
+            matched = (name, mod, tactic)
+            break
+        if is_int_seq and len(tactic) == arity:
+            matched = (name, mod, tactic_cls(*tactic))
+            break
+
+    if matched is None:
+        raise ValueError(
+            "CuTeDSL BF16 tactic must be a SplitKTactic (4-tuple), "
+            f"WarpSplitKTactic (5-tuple), or DirectTactic (3-tuple), got {tactic!r}."
+        )
+
+    name, mod, parsed = matched
+    if name not in supported_families:
+        raise ValueError(
+            f"CuTeDSL BF16 {name!r} tactics are not supported on {device}."
+        )
+    return name, mod, parsed
+
+
+def _validate_cute_dsl_bf16_tactic(
+    m: int,
+    n: int,
+    k: int,
+    has_bias: bool,
+    device: torch.device,
+    tactic: Any,
+) -> None:
+    """Validate an explicit ``backend="cute-dsl"`` tactic without allocating tensors."""
+    family, mod, parsed = _parse_cute_dsl_bf16_tactic(tactic, device)
+    if family == "direct" and has_bias:
+        raise ValueError("CuTeDSL direct GEMM does not support bias.")
+    if family == "splitk":
+        device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
+        mod.validate_tactic(
+            parsed, m, n, k, smem_capacity=mod._smem_capacity_bytes(device_index)
+        )
+        return
+    with torch.cuda.device(device):
+        mod.validate_tactic(parsed, m, n, k)
+
+
+def is_mm_bf16_tactic_supported(
+    backend: str,
+    tactic: Any,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    has_bias: bool = False,
+    device: Optional[Union[torch.device, int, str]] = None,
+) -> bool:
+    """Return whether ``mm_bf16(..., backend=backend, tactic=tactic)`` is supported.
+
+    Checks backend availability, compute capability, device-supported tactic
+    families, shape alignment, and tactic validity for ``backend="tgv"`` and
+    ``backend="cute-dsl"`` (accepting ``SplitKTactic``, ``WarpSplitKTactic``,
+    ``DirectTactic``, or their corresponding int tuples) without allocating
+    tensors or launching kernels. Intended for serving frameworks that filter
+    or validate static tactic tables ahead of time (e.g. at model init).
+    """
+    if m <= 0 or n <= 0 or k <= 0:
+        return False
+    if backend not in ("tgv", "cute-dsl"):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    if dev.type != "cuda":
+        return False
+    if dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+
+    major, minor = get_compute_capability(dev)
+    if not mm_bf16.is_backend_supported(backend, major * 10 + minor):
+        return False
+
+    if backend == "tgv":
+        try:
+            _validate_tgv_bf16_tactic(k, dev, tactic)
+        except (ValueError, LibraryError):
+            return False
+        return True
+
+    if k % 128 != 0:
+        return False
+    try:
+        _validate_cute_dsl_bf16_tactic(m, n, k, has_bias, dev, tactic)
+    except (ValueError, LibraryError):
+        return False
+    return True
+
+
+def _run_cute_dsl_bf16_explicit_tactic(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: torch.Tensor,
+    pdl: bool,
+    tactic: Any,
+) -> torch.Tensor:
+    family, mod, parsed = _parse_cute_dsl_bf16_tactic(tactic, a.device)
+    if family == "splitk":
+        return mod.run_splitk_dense(a, b, bias, out, pdl, parsed)
+    if family == "warp_splitk":
+        return mod.run_warp_splitk_dense(a, b, out, pdl, parsed, bias)
+    if bias is not None:
+        raise ValueError("CuTeDSL direct GEMM does not support bias.")
+    return mod.run_direct_dense(a, b, out, pdl, parsed)
 
 
 @supported_compute_capability([100, 103, 107, 120])
@@ -869,17 +1090,12 @@ def _cute_dsl_mm_bf16_requirement(
         "cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cute-dsl", "auto"
     ] = "cudnn",
     batch_invariant: bool = False,
-    tactic: Optional[int] = None,
+    tactic: Optional[Any] = None,
 ):
     if out_dtype != torch.bfloat16:
         raise ValueError("The CuTeDSL low-M backend requires bfloat16 output.")
     if out is not None and out.dtype != torch.bfloat16:
         raise ValueError("The CuTeDSL low-M backend requires a bfloat16 out tensor.")
-    if not (is_sm100a_supported(a.device) or is_sm120a_supported(a.device)):
-        raise ValueError(
-            "The CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
-            "CUDA 12.8+."
-        )
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError("The CuTeDSL low-M backend requires 2D inputs.")
     if not a.is_contiguous():
@@ -906,12 +1122,23 @@ def _cute_dsl_mm_bf16_requirement(
 
     if not is_cute_dsl_available():
         raise LibraryError("The CuTeDSL low-M backend requires nvidia-cutlass-dsl.")
+    if not _cute_dsl_bf16_tactic_families(a.device):
+        raise ValueError(
+            "The CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
+            "CUDA 12.8+ and a compatible nvidia-cutlass-dsl."
+        )
+
+    if tactic is not None:
+        # Explicit tactics are validated in _run_cute_dsl_bf16_explicit_tactic
+        # (which also runs under skip_check=True).
+        return True
 
     if a.shape[0] > _CUTE_DSL_BF16_MAX_M:
         if backend == "cute-dsl":
             _check_cute_dsl_sm107_persistent_bf16(a, b, bias, pdl, out)
-        # backend="auto": keep the low-M runners, so that one large-M autotune
-        # call still tunes the M <= 32 buckets; they offer no tactics above.
+        # backend="auto": keep the low-M runners so a large-M autotune call
+        # still tunes their buckets (M <= 32 for direct/warp, M <= 256 for
+        # cluster Split-K); they offer no tactics above their respective caps.
         return True
 
     if a.shape[1] <= 0 or a.shape[1] % 128:
@@ -1087,13 +1314,13 @@ def _check_mm_bf16_problem_size(
     out: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
     backend: Literal[
-        "cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "auto"
+        "cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cute-dsl", "auto"
     ] = "cudnn",
     batch_invariant: bool = False,
-    tactic: Optional[int] = None,
+    tactic: Optional[Any] = None,
 ):
-    if tactic is not None and backend != "tgv":
-        raise ValueError("tactic applies to the TGV backend only; pass backend='tgv'.")
+    if tactic is not None and backend not in ("tgv", "cute-dsl"):
+        raise ValueError("tactic applies to backend='tgv' or backend='cute-dsl' only.")
     if a.dtype != torch.bfloat16:
         raise ValueError(
             f"First tensor has unsupported dtype {a.dtype}. Only bfloat16 is supported."
@@ -1252,7 +1479,7 @@ def mm_bf16(
     ] = "cudnn",
     *,
     batch_invariant: bool = False,
-    tactic: Optional[int] = None,
+    tactic: Optional[Any] = None,
 ) -> torch.Tensor:
     r"""MM BF16
 
@@ -1308,28 +1535,33 @@ def mm_bf16(
             persistent-scheduled GEMM with per-shape exhaustive autotune; rejects
             ``bias`` and ``pdl=True``. Requires SM >= 90.
         ``"cute-dsl"`` uses standalone Blackwell low-M kernels (direct,
-        cluster Split-K and warp Split-K) for M <= 32. Above 32 it runs only
-        on SM107, with a persistent kernel (normal or swap-AB orientation,
-        optional direct split-K, no bias); elsewhere use ``"auto"`` or
-        ``"cublaslt"`` for larger M. Split-K sums its K slices in a
-        non-deterministic order; the SM107 kernel's untuned default uses at
-        most two slices, which give the same result every run, and only
-        autotuning picks more. Without autotuning, the
-        direct kernel runs where its shape heuristic applies, otherwise the
-        warp Split-K kernel whenever it is eligible (N % 16 == 0, K % 128 == 0
-        with at most 64 K tiles; requires CuTe DSL >= 4.7), and
+        cluster Split-K and warp Split-K) for M <= 32. Above 32, untuned calls
+        run only on SM107 with a persistent kernel (normal or swap-AB
+        orientation, optional direct split-K, no bias), while autotuned calls
+        on SM107 also include cluster Split-K as a candidate up to M <= 256
+        (when K % 128 == 0); explicit ``tactic=`` calls accept cluster Split-K
+        tactics up to M <= 256 (with optional bias and PDL) on
+        SM100/SM103/SM107. Elsewhere use ``"auto"`` or ``"cublaslt"`` for
+        larger M. Split-K sums its K slices in a non-deterministic order; the
+        SM107 kernel's untuned default uses at most two slices, which give the
+        same result every run, and only autotuning picks more. Without
+        autotuning, the direct kernel runs where its shape heuristic applies,
+        otherwise the warp Split-K kernel whenever it is eligible (N % 16 == 0,
+        K % 128 == 0 with at most 64 K tiles; requires CuTe DSL >= 4.7), and
         cluster Split-K otherwise. SM120 has no cluster Split-K (it needs
         tcgen05), so there it serves only the shapes direct or warp Split-K
         accept, and needs 32-byte aligned A, B and out; shapes that only
-        direct serves (M <= 3 or M * N <= 4096) take no bias. With autotuning, one call profiles the
-        available low-M kernels on every M <= 32 bucket; under ``"auto"`` a
-        single large-M warm-up also tunes these buckets. The direct kernel is
+        direct serves (M <= 3 or M * N <= 4096) take no bias. With autotuning,
+        one call profiles direct and warp Split-K on M <= 32 buckets and
+        cluster Split-K on M <= 256 buckets (where supported); under ``"auto"``
+        a single large-M warm-up also tunes these buckets. The direct kernel is
         profiled only for M <= 3 or M * N <= 4096, and never with bias. The
-        SM107 persistent kernel is profiled only under explicit
-        ``"cute-dsl"``, not under ``"auto"``.
+        SM107 persistent kernel is profiled only under explicit ``"cute-dsl"``,
+        not under ``"auto"``.
         Direct and warp Split-K reuse compiled kernels across M for matching
         tactics, while each M bucket still tunes independently.
-        M <= 32 requires K to be a positive multiple of 128.
+        M <= 32 (and explicit cluster Split-K tactics up to M <= 256) requires
+        K to be a positive multiple of 128.
         ``"auto"`` allows selecting the best tactic from all available backends when autotune is enabled.
         ``"cake"`` runs the generated sm_107a BF16 lm_head program
         (``flashinfer.gemm.cake_bf16_lm_head_gemm``), one launch over both
@@ -1389,13 +1621,22 @@ def mm_bf16(
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
 
-    tactic: Optional[int]
-        TGV only (requires ``backend="tgv"``): run this TGV tactic id and skip
-        the default and the autotuner, also inside ``autotune()``. Valid ids
-        are ``0 .. 28`` on SM100/SM103 and ``0 .. 46`` on SM107. An id is an
-        index into ``_TGV_CUTE_EXT_TACTIC_CONFIGS``; ids are stable and new
-        tiles are only appended. For callers that pick the tile per shape
-        themselves. Defaults to ``None``.
+    tactic: Optional[Any]
+        Explicit tactic (requires ``backend="tgv"`` or ``backend="cute-dsl"``):
+        run this tactic directly and skip the default and the autotuner, also
+        inside ``autotune()``. For ``backend="tgv"``, pass an int id
+        (``0 .. 28`` on SM100/SM103, ``0 .. 46`` on SM107). For
+        ``backend="cute-dsl"``, pass a tactic dataclass (re-exported from
+        ``flashinfer.gemm``) or its corresponding stable int tuple:
+        ``SplitKTactic`` / 4-tuple ``(mma_m, mma_n, split_k, ab_stages)``
+        (M <= 256, SM100/SM103/SM107),
+        ``WarpSplitKTactic`` / 5-tuple
+        ``(output_tile, token_tile, k_tile, stages, b_loader_warps)``
+        (M <= 32), or ``DirectTactic`` / 3-tuple
+        ``(block_size, outputs_per_block, rows_per_block)`` (M <= 32, no bias).
+        Use :func:`flashinfer.gemm.is_mm_bf16_tactic_supported` to validate
+        tactics for a shape and device without allocating tensors. Defaults to
+        ``None``.
 
     Returns
     -------
@@ -1456,12 +1697,16 @@ def mm_bf16(
 
     if tactic is not None:
         # Also guards skip_check=True calls, which bypass the requirement checks.
-        if backend != "tgv" or tactic < 0:
-            raise ValueError(f"tactic={tactic} needs backend='tgv' and a valid id.")
-        _require_tma_bf16_k_alignment("TGV", a.shape[-1])
-        from .kernels.tgv_gemm_cute_ext import run_tgv_cute_ext
+        if backend == "tgv":
+            if not isinstance(tactic, int) or isinstance(tactic, bool) or tactic < 0:
+                raise ValueError(f"tactic={tactic} needs backend='tgv' and a valid id.")
+            _require_tma_bf16_k_alignment("TGV", a.shape[-1])
+            from .kernels.tgv_gemm_cute_ext import run_tgv_cute_ext
 
-        return run_tgv_cute_ext(a, b, bias, out, pdl, tactic)
+            return run_tgv_cute_ext(a, b, bias, out, pdl, tactic)
+        if backend == "cute-dsl":
+            return _run_cute_dsl_bf16_explicit_tactic(a, b, bias, out, pdl, tactic)
+        raise ValueError(f"tactic={tactic} needs backend='tgv' or backend='cute-dsl'.")
 
     # The generated sm_107a lm_head program: explicit backend="cake" (raises when it
     # cannot serve the call), and backend="auto" on its measured cells only, a
@@ -1531,7 +1776,6 @@ def _cute_dsl_mm_tf32_requirement(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
-    batch_invariant: bool = False,
 ):
     if not is_sm100a_supported(a.device):
         raise ValueError("The CuTeDSL TF32 backend requires SM10x with CUDA 12.8+.")
@@ -1558,7 +1802,6 @@ def _cublas_mm_tf32_requirement(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
-    batch_invariant: bool = False,
 ):
     if pdl and backend == "cublas":
         raise ValueError("The cuBLAS TF32 backend has no PDL launch; pass pdl=False.")
@@ -1579,7 +1822,6 @@ def _check_mm_tf32_problem_size(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
-    batch_invariant: bool = False,
 ):
     from .kernels.utils import validate_tf32_gemm_inputs
 
@@ -1610,7 +1852,6 @@ def _heuristic_func_mm_tf32(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
-    batch_invariant: bool = False,
 ):
     # The cluster split-K kernel wins while its 64 x 64 output tiles fit in half
     # the SMs (its splits fill the rest); beyond that cuBLAS's large tiles win.
@@ -1728,7 +1969,6 @@ def _cublas_tf32_gemm_runner():
     },
     common_check=_check_mm_tf32_problem_size,
     heuristic_func=_heuristic_func_mm_tf32,
-    bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_tf32_trace)
 def mm_tf32(
@@ -1739,7 +1979,6 @@ def mm_tf32(
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     *,
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
-    batch_invariant: bool = False,
 ) -> torch.Tensor:
     r"""MM TF32: ``out = a @ b`` with FP32 inputs, TF32 MMAs and FP32 output.
 
@@ -1786,29 +2025,10 @@ def mm_tf32(
         beside a concurrent kernel on another stream, where a smaller grid
         that co-resides with it can finish first. Defaults to ``None``.
 
-    batch_invariant: bool
-        ``True`` runs cuDNN's batch-invariant fp32-weight GEMM class
-        (``gemm.tf32``, an lm_head or router weight) in place of the backends
-        (requires ``backend="auto"``; SM100 / SM103 / SM107; requires
-        ``nvidia-cudnn-frontend >= 1.36``): a row of the output is
-        bit-identical whatever the number of rows, the row's position in the
-        batch or the plan cuDNN chooses, and the result is deterministic. Both
-        operands are read as TF32 (each fp32 value rounded to nearest even) and
-        accumulated in fp32 in an order fixed by the weight shape. ``a`` may
-        also be bf16 (it gives the bits of its fp32 copy); ``b`` must be the
-        transpose of a contiguous row-major ``(n, k)`` weight; ``k`` and ``n``
-        must be multiples of 8. ``out`` may be fp32 or bf16 (the fp32 result
-        rounded to nearest even); fp32 when absent. ``pdl`` is ignored and
-        ``tactic`` must be ``None``. Unsupported inputs raise
-        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
-        instead of falling back. See ``flashinfer/batch_invariant/README.md``.
-        Defaults to ``False``.
-
     Returns
     -------
     torch.Tensor
-        Out tensor, shape (m, n), fp32 in row-major layout (bf16 when a bf16
-        ``out`` is given with ``batch_invariant=True``).
+        Out tensor, shape (m, n), fp32 in row-major layout.
 
     Examples
     --------
@@ -1822,12 +2042,6 @@ def mm_tf32(
     >>> out.dtype
     torch.float32
     """
-    if batch_invariant:
-        if tactic is not None:
-            raise ValueError("tactic does not apply to batch_invariant=True.")
-        from .batch_invariant.tuning import mm_tf32_batch_invariant_auto
-
-        return mm_tf32_batch_invariant_auto(a, b, pdl, out, backend)
     pdl = bool(pdl)
     if out is None:
         out = torch.empty(
@@ -1999,6 +2213,15 @@ def _check_bmm_bf16_problem_size(
                 f"Output dtype mismatch. Expected {out_dtype}, got {out.dtype}."
             )
 
+    if out is not None and not out.is_contiguous():
+        raise ValueError(f"bmm_bf16 with backend={backend!r} requires contiguous out.")
+    # Contiguity does not guarantee alignment for offset views.
+    for name, tensor in (("A", A), ("B", B), ("out", out)):
+        if tensor is not None and tensor.data_ptr() % 16:
+            raise ValueError(
+                f"bmm_bf16 with backend={backend!r} requires 16-byte aligned {name}."
+            )
+
     return True
 
 
@@ -2069,12 +2292,15 @@ def bmm_bf16(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (b, m, n), bf16, fp16, or fp32, defaults to ``None``.
+        Must be contiguous for all backends, including row strides without padding.
 
     out_dtype: torch.dtype
         Output dtype, bf16 (default), fp16, or fp32.
 
     backend: Literal["cudnn", "cutlass", "cutile", "tgv", "cake", "auto"]
-        Backend to use, defaults to "cudnn". ``"cake"`` selects the frozen
+        Backend to use, defaults to "cudnn". All backends
+        require 16-byte aligned addresses for A, B, and out.
+        ``"cake"`` selects the frozen
         SM100a/SM103a CAKE-generated dispatcher for contiguous A/output, exact
         transposed column-major B, 16-byte-aligned tensor data, N divisible by
         8, and K in {64, 256, 1024}. The output must not overlap either input.
@@ -3646,7 +3872,7 @@ def get_mm_bf16_cublaslt_module():
     )
 
 
-# M bound of the CuTe-DSL low-M kernels, and so of backend="cute-dsl".
+# M bound of the CuTe-DSL low-M runners in backend="auto" / untuned dispatch.
 _CUTE_DSL_BF16_MAX_M = 32
 
 
@@ -3968,6 +4194,8 @@ def _cute_dsl_splitk_bf16_gemm_runner(
     compute_capability: int,
 ):
     from .kernels.dense_bf16_gemm_sm100_splitk import (
+        _CTA_K,
+        _MAX_M,
         SplitKTactic,
         _arch,
         _leading_dims,
@@ -3976,15 +4204,28 @@ def _cute_dsl_splitk_bf16_gemm_runner(
         run_splitk_dense,
     )
 
-    # Serves every M <= 32 input the cute-dsl backend requirement admits (it
-    # validates ``default_tactic`` for the real shape), so the inherited
-    # ``supports_inputs`` holds.
+    # Serves M <= 256 (with pruned autotune tactics for M > 32) whenever K is a
+    # positive multiple of CTA_K=128 and operands satisfy the 32-byte alignment
+    # required by the split-K kernel.
     class CuteDSLSplitKBf16Runner(_CuteDSLBf16Runner):
+        def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
+            a, b, _, _, out, *_ = inputs
+            return (
+                1 <= a.shape[0] <= _MAX_M
+                and a.shape[1] > 0
+                and a.shape[1] % _CTA_K == 0
+                and a.data_ptr() % 32 == 0
+                and b.data_ptr() % 32 == 0
+                and (out is None or out.data_ptr() % 32 == 0)
+            )
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
             profile: OptimizationProfile,
         ) -> list[tuple[int, int, int, int]]:
+            if not self.supports_inputs(inputs):
+                return []
             a, b, *_ = inputs
             m, k = a.shape
             n = b.shape[1]
@@ -4002,6 +4243,8 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             )
 
         def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
             a, b, bias, pdl, out, *_ = inputs
             configs = [tuple(tactic) for tactic in tactics]
             try:
@@ -4065,11 +4308,13 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
     class CuteDSLWarpSplitKBf16Runner(_CuteDSLBf16Runner):
         def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
             a, b, bias, _, out, *_ = inputs
+            if out.dtype != torch.bfloat16:
+                return False
             try:
                 validate_inputs(a, b, out, bias)
             except ValueError:
                 return False
-            return True
+            return super().supports_inputs(inputs)
 
         def is_tactic_compatible(
             self, inputs: List[torch.Tensor], tactic: object
@@ -4335,8 +4580,8 @@ def _cute_dsl_bf16_runners(
 ) -> List[_CuteDSLBf16Runner]:
     """Return the runners of ``backend="cute-dsl"`` for ``inputs``, best first.
 
-    Keep every available runner for synthesized buckets: the low-M kernels
-    serve M <= 32 and offer no tactics above it; with
+    Keep every available runner for synthesized buckets: direct and warp Split-K
+    serve M <= 32, cluster Split-K serves M <= 256, and with
     ``include_sm107_persistent`` the SM107 persistent kernel serves M > 32.
     Runtime-supported runners come first, so ``[0]`` is a valid no-autotune
     default. Within that group, prefer direct where its shape heuristic
@@ -4353,16 +4598,21 @@ def _cute_dsl_bf16_runners(
     n = b.shape[1]
     major, minor = torch.cuda.get_device_capability(a.device)
     compute_capability = major * 10 + minor
-    direct = _cute_dsl_direct_bf16_gemm_runner(compute_capability)
-    # Older DSLs lack cutlass.experimental but can use the other runners.
-    warp_splitk = (
-        _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability)
-        if is_cute_dsl_experimental_available()
+    families = _cute_dsl_bf16_tactic_families(a.device)
+    direct = (
+        _cute_dsl_direct_bf16_gemm_runner(compute_capability)
+        if "direct" in families
         else None
     )
-    # Cluster Split-K needs tcgen05, which SM120 lacks.
+    warp_splitk = (
+        _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability)
+        if "warp_splitk" in families and is_cute_dsl_experimental_available()
+        else None
+    )
     cluster_splitk = (
-        None if major == 12 else _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+        _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+        if "splitk" in families
+        else None
     )
     sm107_persistent = (
         _cute_dsl_sm107_persistent_bf16_gemm_runner(compute_capability)
@@ -4372,16 +4622,19 @@ def _cute_dsl_bf16_runners(
         else None
     )
 
-    prefer_direct = direct.supports_inputs(inputs) and prefer_direct_bf16_gemm_sm100(
-        m, n, k
+    prefer_direct = (
+        direct is not None
+        and direct.supports_inputs(inputs)
+        and prefer_direct_bf16_gemm_sm100(m, n, k)
     )
-    kernels = (
-        (direct, warp_splitk, cluster_splitk)
-        if prefer_direct
-        else (warp_splitk, cluster_splitk, direct)
-    )
+    if m > _CUTE_DSL_BF16_MAX_M:
+        ordered = (sm107_persistent, cluster_splitk, warp_splitk, direct)
+    elif prefer_direct:
+        ordered = (direct, warp_splitk, cluster_splitk, sm107_persistent)
+    else:
+        ordered = (warp_splitk, cluster_splitk, direct, sm107_persistent)
     return sorted(
-        (runner for runner in (*kernels, sm107_persistent) if runner is not None),
+        (runner for runner in ordered if runner is not None),
         key=lambda runner: not runner.supports_inputs(inputs),
     )
 
@@ -6068,8 +6321,6 @@ def clear_cudnn_graph_cache() -> None:
         build_cudnn_gemm_fp8_graph_override_shape,
         build_cudnn_gemm_bf16_graph,
         build_cudnn_gemm_bf16_graph_override_shape,
-        build_cudnn_gemm_fp8_groupwise_graph,
-        build_cudnn_gemm_tf32_graph,
     )
     for fn in cached_builders:
         if hasattr(fn, "cache_clear"):
@@ -7465,26 +7716,12 @@ def _batch_invariant_plan_error(cls, reason):
 
 
 def _require_cudnn_batch_invariant(cls):
-    """The gate of a batch-invariant call into cuDNN Frontend: the BATCH_INVARIANT numerical note and, for a class of
-    :data:`~flashinfer.batch_invariant.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES` (``mm_tf32``, ``bmm_fp8``,
-    ``gemm_fp8_nt_groupwise``), ``nvidia-cudnn-frontend >= 1.36``. Raises :class:`BatchInvariantUnsupportedError`."""
-    from ..batch_invariant.support import (
-        CUDNN_FRONTEND_MIN_VERSION_CLASSES,
-        CUDNN_FRONTEND_REQUIREMENT,
-        require_cudnn_frontend,
-    )
-
-    versioned = cls in CUDNN_FRONTEND_MIN_VERSION_CLASSES
     if not CUDNN_AVAILABLE or not hasattr(
         getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"
     ):
         raise _batch_invariant_plan_error(
-            cls,
-            "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
-            + (f" ({CUDNN_FRONTEND_REQUIREMENT} is required)" if versioned else ""),
+            cls, "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
         )
-    if versioned:
-        require_cudnn_frontend(cls, cudnn)
 
 
 def _batch_invariant_device(device):
@@ -7568,122 +7805,6 @@ def _execute_cudnn_batch_invariant(
     _retain_cudnn_graph_if_capturing(graph)
     graph.execute(buffers, workspace, tensor_uids=uids)
     return out
-
-
-@functools.lru_cache(maxsize=2048)
-def build_cudnn_gemm_fp8_groupwise_graph(
-    a_shape,
-    a_stride,
-    b_shape,
-    b_stride,
-    a_descale_shape,
-    a_descale_stride,
-    b_descale_shape,
-    b_descale_stride,
-    o_type,
-    device,
-):
-    """The batch-invariant e4m3 GEMM with FP32 block scales of 1 x 128 on A and 128 x 128 on B (the class of
-    ``gemm_fp8_nt_groupwise(..., batch_invariant=True)``): A (1, M, K) row-major, B (1, K, N) K-contiguous,
-    A's scales (1, M, K / 128) and B's scales (1, K / 128, ceil(N / 128)) with any nonnegative strides, a BF16 or
-    FP16 output (1, M, N). The plan scales each 128-element K block's product before adding it to the FP32 sum."""
-    _check_cudnn_availability()
-    with cudnn.graph(_cudnn_graph_handle(device, True)) as (graph, _):
-        a_cudnn_tensor = graph.tensor(
-            name="a",
-            dim=a_shape,
-            stride=a_stride,
-            data_type=cudnn.data_type.FP8_E4M3,
-        )
-        b_cudnn_tensor = graph.tensor(
-            name="b",
-            dim=b_shape,
-            stride=b_stride,
-            data_type=cudnn.data_type.FP8_E4M3,
-        )
-        block_descale_a_cudnn_tensor = graph.tensor(
-            name="block_descale_a",
-            dim=a_descale_shape,
-            stride=a_descale_stride,
-            data_type=cudnn.data_type.FLOAT,
-        )
-        block_descale_b_cudnn_tensor = graph.tensor(
-            name="block_descale_b",
-            dim=b_descale_shape,
-            stride=b_descale_stride,
-            data_type=cudnn.data_type.FLOAT,
-        )
-        dequant_a_tensor = graph.block_scale_dequantize(
-            a_cudnn_tensor,
-            block_descale_a_cudnn_tensor,
-            block_size=[1, 128],
-            name="dequant_a",
-        )
-        dequant_a_tensor.set_data_type(cudnn.data_type.FLOAT)
-        dequant_b_tensor = graph.block_scale_dequantize(
-            b_cudnn_tensor,
-            block_descale_b_cudnn_tensor,
-            block_size=[128, 128],
-            name="dequant_b",
-        )
-        dequant_b_tensor.set_data_type(cudnn.data_type.FLOAT)
-        c_cudnn_tensor = graph.matmul(
-            dequant_a_tensor,
-            dequant_b_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-            name="gemm",
-        )
-        c_cudnn_tensor.set_output(True).set_data_type(o_type)
-
-        a_cudnn_tensor.set_uid(UIDs.A_UID.value)
-        b_cudnn_tensor.set_uid(UIDs.B_UID.value)
-        block_descale_a_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_A_UID.value)
-        block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
-        c_cudnn_tensor.set_uid(UIDs.O_UID.value)
-
-        _finalize_batch_invariant_graph(graph)
-        return graph
-
-
-@functools.lru_cache(maxsize=2048)
-def build_cudnn_gemm_tf32_graph(
-    a_shape,
-    a_stride,
-    a_type,
-    b_shape,
-    b_stride,
-    o_type,
-    device,
-):
-    """The batch-invariant GEMM of an FP32 weight (the class of ``mm_tf32(..., batch_invariant=True)``): A (1, M, K)
-    BF16 or FP32 row-major, B (1, K, N) FP32 as the transpose of a compact row-major (N, K) weight, FP32 compute, an
-    FP32 or BF16 output (1, M, N). The tensor cores read both operands as TF32 (each FP32 value rounded to nearest even);
-    a BF16 activation gives the bits of its FP32 copy."""
-    _check_cudnn_availability()
-    with cudnn.graph(_cudnn_graph_handle(device, True)) as (graph, _):
-        a_cudnn_tensor = graph.tensor(
-            name="a", dim=a_shape, stride=a_stride, data_type=a_type
-        )
-        b_cudnn_tensor = graph.tensor(
-            name="b",
-            dim=b_shape,
-            stride=b_stride,
-            data_type=cudnn.data_type.FLOAT,
-        )
-        c_cudnn_tensor = graph.matmul(
-            name="matmul",
-            A=a_cudnn_tensor,
-            B=b_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
-        c_cudnn_tensor.set_name("c_final").set_output(True).set_data_type(o_type)
-
-        a_cudnn_tensor.set_uid(UIDs.A_UID.value)
-        b_cudnn_tensor.set_uid(UIDs.B_UID.value)
-        c_cudnn_tensor.set_uid(UIDs.O_UID.value)
-
-        _finalize_batch_invariant_graph(graph)
-        return graph
 
 
 def execute_cudnn_gemm_bf16_graph(graph, a, b, bias, c_final, workspace, tactic=-1):
@@ -10397,11 +10518,6 @@ _mxfp8_auto_choice = ContextVar("mxfp8_auto_choice", default=None)
 def _scope_mxfp8_choice(fn):
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
-        requested = kwargs.get("backend", args[7] if len(args) > 7 else "auto")
-        if requested == "auto" and not kwargs.get("batch_invariant", False):
-            # Automatic dispatch needs candidates for this invocation, even
-            # when skip_check was requested. Explicit backends retain it.
-            kwargs["skip_check"] = False
         token = _mxfp8_auto_choice.set(None)
         try:
             return fn(*args, **kwargs)
@@ -11781,7 +11897,15 @@ _CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES = (4, 8, 6, 12)
 
 
 def _cutedsl_low_latency_max_tactics() -> int:
-    """``FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS``; 0 is full search."""
+    """``FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS``; 0 is full search.
+
+    The global ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES=0`` switch also means
+    full search, so it overrides this runner's own budget: profiling only
+    the shortlist while the tuning cache records a full-search winner would
+    suppress a later full-search retune.
+    """
+    if autotune_max_candidates() is None:
+        return 0
     budget = int(
         os.environ.get(
             "FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS",
@@ -12278,6 +12402,41 @@ def _select_sm100_mm_fp4_splitk_tactic(
     return (tile, (1, 1), True, False, _SM100_SPLITK_KERNEL_TYPE, split_k_slices)
 
 
+def _select_mm_fp4_cute_dsl_untuned_tactic(
+    m, n, real_k, sm_count, sm_minor, out_contiguous, use_nvfp4, use_sm107_kernel
+):
+    """The tactic mm_fp4(backend="cute-dsl") runs untuned.
+
+    ``use_sm107_kernel``: the SM107 kernel is available (SM107 with a CuTe DSL
+    that supports it).
+    """
+    sf_vec_size = 16 if use_nvfp4 else 32
+    low_m = (
+        _select_sm100_mm_fp4_splitk_tactic(
+            m, n, real_k, sm_count, out_contiguous, sm_minor
+        )
+        if use_nvfp4
+        else None
+    )
+    # A split-K grid cannot shrink, so drop the pick if it overflows the SM
+    # budget; the persistent kernels below honour it.
+    if (
+        low_m is not None
+        and low_m[4] == _SM100_SPLITK_KERNEL_TYPE
+        and not _split_k_fits_sm_budget(m, n, low_m[0], low_m[5])
+    ):
+        low_m = None
+    if use_sm107_kernel:
+        # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
+        # otherwise leave most SMs idle.
+        if low_m is not None and low_m[4] == _SM100_SPLITK_KERNEL_TYPE:
+            return low_m
+        return _select_sm107_mm_fp4_cute_dsl_tactic(m, n, real_k, sm_count, sf_vec_size)
+    return low_m or _select_sm100_mm_fp4_cute_dsl_tactic(
+        m, n, real_k, sm_count, sf_vec_size
+    )
+
+
 @functools.lru_cache(maxsize=64)
 def _cute_dsl_gemm_fp4_runner(
     sm_major: int,
@@ -12356,7 +12515,15 @@ def _cute_dsl_gemm_fp4_runner(
         """
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-            return sm_budget_cache_key()
+            _, _, _, _, alpha, _, _, block_size, _, _ = inputs
+            return (
+                str(out_dtype),
+                block_size,
+                use_nvfp4,
+                enable_pdl,
+                alpha is not None,
+                *sm_budget_cache_key(),
+            )
 
         def get_valid_tactics(
             self,
@@ -12648,32 +12815,15 @@ def _cute_dsl_gemm_fp4_runner(
             # decode lives.
             # trtllm_fp4_block_scale_moe, which this path does not touch.
             def untuned_tactic():
-                sm_count = get_device_sm_count(a.device)
-                low_m = (
-                    _select_sm100_mm_fp4_splitk_tactic(
-                        m, n, real_k, sm_count, out.is_contiguous(), sm_minor
-                    )
-                    if use_nvfp4
-                    else None
-                )
-                # A split-K grid cannot shrink, so drop the pick if it overflows
-                # the SM budget; the persistent kernels below honour it.
-                if (
-                    low_m is not None
-                    and low_m[4] == _SM100_SPLITK_KERNEL_TYPE
-                    and not _split_k_fits_sm_budget(m, n, low_m[0], low_m[5])
-                ):
-                    low_m = None
-                if sm_version == 107 and Sm107Kernel is not None:
-                    # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
-                    # otherwise leave most SMs idle.
-                    if low_m is not None and low_m[4] == _SM100_SPLITK_KERNEL_TYPE:
-                        return low_m
-                    return _select_sm107_mm_fp4_cute_dsl_tactic(
-                        m, n, real_k, sm_count, sf_vec_size
-                    )
-                return low_m or _select_sm100_mm_fp4_cute_dsl_tactic(
-                    m, n, real_k, sm_count, sf_vec_size
+                return _select_mm_fp4_cute_dsl_untuned_tactic(
+                    m,
+                    n,
+                    real_k,
+                    get_device_sm_count(a.device),
+                    sm_minor,
+                    out.is_contiguous(),
+                    use_nvfp4,
+                    sm_version == 107 and Sm107Kernel is not None,
                 )
 
             if tactic is None or tactic == -1:
@@ -12775,33 +12925,20 @@ def _cute_dsl_gemm_fp4_runner(
                     or not _SplitKKernel.supports_mma_tiler_for_m(mma_tiler_mn, m)
                 ):
                     raise ValueError(f"Invalid FP4 split-K tactic: {tactic}")
-                make_kernel = lambda: make_mm_fp4_sm100_kernel(cache_key)
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
             elif kernel_type == "sm107" and Sm107Kernel is not None:
                 if alpha_mode is not None:
                     raise ValueError(
                         "The SM107 FP4 CuTe-DSL kernel has no per-token alpha epilogue."
                     )
-                sm107_params = use_tma_store  # repurposed: (inst_m, inst_n, inst_k, tiler_k, prefetch_dist)
-                make_kernel = lambda: Sm107Kernel(
-                    sf_vec_size,
-                    (sm107_params[0], sm107_params[1], sm107_params[2]),
-                    (mma_tiler_mn[0], mma_tiler_mn[1], sm107_params[3]),
-                    cluster_shape_mn,
-                    prefetch_dist=sm107_params[4],
-                )
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
             elif kernel_type == "sm103" and Sm103Kernel is not None:
                 if alpha_mode is not None:
                     raise ValueError(
                         "The SM103 3xFP4 CuTe-DSL kernel has no per-token alpha "
                         "epilogue."
                     )
-                make_kernel = lambda: Sm103Kernel(
-                    sf_vec_size,
-                    mma_tiler_mn,
-                    cluster_shape_mn,
-                    use_tma_store,
-                    enable_pdl,
-                )
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
             else:
                 # use_tma_store slot: None (K tile 256) or _SM100_DEEP_K_INST
                 # (K tile 512, narrow N tiles only).
@@ -12811,12 +12948,10 @@ def _cute_dsl_gemm_fp4_runner(
                     or real_k % _SM100_DEEP_K_TILE != 0
                 ):
                     raise ValueError(f"Invalid FP4 SM100 tactic: {tactic}")
-                make_kernel = lambda: make_mm_fp4_sm100_kernel(cache_key)
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
 
-            # SM100 kernels take the occupancy at launch (one object per
-            # tactic for every SKU, shippable in jit-cache); the SM103 / SM107
-            # kernels keep it compile-time.
-            dynamic_occupancy = kernel_type in ("sm100", _SM100_SPLITK_KERNEL_TYPE)
+            # The occupancy is a launch argument, so one object per tactic
+            # serves every SKU and jit-cache providers can ship it.
             compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
                 _CUTE_DSL_MM_FP4_KERNEL_CACHE,
                 cache_key,
@@ -12835,7 +12970,7 @@ def _cute_dsl_gemm_fp4_runner(
                 cache_module_name="mm_fp4",
                 device_index=get_device_index(a.device),
                 per_token_alpha=alpha_mode,
-                dynamic_max_active_clusters=dynamic_occupancy,
+                dynamic_max_active_clusters=True,
             )
 
             alpha_for_launch = (
@@ -12862,7 +12997,7 @@ def _cute_dsl_gemm_fp4_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
-                *((max_active_clusters,) if dynamic_occupancy else ()),
+                max_active_clusters,
             )
             return out
 
@@ -12916,7 +13051,15 @@ def _b12x_gemm_fp4_runner(
         """
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-            return sm_budget_cache_key()
+            _, _, _, _, alpha, _, _, block_size, _, _ = inputs
+            return (
+                str(out_dtype),
+                block_size,
+                use_nvfp4,
+                enable_pdl,
+                alpha is not None,
+                *sm_budget_cache_key(),
+            )
 
         def get_valid_tactics(
             self,
@@ -14087,18 +14230,13 @@ def bmm_fp8(
         ``"cute-dsl"`` uses CuTe-DSL kernels optimized for SM100+ (Blackwell/Rubin) architectures.
 
     batch_invariant: bool
-        ``True`` runs cuDNN's batch-invariant fp8 GEMM class in place of the
+        ``True`` runs the batch-invariant fp8 GEMM class in place of the
         backends (requires ``backend="auto"``, A and B of one fp8 dtype, bf16
-        or fp16 output; SM90 / SM100 / SM103 / SM107; requires
-        ``nvidia-cudnn-frontend >= 1.36``): a row's bits are identical whatever
-        the number of rows, the row's position, the batch size, the element's
-        position in the batch or the plan chosen, and the result is
-        deterministic. ``A_scale * B_scale`` is formed once on the device and
-        applied after the fold. cuDNN selects the batch-invariant plan
-        directly. On SM90 ``B`` must be column-major (the transpose of a
-        row-major ``(b, n, k)`` weight: wgmma reads 8-bit operands K-major),
-        and the SM90 bits are not specified to equal those of SM100 / SM103 /
-        SM107. Unsupported inputs raise
+        or fp16 output): a row's bits are identical whatever the number of
+        rows, the row's position, the batch size, the element's position in
+        the batch or the configuration chosen, and the result is deterministic.
+        ``A_scale * B_scale`` is formed once on the device and applied after
+        the fold. cuDNN selects the batch-invariant plan directly. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
@@ -14162,7 +14300,7 @@ def bmm_fp8(
 
     if backend == "auto":
         # With a bias only cublas qualifies, whatever list the decorator last
-        # stored on the function (skip_check=True can leave it stale).
+        # stored on the function (a concurrent call can replace it).
         backends = ["cublas"] if bias is not None else bmm_fp8.suitable_auto_backends
     elif backend == "cutlass":
         backends = _heuristic_func_bmm_fp8(
@@ -14469,10 +14607,6 @@ def _scope_groupwise_auto_choice(fn):
             return fn(*args, **kwargs)
         token = _groupwise_auto_choice.set(None)
         try:
-            # Even skip_check needs selection for auto. Use the bound-argument
-            # path so positional auto is selected too, and an empty list raises
-            # the decorator's normal error rather than reusing an old choice.
-            kwargs.pop("skip_check", None)
             return fn(*args, **kwargs)
         finally:
             _groupwise_auto_choice.reset(token)
@@ -14591,20 +14725,16 @@ def gemm_fp8_nt_groupwise(
         all FP8 backends).
 
     batch_invariant: bool
-        ``True`` runs cuDNN's batch-invariant block-scale fp8 GEMM class
-        (``gemm.e4m3.kblock128``) in place of the backends (requires
-        ``backend="auto"``, ``scale_granularity_mnk = (1, 128, 128)``, e4m3
-        operands, ``k`` a multiple of 128, ``n`` a multiple of 8 and bf16 /
-        fp16 output; SM100 / SM103 / SM107; requires
-        ``nvidia-cudnn-frontend >= 1.36``; both scale layouts are accepted and
-        give the same bits): a row of the output is bit-identical whatever the
-        number of rows, the row's position in the batch or the plan chosen,
-        and the result is deterministic. The fp32 product of each 128-element
-        K block is multiplied by its ``a_scale * b_scale`` before it is added
-        to the fp32 sum, in block order. cuDNN selects the plan, also inside
-        ``flashinfer.autotune()``. The plan's receipt is
+        ``True`` runs the batch-invariant block-scale fp8 GEMM class in place of
+        the backends (requires ``backend="auto"``, ``scale_granularity_mnk =
+        (1, 128, 128)``, e4m3 operands, ``k`` a multiple of 128 and bf16 / fp16
+        output; both scale layouts are accepted): a row of the output is
+        bit-identical whatever the number of rows, the row's position in the
+        batch or the configuration chosen, and the result is deterministic.
+        Under autotuning the class's top configurations for the shape are
+        profiled; all of them compute the same bits. The specification is
         ``flashinfer.batch_invariant.fingerprint("gemm_fp8_nt_groupwise", K=,
-        out_dtype=, arch=)``. Unsupported inputs raise
+        out_dtype=)``. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back; the operator's own problem-size check runs
         first on this path, as for every backend, and raises ``ValueError``

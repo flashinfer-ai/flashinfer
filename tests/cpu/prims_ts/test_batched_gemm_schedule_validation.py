@@ -61,10 +61,7 @@ def _fused_operand_sf_kwargs(**overrides):
     return values
 
 
-@pytest.fixture
-def _structural_schedule_checks(monkeypatch):
-    # Check construction and structural validation, not exhaustive interleavings.
-    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+def _set_sm100_runtime_target(monkeypatch):
     from cutlass.cute import _dsl
 
     # CuTe snapshots its environment before pytest fixtures run. Pin the CPU
@@ -72,6 +69,13 @@ def _structural_schedule_checks(monkeypatch):
     target = _dsl.CuTeDSL._get_dsl().envar
     arch_field = "_arch" if "_arch" in vars(target) else "arch"
     monkeypatch.setattr(target, arch_field, "sm_100a")
+
+
+@pytest.fixture
+def _structural_schedule_checks(monkeypatch):
+    # Check construction and structural validation, not exhaustive interleavings.
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    _set_sm100_runtime_target(monkeypatch)
 
 
 def _fused_operand_sf_config(**overrides):
@@ -1629,11 +1633,13 @@ def _compile_sm100_ptx(tmp_path, monkeypatch, **cfg_overrides):
         launch_early_exit_max_token_ctas=4,
         c_row_stride=m,
     )
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    _set_sm100_runtime_target(monkeypatch)
     monkeypatch.setenv(
         "FLASHINFER_PRIMS_TS_COMPILE_OPTIONS",
         f"--opt-level 2 --gpu-arch sm_100a --keep-ptx --dump-dir {tmp_path}",
     )
-    _compile_for_launch(io, make_fake_stream())
+    _compile_for_launch(io, make_fake_stream(), persist=False)
     (ptx_path,) = tmp_path.glob("*.ptx")
     return ptx_path.read_text()
 
