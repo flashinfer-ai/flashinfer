@@ -5911,11 +5911,17 @@ class SegmentGEMMWrapper:
         """
         if seg_lens is None and seg_indptr is None:
             raise ValueError("Either seg_lens or seg_indptr should be provided.")
+        # Both Triton argument builders index these vectors with unit stride;
+        # .to(torch.int64) is a no-op on strided int64 views.
         if seg_indptr is None:
             seg_indptr = get_indptr(seg_lens.to(device=x.device))
+        else:
+            seg_indptr = seg_indptr.contiguous()
         if weight_indices is None:
             # create an empty CPU tensor as placeholder
             weight_indices = torch.empty(0, dtype=torch.int64)
+        else:
+            weight_indices = weight_indices.contiguous()
         cumulative_batch_size = x.size(0)
         d_out = weights.size(1) if weight_column_major else weights.size(2)
         if out is None:
