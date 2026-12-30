@@ -380,6 +380,7 @@ def test_bmm_fp8_cudnn_refuses_strided_out_without_override_shape(monkeypatch):
     is unavailable, instead of writing it packed past the view (#10789)."""
     _bmm_fp8_cudnn_gate()
     monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: (10, 0))
     A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
     Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
     B = Bq.transpose(1, 2)
@@ -395,6 +396,7 @@ def test_bmm_fp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
     """backend="auto" drops cuDNN for a strided out instead of raising (#10789)."""
     _bmm_fp8_cudnn_gate()
     monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: (10, 0))
     A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
     Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
     B = Bq.transpose(1, 2)

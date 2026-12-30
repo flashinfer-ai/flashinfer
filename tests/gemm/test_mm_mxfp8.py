@@ -1535,6 +1535,7 @@ def test_mm_mxfp8_cudnn_refuses_strided_out_without_override_shape(monkeypatch):
     is unavailable, instead of writing it packed past the view (#10789)."""
     _skip_if_unsupported("cudnn")
     monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: (10, 0))
     a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
     b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
     # E8M0 127 is 1.0; the length is the 128x4 swizzled length for 128 rows, k=128.
@@ -1550,6 +1551,7 @@ def test_mm_mxfp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
     """backend="auto" drops cuDNN for a strided out instead of raising (#10789)."""
     _skip_if_unsupported("cudnn")
     monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _dev: (10, 0))
     a = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn)
     b = torch.zeros(128, 128, device="cuda").to(torch.float8_e4m3fn).t()
     sf = torch.full((512,), 127, dtype=torch.uint8, device="cuda")
