@@ -80,3 +80,10 @@ It snapshots the lengths and computes the sampling rows outside capture.
 
 Keep the plan and the graph input tensors alive for replay. Build a new
 plan and graph when changing the block lengths or input shapes.
+
+Set return_lse=True to return (out, lse) with FP32 natural-log normalization
+statistics in contiguous [B, Hq, Sq] layout. LSE is derived from the
+kernel's approximate FP8 softmax denominator and includes the MHA sink.
+Masked queries and empty rows without a sink have LSE -inf. Empty valid
+MHA rows with a sink return the sink logit as their LSE. The default
+return_lse=False returns only out and uses the original no-LSE path.

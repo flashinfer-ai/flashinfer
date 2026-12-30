@@ -9,7 +9,7 @@ import cuda.bindings.driver as cuda
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
 import torch
-from cutlass import Constexpr, Int32, Int64
+from cutlass import Constexpr, Float32, Int32, Int64
 from torch.nn.functional import pad
 
 from flashinfer.cute_dsl.attention.deco_attention.constants import (
@@ -516,6 +516,7 @@ def run(
     gqa_block_plan=None,
     softmax_scale,
     out,
+    return_lse=False,
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
 ):
@@ -556,6 +557,13 @@ def run(
         indices = pad(indices, (0, 0, 0, pad_blocks))
         counts = pad(counts, (0, pad_blocks))
     storage = out if out is not None and q_len == sq else torch.empty_like(prep.q)
+    lse = (
+        torch.full(
+            (batch, q_heads, sq), -math.inf, device=q.device, dtype=torch.float32
+        )
+        if return_lse
+        else None
+    )
     _launch_prepared(
         b,
         storage,
@@ -565,14 +573,13 @@ def run(
         prep.kv_sizes,
         pv_mass_skip=pv_mass_skip,
         skip_v_mean_compensation=skip_v_mean_compensation,
+        lse=lse,
     )
-    if storage is out:
-        return out
-    result = storage[:, :q_len]
-    if out is not None:
+    result = storage if storage is out else storage[:, :q_len]
+    if out is not None and storage is not out:
         out.copy_(result)
-        return out
-    return result
+        result = out
+    return (result, lse[..., :q_len].contiguous()) if return_lse else result
 
 
 def _launch_prepared(
@@ -585,6 +592,7 @@ def _launch_prepared(
     *,
     pv_mass_skip=False,
     skip_v_mean_compensation=False,
+    lse=None,
 ):
     from .gqa_kernel.gqa_core import (
         CACHE_CAP,
@@ -620,6 +628,7 @@ def _launch_prepared(
         cap <= CACHE_CAP and k_tiles <= CACHE_TILES,
         pv_mass_skip,
         skip_v_mean_compensation,
+        lse is not None,
     )
     launch(
         *pointers,
@@ -630,4 +639,5 @@ def _launch_prepared(
         cap,
         batch * q_heads * (sq // 64),
         current_stream(q4.device),
+        None if lse is None else gmem_ptr(Float32, lse, 4),
     )
