@@ -304,7 +304,7 @@ E4M3(value x r), round to nearest or stochastic (``stochastic_rounding="shared_v
 - ``"norm"``: scale = (1/r) sqrt(sum y^2 / sum q^2). The decoded row keeps the row's L2 norm.
 
 The FP8 Q codes do not carry the attention scale: the GDP applies it as a compile-time constant, so each distinct
-``scale`` compiles its own kernels, and \|scale\| <= 1 is required. The FP8 kernels meet the FP8 numerics gates (the
+``scale`` compiles its own kernels, and \|scale\| <= 1 is required. A float8_e4m3fn state takes B <= 2^20. The FP8 kernels meet the FP8 numerics gates (the
 tests' FP8 standard, ``tests/fp8_reference/standard.py``) against an FP64 oracle with the same storage points. The
 fused kernel and the separate pair are not byte-identical on FP8; each meets the gates.
 
@@ -362,14 +362,13 @@ Launch, PDL and host cost
   process. A call compiles a new variant when T, H, the dispatch row that B * H falls in (fused or separate, tuning
   knobs, gated-norm placement), the choices derived from B * H on the host (CLC or one item per CTA, pre-wait loads,
   EVICT_FIRST, z L2 prefetch, unified staging, 64-bit row offsets, the separate conv's configuration, the standalone
-  norm's lanes; ``KERNELS.md``, "Batch plan"), or another compiled-in parameter (history layout, dtypes, strides and
-  inner sizes, options) differs from every earlier call. With an FP16 / BF16 / FP32 state, B is a run-time value of
-  the compiled code (grid, item loops, the extents of the batch tensors), so a compile happens per distinct build
-  plan, not per B. A float8_e4m3fn state compiles B in (the grid size and the FP8 path order read B * H at compile
-  time), so every new batch size compiles new FP8 kernels, about 2 s on a B200. Different B, H and T can therefore
-  compile different variants: during warmup run one step at every batch size and shape you will call or capture,
-  before CUDA graph capture; one batch size does not warm up the others in general (with an FP8 state, never). The
-  calls are graph-capturable.
+  norm's lanes, with a float8_e4m3fn state the FP8 path order's form and table capacity; ``KERNELS.md``, "Batch
+  plan"), or another compiled-in parameter (history layout, dtypes, strides and inner sizes, options; with a
+  float8_e4m3fn state also ``scale``) differs from every earlier call. B is a run-time value of the compiled code with
+  every state dtype (grid, item loops, the extents of the batch tensors), so a compile happens per distinct build
+  plan, not per B. Different B, H and T can therefore compile different variants: during warmup run one step at every
+  batch size and shape you will call or capture, before CUDA graph capture; one batch size does not warm up the
+  others in general. The calls are graph-capturable.
   Inside FlashInfer the compiled kernels of every state dtype also go to FlashInfer's CuTe DSL disk cache (module
   ``gdp_conv_replay`` in ``FLASHINFER_JIT_DIR``; ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` turns it off), so a later process
   loads them instead of compiling; an entry is keyed by everything its compile depends on

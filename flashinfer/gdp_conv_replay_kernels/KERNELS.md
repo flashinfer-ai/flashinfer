@@ -309,7 +309,7 @@ At the PDL release many CTAs are not resident yet (their SMs still drain the con
 so their items ran as second items while their slots idled (~150 of 640 items at B8 H80), and a surplus
 item claimed behind a flush item set the launch's critical path.
 
-**Batch plan.** B is a run-time value in every 16-bit build (FP8 builds compile B in: below): the grid (B H items), the one-wave item loop's bound and the
+**Batch plan.** B is a run-time value in every build, 16-bit and float8_e4m3fn: the grid (B H items), the one-wave item loop's bound and the
 last-wave PDL trigger test (`num_items`; a CLC loop ends at the claim sentinel `ITEM_END`, a constant), the dim-0
 extents of the [B, ...] and [B*T, ...] tensors (`host.run_time_views`: one shared symbol per extent, which the
 compiled TVM-FFI wrapper checks across the tensors) and, in `pair.SeparatePair`, the workspace regions' offsets. Every
@@ -331,10 +331,23 @@ The separate conv takes B H as a run-time argument already; its B-derived config
 its key. The standalone gated norm's B-derived choices are its lanes per row (`lanes_for_rows`) and `wide_rows`.
 Materialize and `gdp_gated_rmsnorm` have no B-derived choice.
 
-FP8 builds (float8_e4m3fn state: the fused kernel, the separate GDP and the pair's host function) keep B static: every
-layout but the pool tensors' slot count is compiled in, and so is the item count (`grid_ctas`), which the FP8 path
-order and its SMEM table read at trace time. Each B therefore compiles its own FP8 build (about 2 s on a B200); like
-the 16-bit builds, it goes to FlashInfer's disk cache with B in its entry's key (`host.compile_kernel`).
+FP8 builds (float8_e4m3fn state) add the choices of their own to the same plan (`fused.FP8_BATCH_PLAN_FIELDS`,
+`gdp.FP8_BATCH_PLAN_FIELDS`); their q_scale area takes B at run time like the other [B, ...] tensors:
+
+| FP8 choice | Fused (`fused_fp8_path_plan`) | Separate GDP (`gdp_fp8_path_plan`) |
+|---|---|---|
+| `path_order` | the flush-first item order: CLC, B within the per-T / per-(T, H) caps, `fused_fp8_path_order` | CLC, B within the per-T / per-(T, H) caps and the int16 table's capacity (`fp8_path_order`) |
+| `path_cap` | the order table's request capacity: the first of 32, 64, ..., 1024, 1280, 2048, 2304, 3072, 3584 >= B (4096 packed) | 32 x the first chunk count >= ceil(B / 32) of 1, 2, 4, 8, then multiples of 4 to 32, then of 8 |
+| `path_packed` / `path_parallel` | the packed table (B > 3584) | the five-warp table build (B above the per-T chunk threshold) |
+| `path_build` | `lanes` (T8 up to 1280 requests), else `rolled` (`ballot` when `PATH_ORDER_ROLLED_FROM_T` allows it) | - |
+| `late_claim_waves` / `evict_all` | - | items <= 1.25 x slots / items > 18 x slots (the late first claim, the EVICT_FIRST state rule) |
+| `one_request` | - | B = 1: the Q TMA descriptors over q with a static B extent of 1 (one rank fewer) |
+
+The capacity is the compile-time bound of the table build's loops and the table's SMEM size; the run-time B masks the
+requests past it. A plan is therefore shared by every B in a capacity bucket (and the dispatch row's item range), and
+one FP8 build serves them all like a 16-bit build. The FP8 kernels read B from the grid (`%nctaid.x` / H) and trace the
+[B, ...] / [B*T, ...] tensors with the static dim-0 extent `FP8_STATIC_BATCH` = 2^20 (indexing uses only their static
+strides), so their register allocation is that of a static-B build; the host rejects B > 2^20.
 
 The retire (`_retire_item`) ends every item in every role, padding items included: all prior waits and async
 completions observed, then named barrier 2 (or the `item_retire` mbarrier on the small-batch path). After it every
@@ -561,8 +574,9 @@ The FP8 path is a set of `cutlass.const_expr` branches on `state_fp8` inside the
   `_fp8_u_quant_xpose` on the wide panel). `_build_d` reads the old U codes by ldmatrix .b8 and the U scale rides on
   the history weights (`_gate_tables`). The flush D is built in the two-rounding form fl16(fl16(c) x code)
   (`GdpStages.FP8_D_SINGLE_ROUNDING` = False; True builds the single-rounding D everywhere).
-- **Compiles.** `Fp8GdpEntry`, `Fp8ConvEntry`, `Fp8PairEntry` and `Fp8FusedEntry` compile with B static (B in the
-  compile key; "Batch plan" above); the 16-bit entries take B at run time.
+- **Compiles.** `Fp8GdpEntry`, `Fp8ConvEntry`, `Fp8PairEntry` and `Fp8FusedEntry` take B at run time as the 16-bit
+  entries do; their B-derived choices are in the batch plan ("Batch plan" above). The attention scale is compiled in
+  (`q_attn_scale`), so each distinct `scale` compiles its own FP8 kernels.
 - **Dispatch.** `dispatch._select(..., fp8=True)` (`_select_fp8`). Norm on: the complete plans of
   `FP8_GATED_NORM_TABLE_SM100` / `_SM103` (the form and head buckets of `GATED_NORM_TABLE_SM100` / `_SM103`: family,
   fused knob set, separate options per T, bucket and item range), with `FP8_GATED_NORM_LAYOUT` for the canonical

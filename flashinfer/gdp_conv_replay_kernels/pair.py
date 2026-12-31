@@ -221,10 +221,6 @@ def prepare_pair(conv_key, conv_kernel, gdp_key, gdp_kernel, tensors, tokens, he
     # (dim 0 of the [B, ...] and [B*T, ...] tensors) and the workspace size. The kernels' keys carry the B-derived
     # choices (the conv's configuration, the GDP's batch plan, the standalone norm's lanes).
     dims = pair_view_dims(len(norm))
-    if state_scale is not None:
-        # FP8: B static (the GDP's FP8 build compiles grid_ctas in, gdp.prepare_gdp); only the pool slot counts are
-        # run-time.
-        dims = ["pool" if d == "pool" else None for d in dims]
     key = (conv_key, gdp_key, tuple(layout_key(t, dims[i] is not None) + (t.dtype,)
                                     for i, t in enumerate(tuple(tensors) + tuple(norm))), bool(gate_vec), norm_key) \
         + (() if state_scale is None else (layout_key(state_scale, True), layout_key(k_scale, True),

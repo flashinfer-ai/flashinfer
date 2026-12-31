@@ -200,6 +200,12 @@ FLT32_MAX = struct.unpack("f", struct.pack("I", 0x7F7FFFFF))[0]
 # paths (every K-ring row on that grid, k_scale / q_scale neither read nor written), so fused and separate launches can
 # share one state pool.
 KQ_GRID_SCALE = 1.0 / E4M3_MAX
+# float8_e4m3fn builds take B at run time (the grid, its item count, the path order's request count) but trace the
+# [B, ...] / [B*T, ...] tensors with this static dim-0 extent (GdpStages._fp8_static_extent): indexing uses only the
+# static strides, so the extent is an upper bound and not a value, and the kernels keep the register allocation of a
+# static-extent build (a run-time extent there costs registers, and spills in the fused T4 B256 / B512 builds). The host
+# rejects a larger B (prepare_fused, gdp.check_fp8_kq).
+FP8_STATIC_BATCH = 1 << 20
 # fl32(fl32(1/448)^2): the new Gram's source x target scale product on the fixed K / Q grid (fp8_kq_free_pair).
 KQ_GRID_SCALE_SQ = struct.unpack("f", struct.pack("f", struct.unpack("f", struct.pack("f", KQ_GRID_SCALE))[0] ** 2))[0]
 
@@ -6935,6 +6941,14 @@ class GdpStages:
         """Trace time: the new Gram's pair scale rides on sDecay (fp8_kq_free_pair, with fp8_kq_free_x, on the fixed K / Q grid
         grid)."""
         return self.fp8_kq_free_pair and self.fp8_kq_free_x and self._kq_fixed_grid()
+
+    @staticmethod
+    def _fp8_static_extent(t, n):
+        """float8_e4m3fn: `t` (a [B, ...] or [B*T, ...] tensor, or None) with the static dim-0 extent n (FP8_STATIC_BATCH
+        or T of it; same iterator and strides)."""
+        if t is None:
+            return None
+        return cute.make_tensor(t.iterator, cute.make_layout((n,) + tuple(t.shape[1:]), stride=t.stride))
 
     def _q_full_range(self):
         """Trace time: this kernel's Q codes are unit-q codes on the full E4M3 range

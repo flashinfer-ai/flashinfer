@@ -46,8 +46,9 @@ K-window wrap test.
 PDL: every role executes its own griddepcontrol.wait before its first read of a conv output. With launch_dependents
 (and pdl), W0 triggers the dependents when it starts an item in the launch's last wave (FP8: at GdpStages.pdl_trigger,
 "wave" / "last_store" / "last_end"); otherwise they start when the kernel finishes.
-FP8 builds (float8_e4m3fn state) keep B static: B is part of their compile key (grid_ctas; the path order, the late
-first claim and the FP8 EVICT_FIRST rule read it at trace time); 16-bit builds take B at run time.
+FP8 builds (float8_e4m3fn state) take B at run time as the 16-bit builds do: their B-derived choices (the path order,
+its builds' request capacity, the late first claim, the FP8 EVICT_FIRST rule) are batch-plan fields
+(FP8_BATCH_PLAN_FIELDS).
 """
 from __future__ import annotations
 
@@ -65,8 +66,9 @@ from cutlass.cute.nvgpu import cpasync
 from . import conv as _conv
 from ._umma import U
 from ._ptx import layout_pad  # layout_pad (bench only)
-from ._ptx import named_barrier_sync  # parallel order build
+from ._ptx import ld_u32_if, named_barrier_sync  # path-order builds
 from .gated_norm import EPILOGUE_IMPLS
+from .gdp_stages import FP8_STATIC_BATCH
 from .gdp_stages import (DEFAULT_FLUSH_MIN, MB_BASE, MB_HIST_LEN, MB_NEXT_ITEM, MB_OPAQUE_ZERO, MB_SLOT, MB_VALID_LEN,
                          ITEM_END, RING_LAYOUTS, STATE_DTYPES, GdpStages, min_ring_slots)
 from .host import (SLOTS_PER_SM, check_gated_norm, check_gdp_tensors, check_state_scale, compile_arch, compile_ffi,
@@ -201,7 +203,7 @@ def path_order_cap_heads(tokens, heads, cap):
     return cap
 
 
-def gdp_batch_plan(items, slots, tokens=8, state_evict_first=False, wide=()):
+def gdp_batch_plan(items, slots, tokens=8, state_evict_first=False, wide=(), fp8=None):
     """The replay GDP's B-derived build choices for a launch of `items` = B H items on a device with `slots` resident
     CTA slots, as ((name, value), ...) sorted (BATCH_PLAN_FIELDS; a compile-key part, so B is a run-time value):
       clc                  items > slots: CLC claims; else the small-batch path (one item per CTA)
@@ -209,13 +211,70 @@ def gdp_batch_plan(items, slots, tokens=8, state_evict_first=False, wide=()):
       evict_first          state_evict_first and 2 x slots < items <= EVICT_FIRST_WAVES x slots
       short_one_copy       items > 2 x slots (GdpStages.short_one_copy)
       unified_staging      T < 8 (GdpReplayKernel.unified_staging) and items > SMs
-      wide_rows            the batch tensors spanning >= 2^31 elements (ops.wide_index)"""
+      wide_rows            the batch tensors spanning >= 2^31 elements (ops.wide_index)
+    fp8: None (16-bit state), or dict(heads=H, path_order=the fp8_path_order option, work_table=the caller's table
+    form or None) for a float8_e4m3fn state, whose plan adds FP8_BATCH_PLAN_FIELDS:
+      late_claim_waves     items <= 1.25 x slots (the late first claim's launches; kernel())
+      evict_all            items > EVICT_FIRST_WAVES x slots (EVICT_FIRST on every such launch; kernel())
+      one_request          B = 1: the Q TMA descriptors are built over q with a static B extent of 1, one tensor rank
+                           fewer (_launch)
+      path_order, path_cap, path_parallel   the in-kernel path order (gdp_fp8_path_plan)"""
     assert 0 < items < ITEM_END, "item count out of the item loops' range (gdp_stages.ITEM_END)"
     plan = dict(clc=items > slots, history_before_wait=items <= 2 * slots,
                 evict_first=bool(state_evict_first) and 2 * slots < items <= EVICT_FIRST_WAVES * slots,
                 short_one_copy=items > 2 * slots, unified_staging=tokens < 8 and items > slots // SLOTS_PER_SM,
                 wide_rows=tuple(sorted(wide)))
+    if fp8 is not None:
+        plan.update(late_claim_waves=4 * items <= 5 * slots, evict_all=items > EVICT_FIRST_WAVES * slots,
+                    one_request=items == fp8["heads"], **gdp_fp8_path_plan(items, slots, tokens, **fp8))
     return tuple(sorted(plan.items()))
+
+
+# float8_e4m3fn: the batch plan's extra fields (gdp_batch_plan).
+FP8_BATCH_PLAN_FIELDS = ("evict_all", "late_claim_waves", "one_request", "path_cap", "path_order", "path_parallel")
+
+
+def path_capacity(batch):
+    """The path-order builds' request capacity for B = `batch` requests (their compile-time loop bound; B is run-time,
+    the chunks past B masked): ceil(B / 32) chunks of 32 requests rounded up to a power of two up to 8 chunks, a
+    multiple of 4 up to 32 chunks (one pass), a multiple of 8 above, so a build serves a range of B with at most a few
+    masked chunks."""
+    chunks = -(-batch // 32)
+    if chunks <= 8:
+        chunks = 1 << (chunks - 1).bit_length()
+    elif chunks <= 32:
+        chunks = -(-chunks // 4) * 4
+    else:
+        chunks = -(-chunks // 8) * 8
+    return 32 * chunks
+
+
+def gdp_fp8_path_plan(items, slots, tokens, heads, path_order=None, work_table=None):
+    """The float8_e4m3fn separate GDP's path-order plan fields for B = items / H requests (CLC launches):
+      path_order     the in-kernel flush-first order (PATH_ORDER_MAX_BATCH_T / _TH caps, the int16 table's capacity,
+                     PATH_ORDER_PARALLEL_MAX; path_order = the fp8_path_order option: None the caps, False off, True
+                     the caps lifted; a caller's "perm" table is copied, a record table takes none)
+      path_cap       the builds' request capacity (path_capacity; the perm copy's too)
+      path_parallel  the build runs on W0 and the math warps (_path_order_build_part: more than
+                     PATH_ORDER_PARALLEL_FROM_CHUNKS_T[T] chunks)
+    (off / 0 / False without the order)."""
+    batch = items // heads if heads else 0
+    cap = PATH_ORDER_MAX_BATCH_T.get(tokens, PATH_ORDER_MAX_BATCH_T1 if tokens == 1 else PATH_ORDER_MAX_BATCH)
+    cap = path_order_cap_heads(tokens, heads, cap)
+    # the int16 table's capacity (the wide panel's U transpose rows take fp8_free_ss bytes 4096..).
+    int16_cap = PATH_ORDER_INT16_COMPACT if tokens <= 4 else PATH_ORDER_INT16_WIDE
+    if work_table == "perm" or path_order is True:
+        cap = int16_cap
+    on = bool(items > slots and path_order is not False and batch * heads == items
+              and 0 < batch <= min(cap, int16_cap)
+              and (work_table == "perm" or batch <= PATH_ORDER_PARALLEL_MAX)
+              and work_table not in REC_FORMS)
+    if not on:
+        return dict(path_order=False, path_cap=0, path_parallel=False)
+    capacity = path_capacity(batch)
+    parallel = bool(PATH_ORDER_PARALLEL and work_table != "perm" and -(-batch // 32)
+                    > PATH_ORDER_PARALLEL_FROM_CHUNKS_T.get(tokens, PATH_ORDER_BUILD_GROUP))
+    return dict(path_order=True, path_cap=capacity, path_parallel=parallel)
 class GdpReplayKernel(GdpStages):
     # Output rows the kernel does not compute (padding requests, tokens >= valid_len) are stored as +0.
     zero_inactive_out = True
@@ -227,7 +286,7 @@ class GdpReplayKernel(GdpStages):
     # gate tables in this kernel.
     hist_gram_warp = 3
     w0_pdl_wait = False
-    # path_order (PATH_ORDER_MAX_BATCH above): set at trace time by kernel().
+    # path_order (PATH_ORDER_MAX_BATCH above): the batch plan's (gdp_fp8_path_plan; __init__).
     path_order = False
     # fp8_path_order (float8_e4m3fn only; __init__; an instance attribute only when set): the in-kernel
     # order per plan. None = the caps above (PATH_ORDER_MAX_BATCH_T / _TH: measured rules); False = no order; True = the
@@ -262,7 +321,7 @@ class GdpReplayKernel(GdpStages):
                  pdl: bool = False, ring_layout: str = "canonical", ring_start_modulus: int | None = None,
                  inverse_branchless_select: bool = False, state_dtype: str = "float16", null_block_id: int = -1,
                  gated_norm_eps: float | None = None, gated_norm_impl: str = "epilogue_lanes",
-                 launch_dependents: bool = False, release_qv: bool = False, grid_ctas: int | None = None,
+                 launch_dependents: bool = False, release_qv: bool = False,
                  fp8_norm_correction: bool = True, work_table: str | None = None, layout_pad: int = 0,
                  pdl_trigger: str = "wave", q_attn_scale: float | None = None, history_prewait: bool = False,
                  norm_z_l2: bool = False, fp8_scale_fit: str = "norm", fp8_gram_mma_local: bool = False,
@@ -287,7 +346,8 @@ class GdpReplayKernel(GdpStages):
         # batch_plan: the launch's B-derived build choices (gdp_batch_plan; GdpStages.batch_plan). B itself is a
         # run-time value (q.shape[0]): the grid, the item loops' bound and the batch tensors' extents.
         self.batch_plan = dict(batch_plan)
-        assert set(self.batch_plan) == set(BATCH_PLAN_FIELDS), batch_plan
+        assert set(self.batch_plan) == set(BATCH_PLAN_FIELDS) | (
+            set(FP8_BATCH_PLAN_FIELDS) if state_dtype == "float8_e4m3fn" else set()), batch_plan
         # small_batch: one item per resident CTA (no CLC).
         small_batch = not self.batch_plan["clc"]
         # the attention scale as a compile-time constant (GdpStages.q_attn_scale; FP8 path).
@@ -336,11 +396,13 @@ class GdpReplayKernel(GdpStages):
         # EVICT_FIRST_WAVES waves take EVICT_FIRST whatever this option says, see kernel).
         self.state_evict_first = state_evict_first
         self.resident_slots, self.small_batch = resident_slots, small_batch
-        # grid_ctas (float8_e4m3fn only, required there): the launch's B H items, a compile-time constant. FP8 builds
-        # keep B static (prepare_gdp): the path order, the late first claim and the FP8 EVICT_FIRST rule read it.
-        assert (grid_ctas is not None) == (state_dtype == "float8_e4m3fn"), "grid_ctas: FP8 builds only"
-        if grid_ctas is not None:
-            self.grid_ctas = grid_ctas
+        # float8_e4m3fn: the path order (gdp_fp8_path_plan: on / off, the builds' request capacity, the parallel
+        # build) from the batch plan; B stays a run-time value as on the 16-bit builds.
+        if state_dtype == "float8_e4m3fn":
+            self.path_order = bool(self.batch_plan["path_order"])
+            self.path_cap = int(self.batch_plan["path_cap"])
+            self.path_parallel = bool(self.batch_plan["path_parallel"])
+            self.one_request = bool(self.batch_plan["one_request"])
         # Short windows on launches of more than 2 waves: one solve / epilogue copy (GdpStages.short_one_copy).
         self.short_one_copy = bool(self.batch_plan["short_one_copy"])
         self.min_blocks = min_blocks
@@ -371,8 +433,8 @@ class GdpReplayKernel(GdpStages):
         # waves only, where late_first_claim is off anyway). DSL 4.8, B200 H80 B10..B14: the history_before_wait
         # builds spill there (1..11 LDL / 1..4 STL in the math warps' item loop) and this one does not.
         assert not fp8_history_after_wait or state_dtype == "float8_e4m3fn"
-        if fp8_history_after_wait and 4 * grid_ctas > 5 * resident_slots and grid_ctas <= 2 * resident_slots:
-            self.fp8_history_after_wait = True
+        if fp8_history_after_wait:
+            self.fp8_history_after_wait = True     # (prepare_gdp passes it on the launches where it acts)
         # (float8_e4m3fn with the "epilogue_lanes" norm only; an instance attribute only when set): fp8_norm_spread =
         # the spread / 8-lane epilogue norm form at any T (GdpStages.norm_spread; None: FP8_NORM_SPREAD_T).
         assert fp8_norm_spread is None or state_dtype == "float8_e4m3fn"
@@ -439,7 +501,9 @@ class GdpReplayKernel(GdpStages):
         # the same boxes otherwise (_issue_x_fp8); k_scale / q_scale are the row scales the gate tables read.
         T = self.tokens
         if cutlass.const_expr(self.state_fp8):
-            tma_k_window, tma_k_token, tma_q, tma_q_token = self._x_tma_fp8(k_ring, q)
+            # B = 1 (the batch plan's one_request): q's B mode a static 1, so the Q descriptors drop that rank.
+            tma_k_window, tma_k_token, tma_q, tma_q_token = self._x_tma_fp8(
+                k_ring, self._fp8_static_extent(q, 1) if cutlass.const_expr(self.one_request) else q)
         else:
             k_window_layout = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0,
                 cute.make_layout((1, 1, T, 3, (64, 1)),
@@ -467,12 +531,19 @@ class GdpReplayKernel(GdpStages):
                 cta_tiler=(1, 1, 1, 64))
         tiled_mma_r, tiled_mma_h, tiled_mma_fold, tiled_mma_hist_gram, tiled_mma_new_gram = \
             self._make_tiled_mmas()
+        grid = q.shape[0] * q.shape[2]
+        if cutlass.const_expr(self.state_fp8):
+            # B is the grid's (run-time); the batch tensors are traced with a static extent (FP8_STATIC_BATCH).
+            (q, v, log_alpha, beta, state_indices, out, diagnostic_u, hist_len, ring_start, valid_len,
+             q_scale) = [self._fp8_static_extent(t, FP8_STATIC_BATCH) for t in (
+                 q, v, log_alpha, beta, state_indices, out, diagnostic_u, hist_len, ring_start, valid_len, q_scale)]
+            norm_z = self._fp8_static_extent(norm_z, FP8_STATIC_BATCH * self.tokens)
         self.kernel(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u,
                     k_ring, u_ring, g_ring, hist_len, ring_start, valid_len, seed,
             flush_min, tma_state_load, tma_state_store, tma_k_window, tma_k_token, tma_q, tma_q_token,
             tiled_mma_r, tiled_mma_h, tiled_mma_fold, tiled_mma_hist_gram, tiled_mma_new_gram, norm_z, norm_w,
             state_scale, tma_scale_load, k_scale, q_scale, u_scale, work_table).launch(
-                grid=(q.shape[0] * q.shape[2], 1, 1), block=(192, 1, 1),
+                grid=(grid, 1, 1), block=(192, 1, 1),
                 min_blocks_per_mp=self.min_blocks, stream=stream, use_pdl=self.pdl,
                 **self._fp8_launch_smem())
 
@@ -647,7 +718,6 @@ class GdpReplayKernel(GdpStages):
         chunk one ballot, two popcounts and one STS: bounded code and registers at any B (s7's lane build
         unrolled B / 32 loads per lane with a serial rank chain). Groups are balanced."""
         B = ctx["path_batch"]
-        NK = -(-B // 32)
         # balanced groups (as _path_order_copy): NG passes of G = ceil(NK / NG) <= PATH_ORDER_BUILD_GROUP
         # chunks (32 + a partial group, i.e. up to 31 clamped dead chunks per launch). One pass (NK <= 32)
         # unchanged. (An anti-spill form, opaque trip count + tid_x_opaque lane, is spill-free at T8 B1792..2048 but
@@ -656,40 +726,53 @@ class GdpReplayKernel(GdpStages):
         # forms, 150 vs 28 predicated instructions), all in this pre-barrier build that every CTA runs serially before
         # its start; the rest of the kernel is +2. Two-pass builds run as _path_order_build_part instead, except
         # at T8 up to 48 chunks.)
-        NG = -(-NK // PATH_ORDER_BUILD_GROUP)
-        G = -(-NK // NG)
+        # (G from the capacity's NK = path_cap / 32 chunks, compile-time; NG passes of G for the run-time B,
+        # _path_groups.)
+        G, NG = self._path_groups(B)
         hist_len, sOrder = ctx["hist_len"], ctx["sPathOrder"]
         below = cute.arch.lanemask_lt()
         f_before = Int32(0)
         n_before = Int32(0)
         for g in cutlass.range(NG, unroll=1):
             values = []
+            group_base = hist_len.iterator.toint() + Int64(g * G * 32 + lane) * 4
             for j in cutlass.range_constexpr(G):
                 request = (g * G + j) * 32 + lane
-                values.append(Int32(hist_len[sel(request < B, request, B - 1, Int32)]))
+                values.append(ld_u32_if(group_base, 128 * j, sel(request < B, 1, 0, Int32)))
             for j in cutlass.range_constexpr(G):
                 request = (g * G + j) * 32 + lane
                 is_flush = (request < B) & (values[j] >= flush_min)
                 ballot = Uint32(cute.arch.vote_ballot_sync(is_flush))
                 mine = Int32(cute.arch.popc(ballot & below))
                 if request < B:
-                    sOrder[sel(is_flush, f_before + mine, Int32(B - 1) - n_before - (lane - mine), Int32)] = \
+                    sOrder[sel(is_flush, f_before + mine, B - 1 - n_before - (lane - mine), Int32)] = \
                         Int16(request)
                 here = Int32(cute.arch.popc(ballot))
                 f_before = f_before + here
                 n_before = n_before + (32 - here)
         cute.arch.sync_warp()
 
+    def _path_groups(self, batch):
+        """(G, NG) of the W0 build and the copy: the capacity's NK = path_cap / 32 chunks in balanced passes, G =
+        ceil(NK / ceil(NK / PATH_ORDER_BUILD_GROUP)) chunks per pass (compile-time: the pass's loads in flight), and
+        NG = ceil(ceil(B / 32) / G) passes for the run-time B (the compile-time 1 when the capacity is one pass)."""
+        NK = self.path_cap // 32
+        G = -(-NK // -(-NK // PATH_ORDER_BUILD_GROUP))
+        if NK <= G:
+            return G, 1
+        return G, (((batch + 31) >> 5) + (G - 1)) // G
+
     def _path_order_parallel(self, ctx):
-        """the in-kernel build runs as _path_order_build_part on W0 + the 4 math warps (more than
-        PATH_ORDER_PARALLEL_FROM_CHUNKS_T[T] chunks, default PATH_ORDER_BUILD_GROUP). Trace-time."""
-        NK = -(-ctx["path_batch"] // 32)
-        return PATH_ORDER_PARALLEL and NK > PATH_ORDER_PARALLEL_FROM_CHUNKS_T.get(self.tokens, PATH_ORDER_BUILD_GROUP)
+        """the in-kernel build runs as _path_order_build_part on W0 + the 4 math warps (the batch plan's
+        path_parallel: more than PATH_ORDER_PARALLEL_FROM_CHUNKS_T[T] chunks, default PATH_ORDER_BUILD_GROUP).
+        Trace-time."""
+        return self.path_parallel
 
     @cute.jit
     def _path_order_build_part(self, ctx, flush_min, lane, part):
         """part `part` (0 = W0, 1..4 = math warps 2..5) of the two-ended flush-first order build,
-        chunks [part C, part C + C) (C = ceil(NK / 5)). Each part stages its requests' hist_len in SKT (4-B cp.async,
+        chunks [part C, part C + C) (C = ceil(NK / 5), NK = ceil(B / 32); run-time B, the unrolled chunks cover the
+        capacity's ceil(path_cap / 160) and those past C or B are masked: no copy, no flag, no store). Each part stages its requests' hist_len in SKT (4-B cp.async,
         no register per load in flight), counts its flush requests (ballot + popc per chunk, independent), publishes
         the count in SKT word 3072 + part, syncs named barrier 1, takes its prefix (flush ranks before it, non-flush
         ranks after it), writes its ranks as _path_order_build does, and syncs barrier 1 again (the table is then
@@ -698,29 +781,31 @@ class GdpReplayKernel(GdpStages):
         _path_order_build (the same bijection). SKT has no other user before the prologue barrier; W0's first SKT
         staging follows this in its program order."""
         B = ctx["path_batch"]
-        NK = -(-B // 32)
         P = PATH_ORDER_PARALLEL_WARPS
-        C = -(-NK // P)
+        CC = -(-(self.path_cap // 32) // P)
+        C = Int32(Uint32(((B + 31) >> 5) + (P - 1)) // Uint32(P))
         hist_len, sOrder = ctx["hist_len"], ctx["sPathOrder"]
         stage = cute.make_tensor(cute.recast_ptr(ctx["sKt"].iterator, swizzle_=None, dtype=Int32),
                                  cute.make_layout(4096))
         below = cute.arch.lanemask_lt()
         part = Int32(part)
         first = part * C
-        for j in cutlass.range_constexpr(C):
+        for j in cutlass.range_constexpr(CC):
             request = (first + j) * 32 + lane
-            source = cute.make_tensor(hist_len.iterator + cute.crd2idx(sel(request < B, request, B - 1, Int32),
-                                                                       hist_len.layout), cute.make_layout(1))
-            cute.copy(cute.make_copy_atom(cpasync.CopyG2SOp(), Int32, num_bits_per_copy=32), source,
-                      cute.make_tensor(stage.iterator + request, cute.make_layout(1)))
+            if (C > j) & (request < B):
+                source = cute.make_tensor(hist_len.iterator + cute.crd2idx(request, hist_len.layout),
+                                          cute.make_layout(1))
+                cute.copy(cute.make_copy_atom(cpasync.CopyG2SOp(), Int32, num_bits_per_copy=32), source,
+                          cute.make_tensor(stage.iterator + request, cute.make_layout(1)))
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
         flags = []
-        for j in cutlass.range_constexpr(C):
+        for j in cutlass.range_constexpr(CC):
             request = (first + j) * 32 + lane
-            flags.append((request < B) & (stage[request] >= flush_min))
+            mine = (C > j) & (request < B)
+            flags.append(mine & (stage[sel(mine, request, Int32(0), Int32)] >= flush_min))
         count = Int32(0)
-        for j in cutlass.range_constexpr(C):
+        for j in cutlass.range_constexpr(CC):
             count = count + Int32(cute.arch.popc(Uint32(cute.arch.vote_ballot_sync(flags[j]))))
         if lane == 0:
             stage[3072 + part] = count
@@ -730,13 +815,14 @@ class GdpReplayKernel(GdpStages):
             f_before = f_before + sel(q < part, stage[3072 + q], Int32(0), Int32)
         # Live requests before this part, minus its flush ones.
         n_before = sel(first * 32 < B, first * 32, B, Int32) - f_before
-        for j in cutlass.range_constexpr(C):
+        for j in cutlass.range_constexpr(CC):
             request = (first + j) * 32 + lane
-            is_flush = (request < B) & (stage[request] >= flush_min)
+            mine_j = (C > j) & (request < B)
+            is_flush = mine_j & (stage[sel(mine_j, request, Int32(0), Int32)] >= flush_min)
             ballot = Uint32(cute.arch.vote_ballot_sync(is_flush))
             mine = Int32(cute.arch.popc(ballot & below))
-            if request < B:
-                sOrder[sel(is_flush, f_before + mine, Int32(B - 1) - n_before - (lane - mine), Int32)] = \
+            if mine_j:
+                sOrder[sel(is_flush, f_before + mine, B - 1 - n_before - (lane - mine), Int32)] = \
                     Int16(request)
             here = Int32(cute.arch.popc(ballot))
             f_before = f_before + here
@@ -749,18 +835,19 @@ class GdpReplayKernel(GdpStages):
         flush-first permutation), coalesced, in balanced groups of at most 32 chunks (loads in flight), rolled: bounded
         code."""
         B = ctx["path_batch"]
-        NK = -(-B // 32)
-        # balanced groups (NG passes of G <= 32 chunks): with 32 + a partial group the copy spilled at T8
-        # (B1152: 8 LDL) and cost +2.3 % post vs no order (H8); balanced: spill-free, -1.4 % (B1152) .. -0.4 % (H20
-        # B1536) vs no order.
-        NG = -(-NK // 32)
-        G = -(-NK // NG)
+        # balanced groups (NG passes of G <= 32 chunks, _path_groups): with 32 + a partial group the copy spilled at
+        # T8 (B1152: 8 LDL) and cost +2.3 % post vs no order (H8); balanced: spill-free, -1.4 % (B1152) .. -0.4 %
+        # (H20 B1536) vs no order.
+        G, NG = self._path_groups(B)
         table, sOrder = ctx["work_table"], ctx["sPathOrder"]
         for g in cutlass.range(NG, unroll=1):
             values = []
             for j in cutlass.range_constexpr(G):
                 rank = (g * G + j) * 32 + lane
-                values.append(Int32(table[sel(rank < B, rank, B - 1, Int32)]))
+                value = Int32(0)
+                if rank < B:
+                    value = Int32(table[rank])
+                values.append(value)
             for j in cutlass.range_constexpr(G):
                 rank = (g * G + j) * 32 + lane
                 if rank < B:
@@ -769,10 +856,11 @@ class GdpReplayKernel(GdpStages):
 
     def _path_order_item(self, ctx, index):
         """The item of grid index `index` in the flush-first request order: request sPathOrder[index // H], head
-        index % H (one LDS; an unsigned divide by the constant H). index >= items: unchanged (the exit
-        sentinel)."""
+        index % H (one LDS; an unsigned divide by the constant H). The exit sentinel ITEM_END (a failed CLC claim):
+        unchanged. Every other index is the CTA's own or a CLC-claimed one, both < B H (the grid), so the live test
+        compares with the constant ITEM_END, not the run-time item count."""
         H = ctx["num_heads"]
-        live = index < self.grid_ctas
+        live = index < ITEM_END
         idx = sel(live, index, Int32(0), Int32)
         rank = Int32(Uint32(idx) // Uint32(H))
         request = Int32(ctx["sPathOrder"][rank])
@@ -798,6 +886,8 @@ class GdpReplayKernel(GdpStages):
         # The item count B H: a run-time value (the grid; the last-wave test; the CLC loops end at ITEM_END). The
         # choices that depend on it are the batch plan's (gdp_batch_plan), made on the host.
         num_items = q.shape[0] * num_heads
+        if cutlass.const_expr(self.state_fp8):
+            num_items = Int32(cute.arch.grid_dim()[0])     # (q's extent is the static FP8_STATIC_BATCH)
         # One item per CTA on the small-batch path: the next item, item + grid, does not exist.
         item_stride = num_items
         use_clc = self._clc_enabled()
@@ -822,11 +912,11 @@ class GdpReplayKernel(GdpStages):
         # behind the launch's longest items. Above ~1.25 waves most CTAs run a second item and the late claim delays
         # it (B12 / B14 slower), so those launches keep the early query.
         late_first_claim = self.state_fp8 and use_clc and history_before_wait \
-            and 4 * self.grid_ctas <= 5 * self.resident_slots
+            and bool(self.batch_plan["late_claim_waves"])
         # EVICT_FIRST on the X-window and checkpoint TMAs of > 2-wave launches of at most EVICT_FIRST_WAVES waves
         # (state_evict_first), and for an FP8 state on every launch above EVICT_FIRST_WAVES waves (below).
         evict_first = self.state_evict_first and state_before_wait and bool(self.batch_plan["evict_first"])
-        if cutlass.const_expr(self.state_fp8 and self.grid_ctas > EVICT_FIRST_WAVES * self.resident_slots):
+        if cutlass.const_expr(self.state_fp8 and self.batch_plan["evict_all"]):
             # FP8 state: no upper wave bound. B512 H80 (R / tbl) T1..T6 0.15-0.24 % post faster
             # , T7 / T8 tie; launches of <= EVICT_FIRST_WAVES waves are unchanged.
             evict_first = state_before_wait
@@ -866,23 +956,10 @@ class GdpReplayKernel(GdpStages):
             ctx["u_scale_delta"] = self._fp8_u_scale_delta(ctx)
         if cutlass.const_expr(self.gated_norm_eps is not None):
             ctx["norm_z"], ctx["norm_w"] = norm_z, norm_w
-        # path order (PATH_ORDER_MAX_BATCH): float8_e4m3fn CLC launches of at most the cap's requests. The table is SS
-        # bytes 8192 .. 8192 + 2 B (FP8 SS uses bytes 0..8191 only: the code tile; map).
-        path_cap = PATH_ORDER_MAX_BATCH_T.get(self.tokens,
-                                              PATH_ORDER_MAX_BATCH_T1 if self.tokens == 1 else PATH_ORDER_MAX_BATCH)
-        path_cap = path_order_cap_heads(self.tokens, num_heads, path_cap)
-        path_batch = self.grid_ctas // num_heads if self.state_fp8 and isinstance(num_heads, int) else 0
-        # the int16 table's capacity (the wide panel's U transpose rows take fp8_free_ss bytes 4096..).
-        int16_cap = PATH_ORDER_INT16_COMPACT if self.compact_panel else PATH_ORDER_INT16_WIDE
-        if cutlass.const_expr(self.work_table == "perm" or self.fp8_path_order is True):
-            # perm: the caller's order costs no build, so no per-T cap (the table's capacity only); fp8_path_order
-            # True: the per-T / per-(T, H) caps lifted (the build's limits below still hold).
-            path_cap = int16_cap
-        self.path_order = bool(self.state_fp8 and use_clc and isinstance(num_items, int)
-                               and self.fp8_path_order is not False and isinstance(num_heads, int) and path_batch * num_heads == num_items
-                               and 0 < path_batch <= min(path_cap, int16_cap)
-                               and (self.work_table == "perm" or path_batch <= PATH_ORDER_PARALLEL_MAX)
-                               and self.work_table not in REC_FORMS)
+        # path order (PATH_ORDER_MAX_BATCH): float8_e4m3fn CLC launches of at most the cap's requests (the batch
+        # plan's path_order, gdp_fp8_path_plan). The table is SS bytes 8192 .. 8192 + 2 B (FP8 SS uses bytes 0..8191
+        # only: the code tile; map).
+        assert not self.path_order or use_clc
         # the item a CTA starts with is mapped (path order or work-table record) and published in mailbox
         # word 5 of buffer 0.
         first_mapped = self.path_order or self.work_table in REC_FORMS
@@ -892,9 +969,10 @@ class GdpReplayKernel(GdpStages):
             # (SS bytes 8192.. are GdpStages' fp8_free_ss region with the "inplace" FP8 layout, the separate
             # GDP's default; the "compact" layout would put another buffer there.)
             assert self._fp8_layout() == "inplace", "the separate GDP's path order needs fp8_smem_layout 'inplace'"
-            ctx["path_batch"] = path_batch
+            # the request count B (run-time) and the table, at the builds' capacity path_cap (>= B)
+            ctx["path_batch"] = Int32(Uint32(num_items) // Uint32(num_heads))
             ctx["sPathOrder"] = cute.make_tensor(
-                cute.recast_ptr(sState.iterator, swizzle_=None, dtype=Int16) + 4096, cute.make_layout(path_batch))
+                cute.recast_ptr(sState.iterator, swizzle_=None, dtype=Int16) + 4096, cute.make_layout(self.path_cap))
         if cutlass.const_expr(self.small_batch):
             # The small-batch path runs exactly one item per CTA (grid == items, no CLC).
             assert not use_clc
@@ -1407,6 +1485,8 @@ def check_fp8_kq(q, k_ring, k_scale, q_scale, state):
         if k_scale is not None or q_scale is not None:
             raise ValueError("k_scale / q_scale are for the FP8 path (float8_e4m3fn state) only")
         return
+    if q.shape[0] > FP8_STATIC_BATCH:
+        raise ValueError(f"a float8_e4m3fn state takes B <= {FP8_STATIC_BATCH}, got {q.shape[0]}")
     codes = (torch.float8_e4m3fn, torch.uint8)
     if q.dtype not in codes or k_ring.dtype not in codes:
         raise ValueError(f"the FP8 path takes E4M3 q and k_ring codes (float8_e4m3fn), got {q.dtype} / {k_ring.dtype}")
@@ -1498,8 +1578,8 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
     per-T class rules FP8_CURSOR_WORD_OFF_T / SOLVE_V_LANE_SEP_T / STAGE_ROW_LIMIT_T, 16-bit off; gwait_literal acts on
     the 16-bit new Gram only; bool = forced at this launch; in the key only when set; same values either way): tuning
     knobs (GdpReplayKernel.__init__; catalog A2 / A3 / B2 / B4).
-    FP8 builds keep B static (B is in their compile key; the function is an Fp8GdpEntry build, compiled in
-    process)."""
+    FP8 builds take B at run time as the 16-bit ones (the function is an Fp8GdpEntry build; its batch plan also holds
+    the FP8 fields, FP8_BATCH_PLAN_FIELDS)."""
     batch_size, tokens, heads, dk = q.shape
     if not 1 <= tokens <= 8 or dk != 128:
         raise ValueError("requires 1 <= T <= 8, DK128")
@@ -1631,18 +1711,14 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
     # tensors and the norm's [B*T, ...] z): run-time extents (host.run_time_views). The choices B makes are the batch
     # plan's (gdp_batch_plan), in the key in its place.
     plan = gdp_batch_plan(grid_ctas, slots, tokens, state_evict_first, wide_rows(
-        q=q, v=v, out=out, diagnostic_u=diagnostic_u, z=norm[0] if norm else None))
+        q=q, v=v, out=out, diagnostic_u=diagnostic_u, z=norm[0] if norm else None),
+        fp8=None if state_scale is None else dict(heads=heads, path_order=fp8_path_order, work_table=wt_form))
     dims = gdp_view_dims(len(norm))
-    if state_scale is not None:
-        # FP8 builds keep B static (every layout whole but the pool tensors'; grid_ctas compiled in): their path order,
-        # late first claim and EVICT_FIRST rule read B H at trace time.
-        dims = ["pool" if i in GDP_POOL_ARGS else None for i in range(len(dims))]
-        options["grid_ctas"] = grid_ctas
     key = (capability, stochastic_rounding, bool(write_diagnostic_fp32_u), plan,
            tuple(layout_key(x, dims[i] is not None) for i, x in enumerate(tensors + norm)), slots, bool(pdl),
            tuple(sorted(options.items()))) \
         + (() if state_scale is None else (layout_key(state_scale, True), layout_key(k_scale, True),
-                                           layout_key(q_scale), layout_key(u_scale, True)))
+                                           layout_key(q_scale, True), layout_key(u_scale, True)))
     if key not in _KERNELS:
         _KERNELS[key] = GdpReplayKernel(k_ring.shape[2], stochastic_rounding, bool(write_diagnostic_fp32_u),
                                         tokens=tokens, batch_plan=plan, resident_slots=slots,
@@ -1650,22 +1726,25 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
     # (see gdp_stages.FP8_D_SINGLE_ROUNDING): fp8_d_c16 = this kernel builds the
     # the two-rounding D fold D (the tests' FP8 standard judge declares the two-rounding D gates only then).
     LAST_LAUNCH.update(grid_ctas=grid_ctas, resident_slots=slots, batch_plan=dict(plan),
-                       small_batch=small_batch, pdl=bool(pdl), tokens=tokens,
-                       **{k: x for k, x in options.items() if k != "grid_ctas"},
+                       small_batch=small_batch, pdl=bool(pdl), tokens=tokens, **options,
                        fp8_d_c16=_KERNELS[key]._fp8_d_c16())
     if kernel_only:
         return key, _KERNELS[key], tensors
     if key not in _COMPILED:
-        views = run_time_views(tensors + norm, dims)
         if state_scale is None:
+            views = run_time_views(tensors + norm, dims)
             _COMPILED[key] = compile_ffi(_KERNELS[key], compile_arch(capability), *views[:len(tensors)],
                                          Int32(flush_min), env_stream(), *views[len(tensors):], cache_key=("gdp", key))
         else:
             # FP8: Fp8GdpEntry (the trailing scale / work-table parameters; every launch passes them all, the work
-            # table None when off, as a disk-cache-loaded function takes every parameter).
-            fp8_views = run_time_views((state_scale, k_scale, q_scale, u_scale) + ((work_table,) if wt_form else ()),
-                                       ("pool", "pool", None, "pool") + ((None,) if wt_form else ()))
+            # table None when off, as a disk-cache-loaded function takes every parameter). q_scale's dim 0 is B, the
+            # same run-time extent as the batch tensors'.
+            fp8_tensors = (state_scale, k_scale, q_scale, u_scale) + ((work_table,) if wt_form else ())
+            views = run_time_views(tensors + norm + fp8_tensors,
+                                   dims + ["pool", "pool", "B", "pool"] + ([None] if wt_form else []))
+            fp8_views = views[len(tensors) + len(norm):]
             _COMPILED[key] = compile_ffi(Fp8GdpEntry(_KERNELS[key]), compile_arch(capability), *views[:len(tensors)],
-                                         Int32(flush_min), env_stream(), *(views[len(tensors):] or (None, None)),
+                                         Int32(flush_min), env_stream(),
+                                         *(views[len(tensors):len(tensors) + len(norm)] or (None, None)),
                                          *fp8_views, cache_key=("gdp", key))
     return _COMPILED[key], tensors

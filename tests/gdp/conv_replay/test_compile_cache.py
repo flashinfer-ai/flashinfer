@@ -146,14 +146,14 @@ def test_fused_ptxas_o2_entry():
 
 
 def _fp8_fused_entry(**kw):
-    """An FP8 fused build's entry point (fused.Fp8FusedEntry), as prepare_fused makes it (no GPU needed). Keywords the
-    kernel does not take (compile-time values it does not have) are dropped."""
-    import inspect
+    """An FP8 fused build's entry point (fused.Fp8FusedEntry), as prepare_fused makes it (no GPU needed); `items` is
+    B H, which picks the batch plan."""
     from flashinfer.gdp_conv_replay_kernels import fused
 
-    kw = dict(dict(grid_ctas=640, q_attn_scale=128**-0.5, tokens=4), **kw)
-    takes = inspect.signature(fused.FusedConvGdpKernel.__init__).parameters
-    kw = {k: v for k, v in kw.items() if k in takes}
+    kw = dict(dict(items=6400, q_attn_scale=128**-0.5, tokens=4), **kw)
+    plan = fused.fused_batch_plan(
+        kw.pop("items"), 592, kw["tokens"], fp8=dict(heads=80)
+    )
     return fused.Fp8FusedEntry(
         fused.FusedConvGdpKernel(
             30,
@@ -161,7 +161,7 @@ def _fp8_fused_entry(**kw):
             False,
             heads=80,
             x_pitch=61760,
-            batch_plan=fused.fused_batch_plan(640, 592, kw["tokens"]),
+            batch_plan=plan,
             conv_rows=12,
             pdl=True,
             resident_slots=592,
@@ -174,25 +174,23 @@ def _fp8_fused_entry(**kw):
 
 def test_fp8_entry_name_keys():
     """An FP8 build has a disk-cache entry (no value without a stable description) whose name changes with each of
-    its compile-time values (the scale fit, T; and, where the build compiles them in, the item count grid_ctas and
-    the attention scale q_attn_scale); and it differs from the 16-bit build of the same kernel (another entry
-    point)."""
-    import inspect
+    its compile-time values: the batch plan (B 80 and B 96 are in the path-order table capacity 128, B 160 in 256),
+    the attention scale (q_attn_scale), the scale fit, T; and it differs from the 16-bit build of the same kernel
+    (another entry point). B itself is not in the name: B 80 and B 96 share the entry."""
     from flashinfer.gdp_conv_replay_kernels import fused
 
     _, args = _rms_kernel_args()
     key = ("fused", ())
     base = _name(_fp8_fused_entry(), args, key=key)
     assert base is not None and base == _name(_fp8_fused_entry(), args, key=key)
-    takes = inspect.signature(fused.FusedConvGdpKernel.__init__).parameters
+    assert _name(_fp8_fused_entry(items=7680), args, key=key) == base
     for kw in (
-        dict(grid_ctas=720),
+        dict(items=12800),
         dict(q_attn_scale=0.125),
         dict(fp8_scale_fit="lsq"),
         dict(tokens=3),
     ):
-        if set(kw) <= takes.keys():
-            assert _name(_fp8_fused_entry(**kw), args, key=key) not in (base, None), kw
+        assert _name(_fp8_fused_entry(**kw), args, key=key) not in (base, None), kw
     assert _name(_fp8_fused_entry().kernel, args, key=key) != base
     with pytest.MonkeyPatch.context() as m:
         m.setattr(fused.Fp8FusedEntry, "PATCHED_CONSTANT", 1, raising=False)

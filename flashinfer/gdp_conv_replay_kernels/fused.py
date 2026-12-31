@@ -74,6 +74,7 @@ from ._umma import U
 
 from ._ptx import max_abs3, opaque, pack_e4m3_rowpair_rn, rcp_approx
 from ._ptx import layout_pad  # cp_layout_pad (bench only)
+from ._ptx import ld_u32_if  # path-order builds
 from ._ptx import bf16x2_lo_f32, cp_async4  # fused_fp8_gate_in_ahead
 from .conv import E4M3_AMAX_FLOOR, E4M3_MAX, _opaque_f32, kq_q_full_range
 from .ops import wide_index
@@ -82,6 +83,7 @@ from .conv_math import (C_HEAD, CONV_POS_OFFSET, DK, DV, NU, SILU_MODES, WIDTH, 
                         l2norm_scale, silu_inplace, sum_squares)
 from .gated_norm import EPILOGUE_IMPLS, standalone_kernel
 from .gdp import EVICT_FIRST_WAVES
+from .gdp_stages import FP8_STATIC_BATCH
 from .gdp_stages import (DEFAULT_FLUSH_MIN, MB_BASE, MB_CONV_LINE, MB_HIST_LEN, MB_NEXT_ITEM, MB_OPAQUE_ZERO,
                          MB_REPLAY_POS, MB_SLOT, MB_VALID_LEN, ITEM_END, KQ_GRID_SCALE, RING_LAYOUTS, SMEM_CTA4_CEILING, GdpStages,
                          gate_log_alpha, min_ring_slots)
@@ -661,7 +663,7 @@ class FusedConvGdpKernel(GdpStages):
                  conv_line_stride: int | None = None, k_slot_stride: int | None = None, null_block_id: int = -1,
                  gated_norm_eps: float | None = None, gated_norm_impl: str = "epilogue_lanes",
                  launch_dependents: bool = False, g_clamp: float | None = None,
-                 grid_ctas: int | None = None, work_table: str | None = None, pdl_trigger: str = "wave",
+                 work_table: str | None = None, pdl_trigger: str = "wave",
                  q_attn_scale: float | None = None, flush_min_ct: int | None = None, fp8_scale_fit: str = "norm"):
         assert 1 <= tokens <= 8 and conv_rows >= tokens + WIDTH - 2
         # The FP8 flush scale's fit (GdpStages.fp8_scale_fit; an instance attribute only off the default).
@@ -689,7 +691,8 @@ class FusedConvGdpKernel(GdpStages):
         # batch_plan: the launch's B-derived build choices (fused_batch_plan; GdpStages.batch_plan). B itself is a
         # run-time value (out.shape[0]): the grid, the item loops' bound and the metadata extents.
         self.batch_plan = dict(batch_plan)
-        assert set(self.batch_plan) == set(BATCH_PLAN_FIELDS), batch_plan
+        assert set(self.batch_plan) == set(BATCH_PLAN_FIELDS) | (
+            set(FP8_BATCH_PLAN_FIELDS) if state_dtype == "float8_e4m3fn" else set()), batch_plan
         # T8 epilogue norm on launches of >= Z_L2_MIN_ITEMS items: W1's z L2 prefetch (GdpStages.z_l2_prefetch).
         self.z_l2_prefetch = bool(self.batch_plan["z_l2_prefetch"])
         assert not self.z_l2_prefetch or (tokens == 8 and self.gated_norm_eps is not None
@@ -742,13 +745,11 @@ class FusedConvGdpKernel(GdpStages):
         # resident_slots: the device's resident CTA slots (the launch_dependents last-wave test; the batch plan's CLC and
         # PDL wave choices were made from it on the host).
         self.resident_slots = resident_slots
-        # grid_ctas (float8_e4m3fn only, required there): the launch's B H items, a compile-time constant. FP8 builds
-        # keep B static (prepare_fused): the path order and its SMEM table read it.
-        assert (grid_ctas is not None) == (state_dtype == "float8_e4m3fn"), "grid_ctas: FP8 builds only"
+        # float8_e4m3fn: the path order's plan fields (FP8_BATCH_PLAN_FIELDS, fused_fp8_path_plan) are in the batch
+        # plan; B stays a run-time value as on the 16-bit builds.
         self.path_order = self.path_packed = self.kq_taps_smem = False
-        if grid_ctas is not None:
-            self.grid_ctas = grid_ctas
-            self._fp8_item_order(grid_ctas, heads, tokens, resident_slots, work_table)
+        if state_dtype == "float8_e4m3fn":
+            self._fp8_item_order(tokens)
             # The phase forms ("switch" / "split") need the flush-first item order. With no caller table and the
             # in-kernel path order off (above its request cap, e.g. PATH_ORDER_MAX_BATCH_T[1] = 1,254), the items
             # mix the flush and non-flush bodies and the form loses: T1 H80 B1280 / B1536 split +7.2 / +7.1 % post vs
@@ -851,32 +852,29 @@ class FusedConvGdpKernel(GdpStages):
         # zero_inactive_out: +0 into the out rows of tokens >= valid_len and of padding items (as the replay GDP).
         self.zero_inactive_out = bool(zero_inactive_out)
 
-    def _fp8_item_order(self, grid_ctas, heads, tokens, resident_slots, work_table):
-        """float8_e4m3fn (called from __init__): the CLC path order (fused_fp8_path_order; caps, the packed table above
-        PATH_ORDER_MAX_BATCH, the caller's "perm" table) and the SMEM K / Q taps (kq_taps_smem) within the
-        4-CTA SMEM ceiling. The request count is grid_ctas / heads (grid = items; FP8 builds keep B static)."""
-        batch = grid_ctas // heads if heads else 0
-        cap = self.PATH_ORDER_MAX_BATCH_T.get(tokens, max(self.PATH_ORDER_MAX_BATCH, self.PATH_ORDER_PACKED_MAX))
-        cap = next((c for h_min, c in self.PATH_ORDER_MAX_BATCH_TH.get(tokens, ()) if heads >= h_min), cap)
-        self.path_packed = bool(self.PATH_ORDER_MAX_BATCH < batch <= min(cap, self.PATH_ORDER_PACKED_MAX))
-        cap = min(cap, self.PATH_ORDER_PACKED_MAX if self.path_packed else self.PATH_ORDER_MAX_BATCH)
-        if work_table == "perm" or self.fused_fp8_path_order is True:
-            # perm: the caller's order costs no build, so no per-T cap (the SMEM tables' 4096 only); the knob True:
-            # the per-T / per-(T, H) caps lifted as well.
-            cap = self.PATH_ORDER_MAX_BATCH
-            self.path_packed = bool(self.PATH_ORDER_MAX_BATCH < batch <= self.PATH_ORDER_PACKED_MAX)
-            if self.path_packed:
-                cap = self.PATH_ORDER_PACKED_MAX
-        self.path_order = bool(batch * heads == grid_ctas and 0 < batch <= cap
-                               and (grid_ctas > resident_slots if self.fused_fp8_path_order is None else self.fused_fp8_path_order)
-                               and work_table not in REC_FORMS)
-        self.path_words = -(-batch // 32)
+    def _fp8_item_order(self, tokens):
+        """float8_e4m3fn (called from __init__): the CLC path order from the batch plan (fused_fp8_path_plan: on / off,
+        the packed table, the table's request capacity and the build form) and the SMEM K / Q taps (kq_taps_smem)
+        within the 4-CTA SMEM ceiling."""
+        plan = self.batch_plan
+        self.path_order = bool(plan["path_order"])
+        self.path_packed = bool(plan["path_packed"])
+        # the table's capacity in requests (a compile-time bound >= B; path_table_capacity) and the build form
+        self.path_cap = int(plan["path_cap"])
+        self.path_build = plan["path_build"]
+        assert not self.path_order or (self.path_cap % 32 == 0 and self.path_build in PATH_BUILDS), plan
         order_bytes = 0
         if self.path_order:
-            order_bytes = (-(-batch // 16) * 16 + -(-batch // 8) * 4 + 16) if self.path_packed else -(-2 * batch // 16) * 16
+            order_bytes = self._path_table_bytes()
         self.kq_taps_smem = bool(tokens in self.KQ_TAPS_SMEM_T and self.fused_conv_engine == "smem_staged"
                                  and self.FP8_FUSED_PLAN_END + 128 + self.KQ_TAPS_BYTES + order_bytes
                                  <= SMEM_CTA4_CEILING)
+
+    def _path_table_bytes(self):
+        """The path-order table's SMEM bytes at its capacity path_cap (16-B aligned parts: int16 entries, or the packed
+        low bytes and high-nibble words)."""
+        n = self.path_cap
+        return (-(-n // 16) * 16 + -(-(4 * -(-n // 8)) // 16) * 16) if self.path_packed else -(-2 * n // 16) * 16
 
     @cute.jit
     def __call__(self, x, conv_weight, conv_state, conv_state_indices, bank_words, gate_logits, gate_params, state,
@@ -907,13 +905,21 @@ class FusedConvGdpKernel(GdpStages):
         tiled_mma_r, tiled_mma_h, tiled_mma_fold, tiled_mma_hist_gram, tiled_mma_new_gram = \
             self._make_tiled_mmas()
         tma_raw_k, tma_raw_q, tma_raw_v, tma_weights, tma_k_store = self._conv_tmas(x, conv_weight, k_ring)
+        grid = out.shape[0] * self.heads
+        if cutlass.const_expr(self.state_fp8):
+            # B is the grid's (run-time); the batch tensors are traced with a static extent (FP8_STATIC_BATCH).
+            (conv_state_indices, bank_words, state_indices, out, diagnostic_u, hist_len, ring_start,
+             valid_len) = [self._fp8_static_extent(t, FP8_STATIC_BATCH) for t in (
+                 conv_state_indices, bank_words, state_indices, out, diagnostic_u, hist_len, ring_start, valid_len)]
+            gate_logits = self._fp8_static_extent(gate_logits, FP8_STATIC_BATCH * self.tokens)
+            norm_z = self._fp8_static_extent(norm_z, FP8_STATIC_BATCH * self.tokens)
         self.kernel(x, conv_weight, conv_state, conv_state_indices, bank_words, gate_logits, gate_params,
                     state, state_indices, out, diagnostic_u, k_ring, u_ring, g_ring, hist_len, ring_start,
                                valid_len, seed, scale, flush_min, tma_state_load, tma_state_store, tma_raw_k,
                                tma_raw_q, tma_raw_v, tma_weights, tma_k_store, tiled_mma_r, tiled_mma_h,
                     tiled_mma_fold, tiled_mma_hist_gram, tiled_mma_new_gram, norm_z, norm_w,
                     state_scale, tma_scale_load, k_scale, u_scale, work_table).launch(
-            grid=(out.shape[0] * self.heads, 1, 1), block=(192, 1, 1), min_blocks_per_mp=self.min_blocks,
+            grid=(grid, 1, 1), block=(192, 1, 1), min_blocks_per_mp=self.min_blocks,
             stream=stream, use_pdl=self.pdl, **(self._fp8_launch_smem() if self.state_fp8 else dict(smem=None)))
 
     # ------------------------------------------------------------------------------------------------- conv ring rows
@@ -2486,21 +2492,24 @@ class FusedConvGdpKernel(GdpStages):
 
     @cute.jit
     def _path_order_build_lanes(self, ctx, flush_min, lane):
-        """(form, up to PATH_ORDER_LANE_BUILD_MAX_BATCH_T) W0 (32 lanes), once per CTA: sPathOrder[rank] = request,
-        the stable flush-first order of the requests
-        (hist_len >= flush_min first, then the others, each in request order). Lane l owns K = ceil(B / 32)
-        consecutive requests: all K hist_len loads in flight at once (one latency), its flags as bits, a warp scan of
-        the flush counts, then each request's rank (flush: flushes before it; else F + non-flush before it)."""
-        B = self.grid_ctas // self.heads
-        K = -(-B // 32)
+        """(form "lanes", up to PATH_ORDER_LANE_BUILD_MAX_BATCH_T) W0 (32 lanes), once per CTA: sPathOrder[rank] =
+        request, the stable flush-first order of the requests (hist_len >= flush_min first, then the others, each in
+        request order). Lane l owns K = ceil(B / 32) consecutive requests (B run-time; the unrolled loop covers the
+        capacity's path_cap / 32, its steps past K masked): all hist_len loads in flight at once (one latency), its
+        flags as bits, a warp scan of the flush counts, then each request's rank (flush: flushes before it; else F +
+        non-flush before it)."""
+        B = ctx["path_batch"]
+        KC = self.path_cap // 32
+        K = (B + 31) >> 5
         hist_len, sOrder = ctx["hist_len"], ctx["sPathOrder"]
         first = lane * K
-        words = [Uint32(0) for _ in range(-(-K // 32))]
-        for i in cutlass.range_constexpr(K):
+        words = [Uint32(0) for _ in range(-(-KC // 32))]
+        lane_base = hist_len.iterator.toint() + Int64(first) * 4
+        for i in cutlass.range_constexpr(KC):
             request = first + i
-            hl = Int32(hist_len[sel(request < B, request, B - 1, Int32)])
-            words[i // 32] = words[i // 32] | sel((request < B) & (hl >= flush_min), Uint32(1 << (i % 32)), Uint32(0),
-                                                  Uint32)
+            mine = (i < K) & (request < B)
+            hl = ld_u32_if(lane_base, 4 * i, sel(mine, 1, 0, Int32))
+            words[i // 32] = words[i // 32] | sel(mine & (hl >= flush_min), Uint32(1 << (i % 32)), Uint32(0), Uint32)
         count = Int32(0)
         for word in words:
             count = count + Int32(cute.arch.popc(word))
@@ -2510,11 +2519,11 @@ class FusedConvGdpKernel(GdpStages):
             inclusive = inclusive + sel(lane >= d, up, Int32(0), Int32)
         flushes = cute.arch.shuffle_sync(inclusive, 31)
         f_rank = inclusive - count
-        n_rank = flushes + sel(first < B, first, Int32(B), Int32) - f_rank
-        for i in cutlass.range_constexpr(K):
+        n_rank = flushes + sel(first < B, first, B, Int32) - f_rank
+        for i in cutlass.range_constexpr(KC):
             request = first + i
             is_flush = ((words[i // 32] >> Uint32(i % 32)) & Uint32(1)) != Uint32(0)
-            if request < B:
+            if (i < K) & (request < B):
                 sOrder[sel(is_flush, f_rank, n_rank, Int32)] = Int16(request)
             f_rank = f_rank + sel(is_flush, 1, 0, Int32)
             n_rank = n_rank + sel(is_flush, 0, 1, Int32)
@@ -2522,22 +2531,24 @@ class FusedConvGdpKernel(GdpStages):
 
     @cute.jit
     def _path_order_build(self, ctx, flush_min, lane):
-        """W0 (32 lanes), once per CTA: sPathOrder[rank] = request, the stable flush-first order of the requests
-        (hist_len >= flush_min first, then the others, each in request order). Lane l reads requests 32 i + l
-        (coalesced: one 128-B line per warp load; all loads in flight, issued in groups of 32 per lane) and keeps its
-        flags as bits; the flush total is a warp sum. Request 32 i + l's flush rank = the flushes of chunks < i (the
-        chunk ballots' popcounts, warp-uniform) + the flush lanes below l in chunk i; a non-flush request's rank =
-        flushes + (its index - its flush rank). (the lane-consecutive form, _path_order_build_lanes: uncoalesced loads and a per-lane
-        serial rank chain, 1.4..3x the start-up cost.)"""
-        B = self.grid_ctas // self.heads
-        NK = -(-B // 32)
+        """(form "ballot") W0 (32 lanes), once per CTA: sPathOrder[rank] = request, the stable flush-first order of the
+        requests (hist_len >= flush_min first, then the others, each in request order). Lane l reads requests 32 i + l
+        (coalesced: one 128-B line per warp load; all loads in flight, issued in groups of 32 per lane; the unrolled
+        chunks cover the capacity path_cap, those past B masked) and keeps its flags as bits; the flush total is a warp
+        sum. Request 32 i + l's flush rank = the flushes of chunks < i (the chunk ballots' popcounts, warp-uniform) +
+        the flush lanes below l in chunk i; a non-flush request's rank = flushes + (its index - its flush rank). (the
+        lane-consecutive form, _path_order_build_lanes: uncoalesced loads and a per-lane serial rank chain, 1.4..3x
+        the start-up cost.)"""
+        B = ctx["path_batch"]
+        NK = self.path_cap // 32
         hist_len, sOrder = ctx["hist_len"], ctx["sPathOrder"]
         words = [Uint32(0) for _ in range(-(-NK // 32))]
+        lane_base = hist_len.iterator.toint() + Int64(lane) * 4
         for c0 in cutlass.range_constexpr(0, NK, 32):
             values = []
             for i in cutlass.range_constexpr(c0, min(NK, c0 + 32)):
                 request = i * 32 + lane
-                values.append(Int32(hist_len[sel(request < B, request, B - 1, Int32)]))
+                values.append(ld_u32_if(lane_base, 128 * i, sel(request < B, 1, 0, Int32)))
             for j, hl in enumerate(values):
                 i = c0 + j
                 request = i * 32 + lane
@@ -2560,23 +2571,31 @@ class FusedConvGdpKernel(GdpStages):
             before = before + Int32(cute.arch.popc(ballot))
         cute.arch.sync_warp()
 
+    def _path_groups(self, batch):
+        """(G, NG) of the rolled build and the copy: G = min(32, path_cap / 32) chunks of 32 requests per pass (the
+        pass's loads in flight; compile-time) and NG = ceil(ceil(B / 32) / G) passes (run-time B), or the
+        compile-time 1 when the capacity is one pass (path_cap <= 1024)."""
+        G = min(32, self.path_cap // 32)
+        if self.path_cap // 32 <= G:
+            return G, 1
+        return G, (((batch + 31) >> 5) + (G - 1)) // G
+
     @cute.jit
     def _path_order_build_rolled(self, ctx, flush_min, lane):
-        """ W0 (32 lanes), once per CTA: sPathOrder[rank] = request in a two-ended flush-first order: flush
-        requests take ranks 0, 1, .., non-flush ones B - 1, B - 2, .. (each in request order; any bijection writes the
-        same bytes, only the paths' grouping matters), so one pass needs no flush total. Lane l reads request 32 i + l
-        (coalesced); a rolled loop over groups of 32 chunks (the group's loads in flight); per chunk one ballot, two
-        popcounts and one store: bounded code and registers at any B. Packed table (path_packed): the low byte, and the
-        high nibble OR-ed into sPathHi[rank >> 3] at bit 4 (rank & 7) by a CTA-scope shared atomic after a zero pass."""
-        B = self.grid_ctas // self.heads
-        NK = -(-B // 32)
-        G = min(32, NK)
-        NG = -(-NK // G)
+        """(form "rolled") W0 (32 lanes), once per CTA: sPathOrder[rank] = request in a two-ended flush-first
+        order: flush requests take ranks 0, 1, .., non-flush ones B - 1, B - 2, .. (each in request order; any
+        bijection writes the same bytes, only the paths' grouping matters), so one pass needs no flush total. Lane l
+        reads request 32 i + l (coalesced); a rolled loop over groups of G chunks (_path_groups; the group's loads in
+        flight); per chunk one ballot, two popcounts and one store: bounded code and registers at any B. Packed table
+        (path_packed): the low byte, and the high nibble OR-ed into sPathHi[rank >> 3] at bit 4 (rank & 7) by a
+        CTA-scope shared atomic after a zero pass."""
+        B = ctx["path_batch"]
+        G, NG = self._path_groups(B)
         hist_len, sOrder = ctx["hist_len"], ctx["sPathOrder"]
         if cutlass.const_expr(self.path_packed):
             sHi = ctx["sPathHi"]
-            NW = -(-B // 8)
-            for w in cutlass.range_constexpr(0, NW, 32):
+            NW = (B + 7) >> 3
+            for w in cutlass.range_constexpr(0, self.path_cap // 8, 32):
                 if w + lane < NW:
                     sHi[w + lane] = Uint32(0)
             cute.arch.sync_warp()
@@ -2585,15 +2604,16 @@ class FusedConvGdpKernel(GdpStages):
         n_before = Int32(0)
         for g in cutlass.range(NG, unroll=1):
             values = []
+            group_base = hist_len.iterator.toint() + Int64(g * G * 32 + lane) * 4
             for j in cutlass.range_constexpr(G):
                 request = (g * G + j) * 32 + lane
-                values.append(Int32(hist_len[sel(request < B, request, B - 1, Int32)]))
+                values.append(ld_u32_if(group_base, 128 * j, sel(request < B, 1, 0, Int32)))
             for j in cutlass.range_constexpr(G):
                 request = (g * G + j) * 32 + lane
                 is_flush = (request < B) & (values[j] >= flush_min)
                 ballot = Uint32(cute.arch.vote_ballot_sync(is_flush))
                 mine = Int32(cute.arch.popc(ballot & below))
-                rank = sel(is_flush, f_before + mine, Int32(B - 1) - n_before - (lane - mine), Int32)
+                rank = sel(is_flush, f_before + mine, B - 1 - n_before - (lane - mine), Int32)
                 if request < B:
                     if cutlass.const_expr(self.path_packed):
                         sOrder[rank] = cutlass.Uint8(request & 255)
@@ -2609,20 +2629,21 @@ class FusedConvGdpKernel(GdpStages):
     @cute.jit
     def _path_order_copy(self, ctx, lane):
         """ perm: W0 (32 lanes), once per CTA: the path-order table from the caller's work_table (int32 [B]
-        flush-first permutation), coalesced, in rolled groups of 32 chunks. Packed table (above PATH_ORDER_MAX_BATCH):
-        low bytes, and each 8-rank high-nibble word OR-reduced over its 8 lanes (shuffles; one STS by the group's
-        first lane), no atomics."""
-        B = self.grid_ctas // self.heads
-        NK = -(-B // 32)
-        G = min(32, NK)
-        NG = -(-NK // G)
+        flush-first permutation), coalesced, in rolled groups of G chunks (_path_groups). Packed table (above
+        PATH_ORDER_MAX_BATCH): low bytes, and each 8-rank high-nibble word OR-reduced over its 8 lanes (shuffles; one
+        STS by the group's first lane), no atomics."""
+        B = ctx["path_batch"]
+        G, NG = self._path_groups(B)
         table, sOrder = ctx["work_table"], ctx["sPathOrder"]
         sHi = ctx["sPathHi"] if self.path_packed else None
         for g in cutlass.range(NG, unroll=1):
             values = []
             for j in cutlass.range_constexpr(G):
                 rank = (g * G + j) * 32 + lane
-                values.append(Int32(table[sel(rank < B, rank, B - 1, Int32)]))
+                value = Int32(0)
+                if rank < B:
+                    value = Int32(table[rank])
+                values.append(value)
             for j in cutlass.range_constexpr(G):
                 rank = (g * G + j) * 32 + lane
                 if cutlass.const_expr(self.path_packed):
@@ -2640,10 +2661,12 @@ class FusedConvGdpKernel(GdpStages):
 
     def _path_order_item(self, ctx, index, lane):
         """(item, request) of grid index `index` in the flush-first request order: request sPathOrder[index // H] (one
-        LDS; an unsigned divide by the constant H), head index % H. index >= items: (index, request of rank 0) (the
-        exit sentinel; the claim reads no metadata for it)."""
+        LDS; an unsigned divide by the constant H), head index % H. The exit sentinel ITEM_END (a failed CLC
+        claim): (index, request of rank 0) (the claim reads no metadata for it). Every other index is the CTA's own or a
+        CLC-claimed one, both < B H (the grid), so the live test compares with the constant ITEM_END, not the run-time
+        item count."""
         H = self.heads
-        live = index < self.grid_ctas
+        live = index < ITEM_END
         idx = sel(live, index, Int32(0), Int32)
         rank = Int32(Uint32(idx) // Uint32(H))
         if cutlass.const_expr(self.path_packed):
@@ -2743,6 +2766,8 @@ class FusedConvGdpKernel(GdpStages):
         # The item count B H: a run-time value (the grid; the last-wave test; the item loops' bounds are constants:
         # _loop_end). The choices that depend on it are the batch plan's (fused_batch_plan), made on the host.
         num_items = out.shape[0] * num_heads
+        if cutlass.const_expr(self.state_fp8):
+            num_items = Int32(cute.arch.grid_dim()[0])     # (out's extent is the static FP8_STATIC_BATCH)
         # CLC claims unless every item has its own resident CTA (one wave: the same loop, one item per CTA, no claim).
         use_clc = self._clc_enabled()
         loop_end = self._loop_end(use_clc)
@@ -2789,16 +2814,14 @@ class FusedConvGdpKernel(GdpStages):
         # (8-token size at every T: rows 3t + u of tokens t < T are written.)
         if cutlass.const_expr(self.path_order):
             # fused_fp8_path_order: the flush-first request order (int16 per request), last so no other buffer moves;
-            # PATH_ORDER_MAX_BATCH (3,584) keeps the CTA within SMEM_CTA4_CEILING (4 per SM).
+            # sized at the plan's capacity path_cap (>= B; PATH_ORDER_MAX_BATCH = 3,584 keeps the CTA within
+            # SMEM_CTA4_CEILING, 4 per SM).
             if cutlass.const_expr(self.path_packed):
                 # packed table: low bytes, then the high nibbles (8 per word).
-                sPathOrder = smem.allocate_tensor(cutlass.Uint8, cute.make_layout(self.grid_ctas // self.heads),
-                                                  byte_alignment=16)
-                sPathHi = smem.allocate_tensor(Uint32, cute.make_layout(-(-(self.grid_ctas // self.heads) // 8)),
-                                               byte_alignment=16)
+                sPathOrder = smem.allocate_tensor(cutlass.Uint8, cute.make_layout(self.path_cap), byte_alignment=16)
+                sPathHi = smem.allocate_tensor(Uint32, cute.make_layout(-(-self.path_cap // 8)), byte_alignment=16)
             else:
-                sPathOrder = smem.allocate_tensor(Int16, cute.make_layout(self.grid_ctas // self.heads),
-                                                  byte_alignment=16)
+                sPathOrder = smem.allocate_tensor(Int16, cute.make_layout(self.path_cap), byte_alignment=16)
         u_xpose_tail = None
         if cutlass.const_expr(self.state_fp8 and not self.compact_panel and self.FP8_U_TRANSPOSE
                               and self.fp8_sep_forms and not self.fp8_u_item_scale):
@@ -2807,8 +2830,7 @@ class FusedConvGdpKernel(GdpStages):
             # alignment); taken only while the table leaves room under SMEM_CTA4_CEILING.
             table_bytes = 0
             if cutlass.const_expr(self.path_order):
-                n = self.grid_ctas // self.heads
-                table_bytes = (-(-n // 16) * 16 + -(-(4 * -(-n // 8)) // 16) * 16) if self.path_packed else 2 * n
+                table_bytes = self._path_table_bytes()
             if cutlass.const_expr(self.FP8_FUSED_PLAN_END + table_bytes + 128 + 2432 <= SMEM_CTA4_CEILING):
                 u_xpose_tail = smem.allocate(2432, byte_alignment=128)
                 self._fused_u_xpose = True
@@ -2840,6 +2862,8 @@ class FusedConvGdpKernel(GdpStages):
             ctx["taps_full"] = taps_full
             ctx["sTaps"] = sTaps
         if cutlass.const_expr(self.path_order):
+            # the request count B (run-time) and its table
+            ctx["path_batch"] = Int32(Uint32(num_items) // Uint32(self.heads))
             ctx["sPathOrder"] = sPathOrder
             if cutlass.const_expr(self.path_packed):
                 ctx["sPathHi"] = sPathHi
@@ -2870,13 +2894,10 @@ class FusedConvGdpKernel(GdpStages):
                     sMailbox[5, 0] = first_item
             elif cutlass.const_expr(self.path_order):
                 # The flush-first request order (metadata only, before the PDL wait), then this CTA's first item.
-                if cutlass.const_expr(self.path_packed):
+                # (the plan's build form: fused_fp8_path_plan)
+                if cutlass.const_expr(self.path_build == "rolled"):
                     self._path_order_build_rolled(ctx, flush_min, tidx % 32)
-                elif cutlass.const_expr(self.grid_ctas // self.heads
-                                        > self.PATH_ORDER_ROLLED_FROM_T.get(self.tokens, self.PATH_ORDER_ROLLED_FROM)):
-                    self._path_order_build_rolled(ctx, flush_min, tidx % 32)
-                elif cutlass.const_expr(self.grid_ctas // self.heads
-                                        <= self.PATH_ORDER_LANE_BUILD_MAX_BATCH_T.get(self.tokens, 0)):
+                elif cutlass.const_expr(self.path_build == "lanes"):
                     self._path_order_build_lanes(ctx, flush_min, tidx % 32)
                 else:
                     self._path_order_build(ctx, flush_min, tidx % 32)
@@ -3295,7 +3316,7 @@ class FusedThenNorm:
 BATCH_PLAN_FIELDS = ("clc", "evict_first", "history_before_wait", "unified_staging", "wide_rows", "z_l2_prefetch")
 
 
-def fused_batch_plan(items, slots, tokens, knobs=(), norm_impl=None, wide=()):
+def fused_batch_plan(items, slots, tokens, knobs=(), norm_impl=None, wide=(), fp8=None):
     """The fused kernel's B-derived build choices for a launch of `items` = B H items on a device with `slots` resident
     CTA slots (host.resident_slots), as ((name, value), ...) sorted (BATCH_PLAN_FIELDS): a compile-key part like the
     knobs, so the compiled code takes B as a run-time value and launches whose plans (and everything else) agree share
@@ -3307,7 +3328,9 @@ def fused_batch_plan(items, slots, tokens, knobs=(), norm_impl=None, wide=()):
       evict_first          fused_state_evict_first "always", or "waves" and 2 x slots < items <= EVICT_FIRST_WAVES x slots
       z_l2_prefetch        T8, epilogue_lanes norm, items >= Z_L2_MIN_ITEMS
       unified_staging      the unified history staging (GdpStages.unified_staging) and items > SMs
-      wide_rows            the batch tensors spanning >= 2^31 elements (ops.wide_index)"""
+      wide_rows            the batch tensors spanning >= 2^31 elements (ops.wide_index)
+    fp8: None (16-bit state), or dict(heads=H, work_table=the caller's table form or None) for a float8_e4m3fn state,
+    whose plan adds the path order's fields (FP8_BATCH_PLAN_FIELDS, fused_fp8_path_plan)."""
     assert 0 < items < ITEM_END, "item count out of the item loops' range (gdp_stages.ITEM_END)"
     k = dict(knobs)
 
@@ -3322,7 +3345,71 @@ def fused_batch_plan(items, slots, tokens, knobs=(), norm_impl=None, wide=()):
                 z_l2_prefetch=tokens == 8 and norm_impl == "epilogue_lanes" and items >= Z_L2_MIN_ITEMS,
                 unified_staging=unified and items > slots // SLOTS_PER_SM,
                 wide_rows=tuple(sorted(wide)))
+    if fp8 is not None:
+        plan.update(fused_fp8_path_plan(items, slots, tokens, knob("fused_fp8_path_order"), **fp8))
     return tuple(sorted(plan.items()))
+
+
+# float8_e4m3fn: the path order's batch-plan fields (fused_fp8_path_plan).
+FP8_BATCH_PLAN_FIELDS = ("path_build", "path_cap", "path_order", "path_packed")
+# The path-order table's capacities in requests (path_table_capacity): a build serves every B up to its capacity
+# (B run-time, the build loops masked past B). Powers of two up to 1,024 (one rolled pass of up to 32 chunks; the
+# lane build's K <= 32 per lane), then the request counts where a form or the SMEM budget changes: 1,280 (T8's lane
+# build cap, PATH_ORDER_LANE_BUILD_MAX_BATCH_T), 2,304 (the largest int16 table that leaves the wide-panel U
+# transpose tail its 2,432 B under SMEM_CTA4_CEILING), PATH_ORDER_MAX_BATCH (int16) and PATH_ORDER_PACKED_MAX
+# (packed).
+PATH_TABLE_CAPS = (32, 64, 128, 256, 512, 1024, 1280, 2048, 2304, 3072)
+# The path-order build forms (FusedConvGdpKernel._path_order_build_*).
+PATH_BUILDS = ("lanes", "ballot", "rolled")
+
+
+def path_table_capacity(batch, packed):
+    """The path-order table's request capacity for B = `batch` requests: the first of PATH_TABLE_CAPS (then
+    PATH_ORDER_MAX_BATCH) >= B, PATH_ORDER_PACKED_MAX for the packed table."""
+    k = FusedConvGdpKernel
+    if packed:
+        return k.PATH_ORDER_PACKED_MAX
+    return next(c for c in PATH_TABLE_CAPS + (k.PATH_ORDER_MAX_BATCH,) if c >= batch)
+
+
+def fused_fp8_path_plan(items, slots, tokens, path_order_knob, heads, work_table=None):
+    """The float8_e4m3fn fused kernel's path-order plan fields (FP8_BATCH_PLAN_FIELDS) for B = items / H requests:
+      path_order   the CLC flush-first item order is on (CLC launches up to the per-T / per-(T, H) request caps, the
+                   knob fused_fp8_path_order forcing it; not with a record work table)
+      path_packed  the packed table (above PATH_ORDER_MAX_BATCH up to PATH_ORDER_PACKED_MAX requests)
+      path_cap     the table's request capacity (path_table_capacity), the build loops' compile-time bound
+      path_build   "rolled" (packed, or B above PATH_ORDER_ROLLED_FROM_T), "lanes" (B up to
+                   PATH_ORDER_LANE_BUILD_MAX_BATCH_T) or "ballot"; the caller's "perm" table is copied instead
+    (all off / 0 / None without the order)."""
+    k = FusedConvGdpKernel
+    batch = items // heads if heads else 0
+    cap = k.PATH_ORDER_MAX_BATCH_T.get(tokens, max(k.PATH_ORDER_MAX_BATCH, k.PATH_ORDER_PACKED_MAX))
+    cap = next((c for h_min, c in k.PATH_ORDER_MAX_BATCH_TH.get(tokens, ()) if heads >= h_min), cap)
+    packed = bool(k.PATH_ORDER_MAX_BATCH < batch <= min(cap, k.PATH_ORDER_PACKED_MAX))
+    cap = min(cap, k.PATH_ORDER_PACKED_MAX if packed else k.PATH_ORDER_MAX_BATCH)
+    if work_table == "perm" or path_order_knob is True:
+        # perm: the caller's order costs no build, so no per-T cap (the SMEM tables' 4096 only); the knob True: the
+        # per-T / per-(T, H) caps lifted as well.
+        cap = k.PATH_ORDER_MAX_BATCH
+        packed = bool(k.PATH_ORDER_MAX_BATCH < batch <= k.PATH_ORDER_PACKED_MAX)
+        if packed:
+            cap = k.PATH_ORDER_PACKED_MAX
+    on = bool(batch * heads == items and 0 < batch <= cap
+              and (items > slots if path_order_knob is None else path_order_knob)
+              and work_table not in REC_FORMS)
+    if not on:
+        return dict(path_order=False, path_packed=False, path_cap=0, path_build=None)
+    if packed or batch > k.PATH_ORDER_ROLLED_FROM_T.get(tokens, k.PATH_ORDER_ROLLED_FROM):
+        build = "rolled"
+    elif batch <= k.PATH_ORDER_LANE_BUILD_MAX_BATCH_T.get(tokens, 0):
+        build = "lanes"
+    else:
+        build = "ballot"
+    capacity = path_table_capacity(batch, packed)
+    if build == "lanes":
+        # the lane build's unrolled per-lane loop: no capacity past its own cap (T8: 1,280 requests, 40 per lane)
+        capacity = min(capacity, -(-k.PATH_ORDER_LANE_BUILD_MAX_BATCH_T[tokens] // 32) * 32)
+    return dict(path_order=True, path_packed=packed, path_cap=capacity, path_build=build)
 
 
 class Fp8FusedEntry:
@@ -3417,8 +3504,8 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
     check it. T = out.shape[1] (1..8) at compile time; shorter windows via valid_len.
     float8_e4m3fn: the Float32 argument after the tensors is fused_q_code_mul(scale, True) = 1.0 (the attention
     scale is compiled in; fn is then a host.QCodeMulChecked that rejects any other value, fn.fn the unchecked
-    function), and FP8 builds keep B static (B is in their compile key; fn is an Fp8FusedEntry build, compiled in
-    process, and serves calls of this B only).
+    function); fn is an Fp8FusedEntry build, whose batch plan also holds the path order's fields
+    (fused_fp8_path_plan).
 
     x            [B*T, >= 704H] BF16 view at the in_proj V block (row stride = in_proj pitch)
     conv_state   ring [lines, R_c >= T + 2, 704H] BF16 (row of token position q at q mod R_c; x_0 at
@@ -3469,6 +3556,8 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
     fp8 = state.dtype == torch.float8_e4m3fn
     if fp8:
         from .op import check_k_hist_dtype, check_u_scale
+        if batch_size > FP8_STATIC_BATCH:
+            raise ValueError(f"a float8_e4m3fn state takes B <= {FP8_STATIC_BATCH}, got {batch_size}")
         check_state_scale(state_scale, state)
         check_k_hist_dtype(k_ring, state)
         check_u_scale(u_scale, u_ring, state)
@@ -3603,23 +3692,19 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
         if dict(knobs).get("fused_fp8_flush_min_ct"):
             flush_min_ct = int(flush_min)
             options["flush_min_ct"] = flush_min_ct
-        options["grid_ctas"] = items
         # The flush scale's fit (GdpStages.fp8_scale_fit; in the key only off the default "norm").
         if fp8_scale_fit not in GdpStages.FP8_SCALE_FITS:
             raise ValueError(f"fp8_scale_fit: one of {GdpStages.FP8_SCALE_FITS}")
         if fp8_scale_fit != "norm":
             options["fp8_scale_fit"] = fp8_scale_fit
-        fp8_options = dict(grid_ctas=items, work_table=wt_form, pdl_trigger=pdl_trigger if trigger else "wave",
+        fp8_options = dict(work_table=wt_form, pdl_trigger=pdl_trigger if trigger else "wave",
                            q_attn_scale=q_attn_scale, flush_min_ct=flush_min_ct,
                            **({"fp8_scale_fit": fp8_scale_fit} if fp8_scale_fit != "norm" else {}))
     plan = fused_batch_plan(items, slots, tokens, knobs, gated_norm_impl if epilogue_eps is not None else None,
                             wide_rows(out=out, diagnostic_u=diagnostic_u, z=norm[0] if norm else None,
-                                      gate_logits=gate_logits))
+                                      gate_logits=gate_logits),
+                            fp8=dict(heads=heads, work_table=wt_form) if fp8 else None)
     dims = fused_view_dims(len(norm))
-    if fp8:
-        # FP8 builds keep B static (every layout whole but the pool tensors'; grid_ctas compiled in): their path
-        # order and its SMEM table read B H at trace time.
-        dims = ["pool" if d == "pool" else None for d in dims]
     key = (capability, stochastic_rounding, bool(write_diagnostic_fp32_u), plan, bool(pdl),
            tuple(layout_key(t, dims[i] is not None) for i, t in enumerate(tensors + norm)), bool(zero_inactive_out),
            slots, knobs, tuple(sorted(options.items())))

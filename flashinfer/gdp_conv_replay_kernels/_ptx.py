@@ -536,6 +536,18 @@ def named_barrier_arrive(barrier_id: int, count: int, *, loc=None, ip=None) -> N
 
 
 @dsl_user_op
+def ld_u32_if(address, offset: int, live, *, loc=None, ip=None) -> Int32:
+    """The 32-bit word at global address `address` + `offset` (a compile-time byte offset) if `live`, else 0: one
+    predicated ld.global.b32 (setp, mov 0, @p ld). The path-order builds' hist_len loads for a capacity past the
+    run-time B: the address is the chunk base plus an immediate, with no clamp or 64-bit address per chunk."""
+    body = ("{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $2, 0;\n\tmov.b32 $0, 0;\n\t"
+            f"@p ld.global.b32 $0, [$1+{int(offset)}];\n\t}}")
+    return Int32(llvm.inline_asm(IRT.i32(), [Int64(address).ir_value(loc=loc, ip=ip),
+                                             Int32(live).ir_value(loc=loc, ip=ip)],
+                                 body, "=r,l,r", has_side_effects=False, is_align_stack=False, loc=loc, ip=ip))
+
+
+@dsl_user_op
 def load_hint(address, n: int, policy, *, loc=None, ip=None):
     """ld.global.L2::cache_hint.v{n}.b32 (nvvm.load_ext with an L2 cache hint): an 8/16-B vector load with an L2
     eviction policy (CuTe's autovec copy has no cache-hint form); returns n Uint32. A real load of a global pointer, so

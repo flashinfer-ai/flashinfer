@@ -364,6 +364,16 @@ def test_s4_batch_plan_is_the_only_b_dependence():
     assert vars(fa) == vars(fb)
 
 
+def test_s4_fp8_plan_one_request():
+    # S4.4, float8_e4m3fn separate GDP: B = 1 is its own plan (one_request: the Q descriptors drop q's B rank); the other
+    # small-batch B share one.
+    plan = lambda batch: dict(
+        gdp.gdp_batch_plan(batch * 80, 592, 2, fp8=dict(heads=80))
+    )  # noqa: E731
+    assert plan(1)["one_request"] and not plan(2)["one_request"]
+    assert plan(1) != plan(2) and plan(2) == plan(7)
+
+
 # ---- Section 5: separate GDP --------------------------------------------------------------------------------------
 def test_s5_separate_gdp_forms():
     # S5: EVICT_FIRST up to 18 waves; short_one_copy above 2 waves; unified staging below T8; compact panel T <= 4.

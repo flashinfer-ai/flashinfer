@@ -53,7 +53,16 @@ import torch
 HERE = Path(__file__).resolve().parent
 FP8_TREE = os.environ.get("FP8_TREE")
 
-from fixtures import GPU, SCALE, bits, fp8_bufs, fp8_workspace, make_step, run8  # noqa: E402
+from fixtures import (
+    FP8_SCALES,
+    GPU,
+    SCALE,
+    bits,
+    fp8_bufs,
+    fp8_workspace,
+    make_step,
+    run8,
+)  # noqa: E402
 from test_gdp_conv_replay import TOL, written_masks  # noqa: E402
 
 import flashinfer.gdp_conv_replay_kernels as gdp_kernels  # noqa: E402
@@ -2259,7 +2268,7 @@ def test_fp8_path_order_knob(tokens, batch, heads, fused, forced, want, monkeypa
             for k in gdp_module._KERNELS.values()
             if getattr(k, "fp8_path_order", None) is forced
             and k.tokens == tokens
-            and k.grid_ctas == batch * heads
+            and dict(k.batch_plan) == gdp_module.LAST_LAUNCH["batch_plan"]
         ]
         assert ks and all(k.path_order is want for k in ks), [
             (k.path_order) for k in ks
@@ -2276,6 +2285,205 @@ def test_fp8_path_order_knob(tokens, batch, heads, fused, forced, want, monkeypa
     log(
         f"path order knob T{tokens} B{batch} H{heads} fused={fused} forced={forced}: order {want}, identical"
     )
+
+
+def _count_builds(monkeypatch):
+    """Fresh in-process compile caches and a list that records every build (compile_ffi call) from here on."""
+    from flashinfer.gdp_conv_replay_kernels import (
+        conv,
+        fused as fused_mod,
+        gdp,
+        host,
+        pair,
+    )
+
+    builds = []
+    for module in (conv, fused_mod, gdp, op_module, pair, host):
+        if hasattr(module, "compile_ffi"):
+            real = module.compile_ffi
+            monkeypatch.setattr(
+                module,
+                "compile_ffi",
+                lambda *a, _real=real, **k: builds.append(k.get("cache_key"))
+                or _real(*a, **k),
+            )
+    for module in (conv, fused_mod, gdp, pair):
+        monkeypatch.setattr(module, "_COMPILED", {})
+    op_module._clear_launchers()
+    return builds
+
+
+def _shared_batches(tokens, batches, heads, fused):
+    """The batches whose dispatch plan on this GPU equals the first one's (the tables differ by architecture)."""
+
+    def plan(b):
+        return repr(
+            op_module.select_kernels(
+                tokens, b, heads, "cuda", fused=fused, hist_layout="canonical", fp8=True
+            )
+        )
+
+    kept = [b for b in batches if plan(b) == plan(batches[0])]
+    assert len(kept) >= 2, kept
+    return kept
+
+
+def _order_off(monkeypatch):
+    """Route every call to its plan with the in-kernel path order forced off (a build without the order table)."""
+    import dataclasses
+
+    select = op_module.select_kernels
+
+    def sel(*a, **kw):
+        p = select(*a, **kw)
+        if p.fused:
+            return dataclasses.replace(
+                p,
+                knobs=tuple(
+                    sorted({**dict(p.knobs), "fused_fp8_path_order": False}.items())
+                ),
+            )
+        return dataclasses.replace(p, gdp={**p.gdp, "fp8_path_order": False})
+
+    monkeypatch.setattr(op_module, "select_kernels", sel)
+
+
+# One capacity bucket each (fused: the path-order table capacity 128 / 256 / 64; separate: 128 / 256 requests), with
+# the flush-first path order on (CLC launches).
+RUN_TIME_B_CASES = [
+    (4, (65, 100, 128), 80, True),
+    (8, (240, 248, 256), 80, True),
+    (2, (40, 50, 64), 80, True),
+    (4, (65, 100, 128), 80, False),
+    (8, (232, 248, 256), 80, False),
+]
+
+
+@GPU
+@pytest.mark.parametrize(
+    "tokens,batches,heads,fused",
+    RUN_TIME_B_CASES,
+    ids=[f"T{c[0]}-{'fused' if c[3] else 'separate'}" for c in RUN_TIME_B_CASES],
+)
+def test_fp8_run_time_batch(tokens, batches, heads, fused, monkeypatch):
+    """B is a run-time value of the FP8 builds: batch sizes of one dispatch row and one batch plan share their builds
+    (the first call builds, the others build nothing), and each launch stores the bytes of a build without the path
+    order (out, state, scales, rings, conv state: the order changes only which CTA runs which item), so the requests
+    past B in the order table's capacity are masked."""
+    batches = _shared_batches(tokens, batches, heads, fused)
+    steps = [
+        make_step(tokens, b, heads, seed=7500 + b, flush_share=0.5) for b in batches
+    ]
+    builds = _count_builds(monkeypatch)
+    results, counts = [], []
+    for step in steps:
+        before = len(builds)
+        bufs = fp8_bufs(step)
+        out = run8(step, bufs, fused=fused, zero_inactive_out=True)
+        counts.append(len(builds) - before)
+        results.append((out, bufs))
+    assert counts[0] >= 1 and counts[1:] == [0] * (len(steps) - 1), counts
+    _order_off(monkeypatch)
+    for step, (out, bufs) in zip(steps, results, strict=False):
+        ref = fp8_bufs(step)
+        out_ref = run8(step, ref, fused=fused, zero_inactive_out=True)
+        where = f"T{tokens} B{step.state_indices.shape[0]} H{heads} fused={fused}"
+        assert torch.equal(bits(out), bits(out_ref)), where
+        for k in ref:
+            assert torch.equal(
+                ref[k].contiguous().view(torch.uint8).cpu(),
+                bufs[k].contiguous().view(torch.uint8).cpu(),
+            ), (where, k)
+    log(
+        f"run-time B T{tokens} H{heads} fused={fused} B{batches}: builds {counts}, bytes = the order-free build"
+    )
+
+
+@GPU
+@pytest.mark.parametrize("fused", [True, False])
+def test_fp8_graph_run_time_batch(fused, monkeypatch):
+    """CUDA graphs captured at several batch sizes on one FP8 build: after an eager warm-up at the first B, warm-ups
+    and captures at the other B build nothing, and every replay stores the bytes of its own eager call."""
+    tokens, heads = 4, 80
+    batches = _shared_batches(tokens, (65, 100, 128), heads, fused)
+    builds = _count_builds(monkeypatch)
+    graphs = []
+    for i, batch in enumerate(batches):
+        step = make_step(
+            tokens, batch, heads, seed=7600 + batch, padding=False, flush_share=0.6
+        )
+        bufs = fp8_bufs(step)
+        initial = {k: v.clone() for k, v in bufs.items()}
+        out = torch.zeros(
+            (batch, tokens, heads, 64), dtype=torch.bfloat16, device="cuda"
+        )
+        args = step.args({k: v for k, v in bufs.items() if k not in FP8_SCALES})
+
+        def call(args=args, bufs=bufs, out=out):
+            gdp_kernels.gdp_conv_replay(
+                *args,
+                scale=SCALE,
+                state_scale=bufs["state_scale"],
+                u_scale=bufs["u_scale"],
+                enable_pdl=True,
+                hist_layout="canonical",
+                fused=fused,
+                stochastic_rounding="shared_value",
+                out=out,
+            )
+
+        before = len(builds)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            call()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call()
+        assert (len(builds) - before >= 1) if i == 0 else (len(builds) == before), (
+            batch,
+            builds,
+        )
+        graphs.append((graph, call, bufs, initial, out))
+    for (graph, call, bufs, initial, out), batch in zip(graphs, batches, strict=False):
+
+        def restore():
+            for k, t in bufs.items():
+                t.copy_(initial[k])
+            out.zero_()
+
+        restore()
+        call()
+        torch.cuda.synchronize()
+        eager = {k: t.clone() for k, t in bufs.items()}
+        eager_out = out.clone()
+        restore()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(out), bits(eager_out)), batch
+        for k in bufs:
+            assert torch.equal(
+                bufs[k].contiguous().view(torch.uint8),
+                eager[k].contiguous().view(torch.uint8),
+            ), (batch, k)
+    log(f"graph run-time B fused={fused} B{batches}: one build, replays = eager")
+
+
+@GPU
+@pytest.mark.parametrize("fused", [True, False])
+def test_fp8_batch_limit(fused, monkeypatch):
+    """The FP8 builds trace the batch tensors with the static extent FP8_STATIC_BATCH: a larger B raises ValueError
+    before any launch (checked here with the limit lowered to 4)."""
+    from flashinfer.gdp_conv_replay_kernels import fused as fused_mod, gdp
+
+    monkeypatch.setattr(fused_mod, "FP8_STATIC_BATCH", 4)
+    monkeypatch.setattr(gdp, "FP8_STATIC_BATCH", 4)
+    op_module._clear_launchers()
+    step = make_step(2, 8, 8, seed=7700)
+    with pytest.raises(ValueError, match="B <= 4"):
+        run8(step, fp8_bufs(step), fused=fused)
+    op_module._clear_launchers()
 
 
 # ------------------------------------------------------------------------------------------------ conv gate prep: log1p

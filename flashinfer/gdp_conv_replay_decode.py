@@ -286,17 +286,17 @@ def gdp_conv_replay(
       gated_norm. A predecessor that writes any of the former is outside this contract unless enable_pdl=False (the
       default) or those writes are synchronized before the op; the op does not detect a violation and may read stale
       values.
-    - Kernels compile on first use. A call compiles a new variant when anything compiled in differs from every
-      earlier call's: T; H; the dispatch row that B * H falls in at this T, H and GPU (fused or separate pair, tuning
-      knobs, gated-norm placement); the choices the host derives from B * H (CLC or one item per CTA, the pre-wait
-      loads, EVICT_FIRST, the z L2 prefetch, the unified staging, 64-bit row offsets, the separate conv's
-      configuration, the standalone norm's lanes; KERNELS.md, "Batch plan"); and the other parameters (history
-      layout, dtypes, strides and inner sizes, options). With an FP16 / BF16 / FP32 state B is a run-time value of
-      the compiled code (the grid, the item loops, the extents of the [B, ...] / [B*T, ...] tensors), so the kernels
-      compile per build plan, not per B. A float8_e4m3fn state compiles B in: every new batch size compiles new
-      kernels (about 2 s on a B200). Different B, H and T therefore can compile different variants: warm up at every
-      batch size and shape you will call or capture, before CUDA graph capture; a warm-up at one B does not cover
-      other batch sizes in general. The calls are graph-capturable and do not synchronize.
+    - Kernels compile on first use. A call compiles a new variant when anything compiled in differs from every earlier
+      call's: T; H; the dispatch row that B * H falls in at this T, H and GPU (fused or separate pair, tuning knobs,
+      gated-norm placement); the choices the host derives from B * H (CLC or one item per CTA, the pre-wait loads,
+      EVICT_FIRST, the z L2 prefetch, the unified staging, 64-bit row offsets, the separate conv's configuration, the
+      standalone norm's lanes, with a float8_e4m3fn state the path order's form and table capacity; KERNELS.md, "Batch
+      plan"); and the other parameters (history layout, dtypes, strides and inner sizes, options; with a float8_e4m3fn
+      state also `scale`). B is a run-time value of the compiled code with every state dtype (the grid, the item loops,
+      the extents of the [B, ...] / [B*T, ...] tensors), so the kernels compile per build plan, not per B. Different B,
+      H and T therefore can compile different variants: warm up at every batch size and shape you will call or capture,
+      before CUDA graph capture; a warm-up at one B does not cover other batch sizes in general. The calls are
+      graph-capturable and do not synchronize.
     - Inside FlashInfer the kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and with
       FLASHINFER_DISABLE_JIT=1 a call whose kernels are not cached raises MissingJITCacheError (unless
       FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process); every state dtype alike.
