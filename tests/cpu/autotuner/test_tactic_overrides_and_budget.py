@@ -148,6 +148,109 @@ def test_autotune_max_candidates_context_and_nesting(tuner_env, monkeypatch):
     assert autotune_max_candidates() == 6
 
 
+def test_policy_satisfies_helper():
+    base = ("cuda_graph_profile_replays", None, "l2_cache_policy", "hot")
+    full = (*base, "candidate_search", "full")
+    other_l2 = ("cuda_graph_profile_replays", None, "l2_cache_policy", "cold")
+    other_l2_full = (*other_l2, "candidate_search", "full")
+
+    assert AutoTuner._policy_satisfies(base, base)
+    assert AutoTuner._policy_satisfies(full, full)
+    assert AutoTuner._policy_satisfies(full, base)
+    assert not AutoTuner._policy_satisfies(base, full)
+    assert not AutoTuner._policy_satisfies(other_l2_full, base)
+    assert not AutoTuner._policy_satisfies(full, other_l2)
+    assert not AutoTuner._policy_satisfies(None, base)
+
+
+def test_exhaustive_policy_satisfies_shortlisted_and_strict_replay(
+    tuner_env, monkeypatch, tmp_path
+):
+    tuner, profiled = tuner_env
+    runner = _RankedRunner(list(range(30)), ranked=list(range(29, -1, -1)))
+    cfg = TuningConfig(use_cold_l2_cache=False)
+    inp = [torch.zeros(4, 8)]
+    cache_root = tmp_path / "v2_cache"
+
+    # 1. In-memory winner lookup: exhaustive tune satisfies default-budget tune.
+    with autotune(True, max_candidates=0):
+        assert tuner.choose_one("mem_exhaustive_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 30
+    profiled.clear()
+    with autotune(True):
+        assert tuner.choose_one("mem_exhaustive_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    # 2. rank_tactics: exhaustive ranking satisfies default-budget rank_tactics.
+    with autotune(True, max_candidates=0):
+        assert tuner.rank_tactics("exhaustive_rank_op", [runner], cfg, inp, k=3) == [
+            0,
+            1,
+            2,
+        ]
+    profiled.clear()
+    with autotune(True):
+        assert tuner.rank_tactics("exhaustive_rank_op", [runner], cfg, inp, k=3) == [
+            0,
+            1,
+            2,
+        ]
+    assert profiled == []
+
+    # 3. Managed v2 store: exhaustive offline tune satisfies warm/cold strict_replay
+    #    and default-budget tuning, while a different timing objective still fails.
+    with autotune_v2(
+        mode="tune", cache_root=cache_root, cache_scope="context", max_candidates=0
+    ):
+        assert tuner.choose_one("exhaustive_op", [runner], cfg, inp) == (runner, 0)
+    assert len(profiled) == 30
+
+    profiled.clear()
+    with autotune_v2(
+        mode="replay",
+        cache_root=cache_root,
+        cache_scope="context",
+        strict_replay=True,
+    ):
+        assert tuner.choose_one("exhaustive_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    with autotune_v2(mode="tune", cache_root=cache_root, cache_scope="context"):
+        assert tuner.choose_one("exhaustive_op", [runner], cfg, inp) == (runner, 0)
+    assert profiled == []
+
+    fresh = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", fresh)
+    with autotune_v2(
+        mode="replay",
+        cache_root=cache_root,
+        cache_scope="context",
+        strict_replay=True,
+    ):
+        assert fresh.choose_one("exhaustive_op", [runner], cfg, inp) == (runner, 0)
+        with pytest.raises(RuntimeError, match="policy_mismatch"):
+            fresh.choose_one(
+                "exhaustive_op",
+                [runner],
+                TuningConfig(use_cold_l2_cache=True),
+                inp,
+            )
+
+    # 4. Legacy config file: exhaustive entry satisfies default-budget tuning.
+    cfg_path = tmp_path / "exhaustive.json"
+    with autotune(True, cache=str(cfg_path), max_candidates=0):
+        assert fresh.choose_one("file_exhaustive_op", [runner], cfg, inp) == (runner, 0)
+    profiled.clear()
+    file_tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", file_tuner)
+    with autotune(True, cache=str(cfg_path)):
+        assert file_tuner.choose_one("file_exhaustive_op", [runner], cfg, inp) == (
+            runner,
+            0,
+        )
+    assert profiled == []
+
+
 @pytest.mark.parametrize("bad", [-1, True, False, 1.5, "4"])
 def test_autotune_max_candidates_validation(tuner_env, bad):
     tuner, _ = tuner_env
