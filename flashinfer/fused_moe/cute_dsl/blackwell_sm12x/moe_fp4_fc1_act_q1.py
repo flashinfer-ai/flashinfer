@@ -150,7 +150,6 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
         situ_beta=SITU_BETA,
         situ_linear_beta=SITU_LINEAR_BETA,
         gather=False,
-        fastmath=False,
     ):
         if not self.can_implement(
             n=n,
@@ -170,7 +169,6 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
         self.tile, self.out_dtype = tuple(tile), out_dtype
         self.activation, self.enable_pdl = activation, enable_pdl
         self.gather = gather
-        self.fastmath = bool(fastmath)
         self.swiglu_limit = swiglu_limit
         self.situ_beta, self.situ_linear_beta = (situ_beta, situ_linear_beta)
         if epi is None:
@@ -189,7 +187,6 @@ class CuteDslSm120GroupedNvfp4Fc1ActQ1Op:
             self.ab_stage,
             epi=self.epi,
             activation=activation,
-            fastmath=self.fastmath,
             enable_pdl=enable_pdl,
             swiglu_limit=swiglu_limit,
             situ_beta=situ_beta,
@@ -336,7 +333,6 @@ def _op(
     situ_beta=SITU_BETA,
     situ_linear_beta=SITU_LINEAR_BETA,
     gather=False,
-    fastmath=False,
 ):
     return CuteDslSm120GroupedNvfp4Fc1ActQ1Op(
         n=n,
@@ -350,7 +346,6 @@ def _op(
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
         gather=gather,
-        fastmath=fastmath,
     )
 
 
@@ -364,7 +359,6 @@ def compiled_kernel(sample_args, *, op, grid_x: int, sm_version: str):
         op.out_dtype,
         op.enable_pdl,
         op.gather,
-        op.fastmath,
         op.swiglu_limit,
         op.situ_beta,
         op.situ_linear_beta,
@@ -561,7 +555,6 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
     worklist: torch.Tensor | None = None,
     workcount: torch.Tensor | None = None,
     work_cnt: torch.Tensor | None = None,
-    fastmath: bool = False,
 ):
     _validate_inputs(
         a_q,
@@ -615,7 +608,6 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
                                 swiglu_limit,
                                 situ_beta,
                                 situ_linear_beta,
-                                fastmath=fastmath,
                             )
                         ],
                         TuningConfig(),
@@ -646,7 +638,6 @@ def cute_dsl_sm12x_fc1_act_q1_nvfp4(
             situ_beta,
             situ_linear_beta,
             gather=gather,
-            fastmath=fastmath,
         )
         sf_shape = out_sf_shape(total_rows, n, int(b_q.shape[0]))
         q = (
@@ -733,7 +724,6 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
     situ_linear_beta: float = SITU_LINEAR_BETA,
     out_q: torch.Tensor | None = None,
     out_sf: torch.Tensor | None = None,
-    fastmath: bool = False,
     before_fc1: Callable[[], None] | None = None,
 ):
     from ....quantization import fp4_quantize
@@ -777,7 +767,6 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             situ_beta,
             situ_linear_beta,
             gather=True,
-            fastmath=fastmath,
         )
         decode = is_swapab(tile)
         if enable_pdl and (out_q is None or out_sf is None):
@@ -869,7 +858,6 @@ def cute_dsl_sm12x_route_fc1_act_q1_nvfp4(
             worklist=workspace.worklist if decode else None,
             workcount=workspace.workcount if decode else None,
             work_cnt=workspace.work_cnt[0:1] if use_dyn_wc else None,
-            fastmath=fastmath,
         )
         return offsets, token_map, token_weights, q, sf
 
@@ -883,14 +871,12 @@ class _Fc1ActQ1Runner(TunableRunner):
         swiglu_limit=None,
         situ_beta=SITU_BETA,
         situ_linear_beta=SITU_LINEAR_BETA,
-        fastmath=False,
     ):
         self.out_dtype = out_dtype
         self._out = None
         self.activation, self.enable_pdl = activation, enable_pdl
         self.swiglu_limit = swiglu_limit
         self.situ_beta, self.situ_linear_beta = (situ_beta, situ_linear_beta)
-        self.fastmath = bool(fastmath)
 
     def __hash__(self) -> int:
         return hash(type(self))
@@ -956,7 +942,6 @@ class _Fc1ActQ1Runner(TunableRunner):
             swiglu_limit=self.swiglu_limit,
             situ_beta=self.situ_beta,
             situ_linear_beta=self.situ_linear_beta,
-            fastmath=self.fastmath,
             out_q=out[0],
             out_sf=out[1],
             token_map=inputs[8] if len(inputs) == 9 else None,
@@ -978,7 +963,6 @@ class _Fc1ActQ1Runner(TunableRunner):
             self.swiglu_limit,
             self.situ_beta,
             self.situ_linear_beta,
-            self.fastmath,
             torch.cuda.get_device_capability(a_q.device),
         )
 

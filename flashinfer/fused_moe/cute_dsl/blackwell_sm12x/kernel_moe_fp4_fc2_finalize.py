@@ -602,6 +602,8 @@ class CuteDslSm120MoeNvfp4Fc2Finalize:
         stream,
         work_cnt=None,
     ):
+        if cutlass.const_expr(work_cnt is None):
+            raise ValueError("persistent prefill FC2 requires work_cnt")
         cfg = self.cfg
         tiledmma = cfg.mma.make_tiled_mma(cfg.TILE)
         tiled_r2s = cfg.epi.make_tiled_r2s(tiledmma)

@@ -700,6 +700,8 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
         token_map=None,
         work_cnt=None,
     ):
+        if cutlass.const_expr(work_cnt is None):
+            raise ValueError("persistent prefill FC1 requires work_cnt")
         cfg = self.cfg
         assert self.gather == (token_map is not None)
         tiledmma = cfg.mma.make_tiled_mma(cfg.TILE)
@@ -2603,6 +2605,11 @@ def make_args(
 ):
     assert (worklist is None) == (workcount is None)
     assert worklist is None or work_cnt is None
+    is_decode = isinstance(epi_cfg, WgQuantSwapEpiConfig)
+    if is_decode and work_cnt is not None:
+        raise ValueError("decode FC1 does not accept work_cnt")
+    if not is_decode and work_cnt is None:
+        raise ValueError("persistent prefill FC1 requires work_cnt")
     b_scale = b_scale.view(torch.uint8).view(
         int(b_q.shape[0]) * align(int(b_q.shape[1]), 128),
         ceil_div(int(b_q.shape[2]) * 2, 16),

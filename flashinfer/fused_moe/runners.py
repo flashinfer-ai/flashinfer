@@ -10835,7 +10835,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
         activation = _sm12x_nvfp4_activation_kwargs(self.config.activation)[
             "activation"
         ]
-        fc1_tile, gather = self._fc1_module.select_tactic(
+        fc1_tile, _ = self._fc1_module.select_tactic(
             total_rows=ids.numel(),
             n=inter,
             k=x.shape[1],
@@ -10854,12 +10854,8 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
             workspace = self._route_module.make_nvfp4_route_meta_workspace(
                 ids, experts, tile_m=fc1_tile[0]
             )
-        elif gather:
-            workspace = self._route_module.make_nvfp4_route_meta_workspace(ids, experts)
         else:
-            workspace = self._route_module.make_nvfp4_q0_route_workspace(
-                x, ids, experts
-            )
+            workspace = self._route_module.make_nvfp4_route_meta_workspace(ids, experts)
         work = None
         if self._fc2_module.is_swapab(fc2_tile):
             if self._fc1_module.is_swapab(fc1_tile) and fc1_tile[0] == fc2_tile[0]:
@@ -10885,11 +10881,13 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
         with torch.cuda.device(x.device):
             workspace, q, sf, fc1_tile, fc2_tile, work = self._native_workspace(x, ids)
             enable_pdl = self.config.execution.enable_pdl is not False
-            if work is not None:
+            fc1_decode = self._fc1_module.is_swapab(fc1_tile)
+            out_zeroed = False
+            if work is not None or fc1_decode:
                 out.zero_()
+                out_zeroed = True
             overlap_zero = (
-                work is None
-                and not self._fc1_module.is_swapab(fc1_tile)
+                not out_zeroed
                 and out.is_contiguous()
                 and out.device == self.device
                 and x.device == self.device
@@ -10970,7 +10968,7 @@ class SM12xNvfp4Runner(SM12xNvfp4Bf16Runner):
                     )
                 work_args = dict(worklist=worklist, workcount=workcount)
             else:
-                if not overlap_zero:
+                if not out_zeroed and not overlap_zero:
                     out.zero_()
                 if self._route_module.uses_prefill_smem_route_meta(
                     workspace, ids.numel(), w1.shape[0]

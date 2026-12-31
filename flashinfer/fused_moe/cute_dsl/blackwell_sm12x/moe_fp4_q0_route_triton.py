@@ -236,18 +236,19 @@ def build_nvfp4_worklist(offsets, worklist, workcount, bm, *, total_rows):
     _validate_worklist(worklist, workcount, offsets.device, total_rows, num_experts, bm)
     if any(_overlaps(offsets, value) for value in (worklist, workcount)):
         raise ValueError("worklist outputs must not alias offsets")
-    _worklist_kernel[(1,)](
-        offsets,
-        worklist,
-        workcount,
-        num_experts,
-        worklist.shape[1],
-        bm,
-        triton.next_power_of_2(num_experts),
-    )
-    stream = torch.cuda.current_stream(offsets.device)
-    for tensor in (offsets, worklist, workcount):
-        tensor.record_stream(stream)
+    with torch.cuda.device(offsets.device):
+        _worklist_kernel[(1,)](
+            offsets,
+            worklist,
+            workcount,
+            num_experts,
+            worklist.shape[1],
+            bm,
+            triton.next_power_of_2(num_experts),
+        )
+        stream = torch.cuda.current_stream(offsets.device)
+        for tensor in (offsets, worklist, workcount):
+            tensor.record_stream(stream)
 
 
 def prepare_nvfp4_worklist(
@@ -599,34 +600,35 @@ def nvfp4_route_meta_triton(
         raise ValueError(
             "routing requires nonempty CUDA inputs on one device and positive experts"
         )
-    topk_ids, topk_weights = topk_ids.contiguous(), topk_weights.contiguous()
-    if workspace is None:
-        workspace = make_nvfp4_route_meta_workspace(
-            topk_ids, num_experts, tile_m=tile_m
-        )
-    if tile_m is not None:
-        if not isinstance(workspace, Nvfp4DecodeRouteMetaWorkspace):
-            raise TypeError("tile_m requires Nvfp4DecodeRouteMetaWorkspace")
-        _validate_worklist(
-            workspace.worklist,
-            workspace.workcount,
-            topk_ids.device,
-            topk_ids.numel(),
+    with torch.cuda.device(topk_ids.device):
+        topk_ids, topk_weights = topk_ids.contiguous(), topk_weights.contiguous()
+        if workspace is None:
+            workspace = make_nvfp4_route_meta_workspace(
+                topk_ids, num_experts, tile_m=tile_m
+            )
+        if tile_m is not None:
+            if not isinstance(workspace, Nvfp4DecodeRouteMetaWorkspace):
+                raise TypeError("tile_m requires Nvfp4DecodeRouteMetaWorkspace")
+            _validate_worklist(
+                workspace.worklist,
+                workspace.workcount,
+                topk_ids.device,
+                topk_ids.numel(),
+                num_experts,
+                tile_m,
+            )
+        _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_experts)
+        _route_meta(
+            topk_ids,
+            topk_weights,
             num_experts,
-            tile_m,
+            workspace,
+            worklist_bm=tile_m,
+            enable_pdl=enable_pdl,
         )
-    _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_experts)
-    _route_meta(
-        topk_ids,
-        topk_weights,
-        num_experts,
-        workspace,
-        worklist_bm=tile_m,
-        enable_pdl=enable_pdl,
-    )
-    stream = torch.cuda.current_stream(topk_ids.device)
-    for tensor in vars(workspace).values():
-        tensor.record_stream(stream)
+        stream = torch.cuda.current_stream(topk_ids.device)
+        for tensor in vars(workspace).values():
+            tensor.record_stream(stream)
     return workspace.offsets, workspace.token_map, workspace.token_weights
 
 
@@ -1134,40 +1136,46 @@ def nvfp4_q0_route_triton(
     enable_pdl=False,
 ):
     _validate(x, topk_ids, topk_weights, num_experts, global_scale)
-    topk_ids, topk_weights = topk_ids.contiguous(), topk_weights.contiguous()
-    num_tokens, hidden_size = x.shape
-    top_k = topk_ids.shape[1]
-    if workspace is None:
-        workspace = make_nvfp4_q0_route_workspace(
-            x, topk_ids, num_experts, workspace13, workspace2
-        )
-    if any(
-        _overlaps(value, source)
-        for value in vars(workspace).values()
-        for source in (x, topk_ids, topk_weights, global_scale)
-    ):
-        raise ValueError("workspace must not alias an input")
-    _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_experts)
-    padded_rows = compute_padded_offset(topk_ids.numel(), num_experts, NVFP4_SF_M_ALIGN)
-    for name, shape in (
-        ("q_out", (topk_ids.numel(), hidden_size // 2)),
-        ("scale_out", (padded_rows, align(hidden_size // GRAN_K, SF_COL_ALIGN))),
-    ):
-        value = getattr(workspace, name)
-        if (
-            value.device != x.device
-            or value.dtype is not torch.uint8
-            or tuple(value.shape) != shape
-            or not value.is_contiguous()
-            or value.data_ptr() % ALIGN_BYTES
+    with torch.cuda.device(x.device):
+        topk_ids, topk_weights = topk_ids.contiguous(), topk_weights.contiguous()
+        num_tokens, hidden_size = x.shape
+        top_k = topk_ids.shape[1]
+        if workspace is None:
+            workspace = make_nvfp4_q0_route_workspace(
+                x, topk_ids, num_experts, workspace13, workspace2
+            )
+        if any(
+            _overlaps(value, source)
+            for value in vars(workspace).values()
+            for source in (x, topk_ids, topk_weights, global_scale)
         ):
-            raise ValueError(f"workspace.{name} does not match the Q0 route contract")
-    workspace.scale_out.zero_()
-    _route_meta(topk_ids, topk_weights, num_experts, workspace, workspace.scale_out)
-    _run_cutedsl_q0_route(x, global_scale, workspace, top_k, bool(enable_pdl))
-    stream = torch.cuda.current_stream(x.device)
-    for tensor in vars(workspace).values():
-        tensor.record_stream(stream)
+            raise ValueError("workspace must not alias an input")
+        _validate_route_meta_workspace(workspace, topk_ids, topk_weights, num_experts)
+        padded_rows = compute_padded_offset(
+            topk_ids.numel(), num_experts, NVFP4_SF_M_ALIGN
+        )
+        for name, shape in (
+            ("q_out", (topk_ids.numel(), hidden_size // 2)),
+            ("scale_out", (padded_rows, align(hidden_size // GRAN_K, SF_COL_ALIGN))),
+        ):
+            value = getattr(workspace, name)
+            if (
+                value.device != x.device
+                or value.dtype is not torch.uint8
+                or tuple(value.shape) != shape
+                or not value.is_contiguous()
+                or value.data_ptr() % ALIGN_BYTES
+            ):
+                raise ValueError(
+                    f"workspace.{name} does not match the Q0 route contract"
+                )
+        if topk_ids.numel() > DECODE_BLOCK_N:
+            workspace.scale_out.zero_()
+        _route_meta(topk_ids, topk_weights, num_experts, workspace, workspace.scale_out)
+        _run_cutedsl_q0_route(x, global_scale, workspace, top_k, bool(enable_pdl))
+        stream = torch.cuda.current_stream(x.device)
+        for tensor in vars(workspace).values():
+            tensor.record_stream(stream)
     return (
         workspace.offsets,
         workspace.token_map,
@@ -1190,4 +1198,6 @@ __all__ = [
     "make_nvfp4_q0_route_workspace",
     "nvfp4_q0_route_triton",
     "nvfp4_q0_route_workspace_shapes",
+    "uses_prefill_smem_route_meta",
+    "validate_nvfp4_work_cnt",
 ]
