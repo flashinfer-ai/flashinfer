@@ -406,11 +406,11 @@ def test_vsa_sm120_sage_block_sizes(block_sizes_mode):
     torch.testing.assert_close(o.float(), o_ref.float(), atol=ATOL, rtol=RTOL)
 
 
-def test_vsa_sm120_sage_gqa_guard():
-    """This function only supports MHA; num_kv_heads != num_heads must raise."""
+def test_vsa_sm120_sage_invalid_gqa_guard():
+    """Non-integral Q/KV head ratios remain invalid under GQA support."""
     device = torch.device("cuda")
     torch.manual_seed(0)
-    batch, num_heads, num_blocks = 1, 4, 2
+    batch, num_heads, num_blocks = 1, 3, 2
     seqlen = num_blocks * BLOCK
 
     q = _random_bf16_bhsd(batch, num_heads, seqlen, device)

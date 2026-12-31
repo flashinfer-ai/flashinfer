@@ -2863,7 +2863,7 @@ def test_source_public_api_signatures_are_stable():
         False,
         False,
         torch.int64,
-        "cute",
+        "auto",
     )
     assert _signature_contract(module.SSDCombined) == tuple(
         zip(
@@ -3068,6 +3068,9 @@ def test_source_public_constructor_forwards_complete_cake_contract(monkeypatch):
             calls.append((args, kwargs))
 
     monkeypatch.setattr(utils, "get_compute_capability", lambda *_: (10, 3))
+    # The constructor resolves the current CUDA ordinal before the mocked
+    # capability lookup; stub it so this test stays GPU-free.
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(cake_module, "CakeSSDCombined", CakeRunner)
     runner = module.SSDCombined(
         128,
@@ -3104,7 +3107,10 @@ def test_source_public_constructor_forwards_complete_cake_contract(monkeypatch):
     assert runner._backend == "cake"
     assert runner._cake_runner.__class__ is CakeRunner
 
-    with pytest.raises(ValueError, match="backend must be 'cute' or 'cake'"):
+    with pytest.raises(
+        ValueError,
+        match=r"backend must be one of \('auto', 'specialized', 'cute', 'cake'\)",
+    ):
         module.SSDCombined(128, 8, 64, 128, 8, backend="unknown")
 
 
@@ -3112,6 +3118,7 @@ def test_source_public_constructor_hardware_error_parity_without_gpu(monkeypatch
     module = importlib.import_module("flashinfer.mamba.ssd_combined")
     utils = importlib.import_module("flashinfer.utils")
     monkeypatch.setattr(utils, "get_compute_capability", lambda *_: (12, 0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     errors = {}
 
     for backend in ("cute", "cake"):
@@ -3163,6 +3170,7 @@ def test_source_public_backend_constructor_validation_without_gpu(
     module = importlib.import_module("flashinfer.mamba.ssd_combined")
     utils = importlib.import_module("flashinfer.utils")
     monkeypatch.setattr(utils, "get_compute_capability", lambda *_: (10, 3))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     constructor = {
         "chunk_size": 128,
         "nheads": 2,
@@ -5460,7 +5468,8 @@ def test_active_source_package_declares_cuda_half_types_explicitly():
         assert "#include <cuda_bf16.h>\n#include <cuda_fp16.h>\n" in source, name
 
 
-def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path):
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
+def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path, arch):
     module = importlib.import_module("flashinfer.mamba.cake_ssd_combined")
     program = module._PROGRAMS["exact_bf16_varlen"]
     device_dir = tmp_path / module._DEVICE_DIR
@@ -5505,13 +5514,14 @@ def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path)
     monkeypatch.setattr(module, "load_inline_with_cubin", load_inline)
     module._load_generated_program.cache_clear()
 
-    actual = module._load_generated_program("exact_bf16_varlen", "sm_103a")
-    again = module._load_generated_program("exact_bf16_varlen", "sm_103a")
+    actual = module._load_generated_program("exact_bf16_varlen", arch)
+    again = module._load_generated_program("exact_bf16_varlen", arch)
     module._load_generated_program.cache_clear()
 
     assert actual is loaded and again is loaded
     assert len(calls) == 2
-    assert all("-arch=sm_103a" in command for command, _ in calls)
+    assert all(f"-arch={arch}" in command for command, _ in calls)
+    assert all("-O3" in command for command, _ in calls)
     assert "--use_fast_math" not in calls[0][0]
     assert "--use_fast_math" in calls[1][0]
     assert len(load_calls) == 1
@@ -5527,7 +5537,20 @@ def test_source_program_loader_builds_one_module_per_arch(monkeypatch, tmp_path)
         program.preprocess.module,
         program.main.module,
     }
-    assert load_calls[0][0][0].startswith("cake_mamba_ssd_exact_bf16_varlen_sm_103a_")
+    assert load_calls[0][0][0].startswith(f"cake_mamba_ssd_exact_bf16_varlen_{arch}_")
+    assert [
+        flag for flag in load_calls[0][1]["extra_cflags"] if flag.startswith("-O")
+    ] == ["-O1"]
+
+    monkeypatch.setattr(module, "_HOST_OPTIMIZATION", "-O3")
+    try:
+        module._load_generated_program("exact_bf16_varlen", arch)
+    finally:
+        module._load_generated_program.cache_clear()
+    assert [
+        flag for flag in load_calls[1][1]["extra_cflags"] if flag.startswith("-O")
+    ] == ["-O3"]
+    assert load_calls[0][0][0] != load_calls[1][0][0]
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,7 @@ def test_full_prefill_auto_retained_capture(dtype, dim, group, page, return_lse)
     if torch.cuda.get_device_capability() not in (
         (10, 0),
         (10, 3),
-    ) or not cp._cudnn_supports_paged_full_prefill_auto(dim):
+    ) or not cp._cudnn_supports_paged_auto_head_dim(dim):
         pytest.skip(
             "requires SM100/SM103, cuDNN 9.24 and FE 1.33 matching native/runtime"
         )
@@ -129,16 +129,16 @@ def test_full_prefill_auto_retained_capture(dtype, dim, group, page, return_lse)
     check()
     assert cp._prefill_graph_builds == builds
 
-    # Keep the captured bounds, but use a short prefix outside full-prefill
-    # admission. Both KV rows now use every page, so FA2 and the retained
-    # cuDNN capture must observe the same updated mappings and Q partitions.
+    # Keep the captured bounds, but turn both rows into prefix chunks. Both KV
+    # rows now use every page, so the replan and the retained cuDNN capture
+    # must observe the same updated mappings and Q partitions.
     lengths.fill_(max_s)
     ptr[1] = total // 2
     last.copy_((lengths - 1) % page + 1)
     indices.copy_(table.flatten())
     q.mul_(-0.5)
     kv.mul_(0.75)
-    plan(expected_backend="fa2")
+    plan()
     run()
     check()
     out.fill_(torch.nan)

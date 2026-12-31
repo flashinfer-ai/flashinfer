@@ -1,29 +1,38 @@
 # adapted from vllm
 
 import ctypes
-import os
-import subprocess
-import sys
 
 import pytest
 import torch
 import torch.distributed as dist
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 
 import flashinfer.comm as comm
 from flashinfer.comm import CudaRTLibrary
 
 
-def _run_ipc_test():
-    # Only run if we're inside a distributed context
-    if not dist.is_initialized():
-        dist.init_process_group(backend="nccl")
+def _worker(rank: int, world_size: int, init_method: str) -> None:
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        device_id=device,
+    )
+    try:
+        _check_ipc_buffer(rank, world_size)
+    finally:
+        dist.destroy_process_group()
 
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
 
+def _check_ipc_buffer(rank: int, world_size: int) -> None:
     cudart = CudaRTLibrary()
-    cudart.cudaSetDevice(rank)
-
     buffer_size_in_bytes = 1024
     byte_value = rank
 
@@ -62,29 +71,15 @@ def _run_ipc_test():
     comm.free_shared_buffer(pointers)
 
 
-# -------------------------------
-# Pytest Entrypoint (main test)
-# -------------------------------
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_ipc_distributed(world_size):
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:
         pytest.skip(
             f"world_size {world_size} is greater than available_gpus {available_gpus}"
         )
-    # Spawn self with torchrun
-    script = os.path.abspath(__file__)
-    result = subprocess.run(
-        ["torchrun", f"--nproc_per_node={world_size}", script, "--run_ipc_test"],
-        stdout=sys.stdout,
-        stderr=sys.stderr,
-    )
-    assert result.returncode == 0
-
-
-# -------------------------------
-# Actual Test Logic (called by subprocess)
-# -------------------------------
-if __name__ == "__main__":
-    if "--run_ipc_test" in sys.argv:
-        _run_ipc_test()
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [(rank, world_size, init_method) for rank in range(world_size)],
+        )

@@ -1,6 +1,7 @@
 """Multi-GPU dispatch/combine correctness of the MoEEpCommunication backends.
 
-Launched via torchrun:
+Launched via torchrun (both two- and four-rank cases are scheduled):
+    torchrun --nproc_per_node=2 -m pytest tests/moe_ep/test_moe_ep_communication_multirank.py -v
     torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_communication_multirank.py -v
 or via an MPI launcher, including across nodes:
     mpirun -np 8 pytest tests/moe_ep/test_moe_ep_communication_multirank.py -v
@@ -20,12 +21,39 @@ from datetime import timedelta
 
 import pytest
 
-from ._mpi_launch import adopt_mpi_launch
+from ._mpi_launch import adopt_mpi_launch, init_mpi_or_torchrun_process_group
 
 _PG_TIMEOUT = timedelta(minutes=60)
 _BACKENDS = ["nvlink_one_sided", "cake", "nvlink_two_sided"]
 # At import, so that collection's multi-rank checks see WORLD_SIZE.
 adopt_mpi_launch()
+
+
+@pytest.fixture(
+    autouse=True,
+    params=[
+        pytest.param(
+            2,
+            marks=pytest.mark.gpu_resources(
+                count=2, launcher="torchrun", ranks=2, nodes=(1, 2)
+            ),
+            id="ep2",
+        ),
+        pytest.param(
+            4,
+            marks=pytest.mark.gpu_resources(
+                count=4, launcher="torchrun", ranks=4, nodes=(1, 4)
+            ),
+            id="ep4",
+        ),
+    ],
+)
+def _rank_count(request):
+    # Keep larger direct launches on the existing EP4 matrix, without running
+    # its new EP2 copy again on those same ranks.
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if request.param == 2 and world_size != 2:
+        pytest.skip("EP2 case requires exactly two ranks")
 
 
 def _init_dist():
@@ -35,7 +63,7 @@ def _init_dist():
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
     if not dist.is_initialized():
-        dist.init_process_group(
+        init_mpi_or_torchrun_process_group(
             backend="nccl",
             device_id=torch.device(f"cuda:{local_rank}"),
             timeout=_PG_TIMEOUT,
@@ -81,7 +109,6 @@ def _identity_round_trip_reference(x, topk_ids, world_size, experts_per_rank):
     return x.float() * num_target_ranks.float()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("top_k", [4, 8])
 @pytest.mark.parametrize(
     "backend,empty_rank",
@@ -167,7 +194,6 @@ def test_dispatch_combine_matches_local_reference(backend, top_k, empty_rank):
         comm.destroy()
 
 
-@pytest.mark.gpu_2
 def test_dispatch_views_outlive_communication():
     """Retained dispatch views keep their descriptor and allocation alive."""
     import gc
@@ -212,7 +238,6 @@ def test_dispatch_views_outlive_communication():
         dist.barrier()
 
 
-@pytest.mark.gpu_2
 def test_split_layer_identity_round_trip_over_nvlink_one_sided():
     """MoEEpSplitLayer drives a communication backend end to end.
 
@@ -271,7 +296,6 @@ def test_split_layer_identity_round_trip_over_nvlink_one_sided():
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_split_layer_cuda_graph_replays_new_inputs(backend):
     """A captured MoEEpSplitLayer forward serves inputs rewritten in place."""
@@ -372,9 +396,59 @@ def _split_candidate(quant_pair, prims_ts):
     return CuteDslConfig()
 
 
-def _fused_moe_split_config(
-    comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
-):
+def _skip_unless_prims_runner_admits(quant_pair, *, rank, world_size, num_experts):
+    """Skip together when the exact Prims-TS runner rejects this test config."""
+    import torch
+    import torch.distributed as dist
+
+    outcome = ("ok", None)
+    try:
+        from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
+        from flashinfer.prims_ts.utils import is_prims_ts_arch_available
+
+        moe_config = _split_moe_config(
+            quant_pair,
+            rank=rank,
+            world_size=world_size,
+            num_experts=num_experts,
+            prims_ts=True,
+        )
+        (candidate,) = moe_config.backend
+        runner = _BACKEND_RUNNERS[type(candidate)](
+            moe_config, device=torch.device("cuda", torch.cuda.current_device())
+        )
+        capability = torch.cuda.get_device_capability()
+        try:
+            runner.check_support()
+        except NotImplementedError as exc:
+            outcome = ("skip", str(exc))
+        except RuntimeError as exc:
+            # PrimsTsRunner reports an unavailable SM107 compiler target as a
+            # RuntimeError. Preserve that prerequisite skip; surface other
+            # runtime errors as failures.
+            if capability == (10, 7) and not is_prims_ts_arch_available(*capability):
+                outcome = ("skip", str(exc))
+            else:
+                outcome = ("error", f"{type(exc).__name__}: {exc}")
+    except Exception as exc:
+        outcome = ("error", f"{type(exc).__name__}: {exc}")
+
+    outcomes = [None] * world_size
+    dist.all_gather_object(outcomes, outcome)
+    for rejected_rank, (status, message) in enumerate(outcomes):
+        if status == "error":
+            pytest.fail(
+                f"PrimsTsRunner.check_support failed on rank {rejected_rank}: "
+                f"{message}",
+                pytrace=False,
+            )
+    for status, message in outcomes:
+        if status == "skip":
+            assert message is not None
+            pytest.skip(message)
+
+
+def _split_moe_config(quant_pair, *, rank, world_size, num_experts, prims_ts=False):
     from flashinfer.fused_moe.api import (
         BackendOptions,
         ExecutionConfig,
@@ -384,12 +458,11 @@ def _fused_moe_split_config(
         QuantFormat,
         RoutingConfig,
     )
-    from flashinfer.moe_ep import FusedMoeKernelConfig, SplitConfig
 
     weight, activation = (QuantFormat[name] for name in quant_pair)
     local_num_experts = num_experts // world_size
     candidate = _split_candidate(quant_pair, prims_ts)
-    moe_config = MoEConfig(
+    return MoEConfig(
         routing=RoutingConfig(num_experts=num_experts, top_k=2),
         quant=QuantConfig(weight=weight, activation=activation),
         experts=ExpertConfig(
@@ -400,10 +473,23 @@ def _fused_moe_split_config(
         backend=BackendOptions(candidates=(candidate,)),
         execution=ExecutionConfig(tune_max_num_tokens=16 * world_size),
     )
+
+
+def _fused_moe_split_config(
+    comm, quant_pair, *, rank, world_size, num_experts, prims_ts=False
+):
+    from flashinfer.moe_ep import FusedMoeKernelConfig, SplitConfig
+
+    moe_config = _split_moe_config(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+        prims_ts=prims_ts,
+    )
     return SplitConfig(comm=comm, kernel=FusedMoeKernelConfig(moe_config=moe_config))
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize(
     "quant_pair, prims_ts",
     [
@@ -467,9 +553,16 @@ def test_split_layer_quantizes_tokens_before_dispatch(backend, quant_pair, prims
             and (major, minor) == (10, 7)
         ):
             pytest.skip("CuTe-DSL W4A8 does not support SM107")
+    num_experts = 4 * world_size
+    if prims_ts:
+        _skip_unless_prims_runner_admits(
+            quant_pair,
+            rank=rank,
+            world_size=world_size,
+            num_experts=num_experts,
+        )
     _backend_config(backend)
     num_tokens, hidden, intermediate = 16, 1024, 512
-    num_experts = 4 * world_size
     generator = torch.Generator().manual_seed(23 + rank)
     x = torch.randn(num_tokens, hidden, generator=generator).to("cuda", torch.bfloat16)
     topk_ids, topk_weights = _random_routing(num_tokens, num_experts, 2, generator)
@@ -523,7 +616,6 @@ def test_split_layer_quantizes_tokens_before_dispatch(backend, quant_pair, prims
         unquantized.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("sync_protocol", ["fence", "sentinel"])
 def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypatch):
     """NVLinkOneSided combines read only the received rows with a local expert,
@@ -557,13 +649,23 @@ def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypa
         pytest.skip("Prims-TS needs nvidia-cutlass-dsl with cutlass.experimental")
     quant_pair = ("MXFP4", "MXFP8")
     candidate = _split_candidate(quant_pair, prims_ts=True)
-    major, minor = torch.cuda.get_device_capability()
-    if not candidate.supported(major * 10 + minor):
-        pytest.skip(f"{type(candidate).__name__} does not support SM{major}{minor}")
     rank, world_size = _init_dist()
+    capabilities = [None] * world_size
+    torch.distributed.all_gather_object(
+        capabilities, torch.cuda.get_device_capability()
+    )
+    for major, minor in capabilities:
+        if not candidate.supported(major * 10 + minor):
+            pytest.skip(f"{type(candidate).__name__} does not support SM{major}{minor}")
+    num_experts = 4 * world_size
+    _skip_unless_prims_runner_admits(
+        quant_pair,
+        rank=rank,
+        world_size=world_size,
+        num_experts=num_experts,
+    )
     comm = _backend_config("nvlink_one_sided", sync_protocol=sync_protocol)
     num_tokens, hidden, intermediate = 16, 1024, 512
-    num_experts = 4 * world_size
     generator = torch.Generator().manual_seed(29 + rank)
     x = torch.randn(num_tokens, hidden, generator=generator).to("cuda", torch.bfloat16)
     topk_ids, topk_weights = _random_routing(num_tokens, num_experts, 2, generator)
@@ -626,7 +728,6 @@ def test_split_layer_leaves_rows_the_combine_never_reads(sync_protocol, monkeypa
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("backend", _BACKENDS)
 def test_split_layer_dispatches_runtime_max_tokens_per_rank(backend):
     """MoEEpTensors.runtime_max_tokens_per_rank sizes the layer's dispatch.
@@ -712,7 +813,6 @@ def test_split_layer_dispatches_runtime_max_tokens_per_rank(backend):
         layer.destroy()
 
 
-@pytest.mark.gpu_2
 def test_nvlink_one_sided_low_precision_eplb_and_rank_mask():
     """FP8 combine, EPLB statistics and an all-active rank mask in one round."""
     import torch
@@ -791,7 +891,6 @@ def test_nvlink_one_sided_low_precision_eplb_and_rank_mask():
         comm.destroy()
 
 
-@pytest.mark.gpu_2
 @pytest.mark.parametrize("backend", ["nvlink_one_sided", "cake"])
 def test_checkpoint_restore_keeps_captured_graph_valid(backend):
     """A graph captured before checkpoint_prepare/checkpoint_restore replays
@@ -884,3 +983,193 @@ def test_checkpoint_restore_keeps_captured_graph_valid(backend):
         torch.cuda.synchronize()
         dist.barrier()
         layer.destroy()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) < 2,
+    reason="the empty rank needs a peer to send it a token",
+)
+@pytest.mark.parametrize("dispatch_format", [None, "NVFP4"])
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_dispatch_carries_extra_payloads(backend, dispatch_format):
+    """Extra payloads arrive with their tokens, bytes unchanged, alongside the
+    hidden states and scale factors; steps without them run in between. NVLink
+    one-sided takes them only on the fence protocol."""
+    import torch
+    import torch.distributed as dist
+
+    from flashinfer.fused_moe.api import QuantFormat
+    from flashinfer.moe_ep import BootstrapConfig, MoEEpCommParams, create_communication
+
+    rank, world_size = _init_dist()
+    num_experts = 4 * world_size
+    top_k, hidden, max_tokens_per_rank = 4, 2048, 32
+    quantized = dispatch_format is not None
+    # Each token's identity as int32 [source rank, token, token count, 7] and
+    # 48 opaque bytes.
+    extra_bytes = 4 * 4 + 48
+    options = {}
+    if backend != "nvlink_two_sided":
+        options["extra_payload_bytes_per_token"] = extra_bytes
+    if backend == "nvlink_one_sided":
+        options["sync_protocol"] = "fence"
+    config = _backend_config(backend, **options)
+
+    def rank_inputs(src):
+        """Every rank's inputs, reproducible on every rank."""
+        generator = torch.Generator().manual_seed(2468 + src)
+        n = int(torch.randint(1, max_tokens_per_rank + 1, (1,), generator=generator))
+        if quantized:
+            x = torch.randint(
+                0, 256, (n, hidden // 2), generator=generator, dtype=torch.uint8
+            )
+            scale = torch.randint(
+                0, 256, (n, hidden // 16), generator=generator, dtype=torch.uint8
+            )
+        else:
+            x = torch.randn(n, hidden, generator=generator).to(torch.bfloat16)
+            scale = None
+        topk_ids, topk_weights = _random_routing(n, num_experts, top_k, generator)
+        token = torch.arange(n, dtype=torch.int32)
+        identity = torch.stack(
+            [
+                torch.full_like(token, src),
+                token,
+                torch.full_like(token, n),
+                token * 0 + 7,
+            ],
+            -1,
+        )
+        opaque = torch.randint(0, 256, (n, 48), generator=generator, dtype=torch.uint8)
+        opaque[::3] = 0xFF
+        return {
+            "x": x.cuda(),
+            "scale": None if scale is None else scale.cuda(),
+            "topk_ids": topk_ids,
+            "topk_weights": topk_weights,
+            "extra": (identity.cuda(), opaque.cuda()),
+        }
+
+    inputs = [rank_inputs(src) for src in range(world_size)]
+    mine = inputs[rank]
+    step_max = max(len(r["x"]) for r in inputs)
+
+    comm = create_communication(
+        BootstrapConfig(world_size=world_size, rank=rank),
+        MoEEpCommParams(
+            num_experts=num_experts,
+            top_k=top_k,
+            max_tokens_per_rank=max_tokens_per_rank,
+            hidden_size=hidden,
+            dispatch_format=QuantFormat[dispatch_format] if quantized else None,
+        ),
+        config,
+    )
+    first_local = rank * comm.num_local_experts
+    # The tokens routed to this rank: (source rank, token) in order.
+    expected = sorted(
+        (src, token)
+        for src, r in enumerate(inputs)
+        for token, ids in enumerate(r["topk_ids"].tolist())
+        if any(e // comm.num_local_experts == rank for e in ids)
+    )
+    sources = torch.tensor([src for src, _ in expected], device="cuda")
+    tokens = torch.tensor([token for _, token in expected], device="cuda")
+
+    def reference(name, index=None):
+        """Rows of every rank's ``name`` input for the expected tokens."""
+        rows = [r[name] if index is None else r[name][index] for r in inputs]
+        offsets = torch.tensor([0] + [len(x) for x in rows], device="cuda").cumsum(0)
+        return torch.cat(rows)[offsets[sources] + tokens]
+
+    def as_bytes(x):
+        return x.contiguous().view(torch.uint8)
+
+    try:
+        for with_extra in (False, True, False, True):
+            received = comm.dispatch(
+                mine["x"],
+                mine["topk_ids"],
+                mine["topk_weights"],
+                hidden_states_scale=mine["scale"],
+                runtime_max_tokens_per_rank=step_max,
+                extra_payloads=mine["extra"] if with_extra else (),
+            )
+            rows = comm.ep_size * received.tokens_per_rank
+            if with_extra:
+                identity, opaque = received.extra_payloads
+                assert identity.shape == (rows, 4) and identity.dtype == torch.int32
+                assert opaque.shape == (rows, 48) and opaque.dtype == torch.uint8
+                # Rows that hold a token have one of this rank's experts.
+                ids = received.topk_ids.long()
+                holds_token = (
+                    (
+                        (ids >= first_local)
+                        & (ids < first_local + comm.num_local_experts)
+                    )
+                    .any(-1)
+                    .tolist()
+                )
+                source_token = [tuple(row[:2]) for row in identity.tolist()]
+                held = sorted(
+                    (row for row in range(rows) if holds_token[row]),
+                    key=source_token.__getitem__,
+                )
+                assert [source_token[row] for row in held] == expected
+                held = torch.tensor(held, device="cuda")
+                assert torch.equal(identity[held], reference("extra", 0))
+                assert torch.equal(opaque[held], reference("extra", 1))
+                assert torch.equal(
+                    as_bytes(received.hidden_states[held]), as_bytes(reference("x"))
+                )
+                if quantized:
+                    assert torch.equal(
+                        received.hidden_states_scale[held], reference("scale")
+                    )
+            else:
+                assert received.extra_payloads == ()
+            comm.combine(torch.zeros(rows, hidden, dtype=torch.bfloat16, device="cuda"))
+
+        # Rank 0 has no local rows but still receives a row from every peer.
+        n = int(rank != 0)
+        ids = torch.arange(top_k, dtype=torch.int32, device="cuda").view(1, top_k)[:n]
+        payload = torch.empty((n, 16), dtype=torch.uint8, device="cuda")
+        scale = mine["scale"][:n] if quantized else None
+
+        def round_trip():
+            received = comm.dispatch(
+                mine["x"][:n],
+                ids,
+                mine["topk_weights"][:n],
+                hidden_states_scale=scale,
+                runtime_max_tokens_per_rank=1,
+                extra_payloads=(payload,),
+            )
+            # Dispatch views may be reused by combine.
+            valid = received.topk_ids[:, 0] == 0
+            data = received.extra_payloads[0].clone()
+            comm.combine(
+                torch.zeros(world_size, hidden, dtype=torch.bfloat16, device="cuda")
+            )
+            return valid, data
+
+        payload.zero_()
+        round_trip()
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            valid, data = round_trip()
+        results = []
+        for value in (17, 91):
+            payload.fill_((rank + value) % 256)
+            graph.replay()
+            results.append((value, sorted(data[valid].tolist())))
+
+        senders = range(1, world_size) if rank == 0 else ()
+        for value, rows in results:
+            assert rows == sorted([(src + value) % 256] * 16 for src in senders)
+    finally:
+        torch.cuda.synchronize()
+        dist.barrier()
+        comm.destroy()

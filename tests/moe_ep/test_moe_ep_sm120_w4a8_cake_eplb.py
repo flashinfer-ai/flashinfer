@@ -28,7 +28,7 @@ tokens alternate between an expert's copies by ``(row + slot)``.  Run in its own
 torchrun session (it creates two layers in turn):
 
     torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_w4a8_cake_eplb.py \
-        -m "gpu_4 and arch_sm120" -v
+        -m "gpu_resources and arch_sm120" -v
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def _run(rank, world_size, weights, variant, shape, cases):
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize(
     "variant",
     [

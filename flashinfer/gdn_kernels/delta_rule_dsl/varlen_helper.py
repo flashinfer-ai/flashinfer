@@ -1,5 +1,6 @@
 import math
 
+import cuda.bindings.driver as cuda_driver
 import torch
 import cutlass
 import cutlass.cute as cute
@@ -216,7 +217,8 @@ def should_use_cp_host(
     return num_parallel_work * threshold_den < num_sms * threshold_num
 
 
-#: SM80 auto-CP: exact longest sequence at least this, parallel work at most this.
+#: SM80 auto-CP: longest sequence (or its lower bound) at least this, parallel
+#: work at most this.
 CP_SM80_MIN_MAX_SEQ_LEN = 8192
 CP_SM80_MAX_PARALLEL_WORK = 16
 
@@ -225,9 +227,19 @@ def should_use_cp_sm80_host(
     max_seq_len: int | None,
     num_parallel_work: int,
     device_capability: tuple[int, int],
+    mean_seq_len_ceil: int | None = None,
 ) -> bool:
-    """Whether SM80 `use_cp="auto"` takes CP; an unknown longest sequence means no."""
+    """Whether SM80 `use_cp="auto"` takes CP.
+
+    `max_seq_len` is the exact longest sequence, known from `cu_seqlens_cpu`.
+    Without it `mean_seq_len_ceil` = ceil(total_seq_len / num_seqs) stands in:
+    exact for one sequence and a lower bound otherwise, so a batch whose longest
+    sequence is shorter never enters CP (a ragged batch can only miss it).
+    With neither, the answer is no.
+    """
     # Measured on compute capability 8.0 only.
+    if max_seq_len is None:
+        max_seq_len = mean_seq_len_ceil
     if device_capability != (8, 0) or max_seq_len is None:
         return False
     return (
@@ -342,6 +354,90 @@ def choose_cp_chunk_len_host(
         else:
             lo = mid + 1
     return lo * chunk_len_granularity
+
+
+#: Plans each CP driver keeps, enough for the batch shapes a serving loop cycles.
+CP_PLAN_CACHE_SIZE = 8
+_cp_plan_caches: list[dict] = []
+
+
+def new_cp_plan_cache() -> dict:
+    """A CP driver's plans by `cp_plan_key`, which `clear_cp_plans` also drops."""
+    plans: dict = {}
+    _cp_plan_caches.append(plans)
+    return plans
+
+
+def clear_cp_plans() -> None:
+    """Drop every driver's plans, which hold the choices made for their device."""
+    for plans in _cp_plan_caches:
+        plans.clear()
+
+
+def current_cu_stream(device) -> cuda_driver.CUstream:
+    """The current stream of `device`, without building a `torch.cuda.Stream`."""
+    return cuda_driver.CUstream(torch._C._cuda_getCurrentRawStream(device.index))
+
+
+def skip_cp_launch(*args) -> None:
+    """Launcher of a CP stage that has no work for the prepared shapes."""
+
+
+def _state_layout_key(state: torch.Tensor | None):
+    if state is None:
+        return None
+    return state.dtype, state.stride(), state.data_ptr() % 16
+
+
+def cp_plan_key(
+    device,
+    q,
+    k,
+    v,
+    cu_seqlens,
+    initial_state,
+    state,
+    state_indices,
+    state_checkpoints,
+    checkpoint_cu_starts,
+    checkpoint_every_n_tokens,
+    max_seqlen,
+    cp_chunk_len,
+    cp_chunk_len_granularity,
+) -> tuple:
+    """Key of the plan of a validated CP driver call.
+
+    A plan holds compiled kernels, workspace views and scalars, never caller
+    tensors. Its kernels depend on the dtypes and the state strides and
+    alignment, its workspaces on the shapes, so one plan serves every call with
+    the same key.
+    """
+    return (
+        device,
+        q.shape,
+        q.dtype,
+        k.shape[1],
+        v.shape[1],
+        cu_seqlens.shape[0],
+        cu_seqlens.dtype,
+        max_seqlen,
+        cp_chunk_len,
+        cp_chunk_len_granularity,
+        _state_layout_key(initial_state),
+        _state_layout_key(state),
+        None if state_indices is None else state_indices.dtype,
+        checkpoint_every_n_tokens,
+        None if state_checkpoints is None else state_checkpoints.dtype,
+        None if checkpoint_cu_starts is None else checkpoint_cu_starts.dtype,
+    )
+
+
+def add_cp_plan(plans: dict, key: tuple, plan: tuple) -> tuple:
+    """Cache `plan` under `key`, evicting the oldest plan once the cache is full."""
+    if len(plans) >= CP_PLAN_CACHE_SIZE:
+        del plans[next(iter(plans))]
+    plans[key] = plan
+    return plan
 
 
 @cute.jit

@@ -72,6 +72,8 @@ class Sm100BlockScaledMoeConfig(BlockScaledMoeConfig):
             )
         if self.kernel_variant != "inference":
             raise ValueError("Use Sm100GenphaseMoeConfig for GenPhase.")
+        if self.shared_expert is not None and self.token_back_mode != "epi_warps":
+            raise ValueError("Standard shared fusion requires epi_warps.")
 
 
 class Sm100BlockScaledSymmBuffer(BlockScaledSymmBuffer):
@@ -106,6 +108,7 @@ class Sm100BlockScaledSymmBuffer(BlockScaledSymmBuffer):
         *,
         num_valid_tokens_tensor: torch.Tensor | None = None,
         process_group=None,
+        _prepared=None,
     ) -> None:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import comm
 
@@ -135,7 +138,7 @@ class Sm100BlockScaledSymmBuffer(BlockScaledSymmBuffer):
             phase="persistent finalization validation",
         )
         self.num_valid_tokens = num_valid_tokens_tensor
-        super().__init__(config, process_group=process_group)
+        super().__init__(config, process_group=process_group, _prepared=_prepared)
 
     def _runtime_kwargs(self, transformed_l1, transformed_l2) -> dict:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
@@ -159,6 +162,7 @@ class Sm100BlockScaledSymmBuffer(BlockScaledSymmBuffer):
             raise RuntimeError(
                 "Custom finalization is not enabled on a live workspace."
             )
+        assert self._pre_reduced_activation is not None
         return self._pre_reduced_activation.view(torch.bfloat16)
 
     def destroy(self) -> None:

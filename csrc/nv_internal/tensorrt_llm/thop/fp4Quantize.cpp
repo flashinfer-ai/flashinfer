@@ -41,13 +41,21 @@ void fp4_quantize(TensorView self, Optional<TensorView> const& globalScale, Tens
   auto const recipe = tensorrt_llm::kernels::resolveNVFP4Recipe(nvfp44Over6Code);
   CHECK_CUDA(self);
   CHECK_CONTIGUOUS(self);
+  CHECK_CUDA(valueE2M1);
+  CHECK_CONTIGUOUS(valueE2M1);
+  CHECK_CUDA(scaleFP8SF);
+  CHECK_CONTIGUOUS(scaleFP8SF);
+  CHECK_DEVICE(self, valueE2M1);
+  CHECK_DEVICE(self, scaleFP8SF);
   if (sfUseUE8M0) {
     TVM_FFI_ICHECK_EQ(sfVecSize, 32) << "sfVecSize can only be 32, when sfUseUE8M0 is true";
   } else {
     TVM_FFI_ICHECK(globalScale.has_value()) << "globalScale is required when sfUseUE8M0 is false";
     CHECK_INPUT_AND_TYPE(globalScale.value(), (DLDataType{kDLFloat, 32, 1}));
+    CHECK_DEVICE(self, globalScale.value());
     TVM_FFI_ICHECK_EQ(sfVecSize, 16) << "sfVecSize can only be 16, when sfUseUE8M0 is false";
   }
+  ffi::CUDADeviceGuard device_guard(self.device().device_id);
 
   float* globalScalePtr{nullptr};
 
@@ -69,7 +77,7 @@ void fp4_quantize(TensorView self, Optional<TensorView> const& globalScale, Tens
     globalScalePtr = static_cast<float*>(globalScale.value().data_ptr());
   }
 
-  const thread_local int mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+  int const mMultiProcessorCount = getCachedMultiProcessorCount(self.device().device_id);
 
   auto layout = tensorrt_llm::QuantizationSFLayout::LINEAR;
   layout = isSfSwizzledLayout ? (isSf8x4Layout ? tensorrt_llm::QuantizationSFLayout::SWIZZLED_8x4
@@ -145,9 +153,19 @@ void fp4_batched_quantize(Tensor self, Tensor globalScale, Tensor valueE2M1, Ten
   auto const recipe = tensorrt_llm::kernels::resolveNVFP4Recipe(nvfp44Over6Code);
   CHECK_CUDA(self);
   CHECK_CONTIGUOUS(self);
+  CHECK_CUDA(globalScale);
+  CHECK_CONTIGUOUS(globalScale);
+  CHECK_CUDA(valueE2M1);
+  CHECK_CONTIGUOUS(valueE2M1);
+  CHECK_CUDA(scaleFP8SF);
+  CHECK_CONTIGUOUS(scaleFP8SF);
+  CHECK_DEVICE(self, globalScale);
+  CHECK_DEVICE(self, valueE2M1);
+  CHECK_DEVICE(self, scaleFP8SF);
   auto fp32_dtype = DLDataType{kDLFloat, 32, 1};
   CHECK_INPUT_TYPE(globalScale, fp32_dtype);
   TVM_FFI_ICHECK_EQ(sfVecSize, 16) << "sfVecSize can only be 16";
+  ffi::CUDADeviceGuard device_guard(self.device().device_id);
 
   auto const& inputShape = self.sizes();
   auto const& rank = inputShape.size();
@@ -167,7 +185,7 @@ void fp4_batched_quantize(Tensor self, Tensor globalScale, Tensor valueE2M1, Ten
   std::vector<int64_t> outputShape(inputShape.begin(), inputShape.end());
   outputShape[rank - 1] = k / 2;
 
-  const thread_local int mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+  int const mMultiProcessorCount = getCachedMultiProcessorCount(self.device().device_id);
   auto layout = tensorrt_llm::QuantizationSFLayout::SWIZZLED_128x4;
 
 #define LAUNCH_FP4_QUANTIZE_KERNEL(T, SF_VEC_SIZE)                                                 \
@@ -220,6 +238,11 @@ void silu_and_mul_scaled_nvfp4_experts_quantize(Tensor output, Tensor output_sca
   CHECK_CONTIGUOUS(input);
   CHECK_CONTIGUOUS(input_global_scale);
   CHECK_CONTIGUOUS(mask);
+  CHECK_DEVICE(input, output);
+  CHECK_DEVICE(input, output_scale);
+  CHECK_DEVICE(input, input_global_scale);
+  CHECK_DEVICE(input, mask);
+  ffi::CUDADeviceGuard device_guard(input.device().device_id);
 
   TVM_FFI_ICHECK_EQ(mask.ndim(), 1);
   TVM_FFI_ICHECK_EQ(output.ndim(), 2);
@@ -282,6 +305,10 @@ void nvfp4_quant_and_per_token_scale(TensorView const input, double scale_inv_, 
   CHECK_CONTIGUOUS(output_scale);
   CHECK_CUDA(output_per_token_scale);
   CHECK_CONTIGUOUS(output_per_token_scale);
+  CHECK_DEVICE(input, output);
+  CHECK_DEVICE(input, output_scale);
+  CHECK_DEVICE(input, output_per_token_scale);
+  ffi::CUDADeviceGuard device_guard(input.device().device_id);
   TVM_FFI_ICHECK_EQ(output_per_token_scale.dtype(), dl_float32)
       << "output_per_token_scale must be float32";
   TVM_FFI_ICHECK_EQ(input.ndim(), 2) << "row_wise_amax input must be 2-dimensional";
@@ -324,6 +351,7 @@ void nvfp4_quant_and_per_token_scale(TensorView const input, double scale_inv_, 
   if (expanded_idx_to_permuted_idx.has_value()) {
     CHECK_CUDA(expanded_idx_to_permuted_idx.value());
     CHECK_CONTIGUOUS(expanded_idx_to_permuted_idx.value());
+    CHECK_DEVICE(input, expanded_idx_to_permuted_idx.value());
     TVM_FFI_ICHECK_EQ(expanded_idx_to_permuted_idx.value().dtype(), dl_int32)
         << "expanded_idx_to_permuted_idx must be int32";
     TVM_FFI_ICHECK_EQ(expanded_idx_to_permuted_idx.value().ndim(), 1)

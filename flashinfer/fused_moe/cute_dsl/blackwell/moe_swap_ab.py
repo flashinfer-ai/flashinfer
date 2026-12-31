@@ -14,20 +14,23 @@
 
 """Host launchers for SM100 split MoE with activations on MMA operand B."""
 
+from functools import partial
 from typing import Any, Dict, Optional, Tuple, Union
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
 
 from flashinfer.cute_dsl.utils import (
-    current_cuda_stream,
     cutlass_to_torch_dtype,
     get_cutlass_dtype,
+    get_max_active_clusters,
     get_num_sm,
     make_ptr,
     torch_to_cutlass_dtype,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -41,20 +44,23 @@ from ..moe_utils import (
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
+from .moe_scheduler import acquire_sched_counter
 from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
 
-_CUDA_GRID_Y_MAX = 65_535
+_CACHE_POLICIES = {
+    "normal": 0,
+    "evict_first": 0x12F0000000000000,
+    "evict_last": 0x14F0000000000000,
+}
 
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
 
 
-def _blockscaled_ptr(tensor, dtype, alignment=16):
-    if tensor is None:
+def _blockscaled_ptr(address: Optional[int], dtype, alignment: int = 16):
+    if address is None:
         return None
-    return make_ptr(
-        dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=alignment
-    )
+    return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=alignment)
 
 
 def _run_blockscaled_gemm(
@@ -95,21 +101,16 @@ def _run_blockscaled_gemm(
     k_steps,
     overlap_activation_accumulators,
     pdl_signal_at,
-    use_clc_scheduler,
+    use_dynamic_scheduler,
     sm_count=None,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
 ):
-    cache_policies = {
-        "normal": 0,
-        "evict_first": 0x12F0000000000000,
-        "evict_last": 0x14F0000000000000,
-    }
-    if activation_cache_policy not in cache_policies:
+    activation_cache_hint = _CACHE_POLICIES.get(activation_cache_policy)
+    if activation_cache_hint is None:
         raise ValueError(
             f"Unsupported block-scaled cache policy: {activation_cache_policy!r}"
         )
-    activation_cache_hint = cache_policies[activation_cache_policy]
     if output.dtype == torch.uint8:
         output_dtype = cutlass.Float4E2M1FN
     else:
@@ -123,8 +124,140 @@ def _run_blockscaled_gemm(
         weight.shape[2] * (2 if weight_dtype is cutlass.Float4E2M1FN else 1),
         weight.shape[0],
     )
+    if type(use_dynamic_scheduler) is not bool:
+        raise ValueError("use_dynamic_scheduler must be a boolean")
+    if len(mma_tiler_mn) != 2 or len(cluster_shape_mn) != 2:
+        raise ValueError(
+            "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
+        )
     routes = token_mapping.numel()
-    if not Sm100BlockScaledGroupedGemmKernel.can_implement(
+    mma_m, route_tile = mma_tiler_mn
+    cta_group_size = cluster_shape_mn[0]
+    device_sms = get_num_sm(activation.device)
+    num_sms = device_sms if sm_count is None else sm_count
+    if (
+        mma_m <= 0
+        or route_tile <= 0
+        or routes <= 0
+        or routes % route_tile != 0
+        or cta_group_size <= 0
+        or num_sms < cta_group_size
+    ):
+        raise ValueError(
+            "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
+        )
+
+    weight_ptr = weight.data_ptr()
+    weight_sf_ptr = weight_sf.data_ptr()
+    activation_ptr = activation.data_ptr()
+    activation_sf_ptr = activation_sf.data_ptr()
+    output_ptr = output.data_ptr()
+    output_sf_ptr = None if output_sf is None else output_sf.data_ptr()
+    alpha_ptr = alpha.data_ptr()
+    norm_const_ptr = None if norm_const is None else norm_const.data_ptr()
+    token_mapping_ptr = token_mapping.data_ptr()
+    expert_idx_ptr = expert_idx.data_ptr()
+    mn_limit_ptr = mn_limit.data_ptr()
+    num_tiles_ptr = num_tiles.data_ptr()
+    token_final_scales_ptr = (
+        None if token_final_scales is None else token_final_scales.data_ptr()
+    )
+    per_token_scale_ptr = (
+        None if per_token_scale is None else per_token_scale.data_ptr()
+    )
+    clamped_relu2_limit_ptr = (
+        None if clamped_relu2_limit is None else clamped_relu2_limit.data_ptr()
+    )
+
+    if (weight_ptr | activation_ptr | output_ptr) % 32:
+        raise ValueError("weight, activation, and output must be 32-byte aligned")
+    align16_bits = (
+        weight_sf_ptr
+        | (0 if gather_input else activation_sf_ptr)
+        | alpha_ptr
+        | token_mapping_ptr
+        | expert_idx_ptr
+        | mn_limit_ptr
+        | num_tiles_ptr
+        | (output_sf_ptr or 0)
+        | (norm_const_ptr or 0)
+        | (token_final_scales_ptr or 0)
+        | (per_token_scale_ptr or 0)
+    )
+    if align16_bits % 16:
+        raise ValueError("scale and metadata tensors must be 16-byte aligned")
+    if (gather_input and activation_sf_ptr % 4) or (
+        clamped_relu2_limit_ptr is not None and clamped_relu2_limit_ptr % 4
+    ):
+        raise ValueError(
+            "gather activation scale and clamped_relu2_limit must be 4-byte aligned"
+        )
+
+    max_active_clusters = min(
+        get_max_active_clusters(cta_group_size, activation.device),
+        num_sms // cta_group_size,
+    )
+    work_clusters = ((channels + mma_m - 1) // mma_m) * (routes // route_tile)
+    tile_k, native_mma_k = (
+        (256, 64)
+        if activation_dtype is cutlass.Float4E2M1FN
+        and weight_dtype is cutlass.Float4E2M1FN
+        else (128, 32)
+    )
+    is_low_latency_tile = route_tile < 64
+    effective_tile_k = tile_k * (k_steps if k_steps is not None else 4) // 4
+    k_tiles = (reduction + effective_tile_k - 1) // effective_tile_k
+    # Dynamic scheduling eliminates load imbalance on multi-wave problems,
+    # except when work fits in one wave, at ultra-low token counts (<= 4,
+    # where every active expert has ~1 token so tile work is uniform), or on
+    # short-K low-latency decode tiles (k_tiles <= 3) where MMA finishes
+    # faster than the scheduler's atomic claim / broadcast round-trip.
+    use_dynamic_scheduler = (
+        use_dynamic_scheduler
+        and (work_clusters > max_active_clusters)
+        and (num_tokens > 4)
+        and not (is_low_latency_tile and k_tiles <= 3)
+    )
+    key = (
+        activation.device.index,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        output_dtype,
+        activation_dtype,
+        weight_dtype,
+        sf_dtype,
+        sf_vec_size,
+        output_sf_ptr is not None,
+        norm_const_ptr is not None,
+        scale_dtype,
+        channels,
+        reduction,
+        experts,
+        max_active_clusters,
+        top_k,
+        gather_input,
+        scatter_output,
+        per_token_scale_is_routed,
+        k_steps,
+        overlap_activation_accumulators,
+        pdl_signal_at,
+        use_dynamic_scheduler,
+        publish_routing_before_signal,
+        activation_cache_hint,
+        activation_type,
+        swiglu_alpha,
+        swiglu_beta,
+        swiglu_limit,
+        situ_beta,
+        situ_linear_beta,
+        per_token_scale_ptr is not None,
+        token_final_scales_ptr is not None,
+        clamped_relu2_limit_ptr is not None,
+        use_fused_finalize,
+        enable_pdl,
+    )
+    compiled = _blockscaled_kernel_cache.get(key)
+    if compiled is None and not Sm100BlockScaledGroupedGemmKernel.can_implement(
         m=channels,
         n=routes,
         k=reduction,
@@ -140,145 +273,152 @@ def _run_blockscaled_gemm(
         raise ValueError(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
-    mma_m, route_tile = mma_tiler_mn
-    stream = current_cuda_stream()
-    pointers = (
-        _blockscaled_ptr(weight, weight_dtype, 32),
-        _blockscaled_ptr(weight_sf, sf_dtype),
-        _blockscaled_ptr(activation, activation_dtype, 32),
-        _blockscaled_ptr(activation_sf, sf_dtype, 4 if gather_input else 16),
-        _blockscaled_ptr(output, output_dtype, 32),
-        _blockscaled_ptr(
-            output_sf,
-            cutlass.Uint8
-            if output_dtype is cutlass.Float8E4M3FN
-            and sf_dtype is cutlass.Float8E8M0FNU
-            and sf_vec_size == 32
-            else sf_dtype,
-        ),
-        _blockscaled_ptr(alpha, cutlass.Float32),
-        _blockscaled_ptr(norm_const, cutlass.Float32),
-        _blockscaled_ptr(token_mapping, cutlass.Int32),
-        _blockscaled_ptr(expert_idx, cutlass.Int32),
-        _blockscaled_ptr(mn_limit, cutlass.Int32),
-        _blockscaled_ptr(num_tiles, cutlass.Int32),
-        _blockscaled_ptr(token_final_scales, scale_dtype),
-        _blockscaled_ptr(per_token_scale, cutlass.Float32),
-        _blockscaled_ptr(clamped_relu2_limit, cutlass.Float32, 4),
-    )
-    device_sms = get_num_sm(activation.device)
-    num_sms = device_sms if sm_count is None else sm_count
-    # A CLC grid can occupy the whole device, so honor an explicit SM budget
-    # with the bounded persistent launch. There is also no cancellation
-    # opportunity when the entire allocated work grid fits concurrently.
-    # The CLC grid's Y axis is the allocated route-tile capacity.
-    work_clusters = ((channels + mma_m - 1) // mma_m) * (routes // route_tile)
-    use_clc_scheduler = use_clc_scheduler and (
-        num_sms >= device_sms
-        and work_clusters > num_sms // cluster_shape_mn[0]
-        and routes // route_tile <= _CUDA_GRID_Y_MAX
-    )
-    key = (
-        activation.device.index,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        output_dtype,
-        activation_dtype,
-        weight_dtype,
-        sf_dtype,
-        sf_vec_size,
-        output_sf is not None,
-        norm_const is not None,
-        scale_dtype,
-        channels,
-        reduction,
-        experts,
-        num_sms,
-        top_k,
-        gather_input,
-        scatter_output,
-        per_token_scale_is_routed,
-        k_steps,
-        overlap_activation_accumulators,
-        pdl_signal_at,
-        use_clc_scheduler,
-        publish_routing_before_signal,
-        activation_cache_hint,
-        activation_type,
-        swiglu_alpha,
-        swiglu_beta,
-        swiglu_limit,
-        situ_beta,
-        situ_linear_beta,
-        per_token_scale is not None,
-        use_fused_finalize,
-        enable_pdl,
-    )
-    compiled = _blockscaled_kernel_cache.get(key)
-    if compiled is None:
-        tile_k, native_mma_k = (
-            (256, 64)
-            if activation_dtype is cutlass.Float4E2M1FN
-            and weight_dtype is cutlass.Float4E2M1FN
-            else (128, 32)
+    sched_counter: Optional[torch.Tensor] = None
+    sched_counter_event: Optional[torch.cuda.Event] = None
+    if use_dynamic_scheduler:
+        sched_counter, sched_counter_event = acquire_sched_counter(
+            activation.device, slot=0 if gather_input else 1
         )
-        if (
-            native_mma_k == 64
-            and sf_vec_size == 16
-            and get_compute_capability(activation.device) == (10, 3)
-        ):
-            native_mma_k = 96
-        kernel = Sm100BlockScaledGroupedGemmKernel(
-            mma_tiler_mnk=(mma_m, route_tile, tile_k),
-            activation_type=activation_type,
-            activation_dtype=activation_dtype,
-            weight_dtype=weight_dtype,
-            sf_dtype=sf_dtype,
-            sf_vec_size=sf_vec_size,
-            native_mma_k=native_mma_k,
-            gather_input=gather_input,
-            scatter_output=scatter_output,
-            per_token_scale_is_routed=per_token_scale_is_routed,
-            k_steps=k_steps,
-            num_stages=None,
-            overlap_activation_accumulators=overlap_activation_accumulators,
-            pdl_signal_at=pdl_signal_at,
-            use_clc_scheduler=use_clc_scheduler,
-            num_tile_info_stages=1,
-            # Gather consumes moe_sort directly: its early PDL signal does not
-            # publish routing yet. FC2 retains the completed-ancestor contract.
-            prefetch_weights_before_wait=enable_pdl and not gather_input,
-            publish_routing_before_signal=publish_routing_before_signal,
-            activation_cache_policy=activation_cache_hint,
-            generate_sfc=output_sf is not None,
-            output_dtype=output_dtype,
-            final_scale_dtype=scale_dtype,
-            top_k=top_k,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            swiglu_limit=swiglu_limit,
-            situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta,
-            use_per_token_scale=per_token_scale is not None,
-            use_fused_finalize=use_fused_finalize,
-            enable_pdl=enable_pdl,
-            max_active_clusters=num_sms,
+    sched_counter_ptr = None if sched_counter is None else sched_counter.data_ptr()
+    if sched_counter_ptr is not None and sched_counter_ptr % 8:
+        raise ValueError("scheduler counter must be 8-byte aligned")
+
+    dev_idx = activation.device.index
+    prev_dev = torch.cuda.current_device()
+    switch_dev = dev_idx is not None and dev_idx != prev_dev
+    if switch_dev:
+        torch.cuda.set_device(dev_idx)
+    try:
+        current_stream = torch.cuda.current_stream(activation.device)
+        stream = current_stream.cuda_stream
+        if compiled is None:
+            if (
+                native_mma_k == 64
+                and sf_vec_size == 16
+                and get_compute_capability(activation.device) == (10, 3)
+            ):
+                native_mma_k = 96
+            # Short-K tiles finish MMA faster than epilogue and need multi-tile
+            # scheduler lookahead to keep the operand ring full. Low-latency
+            # decode tiles with long K avoid tail tile hoarding at 1 stage, while
+            # prefill tiles (route_tile >= 64) use >= 2 stages to hide epilogue
+            # and cluster-broadcast latency.
+            if k_tiles <= 3:
+                num_tile_info_stages = 4
+            elif is_low_latency_tile:
+                num_tile_info_stages = 1
+            else:
+                num_tile_info_stages = 4 if k_tiles <= 5 else 2
+            kernel = Sm100BlockScaledGroupedGemmKernel(
+                mma_tiler_mnk=(mma_m, route_tile, tile_k),
+                activation_type=activation_type,
+                activation_dtype=activation_dtype,
+                weight_dtype=weight_dtype,
+                sf_dtype=sf_dtype,
+                sf_vec_size=sf_vec_size,
+                native_mma_k=native_mma_k,
+                gather_input=gather_input,
+                scatter_output=scatter_output,
+                per_token_scale_is_routed=per_token_scale_is_routed,
+                k_steps=k_steps,
+                num_stages=None,
+                overlap_activation_accumulators=overlap_activation_accumulators,
+                pdl_signal_at=pdl_signal_at,
+                use_dynamic_scheduler=use_dynamic_scheduler,
+                num_tile_info_stages=num_tile_info_stages,
+                # Gather consumes moe_sort directly: its early PDL signal does not
+                # publish routing yet. FC2 retains the completed-ancestor contract.
+                prefetch_weights_before_wait=enable_pdl and not gather_input,
+                publish_routing_before_signal=publish_routing_before_signal,
+                activation_cache_policy=activation_cache_hint,
+                generate_sfc=output_sf_ptr is not None,
+                output_dtype=output_dtype,
+                final_scale_dtype=scale_dtype,
+                top_k=top_k,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                use_per_token_scale=per_token_scale_ptr is not None,
+                use_fused_finalize=use_fused_finalize,
+                enable_pdl=enable_pdl,
+                max_active_clusters=max_active_clusters,
+            )
+            output_sf_dtype = (
+                cutlass.Uint8
+                if output_dtype is cutlass.Float8E4M3FN
+                and sf_dtype is cutlass.Float8E8M0FNU
+                and sf_vec_size == 32
+                else sf_dtype
+            )
+            pointers = (
+                _blockscaled_ptr(weight_ptr, weight_dtype, 32),
+                _blockscaled_ptr(weight_sf_ptr, sf_dtype),
+                _blockscaled_ptr(activation_ptr, activation_dtype, 32),
+                _blockscaled_ptr(
+                    activation_sf_ptr, sf_dtype, 4 if gather_input else 16
+                ),
+                _blockscaled_ptr(output_ptr, output_dtype, 32),
+                _blockscaled_ptr(output_sf_ptr, output_sf_dtype),
+                _blockscaled_ptr(alpha_ptr, cutlass.Float32),
+                _blockscaled_ptr(norm_const_ptr, cutlass.Float32),
+                _blockscaled_ptr(token_mapping_ptr, cutlass.Int32),
+                _blockscaled_ptr(expert_idx_ptr, cutlass.Int32),
+                _blockscaled_ptr(mn_limit_ptr, cutlass.Int32),
+                _blockscaled_ptr(num_tiles_ptr, cutlass.Int32),
+                _blockscaled_ptr(token_final_scales_ptr, scale_dtype),
+                _blockscaled_ptr(per_token_scale_ptr, cutlass.Float32),
+                _blockscaled_ptr(clamped_relu2_limit_ptr, cutlass.Float32, 4),
+                _blockscaled_ptr(sched_counter_ptr, cutlass.Int32, 8),
+            )
+            args = (*pointers, channels, routes, reduction, experts, num_tokens)
+            compile_fn = partial(
+                cute.compile,
+                kernel.wrapper,
+                *args,
+                stream=cuda.CUstream(stream),
+                options="--enable-tvm-ffi",
+            )
+            compiled = _compile_in_process(compile_fn)
+            _blockscaled_kernel_cache[key] = compiled
+        # Channels, reduction, and experts already specialize the cache entry.
+        # Only routed capacity and token count remain runtime shape arguments.
+        compiled(
+            weight_ptr,
+            weight_sf_ptr,
+            activation_ptr,
+            activation_sf_ptr,
+            output_ptr,
+            output_sf_ptr,
+            alpha_ptr,
+            norm_const_ptr,
+            token_mapping_ptr,
+            expert_idx_ptr,
+            mn_limit_ptr,
+            num_tiles_ptr,
+            token_final_scales_ptr,
+            per_token_scale_ptr,
+            clamped_relu2_limit_ptr,
+            sched_counter_ptr,
+            routes,
+            num_tokens,
+            stream,
         )
-        args = (*pointers, channels, routes, reduction, experts, num_tokens)
-        compiled = cute.compile(kernel.wrapper, *args, stream=stream)
-        _blockscaled_kernel_cache[key] = compiled
-    # Channels, reduction, and experts already specialize the cache entry.
-    # Only routed capacity and token count remain runtime shape arguments.
-    compiled(*pointers, routes, num_tokens, stream=stream)
+        if sched_counter_event is not None:
+            sched_counter_event.record(current_stream)
+    finally:
+        if switch_dev:
+            torch.cuda.set_device(prev_dev)
 
 
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
     assert a.device.type == "cuda", "Input tensors must be on CUDA device"
     assert b.device.type == "cuda", "Input tensors must be on CUDA device"
     arch = get_compute_capability(a.device)
-    if arch not in ((10, 0), (10, 3)):
+    if arch not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
-            f"Swap-AB block-scaled MoE requires SM100 or SM103, got SM{arch[0]}{arch[1]}"
+            f"Swap-AB block-scaled MoE requires SM100, SM103 or SM107, got SM{arch[0]}{arch[1]}"
         )
     k = a.shape[1] * (2 if a_dtype == "float4_e2m1fn" else 1)
     b_k = b.shape[2] * (2 if b_dtype == "float4_e2m1fn" else 1)
@@ -334,7 +474,7 @@ def launch_gather_gemm(
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     gated: bool = True,
     k_steps: Optional[int] = None,
-    use_clc_scheduler: bool = True,
+    use_dynamic_scheduler: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Gather input inside FC1 with the swap-AB weight layout."""
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
@@ -398,8 +538,6 @@ def launch_gather_gemm(
     validate_cute_dsl_moe_clamped_relu2_config(
         normalized_activation_type, clamped_relu2_limit, a.device
     )
-    if type(use_clc_scheduler) is not bool:
-        raise ValueError("use_clc_scheduler must be a boolean")
 
     n = b.shape[1]
     intermediate_size = n // (2 if gated else 1)
@@ -514,7 +652,7 @@ def launch_gather_gemm(
         pdl_signal_at="startup",
         publish_routing_before_signal=enable_pdl,
         activation_cache_policy="evict_last",
-        use_clc_scheduler=use_clc_scheduler,
+        use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
     )
     return out, out_scale
@@ -544,7 +682,7 @@ def launch_finalize_gemm(
     enable_pdl: bool = True,
     use_fused_finalize: bool = True,
     k_steps: Optional[int] = None,
-    use_clc_scheduler: bool = False,
+    use_dynamic_scheduler: bool = True,
 ) -> torch.Tensor:
     """Launch FC2 with padded routed rows or fused atomic finalize.
 
@@ -633,7 +771,7 @@ def launch_finalize_gemm(
         overlap_activation_accumulators=False,
         pdl_signal_at="producer_exit",
         activation_cache_policy="evict_last",
-        use_clc_scheduler=use_clc_scheduler,
+        use_dynamic_scheduler=use_dynamic_scheduler,
         sm_count=sm_count,
     )
     return out

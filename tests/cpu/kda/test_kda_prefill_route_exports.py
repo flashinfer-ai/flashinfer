@@ -236,7 +236,9 @@ UNBOUNDED_ROWS = (
     ("capability", "B", "H", "T", "lower_bound", "indexed", "cp", "expected"),
     [
         # grids whose BF16 family is not exported take the exported sibling
-        ((10, 0), 1, 8, 2048, -5.0, True, 0, M64),  # small-BH owner/helper
+        # (small-BH owner/helper without state indices: an indexed pool takes
+        # the bounded composite there, below)
+        ((10, 0), 1, 8, 2048, -5.0, False, 0, M64),  # small-BH owner/helper
         ((10, 0), 2, 16, 4096, -5.0, False, 0, M64),  # BT16 prepare/chain
         ((10, 0), 2, 16, 4096, -5.0, True, 0, M64),  # BT16 prepare/chain, indexed
         ((10, 0), 1, 12, 512, -5.0, True, 0, M64),  # H12 BT16 prepare/chain
@@ -248,8 +250,23 @@ UNBOUNDED_ROWS = (
         # plain calls (no state indices) take the serving ABI
         ((10, 0), 8, 16, 1024, -5.0, False, 0, DIRECT),
         ((10, 0), 1, 16, 1024, None, False, 0, UNBOUNDED_CARRIER),
-        # unbounded composites exist for pair-packed H12 windows without rows
-        ((10, 0), 1, 16, 4096, None, True, 0, UNBOUNDED_CARRIER),
+        # with a dense beta and without rows, unbounded composites take the
+        # owner/helper regions (the H16 parts read that beta in place) and H12
+        # windows (the parts share one padded beta carrier: "_shared_beta");
+        # BF16 rows keep the sequential body
+        (
+            (10, 0),
+            1,
+            16,
+            4096,
+            None,
+            True,
+            0,
+            (
+                "split_seq_affine_prefix_direct_m128_fp32_state_apply_leanmap",
+                "cake_kda_bf16_4e7e4609dadc8f6bcdfe",
+            ),
+        ),
         ((10, 0), 1, 16, 4096, None, True, 64, UNBOUNDED_ROWS),
         (
             (10, 0),
@@ -260,7 +277,8 @@ UNBOUNDED_ROWS = (
             True,
             0,
             (
-                "split_seq_affine_prefix_direct_m128_fp32_state_apply_leanmap",
+                "split_seq_affine_prefix_direct_m128_fp32_state_apply_leanmap"
+                "_shared_beta",
                 "cake_kda_bf16_4e7e4609dadc8f6bcdfe",
             ),
         ),
@@ -271,6 +289,21 @@ UNBOUNDED_ROWS = (
             1,
             24,
             8192,
+            -5.0,
+            True,
+            0,
+            (
+                "split_seq_affine_prefix_direct_m128_fp32_state",
+                "cake_kda_bf16_b38d251875e94cb4aaa6",
+            ),
+        ),
+        # the bounded FP32-pool cost model takes the composite for one
+        # 2048-token sequence at 8 heads
+        (
+            (10, 0),
+            1,
+            8,
+            2048,
             -5.0,
             True,
             0,
@@ -395,8 +428,9 @@ def test_strided_beta_keeps_the_unbounded_composite(
 ):
     # With a strided beta every window body runs under the serving ABI, whose
     # unbounded flavours are exported for every head count (with and without
-    # BF16 checkpoint rows); the same shapes with a dense beta take the
-    # sequential body (pinned above).
+    # BF16 checkpoint rows); with a dense beta the shape without rows takes the
+    # composite too, and the one with BF16 rows the sequential body (pinned
+    # above).
     planner.configure(capability, 148)
     prepared = _prepare(
         1,
@@ -410,3 +444,37 @@ def test_strided_beta_keeps_the_unbounded_composite(
     schedule, module = expected
     assert str(prepared.schedule) == schedule
     assert planner.requests[-1][1] == module
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("B", "H", "T", "composite"),
+    [
+        (1, 4, 2048, True),  # 4 tasks, 64 chunks
+        (1, 16, 4096, True),  # 16 tasks, 128 chunks
+        (4, 4, 4096, True),
+        (1, 16, 2048, False),  # 16 tasks, 64 chunks
+        (4, 2, 1024, False),  # 8 tasks, 32 chunks
+        (1, 24, 8192, False),  # 24 tasks
+        (1, 32, 16384, False),
+    ],
+)
+@pytest.mark.parametrize("beta_layout", ["dense", "strided"])
+@pytest.mark.parametrize("capability", CAPABILITIES, ids=["sm100a", "sm103a"])
+def test_unbounded_fp32_pool_takes_the_composite_where_it_beats_owner_helper(
+    planner, capability, beta_layout, B, H, T, composite
+):
+    # Without checkpoint rows, the sequential body of an unbounded call on an
+    # FP32 pool is the owner/helper split; the composite takes the call in
+    # AFFINE_OWNER_HELPER_REGIONS only, whatever the beta pitch.
+    planner.configure(capability, 148)
+    prepared = _prepare(
+        B,
+        H,
+        T,
+        lower_bound=None,
+        indexed=True,
+        checkpoint_every_n_tokens=0,
+        strided=beta_layout == "strided",
+    )
+    assert ("affine" in str(prepared.schedule)) == composite, prepared.schedule

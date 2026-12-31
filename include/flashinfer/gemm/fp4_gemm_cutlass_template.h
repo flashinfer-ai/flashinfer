@@ -192,42 +192,31 @@ void CutlassFp4GemmRunner<T, fp4GemmType>::gemm(void* D, void const* A, void con
 
 template <typename T, FP4GemmType fp4GemmType>
 std::vector<CutlassGemmConfig> CutlassFp4GemmRunner<T, fp4GemmType>::getConfigs() const {
-  std::vector<CutlassGemmConfig> candidateConfigs;
-
-  std::vector<CutlassTileConfigSM100> tilesSm100 = {
-      CutlassTileConfigSM100::CtaShape128x64x128B,
-      CutlassTileConfigSM100::CtaShape128x256x128B,
-      CutlassTileConfigSM100::CtaShape128x128x256B,
-      CutlassTileConfigSM100::CtaShape128x256x256B,
-  };
-  std::vector<ClusterShape> clusterShapes = {
-      ClusterShape::ClusterShape_1x1x1, ClusterShape::ClusterShape_1x2x1,
-      ClusterShape::ClusterShape_2x1x1, ClusterShape::ClusterShape_2x2x1,
-      ClusterShape::ClusterShape_1x4x1, ClusterShape::ClusterShape_4x2x1,
-      ClusterShape::ClusterShape_2x4x1, ClusterShape::ClusterShape_4x4x1,
-  };
-  for (auto const& tile_config : tilesSm100) {
-    for (auto const& cluster_config : clusterShapes) {
-      CutlassGemmConfig config(tile_config, MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
-                               cluster_config);
-      candidateConfigs.push_back(config);
-    }
-  }
-
-  // There’s no heuristic yet, so for users without autotuning, we provide an ordering based on
-  // performance sweeps from common workloads.
-  std::vector<int64_t> best_tactics_index = {22, 20, 29, 4, 18};
-  std::vector<CutlassGemmConfig> newCandidateConfigs;
-  for (auto const& tactic_index : best_tactics_index) {
-    newCandidateConfigs.push_back(candidateConfigs[tactic_index]);
-  }
-  for (int64_t i = 0; i < candidateConfigs.size(); i++) {
-    if (std::find(best_tactics_index.begin(), best_tactics_index.end(), i) ==
-        best_tactics_index.end()) {
-      newCandidateConfigs.push_back(candidateConfigs[i]);
-    }
-  }
-  return newCandidateConfigs;
+  return sm100CandidateConfigs(
+      {
+          CutlassTileConfigSM100::CtaShape128x64x128B,
+          CutlassTileConfigSM100::CtaShape128x256x128B,
+          CutlassTileConfigSM100::CtaShape128x128x256B,
+          CutlassTileConfigSM100::CtaShape128x256x256B,
+      },
+      {
+          ClusterShape::ClusterShape_1x1x1,
+          ClusterShape::ClusterShape_1x2x1,
+          ClusterShape::ClusterShape_2x1x1,
+          ClusterShape::ClusterShape_2x2x1,
+          ClusterShape::ClusterShape_1x4x1,
+          ClusterShape::ClusterShape_4x2x1,
+          ClusterShape::ClusterShape_2x4x1,
+          ClusterShape::ClusterShape_4x4x1,
+      },
+      // Chosen from performance sweeps of common workloads.
+      {
+          {CutlassTileConfigSM100::CtaShape128x128x256B, ClusterShape::ClusterShape_2x4x1},
+          {CutlassTileConfigSM100::CtaShape128x128x256B, ClusterShape::ClusterShape_1x4x1},
+          {CutlassTileConfigSM100::CtaShape128x256x256B, ClusterShape::ClusterShape_4x2x1},
+          {CutlassTileConfigSM100::CtaShape128x64x128B, ClusterShape::ClusterShape_1x4x1},
+          {CutlassTileConfigSM100::CtaShape128x128x256B, ClusterShape::ClusterShape_2x1x1},
+      });
 }
 
 template <typename T, FP4GemmType fp4GemmType>

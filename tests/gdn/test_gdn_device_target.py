@@ -129,15 +129,20 @@ def _is_cute_compile(func: ast.expr) -> bool:
     return isinstance(owner, ast.Attribute) and owner.attr == "cute"
 
 
+# arch_compile_options pins the arch a kernel is keyed by, for compiles that
+# need no device (the jit-cache export).
+PINNING_HELPERS = ("gdn_compile_options", "arch_compile_options")
+
+
 def _device_target_options(tree: ast.AST) -> set:
-    """Names bound to a ``gdn_compile_options(...)`` result in this module."""
+    """Names bound to a pinning helper's result in this module."""
     return {
         target.id
         for node in ast.walk(tree)
         if isinstance(node, ast.Assign)
         and isinstance(node.value, ast.Call)
         and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "gdn_compile_options"
+        and node.value.func.id in PINNING_HELPERS
         for target in node.targets
         if isinstance(target, ast.Name)
     }
@@ -147,7 +152,7 @@ def _pins_a_device_target(subscript: ast.expr, bound: set) -> bool:
     if isinstance(subscript, ast.Call):
         return (
             isinstance(subscript.func, ast.Name)
-            and subscript.func.id == "gdn_compile_options"
+            and subscript.func.id in PINNING_HELPERS
         )
     return isinstance(subscript, ast.Name) and subscript.id in bound
 
@@ -237,7 +242,8 @@ def test_device_target_adopters_read_policy_off_the_operand():
     adopters = [
         path
         for path in sorted(GDN_KERNELS_DIR.rglob("*.py"))
-        if path.name != "device_target.py" and "gdn_compile_options" in path.read_text()
+        if path.name != "device_target.py"
+        and any(helper in path.read_text() for helper in PINNING_HELPERS)
     ]
     assert adopters, "nothing imports gdn_compile_options; did the helper move?"
     offenders = {

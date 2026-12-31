@@ -47,6 +47,7 @@ import cutlass.utils.rubin_helpers as sm107_utils
 from flashinfer.gemm.kernels.epilogue_utils import (
     epilogue_tma_store_mxfp8,
     epilogue_tma_store_with_alpha,
+    tcgen05_fence,
 )
 import torch
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
@@ -1772,6 +1773,9 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
                 #
                 if is_leader_cta:
                     acc_pipeline.producer_acquire(acc_producer_state)
+                    # The epilogue released this stage after its tcgen05.ld:
+                    # order the next tcgen05.mma after the wait.
+                    tcgen05_fence(before=False)
 
                 # Apply TMEM pointer offset hack when cta_tile_shape_n=192 or 64
                 tCtSFB_mma = tCtSFB
@@ -3721,6 +3725,9 @@ class Sm107BlockScaledPersistentDenseGemmMixedClustersKernel(
                 #
                 if is_leader_cta:
                     acc_pipeline.producer_acquire(acc_producer_state)
+                    # The epilogue released this stage after its tcgen05.ld:
+                    # order the next tcgen05.mma after the wait.
+                    tcgen05_fence(before=False)
 
                 # Apply TMEM pointer offset hack when cta_tile_shape_n=192 or 64
                 tCtSFB_mma = tCtSFB

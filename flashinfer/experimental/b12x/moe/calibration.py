@@ -57,6 +57,13 @@ class MidBuffers:
 
 
 @triton.jit
+def _route_id_i32(raw):
+    # An int64 route id that int32 cannot hold (such as 1 << 32) becomes -1,
+    # which every caller rejects, instead of wrapping to a valid expert.
+    return tl.where((raw >= -2147483648) & (raw <= 2147483647), raw, -1).to(tl.int32)
+
+
+@triton.jit
 def _mix64(value):
     value ^= value >> 30
     value *= 0xBF58476D1CE4E5B9
@@ -94,7 +101,7 @@ def _route_stats_kernel(
     slots = tl.arange(0, BLOCK_TOPK)
     routes = token * topk + slots
     live_token = tl.load(enabled).to(tl.int1) & ~tl.load(is_padding + token)
-    expert = tl.load(topk_ids + routes, mask=slots < topk, other=-1).to(tl.int32)
+    expert = _route_id_i32(tl.load(topk_ids + routes, mask=slots < topk, other=-1))
     live = live_token & (slots < topk) & (expert >= 0) & (expert < num_experts)
     if collect_routing:
         weight = tl.load(topk_weights + routes, mask=live, other=0.0).to(tl.float64)
@@ -137,7 +144,7 @@ def _input_moment_kernel(
     values_sq = values * values
     for route_slot in tl.static_range(0, topk):
         route = token * topk + route_slot
-        expert = tl.load(topk_ids + route).to(tl.int32)
+        expert = _route_id_i32(tl.load(topk_ids + route))
         live = live_token & selected & (expert >= expert_begin) & (expert < expert_end)
         local_expert = expert - expert_begin
         weight = tl.load(topk_weights + route, mask=live, other=0.0).to(tl.float32)
@@ -189,7 +196,7 @@ def _input_sample_meta_kernel(
     if accepted:
         route_offsets = token * topk + tl.arange(0, 32)
         mask = tl.arange(0, 32) < topk
-        experts = tl.load(topk_ids + route_offsets, mask=mask, other=-1).to(tl.int32)
+        experts = _route_id_i32(tl.load(topk_ids + route_offsets, mask=mask, other=-1))
         weights = tl.load(topk_weights + route_offsets, mask=mask, other=0.0).to(
             tl.float32
         )
@@ -264,7 +271,7 @@ def _unscale_route_rows_kernel(
     block = tl.program_id(1)
     if route >= num_routes:
         return
-    expert = tl.load(topk_ids + route).to(tl.int32)
+    expert = _route_id_i32(tl.load(topk_ids + route))
     live = (expert >= 0) & (expert < num_experts)
     local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int32)
     live &= local_expert >= 0
@@ -312,7 +319,7 @@ def _mid_moment_kernel(
     offsets = block * BLOCK + tl.arange(0, BLOCK)
     for route_slot in tl.static_range(0, topk):
         route = token * topk + route_slot
-        expert = tl.load(topk_ids + route).to(tl.int32)
+        expert = _route_id_i32(tl.load(topk_ids + route))
         live = live_token & selected & (expert >= 0) & (expert < num_experts)
         if has_expert_map:
             local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(
@@ -361,7 +368,7 @@ def _mid_sample_meta_kernel(
     token = route // topk
     route_slot = route - token * topk
     live = tl.load(enabled).to(tl.int1) & ~tl.load(is_padding + token)
-    expert = tl.load(topk_ids + route).to(tl.int32)
+    expert = _route_id_i32(tl.load(topk_ids + route))
     live &= (expert >= 0) & (expert < num_experts)
     if has_expert_map:
         local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int32)

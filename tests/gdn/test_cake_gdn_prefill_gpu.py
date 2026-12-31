@@ -737,6 +737,9 @@ def test_public_cake_gdn_prefill_short_tiles_initial_state_off_16_bytes_matches_
     # 16-byte aligned bulk prefetches.  An initial state 8 (FP32) or 4 (BF16)
     # bytes past a 16-byte boundary prefetches the aligned bytes inside it:
     # output and final state equal the aligned call's bit for bit.
+    major, minor = torch.cuda.get_device_capability()
+    if cake_gdn.arch_for_compute_capability(major, minor) != "sm_107a":
+        pytest.skip("sm_107a-only: other arches need a 16-byte aligned state")
     case = _make_case(
         seq_lens=(128,) * 32,
         state_dtype=state_dtype,
@@ -744,12 +747,10 @@ def test_public_cake_gdn_prefill_short_tiles_initial_state_off_16_bytes_matches_
         num_k_heads=4,
         num_v_heads=16,
     )
-    major, minor = torch.cuda.get_device_capability()
-    if cake_gdn.arch_for_compute_capability(major, minor) == "sm_107a":
-        route = _public_route(case)
-        assert "_gatestream_full_pf_sm107a_i64meta_" in route.variant_name, (
-            route.variant_name
-        )
+    route = _public_route(case)
+    assert "_gatestream_full_pf_sm107a_i64meta_" in route.variant_name, (
+        route.variant_name
+    )
     initial_state = case["initial_state"]
     aligned_out, aligned_state = _launch(case)
     aligned_out, aligned_state = aligned_out.clone(), aligned_state.clone()
@@ -2636,12 +2637,51 @@ def test_public_cake_gdn_prefill_invalid_cuda_slots_fail_in_isolated_process(
     assert device_asserted, combined
 
 
-if (
-    __name__ == "__main__"
-    and len(sys.argv) == 3
-    and sys.argv[1] == "--cake-gdn-invalid-slot"
-):
-    _run_public_prefill_invalid_slot_child(sys.argv[2])
+def _run_cake_gdn_int64_overflow_child() -> None:
+    values = torch.tensor([0, 2**31], dtype=torch.int64, device="cuda")
+    prefill_mod._cake_gdn_prefill_i32(values)
+    torch.cuda.synchronize()
+
+
+def test_public_cake_gdn_prefill_int64_overflow_cuda_assert_in_isolated_process():
+    repo_root = str(Path(__file__).resolve().parents[2])
+    pythonpath = os.environ.get("PYTHONPATH", "")
+    new_pythonpath = f"{repo_root}{os.pathsep}{pythonpath}" if pythonpath else repo_root
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--cake-gdn-int64-overflow",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={
+            **os.environ,
+            "PYTHONPATH": new_pythonpath,
+            "FLASHINFER_CAKE_GDN_VALIDATE_SLOTS": "1",
+        },
+    )
+    combined = completed.stdout + completed.stderr
+    exact_async_assertion = (
+        "_assert_async_cuda_kernel" in combined
+        and "GDN metadata values exceed int32 range" in combined
+    )
+    device_asserted = any(
+        marker in combined
+        for marker in ("device-side assert", "CUDA error", "_assert_async_cuda_kernel")
+    )
+    assert completed.returncode != 0 or exact_async_assertion, combined
+    assert device_asserted or "GDN metadata values exceed int32 range" in combined, (
+        combined
+    )
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--cake-gdn-invalid-slot":
+        _run_public_prefill_invalid_slot_child(sys.argv[2])
+    elif len(sys.argv) == 2 and sys.argv[1] == "--cake-gdn-int64-overflow":
+        _run_cake_gdn_int64_overflow_child()
 
 
 @pytest.mark.parametrize(

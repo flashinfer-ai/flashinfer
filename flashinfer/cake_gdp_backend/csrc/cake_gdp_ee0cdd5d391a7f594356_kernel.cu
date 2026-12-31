@@ -112,7 +112,7 @@ __device__ __forceinline__ float2 fma_f32x2_rn_ftz(float2 a, float2 b, float2 c)
 extern "C" {
 
 __global__ __launch_bounds__(256, LAUNCH_MIN_BLOCKS) void
-kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, __half* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, long long* __restrict__ rand_seed, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, int philox_rounds, long long state_size_p0, long long state_stride_p1, long long state_stride_p2, long long state_stride_p0, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2)
+kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v, __half* __restrict__ state, float* __restrict__ A_log, __nv_bfloat16* __restrict__ a, float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ b, __nv_bfloat16* __restrict__ out, int* __restrict__ initial_state_indices, int* __restrict__ output_state_indices, int* __restrict__ ssm_state_indices, long long* __restrict__ rand_seed, CakeFastDivmod heads, int num_tokens, float scale, int disable_state_update, int use_ssm_state_indices, int philox_rounds, long long state_size_p0, long long state_stride_p1, long long state_stride_p2, long long state_stride_p0, long long k_stride_p0, long long k_stride_p1, long long k_stride_p2, long long v_stride_p0, long long v_stride_p1, long long v_stride_p2, long long b_stride_p0, long long b_stride_p1, long long b_stride_p2, long long q_stride_p0, long long q_stride_p1, long long q_stride_p2, long long a_stride_p0, long long a_stride_p1, long long a_stride_p2, long long ssm_state_indices_stride_p0, long long ssm_state_indices_stride_p1, long long out_stride_p0, long long out_stride_p1, long long out_stride_p2, float lower_bound)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -185,11 +185,11 @@ kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat1
         seed_hi = (unsigned int)(seed_value >> 32ll);
     }
     long long read_slot_head = (long long)read_state_slot_raw * state_stride_p0 + (long long)h * state_stride_p1;
-    float r_q[4];
-    float r_k[4];
-    float bk[8];
-    float bv[4];
-    float bb[2];
+    alignas(8) float r_q[4];
+    alignas(8) float r_k[4];
+    alignas(8) float bk[8];
+    alignas(8) float bv[4];
+    alignas(8) float bb[2];
     int bm0_0 = warp_local;
     int bm_0 = bm0_0;
     long long bki_0 = (long long)n * k_stride_p0 + (long long)bm_0 * k_stride_p1 + (long long)h * k_stride_p2;
@@ -228,8 +228,8 @@ kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     bv[3] = (float)v[bvi_1 + (long long)bvc_1 + 1ll];
     long long bbi_1 = (long long)n * b_stride_p0 + (long long)bm_1 * b_stride_p1 + (long long)h * b_stride_p2;
     bb[1] = (float)b[bbi_1];
-    float bq[4];
-    float ba[3];
+    alignas(8) float bq[4];
+    alignas(8) float ba[3];
     int bt0_0 = warp_local;
     int bt_0 = ((bt0_0) < (num_tokens - 1) ? (bt0_0) : (num_tokens - 1));
     long long bqi_0 = (long long)n * q_stride_p0 + (long long)bt_0 * q_stride_p1 + (long long)h * q_stride_p2;
@@ -248,20 +248,20 @@ kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat1
     ba[1] = dt_bias[h];
     ba[2] = A_log[h];
     if (read_state_slot_valid != 0) {
-        float S[32];
+        alignas(8) float S[32];
 #if __CUDA_ARCH__ == 900
 #else
         float2 S2[16];
 #endif
-        float k_regs[16];
+        alignas(8) float k_regs[16];
 #if __CUDA_ARCH__ == 900
 #else
         float2 k2[8];
 #endif
-        float v_regs[4];
-        float o4[4];
-        unsigned int h_words[2];
-        unsigned int h_noise[16];
+        alignas(8) float v_regs[4];
+        alignas(8) float o4[4];
+        alignas(8) unsigned int h_words[2];
+        alignas(8) unsigned int h_noise[16];
         {
             uint2 _vld_3;
             _vld_3 = *reinterpret_cast<const uint2*>(state + read_rows_base);
@@ -619,11 +619,17 @@ kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat1
 #if __CUDA_ARCH__ == 900
                 float _exp_26 = __expf(ba[2]);
                 float g_log = -_exp_26 * softplus_x;
-                float _exp_27 = __expf(g_log);
-                sAlpha[ft_0] = _exp_27;
 #else
                 float _exp_20 = __expf(ba[2]);
                 float g_log = -_exp_20 * softplus_x;
+#endif
+                if (g_log < lower_bound) {
+                    g_log = lower_bound;
+                }
+#if __CUDA_ARCH__ == 900
+                float _exp_27 = __expf(g_log);
+                sAlpha[ft_0] = _exp_27;
+#else
                 float _exp_21 = __expf(g_log);
                 sAlpha[ft_0] = _exp_21;
 #endif
@@ -1999,7 +2005,7 @@ kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 o4[1] = dot_6;
                 if (u == 0) {
                     long long out_index = (long long)n * out_stride_p0 + (long long)t * out_stride_p1 + (long long)h * out_stride_p2;
-                    unsigned int packed[1];
+                    alignas(8) unsigned int packed[1];
                     #pragma unroll
                     for (int _lp = 0; _lp < 1; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o4[_lp*2 + 0], o4[_lp*2+1 + 0]));
@@ -3826,7 +3832,7 @@ kernel_cake_gdp_ee0cdd5d391a7f594356(__nv_bfloat16* __restrict__ q, __nv_bfloat1
                 o4[1] = dot_13;
                 if (u == 0) {
                     long long out_index_1 = (long long)n * out_stride_p0 + (long long)t_1 * out_stride_p1 + (long long)h * out_stride_p2;
-                    unsigned int packed_1[1];
+                    alignas(8) unsigned int packed_1[1];
                     #pragma unroll
                     for (int _lp = 0; _lp < 1; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(o4[_lp*2 + 0], o4[_lp*2+1 + 0]));

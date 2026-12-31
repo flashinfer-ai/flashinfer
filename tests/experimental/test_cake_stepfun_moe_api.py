@@ -1223,6 +1223,7 @@ def _staged_routing_args(
             layout,
             activation,
             norm_topk_prob,
+            [],  # No routing metadata: run the routing kernel.
             replay,
         )
     elif precision == "mxfp8":

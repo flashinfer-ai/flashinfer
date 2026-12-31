@@ -108,6 +108,24 @@ from ._rubin_helpers import (
 )
 
 
+def _causal_k_bound(K, global_len, q_tok, seq_len_q, cp_world, cp_rank):
+    """Exclusive rank-local key bound for query token ``q_tok``.
+
+    With ``cp_world > 1`` rank-local key ``k`` is global key ``k * cp_world + cp_rank``
+    and ``global_len`` is the request's global causal length.
+    """
+    if cp_world == 1:
+        return K - seq_len_q + 1 + q_tok
+    visible = cutlass.Uint32(
+        cutlass.max(global_len - cp_rank - seq_len_q + 1 + q_tok, 0)
+    )
+    return cutlass.min(K, cutlass.Int32((visible + (cp_world - 1)) // cp_world))
+
+
+def _dcp_global_len(causal_seqs, batch, cp_world):
+    return causal_seqs[batch] if cp_world > 1 else 0
+
+
 @cute.jit
 def _rescale_factor(previous_max, next_max, scale):
     # Both maxima can be -inf for a fully causal-masked split/query row.
@@ -141,8 +159,8 @@ def _store_empty_output(
         rows = max(0, min(rows, valid_rows - first_head))
     thread = tidx % threads
     for offset in range(thread, rows * 512, threads):
-        mO[first_head + offset // 512, offset % 512, query, batch] = (
-            cutlass.Float8E4M3FN(0.0)
+        mO[first_head + offset // 512, offset % 512, query, batch] = mO.element_type(
+            0.0
         )
     if thread < rows:
         mLSE[first_head + thread, query, batch] = -cutlass.Float32.inf
@@ -295,6 +313,8 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
     causal_num_heads: int
     causal_seq_len_q: int
     causal_fold_ratio: int
+    cp_world: int = 1
+    cp_rank: int = 0
     _fb: "_MixedFallbackPrep"
 
     def __init__(
@@ -688,6 +708,8 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             raise ValueError("c_latent and c_rope must have leading dimension 1")
         if cutlass.const_expr(o.stride[1] != 1):
             raise ValueError("o must have leading dimension 1")
+        if cutlass.const_expr(self.cp_world > 1 and self.is_var_split_kv):
+            raise ValueError("DCP passes causal_seqs in block_split_kvs")
         if cutlass.const_expr(lse.stride[0] != 1):
             raise ValueError("lse must have leading dimension 0")
 
@@ -1317,7 +1339,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                 split_kv,
                 cache_seqs,
                 None,
-                block_split_kvs,
+                block_split_kvs if self.is_var_split_kv else None,
                 lse_scale,
                 stream,
             )
@@ -2558,6 +2580,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                             mAccO=mAccO,
                             mO=mO,
                             K=cache_seqs[role_blk_coord[3]],
+                            global_len=_dcp_global_len(
+                                block_split_kvs, role_blk_coord[3], self.cp_world
+                            ),
                             L=self.latent_dim_per_group,
                             tmem_ptr=tmem_ptr,
                             tidx=tidx,
@@ -2649,6 +2674,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                             mAccO=mAccO,
                             mO=mO,
                             K=cache_seqs[role_blk_coord[3]],
+                            global_len=_dcp_global_len(
+                                block_split_kvs, role_blk_coord[3], self.cp_world
+                            ),
                             L=self.latent_dim_per_group,
                             H=(self.packed_rows - role_blk_coord[2] * 256)
                             if cutlass.const_expr(self.packed_rows)
@@ -2775,6 +2803,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                             mAccO=mAccO,
                             mO=mO,
                             K=cache_seqs[role_blk_coord[3]],
+                            global_len=_dcp_global_len(
+                                block_split_kvs, role_blk_coord[3], self.cp_world
+                            ),
                             L=self.latent_dim_per_group,
                             tmem_ptr=tmem_ptr,
                             tidx=tidx,
@@ -4482,7 +4513,14 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                             // self.causal_num_heads
                         )
                     )
-                    k_bound = common_params.K - self.causal_seq_len_q + 1 + q_tok
+                    k_bound = _causal_k_bound(
+                        common_params.K,
+                        common_params.global_len,
+                        q_tok,
+                        self.causal_seq_len_q,
+                        self.cp_world,
+                        self.cp_rank,
+                    )
                     tTR_rAcc[i] = (
                         tTR_rAcc[i]
                         if cute.elem_less(
@@ -4543,7 +4581,14 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                             // self.causal_num_heads
                         )
                     )
-                    k_bound = common_params.K - self.causal_seq_len_q + 1 + q_tok
+                    k_bound = _causal_k_bound(
+                        common_params.K,
+                        common_params.global_len,
+                        q_tok,
+                        self.causal_seq_len_q,
+                        self.cp_world,
+                        self.cp_rank,
+                    )
                     tTR_rAcc[i] = (
                         tTR_rAcc[i]
                         if cute.elem_less(
@@ -4662,7 +4707,11 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             n_quads = n_packed // 2  # quads of fp8 (4 fp8 per Uint32)
 
             fma_b = cutlass.Float16(softmax_params.softmax_scale_log2)
-            fma_c = cutlass.Float16(0.0 - row_max_new) * fma_b
+            fma_c = (
+                cutlass.Float16(0.0 - row_max_new)
+                if row_max_new != -self.acc_dtype.inf
+                else cutlass.Float16(0.0)
+            ) * fma_b
             packed_b = pack_f16x2(fma_b, fma_b)
             packed_c = pack_f16x2(fma_c, fma_c)
 
@@ -5869,6 +5918,8 @@ class _MixedFallbackBase(_BlackwellMLAFP8):
     """
 
     causal_num_heads: int
+    cp_world: int = 1
+    cp_rank: int = 0
 
     arch_str = "sm_107"
     arch_name = "Rubin SM107"
@@ -6189,7 +6240,14 @@ class _MixedFallbackBase(_BlackwellMLAFP8):
                         + common_params.blk_coord[0] * cta_m_rows
                         + tTR_tS[i][0]
                     ) // self.causal_num_heads
-                    k_bound = common_params.K - (self.seq_len_q - 1) + q_tok
+                    k_bound = _causal_k_bound(
+                        common_params.K,
+                        common_params.global_len,
+                        q_tok,
+                        self.seq_len_q,
+                        self.cp_world,
+                        self.cp_rank,
+                    )
                     tTR_rAcc[i] = (
                         tTR_rAcc[i]
                         if cute.elem_less(
@@ -6238,7 +6296,14 @@ class _MixedFallbackBase(_BlackwellMLAFP8):
                         + common_params.blk_coord[0] * cta_m_rows
                         + tTR_tS[i][0]
                     ) // self.causal_num_heads
-                    k_bound = common_params.K - (self.seq_len_q - 1) + q_tok
+                    k_bound = _causal_k_bound(
+                        common_params.K,
+                        common_params.global_len,
+                        q_tok,
+                        self.seq_len_q,
+                        self.cp_world,
+                        self.cp_rank,
+                    )
                     tTR_rAcc[i] = (
                         tTR_rAcc[i]
                         if cute.elem_less(
@@ -8061,6 +8126,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                         mAccO=mAccO,
                         mO=mO,
                         K=cache_seqs[blk_coord[2]],
+                        global_len=_dcp_global_len(
+                            block_split_kvs, blk_coord[2], self.cp_world
+                        ),
                         L=mCL.shape[1],
                         tmem_ptr=tmem_ptr,
                         tidx=tidx,
@@ -8165,6 +8233,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                         mAccO=mAccO,
                         mO=mO,
                         K=cache_seqs[blk_coord[2]],
+                        global_len=_dcp_global_len(
+                            block_split_kvs, blk_coord[2], self.cp_world
+                        ),
                         L=mCL.shape[1],
                         tmem_ptr=tmem_ptr,
                         tidx=tidx,
@@ -8256,6 +8327,9 @@ class _MixedFallbackPrep(_MixedFallbackBase):
                         mAccO=mAccO,
                         mO=mO,
                         K=cache_seqs[blk_coord[2]],
+                        global_len=_dcp_global_len(
+                            block_split_kvs, blk_coord[2], self.cp_world
+                        ),
                         L=mCL.shape[1],
                         H=(self.packed_rows - blk_coord[1] * 128)
                         if cutlass.const_expr(self.packed_rows)

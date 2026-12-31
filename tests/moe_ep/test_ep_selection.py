@@ -124,6 +124,77 @@ def test_auto_preflight_uses_loaded_nccl_ep_version(monkeypatch, hidden, version
     assert construct.call_count == int(version == "0.3.0")
 
 
+@pytest.mark.parametrize("fatal", [False, True])
+def test_mega_weight_conversion_is_agreed_before_construction(monkeypatch, fatal):
+    """A Mega candidate's weight conversion is rank-local, while its layer's
+    construction may take collective steps: the ranks agree on the conversion
+    first, so one that failed on a peer stops this rank before it constructs
+    the layer, rejecting the candidate or raising as the peer's failure
+    requires."""
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        Sm100_Fp8_Fp4_Bf16_Deepgemm_MegaMoeConfig,
+    )
+    from flashinfer.moe_ep.modes import auto_layer
+
+    device = torch.device("cuda", 0)
+
+    class Weights:
+        w13 = SimpleNamespace(
+            dtype=torch.bfloat16, device=device, ndim=3, shape=(2, 4, 128)
+        )
+        w2 = SimpleNamespace(
+            dtype=torch.bfloat16, device=device, ndim=3, shape=(2, 128, 2)
+        )
+
+    converted, peer = [], ("OutOfMemoryError" if fatal else "ValueError")
+    collective = LocalCollective()
+
+    def gather(value):
+        # the first agreement after this rank's conversion hears the peer's
+        if len(converted) == 1:
+            converted.append("agreed")
+            return [value, (f"{peer}: peer conversion failed", fatal)]
+        return [value]
+
+    collective.gather = gather
+    backend = SimpleNamespace(
+        bind_ep_bootstrap=lambda bootstrap: None,
+        ep_tuning_contract=lambda fleet: None,
+        ep_weight_pack=lambda weights: converted.append(weights),
+    )
+    monkeypatch.setattr(auto_layer, "ensure_moe_ep_cuda_device", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(auto_layer, "Collective", lambda _: collective)
+    monkeypatch.setattr(auto_layer, "UnquantizedMoEWeights", Weights)
+    monkeypatch.setattr(auto_layer, "validate_fleet_weights", lambda *args: None)
+    monkeypatch.setattr(auto_layer, "create_mega_kernel", lambda config: backend)
+    construct = Mock()
+    monkeypatch.setattr(auto_layer, "MoEEpMegaLayer", construct)
+    raised, match = (
+        (RuntimeError, "EP candidate preparation failed")
+        if fatal
+        else (ValueError, "No eligible EP candidate")
+    )
+    with pytest.raises(raised, match=f"{match}.*peer conversion failed"):
+        auto_layer.MoEEpAutoLayer(
+            BootstrapConfig(1, 0, auto_bootstrap=False),
+            FleetParams(2, 4, 128),
+            Weights(),
+            AutoConfig(
+                (
+                    MegaConfig(
+                        Sm100_Fp8_Fp4_Bf16_Deepgemm_MegaMoeConfig(
+                            intermediate_size=2, top_k=2
+                        )
+                    ),
+                )
+            ),
+        )
+    assert len(converted) == 2 and not construct.called
+
+
 @pytest.mark.parametrize("forced", [None, 0, 1])
 def test_explicit_candidates(forced):
     config = AutoConfig((MegaConfig(object()), SplitConfig()), candidate=forced)

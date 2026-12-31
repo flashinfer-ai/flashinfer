@@ -3,11 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .gpu_resources import GpuResources
 
-# 5 names node-wide isolation and adds independent GPU and host-heavy markers.
+
+# 7 adds supported node placements to per-case GPU requirements.
 # Older schemas remain readable for reports, but cannot be resumed.
-SCHEMA_VERSION = 5
-ALGORITHM_VERSION = "lpt-ms-v4"
+SCHEMA_VERSION = 7
+ALGORITHM_VERSION = "lpt-ms-v6-gpu-placement"
 DEFAULT_CHECKPOINT_SECONDS = 1_000_000
 DEFAULT_TARGET_UNIT_SECONDS = 1_000_000
 RUNTIME_TIMING_PROFILE = "unprofiled"
@@ -32,7 +34,7 @@ class CollectedNode:
     base_function: str
     order: int
     shard_group: str | None = None
-    # Run the whole source alone after parallel work, with all GPUs visible.
+    # Run the whole source alone after parallel work.
     node_exclusive: bool = False
     long_running: bool = False
     # Exclude other work on the assigned GPU; other GPUs may keep running.
@@ -40,6 +42,7 @@ class CollectedNode:
     # Prioritize this source and serialize its units with other host-heavy work;
     # lighter work may overlap. This does not enforce a memory limit.
     host_memory_heavy: bool = False
+    gpu_resources: GpuResources | None = None
 
     @classmethod
     def from_nodeid(
@@ -52,6 +55,7 @@ class CollectedNode:
         long_running: bool = False,
         gpu_exclusive: bool = False,
         host_memory_heavy: bool = False,
+        gpu_resources: GpuResources | None = None,
     ) -> "CollectedNode":
         return cls(
             nodeid=nodeid,
@@ -63,6 +67,7 @@ class CollectedNode:
             long_running=long_running,
             gpu_exclusive=gpu_exclusive,
             host_memory_heavy=host_memory_heavy,
+            gpu_resources=gpu_resources,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,6 +81,9 @@ class CollectedNode:
             "long_running": self.long_running,
             "gpu_exclusive": self.gpu_exclusive,
             "host_memory_heavy": self.host_memory_heavy,
+            "gpu_resources": self.gpu_resources.to_dict()
+            if self.gpu_resources
+            else None,
         }
 
 
@@ -117,6 +125,7 @@ class Batch:
     estimated_ms: int
     overhead_ms: int
     oversized: bool
+    gpu_resources: GpuResources | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +135,9 @@ class Batch:
             "estimated_ms": self.estimated_ms,
             "overhead_ms": self.overhead_ms,
             "oversized": self.oversized,
+            "gpu_resources": self.gpu_resources.to_dict()
+            if self.gpu_resources
+            else None,
         }
 
     @classmethod
@@ -137,6 +149,7 @@ class Batch:
             estimated_ms=int(value["estimated_ms"]),
             overhead_ms=int(value["overhead_ms"]),
             oversized=bool(value["oversized"]),
+            gpu_resources=GpuResources.from_dict(value.get("gpu_resources")),
         )
 
 
@@ -147,6 +160,13 @@ class Unit:
     estimated_ms: int
     oversized: bool
     shard_index: int = -1
+
+    @property
+    def requires_serial_gpu(self) -> bool:
+        return any(
+            batch.gpu_resources is not None and batch.gpu_resources.serial
+            for batch in self.batches
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -215,6 +235,11 @@ class Plan:
             "algorithm_version": ALGORITHM_VERSION,
             "options": self.options.to_dict(),
             "nodeids": nodeids,
+            "gpu_resources": {
+                str(i): node.gpu_resources.to_dict()
+                for i, node in enumerate(self.nodes)
+                if node.gpu_resources
+            },
             "source_files": [
                 {"path": path, "node_indexes": indexes}
                 for path, indexes in sorted(source_file_groups.items())
@@ -292,6 +317,7 @@ class Plan:
                         long_running=bool(node.get("long_running", False)),
                         gpu_exclusive=bool(node.get("gpu_exclusive", False)),
                         host_memory_heavy=bool(node.get("host_memory_heavy", False)),
+                        gpu_resources=GpuResources.from_dict(node.get("gpu_resources")),
                     )
                     for node in value["nodes"]
                 ),
@@ -337,6 +363,9 @@ class Plan:
                     long_running=source_file in long_running_sources,
                     gpu_exclusive=source_file in gpu_exclusive_sources,
                     host_memory_heavy=source_file in host_memory_heavy_sources,
+                    gpu_resources=GpuResources.from_dict(
+                        value.get("gpu_resources", {}).get(str(index))
+                    ),
                 )
             )
         nodes = tuple(nodes_list)
@@ -347,6 +376,9 @@ class Plan:
                     Batch(
                         id=batch["id"],
                         source_file=nodes[int(batch["node_indexes"][0])].source_file,
+                        gpu_resources=nodes[
+                            int(batch["node_indexes"][0])
+                        ].gpu_resources,
                         nodeids=tuple(
                             nodeids[int(index)] for index in batch["node_indexes"]
                         ),

@@ -122,7 +122,9 @@ def protocol(monkeypatch):
     )
     protocol = selection._VariantProtocol(backend, owner, (None, None), None)
     contract = {"variants": ["inference", "genphase"]}
-    monkeypatch.setattr(backend, "_eligible", lambda fleet: contract["variants"])
+    monkeypatch.setattr(
+        backend, "_eligible", lambda fleet, kernel_variant="auto": contract["variants"]
+    )
     monkeypatch.setattr(protocol, "_contract", lambda variants, context: contract)
     monkeypatch.setattr(protocol, "_install", Mock())
     return protocol, contract
@@ -322,6 +324,7 @@ def test_collective_cache_hits_reconcile_different_winners(protocol, monkeypatch
     [
         pytest.param(6, {"inference": [{}]}, id="candidates"),
         pytest.param(8, 11, id="timed_iters"),
+        pytest.param(11, 1.5, id="input_norm_const"),
     ],
 )
 def test_collective_variant_controls_must_agree(protocol, monkeypatch, index, value):
@@ -393,7 +396,7 @@ def test_prepared_eager_execution_does_not_poll_cache_or_peers(
 
     with monkeypatch.context() as patch:
         patch.setattr(backend, "_gather", unexpected)
-        patch.setattr(selection, "_cache_identity", unexpected)
+        patch.setattr(type(backend), "_cache_identity", unexpected)
         patch.setattr(native, "_unique_candidates", unexpected)
         # Rank-local invalidation is reconciled in an explicit context.
         AutoTuner.get().clear_cache()
@@ -880,6 +883,49 @@ def _fixed_forward_tune(protocol, variant, candidates):
     knobs = execution.tune(None, None, workspace, candidates=candidates)
     workspace.destroy()
     return knobs
+
+
+def test_route_exchange_invalidates_tuning_records(forward_sweep, monkeypatch):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
+        RubinTuningProtocol,
+    )
+
+    state, tuner = forward_sweep, AutoTuner.get()
+    protocol = state.protocol
+    monkeypatch.delattr(protocol, "_contract")
+    rows = protocol.tensors.num_tokens
+    native = RubinTuningProtocol(
+        None, None, None, protocol.owner.workspace, num_tokens=rows
+    )
+    query = native._query(rows)
+
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            knob_cache, "BACKEND_REVISION", "sm107-block-scaled-70a6878d-runtime-v1"
+        )
+        with autotune_v2():
+            assert tuner.choose_with_protocol(selection.NAMESPACE, protocol)
+        assert knob_cache.lookup_knobs(**query) == state.grid[1]
+
+    protocol.owner._tuning_state = AutoTuningState()
+    state.measured.clear()
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_with_protocol(selection.NAMESPACE, protocol) is None
+        assert _fixed_forward_tune(protocol, "inference", state.grid) is None
+    assert knob_cache.lookup_knobs(**query) is None
+    assert not state.measured
+
+    with autotune_v2():
+        current = tuner.choose_with_protocol(selection.NAMESPACE, protocol)
+    assert state.measured
+    state.measured.clear()
+
+    assert knob_cache.lookup_knobs(**query) == state.grid[1]
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_with_protocol(selection.NAMESPACE, protocol) == current
+        assert _fixed_forward_tune(protocol, "inference", state.grid) == state.grid[1]
+    assert not state.measured
 
 
 @pytest.mark.parametrize("variant", [None, "inference", "genphase"])

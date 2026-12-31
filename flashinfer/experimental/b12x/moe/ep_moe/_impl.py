@@ -362,6 +362,7 @@ class _EPMoELayout:
             expert_counts=views["expert_counts"],
             fused_launch=_launch,
             route_ids_i32=(views["route_ids_i32"] if _route_ids_workspace else None),
+            route_ids_i64=(views["route_ids_i64"] if _route_ids_workspace else None),
             plan=_plan,
         )
 
@@ -440,7 +441,11 @@ def _materialize_layout(
             ("expert_offsets", caps.global_num_experts + 1, torch.int32),
             ("expert_counts", caps.global_num_experts, torch.int32),
             *(
-                (("route_ids_i32", caps.max_tokens * caps.num_topk, torch.int32),)
+                (
+                    ("route_ids_i32", caps.max_tokens * caps.num_topk, torch.int32),
+                    # Clamped int64 ids before narrowing (no per-run allocation).
+                    ("route_ids_i64", caps.max_tokens * caps.num_topk, torch.int64),
+                )
                 if route_ids_workspace
                 else ()
             ),
@@ -488,6 +493,7 @@ class EPMoEFP4Binding:
     expert_offsets: torch.Tensor
     expert_counts: torch.Tensor
     route_ids_i32: torch.Tensor | None = None
+    route_ids_i64: torch.Tensor | None = None
     fused_launch: object | None = None
     plan: object | None = None
 
@@ -520,12 +526,24 @@ def _run_bound_ep_moe(binding: EPMoEFP4Binding) -> torch.Tensor:
         if topk_ids.dtype != torch.int64:
             raise RuntimeError("prepared EP route-id workspace requires int64 topk_ids")
         route_count = topk_ids.numel()
-        if binding.route_ids_i32.numel() < route_count:
+        if (
+            binding.route_ids_i32.numel() < route_count
+            or binding.route_ids_i64 is None
+            or binding.route_ids_i64.numel() < route_count
+        ):
             raise RuntimeError(
                 "prepared EP route-id workspace is smaller than live routes"
             )
         topk_ids = binding.route_ids_i32[:route_count].view_as(topk_ids)
-        topk_ids.copy_(binding.topk_ids)
+        # Clamp before narrowing: an id such as 1 << 32 must not wrap to a valid
+        # expert. -1 and the global expert count are both rejected. torch.clamp
+        # cannot write into the int32 workspace, so it writes into the int64
+        # one; both are scratch views, so the run allocates nothing.
+        clamped = binding.route_ids_i64[:route_count].view_as(topk_ids)
+        torch.clamp(
+            binding.topk_ids, -1, int(binding.expert_map.tensor.numel()), out=clamped
+        )
+        topk_ids.copy_(clamped)
     from b12x.moe._shared.kernels.w4a16.kernel import run_w4a16_moe
 
     return run_w4a16_moe(

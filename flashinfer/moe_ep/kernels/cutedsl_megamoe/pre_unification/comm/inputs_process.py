@@ -113,7 +113,7 @@ class DataPreprocess:
         activation_bf16: cute.Tensor,  # (token, hidden)
         topk_idx: cute.Tensor,  # (token, topk)
         topk_weights: cute.Tensor,  # (token, topk)
-        token_padding_info: Optional[cute.Tensor],  # (token,) ; None => no padding
+        token_padding_info: Optional[Union[cute.Tensor, tuple]],
         # outputs
         activation_quant: cute.Tensor,  # (token, hidden) fp4/fp8 elements
         # (cute sees the real fp4 dtype, not
@@ -325,7 +325,7 @@ class DataPreprocess:
         activation_bf16: cute.Tensor,
         topk_idx: cute.Tensor,
         topk_weights: cute.Tensor,
-        token_padding_info: Optional[cute.Tensor],
+        token_padding_info: Optional[Union[cute.Tensor, tuple]],
         activation_quant: cute.Tensor,
         activation_sf: cute.Tensor,
         topk_idx_output: cute.Tensor,
@@ -444,7 +444,7 @@ class DataPreprocess:
         activation_bf16: cute.Tensor,
         topk_idx: cute.Tensor,
         topk_weights: cute.Tensor,
-        token_padding_info: Optional[cute.Tensor],
+        token_padding_info: Optional[Union[cute.Tensor, tuple]],
         activation_quant: cute.Tensor,
         activation_sf: cute.Tensor,
         topk_idx_output: cute.Tensor,
@@ -587,7 +587,13 @@ class DataPreprocess:
 # =============================================================================
 
 
-def _run_case(quant_type: str, mode: str, num_tokens: int, hidden: int, topk: int) -> bool:
+def _run_case(
+    quant_type: Literal["nvfp4", "mxfp8_e5m2", "mxfp8_e4m3"],
+    mode: str,
+    num_tokens: int,
+    hidden: int,
+    topk: int,
+) -> bool:
     import torch
     import cuda.bindings.driver as cuda_driver
     from cutlass.torch import from_dlpack
@@ -711,6 +717,7 @@ def main() -> int:
     args = parser.parse_args()
 
     # nvfp4 runs both scale sources; mxfp8 is self-scaled (single mode).
+    cases: list[tuple[Literal["nvfp4", "mxfp8_e5m2", "mxfp8_e4m3"], str]]
     if args.quant_kind == "all":
         cases = [("nvfp4", "offline"), ("nvfp4", "online"), ("mxfp8_e4m3", "-")]
     elif args.quant_kind == "nvfp4":

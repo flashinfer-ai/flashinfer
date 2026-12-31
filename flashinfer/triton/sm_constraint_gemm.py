@@ -186,7 +186,9 @@ def gemm_descriptor_persistent(
     C = alpha * (a @ b.T) + beta * C
 
     Note:
-        - K and N must be greater than 16B.
+        - `a`, `b`, and `c` must be contiguous with 16-byte-aligned base pointers and positive
+          16-byte-aligned row strides (`K * a.element_size()` and `N * out_dtype.itemsize`
+          must be positive multiples of 16 bytes for TMA descriptors).
         - Support float16, float8_e4m3fn, bfloat16.
         - float32 is not supported due to performance issues.
 
@@ -230,14 +232,17 @@ def gemm_descriptor_persistent(
         else torch.bfloat16
     )
 
-    # check on TMA tensor map swizzling granularity
-    # Swizzle 16B chunks within at least 32B span
-    if dtype == torch.float8_e4m3fn:
-        assert K >= 16, "Least chunk size must be 16B"
-        assert N >= 16, "Least chunk size must be 16B"
-    else:
-        assert K >= 8, "Least chunk size must be 16B"
-        assert N >= 8, "Least chunk size must be 16B"
+    assert c is None or c.dtype == out_dtype, (
+        "Incompatible dtypes between c and out_dtype"
+    )
+
+    # TMA descriptors require contiguous rows with positive 16-byte-aligned row strides.
+    assert K > 0 and (K * dtype.itemsize) % 16 == 0, (
+        f"K ({K}) * {dtype.itemsize}B must be a positive multiple of 16 bytes for TMA"
+    )
+    assert N > 0 and (N * out_dtype.itemsize) % 16 == 0, (
+        f"N ({N}) * {out_dtype.itemsize}B must be a positive multiple of 16 bytes for TMA"
+    )
 
     c = torch.empty((M, N), device=a.device, dtype=out_dtype) if c is None else c
 

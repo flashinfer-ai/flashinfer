@@ -51,6 +51,7 @@ class OperandEncoding(_StringEnum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    PRQ2 = "prq2"
     MXFP8_E4M3 = "mxfp8_e4m3"
 
 
@@ -59,6 +60,11 @@ class ScaleEncoding(_StringEnum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    PRQ2_G16 = "prq2_g16"
+    PRQ2_G32 = "prq2_g32"
+    PRQ2_G64 = "prq2_g64"
+    PRQ2_G256 = "prq2_g256"
+    PRQ2_G128 = "prq2_g128"
     E4M3_K32 = "e4m3_k32"
     E8M0_K32 = "e8m0_k32"
     E8M0_K32_X_E4M3_K16_RESIDUAL = "e8m0_k32_x_e4m3_k16_residual"
@@ -116,6 +122,7 @@ class PreparedWeightLayout(_StringEnum):
     IQ2_XS_COMPACT = "iq2_xs_compact"
     IQ2_XXS_COMPACT = "iq2_xxs_compact"
     Q8_0_COMPACT = "q8_0_compact"
+    PRQ2_COMPACT = "prq2_compact"
     MMA_VIEW = "mma_view"
     MMA_PACKED = "mma_packed"
     QMMA_REPACKED = "qmma_repacked"
@@ -140,6 +147,7 @@ class WeightPreparationTransform(_StringEnum):
     W4A16_IQ2_XS = "w4a16_iq2_xs"
     W4A16_IQ2_XXS = "w4a16_iq2_xxs"
     W4A16_Q8_0 = "w4a16_q8_0"
+    W4A16_PRQ2 = "w4a16_prq2"
     W4A8_QMMA = "w4a8_qmma"
     W4A8_TRELLIS = "w4a8_trellis"
     W6A8_MXFP6 = "w6a8_mxfp6"
@@ -181,11 +189,12 @@ _SOURCE_FORMATS = {
     "iq2_xs",
     "iq2_xxs",
     "q8_0",
+    "prq2",
     "exl3",
 }
 _TRELLIS_SOURCE_FORMATS = frozenset({"b12x_trellis", "exl3"})
 _SOURCES_BY_QUANT_MODE = {
-    "nvfp4": frozenset({"modelopt_nvfp4"}),
+    "nvfp4": frozenset({"modelopt_nvfp4", "prq2"}),
     "w4a8_nvfp4": frozenset({"modelopt_nvfp4"}),
     "w4a8_mx": frozenset({"fp4_e8m0_k32", "exl3"}),
     # The packed MX-FP6 source is exclusive to the w6a8_mx recipe.
@@ -198,6 +207,7 @@ _SOURCES_BY_QUANT_MODE = {
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
+            "prq2",
             "exl3",
         }
     ),
@@ -321,6 +331,15 @@ class MoEWeightPreparationPlan:
     # compact W4A8 launch within the inline capacity rebuilds its scale words;
     # larger capacities expand into scratch before execution.
     w4a8_csf_inline: bool = False
+    # PRQ seed codec of PRQ2-format sources (b12x._lib.prq_codec): "p2", "p1" or "p3".
+    prq_codec: str = "p2"
+    # P1 seed codebook of codec p1 (b12x._lib.prq_codec.P1_CODEBOOKS); it is
+    # part of the P1 row scale format (prq1_r128 = dual32, prq1_knuth64_r128, ...).
+    p1_codebook: str = "dual32"
+    # PRQ A4 prefill with W2-s block scales (PRQ2Weights.w13/w2_prefill_global).
+    prq_w2s: bool = False
+    # PRQ A4 prefill with static activation scales (PRQ2Weights.w13/w2_input_scale).
+    prq_static_input: bool = False
 
     def __post_init__(self) -> None:
         specs = tuple(self.specs)
@@ -550,7 +569,7 @@ class MoEWeightPreparationPlan:
     def w4a16_weight_layout(self) -> str | None:
         if any(
             WeightPreparationTransform("w4a16_" + codec) in self.transforms
-            for codec in BLOCK_CODECS
+            for codec in (*BLOCK_CODECS, "prq2")
         ):
             return self.specs[0].source_format
         if WeightPreparationTransform.W4A16_TRELLIS in self.transforms:
@@ -577,6 +596,15 @@ class MoEWeightPreparationPlan:
             return None
         if self.w4a16_compressed_scales:
             return "e4m3_k16_csf"
+        if self.specs[0].source_format == "prq2":
+            encoding = self.specs[0].source_weight_scale.value
+            group = int(encoding.removeprefix("prq2_g"))
+            if self.prq_codec == "p1":
+                from b12x._lib.prq_codec import p1_rows_scale_format
+
+                return p1_rows_scale_format(self.p1_codebook, group)
+            codec = "prq3" if self.prq_codec == "p3" else "prq2"
+            return f"{codec}_r{group}"
         return self.specs[0].source_weight_scale.value
 
     def required_weight_layout(self, quant_mode: str) -> PreparedWeightLayout | None:
@@ -592,10 +620,12 @@ class MoEWeightPreparationPlan:
             raise ValueError(
                 f"quant_mode={quant_mode!r} is absent from this preparation plan"
             )
+        if quant_mode == "nvfp4" and self.specs[0].source_format == "prq2":
+            return PreparedWeightLayout.PRQ2_COMPACT
         if quant_mode == "w4a16":
             if any(
                 WeightPreparationTransform("w4a16_" + codec) in self.transforms
-                for codec in BLOCK_CODECS
+                for codec in (*BLOCK_CODECS, "prq2")
             ):
                 return PreparedWeightLayout(self.specs[0].source_format + "_compact")
             if WeightPreparationTransform.W4A16_TRELLIS in self.transforms:
@@ -723,6 +753,7 @@ def make_moe_spec(
     io_dtype: str,
     w13_layout: str,
     apply_router_weight_on_input: bool = False,
+    prq2_group_size: int | None = None,
 ) -> MoESpec:
     """Build the canonical numeric contract for a normalized public request."""
 
@@ -733,7 +764,14 @@ def make_moe_spec(
         quant_mode=quant_mode,
     )
 
-    if source_format in BLOCK_CODECS:
+    if source_format == "prq2":
+        group = 128 if prq2_group_size is None else prq2_group_size
+        from b12x._lib.prq_codec import PRQ_GROUP_SIZES
+
+        if type(group) is not int or group not in PRQ_GROUP_SIZES:
+            raise ValueError("PRQ2 scale group must be 16, 32, 64, 128, or 256")
+        source_scale = ScaleEncoding(f"prq2_g{group}")
+    elif source_format in BLOCK_CODECS:
         source_scale = ScaleEncoding(source_format)
     elif source_format in _TRELLIS_SOURCE_FORMATS:
         # Trellis stores codebook indices without a per-weight scale grid. The
@@ -769,7 +807,7 @@ def make_moe_spec(
         activation_scale=activation_scale,
         weight_encoding=(
             OperandEncoding(source_format)
-            if source_format in BLOCK_CODECS
+            if source_format in (*BLOCK_CODECS, "prq2")
             else OperandEncoding.FP6_E2M3
             if quant_mode == "w6a8_mx"
             else OperandEncoding.MXFP8_E4M3
@@ -790,6 +828,7 @@ def plan_moe_weight_preparation(
     hidden_size: int,
     intermediate_size: int,
     w4a16_layout: PreparedWeightLayout | str | None = None,
+    prq_codec: str = "p2",
     trellis_bits: int | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     intermediate_hadamard: bool | None = None,
@@ -835,6 +874,7 @@ def plan_moe_weight_preparation(
         PreparedWeightLayout.IQ2_XS_COMPACT,
         PreparedWeightLayout.IQ2_XXS_COMPACT,
         PreparedWeightLayout.Q8_0_COMPACT,
+        PreparedWeightLayout.PRQ2_COMPACT,
     }:
         raise ValueError(
             "W4A16 preparation requires source_native, mma_packed, or "
@@ -846,7 +886,7 @@ def plan_moe_weight_preparation(
     ):
         raise ValueError("trellis_native layout requires a trellis source format")
 
-    for codec in BLOCK_CODECS:
+    for codec in (*BLOCK_CODECS, "prq2"):
         if (
             requested_w4a16_layout is PreparedWeightLayout(codec + "_compact")
             and source_format != codec
@@ -858,12 +898,52 @@ def plan_moe_weight_preparation(
     transforms: set[WeightPreparationTransform] = set()
     weight_layouts: set[PreparedWeightLayout] = set()
     scale_layouts: set[PreparedScaleLayout] = set()
-    source_recipe_selected = bool(
+    source_recipe_selected = source_format != "prq2" and bool(
         {"nvfp4", "w4a8_nvfp4"} & {spec.quant_mode for spec in normalized_specs}
     )
     for spec in normalized_specs:
         if spec.source_format != source_format:
             raise ValueError("all preparation specs must share one source format")
+        if spec.quant_mode in {"nvfp4", "w4a16"} and source_format == "prq2":
+            if (
+                spec.io_dtype != "bfloat16"
+                or spec.activation not in {"relu2", "silu", "gelu_tanh"}
+                or spec.source_weight_scale
+                not in {
+                    ScaleEncoding.PRQ2_G128,
+                    ScaleEncoding.PRQ2_G256,
+                    ScaleEncoding.PRQ2_G64,
+                    ScaleEncoding.PRQ2_G32,
+                    ScaleEncoding.PRQ2_G16,
+                }
+            ):
+                raise ValueError(
+                    "PRQ2 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and a supported PRQ scale group"
+                )
+            group = int(spec.source_weight_scale.value.removeprefix("prq2_g"))
+            if hidden_size % group or intermediate_size % group:
+                raise ValueError(f"PRQ G{group} requires H and I divisible by {group}")
+            if hidden_size % 128 or intermediate_size % (
+                128 if spec.activation == "relu2" else 64
+            ):
+                raise ValueError("PRQ requires H/I divisible by 128 (gated I by 64)")
+            if group in (16, 32) and intermediate_size < 128:
+                raise ValueError("PRQ scale groups 32 and 16 require I >= 128")
+            if requested_w4a16_layout not in {
+                None,
+                PreparedWeightLayout.PRQ2_COMPACT,
+                PreparedWeightLayout.SOURCE_NATIVE,
+            }:
+                raise ValueError("PRQ2 requires prq2_compact or source_native packing")
+            transforms.add(WeightPreparationTransform.W4A16_PRQ2)
+            weight_layouts.add(PreparedWeightLayout.PRQ2_COMPACT)
+            weight_layouts.add(PreparedWeightLayout.SOURCE_NATIVE)
+            scale_layouts.add(
+                PreparedScaleLayout.RUNTIME_ALPHA
+                if spec.quant_mode == "nvfp4"
+                else PreparedScaleLayout.MMA_PACKED
+            )
+            continue
         if spec.quant_mode in {"nvfp4", "w4a8_nvfp4"}:
             transforms.add(WeightPreparationTransform.RUNTIME_ALPHAS)
             # One source allocation supplies both direct-micro and dynamic MMA
@@ -976,8 +1056,11 @@ def plan_moe_weight_preparation(
                 if spec.io_dtype != "bfloat16" or spec.activation not in {
                     "silu",
                     "relu2",
+                    "gelu_tanh",
                 }:
-                    raise ValueError("IQ2_XS requires BF16 A16 with SiLU or ReLU²")
+                    raise ValueError(
+                        "IQ2_XS requires BF16 A16 with SiLU, ReLU², or GELU-tanh"
+                    )
                 if hidden_size % max(
                     128, block_codec(source_format).block_weights
                 ) or intermediate_size % max(
@@ -1061,7 +1144,7 @@ def plan_moe_weight_preparation(
         WeightPreparationTransform.W4A16_NATIVE in transforms
         or any(
             WeightPreparationTransform("w4a16_" + codec) in transforms
-            for codec in BLOCK_CODECS
+            for codec in (*BLOCK_CODECS, "prq2")
         )
         or WeightPreparationTransform.W4A16_TRELLIS in transforms
         or WeightPreparationTransform.W4A8_TRELLIS in transforms
@@ -1096,6 +1179,7 @@ def plan_moe_weight_preparation(
         intermediate_hadamard = False
     return MoEWeightPreparationPlan(
         specs=normalized_specs,
+        prq_codec=prq_codec,
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,

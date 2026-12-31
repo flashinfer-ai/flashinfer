@@ -108,8 +108,11 @@ def _unswizzle_mxfp8_scales_128x4(
 @pytest.mark.parametrize("device", ["cuda", "cpu"])
 @pytest.mark.parametrize("backend", ["cuda", "cute-dsl"])
 def test_mxfp8_quantize_torch(m, k, dtype, is_sf_swizzled_layout, device, backend):
-    if device == "cuda" and not _is_mxfp8_supported(torch.device(device)):
-        pytest.skip("mxfp8 quantization is not supported on compute capability < 10")
+    if device == "cuda" and not (
+        _is_mxfp8_supported(torch.device(device))
+        or get_compute_capability(torch.device(device))[0] == 8
+    ):
+        pytest.skip("mxfp8 quantization requires SM8x or SM100+")
 
     # Skip cute-dsl backend for CPU or if not available
     if backend == "cute-dsl":
@@ -201,6 +204,30 @@ def test_mxfp8_quantize_empty(sf_layout):
     # A rejected zero-grid launch must not surface in the next CUDA operation.
     probe = torch.ones(16, device="cuda")
     torch.testing.assert_close(probe + 1, torch.full_like(probe, 2))
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    "shape,sf_layout",
+    [
+        ((0, 128), SfLayout.layout_128x4),
+        ((0, 96), SfLayout.layout_8x4),
+        ((2, 0, 96), SfLayout.layout_linear),
+    ],
+)
+def test_mxfp8_quantize_cute_dsl_empty(shape, sf_layout):
+    if not torch.cuda.is_available() or not _is_mxfp8_supported(torch.device("cuda")):
+        pytest.skip("MXFP8 quantization requires SM100 or newer")
+    if not is_cute_dsl_available():
+        pytest.skip("CuTe-DSL is not available")
+
+    x = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    q, sf = mxfp8_quantize(
+        x, backend="cute-dsl", alignment=128, sf_swizzle_layout=sf_layout
+    )
+    assert q.shape == (0, 128) and q.dtype == torch.float8_e4m3fn
+    assert sf.shape == (0,) and sf.dtype == torch.uint8
+    assert q.device == sf.device == x.device
     torch.cuda.synchronize()
 
 
@@ -1745,6 +1772,7 @@ def test_mxfp8_experts_quantize_empty(batch_shape, use_silu_and_mul):
     assert out_scale.shape == (32, 4, padded_m // 128, 4, padded_k // 128, b)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("use_silu_and_mul", [True, False])
 @torch.inference_mode()
 def test_mxfp8_experts_quantize_non_current_device(use_silu_and_mul):
@@ -1783,6 +1811,36 @@ def test_mxfp8_experts_quantize_non_current_device(use_silu_and_mul):
         )
     with pytest.raises(ValueError, match="same CUDA device"):
         _run_mxfp8_experts_quantize(a, mask.to("cuda:0"), use_silu_and_mul)
+
+
+@pytest.mark.gpu_resources(count=2)
+@pytest.mark.parametrize("is_sf_swizzled_layout", [True, False])
+@torch.inference_mode()
+def test_mxfp8_quantize_non_current_device(is_sf_swizzled_layout):
+    """mxfp8_quantize(backend='cuda') runs on the input tensor's device when another GPU is current."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    if not _is_mxfp8_supported(torch.device("cuda:1")):
+        pytest.skip("mxfp8 quantization requires compute capability >= 10")
+
+    torch.manual_seed(0)
+    dev1 = torch.device("cuda:1")
+    a = torch.randn((256, 2048), dtype=torch.bfloat16, device=dev1)
+    with torch.cuda.device(1):
+        ref_q, ref_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
+    non_default_stream = torch.cuda.Stream(device=dev1)
+    for stream_ctx in (
+        torch.cuda.stream(torch.cuda.default_stream(dev1)),
+        torch.cuda.stream(non_default_stream),
+    ):
+        with stream_ctx, torch.cuda.device(0):
+            got_q, got_sf = mxfp8_quantize(a, is_sf_swizzled_layout, 32, backend="cuda")
+        torch.cuda.synchronize(0)
+        torch.cuda.synchronize(1)
+
+        assert got_q.device == dev1 and got_sf.device == dev1
+        assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+        assert torch.equal(got_sf.view(torch.uint8), ref_sf.view(torch.uint8))
 
 
 @torch.inference_mode()

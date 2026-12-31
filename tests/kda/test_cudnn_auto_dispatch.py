@@ -43,10 +43,12 @@ def clear_auto_declines():
     linear_attention._la_auto_decline_scopes.clear()
 
 
-def _inputs(device="cpu", state_dtype=torch.bfloat16, seed=31):
-    values = packed_prefill_inputs(device, seq_lens=[64], num_heads=4, seed=seed)
+def _inputs(device="cpu", state_dtype=torch.bfloat16, seed=31, num_heads=4):
+    values = packed_prefill_inputs(
+        device, seq_lens=[64], num_heads=num_heads, seed=seed
+    )
     values["initial_state"] = torch.zeros(
-        (1, 4, 128, 128), device=device, dtype=state_dtype
+        (1, num_heads, 128, 128), device=device, dtype=state_dtype
     )
     values["output"] = torch.empty_like(values["q"])
     values["output_final_state"] = True
@@ -132,6 +134,28 @@ def test_auto_preserves_math_dtype_and_fresh_bindings(
         )
         retained.append(values)
     assert len(seen) == 2
+
+
+@pytest.mark.parametrize(
+    ("use_gate_in_kernel", "lower_bound", "expected"),
+    [
+        (True, None, "native"),
+        (False, None, "native"),
+        (False, -5.0, "native"),
+        (True, -5.0, "cudnn"),
+    ],
+)
+def test_auto_offers_cudnn_only_its_bounded_in_kernel_gate(
+    monkeypatch, use_gate_in_kernel, lower_bound, expected
+):
+    seen = []
+    # The CuTe DSL branch asserts a bounded gate before it would try cuDNN.
+    _force_native_route(monkeypatch, "small-bh", seen)
+    values = _inputs()
+    values["use_gate_in_kernel"] = use_gate_in_kernel
+    values["lower_bound"] = lower_bound
+    kda.recurrent_kda(**values, backend="auto")
+    assert [provider for provider, _ in seen] == [expected]
 
 
 @pytest.mark.parametrize(
@@ -548,7 +572,7 @@ def test_persistent_auto_preserves_native_eligibility(monkeypatch, backend, excl
     monkeypatch.setattr(
         persistent, "_run_persistent_kda", lambda **kw: seen.append(("persistent", kw))
     )
-    values = _inputs(state_dtype=torch.float32)
+    values = _inputs(state_dtype=torch.float32, num_heads=8)
     if excluded == "seq_order":
         values["seq_order"] = torch.zeros(1, dtype=torch.int32)
     elif excluded == "alignment":

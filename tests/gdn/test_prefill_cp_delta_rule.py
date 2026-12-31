@@ -19,6 +19,7 @@ limitations under the License.
 import os
 import random
 import math
+import sys
 
 import pytest
 import torch
@@ -80,7 +81,10 @@ else:
     cp_delta_rule_t_precompute_dsl = None
 
 from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+    CP_CHUNK_LEN_GRANULARITY,
     chunk_bound_host,
+    clear_cp_plans,
+    cp_plan_key,
     workspace_num_chunks_host,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule
@@ -1116,8 +1120,295 @@ def test_cp_delta_rule_external_state_dtype(
 
 
 @torch.inference_mode()
+def test_cp_delta_rule_refuses_non_1d_cu_seqlens_with_warm_plan():
+    """A cached plan must not let a non-1D cu_seqlens bypass rank validation."""
+    _skip_if_cp_unsupported()
+    device = torch.device("cuda")
+    seq_len = 128
+    q = torch.zeros(seq_len, 1, 128, dtype=torch.bfloat16, device=device)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    o = torch.empty_like(q)
+    state = torch.empty(1, 1, 128, 128, dtype=torch.float32, device=device)
+    alpha = torch.ones(seq_len, 1, dtype=torch.float32, device=device)
+    beta = torch.ones(seq_len, 1, dtype=torch.float32, device=device)
+    cu_seqlens = _make_cu_seqlens([seq_len], device)
+
+    cp_delta_rule_dsl(o, state, q, k, v, alpha, beta, cu_seqlens, 1.0)
+    torch.cuda.synchronize()
+
+    for bad_cu_seqlens in (
+        torch.tensor(
+            [[0, 0], [seq_len, seq_len]], dtype=cu_seqlens.dtype, device=device
+        ),
+        torch.tensor(0, dtype=cu_seqlens.dtype, device=device),
+    ):
+        with pytest.raises(RuntimeError, match="cu_seqlens must be 1D"):
+            cp_delta_rule_dsl(o, state, q, k, v, alpha, beta, bad_cu_seqlens, 1.0)
+
+
+@torch.inference_mode()
+def test_cp_delta_rule_warm_plan_reuse_and_state_layout_key(qkv_factory):
+    """A cached plan must serve back-to-back calls with the same key but fresh
+    caller tensors and different cu_seqlens values, and must take a new plan
+    when the state pool layout or alignment changes."""
+    _skip_if_cp_unsupported()
+    _seed_all(0)
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    head_size = 128
+    num_heads = 1
+    cp_chunk_len = 128
+    plans = sys.modules[cp_delta_rule_dsl.__module__]._cp_plans
+    clear_cp_plans()
+
+    def _make_inputs(seq_lens):
+        total_seqlen = sum(seq_lens)
+        with torch.device(device):
+            q, k, v = qkv_factory(
+                seq_lens, num_heads, num_heads, num_heads, head_size, dtype=dtype
+            )
+        q = q.contiguous()
+        k = (
+            torch.nn.functional.normalize(k.float(), p=2.0, dim=-1)
+            .to(dtype)
+            .contiguous()
+        )
+        v = v.contiguous()
+        alpha = _make_gates(total_seqlen, num_heads, 0.99, device)
+        beta = _make_gates(total_seqlen, num_heads, 0.99, device)
+        cu_seqlens = _make_cu_seqlens(seq_lens, device)
+        initial_state = (
+            torch.randn(
+                len(seq_lens),
+                num_heads,
+                head_size,
+                head_size,
+                dtype=torch.float32,
+                device=device,
+            )
+            * 0.02
+        )
+        return q, k, v, alpha, beta, cu_seqlens, initial_state
+
+    try:
+        assert len(plans) == 0
+
+        # Call 1 and Call 2 share the same cp_plan_key (identical shapes, dtypes,
+        # max_seqlen, cp_chunk_len, cu_seqlens length, and state layout), but use
+        # fresh buffers, swapped sequence lengths, and different scales.
+        q1, k1, v1, alpha1, beta1, cu1, init1 = _make_inputs([192, 64])
+        o1 = torch.full_like(q1, float("nan"))
+        state1 = torch.full_like(init1, float("nan"))
+        cp_delta_rule_dsl(
+            o1,
+            state1,
+            q1,
+            k1,
+            v1,
+            alpha1,
+            beta1,
+            cu1,
+            1.0,
+            initial_state=init1,
+            max_seqlen=192,
+            cp_chunk_len=cp_chunk_len,
+        )
+        torch.cuda.synchronize()
+
+        assert len(plans) == 1
+        first_plan = next(iter(plans.values()))
+        o1_snapshot = o1.clone()
+        state1_snapshot = state1.clone()
+
+        q2, k2, v2, alpha2, beta2, cu2, init2 = _make_inputs([64, 192])
+        o2 = torch.full_like(q2, float("nan"))
+        state2 = torch.full_like(init2, float("nan"))
+        cp_delta_rule_dsl(
+            o2,
+            state2,
+            q2,
+            k2,
+            v2,
+            alpha2,
+            beta2,
+            cu2,
+            0.5,
+            initial_state=init2,
+            max_seqlen=192,
+            cp_chunk_len=cp_chunk_len,
+        )
+        torch.cuda.synchronize()
+
+        assert len(plans) == 1
+        assert next(iter(plans.values())) is first_plan
+        assert torch.equal(o1, o1_snapshot)
+        assert torch.equal(state1, state1_snapshot)
+        assert not torch.equal(o1, o2)
+        assert not torch.equal(state1, state2)
+
+        ref_o1, ref_state1 = _run_non_cp_prefill(
+            q1, k1, v1, alpha1, beta1, cu1, 1.0, initial_state=init1
+        )
+        ref_o2, ref_state2 = _run_non_cp_prefill(
+            q2, k2, v2, alpha2, beta2, cu2, 0.5, initial_state=init2
+        )
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(o1, ref_o1, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(state1, ref_state1, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(o2, ref_o2, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(state2, ref_state2, atol=5e-2, rtol=5e-2)
+
+        # Indexed state pools: a contiguous pool and a strided pool (both padded
+        # outer stride and non-unit inner stride) must take distinct plans.
+        n_pool = 5
+        slots = [3, 1]
+        untouched = [i for i in range(n_pool) if i not in slots]
+        state_indices = torch.tensor(slots, dtype=torch.int32, device=device)
+
+        compact_init = torch.zeros(
+            n_pool, num_heads, head_size, head_size, dtype=torch.float32, device=device
+        )
+        for i, slot in enumerate(slots):
+            compact_init[slot] = init1[i]
+        compact_state = torch.full_like(compact_init, float("nan"))
+        o_compact = torch.full_like(q1, float("nan"))
+        cp_delta_rule_dsl(
+            o_compact,
+            compact_state,
+            q1,
+            k1,
+            v1,
+            alpha1,
+            beta1,
+            cu1,
+            1.0,
+            initial_state=compact_init,
+            state_indices=state_indices,
+            max_seqlen=192,
+            cp_chunk_len=cp_chunk_len,
+        )
+        torch.cuda.synchronize()
+
+        assert len(plans) == 2
+        compact_plan = list(plans.values())[-1]
+        compact_state_snapshot = compact_state[slots].clone()
+        torch.testing.assert_close(o_compact, ref_o1, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(
+            compact_state[slots], ref_state1, atol=5e-2, rtol=5e-2
+        )
+        assert torch.isnan(compact_state[untouched]).all()
+
+        inner_stride = 2
+        slot_stride = num_heads * head_size * head_size * inner_stride + 96
+        strided_shape = (n_pool, num_heads, head_size, head_size)
+        strided_strides = (
+            slot_stride,
+            head_size * head_size * inner_stride,
+            head_size * inner_stride,
+            inner_stride,
+        )
+        strided_init = torch.zeros(
+            n_pool * slot_stride, dtype=torch.float32, device=device
+        ).as_strided(strided_shape, strided_strides)
+        for i, slot in enumerate(slots):
+            strided_init[slot] = init1[i]
+        strided_state = torch.full(
+            (n_pool * slot_stride,), float("nan"), dtype=torch.float32, device=device
+        ).as_strided(strided_shape, strided_strides)
+        assert not strided_init.is_contiguous() and not strided_state.is_contiguous()
+        o_strided = torch.full_like(q1, float("nan"))
+        cp_delta_rule_dsl(
+            o_strided,
+            strided_state,
+            q1,
+            k1,
+            v1,
+            alpha1,
+            beta1,
+            cu1,
+            1.0,
+            initial_state=strided_init,
+            state_indices=state_indices,
+            max_seqlen=192,
+            cp_chunk_len=cp_chunk_len,
+        )
+        torch.cuda.synchronize()
+
+        assert len(plans) == 3
+        assert list(plans.values())[-1] is not compact_plan
+        assert torch.equal(compact_state[slots], compact_state_snapshot)
+        torch.testing.assert_close(o_strided, ref_o1, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(
+            strided_state[slots], ref_state1, atol=5e-2, rtol=5e-2
+        )
+        assert torch.isnan(strided_state[untouched]).all()
+
+        # A state pool shifted 4 bytes off a 16-byte boundary must produce a
+        # distinct plan key and be rejected rather than reusing the aligned plan.
+        shifted_state = torch.empty(
+            compact_state.numel() + 1, dtype=torch.float32, device=device
+        )[1:].view_as(compact_state)
+        assert shifted_state.is_contiguous() and shifted_state.data_ptr() % 16 == 4
+        aligned_key = cp_plan_key(
+            q1.device,
+            q1,
+            k1,
+            v1,
+            cu1,
+            compact_init,
+            compact_state,
+            state_indices,
+            None,
+            None,
+            0,
+            192,
+            cp_chunk_len,
+            CP_CHUNK_LEN_GRANULARITY,
+        )
+        shifted_key = cp_plan_key(
+            q1.device,
+            q1,
+            k1,
+            v1,
+            cu1,
+            compact_init,
+            shifted_state,
+            state_indices,
+            None,
+            None,
+            0,
+            192,
+            cp_chunk_len,
+            CP_CHUNK_LEN_GRANULARITY,
+        )
+        assert aligned_key in plans
+        assert shifted_key != aligned_key
+        assert shifted_key not in plans
+        with pytest.raises((RuntimeError, ValueError)):
+            cp_delta_rule_dsl(
+                o_compact,
+                shifted_state,
+                q1,
+                k1,
+                v1,
+                alpha1,
+                beta1,
+                cu1,
+                1.0,
+                initial_state=compact_init,
+                state_indices=state_indices,
+                max_seqlen=192,
+                cp_chunk_len=cp_chunk_len,
+            )
+    finally:
+        clear_cp_plans()
+
+
+@torch.inference_mode()
 def test_cp_delta_rule_public_wrapper_refuses_a_misaligned_gate():
-    """A contiguous gate off its 16-byte boundary is refused despite `_skip_check`."""
+    """A contiguous gate off its 16-byte boundary is refused."""
     device = torch.device("cuda")
     if get_compute_capability(device)[0] != 8:
         pytest.skip("the SM8x CP stages check their pointer alignment")
@@ -1142,3 +1433,81 @@ def test_cp_delta_rule_public_wrapper_refuses_a_misaligned_gate():
             use_qk_l2norm_in_kernel=False,
             use_cp=True,
         )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "seq_lens, enters_cp_without_host_copy",
+    [
+        ([8192], True),
+        ([8191], False),
+        ([8192, 8192], True),
+        ([20000, 4000], True),
+        # The longest sequence is 9000 tokens but ceil(9100 / 2) is 4550, so the
+        # rule without a host copy keeps the fused route.
+        ([9000, 100], False),
+    ],
+)
+def test_sm80_auto_cp_without_host_copy(
+    qkv_factory, monkeypatch, seq_lens, enters_cp_without_host_copy
+):
+    """On compute capability 8.0, `use_cp="auto"` enters CP without `cu_seqlens_cpu`
+    exactly when ceil(total / num_seqs) reaches 8192 tokens, never for a batch
+    whose longest sequence is shorter, and it matches the run with the host copy."""
+    device = torch.device("cuda")
+    if get_compute_capability(device) != (8, 0):
+        pytest.skip("the SM8x auto CP rule applies on compute capability 8.0 only")
+    from flashinfer import gdn_prefill
+
+    cp_kernel = gdn_prefill.cp_delta_rule_dsl_sm80
+    cp_calls = []
+    monkeypatch.setattr(
+        gdn_prefill,
+        "cp_delta_rule_dsl_sm80",
+        lambda *args, **kwargs: cp_calls.append(1) or cp_kernel(*args, **kwargs),
+    )
+    _seed_all(0)
+    head_size = 128
+    num_heads = 1
+    total_seqlen = sum(seq_lens)
+    cu_seqlens = _make_cu_seqlens(seq_lens, device)
+    with device:
+        q, k, v = qkv_factory(
+            seq_lens, num_heads, num_heads, num_heads, head_size, torch.bfloat16
+        )
+    k = torch.nn.functional.normalize(k.float(), p=2.0, dim=-1).to(torch.bfloat16)
+    alpha = _make_gates(total_seqlen, num_heads, 0.99, device)
+    beta = _make_gates(total_seqlen, num_heads, 0.99, device)
+
+    def run(**kwargs):
+        cp_calls.clear()
+        out = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            1.0,
+            None,
+            True,
+            cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            **kwargs,
+        )
+        torch.cuda.synchronize()
+        return bool(cp_calls), out
+
+    without_copy_cp, (without_copy_o, without_copy_state) = run(use_cp="auto")
+    with_copy_cp, (with_copy_o, with_copy_state) = run(
+        use_cp="auto", cu_seqlens_cpu=cu_seqlens.tolist()
+    )
+    _, (fused_o, fused_state) = run(use_cp=False)
+
+    assert without_copy_cp is enters_cp_without_host_copy
+    # The longest sequence is at least 8192 tokens for every case but [8191].
+    assert with_copy_cp is (max(seq_lens) >= 8192)
+    if without_copy_cp == with_copy_cp:
+        assert torch.equal(without_copy_o, with_copy_o)
+        assert torch.equal(without_copy_state, with_copy_state)
+    torch.testing.assert_close(without_copy_o, fused_o, atol=4e-2, rtol=4e-2)
+    torch.testing.assert_close(without_copy_state, fused_state, atol=4e-2, rtol=4e-2)

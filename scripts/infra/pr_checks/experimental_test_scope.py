@@ -18,7 +18,7 @@ scripts, which already accept one or more files or directories and fan out over
 the GPU/toolkit matrix. So this emits a ready-to-use ``TEST_PATH`` rather than
 inventing a format.
 
-Why the PR body, specifically: GitLab's ``/bot run TEST_PATH`` carries the
+Why the PR body, specifically: internal CI's ``/bot run TEST_PATH`` carries the
 target inline, but GitHub's triggers (the ``run-ci`` label, ``@flashinfer-bot
 run``) carry **no argument at all**. The body is therefore the only channel a
 GitHub run has for learning what to test, which is what makes a declared block
@@ -52,10 +52,10 @@ FENCE_RE = re.compile(
 )
 ROOT = "tests/experimental/"
 
-# Mirrors MAX_TEST_PATHS in scripts/infra/test_sharding/runner.py. The runner raises
-# RunnerStateError deep inside sharding once the scope exceeds this, which surfaces
-# as three red GPU lanes and an error from an internal, long after the comment that
-# caused it. Rejecting here turns that into an actionable answer on the comment.
+# Must not exceed MAX_TEST_PATHS in scripts/infra/test_sharding/runner.py, which raises
+# RunnerStateError once a scope is larger. Rejecting here turns that into an actionable
+# answer on the comment; the runner's cap is higher so CI partitions can pass long
+# file lists.
 MAX_TARGETS = 16
 
 # A target is a path, optionally with a ``::selector`` suffix. Anything outside this
@@ -131,8 +131,7 @@ def validate(targets: list[str], root: str = ROOT) -> list[str]:
     if unique > MAX_TARGETS:
         raise ValueError(
             f"too many targets ({unique}); maximum is {MAX_TARGETS} "
-            f"(scripts/infra/test_sharding/runner.py enforces the same cap, but only "
-            f"after the lanes have started)"
+            f"(the runner has its own, higher cap, but only after the lanes have started)"
         )
     return targets
 
@@ -258,7 +257,7 @@ def _selftest() -> int:
         except ValueError:
             pass
 
-    # The cap's whole point is that it EQUALS the runner's, so assert the coupling
+    # The cap must never exceed the runner's, so assert the coupling
     # against the runner's source. Bounds cases written in terms of MAX_TARGETS are
     # self-referential -- they pass at any value, including a drifted one -- so they
     # cannot catch the only failure that matters here. Read the literal rather than
@@ -278,7 +277,7 @@ def _selftest() -> int:
         if m is None:
             print("FAIL (MAX_TEST_PATHS not found in runner.py)", file=sys.stderr)
             failures += 1
-        elif int(m.group(1)) != MAX_TARGETS:
+        elif int(m.group(1)) < MAX_TARGETS:
             print(
                 f"FAIL (cap drifted: MAX_TARGETS={MAX_TARGETS} but the runner enforces "
                 f"{m.group(1)}; a scope this accepts would die inside sharding)",

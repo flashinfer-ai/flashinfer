@@ -71,7 +71,17 @@ GEOMETRY_KNOBS = (
 )
 
 
-def default_knobs(num_tokens: int) -> Dict[str, Any]:
+def default_knobs(
+    num_tokens: int,
+    *,
+    world_size: Optional[int] = None,
+    num_experts: Optional[int] = None,
+    num_topk: Optional[int] = None,
+    hidden: Optional[int] = None,
+    intermediate: Optional[int] = None,
+    generate_c: bool = False,
+    deterministic: bool = False,
+) -> Dict[str, Any]:
     """Default geometry knobs for a compile-time token count (buffer size).
 
     Wraps the kernel drop's token-bucket heuristic table
@@ -88,9 +98,18 @@ def default_knobs(num_tokens: int) -> Dict[str, Any]:
         select_heuristic_config,
     )
 
-    sel = select_heuristic_config(max(int(num_tokens), 1))
+    sel = select_heuristic_config(
+        max(int(num_tokens), 1),
+        hidden=hidden,
+        intermediate=None if intermediate is None else 2 * int(intermediate),
+        world_size=world_size,
+        num_total_experts=num_experts,
+        num_topk=num_topk,
+        generate_c=generate_c,
+        deterministic=deterministic,
+    )
     c = sel.config
-    return {
+    knobs = {
         "swap_ab": c.swap_ab,
         "pingpong": c.pingpong,
         "mma_tiler_mnk": tuple(c.mma_tiler_mnk),
@@ -99,6 +118,13 @@ def default_knobs(num_tokens: int) -> Dict[str, Any]:
         "group_hint": c.group_hint,
         "tail_split_pairs": c.tail_split_pairs,
     }
+    if sel.source == "workload_heuristic":
+        # The workload policy's scheduling companions of the geometry.
+        knobs.update(
+            epi_flag_batch=tuple(c.epi_flag_batch),
+            cluster_scale=c.cluster_scale,
+        )
+    return knobs
 
 
 def is_valid(knobs: Dict[str, Any], *, apply_topk_in_fc1: bool = True) -> bool:
@@ -274,7 +300,17 @@ def resolve_knobs(
     )
     if cached is not None:
         return cached, "cache"
-    return default_knobs(max_tokens), "heuristic"
+    return (
+        default_knobs(
+            max_tokens,
+            world_size=world_size,
+            num_experts=num_experts,
+            num_topk=topk,
+            hidden=hidden,
+            intermediate=intermediate,
+        ),
+        "heuristic",
+    )
 
 
 __all__ = [

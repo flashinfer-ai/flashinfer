@@ -126,6 +126,9 @@ class MegaMoEHopperBf16Config:
     # epi_flag_batch=(2, 4).
     flag_batch: int = 1
     epi_flag_batch: Tuple[int, int] = (2, 4)
+    # Fraction of the occupancy-limited cluster count launched (the workload
+    # policy's ``cluster_scale``).  Output-invariant.
+    cluster_scale: float = 1.0
     in_kernel_fc2_reduce: bool = False
     # Legacy alias: True maps to token_back_mode="reuse_dispatch_warps",
     # False to "epi_warps".
@@ -156,6 +159,23 @@ class MegaMoEHopperBf16Config:
     # 2-CTA token cluster: swap-AB cga (1, 2, 1) or non-swap cga (2, 1, 1).
     # Output-invariant; the heuristic table turns it on per bucket.
     tail_split_pairs: bool = False
+    # Bitwise-reproducible dispatch pool: slots are assigned by (token, topk)
+    # rank instead of arrival-order atomics, so the expert-major pool row
+    # order (and ``fc1_c`` under generate_c) is identical on every launch.
+    # The output is already reproducible without it unless the in-kernel
+    # topk reduce is on, which this rejects.
+    deterministic: bool = False
+    # Provider rank deduplication: "dispatch" sends each source token once
+    # per expert rank; "both" also returns one rank partial per token and
+    # rank (reuse_dispatch_warps token-back, separate top-k reduction,
+    # 128-aligned hidden).  rank_source_stripe_rows interleaves a rank's
+    # source rows under dispatch-only inference dedup.
+    rank_dedup: str = "off"
+    rank_return_dtype: str = "bf16"
+    rank_source_stripe_rows: int = 0
+    # FC1 weight storage: "interleaved" (offline 8-row gate/up interleave)
+    # or "canonical_tma" (online TMA gather of canonical gate || up rows).
+    fc1_weight_layout: str = "interleaved"
     # deepgemm compute graph: routing weights folded into the SwiGLU output
     # before the BF16 FC1-output store.  False leaves the staged FC2 terms
     # unweighted and applies scores in the standalone TopkReduce; Form B
@@ -163,6 +183,11 @@ class MegaMoEHopperBf16Config:
     apply_topk_in_fc1: bool = True
     gate_up_clamp: Optional[float] = None
     enable_iket: bool = False
+    dispatch_mode: Literal["pull", "push"] = "pull"
+    push_compact_activation: bool = False
+    push_data_pushers: int = 1
+    push_sm_reserve: Literal["all", "resident", "none"] = "resident"
+    push_use_pdl: bool = True
 
     def __post_init__(self) -> None:
         if self.world_size < 1:
@@ -178,6 +203,34 @@ class MegaMoEHopperBf16Config:
             )
         if self.num_topk <= 0:
             raise ValueError(f"num_topk must be positive, got {self.num_topk}.")
+        if self.rank_dedup not in ("off", "dispatch", "both"):
+            raise ValueError(
+                f"rank_dedup must be 'off', 'dispatch' or 'both'; got {self.rank_dedup!r}."
+            )
+        if self.rank_return_dtype not in ("bf16", "fp32"):
+            raise ValueError(
+                f"rank_return_dtype must be 'bf16' or 'fp32'; got {self.rank_return_dtype!r}."
+            )
+        if self.fc1_weight_layout not in ("interleaved", "canonical_tma"):
+            raise ValueError(
+                "fc1_weight_layout must be 'interleaved' or 'canonical_tma'; "
+                f"got {self.fc1_weight_layout!r}."
+            )
+        if self.rank_dedup != "off" and self.in_kernel_fc2_reduce:
+            raise ValueError("rank_dedup needs the separate top-k reduction.")
+        if self.rank_dedup == "both" and (
+            self.resolved_token_back_mode != "reuse_dispatch_warps" or self.hidden % 128
+        ):
+            raise ValueError(
+                "rank_dedup='both' needs token_back_mode='reuse_dispatch_warps' "
+                "and a 128-aligned hidden."
+            )
+        if self.rank_source_stripe_rows and (
+            self.rank_dedup != "dispatch" or self.deterministic or self.generate_c
+        ):
+            raise ValueError(
+                "rank_source_stripe_rows needs dispatch-only rank dedup inference."
+            )
         if self.num_total_experts % self.world_size != 0:
             raise ValueError(
                 "num_total_experts must be divisible by world_size "
@@ -213,6 +266,11 @@ class MegaMoEHopperBf16Config:
             # Kernel invariant: the Form B REDG path collapses topk before a
             # separate reducer could apply routing weights.
             raise ValueError("in_kernel_fc2_reduce requires apply_topk_in_fc1=True.")
+        if self.deterministic and self.in_kernel_fc2_reduce:
+            raise ValueError(
+                "deterministic requires the separate TopkReduce: the in-kernel "
+                "reduce adds the topk terms in arrival order."
+            )
         if not self.force_static_sched:
             raise ValueError(
                 "The Hopper BF16 kernel only implements "
@@ -273,6 +331,10 @@ class MegaMoEHopperBf16Config:
         if self.group_hint is not None and self.group_hint <= 0:
             raise ValueError(
                 f"group_hint must be positive when set, got {self.group_hint}."
+            )
+        if not 0 < self.cluster_scale <= 1:
+            raise ValueError(
+                f"cluster_scale must be in (0, 1]; got {self.cluster_scale}."
             )
         if self.tail_split_pairs:
             token_cluster, weight_cluster = (cn, cm) if self.swap_ab else (cm, cn)
@@ -416,6 +478,7 @@ class MegaMoEHopperBf16Frontend:
             mega.launch_kwargs = self._build_mega_runtime_kwargs(launch_inputs, mega)
             mega.launch_key = key
             mega.launch_output = launch_inputs.output_activation
+            mega.launch_exe = None
         elif resolved == 0:
             # Cache hit on an empty batch: the caller may have re-staged
             # routing rows since the last launch, so re-apply the pad mask.
@@ -435,7 +498,11 @@ class MegaMoEHopperBf16Frontend:
             # padding would keep stale activations.  Re-zero the pool before
             # every launch.
             mega.fc1_c.zero_()
-        mega.compiled(**mega.launch_kwargs)
+        if mega.launch_exe is None:
+            mega.launch_exe = mega.compiled.generate_execution_args(
+                **mega.launch_kwargs
+            )
+        mega.compiled.run_compiled_program(mega.launch_exe[0])
         if sync and not torch.cuda.is_current_stream_capturing():
             torch.cuda.synchronize()
         return mega.launch_output
@@ -496,6 +563,7 @@ class MegaMoEHopperBf16Frontend:
             t.fc1_weight.data_ptr(),
             t.fc2_weight.data_ptr(),
             t.output_activation.data_ptr(),
+            t.output_activation.shape[0],
             num_tokens,
             torch.cuda.current_stream().cuda_stream,
         )
@@ -533,10 +601,31 @@ class MegaMoEHopperBf16Frontend:
             c.apply_topk_in_fc1,
             self._gate_up_clamp,
             c.enable_iket,
+            c.deterministic,
+            c.rank_dedup,
+            c.rank_return_dtype,
+            c.rank_source_stripe_rows,
+            c.fc1_weight_layout,
+            c.cluster_scale,
+            c.dispatch_mode,
+            c.push_compact_activation,
+            c.push_data_pushers,
+            c.push_sm_reserve,
+            c.push_use_pdl,
         )
 
     def _ensure_mega_compiled(self, inputs: MegaMoEHopperBf16Inputs) -> _CompiledMega:
-        key = self._mega_compile_key()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
+            get_stream_max_active_clusters,
+        )
+
+        c = self.config
+        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
+        max_active_clusters = get_stream_max_active_clusters(cluster_size)
+        key = (
+            *self._mega_compile_key(),
+            ("stream_max_active_clusters", max_active_clusters),
+        )
         if self._mega is not None and self._mega_key == key:
             return self._mega
 
@@ -545,14 +634,12 @@ class MegaMoEHopperBf16Frontend:
 
         import cutlass
         import cutlass.cute as cute
-        import cutlass.utils as cutlass_utils
 
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.megamoe_kernel_bf16 import (
             Sm90MegaMoEBf16Kernel,
             Sm90MegaMoESwapABBf16Kernel,
         )
 
-        c = self.config
         # static_expert_shape binds (experts, intermediate_gateup, hidden) at
         # codegen time and is REQUIRED by the BF16 mega kernel.
         static_expert_shape = (
@@ -560,13 +647,6 @@ class MegaMoEHopperBf16Frontend:
             c.fc1_out,
             c.hidden,
         )
-
-        cluster_size = c.cluster_shape_mnk[0] * c.cluster_shape_mnk[1]
-        # Driver recipe: occupancy-aware count from the DSL.
-        max_active_clusters = cutlass_utils.HardwareInfo().get_max_active_clusters(
-            cluster_size
-        )
-        group_hint = c.group_hint if c.group_hint is not None else max_active_clusters
 
         # Keep the dispatch pool and scheduler on the physical token tile: M
         # for the native layout and N after swapping A/B (driver recipe).
@@ -576,38 +656,138 @@ class MegaMoEHopperBf16Frontend:
             # segments; same round-up as the FP8 frontend.
             token_padding_block = 128
 
-        kernel_cls = Sm90MegaMoESwapABBf16Kernel if c.swap_ab else Sm90MegaMoEBf16Kernel
-        kernel = kernel_cls(
-            mma_tiler_mnk=c.mma_tiler_mnk,
-            cluster_shape_mnk=c.cluster_shape_mnk,
-            use_2cta_instrs=c.use_2cta_instrs,
-            group_hint=group_hint,
-            token_padding_block=token_padding_block,
-            load_balance_mode=c.load_balance_mode,
-            static_expert_shape=static_expert_shape,
-            force_static_sched=c.force_static_sched,
-            clc_bundle_size=c.clc_bundle_size,
-            num_sched_stages=c.num_sched_stages,
-            ab_dtype=cutlass.BFloat16,
-            pingpong=c.pingpong,
-            world_size=c.world_size,
-            local_rank=c.rank,
-            num_topk=c.num_topk,
-            max_tokens_per_rank=c.num_tokens_per_rank,
-            hidden=c.hidden,
-            fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
-            apply_topk_in_fc1=c.apply_topk_in_fc1,
-            token_back_mode=c.resolved_token_back_mode,
-            epi_flag_batch=c.epi_flag_batch,
-            flag_batch=c.flag_batch,
-            gate_up_clamp=self._gate_up_clamp,
-            fc1_store_offload=c.fc1_store_offload,
-            fc1_early_done_publish=c.fc1_early_done_publish,
-            active_dispatch_warps=c.active_dispatch_warps,
-            fold_producer_warps=c.fold_producer_warps,
-            generate_c=c.generate_c,
-            tail_split_pairs=c.tail_split_pairs,
-        )
+        if c.dispatch_mode == "push":
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                validate_hopper_dispatch_mode,
+                wave_aligned_swapab_group_hint,
+            )
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.push_megamoe_kernel_bf16 import (
+                Sm90MegaMoESwapABBf16PushKernel,
+            )
+
+            validate_hopper_dispatch_mode(
+                "push", generate_c=c.generate_c, deterministic=c.deterministic
+            )
+            if not c.swap_ab:
+                raise ValueError("dispatch_mode='push' requires swap_ab inference.")
+            eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+            if c.push_sm_reserve in ("all", "resident"):
+                comm_ctas = (
+                    (c.world_size + 1 + c.push_data_pushers)
+                    if c.push_sm_reserve == "all"
+                    else (1 + c.push_data_pushers)
+                )
+                avail_sms = max(
+                    cluster_size, max_active_clusters * cluster_size - comm_ctas
+                )
+                eff_clusters = min(eff_clusters, avail_sms // cluster_size)
+            if c.group_hint is not None:
+                group_hint = c.group_hint
+            else:
+                routed_per_rank = c.num_tokens_per_rank * c.num_topk
+                group_hint = wave_aligned_swapab_group_hint(
+                    max_active_clusters=eff_clusters,
+                    intermediate_gateup=c.fc1_out,
+                    tile_m=c.mma_tiler_mnk[0],
+                    token_tile=c.mma_tiler_mnk[1],
+                    cluster_m=c.cluster_shape_mnk[0],
+                    experts_per_rank=c.num_experts_per_rank,
+                    mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                    routed_tokens_per_rank=routed_per_rank,
+                )
+            kernel = Sm90MegaMoESwapABBf16PushKernel(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                token_padding_block=token_padding_block,
+                sf_padding_block=max(32, token_padding_block),
+                static_expert_shape=static_expert_shape,
+                ab_dtype=cutlass.BFloat16,
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_topk_in_fc1,
+                epi_flag_batch=c.epi_flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                data_pusher_cta_count=c.push_data_pushers,
+                compact_activation=c.push_compact_activation,
+                use_pdl=c.push_use_pdl,
+                load_balance_mode=c.load_balance_mode,
+            )
+            kernel.set_fc1_weight_layout(c.fc1_weight_layout)
+            launch_clusters = eff_clusters
+        else:
+            eff_clusters = max(1, int(max_active_clusters * c.cluster_scale))
+            group_hint = c.group_hint
+            if (
+                group_hint is None
+                and c.swap_ab
+                and not c.generate_c
+                and not c.deterministic
+            ):
+                from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                    wave_aligned_swapab_group_hint,
+                )
+
+                routed_per_rank = c.num_tokens_per_rank * c.num_topk
+                group_hint = wave_aligned_swapab_group_hint(
+                    max_active_clusters=eff_clusters,
+                    intermediate_gateup=c.fc1_out,
+                    tile_m=c.mma_tiler_mnk[0],
+                    token_tile=c.mma_tiler_mnk[1],
+                    cluster_m=c.cluster_shape_mnk[0],
+                    experts_per_rank=c.num_experts_per_rank,
+                    mean_tokens_per_expert=routed_per_rank / c.num_experts_per_rank,
+                    routed_tokens_per_rank=routed_per_rank,
+                )
+            elif group_hint is None:
+                group_hint = max_active_clusters
+            kernel_cls = (
+                Sm90MegaMoESwapABBf16Kernel if c.swap_ab else Sm90MegaMoEBf16Kernel
+            )
+            kernel = kernel_cls(
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                use_2cta_instrs=c.use_2cta_instrs,
+                group_hint=group_hint,
+                token_padding_block=token_padding_block,
+                load_balance_mode=c.load_balance_mode,
+                static_expert_shape=static_expert_shape,
+                force_static_sched=c.force_static_sched,
+                clc_bundle_size=c.clc_bundle_size,
+                num_sched_stages=c.num_sched_stages,
+                ab_dtype=cutlass.BFloat16,
+                pingpong=c.pingpong,
+                world_size=c.world_size,
+                local_rank=c.rank,
+                num_topk=c.num_topk,
+                max_tokens_per_rank=c.num_tokens_per_rank,
+                hidden=c.hidden,
+                fc2_in_kernel_topk_reduce=c.in_kernel_fc2_reduce,
+                apply_topk_in_fc1=c.apply_topk_in_fc1,
+                token_back_mode=c.resolved_token_back_mode,
+                epi_flag_batch=c.epi_flag_batch,
+                flag_batch=c.flag_batch,
+                gate_up_clamp=self._gate_up_clamp,
+                fc1_store_offload=c.fc1_store_offload,
+                fc1_early_done_publish=c.fc1_early_done_publish,
+                active_dispatch_warps=c.active_dispatch_warps,
+                fold_producer_warps=c.fold_producer_warps,
+                generate_c=c.generate_c,
+                tail_split_pairs=c.tail_split_pairs,
+                deterministic=c.deterministic,
+                rank_dedup=c.rank_dedup,
+                rank_return_dtype=c.rank_return_dtype,
+                rank_source_stripe_rows=c.rank_source_stripe_rows,
+            )
+            kernel.set_fc1_weight_layout(c.fc1_weight_layout)
+            launch_clusters = max(
+                1, int(max_active_clusters * self.config.cluster_scale)
+            )
 
         local_ws_bytes, shared_ws_bytes = kernel.get_workspace_sizes()
         local_workspace = torch.zeros(
@@ -640,7 +820,7 @@ class MegaMoEHopperBf16Frontend:
                 device="cuda",
             )
         compile_kwargs = self._build_mega_runtime_kwargs(inputs, mega)
-        compile_kwargs["max_active_clusters"] = max_active_clusters
+        compile_kwargs["max_active_clusters"] = launch_clusters
         if c.enable_iket:
             compile_kwargs["options"] = "iket"
 
@@ -800,7 +980,6 @@ class MegaMoEHopperBf16Frontend:
         token_tensors = (
             ("topk_idx", inputs.topk_idx),
             ("topk_weights", inputs.topk_weights),
-            ("output_activation", inputs.output_activation),
         )
         for name, tensor in token_tensors:
             _require_cuda(name, tensor)
@@ -810,7 +989,20 @@ class MegaMoEHopperBf16Frontend:
                     f"activation.shape[0] ({buf_tokens})."
                 )
 
-        if inputs.output_activation.shape != (buf_tokens, c.hidden):
+        _require_cuda("output_activation", inputs.output_activation)
+        out_shape = tuple(inputs.output_activation.shape)
+        allow_partial_output = (
+            not c.in_kernel_fc2_reduce and c.rank_dedup == "off" and not c.generate_c
+        )
+        if (
+            allow_partial_output
+            and len(out_shape) == 2
+            and 0 < out_shape[0] <= buf_tokens
+        ):
+            # Direct output: the standalone TopkReduce grid follows
+            # output_activation.shape[0], so a partial-batch caller buffer is valid.
+            out_shape = (buf_tokens, out_shape[1])
+        if out_shape != (buf_tokens, c.hidden):
             raise ValueError(
                 "output_activation must have shape "
                 f"({buf_tokens}, {c.hidden}), "
@@ -1024,6 +1216,11 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
     fc1_early_done_publish: bool = False,
     fold_producer_warps: bool = True,
     generate_c: bool = False,
+    deterministic: bool = False,
+    rank_dedup: str = "off",
+    rank_return_dtype: str = "bf16",
+    rank_source_stripe_rows: int = 0,
+    fc1_weight_layout: str = "interleaved",
     apply_topk_in_fc1: bool = True,
     load_balance_mode: Literal["static", "atomic_counter"] = "static",
     # None = the heuristic table's per-bucket value (manual geometry: the
@@ -1034,6 +1231,8 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperBf16SymmBuffer:
     """Allocate symmetric-heap inputs + combine staging for one SM90 BF16 session.
 
@@ -1092,6 +1291,13 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             pingpong=pingpong,
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mnk=cluster_shape_mnk,
+            hidden=hidden,
+            intermediate=2 * intermediate,
+            world_size=world_size,
+            num_total_experts=num_total_experts,
+            num_topk=num_topk,
+            generate_c=generate_c,
+            deterministic=deterministic,
         )
         launch = selection.config
         swap_ab = launch.swap_ab
@@ -1111,7 +1317,16 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             resolve_knobs,
         )
 
-        geometry = default_knobs(num_max_tokens)
+        geometry = default_knobs(
+            num_max_tokens,
+            world_size=world_size,
+            num_experts=num_total_experts,
+            num_topk=num_topk,
+            hidden=hidden,
+            intermediate=intermediate,
+            generate_c=generate_c,
+            deterministic=deterministic,
+        )
         if isinstance(knobs, dict):
             resolved = dict(knobs)
         else:
@@ -1131,6 +1346,10 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             "group_hint": geometry.pop("group_hint"),
             "tail_split_pairs": geometry.pop("tail_split_pairs"),
         }
+        # The workload policy's scheduling companions travel the same way.
+        for name in ("epi_flag_batch", "cluster_scale"):
+            if name in geometry:
+                table_defaults[name] = geometry.pop(name)
         cached_geometry = {k: resolved[k] for k in GEOMETRY_KNOBS if k in resolved}
         if any(geometry[k] != v for k, v in cached_geometry.items()):
             table_defaults = {}
@@ -1151,6 +1370,145 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
             knob_overrides.pop("group_hint", None)
         if tail_split_pairs is not None:
             knob_overrides.pop("tail_split_pairs", None)
+        if cluster_scale is not None:
+            knob_overrides.pop("cluster_scale", None)
+
+    env_dispatch_mode = (
+        os.environ.get("FLASHINFER_MOE_EP_DISPATCH_MODE", "").strip().lower()
+    )
+    requested_dispatch_mode = (
+        env_dispatch_mode
+        if (dispatch_mode == "auto" and env_dispatch_mode in ("auto", "pull", "push"))
+        else dispatch_mode
+    )
+    if requested_dispatch_mode not in ("auto", "pull", "push"):
+        raise ValueError(
+            f"dispatch_mode must be 'auto', 'pull', or 'push', got {requested_dispatch_mode!r}"
+        )
+
+    if rank_dedup == "auto":
+        rank_dedup = "off"
+        if (
+            not manual_geometry
+            and not isinstance(knobs, dict)
+            and knobs != "auto"
+            and not in_kernel_fc2_reduce
+            and not token_back_by_dispatch
+            and token_back_mode is None
+            and knob_overrides.get("token_back_mode", "epi_warps") == "epi_warps"
+            and group_hint is None
+            and fold_producer_warps
+            and active_dispatch_warps == 1
+        ):
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+                workload_from_forward_context,
+            )
+            from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_bf16.heuristic_config import (
+                select_heuristic_config as _select_bf16_heuristic,
+                select_hopper_bf16_comm_policy,
+            )
+
+            bf16_wl = workload_from_forward_context(
+                num_max_tokens,
+                num_topk=num_topk,
+                world_size=world_size,
+                num_total_experts=num_total_experts,
+                hidden=hidden,
+                intermediate_gateup=2 * intermediate,
+            )
+            bf16_sel = _select_bf16_heuristic(
+                num_max_tokens,
+                hidden=hidden,
+                intermediate=2 * intermediate,
+                world_size=world_size,
+                num_total_experts=num_total_experts,
+                num_topk=num_topk,
+                generate_c=generate_c,
+                deterministic=deterministic,
+            )
+            dev_name = (
+                torch.cuda.get_device_name(torch.cuda.current_device())
+                if torch.cuda.is_available()
+                else ""
+            )
+            comm_policy = select_hopper_bf16_comm_policy(
+                bf16_wl,
+                device_name=dev_name,
+                inference_dispatch_stripe_rows=bf16_sel.config.inference_dispatch_stripe_rows,
+                generate_c=generate_c,
+                deterministic=deterministic,
+                rank_return_dtype=rank_return_dtype,
+            )
+            if comm_policy.rank_dedup != "off":
+                rank_dedup = comm_policy.rank_dedup
+                if rank_source_stripe_rows == 0:
+                    rank_source_stripe_rows = comm_policy.rank_source_stripe_rows
+
+    resolved_dispatch_mode: Literal["pull", "push"] = "pull"
+    push_compact_activation = False
+    push_data_pushers = 1
+    push_sm_reserve: Literal["all", "resident", "none"] = (
+        "all" if num_max_tokens <= 2 else "resident"
+    )
+    push_use_pdl = True
+
+    if requested_dispatch_mode in ("auto", "push"):
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.workload import (
+            select_hopper_bf16_push_policy,
+            validate_hopper_dispatch_mode,
+            workload_from_forward_context,
+        )
+
+        push_workload = workload_from_forward_context(
+            num_max_tokens,
+            num_topk=num_topk,
+            world_size=world_size,
+            num_total_experts=num_total_experts,
+            hidden=hidden,
+            intermediate_gateup=2 * intermediate,
+        )
+        push_policy = select_hopper_bf16_push_policy(
+            push_workload,
+            generate_c=generate_c,
+            deterministic=deterministic,
+        )
+        effective_tb = (
+            knob_overrides.get("token_back_mode", token_back_mode)
+            if not token_back_by_dispatch
+            else "reuse_dispatch_warps"
+        )
+        push_eligible = (
+            not generate_c
+            and not deterministic
+            and not manual_geometry
+            and not isinstance(knobs, dict)
+            and knobs != "auto"
+            and rank_dedup == "off"
+            and not in_kernel_fc2_reduce
+            and effective_tb in (None, "epi_warps")
+            and fold_producer_warps
+            and active_dispatch_warps == 1
+        )
+        if requested_dispatch_mode == "push":
+            validate_hopper_dispatch_mode(
+                "push", generate_c=generate_c, deterministic=deterministic
+            )
+            resolved_dispatch_mode = "push"
+        elif push_eligible and push_policy is not None:
+            resolved_dispatch_mode = "push"
+
+        if resolved_dispatch_mode == "push":
+            if push_policy is not None and not manual_geometry:
+                swap_ab = True
+                pingpong = False
+                mma_tiler_mnk = push_policy.mma_tiler_mnk
+                cluster_shape_mnk = push_policy.cluster_shape_mnk
+                tail_split_pairs = False
+                push_sm_reserve = push_policy.sm_reserve
+                push_data_pushers = push_policy.data_pushers
+                knob_overrides.pop("group_hint", None)
+                knob_overrides.pop("tail_split_pairs", None)
+                knob_overrides.pop("token_back_mode", None)
 
     cfg = MegaMoEHopperBf16Config(
         rank=rank,
@@ -1173,6 +1531,11 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
         fc1_early_done_publish=fc1_early_done_publish,
         fold_producer_warps=fold_producer_warps,
         generate_c=generate_c,
+        deterministic=deterministic,
+        rank_dedup=rank_dedup,
+        rank_return_dtype=rank_return_dtype,
+        rank_source_stripe_rows=rank_source_stripe_rows,
+        fc1_weight_layout=fc1_weight_layout,
         apply_topk_in_fc1=apply_topk_in_fc1,
         load_balance_mode=load_balance_mode,
         group_hint=group_hint,
@@ -1181,6 +1544,12 @@ def get_symm_buffer_for_hopper_bf16_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
+        dispatch_mode=resolved_dispatch_mode,
+        push_compact_activation=push_compact_activation,
+        push_data_pushers=push_data_pushers,
+        push_sm_reserve=push_sm_reserve,
+        push_use_pdl=push_use_pdl,
     )
     if knob_overrides:
         # Non-geometry knobs from the cache/dict (token_back_mode,
@@ -1250,6 +1619,35 @@ def _build_inputs(
     )
 
 
+def _bf16_reducer_can_write(
+    y: Optional[torch.Tensor],
+    n: int,
+    frontend: MegaMoEHopperBf16Frontend,
+) -> bool:
+    """Whether the standalone top-k reducer may store directly into ``y``."""
+    c = frontend.config
+    return (
+        y is not None
+        and n > 0
+        and not c.in_kernel_fc2_reduce
+        and c.rank_dedup == "off"
+        and not c.generate_c
+        and y.is_cuda
+        and y.device.index == torch.cuda.current_device()
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+
+
+def _forget_bf16_caller_output_launch(frontend: MegaMoEHopperBf16Frontend) -> None:
+    mega = frontend._mega
+    if mega is not None:
+        mega.launch_key = None
+        mega.launch_kwargs = None
+        mega.launch_output = None
+        mega.launch_exe = None
+
+
 def hopper_bf16_mega_moe(
     y: Optional[torch.Tensor],
     transformed_l1: TransformedBf16Weights,
@@ -1261,6 +1659,7 @@ def hopper_bf16_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     sync: bool = False,
+    direct_output: bool = False,
 ) -> Optional[torch.Tensor]:
     """Launch the fused SM90 BF16 MegaMoE kernel (dispatch + fc1 + fc2 + combine).
 
@@ -1320,16 +1719,34 @@ def hopper_bf16_mega_moe(
 
     inputs = _build_inputs(symm_buffer, transformed_l1, transformed_l2)
 
-    # Launch the full padded buffer (topk_idx[n:] == -1 marks the pad rows)
-    # and copy the live [:n] rows out -- matches the reference driver.
-    out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+    direct = direct_output and _bf16_reducer_can_write(y, n, symm_buffer._frontend)
+    if direct:
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+            adopt_launch,
+            launch_cached,
+        )
+
+        inputs.output_activation = y
+        if launch_cached(symm_buffer._frontend, inputs):
+            out = y
+        else:
+            try:
+                out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
+                adopt_launch(symm_buffer._frontend, inputs)
+            finally:
+                _forget_bf16_caller_output_launch(symm_buffer._frontend)
+    else:
+        # Launch the full padded buffer (topk_idx[n:] == -1 marks the pad rows)
+        # and copy the live [:n] rows out -- matches the reference driver.
+        out = symm_buffer._frontend.run(inputs, num_tokens=None, sync=False)
     if y is None:
         # Zero-copy: the caller consumes the workspace view under stream
         # ordering (valid until the next launch on this session's buffers).
         result = out[:n]
     else:
         result = None
-        y.copy_(out[:n])
+        if not direct:
+            y.copy_(out[:n])
     if sync and not torch.cuda.is_current_stream_capturing():
         torch.cuda.synchronize()
     return result

@@ -82,8 +82,8 @@ kernel_cake_trtllm_mla_blackwell_70c928af75813dc1cb03(int* __restrict__ seq_lens
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     int tid_1 = tid;
     int padded = (total_rows + 128 - 1) / 128 * 128;
-    int reqs[2];
-    int offs[2];
+    alignas(8) int reqs[2];
+    alignas(8) int offs[2];
     #pragma unroll
     for (int s = 0; s < 2; s++) {
         int div_row = tid_1 + s * 512;
@@ -95,7 +95,7 @@ kernel_cake_trtllm_mla_blackwell_70c928af75813dc1cb03(int* __restrict__ seq_lens
         reqs[s] = b;
     }
     asm volatile("griddepcontrol.wait;" ::: "memory");
-    int lens[2];
+    alignas(8) int lens[2];
     #pragma unroll
     for (int s_1 = 0; s_1 < 2; s_1++) {
         lens[s_1] = seq_lens[reqs[s_1]] - q_len + offs[s_1] + 1;
@@ -126,16 +126,16 @@ kernel_cake_trtllm_mla_blackwell_70c928af75813dc1cb03(int* __restrict__ seq_lens
     int row0 = blockIdx.x * 64 + warp * 4;
     if (row0 < total_rows) {
         int lane_1 = lane;
-        unsigned int mine[4];
+        alignas(8) unsigned int mine[4];
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mine[0])), "=r"(*reinterpret_cast<uint32_t*>(&mine[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mine[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mine[(0) + 3]))
             : "r"(keys_addr + (unsigned int)(row0 * 4)) : "memory");
-        unsigned int mine_lens[4];
+        alignas(8) unsigned int mine_lens[4];
         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
             : "=r"(*reinterpret_cast<uint32_t*>(&mine_lens[0])), "=r"(*reinterpret_cast<uint32_t*>(&mine_lens[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&mine_lens[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&mine_lens[(0) + 3]))
             : "r"(row_lens_addr + (unsigned int)(row0 * 4)) : "memory");
-        unsigned int below[4] = {0};
-        unsigned int quad[4];
+        alignas(8) unsigned int below[4] = {0};
+        alignas(8) unsigned int quad[4];
         #pragma unroll 2
         for (int j = 0; j < padded; j += 128) {
             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"

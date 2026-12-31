@@ -515,8 +515,12 @@ class W4A8CompactMicroProjectionKernel:
         while task < num_pairs * projection_tiles:
             pair = task // projection_tiles
             projection_tile = task % projection_tiles
-            expert = topk_ids[Int64(pair)].to(Int32)
-            if expert >= Int32(0) and expert < Int32(alpha.shape[0]):
+            # Check the id at its stored width (int32 or int64) before narrowing.
+            stored = Int64(topk_ids[Int64(pair)])
+            expert = Int32(-1)
+            if stored >= Int64(0) and stored < Int64(alpha.shape[0]):
+                expert = Int32(stored)
+            if expert >= Int32(0):
                 self._run_task(
                     a_words,
                     scale_words,
