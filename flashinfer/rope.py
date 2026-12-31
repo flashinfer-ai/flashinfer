@@ -1477,6 +1477,12 @@ def rope_quantize_fp8(
             )
         if cos_sin_cache.dtype != torch.float32:
             raise ValueError("cos_sin_cache should be float32")
+        rope_dim = q_rope.shape[-1]
+        if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != rope_dim:
+            raise ValueError(
+                f"cos_sin_cache must have shape (max_seq_len, {rope_dim}), "
+                f"got {tuple(cos_sin_cache.shape)}"
+            )
         capability = get_compute_capability(q_rope.device)
         # cuda.tile (tileiras) has no FP8 lowering for sm_89 despite Ada hardware support.
         if capability < (9, 0):
@@ -1507,6 +1513,12 @@ def rope_quantize_fp8(
 
     if cos_sin_cache.dtype != torch.float32:
         raise ValueError("cos_sin_cache should be float32")
+    rope_dim = q_rope.shape[-1]
+    if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != rope_dim:
+        raise ValueError(
+            f"cos_sin_cache must have shape (max_seq_len, {rope_dim}), "
+            f"got {tuple(cos_sin_cache.shape)}"
+        )
 
     # Allow None for nope tensors and normalize to size-0 tensors with correct shapes
     nnz = q_rope.shape[0]
@@ -1690,6 +1702,12 @@ def rope_quantize_fp8_append_paged_kv_cache(
     """
     if cos_sin_cache.dtype != torch.float32:
         raise ValueError("cos_sin_cache should be float32")
+    rope_dim = q_rope.shape[-1]
+    if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != rope_dim:
+        raise ValueError(
+            f"cos_sin_cache must have shape (max_seq_len, {rope_dim}), "
+            f"got {tuple(cos_sin_cache.shape)}"
+        )
 
     # Detect architecture
     is_mla = k_rope.ndim == 2
@@ -1769,6 +1787,24 @@ def rope_quantize_fp8_append_paged_kv_cache(
             raise ValueError(
                 "GQA/MHA expects a V tensor, but got None. "
                 "Only MLA uses None for V (compressed KV representation)."
+            )
+        if v.ndim != 3:
+            raise ValueError(
+                f"v must be 3D (nnz, num_kv_heads, head_dim), got {v.ndim}D"
+            )
+        expected_head_dim = rope_dim + q_nope.shape[-1]
+        if v.shape[-1] != expected_head_dim:
+            raise ValueError(
+                f"v last dim must equal rope_dim + no_rope_dim ({expected_head_dim}), "
+                f"got {v.shape[-1]}"
+            )
+        if v.dtype != q_rope.dtype:
+            raise ValueError(
+                f"v dtype ({v.dtype}) must match q_rope dtype ({q_rope.dtype})"
+            )
+        if v.stride(-1) != 1:
+            raise ValueError(
+                f"v must be contiguous along the last dimension, got stride {v.stride(-1)}"
             )
         if k_cache.dtype != quantize_dtype or v_cache.dtype != quantize_dtype:
             raise ValueError(

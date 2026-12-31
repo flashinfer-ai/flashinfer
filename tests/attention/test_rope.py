@@ -2387,6 +2387,91 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         )
 
 
+@pytest.mark.parametrize("bad_shape", [(8, 64), (8, 16), (32,), (1, 8, 32)])
+def test_rope_quantize_fp8_rejects_invalid_cos_sin_cache_shape(bad_shape):
+    # cos_sin_cache must be 2D with width == rope_dim so the kernel does not
+    # index into another position's row; validated before any JIT/kernel work.
+    nnz, heads, rope_dim = 4, 2, 32
+    q = torch.ones((nnz, heads, rope_dim), dtype=torch.bfloat16)
+    k = torch.ones((nnz, heads, rope_dim), dtype=torch.bfloat16)
+    pos = torch.arange(nnz, dtype=torch.int32)
+    cos_sin = torch.zeros(bad_shape, dtype=torch.float32)
+
+    with pytest.raises(
+        ValueError, match=r"cos_sin_cache must have shape \(max_seq_len, 32\)"
+    ):
+        flashinfer.rope.rope_quantize_fp8(q, k, None, None, cos_sin, pos)
+
+    v = torch.ones((nnz, heads, rope_dim), dtype=torch.bfloat16)
+    k_cache = torch.zeros((2, 16, heads, rope_dim), dtype=torch.float8_e4m3fn)
+    v_cache = torch.zeros((2, 16, heads, rope_dim), dtype=torch.float8_e4m3fn)
+    kv_indices = torch.tensor([0, 1], dtype=torch.int32)
+    kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
+    batch_indices = torch.zeros((nnz,), dtype=torch.int32)
+    positions = torch.arange(nnz, dtype=torch.int32)
+
+    with pytest.raises(
+        ValueError, match=r"cos_sin_cache must have shape \(max_seq_len, 32\)"
+    ):
+        flashinfer.rope.rope_quantize_fp8_append_paged_kv_cache(
+            q,
+            k,
+            None,
+            None,
+            v,
+            cos_sin,
+            pos,
+            (k_cache, v_cache),
+            kv_indices,
+            kv_indptr,
+            batch_indices,
+            positions,
+        )
+
+
+def test_rope_quantize_fp8_append_paged_kv_cache_rejects_invalid_v():
+    nnz, heads, rope_dim = 4, 2, 32
+    q = torch.ones((nnz, heads, rope_dim), dtype=torch.bfloat16)
+    k = torch.ones((nnz, heads, rope_dim), dtype=torch.bfloat16)
+    cos_sin = torch.zeros((8, rope_dim), dtype=torch.float32)
+    pos = torch.arange(nnz, dtype=torch.int32)
+    k_cache = torch.zeros((2, 16, heads, rope_dim), dtype=torch.float8_e4m3fn)
+    v_cache = torch.zeros((2, 16, heads, rope_dim), dtype=torch.float8_e4m3fn)
+    kv_indices = torch.tensor([0, 1], dtype=torch.int32)
+    kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
+    batch_indices = torch.zeros((nnz,), dtype=torch.int32)
+    positions = torch.arange(nnz, dtype=torch.int32)
+
+    def _call(v_tensor):
+        return flashinfer.rope.rope_quantize_fp8_append_paged_kv_cache(
+            q,
+            k,
+            None,
+            None,
+            v_tensor,
+            cos_sin,
+            pos,
+            (k_cache, v_cache),
+            kv_indices,
+            kv_indptr,
+            batch_indices,
+            positions,
+        )
+
+    # Wrong dtype (float32 v with bfloat16 q/k)
+    with pytest.raises(ValueError, match=r"v dtype .* must match q_rope dtype"):
+        _call(torch.ones((nnz, heads, rope_dim), dtype=torch.float32))
+
+    # Non-contiguous last dimension (stride(-1) != 1)
+    v_strided = torch.ones((nnz, heads, rope_dim * 2), dtype=torch.bfloat16)[..., ::2]
+    with pytest.raises(ValueError, match=r"contiguous along the last dimension"):
+        _call(v_strided)
+
+    # Mismatched last dimension (head_dim != rope_dim + no_rope_dim)
+    with pytest.raises(ValueError, match=r"v last dim must equal"):
+        _call(torch.ones((nnz, heads, rope_dim * 2), dtype=torch.bfloat16))
+
+
 if __name__ == "__main__":
     # test_rope(2, 1, 8, 8, 1, 128, "llama", 1.0, False)
     # test_rope_pos_ids(2, 1, 8, 8, 1, 128, "llama31", 1.0, False)
