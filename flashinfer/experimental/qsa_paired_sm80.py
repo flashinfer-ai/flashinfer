@@ -6,14 +6,37 @@ import triton.language as tl
 
 
 @triton.jit
-def _mark(Indices, Bits, WORDS: tl.constexpr):
+def _mark(
+    Indices, Bits, Requests, Table, Pages, LIMIT: tl.constexpr, WORDS: tl.constexpr
+):
     row = tl.program_id(0)
     col = tl.arange(0, 512)
-    ids = tl.load(Indices + row * 2052 + col * 4) // 4
+    base = Indices + row * 2052
+    start = tl.load(base + col * 4)
+    valid = (start >= 0) & (start <= LIMIT - 4) & ((start & 3) == 0)
+    for i in tl.static_range(1, 4):
+        valid &= tl.load(base + col * 4 + i) == start + i
+    ids = start >> 2
+    count = tl.load(base + 2051)
+    ok = (tl.load(Requests + row) == 0) & (count >= 2048) & (count <= 2051)
+    first = tl.load(base + 2048)
+    for i in tl.static_range(3):
+        token = tl.load(base + 2048 + i)
+        active = 2048 + i < count
+        in_range = (token >= 0) & (token < LIMIT)
+        page = tl.load(Table + token // 16, active & in_range, 0)
+        ok &= tl.where(
+            active,
+            in_range & (token == first + i) & (page >= 0) & (page < Pages),
+            token == -1,
+        )
+    # A causal tail starts at the next open block.
+    ok &= (first == -1) | ((first & 3) == 0)
+    valid &= (first == -1) | (start < first)
     tl.atomic_or(
         Bits + row * WORDS + (ids >> 5),
         1 << (ids & 31),
-        mask=(ids >= 0) & (ids < WORDS * 32),
+        mask=valid & ok,
         sem="relaxed",
     )
 
@@ -34,7 +57,9 @@ def _compact(Bits, Blocks, Counts, Table, pages, width, WORDS: tl.constexpr):
     keep = (tag != 0).to(tl.int32)
     rank = tl.cumsum(keep, 0)
     tl.store(Blocks + pair * 1024 + rank - 1, physical + tag, tag != 0)
-    tl.store(Counts + pair, tl.sum(keep, 0))
+    # Missing, invalid and repeated blocks all reduce the bitmap cardinality.
+    complete = (tl.sum(tag & 1, 0) == 512) & (tl.sum(tag & 2, 0) == 1024)
+    tl.store(Counts + pair, tl.where(complete, tl.sum(keep, 0), -1))
 
 
 @triton.jit
@@ -64,7 +89,9 @@ def _attend(
     mx = tl.full((16,), -float("inf"), tl.float32)
     z = tl.full((16,), 0.0, tl.float32)
     acc = tl.full((16, 256), 0.0, tl.float32)
-    end = tl.load(Counts + pair) * 4
+    # A rejected pair runs no tiles, including the two partial tails.
+    count_blocks = tl.load(Counts + pair)
+    end = tl.where(count_blocks < 0, -64, count_blocks * 4)
     tail = (tl.arange(0, 64) - end) & 63
     # A partial final block belongs only to its source row.
     use_tail = (tail >= 0) & (tail < 6)
@@ -129,17 +156,14 @@ def paired_prefill(q, k, v, indices, table, requests, gate, out):
         raise ValueError(
             "Expected an even number of rows and 16 query heads of size 256"
         )
+    if k.ndim != 4 or table.ndim != 2:
+        raise ValueError("Expected rank-4 caches and a rank-2 page table")
     if k.shape[0] > 262144:
         raise ValueError("Paired QSA uses 32-bit cache offsets")
     limit = table.shape[-1] * 16
     if table.shape != (1, limit // 16) or requests.shape != (n,):
         raise ValueError("Expected exactly one request")
-    if (
-        k.ndim != 4
-        or k.shape[1:] != (16, 2, 256)
-        or v.shape != k.shape
-        or k.shape[0] == 0
-    ):
+    if k.shape[1:] != (16, 2, 256) or v.shape != k.shape or k.shape[0] == 0:
         raise ValueError("Expected nonempty NHD caches with 16-token pages")
     if gate is None or gate.shape != q.shape or out.shape != q.shape:
         raise ValueError("Output and gate must match the query shape")
@@ -161,10 +185,12 @@ def paired_prefill(q, k, v, indices, table, requests, gate, out):
         counts = torch.empty((n // 2,), dtype=torch.int32, device=q.device)
         partial = torch.empty((n, 16, 4, 256), dtype=torch.float32, device=q.device)
         stats = torch.empty((n, 16, 4, 2), dtype=torch.float32, device=q.device)
-        _mark[(n,)](indices, bits, words)
+        _mark[(n,)](indices, bits, requests, table, k.shape[0], limit, words)
         _compact[(n // 2,)](
             bits, blocks, counts, table, k.shape[0], table.shape[1], words
         )
+        if not torch.cuda.is_current_stream_capturing() and (counts < 0).any().item():
+            raise ValueError("Invalid paired QSA selection or request metadata")
         _attend[(n // 2, 2, splits)](
             q,
             k,

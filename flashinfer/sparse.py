@@ -2964,7 +2964,10 @@ def qsa_sparse_paged_attention(
         and 128 to 1024 page table entries. Each row must begin with 512
         unique complete aligned four-token blocks in token order within
         each block, then up to three causal tokens, then padding and a
-        valid count of 2048 to 2051. The caller guarantees this layout.
+        valid count of 2048 to 2051. Use -1 padding and map every selected
+        page. The tail starts at the open four-token block. Eager calls
+        synchronize to reject malformed selections. During CUDA graph
+        replay, invalid pairs produce zero output for both rows.
         ``"specialized"`` runs the agent-generated SM107 Triton kernel for FP8
         caches at the Qwen QSA TP4 geometry (see Notes); it is never silently swapped and
         never falls back: a call it cannot serve
