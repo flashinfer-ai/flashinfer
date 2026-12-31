@@ -793,18 +793,21 @@ class GmemCResource(MemoryResource):
             Float32(0.0),
             Float32(0.0),
         )
-        gate_scaled0, gate_scaled1 = self._fmul2(
-            gate0,
-            gate1,
-            scale_gate,
-            scale_gate,
-        )
-        neg0, neg1 = self._fmul2(
-            gate_scaled0,
-            gate_scaled1,
-            Float32(-1.4426950408889634),
-            Float32(-1.4426950408889634),
-        )
+        # Match the FP32 rounding points of the packed Rubin NVFP4 epilogue.
+        # Changing the sigmoid argument by one ULP can change a whole E4M3 block.
+        if cutlass.const_expr(self.cfg.is_rubin_nvfp4_swiglu_output):
+            neg_scale = scale_gate * Float32(-1.4426950408889634)
+            neg0, neg1 = self._fmul2(gate0, gate1, neg_scale, neg_scale)
+        else:
+            gate_scaled0, gate_scaled1 = self._fmul2(
+                gate0, gate1, scale_gate, scale_gate
+            )
+            neg0, neg1 = self._fmul2(
+                gate_scaled0,
+                gate_scaled1,
+                Float32(-1.4426950408889634),
+                Float32(-1.4426950408889634),
+            )
         exp0 = cute.math.exp2(neg0, fastmath=True)
         exp1 = cute.math.exp2(neg1, fastmath=True)
         denom0, denom1 = self._fadd2(
@@ -3950,7 +3953,9 @@ class GmemCResource(MemoryResource):
             output_scale0 = Float32(0.0)
         if sf_rounded1 == Float32(0.0):
             output_scale1 = Float32(0.0)
-        if cutlass.const_expr(self.cfg.uses_global_scales):
+        if cutlass.const_expr(
+            self.cfg.uses_global_scales and not self.cfg.is_rubin_nvfp4_swiglu_output
+        ):
             output_scale0, output_scale1 = self._fmul2(
                 output_scale0,
                 output_scale1,
@@ -4188,6 +4193,11 @@ class GmemCResource(MemoryResource):
             output_scale1,
             output_scale1,
         )
+        # Keep the E4M3 scale unchanged. Round the product with its reciprocal
+        # before applying scale_c, including at E2M1 halfway points.
+        if cutlass.const_expr(self.cfg.is_rubin_nvfp4_swiglu_output):
+            scaled00, scaled01 = self._fmul2(scaled00, scaled01, scale_c, scale_c)
+            scaled10, scaled11 = self._fmul2(scaled10, scaled11, scale_c, scale_c)
         # NVVM's e2m1x2 conversion operand order maps the second source to the
         # low nibble.  Store row0 in the low nibble to match trtllm-gen packing.
         packed0 = _convert_f32x2_to_e2m1x2(scaled01, scaled00)

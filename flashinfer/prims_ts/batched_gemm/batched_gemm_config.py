@@ -1421,6 +1421,20 @@ class BatchedGemmConfig:
         return (self.is_fp8_mma or self.is_nvfp4_mma) and self.use_per_token_sf_b != 0
 
     @property
+    def is_rubin_nvfp4_swiglu_output(self) -> bool:
+        """Packed Rubin SwiGLU with NVFP4 input, output and global scales."""
+        return (
+            self.is_rubin
+            and self.is_nvfp4_mma
+            and self.is_swap_ab
+            and self.dtype_c == int(DType.E2M1)
+            and self.uses_global_scales
+            and not self.has_per_token_sf_b
+            and self.act_kind == int(ActKind.SWIGLU)
+            and not self.has_swiglu_oai_params
+        )
+
+    @property
     def has_swiglu_oai_params(self) -> bool:
         """True when any runtime per-expert SwiGLU-OAI parameter is active."""
         return self.act_kind == int(ActKind.SWIGLU) and self.has_gemm1_activation_params
