@@ -21,7 +21,7 @@ and MXFP4 quantization kernels.
 
 import cutlass
 import cutlass.cute as cute
-from typing import Tuple
+from typing import Tuple, Union
 
 from cutlass import Float32, Int32, Int64, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
@@ -541,26 +541,27 @@ def reduce_max_4threads(val: Float32) -> Float32:
 
 @cute.jit
 def compute_sf_index_swizzled_128x4_gpu(
-    row_idx: Int32,
+    row_idx: Union[Int32, Int64],
     col_idx: Int32,
     padded_cols: Int32,
 ) -> Int64:
     """Compute swizzled 128x4 scale factor index on GPU."""
     kColumnGroup0Size = Int32(4)
-    kRowGroup0Size = Int32(32)
-    kRowGroup1Size = Int32(128)
+    kRowGroup0Size = Int64(32)
+    kRowGroup1Size = Int64(128)
+    row_idx_64 = Int64(row_idx)
 
     columnIdxInGroup0 = col_idx % kColumnGroup0Size
     columnGroupIdx = col_idx // kColumnGroup0Size
     columnGroupStride = Int32(512)
 
-    rowIdxInGroup0 = row_idx % kRowGroup0Size
-    rowIdxInGroup1 = (row_idx % kRowGroup1Size) // kRowGroup0Size
-    rowGroupIdx = row_idx // kRowGroup1Size
+    rowIdxInGroup0 = Int32(row_idx_64 % kRowGroup0Size)
+    rowIdxInGroup1 = Int32((row_idx_64 % kRowGroup1Size) // kRowGroup0Size)
+    rowGroupIdx = row_idx_64 // kRowGroup1Size
 
     rowGroup1Stride = Int32(4)
     rowGroup0Stride = Int32(16)
-    rowGroupStride = Int64(kRowGroup1Size) * Int64(padded_cols)
+    rowGroupStride = kRowGroup1Size * Int64(padded_cols)
 
     offset = (
         Int64(
@@ -569,7 +570,7 @@ def compute_sf_index_swizzled_128x4_gpu(
             + rowIdxInGroup0 * rowGroup0Stride
             + rowIdxInGroup1 * rowGroup1Stride
         )
-        + Int64(rowGroupIdx) * rowGroupStride
+        + rowGroupIdx * rowGroupStride
     )
 
     return offset
@@ -577,7 +578,7 @@ def compute_sf_index_swizzled_128x4_gpu(
 
 @cute.jit
 def compute_sf_index_swizzled_8x4_gpu(
-    row_idx: Int32,
+    row_idx: Union[Int32, Int64],
     col_idx: Int32,
     padded_cols: Int32,
 ) -> Int64:
@@ -586,18 +587,19 @@ def compute_sf_index_swizzled_8x4_gpu(
     Layout: [numMTiles, numKTiles, 8 (mTile), 4 (kTile)]
     Tile size: 32 elements (8 rows x 4 cols).
     """
-    kMTileSize = Int32(8)
+    kMTileSize = Int64(8)
     kKTileSize = Int32(4)
     kTileElements = Int32(32)
+    row_idx_64 = Int64(row_idx)
 
     innerKIdx = col_idx % kKTileSize
-    innerMIdx = row_idx % kMTileSize
+    innerMIdx = Int32(row_idx_64 % kMTileSize)
     kTileIdx = col_idx // kKTileSize
-    mTileIdx = row_idx // kMTileSize
+    mTileIdx = row_idx_64 // kMTileSize
 
     numKTiles = (padded_cols + kKTileSize - Int32(1)) // kKTileSize
 
-    offset = Int64(mTileIdx) * Int64(numKTiles * kTileElements) + Int64(
+    offset = mTileIdx * Int64(numKTiles * kTileElements) + Int64(
         kTileIdx * kTileElements + innerMIdx * kKTileSize + innerKIdx
     )
 
@@ -606,7 +608,7 @@ def compute_sf_index_swizzled_8x4_gpu(
 
 @cute.jit
 def compute_sf_index_linear_gpu(
-    row_idx: Int32,
+    row_idx: Union[Int32, Int64],
     col_idx: Int32,
     num_cols: Int32,
 ) -> Int64:
