@@ -205,14 +205,15 @@ def _fence_acq_rel_gpu(*, loc=None, ip=None):
 
 @dsl_user_op
 def _wait_half_ready(done_addr, target: cutlass.Constexpr, *, loc=None, ip=None):
-    """Spin on GPU-scope acquire load until all chunks of half-tile h complete, then proxy-fence."""
+    """Spin on relaxed GPU load until all chunks of half-tile h complete, then acquire + proxy-fence."""
     llvm.inline_asm(
         None,
         [Int64(done_addr).ir_value(loc=loc, ip=ip)],
         "{ .reg .u32 v; .reg .pred p; "
-        "L_wait: ld.acquire.gpu.global.u32 v, [$0]; "
+        "L_wait: ld.relaxed.gpu.global.u32 v, [$0]; "
         f"setp.ne.u32 p, v, {int(target)}; "
         "@p bra L_wait; "
+        "fence.acquire.gpu; "
         "fence.proxy.async.global; }",
         "l,~{memory}",
         has_side_effects=True,
@@ -782,47 +783,121 @@ class FusedNormSplitPackSm103:
                     m_cta = consumer_h * _M_CTA
                     n_cta = n_tile * _N_PAIR + rank * _N_CTA
                     if cutlass.const_expr(self.enable_norm):
-                        # Peel k=0 B[0] TMA load ahead of _wait_half_ready so weight fetches
-                        # overlap with half-tile readiness acquire and proxy fence.
-                        if primed != 0:
-                            _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
-                        full0 = _bar_address(bar + self.full_off + slot, Int32(0))
-                        a_dst0 = base + slot * _STAGE_BYTES
-                        b_dst0 = a_dst0 + _A_BYTES
-                        _transfer(
-                            b_dst0,
-                            b_desc,
-                            (Int32(0), n_cta),
-                            full0,
-                            None,
-                            _EVICT_LAST,
-                        )
-                        if consumer_h != last_ready_h:
-                            _wait_half_ready(
-                                done_base + Int64(consumer_h) * Int64(4),
-                                self.chunks_per_half,
+                        if cutlass.const_expr(self.stages >= 2 and self.k_tiles >= 2):
+                            # Peel k=0 and k=1 B TMA loads ahead of _wait_half_ready so
+                            # independent weight fetches overlap with half-tile readiness
+                            # acquire and proxy fence.
+                            if primed != 0:
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                            slot0 = slot
+                            full0 = _bar_address(bar + self.full_off + slot0, Int32(0))
+                            a_dst0 = base + slot0 * _STAGE_BYTES
+                            _transfer(
+                                a_dst0 + _A_BYTES,
+                                b_desc,
+                                (Int32(0), n_cta),
+                                full0,
+                                None,
+                                _EVICT_LAST,
                             )
-                            last_ready_h = consumer_h
-                        _transfer(
-                            a_dst0,
-                            a_desc,
-                            (Int32(0), m_cta),
-                            full0,
-                            None,
-                            _EVICT_NORMAL,
-                        )
-                        _asm(
-                            "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
-                            "r,r",
-                            full0,
-                            Int32(_STAGE_BYTES),
-                        )
-                        slot += 1
-                        if slot == self.stages:
-                            slot = Int32(0)
-                            phase ^= 1
-                            primed = Int32(1)
-                        for k in cutlass.range(1, self.k_tiles, unroll=1):
+                            slot += 1
+                            if slot == self.stages:
+                                slot = Int32(0)
+                                phase ^= 1
+                                primed = Int32(1)
+                            if primed != 0:
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                            slot1 = slot
+                            full1 = _bar_address(bar + self.full_off + slot1, Int32(0))
+                            a_dst1 = base + slot1 * _STAGE_BYTES
+                            _transfer(
+                                a_dst1 + _A_BYTES,
+                                b_desc,
+                                (Int32(_K_BYTES), n_cta),
+                                full1,
+                                None,
+                                _EVICT_LAST,
+                            )
+                            if consumer_h != last_ready_h:
+                                _wait_half_ready(
+                                    done_base + Int64(consumer_h) * Int64(4),
+                                    self.chunks_per_half,
+                                )
+                                last_ready_h = consumer_h
+                            _transfer(
+                                a_dst0,
+                                a_desc,
+                                (Int32(0), m_cta),
+                                full0,
+                                None,
+                                _EVICT_NORMAL,
+                            )
+                            _asm(
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                "r,r",
+                                full0,
+                                Int32(_STAGE_BYTES),
+                            )
+                            _transfer(
+                                a_dst1,
+                                a_desc,
+                                (Int32(_K_BYTES), m_cta),
+                                full1,
+                                None,
+                                _EVICT_NORMAL,
+                            )
+                            _asm(
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                "r,r",
+                                full1,
+                                Int32(_STAGE_BYTES),
+                            )
+                            slot += 1
+                            if slot == self.stages:
+                                slot = Int32(0)
+                                phase ^= 1
+                                primed = Int32(1)
+                            k_start = 2
+                        else:
+                            if primed != 0:
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                            full0 = _bar_address(bar + self.full_off + slot, Int32(0))
+                            a_dst0 = base + slot * _STAGE_BYTES
+                            _transfer(
+                                a_dst0 + _A_BYTES,
+                                b_desc,
+                                (Int32(0), n_cta),
+                                full0,
+                                None,
+                                _EVICT_LAST,
+                            )
+                            if consumer_h != last_ready_h:
+                                _wait_half_ready(
+                                    done_base + Int64(consumer_h) * Int64(4),
+                                    self.chunks_per_half,
+                                )
+                                last_ready_h = consumer_h
+                            _transfer(
+                                a_dst0,
+                                a_desc,
+                                (Int32(0), m_cta),
+                                full0,
+                                None,
+                                _EVICT_NORMAL,
+                            )
+                            _asm(
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                "r,r",
+                                full0,
+                                Int32(_STAGE_BYTES),
+                            )
+                            slot += 1
+                            if slot == self.stages:
+                                slot = Int32(0)
+                                phase ^= 1
+                                primed = Int32(1)
+                            k_start = 1
+                        for k in cutlass.range(k_start, self.k_tiles, unroll=1):
                             if primed != 0:
                                 _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
                             full_addr = _bar_address(

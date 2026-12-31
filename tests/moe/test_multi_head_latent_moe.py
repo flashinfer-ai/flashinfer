@@ -1190,3 +1190,227 @@ def test_blackwell_tensormap_inplace_overwrite_visibility(precision):
     assert torch.equal(out_a1, out_a2)
     assert torch.equal(out_b, out_b_fresh)
     assert not torch.equal(out_a1, out_b)
+
+
+def test_blackwell_router_unified_wg_and_dec_popc():
+    """Verify unified WG0/WG1 epilogue, _pop_lsb_dec_popc edge masks, <=-87 fallback, and NaN-bias fallback."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103 Blackwell GPU")
+    import cutlass
+    import cutlass.cute as cute
+    from flashinfer.fused_moe.multi_head_latent_moe import _route_cute
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._router import (
+        _compile_router,
+        _pop_lsb_dec_popc,
+        fast_route_rank,
+    )
+
+    device = torch.device("cuda")
+    arch = torch.cuda.get_device_capability(device)
+
+    class _DirectPopLsb:
+        @cute.jit
+        def __call__(
+            self,
+            mIn: cute.Tensor,
+            mNext: cute.Tensor,
+            mIdx: cute.Tensor,
+            mHad: cute.Tensor,
+            stream,
+        ):
+            self.kernel(mIn, mNext, mIdx, mHad).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(self, mIn, mNext, mIdx, mHad):
+            lane = cute.arch.lane_idx()
+            nxt, jj, had = _pop_lsb_dec_popc(mIn[lane])
+            mNext[lane] = nxt
+            mIdx[lane] = jj
+            mHad[lane] = had
+
+    edge_masks = [
+        0,
+        1,
+        2,
+        4,
+        8,
+        16,
+        1 << 15,
+        1 << 30,
+        -0x80000000,
+        -1,
+        0x00000003,
+        0x00010002,
+        0x55555555,
+        -0x55555556,
+        0x0F0F0F00,
+        -0x00000100,
+    ]
+    while len(edge_masks) < 32:
+        edge_masks.append((len(edge_masks) * 0x9E3779B1) & 0x7FFFFFFF)
+    m_in = torch.tensor(edge_masks, device=device, dtype=torch.int32)
+    m_nxt = torch.empty_like(m_in)
+    m_jj = torch.empty_like(m_in)
+    m_had = torch.empty_like(m_in)
+
+    def _fake_vec():
+        return cute.runtime.make_fake_tensor(
+            cutlass.Int32, (32,), (1,), assumed_align=4
+        )
+
+    fn_pop = cute.compile(
+        _DirectPopLsb(),
+        _fake_vec(),
+        _fake_vec(),
+        _fake_vec(),
+        _fake_vec(),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options=f"--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_{arch[0]}{arch[1]}a",
+    )
+    fn_pop(m_in, m_nxt, m_jj, m_had)
+    torch.cuda.synchronize()
+    for i, raw in enumerate(edge_masks):
+        u = raw & 0xFFFFFFFF
+        exp_had = 1 if u != 0 else 0
+        exp_jj = ((u & -u).bit_length() - 1) if u != 0 else 0
+        exp_nxt = (u & (u - 1)) & 0xFFFFFFFF
+        assert int(m_had[i].item()) == exp_had
+        assert int(m_jj[i].item()) == exp_jj
+        assert (int(m_nxt[i].item()) & 0xFFFFFFFF) == exp_nxt
+
+    torch.manual_seed(321)
+    for tokens, heads, mode, force_one_cluster in (
+        (1, 1, "normal", True),
+        (129, 2, "normal", True),
+        (1025, 1, "normal", True),  # 5 units on 1 cluster: WG0=3 tiles, WG1=2 tiles
+        (257, 4, "normal", False),
+        (260, 2, "subnormal", True),  # deterministic -88.0 logits forced into top-8
+        (260, 2, "nan_bias", True),  # NaN bias on head 1 exercises integer-key fallback
+    ):
+        if mode == "subnormal":
+            # Logit -88.0 gives 1/(1+exp(88)) ~ 6.05e-39 (FP32 subnormal): rcp.approx.ftz
+            # flushes it to 0.0 whereas exact div.full preserves non-zero probs.
+            x = torch.ones((tokens, heads, 512), device=device, dtype=torch.bfloat16)
+            w_fp32 = torch.zeros((heads, 256, 512), device=device, dtype=torch.float32)
+            w_fp32[:, :, 0] = -88.5
+            w_fp32[:, 32:40, 0] = -88.0
+            router3 = _route_cute.split_router_weight(w_fp32)
+            bias = torch.zeros((heads, 256), device=device, dtype=torch.float32)
+            bias[:, 32:40] = 10.0
+        else:
+            x = torch.randn(
+                (tokens, heads, 512), device=device, dtype=torch.bfloat16
+            ).contiguous()
+            w_fp32 = torch.randn(
+                (heads, 256, 512), device=device, dtype=torch.float32
+            ) * (512**-0.5)
+            router3 = _route_cute.split_router_weight(w_fp32)
+            bias = (
+                torch.randn((heads, 256), device=device, dtype=torch.float32) * 0.05
+            ).contiguous()
+            if mode == "nan_bias":
+                bias[1, 17] = float("nan")
+        n = tokens * heads * 8
+        counts = torch.zeros(heads * 256, dtype=torch.int32, device=device)
+        ranks = torch.empty(n, dtype=torch.int32, device=device)
+        idx = torch.empty(n, dtype=torch.int32, device=device)
+        probs = torch.empty(n, dtype=torch.float32, device=device)
+        if force_one_cluster:
+            wide_st = (
+                idx.data_ptr() % 32 == 0
+                and probs.data_ptr() % 32 == 0
+                and ranks.data_ptr() % 32 == 0
+            )
+            _compile_router(arch, 512, 256, 8, wide_st)(
+                x.view(tokens * heads, 512),
+                router3.view(-1, 512),
+                bias.reshape(-1),
+                idx.view(-1),
+                probs.view(-1),
+                counts.view(-1),
+                ranks.view(-1),
+                tokens,
+                heads,
+                5.16,
+                1e-12,
+                1,
+            )
+        else:
+            fast_route_rank(
+                x, router3, bias, counts, ranks, idx, probs, route_scale=5.16
+            )
+        torch.cuda.synchronize()
+        ref_idx, ref_probs, _, _, _, _, _ = _route_cute.route_plan(
+            x, router3, bias, 8, 5.16, 128
+        )
+        if mode == "subnormal":
+            assert torch.all(ref_probs > 0)
+            assert torch.all((ref_idx >= 32) & (ref_idx < 40))
+        assert torch.equal(idx.view(-1, 8), ref_idx)
+        assert torch.equal(
+            probs.view(-1, 8).view(torch.int32), ref_probs.view(torch.int32)
+        )
+        # Verify counts and ranks form a per-(head, expert) bijection onto [0, count).
+        idx_h = idx.view(tokens, heads, 8).cpu()
+        rk_h = ranks.view(tokens, heads, 8).cpu()
+        cnt_h = counts.view(heads, 256).cpu()
+        for h_i in range(heads):
+            e_flat = idx_h[:, h_i, :].reshape(-1)
+            r_flat = rk_h[:, h_i, :].reshape(-1)
+            expected_cnt = torch.bincount(e_flat, minlength=256)
+            assert torch.equal(cnt_h[h_i], expected_cnt)
+            for e_i in torch.unique(e_flat).tolist():
+                seen = torch.sort(r_flat[e_flat == e_i]).values
+                assert torch.equal(
+                    seen, torch.arange(int(expected_cnt[e_i]), dtype=torch.int32)
+                )
+
+
+def test_blackwell_norm_split_pack_two_stage_peel_parity():
+    """Verify 2-stage B[0..1] peel (stages=2,3,7) and 1-stage fallback (stages=1) with state self-reset."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103 Blackwell GPU")
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._fused_outer import (
+        fused_split_pack,
+        make_counter,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._norm_split_pack import (
+        fused_norm_split_pack,
+        make_norm_split_state,
+    )
+
+    device = torch.device("cuda")
+    g = torch.Generator(device=device).manual_seed(404)
+    norm_w = (
+        torch.randn((3, 6144), device=device, dtype=torch.float32, generator=g)
+        .mul_(0.1)
+        .add_(1.0)
+    )
+    split_w = torch.randn(
+        (8192, 6144), device=device, dtype=torch.bfloat16, generator=g
+    ).mul_(6144**-0.5)
+    cnt = make_counter(device)
+    for rows, peers in ((58, 4), (3162, 8), (6324, 4)):
+        x = torch.randn((rows, 6144), device=device, dtype=torch.bfloat16, generator=g)
+        ids = torch.randint(
+            0, 3, (rows,), device=device, dtype=torch.int64, generator=g
+        )
+        st = make_norm_split_state(rows, device)
+        ref_n, ref_s = fused_norm_split_pack(
+            x, ids, norm_w, split_w, peers, state=st, stages=7
+        )
+        ref_sp = fused_split_pack(ref_n, split_w, peers, counter=cnt)
+        torch.cuda.synchronize()
+        assert torch.equal(ref_s.view(torch.int16), ref_sp.view(torch.int16))
+        assert torch.equal(st, torch.zeros_like(st))
+        assert torch.equal(cnt, torch.zeros_like(cnt))
+        for stages in (1, 2, 3):
+            out_n, out_s = fused_norm_split_pack(
+                x, ids, norm_w, split_w, peers, state=st, stages=stages
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(out_n.view(torch.int16), ref_n.view(torch.int16))
+            assert torch.equal(out_s.view(torch.int16), ref_s.view(torch.int16))
+            assert torch.equal(st, torch.zeros_like(st))

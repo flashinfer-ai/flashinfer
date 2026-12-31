@@ -5,8 +5,9 @@
 Preserves the exact tcgen05 MMA accumulation order (chunk -> term hi/mid/lo -> k16),
 exact sigmoid (``ex2.approx.ftz.f32`` + ``div.full.f32``), exact tie-breaking
 (lowest expert index), and exact L1-normalized ``probs * route_scale`` of
-``_route_cute_sm100.py`` for finite activations and weights (0-bit diff: ``torch.equal``
-on ``idx`` and ``probs``; NaN biases fall back to integer-key selection).
+``_route_cute_sm100.py`` for finite activations and weights with non-overflowing
+logits (0-bit diff: ``torch.equal`` on ``idx`` and ``probs``; NaN biases fall back
+to integer-key selection).
 """
 
 from __future__ import annotations
@@ -221,28 +222,32 @@ def _ld_shared_v4_f32(smem_ptr, byte_off: cutlass.Constexpr, *, loc=None, ip=Non
 
 
 @dsl_user_op
-def _score_add_rcp_x2(a0, a1, b0, b1, *, loc=None, ip=None):
-    """Packed f32x2 sigmoid + bias using rcp.approx.ftz (verified bitwise equal to div.full on SM103 for acc > -87.0)."""
+def _score_add_rcp_x4(a0, a1, a2, a3, b0, b1, b2, b3, *, loc=None, ip=None):
+    """4-element pipelined f32x2 sigmoid + bias using rcp.approx.ftz (verified bitwise equal to div.full on SM103 for acc > -87.0)."""
     ty = T.f32()
     res = llvm.inline_asm(
-        llvm.StructType.get_literal([ty] * 4),
+        llvm.StructType.get_literal([ty] * 8),
         [
-            cutlass.Float32(a0).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(a1).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(b0).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(b1).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(v).ir_value(loc=loc, ip=ip)
+            for v in (a0, a1, a2, a3, b0, b1, b2, b3)
         ],
-        "{ .reg .b64 ax2, bx2, sx2, vx2, cm, c1; .reg .f32 h0, h1, e0, e1, d0, d1, s0, s1; "
+        "{ .reg .b64 x0, x1, y0, y1, cm, c1; "
+        ".reg .f32 h0, h1, h2, h3, e0, e1, e2, e3, d0, d1, d2, d3, s0, s1, s2, s3; "
         "mov.b64 cm, 0xbfb8aa3bbfb8aa3b; "
         "mov.b64 c1, 0x3f8000003f800000; "
-        "mov.b64 ax2, {$4, $5}; mul.rn.f32x2 ax2, ax2, cm; mov.b64 {h0, h1}, ax2; "
+        "mov.b64 x0, {$8, $9}; mul.rn.f32x2 x0, x0, cm; mov.b64 {h0, h1}, x0; "
+        "mov.b64 x1, {$10, $11}; mul.rn.f32x2 x1, x1, cm; mov.b64 {h2, h3}, x1; "
         "ex2.approx.ftz.f32 e0, h0; ex2.approx.ftz.f32 e1, h1; "
-        "mov.b64 ax2, {e0, e1}; add.rn.f32x2 ax2, ax2, c1; mov.b64 {d0, d1}, ax2; "
+        "ex2.approx.ftz.f32 e2, h2; ex2.approx.ftz.f32 e3, h3; "
+        "mov.b64 x0, {e0, e1}; add.rn.f32x2 x0, x0, c1; mov.b64 {d0, d1}, x0; "
+        "mov.b64 x1, {e2, e3}; add.rn.f32x2 x1, x1, c1; mov.b64 {d2, d3}, x1; "
         "rcp.approx.ftz.f32 s0, d0; rcp.approx.ftz.f32 s1, d1; "
-        "mov.b64 sx2, {s0, s1}; mov.b64 bx2, {$6, $7}; "
-        "add.rn.f32x2 vx2, sx2, bx2; "
-        "mov.b32 $0, s0; mov.b32 $1, s1; mov.b64 {$2, $3}, vx2; }",
-        "=f,=f,=f,=f,f,f,f,f",
+        "rcp.approx.ftz.f32 s2, d2; rcp.approx.ftz.f32 s3, d3; "
+        "mov.b64 x0, {s0, s1}; mov.b64 y0, {$12, $13}; add.rn.f32x2 y0, x0, y0; "
+        "mov.b64 x1, {s2, s3}; mov.b64 y1, {$14, $15}; add.rn.f32x2 y1, x1, y1; "
+        "mov.b32 $0, s0; mov.b32 $1, s1; mov.b32 $2, s2; mov.b32 $3, s3; "
+        "mov.b64 {$4, $5}, y0; mov.b64 {$6, $7}, y1; }",
+        "=f," * 8 + "f," * 7 + "f",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -251,54 +256,68 @@ def _score_add_rcp_x2(a0, a1, b0, b1, *, loc=None, ip=None):
     )
     return tuple(
         cutlass.Float32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip))
-        for i in range(4)
+        for i in range(8)
     )
 
 
 @dsl_user_op
-def _score_add_mask_rcp_x2(
+def _score_add_mask_rcp_x4(
     m_in,
     a0,
     a1,
+    a2,
+    a3,
     b0,
     b1,
+    b2,
+    b3,
     thr,
     bit0: cutlass.Constexpr,
     bit1: cutlass.Constexpr,
+    bit2: cutlass.Constexpr,
+    bit3: cutlass.Constexpr,
     *,
     loc=None,
     ip=None,
 ):
-    """Fused f32x2 sigmoid + bias + predicated OR candidate mask (verified bitwise equal to div.full on SM103 for acc > -87.0)."""
+    """4-element pipelined f32x2 sigmoid + bias + predicated OR candidate mask (verified bitwise equal to div.full on SM103 for acc > -87.0)."""
     ty_f = T.f32()
     ty_i = T.i32()
     b0_u = int(bit0) & 0xFFFFFFFF
     b1_u = int(bit1) & 0xFFFFFFFF
+    b2_u = int(bit2) & 0xFFFFFFFF
+    b3_u = int(bit3) & 0xFFFFFFFF
     res = llvm.inline_asm(
-        llvm.StructType.get_literal([ty_f, ty_f, ty_i]),
+        llvm.StructType.get_literal([ty_f, ty_f, ty_f, ty_f, ty_i]),
         [
             cutlass.Int32(m_in).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(a0).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(a1).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(b0).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(b1).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(thr).ir_value(loc=loc, ip=ip),
+            *[
+                cutlass.Float32(v).ir_value(loc=loc, ip=ip)
+                for v in (a0, a1, a2, a3, b0, b1, b2, b3, thr)
+            ],
         ],
-        "{ .reg .b64 ax2, bx2, sx2, vx2, cm, c1; .reg .f32 h0, h1, e0, e1, d0, d1, s0, s1, v0, v1; "
-        ".reg .b32 m; .reg .pred p0, p1; "
+        "{ .reg .b64 x0, x1, y0, y1, cm, c1; "
+        ".reg .f32 h0, h1, h2, h3, e0, e1, e2, e3, d0, d1, d2, d3, s0, s1, s2, s3, v0, v1, v2, v3; "
+        ".reg .b32 m; .reg .pred p0, p1, p2, p3; "
         "mov.b64 cm, 0xbfb8aa3bbfb8aa3b; "
         "mov.b64 c1, 0x3f8000003f800000; "
-        "mov.b64 ax2, {$4, $5}; mul.rn.f32x2 ax2, ax2, cm; mov.b64 {h0, h1}, ax2; "
+        "mov.b64 x0, {$6, $7}; mul.rn.f32x2 x0, x0, cm; mov.b64 {h0, h1}, x0; "
+        "mov.b64 x1, {$8, $9}; mul.rn.f32x2 x1, x1, cm; mov.b64 {h2, h3}, x1; "
         "ex2.approx.ftz.f32 e0, h0; ex2.approx.ftz.f32 e1, h1; "
-        "mov.b64 ax2, {e0, e1}; add.rn.f32x2 ax2, ax2, c1; mov.b64 {d0, d1}, ax2; "
+        "ex2.approx.ftz.f32 e2, h2; ex2.approx.ftz.f32 e3, h3; "
+        "mov.b64 x0, {e0, e1}; add.rn.f32x2 x0, x0, c1; mov.b64 {d0, d1}, x0; "
+        "mov.b64 x1, {e2, e3}; add.rn.f32x2 x1, x1, c1; mov.b64 {d2, d3}, x1; "
         "rcp.approx.ftz.f32 s0, d0; rcp.approx.ftz.f32 s1, d1; "
-        "mov.b64 sx2, {s0, s1}; mov.b64 bx2, {$6, $7}; "
-        "add.rn.f32x2 vx2, sx2, bx2; mov.b64 {v0, v1}, vx2; "
-        "mov.b32 m, $3; "
-        "setp.gt.f32 p0, v0, $8; setp.gt.f32 p1, v1, $8; "
+        "rcp.approx.ftz.f32 s2, d2; rcp.approx.ftz.f32 s3, d3; "
+        "mov.b64 x0, {s0, s1}; mov.b64 y0, {$10, $11}; add.rn.f32x2 y0, x0, y0; mov.b64 {v0, v1}, y0; "
+        "mov.b64 x1, {s2, s3}; mov.b64 y1, {$12, $13}; add.rn.f32x2 y1, x1, y1; mov.b64 {v2, v3}, y1; "
+        "mov.b32 m, $5; "
+        "setp.gt.f32 p0, v0, $14; setp.gt.f32 p1, v1, $14; "
+        "setp.gt.f32 p2, v2, $14; setp.gt.f32 p3, v3, $14; "
         f"@p0 or.b32 m, m, {b0_u}; @p1 or.b32 m, m, {b1_u}; "
-        "mov.b32 $0, s0; mov.b32 $1, s1; mov.b32 $2, m; }",
-        "=f,=f,=r,r,f,f,f,f,f",
+        f"@p2 or.b32 m, m, {b2_u}; @p3 or.b32 m, m, {b3_u}; "
+        "mov.b32 $0, s0; mov.b32 $1, s1; mov.b32 $2, s2; mov.b32 $3, s3; mov.b32 $4, m; }",
+        "=f,=f,=f,=f,=r,r,f,f,f,f,f,f,f,f,f",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -308,7 +327,52 @@ def _score_add_mask_rcp_x2(
     return (
         cutlass.Float32(llvm.extractvalue(ty_f, res, [0], loc=loc, ip=ip)),
         cutlass.Float32(llvm.extractvalue(ty_f, res, [1], loc=loc, ip=ip)),
-        cutlass.Int32(llvm.extractvalue(ty_i, res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(ty_f, res, [2], loc=loc, ip=ip)),
+        cutlass.Float32(llvm.extractvalue(ty_f, res, [3], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(ty_i, res, [4], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _pop_lsb_dec_popc(mask, *, loc=None, ip=None):
+    """Pop lowest set bit via dec=mask-1, jj=popc(dec & ~mask)&31, new_mask=dec & mask, valid=(mask!=0)."""
+    ty = T.i32()
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([ty, ty, ty]),
+        [cutlass.Int32(mask).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b32 m, dec, notm, lowm, c; .reg .pred nz; "
+        "mov.b32 m, $3; setp.ne.u32 nz, m, 0; "
+        "sub.u32 dec, m, 1; not.b32 notm, m; and.b32 lowm, dec, notm; "
+        "popc.b32 c, lowm; and.b32 $1, c, 31; "
+        "and.b32 $0, dec, m; "
+        "selp.u32 $2, 1, 0, nz; }",
+        "=r,=r,=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        cutlass.Int32(llvm.extractvalue(ty, res, [0], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(ty, res, [1], loc=loc, ip=ip)),
+        cutlass.Int32(llvm.extractvalue(ty, res, [2], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _bar_sync_reg_128(bar_id, *, loc=None, ip=None):
+    """PTX ISA 9.5 §9.7.15.1 non-aligned named WG barrier with dynamic register ID (128 threads)."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(bar_id).ir_value(loc=loc, ip=ip)],
+        "barrier.sync $0, 128;",
+        "r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -805,7 +869,7 @@ class FastRouter2CtaTileParSm100:
         bs,
         neg_inf,
     ):
-        """Direct Float32-key top-8 selection (0-bit identical to _key for non-NaN biases)."""
+        """Direct Float32-key top-8 selection (0-bit identical to _key for finite non-overflowing logits and non-NaN biases)."""
         K = self.K
         for k in cutlass.range_constexpr(K):
             bk_f[k] = neg_inf
@@ -929,8 +993,8 @@ class FastRouter2CtaTileParSm100:
     def _select_top8_f32_ldred(
         self,
         tmem_wg_row_base,
-        acc_full,
-        sBias_wg,
+        acc_empty_addr,
+        sBias_wg_ptr,
         sQ,
         tidx,
         bk_f,
@@ -938,7 +1002,7 @@ class FastRouter2CtaTileParSm100:
         bs,
         neg_inf,
     ):
-        """SM103 tcgen05.ld.red.min.NaN div.full-bypass top-8 selection (bitwise exact for finite logits)."""
+        """SM103 tcgen05.ld.red.min.NaN div.full-bypass top-8 selection (bitwise exact for finite non-overflowing logits and non-NaN biases)."""
         K = self.K
         rcp_thresh = cutlass.Float32(-87.0)
         for k in cutlass.range_constexpr(K):
@@ -953,9 +1017,17 @@ class FastRouter2CtaTileParSm100:
         m3_0 = cutlass.Int32(0)
         if cute.arch.vote_all_sync(min0 > rcp_thresh):
             for j in cutlass.range_constexpr(0, 16, 4):
-                b0, b1, b2, b3 = _ld_shared_v4_f32(sBias_wg.iterator, j * 4)
-                s0, s1, v0, v1 = _score_add_rcp_x2(vals0[j], vals0[j + 1], b0, b1)
-                s2, s3, v2, v3 = _score_add_rcp_x2(vals0[j + 2], vals0[j + 3], b2, b3)
+                b0, b1, b2, b3 = _ld_shared_v4_f32(sBias_wg_ptr, j * 4)
+                s0, s1, s2, s3, v0, v1, v2, v3 = _score_add_rcp_x4(
+                    vals0[j],
+                    vals0[j + 1],
+                    vals0[j + 2],
+                    vals0[j + 3],
+                    b0,
+                    b1,
+                    b2,
+                    b3,
+                )
                 if cutlass.const_expr(j < K):
                     _insert_tri_f32(bk_f, be, bs, v0, j, s0, j, neg_inf)
                     _insert_tri_f32(bk_f, be, bs, v1, j + 1, s1, j + 1, neg_inf)
@@ -968,24 +1040,44 @@ class FastRouter2CtaTileParSm100:
                     _insert_f32(bk_f, be, bs, v3, j + 3, s3)
             thr0_f = bk_f[K - 1]
             for j in cutlass.range_constexpr(16, EPI_N, 4):
-                b0, b1, b2, b3 = _ld_shared_v4_f32(sBias_wg.iterator, j * 4)
+                b0, b1, b2, b3 = _ld_shared_v4_f32(sBias_wg_ptr, j * 4)
                 b0c = 1 << j
                 b1c = 1 << (j + 1)
                 b2c = 1 << (j + 2)
                 b3c = (1 << (j + 3)) if j + 3 < 31 else _I32_MIN
                 if cutlass.const_expr(j < 24):
-                    s0, s1, m2_0 = _score_add_mask_rcp_x2(
-                        m2_0, vals0[j], vals0[j + 1], b0, b1, thr0_f, b0c, b1c
-                    )
-                    s2, s3, m2_0 = _score_add_mask_rcp_x2(
-                        m2_0, vals0[j + 2], vals0[j + 3], b2, b3, thr0_f, b2c, b3c
+                    s0, s1, s2, s3, m2_0 = _score_add_mask_rcp_x4(
+                        m2_0,
+                        vals0[j],
+                        vals0[j + 1],
+                        vals0[j + 2],
+                        vals0[j + 3],
+                        b0,
+                        b1,
+                        b2,
+                        b3,
+                        thr0_f,
+                        b0c,
+                        b1c,
+                        b2c,
+                        b3c,
                     )
                 else:
-                    s0, s1, m3_0 = _score_add_mask_rcp_x2(
-                        m3_0, vals0[j], vals0[j + 1], b0, b1, thr0_f, b0c, b1c
-                    )
-                    s2, s3, m3_0 = _score_add_mask_rcp_x2(
-                        m3_0, vals0[j + 2], vals0[j + 3], b2, b3, thr0_f, b2c, b3c
+                    s0, s1, s2, s3, m3_0 = _score_add_mask_rcp_x4(
+                        m3_0,
+                        vals0[j],
+                        vals0[j + 1],
+                        vals0[j + 2],
+                        vals0[j + 3],
+                        b0,
+                        b1,
+                        b2,
+                        b3,
+                        thr0_f,
+                        b0c,
+                        b1c,
+                        b2c,
+                        b3c,
                     )
                 sQ[j, tidx] = _f32_bits(s0)
                 sQ[j + 1, tidx] = _f32_bits(s1)
@@ -994,9 +1086,9 @@ class FastRouter2CtaTileParSm100:
         else:
             for j in cutlass.range_constexpr(0, 16, 2):
                 s0 = _score(vals0[j])
-                v0 = s0 + sBias_wg[j]
+                v0 = s0 + sBias_wg_ptr[j]
                 s1 = _score(vals0[j + 1])
-                v1 = s1 + sBias_wg[j + 1]
+                v1 = s1 + sBias_wg_ptr[j + 1]
                 if cutlass.const_expr(j < K):
                     _insert_tri_f32(bk_f, be, bs, v0, j, s0, j, neg_inf)
                     _insert_tri_f32(bk_f, be, bs, v1, j + 1, s1, j + 1, neg_inf)
@@ -1006,9 +1098,9 @@ class FastRouter2CtaTileParSm100:
             thr0_f = bk_f[K - 1]
             for j in cutlass.range_constexpr(16, EPI_N, 2):
                 s0 = _score(vals0[j])
-                v0 = s0 + sBias_wg[j]
+                v0 = s0 + sBias_wg_ptr[j]
                 s1 = _score(vals0[j + 1])
-                v1 = s1 + sBias_wg[j + 1]
+                v1 = s1 + sBias_wg_ptr[j + 1]
                 sQ[j, tidx] = _f32_bits(s0)
                 sQ[j + 1, tidx] = _f32_bits(s1)
                 b0_m = cutlass.select_(
@@ -1026,24 +1118,20 @@ class FastRouter2CtaTileParSm100:
 
         mask0 = m2_0 | m3_0
         if cute.arch.vote_any_sync(mask0 != 0):
-            low_cur = mask0 & (cutlass.Int32(0) - mask0)
-            mask0 = mask0 ^ low_cur
-            jj_cur = cute.arch.popc(low_cur - 1) & (EPI_N - 1)
+            mask0, jj_cur, had_cur = _pop_lsb_dec_popc(mask0)
             sc_cur = _bits_f32(sQ[jj_cur, tidx])
-            bi_cur = sBias_wg[jj_cur]
+            bi_cur = sBias_wg_ptr[jj_cur]
             while cute.arch.vote_any_sync(mask0 != 0):
-                low_nxt = mask0 & (cutlass.Int32(0) - mask0)
-                mask0 = mask0 ^ low_nxt
-                jj_nxt = cute.arch.popc(low_nxt - 1) & (EPI_N - 1)
+                mask0, jj_nxt, had_nxt = _pop_lsb_dec_popc(mask0)
                 sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
-                bi_nxt = sBias_wg[jj_nxt]
-                vq_f = cutlass.select_(low_cur != 0, sc_cur + bi_cur, neg_inf)
+                bi_nxt = sBias_wg_ptr[jj_nxt]
+                vq_f = cutlass.select_(had_cur != 0, sc_cur + bi_cur, neg_inf)
                 _insert_f32(bk_f, be, bs, vq_f, jj_cur, sc_cur)
-                low_cur = low_nxt
+                had_cur = had_nxt
                 jj_cur = jj_nxt
                 sc_cur = sc_nxt
                 bi_cur = bi_nxt
-            vq_f = cutlass.select_(low_cur != 0, sc_cur + bi_cur, neg_inf)
+            vq_f = cutlass.select_(had_cur != 0, sc_cur + bi_cur, neg_inf)
             _insert_f32(bk_f, be, bs, vq_f, jj_cur, sc_cur)
 
         # s = 1..7 (columns 32..255)
@@ -1053,7 +1141,12 @@ class FastRouter2CtaTileParSm100:
             if s == self.n_sub - 1:
                 tcgen05_fence_before()
                 with cute.arch.elect_one():
-                    acc_full.release()
+                    _asm(
+                        "{ .reg .u32 peer; mapa.shared::cluster.u32 peer, $0, 0; "
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [peer]; }",
+                        "r",
+                        acc_empty_addr,
+                    )
             thr_f = bk_f[K - 1]
             m0 = cutlass.Int32(0)
             m1 = cutlass.Int32(0)
@@ -1061,38 +1154,78 @@ class FastRouter2CtaTileParSm100:
             m3 = cutlass.Int32(0)
             if cute.arch.vote_all_sync(min_s > rcp_thresh):
                 for j in cutlass.range_constexpr(0, EPI_N, 4):
-                    b0, b1, b2, b3 = _ld_shared_v4_f32(sBias_wg.iterator + col0, j * 4)
+                    b0, b1, b2, b3 = _ld_shared_v4_f32(sBias_wg_ptr + col0, j * 4)
                     b0c = 1 << j
                     b1c = 1 << (j + 1)
                     b2c = 1 << (j + 2)
                     b3c = (1 << (j + 3)) if j + 3 < 31 else _I32_MIN
                     if cutlass.const_expr(j < 8):
-                        s0, s1, m0 = _score_add_mask_rcp_x2(
-                            m0, vals[j], vals[j + 1], b0, b1, thr_f, b0c, b1c
-                        )
-                        s2, s3, m0 = _score_add_mask_rcp_x2(
-                            m0, vals[j + 2], vals[j + 3], b2, b3, thr_f, b2c, b3c
+                        s0, s1, s2, s3, m0 = _score_add_mask_rcp_x4(
+                            m0,
+                            vals[j],
+                            vals[j + 1],
+                            vals[j + 2],
+                            vals[j + 3],
+                            b0,
+                            b1,
+                            b2,
+                            b3,
+                            thr_f,
+                            b0c,
+                            b1c,
+                            b2c,
+                            b3c,
                         )
                     elif cutlass.const_expr(j < 16):
-                        s0, s1, m1 = _score_add_mask_rcp_x2(
-                            m1, vals[j], vals[j + 1], b0, b1, thr_f, b0c, b1c
-                        )
-                        s2, s3, m1 = _score_add_mask_rcp_x2(
-                            m1, vals[j + 2], vals[j + 3], b2, b3, thr_f, b2c, b3c
+                        s0, s1, s2, s3, m1 = _score_add_mask_rcp_x4(
+                            m1,
+                            vals[j],
+                            vals[j + 1],
+                            vals[j + 2],
+                            vals[j + 3],
+                            b0,
+                            b1,
+                            b2,
+                            b3,
+                            thr_f,
+                            b0c,
+                            b1c,
+                            b2c,
+                            b3c,
                         )
                     elif cutlass.const_expr(j < 24):
-                        s0, s1, m2 = _score_add_mask_rcp_x2(
-                            m2, vals[j], vals[j + 1], b0, b1, thr_f, b0c, b1c
-                        )
-                        s2, s3, m2 = _score_add_mask_rcp_x2(
-                            m2, vals[j + 2], vals[j + 3], b2, b3, thr_f, b2c, b3c
+                        s0, s1, s2, s3, m2 = _score_add_mask_rcp_x4(
+                            m2,
+                            vals[j],
+                            vals[j + 1],
+                            vals[j + 2],
+                            vals[j + 3],
+                            b0,
+                            b1,
+                            b2,
+                            b3,
+                            thr_f,
+                            b0c,
+                            b1c,
+                            b2c,
+                            b3c,
                         )
                     else:
-                        s0, s1, m3 = _score_add_mask_rcp_x2(
-                            m3, vals[j], vals[j + 1], b0, b1, thr_f, b0c, b1c
-                        )
-                        s2, s3, m3 = _score_add_mask_rcp_x2(
-                            m3, vals[j + 2], vals[j + 3], b2, b3, thr_f, b2c, b3c
+                        s0, s1, s2, s3, m3 = _score_add_mask_rcp_x4(
+                            m3,
+                            vals[j],
+                            vals[j + 1],
+                            vals[j + 2],
+                            vals[j + 3],
+                            b0,
+                            b1,
+                            b2,
+                            b3,
+                            thr_f,
+                            b0c,
+                            b1c,
+                            b2c,
+                            b3c,
                         )
                     sQ[j, tidx] = _f32_bits(s0)
                     sQ[j + 1, tidx] = _f32_bits(s1)
@@ -1101,9 +1234,9 @@ class FastRouter2CtaTileParSm100:
             else:
                 for j in cutlass.range_constexpr(0, EPI_N, 2):
                     s0 = _score(vals[j])
-                    v0 = s0 + sBias_wg[col0 + j]
+                    v0 = s0 + sBias_wg_ptr[col0 + j]
                     s1 = _score(vals[j + 1])
-                    v1 = s1 + sBias_wg[col0 + j + 1]
+                    v1 = s1 + sBias_wg_ptr[col0 + j + 1]
                     sQ[j, tidx] = _f32_bits(s0)
                     sQ[j + 1, tidx] = _f32_bits(s1)
                     b0_m = cutlass.select_(
@@ -1124,25 +1257,132 @@ class FastRouter2CtaTileParSm100:
                         m3 = m3 | b0_m | b1_m
             mask = (m0 | m1) | (m2 | m3)
             if cute.arch.vote_any_sync(mask != 0):
-                low_cur = mask & (cutlass.Int32(0) - mask)
-                mask = mask ^ low_cur
-                jj_cur = cute.arch.popc(low_cur - 1) & (EPI_N - 1)
+                mask, jj_cur, had_cur = _pop_lsb_dec_popc(mask)
                 sc_cur = _bits_f32(sQ[jj_cur, tidx])
-                bi_cur = sBias_wg[col0 + jj_cur]
+                bi_cur = sBias_wg_ptr[col0 + jj_cur]
                 while cute.arch.vote_any_sync(mask != 0):
-                    low_nxt = mask & (cutlass.Int32(0) - mask)
-                    mask = mask ^ low_nxt
-                    jj_nxt = cute.arch.popc(low_nxt - 1) & (EPI_N - 1)
+                    mask, jj_nxt, had_nxt = _pop_lsb_dec_popc(mask)
                     sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
-                    bi_nxt = sBias_wg[col0 + jj_nxt]
-                    vq_f = cutlass.select_(low_cur != 0, sc_cur + bi_cur, neg_inf)
+                    bi_nxt = sBias_wg_ptr[col0 + jj_nxt]
+                    vq_f = cutlass.select_(had_cur != 0, sc_cur + bi_cur, neg_inf)
                     _insert_f32(bk_f, be, bs, vq_f, col0 + jj_cur, sc_cur)
-                    low_cur = low_nxt
+                    had_cur = had_nxt
                     jj_cur = jj_nxt
                     sc_cur = sc_nxt
                     bi_cur = bi_nxt
-                vq_f = cutlass.select_(low_cur != 0, sc_cur + bi_cur, neg_inf)
+                vq_f = cutlass.select_(had_cur != 0, sc_cur + bi_cur, neg_inf)
                 _insert_f32(bk_f, be, bs, vq_f, col0 + jj_cur, sc_cur)
+
+    @cute.jit
+    def _select_top8_i32_ldred(
+        self,
+        tmem_wg_row_base,
+        acc_empty_addr,
+        sBias_wg_ptr,
+        sQ,
+        tidx,
+        bk,
+        be,
+        bs,
+    ):
+        """SM103 integer-key fallback for heads containing NaN biases."""
+        K = self.K
+        for k in cutlass.range_constexpr(K):
+            bk[k] = cutlass.Int32(_I32_MIN)
+            be[k] = cutlass.Int32(1 << 30)
+            bs[k] = cutlass.Float32(0.0)
+        vals0, _ = _ldred_min_x32_sm103(tmem_wg_row_base)
+        for j in cutlass.range_constexpr(16):
+            score0 = _score(vals0[j])
+            vkey0 = _key(score0, sBias_wg_ptr[j])
+            if cutlass.const_expr(j < K):
+                _insert_tri_i32(bk, be, bs, vkey0, j, score0, j)
+            else:
+                _insert_i32(bk, be, bs, vkey0, j, score0, K)
+        sQ[0, tidx] = cutlass.Int32(0)
+        thr0 = bk[K - 1]
+        mask0 = cutlass.Int32(0)
+        for j in cutlass.range_constexpr(16, EPI_N):
+            score0 = _score(vals0[j])
+            vkey0 = _key(score0, sBias_wg_ptr[j])
+            sQ[j, tidx] = _f32_bits(score0)
+            mask0 = mask0 | cutlass.select_(
+                vkey0 > thr0,
+                cutlass.Int32(1 << j if j < 31 else _I32_MIN),
+                cutlass.Int32(0),
+            )
+        if cute.arch.vote_any_sync(mask0 != 0):
+            mask0, jj_cur, had_cur = _pop_lsb_dec_popc(mask0)
+            sc_cur = _bits_f32(sQ[jj_cur, tidx])
+            bi_cur = sBias_wg_ptr[jj_cur]
+            while cute.arch.vote_any_sync(mask0 != 0):
+                mask0, jj_nxt, had_nxt = _pop_lsb_dec_popc(mask0)
+                sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
+                bi_nxt = sBias_wg_ptr[jj_nxt]
+                vq = cutlass.select_(
+                    had_cur != 0,
+                    _key(sc_cur, bi_cur),
+                    cutlass.Int32(_I32_MIN),
+                )
+                _insert_i32(bk, be, bs, vq, jj_cur, sc_cur, K)
+                had_cur = had_nxt
+                jj_cur = jj_nxt
+                sc_cur = sc_nxt
+                bi_cur = bi_nxt
+            vq = cutlass.select_(
+                had_cur != 0,
+                _key(sc_cur, bi_cur),
+                cutlass.Int32(_I32_MIN),
+            )
+            _insert_i32(bk, be, bs, vq, jj_cur, sc_cur, K)
+
+        for s in cutlass.range(1, self.n_sub, unroll=1):
+            col0 = s * EPI_N
+            vals, _ = _ldred_min_x32_sm103(tmem_wg_row_base + col0)
+            if s == self.n_sub - 1:
+                tcgen05_fence_before()
+                with cute.arch.elect_one():
+                    _asm(
+                        "{ .reg .u32 peer; mapa.shared::cluster.u32 peer, $0, 0; "
+                        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [peer]; }",
+                        "r",
+                        acc_empty_addr,
+                    )
+            thr = bk[K - 1]
+            mask = cutlass.Int32(0)
+            for j in cutlass.range_constexpr(EPI_N):
+                score = _score(vals[j])
+                vkey = _key(score, sBias_wg_ptr[col0 + j])
+                sQ[j, tidx] = _f32_bits(score)
+                mask = mask | cutlass.select_(
+                    vkey > thr,
+                    cutlass.Int32(1 << j if j < 31 else _I32_MIN),
+                    cutlass.Int32(0),
+                )
+            if cute.arch.vote_any_sync(mask != 0):
+                mask, jj_cur, had_cur = _pop_lsb_dec_popc(mask)
+                sc_cur = _bits_f32(sQ[jj_cur, tidx])
+                bi_cur = sBias_wg_ptr[col0 + jj_cur]
+                while cute.arch.vote_any_sync(mask != 0):
+                    mask, jj_nxt, had_nxt = _pop_lsb_dec_popc(mask)
+                    sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
+                    bi_nxt = sBias_wg_ptr[col0 + jj_nxt]
+                    vq = cutlass.select_(
+                        had_cur != 0,
+                        _key(sc_cur, bi_cur),
+                        cutlass.Int32(_I32_MIN),
+                    )
+                    _insert_i32(bk, be, bs, vq, col0 + jj_cur, sc_cur, K)
+                    had_cur = had_nxt
+                    jj_cur = jj_nxt
+                    sc_cur = sc_nxt
+                    bi_cur = bi_nxt
+                vq = cutlass.select_(
+                    had_cur != 0,
+                    _key(sc_cur, bi_cur),
+                    cutlass.Int32(_I32_MIN),
+                )
+                _insert_i32(bk, be, bs, vq, col0 + jj_cur, sc_cur, K)
 
     @cute.kernel
     def kernel(
@@ -1189,12 +1429,13 @@ class FastRouter2CtaTileParSm100:
             acc1_mbar: cute.struct.MemRange[cutlass.Int64, 2]
             tmem_dealloc_mbar: cutlass.Int64
             tmem_holding_buffer: cutlass.Int32
-            bias0: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.EP], 16]
-            bias1: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, self.EP], 16]
-            ecnt0: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, scnt_len], 16]
-            ecnt1: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, scnt_len], 16]
-            nan0: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
-            nan1: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
+            bias: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float32, 2 * self.EP], 16
+            ]
+            ecnt: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Int32, 2 * scnt_len], 16
+            ]
+            nan: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 8], 16]
             qbuf: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int32, EPI_N * 128 * self.epi_wgs],
                 16,
@@ -1202,12 +1443,15 @@ class FastRouter2CtaTileParSm100:
 
         smem = utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
-        sBias0 = storage.bias0.get_tensor(cute.make_layout(self.EP))
-        sBias1 = storage.bias1.get_tensor(cute.make_layout(self.EP))
-        sCnt0 = storage.ecnt0.get_tensor(cute.make_layout(scnt_len))
-        sCnt1 = storage.ecnt1.get_tensor(cute.make_layout(scnt_len))
-        sNan0 = storage.nan0.get_tensor(cute.make_layout(4))
-        sNan1 = storage.nan1.get_tensor(cute.make_layout(4))
+        sBias = storage.bias.get_tensor(cute.make_layout(2 * self.EP))
+        sCnt = storage.ecnt.get_tensor(cute.make_layout(2 * scnt_len))
+        sNan = storage.nan.get_tensor(cute.make_layout(8))
+        sBias0 = cute.make_tensor(sBias.iterator, cute.make_layout(self.EP))
+        sBias1 = cute.make_tensor(sBias.iterator + self.EP, cute.make_layout(self.EP))
+        sCnt0 = cute.make_tensor(sCnt.iterator, cute.make_layout(scnt_len))
+        sCnt1 = cute.make_tensor(sCnt.iterator + scnt_len, cute.make_layout(scnt_len))
+        sNan0 = cute.make_tensor(sNan.iterator, cute.make_layout(4))
+        sNan1 = cute.make_tensor(sNan.iterator + 4, cute.make_layout(4))
         sQ = storage.qbuf.get_tensor(
             cute.make_layout(
                 (EPI_N, 128 * self.epi_wgs), stride=(128 * self.epi_wgs, 1)
@@ -1426,21 +1670,23 @@ class FastRouter2CtaTileParSm100:
                     ld_shared_u32(shared_address(storage.tmem_holding_buffer.ptr))
                 )
                 row_tmem_off = (w_local * 32) << 16
-            tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
-            t2r_atom = cute.make_copy_atom(
-                tcgen05.Ld32x32bOp(tcgen05.Repetition(EPI_N), tcgen05.Pack.NONE),
-                cutlass.Float32,
-            )
-            tAcc0 = tCtAcc_base[((None, None), 0, 0, 0)]
-            tAcc1 = tCtAcc_base[((None, None), 0, 0, 1)]
-            tiled_t2r = tcgen05.make_tmem_copy(
-                t2r_atom, cute.flat_divide(tAcc0, (BM, EPI_N))[(None, None, 0, 0)]
-            )
-            thr_t2r = tiled_t2r.get_slice(etidx)
-            tTR_rAcc = cute.make_rmem_tensor(
-                thr_t2r.partition_D(cute.make_identity_tensor((BM, EPI_N))).shape,
-                cutlass.Float32,
-            )
+            else:
+                tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
+                t2r_atom = cute.make_copy_atom(
+                    tcgen05.Ld32x32bOp(tcgen05.Repetition(EPI_N), tcgen05.Pack.NONE),
+                    cutlass.Float32,
+                )
+                tAcc0 = tCtAcc_base[((None, None), 0, 0, 0)]
+                tAcc1 = tCtAcc_base[((None, None), 0, 0, 1)]
+                tiled_t2r = tcgen05.make_tmem_copy(
+                    t2r_atom,
+                    cute.flat_divide(tAcc0, (BM, EPI_N))[(None, None, 0, 0)],
+                )
+                thr_t2r = tiled_t2r.get_slice(etidx)
+                tTR_rAcc = cute.make_rmem_tensor(
+                    thr_t2r.partition_D(cute.make_identity_tensor((BM, EPI_N))).shape,
+                    cutlass.Float32,
+                )
             bk = cute.make_rmem_tensor((K,), cutlass.Int32)
             bk_f = cute.make_rmem_tensor((K,), cutlass.Float32)
             be = cute.make_rmem_tensor((K,), cutlass.Int32)
@@ -1455,68 +1701,222 @@ class FastRouter2CtaTileParSm100:
             rank_base = mRank.iterator.toint()
             neg_inf = cutlass.Float32(float("-inf"))
 
-            for wg_const in cutlass.range_constexpr(2):
-                if wg == wg_const:
-                    acc_cons = acc0_consumer if wg_const == 0 else acc1_consumer
-                    tAcc_slot = tAcc0 if wg_const == 0 else tAcc1
-                    sBias_wg = sBias0 if wg_const == 0 else sBias1
-                    sCnt_wg = sCnt0 if wg_const == 0 else sCnt1
-                    sNan_wg = sNan0 if wg_const == 0 else sNan1
-                    wg_bar = wg0_barrier if wg_const == 0 else wg1_barrier
-                    tTR_tAcc = thr_t2r.partition_S(
-                        cute.flat_divide(tAcc_slot, (BM, EPI_N))
+            if cutlass.const_expr(self.use_ldred):
+                # Unified single-body WG0/WG1 epilogue (-40% SASS I-cache footprint).
+                wg_u = cute.arch.make_warp_uniform(wg)
+                sBias_wg_ptr = sBias.iterator + wg_u * self.EP
+                sCnt_wg_ptr = sCnt.iterator + wg_u * scnt_len
+                sNan_wg_ptr = sNan.iterator + wg_u * 4
+                tmem_wg_row_base = tbase + row_tmem_off + wg_u * 256
+                bar_id = cutlass.Int32(3) + wg_u
+                acc_full_addr = cutlass.select_(
+                    wg_u == 0,
+                    shared_address(storage.acc0_mbar.data_ptr()),
+                    shared_address(storage.acc1_mbar.data_ptr()),
+                )
+                acc_empty_addr = acc_full_addr + cutlass.Int32(8)
+                acc_phase = cutlass.Int32(0)
+                pend_base[0] = cutlass.Int32(0)
+                pend_base[1] = cutlass.Int32(0)
+                pend_row[0] = cutlass.Int64(-1)
+                has_prev[0] = cutlass.Int32(0)
+                prev_h = cutlass.Int32(-1)
+                head_has_nan = cutlass.Int32(0)
+                cur_off = cutlass.Int32(0)
+                u = u_start + wg_u
+                while u < u_end:
+                    h = u // tile_pairs
+                    tp = u - h * tile_pairs
+                    hE = h * E
+                    my_tb = 2 * tp + v
+                    if h != prev_h:
+                        b0 = mBias[hE + etidx]
+                        b1 = mBias[hE + etidx + 128]
+                        wnan = cutlass.select_(
+                            cute.arch.vote_any_sync(
+                                (_bias_is_nan_i32(b0) | _bias_is_nan_i32(b1)) != 0
+                            ),
+                            cutlass.Int32(1),
+                            cutlass.Int32(0),
+                        )
+                        if lane == 0:
+                            sNan_wg_ptr[w_local] = wnan
+                        sBias_wg_ptr[etidx] = b0
+                        sBias_wg_ptr[etidx + 128] = b1
+                        _bar_sync_reg_128(bar_id)
+                        head_has_nan = (
+                            sNan_wg_ptr[0]
+                            | sNan_wg_ptr[1]
+                            | sNan_wg_ptr[2]
+                            | sNan_wg_ptr[3]
+                        )
+                        prev_h = h
+                    _asm(
+                        "{ .reg .pred done; "
+                        "L_w: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [$0], $1; "
+                        "@!done bra L_w; }",
+                        "r,r",
+                        acc_full_addr,
+                        acc_phase,
                     )
-                    if cutlass.const_expr(self.use_ldred):
-                        tmem_wg_row_base = tbase + row_tmem_off + (wg_const * 256)
-                    pend_base[0] = cutlass.Int32(0)
-                    pend_base[1] = cutlass.Int32(0)
-                    pend_row[0] = cutlass.Int64(-1)
-                    has_prev[0] = cutlass.Int32(0)
-                    prev_h = cutlass.Int32(-1)
-                    head_has_nan = cutlass.Int32(0)
-                    cur_off = cutlass.Int32(0)
-                    u = u_start if wg_const == 0 else u_start + 1
-                    while u < u_end:
-                        h = u // tile_pairs
-                        tp = u - h * tile_pairs
-                        hE = h * E
-                        my_tb = 2 * tp + v
-                        if h != prev_h:
-                            b0 = mBias[hE + etidx]
-                            b1 = mBias[hE + etidx + 128]
-                            wnan = cutlass.select_(
-                                cute.arch.vote_any_sync(
-                                    (_bias_is_nan_i32(b0) | _bias_is_nan_i32(b1)) != 0
-                                ),
-                                cutlass.Int32(1),
-                                cutlass.Int32(0),
-                            )
-                            if lane == 0:
-                                sNan_wg[w_local] = wnan
-                            sBias_wg[etidx] = b0
-                            sBias_wg[etidx + 128] = b1
-                            wg_bar.arrive_and_wait()
-                            head_has_nan = (
-                                sNan_wg[0] | sNan_wg[1] | sNan_wg[2] | sNan_wg[3]
-                            )
-                            prev_h = h
-                        acc_full = acc_cons.wait_and_advance()
-                        tcgen05_fence_after()
+                    acc_phase = acc_phase ^ cutlass.Int32(1)
+                    tcgen05_fence_after()
 
-                        if head_has_nan == 0:
-                            if cutlass.const_expr(self.use_ldred):
-                                self._select_top8_f32_ldred(
-                                    tmem_wg_row_base,
-                                    acc_full,
-                                    sBias_wg,
-                                    sQ,
-                                    tidx,
-                                    bk_f,
-                                    be,
-                                    bs,
-                                    neg_inf,
+                    if head_has_nan == 0:
+                        self._select_top8_f32_ldred(
+                            tmem_wg_row_base,
+                            acc_empty_addr,
+                            sBias_wg_ptr,
+                            sQ,
+                            tidx,
+                            bk_f,
+                            be,
+                            bs,
+                            neg_inf,
+                        )
+                    else:
+                        self._select_top8_i32_ldred(
+                            tmem_wg_row_base,
+                            acc_empty_addr,
+                            sBias_wg_ptr,
+                            sQ,
+                            tidx,
+                            bk,
+                            be,
+                            bs,
+                        )
+
+                    t = my_tb * BM + etidx
+                    prev_off = cur_off ^ E
+                    if has_prev[0] != 0:
+                        sCnt_wg_ptr[prev_off + etidx] = pend_base[0]
+                        sCnt_wg_ptr[prev_off + etidx + 128] = pend_base[1]
+                    sCnt_wg_ptr[cur_off + etidx] = cutlass.Int32(0)
+                    sCnt_wg_ptr[cur_off + etidx + 128] = cutlass.Int32(0)
+                    _bar_sync_reg_128(bar_id)
+                    if has_prev[0] != 0 and pend_row[0] >= 0:
+                        _st_v8_i32_noalloc(
+                            rank_base + pend_row[0] * (K * 4),
+                            tuple(
+                                pend_rk[k] + sCnt_wg_ptr[prev_off + pend_e[k]]
+                                for k in range(K)
+                            ),
+                            wide=self.wide_st,
+                        )
+                    if t < tokens:
+                        for k in cutlass.range_constexpr(K):
+                            pend_e[k] = be[k]
+                            pend_rk[k] = cute.arch.atomic_add(
+                                sCnt_wg_ptr + (cur_off + be[k]),
+                                cutlass.Int32(1),
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                    _bar_sync_reg_128(bar_id)
+                    n0 = sCnt_wg_ptr[cur_off + etidx]
+                    if n0 > 0:
+                        pend_base[0] = cute.arch.atomic_add(
+                            mCnt.iterator + (hE + etidx),
+                            n0,
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                    n1 = sCnt_wg_ptr[cur_off + etidx + 128]
+                    if n1 > 0:
+                        pend_base[1] = cute.arch.atomic_add(
+                            mCnt.iterator + (hE + etidx + 128),
+                            n1,
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                    cur_off = prev_off
+                    if t < tokens:
+                        total = bs[0]
+                        for k in cutlass.range_constexpr(1, K):
+                            total = total + bs[k]
+                        denom = cute.arch.fmax(total, norm_eps)
+                        row = cutlass.Int64(t) * heads + h
+                        byte_off = row * (K * 4)
+                        _st_v8_i32_noalloc(
+                            idx_base + byte_off,
+                            tuple(be[k] for k in range(K)),
+                            wide=self.wide_st,
+                        )
+                        _st_v8_f32_noalloc(
+                            prob_base + byte_off,
+                            tuple(
+                                _div_full(bs[k], denom) * route_scale for k in range(K)
+                            ),
+                            wide=self.wide_st,
+                        )
+                        pend_row[0] = row
+                    else:
+                        pend_row[0] = cutlass.Int64(-1)
+                    has_prev[0] = cutlass.Int32(1)
+                    u += 2
+                if has_prev[0] != 0:
+                    tail_off = cur_off ^ E
+                    sCnt_wg_ptr[tail_off + etidx] = pend_base[0]
+                    sCnt_wg_ptr[tail_off + etidx + 128] = pend_base[1]
+                    _bar_sync_reg_128(bar_id)
+                    if pend_row[0] >= 0:
+                        _st_v8_i32_noalloc(
+                            rank_base + pend_row[0] * (K * 4),
+                            tuple(
+                                pend_rk[k] + sCnt_wg_ptr[tail_off + pend_e[k]]
+                                for k in range(K)
+                            ),
+                            wide=self.wide_st,
+                        )
+            else:
+                for wg_const in cutlass.range_constexpr(2):
+                    if wg == wg_const:
+                        acc_cons = acc0_consumer if wg_const == 0 else acc1_consumer
+                        tAcc_slot = tAcc0 if wg_const == 0 else tAcc1
+                        sBias_wg = sBias0 if wg_const == 0 else sBias1
+                        sCnt_wg = sCnt0 if wg_const == 0 else sCnt1
+                        sNan_wg = sNan0 if wg_const == 0 else sNan1
+                        wg_bar = wg0_barrier if wg_const == 0 else wg1_barrier
+                        tTR_tAcc = thr_t2r.partition_S(
+                            cute.flat_divide(tAcc_slot, (BM, EPI_N))
+                        )
+                        pend_base[0] = cutlass.Int32(0)
+                        pend_base[1] = cutlass.Int32(0)
+                        pend_row[0] = cutlass.Int64(-1)
+                        has_prev[0] = cutlass.Int32(0)
+                        prev_h = cutlass.Int32(-1)
+                        head_has_nan = cutlass.Int32(0)
+                        cur_off = cutlass.Int32(0)
+                        u = u_start if wg_const == 0 else u_start + 1
+                        while u < u_end:
+                            h = u // tile_pairs
+                            tp = u - h * tile_pairs
+                            hE = h * E
+                            my_tb = 2 * tp + v
+                            if h != prev_h:
+                                b0 = mBias[hE + etidx]
+                                b1 = mBias[hE + etidx + 128]
+                                wnan = cutlass.select_(
+                                    cute.arch.vote_any_sync(
+                                        (_bias_is_nan_i32(b0) | _bias_is_nan_i32(b1))
+                                        != 0
+                                    ),
+                                    cutlass.Int32(1),
+                                    cutlass.Int32(0),
                                 )
-                            else:
+                                if lane == 0:
+                                    sNan_wg[w_local] = wnan
+                                sBias_wg[etidx] = b0
+                                sBias_wg[etidx + 128] = b1
+                                wg_bar.arrive_and_wait()
+                                head_has_nan = (
+                                    sNan_wg[0] | sNan_wg[1] | sNan_wg[2] | sNan_wg[3]
+                                )
+                                prev_h = h
+                            acc_full = acc_cons.wait_and_advance()
+                            tcgen05_fence_after()
+
+                            if head_has_nan == 0:
                                 self._select_top8_f32(
                                     tiled_t2r,
                                     tTR_tAcc,
@@ -1530,108 +1930,56 @@ class FastRouter2CtaTileParSm100:
                                     bs,
                                     neg_inf,
                                 )
-                        else:
-                            for k in cutlass.range_constexpr(K):
-                                bk[k] = cutlass.Int32(_I32_MIN)
-                                be[k] = cutlass.Int32(1 << 30)
-                                bs[k] = cutlass.Float32(0.0)
-                            cute.copy(
-                                tiled_t2r, tTR_tAcc[(None, None, None, 0, 0)], tTR_rAcc
-                            )
-                            cute.arch.fence_view_async_tmem_load()
-                            for j in cutlass.range_constexpr(16):
-                                score0 = _score(tTR_rAcc[j])
-                                vkey0 = _key(score0, sBias_wg[j])
-                                if cutlass.const_expr(j < K):
-                                    _insert_tri_i32(bk, be, bs, vkey0, j, score0, j)
-                                else:
-                                    _insert_i32(bk, be, bs, vkey0, j, score0, K)
-                            sQ[0, tidx] = cutlass.Int32(0)
-                            thr0 = bk[K - 1]
-                            mask0 = cutlass.Int32(0)
-                            for j in cutlass.range_constexpr(16, EPI_N):
-                                score0 = _score(tTR_rAcc[j])
-                                vkey0 = _key(score0, sBias_wg[j])
-                                sQ[j, tidx] = _f32_bits(score0)
-                                mask0 = mask0 | cutlass.select_(
-                                    vkey0 > thr0,
-                                    cutlass.Int32(1 << j if j < 31 else _I32_MIN),
-                                    cutlass.Int32(0),
-                                )
-                            if cute.arch.vote_any_sync(mask0 != 0):
-                                low_cur = mask0 & (cutlass.Int32(0) - mask0)
-                                mask0 = mask0 ^ low_cur
-                                jj_cur = cute.arch.popc(low_cur - 1) & (EPI_N - 1)
-                                sc_cur = _bits_f32(sQ[jj_cur, tidx])
-                                bi_cur = sBias_wg[jj_cur]
-                                while cute.arch.vote_any_sync(mask0 != 0):
-                                    low_nxt = mask0 & (cutlass.Int32(0) - mask0)
-                                    mask0 = mask0 ^ low_nxt
-                                    jj_nxt = cute.arch.popc(low_nxt - 1) & (EPI_N - 1)
-                                    sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
-                                    bi_nxt = sBias_wg[jj_nxt]
-                                    vq = cutlass.select_(
-                                        low_cur != 0,
-                                        _key(sc_cur, bi_cur),
-                                        cutlass.Int32(_I32_MIN),
-                                    )
-                                    _insert_i32(bk, be, bs, vq, jj_cur, sc_cur, K)
-                                    low_cur = low_nxt
-                                    jj_cur = jj_nxt
-                                    sc_cur = sc_nxt
-                                    bi_cur = bi_nxt
-                                vq = cutlass.select_(
-                                    low_cur != 0,
-                                    _key(sc_cur, bi_cur),
-                                    cutlass.Int32(_I32_MIN),
-                                )
-                                _insert_i32(bk, be, bs, vq, jj_cur, sc_cur, K)
-
-                            for s in cutlass.range(1, self.n_sub, unroll=1):
+                            else:
+                                for k in cutlass.range_constexpr(K):
+                                    bk[k] = cutlass.Int32(_I32_MIN)
+                                    be[k] = cutlass.Int32(1 << 30)
+                                    bs[k] = cutlass.Float32(0.0)
                                 cute.copy(
                                     tiled_t2r,
-                                    tTR_tAcc[(None, None, None, 0, s)],
+                                    tTR_tAcc[(None, None, None, 0, 0)],
                                     tTR_rAcc,
                                 )
                                 cute.arch.fence_view_async_tmem_load()
-                                if s == self.n_sub - 1:
-                                    tcgen05_fence_before()
-                                    with cute.arch.elect_one():
-                                        acc_full.release()
-                                col0 = s * EPI_N
-                                thr = bk[K - 1]
-                                mask = cutlass.Int32(0)
-                                for j in cutlass.range_constexpr(EPI_N):
-                                    score = _score(tTR_rAcc[j])
-                                    vkey = _key(score, sBias_wg[col0 + j])
-                                    sQ[j, tidx] = _f32_bits(score)
-                                    mask = mask | cutlass.select_(
-                                        vkey > thr,
+                                for j in cutlass.range_constexpr(16):
+                                    score0 = _score(tTR_rAcc[j])
+                                    vkey0 = _key(score0, sBias_wg[j])
+                                    if cutlass.const_expr(j < K):
+                                        _insert_tri_i32(bk, be, bs, vkey0, j, score0, j)
+                                    else:
+                                        _insert_i32(bk, be, bs, vkey0, j, score0, K)
+                                sQ[0, tidx] = cutlass.Int32(0)
+                                thr0 = bk[K - 1]
+                                mask0 = cutlass.Int32(0)
+                                for j in cutlass.range_constexpr(16, EPI_N):
+                                    score0 = _score(tTR_rAcc[j])
+                                    vkey0 = _key(score0, sBias_wg[j])
+                                    sQ[j, tidx] = _f32_bits(score0)
+                                    mask0 = mask0 | cutlass.select_(
+                                        vkey0 > thr0,
                                         cutlass.Int32(1 << j if j < 31 else _I32_MIN),
                                         cutlass.Int32(0),
                                     )
-                                if cute.arch.vote_any_sync(mask != 0):
-                                    low_cur = mask & (cutlass.Int32(0) - mask)
-                                    mask = mask ^ low_cur
+                                if cute.arch.vote_any_sync(mask0 != 0):
+                                    low_cur = mask0 & (cutlass.Int32(0) - mask0)
+                                    mask0 = mask0 ^ low_cur
                                     jj_cur = cute.arch.popc(low_cur - 1) & (EPI_N - 1)
                                     sc_cur = _bits_f32(sQ[jj_cur, tidx])
-                                    bi_cur = sBias_wg[col0 + jj_cur]
-                                    while cute.arch.vote_any_sync(mask != 0):
-                                        low_nxt = mask & (cutlass.Int32(0) - mask)
-                                        mask = mask ^ low_nxt
+                                    bi_cur = sBias_wg[jj_cur]
+                                    while cute.arch.vote_any_sync(mask0 != 0):
+                                        low_nxt = mask0 & (cutlass.Int32(0) - mask0)
+                                        mask0 = mask0 ^ low_nxt
                                         jj_nxt = cute.arch.popc(low_nxt - 1) & (
                                             EPI_N - 1
                                         )
                                         sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
-                                        bi_nxt = sBias_wg[col0 + jj_nxt]
+                                        bi_nxt = sBias_wg[jj_nxt]
                                         vq = cutlass.select_(
                                             low_cur != 0,
                                             _key(sc_cur, bi_cur),
                                             cutlass.Int32(_I32_MIN),
                                         )
-                                        _insert_i32(
-                                            bk, be, bs, vq, col0 + jj_cur, sc_cur, K
-                                        )
+                                        _insert_i32(bk, be, bs, vq, jj_cur, sc_cur, K)
                                         low_cur = low_nxt
                                         jj_cur = jj_nxt
                                         sc_cur = sc_nxt
@@ -1641,93 +1989,153 @@ class FastRouter2CtaTileParSm100:
                                         _key(sc_cur, bi_cur),
                                         cutlass.Int32(_I32_MIN),
                                     )
-                                    _insert_i32(
-                                        bk, be, bs, vq, col0 + jj_cur, sc_cur, K
-                                    )
+                                    _insert_i32(bk, be, bs, vq, jj_cur, sc_cur, K)
 
-                        t = my_tb * BM + etidx
-                        prev_off = cur_off ^ E
-                        if has_prev[0] != 0:
-                            sCnt_wg[prev_off + etidx] = pend_base[0]
-                            sCnt_wg[prev_off + etidx + 128] = pend_base[1]
-                        sCnt_wg[cur_off + etidx] = cutlass.Int32(0)
-                        sCnt_wg[cur_off + etidx + 128] = cutlass.Int32(0)
-                        wg_bar.arrive_and_wait()
-                        if has_prev[0] != 0 and pend_row[0] >= 0:
-                            _st_v8_i32_noalloc(
-                                rank_base + pend_row[0] * (K * 4),
-                                tuple(
-                                    pend_rk[k] + sCnt_wg[prev_off + pend_e[k]]
-                                    for k in range(K)
-                                ),
-                                wide=self.wide_st,
-                            )
-                        if t < tokens:
-                            for k in cutlass.range_constexpr(K):
-                                pend_e[k] = be[k]
-                                pend_rk[k] = cute.arch.atomic_add(
-                                    sCnt_wg.iterator + (cur_off + be[k]),
-                                    cutlass.Int32(1),
-                                    sem="relaxed",
-                                    scope="cta",
+                                for s in cutlass.range(1, self.n_sub, unroll=1):
+                                    cute.copy(
+                                        tiled_t2r,
+                                        tTR_tAcc[(None, None, None, 0, s)],
+                                        tTR_rAcc,
+                                    )
+                                    cute.arch.fence_view_async_tmem_load()
+                                    if s == self.n_sub - 1:
+                                        tcgen05_fence_before()
+                                        with cute.arch.elect_one():
+                                            acc_full.release()
+                                    col0 = s * EPI_N
+                                    thr = bk[K - 1]
+                                    mask = cutlass.Int32(0)
+                                    for j in cutlass.range_constexpr(EPI_N):
+                                        score = _score(tTR_rAcc[j])
+                                        vkey = _key(score, sBias_wg[col0 + j])
+                                        sQ[j, tidx] = _f32_bits(score)
+                                        mask = mask | cutlass.select_(
+                                            vkey > thr,
+                                            cutlass.Int32(
+                                                1 << j if j < 31 else _I32_MIN
+                                            ),
+                                            cutlass.Int32(0),
+                                        )
+                                    if cute.arch.vote_any_sync(mask != 0):
+                                        low_cur = mask & (cutlass.Int32(0) - mask)
+                                        mask = mask ^ low_cur
+                                        jj_cur = cute.arch.popc(low_cur - 1) & (
+                                            EPI_N - 1
+                                        )
+                                        sc_cur = _bits_f32(sQ[jj_cur, tidx])
+                                        bi_cur = sBias_wg[col0 + jj_cur]
+                                        while cute.arch.vote_any_sync(mask != 0):
+                                            low_nxt = mask & (cutlass.Int32(0) - mask)
+                                            mask = mask ^ low_nxt
+                                            jj_nxt = cute.arch.popc(low_nxt - 1) & (
+                                                EPI_N - 1
+                                            )
+                                            sc_nxt = _bits_f32(sQ[jj_nxt, tidx])
+                                            bi_nxt = sBias_wg[col0 + jj_nxt]
+                                            vq = cutlass.select_(
+                                                low_cur != 0,
+                                                _key(sc_cur, bi_cur),
+                                                cutlass.Int32(_I32_MIN),
+                                            )
+                                            _insert_i32(
+                                                bk, be, bs, vq, col0 + jj_cur, sc_cur, K
+                                            )
+                                            low_cur = low_nxt
+                                            jj_cur = jj_nxt
+                                            sc_cur = sc_nxt
+                                            bi_cur = bi_nxt
+                                        vq = cutlass.select_(
+                                            low_cur != 0,
+                                            _key(sc_cur, bi_cur),
+                                            cutlass.Int32(_I32_MIN),
+                                        )
+                                        _insert_i32(
+                                            bk, be, bs, vq, col0 + jj_cur, sc_cur, K
+                                        )
+
+                            t = my_tb * BM + etidx
+                            prev_off = cur_off ^ E
+                            if has_prev[0] != 0:
+                                sCnt_wg[prev_off + etidx] = pend_base[0]
+                                sCnt_wg[prev_off + etidx + 128] = pend_base[1]
+                            sCnt_wg[cur_off + etidx] = cutlass.Int32(0)
+                            sCnt_wg[cur_off + etidx + 128] = cutlass.Int32(0)
+                            wg_bar.arrive_and_wait()
+                            if has_prev[0] != 0 and pend_row[0] >= 0:
+                                _st_v8_i32_noalloc(
+                                    rank_base + pend_row[0] * (K * 4),
+                                    tuple(
+                                        pend_rk[k] + sCnt_wg[prev_off + pend_e[k]]
+                                        for k in range(K)
+                                    ),
+                                    wide=self.wide_st,
                                 )
-                        wg_bar.arrive_and_wait()
-                        n0 = sCnt_wg[cur_off + etidx]
-                        if n0 > 0:
-                            pend_base[0] = cute.arch.atomic_add(
-                                mCnt.iterator + (hE + etidx),
-                                n0,
-                                sem="relaxed",
-                                scope="gpu",
-                            )
-                        n1 = sCnt_wg[cur_off + etidx + 128]
-                        if n1 > 0:
-                            pend_base[1] = cute.arch.atomic_add(
-                                mCnt.iterator + (hE + etidx + 128),
-                                n1,
-                                sem="relaxed",
-                                scope="gpu",
-                            )
-                        cur_off = prev_off
-                        if t < tokens:
-                            total = bs[0]
-                            for k in cutlass.range_constexpr(1, K):
-                                total = total + bs[k]
-                            denom = cute.arch.fmax(total, norm_eps)
-                            row = cutlass.Int64(t) * heads + h
-                            byte_off = row * (K * 4)
-                            _st_v8_i32_noalloc(
-                                idx_base + byte_off,
-                                tuple(be[k] for k in range(K)),
-                                wide=self.wide_st,
-                            )
-                            _st_v8_f32_noalloc(
-                                prob_base + byte_off,
-                                tuple(
-                                    _div_full(bs[k], denom) * route_scale
-                                    for k in range(K)
-                                ),
-                                wide=self.wide_st,
-                            )
-                            pend_row[0] = row
-                        else:
-                            pend_row[0] = cutlass.Int64(-1)
-                        has_prev[0] = cutlass.Int32(1)
-                        u += 2
-                    if has_prev[0] != 0:
-                        tail_off = cur_off ^ E
-                        sCnt_wg[tail_off + etidx] = pend_base[0]
-                        sCnt_wg[tail_off + etidx + 128] = pend_base[1]
-                        wg_bar.arrive_and_wait()
-                        if pend_row[0] >= 0:
-                            _st_v8_i32_noalloc(
-                                rank_base + pend_row[0] * (K * 4),
-                                tuple(
-                                    pend_rk[k] + sCnt_wg[tail_off + pend_e[k]]
-                                    for k in range(K)
-                                ),
-                                wide=self.wide_st,
-                            )
+                            if t < tokens:
+                                for k in cutlass.range_constexpr(K):
+                                    pend_e[k] = be[k]
+                                    pend_rk[k] = cute.arch.atomic_add(
+                                        sCnt_wg.iterator + (cur_off + be[k]),
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                            wg_bar.arrive_and_wait()
+                            n0 = sCnt_wg[cur_off + etidx]
+                            if n0 > 0:
+                                pend_base[0] = cute.arch.atomic_add(
+                                    mCnt.iterator + (hE + etidx),
+                                    n0,
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+                            n1 = sCnt_wg[cur_off + etidx + 128]
+                            if n1 > 0:
+                                pend_base[1] = cute.arch.atomic_add(
+                                    mCnt.iterator + (hE + etidx + 128),
+                                    n1,
+                                    sem="relaxed",
+                                    scope="gpu",
+                                )
+                            cur_off = prev_off
+                            if t < tokens:
+                                total = bs[0]
+                                for k in cutlass.range_constexpr(1, K):
+                                    total = total + bs[k]
+                                denom = cute.arch.fmax(total, norm_eps)
+                                row = cutlass.Int64(t) * heads + h
+                                byte_off = row * (K * 4)
+                                _st_v8_i32_noalloc(
+                                    idx_base + byte_off,
+                                    tuple(be[k] for k in range(K)),
+                                    wide=self.wide_st,
+                                )
+                                _st_v8_f32_noalloc(
+                                    prob_base + byte_off,
+                                    tuple(
+                                        _div_full(bs[k], denom) * route_scale
+                                        for k in range(K)
+                                    ),
+                                    wide=self.wide_st,
+                                )
+                                pend_row[0] = row
+                            else:
+                                pend_row[0] = cutlass.Int64(-1)
+                            has_prev[0] = cutlass.Int32(1)
+                            u += 2
+                        if has_prev[0] != 0:
+                            tail_off = cur_off ^ E
+                            sCnt_wg[tail_off + etidx] = pend_base[0]
+                            sCnt_wg[tail_off + etidx + 128] = pend_base[1]
+                            wg_bar.arrive_and_wait()
+                            if pend_row[0] >= 0:
+                                _st_v8_i32_noalloc(
+                                    rank_base + pend_row[0] * (K * 4),
+                                    tuple(
+                                        pend_rk[k] + sCnt_wg[tail_off + pend_e[k]]
+                                        for k in range(K)
+                                    ),
+                                    wide=self.wide_st,
+                                )
             epilogue_barrier.arrive_and_wait()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)
