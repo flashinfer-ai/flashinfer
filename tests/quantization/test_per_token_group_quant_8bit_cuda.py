@@ -10,11 +10,13 @@ from flashinfer.quantization import fp8_quantization, per_token_group_quant_8bit
 from flashinfer.utils import get_compute_capability
 
 
-def _reference(x: torch.Tensor, dst_dtype: torch.dtype, ue8m0: bool = False):
+def _reference(
+    x: torch.Tensor, dst_dtype: torch.dtype, ue8m0: bool = False, eps: float = 1e-10
+):
     grouped = x.reshape(-1, 128).float()
     qmax = 127.0 if dst_dtype == torch.int8 else torch.finfo(dst_dtype).max
     qmin = -128.0 if dst_dtype == torch.int8 else torch.finfo(dst_dtype).min
-    absmax = grouped.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    absmax = grouped.abs().amax(dim=-1, keepdim=True).clamp(min=eps)
     # Divide by a device tensor: for a CUDA tensor divided by a Python scalar
     # PyTorch multiplies by the reciprocal, which is not the IEEE quotient the
     # kernel (and the cuda.tile backend) produce.
@@ -142,6 +144,49 @@ def test_cuda_empty_input(column_major):
     assert actual_s.shape == (0, 1)
 
 
+def _tiny_bf16_groups() -> torch.Tensor:
+    """BF16 groups covering subnormal float32 scales and subnormal inputs."""
+    max_bf16_subnormal = torch.tensor(0x007F, dtype=torch.int16).view(torch.bfloat16)
+    x = torch.zeros((4, 128), device="cuda", dtype=torch.bfloat16)
+    # Normal BF16 values whose absmax / qmax is a float32 subnormal.
+    x[0, 0] = 1e-36
+    x[0, 1] = 5e-37
+    x[0, 2] = -2.5e-37
+    x[0, 3] = 2.0**-133
+    # Smallest positive BF16 subnormal (2^-133): scale stays subnormal even for E5M2.
+    x[1, 0] = 2.0**-133
+    # Normal float32 scale paired with subnormal BF16 elements (dropped under FTZ).
+    x[2, 0] = 1e-33
+    x[2, 1] = max_bf16_subnormal
+    x[2, 2] = -max_bf16_subnormal
+    # Second subnormal-scale group to exercise multiple subgroups per block.
+    x[3, 0] = -1e-36
+    x[3, 1] = 2.5e-37
+    return x
+
+
+@pytest.mark.parametrize("column_major", [False, True])
+@pytest.mark.parametrize(
+    "dst_dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.int8]
+)
+@pytest.mark.parametrize("eps", [0.0, 1e-36])
+def test_cuda_subnormal_scales(dst_dtype, column_major, eps):
+    x = _tiny_bf16_groups()
+    actual_q, actual_s = per_token_group_quant_8bit(
+        x,
+        128,
+        eps=eps,
+        dst_dtype=dst_dtype,
+        column_major_scales=column_major,
+        backend="cuda",
+    )
+    expected_q, expected_s = _reference(x, dst_dtype, eps=eps)
+
+    assert (actual_s > 0).all()
+    torch.testing.assert_close(actual_s, expected_s, rtol=0, atol=0)
+    torch.testing.assert_close(actual_q.float(), expected_q.float(), rtol=0, atol=0)
+
+
 sm120_only = pytest.mark.skipif(
     not torch.cuda.is_available()
     or get_compute_capability(torch.device("cuda")) != (12, 0),
@@ -180,6 +225,21 @@ def test_auto_uses_cuda_on_sm120(cuda_calls, input_dtype, dst_dtype, column_majo
     assert len(cuda_calls) == 1
     torch.testing.assert_close(actual_s, expected_s, rtol=0, atol=0)
     torch.testing.assert_close(actual_q.float(), expected_q.float(), rtol=0, atol=0)
+
+    if input_dtype == torch.bfloat16:
+        tiny = _tiny_bf16_groups()
+        tiny_q, tiny_s = per_token_group_quant_8bit(
+            tiny,
+            128,
+            eps=0.0,
+            dst_dtype=dst_dtype,
+            column_major_scales=column_major,
+        )
+        ref_q, ref_s = _reference(tiny, dst_dtype, eps=0.0)
+        assert len(cuda_calls) == 2
+        assert (tiny_s > 0).all()
+        torch.testing.assert_close(tiny_s, ref_s, rtol=0, atol=0)
+        torch.testing.assert_close(tiny_q.float(), ref_q.float(), rtol=0, atol=0)
 
 
 @sm120_only
