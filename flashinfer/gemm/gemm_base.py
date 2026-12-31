@@ -15261,6 +15261,16 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
         raise ValueError(f"k must be a multiple of 16, but got {k}")
 
     num_groups = m_indptr.shape[0] - 1
+    for name, t in (
+        ("a", a),
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+        ("out", out),
+    ):
+        if t is not None and not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
 
     if is_sm12x_supported(a.device):
         if num_groups > 1:
@@ -15540,6 +15550,16 @@ def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
         )
 
     num_groups = m_indptr.shape[0] - 1
+    for name, t in (
+        ("a", a),
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+        ("out", out),
+    ):
+        if t is not None and not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
     if b.shape[0] != num_groups:
         raise ValueError(
             f"b.shape[0] must equal num_groups (m_indptr.shape[0] - 1), but got b.shape[0]={b.shape[0]}, num_groups={num_groups}"
@@ -15773,6 +15793,16 @@ def _check_group_gemm_nvfp4_nt_groupwise_problem_size(
         )
 
     num_groups = m_indptr.shape[0] - 1
+    for name, t in (
+        ("a", a),
+        ("b", b),
+        ("a_scale", a_scale),
+        ("b_scale", b_scale),
+        ("m_indptr", m_indptr),
+        ("out", out),
+    ):
+        if t is not None and not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
 
     if alpha is not None:
         if alpha.dtype != torch.float32:
