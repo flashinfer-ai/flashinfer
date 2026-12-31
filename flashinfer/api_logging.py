@@ -37,6 +37,7 @@ def _warn_from_external_caller(message: str, category: type[Warning]) -> None:
 
     Callers own warning messages, categories and any deduplication. Walking the
     frames keeps attribution independent of internal decorators and helpers.
+    ``contextlib`` frames, which enter a context manager's body, are skipped.
     """
     frame = inspect.currentframe()
     stacklevel = 1
@@ -44,7 +45,9 @@ def _warn_from_external_caller(message: str, category: type[Warning]) -> None:
     try:
         while frame is not None:
             module = frame.f_globals.get("__name__", "")
-            if module != package and not module.startswith(package + "."):
+            if module not in (package, "contextlib") and not module.startswith(
+                package + "."
+            ):
                 break
             stacklevel += 1
             frame = frame.f_back

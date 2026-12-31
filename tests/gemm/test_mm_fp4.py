@@ -1349,6 +1349,29 @@ def test_mm_fp4_cudnn_auto_declines_untransposed_b_descale(use_nvfp4):
     assert accepted(b_sf) is False
 
 
+def test_mm_fp4_auto_rejects_untransposed_b_descale_sm100_sm103():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100 or SM103 CUTLASS FP4 GEMM")
+
+    torch.manual_seed(42)
+    a_fp4, a_sf, b_fp4, b_sf = _quantized_fp4_operands(128, 256, 512, use_nvfp4=True)
+    alpha = torch.ones(1, device="cuda", dtype=torch.float32)
+
+    def run(backend, b_descale):
+        return mm_fp4(a_fp4, b_fp4.T, a_sf, b_descale, alpha=alpha, backend=backend)
+
+    reference = run("cutlass", b_sf.T)
+    torch.testing.assert_close(run("auto", b_sf.T), reference, atol=0.02, rtol=0.02)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        run("auto", b_sf)
+    with pytest.raises(
+        ValueError, match=r"requires contiguous a_descale and b_descale\.T"
+    ):
+        run("cutlass", b_sf)
+
+
 # The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the block-scale
 # bytes as given (the SM12x CuTe DSL path checks shape and stride itself). A
 # transposed copy of the A or B scales holds the same values in a different byte order
@@ -1499,8 +1522,9 @@ def _run_byte_order_case(case, backend, a_descale, b_descale):
 @pytest.mark.parametrize("backend, fp4_type", _BYTE_ORDER_BACKENDS)
 def test_mm_fp4_keeps_block_scale_views(backend, fp4_type, form):
     """A view over the quantizer's bytes gives the documented result, or the
-    backend's own error where it already refused it (the C++ contiguity checks on
-    SM100, the SM12x CuTe DSL check), never the transposed-copy or storage error."""
+    backend's own error where it already refused it (the SM10x/SM11x CUTLASS
+    contiguity check or the SM12x CuTe DSL check), never the transposed-copy or
+    storage error."""
     case = _byte_order_case(backend, fp4_type)
     reference = _run_byte_order_case(case, backend, case["a_sf"], case["b_sf"].T)
     a_descale, b_descale = _BLOCK_SCALE_VIEWS[form](case["a_sf"], case["b_sf"])
@@ -1943,16 +1967,20 @@ def test_mm_fp4_l2_policy_rule():
 
 
 @pytest.mark.parametrize(
-    "backend,m,n,k",
+    "backend,m,n,k,tactic",
     [
-        ("cute-dsl", 128, 512, 512),
-        ("cute-dsl", 8, 2048, 4096),
-        ("cutedsl_low_latency", 8, 1280, 2944),
-        ("b12x", 128, 512, 512),
+        ("cute-dsl", 128, 512, 512, None),
+        ("cute-dsl", 8, 2048, 4096, ((128, 8), (1, 1), True, False, "sm100sk", 4)),
+        ("cutedsl_low_latency", 8, 1280, 2944, None),
+        ("b12x", 128, 512, 512, None),
     ],
 )
-def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
+def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k, tactic):
+    from flashinfer.gemm import gemm_base
+
     cc = get_compute_capability(torch.device("cuda"))
+    if tactic is not None and cc not in ((10, 0), (10, 3)):
+        pytest.skip("The split-K FP4 kernel requires SM100/SM103.")
     if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
         pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -1963,20 +1991,18 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     b_fp4, b_sf = nvfp4_quantize(b, b_global_sf, do_shuffle=False)
     alpha_value = (1.0 / (a_global_sf * b_global_sf)).item()
     alpha = torch.tensor(alpha_value, device="cuda")
+    operands = [a_fp4, b_fp4.T, a_sf, b_sf.T, alpha, torch.bfloat16]
 
     def run():
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-        mm_fp4(
-            a_fp4,
-            b_fp4.T,
-            a_sf,
-            b_sf.T,
-            alpha,
-            torch.bfloat16,
-            out,
-            backend=backend,
-            enable_pdl=True,
-        )
+        if tactic is None:
+            mm_fp4(*operands, out, backend=backend, enable_pdl=True)
+        else:
+            workspace = torch.empty(1, device="cuda", dtype=torch.uint8)
+            runner = gemm_base._cute_dsl_gemm_fp4_runner(  # pyright: ignore[reportPrivateUsage]
+                *cc, True, torch.bfloat16, True
+            )
+            runner(inputs=[*operands, out, 16, True, workspace], tactic=tactic)
         return out
 
     expected = run()

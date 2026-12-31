@@ -2299,6 +2299,43 @@ def test_ragged_transform_multi_cta_short_rows(num_rows, top_k, dtype):
             os.environ["FLASHINFER_TOPK_ALGO"] = old_algo
 
 
+@pytest.mark.parametrize("op", ["renorm_probs", "mask_logits", "top_k"])
+@pytest.mark.parametrize("vocab_size", [128, 65536])
+@pytest.mark.parametrize("offset", [1, 2])
+def test_radix_top_k_unaligned_input(op, vocab_size, offset, set_topk_algo):
+    if (
+        vocab_size == 65536
+        and torch.cuda.get_device_properties(0).multi_processor_count <= 16
+    ):
+        pytest.skip("multi-CTA radix top-k requires more than 16 SMs")
+    set_topk_algo("multi_cta")
+
+    k = 4
+    buf = torch.arange(2 * vocab_size + offset, dtype=torch.float32, device="cuda")
+    scores = buf[offset:].view(2, vocab_size)
+    assert scores.is_contiguous()
+    assert scores.data_ptr() % 16 == offset * scores.element_size()
+
+    if op == "renorm_probs":
+        scores.div_(scores.sum(dim=-1, keepdim=True))
+        values, indices = torch.topk(scores, k)
+        expected = torch.zeros_like(scores).scatter_(
+            -1, indices, values / values.sum(dim=-1, keepdim=True)
+        )
+        actual = flashinfer.sampling.top_k_renorm_probs(scores, k)
+        torch.testing.assert_close(actual, expected)
+    elif op == "mask_logits":
+        values, indices = torch.topk(scores, k)
+        expected = torch.full_like(scores, float("-inf")).scatter_(-1, indices, values)
+        actual = flashinfer.sampling.top_k_mask_logits(scores, k)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    else:
+        expected_values, expected_indices = torch.topk(scores, k)
+        values, indices = flashinfer.top_k(scores, k, sorted=True)
+        torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+        torch.testing.assert_close(indices, expected_indices, rtol=0, atol=0)
+
+
 # Regression tests for cross-CTA races in the multi-CTA radix kernels. A row long enough
 # to span several CTAs is processed by one CTA group, and each group walks rows
 # group_id, group_id + num_groups, ... The races need a peer CTA of the group to run late,
@@ -3886,6 +3923,36 @@ def test_topk_clusters_exact_correctness(
     accuracy = compute_topk_accuracy(indices, ref_indices.int(), batch_size, k)
     acc = 0.95 if dtype == torch.bfloat16 else 0.99
     assert accuracy >= acc, f"Accuracy {accuracy:.4f} < {acc}"
+
+
+@pytest.mark.parametrize("width,offset", [(1001, 0), (8192, 1)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_topk_clusters_unaligned_rows(width, offset, dtype):
+    """Exercise shifting row alignment and a misaligned contiguous storage view."""
+    _require_sm100_or_sm103()
+    rows, k = 4, 8
+    storage = torch.zeros(rows * width + offset, device="cuda", dtype=dtype)
+    scores = storage[offset:].view(rows, width)
+    # Unique winners include the first and last elements of each row.
+    winners = torch.linspace(0, width - 1, k, device="cuda", dtype=torch.long)
+    scores[:, winners] = torch.arange(1, k + 1, device="cuda", dtype=dtype)
+    indices, values = flashinfer.topk.topk_clusters_exact(scores, k, output_values=True)
+    ref = torch.topk(scores, k)
+    torch.testing.assert_close(indices.long().sort().values, ref.indices.sort().values)
+    torch.testing.assert_close(values, scores.gather(1, indices.long()), rtol=0, atol=0)
+
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    offsets = torch.arange(rows, device="cuda", dtype=torch.int32) * width
+    ragged = flashinfer.topk.topk_clusters_ragged_transform(scores, lengths, offsets, k)
+    pages = torch.arange(rows * width, device="cuda", dtype=torch.int32).view(
+        rows, width
+    )
+    paged = flashinfer.topk.topk_clusters_page_table_transform(
+        scores, lengths, pages, k
+    )
+    expected = (ref.indices.int() + offsets[:, None]).sort().values
+    torch.testing.assert_close(ragged.sort().values, expected)
+    torch.testing.assert_close(paged.sort().values, expected)
 
 
 @pytest.mark.parametrize("batch_size", [200, 252])

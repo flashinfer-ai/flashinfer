@@ -71,11 +71,13 @@ def _simulated_device(capability, num_sms):
 
     Queries resolve through ``torch.cuda`` and through FlashInfer helpers
     imported by name into many modules; every alias of those helpers is
-    replaced.
+    replaced. CP plans hold the answers' choices, so none crosses the boundary.
     """
+    import cuda.bindings.driver as cuda_driver
+
     from .. import utils
     from . import device_target
-    from .delta_rule_dsl import helpers
+    from .delta_rule_dsl import helpers, varlen_helper
 
     props = types.SimpleNamespace(
         name="jit-cache export",
@@ -89,6 +91,7 @@ def _simulated_device(capability, num_sms):
         id(utils.get_device_sm_count): lambda *_: num_sms,
         id(utils.get_device_name): lambda *_: props.name,
         id(helpers.get_device_nsmid): lambda *_: num_sms,
+        id(varlen_helper.current_cu_stream): lambda *_: cuda_driver.CUstream(0),
         id(device_target.gdn_device_target): lambda *_: device_target.GdnDeviceTarget(
             device_index=0,
             arch=device_target._arch_string(*capability),
@@ -116,6 +119,8 @@ def _simulated_device(capability, num_sms):
                     stack.enter_context(
                         mock.patch.object(module, attr, replacements[id(value)])
                     )
+        varlen_helper.clear_cp_plans()
+        stack.callback(varlen_helper.clear_cp_plans)
         yield
 
 

@@ -500,7 +500,8 @@ def moe_unpermute(
         raise ValueError(f"Unsupported scale dtype: {topk_scales.dtype}")
 
     func_name = f"flashinfer_moe_unpermute_{input_dtype_suffix}_{scale_suffix}_scale"
-    func = module[func_name]
+    # TVM FFI caches attribute lookups on the module. Resolve the stream per call.
+    func = getattr(module, func_name)
 
     func(
         permuted_input.data_ptr(),
