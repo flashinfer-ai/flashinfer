@@ -29,7 +29,12 @@
     "num_v_heads": {
       "type": "const",
       "value": 8,
-      "description": "Number of value heads (GVA: more value heads than query heads)."
+      "description": "Number of value heads."
+    },
+    "num_o_heads": {
+      "type": "const",
+      "value": 8,
+      "description": "max(num_q_heads, num_v_heads)."
     },
     "head_size": {
       "type": "const",
@@ -42,9 +47,10 @@
     }
   },
   "constraints": [
-    "num_v_heads >= num_q_heads",
-    "num_v_heads % num_q_heads == 0",
-    "num_k_heads == num_q_heads",
+    "num_o_heads == max(num_q_heads, num_v_heads)",
+    "num_o_heads % num_q_heads == 0",
+    "num_o_heads % num_v_heads == 0",
+    "num_k_heads in (num_q_heads, num_v_heads)",
     "len_cu_seqlens == num_seqs + 1",
     "total_seq_len == cu_seqlens[-1].item()"
   ],
@@ -79,7 +85,7 @@
     "g": {
       "shape": [
         "total_seq_len",
-        "num_v_heads",
+        "num_o_heads",
         "head_size"
       ],
       "dtype": "float32",
@@ -88,7 +94,7 @@
     "beta": {
       "shape": [
         "total_seq_len",
-        "num_v_heads",
+        "num_o_heads",
         "head_size"
       ],
       "dtype": "bfloat16",
@@ -97,7 +103,7 @@
     "w": {
       "shape": [
         "total_seq_len",
-        "num_v_heads",
+        "num_o_heads",
         "head_size"
       ],
       "dtype": "bfloat16",
@@ -106,7 +112,7 @@
     "initial_state": {
       "shape": [
         "num_seqs",
-        "num_v_heads",
+        "num_o_heads",
         "head_size",
         "head_size"
       ],
@@ -132,16 +138,16 @@
     "output": {
       "shape": [
         "total_seq_len",
-        "num_v_heads",
+        "num_o_heads",
         "head_size"
       ],
       "dtype": "bfloat16",
-      "description": "Attention output. Shape follows num_v_heads in GVA mode."
+      "description": "Attention output."
     },
     "final_state": {
       "shape": [
         "num_seqs",
-        "num_v_heads",
+        "num_o_heads",
         "head_size",
         "head_size"
       ],

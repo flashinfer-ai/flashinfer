@@ -361,6 +361,88 @@ def test_output_adapt_inplace_writeback():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("precomputed_axes", [False, True])
+@pytest.mark.parametrize("nq,nv", [(4, 8), (8, 4)])
+@pytest.mark.parametrize("op", ["gdn", "gdn2", "gdp"])
+def test_prefill_dps_output_uses_larger_head_count(precomputed_axes, nq, nv, op):
+    from flashinfer.trace.templates.gdn import gdn_prefill_trace
+    from flashinfer.trace.templates.gdn2 import gdn2_prefill_trace
+    from flashinfer.trace.templates.gdp import gdp_prefill_trace
+
+    template = {
+        "gdn": gdn_prefill_trace,
+        "gdn2": gdn2_prefill_trace,
+        "gdp": gdp_prefill_trace,
+    }[op]()
+    q = torch.zeros(3, nq, 128, dtype=torch.float16)
+    v = q.new_ones((6 if op == "gdp" else 3, nv, 128))
+    expected = q.new_ones((3, max(nq, nv), 128))
+    state = torch.ones(1, max(nq, nv), 128, 128)
+    namespace = dict(
+        q=q,
+        k=q.repeat(2, 1, 1) if op == "gdp" else q,
+        v=v,
+        initial_state=state,
+        cu_seqlens=torch.tensor([0, 3]),
+    )
+    axes = (
+        extract_axes(build_extractor_maps([template]), namespace)
+        if precomputed_axes
+        else None
+    )
+
+    def solution(output, **kwargs):
+        output.copy_(expected)
+        kwargs["new_state" if op == "gdn" else "final_state"].zero_()
+
+    out, final = adapt.adapt_and_call(
+        template=template,
+        fn=solution,
+        namespace=namespace,
+        dps=True,
+        is_inplace=False,
+        dests=adapt.output_dests(template),
+        axes=axes,
+    )
+    torch.testing.assert_close(out, expected)
+    assert final.data_ptr() != state.data_ptr()
+    torch.testing.assert_close(final, torch.zeros_like(state))
+    torch.testing.assert_close(state, torch.ones_like(state))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("axes", [None, {}])
+def test_dps_preserves_source_layout_for_matching_or_unknown_shape(axes):
+    template = _live_template(FI_API)
+    x = torch.empty(8, 4).t()
+    out = adapt._alloc_like(template, "output", {"input": x}, axes)
+    assert out.shape == x.shape
+    assert out.stride() == x.stride()
+
+
+@pytest.mark.cpu_only
+def test_rmsnorm_dps_preserves_live_rank():
+    # The trace describes a 2D input, but rmsnorm also accepts [B, H, D].
+    template = _live_template(FI_API)
+    x = torch.randn(3, 4, 8)
+    namespace = {"input": x, "weight": torch.ones(8)}
+
+    def solution(hidden_states, weight, output):
+        output.copy_(hidden_states)
+
+    out = adapt.adapt_and_call(
+        template=template,
+        fn=solution,
+        namespace=namespace,
+        dps=True,
+        is_inplace=False,
+        dests=adapt.output_dests(template),
+        axes=extract_axes(build_extractor_maps([template]), namespace),
+    )
+    torch.testing.assert_close(out, x)
+
+
+@pytest.mark.cpu_only
 def test_output_adapt_dps_solution():
     tmpl = _live_template(FI_API)
     x = torch.randn(4, 8)

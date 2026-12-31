@@ -21,6 +21,7 @@ from typing import cast
 import torch
 
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
+from .gdn import _prefill_head_axis
 
 
 @torch.no_grad()
@@ -147,18 +148,7 @@ def _gdp_prefill_init(
     }
 
 
-class _GDPTraceTemplate(TraceTemplate):
-    def _build_axis_extractors(self):
-        extractors = super()._build_axis_extractors()
-        if "num_o_heads" in self.axes:
-            # Gates and states are optional; Q/V always define the output heads.
-            extractors["num_o_heads"] = lambda kwargs: max(
-                int(kwargs["q"].shape[1]), int(kwargs["v"].shape[1])
-            )
-        return extractors
-
-
-_gdp_prefill_default_trace = _GDPTraceTemplate(
+_gdp_prefill_default_trace = TraceTemplate(
     op_type="gdp",
     name_prefix="gdp_prefill",
     description=(
@@ -181,9 +171,10 @@ _gdp_prefill_default_trace = _GDPTraceTemplate(
         "num_q_heads": Const(description="Number of query heads.", abbrev="qk"),
         "num_k_heads": Const(description="Number of key heads.", abbrev=""),
         "num_v_heads": Const(
-            description="Number of value heads (GVA: more value heads than query heads).",
+            description="Number of value heads.",
             abbrev="v",
         ),
+        "num_o_heads": _prefill_head_axis(),
         "head_size": Const(
             description="Dimension of each attention head (K in query/key space, V in value space).",
             abbrev="d",
@@ -204,12 +195,12 @@ _gdp_prefill_default_trace = _GDPTraceTemplate(
             description="Value tensor on the expanded sub-token timeline.",
         ),
         "g": Tensor(
-            ["total_seq_len", "num_v_heads"],
+            ["total_seq_len", "num_o_heads"],
             optional=True,
             description="Per-head forget gate in linear space, at real-token rows.",
         ),
         "beta": Tensor(
-            ["expanded_seq_len", "num_v_heads"],
+            ["expanded_seq_len", "num_o_heads"],
             optional=True,
             description="Per-head, per-Householder update gate, post-sigmoid.",
         ),
@@ -218,7 +209,7 @@ _gdp_prefill_default_trace = _GDPTraceTemplate(
             description="Householder updates per token.",
         ),
         "initial_state": Tensor(
-            ["num_seqs", "num_v_heads", "head_size", "head_size"],
+            ["num_seqs", "num_o_heads", "head_size", "head_size"],
             optional=True,
             description="Incoming recurrent state in k-last layout [N, H, V, K].",
         ),
@@ -234,24 +225,25 @@ _gdp_prefill_default_trace = _GDPTraceTemplate(
     },
     outputs={
         "output": Tensor(
-            ["total_seq_len", "num_v_heads", "head_size"],
+            ["total_seq_len", "num_o_heads", "head_size"],
             dtype_from="q",
-            description="Attention output at real-token rows. Shape follows num_v_heads in GVA mode.",
+            description="Attention output at real-token rows.",
         ),
         "final_state": Tensor(
-            ["num_seqs", "num_v_heads", "head_size", "head_size"],
+            ["num_seqs", "num_o_heads", "head_size", "head_size"],
             dtype="float32",
             description="Outgoing recurrent state in k-last layout [N, H, V, K].",
         ),
     },
     constraints=[
-        "expanded_seq_len == total_seq_len * num_householder",
-        "num_householder >= 1",
-        "num_k_heads == num_q_heads or num_k_heads == num_v_heads",
-        "num_v_heads >= num_q_heads",
-        "num_v_heads % num_q_heads == 0",
+        "num_o_heads == max(num_q_heads, num_v_heads)",
+        "num_o_heads % num_q_heads == 0",
+        "num_o_heads % num_v_heads == 0",
+        "num_k_heads in (num_q_heads, num_v_heads)",
         "len_cu_seqlens == num_seqs + 1",
         "total_seq_len == cu_seqlens[-1].item()",
+        "expanded_seq_len == total_seq_len * num_householder",
+        "num_householder >= 1",
     ],
     tags=["stage:prefill", "status:verified"],
     reference=_gdp_prefill_reference,
@@ -350,15 +342,6 @@ _gdp_prefill_pool_trace.axes["state_pool_rows"] = Var(
 )
 cast(Const, _gdp_prefill_pool_trace.axes["num_q_heads"]).abbrev = "q"
 cast(Const, _gdp_prefill_pool_trace.axes["num_k_heads"]).abbrev = "k"
-_gdp_prefill_pool_trace.axes["num_o_heads"] = Const(
-    description="max(num_q_heads, num_v_heads).", abbrev=""
-)
-# Pool traces cover both grouped-query and grouped-value head layouts.
-for _name, _spec in _gdp_prefill_pool_trace.inputs.items():
-    if isinstance(_spec, Tensor) and _name not in ("q", "k", "v"):
-        _spec.dim_names = [
-            "num_o_heads" if d == "num_v_heads" else d for d in _spec.dim_names
-        ]
 cast(Tensor, _gdp_prefill_pool_trace.inputs["initial_state"]).dim_names[0] = (
     "state_pool_rows"
 )
@@ -370,23 +353,12 @@ _gdp_prefill_pool_trace.inputs.update(
     output_final_state=Scalar("int32", optional=True),
     use_qk_l2norm_in_kernel=Scalar("int32", optional=True),
 )
-cast(Tensor, _gdp_prefill_pool_trace.outputs["output"]).dim_names[1] = "num_o_heads"
 _gdp_prefill_pool_trace.outputs["final_state"] = Tensor(
     ["state_pool_rows", "num_o_heads", "head_size", "head_size"],
     optional=True,
     dtype_from="output_state",
     dtype="float32",
 )
-_gdp_prefill_pool_trace.constraints = [
-    "num_o_heads == max(num_q_heads, num_v_heads)",
-    "num_o_heads % num_q_heads == 0",
-    "num_o_heads % num_v_heads == 0",
-    "num_k_heads in (num_q_heads, num_v_heads)",
-    "len_cu_seqlens == num_seqs + 1",
-    "total_seq_len == cu_seqlens[-1].item()",
-    "expanded_seq_len == total_seq_len * num_householder",
-    "num_householder >= 1",
-]
 
 
 def gdp_prefill_trace(**kwargs):
