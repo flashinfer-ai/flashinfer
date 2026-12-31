@@ -714,7 +714,7 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         if warp == 0:
             with cute.arch.elect_one():
                 acquire_tensormap_global(mXDesc.iterator.toint())
-            prefetch_tensormap_global(mXDesc.iterator.toint())
+                prefetch_tensormap_global(mXDesc.iterator.toint())
             cpasync.prefetch_descriptor(b1)
             cpasync.prefetch_descriptor(s1)
             cpasync.prefetch_descriptor(b2)
@@ -749,8 +749,8 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             tbase = Int32(ld_shared_u32(holder))
 
         if warp == self.work_warp:
-            with cute.arch.elect_one():
-                acquire_tensormap_global(mXDesc.iterator.toint())
+            acquire_tensormap_global(mXDesc.iterator.toint())
+            cute.arch.sync_warp()
             self._schedule_gather4(
                 mXDesc.iterator.toint(),
                 mSrc,

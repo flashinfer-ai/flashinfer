@@ -49,8 +49,10 @@ from ._primitives import (
 )
 
 _LOG = logging.getLogger(__name__)
+_DIM = 512
 _ROW_BYTES = 256  # D=512 NVFP4 elements = 256 bytes/row
 _SF_ROW_BYTES = 32  # D/16 = 32 E4M3 scale bytes/row
+_QG4_X_EF_MAX_ROWS = 1_000_000  # SM103 ISO + co-resident L2::evict_first crossover
 _GATHER4_GROUPS = _M // 4  # 32 groups of 4 rows per 128-row CTA tile
 _GATHER4_BYTES = 4 * _K_BYTES  # 512 B per tile::gather4 op
 _QG4_FLOOR_F32 = "0f3dc00000"  # 0.09375f * (1/6) == 2^-6 (0x3c800000)
@@ -117,9 +119,9 @@ def encode_nvfp4_gather4_tma_bytes(data_ptr: int, n_rows: int) -> bytes:
 
 @dsl_user_op
 def acquire_tensormap_global(desc_addr, *, loc=None, ip=None):
-    """Establish tensormap-proxy visibility for a 128-byte device-written CUtensorMap."""
+    """Establish system-scope tensormap-proxy visibility for a 128-byte global CUtensorMap."""
     _asm(
-        "fence.proxy.tensormap::generic.acquire.gpu [$0], 128;",
+        "fence.proxy.tensormap::generic.acquire.sys [$0], 128;",
         "l",
         Int64(desc_addr),
         loc=loc,
@@ -383,6 +385,130 @@ def _encode_nvfp4_block_intrcp(words, gain, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _ld_v8_noalloc_ef(addr, *, loc=None, ip=None):
+    """256-bit L1-bypass + L2 evict-first global load for one-shot BF16 mX rows (SM103 32B aligned)."""
+    ty = T.i32()
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([ty] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.L2::evict_first.v8.b32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
+def _init_e4m3_inv_lut_lane(lane, *, loc=None, ip=None):
+    """Hoisted 1-register 8-lane warp LUT holding unscaled ``_E4M3_INV_PRECON[lane & 7]``."""
+    c = _E4M3_INV_PRECON
+    code = (
+        "{ .reg .u32 m, t0, t1, t2, c01, c23, c45, c67, c03, c47; "
+        ".reg .pred p0, p1, p2; "
+        "and.b32 m, $1, 7; "
+        "and.b32 t0, m, 1; setp.ne.u32 p0, t0, 0; "
+        "and.b32 t1, m, 2; setp.ne.u32 p1, t1, 0; "
+        "and.b32 t2, m, 4; setp.ne.u32 p2, t2, 0; "
+        f"selp.u32 c01, 0x{c[1]:08x}, 0x{c[0]:08x}, p0; "
+        f"selp.u32 c23, 0x{c[3]:08x}, 0x{c[2]:08x}, p0; "
+        f"selp.u32 c45, 0x{c[5]:08x}, 0x{c[4]:08x}, p0; "
+        f"selp.u32 c67, 0x{c[7]:08x}, 0x{c[6]:08x}, p0; "
+        "selp.u32 c03, c23, c01, p1; "
+        "selp.u32 c47, c67, c45, p1; "
+        "selp.u32 $0, c47, c03, p2; }"
+    )
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(lane).ir_value(loc=loc, ip=ip)],
+            code,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _encode_nvfp4_block_shfl(words, gain, lut_reg, *, loc=None, ip=None):
+    """0-B SMEM, 0-DIV bit-exact NVFP4 block-16 encoder using 8-lane warp-shuffle E4M3 reciprocal.
+
+    Requires warp-convergent execution (guaranteed under warp-uniform ``row < n_rows``) and valid
+    power-of-two ``gain`` in ``[1, 2^24]``. Writes scale code to temporary ``sf_tmp`` before
+    consuming ``lut_reg`` (``$12``) so output ``$2`` never aliases input registers.
+    """
+    code = [
+        "{ .reg .f32 h<16>, peak<16>, fac, inv, c32g;",
+        ".reg .u32 exp_sh, man_u, r_bits, sf_tmp;",
+        ".reg .b16 halfw; .reg .b8 n<4>; .reg .b64 factor, pair;",
+        "mul.rn.f32 c32g, $11, 0f42000000;",
+        "mov.b64 factor, {c32g, c32g};",
+    ]
+    for i in range(8):
+        code.append(
+            f"shl.b32 h{2 * i}, ${3 + i}, 16; and.b32 h{2 * i + 1}, ${3 + i}, 0xffff0000;"
+        )
+    for i in range(0, 16, 2):
+        pair = f"{{h{i},h{i + 1}}}"
+        code.append(
+            f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;"
+        )
+    ops, peak = _tree_max_floor([f"h{i}" for i in range(16)], _QG4_FLOOR_F32)
+    code.extend(ops)
+    code.extend(
+        [
+            f"mul.rn.f32 fac, {peak}, 0f3e2aaaab;",
+            "min.f32 fac, fac, 0f43e00000;",
+            "cvt.rn.satfinite.e4m3x2.f32 halfw, 0f00000000, fac;",
+            "cvt.u32.u16 sf_tmp, halfw;",
+            "and.b32 exp_sh, sf_tmp, 0x78; shl.b32 exp_sh, exp_sh, 20;",
+            "and.b32 man_u, sf_tmp, 7;",
+            "shfl.sync.idx.b32 r_bits, $12, man_u, 0x1f, 0xffffffff;",
+            "mov.u32 $2, sf_tmp;",
+            "sub.u32 r_bits, r_bits, exp_sh; mov.b32 inv, r_bits;",
+            "mov.b64 factor, {inv, inv};",
+        ]
+    )
+    for i in range(0, 16, 2):
+        pair = f"{{h{i},h{i + 1}}}"
+        code.append(
+            f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;"
+        )
+        code.append(f"cvt.rn.satfinite.e2m1x2.f32 n{(i // 2) % 4}, h{i + 1}, h{i};")
+        if i == 6:
+            code.append("mov.b32 $0, {n0,n1,n2,n3};")
+        elif i == 14:
+            code.append("mov.b32 $1, {n0,n1,n2,n3};")
+    code.append("}")
+    ty = T.i32()
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([ty] * 3),
+        [w.ir_value(loc=loc, ip=ip) for w in words]
+        + [gain.ir_value(loc=loc, ip=ip), lut_reg.ir_value(loc=loc, ip=ip)],
+        " ".join(code),
+        "=r,=r,=r," + ",".join(["r"] * 8) + ",f,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip))
+        for i in range(3)
+    )
+
+
 class FastQuantizeGather4Nvfp4:
     """1-pass linear NVFP4 global-gain quantize + mPos + compact 4B mSrc inverse scatter."""
 
@@ -392,14 +518,29 @@ class FastQuantizeGather4Nvfp4:
         *,
         wide_ld: bool = True,
         warps: int = _WARPS,
+        use_shfl_rcp: bool = True,
+        hoist_mx: bool = True,
+        x_ef: bool = False,
     ):
-        if heads < 1:
-            raise ValueError(f"heads must be >= 1, got {heads}")
-        if warps not in (4, 8):
+        if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
+            raise ValueError(f"heads must be a positive int >= 1, got {heads!r}")
+        if isinstance(warps, bool) or not isinstance(warps, int) or warps not in (4, 8):
             raise ValueError("warps must be 4 or 8")
+        if (
+            not isinstance(wide_ld, bool)
+            or not isinstance(use_shfl_rcp, bool)
+            or not isinstance(hoist_mx, bool)
+            or not isinstance(x_ef, bool)
+        ):
+            raise ValueError("wide_ld, use_shfl_rcp, hoist_mx, and x_ef must be bools")
+        if x_ef and not wide_ld:
+            raise ValueError("x_ef=True requires wide_ld=True (32-byte aligned mX)")
         self.heads = heads
         self.wide_ld = wide_ld
         self.warps = warps
+        self.use_shfl_rcp = use_shfl_rcp
+        self.hoist_mx = hoist_mx
+        self.x_ef = x_ef
 
     @cute.jit
     def __call__(
@@ -450,8 +591,22 @@ class FastQuantizeGather4Nvfp4:
     ):
         bidx, _, _ = cute.arch.block_idx()
         lane, warp, _ = cute.arch.thread_idx()
+        lut_reg = (
+            _init_e4m3_inv_lut_lane(lane)
+            if cutlass.const_expr(self.use_shfl_rcp)
+            else Int32(0)
+        )
         row = bidx * self.warps + warp
         if row < n_rows:
+            gain = mGain[0]
+            if cutlass.const_expr(self.hoist_mx):
+                x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+                if cutlass.const_expr(self.x_ef):
+                    words = _ld_v8_noalloc_ef(x_addr)
+                elif cutlass.const_expr(self.wide_ld):
+                    words = _ld_v8_noalloc(x_addr)
+                else:
+                    words = _ld_v4x2_noalloc(x_addr)
             if lane < _TOP_K:
                 s_idx = Int64(row) * _TOP_K + lane
                 e = mIdx[s_idx]
@@ -466,14 +621,18 @@ class FastQuantizeGather4Nvfp4:
                 _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
                 _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot) * 4, row)
 
-            gain = mGain[0]
-            x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
-            words = (
-                _ld_v8_noalloc(x_addr)
-                if cutlass.const_expr(self.wide_ld)
-                else _ld_v4x2_noalloc(x_addr)
-            )
-            p0, p1, sf_byte = _encode_nvfp4_block_intrcp(words, gain)
+            if cutlass.const_expr(not self.hoist_mx):
+                x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+                if cutlass.const_expr(self.x_ef):
+                    words = _ld_v8_noalloc_ef(x_addr)
+                elif cutlass.const_expr(self.wide_ld):
+                    words = _ld_v8_noalloc(x_addr)
+                else:
+                    words = _ld_v4x2_noalloc(x_addr)
+            if cutlass.const_expr(self.use_shfl_rcp):
+                p0, p1, sf_byte = _encode_nvfp4_block_shfl(words, gain, lut_reg)
+            else:
+                p0, p1, sf_byte = _encode_nvfp4_block_intrcp(words, gain)
 
             row64 = Int64(row)
             _st_v2_noalloc(
@@ -584,7 +743,7 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
         if warp == 0:
             with cute.arch.elect_one():
                 acquire_tensormap_global(x_desc_addr)
-            prefetch_tensormap_global(x_desc_addr)
+                prefetch_tensormap_global(x_desc_addr)
             cpasync.prefetch_descriptor(b1)
             cpasync.prefetch_descriptor(s1)
             cpasync.prefetch_descriptor(b2)
@@ -605,8 +764,8 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
         cute.arch.cluster_wait()
         tbase = Int32(ld_shared_u32(holder))
         if warp == self.work_warp:
-            with cute.arch.elect_one():
-                acquire_tensormap_global(x_desc_addr)
+            acquire_tensormap_global(x_desc_addr)
+            cute.arch.sync_warp()
             self._schedule_gather4(
                 x_desc_addr,
                 mSrc,
@@ -747,7 +906,14 @@ def _compile_quantize_gather4_nvfp4(
     heads: int,
     wide_ld: bool,
     warps: int,
+    use_shfl_rcp: bool = True,
+    hoist_mx: bool = True,
+    x_ef: bool = False,
 ):
+    if x_ef and arch != (10, 3):
+        raise ValueError(
+            f"x_ef=True requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}"
+        )
     x_align = 32 if wide_ld else 16
     mX = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int64(),), assumed_align=x_align
@@ -765,12 +931,19 @@ def _compile_quantize_gather4_nvfp4(
         cutlass.Int32, (cute.sym_int64(),), assumed_align=16
     )
     mQScales = cute.runtime.make_fake_compact_tensor(
-        cutlass.Int32, (cute.sym_int64(),), assumed_align=16
+        cutlass.Int32, (cute.sym_int64(),), assumed_align=32
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     start = perf_counter()
     fn = cute.compile(
-        FastQuantizeGather4Nvfp4(heads, wide_ld=wide_ld, warps=warps),
+        FastQuantizeGather4Nvfp4(
+            heads,
+            wide_ld=wide_ld,
+            warps=warps,
+            use_shfl_rcp=use_shfl_rcp,
+            hoist_mx=hoist_mx,
+            x_ef=x_ef,
+        ),
         mX,
         mGain,
         i32_64(),
@@ -785,10 +958,13 @@ def _compile_quantize_gather4_nvfp4(
         options=f"--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_{arch[0]}{arch[1]}a",
     )
     _LOG.info(
-        "compile fast_quantize_gather4_nvfp4 heads=%s wide_ld=%s warps=%s sm%s%s %.3f s",
+        "compile fast_quantize_gather4_nvfp4 heads=%s wide_ld=%s warps=%s shfl=%s hoist=%s x_ef=%s sm%s%s %.3f s",
         heads,
         wide_ld,
         warps,
+        use_shfl_rcp,
+        hoist_mx,
+        x_ef,
         *arch,
         perf_counter() - start,
     )
@@ -808,25 +984,132 @@ def fast_quantize_gather4_nvfp4(
     *,
     heads: int,
     warps: int = _WARPS,
+    wide_ld: bool | None = None,
+    use_shfl_rcp: bool = True,
+    hoist_mx: bool = True,
+    x_ef: bool | None = None,
 ) -> None:
     """Compute pos/src and 1-pass linear NVFP4 quantize into q_src [n_rows, 256] and q_scales [n_rows, 32]."""
-    if flat_x.ndim != 2 or flat_x.size(1) != 512 or flat_x.dtype != torch.bfloat16:
-        raise ValueError("Expected BF16 flat_x [n_rows, 512]")
-    if not flat_x.is_contiguous() or flat_x.data_ptr() % 16:
-        raise ValueError("Expected 16-byte aligned contiguous flat_x")
-    n_rows = flat_x.size(0)
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
+        raise ValueError(f"heads must be a positive int >= 1, got {heads!r}")
+    if isinstance(warps, bool) or not isinstance(warps, int) or warps not in (4, 8):
+        raise ValueError("warps must be 4 or 8")
+    if not isinstance(use_shfl_rcp, bool) or not isinstance(hoist_mx, bool):
+        raise ValueError("use_shfl_rcp and hoist_mx must be bools")
+    if wide_ld is not None and not isinstance(wide_ld, bool):
+        raise ValueError("wide_ld must be a bool or None")
+    if x_ef is not None and not isinstance(x_ef, bool):
+        raise ValueError("x_ef must be a bool or None")
+    if (
+        flat_x.ndim != 2
+        or flat_x.size(1) != _DIM
+        or flat_x.dtype != torch.bfloat16
+        or not flat_x.is_contiguous()
+    ):
+        raise ValueError(
+            f"Expected contiguous BF16 flat_x [n_rows, {_DIM}], got {flat_x.dtype} {tuple(flat_x.shape)}"
+        )
+    n_rows = int(flat_x.size(0))
     if n_rows == 0:
         return
-    device = (
-        flat_x.device.index
-        if flat_x.device.index is not None
-        else torch.cuda.current_device()
-    )
+    device = flat_x.device
+    if not flat_x.is_cuda or device.index != torch.cuda.current_device():
+        raise ValueError("Expected flat_x on the current CUDA device")
     arch = torch.cuda.get_device_capability(device)
     if arch != (10, 3):
         raise ValueError(f"Expected SM103 device, got {arch}")
-    wide_ld = flat_x.data_ptr() % 32 == 0
-    _compile_quantize_gather4_nvfp4(arch, heads, wide_ld, warps)(
+    groups = heads * _EXPERTS
+    n_slots = n_rows * _TOP_K
+    max_padded_slots = ((n_slots + min(n_slots, groups) * (_M - 1)) // _M) * _M
+    if n_rows >= 2**31 or max_padded_slots >= 2**31:
+        raise ValueError(
+            f"Row/slot count overflows int32: n_rows={n_rows}, max_padded_slots={max_padded_slots}"
+        )
+    if (
+        gain.device != device
+        or gain.dtype != torch.float32
+        or not gain.is_contiguous()
+        or gain.numel() != 2
+    ):
+        raise ValueError(
+            f"Expected contiguous float32 gain with 2 elements on {device}"
+        )
+    for name, buf, expected in (
+        ("idx", idx, n_slots),
+        ("ranks", ranks, n_slots),
+        ("offs", offs, groups),
+        ("pos", pos, n_slots),
+    ):
+        if (
+            buf.device != device
+            or buf.dtype != torch.int32
+            or not buf.is_contiguous()
+            or buf.numel() != expected
+        ):
+            raise ValueError(
+                f"Invalid {name} buffer: expected contiguous int32[{expected}] on {device}"
+            )
+    if (
+        src.device != device
+        or src.dtype != torch.int32
+        or not src.is_contiguous()
+        or src.ndim != 1
+        or src.numel() < max_padded_slots
+    ):
+        raise ValueError(
+            f"Invalid src buffer: expected contiguous 1D int32[>={max_padded_slots}] on {device}"
+        )
+    if (
+        q_src.device != device
+        or q_src.dtype != torch.uint8
+        or not q_src.is_contiguous()
+        or q_src.shape != (n_rows, _ROW_BYTES)
+    ):
+        raise ValueError(
+            f"Expected contiguous uint8 [{n_rows}, {_ROW_BYTES}] q_src on {device}"
+        )
+    if (
+        q_scales.device != device
+        or q_scales.dtype != torch.uint8
+        or not q_scales.is_contiguous()
+        or q_scales.shape != (n_rows, _SF_ROW_BYTES)
+    ):
+        raise ValueError(
+            f"Expected contiguous uint8 [{n_rows}, {_SF_ROW_BYTES}] q_scales on {device}"
+        )
+    if flat_x.data_ptr() % 16 != 0:
+        raise ValueError(
+            f"flat_x must be at least 16-byte aligned, got 0x{flat_x.data_ptr():x}"
+        )
+    if src.data_ptr() % 16 != 0 or q_src.data_ptr() % 16 != 0:
+        raise ValueError("src and q_src must be 16-byte aligned")
+    if q_scales.data_ptr() % 32 != 0:
+        raise ValueError(
+            f"q_scales must be 32-byte aligned for 256-bit vector loads, got 0x{q_scales.data_ptr():x}"
+        )
+    if wide_ld is None:
+        resolved_wide_ld = (flat_x.data_ptr() % 32) == 0
+    else:
+        if wide_ld and (flat_x.data_ptr() % 32) != 0:
+            raise ValueError(
+                f"wide_ld=True requires 32-byte aligned flat_x, got 0x{flat_x.data_ptr():x}"
+            )
+        resolved_wide_ld = wide_ld
+    if x_ef is None:
+        resolved_x_ef = resolved_wide_ld and n_rows <= _QG4_X_EF_MAX_ROWS
+    else:
+        if x_ef and not resolved_wide_ld:
+            raise ValueError("x_ef=True requires 32-byte aligned wide_ld=True")
+        resolved_x_ef = x_ef
+    _compile_quantize_gather4_nvfp4(
+        arch,
+        heads,
+        resolved_wide_ld,
+        warps,
+        use_shfl_rcp,
+        hoist_mx,
+        resolved_x_ef,
+    )(
         flat_x.view(torch.int32).view(-1),
         gain.view(-1),
         idx.view(-1),

@@ -864,3 +864,329 @@ def test_blackwell_quantized_internal_compile_keys(precision):
         assert torch.equal(probs_emu.view_as(ref_probs), ref_probs)
         err_emu = (out_emu.float() - target.float()).norm() / target.float().norm()
         assert err_emu < 0.35, err_emu
+
+
+@pytest.mark.parametrize("heads", [1, 2, 3, 4])
+def test_blackwell_nvfp4_gather4_v2_parity_and_guards(heads):
+    """Verify SM103 FastQuantizeGather4Nvfp4 v2 bitwise parity across H>=1, gains, and guards."""
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103 GPU (B300/GB300)")
+    from flashinfer.fused_moe.multi_head_latent_moe import _plan_cute
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._nvfp4_gather4 import (
+        fast_quantize_gather4_nvfp4,
+    )
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(1337 + heads)
+    tokens = 65
+    n_rows = tokens * heads
+    groups = heads * 256
+    n_slots = n_rows * 8
+    capacity = _plan_cute.max_sorted_rows(n_slots, groups, 128)
+
+    flat_x = torch.randn(
+        (n_rows, 512), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    idx = torch.randint(
+        0, 256, (n_rows, 8), dtype=torch.int32, device=device, generator=rng
+    )
+    counts = torch.zeros(groups, dtype=torch.int32, device=device)
+    ranks = torch.empty((n_rows, 8), dtype=torch.int32, device=device)
+    for r in range(n_rows):
+        h = r % heads
+        for k in range(8):
+            g = h * 256 + int(idx[r, k].item())
+            ranks[r, k] = counts[g]
+            counts[g] += 1
+    padded = ((counts + 127) // 128) * 128
+    offs = torch.cumsum(padded, dim=0, dtype=torch.int32) - padded
+
+    for gain_val in (1.0, 8.0, 65536.0):
+        gain = torch.tensor(
+            [gain_val, 1.0 / gain_val], dtype=torch.float32, device=device
+        )
+        pos_ref = torch.empty(n_slots, dtype=torch.int32, device=device)
+        src_ref = torch.zeros(capacity, dtype=torch.int32, device=device)
+        q_ref = torch.empty((n_rows, 256), dtype=torch.uint8, device=device)
+        sf_ref = torch.empty((n_rows, 32), dtype=torch.uint8, device=device)
+        fast_quantize_gather4_nvfp4(
+            flat_x,
+            gain,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos_ref,
+            src_ref,
+            q_ref,
+            sf_ref,
+            heads=heads,
+            warps=8,
+            use_shfl_rcp=False,
+            hoist_mx=False,
+            x_ef=False,
+        )
+        for warps, x_ef in ((8, True), (4, True), (8, False)):
+            pos_c = torch.empty_like(pos_ref)
+            src_c = torch.zeros_like(src_ref)
+            q_c = torch.empty_like(q_ref)
+            sf_c = torch.empty_like(sf_ref)
+            fast_quantize_gather4_nvfp4(
+                flat_x,
+                gain,
+                idx.view(-1),
+                ranks.view(-1),
+                offs,
+                pos_c,
+                src_c,
+                q_c,
+                sf_c,
+                heads=heads,
+                warps=warps,
+                use_shfl_rcp=True,
+                hoist_mx=True,
+                x_ef=x_ef,
+            )
+            assert torch.equal(pos_c, pos_ref)
+            assert torch.equal(src_c, src_ref)
+            assert torch.equal(q_c, q_ref)
+            assert torch.equal(sf_c, sf_ref)
+
+    # Verify hardened launch guards (bool heads, short src capacity, x_ef without wide_ld).
+    gain = torch.tensor([1.0, 1.0], dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="heads"):
+        fast_quantize_gather4_nvfp4(
+            flat_x,
+            gain,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos_ref,
+            src_ref,
+            q_ref,
+            sf_ref,
+            heads=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="src"):
+        fast_quantize_gather4_nvfp4(
+            flat_x,
+            gain,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos_ref,
+            src_ref[:16],
+            q_ref,
+            sf_ref,
+            heads=heads,
+        )
+    with pytest.raises(ValueError, match="x_ef"):
+        fast_quantize_gather4_nvfp4(
+            flat_x,
+            gain,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos_ref,
+            src_ref,
+            q_ref,
+            sf_ref,
+            heads=heads,
+            wide_ld=False,
+            x_ef=True,
+        )
+
+
+@pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])
+def test_blackwell_tensormap_inplace_overwrite_visibility(precision):
+    """Verify system-scope tensormap acquire visibility across in-place descriptor overwrites."""
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103 GPU (B300/GB300)")
+    import struct
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused import (
+        _compile_mxfp8_sm103,
+        _compile_nvfp4_sm103,
+        _compile_write_tma_desc,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._combine import (
+        INT8_OUT_ROW_BYTES,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._mxfp8_gather4 import (
+        encode_mxfp8_gather4_tma_bytes,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._nvfp4_gather4 import (
+        encode_nvfp4_gather4_tma_bytes,
+    )
+
+    device = torch.device("cuda")
+    arch = (10, 3)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
+    problem, _ = _prepared(512, 2048, 256, 1, 64, seed=2026)
+    _, router, _, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization=precision
+    )
+    w_i32 = tuple(
+        w.view(torch.uint8).view(torch.int32).view(-1) for w in weights.experts[:4]
+    )
+    counts = torch.zeros(256, dtype=torch.int32, device=device)
+    counts[:32] = 128
+    ends = counts.cumsum(0, dtype=torch.int32)
+    valid = int(ends[-1].item())
+    capacity = valid
+    rng = torch.Generator(device=device).manual_seed(404)
+    n_src = 256
+    src = torch.randint(
+        0, n_src, (capacity,), dtype=torch.int32, device=device, generator=rng
+    )
+    counter = torch.zeros(1, dtype=torch.int32, device=device)
+    write_desc = _compile_write_tma_desc(arch)
+    x_desc = torch.empty(16, dtype=torch.int64, device=device)
+    x_desc_fresh = torch.empty(16, dtype=torch.int64, device=device)
+
+    out_a1 = torch.empty(
+        capacity * INT8_OUT_ROW_BYTES, dtype=torch.uint8, device=device
+    )
+    out_b = torch.empty_like(out_a1)
+    out_a2 = torch.empty_like(out_a1)
+    out_b_fresh = torch.empty_like(out_a1)
+
+    if precision == "nvfp4":
+        q_a = torch.randint(
+            0, 256, (n_src, 256), dtype=torch.uint8, device=device, generator=rng
+        )
+        q_b = torch.randint(
+            0, 256, (n_src, 256), dtype=torch.uint8, device=device, generator=rng
+        )
+        sf_a = torch.full((n_src, 32), 0x38, dtype=torch.uint8, device=device)
+        sf_b = torch.full((n_src, 32), 0x40, dtype=torch.uint8, device=device)
+        gain = torch.tensor([1.0, 1.0], dtype=torch.float32, device=device)
+        raw_a = encode_nvfp4_gather4_tma_bytes(q_a.data_ptr(), n_src)
+        raw_b = encode_nvfp4_gather4_tma_bytes(q_b.data_ptr(), n_src)
+        fn = _compile_nvfp4_sm103(arch, "int8_b64", False, True)
+        counter.zero_()
+        write_desc(x_desc, *struct.unpack("<16q", raw_a))
+        fn(
+            x_desc,
+            src,
+            sf_a.view(torch.int32).view(-1),
+            gain,
+            *w_i32,
+            ends,
+            counts,
+            counter,
+            out_a1,
+            sms,
+        )
+        counter.zero_()
+        write_desc(x_desc, *struct.unpack("<16q", raw_b))
+        fn(
+            x_desc,
+            src,
+            sf_b.view(torch.int32).view(-1),
+            gain,
+            *w_i32,
+            ends,
+            counts,
+            counter,
+            out_b,
+            sms,
+        )
+        counter.zero_()
+        write_desc(x_desc, *struct.unpack("<16q", raw_a))
+        fn(
+            x_desc,
+            src,
+            sf_a.view(torch.int32).view(-1),
+            gain,
+            *w_i32,
+            ends,
+            counts,
+            counter,
+            out_a2,
+            sms,
+        )
+        counter.zero_()
+        write_desc(x_desc_fresh, *struct.unpack("<16q", raw_b))
+        fn(
+            x_desc_fresh,
+            src,
+            sf_b.view(torch.int32).view(-1),
+            gain,
+            *w_i32,
+            ends,
+            counts,
+            counter,
+            out_b_fresh,
+            sms,
+        )
+    else:
+        q_a = torch.randint(
+            0, 120, (n_src, 512), dtype=torch.uint8, device=device, generator=rng
+        )
+        q_b = torch.randint(
+            0, 120, (n_src, 512), dtype=torch.uint8, device=device, generator=rng
+        )
+        sf_a = torch.full((n_src, 16), 0x7F, dtype=torch.uint8, device=device)
+        sf_b = torch.full((n_src, 16), 0x80, dtype=torch.uint8, device=device)
+        raw_a = encode_mxfp8_gather4_tma_bytes(q_a.data_ptr(), n_src)
+        raw_b = encode_mxfp8_gather4_tma_bytes(q_b.data_ptr(), n_src)
+        fn = _compile_mxfp8_sm103(arch, "int8_b64", True)
+        counter.zero_()
+        write_desc(x_desc, *struct.unpack("<16q", raw_a))
+        fn(
+            x_desc,
+            src,
+            sf_a.view(torch.int32).view(-1),
+            capacity,
+            *w_i32,
+            ends,
+            counter,
+            out_a1,
+            sms,
+        )
+        counter.zero_()
+        write_desc(x_desc, *struct.unpack("<16q", raw_b))
+        fn(
+            x_desc,
+            src,
+            sf_b.view(torch.int32).view(-1),
+            capacity,
+            *w_i32,
+            ends,
+            counter,
+            out_b,
+            sms,
+        )
+        counter.zero_()
+        write_desc(x_desc, *struct.unpack("<16q", raw_a))
+        fn(
+            x_desc,
+            src,
+            sf_a.view(torch.int32).view(-1),
+            capacity,
+            *w_i32,
+            ends,
+            counter,
+            out_a2,
+            sms,
+        )
+        counter.zero_()
+        write_desc(x_desc_fresh, *struct.unpack("<16q", raw_b))
+        fn(
+            x_desc_fresh,
+            src,
+            sf_b.view(torch.int32).view(-1),
+            capacity,
+            *w_i32,
+            ends,
+            counter,
+            out_b_fresh,
+            sms,
+        )
+
+    torch.cuda.synchronize()
+    assert torch.equal(out_a1, out_a2)
+    assert torch.equal(out_b, out_b_fresh)
+    assert not torch.equal(out_a1, out_b)

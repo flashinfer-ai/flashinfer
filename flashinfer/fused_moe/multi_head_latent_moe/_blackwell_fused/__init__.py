@@ -127,7 +127,7 @@ class _WriteTmaDescKernel:
             mOut[13] = w13
             mOut[14] = w14
             mOut[15] = w15
-            _asm("fence.proxy.tensormap::generic.release.gpu;", "")
+            _asm("fence.proxy.tensormap::generic.release.sys;", "")
 
 
 @functools.cache
