@@ -319,7 +319,12 @@ def _norm_row_6144_2pass(
     Preserves exact ``bf16_rn((f32(x) * inv_rms) * w_fp32)`` multiplication order.
     """
     p2_x_qual = "L1::no_allocate.L2::evict_first" if evict_x_p2 else "L1::no_allocate"
-    st_y_qual = "L1::no_allocate.L2::evict_first" if evict_normed else "L1::no_allocate"
+    # PTX ISA 9.5 §9.7.10.11 restricts .L2::evict_first on st.global to 256-bit stores.
+    st_y_qual = (
+        "L1::no_allocate.L2::evict_first"
+        if (evict_normed and use_v8)
+        else "L1::no_allocate"
+    )
     w_decl = ".reg .b32 w<16>;" if use_v8_w else ".reg .f32 w<16>;"
     code = [
         "{ .reg .u64 xp, wp, yp, loff_b, loff_f;",
@@ -454,7 +459,12 @@ def _norm_row_6144_1pass(
     ip=None,
 ):
     """Exact FP32 1-pass register-cached warp RMSNorm (96 b32 data regs, zero Pass-2 reads)."""
-    st_y_qual = "L1::no_allocate.L2::evict_first" if evict_normed else "L1::no_allocate"
+    # PTX ISA 9.5 §9.7.10.11 restricts .L2::evict_first on st.global to 256-bit stores.
+    st_y_qual = (
+        "L1::no_allocate.L2::evict_first"
+        if (evict_normed and use_v8)
+        else "L1::no_allocate"
+    )
     w_decl = ".reg .b32 w<16>;" if use_v8_w else ".reg .f32 w<16>;"
     code = [
         "{ .reg .u64 xp, wp, yp, loff_b, loff_f;",
@@ -769,42 +779,42 @@ class FusedNormSplitPackSm103:
                         unit_idx, m_tiles, self.n_units, self.group_n
                     )
                     consumer_h = m_tile * 2 + rank
+                    m_cta = consumer_h * _M_CTA
+                    n_cta = n_tile * _N_PAIR + rank * _N_CTA
                     if cutlass.const_expr(self.enable_norm):
+                        # Peel k=0 B[0] TMA load ahead of _wait_half_ready so weight fetches
+                        # overlap with half-tile readiness acquire and proxy fence.
+                        if primed != 0:
+                            _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                        full0 = _bar_address(bar + self.full_off + slot, Int32(0))
+                        a_dst0 = base + slot * _STAGE_BYTES
+                        b_dst0 = a_dst0 + _A_BYTES
+                        _transfer(
+                            b_dst0,
+                            b_desc,
+                            (Int32(0), n_cta),
+                            full0,
+                            None,
+                            _EVICT_LAST,
+                        )
                         if consumer_h != last_ready_h:
                             _wait_half_ready(
                                 done_base + Int64(consumer_h) * Int64(4),
                                 self.chunks_per_half,
                             )
                             last_ready_h = consumer_h
-                    m_cta = consumer_h * _M_CTA
-                    n_cta = n_tile * _N_PAIR + rank * _N_CTA
-                    for k in cutlass.range(self.k_tiles, unroll=1):
-                        if primed != 0:
-                            _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
-                        full_addr = _bar_address(bar + self.full_off + slot, Int32(0))
-                        a_dst = base + slot * _STAGE_BYTES
-                        b_dst = a_dst + _A_BYTES
-                        k_bytes = k * _K_BYTES
                         _transfer(
-                            a_dst,
+                            a_dst0,
                             a_desc,
-                            (k_bytes, m_cta),
-                            full_addr,
+                            (Int32(0), m_cta),
+                            full0,
                             None,
                             _EVICT_NORMAL,
-                        )
-                        _transfer(
-                            b_dst,
-                            b_desc,
-                            (k_bytes, n_cta),
-                            full_addr,
-                            None,
-                            _EVICT_LAST,
                         )
                         _asm(
                             "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
                             "r,r",
-                            full_addr,
+                            full0,
                             Int32(_STAGE_BYTES),
                         )
                         slot += 1
@@ -812,6 +822,79 @@ class FusedNormSplitPackSm103:
                             slot = Int32(0)
                             phase ^= 1
                             primed = Int32(1)
+                        for k in cutlass.range(1, self.k_tiles, unroll=1):
+                            if primed != 0:
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                            full_addr = _bar_address(
+                                bar + self.full_off + slot, Int32(0)
+                            )
+                            a_dst = base + slot * _STAGE_BYTES
+                            b_dst = a_dst + _A_BYTES
+                            k_bytes = k * _K_BYTES
+                            _transfer(
+                                a_dst,
+                                a_desc,
+                                (k_bytes, m_cta),
+                                full_addr,
+                                None,
+                                _EVICT_NORMAL,
+                            )
+                            _transfer(
+                                b_dst,
+                                b_desc,
+                                (k_bytes, n_cta),
+                                full_addr,
+                                None,
+                                _EVICT_LAST,
+                            )
+                            _asm(
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                "r,r",
+                                full_addr,
+                                Int32(_STAGE_BYTES),
+                            )
+                            slot += 1
+                            if slot == self.stages:
+                                slot = Int32(0)
+                                phase ^= 1
+                                primed = Int32(1)
+                    else:
+                        for k in cutlass.range(self.k_tiles, unroll=1):
+                            if primed != 0:
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                            full_addr = _bar_address(
+                                bar + self.full_off + slot, Int32(0)
+                            )
+                            a_dst = base + slot * _STAGE_BYTES
+                            b_dst = a_dst + _A_BYTES
+                            k_bytes = k * _K_BYTES
+                            _transfer(
+                                a_dst,
+                                a_desc,
+                                (k_bytes, m_cta),
+                                full_addr,
+                                None,
+                                _EVICT_NORMAL,
+                            )
+                            _transfer(
+                                b_dst,
+                                b_desc,
+                                (k_bytes, n_cta),
+                                full_addr,
+                                None,
+                                _EVICT_LAST,
+                            )
+                            _asm(
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                "r,r",
+                                full_addr,
+                                Int32(_STAGE_BYTES),
+                            )
+                            slot += 1
+                            if slot == self.stages:
+                                slot = Int32(0)
+                                phase ^= 1
+                                primed = Int32(1)
                     seq += 1
                     if rank == 0:
                         raw = _take(state_ptr, Int32(1))

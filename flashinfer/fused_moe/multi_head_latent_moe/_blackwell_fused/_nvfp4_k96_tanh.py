@@ -214,11 +214,16 @@ class GroupedNvfp4K96Tanh:
 
         self.sfa_col_fc1 = 256
         self.sfb_col_fc1 = 296
+        self.sfb_col_fc1_4 = 288
         self.sfa_col_fc2 = 256
         self.sfb_col_fc2 = 272
         self.z_tmem_col = 320
         self.fc2_sfa_banks = 1
         self.fc2_sfb_banks = 2
+        if self.sfa_col_fc1 + self.x_atoms * 4 > self.sfb_col_fc1_4:
+            raise ValueError("FC1 SFA overlaps 4-slot SFB region")
+        if self.sfb_col_fc1_4 + 4 * 8 > self.z_tmem_col:
+            raise ValueError("FC1 4-slot SFB region overlaps Z_tmem")
 
         # SMEM layout (224 KiB <= 225 KiB; all A/Z/B tiles 1024B-aligned).
         self.x_base = 0
@@ -447,24 +452,43 @@ class GroupedNvfp4K96Tanh:
         bd_wide_base,
         bd_base,
         bs_desc_base,
-        use_borrow_z5: cutlass.Constexpr = False,
+        sfb_mode: cutlass.Constexpr = 2,
     ):
-        """Issue one FC1 panel: 4x K=96 + 2x K=64 exact tail (zero padding)."""
+        """Issue one FC1 panel: 4x K=96 + 2x K=64 exact tail with split b_ready waits.
+
+        ``sfb_mode`` selects the SFB TMEM bank schedule:
+        - ``2``: 3-bank borrowing dead Z_tmem[4] ([448..471]) + Z_tmem[5] ([480..503]) (panels 0..7)
+        - ``4``: Z_tmem[5] ([480..503]) + 4-slot [288..319] preloading G2[0]->312 (panels 8..9)
+        - ``3``: 4-slot [288..319] preloading G1[2]->312 (panels 10..15)
+        """
+        sfb0 = (
+            self.sfb_col_fc1_4
+            if cutlass.const_expr(sfb_mode in (3, 4))
+            else self.sfb_col_fc1
+        )
+        # Split s0/s1 waits so G0 (s0 atoms 0..2) and Z5 s0[3] UTCCPs overlap with s1 TMA arrival.
         _wait(bar + self.b_ready + s0, ph0)
         tcgen05_fence_after()
+        self._copy_sfb_atom_d(tbase, sfb0, 0, bs_desc_base, s0, 0)
+        self._copy_sfb_atom_d(tbase, sfb0, 1, bs_desc_base, s0, 1)
+        self._copy_sfb_atom_d(tbase, sfb0, 2, bs_desc_base, s0, 2)
+        if cutlass.const_expr(sfb_mode in (2, 4)):
+            self._copy_sfb_atom_d(tbase, 480, 0, bs_desc_base, s0, 3)
+        bd_w0 = self._wide_ring_same(bd_wide_base, s0)
+
         _wait(bar + self.b_ready + s1, ph1)
         tcgen05_fence_after()
-
-        self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 0, bs_desc_base, s0, 0)
-        self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 1, bs_desc_base, s0, 1)
-        self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 2, bs_desc_base, s0, 2)
-        if cutlass.const_expr(use_borrow_z5):
-            # Panels 0..9: borrow dead Z_tmem[5] ([480..503]) as 2nd SFB bank before acc_free.
-            self._copy_sfb_atom_d(tbase, 480, 0, bs_desc_base, s0, 3)
+        if cutlass.const_expr(sfb_mode in (2, 4)):
             self._copy_sfb_atom_d(tbase, 480, 1, bs_desc_base, s1, 0)
             self._copy_sfb_atom_d(tbase, 480, 2, bs_desc_base, s1, 1)
+        if cutlass.const_expr(sfb_mode == 2):
+            self._copy_sfb_atom_d(tbase, 448, 0, bs_desc_base, s1, 2)
+            self._copy_sfb_atom_d(tbase, 448, 1, bs_desc_base, s1, 3)
+        elif cutlass.const_expr(sfb_mode == 3):
+            self._copy_sfb_atom_d(tbase, sfb0, 3, bs_desc_base, s1, 1)
+        elif cutlass.const_expr(sfb_mode == 4):
+            self._copy_sfb_atom_d(tbase, sfb0, 3, bs_desc_base, s1, 2)
 
-        bd_w0 = self._wide_ring_same(bd_wide_base, s0)
         bd_w1 = self._wide_ring_same(bd_wide_base, s1)
         bd_01 = self._wide_ring_cross(bd_wide_base, s0, s1, 6)
 
@@ -474,15 +498,13 @@ class GroupedNvfp4K96Tanh:
         # Group 0: j=0 (atoms 0,1; byte=0) & j=1 (atoms 1,2; byte=2)
         sa0 = tbase + self.sfa_col_fc1
         sa1 = tbase + self.sfa_col_fc1 + 4
-        _tcgen05_gemm(
-            tbase, ad_x0, bd_w0, sa0, tbase + self.sfb_col_fc1, 0, 0, self.n, True, True
-        )
+        _tcgen05_gemm(tbase, ad_x0, bd_w0, sa0, tbase + sfb0, 0, 0, self.n, True, True)
         _tcgen05_gemm(
             tbase,
             ad_x0 + Int64(3),
             bd_w0 + Int64(3),
             sa1,
-            tbase + self.sfb_col_fc1 + 8,
+            tbase + sfb0 + 8,
             1,
             2,
             self.n,
@@ -490,17 +512,19 @@ class GroupedNvfp4K96Tanh:
             True,
         )
 
-        # Group 1: j=2 (atoms 3,4; byte=0) & j=3 (atoms 4,5; byte=2)
+        # Group 1 & Group 2 (exact 2x K=64 tail)
         sa2 = tbase + self.sfa_col_fc1 + 12
         sa3 = tbase + self.sfa_col_fc1 + 16
-        if cutlass.const_expr(use_borrow_z5):
-            # Issue j=2 from borrowed Bank 1 (480), then overlap Group 2 SFB copy into Bank 0 (296) with j=2/j=3.
+        sa4 = tbase + self.sfa_col_fc1 + 24
+        sa5 = tbase + self.sfa_col_fc1 + 28
+        bd_s1_k64 = bd_base + Int64(s1 * (self.b_bytes >> 4))
+
+        if cutlass.const_expr(sfb_mode == 2):
+            # Panels 0..7 (3-bank Z4+Z5): all 3 SFB groups preloaded -> 6 back-to-back MMAs.
             _tcgen05_gemm(
                 tbase, ad_x01, bd_01, sa2, tbase + 480, 2, 0, self.n, True, True
             )
             _done(bar + self.b_free + s0, Int32(self.sender_mask))
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 0, bs_desc_base, s1, 2)
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 1, bs_desc_base, s1, 3)
             _tcgen05_gemm(
                 tbase,
                 ad_x1 + Int64(1),
@@ -513,66 +537,122 @@ class GroupedNvfp4K96Tanh:
                 True,
                 True,
             )
-        else:
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 0, bs_desc_base, s0, 3)
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 1, bs_desc_base, s1, 0)
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 2, bs_desc_base, s1, 1)
             _tcgen05_gemm(
                 tbase,
-                ad_x01,
-                bd_01,
-                sa2,
-                tbase + self.sfb_col_fc1,
-                2,
+                ad_x1_k64 + Int64(4),
+                bd_s1_k64 + Int64(4),
+                sa4,
+                tbase + 448,
+                4,
                 0,
                 self.n,
                 True,
+                False,
+            )
+            _tcgen05_gemm(
+                tbase,
+                ad_x1_k64 + Int64(6),
+                bd_s1_k64 + Int64(6),
+                sa5,
+                tbase + 456,
+                5,
+                0,
+                self.n,
                 True,
+                False,
+            )
+        elif cutlass.const_expr(sfb_mode == 4):
+            # Panels 8..9: G1 in Z5 (480), G2[0]=s1[2] preloaded in slot 3 (312);
+            # overlap only G2[1]=s1[3] into slot 0 (288) with j=2/3.
+            _tcgen05_gemm(
+                tbase, ad_x01, bd_01, sa2, tbase + 480, 2, 0, self.n, True, True
             )
             _done(bar + self.b_free + s0, Int32(self.sender_mask))
+            self._copy_sfb_atom_d(tbase, sfb0, 0, bs_desc_base, s1, 3)
             _tcgen05_gemm(
                 tbase,
                 ad_x1 + Int64(1),
                 bd_w1 + Int64(1),
                 sa3,
-                tbase + self.sfb_col_fc1 + 8,
+                tbase + 488,
                 3,
                 2,
                 self.n,
                 True,
                 True,
             )
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 0, bs_desc_base, s1, 2)
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 1, bs_desc_base, s1, 3)
+            _tcgen05_gemm(
+                tbase,
+                ad_x1_k64 + Int64(4),
+                bd_s1_k64 + Int64(4),
+                sa4,
+                tbase + sfb0 + 24,
+                4,
+                0,
+                self.n,
+                True,
+                False,
+            )
+            _tcgen05_gemm(
+                tbase,
+                ad_x1_k64 + Int64(6),
+                bd_s1_k64 + Int64(6),
+                sa5,
+                tbase + sfb0,
+                5,
+                0,
+                self.n,
+                True,
+                False,
+            )
+        else:
+            # Panels 10..15: 4-slot [288,296,304,312] with G1[2]=s1[1] preloaded in 312;
+            # copy G1[0..1] into [296,304], then overlap G2[0]->288 with j=2 and G2[1]->296 with j=3.
+            self._copy_sfb_atom_d(tbase, sfb0, 1, bs_desc_base, s0, 3)
+            self._copy_sfb_atom_d(tbase, sfb0, 2, bs_desc_base, s1, 0)
+            _tcgen05_gemm(
+                tbase, ad_x01, bd_01, sa2, tbase + sfb0 + 8, 2, 0, self.n, True, True
+            )
+            _done(bar + self.b_free + s0, Int32(self.sender_mask))
+            self._copy_sfb_atom_d(tbase, sfb0, 0, bs_desc_base, s1, 2)
+            _tcgen05_gemm(
+                tbase,
+                ad_x1 + Int64(1),
+                bd_w1 + Int64(1),
+                sa3,
+                tbase + sfb0 + 16,
+                3,
+                2,
+                self.n,
+                True,
+                True,
+            )
+            self._copy_sfb_atom_d(tbase, sfb0, 1, bs_desc_base, s1, 3)
+            _tcgen05_gemm(
+                tbase,
+                ad_x1_k64 + Int64(4),
+                bd_s1_k64 + Int64(4),
+                sa4,
+                tbase + sfb0,
+                4,
+                0,
+                self.n,
+                True,
+                False,
+            )
+            _tcgen05_gemm(
+                tbase,
+                ad_x1_k64 + Int64(6),
+                bd_s1_k64 + Int64(6),
+                sa5,
+                tbase + sfb0 + 8,
+                5,
+                0,
+                self.n,
+                True,
+                False,
+            )
 
-        # Group 2: exact 2x K=64 tail (atoms 6,7; bytes 192..255, zero padding).
-        sa4 = tbase + self.sfa_col_fc1 + 24
-        sa5 = tbase + self.sfa_col_fc1 + 28
-        bd_s1_k64 = bd_base + Int64(s1 * (self.b_bytes >> 4))
-        _tcgen05_gemm(
-            tbase,
-            ad_x1_k64 + Int64(4),
-            bd_s1_k64 + Int64(4),
-            sa4,
-            tbase + self.sfb_col_fc1,
-            4,
-            0,
-            self.n,
-            True,
-            False,
-        )
-        _tcgen05_gemm(
-            tbase,
-            ad_x1_k64 + Int64(6),
-            bd_s1_k64 + Int64(6),
-            sa5,
-            tbase + self.sfb_col_fc1 + 8,
-            5,
-            0,
-            self.n,
-            True,
-            False,
-        )
         _done(bar + self.b_free + s1, Int32(self.sender_mask))
         _done(bar + self.acc_ready + panel_par, mask)
 
@@ -600,8 +680,6 @@ class GroupedNvfp4K96Tanh:
         self._wait_z_ready(bar, seq, panel, 1)
         _wait(bar + self.b_ready + sl_a, ph_a)
         tcgen05_fence_after()
-        _wait(bar + self.b_ready + sl_b, ph_b)
-        tcgen05_fence_after()
 
         for k_a in cutlass.range_constexpr(3):
             _copy_sf_desc(
@@ -613,6 +691,9 @@ class GroupedNvfp4K96Tanh:
         self._copy_sfb_atom_d(tbase, self.sfb_col_fc2, 1, bs_desc_base, sl_a, 1)
         self._copy_sfb_atom_d(tbase, self.sfb_col_fc2, 2, bs_desc_base, sl_a, 2)
         self._copy_sfb_atom_d(tbase, self.sfb_col_fc2, 3, bs_desc_base, sl_a, 3)
+
+        _wait(bar + self.b_ready + sl_b, ph_b)
+        tcgen05_fence_after()
         self._copy_sfb_atom_d(tbase, self.sfb_col_fc2, 4, bs_desc_base, sl_b, 0)
         self._copy_sfb_atom_d(tbase, self.sfb_col_fc2, 5, bs_desc_base, sl_b, 1)
 
@@ -834,8 +915,8 @@ class GroupedNvfp4K96Tanh:
                     xs_desc_base + Int64(j * (_SF_BYTES >> 4)),
                 )
 
-            # Panels 0..9 (5 even+odd pairs): borrow dead Z_tmem[5] ([480..503]) as 2nd SFB bank.
-            for _ in cutlass.range(5, unroll=1):
+            # Panels 0..7 (4 even+odd pairs): 3-bank Z4 ([448..471]) + Z5 ([480..503]) + [296..319].
+            for _ in cutlass.range(4, unroll=1):
                 s0, ph0 = slot, phase
                 s1, ph1 = self._step_ring(s0, ph0)
                 slot, phase = self._step_ring(s1, ph1)
@@ -855,7 +936,7 @@ class GroupedNvfp4K96Tanh:
                     bd_wide_base,
                     bd_base,
                     bs_desc_base,
-                    True,
+                    2,
                 )
                 s0, ph0 = slot, phase
                 s1, ph1 = self._step_ring(s0, ph0)
@@ -876,9 +957,52 @@ class GroupedNvfp4K96Tanh:
                     bd_wide_base,
                     bd_base,
                     bs_desc_base,
-                    True,
+                    2,
                 )
-            # Panels 10..15 (3 even+odd pairs): 1-bank SFB at [296..319] (Z_tmem[5] live).
+            # Panels 8..9 (1 even+odd pair): Z5 ([480..503]) + 4-slot [288..319] (Z4 live from panel 8).
+            s0, ph0 = slot, phase
+            s1, ph1 = self._step_ring(s0, ph0)
+            slot, phase = self._step_ring(s1, ph1)
+            self._compute_fc1_panel(
+                tbase,
+                bar,
+                mask,
+                s0,
+                ph0,
+                s1,
+                ph1,
+                Int32(0),
+                ad_x0,
+                ad_x1,
+                ad_x01,
+                ad_x1_k64,
+                bd_wide_base,
+                bd_base,
+                bs_desc_base,
+                4,
+            )
+            s0, ph0 = slot, phase
+            s1, ph1 = self._step_ring(s0, ph0)
+            slot, phase = self._step_ring(s1, ph1)
+            self._compute_fc1_panel(
+                tbase,
+                bar,
+                mask,
+                s0,
+                ph0,
+                s1,
+                ph1,
+                Int32(1),
+                ad_x0,
+                ad_x1,
+                ad_x01,
+                ad_x1_k64,
+                bd_wide_base,
+                bd_base,
+                bs_desc_base,
+                4,
+            )
+            # Panels 10..15 (3 even+odd pairs): 4-slot [288..319] (Z5 live from panel 10).
             for _ in cutlass.range(3, unroll=1):
                 s0, ph0 = slot, phase
                 s1, ph1 = self._step_ring(s0, ph0)
@@ -899,7 +1023,7 @@ class GroupedNvfp4K96Tanh:
                     bd_wide_base,
                     bd_base,
                     bs_desc_base,
-                    False,
+                    3,
                 )
                 s0, ph0 = slot, phase
                 s1, ph1 = self._step_ring(s0, ph0)
@@ -920,7 +1044,7 @@ class GroupedNvfp4K96Tanh:
                     bd_wide_base,
                     bd_base,
                     bs_desc_base,
-                    False,
+                    3,
                 )
             _done(bar + self.p_free, mask)
 
