@@ -245,7 +245,7 @@ class MultiHeadLatentMoELayer:
                     fused_2d=False,
                     ce_streams=1,
                 )
-            except Exception:
+            except _p2p_exchange.SymmMemUnavailableError:
                 if transport == "p2p":
                     raise
                 self.p2p = None

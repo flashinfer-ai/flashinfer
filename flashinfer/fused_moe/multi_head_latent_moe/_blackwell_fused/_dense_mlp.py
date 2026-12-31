@@ -177,13 +177,13 @@ def _swiglu7_vec_tanh(g_words, u_words, half_alpha, limit, *, loc=None, ip=None)
         uw = 2 * n_words + i
         code.append(
             f"shl.b32 g{2 * i}, ${gw}, 16; and.b32 g{2 * i + 1}, ${gw}, 0xffff0000; "
-            f"min.f32 g{2 * i}, g{2 * i}, hi; min.f32 g{2 * i + 1}, g{2 * i + 1}, hi; "
+            f"min.NaN.f32 g{2 * i}, g{2 * i}, hi; min.NaN.f32 g{2 * i + 1}, g{2 * i + 1}, hi; "
             f"mov.b64 gx2, {{g{2 * i}, g{2 * i + 1}}}; "
             f"mul.rn.f32x2 ax2, gx2, halphapair; "
             f"mov.b64 {{aa, ab}}, ax2; "
             f"tanh.approx.f32 t{2 * i}, aa; tanh.approx.f32 t{2 * i + 1}, ab; "
             f"shl.b32 u{2 * i}, ${uw}, 16; and.b32 u{2 * i + 1}, ${uw}, 0xffff0000; "
-            f"min.xorsign.abs.f32 u{2 * i}, u{2 * i}, hi; min.xorsign.abs.f32 u{2 * i + 1}, u{2 * i + 1}, hi; "
+            f"min.NaN.xorsign.abs.f32 u{2 * i}, u{2 * i}, hi; min.NaN.xorsign.abs.f32 u{2 * i + 1}, u{2 * i + 1}, hi; "
             f"mov.b64 ux2, {{u{2 * i}, u{2 * i + 1}}}; "
             f"add.rn.f32x2 ux2, ux2, onepair; "
             f"mov.b64 {{u{2 * i}, u{2 * i + 1}}}, ux2;"
@@ -599,10 +599,10 @@ def _store_swiglu7_pair_cs(
         # Issue all 16 MUFU tanh.approx.f32 ops and Up clamps upfront to hide MUFU latency.
         for i in range(8):
             code.append(
-                f"min.f32 g{2 * i}, ${g_off + 2 * i}, hi; "
-                f"min.f32 g{2 * i + 1}, ${g_off + 2 * i + 1}, hi; "
-                f"min.xorsign.abs.f32 u{2 * i}, ${u_off + 2 * i}, hi; "
-                f"min.xorsign.abs.f32 u{2 * i + 1}, ${u_off + 2 * i + 1}, hi; "
+                f"min.NaN.f32 g{2 * i}, ${g_off + 2 * i}, hi; "
+                f"min.NaN.f32 g{2 * i + 1}, ${g_off + 2 * i + 1}, hi; "
+                f"min.NaN.xorsign.abs.f32 u{2 * i}, ${u_off + 2 * i}, hi; "
+                f"min.NaN.xorsign.abs.f32 u{2 * i + 1}, ${u_off + 2 * i + 1}, hi; "
                 f"mov.b64 gx2, {{g{2 * i}, g{2 * i + 1}}}; "
                 f"mul.rn.f32x2 ax2, gx2, halphapair; "
                 f"mov.b64 {{aa, ab}}, ax2; "

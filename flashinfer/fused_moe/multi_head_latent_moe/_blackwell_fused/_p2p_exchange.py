@@ -127,6 +127,10 @@ def _compile_barrier(arch, world_size):
     return fn
 
 
+class SymmMemUnavailableError(RuntimeError):
+    """Raised collectively across all ranks before rendezvous when symmetric memory is unavailable."""
+
+
 class P2PExchange:
     """Single-NVLink-domain 0-SM Copy Engine All-to-All using one shared symmetric BF16 buffer.
 
@@ -173,8 +177,6 @@ class P2PExchange:
         self.row_stride_bytes = self.width * 2
         self.full_stride_bytes = self.world * self.row_stride_bytes
 
-        if symm_mem is None:
-            raise RuntimeError("torch.distributed._symmetric_memory is unavailable")
         device = torch.device("cuda", torch.cuda.current_device())
         arch = torch.cuda.get_device_capability(device)
         if arch not in ((10, 0), (10, 3)):
@@ -183,15 +185,42 @@ class P2PExchange:
 
         # Measure how much symmetric memory torch.cuda.memory_allocated() accounts for
         # so callers can report 100% honest workspace without under- or double-counting.
+        # Reach collective consensus on local allocation BEFORE entering symm_mem.rendezvous
+        # so a rank-local allocation failure cannot deadlock peers.
         before = torch.cuda.memory_allocated(device)
+        local_ok = 0
+        sig_t: torch.Tensor | None = None
+        buf_t: torch.Tensor | None = None
+        alloc_err: Exception | None = None
+        if symm_mem is not None:
+            try:
+                with _short_tmpdir():
+                    sig_t = symm_mem.empty(
+                        (self.world,), dtype=torch.int32, device=device
+                    )
+                    sig_t.zero_()
+                    buf_t = symm_mem.empty(
+                        (self.world, self.n, self.width),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                local_ok = 1
+            except Exception as exc:
+                alloc_err = exc
+                sig_t = None
+                buf_t = None
+        ok = torch.tensor([local_ok], dtype=torch.int32, device=device)
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        if int(ok.item()) == 0:
+            del sig_t, buf_t
+            raise SymmMemUnavailableError(
+                "torch.distributed._symmetric_memory allocation unavailable on one or more ranks"
+            ) from alloc_err
+        assert symm_mem is not None and sig_t is not None and buf_t is not None
         with _short_tmpdir():
-            self._sig = symm_mem.empty((self.world,), dtype=torch.int32, device=device)
-            self._sig.zero_()
+            self._sig = sig_t
             self._sig_hdl = symm_mem.rendezvous(self._sig, group=group)
-
-            self._buf = symm_mem.empty(
-                (self.world, self.n, self.width), dtype=torch.bfloat16, device=device
-            )
+            self._buf = buf_t
             self._buf_hdl = symm_mem.rendezvous(self._buf, group=group)
         tracked = torch.cuda.memory_allocated(device) - before
         actual_symm_bytes = self._sig.nbytes + self._buf.nbytes

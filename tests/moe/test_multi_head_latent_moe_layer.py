@@ -265,3 +265,25 @@ def test_dense_mlp_native_tanh_and_multimod(rows: int):
             aux_stream=aux,
         ).view(torch.int16),
     )
+
+
+@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
+def test_dense_swiglu7_nan_propagation():
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._dense_mlp import (
+        fast_swiglu7,
+        fused_gate_up_swiglu7,
+        make_counter,
+    )
+
+    up_nan = torch.zeros((4, 4096), device="cuda", dtype=torch.bfloat16)
+    up_nan[0, 0] = float("nan")  # gate NaN
+    up_nan[1, 2048] = float("nan")  # up NaN
+    out_sw = fast_swiglu7(up_nan)
+    assert torch.isnan(out_sw[0, 0])
+    assert torch.isnan(out_sw[1, 0])
+
+    x_nan = torch.zeros((256, 6144), device="cuda", dtype=torch.bfloat16)
+    x_nan[0, 0] = float("nan")
+    w_up = torch.ones((4096, 6144), device="cuda", dtype=torch.bfloat16) * 0.01
+    out_gu = fused_gate_up_swiglu7(x_nan, w_up, counter=make_counter())
+    assert torch.isnan(out_gu[0]).all()
