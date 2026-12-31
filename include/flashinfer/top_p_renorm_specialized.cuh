@@ -198,8 +198,8 @@ __device__ __forceinline__ void rewrite_kept(const float* __restrict__ psrc,
       const bool kz = radix_keep(x.z, kshift, kprefix);
       const bool kw = radix_keep(x.w, kshift, kprefix);
       if (kx || ky || kz || kw) {
-        o4[i] = make_float4(kx ? x.x / sumf : 0.f, ky ? x.y / sumf : 0.f,
-                            kz ? x.z / sumf : 0.f, kw ? x.w / sumf : 0.f);
+        o4[i] = make_float4(kx ? x.x / sumf : 0.f, ky ? x.y / sumf : 0.f, kz ? x.z / sumf : 0.f,
+                            kw ? x.w / sumf : 0.f);
       }
     }
   } else {
@@ -426,21 +426,6 @@ __global__ void __launch_bounds__(NT, MINB)
   }
   __syncthreads();
   cl_arrive();  // DSMEM reads of the fast path are done (waited on before any further DSMEM use)
-  if (bypass) {
-    if (s_fmass == 0.f) {
-      cl_wait();
-      return;
-    }
-    const int per_thread = VEC ? 4 * ((chunk / 4 + NT - 1) / NT) : (chunk + NT - 1) / NT;
-    const float d = (float)(per_thread + 24) * 5.9604645e-8f;
-    // Bound s_fmass relative error below the kernel's rtol=1e-5 contract (max ~5.25e-6 on
-    // allowlisted shapes); fall through to the float64 recheck near 1e-8f or non-finite mass.
-    if (isfinite(s_fmass) && d <= 8e-6f && !(s_fmass >= 0.5e-8f && s_fmass <= 2.0e-8f)) {
-      rewrite_kept<VEC, NT>(psrc, odst, len, 0, 0, (s_fmass > 1e-8f) ? s_fmass : 1.0f, t);
-      cl_wait();
-      return;
-    }
-  }
 
   // One-entry nucleus (the common serving case): every CTA holds the same sole head entry,
   // so its exact fixed-point mass decides without further block reductions or atomics.
@@ -511,237 +496,254 @@ __global__ void __launch_bounds__(NT, MINB)
       return;
     }
   }
-  cl_wait();  // uniform across the cluster: every CTA reached the same decision
-
-  u64 sumfix = 0;
   int kshift = 0, kprefix = 0;
-  const float4* sd4 = reinterpret_cast<const float4*>(psrc);
-  const int len4 = len >> 2;
-  int q = 56;
-  if (!bypass) {
-    // ---- exact fallback: radix histogram over float bits, reduced through DSMEM ----
-    // Initialize fallback-only storage only for rows that actually need radix selection.
-    for (int i = t; i < 4 * S; i += NT) {
-      gmass[i] = 0;
-      gcnt[i] = 0;
+  float sumf = 1.0f;
+  bool fast_bypass = false;
+  if (bypass) {
+    if (s_fmass == 0.f) {
+      cl_wait();
+      return;
     }
-    for (int i = t; i < NBINS; i += NT) {
-      lmass[i] = 0;
-      lcnt[i] = 0;
+    const int per_thread = VEC ? 4 * ((chunk / 4 + NT - 1) / NT) : (chunk + NT - 1) / NT;
+    const float d = (float)(per_thread + 24) * 5.9604645e-8f;
+    // Bound s_fmass relative error below the kernel's rtol=1e-5 contract (max ~5.25e-6 on
+    // allowlisted shapes); fall through to the float64 recheck near 1e-8f or non-finite mass.
+    if (isfinite(s_fmass) && d <= 8e-6f && !(s_fmass >= 0.5e-8f && s_fmass <= 2.0e-8f)) {
+      fast_bypass = true;
+      sumf = (s_fmass > 1e-8f) ? s_fmass : 1.0f;
     }
-    cluster.sync();
-    u64 above = 0;
-    int mode = 0, prefix = 0;
-    // The radix path's fixed point is 2^-q per row, q chosen from the row's float32 mass f = 2^e *
-    // [1, 2) so that its exact mass lies in [2^58, 2^61) units (below 2^(e+2) allowing for f's
-    // rounding): the resolution follows the row's own mass (an entry of at least 2^-35 of it
-    // converts exactly, a smaller one to the nearest unit), whatever the row's scale, so a
-    // vanishing row (all entries below 2^-57) is selected like any other instead of having zero
-    // mass. A row the head paths may resolve (mass < 64) keeps q >= 56, their fixed point, so both
-    // paths resolve the same target. An all-zero row (f = 0, ilogbf = INT_MIN) has no mass at any
-    // scale. (A row of mass in [8, 64) keeps 2^-56; computing the scale only in the branch below
-    // keeps ptxas from spilling more in the streaming loop of the 40-register launch
-    // configurations.)
-    float scale = FIX_SCALE, scale2 = 1.f;  // 2^q = scale * scale2, each factor a normal float
-    if (big || s_fmass < 8.f) {
-      const int e = min(max(ilogbf(s_fmass), -149), 185);
-      q = 59 - e;  // in [-126, 53] for a heavy row, [57, 208] otherwise
-      const int q1 = min(q, 127);
-      scale = exp2i(q1);
-      scale2 = exp2i(q - q1);
-    }
-    u64 target = 1;  // the exact target, set on level 0
-    for (int lvl = 0; lvl < 4; ++lvl) {
-      if (lvl > 0) {
-        for (int i = t; i < NBINS; i += NT) {
-          lmass[i] = 0;
-          lcnt[i] = 0;
-        }
+  }
+  if (!fast_bypass) {
+    cl_wait();  // uniform across the cluster: every CTA reached the same decision
+
+    u64 sumfix = 0;
+    const float4* sd4 = reinterpret_cast<const float4*>(psrc);
+    const int len4 = len >> 2;
+    int q = 56;
+    if (!bypass) {
+      // ---- exact fallback: radix histogram over float bits, reduced through DSMEM ----
+      // Initialize fallback-only storage only for rows that actually need radix selection.
+      for (int i = t; i < 4 * S; i += NT) {
+        gmass[i] = 0;
+        gcnt[i] = 0;
       }
-      __syncthreads();
-      // Level 0 bins the entries >= 2^-16 and also sums the rest: the row's exact mass is then the
-      // level's bin total plus that tail.
-      u64 tail = 0;
-      if (VEC) {
-        for (int i = t; i < len4; i += NT) {
-          float4 x = sd4[i];
-          hist_add(x.x, mode, prefix, scale, scale2, lmass, lcnt);
-          hist_add(x.y, mode, prefix, scale, scale2, lmass, lcnt);
-          hist_add(x.z, mode, prefix, scale, scale2, lmass, lcnt);
-          hist_add(x.w, mode, prefix, scale, scale2, lmass, lcnt);
-          if (lvl == 0) {
-            tail += tail_fix(x.x, scale, scale2) + tail_fix(x.y, scale, scale2) +
-                    tail_fix(x.z, scale, scale2) + tail_fix(x.w, scale, scale2);
-          }
-        }
-      } else {
-        for (int i = t; i < len; i += NT) {
-          const float x = psrc[i];
-          hist_add(x, mode, prefix, scale, scale2, lmass, lcnt);
-          if (lvl == 0) tail += tail_fix(x, scale, scale2);
-        }
-      }
-      if (lvl == 0) {
-        tail = warp_sum(tail);
-        if (lane == 0) s_wsum[w] = tail;
-      }
-      __syncthreads();
-      if (lvl == 0 && t < 32) {
-        const u64 m = warp_sum((t < NT / 32) ? s_wsum[t] : 0ULL);
-        if (t == 0) s_rsum = m;  // read by the cluster after the cluster barrier below
-      }
-      u64* gm = gmass + lvl * S;
-      unsigned* gc = gcnt + lvl * S;
-      for (int b = t; b < NBINS; b += NT) {
-        unsigned c = lcnt[b];
-        if (c) {
-          const int o = b & (C - 1), idx = b >> LOGC;
-          atomicAdd(cluster.map_shared_rank(gm, o) + idx, lmass[b]);
-          atomicAdd(cluster.map_shared_rank(gc, o) + idx, c);
-        }
+      for (int i = t; i < NBINS; i += NT) {
+        lmass[i] = 0;
+        lcnt[i] = 0;
       }
       cluster.sync();
-
-      const int nb = (mode == 3) ? 512 : NBINS;
-      u64 m[BPT];
-      unsigned c[BPT];
-      u64 tsum = 0;
-#pragma unroll
-      for (int i = 0; i < BPT; ++i) {
-        const int b = BPT * t + i;
-        if (b < nb) {
-          const int o = b & (C - 1), idx = b >> LOGC;
-          m[i] = *(cluster.map_shared_rank(gm, o) + idx);
-          c[i] = *(cluster.map_shared_rank(gc, o) + idx);
+      u64 above = 0;
+      int mode = 0, prefix = 0;
+      // The radix path's fixed point is 2^-q per row, q chosen from the row's float32 mass f = 2^e
+      // * [1, 2) so that its exact mass lies in [2^58, 2^61) units (below 2^(e+2) allowing for f's
+      // rounding): the resolution follows the row's own mass (an entry of at least 2^-35 of it
+      // converts exactly, a smaller one to the nearest unit), whatever the row's scale, so a
+      // vanishing row (all entries below 2^-57) is selected like any other instead of having zero
+      // mass. A row the head paths may resolve (mass < 64) keeps q >= 56, their fixed point, so
+      // both paths resolve the same target. An all-zero row (f = 0, ilogbf = INT_MIN) has no mass
+      // at any scale. (A row of mass in [8, 64) keeps 2^-56; computing the scale only in the branch
+      // below keeps ptxas from spilling more in the streaming loop of the 40-register launch
+      // configurations.)
+      float scale = FIX_SCALE, scale2 = 1.f;  // 2^q = scale * scale2, each factor a normal float
+      if (big || s_fmass < 8.f) {
+        const int e = min(max(ilogbf(s_fmass), -149), 185);
+        q = 59 - e;  // in [-126, 53] for a heavy row, [57, 208] otherwise
+        const int q1 = min(q, 127);
+        scale = exp2i(q1);
+        scale2 = exp2i(q - q1);
+      }
+      u64 target = 1;  // the exact target, set on level 0
+      for (int lvl = 0; lvl < 4; ++lvl) {
+        if (lvl > 0) {
+          for (int i = t; i < NBINS; i += NT) {
+            lmass[i] = 0;
+            lcnt[i] = 0;
+          }
+        }
+        __syncthreads();
+        // Level 0 bins the entries >= 2^-16 and also sums the rest: the row's exact mass is then
+        // the level's bin total plus that tail.
+        u64 tail = 0;
+        if (VEC) {
+          for (int i = t; i < len4; i += NT) {
+            float4 x = sd4[i];
+            hist_add(x.x, mode, prefix, scale, scale2, lmass, lcnt);
+            hist_add(x.y, mode, prefix, scale, scale2, lmass, lcnt);
+            hist_add(x.z, mode, prefix, scale, scale2, lmass, lcnt);
+            hist_add(x.w, mode, prefix, scale, scale2, lmass, lcnt);
+            if (lvl == 0) {
+              tail += tail_fix(x.x, scale, scale2) + tail_fix(x.y, scale, scale2) +
+                      tail_fix(x.z, scale, scale2) + tail_fix(x.w, scale, scale2);
+            }
+          }
         } else {
-          m[i] = 0;
-          c[i] = 0;
+          for (int i = t; i < len; i += NT) {
+            const float x = psrc[i];
+            hist_add(x, mode, prefix, scale, scale2, lmass, lcnt);
+            if (lvl == 0) tail += tail_fix(x, scale, scale2);
+          }
         }
-        tsum += m[i];
-      }
-      u64 incl = tsum;  // inclusive suffix sum within the warp (higher lanes = higher bins)
-#pragma unroll
-      for (int off = 1; off < 32; off <<= 1) {
-        u64 x = __shfl_down_sync(0xffffffffu, incl, off);
-        if (lane + off < 32) incl += x;
-      }
-      if (lane == 0) s_wsum[w] = incl;
-      if (t == 0) s_best = -1;
-      if (lvl == 0 && t < 32) {
-        const u64 m = warp_sum((t < C) ? *cluster.map_shared_rank(&s_rsum, t) : 0ULL);
-        if (t == 0) s_tail = m;
-      }
-      __syncthreads();
-      u64 wabove = 0, ftot = 0;
-#pragma unroll
-      for (int ww = 0; ww < NT / 32; ++ww) {
-        u64 x = s_wsum[ww];
-        ftot += x;
-        if (ww > (int)w) wabove += x;
-      }
-      if (lvl == 0) target = row_target(tp, ftot + s_tail);
-      u64 cum = above + wabove + (incl - tsum);
-      int mybest = -1;
-      u64 myabove = 0, mym = 0;
-      unsigned myc = 0;
-#pragma unroll
-      for (int i = BPT - 1; i >= 0; --i) {
-        cum += m[i];
-        if (mybest < 0 && c[i] && cum >= target) {
-          mybest = BPT * t + i;
-          myabove = cum - m[i];
-          mym = m[i];
-          myc = c[i];
+        if (lvl == 0) {
+          tail = warp_sum(tail);
+          if (lane == 0) s_wsum[w] = tail;
         }
-      }
-      if (mybest >= 0) atomicMax(&s_best, mybest);
-      __syncthreads();
-      const int best = s_best;
-      if (best >= 0 && mybest == best) {
-        s_above = myabove;
-        s_bmass = mym;
-        s_bcnt = myc;
-      }
-      __syncthreads();
+        __syncthreads();
+        if (lvl == 0 && t < 32) {
+          const u64 m = warp_sum((t < NT / 32) ? s_wsum[t] : 0ULL);
+          if (t == 0) s_rsum = m;  // read by the cluster after the cluster barrier below
+        }
+        u64* gm = gmass + lvl * S;
+        unsigned* gc = gcnt + lvl * S;
+        for (int b = t; b < NBINS; b += NT) {
+          unsigned c = lcnt[b];
+          if (c) {
+            const int o = b & (C - 1), idx = b >> LOGC;
+            atomicAdd(cluster.map_shared_rank(gm, o) + idx, lmass[b]);
+            atomicAdd(cluster.map_shared_rank(gc, o) + idx, c);
+          }
+        }
+        cluster.sync();
 
-      if (best < 0) {
-        if (mode == 0) {
-          above += ftot;
-          mode = 1;
-          continue;
-        }
-        kshift = 0;
-        kprefix = 0;
-        sumfix = above + ftot;  // whole positive mass < target: keep all
-        break;
-      }
-      above = s_above;
-      const int shift = (mode <= 1) ? 20 : (mode == 2 ? 9 : 0);
-      const int fullprefix = (mode <= 1) ? best : ((prefix << (mode == 2 ? 11 : 9)) | best);
-      if (s_bcnt == 1 || mode == 3) {
-        kshift = shift;
-        kprefix = fullprefix;
-        sumfix = above + s_bmass;
-        break;
-      }
-      prefix = fullprefix;
-      mode = (mode <= 1) ? 2 : 3;
-    }
-  }
-
-  // Like the stock AIR apply pass, a row whose kept mass is <= 1e-8 is left unnormalised (norm
-  // 1.0): an all-zero (or vanishing) row stays as it is instead of becoming 0/0 = NaN or x/0 = inf.
-  // The head paths above never get here with such a row (their entries are >= 2^-8).
-  // The cutoff 1e-8f is exactly KEEP_CUT units of 2^-56, a multiple of 2^6, so exactly
-  // KEEP_CUT * 2^(q - 56) units of 2^-q for q in [50, 90]. A row with q < 50 has a mass of at least
-  // 2^9 (kept mass >= its maximum >= 2^9 / V: always normalised), one with q > 90 a mass below
-  // 2^-29 (never normalised). sumfix carries up to 1/2 unit of rounding per kept entry (at most V
-  // of them), so a sum within V units of the cutoff can land on the wrong side of it: such a row
-  // re-sums its kept entries in float64 (relative error below V * 2^-53, in a fixed order) and
-  // decides on that. A probability row never gets here (its kept mass is at least its maximum,
-  // >= 1/V), so the served rows pay one integer comparison.
-  constexpr u64 KEEP_CUT = 720575936ULL;
-  const u64 cut = (q < 50 || q > 90) ? 0ULL
-                  : (q >= 56)        ? (KEEP_CUT << (q - 56))
-                                     : (KEEP_CUT >> (56 - q));
-  bool normalise = (q < 50) || (q <= 90 && sumfix > cut);
-  float sumf = (q <= 90) ? __ull2float_rn(sumfix) * exp2i(-q) : 1.0f;
-  // q and sumfix are identical in every CTA of the cluster, so this branch (and its barrier) is
-  // uniform.
-  if (bypass ||
-      (q >= 50 && q <= 90 && (sumfix > cut ? sumfix - cut : cut - sumfix) < (u64)V)) {
-    double part = 0.0;
-    if (VEC) {
-      for (int i = t; i < len4; i += NT) {
-        const float4 x = sd4[i];
-        part += kept_f64(x.x, kshift, kprefix) + kept_f64(x.y, kshift, kprefix) +
-                kept_f64(x.z, kshift, kprefix) + kept_f64(x.w, kshift, kprefix);
-      }
-    } else {
-      for (int i = t; i < len; i += NT) part += kept_f64(psrc[i], kshift, kprefix);
-    }
+        const int nb = (mode == 3) ? 512 : NBINS;
+        u64 m[BPT];
+        unsigned c[BPT];
+        u64 tsum = 0;
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xffffffffu, part, off);
-    if (lane == 0) s_dsum[w] = part;
-    __syncthreads();
-    if (t == 0) {
-      double cta = 0.0;
-      for (int ww = 0; ww < NT / 32; ++ww) cta += s_dsum[ww];
-      s_dsum[NT / 32] = cta;
+        for (int i = 0; i < BPT; ++i) {
+          const int b = BPT * t + i;
+          if (b < nb) {
+            const int o = b & (C - 1), idx = b >> LOGC;
+            m[i] = *(cluster.map_shared_rank(gm, o) + idx);
+            c[i] = *(cluster.map_shared_rank(gc, o) + idx);
+          } else {
+            m[i] = 0;
+            c[i] = 0;
+          }
+          tsum += m[i];
+        }
+        u64 incl = tsum;  // inclusive suffix sum within the warp (higher lanes = higher bins)
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+          u64 x = __shfl_down_sync(0xffffffffu, incl, off);
+          if (lane + off < 32) incl += x;
+        }
+        if (lane == 0) s_wsum[w] = incl;
+        if (t == 0) s_best = -1;
+        if (lvl == 0 && t < 32) {
+          const u64 m = warp_sum((t < C) ? *cluster.map_shared_rank(&s_rsum, t) : 0ULL);
+          if (t == 0) s_tail = m;
+        }
+        __syncthreads();
+        u64 wabove = 0, ftot = 0;
+#pragma unroll
+        for (int ww = 0; ww < NT / 32; ++ww) {
+          u64 x = s_wsum[ww];
+          ftot += x;
+          if (ww > (int)w) wabove += x;
+        }
+        if (lvl == 0) target = row_target(tp, ftot + s_tail);
+        u64 cum = above + wabove + (incl - tsum);
+        int mybest = -1;
+        u64 myabove = 0, mym = 0;
+        unsigned myc = 0;
+#pragma unroll
+        for (int i = BPT - 1; i >= 0; --i) {
+          cum += m[i];
+          if (mybest < 0 && c[i] && cum >= target) {
+            mybest = BPT * t + i;
+            myabove = cum - m[i];
+            mym = m[i];
+            myc = c[i];
+          }
+        }
+        if (mybest >= 0) atomicMax(&s_best, mybest);
+        __syncthreads();
+        const int best = s_best;
+        if (best >= 0 && mybest == best) {
+          s_above = myabove;
+          s_bmass = mym;
+          s_bcnt = myc;
+        }
+        __syncthreads();
+
+        if (best < 0) {
+          if (mode == 0) {
+            above += ftot;
+            mode = 1;
+            continue;
+          }
+          kshift = 0;
+          kprefix = 0;
+          sumfix = above + ftot;  // whole positive mass < target: keep all
+          break;
+        }
+        above = s_above;
+        const int shift = (mode <= 1) ? 20 : (mode == 2 ? 9 : 0);
+        const int fullprefix = (mode <= 1) ? best : ((prefix << (mode == 2 ? 11 : 9)) | best);
+        if (s_bcnt == 1 || mode == 3) {
+          kshift = shift;
+          kprefix = fullprefix;
+          sumfix = above + s_bmass;
+          break;
+        }
+        prefix = fullprefix;
+        mode = (mode <= 1) ? 2 : 3;
+      }
     }
-    cluster.sync();
-    if (t == 0) {
-      double row_sum = 0.0;  // the same values in the same order in every CTA
-      for (int r = 0; r < C; ++r) row_sum += *cluster.map_shared_rank(&s_dsum[NT / 32], r);
-      s_dsum[NT / 32 + 1] = row_sum;
+
+    // Like the stock AIR apply pass, a row whose kept mass is <= 1e-8 is left unnormalised (norm
+    // 1.0): an all-zero (or vanishing) row stays as it is instead of becoming 0/0 = NaN or x/0 =
+    // inf. The head paths above never get here with such a row (their entries are >= 2^-8). The
+    // cutoff 1e-8f is exactly KEEP_CUT units of 2^-56, a multiple of 2^6, so exactly KEEP_CUT *
+    // 2^(q - 56) units of 2^-q for q in [50, 90]. A row with q < 50 has a mass of at least 2^9
+    // (kept mass >= its maximum >= 2^9 / V: always normalised), one with q > 90 a mass below 2^-29
+    // (never normalised). sumfix carries up to 1/2 unit of rounding per kept entry (at most V of
+    // them), so a sum within V units of the cutoff can land on the wrong side of it: such a row
+    // re-sums its kept entries in float64 (relative error below V * 2^-53, in a fixed order) and
+    // decides on that. A probability row never gets here (its kept mass is at least its maximum,
+    // >= 1/V), so the served rows pay one integer comparison.
+    constexpr u64 KEEP_CUT = 720575936ULL;
+    const u64 cut = (q < 50 || q > 90) ? 0ULL
+                    : (q >= 56)        ? (KEEP_CUT << (q - 56))
+                                       : (KEEP_CUT >> (56 - q));
+    bool normalise = (q < 50) || (q <= 90 && sumfix > cut);
+    sumf = (q <= 90) ? __ull2float_rn(sumfix) * exp2i(-q) : 1.0f;
+    // q and sumfix are identical in every CTA of the cluster, so this branch (and its barrier) is
+    // uniform.
+    if (bypass || (q >= 50 && q <= 90 && (sumfix > cut ? sumfix - cut : cut - sumfix) < (u64)V)) {
+      double part = 0.0;
+      if (VEC) {
+        for (int i = t; i < len4; i += NT) {
+          const float4 x = sd4[i];
+          part += kept_f64(x.x, kshift, kprefix) + kept_f64(x.y, kshift, kprefix) +
+                  kept_f64(x.z, kshift, kprefix) + kept_f64(x.w, kshift, kprefix);
+        }
+      } else {
+        for (int i = t; i < len; i += NT) part += kept_f64(psrc[i], kshift, kprefix);
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) part += __shfl_xor_sync(0xffffffffu, part, off);
+      if (lane == 0) s_dsum[w] = part;
+      __syncthreads();
+      if (t == 0) {
+        double cta = 0.0;
+        for (int ww = 0; ww < NT / 32; ++ww) cta += s_dsum[ww];
+        s_dsum[NT / 32] = cta;
+      }
+      cluster.sync();
+      if (t == 0) {
+        double row_sum = 0.0;  // the same values in the same order in every CTA
+        for (int r = 0; r < C; ++r) row_sum += *cluster.map_shared_rank(&s_dsum[NT / 32], r);
+        s_dsum[NT / 32 + 1] = row_sum;
+      }
+      __syncthreads();
+      const double row_sum = s_dsum[NT / 32 + 1];
+      normalise = row_sum > (double)1e-8f;
+      sumf = (float)row_sum;
     }
-    __syncthreads();
-    const double row_sum = s_dsum[NT / 32 + 1];
-    normalise = row_sum > (double)1e-8f;
-    sumf = (float)row_sum;
+    cl_arrive();  // all DSMEM traffic of this CTA is done
+    if (!normalise) sumf = 1.0f;
   }
-  cl_arrive();  // all DSMEM traffic of this CTA is done
-  if (!normalise) sumf = 1.0f;
   rewrite_kept<VEC, NT>(psrc, odst, len, kshift, kprefix, sumf, t);
   cl_wait();  // keep this CTA's shared memory alive until the cluster is done with it
 }
