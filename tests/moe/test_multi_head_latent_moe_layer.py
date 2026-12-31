@@ -1,0 +1,267 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for Blackwell (SM100/SM103) E2E Multi-Head Latent MoE Layer outer, norm, and dense kernels."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from flashinfer.fused_moe.multi_head_latent_moe import compute_modality_runs
+
+
+def _is_blackwell() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+
+
+def _rel_l2(actual: torch.Tensor, ref: torch.Tensor) -> float:
+    a = actual.float()
+    r = ref.float()
+    return float((a - r).norm() / r.norm().clamp_min(1e-12))
+
+
+def _ref_swiglu7(
+    up: torch.Tensor, alpha: float = 1.702, limit: float = 7.0
+) -> torch.Tensor:
+    g, u = up.float().chunk(2, dim=-1)
+    g = g.clamp(max=limit)
+    u = u.clamp(-limit, limit) + 1.0
+    return (g * torch.sigmoid(alpha * g) * u).bfloat16()
+
+
+def test_compute_modality_runs_cpu():
+    ids = torch.tensor([0, 0, 0, 1, 1, 2], dtype=torch.int64)
+    assert compute_modality_runs(ids) == [(0, 3, 0), (3, 2, 1), (5, 1, 2)]
+    assert compute_modality_runs(torch.empty(0, dtype=torch.int64)) == []
+    with pytest.raises(ValueError):
+        compute_modality_runs(torch.zeros((2, 2), dtype=torch.int64))
+
+
+@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
+@pytest.mark.parametrize("peers", [4, 8])
+@pytest.mark.parametrize("rows", [17, 257, 3162])
+def test_fused_split_pack_and_unpack_merge(peers: int, rows: int):
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._fused_outer import (
+        fused_merge_add_three,
+        fused_split_pack,
+        fused_unpack_merge,
+        make_counter,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._p2p_exchange import (
+        add_three,
+        transpose_heads,
+    )
+
+    torch.manual_seed(42)
+    width = 8192 // peers
+    x = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16) * (6144**-0.5)
+    w_split = torch.randn((8192, 6144), device="cuda", dtype=torch.bfloat16) * (
+        6144**-0.5
+    )
+    w_merge = torch.randn((6144, 8192), device="cuda", dtype=torch.bfloat16) * (
+        8192**-0.5
+    )
+    shared = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16) * 0.1
+    specific = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16) * 0.1
+
+    cnt_sp = make_counter()
+    send = fused_split_pack(x, w_split, peers, counter=cnt_sp)
+    ref_proj = F.linear(x, w_split).view(rows, peers, width)
+    ref_send = transpose_heads(ref_proj, inverse=False)
+    assert torch.isfinite(send).all()
+    assert _rel_l2(send, ref_send) < 2e-3
+    assert torch.equal(
+        send.view(torch.int16),
+        fused_split_pack(x, w_split, peers, counter=cnt_sp).view(torch.int16),
+    )
+
+    # Unpack + merge + 3-way residual sum (auto + explicit N192 + explicit 256x256 + 1-CTA)
+    cnt_um = make_counter()
+    ref_unpacked = transpose_heads(send, inverse=True).view(rows, 8192)
+    ref_merged = F.linear(ref_unpacked, w_merge)
+    ref_out = add_three(ref_merged, shared, specific)
+    assert torch.equal(
+        ref_out.view(torch.int16),
+        (ref_merged + (shared + specific)).view(torch.int16),
+    )
+
+    for kw in (
+        {},
+        {"use_1cta": False, "use_n192": False},
+        {"use_1cta": False, "use_n192": True},
+        {"use_1cta": True, "use_n192": False},
+    ):
+        out = fused_unpack_merge(send, w_merge, shared, specific, counter=cnt_um, **kw)
+        assert torch.isfinite(out).all()
+        assert _rel_l2(out, ref_out) < 2e-3
+
+    out_m2d = fused_merge_add_three(
+        ref_unpacked, w_merge, shared, specific, counter=cnt_um
+    )
+    assert _rel_l2(out_m2d, ref_out) < 2e-3
+
+
+@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
+@pytest.mark.parametrize("peers,rows", [(8, 257), (8, 3162), (4, 6324), (4, 12288)])
+def test_fused_norm_split_pack_tiers_and_graph_replay(peers: int, rows: int):
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._fused_outer import (
+        fused_split_pack,
+        make_counter,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._norm_split_pack import (
+        fused_norm_split_pack,
+        make_norm_split_state,
+        modality_rmsnorm,
+    )
+
+    torch.manual_seed(7)
+    x = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16)
+    ids = torch.zeros(rows, device="cuda", dtype=torch.int64)
+    if rows >= 200:
+        ids[-180:-25] = 1
+        ids[-25:] = 2
+    runs = compute_modality_runs(ids)
+    w_norm = torch.randn((3, 6144), device="cuda", dtype=torch.float32) * 0.1 + 1.0
+    w_split = torch.randn((8192, 6144), device="cuda", dtype=torch.bfloat16) * (
+        6144**-0.5
+    )
+
+    state = make_norm_split_state(rows)
+    normed, send = fused_norm_split_pack(x, ids, w_norm, w_split, peers, state=state)
+    ref_normed = modality_rmsnorm(x, w_norm, runs)
+    ref_send = fused_split_pack(ref_normed, w_split, peers, counter=make_counter())
+    assert torch.isfinite(normed).all() and torch.isfinite(send).all()
+    assert _rel_l2(normed, ref_normed) < 1e-3
+    assert _rel_l2(send, ref_send) < 2e-3
+
+    # CUDA Graph replay with mutated inputs verifies self-resetting state buffer
+    x_buf = x.clone()
+    norm_buf = torch.empty_like(x_buf)
+    send_buf = x_buf.new_empty((peers, rows, 8192 // peers))
+    for _ in range(2):
+        fused_norm_split_pack(
+            x_buf,
+            ids,
+            w_norm,
+            w_split,
+            peers,
+            state=state,
+            normed=norm_buf,
+            send=send_buf,
+        )
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        fused_norm_split_pack(
+            x_buf,
+            ids,
+            w_norm,
+            w_split,
+            peers,
+            state=state,
+            normed=norm_buf,
+            send=send_buf,
+        )
+    x_buf.copy_(torch.randn_like(x_buf))
+    g.replay()
+    torch.cuda.synchronize()
+    eager_n, eager_s = fused_norm_split_pack(
+        x_buf, ids, w_norm, w_split, peers, state=state
+    )
+    assert torch.equal(norm_buf.view(torch.int16), eager_n.view(torch.int16))
+    assert torch.equal(send_buf.view(torch.int16), eager_s.view(torch.int16))
+
+
+@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
+@pytest.mark.parametrize("rows", [300, 3162])
+def test_dense_mlp_native_tanh_and_multimod(rows: int):
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._dense_mlp import (
+        add_two,
+        fast_specific_mlp,
+        fast_swiglu7,
+        fused_down_proj,
+        fused_gate_up_swiglu7,
+        make_counter,
+    )
+
+    torch.manual_seed(13)
+    x = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16) * 0.5
+    w_up = torch.randn((4096, 6144), device="cuda", dtype=torch.bfloat16) * (6144**-0.5)
+    w_dn = torch.randn((6144, 2048), device="cuda", dtype=torch.bfloat16) * (2048**-0.5)
+
+    # 1) Standalone fast_swiglu7
+    up_ref = F.linear(x, w_up)
+    act_ref = _ref_swiglu7(up_ref)
+    act_fast = fast_swiglu7(up_ref)
+    assert _rel_l2(act_fast, act_ref) < 3e-3
+
+    # 2) FusedGateUpSwiGLU7 + FusedDownAdd (stages=6 co-shared & coherent in-place residual)
+    cnt0, cnt1 = make_counter(), make_counter()
+    act_fused = fused_gate_up_swiglu7(x, w_up, counter=cnt0)
+    assert _rel_l2(act_fused, act_ref) < 4e-3
+    assert torch.equal(
+        act_fused.view(torch.int16),
+        fused_gate_up_swiglu7(x, w_up, counter=cnt0).view(torch.int16),
+    )
+
+    res = torch.randn((rows, 6144), device="cuda", dtype=torch.bfloat16) * 0.1
+    out_dn = fused_down_proj(
+        act_fused, w_dn, counter=cnt1, stages=6, epi_wgs=1, group_n=24
+    )
+    ref_dn = F.linear(act_fused, w_dn)
+    assert _rel_l2(out_dn, ref_dn) < 2e-3
+
+    res_inplace = res.clone()
+    fused_down_proj(
+        act_fused, w_dn, counter=cnt1, residual=res_inplace, out=res_inplace, stages=7
+    )
+    assert _rel_l2(res_inplace, add_two(res, ref_dn)) < 2e-3
+
+    # 3) MultiMod fast_specific_mlp (3 modalities: Video + Audio + Text)
+    w_up_3d = torch.randn((3, 4096, 6144), device="cuda", dtype=torch.bfloat16) * (
+        6144**-0.5
+    )
+    w_dn_3d = torch.randn((3, 6144, 2048), device="cuda", dtype=torch.bfloat16) * (
+        2048**-0.5
+    )
+    c_text = 27
+    c_audio = 180 if rows >= 500 else 40
+    c_video = rows - c_audio - c_text
+    runs = [(0, c_video, 0), (c_video, c_audio, 1), (c_video + c_audio, c_text, 2)]
+
+    aux = torch.cuda.Stream()
+    c_u, c_d, c_au, c_ad = (make_counter() for _ in range(4))
+    out_mm = fast_specific_mlp(
+        w_up_3d,
+        w_dn_3d,
+        x,
+        runs,
+        cnt_up=c_u,
+        cnt_dn=c_d,
+        cnt_aux_up=c_au,
+        cnt_aux_dn=c_ad,
+        aux_stream=aux,
+    )
+    ref_mm = torch.empty_like(out_mm)
+    for s, c, m in runs:
+        u = F.linear(x.narrow(0, s, c), w_up_3d[m])
+        ref_mm.narrow(0, s, c).copy_(F.linear(_ref_swiglu7(u), w_dn_3d[m]))
+    assert torch.isfinite(out_mm).all()
+    assert _rel_l2(out_mm, ref_mm) < 4e-3
+    assert torch.equal(
+        out_mm.view(torch.int16),
+        fast_specific_mlp(
+            w_up_3d,
+            w_dn_3d,
+            x,
+            runs,
+            cnt_up=c_u,
+            cnt_dn=c_d,
+            cnt_aux_up=c_au,
+            cnt_aux_dn=c_ad,
+            aux_stream=aux,
+        ).view(torch.int16),
+    )

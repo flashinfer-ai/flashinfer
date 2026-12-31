@@ -652,7 +652,7 @@ class _Mxfp8Backend:
                 q_src,
                 q_sf,
                 heads=heads,
-                warps=8,
+                warps=4,
             )
             del ranks, offs
             if out_int8:
