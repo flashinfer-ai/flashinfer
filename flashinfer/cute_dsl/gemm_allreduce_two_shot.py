@@ -21,6 +21,8 @@ from cutlass.cute.typing import (
     Float8E5M2,
 )
 
+from .utils import barrier_unaligned
+
 
 def spin_lock_multimem_arrive(lock_ptr: Pointer, loc=None, ip=None) -> None:
     """
@@ -976,7 +978,7 @@ class PersistentDenseGemmKernel:
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1116,7 +1118,7 @@ class PersistentDenseGemmKernel:
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )

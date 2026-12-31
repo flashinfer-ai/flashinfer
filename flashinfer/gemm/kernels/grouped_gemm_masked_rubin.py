@@ -24,6 +24,7 @@ import cutlass.utils.rubin_helpers as sm107_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 
 from flashinfer.cute_dsl.utils import (
+    barrier_unaligned,
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
     get_num_sm,
@@ -1402,7 +1403,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
             tmem_ptr_read_threads = self.threads_per_warp * len(
                 (self.mma_warp_id, *self.epilog_warp_id)
             )
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1653,7 +1654,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
             tmem_ptr_read_threads = self.threads_per_warp * len(
                 (self.mma_warp_id, *self.epilog_warp_id)
             )
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )

@@ -19,6 +19,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.arch import griddepcontrol_launch_dependents, griddepcontrol_wait
 from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
 
+from ...cute_dsl.utils import barrier_unaligned
+
 
 class Sm100BlockScaledPersistentDenseGemmKernel:
     """Persistent SM100 GEMM with residue folding."""
@@ -847,7 +849,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
         if warp_idx == self.mma_warp_id:
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1039,7 +1041,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 )
 
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )

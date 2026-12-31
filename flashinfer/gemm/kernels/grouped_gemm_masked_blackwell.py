@@ -77,6 +77,7 @@ from flashinfer.quantization.nvfp4_quantization_utils import (
 )
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 from flashinfer.cute_dsl.utils import (
+    barrier_unaligned,
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
     get_num_sm,
@@ -1706,7 +1707,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             tmem_ptr_read_threads = self.threads_per_warp * len(
                 (self.mma_warp_id, *self.epilog_warp_id)
             )
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1921,7 +1922,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             tmem_ptr_read_threads = self.threads_per_warp * len(
                 (self.mma_warp_id, *self.epilog_warp_id)
             )
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )

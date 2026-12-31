@@ -46,7 +46,7 @@ from cutlass import Float32, Int32
 from cutlass._mlir.dialects import llvm
 from .dense_blockscaled_gemm_sm100 import _per_token_fragment_plan
 from .dense_blockscaled_gemm_sm100_common import _Sm100BlockScaledGemmCommon
-from flashinfer.cute_dsl.utils import mbarrier_wait_acquire_cluster
+from flashinfer.cute_dsl.utils import barrier_unaligned, mbarrier_wait_acquire_cluster
 
 from cutlass.cutlass_dsl import (
     T,
@@ -1111,7 +1111,7 @@ class Sm100BlockScaledSplitKGemmKernel(_Sm100BlockScaledGemmCommon):
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1381,7 +1381,7 @@ class Sm100BlockScaledSplitKGemmKernel(_Sm100BlockScaledGemmCommon):
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )

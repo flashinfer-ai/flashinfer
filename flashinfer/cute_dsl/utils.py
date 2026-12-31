@@ -25,7 +25,8 @@ import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass.cute as cute
 import torch
 from cutlass._mlir import ir
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass._mlir.dialects import nvvm
+from cutlass.cutlass_dsl import Int32, dsl_user_op
 from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 
 from .availability import (  # noqa: F401
@@ -803,3 +804,22 @@ def sm120_make_smem_layout_sfb(
     )
 
     return sfb_smem_layout_staged
+
+
+@dsl_user_op
+def barrier_unaligned(*, barrier_id, number_of_threads, loc=None, ip=None):
+    """Emit ``barrier.cta.sync`` without ``.aligned``.
+
+    Use this when warps participating in the same named barrier reach it from
+    distinct call sites (e.g., an MMA warp and epilogue warps synchronizing
+    before reading a TMEM pointer). ``cute.arch.barrier`` always emits the
+    ``.aligned`` form, which violates PTX's same-instruction requirement and
+    triggers ``compute-sanitizer --tool synccheck`` divergent-thread errors.
+    """
+    nvvm.barrier_cta_sync(
+        Int32(barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(number_of_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
