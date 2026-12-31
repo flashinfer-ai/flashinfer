@@ -143,9 +143,37 @@ _PARENT_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_PARENT"
 def _exit_with_parent() -> None:
     """End this worker once the process that started it is gone (also if it
     was already gone when the worker started)."""
-    if os.name != "posix":
+    if os.name not in ("nt", "posix"):
         return
     parent = int(os.environ[_PARENT_ENV])
+    if os.name == "nt":
+        import ctypes
+
+        dll = getattr(ctypes, "WinDLL", ctypes.CDLL)
+        kernel32 = dll("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_bool,
+            ctypes.c_uint32,
+        ]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_bool
+        handle = kernel32.OpenProcess(0x00100000, False, parent)  # SYNCHRONIZE
+        if not handle:
+            os._exit(1)
+
+        def watch_windows():
+            try:
+                kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)  # INFINITE
+            finally:
+                kernel32.CloseHandle(handle)
+            os._exit(1)
+
+        threading.Thread(target=watch_windows, daemon=True).start()
+        return
     if os.getppid() != parent:
         os._exit(1)
 
