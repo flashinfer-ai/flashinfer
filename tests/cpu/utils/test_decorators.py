@@ -550,4 +550,3 @@ def test_skip_check_explicit_backend_runs_no_check(monkeypatch):
     with pytest.warns(api_logging.ExperimentalWarning):
         assert my_kernel(1, "exp", skip_check=True) == "exp"
     assert calls == []
-
