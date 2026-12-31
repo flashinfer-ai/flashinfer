@@ -32,8 +32,12 @@ def get_batch_indices_positions_kernel(
     batch_end = tl.load(append_indptr + batch_idx + 1)
     seq_len = tl.load(seq_lens_ptr + batch_idx)
 
-    for i in tl.range(batch_start, batch_end, 128, num_stages=num_stages):
-        offsets = tl.arange(0, 128) + i
-        mask = offsets < batch_end
+    length = batch_end - batch_start
+    for i in tl.range(
+        tl.program_id(1) * 128, length, tl.num_programs(1) * 128, num_stages=num_stages
+    ):
+        local = tl.arange(0, 128) + i
+        mask = local < length
+        offsets = batch_start + local
         tl.store(batch_indices_ptr + offsets, batch_idx, mask)
         tl.store(positions_ptr + offsets, offsets + seq_len - batch_end, mask)

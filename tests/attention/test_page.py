@@ -79,6 +79,25 @@ def _make_small_nvfp4_append_inputs(device="cuda:0"):
     return k_append, v_append, k_cache, v_cache, k_scales, v_scales
 
 
+@pytest.mark.parametrize("lengths", [[0, 3, 128, 1], [129, 0, 65539, 17]])
+def test_get_batch_indices_positions_ragged(lengths):
+    lengths_gpu = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    indptr = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
+    prefix = torch.arange(len(lengths), device="cuda", dtype=torch.int32) * 13
+    batch_indices, positions = flashinfer.get_batch_indices_positions(
+        indptr, lengths_gpu + prefix, sum(lengths)
+    )
+
+    for batch, length in enumerate(lengths):
+        start = sum(lengths[:batch])
+        section = slice(start, start + length)
+        assert torch.all(batch_indices[section] == batch)
+        expected = (
+            torch.arange(length, device="cuda", dtype=torch.int32) + prefix[batch]
+        )
+        torch.testing.assert_close(positions[section], expected)
+
+
 @pytest.mark.parametrize("contiguous", [True, False])
 def test_append_paged_kv_cache(contiguous):
     nnz_kv = 100

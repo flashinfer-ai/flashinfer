@@ -434,7 +434,11 @@ def get_batch_indices_positions(
 
     from .triton.page import get_batch_indices_positions_kernel
 
-    get_batch_indices_positions_kernel[(batch_size,)](
+    # Split long prefills without reading sequence lengths back to the host.
+    # Bound the grid when the batch itself already provides parallelism.
+    num_blocks = min(256, (nnz + 127) // 128)
+    splits = max(1, num_blocks // max(batch_size, 1))
+    get_batch_indices_positions_kernel[(batch_size, splits)](
         append_indptr, seq_lens, batch_indices, positions, num_stages=2
     )
     return batch_indices, positions
