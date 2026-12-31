@@ -34,6 +34,7 @@ def _patch_cutlass_dsl_operand_major_mode():
 _patch_cutlass_dsl_operand_major_mode()
 
 import flashinfer
+from flashinfer.nvfp4_attention_sm120 import get_nvfp4_attention_sm120_module
 from flashinfer.utils import is_sm120a_supported, is_sm121a_supported
 
 
@@ -43,6 +44,46 @@ def _require_sm120():
     device = torch.device("cuda")
     if not (is_sm120a_supported(device) or is_sm121a_supported(device)):
         pytest.skip("SM120 or SM121 GPU is required")
+
+
+@pytest.mark.parametrize(
+    ("op_name", "output_shape", "scale_shape"),
+    [
+        pytest.param(
+            "scaled_fp4_quant",
+            (1, 256, 2, 64),
+            (1, 256, 2, 8),
+            id="quant",
+        ),
+        pytest.param(
+            "scaled_fp4_quant_permute",
+            (1, 256, 2, 64),
+            (1, 256, 2, 8),
+            id="permute",
+        ),
+        pytest.param(
+            "scaled_fp4_quant_trans",
+            (1, 128, 2, 128),
+            (1, 128, 2, 16),
+            id="trans",
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_nvfp4_attention_sm120_quantizers_reject_multi_head_nhd(
+    op_name,
+    output_shape,
+    scale_shape,
+):
+    _require_sm120()
+
+    module = get_nvfp4_attention_sm120_module()
+    input_tensor = torch.empty((1, 256, 2, 128), device="cuda", dtype=torch.float16)
+    output = torch.empty(output_shape, device="cuda", dtype=torch.uint8)
+    output_sf = torch.empty(scale_shape, device="cuda", dtype=torch.float8_e4m3fn)
+
+    with pytest.raises(RuntimeError, match="NHD layout.*num_heads > 1"):
+        getattr(module, op_name)(input_tensor, output, output_sf, 0)
 
 
 def _pad_seq_len_to_128(x):

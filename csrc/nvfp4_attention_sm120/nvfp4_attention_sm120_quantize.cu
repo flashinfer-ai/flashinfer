@@ -68,6 +68,12 @@ void check_shape(TensorView x, std::initializer_list<int64_t> shape, const char*
   }
 }
 
+void check_output_sf_layout(int64_t tensor_layout, int num_heads) {
+  TVM_FFI_ICHECK(tensor_layout != 0 || num_heads == 1)
+      << "NHD layout is unsupported when num_heads > 1 because output_sf uses a head-major "
+         "swizzled layout";
+}
+
 #define CHECK_QUANT_SHAPE(x, ...) check_shape((x), {__VA_ARGS__}, #x)
 
 constexpr int CVT_FP4_ELTS_PER_THREAD = 16;
@@ -410,6 +416,7 @@ void scaled_fp4_quant(TensorView input, TensorView output, TensorView output_sf,
     CHECK_QUANT_SHAPE(output, batch_size, num_heads, num_tokens, head_dim / 2);
     CHECK_QUANT_SHAPE(output_sf, batch_size, num_heads, num_tokens, head_dim / 16);
   }
+  check_output_sf_layout(tensor_layout, num_heads);
 
   auto input_dtype = input.dtype();
   cudaStream_t stream = get_stream(input.device());
@@ -488,6 +495,7 @@ void scaled_fp4_quant_permute(TensorView input, TensorView output, TensorView ou
     CHECK_QUANT_SHAPE(output_sf, batch_size, num_heads,
                       ((num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE, head_dim / 16);
   }
+  check_output_sf_layout(tensor_layout, num_heads);
 
   auto input_dtype = input.dtype();
   cudaStream_t stream = get_stream(input.device());
@@ -567,6 +575,7 @@ void scaled_fp4_quant_trans(TensorView input, TensorView output, TensorView outp
     CHECK_QUANT_SHAPE(output_sf, batch_size, num_heads, head_dim,
                       ((num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE) * BLOCK_SIZE / 16);
   }
+  check_output_sf_layout(tensor_layout, num_heads);
 
   auto input_dtype = input.dtype();
   cudaStream_t stream = get_stream(input.device());
