@@ -579,6 +579,12 @@ def test_finalize_is_batch_size_invariant(
     other_rank[0] = False
     expanded[other_rank] = -1
     expanded[3::7] = -1
+    if top_k > 32:
+        # Exercise both routing masks and the boundary between compact and dense tiles.
+        for row, count in ((1, 1), (2, 8), (4, 31), (5, 32), (6, 33)):
+            expanded[row] = -1
+            slots = torch.linspace(top_k - 1, 0, count, device=device).long()
+            expanded[row, slots] = torch.arange(count, device=device, dtype=torch.int32)
     expert_weights = (
         torch.rand((big_tokens, top_k), device=device).to(weights_dtype)
         if weights_dtype is not None
