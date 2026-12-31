@@ -1210,15 +1210,19 @@ class BlockSparseAttentionWrapper:
         qo_indptr = qo_indptr_host.to(indptr.device, non_blocking=non_blocking)
         if indices.numel() > 0 and indices.max().item() * C > N:
             raise ValueError("indices out of bound")
+        kv_indptr_host = indptr.to("cpu")
         last_block_len = torch.full(
             (num_blocks_row,), C, dtype=torch.int32, device=indptr.device
         )
 
-        if (
-            packed_mask is None
-            and mask is not None
-            and _can_pack_bsr_mask(mask, indptr, M, R, C)
-        ):
+        needs_packing = packed_mask is None and mask is not None
+        if needs_packing:
+            if kv_indptr_host[0].item() != 0:
+                raise ValueError("indptr[0] must be 0")
+            if kv_indptr_host[-1].item() != mask.shape[0]:
+                raise ValueError("indptr[-1] must equal mask.shape[0]")
+
+        if needs_packing and _can_pack_bsr_mask(mask, indptr, M, R, C):
             packed_mask, mask_indptr = _pack_bsr_mask(mask, indptr)
         elif mask is not None or packed_mask is not None:
             mask_indptr = _compute_page_mask_indptr(
@@ -1259,8 +1263,6 @@ class BlockSparseAttentionWrapper:
         self.N = N
         self.R = R
         self.C = C
-
-        kv_indptr_host = indptr.to("cpu")
 
         # NOTE(Zihao): we haven't supported mask in cuda-core implementations but it should
         # be easy to add support for it if needed, leave it as a future work.
