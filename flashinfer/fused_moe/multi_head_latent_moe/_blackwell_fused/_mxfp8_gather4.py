@@ -27,11 +27,15 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute  # noqa: PLR0402 - Repository CuTe import convention.
 import torch
-from cutlass import Int32, Int64, Uint8, Uint32
+from cutlass import Float32, Int32, Int64, Uint8, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from ._combine import (
+    read_16rows_maxabs_sm103,
+    write_pair_oai_int8_b64_bf16_sm103,
+)
 from ._primitives import (
     _acquire_smem,
     _bar_address,
@@ -43,6 +47,7 @@ from ._primitives import (
     _notify,
     _release_smem,
     _transfer,
+    _tree_max,
 )
 from ._primitives import (
     _asm,
@@ -65,6 +70,7 @@ from ._dispatch import (
 )
 from ._mxfp8_sm100 import (
     _A_BYTES,
+    _E4M3_ROUND_BIAS,
     _EVICT_FIRST,
     _EXPERTS_PER_WARP,
     _K_BYTES,
@@ -73,6 +79,9 @@ from ._mxfp8_sm100 import (
     _META_SLOTS,
     _OAI_FC1_PREFETCH_DISTANCE,
     _OAI_FC2_PREFETCH_DISTANCE,
+    _OAI_HALF_ALPHA_BITS,
+    _OAI_LIMIT_BITS,
+    _OAI_MIN_SCALE,
     _OAI_PREFETCH_CLUSTERS,
     _SF_BYTES,
     _SW128_DESC,
@@ -128,6 +137,96 @@ def _try_peek_ready(bar_addr, phase, *, loc=None, ip=None):
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _read_swiglu_pack_ldred_sm103(
+    tm_addr, scale, release, *, clip_up=True, loc=None, ip=None
+):
+    """Fused SM103 2x32 tcgen05.ld.red clamp-bypass + acc_free release + hardware tanh SwiGLU-OAI + E8M0."""
+    g32 = ",".join(f"g{i}" for i in range(32))
+    u32 = ",".join(f"u{i}" for i in range(32))
+    upper = f"0f{_OAI_LIMIT_BITS:08x}"
+    lower = f"0f{_OAI_LIMIT_BITS | 0x80000000:08x}"
+    code = [
+        "{ .reg .f32 g<32>, u<32>, h<32>, peak<32>, g_red, u_red, guard_peak, inv, ta, tb, aa, ab;",
+        ".reg .b32 bits, p<8>, sf0;",
+        ".reg .b64 pair, factor, gx2, ux2, px2, ax2, half2, slope2, one2;",
+        ".reg .b16 small<2>; .reg .pred c_safe, all_safe;",
+        "mov.b64 half2, 0x3f0000003f000000;",
+        f"mov.b64 slope2, 0x{_OAI_HALF_ALPHA_BITS:08x}{_OAI_HALF_ALPHA_BITS:08x};",
+        "mov.b64 one2, 0x3f8000003f800000;",
+        f"tcgen05.ld.red.sync.aligned.32x32b.x32.max.NaN.f32 {{{g32}}}, g_red, [$8];",
+        f"tcgen05.ld.red.sync.aligned.32x32b.x32.max.abs.NaN.f32 {{{u32}}}, u_red, [$8+32];",
+        "tcgen05.wait::ld.sync.aligned;",
+        "{ .reg .pred issue; tcgen05.fence::before_thread_sync; "
+        "elect.sync _|issue, 0xffffffff; "
+        "@issue mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$10]; }",
+        "max.NaN.f32 guard_peak, g_red, u_red;",
+        f"setp.le.f32 c_safe, guard_peak, {upper};",
+        "vote.sync.all.pred all_safe, c_safe, 0xffffffff;",
+        "@all_safe bra.uni L_mxfp8_clamped;",
+    ]
+    for i in range(32):
+        code.append(f"min.f32 g{i}, g{i}, {upper};")
+    for i in range(32):
+        if clip_up:
+            code.append(f"min.xorsign.abs.f32 u{i}, u{i}, {upper};")
+        else:
+            code.append(f"max.f32 u{i}, u{i}, {lower}; min.f32 u{i}, u{i}, {upper};")
+    code.append("L_mxfp8_clamped:")
+    for i in range(0, 32, 2):
+        code.extend(
+            [
+                f"mov.b64 gx2, {{g{i},g{i + 1}}}; mov.b64 ux2, {{u{i},u{i + 1}}};",
+                "mul.rn.f32x2 ax2, gx2, slope2; add.rn.f32x2 ux2, ux2, one2;",
+                "mov.b64 {aa,ab}, ax2; tanh.approx.f32 ta, aa; tanh.approx.f32 tb, ab;",
+                "mov.b64 ax2, {ta,tb}; fma.rn.f32x2 ax2, ax2, half2, half2;",
+                "mul.rn.f32x2 px2, gx2, ax2; mul.rn.f32x2 pair, px2, ux2;",
+                f"mov.b64 {{h{i},h{i + 1}}}, pair;",
+            ]
+        )
+    ops, peak = _tree_max([f"h{i}" for i in range(32)])
+    code.extend(ops)
+    code.extend(
+        [
+            f"mov.b32 bits, {peak}; add.u32 bits, bits, {_E4M3_ROUND_BIAS};",
+            "shr.u32 bits, bits, 23; sub.s32 bits, bits, 8;",
+            f"max.s32 sf0, bits, {_OAI_MIN_SCALE};",
+            "sub.u32 bits, 254, sf0; shl.b32 bits, bits, 23; mov.b32 inv, bits;",
+            "mov.b64 factor, {inv,inv};",
+        ]
+    )
+    for i in range(0, 32, 2):
+        pair = f"{{h{i},h{i + 1}}}"
+        code.append(
+            f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;"
+        )
+        code.append(f"cvt.rn.satfinite.e4m3x2.f32 small{i // 2 % 2}, h{i + 1}, h{i};")
+        if i % 4 == 2:
+            code.append(f"mov.b32 p{i // 4}, {{small0,small1}};")
+    code.append("st.shared.b8 [$9], sf0;")
+    code.extend(f"mov.b32 ${i}, p{i};" for i in range(8))
+    code.append("}")
+    ty = T.i32()
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([ty] * 8),
+        [
+            Int32(tm_addr).ir_value(loc=loc, ip=ip),
+            Int32(scale).ir_value(loc=loc, ip=ip),
+            Int32(release).ir_value(loc=loc, ip=ip),
+        ],
+        " ".join(code),
+        "=r," * 8 + "r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Uint32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(8)
     )
 
 
@@ -300,6 +399,145 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         self.fc1_to_fc2_pf = fc1_to_fc2_pf
         self.pairs_grain = bool(pairs_grain)
         self.xtile_pf = bool(xtile_pf) and (pf_mode == "e0")
+
+    @cute.jit
+    def _consume_fc1_group(self, tm, scale, bar, leader, wg):
+        free = _bar_address(bar + self.acc_free + (wg >> 1), leader)
+        return _read_swiglu_pack_ldred_sm103(tm, scale, free, clip_up=self.clip_up)
+
+    @cute.jit
+    def _finish_fc1(self, base, tbase, bar, row0, row, wg, leader, step, deferred):
+        last = self.fc1_steps - 1
+        tick = step + last
+        if wg < 2:
+            _wait(bar + self.prefix_ready, tick & 1)
+        _wait(bar + self.acc_ready + (tick & 3), (tick >> 2) & 1)
+        tcgen05_fence_after()
+        # Consume the final FC1 panel and release acc_free before flushing deferred Z[12..14],
+        # unblocking FC2 P0_lo while Z[12..15] still complete well ahead of z_ready[12].
+        tm = tbase + (row0 << 16) + wg * self.group_pitch
+        scale = (
+            base
+            + self.zs_base
+            + last * _SF_BYTES
+            + ((row & 31) * 4 + (row >> 5)) * 4
+            + wg
+        )
+        packed = self._consume_fc1_group(tm, scale, bar, leader, wg)
+        addr = (
+            base
+            + self.z_base
+            + self.delayed * _A_BYTES
+            + row * 128
+            + ((wg * 2) ^ (row & 7)) * 16
+        )
+        for j in cutlass.range_constexpr(self.hold_panels - 1):
+            self._flush_shared(deferred, j, addr + j * _A_BYTES)
+        dst = addr + (self.hold_panels - 1) * _A_BYTES
+        st_shared_v4_u32(dst, packed[0], packed[1], packed[2], packed[3])
+        st_shared_v4_u32(dst ^ 16, packed[4], packed[5], packed[6], packed[7])
+        _release_smem()
+        cute.arch.sync_warp()
+        with cute.arch.elect_one():
+            _notify(bar + self.z_ready + self.delayed, leader)
+
+    @cute.jit
+    def _drain(
+        self,
+        mOut,
+        base,
+        tbase,
+        bar,
+        warp,
+        lane,
+        leader,
+        begin,
+        valid,
+        prob,
+        step,
+        hidden: cutlass.Constexpr,
+        total_rows=0,
+    ):
+        if cutlass.const_expr(hidden):
+            row0 = (warp & 3) * 32
+            row = row0 + lane
+            wg = warp >> 2
+            self._drain_fc1_prefix(base, tbase, bar, row0, row, wg, leader, step)
+            packets = self.hold_panels - 1
+            deferred = cute.make_rmem_tensor((8, packets), Uint32)
+            deferred.fill(0)
+            tm = tbase + (row0 << 16) + wg * self.group_pitch
+            row_word = (row & 31) * 4 + (row >> 5)
+            sf12 = base + self.zs_base + self.delayed * _SF_BYTES + row_word * 4 + wg
+            first = self._read_fc1_group(
+                tm, sf12, bar, leader, step + self.delayed, wg, False
+            )
+            for word_idx in cutlass.range_constexpr(8):
+                deferred[word_idx, packets - 1] = first[word_idx]
+            for i in cutlass.range_constexpr(self.delayed + 1, self.fc1_steps - 1):
+                sf_i = base + self.zs_base + i * _SF_BYTES + row_word * 4 + wg
+                packed = self._read_fc1_group(
+                    tm, sf_i, bar, leader, step + i, wg, False
+                )
+                for b in cutlass.range_constexpr(packets - 1):
+                    for j in cutlass.range_constexpr(8):
+                        deferred[j, b] = deferred[j, b + 1]
+                for j in cutlass.range_constexpr(8):
+                    deferred[j, packets - 1] = packed[j]
+            self._finish_fc1(base, tbase, bar, row0, row, wg, leader, step, deferred)
+            return
+
+        if cutlass.const_expr(self.out_int8):
+            row0 = (warp & 3) * 32
+            wg = warp >> 2
+            first_row = row0 + (lane & 15)
+            out_base = mOut.iterator.toint()
+            out_sf_base = out_base + Int64(total_rows) * self.dim
+            tm = tbase + (row0 << 16) + wg * 64
+            for i in cutlass.range_constexpr(self.fc2_steps):
+                tick = step + i
+                if wg < 2:
+                    down_turn = (step // self.steps) * self.fc2_steps + i
+                    _wait(bar + self.low_ready, down_turn & 1)
+                else:
+                    _wait(bar + self.acc_ready + (tick & 3), (tick >> 2) & 1)
+                tcgen05_fence_after()
+                v, red0, red1 = read_16rows_maxabs_sm103(tm)
+                tcgen05_fence_before()
+                with cute.arch.elect_one():
+                    _notify(bar + self.acc_free + (wg >> 1), leader)
+                if row0 < valid:
+                    r_idx = Int64(begin + first_row)
+                    col_q = i * self.down_n + wg * 64 + (lane >> 4) * 32
+                    blk = i * (self.down_n // 64) + wg
+                    write_pair_oai_int8_b64_bf16_sm103(
+                        v,
+                        red0,
+                        red1,
+                        Float32(1.0),
+                        out_base + r_idx * self.dim + col_q,
+                        out_sf_base + r_idx * 16 + blk * 2,
+                        valid - first_row,
+                        self.dim,
+                        lane,
+                    )
+            return
+
+        super()._drain(
+            mOut,
+            base,
+            tbase,
+            bar,
+            warp,
+            lane,
+            leader,
+            begin,
+            valid,
+            prob,
+            step,
+            hidden,
+            total_rows,
+        )
 
     @cute.jit
     def __call__(
@@ -1384,7 +1622,7 @@ def _compile_grouped_mxfp8_gather4(
         out_arg,
         cutlass.Int32(1),
         stream,
-        options=f"--enable-tvm-ffi --opt-level {kernel.opt_level}",
+        options=f"--enable-tvm-ffi --opt-level {kernel.opt_level} --gpu-arch=sm_103a",
     )
     _LOG.info(
         "compile grouped_mxfp8_gather4 clip_up=%s out_int8=%s unroll_g4=%s pf_mode=%s pf_clusters=%s fc1_to_fc2_pf=%s pairs=%s xtile=%s hoist_xs=%s D=%s I=%s sm%s%s %.3f s",
