@@ -200,7 +200,9 @@ class _TpTuningProtocol:
                 ),
             )
             return TuningResult(
-                deepcopy(winner), candidates=6, successful_candidates=len(measured)
+                deepcopy(winner),
+                candidates=len(candidates),
+                successful_candidates=len(measured),
             )
         except BaseException:
             if previous is None:

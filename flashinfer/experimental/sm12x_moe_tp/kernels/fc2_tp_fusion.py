@@ -628,7 +628,30 @@ class Nvfp4Fc2TpFusionWorkspace:
                 )
             )
 
-        self._ce_ring = make_pcie_ce_tp_comm(
+        max_t_pad = self.world_size * max_shard_rows
+        error = None
+        ce_routed = ce_work_cnt = ce_band_done = ce_band_ready = ce_band_tiles_total = (
+            None
+        )
+        ce_zero_stream = ce_ev_route_done = ce_ev_zero_done = None
+        try:
+            ce_routed = torch.zeros(
+                (max_t_pad, self.hidden_size), dtype=torch.bfloat16, device=self.device
+            )
+            ce_work_cnt = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            ce_band_done = torch.zeros((4,), dtype=torch.int32, device=self.device)
+            ce_band_ready = torch.zeros((4,), dtype=torch.int32, device=self.device)
+            ce_band_tiles_total = torch.zeros(
+                (1,), dtype=torch.int32, device=self.device
+            )
+            ce_zero_stream = torch.cuda.Stream(device=self.device, priority=0)
+            ce_ev_route_done = torch.cuda.Event()
+            ce_ev_zero_done = torch.cuda.Event()
+        except Exception as exception:
+            error = f"{type(exception).__name__}: {exception}"
+        self._phase(error, "allocating CE ring buffers")
+
+        ring = make_pcie_ce_tp_comm(
             self.group,
             self.device,
             slot_bytes,
@@ -638,19 +661,15 @@ class Nvfp4Fc2TpFusionWorkspace:
             ce_add_ctas=CE_ADD_DEFAULT_CTAS,
             max_pieces=max_pieces,
         )
-        max_t_pad = self.world_size * max_shard_rows
-        self._ce_routed = torch.zeros(
-            (max_t_pad, self.hidden_size), dtype=torch.bfloat16, device=self.device
-        )
-        self._ce_work_cnt = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        self._ce_band_done = torch.zeros((4,), dtype=torch.int32, device=self.device)
-        self._ce_band_ready = torch.zeros((4,), dtype=torch.int32, device=self.device)
-        self._ce_band_tiles_total = torch.zeros(
-            (1,), dtype=torch.int32, device=self.device
-        )
-        self._ce_zero_stream = torch.cuda.Stream(device=self.device, priority=0)
-        self._ce_ev_route_done = torch.cuda.Event()
-        self._ce_ev_zero_done = torch.cuda.Event()
+        self._ce_routed = ce_routed
+        self._ce_work_cnt = ce_work_cnt
+        self._ce_band_done = ce_band_done
+        self._ce_band_ready = ce_band_ready
+        self._ce_band_tiles_total = ce_band_tiles_total
+        self._ce_zero_stream = ce_zero_stream
+        self._ce_ev_route_done = ce_ev_route_done
+        self._ce_ev_zero_done = ce_ev_zero_done
+        self._ce_ring = ring
 
     def _build_ce_ring_fc2(self, weights, bucket, plan, stream):
         bm = plan["fc2"]["bm"]
@@ -728,7 +747,6 @@ class Nvfp4Fc2TpFusionWorkspace:
         return fn, args, routed_4d, num_bands
 
     def _compile_ce_ring(self, weights, bucket, plan):
-        self._ensure_ce_ring()
         num_bands = self.hidden_size // plan["fc2"]["release_columns"]
         get_compiled_prepare_colband(num_bands, self.device)
         get_compiled_band_pack_shared(self.num_sms, self.device)
@@ -872,6 +890,13 @@ class Nvfp4Fc2TpFusionWorkspace:
                 ),
                 sm_version=self.sm_version,
             )
+        except Exception as exception:
+            error = f"{type(exception).__name__}: {exception}"
+        self._phase(error, "compiling FC1")
+        if ce_ring:
+            self._ensure_ce_ring()
+        error = None
+        try:
             if ce_ring:
                 self._compile_ce_ring(weights, bucket, plan)
             else:

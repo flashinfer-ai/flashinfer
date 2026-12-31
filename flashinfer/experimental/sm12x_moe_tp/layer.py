@@ -345,7 +345,6 @@ class Sm12xMoETpLayer:
                     cfg.num_experts,
                     workspace=bucket.meta,
                     tile_m=fc1_bm,
-                    enable_pdl=cfg.enable_pdl,
                 )
                 bucket.quantizer.fp4_quantize(
                     x,
@@ -370,6 +369,14 @@ class Sm12xMoETpLayer:
                     workspace=bucket.meta,
                     enable_pdl=cfg.enable_pdl,
                 )
+                if fc1_bm is not None and bucket.fc1_work[0] is not None:
+                    route.build_nvfp4_worklist(
+                        bucket.meta.offsets,
+                        bucket.fc1_work[0],
+                        bucket.fc1_work[1],
+                        fc1_bm,
+                        total_rows=ids.numel(),
+                    )
             num_bands = cfg.hidden_size // plan["fc2"]["release_columns"]
             self._workspace.prepare_ce_ring(
                 bucket.meta.offsets,

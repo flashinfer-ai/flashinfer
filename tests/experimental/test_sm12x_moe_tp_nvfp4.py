@@ -1259,3 +1259,32 @@ def test_ce_ring_and_sm_push_coexistence(group, output_layout):
         _check_ce_ring_output(
             group, d_large, out_large, sh_large, output_layout=output_layout
         )
+
+
+@pytest.mark.parametrize("gather", [False, True])
+def test_ce_ring_with_decode_fc1_mixed_plan(group, gather):
+    tokens = 64
+    data, weights = _fixture(tokens, SwiGLU())
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": [8, 64], "gather": gather},
+        "fc2": {"bm": 128, "release_columns": 1024},
+    }
+    cfg = Sm12xMoETpConfig(
+        num_experts=data.w2.shape[0],
+        hidden_size=data.x.shape[1],
+        local_intermediate_size=data.w2.shape[2] * 2,
+        top_k=data.ids.shape[1],
+        max_total_tokens=tokens,
+        activation=SwiGLU(),
+        output_layout="sharded",
+        enable_pdl=False,
+        plan=plan,
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=True)
+        sh = (torch.randn_like(data.x) * 0.1).bfloat16().contiguous()
+        out = layer.forward(data.x, data.ids, data.router_weights, sh)
+        torch.cuda.synchronize()
+        _check_ce_ring_output(group, data, out, sh, output_layout="sharded")
