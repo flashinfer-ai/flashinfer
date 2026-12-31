@@ -63,6 +63,22 @@ def _tree_max_floor(registers: list[str], floor_lit: str | None = None):
     return ops, regs[0]
 
 
+def _tree_max_collapse14(h_regs: list[str], floor_lit: str | None = None):
+    """Collapse h0..h13 + floor into one register (7 FMNMX3 pre, 1 post after pair 7/15)."""
+    pad = floor_lit if floor_lit is not None else "0f00000000"
+    pre = [
+        f"max.abs.f32 peak0, {h_regs[0]}, {h_regs[1]}, {h_regs[2]};",
+        f"max.abs.f32 peak1, {h_regs[3]}, {h_regs[4]}, {h_regs[5]};",
+        f"max.abs.f32 peak2, {h_regs[6]}, {h_regs[7]}, {h_regs[8]};",
+        f"max.abs.f32 peak3, {h_regs[9]}, {h_regs[10]}, {h_regs[11]};",
+        "max.abs.f32 peak4, peak0, peak1, peak2;",
+        f"max.abs.f32 peak5, {h_regs[12]}, {h_regs[13]}, {pad};",
+        "max.abs.f32 peak6, peak4, peak3, peak5;",
+    ]
+    post = [f"max.abs.f32 peak7, peak6, {h_regs[14]}, {h_regs[15]};"]
+    return pre, post, "peak7"
+
+
 @dsl_user_op
 def _init_e4m3_lut_lane(lane, *, loc=None, ip=None):
     """Branchless 1-register warp LUT holding ``_E4M3_INV_PRECON_25[lane & 7]``."""
@@ -112,12 +128,16 @@ def _swiglu_oai_x64_tanh_opt(
     use_shfl_rcp: bool = True,
     lut_reg=None,
     ool_cold: bool = True,
+    collapse_tree14: bool = False,
+    sttm_x2: bool = False,
+    early_sf_store: bool = False,
     loc=None,
     ip=None,
 ):
     """SM103 x64 TMEM load + SwiGLU-OAI + NVFP4 block-16 quantizer with tcgen05.ld.red clamp-bypass."""
     if use_shfl_rcp and lut_reg is None:
         raise ValueError("use_shfl_rcp=True requires hoisted lut_reg")
+    use_sttm_x2 = sttm_x2 and static_z_in_tmem
     poly_set = set(_EMU_TANH_HYBRID_PAIRS) if emu_tanh else set()
     g32 = ",".join(f"g{i}" for i in range(32))
     u32 = ",".join(f"u{i}" for i in range(32))
@@ -241,49 +261,130 @@ def _swiglu_oai_x64_tanh_opt(
 
     # Block 0
     code.append(start_pair(0))
-    for p in range(8):
-        i = 2 * p
-        code.append(finish_pair(p, f"h{i}", f"h{i + 1}"))
-        code.append(start_pair(p + 1))
-    if ool_cold:
-        code.append("@!is_unit bra.uni L_cold_g0; L_swq_0:")
-    else:
-        code.append("@is_unit bra.uni L_swq_0;")
-        for i in range(0, 16, 2):
+    if collapse_tree14:
+        for p in range(7):
+            i = 2 * p
+            code.append(finish_pair(p, f"h{i}", f"h{i + 1}"))
+            code.append(start_pair(p + 1))
+        if ool_cold:
+            code.append("@!is_unit bra.uni L_cold_g0a; L_swq_0a:")
+        else:
+            code.append("@is_unit bra.uni L_swq_0a;")
+            for i in range(0, 14, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("L_swq_0a:")
+        pre0, post0, peak0 = _tree_max_collapse14(
+            [f"h{i}" for i in range(16)], _SWIGLU_FLOOR_F32
+        )
+        code.extend(pre0)
+        code.append(finish_pair(7, "h14", "h15"))
+        code.append(start_pair(8))
+        if ool_cold:
+            code.append("@!is_unit bra.uni L_cold_g0b; L_swq_0b:")
+        else:
+            code.append("@is_unit bra.uni L_swq_0b;")
             code.append(
-                f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                "mov.b64 ax2, {h14,h15}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {h14,h15}, ax2;"
             )
-        code.append("L_swq_0:")
-    ops0, peak0 = _tree_max_floor([f"h{i}" for i in range(16)], _SWIGLU_FLOOR_F32)
-    code.extend(ops0)
-    code.extend(scale_and_inv(0, peak0))
+            code.append("L_swq_0b:")
+        code.extend(post0)
+        code.extend(scale_and_inv(0, peak0))
+    else:
+        for p in range(8):
+            i = 2 * p
+            code.append(finish_pair(p, f"h{i}", f"h{i + 1}"))
+            code.append(start_pair(p + 1))
+        if ool_cold:
+            code.append("@!is_unit bra.uni L_cold_g0; L_swq_0:")
+        else:
+            code.append("@is_unit bra.uni L_swq_0;")
+            for i in range(0, 16, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("L_swq_0:")
+        ops0, peak0 = _tree_max_floor([f"h{i}" for i in range(16)], _SWIGLU_FLOOR_F32)
+        code.extend(ops0)
+        code.extend(scale_and_inv(0, peak0))
 
     # Block 0 quant interleaved with Block 1 tanh
-    for p in range(8):
-        i = 2 * p
-        code.append(
-            f"mov.b64 pair, {{h{i},h{i + 1}}}; mul.rn.f32x2 pair, pair, factor; mov.b64 {{h{i},h{i + 1}}}, pair;"
-            f" cvt.rn.satfinite.e2m1x2.f32 nibble{p % 4}, h{i + 1}, h{i};"
-        )
-        if p == 3:
-            code.append("mov.b32 p0, {nibble0,nibble1,nibble2,nibble3};")
-        elif p == 7:
-            code.append("mov.b32 p1, {nibble0,nibble1,nibble2,nibble3};")
-        code.append(finish_pair(8 + p, f"h{i}", f"h{i + 1}"))
-        if p + 1 < 8:
-            code.append(start_pair(8 + p + 1))
-    if ool_cold:
-        code.append("@!is_unit bra.uni L_cold_g1; L_swq_1:")
-    else:
-        code.append("@is_unit bra.uni L_swq_1;")
-        for i in range(0, 16, 2):
+    if collapse_tree14:
+        for p in range(7):
+            i = 2 * p
             code.append(
-                f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                f"mov.b64 pair, {{h{i},h{i + 1}}}; mul.rn.f32x2 pair, pair, factor; mov.b64 {{h{i},h{i + 1}}}, pair;"
+                f" cvt.rn.satfinite.e2m1x2.f32 nibble{p % 4}, h{i + 1}, h{i};"
             )
-        code.append("L_swq_1:")
-    ops1, peak1 = _tree_max_floor([f"h{i}" for i in range(16)], _SWIGLU_FLOOR_F32)
-    code.extend(ops1)
-    code.extend(scale_and_inv(1, peak1))
+            if p == 3:
+                code.append("mov.b32 p0, {nibble0,nibble1,nibble2,nibble3};")
+            code.append(finish_pair(8 + p, f"h{i}", f"h{i + 1}"))
+            code.append(start_pair(8 + p + 1))
+        code.append(
+            "mov.b64 pair, {h14,h15}; mul.rn.f32x2 pair, pair, factor; mov.b64 {h14,h15}, pair;"
+            " cvt.rn.satfinite.e2m1x2.f32 nibble3, h15, h14;"
+            " mov.b32 p1, {nibble0,nibble1,nibble2,nibble3};"
+        )
+        if use_sttm_x2:
+            code.append("tcgen05.st.sync.aligned.32x32b.x2.b32 [$0], {p0,p1};")
+        if ool_cold:
+            code.append("@!is_unit bra.uni L_cold_g1a; L_swq_1a:")
+        else:
+            code.append("@is_unit bra.uni L_swq_1a;")
+            for i in range(0, 14, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("L_swq_1a:")
+        pre1, post1, peak1 = _tree_max_collapse14(
+            [f"h{i}" for i in range(16)], _SWIGLU_FLOOR_F32
+        )
+        code.extend(pre1)
+        code.append(finish_pair(15, "h14", "h15"))
+        if ool_cold:
+            code.append("@!is_unit bra.uni L_cold_g1b; L_swq_1b:")
+        else:
+            code.append("@is_unit bra.uni L_swq_1b;")
+            code.append(
+                "mov.b64 ax2, {h14,h15}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {h14,h15}, ax2;"
+            )
+            code.append("L_swq_1b:")
+        code.extend(post1)
+        code.extend(scale_and_inv(1, peak1))
+    else:
+        for p in range(8):
+            i = 2 * p
+            code.append(
+                f"mov.b64 pair, {{h{i},h{i + 1}}}; mul.rn.f32x2 pair, pair, factor; mov.b64 {{h{i},h{i + 1}}}, pair;"
+                f" cvt.rn.satfinite.e2m1x2.f32 nibble{p % 4}, h{i + 1}, h{i};"
+            )
+            if p == 3:
+                code.append("mov.b32 p0, {nibble0,nibble1,nibble2,nibble3};")
+            elif p == 7:
+                code.append("mov.b32 p1, {nibble0,nibble1,nibble2,nibble3};")
+                if use_sttm_x2:
+                    code.append("tcgen05.st.sync.aligned.32x32b.x2.b32 [$0], {p0,p1};")
+            code.append(finish_pair(8 + p, f"h{i}", f"h{i + 1}"))
+            if p + 1 < 8:
+                code.append(start_pair(8 + p + 1))
+        if ool_cold:
+            code.append("@!is_unit bra.uni L_cold_g1; L_swq_1:")
+        else:
+            code.append("@is_unit bra.uni L_swq_1;")
+            for i in range(0, 16, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("L_swq_1:")
+        ops1, peak1 = _tree_max_floor([f"h{i}" for i in range(16)], _SWIGLU_FLOOR_F32)
+        code.extend(ops1)
+        code.extend(scale_and_inv(1, peak1))
+
+    if early_sf_store:
+        code.append(
+            "shl.b32 sf1, sf1, 8; or.b32 sf0, sf0, sf1; st.shared.b16 [$1], sf0;"
+        )
 
     # Block 1 quant & store
     for i in range(0, 16, 2):
@@ -296,9 +397,15 @@ def _swiglu_oai_x64_tanh_opt(
         elif i == 14:
             code.append("mov.b32 p3, {nibble0,nibble1,nibble2,nibble3};")
 
-    code.append("shl.b32 sf1, sf1, 8; or.b32 sf0, sf0, sf1; st.shared.b16 [$1], sf0;")
+    if not early_sf_store:
+        code.append(
+            "shl.b32 sf1, sf1, 8; or.b32 sf0, sf0, sf1; st.shared.b16 [$1], sf0;"
+        )
     if static_z_in_tmem:
-        code.append("tcgen05.st.sync.aligned.32x32b.x4.b32 [$0], {p0,p1,p2,p3};")
+        if use_sttm_x2:
+            code.append("tcgen05.st.sync.aligned.32x32b.x2.b32 [$0+2], {p2,p3};")
+        else:
+            code.append("tcgen05.st.sync.aligned.32x32b.x4.b32 [$0], {p0,p1,p2,p3};")
         if not defer_tmem_st_wait:
             code.append(
                 "tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;"
@@ -321,18 +428,42 @@ def _swiglu_oai_x64_tanh_opt(
         for i in range(32):
             code.append(f"min.xorsign.abs.f32 u{i}, u{i}, 0f48600000;")
         code.append("bra.uni L_clamped;")
-        code.append("L_cold_g0:")
-        for i in range(0, 16, 2):
+        if collapse_tree14:
+            code.append("L_cold_g0a:")
+            for i in range(0, 14, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("bra.uni L_swq_0a;")
+            code.append("L_cold_g0b:")
             code.append(
-                f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                "mov.b64 ax2, {h14,h15}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {h14,h15}, ax2;"
             )
-        code.append("bra.uni L_swq_0;")
-        code.append("L_cold_g1:")
-        for i in range(0, 16, 2):
+            code.append("bra.uni L_swq_0b;")
+            code.append("L_cold_g1a:")
+            for i in range(0, 14, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("bra.uni L_swq_1a;")
+            code.append("L_cold_g1b:")
             code.append(
-                f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                "mov.b64 ax2, {h14,h15}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {h14,h15}, ax2;"
             )
-        code.append("bra.uni L_swq_1;")
+            code.append("bra.uni L_swq_1b;")
+        else:
+            code.append("L_cold_g0:")
+            for i in range(0, 16, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("bra.uni L_swq_0;")
+            code.append("L_cold_g1:")
+            for i in range(0, 16, 2):
+                code.append(
+                    f"mov.b64 ax2, {{h{i},h{i + 1}}}; mul.rn.f32x2 ax2, ax2, c_gain; mov.b64 {{h{i},h{i + 1}}}, ax2;"
+                )
+            code.append("bra.uni L_swq_1;")
         code.append("L_ep_done:")
     code.append("}")
 

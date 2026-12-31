@@ -121,6 +121,26 @@ def _st_u8_noalloc(addr, val, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _ld_v8_noalloc_ef(addr, *, loc=None, ip=None):
+    """256-bit L1-bypass + L2 evict-first global load for one-shot BF16 mX rows (SM103 32B aligned)."""
+    ty = T.i32()
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([ty] * 8),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.L1::no_allocate.L2::evict_first.v8.b32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
+        "=r,=r,=r,=r,=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
+
+
+@dsl_user_op
 def _try_peek_ready(bar_addr, phase, *, loc=None, ip=None):
     """Non-blocking, non-consuming mbarrier parity test for speculative next-tile L2 prefetch."""
     return Int32(
@@ -260,14 +280,28 @@ def encode_mxfp8_gather4_tma_bytes(data_ptr: int, n_rows: int) -> bytes:
 class FastQuantizeGather4Mxfp8:
     """1-pass linear MXFP8 E8M0 block-32 quantize + mPos + compact 4B mSrc inverse scatter."""
 
-    def __init__(self, heads: int, *, wide_ld: bool = True, warps: int = _WARPS):
+    def __init__(
+        self,
+        heads: int,
+        *,
+        wide_ld: bool = True,
+        warps: int = _WARPS,
+        x_ef: bool = False,
+        rows_per_warp: int = 1,
+    ):
         if heads < 1:
             raise ValueError(f"heads must be >= 1, got {heads}")
         if warps not in (4, 8):
             raise ValueError("warps must be 4 or 8")
+        if not isinstance(x_ef, bool):
+            raise ValueError(f"x_ef must be a bool, got {x_ef!r}")
+        if rows_per_warp not in (1, 2):
+            raise ValueError(f"rows_per_warp must be 1 or 2, got {rows_per_warp!r}")
         self.heads = heads
         self.wide_ld = wide_ld
         self.warps = warps
+        self.x_ef = x_ef and wide_ld
+        self.rows_per_warp = rows_per_warp
 
     @cute.jit
     def __call__(
@@ -283,12 +317,51 @@ class FastQuantizeGather4Mxfp8:
         n_rows: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        blocks = (n_rows + self.warps - 1) // self.warps
+        rows_per_cta = self.warps * self.rows_per_warp
+        blocks = (n_rows + rows_per_cta - 1) // rows_per_cta
         self.kernel(mX, mIdx, mRank, mOffs, mPos, mSrc, mQSrc, mQScales, n_rows).launch(
             grid=[blocks, 1, 1],
             block=[_LANES, self.warps, 1],
             stream=stream,
         )
+
+    @cute.jit
+    def _load_x(self, mX, row, lane):
+        x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+        if cutlass.const_expr(self.x_ef):
+            return _ld_v8_noalloc_ef(x_addr)
+        if cutlass.const_expr(self.wide_ld):
+            return _ld_v8_noalloc(x_addr)
+        return _ld_v4x2_noalloc(x_addr)
+
+    @cute.jit
+    def _scatter_meta(self, mIdx, mRank, mOffs, mPos, mSrc, row, lane):
+        s_idx = Int64(row) * _TOP_K + lane
+        e = mIdx[s_idx]
+        rk = mRank[s_idx]
+        if cutlass.const_expr(self.heads == 1):
+            h = Int32(0)
+        elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+            h = row & (self.heads - 1)
+        else:
+            h = row % self.heads
+        slot = mOffs[h * _EXPERTS + e] + rk
+        _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
+        _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot) * 4, row)
+
+    @cute.jit
+    def _encode_store(self, words, mQSrc, mQScales, row, lane):
+        p0, p1, p2, p3, exp_byte = _encode_mxfp8_half(words)
+        q_addr = mQSrc.iterator.toint() + Int64(row) * _ROW_BYTES + Int64(lane) * 16
+        _st_v4_noalloc(q_addr, p0, p1, p2, p3)
+        # Adjacent lane pairs share one E8M0 scale byte; even lanes write one coalesced 16B span.
+        if (lane & 1) == 0:
+            sf_addr = (
+                mQScales.iterator.toint()
+                + Int64(row) * _SF_ROW_BYTES
+                + Int64(lane >> 1)
+            )
+            _st_u8_noalloc(sf_addr, exp_byte & Int32(0xFF))
 
     @cute.kernel
     def kernel(
@@ -305,38 +378,31 @@ class FastQuantizeGather4Mxfp8:
     ):
         bidx, _, _ = cute.arch.block_idx()
         lane, warp, _ = cute.arch.thread_idx()
-        row = bidx * self.warps + warp
-        if row < n_rows:
-            if lane < _TOP_K:
-                s_idx = Int64(row) * _TOP_K + lane
-                e = mIdx[s_idx]
-                rk = mRank[s_idx]
-                if cutlass.const_expr(self.heads == 1):
-                    h = Int32(0)
-                elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
-                    h = row & (self.heads - 1)
-                else:
-                    h = row % self.heads
-                slot = mOffs[h * _EXPERTS + e] + rk
-                _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
-                _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot) * 4, row)
-            x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
-            words = (
-                _ld_v8_noalloc(x_addr)
-                if cutlass.const_expr(self.wide_ld)
-                else _ld_v4x2_noalloc(x_addr)
-            )
-            p0, p1, p2, p3, exp_byte = _encode_mxfp8_half(words)
-            q_addr = mQSrc.iterator.toint() + Int64(row) * _ROW_BYTES + Int64(lane) * 16
-            _st_v4_noalloc(q_addr, p0, p1, p2, p3)
-            # Adjacent lane pairs share one E8M0 scale byte; even lanes write one coalesced 16B span.
-            if (lane & 1) == 0:
-                sf_addr = (
-                    mQScales.iterator.toint()
-                    + Int64(row) * _SF_ROW_BYTES
-                    + Int64(lane >> 1)
-                )
-                _st_u8_noalloc(sf_addr, exp_byte & Int32(0xFF))
+        if cutlass.const_expr(self.rows_per_warp == 1):
+            row = bidx * self.warps + warp
+            if row < n_rows:
+                # Hoist the 32-lane 256-bit HBM mX read ahead of the 8-lane mIdx/mOffs scatter
+                # so both independent HBM latency chains overlap cleanly.
+                words = self._load_x(mX, row, lane)
+                if lane < _TOP_K:
+                    self._scatter_meta(mIdx, mRank, mOffs, mPos, mSrc, row, lane)
+                self._encode_store(words, mQSrc, mQScales, row, lane)
+        else:
+            r0 = (bidx * self.warps + warp) * 2
+            r1 = r0 + 1
+            if r1 < n_rows:
+                w0 = self._load_x(mX, r0, lane)
+                w1 = self._load_x(mX, r1, lane)
+                if lane < _TOP_K:
+                    self._scatter_meta(mIdx, mRank, mOffs, mPos, mSrc, r0, lane)
+                    self._scatter_meta(mIdx, mRank, mOffs, mPos, mSrc, r1, lane)
+                self._encode_store(w0, mQSrc, mQScales, r0, lane)
+                self._encode_store(w1, mQSrc, mQScales, r1, lane)
+            elif r0 < n_rows:
+                w0 = self._load_x(mX, r0, lane)
+                if lane < _TOP_K:
+                    self._scatter_meta(mIdx, mRank, mOffs, mPos, mSrc, r0, lane)
+                self._encode_store(w0, mQSrc, mQScales, r0, lane)
 
 
 class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
@@ -1430,8 +1496,18 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                 _done(bar + self.acc_ready + (turn & 3), mask)
 
 
+_QG4_X_EF_MAX_ROWS = 200_000
+
+
 @cache
-def _compile_gather4_dispatch_mxfp8(arch, heads: int, wide_ld: bool, warps: int):
+def _compile_gather4_dispatch_mxfp8(
+    arch,
+    heads: int,
+    wide_ld: bool,
+    warps: int,
+    x_ef: bool = False,
+    rows_per_warp: int = 1,
+):
     x_align = 32 if wide_ld else 16
     mX = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int64(),), assumed_align=x_align
@@ -1443,9 +1519,18 @@ def _compile_gather4_dispatch_mxfp8(arch, heads: int, wide_ld: bool, warps: int)
         cutlass.Uint8, (cute.sym_int64(),), assumed_align=16
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    opts = "--enable-tvm-ffi --opt-level 3"
+    if x_ef:
+        opts += f" --gpu-arch=sm_{arch[0]}{arch[1]}a"
     start = perf_counter()
     fn = cute.compile(
-        FastQuantizeGather4Mxfp8(heads, wide_ld=wide_ld, warps=warps),
+        FastQuantizeGather4Mxfp8(
+            heads,
+            wide_ld=wide_ld,
+            warps=warps,
+            x_ef=x_ef,
+            rows_per_warp=rows_per_warp,
+        ),
         mX,
         i32_vec(),
         i32_vec(),
@@ -1456,13 +1541,15 @@ def _compile_gather4_dispatch_mxfp8(arch, heads: int, wide_ld: bool, warps: int)
         u8_64(),
         cutlass.Int32(1),
         stream,
-        options="--enable-tvm-ffi --opt-level 3",
+        options=opts,
     )
     _LOG.info(
-        "compile fast_quantize_gather4_mxfp8 heads=%s wide_ld=%s warps=%s sm%s%s %.3f s",
+        "compile fast_quantize_gather4_mxfp8 heads=%s wide_ld=%s warps=%s x_ef=%s rpw=%s sm%s%s %.3f s",
         heads,
         wide_ld,
         warps,
+        x_ef,
+        rows_per_warp,
         *arch,
         perf_counter() - start,
     )
@@ -1481,6 +1568,8 @@ def fast_quantize_gather4_mxfp8(
     *,
     heads: int,
     warps: int = _WARPS,
+    x_ef: bool | None = None,
+    rows_per_warp: int | None = None,
 ) -> None:
     """Compute pos = offs[h*256+e] + rank, scatter compact 4B src[pos] = row, and write linear MXFP8."""
     if flat_x.ndim != 2 or flat_x.size(1) != _DIM or flat_x.dtype != torch.bfloat16:
@@ -1490,18 +1579,21 @@ def fast_quantize_gather4_mxfp8(
     n_rows = flat_x.size(0)
     if n_rows == 0:
         return
-    if n_rows >= 2**31 or n_rows * _TOP_K >= 2**31:
-        raise ValueError(f"Row/slot count overflows int32: n_rows={n_rows}")
+    if heads < 1:
+        raise ValueError(f"heads must be >= 1, got {heads}")
+    groups = heads * _EXPERTS
+    n_slots = n_rows * _TOP_K
+    max_padded_slots = ((n_slots + min(n_slots, groups) * (_M - 1)) // _M) * _M
+    if n_rows >= 2**31 or max_padded_slots >= 2**31:
+        raise ValueError(
+            f"Row/slot count overflows int32: n_rows={n_rows}, max_padded_slots={max_padded_slots}"
+        )
     device = flat_x.device
     if not flat_x.is_cuda or device.index != torch.cuda.current_device():
         raise ValueError("Use the current CUDA device")
     arch = torch.cuda.get_device_capability(device)
     if arch != (10, 3):
         raise ValueError(f"Expected SM103 (B300/GB300), got sm{arch[0]}{arch[1]}")
-    if heads < 1:
-        raise ValueError(f"heads must be >= 1, got {heads}")
-    groups = heads * _EXPERTS
-    n_slots = n_rows * _TOP_K
     for name, buf, expected in (
         ("idx", idx, n_slots),
         ("ranks", ranks, n_slots),
@@ -1522,10 +1614,10 @@ def fast_quantize_gather4_mxfp8(
         or src.dtype != torch.int32
         or not src.is_contiguous()
         or src.ndim != 1
-        or src.numel() < n_slots
+        or src.numel() < max_padded_slots
     ):
         raise ValueError(
-            f"Invalid src buffer: expected contiguous int32[>={n_slots}] on {device}"
+            f"Invalid src buffer: expected contiguous int32[>={max_padded_slots}] on {device}"
         )
     if (
         q_src.device != device
@@ -1548,7 +1640,25 @@ def fast_quantize_gather4_mxfp8(
     if flat_x.data_ptr() % 16 or q_src.data_ptr() % 16 or q_sf.data_ptr() % 16:
         raise ValueError("flat_x, q_src, and q_sf must be 16-byte aligned")
     wide_ld = flat_x.data_ptr() % 32 == 0
-    fn = _compile_gather4_dispatch_mxfp8(arch, heads, wide_ld, warps)
+    if x_ef is None:
+        resolved_x_ef = wide_ld and n_rows <= _QG4_X_EF_MAX_ROWS
+    elif isinstance(x_ef, bool):
+        resolved_x_ef = x_ef and wide_ld
+    else:
+        raise ValueError(f"x_ef must be a bool or None, got {x_ef!r}")
+    if rows_per_warp is None:
+        resolved_rpw = 2 if (warps == 4 and n_rows >= 2) else 1
+    elif (
+        isinstance(rows_per_warp, int)
+        and not isinstance(rows_per_warp, bool)
+        and rows_per_warp in (1, 2)
+    ):
+        resolved_rpw = rows_per_warp
+    else:
+        raise ValueError(f"rows_per_warp must be 1, 2, or None, got {rows_per_warp!r}")
+    fn = _compile_gather4_dispatch_mxfp8(
+        arch, heads, wide_ld, warps, resolved_x_ef, resolved_rpw
+    )
     fn(
         flat_x.view(torch.int32).view(-1),
         idx.view(-1),

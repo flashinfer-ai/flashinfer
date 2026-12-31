@@ -502,6 +502,9 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
         self.emu_tanh = emu_tanh
         self.use_shfl_rcp = not emu_tanh
         self.ool_cold = not emu_tanh
+        self.collapse_tree14 = self.ool_cold
+        self.sttm_x2 = self.ool_cold
+        self.early_sf_store = self.ool_cold
         self.x_hint = _EVICT_NORMAL
 
     @cute.jit
@@ -732,6 +735,9 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
             use_shfl_rcp=self.use_shfl_rcp,
             lut_reg=lut_reg if cutlass.const_expr(self.use_shfl_rcp) else None,
             ool_cold=self.ool_cold,
+            collapse_tree14=self.collapse_tree14,
+            sttm_x2=self.sttm_x2,
+            early_sf_store=self.early_sf_store,
         )
 
 

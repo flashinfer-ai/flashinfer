@@ -134,9 +134,9 @@ class SymmMemUnavailableError(RuntimeError):
 class P2PExchange:
     """Single-NVLink-domain 0-SM Copy Engine All-to-All using one shared symmetric BF16 buffer.
 
-    The symmetric buffer is safely reused across a2a_in (shape [world, n, width]) and a2a_out
-    (shape [n, world, width] when fused_2d=True, else [world, n, width]), separated by
-    monotone-epoch .sys barriers that guarantee all peers have finished consuming prior data.
+    The symmetric buffer is safely reused across a2a_in and a2a_out (shape [world, n, width]),
+    separated by monotone-epoch .sys barriers that guarantee all peers have finished consuming
+    prior data.
     """
 
     def __init__(
@@ -144,7 +144,6 @@ class P2PExchange:
         group,
         tokens: int,
         *,
-        fused_2d: bool = True,
         ce_streams: int | None = None,
     ):
         self.world = dist.get_world_size(group)
@@ -171,11 +170,8 @@ class P2PExchange:
         self.width = (
             8192 // self.world
         )  # 2048 BF16 (4096 B) for HP4, 1024 BF16 (2048 B) for HP8
-        self.fused_2d = bool(fused_2d)
         self.ce_streams = n_ce
         self.chunk_bytes = self.n * self.width * 2
-        self.row_stride_bytes = self.width * 2
-        self.full_stride_bytes = self.world * self.row_stride_bytes
 
         device = torch.device("cuda", torch.cuda.current_device())
         arch = torch.cuda.get_device_capability(device)
@@ -392,110 +388,6 @@ class P2PExchange:
         return self._buf.view(-1)[: self.world * rows * self.width].view(
             self.world, rows, self.width
         )
-
-    def exchange_in_2d(self, projected: torch.Tensor) -> torch.Tensor:
-        """Fused pack + a2a_in: [n, world, width] -> peer [world, n, width] via 0-SM 2D Copy Engines."""
-        if (
-            projected.shape != (self.n, self.world, self.width)
-            or projected.dtype != torch.bfloat16
-            or not projected.is_contiguous()
-        ):
-            raise ValueError(
-                f"Expected contiguous {(self.n, self.world, self.width)} BF16 tensor"
-            )
-        cur = torch.cuda.current_stream()
-        self._record_src(projected, cur)
-        self._barrier()
-        for cs in self._ce_streams:
-            cs.wait_stream(cur)
-        src_base = projected.data_ptr()
-        for idx in range(self.world - 1):
-            peer = (self.rank + 1 + idx) % self.world
-            cs = self._ce_streams[idx % self.ce_streams]
-            desc = cuda.CUDA_MEMCPY2D()
-            desc.srcMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-            desc.srcDevice = src_base + peer * self.row_stride_bytes
-            desc.srcPitch = self.full_stride_bytes
-            desc.dstMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-            desc.dstDevice = self._peer_buf_ptrs[peer] + self.rank * self.chunk_bytes
-            desc.dstPitch = self.row_stride_bytes
-            desc.WidthInBytes = self.row_stride_bytes
-            desc.Height = self.n
-            _cu_check(
-                cuda.cuMemcpy2DAsync(desc, cuda.CUstream(cs.cuda_stream)),
-                "cuMemcpy2DAsync_in",
-            )
-        desc0 = cuda.CUDA_MEMCPY2D()
-        desc0.srcMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-        desc0.srcDevice = src_base + self.rank * self.row_stride_bytes
-        desc0.srcPitch = self.full_stride_bytes
-        desc0.dstMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-        desc0.dstDevice = self._peer_buf_ptrs[self.rank] + self.rank * self.chunk_bytes
-        desc0.dstPitch = self.row_stride_bytes
-        desc0.WidthInBytes = self.row_stride_bytes
-        desc0.Height = self.n
-        _cu_check(
-            cuda.cuMemcpy2DAsync(desc0, cuda.CUstream(cur.cuda_stream)),
-            "cuMemcpy2DAsync_in_self",
-        )
-        for cs in self._ce_streams:
-            cur.wait_stream(cs)
-        self._barrier()
-        return self._buf
-
-    def exchange_out_2d(self, out: torch.Tensor) -> torch.Tensor:
-        """Fused a2a_out + unpack: [world, n, width] -> peer [n, world, width] via 0-SM 2D Copy Engines."""
-        if (
-            out.shape != (self.world, self.n, self.width)
-            or out.dtype != torch.bfloat16
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                f"Expected contiguous {(self.world, self.n, self.width)} BF16 tensor"
-            )
-        cur = torch.cuda.current_stream()
-        self._record_src(out, cur)
-        self._barrier()
-        for cs in self._ce_streams:
-            cs.wait_stream(cur)
-        src_base = out.data_ptr()
-        for idx in range(self.world - 1):
-            peer = (self.rank + 1 + idx) % self.world
-            cs = self._ce_streams[idx % self.ce_streams]
-            desc = cuda.CUDA_MEMCPY2D()
-            desc.srcMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-            desc.srcDevice = src_base + peer * self.chunk_bytes
-            desc.srcPitch = self.row_stride_bytes
-            desc.dstMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-            desc.dstDevice = (
-                self._peer_buf_ptrs[peer] + self.rank * self.row_stride_bytes
-            )
-            desc.dstPitch = self.full_stride_bytes
-            desc.WidthInBytes = self.row_stride_bytes
-            desc.Height = self.n
-            _cu_check(
-                cuda.cuMemcpy2DAsync(desc, cuda.CUstream(cs.cuda_stream)),
-                "cuMemcpy2DAsync_out",
-            )
-        desc0 = cuda.CUDA_MEMCPY2D()
-        desc0.srcMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-        desc0.srcDevice = src_base + self.rank * self.chunk_bytes
-        desc0.srcPitch = self.row_stride_bytes
-        desc0.dstMemoryType = cuda.CUmemorytype.CU_MEMORYTYPE_DEVICE
-        desc0.dstDevice = (
-            self._peer_buf_ptrs[self.rank] + self.rank * self.row_stride_bytes
-        )
-        desc0.dstPitch = self.full_stride_bytes
-        desc0.WidthInBytes = self.row_stride_bytes
-        desc0.Height = self.n
-        _cu_check(
-            cuda.cuMemcpy2DAsync(desc0, cuda.CUstream(cur.cuda_stream)),
-            "cuMemcpy2DAsync_out_self",
-        )
-        for cs in self._ce_streams:
-            cur.wait_stream(cs)
-        self._barrier()
-        return self._buf.view(self.n, self.world, self.width)
 
 
 _VECTOR = 8  # One aligned 16-byte copy per thread (8 BF16 elements).

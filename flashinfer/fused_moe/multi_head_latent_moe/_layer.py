@@ -218,8 +218,12 @@ class MultiHeadLatentMoELayer:
 
         if not (math.isfinite(route_scale) and route_scale > 0):
             raise ValueError(f"route_scale must be finite and > 0, got {route_scale}")
-        if not (math.isfinite(norm_eps) and norm_eps > 0):
-            raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
+        if (norm_eps, swiglu_alpha, swiglu_limit) != (1e-12, 1.702, 7.0):
+            raise ValueError(
+                "Quantized MultiHeadLatentMoELayer requires default "
+                "(norm_eps=1e-12, swiglu_alpha=1.702, swiglu_limit=7.0), got "
+                f"({norm_eps!r}, {swiglu_alpha!r}, {swiglu_limit!r})"
+            )
 
         self._validate_weights(weights, device, local_heads)
 
@@ -290,7 +294,6 @@ class MultiHeadLatentMoELayer:
                 self.p2p = _p2p_exchange.P2PExchange(
                     group,
                     max_global_tokens,
-                    fused_2d=False,
                     ce_streams=1,
                 )
             except _p2p_exchange.SymmMemUnavailableError:
@@ -702,19 +705,19 @@ class MultiHeadLatentMoELayer:
         )
         del local
 
-        # Late shared join: keep shared_down overlapping router/dispatch/routed, then join
-        # before specific & unpack_merge while normed is still guaranteed live.
-        if self.overlap:
-            assert self._dense_stream is not None
-            main.wait_stream(self._dense_stream)
-            shared.record_stream(main)
-
+        # Post-a2a_out shared join: neither a2a_out nor dense.specific reads shared, so
+        # enqueue a2a_out immediately after routed and join dense_stream before freeing
+        # normed and consuming shared in unpack_merge / add_three (0 B workspace delta).
         recv, specific = self._exchange_out(
             routed_out.view(self.world_size, rows, self.width),
             normed,
             runs,
             main,
         )
+        if self.overlap:
+            assert self._dense_stream is not None
+            main.wait_stream(self._dense_stream)
+            shared.record_stream(main)
         del normed, routed_out
 
         if self.fuse_unpack_merge:

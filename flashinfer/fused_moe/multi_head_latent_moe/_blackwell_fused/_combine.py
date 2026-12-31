@@ -54,13 +54,14 @@ def _combine_row_k8(
     words: int = 8,
     wide_ld: bool = True,
     wide_st: bool = True,
-    prefetch: int = 8,
+    prefetch: int = 6,
     ld_hint: str = "noalloc",
+    st_ef: bool = False,
     loc=None,
     ip=None,
 ):
     """Load 8 routed BF16 slices, accumulate in exact k=0..7 order via fma.rn.f32x2, store BF16."""
-    bufs = 8 if prefetch >= 8 else 4
+    bufs = prefetch
     qual = _LD_QUALIFIERS[ld_hint]
     code = [
         f"{{ .reg .b64 acc<{words}>, wp, pair;",
@@ -109,9 +110,8 @@ def _combine_row_k8(
         code.append(f"mov.b64 {{f0, f1}}, acc{i}; cvt.rn.bf16x2.f32 o{i}, f1, f0;")
 
     if words == 8 and wide_st:
-        code.append(
-            "st.global.L1::no_allocate.v8.b32 [$16], {o0,o1,o2,o3,o4,o5,o6,o7};"
-        )
+        st_qual = ".L1::no_allocate.L2::evict_first" if st_ef else ".L1::no_allocate"
+        code.append(f"st.global{st_qual}.v8.b32 [$16], {{o0,o1,o2,o3,o4,o5,o6,o7}};")
     elif words == 8:
         code.append("st.global.L1::no_allocate.v4.b32 [$16], {o0,o1,o2,o3};")
         code.append("st.global.L1::no_allocate.v4.b32 [$16+16], {o4,o5,o6,o7};")
@@ -130,6 +130,9 @@ def _combine_row_k8(
     )
 
 
+_BF16_COMBINE_EVICT_MAX_ROWS = 200_000
+
+
 class FastCombineSm103:
     """Streaming warp-broadcast combine for D=512, top_k=8."""
 
@@ -142,15 +145,18 @@ class FastCombineSm103:
         prefetch: int = 8,
         warps: int = 4,
         ld_hint: str = "noalloc",
+        st_ef: bool = False,
     ):
         if vec not in (8, 16):
             raise ValueError("vec must be 8 or 16")
-        if prefetch not in (4, 8):
-            raise ValueError("prefetch must be 4 or 8")
-        if warps not in (2, 4, 8):
-            raise ValueError("warps must be 2, 4, or 8")
+        if prefetch not in (4, 6, 8):
+            raise ValueError("prefetch must be 4, 6, or 8")
+        if warps not in (1, 2, 4, 8):
+            raise ValueError("warps must be 1, 2, 4, or 8")
         if ld_hint not in _LD_QUALIFIERS:
             raise ValueError(f"Unknown ld_hint: {ld_hint}")
+        if not isinstance(st_ef, bool):
+            raise ValueError(f"st_ef must be a bool, got {st_ef!r}")
         self.vec = vec
         self.words = vec // 2
         self.warps_per_row = (_DIM // vec) // 32  # 2 for vec=8, 1 for vec=16
@@ -164,6 +170,7 @@ class FastCombineSm103:
         self.prefetch = prefetch
         self.warps = warps
         self.ld_hint = ld_hint
+        self.st_ef = st_ef and self.wide_st
 
     @cute.jit
     def __call__(
@@ -223,6 +230,7 @@ class FastCombineSm103:
                 wide_st=self.wide_st,
                 prefetch=self.prefetch,
                 ld_hint=self.ld_hint,
+                st_ef=self.st_ef,
             )
 
 
@@ -235,6 +243,7 @@ def _compile_combine(
     prefetch: int,
     warps: int,
     ld_hint: str,
+    st_ef: bool = False,
 ):
     y_align = 32 if (vec == 16 and wide_ld) else 16
     out_align = 32 if (vec == 16 and wide_st) else 16
@@ -251,6 +260,9 @@ def _compile_combine(
         cutlass.BFloat16, (cute.sym_int64(divisibility=vec),), assumed_align=out_align
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    opts = "--enable-tvm-ffi --opt-level 3"
+    if st_ef or ld_hint in ("evict", "evict256"):
+        opts += f" --gpu-arch=sm_{arch[0]}{arch[1]}a"
     start = perf_counter()
     fn = cute.compile(
         FastCombineSm103(
@@ -260,6 +272,7 @@ def _compile_combine(
             prefetch=prefetch,
             warps=warps,
             ld_hint=ld_hint,
+            st_ef=st_ef,
         ),
         mY,
         mPos,
@@ -267,16 +280,17 @@ def _compile_combine(
         mOut,
         cutlass.Int32(1),
         stream,
-        options="--enable-tvm-ffi --opt-level 3",
+        options=opts,
     )
     _LOG.info(
-        "compile fast_combine vec=%s wide=(%s,%s) prefetch=%s warps=%s hint=%s sm%s%s %.3f s",
+        "compile fast_combine vec=%s wide=(%s,%s) prefetch=%s warps=%s hint=%s st_ef=%s sm%s%s %.3f s",
         vec,
         wide_ld,
         wide_st,
         prefetch,
         warps,
         ld_hint,
+        st_ef,
         *arch,
         perf_counter() - start,
     )
@@ -290,9 +304,10 @@ def fast_combine(
     out_rows: torch.Tensor,
     *,
     vec: int = 16,
-    prefetch: int = 8,
-    warps: int = 4,
-    ld_hint: str = "noalloc",
+    prefetch: int | None = None,
+    warps: int | None = None,
+    ld_hint: str | None = None,
+    st_ef: bool | None = None,
 ) -> torch.Tensor:
     """Drop-in bit-exact replacement for ``_combine_cute.combine`` (D=512, top_k=8)."""
     if out_rows.ndim != 2 or out_rows.size(1) != _DIM:
@@ -333,9 +348,33 @@ def fast_combine(
         raise ValueError("Expected SM100 or SM103")
     wide_ld = vec == 16 and y.data_ptr() % 32 == 0
     wide_st = vec == 16 and out_rows.data_ptr() % 32 == 0
-    _compile_combine(arch, vec, wide_ld, wide_st, prefetch, warps, ld_hint)(
-        y.view(-1), pos.view(-1), probs.view(-1), out_rows.view(-1), n_rows
+    resolved_prefetch = (6 if vec == 16 else 8) if prefetch is None else prefetch
+    resolved_warps = (1 if vec == 16 else 4) if warps is None else warps
+    small_sm103 = (
+        arch == (10, 3)
+        and wide_ld
+        and wide_st
+        and n_rows <= _BF16_COMBINE_EVICT_MAX_ROWS
     )
+    resolved_ld_hint = (
+        ("evict" if small_sm103 else "noalloc") if ld_hint is None else ld_hint
+    )
+    if st_ef is None:
+        resolved_st_ef = small_sm103
+    elif isinstance(st_ef, bool):
+        resolved_st_ef = st_ef and wide_st and arch == (10, 3)
+    else:
+        raise ValueError(f"st_ef must be a bool or None, got {st_ef!r}")
+    _compile_combine(
+        arch,
+        vec,
+        wide_ld,
+        wide_st,
+        resolved_prefetch,
+        resolved_warps,
+        resolved_ld_hint,
+        resolved_st_ef,
+    )(y.view(-1), pos.view(-1), probs.view(-1), out_rows.view(-1), n_rows)
     return out_rows
 
 
