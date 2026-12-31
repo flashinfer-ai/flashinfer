@@ -67,6 +67,7 @@ from flashinfer.utils import is_confidential_compute
 
 from .trtllm_ar import trtllm_allreduce_fusion
 from .trtllm_ar import trtllm_create_ipc_workspace_for_all_reduce_fusion
+from .trtllm_ar import trtllm_destroy_ipc_workspace_for_all_reduce_fusion
 from .trtllm_ar import _initialize_allreduce_fusion_protocol
 from .trtllm_ar import check_trtllm_allreduce_fusion_workspace_metadata
 from .trtllm_ar import trtllm_moe_allreduce_fusion
@@ -274,10 +275,21 @@ class TRTLLMAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         if getattr(self, "_destroyed", False):
             return  # Already destroyed, nothing to do
 
-        del self.ipc_handles
-        del self.workspace_tensor
-        del self.mem_handles
-        del self.metadata
+        # The symmetric-memory allocations behind ipc_handles are kept alive by
+        # the module-level reference table (and, for SymmDeviceMemory, by the
+        # tuple returned at creation). Drop both so destroy() really frees them.
+        ipc_handles = getattr(self, "ipc_handles", None)
+        if ipc_handles is not None:
+            trtllm_destroy_ipc_workspace_for_all_reduce_fusion(ipc_handles)
+        for name in (
+            "ipc_handles",
+            "workspace_tensor",
+            "mem_handles",
+            "metadata",
+            "_internal_workspace",
+        ):
+            if hasattr(self, name):
+                delattr(self, name)
         self._destroyed = True
 
 
