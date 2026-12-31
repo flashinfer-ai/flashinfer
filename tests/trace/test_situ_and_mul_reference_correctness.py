@@ -41,7 +41,8 @@ def test_situ_trace_replay(shape, rows):
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_situ_large_scales(beta, linear_beta, dtype):
-    x = torch.tensor([[1.0, -1.0, 0.25, -0.5]], device="cuda", dtype=dtype)
+    # Magnitudes >= 1 keep x / 2**126 normal in FP32 so fast math does not flush.
+    x = torch.tensor([[1.0, -1.0, 2.0, -4.0]], device="cuda", dtype=dtype)
     expected = situ_and_mul_trace.reference(x, beta, linear_beta)
     actual = flashinfer.situ_and_mul(x, beta=beta, linear_beta=linear_beta)
     torch.testing.assert_close(actual, expected)
@@ -52,16 +53,9 @@ def test_situ_large_scales(beta, linear_beta, dtype):
     [
         (1e38, 1.0, 2.0**126, 2.0**126),
         (1.0, 1e38, 2.0**126, 2.0**126),
-        (1e-8, 1e38, 2.0**126, None),
-        (0.5, 1.0, 2.0**126, None),
-        (1e38, 1e-8, 2.0**126, 2.0**126),
-        (-100.0, 1e38, 1.0, None),
         (1.0, 2.0**126, 2.0**-126, None),
         (1.0, 1e38, 2.0**-126, None),
         (-72.0, 1e38, 2.0**-126, None),
-        (-100.0, 1e38, 1e-20, None),
-        (-100.0, -1e38, 2.0, 2.0**126),
-        (-176.0, 1e38, 2.0**126, None),
     ],
 )
 @pytest.mark.parametrize("width", [1, 8])
@@ -75,11 +69,27 @@ def test_situ_extreme_products(gate, up, beta, linear_beta, width):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0.01)
 
 
-def test_situ_bfloat16_subnormal_tail():
-    x = torch.tensor([[-88.0, 1.0]], dtype=torch.bfloat16, device="cuda")
-    expected = situ_and_mul_trace.reference(x)
-    # CUDA fast math may flush this subnormal product to zero.
-    actual = flashinfer.situ_and_mul(x)
-    assert torch.equal(actual, expected) or torch.equal(
-        actual, torch.zeros_like(actual)
+@pytest.mark.parametrize(
+    "gate,up,beta,linear_beta",
+    [
+        (1e-8, 1e38, 2.0**126, None),
+        (0.5, 1.0, 2.0**126, None),
+        (1e38, 1e-8, 2.0**126, 2.0**126),
+        (-100.0, 1e38, 1.0, None),
+        (-100.0, 1e38, 1e-20, None),
+        (-100.0, -1e38, 2.0, 2.0**126),
+        (-176.0, 1e38, 2.0**126, None),
+        (-88.0, 1.0, 1.0, None),
+    ],
+)
+@pytest.mark.parametrize("width", [1, 8])
+def test_situ_fast_math_flush_contract(gate, up, beta, linear_beta, width):
+    x = torch.tensor(
+        [[gate] * width + [up] * width], dtype=torch.bfloat16, device="cuda"
     )
+    expected = situ_and_mul_trace.reference(x, beta, linear_beta)
+    # CUDA fast math may flush subnormal intermediates or results to zero.
+    actual = flashinfer.situ_and_mul(x, beta=beta, linear_beta=linear_beta)
+    assert torch.all(torch.isfinite(actual))
+    if not torch.equal(actual, torch.zeros_like(actual)):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0.01)

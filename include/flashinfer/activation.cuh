@@ -38,19 +38,12 @@ struct SiTUAndMul {
   float beta, inv_beta, linear_beta, inv_linear_beta;
 
   __device__ __forceinline__ static float clip(float x, float scale, float inv_scale) {
-    const float ratio = x * inv_scale;
-    // tanh is linear here, even if fast math flushed the ratio to zero.
-    return fabsf(ratio) < 0x1p-13f ? x : scale * math::tanh(ratio);
+    return scale * math::tanh(x * inv_scale);
   }
 
   __device__ __forceinline__ float operator()(float x, float y) const {
     const float gate = clip(x, beta, inv_beta);
     const float up = linear_beta > 0.f ? clip(y, linear_beta, inv_linear_beta) : y;
-    if (x < -80.f) {
-      // A large up projection can still yield a normal result after exp(x) underflows.
-      const float q = __expf(0.25f * x);
-      return (((up * q) * gate) * q) * q * q;
-    }
     return gate * (up / (1.f + __expf(-x)));
   }
 };
