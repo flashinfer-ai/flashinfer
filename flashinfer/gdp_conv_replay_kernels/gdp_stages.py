@@ -345,8 +345,8 @@ class GdpStages:
     # fp8_kq_free_x: the gate tables take the window K rows' and the queries' scale as that constant (masked to the live
     # rows). Separate GDP (s1): no k_scale loads at the append slots and no q_scale loads (bit-identical: this launch's
     # conv wrote exactly that value). Fused kernel (f1): the constant goes straight into sTargetGate, so the conv warps'
-    # pass `_fp8_scale_target_gates` (sync_warp, LDS sXScale, FMUL, STS after gate_tables_ready) is gone:
-    # fl(gate x c) = the old fl(fl(gate x 1) x s_x) bit for bit.
+    # `_fp8_scale_target_gates` pass (sync_warp, LDS sXScale, FMUL, STS after gate_tables_ready) is not needed:
+    # fl(gate x c) = fl(fl(gate x 1) x s_x) bit for bit.
     fp8_kq_free_x = True
     # fp8_kq_free_hist: the history K rows' scales too (the 48 history weights c = fl(fl(w fl(s_k 2^p)) s_u) with s_k
     # the constant: no k_scale loads at all; s2 / fused f3). RING CONTRACT: every K-ring row is on the fixed K / Q grid
@@ -774,7 +774,7 @@ class GdpStages:
     # scale store, (1b); difference of the two effects vs): T1 B64 / B128 +0.45 / +0.38 %, T2 B64 / B128
     # +0.06 / +0.01 % (ties), although the dv tail has 27 fewer warp instructions per item (pre-retire -13, post
     # -14), 94 % fewer excess shared wavefronts and 41 % fewer L2 store sectors in the tail (ncu, separate T1 H80
-    # B128): the "epilogue recomputes lane math" lead is gone, and the loss is not an instruction or memory
+    # B128): the loss is not an instruction or memory
     # count. Fused T4 dv tail: B128 +0.34 % (gated, as before).
     # separate compact panel at P = 2, these T: read the U row's ring offset (sOutRowOffset) right
     # after the transposed LDS.128 pair instead of after the amax partial's STS. Same bytes. With
@@ -5832,7 +5832,7 @@ class GdpStages:
         """float8_e4m3fn: _issue_new_gram on the E4M3 SX codes (SX8 at sx_base): S2T copy (Cp4x32x128b of the 32 rows,
         repeated per 32-lane subpartition) into TMEM A cols 0..31, then the new Gram as kind::f8f6f4 (TS M128, N =
         gram_sources, B = SX8's K rows, 4 K32 slices) into TMEM cols 64.. (gram_done). Returns TMEM A. Spec-literal copy
-        -> MMA ordering (the earlier wait-free form is gone): the issuing thread commits copies to s2t_done
+        -> MMA ordering: the issuing thread commits copies to s2t_done
         (the math_done slot) and waits it with item_phase before the MMAs. part (Constexpr): 0 = sw (chunk-1 copies,
         commit, chunk-0 copies, wait; separate W1), 2 = swk's second half (W0 already ran _s2t_fp8_chunk1), 1 = w7 (all
         copies, commit, wait; the fused math_gram issuer). Exactly one commit and one wait per item on every path, so

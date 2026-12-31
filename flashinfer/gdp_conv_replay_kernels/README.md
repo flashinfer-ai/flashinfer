@@ -493,9 +493,12 @@ only up to 2 waves.
 
 **Throughput and latency.** Below one wave (B * H <= 592) a step is latency-bound: each item's conv -> recurrence chain
 is the critical path, so fusing the two kernels and issuing the first item's loads early win, and the fused kernel runs
-there at every T and head bucket. At many waves the kernels are throughput-bound (DRAM bytes and SM instruction issue at
-4 CTAs per SM). There, fewer instructions, L2 policies and the separate pair's leaner per-kernel code can beat the fused
-kernel, which is why B200 alternates between the two by T and batch.
+there at almost every T, head bucket and item count. The exceptions run the separate pair: B300's FP8 plans for the
+80-head bucket at every item count at T5 and from 561 items at T1 and T4, and a few 16-bit T3 ranges that start at 581
+items and straddle one wave (the 20-head bucket norm on, and on B300 norm off and the 24-head bucket norm on). At many
+waves the kernels are throughput-bound (DRAM bytes and SM instruction issue at 4 CTAs per SM). There, fewer
+instructions, L2 policies and the separate pair's leaner per-kernel code can beat the fused kernel, which is why B200
+alternates between the two by T and batch.
 
 **B200 and B300 clocks.** The fused kernel is issue-bound and its time scales with the SM clock. During layer timing
 the B200 runs well below its 1.83 GHz maximum (1.2-1.4 GHz under the in_proj GEMM's power draw), while the B300 holds

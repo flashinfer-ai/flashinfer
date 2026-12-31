@@ -617,6 +617,70 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
         assert torch.equal(bits(bufs[n]), bits(ref[n])), n
 
 
+def _u_scale_for(step):
+    """An FP32 [pool, H, R, 3] U row-scale tensor for the step's history buffers (valid for an FP8 state only)."""
+    return torch.ones(
+        (*step.u_hist.shape[:3], 3), dtype=torch.float32, device=step.u_hist.device
+    )
+
+
+@pytest.mark.parametrize("scale_name", ["u_scale", "state_scale"])
+@pytest.mark.parametrize("fused", [True, False])
+def test_fp8_scales_skip_launcher_cache(scale_name, fused, monkeypatch):
+    """A call with state_scale or u_scale never takes a cached launcher (the route key holds neither): the full path
+    runs and rejects either on a 16-bit state, even when a launcher of the call's form is cached. CPU: every route maps
+    to a stand-in launcher that would return without any check."""
+    from flashinfer.gdp_conv_replay_kernels import op as op_module
+
+    launches = []
+
+    class Cached(dict):
+        def get(self, key, default=None):
+            return self
+
+        def launch(self, *args, **kwargs):
+            launches.append(kwargs)
+            return "cached"
+
+    monkeypatch.setattr(op_module, "_LAUNCHERS", Cached())
+    step = make_step(8, 4, device="cpu")
+    call = lambda **kw: gdp_kernels.gdp_conv_replay(
+        *step.args(step.mutable()),
+        scale=SCALE,  # noqa: E731
+        hist_layout="canonical",
+        fused=fused,
+        **kw,
+    )
+    assert (
+        call() == "cached" and len(launches) == 1
+    )  # the stand-in serves a call without scales
+    scale = (
+        _u_scale_for(step)
+        if scale_name == "u_scale"
+        else torch.ones((*step.state.shape[:2], 64), dtype=torch.float32)
+    )
+    with pytest.raises(
+        ValueError, match="u_scale" if scale_name == "u_scale" else None
+    ):
+        call(**{scale_name: scale})
+    assert len(launches) == 1
+
+
+@GPU
+@pytest.mark.parametrize("tokens,batch,fused", [(8, 4, True), (8, 64, False)])
+def test_u_scale_after_warm_call_raises(tokens, batch, fused):
+    """After a validated 16-bit call has cached its launcher (fused kernel or separate pair), the same call with a
+    u_scale raises the full path's ValueError and writes nothing."""
+    step = make_step(tokens, batch, seed=5300 + batch)
+    run(step, step.mutable(), fused=fused)
+    bufs = step.mutable()
+    before = {n: t.clone() for n, t in bufs.items()}
+    with pytest.raises(ValueError, match="u_scale"):
+        run(step, bufs, fused=fused, u_scale=_u_scale_for(step))
+    for n, t in bufs.items():
+        assert torch.equal(bits(t), bits(before[n])), n
+
+
 @GPU
 @pytest.mark.parametrize(
     "tokens,batches,fused",

@@ -822,8 +822,10 @@ def gdp_conv_replay(
         route = None
     # a failed bank check skips the cache: rank-5 histories can match a banked route (same shape and strides as the
     # bank-merged view), and the full path raises for them
-    # (FP8 calls are never cached: state_scale given -> the full path.)
-    launcher = None if VALIDATE or bank_error is not None or state_scale is not None else _LAUNCHERS.get(route)
+    # (FP8 calls are never cached: state_scale or u_scale given -> the full path, which also rejects either on a 16-bit
+    # state.)
+    launcher = None if VALIDATE or bank_error is not None or state_scale is not None or u_scale is not None \
+        else _LAUNCHERS.get(route)
     if launcher is not None:
         result = launcher.launch(x, ab, conv_weight, conv_state, conv_state_indices, gate_params, state, k_hist, u_hist,
                                  g_hist, state_indices, ring_start, hist_len, valid_len, rand_seed, scale, flush_min,

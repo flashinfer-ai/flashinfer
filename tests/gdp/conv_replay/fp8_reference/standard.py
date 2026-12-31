@@ -127,6 +127,12 @@ class FoldArith:
 DECLARED_ARITH = FoldArith()  # the default declared fold arithmetic
 
 
+def _worst(acc, v):
+    """max(acc, v) for an error metric, a NaN v counted as +inf: Python's max keeps acc when v is NaN (every comparison
+    with NaN is false), which would hide a NaN candidate value."""
+    return max(acc, math.inf if v != v else v)
+
+
 def rel_exp(a):
     return EPS_EX2 + 3 * 2.0**-24 * np.abs(a)
 
@@ -658,7 +664,7 @@ def conv_gate(rec, cand, args, scale, fixed=False, q_full=False):
             out["KQ_viol"] += g["viol"]
             if "sat" in g:
                 out["KQ_sat"] += g["sat"]
-            out["KQ_scale"] = max(out["KQ_scale"], g["scale"])
+            out["KQ_scale"] = _worst(out["KQ_scale"], g["scale"])
             shares[name].append(g["mis_share"])
             for k_src, k_dst in (
                 ("adjacent_max", "KQ_adjacent_max"),
@@ -667,7 +673,7 @@ def conv_gate(rec, cand, args, scale, fixed=False, q_full=False):
                 ("interval_wide_share", "KQ_wide_share"),
             ):
                 if k_src in g:
-                    out[k_dst] = max(out[k_dst], g[k_src])
+                    out[k_dst] = _worst(out[k_dst], g[k_src])
     out["K_mis_share"] = float(np.mean(shares["K"])) if shares["K"] else 0.0
     out["Q_mis_share"] = float(np.mean(shares["Q"])) if shares["Q"] else 0.0
     return out
@@ -757,7 +763,7 @@ def judge(
                 agg.setdefault(k, []).append(v)
             else:
                 agg[k] = (
-                    max(agg.get(k, -np.inf), v)
+                    _worst(agg.get(k, -np.inf), v)
                     if k != "scale_ok"
                     else min(agg.get(k, 1), v)
                 )
@@ -803,16 +809,25 @@ def judge(
                 half = 0.5 * (1 + 2.0**-6) * quant.ulp8(ur, quant.rn_scale(ur))
             else:
                 half = 2.0**-11 * np.abs(ur) + 2.0**-25
-            u_rat = max(
+            u_rat = _worst(
                 u_rat,
-                float((np.abs(uc - ur) / (U_B[0] + U_B[1] * np.abs(ur) + half)).max()),
+                float((np.abs(uc - ur) / (U_B[0] + U_B[1] * np.abs(ur) + half)).max())
+                if np.isfinite(uc).all()
+                else math.inf,
             )
             gr = ref45["g_ring"][s][:, pos].double()
-            g_d = max(g_d, float((cand["g_ring"][s][:, pos].double() - gr).abs().max()))
+            gc = cand["g_ring"][s][:, pos].double()
+            g_d = _worst(
+                g_d,
+                float((gc - gr).abs().max()) if torch.isfinite(gc).all() else math.inf,
+            )
             g_ref = max(g_ref, float(gr.abs().max()))
         oc, oo = cand["out"][r_, :n].double(), ref45["out"][r_, :n]
-        o_rat = max(
-            o_rat, float(((oc - oo).abs() / (OUT_B[0] + OUT_B[1] * oo.abs())).max())
+        o_rat = _worst(
+            o_rat,
+            float(((oc - oo).abs() / (OUT_B[0] + OUT_B[1] * oo.abs())).max())
+            if torch.isfinite(oc).all()
+            else math.inf,
         )
         if isinstance(cand["k_ring"], R.F8):
             for t in range(n):
@@ -845,26 +860,32 @@ def judge(
     return m
 
 
+def _over(v, limit):
+    """v fails a `<= limit` gate: above the limit, or NaN."""
+    return not v <= limit
+
+
 def verdict(m, g_gate=True):
-    """Failing gate names of one step's metrics (empty = pass). g_gate=False: the g-history rule is report-only."""
+    """Failing gate names of one step's metrics (empty = pass). g_gate=False: the g-history rule is report-only. A NaN
+    metric fails its gate."""
     f = []
     if m.get("S0", 1) != 1:
         f.append("S0")
     if m.get("flushed", 0):
         for k in ("S1", "S2", "S3", "S4b", "S4c", "S5"):
-            if m[k] > LIMITS[k]:
+            if _over(m[k], LIMITS[k]):
                 f.append(k)
-        if m["S4a_viol"] > 0:
+        if _over(m["S4a_viol"], 0):
             f.append("S4a")
         if m.get("scale_ok", 1) != 1:
             f.append("scale")
-    if m["out"] > LIMITS["out"]:
+    if _over(m["out"], LIMITS["out"]):
         f.append("out")
-    if m["U"] > LIMITS["U"]:
+    if _over(m["U"], LIMITS["U"]):
         f.append("U")
-    if g_gate and m["g_abs"] > G_ABS:
+    if g_gate and _over(m["g_abs"], G_ABS):
         f.append("g")
     if m.get("conv_role", 0):
-        if m["KQ_missing"] or m["KQ_viol"] > 0 or not m["KQ_scale"] <= 1.0:
+        if m["KQ_missing"] or _over(m["KQ_viol"], 0) or _over(m["KQ_scale"], 1.0):
             f.append("KQ")
     return f
