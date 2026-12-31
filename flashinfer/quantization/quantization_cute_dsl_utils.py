@@ -546,34 +546,36 @@ def compute_sf_index_swizzled_128x4_gpu(
     padded_cols: Int32,
 ) -> Int64:
     """Compute swizzled 128x4 scale factor index on GPU."""
-    kColumnGroup0Size = Int32(4)
-    kRowGroup0Size = Int64(32)
-    kRowGroup1Size = Int64(128)
-    row_idx_64 = Int64(row_idx)
-
-    columnIdxInGroup0 = col_idx % kColumnGroup0Size
-    columnGroupIdx = col_idx // kColumnGroup0Size
+    # Coordinates are non-negative, so power-of-two shifts/masks avoid signed
+    # 64-bit division fixups while keeping Int32 row inputs in 32-bit math
+    # until the final row-group stride multiply.
+    columnIdxInGroup0 = col_idx & Int32(3)
+    columnGroupIdx = col_idx >> Int32(2)
     columnGroupStride = Int32(512)
 
-    rowIdxInGroup0 = Int32(row_idx_64 % kRowGroup0Size)
-    rowIdxInGroup1 = Int32((row_idx_64 % kRowGroup1Size) // kRowGroup0Size)
-    rowGroupIdx = row_idx_64 // kRowGroup1Size
+    is_i64 = isinstance(row_idx, Int64) or (
+        hasattr(row_idx, "dtype") and row_idx.dtype == Int64
+    )
+    if cutlass.const_expr(is_i64):
+        rowIdxInGroup0 = Int32(row_idx & Int64(31))
+        rowIdxInGroup1 = Int32((row_idx >> Int64(5)) & Int64(3))
+        rowGroupIdx = row_idx >> Int64(7)
+    else:
+        rowIdxInGroup0 = row_idx & Int32(31)
+        rowIdxInGroup1 = (row_idx >> Int32(5)) & Int32(3)
+        rowGroupIdx = Int64(row_idx >> Int32(7))
 
     rowGroup1Stride = Int32(4)
     rowGroup0Stride = Int32(16)
-    rowGroupStride = kRowGroup1Size * Int64(padded_cols)
+    rowGroupStride = Int64(Int32(128) * padded_cols)
 
-    offset = (
-        Int64(
-            columnIdxInGroup0
-            + columnGroupIdx * columnGroupStride
-            + rowIdxInGroup0 * rowGroup0Stride
-            + rowIdxInGroup1 * rowGroup1Stride
-        )
-        + rowGroupIdx * rowGroupStride
+    intra = (
+        columnIdxInGroup0
+        + columnGroupIdx * columnGroupStride
+        + rowIdxInGroup0 * rowGroup0Stride
+        + rowIdxInGroup1 * rowGroup1Stride
     )
-
-    return offset
+    return Int64(intra) + rowGroupIdx * rowGroupStride
 
 
 @cute.jit
@@ -587,23 +589,21 @@ def compute_sf_index_swizzled_8x4_gpu(
     Layout: [numMTiles, numKTiles, 8 (mTile), 4 (kTile)]
     Tile size: 32 elements (8 rows x 4 cols).
     """
-    kMTileSize = Int64(8)
-    kKTileSize = Int32(4)
-    kTileElements = Int32(32)
-    row_idx_64 = Int64(row_idx)
-
-    innerKIdx = col_idx % kKTileSize
-    innerMIdx = Int32(row_idx_64 % kMTileSize)
-    kTileIdx = col_idx // kKTileSize
-    mTileIdx = row_idx_64 // kMTileSize
-
-    numKTiles = (padded_cols + kKTileSize - Int32(1)) // kKTileSize
-
-    offset = mTileIdx * Int64(numKTiles * kTileElements) + Int64(
-        kTileIdx * kTileElements + innerMIdx * kKTileSize + innerKIdx
+    innerKIdx = col_idx & Int32(3)
+    kTileIdx = col_idx >> Int32(2)
+    is_i64 = isinstance(row_idx, Int64) or (
+        hasattr(row_idx, "dtype") and row_idx.dtype == Int64
     )
+    if cutlass.const_expr(is_i64):
+        innerMIdx = Int32(row_idx & Int64(7))
+        mTileIdx = row_idx >> Int64(3)
+    else:
+        innerMIdx = row_idx & Int32(7)
+        mTileIdx = Int64(row_idx >> Int32(3))
 
-    return offset
+    numKTiles = (padded_cols + Int32(3)) >> Int32(2)
+    intra = kTileIdx * Int32(32) + innerMIdx * Int32(4) + innerKIdx
+    return mTileIdx * Int64(numKTiles * Int32(32)) + Int64(intra)
 
 
 @cute.jit

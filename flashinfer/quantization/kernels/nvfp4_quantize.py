@@ -1058,7 +1058,7 @@ class NVFP4QuantizePerTokenKernel:
                 self.sf_rows_per_group
             ) + Int64(row_idx % self.rows_per_group)
         else:
-            sf_row = Int64(row_idx)
+            sf_row = row_idx
         if cutlass.const_expr(self.sf_is_128x4):
             return compute_sf_index_swizzled_128x4_gpu(sf_row, col_idx, padded_cols)
         else:
