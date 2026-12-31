@@ -49,11 +49,13 @@ On cuDNN Frontend 1.32, cover the bitmap boundary at 512/513 tokens.
 
 ## Autotuner cache changes
 
-The autotuner cache file (`load_configs` / `save_configs` /
-`autotune(cache=...)`) is shared by independent processes: `save_configs`
-re-reads the file and merges this process's entries over the on-disk ones
-instead of overwriting the file. Any change that drops, invalidates, or
-rewrites cached entries must respect that:
+The v1 autotuner cache file (`load_configs` / `save_configs` /
+`autotune(cache=...)`) is deprecated and single-writer. Support for concurrent
+writers belongs in the managed `autotune_v2` store. Processes that save one
+after another still share a v1 file: `save_configs` re-reads the file and
+merges this process's entries over the on-disk ones instead of overwriting the
+file. Any change that drops, invalidates, or rewrites cached entries must
+respect that:
 
 - Decide what to remove from disk at save time against the entry currently on
   disk, not from a load-time snapshot; another writer may have re-tuned the
