@@ -371,8 +371,31 @@ def _st_volatile_u32(addr: cutlass.Int64, val: cutlass.Int32, *, loc=None, ip=No
     )
 
 
+@dsl_user_op
+def _read_globaltimer_i64(*, loc=None, ip=None) -> cutlass.Int64:
+    return cutlass.Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "mov.u64 $0, %globaltimer;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+CE_SPIN_TIMEOUT_NS = 10_000_000_000
+
+
 class BinaryWaitClearOp:
-    """Single-thread SM120 binary flag spin-wait and volatile clear."""
+    """Single-thread SM120 binary flag spin-wait with clean globaltimer exit and volatile clear."""
+
+    def __init__(self, timeout_ns: int = CE_SPIN_TIMEOUT_NS):
+        self.timeout_ns = int(timeout_ns)
 
     @cute.jit
     def __call__(self, flag_addr: cutlass.Int64, stream):
@@ -380,26 +403,37 @@ class BinaryWaitClearOp:
 
     @cute.kernel
     def kernel(self, flag_addr: cutlass.Int64):
-        i32 = cutlass.Int32
+        i32, i64 = cutlass.Int32, cutlass.Int64
         tidx, _, _ = cute.arch.thread_idx()
         if tidx == i32(0):
             val = _ld_acquire_sys_u32(flag_addr)
-            while val < i32(1):
-                val = _ld_acquire_sys_u32(flag_addr)
-            _st_volatile_u32(flag_addr, i32(0))
+            timed_out = i32(0)
+            if val < i32(1):
+                start = _read_globaltimer_i64()
+                iters = i32(0)
+                while val < i32(1) and timed_out == i32(0):
+                    iters = iters + i32(1)
+                    if (iters & i32(4095)) == i32(0):
+                        if _read_globaltimer_i64() - start > i64(self.timeout_ns):
+                            timed_out = i32(1)
+                    if timed_out == i32(0):
+                        val = _ld_acquire_sys_u32(flag_addr)
+            if timed_out == i32(0):
+                _st_volatile_u32(flag_addr, i32(0))
 
 
-_COMPILED_WAIT_CLEAR: Optional[object] = None
+_COMPILED_WAIT_CLEAR: Dict[int, object] = {}
 
 
-def _get_binary_wait_clear_kernel(device: torch.device):
-    global _COMPILED_WAIT_CLEAR
-    if _COMPILED_WAIT_CLEAR is None:
+def _get_binary_wait_clear_kernel(
+    device: torch.device, timeout_ns: int = CE_SPIN_TIMEOUT_NS
+):
+    hit = _COMPILED_WAIT_CLEAR.get(timeout_ns)
+    if hit is None:
         stream = cuda_drv.CUstream(torch.cuda.current_stream(device).cuda_stream)
-        _COMPILED_WAIT_CLEAR = cute.compile(
-            BinaryWaitClearOp(), cutlass.Int64(0), stream
-        )
-    return _COMPILED_WAIT_CLEAR
+        hit = cute.compile(BinaryWaitClearOp(timeout_ns), cutlass.Int64(0), stream)
+        _COMPILED_WAIT_CLEAR[timeout_ns] = hit
+    return hit
 
 
 def _compute_piped_row_geometry(
