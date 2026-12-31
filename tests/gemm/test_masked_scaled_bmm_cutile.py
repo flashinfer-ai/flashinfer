@@ -173,7 +173,11 @@ class Test_FlashInfer_MaskedScaledBMM:
         backend,
     ):
         """cuTile masked_scaled_bmm must match the dequantized torch.bmm reference."""
-        if backend == "cutile" and not is_cuda_tile_available():
+        if (  # SM8x runs it on its dense GEMM
+            backend == "cutile"
+            and not is_cuda_tile_available()
+            and get_compute_capability(torch.device("cuda:0"))[0] != 8
+        ):
             pytest.skip("cuda.tile not available")
         if not HAS_MXFP:
             pytest.skip(
@@ -226,4 +230,50 @@ class Test_FlashInfer_MaskedScaledBMM:
         for i in range(num_groups):
             c[i, m_mask[i] :, :] = 0
 
+        torch.testing.assert_close(ref_c, c, atol=1e-2, rtol=1e-2)
+
+    def test_sm8x_large_weight_masked_rows_one_launch(self):
+        """SM8x NVFP4: a weight past half the L2 under a mask far below max_m stays one GEMM
+        launch (the N slices of the dense path would each launch the whole grid's CTAs, most of
+        them exiting early) and matches the dequantized reference."""
+        if get_compute_capability(torch.device("cuda:0"))[0] != 8:
+            pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+        if not HAS_MXFP:
+            pytest.skip("triton.tools.mxfp not available (needed for FP4 data prep)")
+        from torch.profiler import ProfilerActivity, profile
+
+        torch.manual_seed(0)
+        random.seed(0)
+        num_groups, max_m, n, k = 1, 4096, 16384, 5120
+        a, b, a_scale, b_scale, m_mask, ref_c = self.initialize_block_scaled(
+            num_groups, max_m, 128, n, k, "nvfp4", True, False, True, torch.bfloat16
+        )
+
+        def run():
+            return masked_scaled_bmm(
+                a,
+                b,
+                a_scale,
+                b_scale,
+                m_mask,
+                "nvfp4",
+                max_m_device=None,
+                transpose_a=False,
+                transpose_b=True,
+                out_dtype=torch.bfloat16,
+                backend="cutile",
+            )
+
+        c = run()
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            run()
+            torch.cuda.synchronize()
+        launches = sum(
+            "gemm_ow" in e.name
+            for e in prof.events()
+            if e.device_type == torch.autograd.DeviceType.CUDA
+        )
+        assert launches == 1, f"{launches} GEMM launches"
+        c[0, m_mask[0] :, :] = 0
         torch.testing.assert_close(ref_c, c, atol=1e-2, rtol=1e-2)

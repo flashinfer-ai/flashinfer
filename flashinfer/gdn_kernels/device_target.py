@@ -137,11 +137,17 @@ def gdn_compile_options(device: Union[str, torch.device], *extra) -> tuple:
     Apply via ``cute.compile[options](...)``: a string ``options=`` kwarg replaces
     these wholesale rather than merging, which would silently drop the arch.
     """
-    return _arch_options(gdn_device_target(device).arch) + tuple(extra)
+    return arch_compile_options(gdn_device_target(device).arch, *extra)
+
+
+def arch_compile_options(arch: str, *extra) -> tuple:
+    """``cute.compile`` options for an arch string such as ``sm_90a``, no device needed."""
+    return _arch_options(arch) + tuple(extra)
 
 
 __all__ = [
     "GdnDeviceTarget",
+    "arch_compile_options",
     "gdn_compile_options",
     "gdn_device_target",
     "target_arch",

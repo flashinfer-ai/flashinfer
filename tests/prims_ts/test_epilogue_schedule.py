@@ -119,7 +119,7 @@ def test_schedule_controls_cli_and_source_key():
         _parse_overrides,
         build_arg_parser,
     )
-    from flashinfer.prims_ts.moe.compile_cache import _kernel_source_files
+    from flashinfer.prims_ts.batched_gemm.compile_cache import _kernel_source_files
     from flashinfer.prims_ts.moe.config_mapper import _RUBIN_JSON_INT_OPTIONS
 
     fields = dict(

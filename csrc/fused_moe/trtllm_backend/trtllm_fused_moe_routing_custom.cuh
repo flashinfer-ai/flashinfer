@@ -2728,7 +2728,7 @@ inline CoopBlockMode coopBlockKernelMode() {
 // keep the existing kernels), 256 experts, top-8, 1-48 tokens, BF16 weights, and either
 // precomputed top-k or logits with SigmoidBias or LogitBias + ScaledSumNormalize routing.
 inline bool canUseSmallBatchKernel(Data const& data) {
-  static int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
+  int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   bool const fromScores = data.mPtrTopKIds == nullptr && data.mPtrScores != nullptr;
   bool const shapeOk = smMajor == 10 && data.mNumExperts == SmallBatchKernelNumExperts &&
                        data.mTopK == SmallBatchKernelTopK && data.mNumTokens >= 1 &&
@@ -2794,7 +2794,7 @@ void run(Data const& data, void* stream) {
     return;
   }
 
-  static int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
+  int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   // Gate on the dispatched tier size, not the raw expert count.
   // Example: a model with 512 experts and topK=22 skips Tier<512,8> (topK too
   // large) and falls through to Tier<1024,32>.  queryDispatchedMaxExperts()

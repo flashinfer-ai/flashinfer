@@ -746,7 +746,7 @@ struct LogitsArgMaxOp {
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
-          typename DType, typename IdType>
+          typename DType, typename IdType, bool ALIGNED_OFFSET = false>
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLogitsKernel(
     DType* logits, IdType* output, IdType* indices, uint32_t d, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
@@ -755,7 +755,14 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
   // Resolve seed/offset from tensor or scalar
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
-  uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
+  uint64_t philox_offset;
+  if constexpr (ALIGNED_OFFSET) {
+    // Dispatch checked the low bits. Expose this to curand_uniform4 so the compiler
+    // can eliminate the second Philox block used for draws that span two blocks.
+    philox_offset = offset_val & ~uint64_t(3);
+  } else {
+    philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
+  }
 
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // Positions are 32-bit whatever IdType is. Slots past d keep their position, so a row
@@ -1910,6 +1917,12 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
           auto kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
                                                  DETERMINISTIC, T, IdType>;
+          if constexpr (VEC_SIZE == 4) {
+            if (offset_arr == nullptr && offset_val % 4 == 0) {
+              kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
+                                                DETERMINISTIC, T, IdType, true>;
+            }
+          }
           FLASHINFER_CUDA_CALL(
               cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
         })});

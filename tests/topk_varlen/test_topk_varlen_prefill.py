@@ -618,9 +618,17 @@ def test_prefill_max_window_len_validation():
         for bad in (0, -1, "8", 2.5, True):
             with pytest.raises(ValueError, match="max_window_len"):
                 flashinfer.top_k_varlen(lg, le, k, row_starts=rs, max_window_len=bad)
-    # refused without row_starts (decode mode), any backend
-    with pytest.raises(ValueError, match="max_window_len requires row_starts"):
-        flashinfer.top_k_varlen(lg, le, k, max_window_len=5)
+    # decode mode takes the bound too (on seq_lens, in tokens) and refuses a
+    # bad value the same way, any backend
+    for bad in (0, -1, "8", 2.5, True):
+        with pytest.raises(ValueError, match="max_window_len"):
+            flashinfer.top_k_varlen(lg, le, k, max_window_len=bad)
+    # ... while a positive bound is accepted: rows within it rank in full
+    out = torch.full((rows, k), -7, dtype=torch.int32, device=_DEV)
+    flashinfer.top_k_varlen(lg, le, k, max_window_len=n, out_indices=out)
+    assert bool((out >= 0).all()) and bool((out < n).all())
+    got = lg.gather(1, out.long()).sort(dim=1).values
+    assert torch.equal(got, torch.topk(lg, k, dim=1).values.sort(dim=1).values)
 
 
 def test_prefill_api_validation_and_admission():
@@ -904,14 +912,32 @@ def test_prefill_skip_check_refuses_other_backends():
                 lg, le, k, row_starts=rs, backend=b, skip_check=True
             )
     # decode-mode arguments are refused by the API body before any dispatch;
-    # with the checkers bypassed this holds on every GPU, whatever the backend
+    # with an explicit backend under skip_check=True this holds on every GPU.
+    # "auto" still selects first: it reaches the body where gvr_2 is supported
+    # and the installed CuTe DSL can target this GPU, and elsewhere the
+    # selection may refuse the call before the body.
+    cc = _cc()
+    backends = ["gvr_2"]
+    if flashinfer.top_k_varlen.is_backend_supported("gvr_2", cc):
+        from flashinfer.cute_dsl import is_cute_dsl_arch_supported
+
+        if is_cute_dsl_arch_supported(*get_compute_capability(torch.device(_DEV))):
+            backends.append("auto")
     hint = torch.zeros(rows, k, dtype=torch.int32, device=_DEV)
     for kw in ({"next_n": 1}, {"compress_ratio": 1}, {"pre_idx": hint}):
-        for b in ("gvr_2", "auto"):
+        for b in backends:
             with pytest.raises(ValueError, match="decode-mode argument"):
                 flashinfer.top_k_varlen(
                     lg, le, k, row_starts=rs, backend=b, skip_check=True, **kw
                 )
+    if flashinfer.top_k_varlen.is_compute_capability_supported(
+        cc
+    ) and not flashinfer.top_k_varlen.is_backend_supported("gvr_2", cc):
+        # No backend serves windowed mode here, so "auto" refuses it, also
+        # after an earlier call selected a backend.
+        flashinfer.top_k_varlen(lg, le, k, skip_check=True)
+        with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+            flashinfer.top_k_varlen(lg, le, k, row_starts=rs, skip_check=True)
     if flashinfer.top_k_varlen.is_backend_supported("gvr_2", _cc()):
         out, _ = flashinfer.top_k_varlen(
             lg, le, k, row_starts=rs, backend="gvr_2", skip_check=True

@@ -136,9 +136,11 @@ responsible for honoring disabled tuning and validating their records.
 
 For single-rank preflight, `strict_replay=True` additionally requires a compatible
 cached winner for every non-skipped lookup, including known matching profiling
-policy for ordinary winners. It requires an identified `cache_scope="context"`
-and raises on a miss without profiling or publishing a replacement. It creates
-and yields a report when none is supplied:
+policy for ordinary winners. A valid declarative tactic override also satisfies
+strict replay (`source="override"`) without a stored measurement or measured
+winner, so an override hit does not establish measured cache coverage. It requires
+an identified `cache_scope="context"` and raises on a miss without profiling or
+publishing a replacement. It creates and yields a report when none is supplied:
 
 ```python
 with autotune_v2(
@@ -349,6 +351,9 @@ on disk until its atomic overwrite, avoiding a missing-file window for concurren
 Single-process retuning preserves the previous winner if no candidate succeeds.
 Coordinated tuning must retire rejected selections before profiling, so a
 failed retune cannot restore a selection that the group already rejected (§2.7).
+A group rejection also removes the entries stored under a runner's read-only legacy keys
+(`legacy_cache_key_extras`), which a restarted process would otherwise replay. Ordinary
+retuning keeps them, since other configurations may share them.
 
 `rank_tactics` uses the same measurement overrides, store/policy partition, and winner publication
 as `choose_one`. Full shortlists remain memory-only and are rebuilt after reload; their first

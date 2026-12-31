@@ -1019,6 +1019,31 @@ def test_top_k_graph_safe_unsupported(api_name, k, algo, deterministic, set_topk
             flashinfer.top_k_ragged_transform(scores, offsets, lengths, k, **kwargs)
 
 
+@pytest.mark.parametrize(
+    "api_name", ["top_k", "top_k_page_table_transform", "top_k_ragged_transform"]
+)
+@pytest.mark.parametrize("k", [256, 4096])
+def test_top_k_tie_break_unsupported(api_name, k, set_topk_algo):
+    if k <= 2048 and can_implement_filtered_topk():
+        pytest.skip("Requires a device without FilteredTopK support")
+    set_topk_algo("auto")
+    scores = torch.zeros((1, 8192), device="cuda")
+    lengths = torch.tensor([8192], device="cuda", dtype=torch.int32)
+    kwargs = dict(deterministic=True, tie_break=flashinfer.TopKTieBreak.SMALL)
+    with pytest.raises(
+        NotImplementedError,
+        match=rf"{api_name} with tie_break=TopKTieBreak\.SMALL.*FilteredTopK",
+    ):
+        if api_name == "top_k":
+            flashinfer.top_k(scores, k, **kwargs)
+        elif api_name == "top_k_page_table_transform":
+            pages = torch.zeros_like(scores, dtype=torch.int32)
+            flashinfer.top_k_page_table_transform(scores, pages, lengths, k, **kwargs)
+        else:
+            offsets = torch.zeros_like(lengths)
+            flashinfer.top_k_ragged_transform(scores, offsets, lengths, k, **kwargs)
+
+
 @pytest.mark.parametrize("k", [128, 4096])
 def test_top_k_graph_safe_sorted_unsupported(k, set_topk_algo):
     """CUB fallback must not silently drop the sorted-output requirement."""
@@ -2274,6 +2299,43 @@ def test_ragged_transform_multi_cta_short_rows(num_rows, top_k, dtype):
             os.environ["FLASHINFER_TOPK_ALGO"] = old_algo
 
 
+@pytest.mark.parametrize("op", ["renorm_probs", "mask_logits", "top_k"])
+@pytest.mark.parametrize("vocab_size", [128, 65536])
+@pytest.mark.parametrize("offset", [1, 2])
+def test_radix_top_k_unaligned_input(op, vocab_size, offset, set_topk_algo):
+    if (
+        vocab_size == 65536
+        and torch.cuda.get_device_properties(0).multi_processor_count <= 16
+    ):
+        pytest.skip("multi-CTA radix top-k requires more than 16 SMs")
+    set_topk_algo("multi_cta")
+
+    k = 4
+    buf = torch.arange(2 * vocab_size + offset, dtype=torch.float32, device="cuda")
+    scores = buf[offset:].view(2, vocab_size)
+    assert scores.is_contiguous()
+    assert scores.data_ptr() % 16 == offset * scores.element_size()
+
+    if op == "renorm_probs":
+        scores.div_(scores.sum(dim=-1, keepdim=True))
+        values, indices = torch.topk(scores, k)
+        expected = torch.zeros_like(scores).scatter_(
+            -1, indices, values / values.sum(dim=-1, keepdim=True)
+        )
+        actual = flashinfer.sampling.top_k_renorm_probs(scores, k)
+        torch.testing.assert_close(actual, expected)
+    elif op == "mask_logits":
+        values, indices = torch.topk(scores, k)
+        expected = torch.full_like(scores, float("-inf")).scatter_(-1, indices, values)
+        actual = flashinfer.sampling.top_k_mask_logits(scores, k)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    else:
+        expected_values, expected_indices = torch.topk(scores, k)
+        values, indices = flashinfer.top_k(scores, k, sorted=True)
+        torch.testing.assert_close(values, expected_values, rtol=0, atol=0)
+        torch.testing.assert_close(indices, expected_indices, rtol=0, atol=0)
+
+
 # Regression tests for cross-CTA races in the multi-CTA radix kernels. A row long enough
 # to span several CTAs is processed by one CTA group, and each group walks rows
 # group_id, group_id + num_groups, ... The races need a peer CTA of the group to run late,
@@ -2933,6 +2995,182 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
         expected_small.unsqueeze(0).expand(num_rows, -1),
         expected_large.unsqueeze(0).expand(num_rows, -1),
     )
+
+
+@pytest.fixture
+def clear_filtered_topk_cache():
+    flashinfer.topk._can_implement_filtered_topk.cache_clear()
+    try:
+        yield
+    finally:
+        flashinfer.topk._can_implement_filtered_topk.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_filtered_topk_cache_tracks_current_device(clear_filtered_topk_cache):
+    with (
+        patch("torch.cuda.current_device", side_effect=[0, 1, 0]),
+        patch("torch.cuda.device") as target,
+        patch(
+            "flashinfer.topk.can_implement_filtered_topk", side_effect=[True, False]
+        ) as probe,
+    ):
+        for use_cub in (False, True, False):
+            assert (
+                flashinfer.topk._resolve_topk_fallback(
+                    "top_k",
+                    256,
+                    None,
+                    True,
+                    torch.device("cuda"),
+                    flashinfer.TopKTieBreak.SMALL,
+                    False,
+                )
+                is use_cub
+            )
+        assert probe.call_count == 2
+        assert [c.args[0] for c in target.call_args_list] == [
+            torch.device("cuda:0"),
+            torch.device("cuda:1"),
+        ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "major,filtered,k,algo,deterministic,sorted_output,graph_safe,expected",
+    [
+        (9, True, 4096, "auto", False, False, False, "cub"),
+        (10, True, 4096, "auto", False, False, False, "cub"),
+        (12, False, 2048, "auto", False, False, False, "cub"),
+        (9, True, 2048, "auto", False, False, False, "native"),
+        (12, False, 2048, "auto", True, False, False, "unsupported"),
+        (12, False, 2048, "auto", False, True, False, "unsupported"),
+        (12, False, 2048, "default", False, False, False, "unsupported"),
+        (12, False, 2048, "filtered", False, False, False, "unsupported"),
+        (8, False, 2048, "auto", False, False, False, "unsupported"),
+        (9, True, 4096, "default", False, False, False, "unsupported"),
+        (9, True, 2048, "auto", False, False, True, "native"),
+        (12, False, 2048, "auto", False, False, True, "cub"),
+        (12, False, 4096, "default", False, False, True, "unsupported"),
+    ],
+)
+def test_top_k_tie_break_backend(
+    major,
+    filtered,
+    k,
+    algo,
+    deterministic,
+    sorted_output,
+    graph_safe,
+    expected,
+    set_topk_algo,
+    clear_filtered_topk_cache,
+):
+    # The performance heuristic prefers native for these eager fp32 rows.
+    scores = torch.empty(128, 16384, device="meta")
+    tie_break = flashinfer.TopKTieBreak.SMALL
+    set_topk_algo(algo)
+    with (
+        patch("flashinfer.topk.get_compute_capability", return_value=(major, 0)),
+        patch(
+            "flashinfer.topk.can_implement_filtered_topk", return_value=filtered
+        ) as probe,
+        patch("torch.cuda.device") as target,
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        patch("flashinfer.topk._get_row_states_buffer"),
+        patch("flashinfer.topk._get_cache_buf"),
+        patch("flashinfer.topk.get_topk_module") as module,
+    ):
+        module.return_value.radix_topk.return_value = torch.empty(
+            128, k, dtype=torch.int32, device="meta"
+        )
+        kwargs = dict(
+            sorted=sorted_output,
+            deterministic=deterministic,
+            tie_break=tie_break,
+            dsa_graph_safe=graph_safe,
+        )
+        if expected == "unsupported":
+            with pytest.raises(NotImplementedError) as exc:
+                flashinfer.top_k(scores, k, **kwargs)
+            assert "tie_break=TopKTieBreak.SMALL" in str(exc.value)
+            assert ("dsa_graph_safe=True" in str(exc.value)) == graph_safe
+        else:
+            for _ in range(2):
+                flashinfer.top_k(scores, k, **kwargs)
+        assert module.return_value.cub_topk.call_count == (
+            2 if expected == "cub" else 0
+        )
+        assert module.return_value.radix_topk.call_count == (
+            2 if expected == "native" else 0
+        )
+        if k <= 2048:
+            probe.assert_called_once_with()
+            target.assert_called_once_with(scores.device)
+        else:
+            probe.assert_not_called()
+            target.assert_not_called()
+
+
+@pytest.mark.parametrize("api", ["top_k", "page_table", "ragged"])
+@pytest.mark.parametrize(
+    "tie_break", [flashinfer.TopKTieBreak.SMALL, flashinfer.TopKTieBreak.LARGE]
+)
+@pytest.mark.parametrize(
+    "rows,width,k,dtype",
+    [
+        (128, 16384, 2048, torch.float16),
+        (16, 8192, 8, torch.bfloat16),
+        (128, 16384, 4096, torch.float32),
+    ],
+)
+def test_top_k_auto_tie_break_replay(
+    api, tie_break, rows, width, k, dtype, set_topk_algo
+):
+    _require_cub_tie_break_support()
+    set_topk_algo("auto")
+    scores, small, large = _make_tie_break_test_case(
+        rows, width, k, dtype, "boundary_tie"
+    )
+    expected = small if tie_break == flashinfer.TopKTieBreak.SMALL else large
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    offsets = torch.arange(rows, dtype=torch.int32, device="cuda") * width
+    pages = offsets[:, None] + torch.arange(
+        width - 1, -1, -1, dtype=torch.int32, device="cuda"
+    )
+
+    def run():
+        if api == "top_k":
+            return flashinfer.top_k(scores, k, tie_break=tie_break)
+        if api == "page_table":
+            return flashinfer.top_k_page_table_transform(
+                scores, pages, lengths, k, tie_break=tie_break
+            )
+        return flashinfer.top_k_ragged_transform(
+            scores, offsets, lengths, k, tie_break=tie_break
+        )
+
+    def check(result, indices):
+        if api == "top_k":
+            values, selected = result
+            torch.testing.assert_close(
+                values, scores.gather(1, selected), rtol=0, atol=0
+            )
+            _assert_unordered_indices_match(selected, indices)
+        elif api == "page_table":
+            _assert_unordered_indices_match(result, pages.gather(1, indices))
+        else:
+            _assert_unordered_indices_match(result, offsets[:, None] + indices)
+
+    check(run(), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    # Neither the winning prefix nor the tie group wraps around on these shifts.
+    for shift in (1, 2):
+        scores.copy_(scores.roll(1, dims=1))
+        graph.replay()
+        check(result, expected + shift)
 
 
 # "clusters" pins a backend that declines tie-break: the dispatcher must ignore the
@@ -3685,6 +3923,36 @@ def test_topk_clusters_exact_correctness(
     accuracy = compute_topk_accuracy(indices, ref_indices.int(), batch_size, k)
     acc = 0.95 if dtype == torch.bfloat16 else 0.99
     assert accuracy >= acc, f"Accuracy {accuracy:.4f} < {acc}"
+
+
+@pytest.mark.parametrize("width,offset", [(1001, 0), (8192, 1)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_topk_clusters_unaligned_rows(width, offset, dtype):
+    """Exercise shifting row alignment and a misaligned contiguous storage view."""
+    _require_sm100_or_sm103()
+    rows, k = 4, 8
+    storage = torch.zeros(rows * width + offset, device="cuda", dtype=dtype)
+    scores = storage[offset:].view(rows, width)
+    # Unique winners include the first and last elements of each row.
+    winners = torch.linspace(0, width - 1, k, device="cuda", dtype=torch.long)
+    scores[:, winners] = torch.arange(1, k + 1, device="cuda", dtype=dtype)
+    indices, values = flashinfer.topk.topk_clusters_exact(scores, k, output_values=True)
+    ref = torch.topk(scores, k)
+    torch.testing.assert_close(indices.long().sort().values, ref.indices.sort().values)
+    torch.testing.assert_close(values, scores.gather(1, indices.long()), rtol=0, atol=0)
+
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    offsets = torch.arange(rows, device="cuda", dtype=torch.int32) * width
+    ragged = flashinfer.topk.topk_clusters_ragged_transform(scores, lengths, offsets, k)
+    pages = torch.arange(rows * width, device="cuda", dtype=torch.int32).view(
+        rows, width
+    )
+    paged = flashinfer.topk.topk_clusters_page_table_transform(
+        scores, lengths, pages, k
+    )
+    expected = (ref.indices.int() + offsets[:, None]).sort().values
+    torch.testing.assert_close(ragged.sort().values, expected)
+    torch.testing.assert_close(paged.sort().values, expected)
 
 
 @pytest.mark.parametrize("batch_size", [200, 252])

@@ -847,7 +847,7 @@ _NVFP4_SVDQUANT_GEMM_TUNING_CONFIG = TuningConfig(
 )
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _cutlass_nvfp4_svdquant_requirement(*args, **kwargs):
     return True
 
@@ -1044,6 +1044,8 @@ def mm_nvfp4_svdquant(
     be a positive multiple of 32 (ranks 32-128 are validated). ``1/alpha`` must be folded
     into ``l1`` by the caller (``l1 = svdquant_lora_b / alpha``), so both backends yield
     the correction at its original scale.
+    On SM80/SM86/SM87/SM89, CUTLASS runs the NVFP4 GEMM into FP32 and adds the
+    correction and bias there, rounded once.
 
     Parameters
     ----------
@@ -1116,6 +1118,19 @@ def mm_nvfp4_svdquant(
     # Preserve the historical public numel>=1 contract while specializing all
     # backend kernels and autotune keys on one scalar device element.
     alpha_scalar = alpha.reshape(-1)[:1]
+
+    if get_compute_capability(a.device)[0] == 8:
+        if backend in ("cutlass", "auto"):
+            # The SM100 CUTLASS launcher's operand contract.
+            for name, t in (("d", d), ("l1", l1)):
+                if t.data_ptr() % 16 != 0:
+                    raise ValueError(f"{name} must be 16-byte aligned for TMA")
+            if bias is not None and not bias.is_contiguous():
+                raise ValueError("bias must be contiguous")
+        from .fp4_dense_sm8x import sm8x_mm_nvfp4_svdquant
+
+        sm8x_mm_nvfp4_svdquant(a, b, a_sf, b_sf, alpha_scalar, d, l1, bias, out)
+        return out
 
     if backend == "cake":
         from ..cake_nvfp4_svdquant_gemm_backend import run as _run_cake
@@ -1282,6 +1297,7 @@ def nvfp4_quantize_smooth(
     and NVFP4-quantizes in one pass. The SM120/SM121 CuTe DSL backend also
     applies smoothing inside the NVFP4 quantizer, avoiding a BF16 intermediate.
     Both use ue4m3 block scales, the 128x4 swizzled layout, and SF vector size 16.
+    On SM80/SM86/SM87/SM89 it quantizes the BF16 product ``x * pre_quant_scale``.
 
     Parameters
     ----------
@@ -1311,6 +1327,36 @@ def nvfp4_quantize_smooth(
     if backend == "auto":
         backend = nvfp4_quantize_smooth.suitable_auto_backends[0]
     x, pre_quant_scale = _normalize_nvfp4_quantize_smooth_inputs(x, pre_quant_scale)
+    # SM8x runs the stock quantizer on x * pre_quant_scale.
+    if get_compute_capability(x.device)[0] == 8:
+        # The SM100 launcher's checks, ahead of its empty-batch return.
+        if global_scale.dtype != torch.float32 or not global_scale.is_contiguous():
+            raise ValueError("global_scale must be a contiguous float32 tensor")
+        if pre_quant_scale.device != x.device or global_scale.device != x.device:
+            raise ValueError(
+                "pre_quant_scale and global_scale must be on the device of x"
+            )
+        if global_scale.numel() < 1:
+            raise ValueError("global_scale must contain at least one element")
+        if x.shape[0] == 0 or x.shape[1] == 0:
+            return (
+                torch.empty(
+                    x.shape[0], x.shape[1] // 2, dtype=torch.uint8, device=x.device
+                ),
+                torch.empty(0, dtype=torch.uint8, device=x.device),
+            )
+        from ..quantization.fp4_quantization import fp4_quantize
+
+        xq, sf = fp4_quantize(
+            x * pre_quant_scale,
+            global_scale.reshape(-1)[:1],
+            16,
+            False,
+            True,
+            enable_pdl=False,
+            nvfp4_4over6=None,
+        )
+        return xq.view(torch.uint8), sf.view(torch.uint8).reshape(-1)
     if backend == "cute-dsl":
         from ..quantization.kernels.nvfp4_quantize import (
             nvfp4_quantize_smooth_cute_dsl,
