@@ -1595,10 +1595,9 @@ CUBIN_EXPORT __global__
         uint32_t* __restrict__ semaphores = nullptr, void* __restrict__ scratch = nullptr) {
 
   assert(allowMultiBlockMode || gridDim.x == 1);
-  bool const isMultiBlock = allowMultiBlockMode && (gridDim.x != 1);
-  uint32_t const nbSubSeqPerSeq = allowMultiBlockMode ? gridDim.x : 1;
+  uint32_t const splitCapacity = allowMultiBlockMode ? gridDim.x : 1;
   uint32_t const idxSubSeqInSeq = allowMultiBlockMode ? blockIdx.x : 0;
-  assert(!isMultiBlock || (semaphores != nullptr && scratch != nullptr));
+  assert(splitCapacity == 1 || (semaphores != nullptr && scratch != nullptr));
 
   // gridDim: x - K/V sequence-dim split; y - number of K or V heads per token; z - number of
   // requests
@@ -1799,6 +1798,23 @@ CUBIN_EXPORT __global__
   constexpr uint32_t nbPagesPerCtaTile = exactDiv(ctaTile.x, tokensPerPage);
 
   uint32_t const nbSeqIters = useKVCache ? divUp(cacheSeqLen, ctaTile.x) : 0;
+#if __CUDA_ARCH__ == 1200 && ENABLE_4BIT_KV_CACHE && HEAD_ELEMS == 256 && !SPEC_DEC && \
+    !SLIDING_WINDOW && BEAM_WIDTH == 1
+  // The page table can cover far more tiles than a request uses at graph replay.
+  // Preserve the existing empty-row path for padding.
+  uint32_t const nbSubSeqPerSeq =
+      nbSeqIters == 0 ? splitCapacity : mha::min(splitCapacity, nbSeqIters);
+  if (idxSubSeqInSeq >= nbSubSeqPerSeq) {
+    // Only the Q load is in flight. Drain it before retiring the whole CTA.
+    if (warpIdx.z == 0) {
+      smem.qBarrier[warpIdx.y].wait_parity(false);
+    }
+    return;
+  }
+#else
+  uint32_t const nbSubSeqPerSeq = splitCapacity;
+#endif
+  bool const isMultiBlock = nbSubSeqPerSeq != 1;
 #if SPEC_DEC
   uint32_t const nbSeqItersWithoutMask = (cacheSeqLen - actualQSeqLen) / ctaTile.x;
 #endif
@@ -2702,7 +2718,8 @@ CUBIN_EXPORT __global__
 #else
       uint32_t const nbSeq = nbKHeads * batchSize;
 #endif
-      uint32_t const nbSubSeq = nbSubSeqPerSeq * nbSeq;
+      // Scratch uses a fixed stride across requests even when their active split counts differ.
+      uint32_t const nbSubSeq = splitCapacity * nbSeq;
       MemSegmenter<false> segmenter{scratch};
 
 #if SPEC_DEC
@@ -2710,7 +2727,7 @@ CUBIN_EXPORT __global__
 #else
       uint32_t const idxSeq = nbKHeads * idxReq + idxHeadGrp;
 #endif
-      uint32_t const idxBufBase = nbSubSeqPerSeq * idxSeq;
+      uint32_t const idxBufBase = splitCapacity * idxSeq;
       uint32_t const idxBuf = idxBufBase + idxSubSeqInSeq;
       // copy row max/sum
       TinyPtr<SMemWarpRowMax> const rowMaxBuffers = segmenter.newSeg<SMemWarpRowMax>(nbSubSeq);
