@@ -432,15 +432,24 @@ def get_batch_indices_positions(
     else:
         check_shape_dtype_device(positions, (nnz,), dtype, device, "positions")
 
-    from .triton.page import get_batch_indices_positions_kernel
+    # At least two programs per request must fit both the launch budget
+    # and the tile count: ceil(nnz / tile_size) >= 2 * batch_size.
+    tile_size = 128
+    max_programs = 256
+    if 0 < batch_size <= max_programs // 2 and nnz > (2 * batch_size - 1) * tile_size:
+        from .triton.page import get_batch_indices_positions_split_kernel
 
-    # Split long prefills without reading sequence lengths back to the host.
-    # Bound the grid when the batch itself already provides parallelism.
-    num_blocks = min(256, (nnz + 127) // 128)
-    splits = max(1, num_blocks // max(batch_size, 1))
-    get_batch_indices_positions_kernel[(batch_size, splits)](
-        append_indptr, seq_lens, batch_indices, positions, num_stages=2
-    )
+        num_tiles = (nnz + tile_size - 1) // tile_size
+        splits = min(max_programs, num_tiles) // batch_size
+        get_batch_indices_positions_split_kernel[(batch_size, splits)](
+            append_indptr, seq_lens, batch_indices, positions, num_stages=2
+        )
+    else:
+        from .triton.page import get_batch_indices_positions_kernel
+
+        get_batch_indices_positions_kernel[(batch_size,)](
+            append_indptr, seq_lens, batch_indices, positions, num_stages=2
+        )
     return batch_indices, positions
 
 

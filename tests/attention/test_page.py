@@ -98,6 +98,55 @@ def test_get_batch_indices_positions_ragged(lengths):
         torch.testing.assert_close(positions[section], expected)
 
 
+@pytest.mark.parametrize(
+    "batch_size, nnz, expected_grid",
+    [
+        (1, 128, (1,)),
+        (1, 129, (1, 2)),
+        (4, 896, (4,)),
+        (4, 897, (4, 2)),
+        (128, 32640, (128,)),
+        (128, 32641, (128, 2)),
+        (129, 65537, (129,)),
+        (512, 66048, (512,)),
+        (1, 131071, (1, 256)),
+    ],
+)
+def test_get_batch_indices_positions_dispatch(
+    batch_size, nnz, expected_grid, monkeypatch
+):
+    from flashinfer.triton import page
+
+    # Check the actual launch as both kernels produce the same output.
+    name = (
+        "get_batch_indices_positions_kernel"
+        if len(expected_grid) == 1
+        else "get_batch_indices_positions_split_kernel"
+    )
+    kernel = getattr(page, name)
+    grids = []
+
+    class RecordingKernel:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(page, name, RecordingKernel())
+    # One token per request, with all remaining tokens in the last request.
+    indptr = torch.arange(batch_size + 1, dtype=torch.int32, device="cuda")
+    indptr[-1] = nnz
+    seq_lens = indptr[1:] - indptr[:-1] + 17
+    batch_indices, positions = flashinfer.get_batch_indices_positions(
+        indptr, seq_lens, nnz
+    )
+
+    assert grids == [expected_grid]
+    offsets = torch.arange(nnz, dtype=torch.int32, device="cuda")
+    expected_batch = offsets.clamp_max(batch_size - 1)
+    torch.testing.assert_close(batch_indices, expected_batch)
+    torch.testing.assert_close(positions, offsets - expected_batch + 17)
+
+
 @pytest.mark.parametrize("contiguous", [True, False])
 def test_append_paged_kv_cache(contiguous):
     nnz_kv = 100
