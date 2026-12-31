@@ -192,7 +192,7 @@ class _CompileWorkers:
 
     _ENTRY = (
         "import os, pickle, site, sys; "
-        "os.name == 'nt' and ("
+        f"os.name == 'nt' and os.environ.get({_WORKER_ENV!r}) == '1' and ("
         "sys.stdout and sys.stdout.flush(), "
         f"os.environ.__setitem__({_WORKER_ENV!r}, str(os.dup(1))), "
         "os.dup2(2, 1), "
@@ -216,9 +216,9 @@ class _CompileWorkers:
         try:
             for _ in range(workers):
                 if os.name == "nt":
-                    # pass_fds is POSIX-only; the worker returns its results on
-                    # stdout, which _ENTRY duplicates and redirects to stderr
-                    # before site startup or importing FlashInfer.
+                    # Windows Popen does not support pass_fds; carry the result
+                    # stream on stdout, defer site startup with -S until _ENTRY
+                    # has moved fd 1 to stderr, then restore site.
                     proc = subprocess.Popen(
                         [sys.executable, "-S", "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
