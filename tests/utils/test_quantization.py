@@ -83,6 +83,27 @@ def test_segment_packbits_input_dtype(dtype, bitorder):
     assert indptr.cpu().tolist() == expected_indptr
 
 
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+@pytest.mark.parametrize("x_stride, ptr_stride", [(2, 1), (1, 2), (2, 2)])
+def test_segment_packbits_strided(x_stride, ptr_stride, bitorder):
+    x = torch.tensor([1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 1], dtype=torch.bool)
+    offsets = [0, 0, 3, 11, 13]
+    ptr = torch.tensor(offsets, dtype=torch.int32, device="cuda")
+    packed, indptr = flashinfer.segment_packbits(
+        x.cuda().repeat_interleave(x_stride)[::x_stride],
+        ptr.repeat_interleave(ptr_stride)[::ptr_stride],
+        bitorder,
+    )
+    expected = torch.cat(
+        [
+            numpy_packbits_ref(x[start:end], bitorder)
+            for start, end in zip(offsets[:-1], offsets[1:], strict=True)
+        ]
+    )
+    assert torch.equal(packed.cpu(), expected)
+    assert indptr.cpu().tolist() == [0, 0, 1, 2, 3]
+
+
 if __name__ == "__main__":
     test_packbits(999999, "big")
     test_segment_packbits(77, "little")
