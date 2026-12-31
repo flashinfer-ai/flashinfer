@@ -356,9 +356,12 @@ def fast_combine(
         and wide_st
         and n_rows <= _BF16_COMBINE_EVICT_MAX_ROWS
     )
-    resolved_ld_hint = (
-        ("evict" if small_sm103 else "noalloc") if ld_hint is None else ld_hint
-    )
+    if ld_hint is None:
+        resolved_ld_hint = "evict" if small_sm103 else "noalloc"
+    elif ld_hint in ("evict", "evict256") and arch != (10, 3):
+        resolved_ld_hint = "noalloc"
+    else:
+        resolved_ld_hint = ld_hint
     if st_ef is None:
         resolved_st_ef = small_sm103
     elif isinstance(st_ef, bool):
