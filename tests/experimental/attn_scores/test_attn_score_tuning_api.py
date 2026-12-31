@@ -198,11 +198,10 @@ def test_decode_tuning_pool_limit_and_retry(tmp_path):
         {"route": "sampled", "k2_candidate": {"tile_kv": 128}},
         {"route": "sampled", "k2_candidate": {"tile_kv": 128}, "inline_meta": False},
     )
-    probe_ctx = (
-        use_probe_table({key: probe_offers})
-        if len(shortlist(key)) < 2
-        else nullcontext()
-    )
+    need_probe = len(shortlist(key)) < 2
+
+    def probe_ctx():
+        return use_probe_table({key: probe_offers}) if need_probe else nullcontext()
 
     original = torch.cuda.get_per_process_memory_fraction()
     _, total = torch.cuda.mem_get_info(device)
@@ -214,7 +213,7 @@ def test_decode_tuning_pool_limit_and_retry(tmp_path):
         torch.cuda.set_per_process_memory_fraction(fraction)
         error = rf"{needed} bytes.*batch={batch}.*max_keys={keys}"
         with (
-            probe_ctx,
+            probe_ctx(),
             autotune(True, cache=str(tmp_path / "tune.json")),
             pytest.raises(RuntimeError, match=error),
         ):
@@ -224,6 +223,6 @@ def test_decode_tuning_pool_limit_and_retry(tmp_path):
 
     small = decode_case([1024], 1, 8, page_size=page, max_keys=keys)
     wrapper.plan(small.seq_lens, small.block_table, next_n=1)
-    with probe_ctx, autotune(True, cache=str(tmp_path / "retry.json")):
+    with probe_ctx(), autotune(True, cache=str(tmp_path / "retry.json")):
         result = wrapper.run(small.q, small.weights, small.pool)
     check_decode(result, small, 512)
