@@ -55,10 +55,10 @@ def test_logits_sampling_masked_tile_boundaries(
 
 
 def test_logits_sampling_common_offset():
-    # Competing tokens within and across tiles. All differences survive the
+    # Competing tokens across threads and tiles. All differences survive the
     # translation exactly in float32, so the same draws should pick the same IDs.
     logits = torch.full((256, 4100), -64.0, device="cuda", dtype=torch.float32)
-    logits[:, [0, 1, 4096, 4097]] = torch.arange(4, device="cuda", dtype=torch.float32)
+    logits[:, [0, 4, 4096, 4097]] = torch.arange(4, device="cuda", dtype=torch.float32)
     expected = flashinfer.sampling_from_logits(logits, seed=17, offset=0)
     actual = flashinfer.sampling_from_logits(logits + 2**23, seed=17, offset=0)
     assert torch.equal(actual, expected)
