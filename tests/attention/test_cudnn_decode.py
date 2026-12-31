@@ -298,12 +298,12 @@ if sys.argv[3] == "True":
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
-    print("INVALID_OFFSET_STAGE", flush=True)
     offsets[sys.argv[2]][0] = 1
+    print("INVALID_OFFSET_STAGE", flush=True)
     graph.replay()
 else:
-    print("INVALID_OFFSET_STAGE", flush=True)
     offsets[sys.argv[2]][0] = 1
+    print("INVALID_OFFSET_STAGE", flush=True)
     run()
 torch.cuda.synchronize()
 """
@@ -320,8 +320,13 @@ torch.cuda.synchronize()
     invalid_log = log[stage:]
     assert (
         f"{name}: the cuDNN decode path only supports dense offsets" in invalid_log
-        or "device-side assert" in invalid_log
-        or "_assert_async_cuda_kernel" in invalid_log
+        or (
+            "TensorCompare.cu" in invalid_log
+            and (
+                "_assert_async_cuda_kernel" in invalid_log
+                or "input[0] != 0" in invalid_log
+            )
+        )
     ), log
 
 
