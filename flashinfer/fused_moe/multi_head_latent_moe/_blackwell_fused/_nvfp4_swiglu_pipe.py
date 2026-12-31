@@ -129,7 +129,7 @@ def _swiglu_oai_x64_tanh_opt(
     lut_reg=None,
     ool_cold: bool = True,
     collapse_tree14: bool = False,
-    sttm_x2: bool = False,
+    split_tmem_st: bool = False,
     early_sf_store: bool = False,
     loc=None,
     ip=None,
@@ -137,7 +137,7 @@ def _swiglu_oai_x64_tanh_opt(
     """SM103 x64 TMEM load + SwiGLU-OAI + NVFP4 block-16 quantizer with tcgen05.ld.red clamp-bypass."""
     if use_shfl_rcp and lut_reg is None:
         raise ValueError("use_shfl_rcp=True requires hoisted lut_reg")
-    use_sttm_x2 = sttm_x2 and static_z_in_tmem
+    use_split_tmem_st = split_tmem_st and static_z_in_tmem
     poly_set = set(_EMU_TANH_HYBRID_PAIRS) if emu_tanh else set()
     g32 = ",".join(f"g{i}" for i in range(32))
     u32 = ",".join(f"u{i}" for i in range(32))
@@ -326,7 +326,7 @@ def _swiglu_oai_x64_tanh_opt(
             " cvt.rn.satfinite.e2m1x2.f32 nibble3, h15, h14;"
             " mov.b32 p1, {nibble0,nibble1,nibble2,nibble3};"
         )
-        if use_sttm_x2:
+        if use_split_tmem_st:
             code.append("tcgen05.st.sync.aligned.32x32b.x2.b32 [$0], {p0,p1};")
         if ool_cold:
             code.append("@!is_unit bra.uni L_cold_g1a; L_swq_1a:")
@@ -363,7 +363,7 @@ def _swiglu_oai_x64_tanh_opt(
                 code.append("mov.b32 p0, {nibble0,nibble1,nibble2,nibble3};")
             elif p == 7:
                 code.append("mov.b32 p1, {nibble0,nibble1,nibble2,nibble3};")
-                if use_sttm_x2:
+                if use_split_tmem_st:
                     code.append("tcgen05.st.sync.aligned.32x32b.x2.b32 [$0], {p0,p1};")
             code.append(finish_pair(8 + p, f"h{i}", f"h{i + 1}"))
             if p + 1 < 8:
@@ -402,7 +402,7 @@ def _swiglu_oai_x64_tanh_opt(
             "shl.b32 sf1, sf1, 8; or.b32 sf0, sf0, sf1; st.shared.b16 [$1], sf0;"
         )
     if static_z_in_tmem:
-        if use_sttm_x2:
+        if use_split_tmem_st:
             code.append("tcgen05.st.sync.aligned.32x32b.x2.b32 [$0+2], {p2,p3};")
         else:
             code.append("tcgen05.st.sync.aligned.32x32b.x4.b32 [$0], {p0,p1,p2,p3};")
