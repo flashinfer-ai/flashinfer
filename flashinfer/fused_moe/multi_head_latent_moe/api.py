@@ -102,11 +102,19 @@ def _quantized_module(precision, device):
         from . import _fp8
 
         return _fp8
-    if precision == "mxfp8" and cc in ((9, 0), (10, 0), (10, 3), (12, 0)):
+    if precision == "mxfp8" and cc in ((10, 0), (10, 3)):
+        from . import _blackwell_fused
+
+        return _blackwell_fused.mxfp8_backend
+    if precision == "mxfp8" and cc in ((9, 0), (12, 0)):
         from . import _mxfp8
 
         return _mxfp8
-    if precision == "nvfp4" and cc in ((10, 0), (10, 3), (12, 0)):
+    if precision == "nvfp4" and cc in ((10, 0), (10, 3)):
+        from . import _blackwell_fused
+
+        return _blackwell_fused.nvfp4_backend
+    if precision == "nvfp4" and cc == (12, 0):
         from . import _nvfp4
 
         return _nvfp4
@@ -453,6 +461,19 @@ def multi_head_latent_moe(
     x = x.contiguous()
     if x.data_ptr() % 16:
         x = x.clone()
+    if weights.quantization != "bf16" and hasattr(backend, "run_full"):
+        with torch.cuda.device(device):
+            out, idx, probs = backend.run_full(
+                x,
+                weights.router3,
+                expert_bias,
+                weights.experts,
+                route_scale=route_scale,
+                norm_eps=norm_eps,
+            )
+        if return_routing:
+            return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
+        return out
     if (
         weights.quantization == "bf16"
         and weights.backend == "sm100"
