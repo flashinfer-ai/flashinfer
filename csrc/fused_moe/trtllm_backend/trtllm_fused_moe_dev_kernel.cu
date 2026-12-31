@@ -1628,17 +1628,92 @@ __global__ void __launch_bounds__(smallBatchThreads(KernelParams::TopKUnrollFact
   int const group = threadIdx.x / ThreadsPerRow;
 
   static_assert(Slots <= Threads);
+  constexpr bool CanCompact = Inputs == 2 && Slots > 32;
+  constexpr int CompactSlots = 32;
+  int const outCol = col + threadIdx.x * Elems;
+  int const copyCol = col + laneCol;
+  Acc acc;
+  acc.fill(0.f);
+  auto accumulate = [&](int k) {
+    Acc x = arrayConvert<Input, Acc>(reinterpret_cast<Input const*>(rows[0][k])[threadIdx.x]);
+    if constexpr (KernelParams::UseSecondInput) {
+      x = x + arrayConvert<Input, Acc>(reinterpret_cast<Input const*>(rows[1][k])[threadIdx.x]);
+    }
+    acc = acc + weights[k] * x;
+  };
+  auto store = [&]() {
+    *reinterpret_cast<Output*>(params.outPtr + token * params.hiddenDim + outCol) =
+        arrayConvert<Acc, Output>(acc);
+  };
+
   int indices[Steps];
+  bool local = false;
+  if constexpr (CanCompact) {
+    // Each warp reads the same routes so it can rank local slots without a block scan.
+    static_assert(Threads == 64 && Slots <= 64);
+    int const warpLane = threadIdx.x % 32;
+    int const first = params.expandedIdxToPermutedIdx[base + warpLane];
+    int const second =
+        warpLane + 32 < params.topK ? params.expandedIdxToPermutedIdx[base + warpLane + 32] : -1;
+    unsigned const lo = __ballot_sync(0xffffffff, first != -1);
+    unsigned const hi = __ballot_sync(0xffffffff, second != -1);
+    int const count = __popc(lo) + __popc(hi);
+    if (count <= CompactSlots) {
+      __shared__ int order[CompactSlots];
+      int const slot = threadIdx.x;
+      int const id = slot < 32 ? first : second;
+      if (id != -1) {
+        unsigned const mask = slot < 32 ? lo : hi;
+        int const rank = (slot < 32 ? 0 : __popc(lo)) + __popc(mask & ((1u << warpLane) - 1));
+        order[rank] = id;
+        weights[rank] = params.expertWeightsPtr ? float(params.expertWeightsPtr[base + slot]) : 1.f;
+      }
+      __syncthreads();
 #pragma unroll
-  for (int i = 0; i < Steps; ++i) {
-    int const k = group + i * RowsPerStep;
-    indices[i] = k < params.topK ? params.expandedIdxToPermutedIdx[base + k] : -1;
+      for (int k = group; k < CompactSlots; k += RowsPerStep) {
+        if (k < count && copyCol < params.hiddenDim) {
+          int64_t const offset = int64_t(order[k]) * params.hiddenDimPadded + copyCol;
+          __pipeline_memcpy_async(&rows[0][k][lane], params.inPtr + offset, 16);
+          __pipeline_memcpy_async(&rows[1][k][lane], params.inPtr2 + offset, 16);
+        }
+      }
+      __pipeline_commit();
+      __pipeline_wait_prior(0);
+      __syncthreads();
+      if (outCol >= params.hiddenDim || (count == 0 && !params.zeroRowsWithoutLocalExpert)) {
+        return;
+      }
+#pragma unroll 4
+      for (int k = 0; k < count; ++k) {
+        accumulate(k);
+      }
+      store();
+      return;
+    }
+#pragma unroll
+    for (int i = 0; i < Steps; ++i) {
+      int const k = group + i * RowsPerStep;
+      indices[i] = __shfl_sync(0xffffffff, k < 32 ? first : second, k % 32);
+    }
+    local = (threadIdx.x < 32 ? first : second) != -1;
+  } else {
+#pragma unroll
+    for (int i = 0; i < Steps; ++i) {
+      int const k = group + i * RowsPerStep;
+      indices[i] = k < params.topK ? params.expandedIdxToPermutedIdx[base + k] : -1;
+    }
   }
 #pragma unroll
   for (int i = 0; i < Steps; ++i) {
     int const k = group + i * RowsPerStep;
-    bool const valid = indices[i] != -1 && col + laneCol < params.hiddenDim;
-    int64_t const offset = valid ? int64_t(indices[i]) * params.hiddenDimPadded + col + laneCol : 0;
+    bool const valid = indices[i] != -1 && copyCol < params.hiddenDim;
+    int64_t offset;
+    if constexpr (CanCompact) {
+      int const safeCol = copyCol < params.hiddenDim ? copyCol : 0;
+      offset = int64_t(max(indices[i], 0)) * params.hiddenDimPadded + safeCol;
+    } else {
+      offset = valid ? int64_t(indices[i]) * params.hiddenDimPadded + copyCol : 0;
+    }
     __pipeline_memcpy_async(&rows[0][k][lane], params.inPtr + offset, 16, valid ? 0 : 16);
     if constexpr (KernelParams::UseSecondInput) {
       __pipeline_memcpy_async(&rows[1][k][lane], params.inPtr2 + offset, 16, valid ? 0 : 16);
@@ -1646,41 +1721,36 @@ __global__ void __launch_bounds__(smallBatchThreads(KernelParams::TopKUnrollFact
   }
   __pipeline_commit();
 
-  bool local = false;
   if (threadIdx.x < Slots) {
     int const k = threadIdx.x;
-    local = k < params.topK && params.expandedIdxToPermutedIdx[base + k] != -1;
+    if constexpr (!CanCompact) {
+      local = k < params.topK && params.expandedIdxToPermutedIdx[base + k] != -1;
+    }
     // A zero-filled row times -0 preserves either sign of a zero accumulator.
     weights[k] =
         local ? (params.expertWeightsPtr ? float(params.expertWeightsPtr[base + k]) : 1.f) : -0.f;
   }
   __pipeline_wait_prior(0);
-  bool const hasLocalExpert = __syncthreads_or(local);
+  bool hasLocalExpert = true;
+  if constexpr (CanCompact) {
+    __syncthreads();
+  } else {
+    hasLocalExpert = __syncthreads_or(local);
+  }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   if constexpr (KernelParams::UsePdl && Inputs == 1 && Slots > 16) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
-  int const outCol = col + threadIdx.x * Elems;
   if (outCol >= params.hiddenDim || (!hasLocalExpert && !params.zeroRowsWithoutLocalExpert)) {
     return;
   }
-
-  Acc acc;
-  acc.fill(0.f);
 #pragma unroll
   for (int k = 0; k < Slots; ++k) {
-    Acc x = arrayConvert<Input, Acc>(reinterpret_cast<Input const*>(rows[0][k])[threadIdx.x]);
-    if constexpr (KernelParams::UseSecondInput) {
-      x = x + arrayConvert<Input, Acc>(reinterpret_cast<Input const*>(rows[1][k])[threadIdx.x]);
-    }
-    acc = acc + weights[k] * x;
+    accumulate(k);
   }
-  *reinterpret_cast<Output*>(params.outPtr + token * params.hiddenDim + outCol) =
-      arrayConvert<Acc, Output>(acc);
+  store();
 }
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
 
 // Up to eight slots fit in registers without staging the rows in shared memory.
 constexpr int ORDERED_FINALIZE_THREADS = 128;
