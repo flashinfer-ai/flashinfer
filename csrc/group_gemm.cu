@@ -22,7 +22,8 @@ using namespace flashinfer::group_gemm;
 
 void CutlassSegmentGEMM(TensorView workspace_buffer, TensorView all_problems, TensorView x_ptr,
                         TensorView w_ptr, TensorView y_ptr, TensorView x_ld, TensorView w_ld,
-                        TensorView y_ld, TensorView empty_x_data, bool weight_column_major) {
+                        TensorView y_ld, TensorView y, TensorView empty_x_data,
+                        bool weight_column_major) {
   unsigned int batch_size = x_ptr.size(0);
 
   ffi::CUDADeviceGuard device_guard(workspace_buffer.device().device_id);
@@ -31,8 +32,9 @@ void CutlassSegmentGEMM(TensorView workspace_buffer, TensorView all_problems, Te
     using cutlass_t = cutlass_dtype_t<c_type>;
     auto status = CutlassSegmentGEMMRun<cutlass_t>(
         workspace_buffer.data_ptr(), get_element_size(workspace_buffer) * workspace_buffer.size(0),
-        all_problems.data_ptr(), batch_size, x_ptr.data_ptr(), w_ptr.data_ptr(), y_ptr.data_ptr(),
-        x_ld.data_ptr(), w_ld.data_ptr(), y_ld.data_ptr(), weight_column_major, stream);
+        all_problems.data_ptr(), batch_size, y.size(0), y.size(1), x_ptr.data_ptr(),
+        w_ptr.data_ptr(), y_ptr.data_ptr(), x_ld.data_ptr(), w_ld.data_ptr(), y_ld.data_ptr(),
+        weight_column_major, stream);
     TVM_FFI_ICHECK(status == cudaSuccess)
         << "Failed to run CutlassSegmentGEMM: " << cudaGetErrorString(status);
     return true;
