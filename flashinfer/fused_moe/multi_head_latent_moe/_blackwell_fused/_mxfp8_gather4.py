@@ -1647,7 +1647,14 @@ def fast_quantize_gather4_mxfp8(
     else:
         raise ValueError(f"x_ef must be a bool or None, got {x_ef!r}")
     if rows_per_warp is None:
-        resolved_rpw = 2 if (warps == 4 and n_rows >= 2) else 1
+        resolved_rpw = (
+            2
+            if (
+                (warps == 4 and n_rows >= 2)
+                or (warps == 8 and n_rows > _QG4_X_EF_MAX_ROWS)
+            )
+            else 1
+        )
     elif (
         isinstance(rows_per_warp, int)
         and not isinstance(rows_per_warp, bool)

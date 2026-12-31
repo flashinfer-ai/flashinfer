@@ -69,7 +69,11 @@ _BF16_IDESC_1CTA = (
     (1 << 4) | (1 << 7) | (1 << 10) | ((_N_PAIR // 8) << 17) | ((_M_CTA // 16) << 24)
 )
 _EVICT_NORMAL = 0x1000000000000000
+_EVICT_FIRST = 0x12F0000000000000
 _EVICT_LAST = 0x14F0000000000000
+# Above 4096 rows, mRecv [W, M, width] (>64 MiB) + 32 MiB W_merge strip exceeds per-die L2;
+# evicting streaming A protects W_merge (_EVICT_LAST) and epilogue residual streams.
+_UNPACK_A_EF_MIN_ROWS = 4096
 
 _STAGES_1CTA = 4  # 4 * (16 KiB A + 32 KiB B) = 192 KiB SMEM (< 227 KiB SM103 limit)
 _B_BYTES_1CTA = _N_PAIR * _K_BYTES  # 32,768 bytes
@@ -853,6 +857,7 @@ class FusedUnpackMergeSm103:
         add_residuals: bool = True,
         stages: int = _STAGES,
         group_n: int = _MERGE_GROUP_N,
+        a_evict_first: bool = False,
     ):
         if peers not in (4, 8) or peers * width != 8192 or width % _K_TILE != 0:
             raise ValueError("Expected HP4 (4x2048) or HP8 (8x1024) layout")
@@ -860,6 +865,8 @@ class FusedUnpackMergeSm103:
             raise ValueError("n_dim must be a positive multiple of 256")
         if group_n <= 0:
             raise ValueError("group_n must be positive")
+        if not isinstance(a_evict_first, bool):
+            raise ValueError("a_evict_first must be a bool")
         stages = _validate_stages(stages, _STAGES)
         self.peers = peers
         self.width = width
@@ -871,6 +878,7 @@ class FusedUnpackMergeSm103:
         self.add_residuals = add_residuals
         self.stages = stages
         self.group_n = group_n
+        self.a_policy = _EVICT_FIRST if a_evict_first else _EVICT_NORMAL
         self.storage = stages * _STAGE_BYTES
         self.full_off = 0
         self.empty_off = stages
@@ -1022,7 +1030,7 @@ class FusedUnpackMergeSm103:
                                 (lk_bytes, m_cta, Int32(peer)),
                                 full_addr,
                                 None,
-                                _EVICT_NORMAL,
+                                self.a_policy,
                             )
                             _transfer(
                                 b_dst,
@@ -1486,6 +1494,7 @@ class FusedUnpackMerge2CtaN192Sm103:
         add_residuals: bool = True,
         stages: int = _STAGES_N192,
         group_n: int = _MERGE_GROUP_N_192,
+        a_evict_first: bool = True,
     ):
         if peers not in (4, 8) or peers * width != 8192 or width % _K_TILE != 0:
             raise ValueError("Expected HP4 (4x2048) or HP8 (8x1024) layout")
@@ -1493,6 +1502,8 @@ class FusedUnpackMerge2CtaN192Sm103:
             raise ValueError("n_dim must be a positive multiple of 192")
         if group_n <= 0:
             raise ValueError("group_n must be positive")
+        if not isinstance(a_evict_first, bool):
+            raise ValueError("a_evict_first must be a bool")
         stages = _validate_stages(stages, _STAGES_N192)
         self.peers = peers
         self.width = width
@@ -1504,6 +1515,7 @@ class FusedUnpackMerge2CtaN192Sm103:
         self.add_residuals = add_residuals
         self.stages = stages
         self.group_n = group_n
+        self.a_policy = _EVICT_FIRST if a_evict_first else _EVICT_NORMAL
         self.storage = stages * _STAGE_BYTES_192
         self.full_off = 0
         self.empty_off = stages
@@ -1655,7 +1667,7 @@ class FusedUnpackMerge2CtaN192Sm103:
                                 (lk_bytes, m_cta, Int32(peer)),
                                 full_addr,
                                 None,
-                                _EVICT_NORMAL,
+                                self.a_policy,
                             )
                             _transfer(
                                 b_dst,
@@ -2138,7 +2150,9 @@ def _compile_split_pack(arch, peers, width, k_dim, stages, group_n):
 
 
 @cache
-def _compile_unpack_merge(arch, peers, width, n_dim, add_residuals, stages, group_n):
+def _compile_unpack_merge(
+    arch, peers, width, n_dim, add_residuals, stages, group_n, a_evict_first=False
+):
     def vec():
         return cute.runtime.make_fake_compact_tensor(
             cutlass.BFloat16, (cute.sym_int64(divisibility=64),), assumed_align=16
@@ -2150,7 +2164,9 @@ def _compile_unpack_merge(arch, peers, width, n_dim, add_residuals, stages, grou
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     t0 = perf_counter()
     fn = cute.compile(
-        FusedUnpackMergeSm103(peers, width, n_dim, add_residuals, stages, group_n),
+        FusedUnpackMergeSm103(
+            peers, width, n_dim, add_residuals, stages, group_n, a_evict_first
+        ),
         vec(),
         vec(),
         vec(),
@@ -2163,12 +2179,13 @@ def _compile_unpack_merge(arch, peers, width, n_dim, add_residuals, stages, grou
         options=f"--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_{arch[0]}{arch[1]}a",
     )
     _LOG.info(
-        "compile fused_unpack_merge peers=%s width=%s add=%s stages=%s gn=%s sm%s%s %.3f s",
+        "compile fused_unpack_merge peers=%s width=%s add=%s stages=%s gn=%s a_ef=%s sm%s%s %.3f s",
         peers,
         width,
         add_residuals,
         stages,
         group_n,
+        int(a_evict_first),
         *arch,
         perf_counter() - t0,
     )
@@ -2217,7 +2234,7 @@ def _compile_unpack_merge_1cta(
 
 @cache
 def _compile_unpack_merge_n192(
-    arch, peers, width, n_dim, add_residuals, stages, group_n
+    arch, peers, width, n_dim, add_residuals, stages, group_n, a_evict_first=True
 ):
     def vec():
         return cute.runtime.make_fake_compact_tensor(
@@ -2231,7 +2248,7 @@ def _compile_unpack_merge_n192(
     t0 = perf_counter()
     fn = cute.compile(
         FusedUnpackMerge2CtaN192Sm103(
-            peers, width, n_dim, add_residuals, stages, group_n
+            peers, width, n_dim, add_residuals, stages, group_n, a_evict_first
         ),
         vec(),
         vec(),
@@ -2245,12 +2262,13 @@ def _compile_unpack_merge_n192(
         options=f"--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_{arch[0]}{arch[1]}a",
     )
     _LOG.info(
-        "compile fused_unpack_merge_n192 peers=%s width=%s add=%s stages=%s gn=%s sm%s%s %.3f s",
+        "compile fused_unpack_merge_n192 peers=%s width=%s add=%s stages=%s gn=%s a_ef=%s sm%s%s %.3f s",
         peers,
         width,
         add_residuals,
         stages,
         group_n,
+        int(a_evict_first),
         *arch,
         perf_counter() - t0,
     )
@@ -2419,12 +2437,16 @@ def fused_unpack_merge(
     group_n: int | None = None,
     use_1cta: bool | None = None,
     use_n192: bool | None = None,
+    a_evict_first: bool | None = None,
 ) -> torch.Tensor:
     """Compute F.linear(recv.transpose(0, 1).contiguous().view(M, 8192), weight) (+ shared + specific).
 
     When ``use_1cta`` and ``use_n192`` are ``None``, automatically dispatches 1-CTA 128x256
     (wave lift >= 15%), 2-CTA 256x192 (wave lift >= 5% for ``rows <= 32768``), or 2-CTA 256x256.
     Pass ``use_1cta=False, use_n192=False`` to force the 2-CTA 256x256 path explicitly.
+    ``a_evict_first`` controls TMA ``L2::evict_first`` on ``recv`` for the 2-CTA paths
+    (defaults to ``True`` for 2-CTA 256x192 and ``rows > 4096`` for 2-CTA 256x256; ignored on
+    auto-selected 1-CTA and rejected if combined with explicit ``use_1cta=True``).
     """
     if (
         not recv.is_cuda
@@ -2463,6 +2485,12 @@ def fused_unpack_merge(
         raise ValueError("use_1cta must be a bool or None")
     if use_n192 is not None and not isinstance(use_n192, bool):
         raise ValueError("use_n192 must be a bool or None")
+    if a_evict_first is not None and not isinstance(a_evict_first, bool):
+        raise ValueError("a_evict_first must be a bool or None")
+    if use_1cta is True and a_evict_first is True:
+        raise ValueError(
+            "a_evict_first=True is only supported on 2-CTA unpack-merge paths"
+        )
     if use_1cta is True and use_n192 is True:
         raise ValueError("use_1cta and use_n192 cannot both be True")
     if use_n192 is True and n_dim % _N_PAIR_192 != 0:
@@ -2546,11 +2574,12 @@ def fused_unpack_merge(
             _STAGES_N192 if stages is None else stages, _STAGES_N192
         )
         eff_gn = _MERGE_GROUP_N_192 if group_n is None else group_n
+        eff_a_ef = True if a_evict_first is None else a_evict_first
         m_tiles = (rows + _M_PAIR - 1) // _M_PAIR
         total_units = m_tiles * (n_dim // _N_PAIR_192)
         grid_ctas = _grid_ctas(recv.device, total_units)
         _compile_unpack_merge_n192(
-            arch, peers, width, n_dim, add_residuals, eff_stages, eff_gn
+            arch, peers, width, n_dim, add_residuals, eff_stages, eff_gn, eff_a_ef
         )(
             recv.view(-1),
             weight.view(-1),
@@ -2564,11 +2593,14 @@ def fused_unpack_merge(
     else:
         eff_stages = _validate_stages(_STAGES if stages is None else stages, _STAGES)
         eff_gn = _MERGE_GROUP_N if group_n is None else group_n
+        eff_a_ef = (
+            (rows > _UNPACK_A_EF_MIN_ROWS) if a_evict_first is None else a_evict_first
+        )
         m_tiles = (rows + _M_PAIR - 1) // _M_PAIR
         total_units = m_tiles * (n_dim // _N_PAIR)
         grid_ctas = _grid_ctas(recv.device, total_units)
         _compile_unpack_merge(
-            arch, peers, width, n_dim, add_residuals, eff_stages, eff_gn
+            arch, peers, width, n_dim, add_residuals, eff_stages, eff_gn, eff_a_ef
         )(
             recv.view(-1),
             weight.view(-1),

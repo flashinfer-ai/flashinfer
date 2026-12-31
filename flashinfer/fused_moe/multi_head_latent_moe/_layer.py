@@ -479,6 +479,7 @@ class MultiHeadLatentMoELayer:
             norm_eps=self.norm_eps,
             fc2_output_format=self.fc2_output_format,
             deterministic=self.deterministic,
+            co_resident=self.overlap,
         )
 
     def _exchange_in(

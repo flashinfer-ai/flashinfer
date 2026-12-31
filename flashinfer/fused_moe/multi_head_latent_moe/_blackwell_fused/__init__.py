@@ -22,6 +22,7 @@ from ._dispatch import (
     fast_scan_and_gain,
 )
 from ._mxfp8_gather4 import (
+    _QG4_X_EF_MAX_ROWS,
     _compile_grouped_mxfp8_gather4,
     encode_mxfp8_gather4_tma_bytes,
     fast_quantize_gather4_mxfp8,
@@ -589,6 +590,7 @@ class _Mxfp8Backend:
         norm_eps: float,
         fc2_output_format: Literal["bf16", "int8_b64"] = "bf16",
         deterministic: bool = True,
+        co_resident: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if fc2_output_format not in ("bf16", "int8_b64"):
             raise ValueError(
@@ -642,6 +644,12 @@ class _Mxfp8Backend:
             q_sf = torch.empty(
                 (tokens * heads, dim // 32), dtype=torch.uint8, device=device
             )
+            q_warps = 8 if co_resident else 4
+            mx_q_warps = (
+                4
+                if (co_resident and heads == 2 and flat.size(0) <= _QG4_X_EF_MAX_ROWS)
+                else q_warps
+            )
             fast_quantize_gather4_mxfp8(
                 flat,
                 idx,
@@ -652,7 +660,7 @@ class _Mxfp8Backend:
                 q_src,
                 q_sf,
                 heads=heads,
-                warps=4,
+                warps=mx_q_warps,
             )
             del ranks, offs
             if out_int8:

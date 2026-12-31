@@ -360,3 +360,150 @@ def test_dense_swiglu7_nan_propagation():
     w_up = torch.ones((4096, 6144), device="cuda", dtype=torch.bfloat16) * 0.01
     out_gu = fused_gate_up_swiglu7(x_nan, w_up, counter=make_counter())
     assert torch.isnan(out_gu[0]).all()
+
+
+@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
+def test_fused_unpack_merge_a_evict_first_parity_and_guards():
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._fused_outer import (
+        fused_unpack_merge,
+        make_counter,
+    )
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(777)
+    w_merge = torch.randn(
+        (6144, 8192), dtype=torch.bfloat16, device=device, generator=rng
+    ).mul_(8192**-0.5)
+    cnt = make_counter(device)
+    recv_small = torch.randn(
+        (8, 64, 1024), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    with pytest.raises(ValueError, match="a_evict_first"):
+        fused_unpack_merge(recv_small, w_merge, a_evict_first="bad")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="a_evict_first"):
+        fused_unpack_merge(recv_small, w_merge, a_evict_first=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="a_evict_first"):
+        fused_unpack_merge(recv_small, w_merge, use_1cta=True, a_evict_first=True)
+
+    for rows_ef in (64, 4096, 4097):
+        recv_ef = torch.randn(
+            (8, rows_ef, 1024), dtype=torch.bfloat16, device=device, generator=rng
+        )
+        sh_ef = torch.randn(
+            (rows_ef, 6144), dtype=torch.bfloat16, device=device, generator=rng
+        )
+        sp_ef = torch.randn(
+            (rows_ef, 6144), dtype=torch.bfloat16, device=device, generator=rng
+        )
+        for use_n192_flag in (False, True):
+            o_norm = fused_unpack_merge(
+                recv_ef,
+                w_merge,
+                sh_ef,
+                sp_ef,
+                counter=cnt,
+                use_1cta=False,
+                use_n192=use_n192_flag,
+                a_evict_first=False,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(cnt, torch.zeros_like(cnt))
+            o_ef = fused_unpack_merge(
+                recv_ef,
+                w_merge,
+                sh_ef,
+                sp_ef,
+                counter=cnt,
+                use_1cta=False,
+                use_n192=use_n192_flag,
+                a_evict_first=True,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(cnt, torch.zeros_like(cnt))
+            o_auto = fused_unpack_merge(
+                recv_ef,
+                w_merge,
+                sh_ef,
+                sp_ef,
+                counter=cnt,
+                use_1cta=False,
+                use_n192=use_n192_flag,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(cnt, torch.zeros_like(cnt))
+            assert torch.equal(o_norm.view(torch.int16), o_ef.view(torch.int16))
+            assert torch.equal(o_norm.view(torch.int16), o_auto.view(torch.int16))
+
+
+@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
+def test_mxfp8_gather4_warps8_rpw_parity():
+    from flashinfer.fused_moe.multi_head_latent_moe import _plan_cute
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._dispatch import (
+        fast_scan,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._mxfp8_gather4 import (
+        fast_quantize_gather4_mxfp8,
+    )
+
+    device = torch.device("cuda")
+    rng = torch.Generator(device=device).manual_seed(909)
+    tokens, heads, dim, experts, top_k = 128, 2, 512, 256, 8
+    flat_x = torch.randn(
+        (tokens * heads, dim), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    idx = torch.randint(
+        0,
+        experts,
+        (tokens * heads, top_k),
+        dtype=torch.int32,
+        device=device,
+        generator=rng,
+    )
+    counts = torch.zeros(heads * experts, dtype=torch.int32, device=device)
+    ranks = torch.empty_like(idx)
+    idx_h = idx.view(tokens, heads, top_k).cpu()
+    rk_h = torch.empty_like(idx_h)
+    for h_i in range(heads):
+        seen = [0] * experts
+        for t_i in range(tokens):
+            for k_i in range(top_k):
+                e = int(idx_h[t_i, h_i, k_i])
+                rk_h[t_i, h_i, k_i] = seen[e]
+                seen[e] += 1
+        counts[h_i * experts : (h_i + 1) * experts] = torch.tensor(
+            seen, dtype=torch.int32, device=device
+        )
+    ranks.copy_(rk_h.view_as(ranks).to(device))
+    offs = torch.empty_like(counts)
+    ends = torch.empty_like(counts)
+    fast_scan(counts, offs, ends)
+    cap = _plan_cute.max_sorted_rows(tokens * heads * top_k, heads * experts, 128)
+
+    def _run(warps: int, rpw: int | None):
+        pos = torch.empty(tokens * heads * top_k, dtype=torch.int32, device=device)
+        src = torch.zeros(cap, dtype=torch.int32, device=device)
+        q_src = torch.empty((tokens * heads, dim), dtype=torch.uint8, device=device)
+        q_sf = torch.empty(
+            (tokens * heads, dim // 32), dtype=torch.uint8, device=device
+        )
+        fast_quantize_gather4_mxfp8(
+            flat_x,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos,
+            src,
+            q_src,
+            q_sf,
+            heads=heads,
+            warps=warps,
+            rows_per_warp=rpw,
+        )
+        torch.cuda.synchronize()
+        return pos, src, q_src, q_sf
+
+    ref = _run(4, 1)
+    for w, rpw in ((4, 2), (8, 1), (8, 2), (8, None)):
+        cand = _run(w, rpw)
+        for a, b in zip(ref, cand, strict=True):
+            assert torch.equal(a, b)
