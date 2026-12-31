@@ -35,16 +35,12 @@ PAGE = 16
 def _call_cubin_prefill(q_dtype, k_dtype, v_dtype):
     pages_per_seq = SEQ // PAGE
     q = torch.zeros(BATCH * SEQ, HEADS, HEAD_DIM, dtype=q_dtype)
-    k_cache = torch.zeros(
-        BATCH * pages_per_seq, HEADS, PAGE, HEAD_DIM, dtype=k_dtype
-    )
-    v_cache = torch.zeros(
-        BATCH * pages_per_seq, HEADS, PAGE, HEAD_DIM, dtype=v_dtype
-    )
+    k_cache = torch.zeros(BATCH * pages_per_seq, HEADS, PAGE, HEAD_DIM, dtype=k_dtype)
+    v_cache = torch.zeros(BATCH * pages_per_seq, HEADS, PAGE, HEAD_DIM, dtype=v_dtype)
     actual_seq_lens = torch.full((BATCH, 1, 1, 1), SEQ, dtype=torch.int32)
-    block_tables = torch.arange(
-        BATCH * pages_per_seq, dtype=torch.int32
-    ).view(BATCH, pages_per_seq)
+    block_tables = torch.arange(BATCH * pages_per_seq, dtype=torch.int32).view(
+        BATCH, pages_per_seq
+    )
 
     return cudnn_batch_prefill_with_kv_cache(
         q,
