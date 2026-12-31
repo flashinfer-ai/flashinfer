@@ -15547,14 +15547,14 @@ def _validate_group_gemm_scales(
         raise ValueError(
             f"a_scale.shape[1] must equal {sf_k}, but got {a_scale.shape[1]}"
         )
-    min_b_scale_rows = ((n + 127) // 128) * 128
+    expected_b_scale_rows = ((n + 127) // 128) * 128
     if b_scale.shape[0] != num_groups:
         raise ValueError(
             f"b_scale.shape[0] must equal num_groups ({num_groups}), but got {b_scale.shape[0]}"
         )
-    if b_scale.shape[1] < min_b_scale_rows:
+    if b_scale.shape[1] != expected_b_scale_rows:
         raise ValueError(
-            f"b_scale.shape[1] must be at least {min_b_scale_rows}, but got {b_scale.shape[1]}"
+            f"b_scale.shape[1] must equal {expected_b_scale_rows}, but got {b_scale.shape[1]}"
         )
     if b_scale.shape[2] != sf_k:
         raise ValueError(
@@ -15703,7 +15703,7 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
 
     b_scale: torch.Tensor
         Row-major scale tensor for b, shape ``(batch_size, n_padded, k // 32)``, data type is ``torch.uint8``.
-        ``n_padded >= ((n + 127) // 128) * 128``.
+        ``n_padded == ((n + 127) // 128) * 128``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -15958,7 +15958,7 @@ def group_gemm_nvfp4_nt_groupwise(
 
     b_scale: torch.Tensor
         Row-major scale tensor for b, shape ``(batch_size, n_padded, k // 16)``, data type is ``torch.uint8``.
-        ``n_padded >= ((n + 127) // 128) * 128``.
+        ``n_padded == ((n + 127) // 128) * 128``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -15996,14 +15996,6 @@ def group_gemm_nvfp4_nt_groupwise(
     Each value in ``m_indptr`` should be padded to a multiple of 4 before calling this function,
     to accommodate the kernel's requirement.
     """
-    int_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_nvfp4_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
-    )
-    float_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_nvfp4_nt_groupwise_float_workspace",
-        DEFAULT_WORKSPACE_SIZE,
-        a.device,
-    )
     # Determine out_dtype if not specified
     if out is None:
         if out_dtype is None:
@@ -16021,6 +16013,15 @@ def group_gemm_nvfp4_nt_groupwise(
 
     if a.shape[0] == 0 or b.shape[0] == 0:
         return out
+
+    int_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_nvfp4_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    )
+    float_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_nvfp4_nt_groupwise_float_workspace",
+        DEFAULT_WORKSPACE_SIZE,
+        a.device,
+    )
 
     if alpha is None:
         # empty torch tensor

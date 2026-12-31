@@ -198,17 +198,18 @@ def test_b_scale_and_a_scale_shape_validation(
     _patch_capability(monkeypatch, (12, 0))
     raw = _raw(checker)
 
-    a, b, a_scale, b_scale, m_indptr = inputs_factory(
-        cum_m=256,
-        n=64,
-        k=128,
-        num_groups=2,
-        a_scale_rows=384,
-        b_scale_rows=64,
-        sf_k=sf_k,
-    )
-    with pytest.raises(ValueError, match=r"b_scale.shape\[1\] must be at least 128"):
-        raw(a, b, a_scale, b_scale, m_indptr)
+    for bad_b_scale_rows in (64, 256):
+        a, b, a_scale, b_scale, m_indptr = inputs_factory(
+            cum_m=256,
+            n=64,
+            k=128,
+            num_groups=2,
+            a_scale_rows=384,
+            b_scale_rows=bad_b_scale_rows,
+            sf_k=sf_k,
+        )
+        with pytest.raises(ValueError, match=r"b_scale.shape\[1\] must equal 128"):
+            raw(a, b, a_scale, b_scale, m_indptr)
 
     a, b, a_scale, b_scale, m_indptr = inputs_factory(
         cum_m=256,
@@ -436,3 +437,16 @@ def test_empty_batch_cases(
     b_scale = _fake((0, 128, sf_k), dtype=torch.uint8)
     m_indptr = _fake((1,), dtype=torch.int32)
     assert raw(a, b, a_scale, b_scale, m_indptr)
+
+    def _forbid_workspace(*_args, **_kwargs):
+        raise AssertionError("workspace buffer must not be allocated on empty batch")
+
+    monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", _forbid_workspace)
+    api = (
+        gemm_base.group_gemm_mxfp8_mxfp4_nt_groupwise
+        if inputs_factory is _mxfp4_inputs
+        else gemm_base.group_gemm_nvfp4_nt_groupwise
+    )
+    empty_out = _fake((0, 128), dtype=torch.bfloat16)
+    assert api(*args, out=empty_out) is empty_out
+    assert api(a, b, a_scale, b_scale, m_indptr, out=empty_out) is empty_out

@@ -151,8 +151,8 @@ void CutlassGroupGemmMXFP4GroupwiseScaledSM120(TensorView int_workspace_buffer,
       << "a_scale.shape[1] must equal " << sf_k << ", but got " << SFA.size(1);
   TVM_FFI_ICHECK_EQ(SFB.size(0), num_groups)
       << "b_scale.shape[0] must equal " << num_groups << ", but got " << SFB.size(0);
-  TVM_FFI_ICHECK_GE(SFB.size(1), sf_n)
-      << "b_scale.shape[1] must be at least " << sf_n << ", but got " << SFB.size(1);
+  TVM_FFI_ICHECK_EQ(SFB.size(1), sf_n)
+      << "b_scale.shape[1] must equal " << sf_n << ", but got " << SFB.size(1);
   TVM_FFI_ICHECK_EQ(SFB.size(2), sf_k)
       << "b_scale.shape[2] must equal " << sf_k << ", but got " << SFB.size(2);
   if (cum_m == 0 || num_groups == 0) {
