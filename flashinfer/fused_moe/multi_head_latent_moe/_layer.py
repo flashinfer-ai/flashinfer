@@ -59,9 +59,14 @@ def _validate_modality_runs(
     runs: list[tuple[int, int, int]] = []
     cursor = 0
     for item in modality_runs:
-        if len(item) != 3:
+        if (
+            isinstance(item, torch.Tensor)
+            or not isinstance(item, Sequence)
+            or len(item) != 3
+        ):
             raise ValueError(
-                f"Each modality run must be a 3-tuple (start, count, modality_id), got {item!r}"
+                "Each modality run must be a 3-tuple (start, count, modality_id), "
+                f"got {type(item).__name__}"
             )
         s, c, m = item
         if (
@@ -568,7 +573,7 @@ class MultiHeadLatentMoELayer:
                     f"{expected_runs!r}"
                 )
             local_rows = rows
-        except (TypeError, ValueError) as exc:
+        except (AttributeError, TypeError, ValueError) as exc:
             local_err = exc
 
         header = torch.tensor([local_rows], dtype=torch.int64, device=self.device)
@@ -592,6 +597,8 @@ class MultiHeadLatentMoELayer:
         modality_ids: torch.Tensor,
         modality_runs: Sequence[tuple[int, int, int]],
     ) -> tuple[int, list[tuple[int, int, int]]]:
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"Expected torch.Tensor for x, got {type(x).__name__}")
         if (
             not x.is_cuda
             or x.device != self.device
@@ -608,6 +615,10 @@ class MultiHeadLatentMoELayer:
         rows = x.shape[0]
         if not (0 < rows <= self.max_local_rows):
             raise ValueError(f"Expected 0 < rows <= {self.max_local_rows}, got {rows}")
+        if not isinstance(modality_ids, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor for modality_ids, got {type(modality_ids).__name__}"
+            )
         if (
             not modality_ids.is_cuda
             or modality_ids.device != self.device

@@ -222,16 +222,39 @@ class P2PExchange:
             ) from alloc_err
         assert symm_mem is not None and sig_t is not None and buf_t is not None
 
+        # Phase B1: rendezvous(_sig) with its own collective consensus before entering
+        # rendezvous(_buf), so a rank failing the first rendezvous cannot enter all_reduce
+        # while peers enter the second rendezvous.
         ok.zero_()
         sig_hdl = None
-        buf_hdl = None
-        peer_sig_ptrs: torch.Tensor | None = None
-        peer_buf_ptrs: tuple[int, ...] | None = None
-        tracked = 0
         rdv_err: Exception | None = None
         try:
             with _short_tmpdir():
                 sig_hdl = symm_mem.rendezvous(sig_t, group=group)
+            ok.fill_(1)
+        except Exception as exc:
+            rdv_err = exc
+            sig_hdl = None
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        if int(ok.item()) == 0:
+            del sig_hdl, sig_t, buf_t, ok
+            raise SymmMemUnavailableError(
+                "torch.distributed._symmetric_memory signal rendezvous unavailable on one or more ranks"
+            ) from rdv_err
+        assert sig_hdl is not None
+
+        # Phase B2: rendezvous(_buf) + peer pointer mapping + epoch/stream setup + device sync,
+        # gated by a final collective consensus before any rank exits __init__.
+        ok.zero_()
+        buf_hdl = None
+        peer_sig_ptrs: torch.Tensor | None = None
+        peer_buf_ptrs: tuple[int, ...] | None = None
+        epoch_t: torch.Tensor | None = None
+        comm_stream: torch.cuda.Stream | None = None
+        ce_streams_t: tuple[torch.cuda.Stream, ...] | None = None
+        tracked = 0
+        try:
+            with _short_tmpdir():
                 buf_hdl = symm_mem.rendezvous(buf_t, group=group)
             tracked = torch.cuda.memory_allocated(device) - before
             peer_sig_ptrs = torch.tensor(
@@ -248,25 +271,51 @@ class P2PExchange:
                 ).data_ptr()
                 for p in range(self.world)
             )
+            epoch_t = torch.zeros((1,), dtype=torch.int32, device=device)
+            # High-priority comm and Copy Engine streams minimize barrier launch latency.
+            # ce_streams=1 serializes remote peer copies in ring order (rank+1+idx)%W after the
+            # pre-exchange barrier to reduce W-1-to-1 NVLink5/HBM incast while overlapping self-copy on cur.
+            comm_stream = torch.cuda.Stream(priority=-1)
+            ce_streams_t = tuple(
+                torch.cuda.Stream(priority=-1) for _ in range(self.ce_streams)
+            )
+            # Ensure every rank's async _sig/_epoch zeroing completes in HBM before the
+            # collective consensus barrier below lets any peer enter SysBarrier.
+            torch.cuda.synchronize(device)
             ok.fill_(1)
         except Exception as exc:
             rdv_err = exc
-            sig_hdl = None
             buf_hdl = None
             peer_sig_ptrs = None
             peer_buf_ptrs = None
+            epoch_t = None
+            comm_stream = None
+            ce_streams_t = None
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
         if int(ok.item()) == 0:
-            del peer_sig_ptrs, peer_buf_ptrs, sig_hdl, buf_hdl, sig_t, buf_t, ok
+            del (
+                peer_sig_ptrs,
+                peer_buf_ptrs,
+                epoch_t,
+                comm_stream,
+                ce_streams_t,
+                buf_hdl,
+                sig_hdl,
+                sig_t,
+                buf_t,
+                ok,
+            )
             raise SymmMemUnavailableError(
                 "torch.distributed._symmetric_memory rendezvous or peer mapping unavailable on one or more ranks"
             ) from rdv_err
         del ok
         assert (
-            sig_hdl is not None
-            and buf_hdl is not None
+            buf_hdl is not None
             and peer_sig_ptrs is not None
             and peer_buf_ptrs is not None
+            and epoch_t is not None
+            and comm_stream is not None
+            and ce_streams_t is not None
         )
         self._sig = sig_t
         self._sig_hdl = sig_hdl
@@ -276,20 +325,9 @@ class P2PExchange:
         self.untracked_bytes = max(0, actual_symm_bytes - tracked)
         self._peer_sig_ptrs = peer_sig_ptrs
         self._peer_buf_ptrs = peer_buf_ptrs
-        self._epoch = torch.zeros((1,), dtype=torch.int32, device=device)
-
-        # High-priority comm and Copy Engine streams minimize barrier launch latency.
-        # ce_streams=1 serializes remote peer copies in ring order (rank+1+idx)%W after the
-        # pre-exchange barrier to reduce W-1-to-1 NVLink5/HBM incast while overlapping self-copy on cur.
-        self.comm_stream = torch.cuda.Stream(priority=-1)
-        self._ce_streams = tuple(
-            torch.cuda.Stream(priority=-1) for _ in range(self.ce_streams)
-        )
-
-        # Ensure every rank's async _sig/_epoch zeroing completes in HBM before any peer
-        # can enter SysBarrier (even when the first exchange runs on a non-default stream).
-        torch.cuda.synchronize(device)
-        dist.barrier(group)
+        self._epoch = epoch_t
+        self.comm_stream = comm_stream
+        self._ce_streams = ce_streams_t
 
     def _barrier(self):
         self._barrier_fn(self._peer_sig_ptrs, self._epoch, self.rank)

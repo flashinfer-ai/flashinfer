@@ -56,6 +56,61 @@ def test_compute_modality_runs_cpu():
         _validate_modality_runs([(0, 5, 0)], 6)  # incomplete partition
     with pytest.raises(TypeError):
         _validate_modality_runs([(0, True, 0)], 1)  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        _validate_modality_runs([torch.tensor([0, 1, 0])], 1)  # type: ignore[list-item]
+
+
+def test_validate_inputs_asymmetric_collective_cpu(monkeypatch: pytest.MonkeyPatch):
+    """Verify validate_inputs always reaches all_gather_into_tensor on local/peer errors."""
+    import torch.distributed as dist
+
+    from flashinfer.fused_moe.multi_head_latent_moe._layer import (
+        MultiHeadLatentMoELayer,
+    )
+
+    layer = object.__new__(MultiHeadLatentMoELayer)
+    layer.device = torch.device("cpu")
+    layer.world_size = 4
+    layer.max_local_rows = 64
+    layer.group = object()  # type: ignore[assignment]
+
+    # Case 1: local non-tensor input (x=None) still participates in collective before raising
+    called = []
+
+    def _fake_gather_local_err(out: torch.Tensor, inp: torch.Tensor, group=None):
+        called.append(int(inp.item()))
+        out.copy_(torch.tensor([int(inp.item()), 16, 16, 16], dtype=torch.int64))
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", _fake_gather_local_err)
+    with pytest.raises(TypeError):
+        layer.validate_inputs(None, None, [])  # type: ignore[arg-type]
+    assert called == [-1]
+
+    # Case 2: peer supplies unequal row count -> raises ValueError on this rank too
+    called.clear()
+    monkeypatch.setattr(
+        layer,
+        "_check_forward_args",
+        lambda x, ids, runs: (16, [(0, 16, 0)]),
+    )
+
+    def _fake_gather_mismatch(out: torch.Tensor, inp: torch.Tensor, group=None):
+        called.append(int(inp.item()))
+        out.copy_(torch.tensor([16, 16, 32, 16], dtype=torch.int64))
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", _fake_gather_mismatch)
+    ids = torch.zeros(16, dtype=torch.int64)
+    with pytest.raises(ValueError, match="equal local row counts"):
+        layer.validate_inputs(torch.empty(0), ids, [(0, 16, 0)])
+    assert called == [16]
+
+    # Case 3: peer failed locally (-1) while this rank is valid -> raises ValueError
+    def _fake_gather_peer_invalid(out: torch.Tensor, inp: torch.Tensor, group=None):
+        out.copy_(torch.tensor([16, -1, 16, 16], dtype=torch.int64))
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", _fake_gather_peer_invalid)
+    with pytest.raises(ValueError, match="One or more ranks supplied invalid"):
+        layer.validate_inputs(torch.empty(0), ids, [(0, 16, 0)])
 
 
 @pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
