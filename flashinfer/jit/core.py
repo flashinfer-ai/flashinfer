@@ -437,6 +437,7 @@ class JitSpec(abc.ABC):
         cached = self.try_load()
         if cached is not None:
             return cached
+        failed_identity = self._artifact_identity()
         try:
             return self.load()
         except Exception:
@@ -444,7 +445,6 @@ class JitSpec(abc.ABC):
             # corrupt AOT artifact with no JIT artifact yet): build once
             # more under the lock and retry, so the corrupt-AOT fallback
             # today's code provides is preserved.
-            failed_identity = self._artifact_identity()
             try:
                 lock = FileLock(self.lock_path, thread_local=False)
                 lock.acquire()
