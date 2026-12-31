@@ -7,7 +7,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import struct
-from functools import cache
+from functools import lru_cache
 from time import perf_counter
 
 import cuda.bindings.driver as cuda
@@ -449,7 +449,7 @@ def _encode_nvfp4_block_shfl(words, gain, lut_reg, *, loc=None, ip=None):
     """
     code = [
         "{ .reg .f32 h<16>, peak<16>, fac, inv, c32g;",
-        ".reg .u32 exp_sh, man_u, r_bits, sf_tmp;",
+        ".reg .u32 exp_sh, r_bits, sf_tmp;",
         ".reg .b16 halfw; .reg .b8 n<4>; .reg .b64 factor, pair;",
         "mul.rn.f32 c32g, $11, 0f42000000;",
         "mov.b64 factor, {c32g, c32g};",
@@ -472,8 +472,7 @@ def _encode_nvfp4_block_shfl(words, gain, lut_reg, *, loc=None, ip=None):
             "cvt.rn.satfinite.e4m3x2.f32 halfw, 0f00000000, fac;",
             "cvt.u32.u16 sf_tmp, halfw;",
             "and.b32 exp_sh, sf_tmp, 0x78; shl.b32 exp_sh, exp_sh, 20;",
-            "and.b32 man_u, sf_tmp, 7;",
-            "shfl.sync.idx.b32 r_bits, $12, man_u, 0x1f, 0xffffffff;",
+            "shfl.sync.idx.b32 r_bits, $12, sf_tmp, 0x1f, 0xffffffff;",
             "mov.u32 $2, sf_tmp;",
             "sub.u32 r_bits, r_bits, exp_sh; mov.b32 inv, r_bits;",
             "mov.b64 factor, {inv, inv};",
@@ -521,6 +520,7 @@ class FastQuantizeGather4Nvfp4:
         use_shfl_rcp: bool = True,
         hoist_mx: bool = True,
         x_ef: bool = False,
+        rows_per_warp: int | None = None,
     ):
         if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
             raise ValueError(f"heads must be a positive int >= 1, got {heads!r}")
@@ -535,12 +535,25 @@ class FastQuantizeGather4Nvfp4:
             raise ValueError("wide_ld, use_shfl_rcp, hoist_mx, and x_ef must be bools")
         if x_ef and not wide_ld:
             raise ValueError("x_ef=True requires wide_ld=True (32-byte aligned mX)")
+        if rows_per_warp is None:
+            rows_per_warp = 2 if (use_shfl_rcp and hoist_mx) else 1
+        elif (
+            isinstance(rows_per_warp, bool)
+            or not isinstance(rows_per_warp, int)
+            or rows_per_warp not in (1, 2)
+        ):
+            raise ValueError("rows_per_warp must be 1, 2, or None")
+        if rows_per_warp == 2 and not (use_shfl_rcp and hoist_mx):
+            raise ValueError(
+                "rows_per_warp=2 requires use_shfl_rcp=True and hoist_mx=True"
+            )
         self.heads = heads
         self.wide_ld = wide_ld
         self.warps = warps
         self.use_shfl_rcp = use_shfl_rcp
         self.hoist_mx = hoist_mx
         self.x_ef = x_ef
+        self.rows_per_warp = rows_per_warp
 
     @cute.jit
     def __call__(
@@ -557,7 +570,8 @@ class FastQuantizeGather4Nvfp4:
         n_rows: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        blocks = (n_rows + self.warps - 1) // self.warps
+        rows_per_blk = self.warps * self.rows_per_warp
+        blocks = (n_rows + rows_per_blk - 1) // rows_per_blk
         self.kernel(
             mX,
             mGain,
@@ -596,52 +610,150 @@ class FastQuantizeGather4Nvfp4:
             if cutlass.const_expr(self.use_shfl_rcp)
             else Int32(0)
         )
-        row = bidx * self.warps + warp
-        if row < n_rows:
-            gain = mGain[0]
-            if cutlass.const_expr(self.hoist_mx):
-                x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+        if cutlass.const_expr(self.rows_per_warp == 2):
+            row0 = (bidx * self.warps + warp) * 2
+            row1 = row0 + 1
+            if row1 < n_rows:
+                gain = mGain[0]
+                x_base = mX.iterator.toint()
+                x0_addr = x_base + (Int64(row0) * _LANES + lane) * 32
+                x1_addr = x_base + (Int64(row1) * _LANES + lane) * 32
                 if cutlass.const_expr(self.x_ef):
-                    words = _ld_v8_noalloc_ef(x_addr)
+                    w0 = _ld_v8_noalloc_ef(x0_addr)
                 elif cutlass.const_expr(self.wide_ld):
-                    words = _ld_v8_noalloc(x_addr)
+                    w0 = _ld_v8_noalloc(x0_addr)
                 else:
-                    words = _ld_v4x2_noalloc(x_addr)
-            if lane < _TOP_K:
-                s_idx = Int64(row) * _TOP_K + lane
-                e = mIdx[s_idx]
-                rk = mRank[s_idx]
-                if cutlass.const_expr(self.heads == 1):
-                    h = cutlass.Int32(0)
-                elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
-                    h = row & (self.heads - 1)
-                else:
-                    h = row % self.heads
-                slot = mOffs[h * _EXPERTS + e] + rk
-                _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
-                _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot) * 4, row)
+                    w0 = _ld_v4x2_noalloc(x0_addr)
 
-            if cutlass.const_expr(not self.hoist_mx):
-                x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+                # Fuse both rows' top-8 metadata scatter across 16 contiguous lanes.
+                if lane < 16:
+                    r_m = row0 + (lane >> 3)
+                    s_m = Int64(row0) * _TOP_K + lane
+                    e_m = mIdx[s_m]
+                    rk_m = mRank[s_m]
+                    if cutlass.const_expr(self.heads == 1):
+                        h_m = cutlass.Int32(0)
+                    elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+                        h_m = r_m & (self.heads - 1)
+                    else:
+                        h_m = r_m % self.heads
+                    slot_m = mOffs[h_m * _EXPERTS + e_m] + rk_m
+                    _st_u32_noalloc(mPos.iterator.toint() + s_m * 4, slot_m)
+                    _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot_m) * 4, r_m)
+
+                # Overlap row1 load with row0 quantization while keeping REG <= 32.
                 if cutlass.const_expr(self.x_ef):
-                    words = _ld_v8_noalloc_ef(x_addr)
+                    w1 = _ld_v8_noalloc_ef(x1_addr)
                 elif cutlass.const_expr(self.wide_ld):
-                    words = _ld_v8_noalloc(x_addr)
+                    w1 = _ld_v8_noalloc(x1_addr)
                 else:
-                    words = _ld_v4x2_noalloc(x_addr)
-            if cutlass.const_expr(self.use_shfl_rcp):
-                p0, p1, sf_byte = _encode_nvfp4_block_shfl(words, gain, lut_reg)
-            else:
-                p0, p1, sf_byte = _encode_nvfp4_block_intrcp(words, gain)
+                    w1 = _ld_v4x2_noalloc(x1_addr)
 
-            row64 = Int64(row)
-            _st_v2_noalloc(
-                mQSrc.iterator.toint() + row64 * _ROW_BYTES + Int64(lane) * 8, p0, p1
-            )
-            _st_u8_noalloc(
-                mQScales.iterator.toint() + row64 * _SF_ROW_BYTES + Int64(lane),
-                sf_byte,
-            )
+                p0a, p1a, sfa = _encode_nvfp4_block_shfl(w0, gain, lut_reg)
+                r0_64 = Int64(row0)
+                _st_v2_noalloc(
+                    mQSrc.iterator.toint() + r0_64 * _ROW_BYTES + Int64(lane) * 8,
+                    p0a,
+                    p1a,
+                )
+                _st_u8_noalloc(
+                    mQScales.iterator.toint() + r0_64 * _SF_ROW_BYTES + Int64(lane),
+                    sfa,
+                )
+
+                p0b, p1b, sfb = _encode_nvfp4_block_shfl(w1, gain, lut_reg)
+                r1_64 = Int64(row1)
+                _st_v2_noalloc(
+                    mQSrc.iterator.toint() + r1_64 * _ROW_BYTES + Int64(lane) * 8,
+                    p0b,
+                    p1b,
+                )
+                _st_u8_noalloc(
+                    mQScales.iterator.toint() + r1_64 * _SF_ROW_BYTES + Int64(lane),
+                    sfb,
+                )
+            elif row0 < n_rows:
+                gain = mGain[0]
+                x0_addr = mX.iterator.toint() + (Int64(row0) * _LANES + lane) * 32
+                if cutlass.const_expr(self.x_ef):
+                    w0 = _ld_v8_noalloc_ef(x0_addr)
+                elif cutlass.const_expr(self.wide_ld):
+                    w0 = _ld_v8_noalloc(x0_addr)
+                else:
+                    w0 = _ld_v4x2_noalloc(x0_addr)
+                if lane < _TOP_K:
+                    s0 = Int64(row0) * _TOP_K + lane
+                    e0 = mIdx[s0]
+                    rk0 = mRank[s0]
+                    if cutlass.const_expr(self.heads == 1):
+                        h0 = cutlass.Int32(0)
+                    elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+                        h0 = row0 & (self.heads - 1)
+                    else:
+                        h0 = row0 % self.heads
+                    slot0 = mOffs[h0 * _EXPERTS + e0] + rk0
+                    _st_u32_noalloc(mPos.iterator.toint() + s0 * 4, slot0)
+                    _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot0) * 4, row0)
+                p0a, p1a, sfa = _encode_nvfp4_block_shfl(w0, gain, lut_reg)
+                r0_64 = Int64(row0)
+                _st_v2_noalloc(
+                    mQSrc.iterator.toint() + r0_64 * _ROW_BYTES + Int64(lane) * 8,
+                    p0a,
+                    p1a,
+                )
+                _st_u8_noalloc(
+                    mQScales.iterator.toint() + r0_64 * _SF_ROW_BYTES + Int64(lane),
+                    sfa,
+                )
+        else:
+            row = bidx * self.warps + warp
+            if row < n_rows:
+                gain = mGain[0]
+                if cutlass.const_expr(self.hoist_mx):
+                    x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+                    if cutlass.const_expr(self.x_ef):
+                        words = _ld_v8_noalloc_ef(x_addr)
+                    elif cutlass.const_expr(self.wide_ld):
+                        words = _ld_v8_noalloc(x_addr)
+                    else:
+                        words = _ld_v4x2_noalloc(x_addr)
+                if lane < _TOP_K:
+                    s_idx = Int64(row) * _TOP_K + lane
+                    e = mIdx[s_idx]
+                    rk = mRank[s_idx]
+                    if cutlass.const_expr(self.heads == 1):
+                        h = cutlass.Int32(0)
+                    elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+                        h = row & (self.heads - 1)
+                    else:
+                        h = row % self.heads
+                    slot = mOffs[h * _EXPERTS + e] + rk
+                    _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
+                    _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot) * 4, row)
+
+                if cutlass.const_expr(not self.hoist_mx):
+                    x_addr = mX.iterator.toint() + (Int64(row) * _LANES + lane) * 32
+                    if cutlass.const_expr(self.x_ef):
+                        words = _ld_v8_noalloc_ef(x_addr)
+                    elif cutlass.const_expr(self.wide_ld):
+                        words = _ld_v8_noalloc(x_addr)
+                    else:
+                        words = _ld_v4x2_noalloc(x_addr)
+                if cutlass.const_expr(self.use_shfl_rcp):
+                    p0, p1, sf_byte = _encode_nvfp4_block_shfl(words, gain, lut_reg)
+                else:
+                    p0, p1, sf_byte = _encode_nvfp4_block_intrcp(words, gain)
+
+                row64 = Int64(row)
+                _st_v2_noalloc(
+                    mQSrc.iterator.toint() + row64 * _ROW_BYTES + Int64(lane) * 8,
+                    p0,
+                    p1,
+                )
+                _st_u8_noalloc(
+                    mQScales.iterator.toint() + row64 * _SF_ROW_BYTES + Int64(lane),
+                    sf_byte,
+                )
 
 
 class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
@@ -900,7 +1012,20 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
         )
 
 
-@cache
+def _resolve_nvfp4_qg4_x_ef(
+    wide_ld: bool, n_rows: int, rows_per_warp: int, x_ef: bool | None
+) -> bool:
+    """Resolve SM103 L2::evict_first policy for NVFP4 gather4 mX loads."""
+    if x_ef is not None:
+        if x_ef and not wide_ld:
+            raise ValueError("x_ef=True requires 32-byte aligned wide_ld=True")
+        return x_ef
+    if rows_per_warp == 2:
+        return wide_ld
+    return wide_ld and n_rows <= _QG4_X_EF_MAX_ROWS
+
+
+@lru_cache(maxsize=None, typed=True)
 def _compile_quantize_gather4_nvfp4(
     arch: tuple[int, int],
     heads: int,
@@ -909,7 +1034,10 @@ def _compile_quantize_gather4_nvfp4(
     use_shfl_rcp: bool = True,
     hoist_mx: bool = True,
     x_ef: bool = False,
+    rows_per_warp: int | None = None,
 ):
+    if rows_per_warp is None:
+        rows_per_warp = 2 if (use_shfl_rcp and hoist_mx) else 1
     if x_ef and arch != (10, 3):
         raise ValueError(
             f"x_ef=True requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}"
@@ -943,6 +1071,7 @@ def _compile_quantize_gather4_nvfp4(
             use_shfl_rcp=use_shfl_rcp,
             hoist_mx=hoist_mx,
             x_ef=x_ef,
+            rows_per_warp=rows_per_warp,
         ),
         mX,
         mGain,
@@ -958,10 +1087,11 @@ def _compile_quantize_gather4_nvfp4(
         options=f"--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_{arch[0]}{arch[1]}a",
     )
     _LOG.info(
-        "compile fast_quantize_gather4_nvfp4 heads=%s wide_ld=%s warps=%s shfl=%s hoist=%s x_ef=%s sm%s%s %.3f s",
+        "compile fast_quantize_gather4_nvfp4 heads=%s wide_ld=%s warps=%s rpw=%s shfl=%s hoist=%s x_ef=%s sm%s%s %.3f s",
         heads,
         wide_ld,
         warps,
+        rows_per_warp,
         use_shfl_rcp,
         hoist_mx,
         x_ef,
@@ -988,6 +1118,7 @@ def fast_quantize_gather4_nvfp4(
     use_shfl_rcp: bool = True,
     hoist_mx: bool = True,
     x_ef: bool | None = None,
+    rows_per_warp: int | None = None,
 ) -> None:
     """Compute pos/src and 1-pass linear NVFP4 quantize into q_src [n_rows, 256] and q_scales [n_rows, 32]."""
     if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
@@ -1000,6 +1131,18 @@ def fast_quantize_gather4_nvfp4(
         raise ValueError("wide_ld must be a bool or None")
     if x_ef is not None and not isinstance(x_ef, bool):
         raise ValueError("x_ef must be a bool or None")
+    if rows_per_warp is None:
+        resolved_rpw = 2 if (use_shfl_rcp and hoist_mx) else 1
+    elif (
+        isinstance(rows_per_warp, bool)
+        or not isinstance(rows_per_warp, int)
+        or rows_per_warp not in (1, 2)
+    ):
+        raise ValueError("rows_per_warp must be 1, 2, or None")
+    else:
+        resolved_rpw = rows_per_warp
+    if resolved_rpw == 2 and not (use_shfl_rcp and hoist_mx):
+        raise ValueError("rows_per_warp=2 requires use_shfl_rcp=True and hoist_mx=True")
     if (
         flat_x.ndim != 2
         or flat_x.size(1) != _DIM
@@ -1095,12 +1238,9 @@ def fast_quantize_gather4_nvfp4(
                 f"wide_ld=True requires 32-byte aligned flat_x, got 0x{flat_x.data_ptr():x}"
             )
         resolved_wide_ld = wide_ld
-    if x_ef is None:
-        resolved_x_ef = resolved_wide_ld and n_rows <= _QG4_X_EF_MAX_ROWS
-    else:
-        if x_ef and not resolved_wide_ld:
-            raise ValueError("x_ef=True requires 32-byte aligned wide_ld=True")
-        resolved_x_ef = x_ef
+    resolved_x_ef = _resolve_nvfp4_qg4_x_ef(
+        resolved_wide_ld, n_rows, resolved_rpw, x_ef
+    )
     _compile_quantize_gather4_nvfp4(
         arch,
         heads,
@@ -1109,6 +1249,7 @@ def fast_quantize_gather4_nvfp4(
         use_shfl_rcp,
         hoist_mx,
         resolved_x_ef,
+        resolved_rpw,
     )(
         flat_x.view(torch.int32).view(-1),
         gain.view(-1),

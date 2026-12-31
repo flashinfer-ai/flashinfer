@@ -926,7 +926,13 @@ def test_blackwell_nvfp4_gather4_v2_parity_and_guards(heads):
             hoist_mx=False,
             x_ef=False,
         )
-        for warps, x_ef in ((8, True), (4, True), (8, False)):
+        for warps, x_ef, rpw in (
+            (8, True, 1),
+            (8, True, 2),
+            (4, True, 2),
+            (8, False, 2),
+            (8, None, None),
+        ):
             pos_c = torch.empty_like(pos_ref)
             src_c = torch.zeros_like(src_ref)
             q_c = torch.empty_like(q_ref)
@@ -946,13 +952,26 @@ def test_blackwell_nvfp4_gather4_v2_parity_and_guards(heads):
                 use_shfl_rcp=True,
                 hoist_mx=True,
                 x_ef=x_ef,
+                rows_per_warp=rpw,
             )
             assert torch.equal(pos_c, pos_ref)
             assert torch.equal(src_c, src_ref)
             assert torch.equal(q_c, q_ref)
             assert torch.equal(sf_c, sf_ref)
 
-    # Verify hardened launch guards (bool heads, short src capacity, x_ef without wide_ld).
+    # Verify adaptive x_ef policy boundaries (rpw=1 caps at 1M rows; rpw=2 always-on on SM103).
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._nvfp4_gather4 import (
+        _QG4_X_EF_MAX_ROWS,
+        _resolve_nvfp4_qg4_x_ef,
+    )
+
+    assert _QG4_X_EF_MAX_ROWS == 1_000_000
+    assert _resolve_nvfp4_qg4_x_ef(True, 1_000_000, 1, None) is True
+    assert _resolve_nvfp4_qg4_x_ef(True, 1_000_001, 1, None) is False
+    assert _resolve_nvfp4_qg4_x_ef(True, 1_000_001, 2, None) is True
+    assert _resolve_nvfp4_qg4_x_ef(False, 64, 2, None) is False
+
+    # Verify hardened launch guards (bool heads, short src capacity, x_ef, rows_per_warp).
     gain = torch.tensor([1.0, 1.0], dtype=torch.float32, device=device)
     with pytest.raises(ValueError, match="heads"):
         fast_quantize_gather4_nvfp4(
@@ -994,6 +1013,35 @@ def test_blackwell_nvfp4_gather4_v2_parity_and_guards(heads):
             heads=heads,
             wide_ld=False,
             x_ef=True,
+        )
+    with pytest.raises(ValueError, match="rows_per_warp"):
+        fast_quantize_gather4_nvfp4(
+            flat_x,
+            gain,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos_ref,
+            src_ref,
+            q_ref,
+            sf_ref,
+            heads=heads,
+            rows_per_warp=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="rows_per_warp"):
+        fast_quantize_gather4_nvfp4(
+            flat_x,
+            gain,
+            idx.view(-1),
+            ranks.view(-1),
+            offs,
+            pos_ref,
+            src_ref,
+            q_ref,
+            sf_ref,
+            heads=heads,
+            hoist_mx=False,
+            rows_per_warp=2,
         )
 
 
