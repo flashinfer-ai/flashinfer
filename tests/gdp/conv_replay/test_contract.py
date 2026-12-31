@@ -686,6 +686,123 @@ def test_u_scale_after_warm_call_raises(tokens, batch, fused):
         assert torch.equal(bits(t), bits(before[n])), n
 
 
+class _AnyRoute(dict):
+    """A launcher cache that serves `launcher` for every route (CPU stand-in for an earlier validated call)."""
+
+    def __init__(self, launcher):
+        super().__init__()
+        self.launcher = launcher
+
+    def get(self, key, default=None):
+        return self.launcher
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("fused", [True, False])
+def test_launcher_checks_pool_slot_counts(fused, state_dtype, monkeypatch):
+    """A cached launcher (op._Launcher) serves a call only when k_hist / u_hist / g_hist have the state's slot count:
+    the compiled checks give every pool a run-time slot count of its own, and state_indices address all four. A call
+    with a shorter history pool (FP8: u_hist with a u_scale of its slot count) takes the full path, which raises.
+    CPU: a launcher built by hand, its compiled function a recording stand-in; the same launcher serves the call with
+    matching pools."""
+    from flashinfer.gdp_conv_replay_kernels import op as op_module
+
+    step = make_step(4, 4, heads=8, device="cpu")
+    bufs = step.mutable()
+    scales = {}
+    if state_dtype == FP8:
+        bufs.update({n: bufs[n].to(FP8) for n in ("state", "k_hist", "u_hist")})
+        scales = dict(
+            state_scale=torch.ones((*step.state.shape[:2], 64), dtype=torch.float32),
+            u_scale=_u_scale_for(step),
+        )
+    launches = []
+    launcher = object.__new__(op_module._Launcher)
+    metadata = (
+        step.conv_state_indices,
+        step.state_indices,
+        step.ring_start,
+        step.hist_len,
+        step.valid_len,
+        step.seed,
+    )
+    for name, value in dict(
+        fused=fused,
+        select=op_module.select_kernels,
+        diagnostic_u=None,
+        seed=step.seed,
+        reads_seed=True,
+        last=({}, {}),
+        out_shape=(4, 4, 8, 64),
+        ab_min=0,
+        ab_diff=step.ab.data_ptr() - step.x.data_ptr(),
+        ab_bytes=0,
+        fn=lambda *args: launches.append(args),
+        ints=(),
+        workspace_bytes=0,
+        gate_vec=False,
+        vec_shape=False,
+        int_dtypes=tuple(t.dtype for t in metadata),
+        hist_layout="canonical",
+        fp8=state_dtype == FP8,
+        q_mul=SCALE,
+        fold={},
+        caches=(op_module._fused if fused else op_module._pair)._COMPILED,
+    ).items():
+        setattr(launcher, name, value)
+    monkeypatch.setattr(op_module, "_LAUNCHERS", _AnyRoute(launcher))
+    monkeypatch.setattr(
+        torch.cuda, "current_device", lambda: step.x.device.index
+    )  # (CPU: the launcher's device)
+
+    def call(pools=None, **scale_over):
+        return gdp_kernels.gdp_conv_replay(
+            *step.args({**bufs, **(pools or {})}),
+            scale=SCALE,
+            hist_layout="canonical",
+            fused=fused,
+            **{**scales, **scale_over},
+        )
+
+    assert (
+        isinstance(call(), torch.Tensor) and len(launches) == 1
+    )  # matching pools: the launcher serves the call
+    live = int(step.state_indices.max())
+    assert live > 0
+    for name in ("k_hist", "u_hist", "g_hist"):
+        scale_over = (
+            dict(u_scale=scales["u_scale"][:live].clone())
+            if name == "u_hist" and scales
+            else {}
+        )
+        with pytest.raises(ValueError):
+            call({name: bufs[name][:live].clone()}, **scale_over)
+        assert len(launches) == 1, name
+
+
+@GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("fused", [True, False])
+def test_short_history_pool_after_warm_call_raises(fused, state_dtype):
+    """After a validated call has cached its launcher, the same call with a history pool (k_hist, u_hist or g_hist;
+    FP8: u_hist with a u_scale of its slot count) shorter than the state pool, while state_indices address a slot
+    beyond it, raises the full path's ValueError and writes nothing."""
+    step = make_step(8, 4, seed=5310)
+    run(step, state_bufs(step, state_dtype), fused=fused)
+    live = int(step.state_indices.max())
+    assert live > 0
+    for name in ("k_hist", "u_hist", "g_hist"):
+        bufs = state_bufs(step, state_dtype)
+        bufs[name] = bufs[name][:live].clone()
+        if name == "u_hist" and "u_scale" in bufs:
+            bufs["u_scale"] = bufs["u_scale"][:live].clone()
+        before = {n: t.clone() for n, t in bufs.items()}
+        with pytest.raises(ValueError, match="slot-dense"):
+            run(step, bufs, fused=fused)
+        for n, t in bufs.items():
+            assert torch.equal(bits(t), bits(before[n])), (name, n)
+
+
 @GPU
 @pytest.mark.parametrize(
     "tokens,batches,fused",
@@ -1647,6 +1764,37 @@ def test_banked_views():
             op._banked_hists(bad, u, g)
     with pytest.raises(ValueError, match=r"\[pool, H, 2, S, 3, 128\]"):
         op._banked_hists(u.flatten(2, 3), u, g)
+
+
+def test_banked_u_scale_views():
+    """CPU: a banked FP8 call's u_scale [pool, H, 2, S, 3] reaches the kernels as the [pool, H, 2 S, 3] view of the
+    same memory; a bank dimension other than 2 (e.g. a one-bank view of a two-bank buffer, whose stride passes the
+    adjacency check) or banks that are not adjacent raise ValueError, also through the op, before any launch."""
+    op = gdp_kernels.op
+    backing = torch.zeros(6, 8, 2, 9, 3)
+    view = op._banked_scale(backing)
+    assert tuple(view.shape) == (6, 8, 18, 3) and view.data_ptr() == backing.data_ptr()
+    backing[1, 2, 1, 4, 0] = 7.0  # bank 1, slot 4 -> merged slot 9 + 4
+    assert float(view[1, 2, 13, 0]) == 7.0
+    for bad in (
+        backing[:, :, :1],
+        torch.zeros(6, 8, 3, 9, 3),
+        torch.zeros(6, 8, 2, 10, 3)[:, :, :, :9],
+    ):
+        with pytest.raises(ValueError, match="banked u_scale"):
+            op._banked_scale(bad)
+    step = make_step(4, 4, heads=8, device="cpu", hist_layout="banked")
+    bufs = step.mutable()
+    bufs.update({n: bufs[n].to(FP8) for n in ("state", "k_hist", "u_hist")})
+    backing = torch.ones((*step.u_hist.shape[:4], 3), dtype=torch.float32)
+    with pytest.raises(ValueError, match="banked u_scale"):
+        gdp_kernels.gdp_conv_replay(
+            *step.args(bufs),
+            scale=SCALE,
+            **step.layout_kwargs(),
+            state_scale=torch.ones((*step.state.shape[:2], 64), dtype=torch.float32),
+            u_scale=backing[:, :, :1],
+        )
 
 
 def test_hist_size_helpers():

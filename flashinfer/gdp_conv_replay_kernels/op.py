@@ -387,12 +387,14 @@ def check_u_scale(u_scale, u_hist, state):
 
 
 def _banked_scale(u_scale):
-    """banked FP8: the [pool, H, 2, S, 3] U row-scale pool tensor as the kernels' [pool, H, 2 S, 3] view (no copy;
-    the two banks adjacent, as _banked_hists requires of the history buffers). Anything else passes through."""
+    """banked FP8: the [pool, H, 2, S, 3] U row-scale pool tensor as the kernels' [pool, H, 2 S, 3] view (no copy);
+    ValueError for a bank dimension other than 2 or banks that are not adjacent, as _banked_hists for the history
+    buffers. Any other rank passes through (the full path's check_u_scale rejects it)."""
     if not isinstance(u_scale, torch.Tensor) or u_scale.dim() != 5:
         return u_scale
-    if u_scale.stride(2) != u_scale.shape[3] * u_scale.stride(3):
-        raise ValueError("banked u_scale: the two banks must be adjacent ([pool, H, 2, S, 3] layout)")
+    if u_scale.shape[2] != 2 or u_scale.stride(2) != u_scale.shape[3] * u_scale.stride(3):
+        raise ValueError(f"banked u_scale: [pool, H, 2, S, 3] with adjacent banks (dim 2 of size 2, its stride = S x "
+                         f"the slot stride), got {tuple(u_scale.shape)} stride {tuple(u_scale.stride())}")
     return u_scale.as_strided((u_scale.shape[0], u_scale.shape[1], 2 * u_scale.shape[3], u_scale.shape[4]),
                               (u_scale.stride(0), u_scale.stride(1), u_scale.stride(3), u_scale.stride(4)))
 
@@ -475,15 +477,16 @@ class _Launcher:
       B * T = 1, where the full path still requires x's).
     - Checked here: x on the current CUDA device, ab a view of x's allocation at a valid offset, ending within x's row
       pitch (separate: the validated offset, which the conv reads through x; the pair's compiled checks cover ab's own
-      layout), the call's history layout (the route key's; checked again here), the gate-parameter alignment that
-      picked the conv's gate-prep form, the workspace dtype and 128-B alignment, and that the compile cache
-      (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars are in the route
-      key.
+      layout), the history pools' slot counts (each the state's: the compiled checks give every pool a run-time slot
+      count of its own), the call's history layout (the route key's; checked again here), the gate-parameter
+      alignment that picked the conv's gate-prep form, the workspace dtype and 128-B alignment, and that the compile
+      cache (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars are in
+      the route key.
     - float8_e4m3fn state: the route key also holds `scale` (compiled into the FP8 kernels) and whether state_scale /
       u_scale are given. The scale tensors are passed per call, after the norm arguments, as on the full path, so the
       compiled checks cover their dtype, shape, strides, alignment and device; checked here: k_hist / u_hist are
-      float8_e4m3fn (the kernels take all three code buffers as bytes) and state_scale / u_scale have the slot count of
-      state / u_hist. Calls with the private FP8 options (_fp8_private_options) always take the full path.
+      float8_e4m3fn (the kernels take all three code buffers as bytes) and state_scale / u_scale have the state's slot
+      count. Calls with the private FP8 options (_fp8_private_options) always take the full path.
     One launcher per route key: calls that alternate two valid layouts of one route (e.g. two state pools with different
     slot strides) take the full path each time (correct, not fast)."""
 
@@ -503,13 +506,18 @@ class _Launcher:
         norm = norm_call_args(gated_norm)
         if seed is None or not self.reads_seed:
             seed = self.seed
+        # The pools' slot counts are run-time extents the compiled checks do not relate (each pool has its own): the
+        # history pools must have the state's, as on the full path (check_gdp_tensors).
+        pool = state.shape[0]
+        if k_hist.shape[0] != pool or u_hist.shape[0] != pool or g_hist.shape[0] != pool:
+            return None
         if self.fp8:
             # The E4M3 code buffers go to the kernels as bytes: their dtypes and the scale tensors' slot counts
             # (run-time extents the compiled checks do not relate) are checked here, as on the full path.
             if k_hist.dtype != torch.float8_e4m3fn or u_hist.dtype != torch.float8_e4m3fn \
                     or not isinstance(state_scale, torch.Tensor) or not isinstance(u_scale, torch.Tensor) \
-                    or state_scale.dim() != 3 or state_scale.shape[0] != state.shape[0] \
-                    or u_scale.dim() != 4 or u_scale.shape[0] != u_hist.shape[0]:
+                    or state_scale.dim() != 3 or state_scale.shape[0] != pool \
+                    or u_scale.dim() != 4 or u_scale.shape[0] != pool:
                 return None
             state, k_hist, u_hist = state.view(torch.uint8), k_hist.view(torch.uint8), u_hist.view(torch.uint8)
             # the trailing scale arguments (fused.fused_tail / _scale_tail; K takes u_scale's tensor, never read)
@@ -829,10 +837,11 @@ def gdp_conv_replay(
       batch size and shape you will call or capture, before CUDA graph capture; a warm-up at one B does not cover
       other batch sizes in general. The calls are graph-capturable and do not synchronize.
     - Inside FlashInfer the 16-bit kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and
-      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError. The
-      float8_e4m3fn kernels compile in process, without the disk cache: each new process compiles them again, also
-      under FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 /
-      FP32 states only: float8_e4m3fn calls are not traced.
+      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError (unless
+      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process). The float8_e4m3fn kernels
+      compile in process, without the disk cache: each new process compiles them again, also under
+      FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 / FP32
+      states only: float8_e4m3fn calls are not traced.
     - Host cost of an eager call (B200): about 120 / 210 us (fused / separate pair; float8_e4m3fn state about
       190 / 330 us) for the first call of a form (options, shapes, strides, dtypes, device; with a float8_e4m3fn
       state also `scale`), plus compilation on first use; later calls of the same form about 10-17 us through a

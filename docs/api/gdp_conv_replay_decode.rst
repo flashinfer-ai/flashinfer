@@ -364,10 +364,10 @@ Launch, PDL and host cost
   ``gdp_conv_replay`` in ``FLASHINFER_JIT_DIR``; ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` turns it off), so a later process
   loads them instead of compiling; an entry is keyed by everything its compile depends on
   (``host.py``, ``compile_kernel``). With ``FLASHINFER_DISABLE_JIT=1`` a 16-bit call whose kernels
-  are not in that cache raises FlashInfer's ``MissingJITCacheError``. The FP8 kernels compile in process and never go
-  to the disk cache: every new process compiles them again, and they compile and run under ``FLASHINFER_DISABLE_JIT=1``
-  too. Standalone use, or an older FlashInfer without a compatible disk-cache API, compiles every kernel separately in
-  each process.
+  are not in that cache raises FlashInfer's ``MissingJITCacheError``, unless ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` is
+  also set, which compiles them in process. The FP8 kernels compile in process and never go to the disk cache: every
+  new process compiles them again, and they compile and run under ``FLASHINFER_DISABLE_JIT=1`` too. Standalone use, or
+  an older FlashInfer without a compatible disk-cache API, compiles every kernel separately in each process.
 - ``enable_pdl=`` **is opt-in (default False).** ``enable_pdl=True`` launches the op's first kernel as a PDL dependent of
   the caller's kernel launched just before it, under the PDL contract below. With ``enable_pdl=False`` the first kernel
   starts after its

@@ -106,6 +106,7 @@ SMOKE = {
     "test_contract.py::test_fast_path_matches_full_path": {"8-4-None-canonical"},
     "test_contract.py::test_fast_path_rejects_like_full_path": {"8-4-True"},
     "test_contract.py::test_u_scale_after_warm_call_raises": ALL,
+    "test_contract.py::test_short_history_pool_after_warm_call_raises": ALL,
     "test_contract.py::test_run_time_batch": {"8-batches0-True"},
     "test_contract.py::test_workspace": {"8-4-True"},
     "test_contract.py::test_heads_not_multiple_of_4": {"8-6-4-None"},

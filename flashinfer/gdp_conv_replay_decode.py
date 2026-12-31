@@ -294,10 +294,11 @@ def gdp_conv_replay(
       batch size and shape you will call or capture, before CUDA graph capture; a warm-up at one B does not cover
       other batch sizes in general. The calls are graph-capturable and do not synchronize.
     - Inside FlashInfer the 16-bit kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and
-      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError. The
-      float8_e4m3fn kernels compile in process, without the disk cache: each new process compiles them again, also
-      under FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 /
-      FP32 states only: float8_e4m3fn calls are not traced.
+      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError (unless
+      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process). The float8_e4m3fn kernels
+      compile in process, without the disk cache: each new process compiles them again, also under
+      FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 / FP32
+      states only: float8_e4m3fn calls are not traced.
     - Host cost of an eager call (B200): about 120 / 210 us (fused / separate pair; float8_e4m3fn state about
       190 / 330 us) for the first call of a form (options, shapes, strides, dtypes, device; with a float8_e4m3fn
       state also `scale`), plus compilation on first use; later calls of the same form about 10-17 us through a
