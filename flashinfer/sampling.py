@@ -18,7 +18,7 @@ import functools
 from numbers import Real
 from threading import Lock
 from types import SimpleNamespace
-from typing import Dict, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 import torch
 
 from .api_logging import flashinfer_api
@@ -2797,35 +2797,18 @@ _AIR_TOP_P_NUM_BUCKETS = 2048  # Must match air_top_p::NUM_BUCKETS in air_top_p.
 _AIR_TOP_P_MAX_SPLIT_MANTISSA_LEN = (
     1 << 20
 )  # Must match air_top_p::MAX_SPLIT_MANTISSA_LEN in air_top_p.cuh.
-_INTEGER_AIR_TOP_P_DEVICES: Dict[torch.device, bool] = {}
-
-
-def _prefer_integer_air_top_p(device: torch.device) -> bool:
-    """Return True on SM10.0/SM10.3 CUDA devices where split-mantissa integer-histogram
-    AIR outperforms float-histogram AIR."""
-    cached = _INTEGER_AIR_TOP_P_DEVICES.get(device)
-    if cached is not None:
-        return cached
-    if device.type != "cuda" or device.index is None:
-        return False
-    try:
-        preferred = get_compute_capability(device) in ((10, 0), (10, 3))
-    except Exception:  # noqa: BLE001 - conservative fallback if device query fails
-        return False
-    _INTEGER_AIR_TOP_P_DEVICES[device] = preferred
-    return preferred
 
 
 def _use_integer_air_top_p(probs: torch.Tensor, is_deterministic: bool) -> bool:
-    """Whether stock AIR top-p should use the integer-histogram kernel."""
+    """Whether stock AIR top-p should use integer-histogram accumulation."""
     if is_deterministic:
         return True
     vocab_size = probs.size(1)
     return (
         _AIR_TOP_P_NUM_BUCKETS <= vocab_size < _AIR_TOP_P_MAX_SPLIT_MANTISSA_LEN
-        and probs.dtype == torch.float32
         and probs.is_cuda
-        and _prefer_integer_air_top_p(probs.device)
+        and probs.device.index is not None
+        and get_compute_capability(probs.device) in ((10, 0), (10, 3))
     )
 
 
@@ -2854,9 +2837,9 @@ def top_p_renorm_probs(
         If True, bypass the specialized SM10.3 kernel and use deterministic integer
         histogram accumulation when AIR is applicable. If False, FlashInfer may still
         select integer histogram accumulation for performance on SM10.0 and SM10.3
-        when ``2048 <= num_classes < 2**20`` and ``probs`` is float32 (at +8 KiB/row
-        histogram workspace). Rows with fewer than 2048 entries use ternary search
-        regardless of this flag. Default is False.
+        when ``2048 <= num_classes < 2**20`` (at +8 KiB/row histogram workspace).
+        Rows with fewer than 2048 entries use ternary search regardless of this flag.
+        Default is False.
 
     Returns
     -------
@@ -2903,9 +2886,9 @@ def top_p_renorm_probs(
     float32 sums may keep different entries where a prefix mass lies within float32 rounding of
     the target. A NaN entry is never kept. Every other call takes the stock top-p path
     (ternary search for ``num_classes < 2048``, or AIR radix top-p for ``num_classes >= 2048``,
-    preferring integer-histogram AIR on SM10.0 / SM10.3 for float32 ``probs`` with
-    ``2048 <= num_classes < 2**20``); ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read on every
-    call) disables the specialized kernel while keeping automatic AIR selection.
+    preferring integer-histogram AIR on SM10.0 / SM10.3 for ``2048 <= num_classes < 2**20``);
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read on every call) disables the specialized
+    kernel while keeping automatic AIR selection.
 
     See Also
     --------
@@ -2920,7 +2903,7 @@ def top_p_renorm_probs(
     vocab_size = probs.size(1)
     use_integer_air = _use_integer_air_top_p(probs, is_deterministic)
     # Workspace size for AIR Top-P radix algorithm.
-    # Must match GetAirTopPRenormWorkspaceSize in air_top_p.cuh.
+    # Must match the workspace layout in AirTopPRenormProb in air_top_p.cuh.
     align256 = lambda x: ((x + 255) // 256) * 256
     counter_size = 384  # sizeof(Counter<float>) with alignas(128) members
     # buf_len = alignTo(vocab_size / (ratio * 8), 256), ratio = 4 for float32

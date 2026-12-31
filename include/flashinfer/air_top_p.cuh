@@ -157,8 +157,13 @@ __device__ inline uint32_t calcExponent(float value) {
 __device__ inline float calcFloatValue(uint32_t count, uint32_t exponent, uint64_t bitSum) {
   constexpr uint32_t numTotalBits = 64;
   constexpr uint32_t numMantissa = 23;
+  uint32_t const exp = exponent & 0x7f800000u;
+  // Preserve infinity and NaN bins without carrying into the sign bit.
+  if (exp == 0x7f800000u) {
+    return __uint_as_float(exponent | (bitSum != 0 ? 0x00400000u : 0u));
+  }
   // Mask out the sign bit when testing for zero/subnormal exponent (e.g. -0.0f has 0x80000000).
-  bool const isZeroExp = (exponent & 0x7f800000u) == 0;
+  bool const isZeroExp = exp == 0;
   uint64_t extraInMantissa = (bitSum >> numMantissa);
   extraInMantissa = isZeroExp ? extraInMantissa : extraInMantissa + count;
   uint32_t numExtra = numTotalBits - __clzll(extraInMantissa);
