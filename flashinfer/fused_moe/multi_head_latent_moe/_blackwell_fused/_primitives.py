@@ -373,38 +373,6 @@ def _read_16rows(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _write_pair_oai(values, prob, out, rows, width, *, loc=None, ip=None):
-    """Scale 2x32 FP32 outputs by uniform prob, convert to BF16, and issue coalesced 32B stores."""
-    code = [
-        "{ .reg .f32 x, y; .reg .b64 f, xy; .reg .pred alive; .reg .b32 v<32>;",
-        "mov.b64 f, {$0,$0};",
-    ]
-    for i in range(32):
-        code.append(
-            f"mov.b64 xy, {{${3 + 2 * i},${4 + 2 * i}}}; mul.rn.f32x2 xy, xy, f; "
-            f"mov.b64 {{x,y}}, xy; cvt.rn.bf16x2.f32 v{i}, y, x;"
-        )
-    for row in range(2):
-        code.append(f"setp.gt.s32 alive, $2, {16 * row};")
-        for z in range(2):
-            regs = ",".join(f"v{16 * row + 8 * z + h}" for h in range(8))
-            code.append(
-                f"@alive st.global.L1::no_allocate.v8.b32 [$1+{32 * row * width + 64 * z}], {{{regs}}};"
-            )
-    code.append("}")
-    _asm(
-        " ".join(code),
-        "f,l,r" + ",f" * 64,
-        prob,
-        out,
-        rows,
-        *values,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _encode_nvfp4_block(words, gain, *, loc=None, ip=None):
     """Encode 16 BF16 values into 8 bytes of E2M1 + 1 byte E4M3FN scale matching _nvfp4.py."""
     code = [

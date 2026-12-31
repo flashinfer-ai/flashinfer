@@ -136,10 +136,11 @@ def prepare_weights(
     localize_experts: bool = False,
 ) -> MultiHeadLatentMoEWeights:
     """Checkpoint layout -> kernel layout, once at load time.
-    Quantization defaults to "bf16". For two local heads, D512/I2048, E256
-    and top-8, "fp8" selects E4M3 on SM90/100/103/120 and "mxfp8" selects
-    block-scaled E4M3 on SM90/100/103/120 (software scaling on SM90). "nvfp4" selects
-    block-scaled E2M1 on SM100/103/120. Pack finite weights before graph capture.
+    Quantization defaults to "bf16". For D512/I2048, E256 and top-8 (H >= 1 for
+    "nvfp4"/"mxfp8" on SM100/103, and two local heads elsewhere), "fp8" selects
+    E4M3 on SM90/100/103/120 and "mxfp8" selects block-scaled E4M3 on
+    SM90/100/103/120 (software scaling on SM90). "nvfp4" selects block-scaled
+    E2M1 on SM100/103/120. Pack finite weights before graph capture.
     Use paired=True for the optional SM90 D512/I2048 cluster and half-tile schedule.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].

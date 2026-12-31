@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact SM103 fused routing-plan, global-gain probe, and NVFP4 quantize-fanout.
+"""Bit-exact SM100/SM103 fused routing-plan, global-gain probe, and NVFP4/MXFP8 quantize-fanout.
 
 Eliminates four separate stages of the baseline NVFP4 routed dispatch pipeline:
 1. ``_plan_cute._Fill`` (and its unused ``src`` random scatter + ``blk_e`` binary search),

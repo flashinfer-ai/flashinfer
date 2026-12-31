@@ -330,6 +330,8 @@ class _Nvfp4Backend:
         arch = torch.cuda.get_device_capability(device)
         if arch not in ((10, 0), (10, 3)):
             raise ValueError(f"Expected SM100 or SM103 device, got {arch}")
+        if emu_tanh and arch != (10, 3):
+            raise ValueError("emu_tanh=True is only supported on SM103")
 
         b1, s1, b2, s2, bound = experts
         w_i32 = tuple(

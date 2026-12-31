@@ -749,16 +749,21 @@ def test_sm100_localized_graph_concurrency_and_release():
 
 
 @pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])
-@pytest.mark.parametrize("heads", [1, 3, 4])
+@pytest.mark.parametrize("heads", [1, 3, 4, 8])
 def test_blackwell_quantized_multi_heads(precision, heads):
     """SM100/SM103 fused nvfp4/mxfp8 supports arbitrary H >= 1, T=0 shapes, and cross-gain graph replay."""
     pytest.importorskip("triton")
     cc = torch.cuda.get_device_capability()
     if cc not in ((10, 0), (10, 3)):
         pytest.skip("requires Blackwell datacenter GPU (SM100/SM103)")
+    from flashinfer.fused_moe.multi_head_latent_moe._layout import quantized_layout
     from flashinfer.trace.templates.multi_head_latent_moe import (
         multi_head_latent_moe_trace,
     )
+
+    for bad_heads in (True, 1.5, 0, -1):
+        with pytest.raises(ValueError, match="heads"):
+            list(quantized_layout("sm100", precision, heads=bad_heads))
 
     problem, reference = _prepared(512, 2048, 256, heads, 129, seed=77 + heads)
     x, router, bias, gate, up, down = problem
@@ -767,7 +772,9 @@ def test_blackwell_quantized_multi_heads(precision, heads):
     )
     assert multi_head_latent_moe_trace(weights=weights, return_routing=False) is None
 
-    for a in (x, x[:17] * 2**-16):
+    outlier = (x[:17] * 2**-16).clone()
+    outlier[-1, heads - 1, -1] = 2.0
+    for a in (x, x[:17] * 2**-16, outlier):
         target, ids, probs = _op(a, reference, bias, 8)
         result, indices, scores = _op(a, weights, bias, 8)
         assert torch.isfinite(result).all()

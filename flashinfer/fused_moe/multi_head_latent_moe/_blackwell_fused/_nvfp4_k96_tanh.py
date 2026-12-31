@@ -50,8 +50,8 @@ from ._primitives import (
     tcgen05_fence_before,
 )
 
-# SM103 128B-swizzle wide K=96 MMA descriptor (leading_dim=0, stride_dim=1024B, version=1, swizzle=2, base=0).
-_SW128_WIDE_DESC = (1 << 46) | (2 << 61) | ((1024 >> 4) << 32)
+# SM103 K=96 SMEM descriptor base: 128B swizzle + bit 52 (leading-dimension absolute byte address mode).
+_SW128_WIDE_DESC = _SW128_DESC | (1 << 52)
 # Precomputed SMEM scale descriptor upper flags (sbo=128B, version=1, swizzle=0).
 _SF_DESC_FLAGS = (1 << 46) | ((128 >> 4) << 32)
 
@@ -59,7 +59,8 @@ _SF_DESC_FLAGS = (1 << 46) | ((128 >> 4) << 32)
 @dsl_user_op
 def _wait(barrier, phase, *, loc=None, ip=None):
     _asm(
-        "{ .reg .pred p; L_w: mbarrier.try_wait.parity.relaxed.cta.shared::cta.b64 p, [$0], $1; @!p bra.uni L_w; }",
+        "{ .reg .pred done; retry: mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 "
+        "done, [$0], $1; @!done bra retry; }",
         "r,r",
         shared_address(barrier),
         Int32(phase),
@@ -71,7 +72,8 @@ def _wait(barrier, phase, *, loc=None, ip=None):
 @dsl_user_op
 def _queue_wait(barrier, phase, *, loc=None, ip=None):
     _asm(
-        "{ .reg .pred p; L_q: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [$0], $1; @!p bra.uni L_q; }",
+        "{ .reg .pred done; retry: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 "
+        "done, [$0], $1; @!done bra retry; }",
         "r,r",
         shared_address(barrier),
         Int32(phase),
@@ -82,11 +84,13 @@ def _queue_wait(barrier, phase, *, loc=None, ip=None):
 
 @dsl_user_op
 def _spin_then_cluster_acquire(barrier, phase, *, loc=None, ip=None):
-    """Spin via CTA-scope relaxed try_wait, then execute one cluster-acquire fence on completion."""
+    """Spin with relaxed cluster wait, then issue one cluster-acquire wait on completion."""
     _asm(
-        "{ .reg .pred p; "
-        "L_sc: mbarrier.try_wait.parity.relaxed.cta.shared::cta.b64 p, [$0], $1; @!p bra.uni L_sc; "
-        "fence.acquire.cluster; }",
+        "{ .reg .pred done; "
+        "L_rel: mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 done, [$0], $1; "
+        "@!done bra L_rel; "
+        "L_acq: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [$0], $1; "
+        "@!done bra L_acq; }",
         "r,r",
         shared_address(barrier),
         Int32(phase),
@@ -490,12 +494,13 @@ class GroupedNvfp4K96Tanh:
         sa2 = tbase + self.sfa_col_fc1 + 12
         sa3 = tbase + self.sfa_col_fc1 + 16
         if cutlass.const_expr(use_borrow_z5):
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 0, bs_desc_base, s1, 2)
-            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 1, bs_desc_base, s1, 3)
+            # Issue j=2 from borrowed Bank 1 (480), then overlap Group 2 SFB copy into Bank 0 (296) with j=2/j=3.
             _tcgen05_gemm(
                 tbase, ad_x01, bd_01, sa2, tbase + 480, 2, 0, self.n, True, True
             )
             _done(bar + self.b_free + s0, Int32(self.sender_mask))
+            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 0, bs_desc_base, s1, 2)
+            self._copy_sfb_atom_d(tbase, self.sfb_col_fc1, 1, bs_desc_base, s1, 3)
             _tcgen05_gemm(
                 tbase,
                 ad_x1 + Int64(1),

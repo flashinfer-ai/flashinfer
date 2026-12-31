@@ -57,8 +57,8 @@ def unchunk_gate_up(w13: torch.Tensor, chunk: int) -> tuple[torch.Tensor, torch.
 # Scaled dot products group 128 rows of scales into 32 x 4 x 4 byte tiles.
 def quantized_layout(backend, precision, *, gate_bound=False, heads=2):
     """Yield (name, physical shape, dtype) in prepared tensor order."""
-    if heads < 1:
-        raise ValueError(f"heads must be >= 1, got {heads}")
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
+        raise ValueError(f"heads must be a positive int, got {heads!r}")
     groups, dim, inter = heads * 256, 512, 2048
     projections = (("gate_up", 2 * inter, dim), ("down", dim, inter))
     if precision == "fp8":
