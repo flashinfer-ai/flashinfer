@@ -775,6 +775,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   }
 
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
+  const size_t row_offset = static_cast<size_t>(row_idx) * d;
   // Positions are 32-bit whatever IdType is. Slots past d keep their position, so a row
   // that is -inf everywhere still resolves to the last slot; the output maps a padded slot to 0.
   using Candidate = DataAndIndex<DType, uint32_t>;
@@ -790,7 +791,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      logits_vec.cast_load(logits + row_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
     }
 
     vec_t<DType, VEC_SIZE> gumbel_noise = GenerateGumbelNoise<DType, VEC_SIZE>(
@@ -835,7 +836,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
     float sum = 0;
     for (uint32_t base = tx * VEC_SIZE; base < d; base += BLOCK_THREADS * VEC_SIZE) {
       vec_t<DType, VEC_SIZE> values;
-      values.cast_load(logits + row_idx * d + base);
+      values.cast_load(logits + row_offset + base);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
         sum += expf(float(values[j]) - row_max);
@@ -843,7 +844,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
     }
     float total = ScalarReduce(scalar_storage).Sum(sum);
     if (tx == 0) {
-      logprobs[bx] = float(logits[row_idx * d + output[bx]]) - row_max - logf(total);
+      logprobs[bx] = float(logits[row_offset + output[bx]]) - row_max - logf(total);
     }
   }
 }

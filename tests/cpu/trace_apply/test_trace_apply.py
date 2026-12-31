@@ -1166,7 +1166,13 @@ def test_sampling_from_logits_separates_scored_calls(tmp_path, monkeypatch):
     def replacement(*args, **kwargs):
         pytest.fail("the scored trace cannot represent the sampling RNG")
 
+    calls = 0
+
     def stock(logits, indices, deterministic, generator, seed, offset):
+        nonlocal calls
+        calls += 1
+        if indices.dtype == torch.int16:
+            raise RuntimeError("unsupported indices")
         assert (generator, seed, offset) == (None, 42, 17)
         return indices, logits[:, 0]
 
@@ -1184,6 +1190,9 @@ def test_sampling_from_logits_separates_scored_calls(tmp_path, monkeypatch):
     )
     assert tokens is indices
     torch.testing.assert_close(scores, logits[:, 0])
+    with pytest.raises(RuntimeError, match="unsupported indices"):
+        flashinfer.sampling_from_logits(logits, indices.short(), return_logprob=True)
+    assert calls == 2  # One successful call and one failing call, no retry.
     logits[0, 0] = torch.nan
     with pytest.raises(ValueError, match="NaN"):
         flashinfer.sampling_from_logits(

@@ -1512,11 +1512,14 @@ def sampling_from_logits(
     Returns
     -------
     samples : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
-        Sampled categories, shape (batch_size,). It's equivalent to sampling from
-        :attr:`logits` after applying softmax. Under ``batch_invariant=True`` a row whose weights do
-        not sum to a positive finite number (a row of ``-inf`` logits, or with a NaN) draws ``-1``, and with
-        ``return_logprob`` the pair ``(samples, logp)`` is returned. On the default path, a row that
-        contains NaN returns its largest NaN index.
+        One sample per index, or per logits row if ``indices`` is omitted.
+        With ``return_logprob=True``, both paths return ``(samples, logp)`` with
+        matching shapes. The default path rejects an empty vocabulary when
+        log-probabilities are requested. A NaN row selects its largest NaN
+        index, and an all-``-inf`` row selects the last position (or zero if
+        that position is padding). Both yield NaN log-probabilities.
+        With ``batch_invariant=True``, invalid rows return ``-1`` and NaN
+        log-probabilities.
 
     Examples
     --------

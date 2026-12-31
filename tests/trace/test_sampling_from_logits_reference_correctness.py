@@ -50,6 +50,15 @@ def test_sampling_from_logits_logprob_reference(dtype):
     torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
 
+    # With random logits the sampled token can differ from the trace's argmax.
+    logits.normal_()
+    samples, scores = flashinfer.sampling_from_logits(
+        logits, indices=idx, seed=42, offset=0, return_logprob=True
+    )
+    rows = logits if idx is None else logits[idx.long()]
+    expected_scores = rows.float().log_softmax(-1).gather(1, samples.long()[:, None])
+    torch.testing.assert_close(scores, expected_scores.squeeze(1), rtol=2e-5, atol=2e-5)
+
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_scored_trace_replays_indexed_rows(dtype):

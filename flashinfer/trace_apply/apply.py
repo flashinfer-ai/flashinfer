@@ -340,32 +340,31 @@ def _make_wrapper(
     by_name: dict[str, _Entry | None] = {}
     template_indices = {id(template): idx for idx, template in enumerate(templates)}
 
-    @functools.wraps(original)
-    def wrapper(*args, **kwargs):
+    def prepare(args, kwargs):
         try:
             namespace = build_namespace(args, kwargs)
             if namespace.get("batch_invariant"):
                 # The batch-invariant mode fixes the call's dataflow to its class; a registered solution is another
                 # kernel, so the original call stands.
                 bump_stat(fi_api, "fallback_batch_invariant")
-                return original(*args, **kwargs)
+                return None
             if fi_api == "flashinfer.sampling.sampling_from_logits" and namespace.get(
                 "return_logprob"
             ):
                 # The scored trace describes the outputs, but cannot replay the
                 # caller's RNG reservation or input checks through a replacement.
                 bump_stat(fi_api, "fallback_sampling_rng")
-                return original(*args, **kwargs)
+                return None
             if namespace.get("fc2_input_out") is not None:
                 # A registered solution does not fill the caller's copy of the
                 # FC2 input (trtllm FP4 MoE), so the original call stands.
                 bump_stat(fi_api, "fallback_fc2_input_out")
-                return original(*args, **kwargs)
+                return None
             if namespace.get("num_active_tokens") is not None:
                 # A registered solution works on every row, so a call bounded
                 # by a device token count keeps the original kernel.
                 bump_stat(fi_api, "fallback_num_active_tokens")
-                return original(*args, **kwargs)
+                return None
             template = (
                 templates[0]
                 if template_dispatch is None
@@ -376,10 +375,10 @@ def _make_wrapper(
             # registered Apply binding, so preserve the original API call.
             template_idx = template_indices.get(id(template))
             if template_idx is None:
-                return original(*args, **kwargs)
+                return None
             extractor_map = extractor_maps[template_idx]
             if extractor_map is None:
-                return original(*args, **kwargs)
+                return None
             # A template may give equivalent caller inputs the one form its
             # traced definition records; the original call keeps the caller's.
             canonical_inputs = getattr(template, "canonical_inputs", None)
@@ -392,11 +391,20 @@ def _make_wrapper(
                 )
             dests = dests_by_template[template_idx]
             if is_inplace and not dests:
-                return original(*args, **kwargs)
+                return None
             axes = extract_axes([extractor_map], namespace)
             name = template.definition_name(axes)
+            return name, template, namespace, dests, axes
         except Exception:  # noqa: BLE001 — never let extraction break the engine
+            return None
+
+    @functools.wraps(original)
+    def wrapper(*args, **kwargs):
+        # Fallback may consume RNG before raising. Never retry it as an extraction error.
+        prepared = prepare(args, kwargs)
+        if prepared is None:
             return original(*args, **kwargs)
+        name, template, namespace, dests, axes = prepared
 
         with cache_lock:
             cached = by_name.get(name, _MISSING)
