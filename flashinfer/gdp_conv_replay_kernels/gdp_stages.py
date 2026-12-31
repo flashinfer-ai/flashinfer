@@ -276,7 +276,7 @@ def gate_log_alpha(a_raw, a_log, dt_bias, clamp: cutlass.Constexpr = None, log1p
     GdpStages.FP8_GATE_LOG1P_DSL_FUSED_T): the conv's opaque inline-PTX block instead (_ptx.log_alpha_of, clamp
     included)."""
     if cutlass.const_expr(log1p and not log1p_dsl):
-        # FP8 fused builds outside FP8_GATE_LOG1P_DSL_FUSED_T (fusion review A2): the conv's own inline-PTX sequence,
+        # FP8 fused builds outside FP8_GATE_LOG1P_DSL_FUSED_T: the conv's own inline-PTX sequence,
         # so the fused and separate FP8 gates are the same instructions for every logit.
         log_alpha = log_alpha_of(Float32(a_raw), Float32(dt_bias), Float32(a_log), clamp)
     else:
@@ -356,7 +356,7 @@ class GdpStages:
     fp8_kq_free_hist = True
     # fp8_kq_free_pair (needs fp8_kq_free_x): the new Gram's per-pair scale s_i s_t (W0's sXScale reads + FMUL2s after
     # the drain) is the constant fl32(1/448)^2, folded into the decay table instead: sDecay = +-fl(exp(.) x fl32(c^2))
-    # (causally masked as before), coef = RN(fl(decay c^2) x G_code) instead of RN(decay x fl(G_code x c^2)) (one
+    # (causally masked), coef = RN(fl(decay c^2) x G_code) instead of RN(decay x fl(G_code x c^2)) (one
     # rounding moved; not bit-identical). sXScale is then neither written nor read (not allocated). Dead / padding
     # sources keep +0 coefficients toward live targets through the causal mask (their token is > every live target's;
     # the fused kernel's dead source rows are zero codes, _zero_dead_x_rows); dead-token targets (never stored, never
@@ -598,8 +598,8 @@ class GdpStages:
     def _fp8_d_form(self):
         """the effective FP8_D_HMUL2 form. FP8_D_SINGLE_ROUNDING
         or an FP8_D_SINGLE_T row turns the two-rounding D (True) back into the single-rounding "nonflush" D; False stays False.
-        "all_pack" (FP8_D_ALL_PACK_T) is the two-rounding D with the FP32 gate table; the fused knob fused_fp8_fad (dispatch
-        FP8_FUSED_FAD rows) turns the two-rounding D on at an FP8_D_SINGLE_T launch."""
+        "all_pack" (FP8_D_ALL_PACK_T) is the two-rounding D with the FP32 gate table; the fused knob fused_fp8_fad (FP8
+        table rows) turns the two-rounding D on at an FP8_D_SINGLE_T launch."""
         if self.FP8_D_HMUL2 is True and (FP8_D_SINGLE_ROUNDING or (self.tokens in self.FP8_D_SINGLE_T
                                                                    and not getattr(self, "fused_fp8_fad", None))):
             return "nonflush"
@@ -641,7 +641,7 @@ class GdpStages:
     # retire) and warp 2's park (UW bytes 3328..4095, read after the retire by W2_HELPER). Bit-identical.
     FP8_U_XPOSE_COMPACT = True
     # the most lanes per U row in the transpose-first quantizers (compact panel, and the wide panel at T5:
-    # 15 rows x 2 lanes). 1 = one lane per row (the earlier form).
+    # 15 rows x 2 lanes). 1 = one lane per row.
     FP8_U_XPOSE_LANES_MAX = 4
     # P > 1 on the WIDE panel (T5: 2 lanes per U row in _fp8_u_quant_xpose) in the separate GDP too. Off:
     # measured +0.41 % post (+0.68 % GDP kernel) at separate T5 B128 despite -40 instructions per item, while the fused
@@ -676,7 +676,7 @@ class GdpStages:
     # empty (every T takes the dv tail). With the ring-derived scale address (FP8_U_SCALE_FROM_RING) the
     # dv tail is faster next to the spread norm: separate T8 B128 -0.37 %, T7 B128 -0.90 % post vs the xpose tail with
     # the same scale store (B200, placed); the xpose tail with that store measured +0.44 % at T7 B128. The dv tail
-    # has 34..39 fewer warp instructions per item (ncu, H80 B128); the earlier loss tracked code placement, not work.
+    # has 34..39 fewer warp instructions per item (ncu, H80 B128); the xpose tail's loss tracks code placement, not work.
     FP8_U_XPOSE_NORM_SPREAD_T = ()
     # the U-row scale store's address from the storing lane's U-ring address. u_scale [pool, H, R, 3]
     # (FP32) and the U ring [pool, H, R, 3, 64] (E4M3) have proportional strides (1 : 16 in bytes, checked at trace
@@ -694,8 +694,8 @@ class GdpStages:
     FP8_U_SCALE_DELTA_UNIFORM = True
     # The fused kernel's T with (1). Not T7: the fused T7 B128 norm build spilled (STACK 40, 28 LDL / 5 STL; 0).
     # re-check on (placed post): fused T7 with (1) builds spill-free at B128 / B512 (B64 1 word) but
-    # measures +0.84 / +0.49 / +0.28 % (B128 / B64 / B512); fused T6 with (1) on the earlier spill-free T6 conv
-    # (fused.FP8_KQ_COLD_RELOAD_T) still +0.39 / +0.48 / +0.41 % (B128 / B64 / B512) vs the same conv without (1).
+    # measures +0.84 / +0.49 / +0.28 % (B128 / B64 / B512); fused T6 with (1) on the spill-free T6 conv
+    # (fused.FP8_KQ_COLD_RELOAD_T) +0.39 / +0.48 / +0.41 % (B128 / B64 / B512) vs the same conv without (1).
     # Not T6 / T8 (with placed post): fused T6 builds spill 1-2 words with (1)
     # (T6 B64 / B128 +0.93 / +0.53 % vs without); fused T8 without (1) ties or wins (T8 + rec B64 -0.22 % better /
     # -0.12 % tie on two GPUs, B128 -0.12 %, T8 B64 -0.15 %, B512 +0.02 %).
@@ -775,7 +775,7 @@ class GdpStages:
     # +0.06 / +0.01 % (ties), although the dv tail has 27 fewer warp instructions per item (pre-retire -13, post
     # -14), 94 % fewer excess shared wavefronts and 41 % fewer L2 store sectors in the tail (ncu, separate T1 H80
     # B128): the loss is not an instruction or memory
-    # count. Fused T4 dv tail: B128 +0.34 % (gated, as before).
+    # count. Fused T4 dv tail: B128 +0.34 % (gated).
     # separate compact panel at P = 2, these T: read the U row's ring offset (sOutRowOffset) right
     # after the transposed LDS.128 pair instead of after the amax partial's STS. Same bytes. With
     # FP8_U_SCALE_FROM_RING_SEP_P2_T (B200, placed, post vs): separate T4 B64 / B128 -0.12 / -0.18 %
@@ -1039,8 +1039,8 @@ class GdpStages:
     # the separate GDP's s8 forms in shared GdpStages code (plain-code Kt and the 2^8-scaled
     # flush drain; the FFMA2 fold, the FMUL2 U-rate products, the FMUL2 / FFMA2 projection, the U-store
     # predicate lane < 3 x limit). FP8_FUSED_SEP_FORMS = True: the fused kernel takes them too (post
-    # -0.2..-1.8 % vs f7's forms at the timed cells, README); False restores f7's fused forms (fp8_sep_forms False there: the
-    # code x 2^-8 Kt, the unscaled drain with FMUL2 + FFMA2 per pair, per-column U rates), SASS-identical to f7.
+    # -0.2..-1.8 % vs the fused-only forms at the timed cells, README); False gives the fused-only forms (fp8_sep_forms
+    # False there: the code x 2^-8 Kt, the unscaled drain with FMUL2 + FFMA2 per pair, per-column U rates).
     FP8_FUSED_SEP_FORMS = True
     # range guard (OFF): with fp8_sep_forms the flush requant would clamp den' to FLT_MAX and keep 1 / r for
     # rows with an infinite y (_fold_requant_fp8), so checkpoint rows with a folded value |x| >= 2^120 - 2^95 saturate (codes
@@ -1081,7 +1081,7 @@ class GdpStages:
         tables barrier). The same Kt bytes either way.
         Not when W0 builds the gate tables (the fused kernel's w0_tables): warp 2 then builds nothing and
         only waited at the tables barrier for warps 3..5's expansion (about 1,300 cycles per flush item at T4 B128 in
-        the earlier timer trace), so all four math warps expand."""
+        a timer trace), so all four math warps expand."""
         return 1 <= self.tokens <= 4 and not self.w0_tables and self.table_warp >= 2
 
     # (the fused kernel sets it; float8_e4m3fn with the rolled requant only): on flush items a math warp
@@ -1284,8 +1284,8 @@ class GdpStages:
     # B64 / B512 tie; placed, B200 H80).
     GLUE_TMEM_HOIST_SEP_T = (1, 2, 3, 4, 5, 6, 7, 8)
     GLUE_TMEM_HOIST_FUSED_T = (3, 4, 5, 6, 7)
-    # at these fused T the hoist also needs the fused knob fused_fp8_tmem_hoist (dispatch FP8_FUSED_TMEM_HOIST
-    # rows: fused T4 from 8961 items, the standalone-norm / norm-off builds of the prefix-prefetch knob set). Below that
+    # at these fused T the hoist also needs the fused knob fused_fp8_tmem_hoist (set by FP8 table rows: fused T4 from
+    # 8961 items, the standalone-norm / norm-off builds of the prefix-prefetch knob set). Below that
     # the T4 knob set spills with the hoist: epilogue_smem_rows norm B64 H80 30 LDL / STL, and also the norm-off builds
     # (B64 H80 23 LDL + 8 STL, H20 B32 7 + 7; sass/).
     GLUE_TMEM_HOIST_FUSED_KNOB_T = (4,)
@@ -1300,8 +1300,8 @@ class GdpStages:
     GLUE_HDR_VEC_SEP_T = ()
     GLUE_HDR_VEC_FUSED_T = (8,)
     GLUE_TID_PLAIN_SEP_T = ()
-    # (fused T2 up to 80 items, norm on: the opaque form by the launch knob fused_fp8_glue_tid_plain, dispatch
-    # FP8_FUSED_SMALL_B; -1.2..-1.7 % there.)
+    # (fused T2 up to 80 items, norm on: the opaque form by the launch knob fused_fp8_glue_tid_plain in the FP8 table
+    # rows; -1.2..-1.7 % there.)
     GLUE_TID_PLAIN_FUSED_T = (1, 2)
     # the fused float8_e4m3fn kernel's in-kernel gate (gate_log_alpha, log1p softplus) as DSL ops
     # instead of the conv's inline-PTX block _ptx.log_alpha_of at these T (same gate bits; the scheduler can
@@ -1315,7 +1315,7 @@ class GdpStages:
     # B8 H80 -1.0 %, B512 H80 -0.3 % (4-layer loop post -0.2 %, layer -0.1 %); T1 B512 H80 -0.4 %; T1 B8 H6, T3 B8 H6
     # and T3 B512 H80 tie.
     FP8_GATE_LOG1P_DSL_FUSED_T = (1, 2, 3, 4, 5, 6, 7, 8)
-    # (the earlier V-address delta form, step v, added 4 instr / item and was rejected; does not carry its knob.)
+    # (a V-address delta form added 4 instructions per item and is not provided.)
     # one math-warp wait per item before D in the separate FP8 GDP (CLC launches, not small_batch) at
     # these T. gram_a_ready completes once per item and carries three producers: W1's tcgen05.commit after the item's
     # last Gram (the history Gram, or on flush items the new Gram), W1's 32 old-U cp.async noinc arrivals (was u_full)
@@ -1383,7 +1383,7 @@ class GdpStages:
     FUSED_BAL_W1_TABLES_OFF_T = (2, 4)
     FUSED_BAL_W1_TABLES_OFF = ('U', 'SCALE')
 
-    # the fused knob fused_fp8_w1_ports_balance_off (dispatch.FP8_FUSED_BAL_W1_OFF rows) overrides the two
+    # the fused knob fused_fp8_w1_ports_balance_off (FP8 table rows) overrides the two
     # constants above when set: a tuple of port names that stay off whenever W1 builds the gate tables (table_warp 1),
     # at any T. None (the default) = the constants.
     fused_fp8_w1_ports_balance_off = None
@@ -1432,7 +1432,7 @@ class GdpStages:
     # the separate float8_e4m3fn GDP's compact panel (T1..T4): T -> (gate-table warp_idx, helper
     # warp_idx % 4). The table warp also parks its FP32 U slice before the retire (_fp8_u_tail*: UW bytes 3328..4095)
     # and the helper quantizes / stores that slice (dv 16 park_w ..) after it. Not listed: (2, W2_HELPER). SMSP pairs
-    # (the earlier slot model: warps 0, 2, 4 share one pair, 1, 3, 5 the other): with warp 2 building the tables next to
+    # (in the slot model where warps 0, 2, 4 share one pair, 1, 3, 5 the other): with warp 2 building the tables next to
     # W0's ~170-instruction surplus, ncu smsp__inst_executed max / avg was 1.10..1.11 (intra-SM ~1.075) at separate
     # T1..T4 B128 H80 + rec; the table warp on warp 3 (W1's pair) with warp 2 as helper: 1.05 (intra-SM 1.03..1.04).
     # Post (B200, placed, 22 cells T1..T4 incl. H8 / H20, sep and sep + rec): -0.31..-0.79 %, better
@@ -1914,8 +1914,8 @@ class GdpStages:
     def _max_abs_tree(values):
         """max |v| over `values` as a tree of three-input max.abs (FMNMX3; depth log3 n instead of a serial chain).
         max is exact and order-free: the same value as any serial order (max_num NaN handling). Result >= 0.
-        A level-0 singleton (n % 3 == 1, or n == 1) takes max.abs too; later singletons are already >= 0 (
-        review N2; n = 32 has none, so its SASS is unchanged)."""
+        A level-0 singleton (n % 3 == 1, or n == 1) takes max.abs too; later singletons are already >= 0 (n =
+        32 has none)."""
         values = list(values)
         assert values, "_max_abs_tree: no values"
         level0 = True
@@ -2113,7 +2113,7 @@ class GdpStages:
                     q10, q11 = q2[1]
             # Half 0 from the stash for the next pass (R writes the stash columns only after store_ready, after this
             # loop). Only after the first pass (the second pass's reload, tcgen05.ld + wait::ld right
-            # before the store_ready arrive, was dead; review V11).
+            # before the store_ready arrive, would be dead).
             if it == 0:
                 cute.arch.fence_view_async_tmem_store()
                 stash = self._fp8_stash_load(tiled_mma_stash, tmem_base, math_tidx)
@@ -2133,7 +2133,7 @@ class GdpStages:
         tiled_mma_stash = ctx["tiled_mma_hist_gram"]
         noise = Uint32(0)
         if cutlass.const_expr(self.stochastic_rounding):
-            # All 32 seed bits (cvt.rs.e4m3x4 uses 16 per value: the earlier mapping).
+            # All 32 seed bits (cvt.rs.e4m3x4 uses 16 per value).
             noise = Uint32(ctx["seed"][0])
         if cutlass.const_expr(self.fp8_requant_rolled):
             # the two key halves' wait / drain / fold as one rolled loop body (the same operations in the
@@ -2605,7 +2605,7 @@ class GdpStages:
                 row_base = skt + 8192 * half + (16 * p + row0) * 128
                 sstore(row_base + 16 * (pair ^ phase8), words[0:4])
                 sstore(row_base + 16 * ((pair + 1) ^ phase8), words[4:8])
-            # Rows 32..47 (pass 2; the earlier code as merged).
+            # Rows 32..47 (pass 2).
             if 3 * hist_len > 32:
                 self._expand_kt_rows(skt, 32 + row0, chunk, phase8, half, pair)
             elif half == 1:
@@ -3914,7 +3914,7 @@ class GdpStages:
         item's tail; the scratch: its query pass) comes after the next item's staging_done, which every math warp
         reaches only after its tail. Warp 2 rewrites sOutRowOffset at the next item's start, so the row offsets the
         tail needs are read before the retire. Any change that writes UW bytes 3072..4095 or the scratch earlier, or
-        moves warp 2's park after the retire, is a race: re-run racecheck at T4 B100 CLC (review P1)."""
+        moves warp 2's park after the retire, is a race: re-run racecheck at T4 B100 CLC."""
         u_tiles = (3 * self.tokens + 7) // 8
         n = 2 * u_tiles
         store_limit = valid_len if masked_stores else live_limit
@@ -4095,7 +4095,7 @@ class GdpStages:
                        live_limit, all_tokens_live, warp_idx, lane, masked_stores: cutlass.Constexpr, norm, sUAmax,
                        u_scale_rows, retire, u_scale_delta=None):
         """float8_e4m3fn U ring, compact panel (T <= 4), transpose-first with dv-order rows (the same values and bytes as
-        the earlier row-order transpose tail: den = max(amax, 448 2^-117) over each U row's 64 values,
+        the row-order transpose tail: den = max(amax, 448 2^-117) over each U row's 64 values,
         r = 448 / den, y = fl(x r), RN codes, scale den / 448 for live rows).
         (1) Before the retire: thread (g, q) holds, per U tile t, (dv g, g + 8) x (targets 8 t + 2 q + j) as
         solved[4 t + j], solved[4 t + 2 + j]. Each value goes by STS.32 to target 8 t + 2 q + j's 64-B physical row
@@ -5854,8 +5854,8 @@ class GdpStages:
             cute.copy(s2t, s2t_d[None, 0, None, None], s2t_t[None, 0, None, None])
         cute.arch.mbarrier_wait(ctx["math_done"], item_phase)
         U.fence_after_sync()
-        # (Superseded by the wait above:) no commit / wait between the S2T copies and the
-        # new-Gram MMAs, relying on the tensor pipe's tcgen05.cp -> tcgen05.mma ordering (PTX 9.7.18.6.2 pair 7;
+        # (Without the wait above:) no commit / wait between the S2T copies and the
+        # new-Gram MMAs would rely on the tensor pipe's tcgen05.cp -> tcgen05.mma ordering (PTX 9.7.18.6.2 pair 7;
         # README for the address condition). Still true in float8_e4m3fn: gram_a_ready
         # completes once per NON-flush item (the history Gram's commit, _w1_item) and its waiter uses the non-flush
         # parity (phase ^ flush_phase).
@@ -7107,7 +7107,7 @@ class GdpStages:
         span 16 / 8 KB), but an FP8 build addresses only the allocated bytes (SS bytes < 8192: the state TMA, the
         requant, the code publish, R's desc0, the checkpoint store's one box; SX bytes < 4096: the X TMA, the dead-row
         and short-window zeroing, S2T, R's B). Never use a key-half-1 slice of these views in an FP8 build: it lands in
-        a free region or the next buffer. FP16 / BF16 / FP32 builds allocate exactly as before (SASS identical).
+        a free region or the next buffer. FP16 / BF16 / FP32 builds do not take this layout (their SASS does not change).
 
         FREE SMEM (FP8; fp8_smem_layout, _fp8_smem_free):
         - "inplace" (default): the freed bytes are named regions, returned as raw byte pointers with their sizes:
@@ -7295,13 +7295,13 @@ class GdpStages:
             # E4M3 U ring: sUAmax[target * 4 + warp] = UW bytes 3072..3583 (wide panel, _fp8_u_quant; no new SMEM). The
             # compact panel (_fp8_u_tail) uses only 3072..3327 (targets < 12): UW bytes 3328..4095 are warp 2's parked
             # FP32 U rows there. The E4M3 old-U code rows use UW bytes 0..3071 and the epilogue scratch bytes
-            # 4096..6143, so W1's next-item staging never touches these words (review C6: at UW bytes 0..511 they
-            # raced with that staging).
+            # 4096..6143, so W1's next-item staging never touches these words (at UW bytes 0..511 they
+            # would race with that staging).
             extra["sUAmax"] = cute.make_tensor(cute.recast_ptr(sUW.iterator + 1536, dtype=Float32),
                                                cute.make_layout(128))
         if self.state_fp8 and self.FP8_SCALE_NEW_ROW:
             # the flush requant's new row scales (256 B; generic proxy only). "inplace": the last 256 B of
-            # fp8_free_sx (bytes 3840..4095; the earlier transpose rows use 0..3839); "compact": appended here.
+            # fp8_free_sx (bytes 3840..4095; the transpose rows use 0..3839); "compact": appended here.
             if "fp8_free_sx" in fp8_free:
                 extra["sStateScaleNew"] = cute.make_tensor(cute.recast_ptr(fp8_free["fp8_free_sx"] + 3840,
                                                                            dtype=Float32), cute.make_layout(64))

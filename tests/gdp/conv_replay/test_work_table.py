@@ -364,9 +364,8 @@ def test_work_table_banked_conv_row(tokens, batch, heads, form):
 )
 def test_perm_table_large(tokens, batch):
     """the separate GDP takes a "perm" table at any B: its int16 path-order table holds 4096
-    requests at T1..T4 and 2048 at T5..T8 (the earlier U transpose rows take fp8_free_ss bytes 4096..); above that the
-    kernel runs without an order. (..u9 overran the transpose rows above 2048 at T5..T8: illegal address;
-    rejected it on the host.) B1152 / B1280 / B2112: the copy's balanced partial groups. Every case leaves the same
+    requests at T1..T4 and 2048 at T5..T8 (the wide panel's U transpose rows take fp8_free_ss bytes 4096..); above that the
+    kernel runs without an order (a larger table would overrun the transpose rows at T5..T8). B1152 / B1280 / B2112: the copy's balanced partial groups. Every case leaves the same
     bytes as the step without a table and with a record table."""
     from flashinfer.gdp_conv_replay_kernels import gdp as gdp_module
 

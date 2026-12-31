@@ -126,7 +126,12 @@ def _conv_replay_args(state_dtype=torch.float16, batch=2, heads=8, x_extra=0):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "state_dtype, key",
-    [(torch.float16, "f16"), (torch.bfloat16, "bf16"), (torch.float32, "f32")],
+    [
+        (torch.float16, "f16"),
+        (torch.bfloat16, "bf16"),
+        (torch.float32, "f32"),
+        (torch.float8_e4m3fn, "e4m3"),
+    ],
 )
 @pytest.mark.parametrize("layout", ["banked", "canonical"])
 def test_conv_replay_dispatch(state_dtype, key, layout):
@@ -138,6 +143,74 @@ def test_conv_replay_dispatch(state_dtype, key, layout):
     for name, spec in template.outputs.items():
         if name != "output":
             assert name.endswith("_out") and spec.param == name[: -len("_out")]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout", ["banked", "canonical"])
+def test_conv_replay_fp8_scales(layout):
+    """The float8_e4m3fn definition records state_scale, u_scale (pools, updated in place) and fp8_scale_fit in the
+    API's order; the 16-bit definitions have none of them."""
+    template = gdp_conv_replay_trace(
+        **dict(_conv_replay_args(torch.float8_e4m3fn), hist_layout=layout)
+    )
+    names = list(template.inputs)
+    assert names[-3:] == ["state_scale", "u_scale", "fp8_scale_fit"]
+    hist = template.inputs["g_hist"].dim_names
+    assert template.inputs["u_scale"].dim_names == hist + ["num_householder"]
+    assert template.inputs["state_scale"].dim_names == [
+        "pool_size",
+        "num_heads",
+        "head_v_dim",
+    ]
+    assert {"state_scale_out", "u_scale_out"} <= set(template.outputs)
+    for key in (torch.float16, torch.bfloat16, torch.float32):
+        other = gdp_conv_replay_trace(
+            **dict(_conv_replay_args(key), hist_layout=layout)
+        )
+        assert not {"state_scale", "u_scale", "fp8_scale_fit"} & set(other.inputs)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout", ["banked", "canonical"])
+def test_conv_replay_fp8_fi_trace(layout):
+    """fi_trace of a float8_e4m3fn call's arguments: the E4M3 pools and FP32 scales with their dtypes, every Const
+    axis resolved."""
+    heads, batch, t, pool, slots = 8, 2, 4, 4, 12
+    hist = (pool, heads, 2, slots) if layout == "banked" else (pool, heads, 2 * slots)
+    e4m3 = torch.float8_e4m3fn
+    kwargs = dict(
+        _conv_replay_args(e4m3, batch=batch, heads=heads),
+        ab=torch.zeros(batch * t, 4 * heads, dtype=torch.bfloat16),
+        conv_weight=torch.zeros(704 * heads, 4, dtype=torch.bfloat16),
+        conv_state=torch.zeros(batch, 8, 704 * heads, dtype=torch.bfloat16),
+        conv_state_indices=torch.zeros(batch, dtype=torch.int32),
+        k_hist=torch.zeros(*hist, 3, 128, dtype=e4m3),
+        u_hist=torch.zeros(*hist, 3, 64, dtype=e4m3),
+        g_hist=torch.zeros(*hist),
+        ring_start=torch.zeros(batch, dtype=torch.int32),
+        hist_len=torch.zeros(batch, dtype=torch.int32),
+        valid_len=torch.ones(batch, dtype=torch.int32),
+        scale=128**-0.5,
+        hist_layout=layout,
+        state_scale=torch.ones(pool, heads, 64),
+        u_scale=torch.ones(*hist, 3),
+        fp8_scale_fit="norm",
+    )
+    if layout == "banked":
+        kwargs["hist_bank"] = torch.zeros(batch, dtype=torch.int32)
+    template = gdp_conv_replay_trace(**kwargs)
+    defn = template.build_fi_trace_fn(
+        "flashinfer.gdp_conv_replay_decode.gdp_conv_replay"
+    )(**kwargs)
+    assert defn["name"].startswith(f"gdp_conv_replay_{layout}_e4m3_")
+    dtypes = {k: v.get("dtype") for k, v in defn["inputs"].items()}
+    for name in ("state", "k_hist", "u_hist"):
+        assert dtypes[name] == "float8_e4m3fn", name
+    assert dtypes["state_scale"] == dtypes["u_scale"] == "float32"
+    assert defn["outputs"]["state_scale_out"]["dtype"] == "float32"
+    assert all("value" in a for a in defn["axes"].values() if a["type"] == "const"), (
+        defn["axes"]
+    )
 
 
 @pytest.mark.cpu_only

@@ -176,7 +176,7 @@ NBAR_PATH_ORDER = 1             # separate GDP only (smem_conv's NBAR_SX_READY i
 PATH_ORDER_MAX_BATCH_TH = {1: ((21, 1024), (32, 768), (48, 512), (64, 448)), 2: ((21, 1280),), 3: ((11, 1536),),
                            4: ((21, 1280),)}
 # the int16 table's capacity in SS's free bytes. The compact panel (T <= 4) has all of
-# fp8_free_ss (8,192 B = 4096 requests); the wide panel (T >= 5) gives fp8_free_ss bytes 4096..7935 to the earlier U
+# fp8_free_ss (8,192 B = 4096 requests); the wide panel (T >= 5) gives fp8_free_ss bytes 4096..7935 to the U
 # transpose rows (warps 2, 3), so the table holds 2048 requests there. Every order (the in-kernel build and a caller
 # 'perm' table) is capped at the capacity; above it the kernel runs without an order (the caller's perm table is then
 # not read). (..u9: a perm table above 2048 requests at T5..T8 overran the transpose rows: illegal address;
@@ -234,12 +234,12 @@ class GdpReplayKernel(GdpStages):
     # order wherever the build fits (CLC launches up to the int16 table's capacity and PATH_ORDER_PARALLEL_MAX
     # requests), i.e. the per-T / per-(T, H) caps lifted. A per-row tuning field (dispatch: the separate gdp option).
     fp8_path_order = None
-    # float8_e4m3fn: the earlier relaxed quantizer scalars (GdpStages.fp8_relaxed_scalars) in the
+    # float8_e4m3fn: the relaxed quantizer scalars (GdpStages.fp8_relaxed_scalars) in the
     # separate GDP's U quantizers and flush requant, as in the fused kernel.
     fp8_relaxed_scalars = True
     # cursor word (GdpStages._cursor_word): off at these T. (with H80 post,
     # placed): T7 B128 off -0.19 % / + rec -0.30 % (better), T7 B64 -0.11 % (tie); T8 B64 / B128 on -0.34..-0.36 %
-    # (better, S and + rec; the earlier rule "off at T8 up to 10240 items" is retired).
+    # (better, S and + rec).
     FP8_CURSOR_WORD_OFF_T = (7,)
     # fp8_next_item_prefetch (__init__; float8_e4m3fn launches that take the
     # many-wave prologue (state_before_wait), general item loop): W0 issues an item's 8 KB checkpoint code tile and its
@@ -1374,7 +1374,7 @@ def run_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, k_ri
         fn(*tensors, int(flush_min), *norm_call_args(options.get("gated_norm")))
     else:
         fn(*tensors, int(flush_min), *fp8_tail(options.get("gated_norm"), state_scale, k_scale, q_scale, u_scale),
-           *(() if options.get("work_table") is None else (options["work_table"],)))
+           options.get("work_table"))
     return out, diagnostic_u
 
 
@@ -1475,18 +1475,17 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
     ||s q|| = ||x||) or "lsq" (s = (1/r) sum y q / sum q^2: least squares, argmin_s ||x - s q||).
     The FP8 path also takes E4M3 Q / K (check_fp8_kq): q and k_ring as codes, k_scale [pool, H, R, 3] and q_scale
     [B, T, H] their FP32 row scales (after state_scale, fp8_tail), and an E4M3 U ring (check_fp8_u): u_ring as codes,
-    u_scale [pool, H, R, 3] its FP32 row scales (last).
+    u_scale [pool, H, R, 3] its FP32 row scales, then the work table (None without one; every launch passes it).
     scale (FP8 path with conv.KQ_Q_FULL_RANGE; required there): the attention scale. Q's codes are unit-q
     codes; the kernel multiplies them by fl32(scale x fl32(1/448)), a compile-time constant (in the compile key).
-    history_prewait / norm_z_l2 (FP8 path only; the dispatch sets both through
-    dispatch.fp8_separate_gdp_update): history_prewait = the first item's old-K staging also before W0's PDL wait on
+    history_prewait / norm_z_l2 (FP8 path only; set by the FP8 table rows): history_prewait = the first item's old-K staging also before W0's PDL wait on
     CLC launches of more than 2 waves (with pdl; dropped from the compile key elsewhere); norm_z_l2 = W0 L2-prefetches
     each item's z rows for the epilogue gated norm (GdpStages.norm_z_l2; dropped without an epilogue norm).
     fp8_gram_mma_local (FP8 path only; dispatch.fp8_gram_mma_local): the new-Gram TiledMma built in the kernel
     (GdpReplayKernel.fp8_gram_mma_local).
     fp8_norm_spread (FP8 path with the "epilogue_lanes" norm only; tuning knob): None = the spread (16-lane) epilogue
     norm at GdpStages.FP8_NORM_SPREAD_T, True / False = the spread / 8-lane form at any T (same bytes).
-    fp8_next_item_prefetch (FP8 path only; dispatch.FP8_NEXT_ITEM_PREFETCH; default off): W0 issues each non-first
+    fp8_next_item_prefetch (FP8 path only; tuning option; default off): W0 issues each non-first
     item's checkpoint code tile and old K before the previous item's retire (GdpReplayKernel.fp8_next_item_prefetch),
     on launches that take the many-wave prologue (CLC, more than 2 waves, or with fp8_history_after_wait; dropped
     from the compile key elsewhere).
@@ -1662,10 +1661,11 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
             _COMPILED[key] = compile_ffi(_KERNELS[key], compile_arch(capability), *views[:len(tensors)],
                                          Int32(flush_min), env_stream(), *views[len(tensors):], cache_key=("gdp", key))
         else:
-            # FP8: Fp8GdpEntry (the trailing scale / work-table parameters), compiled in process (no disk cache yet).
+            # FP8: Fp8GdpEntry (the trailing scale / work-table parameters; every launch passes them all, the work
+            # table None when off, as a disk-cache-loaded function takes every parameter).
             fp8_views = run_time_views((state_scale, k_scale, q_scale, u_scale) + ((work_table,) if wt_form else ()),
                                        ("pool", "pool", None, "pool") + ((None,) if wt_form else ()))
             _COMPILED[key] = compile_ffi(Fp8GdpEntry(_KERNELS[key]), compile_arch(capability), *views[:len(tensors)],
                                          Int32(flush_min), env_stream(), *(views[len(tensors):] or (None, None)),
-                                         *fp8_views)
+                                         *fp8_views, cache_key=("gdp", key))
     return _COMPILED[key], tensors

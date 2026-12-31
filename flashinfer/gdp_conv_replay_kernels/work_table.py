@@ -326,6 +326,7 @@ def build_work_table(hist_len, valid_len, state_indices, conv_state_indices, bas
            torch.cuda.get_device_capability(out.device))
     if key not in _BUILDERS:
         kernel = WorkTableBuild(B, ring_slots, conv_rows, banked, form, pdl, order)
-        _BUILDERS[key] = compile_ffi(kernel, compile_arch(key[-1]), *ffi_views(tensors), Int32(flush_min), env_stream())
+        _BUILDERS[key] = compile_ffi(kernel, compile_arch(key[-1]), *ffi_views(tensors), Int32(flush_min), env_stream(),
+                                     cache_key=("work_table", key))
     _BUILDERS[key](*tensors, int(flush_min))
     return out

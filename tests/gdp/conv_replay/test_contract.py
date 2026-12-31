@@ -671,6 +671,25 @@ def test_fp8_scales_skip_launcher_cache(scale_name, fused, monkeypatch):
     assert len(launches) == 1
 
 
+def test_workspace_bytes_state_dtype():
+    """workspace_bytes(T, B, H, state_dtype): FP16 (the default), BF16 and FP32 states take the same size, the
+    float8_e4m3fn state the FP8 path's (pair.workspace_layout with E4M3 Q codes); another dtype raises ValueError."""
+    from flashinfer.gdp_conv_replay_kernels.pair import workspace_layout
+
+    for tokens, batch, heads in ((1, 1, 2), (4, 64, 80), (8, 512, 8)):
+        base = gdp_kernels.workspace_bytes(tokens, batch, heads)
+        assert base == workspace_layout(batch, tokens, heads, False)[1]
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            assert gdp_kernels.workspace_bytes(tokens, batch, heads, dtype) == base
+        fp8 = gdp_kernels.workspace_bytes(
+            tokens, batch, heads, state_dtype=torch.float8_e4m3fn
+        )
+        assert fp8 == workspace_layout(batch, tokens, heads, True)[1] and fp8 % 256 == 0
+    for bad in (torch.float8_e5m2, torch.int8, True, "fp8"):
+        with pytest.raises(ValueError, match="state_dtype"):
+            gdp_kernels.workspace_bytes(4, 8, 8, bad)
+
+
 @GPU
 @pytest.mark.parametrize("tokens,batch,fused", [(8, 4, True), (8, 64, False)])
 def test_u_scale_after_warm_call_raises(tokens, batch, fused):

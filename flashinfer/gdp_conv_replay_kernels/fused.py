@@ -94,19 +94,18 @@ from .work_table import REC_FORMS, work_table_form
 
 # (fused-only K / Q quantizer, byte identity with the separate conv NOT required): the row's scale is
 # s = fl(den x fl(1 / 448)) and the codes are cvt.rn.satfinite.e4m3x2(fl(y x f)) with ONE factor per row
-# f = fl(inv_norm x fl(448 x rcp.approx(den))) (den = max(fl(amax x inv_norm), 448 2^-117) as before), instead of the
+# f = fl(inv_norm x fl(448 x rcp.approx(den))) (den = max(fl(amax x inv_norm), 448 2^-117) as in the separate conv), instead of the
 # separate conv's correctly rounded r = 448 / den, div.rn(den, 448) and two products fl(fl(y inv_norm) r). Rate error
 # <= 1.5 ulp (the FP8 standard's KQ bound allows 2^-22 = 2 ulp on top of the den term), scale error <= 1 ulp.
 E4M3_INV_MAX = 1.0 / 448.0
 # How the fused FP8 conv forms the full-range Q code factor 448 (KQ_Q_FULL_RANGE); every form gives 448 exactly.
-# - FUSED_Q_FACTOR_RT1_T, fused_v_conv_unmasked_store builds: the earlier exact SEL + FMUL, qk_scale = fl(sel(Q, s, 1) x 448),
+# - FUSED_Q_FACTOR_RT1_T, fused_v_conv_unmasked_store builds: the exact SEL + FMUL, qk_scale = fl(sel(Q, s, 1) x 448),
 #   on the kernel's run-time `scale` argument s, on this path q_code_mul = 1.0 (fused_q_code_mul; the attention scale
 #   is compile-time, q_attn_scale, so the run-time argument is only the Q code factor's multiplier; prepare_fused's
 #   function checks it on the host, host.QCodeMulChecked). (fused H80
-#   post vs placed): with FP8_SUMQ2_IN_LOOP_MASKLESS False, T8 B512 -0.16 / -0.17 / -0.18 % (GPUs 6 / 0 / 4;
-#   = the earlier time). At T6 / T7 (all maskless at H80) the same form timed T6 B512 -0.13 % (twice), T6 B64
+#   post vs placed): with FP8_SUMQ2_IN_LOOP_MASKLESS False, T8 B512 -0.16 / -0.17 / -0.18 % (GPUs 6 / 0 / 4). At T6 / T7 (all maskless at H80) the same form timed T6 B512 -0.13 % (twice), T6 B64
 #   +0.25 % WORSE, T7 B64 / B128, T6 B128, T7 B512 ties (-0.11..+0.09), +8..16 instructions: not taken.
-# - FUSED_Q_FACTOR_U5I_T, other builds: fl(fl(opaque(s) x 0) + 448), an FFMA in the earlier register shape.
+# - FUSED_Q_FACTOR_U5I_T, other builds: fl(fl(opaque(s) x 0) + 448), an FFMA in the same register shape.
 #   T8 B128 -0.38 % vs the immediate. (the r1 form on masked-V T8 builds, B <= 384 at H80, timed
 #   B128 +0.12 %, B256 +0.06 % worse, B64 +0.14 % tie.)
 # - otherwise the FMUL immediate 448 (T4 B512 -0.15 % vs the form; r1 at T5 ties, not taken).
@@ -154,13 +153,12 @@ class FusedConvGdpKernel(GdpStages):
     # (placed): T8 +0.63 / +0.32 / +0.62 % worse at B64 / B128 / B512; T6 +0.39 % worse at B64, tie at B128,
     # -0.17 % at B512 (mixed row: off); T5 screen +0.53..+0.72 % worse at every B. The two-rounding D stays on at T1..T4 and T7 (also T6, all_pack form, and T8 at
     # <= 2560 items, dispatch knob fused_fp8_fad).
-    # (T6 left this row for FP8_D_ALL_PACK_T below.)
     FP8_D_SINGLE_T = (5, 8)
     # (see gdp_stages.FP8_D_SINGLE_ROUNDING): fused T6 takes the two-rounding D in the "all_pack" form (GdpStages.FP8_D_ALL_PACK_T:
     # FP32 gate table on W0, c16 packed in _build_d). The table
     # warp's FP16 c16 store (the two-rounding D's form True) is what lost at fused T5 / T6 / T8 (the extra c16 store
     # alone, same bytes, +0.9..1.6 %); all_pack ties at T5 / T8 (T8 B512 +0.54 % worse), so they keep FP8_D_SINGLE_T.
-    # T8 takes the two-rounding D (form True) by the dispatch knob fused_fp8_fad up to 2560 items (dispatch.FP8_FUSED_FAD).
+    # T8 takes the two-rounding D (form True) by the knob fused_fp8_fad where the FP8 table rows set it.
     FP8_D_ALL_PACK_T = (6,)
     zero_inactive_out = False
     mailbox_words = 2            # mailbox words 6, 7: the conv-state line, the conv position
@@ -208,12 +206,11 @@ class FusedConvGdpKernel(GdpStages):
     # (FP8, fused_kq_conv_unmasked_full_window builds): at these T the short-window (masked) token loop re-reads tap 2 (the old
     # conv-state row and token 0's raw row, through an opaque zero offset so LLVM cannot reuse the full-window
     # path's loads) instead of keeping the window's tap-2 words live across the valid_len == T branch. Those words
-    # were the fused T6 spill (the earlier 1 STL before the branch on every item, the LDL only on the masked path).
+    # are the fused T6 spill without it (1 STL before the branch on every item, the LDL only on the masked path).
     # Same bytes. Measured (B200, placed, post vs): fused T6 B128 -0.31 % (faster on post and layer), B64 -0.11 %
     # (tie). Not T7: spill-free there already, and the same form measured +3.1 % (B128) / +0.6 % (B64) worse.
-    # only in builds with the in-kernel norm (gated_norm_eps set; the builds measured). With
-    # the earlier T6 rows (standalone norm from 2561 items) the conv is spill-free without it and the reload measured
-    # slower (fused T6 B128 / B512 +0.18 / +0.16 %, plain 12 sets).
+    # only in builds with the in-kernel norm (gated_norm_eps set; the builds measured). With a standalone norm (T6 from
+    # 2561 items) the conv is spill-free without it and the reload measured slower (fused T6 B128 / B512 +0.18 / +0.16 %, plain 12 sets).
     FP8_KQ_COLD_RELOAD_T = frozenset({6})
     # cp_layout_pad (bench only): n no-ops at the kernel start (+16 n B code; _ptx.layout_pad); 0 = off.
     cp_layout_pad = 0
@@ -229,8 +226,8 @@ class FusedConvGdpKernel(GdpStages):
     # T6 B512 -0.48 % (GPU 2, faster on post and layer), T6 B128 tie (-0.01 %); screens T6 B64 -0.22 % (tie),
     # T7 B128 -0.64 % (vs no table). Not T8 (B64 / B128 ties), T2 (B64 tie) or T1..T5 (not measured). The built /
     # no-table paths and every other T keep their code (SASS identical by construction and by check).
-    # T7 left this tuple for the dispatch row dispatch.FP8_FUSED_USCALE_EARLY (knob fused_fp8_u_scale_early): W2
-    # loses at T7 below 7011 items (B200 H80, README; v7 -0.22 % at B64) and helps at B512.
+    # T7 takes the form by the knob fused_fp8_u_scale_early instead: W2 loses at T7 below 7011 items (B200 H80, -0.22 %
+    # without it at B64) and helps at B512.
     FP8_W0_USCALE_EARLY_T = (6,)
     # S2 fused_fp8_v_tma_after_retire: the raw-V TMA after the retire (the raw K / Q TMA stays ahead of it). A knob (KNOBS;
     fused_fp8_v_tma_after_retire = True
@@ -390,7 +387,7 @@ class FusedConvGdpKernel(GdpStages):
     # S2 from T >= V6_STORE_XOR_MIN_T (H80 T1 B128 timed +0.15 us WORSE with S2 in the stack, T1 B64
     # tie; T2..T4 tie / BETTER).
     V6_STORE_XOR_MIN_T = 2
-    # and only up to V6_STORE_XOR_MAX_T. the earlier T5 rows (fused_v_conv_32_lanes from 2561 items, unrolled V loop) compile S2 by
+    # and only up to V6_STORE_XOR_MAX_T. T5 builds with fused_v_conv_32_lanes and the unrolled V loop compile S2 by
     # the rule above, never timed alone: S2 off at H80 T5 B128 / B512 timed -0.36 / -0.18 % (BETTER), while
     # at T4 S2 off is +0.38 / +0.47 % (B128 / B512, WORSE).
     V6_STORE_XOR_MAX_T = 4
@@ -439,11 +436,10 @@ class FusedConvGdpKernel(GdpStages):
     # 16-B lane loads cover one 128-B row per quarter warp, conflict-free either way. Same values. Empty = off.
     X_RAW_PLAIN_T = (4, 7)
     # fused_fp8_x_raw_plain (knob, float8_e4m3fn only): None = X_RAW_PLAIN_T decides; True / False: the unswizzled raw
-    # K / Q rows at this launch or not (dispatch rows: off on T4's 1..80-item, up-to-20-head FP8_FUSED_SMALL_B row; on at
-    # fused T6 from 40960 items).
+    # K / Q rows at this launch or not (set per FP8 table row).
     fused_fp8_x_raw_plain = None
     # fused_fp8_glue_tid_plain (knob, float8_e4m3fn only): None = GdpStages.GLUE_TID_PLAIN_FUSED_T decides; True / False:
-    # the item header's plain %tid.x (A12) at this launch or not (dispatch.FP8_FUSED_SMALL_B rows).
+    # the item header's plain %tid.x (A12) at this launch or not (set per FP8 table row).
     fused_fp8_glue_tid_plain = None
     # (float8_e4m3fn only): at T1 the K / Q conv runs on math warps 2 and 3 only, half-warp h of warp w
     # owning SX row vector 2 (w - 2) + h (16 lanes x 8 channels; token 0 only). The default lane map gives each warp one
@@ -458,8 +454,8 @@ class FusedConvGdpKernel(GdpStages):
     FP8_T1_W2_SELF_TAIL = True
     # the T at which W1 builds the gate tables (no idle math warp there: the K / Q conv uses all four).
     FP8_W1_TABLES_T = frozenset({2})
-    # and at these T when W1's V conv token loop is not rolled (`_v_loop_unroll`). SMSP pairs (the earlier slot
-    # model): W0 (warps 0, 2, 4 share an SMSP pair) issued ~380 more instructions per item than W1 at fused T4, ncu
+    # and at these T when W1's V conv token loop is not rolled (`_v_loop_unroll`). SMSP pairs (in the slot
+    # model where warps 0, 2, 4 share an SMSP pair): W0 issued ~380 more instructions per item than W1 at fused T4, ncu
     # smsp__inst_executed max / avg 1.14 (intra-SM ~1.10); W1's tables move ~125 of them to the other pair.
     # Post (B200, H80 + H20): T4 B128 -1.4 %, B192 -1.2 %, B512 -2.4 %, H20 B512 -2.7 %. With the rolled V loop (the
     # fused_fp8_v_conv_rolled rows: B <= 96 at H80, H8 B1024, H20 B256) W1's tables cost +10..12 % (H8 B1024: +11.0 %; flipping
@@ -470,14 +466,14 @@ class FusedConvGdpKernel(GdpStages):
     # claim, mid previous item; the CTA's first item after W0's PDL wait), completing taps_full (32 noinc arrivals);
     # the conv lanes wait taps_full and read their 3 x 16 B by LDS instead of 3 16-B global loads at the conv's start.
     # Same words. Only where sTaps fits the 4-CTA SMEM budget with the path-order table (`kq_taps_smem`).
-    # Off at every T: the dispatched fused T2 range (FP8_FUSED_ITEMS, up to 1600 items) runs one to three items
+    # Off at every T: the dispatched fused T2 range (up to 1600 items) runs one to three items
     # per CTA, so W0's staging of the first item's taps sits on the CTA's critical path (W0's prologue: PDL wait ->
     # raw X -> taps -> gate tables -> Gram) instead of overlapping a previous item, while the conv lanes' 3 16-B global
     # loads are issued right after their own PDL wait. Taps off (output bytes identical), B200 H80 post, 12 sets: T2
     # B1 / B2 / B4 / B8 / B14 norm on -2.1 / -2.1 / -2.9 / -2.6 / -2.1 %, B1 / B8 norm off -2.1 / -1.8 %.
     KQ_TAPS_SMEM_T = frozenset()
     KQ_TAPS_BYTES = 3 * 4 * 128 * 2
-    # the FP8 fused CTA's SMEM end before its optional tail buffers (sTaps, the earlier U
+    # the FP8 fused CTA's SMEM end before its optional tail buffers (sTaps, the wide-panel U
     # transpose tail, the path-order table): compact plan + smem_conv appends + sRawV (1024-B aligned). The two fit
     # checks below use it; if the plan grows, update it (an over-budget build fails at launch: smem = SMEM_CTA4_CEILING).
     FP8_FUSED_PLAN_END = 50176
@@ -499,7 +495,7 @@ class FusedConvGdpKernel(GdpStages):
     # 16-bit offsets per register (offsets from the 1024-B aligned SX / SC bases, swizzle applied), and only unpacked
     # per item (one LOP3 / shift each) instead of rebuilt from the opaque per-item tid (row x 128, lane chunk,
     # swizzle).
-    # Measured (H80, vs f7k): T4 B128 -1.5 %, T4 B512 -0.9 % (K / Q pair loop not unrolled: fused_kq_conv_unroll off); with
+    # Measured (H80, vs the build without it): T4 B128 -1.5 %, T4 B512 -0.9 % (K / Q pair loop not unrolled: fused_kq_conv_unroll off); with
     # the unrolled loop (T4 B64 row) and at T2 it was a tie alone and cancelled S2's gain in combination (T4 B64 +0.3 %
     # vs S2's -0.6 %; T2 tie vs S2's -0.15 %): so T4 without fused_kq_conv_unroll only.
     KQ_LANE_HOIST_T = frozenset({4})
@@ -536,7 +532,7 @@ class FusedConvGdpKernel(GdpStages):
     KQ_PAIR_MASKED_T = frozenset({4})
     # The non-flush history-Gram SC store runs on math warp 2 (GdpStages.hist_gram_warp; faster or tied at T4 and T8).
     hist_gram_warp = 2
-    # (SMSP pairs, the earlier slot model: warp 2 shares W0's pair): the float8_e4m3fn fused kernel's history-Gram
+    # (SMSP pairs, in the slot model where warp 2 shares W0's pair): the float8_e4m3fn fused kernel's history-Gram
     # SC store on this math warp at these T (warp 5, W1's pair; it reads its own TMEM lanes 32..63, which hold the same
     # rows). screens (B200, post, H80 B128): T1 -0.5, T2 -0.35, T3 -0.4, T4 -0.3, T5 -0.25, T6 -0.15 %; T7 / T8
     # ties (warp 3 instead: T4 -0.3 %, T1 +0.2 %).
@@ -550,7 +546,7 @@ class FusedConvGdpKernel(GdpStages):
     # fused_fp8_path_order (knob; float8_e4m3fn only): the CLC item order groups the items by path. Item i =
     # (request i // H, head i % H), and a request's H items share its hist_len, so the flush / non-flush paths of the
     # items running at once are as mixed as the requests: CTAs on different paths thrash the instruction cache (ncu:
-    # no_instruction stalls 1.5x) and fall out of phase. Measured on f4k (T4, 20480 items, h80 knobs): random request
+    # no_instruction stalls 1.5x) and fall out of phase. Measured (T4, 20480 items, the H80 knob set): random request
     # order costs +6 % at H80 and +17 % at H8 over flush-first order, which is the whole "H dependence" at fixed
     # items. With the path order, grid index c maps to request rank c // H in a stable flush-first order of the
     # requests (head c % H): W0 builds a per-CTA int16 order table (before its PDL wait: hist_len is metadata) and maps
@@ -568,9 +564,9 @@ class FusedConvGdpKernel(GdpStages):
     PATH_ORDER_MAX_BATCH = 3584
     # Per-T caps below PATH_ORDER_MAX_BATCH (bracket, T1 H8, order on vs the same build with it off, with
     # the build: B2048 -2.2 %, B3072 +0.38 %, B3584 +0.44 %; re-bracket: B2048 -1.2 %, B2560
-    # -0.9 %, B3072 +0.7 %, B3584 +1.0 %; 2561..3071 unmeasured. With the earlier build the cap was 1536.)
-    # (rolled build + packed table; H8, vs f6k): T1 B3072 -2.5 %, B3584 -1.3 %, B4096 -1.5 %, so no T1 cap; at
-    # B4096 (order off before) T2 -4.5 %, T4 -6.8 %, T8 -6.6 %.
+    # -0.9 %, B3072 +0.7 %, B3584 +1.0 %; 2561..3071 unmeasured.)
+    # (rolled build + packed table; H8, order on vs off): T1 B3072 -2.5 %, B3584 -1.3 %, B4096 -1.5 %, so no T1 cap;
+    # at B4096 T2 -4.5 %, T4 -6.8 %, T8 -6.6 %.
     # (T1 H8, order on vs off): B1024 order on -4.7 % (off +4.88 %), B1536 / B2048 / B3072 / B4096 order
     # off -0.67 / -0.68 / -1.52 / -0.86 % (H20 B1024 tie): T1 cap at the midpoint 1254.
     PATH_ORDER_MAX_BATCH_T = {1: 1254}
@@ -582,9 +578,9 @@ class FusedConvGdpKernel(GdpStages):
     # H20 B1536 / B2048 / B4096 -0.96 / -0.55 / +0.07 % (cap at the last timed win), H8 B2048 / B4096 -0.01 / +0.99 %
     # (the 1254 cap stands below H20).
     PATH_ORDER_MAX_BATCH_TH = {1: ((40, 4096), (20, 2048))}
-    # Per-T request counts up to which W0 keeps the earlier lane-consecutive table build (`_path_order_build_lanes`)
-    # instead of the earlier coalesced ballot build (T8 H8, lane build vs ballot build: B640 -0.95 %,
-    # B1280 tie, B3584 +0.50 %; the ballot build at T8 H8 B640 was +0.56 % vs f5, at T8 H80 B64 / B128 the two tie).
+    # Per-T request counts up to which W0 takes the lane-consecutive table build (`_path_order_build_lanes`)
+    # instead of the coalesced ballot build (T8 H8, lane build vs ballot build: B640 -0.95 %,
+    # B1280 tie, B3584 +0.50 %; the ballot build at T8 H8 B640 +0.56 %, at T8 H80 B64 / B128 the two tie).
     # (the rolled build above PATH_ORDER_ROLLED_FROM_T[8] = 1024 requests at T8: lane build at T8 H8 B640 / B896
     # 0.6 / 0.5 % faster, rolled at B1280 1.7 % faster, B3584 3.9 % faster than the ballot build.)
     PATH_ORDER_LANE_BUILD_MAX_BATCH_T = {8: 1280}
@@ -624,14 +620,13 @@ class FusedConvGdpKernel(GdpStages):
     fused_fp8_phase = None
     # fused_fp8_phase_roles (knob, float8_e4m3fn only): GdpStages.fp8_phase_roles (None = every role).
     fused_fp8_phase_roles = None
-    # fused_fp8_fad (knob, float8_e4m3fn only; dispatch.FP8_FUSED_FAD rows; TODO: goes with
+    # fused_fp8_fad (knob, float8_e4m3fn only; FP8 table rows; TODO: goes with
     # gdp_stages.FP8_D_SINGLE_ROUNDING): False = FP8_D_SINGLE_T decides; True = the two-rounding D (D = fl16(fl16(c) code), judged by the
     # two-rounding D gates) at this launch even where FP8_D_SINGLE_T keeps the single-rounding D. FP8_D_SINGLE_ROUNDING = True overrides it.
     # True also replaces the "all_pack" form (FP8_D_ALL_PACK_T) by form True at this launch (the same
     # two-rounding D bytes; the table warp stores c16 instead of _build_d packing it).
     fused_fp8_fad = False
-    # fused_fp8_u_scale_early (knob, float8_e4m3fn fused + caller rec table only; dispatch.FP8_FUSED_USCALE_EARLY
-    # rows): False = FP8_W0_USCALE_EARLY_T decides; True = W0's early U-row-scale loads at this launch at any T. Same
+    # fused_fp8_u_scale_early (knob, float8_e4m3fn fused + caller rec table only; FP8 table rows): False = FP8_W0_USCALE_EARLY_T decides; True = W0's early U-row-scale loads at this launch at any T. Same
     # values either way.
     fused_fp8_u_scale_early = False
     # FP8 small-B knobs (float8_e4m3fn only; all off = unchanged):
@@ -641,14 +636,14 @@ class FusedConvGdpKernel(GdpStages):
     # fused_fp8_w0_loads_first: W0 (w0_tables) issues the item's history loads (old K, checkpoint TMA) before it builds
     # the gate tables, so the old-K expansion is not behind the table chain. Same values.
     fused_fp8_w0_loads_first = False
-    # fused_fp8_d_early_flush (knob, float8_e4m3fn fused early D builds only; a dispatch.FP8_FUSED_DELTA T2 row):
+    # fused_fp8_d_early_flush (knob, float8_e4m3fn fused early D builds only; FP8 table rows):
     # False = FP8_D_EARLY_FLUSH_T decides; True = the flush D early (GdpStages._d_early_flush) at this launch at any T.
     # Same values either way.
     fused_fp8_d_early_flush = False
-    # fused_fp8_tmem_hoist (knob, float8_e4m3fn only; dispatch.FP8_FUSED_TMEM_HOIST rows): the math warps'
+    # fused_fp8_tmem_hoist (knob, float8_e4m3fn only; FP8 table rows): the math warps'
     # TMEM-base hoist (GdpStages._glue_tmem_hoist) at the fused T in GLUE_TMEM_HOIST_FUSED_KNOB_T; False = off there.
     fused_fp8_tmem_hoist = False
-    # fused_fp8_flush_min_ct (knob, float8_e4m3fn only; dispatch.FP8_FUSED_FLUSH_MIN_CT rows): flush_min compiled
+    # fused_fp8_flush_min_ct (knob, float8_e4m3fn only; FP8 table rows): flush_min compiled
     # in (prepare_fused's value joins the compile key; the run-time Int32 argument is then unused and the host
     # checker requires it to equal the compiled value).
     fused_fp8_flush_min_ct = False
@@ -737,7 +732,7 @@ class FusedConvGdpKernel(GdpStages):
         assert type(self.cp_layout_pad) is int and 0 <= self.cp_layout_pad <= 64, knobs
         if self.state_fp8 and self.fused_conv_engine == "registers":
             # float8_e4m3fn: no register conv engine (its 4-channel lanes would need a vec-4 row quantizer); the SMEM
-            # engine runs instead (dispatch rows that pick "registers" still launch; best guess, A7).
+            # engine runs instead (dispatch rows that pick "registers" still launch).
             self.fused_conv_engine = "smem_staged"
         self.ring_slots, self.write_diagnostic_fp32_u = ring_slots, write_diagnostic_fp32_u
         # T: the GDP stages' layouts of the replay GDP at the same T (the compact panel at T <= 4).
@@ -1717,7 +1712,7 @@ class FusedConvGdpKernel(GdpStages):
                 # per-layer constant (GdpStages._q_grid_scale in the gate tables). The Q dump's row scale stays the
                 # code grid fl32(1/448) (unit-q codes; the effective scale is conv.kq_q_grid_scale(scale)).
                 if cutlass.const_expr(self.tokens in FUSED_Q_FACTOR_RT1_T and self.fused_v_conv_unmasked_store):
-                    # (FUSED_Q_FACTOR_RT1_T, fused_v_conv_unmasked_store builds): the earlier SEL + FMUL, fl(sel(Q, s, 1) x 448)
+                    # (FUSED_Q_FACTOR_RT1_T, fused_v_conv_unmasked_store builds): the SEL + FMUL, fl(sel(Q, s, 1) x 448)
                     # = 448: the run-time `scale` argument s is q_code_mul = 1.0 on this path (fused_q_code_mul).
                     qk_scale = qk_scale * Float32(E4M3_MAX)
                 elif cutlass.const_expr(self.tokens in FUSED_Q_FACTOR_U5I_T):
@@ -2115,7 +2110,7 @@ class FusedConvGdpKernel(GdpStages):
                 row_scale = sel(token < valid_len, row_scale, Float32(0.0), Float32)
             packed = self._kq_codes_fp8(steps, full_valid, token, y, inv_norm)
         elif cutlass.const_expr(self.state_fp8):
-            # float8_e4m3fn: the FP8 contract's K / Q row quantizer in the earlier relaxed form: amax = fl(max |y| x
+            # float8_e4m3fn: the FP8 contract's K / Q row quantizer in the relaxed form: amax = fl(max |y| x
             # inv_norm) (max over the row's 16 lanes by a shuffle butterfly; exact), den = max(amax, 448 2^-117), scale
             # s = fl(den x fl(1/448)), codes = cvt.rn.satfinite.e4m3x2(fl(y f)) with f = fl(inv_norm x rcp.approx(s))
             # (`_kq_row_quant`, `_kq_codes_fp8`). No SR, no norm correction. Codes / scale +0 for tokens >= valid_len
@@ -2532,7 +2527,7 @@ class FusedConvGdpKernel(GdpStages):
         (coalesced: one 128-B line per warp load; all loads in flight, issued in groups of 32 per lane) and keeps its
         flags as bits; the flush total is a warp sum. Request 32 i + l's flush rank = the flushes of chunks < i (the
         chunk ballots' popcounts, warp-uniform) + the flush lanes below l in chunk i; a non-flush request's rank =
-        flushes + (its index - its flush rank). (the earlier lane-consecutive form: uncoalesced loads and a per-lane
+        flushes + (its index - its flush rank). (the lane-consecutive form, _path_order_build_lanes: uncoalesced loads and a per-lane
         serial rank chain, 1.4..3x the start-up cost.)"""
         B = self.grid_ctas // self.heads
         NK = -(-B // 32)
@@ -3383,11 +3378,11 @@ def fused_view_dims(norm_count):
 def fused_tail(gated_norm, state_scale=None, k_scale=None, u_scale=None, work_table=None):
     """The compiled fused kernel's arguments after flush_min: host.norm_call_args(gated_norm) ((None, None) when off)
     and, on the FP8 path, then state_scale, k_scale and u_scale (gdp.fp8_tail's form without q_scale), then
-    the work table when given."""
+    the work table (None when off: every launch passes every parameter, as norm_call_args)."""
     norm = norm_call_args(gated_norm)
     if state_scale is None:
         return norm
-    return norm + (state_scale, k_scale, u_scale) + (() if work_table is None else (work_table,))
+    return norm + (state_scale, k_scale, u_scale, work_table)
 
 
 def run_fused(x, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_ring, u_ring,
@@ -3651,13 +3646,13 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
             kernel = FusedThenNorm(kernel, norm_kernel)
         views = run_time_views(tensors + norm, dims)
         if fp8:
-            # FP8: Fp8FusedEntry (the trailing scale / work-table parameters), compiled in process (no disk cache).
+            # FP8: Fp8FusedEntry (the trailing scale / work-table parameters; fused_tail passes them all).
             fp8_views = run_time_views((state_scale, k_scale, u_scale) + ((work_table,) if wt_form else ()),
                                        ("pool", "pool", "pool") + ((None,) if wt_form else ()))
             _COMPILED[key] = compile_ffi(Fp8FusedEntry(kernel), compile_arch(capability), *views[:len(tensors)],
                                          Float32(0.0), Int32(flush_min), env_stream(),
                                          *(views[len(tensors):] or (None, None)), *fp8_views,
-                                         ptxas_options=kernel.ptxas_options)
+                                         ptxas_options=kernel.ptxas_options, cache_key=("fused", key))
         else:
             _COMPILED[key] = compile_ffi(kernel, compile_arch(capability), *views[:len(tensors)], Float32(0.0),
                                          Int32(flush_min), env_stream(), *views[len(tensors):],

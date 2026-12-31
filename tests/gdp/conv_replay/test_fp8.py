@@ -869,7 +869,14 @@ def test_q_code_mul_guard(fused, monkeypatch):
     assert not any(
         isinstance(lr.fn, QCodeMulChecked) for lr in op_module._LAUNCHERS.values()
     )
-    tail = (None, None, bufs["state_scale"], bufs["k_scale"], bufs["u_scale"])
+    tail = (
+        None,
+        None,
+        bufs["state_scale"],
+        bufs["k_scale"],
+        bufs["u_scale"],
+        None,
+    )  # (no work table)
     if fused:
         a, k, (fn, tensors) = cap["prepare_fused"]
         head, rest = tensors, (int(k["flush_min"]),) + tail
@@ -1379,17 +1386,16 @@ def test_gated_norm(tokens, batch, heads, placement):
     )
 
 
-# STOP-class finding (F2 of): on the saturating (one 3000 state element) and huge_key
-# draws the U ring can exceed the FP8 standard's U budget. P2 (FP16 U ring): saturating 4 / 6 seeds up to 2.8, huge_key 2 / 6 up
-# to 1.09. P3 (E4M3 U ring): saturating seeds 1604 / 1605 at 1.19 / 4.20, huge_key passes. The FP8-contract
-# kernel-arithmetic emulator (kemu) reproduces the P3 ratios to 3 digits
-# (0.987 0.772 0.781 0.774 1.193 4.199), so it is a precision loss of the FP8 contract on this draw, not a kernel bug;
-# the shipped FP16 kernel fails the same budget at saturating seeds 1604 / 1605. The FP8 standard has no edge-draw policy. Kept as
-# a visible non-strict xfail (the gate is not relaxed; no precision added) (a known gap).
+# Known gap: on the saturating (one 3000 state element) and huge_key draws the E4M3 U ring can exceed the FP8
+# standard's U budget (saturating seeds 1604 / 1605 at 1.19 / 4.20; huge_key passes). The FP8-contract
+# kernel-arithmetic emulator (kemu) reproduces the ratios to 3 digits (0.987 0.772 0.781 0.774 1.193 4.199), so it is
+# a precision loss of the FP8 contract on this draw, not a kernel bug; the FP16 kernel fails the same budget at
+# saturating seeds 1604 / 1605. The FP8 standard has no edge-draw policy: a visible non-strict xfail (the gate is not
+# relaxed).
 _EDGE_U_STOP = pytest.mark.xfail(
     strict=False,
-    reason="STOP-class F2: edge-row U budget of the FP8 contract (the "
-    "emulator reproduces it); known gap",
+    reason="edge-row U budget of the FP8 contract (the emulator reproduces "
+    "it); known gap",
 )
 EDGE_SEEDS = tuple(range(1600, 1606))
 
@@ -1667,8 +1673,8 @@ def _finite(t):
 def test_d_range(u, flush):
     """F1 of the history operand D must not overflow FP16 where the FP16 kernel's
     D = FP16(w u) is finite. Request 0's newest history entry (w = 1) gets a one-hot K row (amax 1, the largest K-row
-    scale) and a U row of magnitude u: P2's first form, D = FP16(w s_k 2^11 u), overflowed at |u| > 14.3k (non-finite
-    checkpoint / out) where the FP16 kernel stays finite (flush 16000; non-flush 16000, 30000, 50000). Now flush D =
+    scale) and a U row of magnitude u: a form D = FP16(w s_k 2^11 u) would overflow at |u| > 14.3k (non-finite
+    checkpoint / out) where the FP16 kernel stays finite (flush 16000; non-flush 16000, 30000, 50000). Flush D =
     FP16(w s_k 2^8 u) <= 0.57 |w u| and non-flush D = FP16(w s_k 2^9 u) <= 1.143 |w u| (finite up to |w u| = 57316):
     finite, and out within a few % of the FP16 kernel's."""
     step = make_step(
@@ -1795,7 +1801,7 @@ def test_long_history_shared_ring(tokens, batch, heads, padding):
 
 def _kemu_d_kw(tokens):
     """(see gdp_stages.FP8_D_SINGLE_ROUNDING): the separate GDP's flush D form at
-    T (run8 = separate): the two-rounding D, D = fl16(fl16(c) code) -> kemu d_c16=True; the old single rounding -> d_c16=False."""
+    T (run8 = separate): the two-rounding D, D = fl16(fl16(c) code) -> kemu d_c16=True; the single-rounding D -> d_c16=False."""
     from flashinfer.gdp_conv_replay_kernels import gdp_stages as _gs
 
     k = gdp_kernels.gdp.GdpReplayKernel
@@ -1898,7 +1904,7 @@ def test_conv_rate_x2_exact():
     """conv.e4m3_rate_x2 (the vec-4 FP8 quantizer's packed rate) is IEEE 448 / den on both lanes and in both
     pair orders, with unrelated partners (den[i] with den[n-1-i]). The exhaustive sweep (1.98e9 dens) lives in
     this stratified sample (~0.97e6 dens over every binade) catches a
-    lane-1-only 1-ulp error (review F5 mutant m1), which the whole-op fixtures miss."""
+    lane-1-only 1-ulp error, which the whole-op fixtures miss."""
     from cutlass.cute.runtime import from_dlpack
     import cuda.bindings.driver as cuda
 
@@ -1931,20 +1937,16 @@ def test_conv_rate_x2_exact():
         assert bad0 == 0 and bad1 == 0, (name, bad0, bad1)
 
 
-# ------------------------------------------------------------------------------------------------ dispatch: FP8 delta
+# ------------------------------------------------------------------------------------------------ dispatch: FP8 plans
 def test_fp8_plan_delta():
     """FP8 separate plans (select_kernels fp8=True): the separate row of H's bucket in FP8_GATED_NORM_TABLE, norm on
-    and off. Norm on: its options (which carry fp8_separate_gdp_update's) and the family row's separate placement, a
-    forced placement kept. Norm off: its options without FP8_NORM_ONLY_OPTIONS, no placement. Both add
-    fp8_gram_mma_local on DSL >= 4.8; the memo keeps fp8 and 16-bit plans apart. fp8_separate_update (the rules the
-    table rows were built with): FP8_SEPARATE_DELTA's conv dicts, the GDP options of fp8_separate_gdp_update,
-    inverse_branchless_select from FP8_SEPARATE_ISD_FROM's item count on column_inverse plans. Plans only (no
-    kernel)."""
+    and off. Norm on: its options and the family row's separate placement, a forced placement kept. Norm off: its
+    options without FP8_NORM_ONLY_OPTIONS, no placement. Both add fp8_gram_mma_local on DSL >= 4.8; the memo keeps fp8
+    and 16-bit plans apart. Plans only (no kernel)."""
     from flashinfer.gdp_conv_replay_kernels import dispatch
 
     for arch in ("sm_100", "sm_103"):
         for tokens in range(1, 9):
-            isd_from = dispatch.FP8_SEPARATE_ISD_FROM.get(arch, {}).get(tokens)
             gram = (
                 {"fp8_gram_mma_local": True}
                 if dispatch.fp8_gram_mma_local(arch)
@@ -1979,33 +1981,6 @@ def test_fp8_plan_delta():
                             arch, tokens, batch, heads, False, "banked", norm, True
                         )
                         assert not on.fused and on.knobs == off.knobs == ()
-                        if norm is None:
-                            delta = dispatch.fp8_separate_delta(
-                                arch, tokens, items, heads
-                            )
-                            isd = (
-                                {"inverse_branchless_select": True}
-                                if isd_from is not None
-                                and items >= isd_from
-                                and off.gdp.get("column_inverse")
-                                else {}
-                            )
-                            conv = (
-                                off.conv
-                                if delta is None
-                                else {
-                                    **(delta[0] if delta[0] is not None else off.conv),
-                                    **delta[1],
-                                }
-                            )
-                            gdp = {
-                                **off.gdp,
-                                **dispatch.fp8_separate_gdp_update(arch, tokens),
-                                **isd,
-                            }
-                            assert (conv, gdp) == dispatch.fp8_separate_update(
-                                arch, tokens, items, heads, off.conv, off.gdp
-                            )
                         tables = dispatch.fp8_gated_norm_tables(arch, tokens, heads)
                         sep = next(
                             r for r in tables["separate"] if r[0] <= items <= r[1]
@@ -2026,10 +2001,6 @@ def test_fp8_plan_delta():
                             assert (on.pdl_trigger, on.norm_grid) == ("none", None)
                             placement = None
                         else:
-                            assert (
-                                dispatch.fp8_separate_gdp_update(arch, tokens).items()
-                                <= gdp.items()
-                            )
                             placement = fam[4] if norm is True else norm
                         assert dict(on.conv) == dict(conv), (
                             arch,
@@ -2052,10 +2023,6 @@ def test_fp8_plan_delta():
                             heads,
                             norm,
                         )
-    assert dispatch.fp8_separate_delta(
-        "sm_100", 2, 1159
-    ) is None and dispatch.fp8_separate_delta("sm_100", 2, 1160)
-    assert dispatch.fp8_separate_delta("sm_103", 2, 6400) is None
     t7 = dispatch._select(
         "sm_100", 7, 128, 80, False, "banked", True, True
     )  # FP8 separate T7 takes isd
@@ -2322,8 +2289,8 @@ def test_conv_g_log1p(tokens, batch, heads):
     """The FP8 conv's softplus is log1p-accurate ("comp2", _ptx._LOG1P_PRE / _LOG1P_POLY): with A_log = 0 and
     dt_bias = 0, log_alpha = -softplus(x) exactly up to the softplus (ex2.approx(0) = 1), so the op's log_alpha workspace
     on a stratified set of finite BF16 logits x in [-22, 20] (plus 8 values > 20, where softplus = x) is within 2e-6
-    relative of float64 softplus (review: <= 9.8e-7 there; the remaining error is the contract's fast exp).
-    The old log(1 + e) form fails it (4e-6 near x = -4, 100 % below x ~ -17.3, where it returns 0)."""
+    relative of float64 softplus (measured <= 9.8e-7 there; the remaining error is the contract's fast exp).
+    A plain log(1 + e) form fails it (4e-6 near x = -4, 100 % below x ~ -17.3, where it returns 0)."""
     step = make_step(
         tokens, batch, heads, seed=4400 + tokens, padding=False, short=False
     )
@@ -2804,16 +2771,10 @@ def test_fused_default_and_regs():
 
 
 def test_fp8_fused_flush_min_ct():
-    """the fused rows that compile flush_min in (sm_100 T2 / T4, every item count; none on sm_103), and
-    the q_full checker rejects a run-time flush_min other than the compiled one. Plans and host only."""
-    from flashinfer.gdp_conv_replay_kernels import dispatch, host
+    """the q_full checker of a build with flush_min compiled in (knob fused_fp8_flush_min_ct) rejects a run-time
+    flush_min other than the compiled one. Host only."""
+    from flashinfer.gdp_conv_replay_kernels import host
 
-    assert [
-        t for t in range(1, 9) if dispatch.fp8_fused_flush_min_ct("sm_100", t, 1280)
-    ] == [2, 4]
-    assert not any(
-        dispatch.fp8_fused_flush_min_ct("sm_103", t, 1280) for t in range(1, 9)
-    )
     f = host.QCodeMulChecked(lambda *a: "ran", 2, 9)
     assert f(0, 0, 1.0, 9) == "ran"
     with pytest.raises(ValueError):
@@ -2823,9 +2784,8 @@ def test_fp8_fused_flush_min_ct():
 def test_fp8_fused_family():
     """FP8 fused=None, norm on and off: the family row of H's bucket in FP8_GATED_NORM_TABLE (a bucket outside
     FP8_GATED_NORM_OWN_HEADS: the sm_100 plan where it is fused). Fused plans: the bucket's FP8 knob set; norm on with
-    the fused placement, norm off without FP8_NORM_ONLY_OPTIONS and no placement. fp8_fused_update (the rules the
-    tables were built with: FP8_FUSED_DELTA's knob update, then the FP8 knob rows, in that order) on the H80
-    (FP8_FUSED_HEADS) 16-bit fused knob set. 16-bit plans are unaffected. Plans only."""
+    the fused placement, norm off without FP8_NORM_ONLY_OPTIONS and no placement. 16-bit plans are unaffected. Plans
+    only."""
     from flashinfer.gdp_conv_replay_kernels import dispatch
 
     for arch in ("sm_100", "sm_103"):
@@ -2859,56 +2819,7 @@ def test_fp8_fused_family():
                     2048,
                 ):
                     items = batch * heads
-                    h = dispatch.FP8_FUSED_HEADS
-                    k80 = next(
-                        k
-                        for lo, hi, k in dispatch.fused_knobs(arch, tokens, h)
-                        if lo <= items <= hi
-                    )
                     for norm in (None, True):
-                        # fp8_fused_update: FP8_FUSED_DELTA, then the FP8 knob rows
-                        knobs = dict(k80)
-                        delta = dispatch.fp8_fused_delta(arch, tokens, items, heads)
-                        if delta is not None:
-                            knobs = {**knobs, **delta[1]}
-                        if (
-                            arch in dispatch.FP8_FUSED_EVICT_FIRST_ARCHS
-                            and "fused_state_evict_first" not in knobs
-                        ):
-                            knobs = {**knobs, "fused_state_evict_first": "waves"}
-                        w1_off = dispatch.fp8_fused_bal_w1_off(arch, tokens, items)
-                        if w1_off is not None:
-                            knobs = {**knobs, "fused_fp8_w1_ports_balance_off": w1_off}
-                        if dispatch.fp8_fused_flush_min_ct(arch, tokens, items):
-                            knobs = {**knobs, "fused_fp8_flush_min_ct": True}
-                        if dispatch.fp8_fused_fad(arch, tokens, items):
-                            knobs = {**knobs, "fused_fp8_fad": True}
-                        if dispatch.fp8_fused_tmem_hoist(arch, tokens, items):
-                            knobs = {**knobs, "fused_fp8_tmem_hoist": True}
-                        if dispatch.fp8_fused_uscale_early(arch, tokens, items):
-                            knobs = {**knobs, "fused_fp8_u_scale_early": True}
-                        phase = dispatch.fp8_fused_phase(arch, tokens, items, heads)
-                        if phase is not None:
-                            knobs = {**knobs, "fused_fp8_phase": phase}
-                            roles = dispatch.fp8_fused_phase_roles(arch, tokens, items)
-                            if roles is not None:
-                                knobs = {**knobs, "fused_fp8_phase_roles": roles}
-                        fix = dispatch.fp8_fused_48_spill_fix(
-                            arch, tokens, items, norm is not None
-                        )
-                        if fix is not None:
-                            knobs = {**knobs, **fix}  # (DSL 4.8 spill rows)
-                        small = dispatch.fp8_fused_small_b(
-                            arch, tokens, items, norm is not None, heads
-                        )
-                        if small is not None:
-                            knobs = {**knobs, **small}  # (below about one wave)
-                        assert (
-                            dispatch.fp8_fused_update(
-                                arch, tokens, items, heads, k80, norm is not None
-                            )
-                            == knobs
-                        )
                         p = dispatch._select(
                             arch, tokens, batch, heads, None, "banked", norm, True
                         )
@@ -2961,139 +2872,8 @@ def test_fp8_fused_family():
                             heads,
                             norm,
                         )
-    assert dispatch.fp8_fused_default(
-        "sm_100", 4, 980, 20
-    ) and not dispatch.fp8_fused_default("sm_100", 4, 981, 20)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 4, 1040, 40
-    ) and not dispatch.fp8_fused_default("sm_100", 4, 1041, 20)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 4, 1600, 80
-    ) and not dispatch.fp8_fused_default("sm_100", 4, 1201, 40)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 4, 1184, 40
-    ) and not dispatch.fp8_fused_default("sm_100", 4, 1185, 40)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 4, 1185, 60
-    ) and not dispatch.fp8_fused_default("sm_100", 4, 1121, 39)
-    for tokens in (
-        5,
-        6,
-        7,
-        8,
-    ):  # up to one wave (592 slots) at every H, then the separate pair to 720
-        assert dispatch.fp8_fused_default(
-            "sm_100", tokens, 592, 8
-        ) and not dispatch.fp8_fused_default("sm_100", tokens, 593, 8)
-        assert not dispatch.fp8_fused_default(
-            "sm_100", tokens, 720, 80
-        ) and dispatch.fp8_fused_default("sm_100", tokens, 721, 8)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 6, 2240, 8
-    ) and not dispatch.fp8_fused_default("sm_100", 6, 2241, 80)
-    # T6 at exactly 2560 items: separate at H8 / H16 / H20, fused at H10 and from 21 heads; 2561 fused at every H.
-    assert [
-        dispatch.fp8_fused_default("sm_100", 6, 2560, h)
-        for h in (8, 10, 16, 20, 21, 40, 80)
-    ] == [False, True, False, False, True, True, True]
-    assert dispatch.fp8_fused_default(
-        "sm_100", 6, 2561, 8
-    ) and dispatch.fp8_fused_default("sm_100", 6, 2560)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 5, 880, 8
-    ) and not dispatch.fp8_fused_default("sm_100", 5, 881, 40)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 5, 1120, 80
-    ) and not dispatch.fp8_fused_default("sm_100", 5, 1120, 40)
-    for tokens in (7, 8):
-        assert dispatch.fp8_fused_default(
-            "sm_100", tokens, 1184, 8
-        ) and not dispatch.fp8_fused_default("sm_100", tokens, 1185, 80)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 2, 1184, 8
-    ) and not dispatch.fp8_fused_default("sm_100", 2, 1185, 20)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 2, 1600, 40
-    ) and not dispatch.fp8_fused_default("sm_100", 2, 1601, 80)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 4, 35840
-    ) and not dispatch.fp8_fused_default("sm_100", 4, 35839)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 1, 1280, 8
-    ) and not dispatch.fp8_fused_default("sm_100", 1, 1281, 8)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 1, 3840, 80
-    ) and not dispatch.fp8_fused_default("sm_100", 1, 3839, 8)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 5, 8960
-    ) and not dispatch.fp8_fused_default("sm_100", 5, 8959)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 7, 10240, 80
-    ) and not dispatch.fp8_fused_default("sm_100", 7, 10239, 41)
-    # T7 below 10240 items: 6400..8959 up to 20 heads, 8960..10239 up to 40 heads (most heads)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 7, 6400, 20
-    ) and dispatch.fp8_fused_default("sm_100", 7, 8959, 8)
-    assert not dispatch.fp8_fused_default(
-        "sm_100", 7, 6399, 8
-    ) and not dispatch.fp8_fused_default("sm_100", 7, 6400, 21)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 7, 8960, 40
-    ) and dispatch.fp8_fused_default("sm_100", 7, 10239, 40)
-    assert not dispatch.fp8_fused_default("sm_100", 7, 8960, 41)
-    # T2 (with the split form) from 20480 items
-    assert dispatch.fp8_fused_default(
-        "sm_100", 2, 20480, 8
-    ) and not dispatch.fp8_fused_default("sm_100", 2, 20479, 80)
-    assert dispatch.fp8_fused_default(
-        "sm_100", 8, 7680
-    ) and not dispatch.fp8_fused_default("sm_100", 8, 7679)
-    assert not dispatch.fp8_fused_default("sm_103", 4, 80)
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 8, 7680) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 8, 7679) is None
-    )
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 4, 35840) == "switch"
-        and dispatch.fp8_fused_phase("sm_100", 4, 35839) is None
-    )
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 6, 7680) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 6, 7679) is None
-    )
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 1, 7680) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 1, 7679) is None
-    )
-    # T1 7680..8959 from 10 heads (least heads), from 8960 at every H
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 1, 7680, 10) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 1, 8959, 8) is None
-    )
-    assert dispatch.fp8_fused_phase("sm_100", 1, 8960, 8) == "split"
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 5, 8960) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 7, 8959) is None
-    )
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 7, 8960) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 2, 20479) is None
-    )
-    assert (
-        dispatch.fp8_fused_phase("sm_100", 2, 20480, 8) == "split"
-        and dispatch.fp8_fused_phase("sm_100", 3, 20480) is None
-    )
-    assert dispatch.fp8_fused_phase("sm_103", 8, 40960) is None
-    # the phase form per role (FP8_FUSED_PHASE_ROLES): T4 switch on the math warps only from 35840 items, T5 / T6 split
-    # on W1 + math at 8960..15360 / from 7680 (the FP8_FUSED_PHASE starts); elsewhere every role (None)
-    roles = dispatch.fp8_fused_phase_roles
-    assert roles("sm_100", 4, 35840) == roles("sm_100", 4, 327680) == ("math",)
-    assert roles("sm_100", 4, 35839) is None
-    assert roles("sm_100", 5, 8960) == roles("sm_100", 5, 15360) == ("w1", "math")
-    assert roles("sm_100", 5, 8959) is None and roles("sm_100", 5, 15361) is None
-    assert roles("sm_100", 6, 7680) == roles("sm_100", 6, 327680) == ("w1", "math")
-    assert roles("sm_100", 6, 7679) is None and roles("sm_103", 4, 40960) is None
-    assert all(roles("sm_100", t, 20480) is None for t in (1, 2, 3, 7, 8))
+    # the phase form per role (knob fused_fp8_phase_roles): T4 switch on the math warps only, T5 / T6 split on
+    # W1 + math
     for tokens, batch, want in (
         (4, 512, ("math",)),
         (5, 128, ("w1", "math")),
@@ -3109,40 +2889,6 @@ def test_fp8_fused_family():
             knobs = dict(plan.knobs)
             assert knobs.get("fused_fp8_phase") is not None, (tokens, batch, norm)
             assert knobs.get("fused_fp8_phase_roles") == want, (tokens, batch, norm)
-    # T4 81..160 items with the norm: W0's history loads before its gate tables, U-row scales at the item top
-    lf = dict(fused_fp8_u_scale_early_nt=True, fused_fp8_w0_loads_first=True)
-    assert (
-        dispatch.fp8_fused_small_b("sm_100", 4, 160, True) == lf
-        and dispatch.fp8_fused_small_b("sm_100", 4, 81, True) == lf
-    )
-    assert (
-        dispatch.fp8_fused_small_b("sm_100", 4, 161, True) is None
-        and dispatch.fp8_fused_small_b("sm_100", 4, 160, False) is None
-    )
-    # T4 up to 80 items with the norm, up to 20 heads (most heads): pw2 plus the 81..160 update; else pw2 alone
-    pw2 = dict(fused_prewait_history_max_waves=2)
-    assert dispatch.fp8_fused_small_b("sm_100", 4, 80, True, 20) == {**pw2, **lf}
-    assert dispatch.fp8_fused_small_b("sm_100", 4, 1, True, 8) == {**pw2, **lf}
-    assert (
-        dispatch.fp8_fused_small_b("sm_100", 4, 80, True, 21) == pw2
-        and dispatch.fp8_fused_small_b("sm_100", 4, 80, False, 8) == pw2
-    )
-    # T3 to 400 items, T8 161..320 items with the norm
-    assert (
-        dispatch.fp8_fused_small_b("sm_100", 3, 400, True) == pw2
-        and dispatch.fp8_fused_small_b("sm_100", 3, 401, True) is None
-    )
-    pw2m = dict(
-        fused_prewait_history_max_waves=2, fused_prewait_history_on_math_warp=True
-    )
-    assert (
-        dispatch.fp8_fused_small_b("sm_100", 8, 320, True) == pw2m
-        and dispatch.fp8_fused_small_b("sm_100", 8, 321, True) is None
-    )
-    assert (
-        dispatch.fp8_fused_small_b("sm_100", 8, 160, False) == pw2m
-        and dispatch.fp8_fused_small_b("sm_100", 8, 161, False) is None
-    )
     # separate GDP: fp8_history_after_wait on every FP8 separate plan at T4 / T5 / T7 / T8 (it acts on launches of more
     # than 1.25 and at most 2 waves only), not at T6
     for tokens in range(1, 9):
@@ -3157,96 +2903,6 @@ def test_fp8_fused_family():
     )
 
 
-def test_fp8_row_heads(monkeypatch):
-    """The optional head bounds of FP8_FUSED_ITEMS (third / fourth field), FP8_FUSED_PHASE (fourth / fifth) and
-    FP8_FUSED_SMALL_B (fifth / sixth) rows: least / most head count, None = no bound, heads=None = any row; first match
-    wins (the plans read FP8_GATED_NORM_TABLE, built with these rows). Helpers only (synthetic rows)."""
-    from flashinfer.gdp_conv_replay_kernels import dispatch
-
-    U = dispatch._UNBOUNDED
-    pw2 = dict(fused_prewait_history_max_waves=2)
-    lf = dict(fused_fp8_u_scale_early_nt=True, fused_fp8_w0_loads_first=True)
-    monkeypatch.setitem(
-        dispatch.FP8_FUSED_ITEMS,
-        "sm_100",
-        {
-            7: ((1, 592), (7680, 10239, None, 20), (10240, U)),
-            6: ((2560, 4095, 10), (4096, U)),
-            4: ((1121, 1184, 40, 64),),
-        },
-    )
-    monkeypatch.setitem(
-        dispatch.FP8_FUSED_PHASE,
-        "sm_100",
-        {1: ((7680, U, "split", 20),), 7: ((7680, U, "split", None, 16),)},
-    )
-    monkeypatch.setitem(
-        dispatch.FP8_FUSED_SMALL_B,
-        "sm_100",
-        {
-            4: (
-                (1, 80, True, {**pw2, **lf}, None, 8),
-                (1, 80, None, pw2),
-                (81, 160, True, lf, 10),
-            )
-        },
-    )
-    monkeypatch.setattr(dispatch, "_PLANS", {})
-    d, ph, sb = (
-        dispatch.fp8_fused_default,
-        dispatch.fp8_fused_phase,
-        dispatch.fp8_fused_small_b,
-    )
-    # FP8_FUSED_ITEMS: most heads only (None least), least only, both
-    assert (
-        d("sm_100", 7, 7680, 8)
-        and d("sm_100", 7, 10239, 20)
-        and not d("sm_100", 7, 7680, 21)
-    )
-    assert (
-        d("sm_100", 7, 7680)
-        and d("sm_100", 7, 10240, 80)
-        and not d("sm_100", 7, 7679, 8)
-    )
-    assert (
-        not d("sm_100", 6, 2560, 8)
-        and d("sm_100", 6, 2560, 10)
-        and d("sm_100", 6, 4096, 8)
-    )
-    assert (
-        d("sm_100", 4, 1160, 40)
-        and d("sm_100", 4, 1160, 64)
-        and not d("sm_100", 4, 1160, 20)
-    )
-    assert not d("sm_100", 4, 1160, 80)
-    # FP8_FUSED_PHASE
-    assert (
-        ph("sm_100", 1, 7680, 20) == "split"
-        and ph("sm_100", 1, 7680, 8) is None
-        and ph("sm_100", 1, 7680) == "split"
-    )
-    assert ph("sm_100", 7, 7680, 16) == "split" and ph("sm_100", 7, 7680, 20) is None
-    # FP8_FUSED_SMALL_B: the head-bounded row first, then the any-H row
-    assert (
-        sb("sm_100", 4, 80, True, 8) == {**pw2, **lf}
-        and sb("sm_100", 4, 80, True, 10) == pw2
-    )
-    assert sb("sm_100", 4, 80, False, 8) == pw2 and sb("sm_100", 4, 80, True) == {
-        **pw2,
-        **lf,
-    }
-    assert (
-        sb("sm_100", 4, 160, True, 10) == lf and sb("sm_100", 4, 160, True, 8) is None
-    )
-    # fp8_fused_update takes the small-B rows at the call's H
-    for heads, batch, want in ((8, 10, True), (10, 8, False)):
-        knobs = dispatch.fp8_fused_update("sm_100", 4, batch * heads, heads, {}, True)
-        assert (
-            knobs.get("fused_fp8_w0_loads_first", False) == want
-            and knobs.get("fused_prewait_history_max_waves") == 2
-        )
-
-
 @pytest.mark.parametrize(
     "form,roles",
     [
@@ -3259,10 +2915,10 @@ def test_fp8_row_heads(monkeypatch):
 )
 @pytest.mark.parametrize("tokens,batch,heads", [(1, 96, 8), (4, 96, 8), (8, 96, 8)])
 def test_fp8_fused_phase_bytes(tokens, batch, heads, form, roles, monkeypatch):
-    """FP8 fused phase forms (knob fused_fp8_phase; dispatch.FP8_FUSED_PHASE), on every role or only on some
-    (knob fused_fp8_phase_roles; dispatch.FP8_FUSED_PHASE_ROLES): the same checkpoint, scales, rings and out rows as the
-    same fused plan without the form (flush and non-flush items, padding and short drafts). 768 items: more than the
-    resident slots, so the in-kernel path order is on and the form is in effect."""
+    """FP8 fused phase forms (knob fused_fp8_phase), on every role or only on some (knob fused_fp8_phase_roles):
+    the same checkpoint, scales, rings and out rows as the same fused plan without the form (flush and non-flush
+    items, padding and short drafts). 768 items: more than the resident slots, so the in-kernel path order is on and
+    the form is in effect."""
     import dataclasses
 
     step = make_step(tokens, batch, heads, seed=60 + tokens, flush_share=0.5)

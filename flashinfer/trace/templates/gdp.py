@@ -584,18 +584,26 @@ class _ConvReplayTraceTemplate(TraceTemplate):
         return fi_trace
 
 
-# State dtype name token of the definitions (as mamba.py's SSD slot schemas): an FP16 / BF16 / FP32 checkpoint
-# runs different code (FP32: the separate path only, never rounded), so each dtype is its own definition.
+# State dtype name token of the definitions (as mamba.py's SSD slot schemas): an FP16 / BF16 / FP32 /
+# float8_e4m3fn checkpoint runs different code (FP32: the separate path only, never rounded; float8_e4m3fn: E4M3
+# K / U history and row-scale inputs), so each dtype is its own definition.
 _GDP_STATE_DTYPE_KEYS = {
     torch.float16: "f16",
     torch.bfloat16: "bf16",
     torch.float32: "f32",
+    torch.float8_e4m3fn: "e4m3",
 }
-_GDP_STATE_DTYPE_NAMES = {"f16": "FP16", "bf16": "BF16", "f32": "FP32"}
+_GDP_STATE_DTYPE_NAMES = {
+    "f16": "FP16",
+    "bf16": "BF16",
+    "f32": "FP32",
+    "e4m3": "float8_e4m3fn",
+}
 
 
 def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate:
     banked = hist_layout == "banked"
+    fp8 = state_key == "e4m3"
     hist = (
         ["pool_size", "num_heads", "num_banks", "hist_slots"]
         if banked
@@ -661,12 +669,39 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
         ),
         "state": Tensor(
             ["pool_size", "num_heads", "head_v_dim", "head_k_dim"],
-            description=f"{_GDP_STATE_DTYPE_NAMES[state_key]} checkpoint states [V, K].",
+            description=(
+                "float8_e4m3fn checkpoint state codes [V, K]: value = state_scale[row] * code."
+                if fp8
+                else f"{_GDP_STATE_DTYPE_NAMES[state_key]} checkpoint states [V, K]."
+            ),
         ),
-        "k_hist": Tensor(k_hist, description="FP16 K history."),
-        "u_hist": Tensor(u_hist, description="FP16 U history."),
+        "k_hist": Tensor(
+            k_hist,
+            description=(
+                "float8_e4m3fn K history codes on the fixed grid 1/448 (no scale)."
+                if fp8
+                else "FP16 K history."
+            ),
+        ),
+        "u_hist": Tensor(
+            u_hist,
+            description=(
+                "float8_e4m3fn U history codes: value = u_scale[row] * code."
+                if fp8
+                else "FP16 U history."
+            ),
+        ),
         "g_hist": Tensor(hist, description="FP32 log-decay history."),
     }
+    if fp8:
+        pools["state_scale"] = Tensor(
+            ["pool_size", "num_heads", "head_v_dim"],
+            description="FP32 row scales of state, one per V row of 128 keys.",
+        )
+        pools["u_scale"] = Tensor(
+            hist + ["num_householder"],
+            description="FP32 row scales of u_hist, one per U row of 64 values.",
+        )
     inputs: dict[str, Tensor | Scalar] = {
         "x": Tensor(
             ["num_tokens", "x_width"],
@@ -709,11 +744,17 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
             ["one"],
             optional=True,
             description=(
-                "int64 stochastic-rounding seed; given: FP16 / BF16 state is stored with "
+                "int64 stochastic-rounding seed; given: the E4M3 state codes are stored with "
+                "shared-value stochastic rounding, None: round to nearest."
+                if fp8
+                else "int64 stochastic-rounding seed; given: FP16 / BF16 state is stored with "
                 "shared-value stochastic rounding, None: round to nearest."
             ),
         ),
-        "scale": Scalar("float32", description="Q scale."),
+        "scale": Scalar(
+            "float32",
+            description=("Q scale, |scale| <= 1 (compiled in)." if fp8 else "Q scale."),
+        ),
         "flush_min": Scalar("int32", optional=True),
         "stochastic_rounding": Scalar(
             "string",
@@ -755,6 +796,17 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
             description="Log-decay floor (< 0): log_alpha = max(log_alpha, lower_bound).",
         ),
     }
+    if fp8:
+        inputs["state_scale"] = pools["state_scale"]
+        inputs["u_scale"] = pools["u_scale"]
+        inputs["fp8_scale_fit"] = Scalar(
+            "string",
+            optional=True,
+            description=(
+                '"lsq" (default) or "norm": the fit of the flushed rows\' state_scale '
+                "(compiled in)."
+            ),
+        )
     if banked:
         # in the API's order: hist_bank right after hist_layout
         ordered: dict[str, Tensor | Scalar] = {}
@@ -779,6 +831,9 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
             param=name,
             description=f"{name}, updated in place.",
         )
+    state_text = f"{_GDP_STATE_DTYPE_NAMES[state_key]} state" + (
+        " (E4M3 K / U history; state and U with FP32 row scales)" if fp8 else ""
+    )
     return _ConvReplayTraceTemplate(
         op_type="gdp",
         name_prefix=f"gdp_conv_replay_{hist_layout}_{state_key}",
@@ -787,7 +842,7 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
             "(width 4, SiLU, fused gating from the raw logits) of each request's T draft "
             "tokens, then the replay recurrence on its checkpoint state and K / U / g "
             "history. The pools (state, history, conv state) are updated in place; "
-            f"history layout {hist_layout!r}, {_GDP_STATE_DTYPE_NAMES[state_key]} state. "
+            f"history layout {hist_layout!r}, {state_text}. "
             "Also required: 1 <= flush_min <= 9 and flush_min + seq_len - 1 <= 16. "
             "Output rows past a request's valid_len (and padding rows) are unspecified "
             "unless zero_inactive_out. A value-returning replacement must update the "

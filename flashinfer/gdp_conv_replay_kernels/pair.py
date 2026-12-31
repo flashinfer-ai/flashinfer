@@ -249,9 +249,9 @@ def prepare_pair(conv_key, conv_kernel, gdp_key, gdp_kernel, tensors, tokens, he
             _COMPILED[key] = compile_ffi(pair, arch, *views[:len(tensors)], *scalars, env_stream(),
                                          *views[len(tensors):], cache_key=("pair", key))
         else:
-            # FP8: Fp8PairEntry (the trailing scale / work-table parameters), compiled in process (no disk cache yet).
+            # FP8: Fp8PairEntry (the trailing scale / work-table parameters; op._scale_tail passes them all).
             _COMPILED[key] = compile_ffi(Fp8PairEntry(pair), arch, *views[:len(tensors)], *scalars, env_stream(),
-                                         *views[len(tensors):], *fp8_views)
+                                         *views[len(tensors):], *fp8_views, cache_key=("pair", key))
     if state_scale is not None and kq_q_full_range():
         return QCodeMulChecked(_COMPILED[key], len(tensors))    # q_code_mul (after the tensors) == 1.0
     return _COMPILED[key]

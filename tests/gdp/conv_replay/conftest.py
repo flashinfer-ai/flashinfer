@@ -174,7 +174,6 @@ SMOKE = {
     "test_fp8.py::test_fused_default_and_regs": ALL,
     "test_fp8.py::test_fp8_fused_flush_min_ct": ALL,
     "test_fp8.py::test_fp8_fused_family": ALL,
-    "test_fp8.py::test_fp8_row_heads": ALL,
     "test_fp8.py::test_fp8_fused_phase_bytes": {"4-96-8-split-None"},
     "test_fp8.py::test_fp8_fused_phase_needs_order": ALL,
     "test_fp8.py::test_validation": ALL,

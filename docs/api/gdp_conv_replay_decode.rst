@@ -288,7 +288,7 @@ the R slots as [2, S]):
      - FP32 (unchanged)
    * - ``workspace``
      - ``workspace_bytes(T, B, H)``
-     - ``workspace_bytes(T, B, H, fp8=True)``: E4M3 Q codes plus an FP32 row-scale area the fixed K / Q grid leaves unused
+     - ``workspace_bytes(T, B, H, torch.float8_e4m3fn)``: E4M3 Q codes plus an FP32 row-scale area the fixed K / Q grid leaves unused
 
 Per request and head (banked, R = 2 (8 + T)): checkpoint 8,192 B + state_scale 256 B, K 384 R, U 192 R + u_scale
 12 R, g 4 R. That is 0.513-0.514 of the FP16 state's checkpoint + history bytes at T1-T8 (T1: 19,104 vs 37,192 B;
@@ -360,14 +360,12 @@ Launch, PDL and host cost
   compile different variants: during warmup run one step at every batch size and shape you will call or capture,
   before CUDA graph capture; one batch size does not warm up the others in general (with an FP8 state, never). The
   calls are graph-capturable.
-  Inside FlashInfer the 16-bit path's compiled kernels also go to FlashInfer's CuTe DSL disk cache (module
+  Inside FlashInfer the compiled kernels of every state dtype also go to FlashInfer's CuTe DSL disk cache (module
   ``gdp_conv_replay`` in ``FLASHINFER_JIT_DIR``; ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` turns it off), so a later process
   loads them instead of compiling; an entry is keyed by everything its compile depends on
-  (``host.py``, ``compile_kernel``). With ``FLASHINFER_DISABLE_JIT=1`` a 16-bit call whose kernels
-  are not in that cache raises FlashInfer's ``MissingJITCacheError``, unless ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` is
-  also set, which compiles them in process. The FP8 kernels compile in process and never go to the disk cache: every
-  new process compiles them again, and they compile and run under ``FLASHINFER_DISABLE_JIT=1`` too. Standalone use, or
-  an older FlashInfer without a compatible disk-cache API, compiles every kernel separately in each process.
+  (``host.py``, ``compile_kernel``). With ``FLASHINFER_DISABLE_JIT=1`` a call whose kernels are not in that cache raises FlashInfer's ``MissingJITCacheError``,
+  unless ``FLASHINFER_CUTE_DSL_DISABLE_CACHE=1`` is also set, which compiles them in process. Standalone use, or an older
+  FlashInfer without a compatible disk-cache API, compiles every kernel separately in each process.
 - ``enable_pdl=`` **is opt-in (default False).** ``enable_pdl=True`` launches the op's first kernel as a PDL dependent of
   the caller's kernel launched just before it, under the PDL contract below. With ``enable_pdl=False`` the first kernel
   starts after its
@@ -505,9 +503,12 @@ Where CuTe DSL 4.8 and 4.9 preferred different choices, the tables take the one 
 over both versions. Ties take a neighbouring range's choice, so the tables have as few ranges as the measurements allow.
 
 **FP8 plans.** The FP8 plans are complete norm-on plans per T, head bucket and item count
-(``dispatch.FP8_GATED_NORM_TABLE``); a call without the gated norm runs its norm-on plan without the norm (KERNELS.md,
-"Dispatch" under the FP8 state). The tables started as the 16-bit plans with FP8-specific changes, each measured on
-B200 against the plan without it, mostly with the gated norm; they are less completely tuned than the 16-bit tables. The measurement notes next to these rows in ``flashinfer/gdp_conv_replay_kernels/dispatch.py`` and the kernel files name two kinds
+(``dispatch.FP8_GATED_NORM_TABLE``, one table per architecture); a call without the gated norm runs its norm-on plan
+without the norm (KERNELS.md, "Dispatch" under the FP8 state). The plans are the 16-bit plans with FP8-specific
+changes, each measured on B200 against the plan without it, mostly with the gated norm; they are less completely
+tuned than the 16-bit tables. On B300 the 80-head bucket runs its own table's plans; the other buckets take the B200
+plan where it runs the fused kernel and their own table's separate plan elsewhere
+(``dispatch.FP8_GATED_NORM_OWN_HEADS``). The measurement notes next to these rows in ``flashinfer/gdp_conv_replay_kernels/dispatch.py`` and the kernel files name two kinds
 of runs: a *screen* times both candidates over 12 input sets; a *placed* run also builds each candidate with its code
 shifted by 1 to 3 no-op instructions (the bench-only ``layout_pad``) and averages over the shifts, so that a change of
 instruction placement is not counted as a gain. Changes below about 1 % were confirmed placed. "Faster on post and

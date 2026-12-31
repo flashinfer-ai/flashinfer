@@ -120,13 +120,11 @@ def scale_kwargs(bufs):
 
 
 def fp8_workspace(step):
-    """A zeroed FP8 workspace for the step (op.workspace_bytes(fp8=True))."""
+    """A zeroed FP8 workspace for the step (op.workspace_bytes(state_dtype=torch.float8_e4m3fn))."""
     from flashinfer.gdp_conv_replay_kernels import op
 
     return torch.zeros(
-        op.workspace_bytes(
-            step.tokens, step.state_indices.shape[0], step.heads, fp8=True
-        ),
+        op.workspace_bytes(step.tokens, step.state_indices.shape[0], step.heads, FP8),
         dtype=torch.uint8,
         device="cuda",
     )

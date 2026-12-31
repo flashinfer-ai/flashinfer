@@ -102,7 +102,7 @@ _CONV_SMEM_STATIC_EARLY_TAPS = dict(_CONV_SMEM_STATIC, taps_before_pdl_wait=True
 _CONV_SMEM_NOHINT = dict(input_staging="smem", conv_state_store_hint="none", l2_store_hints=True)
 # TAPS_EVICT_FIRST: static shape + L2 store hints + the conv-state tap loads with an L2 evict_first policy.
 _CONV_TAPS_EVICT_FIRST = dict(static_shape=True, l2_store_hints=True, taps_evict_first=True)
-# (FP8) SMEM staging, the diet codegen without incremental_row_addr, no L2 prefetch (FP8_SEPARATE_DELTA T2)
+# (FP8) SMEM staging, the diet codegen without incremental_row_addr, no L2 prefetch (FP8 separate T2 rows)
 _CONV_SMDW = dict(_CONV_EARLY_TAPS, codegen_options=("hoisted_path", "unsigned_ring_mod", "state_rows_from_window"), l2_prefetch_ahead=0, input_staging="smem")
 
 # ---- Fused-kernel knob sets (fused.FusedConvGdpKernel.KNOBS). Every set computes the same values as the defaults,
@@ -139,7 +139,7 @@ _PTXAS_O2 = dict(fused_ptxas_o2=True)
 _FORM_KU = dict(fused_k_ring_addr_per_store=True, fused_v_addr="warp_uniform")
 _FORM_KS = dict(fused_k_ring_addr_per_store=True, fused_v_addr="solve")
 _FORM_WL = dict(fused_v_weights_wait_late=True)
-# The same forms switched back off (some norm-on knob sets, GATED_NORM_TABLE).
+# The same forms off (some norm-on knob sets, GATED_NORM_TABLE).
 _FORM_OFF_KS = dict(fused_k_ring_addr_per_store=False, fused_v_addr="item_start")
 # -O3 source forms that replace fused_ptxas_o2 in some rows (GATED_NORM_TABLE_SM100's comment).
 # Names: K = fused_k_ring_addr_per_store; U / S = fused_v_addr warp_uniform / solve; G2 = fused_kq_conv_tap_major
@@ -155,7 +155,6 @@ _FORM_KSG2DWRT = dict(fused_k_ring_addr_per_store=True, fused_v_addr="solve", fu
                       fused_conv_defer_wrap=True, fused_math_refresh_tid=True)
 _FORM_KUG2DWCSRP = dict(fused_k_ring_addr_per_store=True, fused_v_addr="warp_uniform", fused_kq_conv_tap_major=2,
                         fused_conv_defer_wrap=True, fused_checkpoint_split=True, fused_kq_conv_rolled_partial=True)
-_FORM_USADW = dict(fused_v_addr="warp_uniform", fused_math_single_item=True, fused_conv_defer_wrap=True)
 
 # ======================================================================================================== B200
 # B200 (sm_100): separate rows shared by every H (B * H <= max_items).
@@ -28550,613 +28549,49 @@ def norm_off_tables(arch, tokens, heads, hist_layout="banked"):
 # ---- FP8 (float8_e4m3fn state) plans (_select_fp8): FP8_GATED_NORM_TABLE_SM100 / _SM103, norm on and off (beside
 # GATED_NORM_TABLE_SM100 / _SM103, the same form: complete plans per T and head bucket, every FP8 setting in the plan's
 # knob set or separate options, by fused.py / run_conv / run_gdp names). A norm-off call runs its norm-on row without
-# the norm (_select_fp8). The tables started as the 16-bit plans of those tables with the FP8 rules below folded in
-# (the family from FP8_FUSED_ITEMS, the fused plans from the H80 bucket's, FP8_FUSED_HEADS, with fp8_fused_update, the
-# separate ones with fp8_separate_update); FP8 tuning edits them directly. The plans add the plan fields
-# FP8_PDL_TRIGGER, FP8_FUSED_WORK_TABLE and FP8_NORM_GRID and, on CuTe DSL >= 4.8, the in-kernel new-Gram MMA
-# (FP8_48_GRAM_MMA_LOCAL). The rule tables below (FP8_FUSED_ITEMS, FP8_FUSED_DELTA, FP8_SEPARATE_DELTA,
-# FP8_FUSED_SMALL_B, FP8_FUSED_48_SPILL_FIX, ...) are the rules the FP8 tables were built with; plans do not read
-# them.
-#
-# ---- FP8 (float8_e4m3fn state) separate-plan deltas: per architecture and T, ((lo, hi, conv set or None, conv update),
-# ...) on B * H items (shared by every H, like the shared separate rows; a row's optional fifth field is the least head
-# count it applies to), first match wins. The conv set replaces the separate row's conv dict, then the update is
-# merged into it; the GDP options stay the row's. 16-bit states never read it (fp8=False plans are the tables' as they
-# stand). Measured at H80, norm on, NVFP4 in_proj, B200: every set
-# computes the same K / Q / V codes and values as the row it replaces (vec 8 throughout).
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2.
-FP8_SEPARATE_DELTA = {
-    "sm_100": {
-        # T1: TEF (the [761, 840] row's conv set) on the NT row [240, 760]: -1.3..-1.9 % post at B4..B9 (H80).
-        1: ((240, 760, _CONV_TAPS_EVICT_FIRST, {}),
-            # (B200, post, 12 sets): at H >= 40 the TEF set of the B96 / B128 rows (l2_prefetch_ahead 0, min_blocks
-            # 4) from 2561 items: separate + rec table H80 B64 -1.35 %, H40 B128 -1.13 %; without the table ties (-0.05 /
-            # +0.33 %). Not below 40 heads: H20 B256 without the table +0.46 % (WORSE; with it -0.69 %); H8 B640 -1.1 / -5.6 %.
-            # conv meta_early (no-table plain regs path: the six metadata gathers and the record words at entry; B200,
-            # DSL 4.8, H80, norm on, no table, placed, 2 processes): B64 -1.05 %, B128 -1.02 % post. H80 only
-            # timed; the head floor of the row is kept.
-            (2561, 7680, dict(_CONV_TAPS_EVICT_FIRST, l2_prefetch_ahead=0, min_blocks=4), dict(meta_early=True), 40),
-            (7681, 12800, None, dict(meta_early=True), 40),
-            # (B200, post, norm on, NVFP4 in_proj, separate + caller rec table): taps_before_pdl_wait on the last
-            # 16-bit row (35841+): placed H80 B512 / H20 B2048 -0.26 / -0.18 %; screens H80 B480
-            # / B512 -0.26 / -0.25 %, H20 B2048 -0.33 %; ties H80 B1024 (-0.15 %), H8 B5120 (-0.05 %).
-            (35841, _UNBOUNDED, None, dict(taps_before_pdl_wait=True))),
-        # T2: the [8961, 12800] row's conv set (SMEM staging, diet without wrap_addr, taps early) from 1160 items, where
-        # the MIDT / MID / TEF rows serve 16-bit states: -0.6..-1.6 % post at B32..B112 (H80), B16 a tie.
-        # (B200, DSL 4.8, H80, norm on, no table, placed, 2 processes): token group 1 on that set at B128
-        # -0.26 % post (B64 a tie: from 10240 items); from B512 the register-staged conv with the L2 prefetch 1184
-        # ahead, -0.88 % (S+regs alone -0.7 %, screen). H80 only timed: rows from H80.
-        # T3 (B200, DSL 4.8, H80, norm on, no table, placed, 2 processes, post / layer):
-        # the conv's hoisted path without incremental_row_addr (the codegen of _CONV_SMDW; every 16-bit T3 row has it)
-        # from 2561 items (FP8 T3 is fused below): post / layer B40 -1.50 / -0.34 %, B64 -1.22 / -0.35 %, B128 -0.63 /
-        # -0.25 %, B256 -0.69 / -0.33 %, B512 -0.57 / -0.27 %, B1024 -0.76 / -0.33 % (all faster on post and layer); 4-layer loop
-        # A_layer B64 / B128 / B512 / B1024 -0.19 / -0.12 / -0.20 / -0.28 % (better). Conv token group 4 also wins alone
-        # (B64 -0.79 %, B128 tie) but not on top (B64 / B128 / B512 combined -0.46 / -0.22 / -0.17 %).
-        3: ((2561, _UNBOUNDED, None, dict(codegen_options=("hoisted_path", "unsigned_ring_mod", "state_rows_from_window"))),),
-        2: ((10240, 12800, _CONV_SMDW, dict(token_chain_group=1), 80),
-            (1160, 12800, _CONV_SMDW, {}),
-            (40960, _UNBOUNDED, None, dict(input_staging="regs", l2_prefetch_ahead=1184), 80)),
-        # T4 (B200, DSL 4.8, H80, norm on, no table, placed, 2 processes): token group 1 with the spare-lane L2
-        # prefetch: 296 ahead at B64 -0.38 %, 592 ahead at B128 / B512 -1.19 / -1.31 % post (screen: pf592 alone
-        # -0.64 / -1.04 %, group 1 alone -0.40 / -0.66 %). From 40960 items the default family is fused (this row
-        # serves forced-separate calls). H80 only timed: rows from H80.
-        4: ((5120, 10239, None, dict(token_chain_group=1, l2_prefetch_ahead=296), 80),
-            (10240, _UNBOUNDED, None, dict(token_chain_group=1, l2_prefetch_ahead=592), 80)),
-        # T6: from 5041 items at H >= 15 the conv set of T5's large-B row (SMALL + group 4, SMEM staging,
-        # l2_prefetch_ahead 0) instead of the frozen 16-bit T6 rows (MID / SN): post H80 B64 / B128 / B512 -0.96..-0.99 /
-        # -0.64..-0.72 / -0.66..-1.00 % (two GPUs), B256 a tie; H20 B256 / B640 / B2048 -1.39 / -0.29 / -0.49 %, H40
-        # B1024 -0.52 %; H8 B1280 +0.62 % (kept on the rows below).
-        # token group 1 instead of 4 on this row: separate + rec table H80 B64 / B128 / B256 / B512 -1.2 /
-        # -0.9 / -0.4 / -0.3 %, H20 B512 -1.0 % (screen); without the table ties (-0.1..+0.05 %).
-        # at H >= 20 that set + kq_rowpair_nt (the rowpair code-word form in the conv builds without a
-        # record work table; conv.KQ_FIXED_ROWPAIR_T): separate T6 H80 B128 -0.50 % (placed), B64 / B512 -0.63 / -0.65 %,
-        # H20 B512 -0.33 %; H16 B640 +0.16 % (tie) and H8 B1280 +0.35 % (worse) keep the row below. Record-table
-        # (rec / rec_aos) builds unchanged; perm-table calls take it (the conv ignores a perm table).
-        6: ((5041, _UNBOUNDED, dict(_CONV_EARLY_TAPS, token_chain_group=1, l2_prefetch_ahead=0, input_staging="smem", kq_rowpair_nt=True), {}, 20),
-            (5041, _UNBOUNDED, dict(_CONV_EARLY_TAPS, token_chain_group=1, l2_prefetch_ahead=0, input_staging="smem"), {}, 15),
-            # T6: conv token group 1 on the MID row [5041, 10240]: -0.38 % post at B128, -0.32 % at B64 (H80); B512
-            # keeps group 2 (group 1 +0.8 % there).
-            (5041, 10240, None, dict(token_chain_group=1))),
-        # T7 from 2560 items (H80 B32, the smallest measured cell): SMEM staging, l2_prefetch_ahead 0 and 9 CTAs / SM (min_blocks 9) on the row's conv
-        # set (the frozen 16-bit T7 rows: register staging, l2_prefetch_ahead 296 / default; at B32 the MID row gets min_blocks 9
-        # only). Separate + rec table / without the table (12 sets): H80 B128 -3.1 / -2.1 %, B512 -0.6 % / tie, H20 B512
-        # -3.9 / -2.8 %, H8 B1280 -4.7 / -2.2 %; screen H80 B64 -4.0 / -3.3 %, B48 -0.8 / -0.5 %, B32 tie / -0.8 %.
-        # (B200, post, norm on, separate + caller rec table, screen grids): at H >= 20 also conv token
-        # group 4 and conv_state_store_hint "normal": H80 B32 / B64 / B128 / B256 / B512 -0.57 / -0.32 / -0.36 / -0.21 / -0.16 %, H20 B512
-        # -0.19 %; H20 B256 / H16 B640 / H8 B2048 ties (+0.02 / +0.03 / +0.03 %), H8 B1280 +0.72 % (WORSE): not below 20.
-        7: ((2560, _UNBOUNDED, None, dict(input_staging="smem", l2_prefetch_ahead=0, min_blocks=9, token_chain_group=4, conv_state_store_hint="none"), 20),
-            (2560, _UNBOUNDED, None, dict(input_staging="smem", l2_prefetch_ahead=0, min_blocks=9)),),
-        # T5 (B200, post, norm on, separate + caller rec table, screen grids). The 16-bit T5 rows are
-        # per H: "MID"-like sets (SMEM staging, conv_state_store_hint normal, no token group) at H80 2561..12160 and at H 15..59
-        # 6081..12160; the group-4 set elsewhere (H80 12161+, H15..59 1041..6080 and 12161+, H8 1041+).
-        # - MID rows: conv_state_store_hint "first" + taps_before_pdl_wait: H80 B64 / B96 / B128 -0.59 / -0.26 / -0.31 %, H40 B256 -0.30 %, H20
-        #   B512 -0.27 %, H16 B640 -0.38 % (H80 B32 +0.15 % tie: from 2561). On the group-4 rows it loses (H40 B128 +0.31,
-        #   H20 B256 +0.13, H8 B640 +0.19 %), hence the head bounds.
-        # - group-4 rows: token group 1 at H >= 20 (H80 B160 / B512 / B1024 -0.73 / -0.66 / -0.55 %, H40 B512 -0.50 %, H20
-        #   B2048 -1.11 %), group 2 below (H8 B640 / B1280 / B2048 -1.24 / -0.94 / -0.93 %; group 1 at H8 B1280 +0.29 %
-        #   WORSE). H15..59 at 2561..6080 (group-4 rows) keep their set (H20 B256 / H40 B128: no measured win).
-        5: ((2561, 12160, None, dict(conv_state_store_hint="evict_first", taps_before_pdl_wait=True), 60),
-            (6081, 12160, None, dict(conv_state_store_hint="evict_first", taps_before_pdl_wait=True), 15),
-            (12161, _UNBOUNDED, None, dict(token_chain_group=1), 20),
-            (2561, 6080, None, {}, 15),
-            (2561, _UNBOUNDED, None, dict(token_chain_group=2))),
-    },
-    "sm_103": {},
-}
-
-
-# (FP8_GATED_NORM_TABLE_* holds the FP8 separate placement, sm_100: T1 standalone
-# from 3201 items, T2 from 2561, T4 epilogue_lanes up to 2560 and standalone above, T6 standalone from 10241, T7
-# from 12801; elsewhere the 16-bit separate placement.) The FP8 GDP's epilogue norm (epilogue_smem_rows / epilogue) costs more GDP time than
-# the 16-bit one, so the standalone norm kernel wins from a few thousand items (H80 and H10 / H20 spots, B200,
-# post: T1 B64 / B128 -3.7 / -6.7 %, T2 B40 / B64 / B128 -1.3 / -4.0 / -6.0 %, T4 B40 -8.3 %, T4 H20 B64 -4.1 %
-# (epilogue), T6 B96 / B128 -0.6 / -0.8 %, T7 B128 -0.4 %).
-
-
-# FP8 separate GDP pre-wait / prefetch options (gdp.prepare_gdp): every FP8 separate plan takes
-# history_prewait (the first item's old-K staging before the GDP's PDL wait on launches of more than 2 waves; prepare_gdp
-# drops it elsewhere); norm_z_l2 (the epilogue norm's z rows L2-prefetched by W0 at the item top) at the T in
-# FP8_NORM_Z_L2_T (with the epilogue placement only). Measured B200 H80 post.
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2.
-FP8_NORM_Z_L2_T = {"sm_100": (8,), "sm_103": ()}
-
-
-# FP8 separate GDP inverse_branchless_select: per architecture, T -> the least item count from which every FP8
-# separate plan takes inverse_branchless_select (the 16-bit T7 rows have it on 920..6239 items only). post, T7 H80
-# (placed): separate B128 / B512 -0.19 / -0.23 %, separate + rec table -0.14 / -0.11 %; H20 B512 / H8 B1280 ties
-# (screen: -0.07 / -0.14 % without, +0.01 % with the table).
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2.
-FP8_SEPARATE_ISD_FROM = {"sm_100": {7: 920}, "sm_103": {}}
-
-
-# FP8 separate GDP fp8_history_after_wait (gdp.prepare_gdp; acts on CLC launches of more than 1.25 and at most 2 waves
-# only): per architecture, the T that take it. B200, DSL 4.8, H80, no table, 2 processes x 3 seed sets, post / layer
-# (pair_bench) vs the plan without it: T4 B12 -4.1 / -0.4 % (norm off), -1.8 / -0.1 % (norm on), T5 B10 / B12
-# -3.4 / -0.4, -3.0 / -0.2 %, T7 B12 -2.8 / -0.7 %, T8 B10 / B12 -2.9 / -0.5, -3.1 / -0.5 %; 4-layer loop A_layer T4
-# B12 (norm off) / T5 B10 / T8 B12 -0.50 / -0.40 / -0.38 %. The history_before_wait builds there spill (1..11 LDL /
-# 1..4 STL in the math warps' item loop); these do not. Not at or below 1.25 waves (T8 B9 +7.7 % post: the late first claim, which needs
-# history_before_wait) and not T6 (its build spills 14 LDL / STL with the option: +0.9 %). T1..T3 (separate only when
-# forced at these B) untimed: no row.
-FP8_HISTORY_AFTER_WAIT_T = {"sm_100": (4, 5, 7, 8), "sm_103": ()}
-
-
-def fp8_separate_gdp_update(arch, tokens):
-    """The GDP options every FP8 separate plan adds to its row's."""
-    return {"history_prewait": True, **({"norm_z_l2": True} if tokens in FP8_NORM_Z_L2_T[arch] else {}),
-            **({"fp8_history_after_wait": True} if tokens in FP8_HISTORY_AFTER_WAIT_T[arch] else {})}
-
-
-# FP8 (float8_e4m3fn) FUSED calls: (lo, hi, norm placement or None, fused knob update) per T on the items axis (B * H,
-# shared by every H), first match wins, applied after the 16-bit fused plan; the placement (norm on: folded into
-# FP8_GATED_NORM_TABLE_*) replaced the fused norm placement. Measured on B200 at H80, norm
-# on, post, paired vs the 16-bit plan (T4 standalone norm, k_after_inverse off at 2561..8960, math tables off
-# at 8961..15360; the rest). (all GAIN, both arm orders, 12 sets):
-#   T1  math tables off + no l2 prefix prefetch: -5.7..-7.8 % at B8..B512; + fused_fp8_v_tma_after_retire off from B256 (a further
-#       -0.3 %);
-#   T2  math tables off + no l2 prefix prefetch: -5.5..-7.1 % at B8..B128 / B512 (B256's 16-bit row already has both);
-#       epilogue_smem_rows norm at 7681..15360 (B128 -0.8 % on top);
-#   T4  no l2 prefix prefetch up to 30720: -2.3 % at B64..B256 (B14 -1.5 %; B8..B32 ties merged); from 30721 (the 16-bit
-#       math-table rows) math tables off + the rolled V loop: -9.9 % at B512;
-#   T8  no l2 prefix prefetch up to 8960: -0.5..-0.9 % at B16..B32 (B8 / B14 / B64 ties merged); k_after_inverse on
-#       from 8961: -0.7..-0.85 % at B128..B512.
-#   T3  (spots) math tables off + rolled V loop + epilogue_smem_rows norm up to 23040: -9.3 / -9.7 % at B16 / B64; math tables
-#       off + standalone norm above: -10.7 % at B512;
-#   T5  (spots) no l2 prefix prefetch + pingpong K / Q loop: -4.0 / -3.4 % at B64 / B512;
-#   T6  (spots) no l2 prefix prefetch + pingpong + k_after_inverse on: -6.8 / -7.1 / -8.6 % at B64 / B128 / B512;
-#   T7  (spots) pingpong + 32-lane V conv + epilogue norm: -1.8 / -4.6 % at B64 / B512.
-# (on the path-ordered kernel, H-free plans; both arm orders, 12 sets; GAIN at every confirmed cell):
-#   T1  from 30721 k_after_inverse off: -0.44 / -0.34 % (H80 B512, H20 B2048; H80 B256 +0.27 %: not below 30721);
-#   T2  from 15361 k_after_inverse off + fused_fp8_v_tma_after_retire off: -0.35 / -0.48 / -0.55 % (H80 B256 / B512, H20 B2048);
-#   T4  up to 2560 math tables off (the H80 rows up to 560 have them on): -7.0 / -7.6 % (B2 / B7); 2561..8960
-#       epilogue_smem_rows norm at H >= 15: -1.7 / -1.7 / -2.0 % (H80 B64, H40 B128, H20 B256; H8 B640 +1.9 %: standalone kept
-#       below 15 heads); from 15361 k_after_inverse off + fused_fp8_v_tma_after_retire off: -0.64 / -0.25 / -0.37 / -0.22 % (H80
-#       B256 / B512, H40 B512, H20 B2048);
-#   T8  2561..8960 K / Q token loop unrolled: -1.9 / -1.7 / -1.8 % (H80 B64, H20 B256, H8 B640; H80 B32 tie, H80 B128
-#       -0.38 %, H20 B1024 +0.9 %: kept inside 8960).
-#   T5 / T6: math tables off at their remaining H80 math-table rows (B4: 320 items) +0.95 / +1.9 %: unchanged.
-_F8_T12 = {"fused_gate_tables_on_math_warp": False, "fused_next_item_tap_l2_prefetch": False}
-_F8_T1 = {"fused_gate_tables_on_math_warp": False, "fused_next_item_tap_l2_prefetch": True}       # (T1 with the prefix prefetch)
-# on these architectures, fused float8_e4m3fn plans whose knob set has no fused_state_evict_first entry take
-# "waves" (EVICT_FIRST on launches of 2..EVICT_FIRST_WAVES waves). B200 H80 post vs T8 B64 / B128 -0.48 / -0.14 %,
-# T4 B64 / B128 -0.86 / -0.39 %, T3 B64 -0.39 %, T5 B64 -0.35 %; T6 / T7 B128 ties (-0.08 / -0.10 %). sm_103 unmeasured.
-FP8_FUSED_EVICT_FIRST_ARCHS = ("sm_100",)
-FP8_FUSED_HEADS = 80        # the head count whose 16-bit norm-on fused knob sets the FP8 tables' fused rows were
-#                             built from
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2, mostly with a caller work table (fused + rec).
-FP8_FUSED_DELTA = {
-    "sm_100": {
-        # T1: standalone norm at 6271..15360 (H80 B96 / B128 -0.30 / -1.31..-1.35 %, H40 B256 -0.95 %,
-        # H20 B512 -1.17 %, H8 B1280 -0.45 %; H80 B64 epilogue_smem_rows kept: standalone +0.88 %).
-        # the conv-prefix L2 prefetch ON at every T1 row (H80 B32 / B96 / B128 / B256 / B512 -1.0 / -0.8 /
-        # -1.7..-1.9 / -1.6 / -2.0 %, H20 B256 / B512 -1.1 / -1.7 %, H8 B640 / B1280 -2.2 / -2.2 %; screen) and the
-        # standalone norm from 3841 (with the prefetch: H80 B64 -3.8 %, H20 B256 -3.7 %, H8 B640 -3.7 % vs;
-        # H80 B32 standalone +0.05 % vs epilogue_smem_rows: the edge is the B32 / B64 midpoint).
-        # (B200, post, norm on, fused + caller rec table, screen grids):
-        # - 3841..15360: k_after_inverse off + raw K / Q TMA after the retire (fused_fp8_kq_tma_after_retire) + the unmasked V loop:
-        #   H80 B64 / B96 / B128 -1.40 / -1.40 / -0.51 % (B128 has fused_v_conv_unmasked_store already), H20 B256 / B512 -1.20 / -0.54 %,
-        #   H8 B640 -1.23 %; not below 3841 (H80 B32 +0.52 %).
-        # - from 15361 fused_fp8_v_tma_after_retire back on (the raw-V TMA after the retire, the class default): H80 B256 / B384 /
-        #   B512 -0.49 / -0.51 / -0.37 %, H40 B512 / B1024 -0.57 / -0.40 %, H20 B1024 / B2048 -0.26 / -0.26 %, H8 B4096
-        #   -0.20 %; with fused_fp8_kq_tma_after_retire as well up to 30720 at H >= 15 (H80 B256 / B384 -0.83 / -0.85 %, H40 B512
-        #   -0.84 %, H20 B1024 -0.31 %) and from 30721 at H >= 60 (H80 B512 -0.43 %; H40 B1024 tie, H20 B2048 / H8 B4096
-        #   +0.06 / +0.53 % vs pf_v alone).
-        1: ((1, 3840, None, _F8_T1),
-            (3841, 15360, "standalone", dict(_F8_T1, fused_k_ring_store_after_inverse=False, fused_fp8_kq_tma_after_retire=True,
-                                             fused_v_conv_unmasked_store=True)),
-            # from 15361 the solve's V views addressed at the item start (fused_v_addr "item_start"; the
-            # 16-bit rows from 7681 have "solve"): placed, 2 processes (B200, DSL 4.8, H80, norm on, no table;
-            # faster on post and layer) B256 -0.54 / -0.29 %, B512 -0.46 / -0.28 %, B1024 -0.48 / -0.30 %; 4-layer loop
-            # A_layer B512 / B1024 -0.24 / -0.26 % (better).
-            (15361, 30720, None, dict(_F8_T1, fused_fp8_kq_tma_after_retire=True, fused_v_addr="item_start"), 15),
-            (15361, 30720, None, dict(_F8_T1, fused_v_addr="item_start")),
-            # (B200, post, norm on, NVFP4 in_proj, fused + caller rec table): fused_state_evict_first "always" on
-            # the H >= 60 row: placed H80 B512 -0.18 %; screens H80 B512 -0.23..-0.29 %, B1024 -0.03 %
-            # (tie); H20 B2048 +0.19 % (worse, the row below).
-            (30721, _UNBOUNDED, None, dict(_F8_T1, fused_k_ring_store_after_inverse=False, fused_fp8_kq_tma_after_retire=True,
-                                           fused_state_evict_first="always", fused_v_addr="item_start"), 60),
-            (30721, _UNBOUNDED, None, dict(_F8_T1, fused_k_ring_store_after_inverse=False, fused_v_addr="item_start"))),
-        # k_after_inverse off up to 15360 as above (H80 B96 / B128 -0.27 / -0.33 %, H20 B256 / B512 -0.35 /
-        # -0.31 %, H8 B1280 -0.35 %; H80 B32 / B64 ties; screen).
-        # (fused + caller rec table, screen grids): up to 7680 fused_fp8_kq_tma_after_retire (with every W1-table port
-        # on: fused_fp8_w1_ports_balance_off ()) H80 B32 / B64 -0.38 / -0.33 %, H20 B256 -0.71 %, H8 B640 -0.43 % (H80 B96 -0.10 %
-        # tie); from 15361 at H >= 60 the conv-prefix L2 prefetch on: H80 B256 / B512 -1.42 / -0.33 %, H60 B512 -1.20 %
-        # (H40 B1024 +0.03 % tie, H20 B2048 / H8 B4096 +0.50 / +0.66 % WORSE).
-        # (B200, post, norm on, NVFP4 in_proj, fused + caller rec table): at H >= 60 fused_first_item_early 2 up
-        # to 7680: placed H80 B64 -0.34 %, B32 -0.03 % (tie); screens H80 B32 / B64 / B96 -0.30 /
-        # -0.27..-0.47 / -0.18 %. Not below 60 heads: H40 B128 / H20 B256 +0.25 / +0.42 % (worse). From 35473 at H >= 60
-        # fused_kq_conv_unmasked_full_window on (the 16-bit T2 rows have it off): placed H80 B512 / B1024 -0.90 / -1.02 %, H64 B640 -0.59
-        # %; screens H80 B512 / B1024 -0.94..-0.97 / -0.84 %. Not at H80 B256 / B384 (+0.97 /
-        # +0.87 %, worse: the edge is the B384 / B512 midpoint) or below 60 heads (H40 B1024 +0.54 %, H20 B2048 +0.87 %,
-        # worse).
-        # at H >= 60 up to 7680 also the flush D early (fused_fp8_d_early_flush; GdpStages._d_early_flush).
-        # screens vs (fused + rec): H80 B16 / B32 / B64 / B96 -0.58 / -0.26 / -0.30 / -0.21 %; not above
-        # (H80 B128 -0.16 % tie, B256 / B384 / B512 +0.36 / +0.35 / +0.39 % worse, H20 B1024 +0.53 % worse) or below 60
-        # heads (H40 B128 +0.49 % worse, H20 B256 -0.19 % tie). placed H80 B96 -0.14 %
-        # better, B64 / B32 -0.15 / -0.13 % ties.
-        # (B200, DSL 4.8, H80, no table) up to 80 items at H >= 60 also W1's V conv on 32 lanes
-        # (fused_v_conv_32_lanes, the 16-bit row from 81 items): spill-free at B1 (the row's -O3 build spills 1 / 1
-        # with the norm, 6 / 6 without); post -3.2 / -3.1 % (norm on / off); 4-layer loop A_post -3.2 / -3.3 %,
-        # A_layer -0.03 / -0.09 % (tie: the kernel result decides).
-        2: ((1, 80, None, dict(_F8_T12, fused_k_ring_store_after_inverse=False, fused_fp8_kq_tma_after_retire=True, fused_fp8_w1_ports_balance_off=(),
-                               fused_first_item_early=True, fused_fp8_d_early_flush=True, fused_v_conv_32_lanes=True), 60),
-            (1, 7680, None, dict(_F8_T12, fused_k_ring_store_after_inverse=False, fused_fp8_kq_tma_after_retire=True, fused_fp8_w1_ports_balance_off=(),
-                                 fused_first_item_early=True, fused_fp8_d_early_flush=True), 60),
-            (1, 7680, None, dict(_F8_T12, fused_k_ring_store_after_inverse=False, fused_fp8_kq_tma_after_retire=True, fused_fp8_w1_ports_balance_off=())),
-            (7681, 15360, "epilogue_smem_rows", dict(_F8_T12, fused_k_ring_store_after_inverse=False)),
-            (35473, _UNBOUNDED, None, dict(_F8_T12, fused_k_ring_store_after_inverse=False, fused_fp8_v_tma_after_retire=False,
-                                          fused_next_item_tap_l2_prefetch=True, fused_kq_conv_unmasked_full_window=True), 60),
-            (15361, _UNBOUNDED, None, dict(_F8_T12, fused_k_ring_store_after_inverse=False, fused_fp8_v_tma_after_retire=False,
-                                          fused_next_item_tap_l2_prefetch=True), 60),
-            (15361, _UNBOUNDED, None, dict(_F8_T12, fused_k_ring_store_after_inverse=False, fused_fp8_v_tma_after_retire=False))),
-        # fused_v_conv_32_lanes (W1's V conv on 32 lanes x 6 channels) at 2561..15360 (H80 B64 -0.95 %, B128 -0.42 %, on
-        # f6 + the earlier fixes, P3; B256 untimed).
-        # (on post, two GPUs): 8961..15360 the conv-prefix L2 prefetch ON (H80 B128 / B192 -1.05..-1.13 /
-        # -1.23 %, H20 B640 -0.70 %); 15361..30720 prefetch ON + the unrolled V loop (fused_fp8_v_conv_rolled False; H80 B256 / B384
-        # -4.81 / -5.23 %); from 30721 the unrolled V loop instead of the rolled one (H80 B512 -0.83 %, H20 B2048 -0.79..
-        # -0.82 %).
-        4: ((1, 2560, None, {"fused_gate_tables_on_math_warp": False, "fused_next_item_tap_l2_prefetch": False}),
-            # fused_first_item_early 0 at 2561..8960 (H80 B64 / B96 -0.55..-0.68 %, H20 B256 -0.77 %, H8 B640
-            # -0.42 %) and at H >= 40 on 15361..30720 (H80 B256 -0.21..-0.23 %, H40 B512 -0.23 %; H20 B1024 +0.12 %,
-            # H8 B2048 tie); not 8961..15360 (tie at H80 B128).
-            # + the rolled V loop (fused_fp8_v_conv_rolled) at 2561..8960: H80 B64 / B96 -0.92 / -0.39 %, H20 B256
-            # -0.78 %, H8 B640 -1.01 % (screen); H80 B40 tie.
-            (2561, 8960, "epilogue_smem_rows", {"fused_k_ring_store_after_inverse": False, "fused_next_item_tap_l2_prefetch": False,
-                                        "fused_v_conv_32_lanes": True, "fused_first_item_early": False, "fused_fp8_v_conv_rolled": True}, 15),
-            (2561, 8960, "standalone", {"fused_k_ring_store_after_inverse": False, "fused_next_item_tap_l2_prefetch": False, "fused_v_conv_32_lanes": True,
-                                        "fused_first_item_early": False, "fused_fp8_v_conv_rolled": True}),
-            # + fused_first_item_early 0 (fused + rec, screen grids): H80 B128 / B160 / B192 -0.28 / -0.29 / -0.32 %,
-            # H40 B256 -0.25 %, H20 B512 -0.17 %, H8 B1280 -0.47 %.
-            (8961, 15360, "standalone", {"fused_gate_tables_on_math_warp": False, "fused_next_item_tap_l2_prefetch": True, "fused_v_conv_32_lanes": True,
-                                         "fused_first_item_early": False}),
-            (15361, 30720, None, {"fused_next_item_tap_l2_prefetch": True, "fused_k_ring_store_after_inverse": False,
-                                  "fused_fp8_v_tma_after_retire": False, "fused_fp8_v_conv_rolled": False, "fused_first_item_early": False}, 40),
-            (15361, 30720, None, {"fused_next_item_tap_l2_prefetch": True, "fused_k_ring_store_after_inverse": False,
-                                  "fused_fp8_v_tma_after_retire": False, "fused_fp8_v_conv_rolled": False}),
-            # + fused_first_item_early 0 from 30721 (the 16-bit H80 row has it on): placed, 2 processes (
-            # faster on post and layer) H80 B512 -1.02 / -0.40 %, B1024 -1.16 / -0.44 %; 4-layer loop A_layer -0.31 /
-            # -0.35 %. With fused_k_ring_addr_per_store as well (alone B512 -0.86 / -0.34 %) less (-0.89 / -0.34 %).
-            (30721, _UNBOUNDED, None, {"fused_gate_tables_on_math_warp": False, "fused_k_ring_store_after_inverse": False,
-                                       "fused_fp8_v_tma_after_retire": False, "fused_first_item_early": False})),
-        # T8: the K / Q token loop unrolled from 8961 as well (H80 B128 / B256 / B512 -1.69 / -1.37..-1.55 /
-        # -0.78 %, H20 B640 / B2048 -1.26 / -0.82 %, H8 B4096 -2.24 %); at H >= 60 from 28961 also fused_fp8_v_tma_after_retire off
-        # (H80 B512 -1.09..-1.10 % with both; H20 B2048 / H8 B4096 slightly better without it).
-        # (README): k_after_inverse off at 2561..20480 (fused + rec table, 12 sets: H80 B64 / B128 / B256
-        # -0.31..-0.33 / -0.22..-0.24 / -0.30 %; without the table B64 / B128 ties; with fused_fp8_v_tma_after_retire off as well the
-        # table arm gained about the same but the no-table B64 arm read +0.18..+0.29 %, so not that); the unmasked V loop
-        # off (fused_v_conv_unmasked_store False) from 28961 (H80 B512 / B1024 -0.73 / -0.94 %, H20 B2048 -0.70 %; H80 B384 tie).
-        # up to 8960 the spread (16-lane) epilogue norm (fused_fp8_norm_spread). Fused + rec vs H80: B32 / B64
-        # -0.71 / -0.32 % (placed, faster on post and layer), B96 / B128 +0.01 / +0.07 % (screens, ties: not above
-        # 8960), B512 -0.11 % (screen, not taken).
-        # The K / Q token loop is unrolled at 1..2560 too (with the two-rounding D row). B200 post, fused + rec,
-        # screens: H80 B8 / B16 / B24 / B32 -1.98 / -2.50 / -2.05 / -2.36 %, H20 B64 / B128 -1.73 /
-        # -1.91 %, H40 B64 -2.56 %, H8 B160 / B320 -2.11 / -1.80 %; placed (faster on post and layer): H80 B16 /
-        # B32 -2.18 / -2.22 %, H20 B128 -1.92 %, H8 B16 -1.64 %. Where the 16-bit T8 rows already
-        # unroll (e.g. H80 B4 / B14) the code is identical. The two-rounding D row ends at 2560 (FP8_FUSED_FAD).
-        8: ((1, 2560, None, {"fused_next_item_tap_l2_prefetch": False, "fused_fp8_norm_spread": True, "fused_kq_conv_unroll": True}),
-            # the conv-prefix L2 prefetch on at 2561..8960 (H80 B64 -1.2 %).
-            (2561, 8960, None, {"fused_next_item_tap_l2_prefetch": True, "fused_kq_conv_unroll": True, "fused_k_ring_store_after_inverse": False,
-                                "fused_fp8_norm_spread": True}),
-            # (post, norm on, placed): from 35473 items at H >= 20 W1's z L2 prefetch
-            # (fused_fp8_w1_z_l2) + the first item's old K before the PDL wait (fused_fp8_history_prewait): H80 B512 -0.61 %
-            # (placed, 2 processes; the z prefetch alone -0.54..-0.56 %), H80 B1024 -0.72 %, H20 B2048
-            # -0.68 / -0.74 %, H40 B1024 -0.65 % (screen). Below: H80 B384 (30720) the z prefetch -0.18 % but both
-            # +0.03 %, H8 B4096 (32768) +0.3..0.4 %, H20 B1280 (25600) +0.45 %, H80 B256 / B128 / B64 tie on post and layer /
-            # +0.2..0.5 %: the row starts at the geometric midpoint of 30720 and 40960; H8 at >= 40960 unmeasured.
-            # (placed, post): at H >= 40 the 35473+ rows also carry fused_v_conv_unmasked_store off, as the 28961+
-            # rows below (H80 B512 / B1024: without the z prefetch +0.35 / +0.21 %, with the unmasked store on +0.48 /
-            # +0.58 %, 12 input sets; H40 B1024: the z-prefetch-only row +0.29 % worse, the store knob alone +0.13 % tie).
-            # Below 40 heads the z-prefetch row alone (unmasked store on): H20 B2048 -0.42 % vs the store off, the store
-            # knob alone -0.26 %.
-            # at H >= 40 these rows also take the spread epilogue norm (fused_fp8_norm_spread). B200 post,
-            # screens: H80 B512 / B768 / B1024 -0.16 / -0.32 / -0.29 %, H40 B1024 -0.25 %; placed (faster on post and layer):
-            # H80 B512 / B768 -0.20 / -0.35 %, H40 B1024 -0.23 %. H80 B384 (30720) +0.09 % tie, H20 B2048 +0.36 % WORSE,
-            # H8 B4096 +0.07 % tie: not below 40 heads.
-            # (B200, post, norm on, fused + caller rec table): from 20481 k_after_inverse OFF in every row,
-            # together with the caller's table there (FP8_FUSED_WORK_TABLE T8 unbounded). screen grids, vs the plan whose
-            # fused kernel ignores the table above 20480 and builds its own order): H80 B320 / B384 / B512 / B1024 -0.36 /
-            # -0.29 / -0.56 / -0.82 %, H60 B512 -0.47 %, H40 B1024 -1.26 %, H20 B1536 / B4096 -0.39 / -1.27 %, H8 B3072 /
-            # B4096 -2.11 / -2.77 %; H20 B2048 -0.01 % (tie). The two interact: k_after_inverse off alone +0.24 / +0.24 /
-            # +1.28 / +5.14 % at H80 B320 / B384, H20 B1536, H8 B3072 (but -0.37..-0.61 % at H80 B1024 / H40 B1024); the
-            # table alone +0.04 / +0.25 % at H80 B320 / B384, +0.35 % at H20 B2048.
-            (35473, _UNBOUNDED, None, {"fused_k_ring_store_after_inverse": False, "fused_kq_conv_unroll": True, "fused_fp8_v_tma_after_retire": False,
-                                       "fused_v_conv_unmasked_store": False, "fused_fp8_w1_z_l2": True, "fused_fp8_history_prewait": True,
-                                       "fused_fp8_norm_spread": True}, 60),
-            (35473, _UNBOUNDED, None, {"fused_k_ring_store_after_inverse": False, "fused_kq_conv_unroll": True, "fused_v_conv_unmasked_store": False,
-                                       "fused_fp8_w1_z_l2": True, "fused_fp8_history_prewait": True, "fused_fp8_norm_spread": True}, 40),
-            (35473, _UNBOUNDED, None, {"fused_k_ring_store_after_inverse": False, "fused_kq_conv_unroll": True, "fused_fp8_w1_z_l2": True,
-                                       "fused_fp8_history_prewait": True}, 20),
-            (28961, _UNBOUNDED, None, {"fused_k_ring_store_after_inverse": False, "fused_kq_conv_unroll": True, "fused_fp8_v_tma_after_retire": False,
-                                       "fused_v_conv_unmasked_store": False}, 60),
-            (8961, 28960, None, {"fused_k_ring_store_after_inverse": False, "fused_kq_conv_unroll": True}),
-            (28961, _UNBOUNDED, None, {"fused_k_ring_store_after_inverse": False, "fused_kq_conv_unroll": True, "fused_v_conv_unmasked_store": False})),
-        # Spot-based (Amendment 4: H80 B16 / B64 / B512 at T3, B64 / B512 at T5 / T7, B64 / B128 / B512 at T6),
-        # re-screened on by (H80 B64 / B128 / B256 / B512 + other-H spots, two GPUs):
-        #   T3 from 23041 at H >= 60: the rolled V loop (H80 B512 -0.27..-0.31 %; H20 B2048 / H8 B4096 +0.40 / +0.47 %);
-        #   T5 fused_v_conv_32_lanes on (H80 B64 / B128 / B256 / B512 -0.30..-0.36 / -0.70..-0.74 / -0.57 / -0.77..-0.84 %, H20 B256 /
-        #      B1024 -0.28 / -1.16 %, H8 B1280 tie);
-        #   T6 the conv-prefix L2 prefetch ON + fused_fp8_v_tma_after_retire off (H80 B64 / B128 / B256 / B512 -1.00..-1.02 /
-        #      -1.33..-1.36 / -1.31 / -1.53..-1.58 %, H20 B256 / B1024 -0.96 / -1.56 %, H8 B1280 -1.17 %);
-        #   T7 at H >= 15 from 6271 the K / Q token loop not unrolled (H80 B96 / B128 / B256 / B512 -0.16 / -0.58..-0.61 /
-        #      -0.68..-0.76 / -0.77 %, H20 B512 -0.40 %; H8 B2048 +0.46 %, H80 B64 tie), and from 25601 the standalone
-        #      norm (H80 B512 -0.91..-0.98 %, H20 B2048 -0.30 %, H8 B4096 -0.17 %; H80 B256 tie, B128 +0.60 %).
-        # (on post, B200, two GPUs + H20 / H8 spots): fused_first_item_early 0 at every T3 row, and from 23041
-        # the conv-prefix L2 prefetch on as well (see the README for the numbers).
-        3: ((1, 23040, "epilogue_smem_rows", {"fused_gate_tables_on_math_warp": False, "fused_fp8_v_conv_rolled": True, "fused_first_item_early": False}),
-            (23041, _UNBOUNDED, "standalone", {"fused_gate_tables_on_math_warp": False, "fused_fp8_v_conv_rolled": True, "fused_first_item_early": False,
-                                               "fused_next_item_tap_l2_prefetch": True}, 60),
-            (23041, _UNBOUNDED, "standalone", {"fused_gate_tables_on_math_warp": False, "fused_first_item_early": False,
-                                               "fused_next_item_tap_l2_prefetch": True})),
-        # from 2561 fused_first_item_early 0 + the conv-prefix L2 prefetch on + the rolled V loop (together
-        # H80 B64 / B96 / B128 / B256 / B512 / B1024 -1.55 / -2.75 / -2.74..-2.82 / -2.54 / -3.14 / -3.11..-3.13 %, H20 -2.4..-3.0 %,
-        # H8 -1.5 %; each knob alone -0.6..-1.5 %, any two of them less than all three; H80 B32 tie).
-        # + fused_v_conv_unmasked_store off and fused_fp8_v_tma_after_retire off from 2561 (H80 B64 / B128 / B512 -1.22 / -0.46 /
-        # -0.30 %, H20 B512 -0.41 % (maskless off alone); screen).
-        # the in-kernel epilogue norm in its spread form (GdpStages.FP8_FUSED_NORM_SPREAD_T) at every T5 row
-        # instead of the H80 16-bit rows' standalone norm from 2561 (B200 post, norm on, screens): H80
-        # B64 / B128 / B256 / B512 / B1024 -1.66 / -1.04 / -1.41 / -0.84 / -0.46 %, H20 B2048 -1.21 %, H8 B1280 -0.15 %;
-        # the rows up to 2560 (already epilogue) take the spread form: H80 B32 -2.18 %. With it the unmasked V loop
-        # flips: on from 2561 (H80 B64 / B128 / B512 -0.53 / -0.42 / -0.37 %, H20 B2048 -0.28 %), off up to 2560 (H80
-        # B16 / B32 -1.09 / -0.45 %). Both together (placed, faster on post and layer): H80 B64 / B128 / B512 -2.00 / -1.75 /
-        # -1.09 %.
-        # (fused + rec, screen grids) measured fused_v_conv_unmasked_store off from 2561 better on (H80 B64 / B128 /
-        # B256 / B512 -0.38 / -0.52 / -0.54 / -0.61 %), but NOT with the early D (and early flush D at T5): in the
-        # merge the row (on) places better (placed: faster): H80 B64 / B128 / B512
-        # -0.29 / -0.46 / -0.34 % vs off. Kept on.
-        # + fused_k_ring_store_after_inverse off from 2561 (where the 16-bit rows have it on, e.g. 2561..20479
-        # and from 40960 at H80; placed, 2 processes, post / layer): H80 B128 -0.19 / -0.08 % (faster on post and layer), B512
-        # -0.14 / -0.05 % (faster on post and layer), B1024 -0.18 / -0.06 % (faster on post, tie on layer), H40 B1024 -0.13 / -0.06 % (faster on post, tie on layer);
-        # 4-layer loop H80 B128 A_layer -0.02 % (tie; A_post -0.21 %, better: kernel tie-break); norm off H80 B512 -0.19 /
-        # -0.07 % (faster on post, tie on layer, screen).
-        5: ((2561, _UNBOUNDED, "epilogue_lanes", {"fused_next_item_tap_l2_prefetch": True, "fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True,
-                                            "fused_first_item_early": False, "fused_fp8_v_conv_rolled": True, "fused_v_conv_unmasked_store": True,
-                                            "fused_fp8_v_tma_after_retire": False, "fused_k_ring_store_after_inverse": False}),
-            (1, 2560, None, {"fused_next_item_tap_l2_prefetch": False, "fused_kq_conv_pingpong": True, "fused_v_conv_unmasked_store": False})),
-        # fused_first_item_early 0 from 14401 at H >= 40 (H80 B192..B1024 -0.15..-0.34 %, H40 B512 -0.36 %;
-        # H80 B128 tie; H20 B1024 +0.08 / +0.07 % on two GPUs, H8 B2560 -0.42 %: not below 40 heads).
-        # from 2561 at every H the standalone norm (with FP8_PDL_TRIGGER "last_store" and FP8_NORM_GRID
-        # "flat+pre" rows), fused_v_conv_unmasked_store off and fused_first_item_early 0: H80 B64 / B128 / B256 / B512 -1.5 / -1.5 / -1.1 /
-        # -2.1 %, H20 B512 -1.9 %, H8 B1280 -1.5 % (screen).
-        # up to 25600 items the in-kernel epilogue norm in its spread form (GdpStages.FP8_FUSED_NORM_SPREAD_T)
-        # instead (B200 post, norm on, screens): H80 B64 / B128 / B256 -1.34 / -1.23 / -0.73 %, H20 B512
-        # / B1024 -0.97 / -0.62 %, H8 B1280 / B2560 -0.72 / -0.24 %; at 30720 mixed (H80 B384 -0.21 %, H20 B1536 +0.26
-        # %), H80 B512 +0.09 % (tie): standalone kept from 25601. The rows up to 2560 (already epilogue) take the spread
-        # form: B32 -2.19 %. With it the unmasked V loop flips: on at 2561..25600 (H80 B64 / B128 / B256 -0.38 / -0.29 /
-        # -0.51 %, H20 B1024 -0.47 %, H8 B2560 -0.27 %), off up to 2560 (H80 B16 / B32 -1.26 / -1.15 %, H20 B128 -1.43
-        # %). Both together (placed, faster on post and layer): H80 B32 / B64 / B128 / B256 -3.55 / -1.98 / -1.40 / -1.37 %,
-        # H20 B512 -1.46 %, H8 B1280 -0.39 %.
-        # from 25601 as well (the epilogue row runs to the end of the range): with the unmasked V loop the spread
-        # epilogue beats the standalone norm with the masked loop there (timed the epilogue with fused_v_conv_unmasked_store
-        # off: H80 B384 -0.21 %, H20 B1536 +0.26 %). B200 post, screens: H80 B384 / B448 / B512 -1.01 /
-        # -0.64 / -0.55 %, H60 B512 -1.15 %, H40 B768 -0.97 %, H30 B1024 -1.28 %, H20 B1536 / B2048 -0.97 / -0.70 %,
-        # H80 B1024 -0.60 %, H8 B4096 -0.06 % (tie); placed (faster on post and layer): H80 B384 / B512 -0.88 /
-        # -0.73 %, H40 B768 -0.91 %, H30 B1024 -1.11 %, H20 B1536 -0.96 %; H8 B4096 -0.17 % (tie on post and layer). The unmasked
-        # loop alone (standalone norm) -0.47..-0.55 %, the epilogue alone -0.16..-0.21 %.
-        # (fused + rec, screen grids): from 6271 fused_fp8_history_prewait on + k_after_inverse off: H80 B96 /
-        # B128 / B256 / B384 / B512 -0.19 / -0.30 / -0.30 / -0.35 / -0.35 %, H40 B1024 -0.33 %, H20 B512 / B2048 -0.21 /
-        # -0.34 %, H8 B1280 / B4096 -0.35 / -0.53 %; H80 B64 +0.45 % (WORSE): the edge is the B64 / B96 midpoint.
-        # from 40960 the unswizzled raw K / Q rows (fused_fp8_x_raw_plain; FusedConvGdpKernel.X_RAW_PLAIN_T leaves
-        # T6 off: H80 B64 / B128 +0.35 / +0.41 % post). B200, H80, norm on, no table, vs the row without it: placed
-        # (faster on post and layer) post / layer B512 -0.55 / -0.20 %, B768 -0.52 / -0.21 %, B1024 -0.74 /
-        # -0.26 %; 4-layer loop A_layer B512 / B768 / B1024 -0.12 / -0.16 / -0.22 % (better). Below B512 untimed.
-        # (B200, DSL 4.8, H80, no table, norm on): from 25601 W1's V conv on 32 lanes (fused_v_conv_32_lanes; the 16-bit
-        # norm-on row there has it off, the norm-off row on), 2 processes x 3 seed sets, post vs the plan without it:
-        # B384 / B512 / B1024 / B2048 -4.9 / -4.7 / -5.7 / -6.0 % (layer -1.8 / -1.7 / -2.1 / -1.9 %); with the T6 split
-        # row (FP8_FUSED_PHASE) -6.0 / -5.8 / -7.0 / -7.5 %; 4-layer loop A_layer B512 / B1024 -1.83 / -2.02 %. It also
-        # clears the split form's 2 / 2 LDL / STL in W1's item loop (the cause of that form's loss here before).
-        6: ((40960, _UNBOUNDED, "epilogue_lanes", {"fused_next_item_tap_l2_prefetch": True, "fused_kq_conv_pingpong": True,
-                                             "fused_k_ring_store_after_inverse": False, "fused_fp8_v_tma_after_retire": False,
-                                             "fused_first_item_early": False, "fused_v_conv_unmasked_store": True, "fused_fp8_history_prewait": True,
-                                             "fused_fp8_x_raw_plain": True, "fused_v_conv_32_lanes": True}),
-            (25601, 40959, "epilogue_lanes", {"fused_next_item_tap_l2_prefetch": True, "fused_kq_conv_pingpong": True,
-                                              "fused_k_ring_store_after_inverse": False, "fused_fp8_v_tma_after_retire": False,
-                                              "fused_first_item_early": False, "fused_v_conv_unmasked_store": True,
-                                              "fused_fp8_history_prewait": True, "fused_v_conv_32_lanes": True}),
-            (6271, 25600, "epilogue_lanes", {"fused_next_item_tap_l2_prefetch": True, "fused_kq_conv_pingpong": True,
-                                            "fused_k_ring_store_after_inverse": False, "fused_fp8_v_tma_after_retire": False,
-                                            "fused_first_item_early": False, "fused_v_conv_unmasked_store": True, "fused_fp8_history_prewait": True}),
-            (2561, 6270, "epilogue_lanes", {"fused_next_item_tap_l2_prefetch": True, "fused_kq_conv_pingpong": True,
-                                      "fused_k_ring_store_after_inverse": True, "fused_fp8_v_tma_after_retire": False,
-                                      "fused_first_item_early": False, "fused_v_conv_unmasked_store": True}),
-            (1, 2560, None, {"fused_next_item_tap_l2_prefetch": False, "fused_kq_conv_pingpong": True, "fused_k_ring_store_after_inverse": True,
-                             "fused_v_conv_unmasked_store": False})),
-        # (least heads 20, not 15: at H16 the K / Q loop row timed WORSE vs B400 / B640 / B1600 +0.69 /
-        # +0.51 / +0.52 % (GPUs 2, 3, 4); H20 B320 / H40 B160 / H80 B80 -0.43 / -0.54 / -0.40 % BETTER.)
-        # fused_first_item_early 0 at 4401..57920 at H >= 20 (H80 B64 / B256 / B512 / B640 -0.50..-0.65 / -0.31 /
-        # -0.34..-0.38 / -0.16 %, H20 B256 / B2048 -0.53 / -1.16 %; H80 B48 tie, B1024 +0.51 %; H8 B640 / B4096 +0.47 /
-        # +0.69 %: not below 20 heads).
-        # from 25601 the epilogue norm (8-lane form) with the unrolled K / Q loop (T8's shape,
-        # KQ_DUMMY8_T) instead of the standalone norm with the rolled loop (B200 post, norm on): placed
-        # (faster on post and layer) H80 B512 -1.57 %, H40 B1024 -2.68 %, H20 B2048 -2.60 %, H8 B4096 -2.20 %; screens H80
-        # B384 / B1024 -2.00 / -1.22 %, H40 B768 / B1280 / B2048 -2.15 / -2.07 / -2.25 %, H30 B1024 / B1536 -2.98 /
-        # -2.42 %, H24 B1280 -2.70 %, H20 B1536 / B4096 -2.66 / -0.88 %, H16 B2048 -2.02 % (below 20 heads the loop is
-        # unrolled there already: the epilogue alone). The unrolled loop alone (standalone norm) is mixed (-0.63..+0.97
-        # %), the epilogue on the rolled loop worse (+0.29..+3.10 %).
-        # (B200, post, norm on, NVFP4 in_proj, fused + caller rec table where FP8_FUSED_WORK_TABLE takes
-        # it): from 25601 at H >= 20 the first item's old K before the PDL wait (fused_fp8_history_prewait). placed: H80
-        # B512 (with the table) -0.57 % vs the plan without it, H80 B1024 (no table) -0.62 %; screens:
-        # H80 B512 table + prewait -0.52 % vs the table alone -0.36 %, H20 B2048 -0.96 % vs -0.76 %, H80 B1024 prewait
-        # -0.54 %. Not below 25601: H80 B96 / B128 table + prewait -0.36 / -0.68 % vs the table alone -0.55 / -0.77 %;
-        # B256 a tie.
-        7: ((57921, _UNBOUNDED, "epilogue_lanes", {"fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True, "fused_kq_conv_unroll": True,
-                                             "fused_fp8_history_prewait": True}, 20),
-            # at H >= 60 + fused_k_ring_addr_per_store off (the 16-bit row's live-range form on; B200, DSL 4.8,
-            # norm on, no table, placed, 2 processes, faster on post and layer): H80 B384 -0.88 / -0.28 %, B512
-            # -0.81 / -0.26 %, B704 -0.76 / -0.24 %; 4-layer loop A_layer B512 -0.17 % (better). H40 B1024 a tie (-0.02 /
-            # -0.01 %): not below 60 heads. Not from 57921 (H80 B1024, first_item_early on: +0.03 %, screen).
-            (25601, 57920, "epilogue_lanes", {"fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True, "fused_kq_conv_unroll": True,
-                                        "fused_first_item_early": False, "fused_fp8_history_prewait": True,
-                                        "fused_k_ring_addr_per_store": False}, 60),
-            (25601, 57920, "epilogue_lanes", {"fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True, "fused_kq_conv_unroll": True,
-                                        "fused_first_item_early": False, "fused_fp8_history_prewait": True}, 20),
-            # the K / Q loop unrolled at 6271..25600 again: with the unrolled loop the fused kernel takes T8's
-            # shape (FusedConvGdpKernel.KQ_DUMMY8_T): H80 B128 -2.13 %, H20 B512 -1.84 % (placed), H80 B96 / B256 /
-            # B320 -2.3 / -1.9 / -1.7 %, H40 B256 -2.2 % (screens). Not from 25601 (standalone rows): H80 B384 / B448 /
-            # B512 +1.0 / +0.4 / +0.6 %, H40 B768 +0.4 %, H20 B4096 +0.8 % worse; H40 B1024 / H30 B1024 / H20 B1536 -0.6 /
-            # -0.2 / -0.6 %, H20 B2048 tie (mixed; left rolled).
-            (6271, 25600, "epilogue_lanes", {"fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True, "fused_kq_conv_unroll": True,
-                                       "fused_first_item_early": False}, 20),
-            # (B200, post, norm on, NVFP4 in_proj, fused + caller rec table): at 4401..6270 (H >= 20)
-            # W1's z L2 prefetch (fused_fp8_w1_z_l2) + the raw-V TMA before the retire (fused_fp8_v_tma_after_retire off): placed H80
-            # B64 -0.18 / -0.34 %; screens H80 B56 / B64 -0.45 / -0.33..-0.41 %, H20 B256 -0.46 %,
-            # H40 B128 -0.27 %, H80 B72 (with the table, FP8_FUSED_WORK_TABLE) -1.35 % vs -1.03 % for the table alone.
-            # (Without the table H80 B72 lost +0.44 %: the row needs the table.)
-            (4401, 6270, "epilogue_lanes", {"fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True, "fused_first_item_early": False,
-                                      "fused_fp8_w1_z_l2": True, "fused_fp8_v_tma_after_retire": False}, 20),
-            (1, _UNBOUNDED, "epilogue_lanes", {"fused_kq_conv_pingpong": True, "fused_v_conv_32_lanes": True})),
-    },
-    "sm_103": {},
-}
-
-
-# FP8 family rule (the FP8 tables' family rows were built with it): per T, ((lo, hi), ...) on the items axis (every H)
-# where the fused kernel runs (with FP8_FUSED_DELTA and FP8_FUSED_PHASE); elsewhere, and at T without a row, the separate pair
-# (FP8_SEPARATE_DELTA, the FP8 separate placements). Measured without a caller work table (the API path), CuTe DSL 4.8, B200,
-# H80, norm on, NVFP4 in_proj, PDL on, fused vs separate paired in one process.
-# B4..B128 (3 decision sets, placed placements, A/A arm within 0.9 % post), post (conv + GDP) delta of the fused
-# kernel, B4 / B8 / B16 / B32 / B64 / B128:
-#   T1 -19.3 / -0.8 / +0.8 / +2.0 / +0.4 / +1.3 %     T2 -13.6 / -2.4 / +0.4 / +3.6 / +2.5 / +15.3 %
-#   T3 -13.3 / -0.4 / -5.0 / -0.1 / +4.7 / +7.6 %     T4 -14.3 / +8.2 / +4.8 / +10.0 / +19.4 / +1.3 %
-#   T5 -11.2 / +5.7 / +4.0 / +8.3 / +3.5 / +2.0 %     T6 -17.6 / +2.2 / -0.0 / -0.8 / -0.4 / -1.8 %
-#   T7 -17.6 / +1.8 / +0.0 / +3.6 / +4.1 / +2.0 %     T8 -17.4 / +2.1 / +2.4 / +1.6 / +2.3 / +0.1 %
-# (per-layer deltas agree in sign; ties take the post result). T1 keeps the 1120 edge (B14, timed with B15 / B16
-# separate).
-# 721..1600 items (B200, DSL 4.8, norm on, no table, fused vs separate; post: 2 processes x 3 sets at H80 B10 / B12 / B14 /
-# B16 / B20 / B24 / B28, H40 B20 / B24 / B28, H20 B40 / B48 / B56; per layer: l2loop, 12 sets): the separate pair past its
-# 1.25-wave late-claim gate loses to fused by 4-17 % post at T4-T8 B10-B14 H80 (T4 -6.4 / -5.3 / -4.3, T5 -6.0 / -4.5 /
-# -4.8, T6 -10.8 / -12.6 / -10.7, T7 -17.0 / -10.0 / -12.4, T8 -15.8 / -11.9 / -9.5 %) and at 800..1120 items at H40 / H20
-# (T4 -2.6..-12.4, T6 -5.9..-16.8, T7 -9.6..-16.8 %; T4 H20 1120 +1.8 %, T4 H40 1280 +1.7 %: the head-bounded T4 rows);
-# per layer (A_layer) T2 B16 / B20 -0.33 / -0.30 %, T4 B10 / B16 / B20 -0.30 / -0.47 / -0.42 %, T6 B16 / B20 +0.04 (tie) /
-# -0.43 %, T7 B14 -1.06 %, T8 B14 -0.92 %. B8 (640) stays separate (fused +1.6..+5.4 % post at T5-T8). Upper edges: T2 B20
-# (B24 +2.1 % post), T4 B20 at H >= 60 (B24 tie, B28 +0.7 %), T5 B14 (B16 +3.4 %), T6 B20 (B24 +0.17 % per layer), T7
-# B14 (B16 +0.38 % per layer), T8 B14 (H40 1280 +4.0 % post). T5 / T8 timed at H80 only (least heads 60). Public
-# dispatch, placed: fused better on post and layer at every timed cell inside these rows.
-# B128..B2048 (write L2 flush, 2 processes x 3 decision sets, placed, B2048 placed (2 shifts), A/A arms
-# within 0.12 % post): the fused kernel with its FP8_FUSED_PHASE form vs the separate pair, post % (* = chained from
-# two processes: fused vs separate plus the phase form vs fused):
-#   T1 (without its split form) B256 / B320 / B384 / B512 / B1024 / B1280 / B1536 / B2048 +0.5 / -0.9 / -1.7 / -1.6 /
-#   -1.8 / -1.8 / -1.4 / -1.6
-#   T4 B256 / B384 / B512 / B768 / B1024 / B2048 +3.5 / +1.5..+2.4 (switch +3.5) / -2.7 / -4.3 / -5.0 / -8.7*
-#   T5 (split) B128 / B192 / B256 / B512 / B768 / B1024 +0.1 / -1.2 / -2.3 / -1.8 / -2.2 / -3.3 (B384 / B2048 without
-#   the split form +0.1 / -3.8)
-#   T6 B256 / B512 / B768 / B1024 / B2048 -4.1 / -0.7 / -0.5 / -1.6 / -3.3
-#   T7 (split) B256 / B512 / B768 / B1024 / B2048 -3.3* / -5.0 / -6.7 / -7.9* / -9.7
-#   T8 (split) B256 / B512 / B768 / B1024 / B2048 -3.9* / -7.5 / -9.4 / -10.2* / -12.3*
-# Where the post delta is under 1 % or the family changes, a 4-layer decode-step loop (in_proj, op, out_proj per layer;
-# A_layer = layers 2..4, 8 seed sets) decides: dispatch with these rows vs without them, A_layer T1 B256 / B320 / B384 / B512 /
-# B1024 -0.81 / -0.88 / -1.56 / -1.51 / -1.20 %, T5 B128 / B192 / B256 / B512 / B1024 -0.53 / -0.93 / -0.94 / -0.65 /
-# -1.05 %, T6 B512 / B768 / B1024 -0.29 / -0.34 / -0.55 % (every one better, A/A within 0.04 %). T1 B256 and T5 B128 tie
-# or lose by the single-call post (+0.5 / +0.1 %) and win in the loop (the fused kernel leaves less for the out_proj /
-# next in_proj), so the rows start there. Edges between timed B are the first / last timed fused B. T2 / T3 stay
-# separate at B512 (fused +2.6 / +6.1 %, unplaced). Rows are open-ended above B2048; other H and sm_103
-# untimed (no sm_103 row: the separate pair).
-# Head-count coverage (B200, DSL 4.8, norm on, no table, write L2 flush; H8 / H10 / H20 / H40 and H80, fused vs separate
-# at both sides of every edge, screens of 3 seed sets, then placed and 4-layer loops where the
-# rows changed): the edges are not item-scaled everywhere, and several H80 edges sat at the last timed B, not at a
-# measured crossover. Post % of the fused kernel vs the separate pair (H80 / H40 / H20 / H10 / H8):
-#   T5..T8 up to one wave (592 items = 4 CTAs x 148 SMs): 400..592 items -5..-24 % at every H (H80 B5..B7 untimed
-#   before); 600 / 640 items (just above one wave) separate better at H <= 20 (+3..+14 %), so the rows end at 592.
-#   T6 / T7 721 rows hold (720 items: fused -2..-21 %).
-#   T5 / T8 721..1120 (rows from 60 heads before): T8 fused -2..-17 % at every H, so no least heads; T5 760 / 840 / 880
-#   -2..-5 % at H40 / H20 / H10 (H8 880 +1.4, layer tie), 960 / 1120 +1..+5 % at H <= 20: T5 to 880 at every H.
-#   T7 / T8 above 1120: 1128..1160 items fused -2.5..-5.8 % (H40..H8), 1200 / 1280 separate better at T8 (+1.8..+4.1 %)
-#   and ties at T7: both to 1184 (two waves).
-#   T2 below 1600: 1120 / 1180 items fused -11..-29 % at H <= 20, 1200..1600 separate better at H20 / H10 / H8 (-1..-3 %)
-#   while H40 / H80 tie or keep fused (1440 items +1.2 / +1.9 %): 1185..1600 from 40 heads.
-#   T4 below 1040: 960 items fused -5..-16 %, 1000 / 1016 / 1020 separate better at H20 / H10 / H8 (-1.2..-1.8 %), H80
-#   1040 fused -4.6 %: 981..1040 from 40 heads (the H40 rows were measured before).
-#   T6 1601..2559: 1640..1920 fused -0.7..-4.0 % at H40..H8, 2240 ties (layer -0.2 / -0.4 % at H40 / H10): to 2240.
-#   T1 (large B): 3840 items -0.4..-2.8 % at H40..H8 (H80 +0.7, layer -0.3), 5120..17920 -3..-7 % at H <= 40 and
-#   -0.5..-1.0 % (with the split form) at H80 B96 / B192; 2560 separate better at H40 / H20 / H10 (+1.2..+1.5 %): from
-#   3840. T1 (small B): 1200 / 1280 ties at H80 / H40, -1..-7 % at H20..H8: to 1280.
-#   T4 (large B): 35840 items -1.4 / -3.6 / -4.8 % at H80 / H40 / H20 (H80 30720 +1.5..+2.4 % before): from 35840.
-#   T5 / T7 / T8 (large B, with the split form): T5 8960 -0.2..-1.5 % at H40 / H20 / H10 (H80 / H8 ties), 7680 worse;
-#   T8 7680 -1.1..-2.3 % at H40 / H20 / H8 (H80 tie); T7 10240 -0.3..-4.5 % (7680: H80 +0.9 %): T5 from 8960, T8 from
-#   7680, T7 from 10240.
-#   T3 2560 and T1 1120 (lower) hold at every H; T2 / T3 at 5120..20479 stay separate at every H (fused +1..+8 %; T2
-#   from 20480: below).
-# Dispatch with these rows (and FP8_FUSED_PHASE's / FP8_FUSED_SMALL_B's) vs without, placed (2 processes
-# x 3 sets, A/A within 1.0 % post), post / layer: T5 H80 B7 -15.3 / -1.7, T8 H8 B74 -15.0 / -5.1, T6 H20 B24 -14.7 /
-# -4.4, T7 H40 B12 -20.7 / -4.0, T8 H20 B48 -8.4 / -2.2, T7 H10 B113 -3.5 / -1.5, T5 H20 B42 / H10 B88 -3.5 / -1.1,
-# -3.0 / -1.3, T2 H20 B64 / H8 B180 -3.3 / -0.6, -2.4 / -0.8, T4 H20 B51 / H8 B125 -2.0 / -0.8, -1.5 / -0.5 (tie), T4
-# H80 B448 / H40 B896 -3.2 / -1.3, -4.2 / -1.8, T6 H40 B48 / H10 B224 -2.3 / -0.6, -0.8 / -0.4, T6 H80 B96 -2.0 / -0.7,
-# T1 H80 B96 -1.6 / -0.6, H20 B256 -3.2 / -1.9, H8 B768 -7.4 / -4.8, H8 B160 -4.5 / -2.2, T5 H20 B448 -0.9 / -0.4, T8
-# H20 B384 -2.2 / -0.9, T7 H80 B128 -0.4 / -0.2 % (all better); T1 H80 B48 +0.7 / -0.3, T1 H40 B32 +0.7 / -0.0 (tie),
-# T8 H80 B96 +0.1 / +0.0 %, where the 4-layer loop decides: A_layer -0.35 / -0.41 / -0.71 % (better). Loops elsewhere
-# (A_layer, A/A within 0.11 %): T5 H80 B7 -0.94, T8 H20 B48 -1.15, T5 H20 B42 -0.42, T4 H80 B448 -1.11, T6 H40 B48
-# -0.29, T1 H80 B96 -1.09, T5 H20 B448 -0.74, T7 H80 B128 -0.68 % better; T2 H20 B64, T4 H20 B51 ties (the kernel
-# result decides: better).
-# Head-bounded rows and T2 from 20480 items (same setup; screens, then placed of the dispatch
-# with the rows vs without, 2 processes x 3 sets, A/A within 0.5 % post above 1,000 items, and 4-layer loops, A_layer,
-# A/A within 0.1 %):
-#   T4 1121..1184 from 40 heads (the 60-head row starts at 1185): post / layer H40 B29 -2.6 / -0.7 %, H48 B24 -3.1 /
-#   -0.7 %; loop H40 B29 -0.37 %. (H40 B30 = 1200 items ties.)
-#   T7 below 10240: fused without the phase form beats the separate pair at 6400..8959 items up to H20 (screens -0.6..-2.2
-#   % at H8 / H10 / H16 / H20; 5120 separate better at H8 / H40 / H80, H32 / H80 7680 +0.7 / +1.9 %), and with the split
-#   form (FP8_FUSED_PHASE) at 8960..10239 up to H40 (-0.9..-2.6 %; H32 8960 -0.9 %, H80 7680 / 10240 lose / tie). Placed
-#   H8 B800 / H10 B768 / H16 B560 / H20 B448 / H40 B224 -1.0 / -2.4 / -2.0 / -2.0 / -0.9 % post, -0.4 / -1.0 / -0.8 /
-#   -0.8 / -0.4 % layer; loops H8 B800 / H10 B768 / H40 B224 -0.88 / -1.16 / -0.70 %. Norm off H10 B768 / H8 B800 +0.4 /
-#   +1.7 % post (layer tie / +0.6 %; loops -0.73 / -0.35 %, better).
-#   T6 at exactly 2560 items: the separate pair beats fused at H8 / H16 / H20 (B320 / B160 / B128; post -1.4 / -1.5 /
-#   -0.7 %, layer -0.5 / -0.5 / -0.2 %; loops tie (A_post -1.3 %) / -0.34 / -0.22 %) but not at H10 (B256: +0.3 / +0.2 %,
-#   loop +0.24 %, worse); 2688 items at H8 stays fused (separate +1.2 %). H32 / H40 / H80 keep fused (H32 untimed).
-#   T2 from 20480 items with the split form (without it fused ties or loses up to +1.3 %), against the separate pair
-#   with its in-kernel order capped (PATH_ORDER_MAX_BATCH_TH): H80 B512 / B2048, H40 B1024, H20 B1536 / B2048, H10 B2048,
-#   H8 B4096 -1.1 / -1.7 / -1.8 / -2.0 / -1.5 / -1.6 / -1.3 % post, -0.7 / -0.9 / -1.0 / -1.1 / -0.8 / -1.0 / -0.7 % layer
-#   (norm off H40 B1024 -2.0 / -1.1 %); loops H80 B512 / H20 B1536 / H20 B2048 / H10 B2048 / H8 B4096 -0.71 / -1.18 /
-#   -0.89 / -1.04 / -1.62 %. H8 B2560 (20480 items) +0.4 / +0.2 % placed, loop -0.48 % (better); H8 B3072 +0.3 % post,
-#   layer tie, B3584 tie. Above 4,096 requests the fused kernel turns the form off (in-kernel path order off): untimed.
-# A row's optional third / fourth fields are the least / most head count it applies to (None: no bound).
-FP8_FUSED_ITEMS = {
-    "sm_100": {1: ((1, 1280), (3840, _UNBOUNDED)), 2: ((1, 1184), (1185, 1600, 40), (20480, _UNBOUNDED)), 3: ((1, 2560),),
-               4: ((1, 980), (981, 1184, 40), (1185, 1600, 60), (35840, _UNBOUNDED)),
-               5: ((1, 592), (721, 880), (881, 1120, 60), (8960, _UNBOUNDED)),
-               6: ((1, 592), (721, 2240), (2560, 2560, 10, 10), (2560, 2560, 21), (2561, _UNBOUNDED)),
-               7: ((1, 592), (721, 1184), (6400, 8959, None, 20), (8960, 10239, None, 40), (10240, _UNBOUNDED)),
-               8: ((1, 592), (721, 1184), (7680, _UNBOUNDED))},
-    "sm_103": {},
-}
+# the norm (_select_fp8). The plans add the plan fields FP8_PDL_TRIGGER, FP8_FUSED_WORK_TABLE and FP8_NORM_GRID (a
+# table row's FP8_TABLE_PLAN_KEYS replace them) and, on CuTe DSL >= 4.8, the in-kernel new-Gram MMA
+# (FP8_48_GRAM_MMA_LOCAL).
 
 
 # FP8 (float8_e4m3fn) PDL trigger of the GDP / fused kernel toward the standalone gated norm (GdpStages.pdl_trigger;
-# default OFF = "none", the norm launches when the GDP / fused kernel exits). Per
-# architecture and path ("separate" / "fused"), per T: ((lo, hi, position[, least heads]), ...) on the items axis
-# (B * H), first match wins; no row = "none". 16-bit plans keep "wave" (each last-wave item start), unchanged.
-# (B200, H80 unless stated, post, NVFP4 in_proj, norm on; placed vs "none", each row BETTER on
-# >= 2 GPUs, the A/A copy within 0.14 %): "last_end" hides the norm's launch latency (the norm grid is released at the
-# CTAs' final retire, about 0.5 us before their exit) where the standalone norm is short (few waves). Earlier triggers
-# ("wave", "last_store") release norm CTAs while GDP CTAs still run: the early norm CTAs fill the freed SMs (up to 12
-# per SM) and the norm's per-SM work becomes unbalanced (probes), which costs more than the launch it hides at
-# large B. No row = "none" (T7 / T8, and large B): there every position ties or "none" wins. With the earlier
-# "flat+pre" norm (FP8_NORM_GRID, the norm's z / weight loads before its PDL wait) "last_store" wins at small B
-# instead (rows below).
+# "none" = the norm launches when the GDP / fused kernel exits). Per architecture and path ("separate" / "fused"), per
+# T: ((lo, hi, position[, least heads]), ...) on the items axis (B * H), first match wins; no row = "none". 16-bit
+# plans use "wave" (each last-wave item start).
+# (B200, H80 unless stated, post, NVFP4 in_proj, norm on; placed vs "none", each row better on >= 2 GPUs, the A/A copy
+# within 0.14 %): "last_end" hides the norm's launch latency (the norm grid is released at the CTAs' final retire,
+# about 0.5 us before their exit) where the standalone norm is short (few waves). The triggers before it ("wave",
+# "last_store") release norm CTAs while GDP CTAs still run: the early norm CTAs fill the freed SMs (up to 12 per SM)
+# and the norm's per-SM work becomes unbalanced, which costs more than the launch it hides at large B. No row = "none"
+# (T7 / T8, and large B): there every position ties or "none" wins. With the "flat+pre" norm (FP8_NORM_GRID, the
+# norm's z / weight loads before its PDL wait) "last_store" wins at small B (rows below).
 # TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2.
 FP8_PDL_TRIGGER = {
     "sm_100": {
         # separate: T1 B64 / B128 / B256 -0.61 / -0.34 / -0.25 %, H20 B512 -0.45 % (B512 tie); T2 B64 / B128 / B512 -0.55 /
         # -0.36 / -0.14 % (B1024 +0.08 % worse, H20 B2048 tie); T3 B64 / B128 -0.56 / -0.31 % (B1024 tie); T4 B64 / B128 /
         # B256 -0.63 / -0.30 / -0.18 %, H20 B1024 -0.16 % (B512 +0.11 % worse); T5 B64 / B128 -0.48 / -0.28 % (B512 tie);
-        # T6 B128 -0.29 / -0.24 % (two GPUs; B512 tie); T7 B256 / B512 tie (T8 B256 / B512 tied too, measured with
-        # the earlier standalone T8 norm).
+        # T6 B128 -0.29 / -0.24 % (two GPUs; B512 tie); T7 B256 / B512 tie.
         # (with FP8_NORM_GRID "flat+pre" over the same items; vs placed, two GPUs per
         # cell, H80): "last_store" (the norm's gate / weight loads issued before its PDL wait, so the early-released
         # norm CTAs prefetch during the GDP tail) T1 B64 / B128 / B512 -1.0..-1.1 / -0.55..-0.58 / -0.15 %, T2 B64 / B128
         # / B512 -0.94..-1.00 / -0.24..-0.29 / -0.07..-0.08 %, T4 B64 / B128 -0.52..-0.57 / -0.34..-0.37 %, T5 / T6 B128
         # -0.37..-0.40 / -0.33..-0.35 %; B256 (screen) T1 -0.07, T2 -0.02, T4 -0.08 % (not worse); "last_end" + pre T4
-        # B512 -0.17..-0.20 %. T3 (pre + last_store within the A/A at B128) and T7 keep the earlier rows. T8 needs no row:
-        # since the FP8 separate T8 norm is in the GDP epilogue at every item count
-        # (the FP8 separate placement), so there is no standalone norm to trigger.
+        # B512 -0.17..-0.20 %. T3 (pre + last_store within the A/A at B128) and T7: the plain "last_end" / no row. T8
+        # has no row: the FP8 separate T8 norm is in the GDP epilogue at every item count, so there is no standalone
+        # norm to trigger.
         "separate": {1: ((1, 40960, "last_store"),), 2: ((1, 40960, "last_store"),), 3: ((1, 10240, "last_end"),),
                      4: ((1, 20480, "last_store"), (20481, 40960, "last_end")), 5: ((1, 10240, "last_store"),),
                      6: ((1, 10240, "last_store"),)},
-        # fused (with "flat+pre"): "last_store" T1 B128 -0.56..-0.60 %, B512 -0.17..-0.20 % (B256 untimed:
-        # the earlier none), T4 B128 -0.46..-0.51 %, T5 B128 -0.38..-0.40 %; "last_end" + pre T3 B512 -0.14..-0.15 %, T4 B512
+        # fused (with "flat+pre"): "last_store" T1 B128 -0.56..-0.60 %, B512 -0.17..-0.20 % (B256 untimed: "none"),
+        # T4 B128 -0.46..-0.51 %, T5 B128 -0.38..-0.40 %; "last_end" + pre T3 B512 -0.14..-0.15 %, T4 B512
         # -0.38..-0.40 % (B256 screen -0.05 %, tie). T2 B512 pre + last_store tie (-0.13..-0.15 % +- 0.08): no row.
         "fused": {1: ((1, 15360, "last_store"), (30721, 40960, "last_store")), 3: ((1, 40960, "last_end"),),
                   4: ((1, 10240, "last_store"), (10241, 40960, "last_end")), 5: ((1, 10240, "last_store"),),
                   6: ((2561, 40960, "last_store"),)},
-        # (fused T6: timed this row with its standalone T6 norm; since the fused T6 dispatch
-        # runs the in-kernel epilogue norm at every item count, so this row and FP8_NORM_GRID's fused T6 row apply only
-        # when the caller forces gated_norm_placement="standalone"; the trigger / grid act only for a standalone norm.)
+        # (fused T6: timed with a standalone T6 norm. The fused T6 plans run the in-kernel epilogue norm at every item
+        # count, so this row and FP8_NORM_GRID's fused T6 row apply only when the caller forces
+        # gated_norm_placement="standalone"; the trigger / grid act only for a standalone norm.)
     },
     "sm_103": {"separate": {}, "fused": {}},
 }
@@ -29173,9 +28608,9 @@ def fp8_pdl_trigger(arch, fused, tokens, items, heads=None):
 # ((lo, hi, spec), ...) on the items axis (B * H), first match wins; no row = None (the flat grid).
 # TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2.
 FP8_NORM_GRID = {
-    # "flat+pre" (the earlier flat grid, the z / weight loads before griddepcontrol.wait) where it was measured
-    # better with the FP8_PDL_TRIGGER row of the same items (see there). (A persistent one-wave norm grid was slower at
-    # every measured cell: not in the package.)
+    # "flat+pre" (the flat grid with the z / weight loads before griddepcontrol.wait) where it measured better with
+    # the FP8_PDL_TRIGGER row of the same items (see there). (A persistent one-wave norm grid was slower at every
+    # measured cell.)
     "sm_100": {
         "separate": {1: ((1, 40960, "flat+pre"),), 2: ((1, 40960, "flat+pre"),), 4: ((1, 40960, "flat+pre"),),
                      5: ((1, 10240, "flat+pre"),), 6: ((1, 10240, "flat+pre"),)},
@@ -29192,303 +28627,20 @@ def fp8_norm_grid(arch, fused, tokens, items):
     return next((r[2] for r in rows if r[0] <= items <= r[1]), None)
 
 
-def _fp8_heads_in(row, at, heads):
-    """Whether `heads` lies in an FP8 row's optional head bounds: row[at] = the least, row[at + 1] = the most head count
-    (absent or None: no bound). heads=None: any row."""
-    if heads is None:
-        return True
-    least = row[at] if len(row) > at and row[at] is not None else 1
-    most = row[at + 1] if len(row) > at + 1 and row[at + 1] is not None else _UNBOUNDED
-    return least <= heads <= most
-
-
-def fp8_fused_default(arch, tokens, items, heads=None):
-    """Whether FP8_FUSED_ITEMS' family rule is fused at `items` (a build rule of the FP8 tables). A row's optional third
-    / fourth fields are the least / most head count it applies to (heads=None: any row)."""
-    return any(r[0] <= items <= r[1] and _fp8_heads_in(r, 2, heads) for r in FP8_FUSED_ITEMS[arch].get(tokens, ()))
-
-
-# FP8 fused phase form (knob fused_fp8_phase = GdpStages.fp8_phase): per architecture, per T, ((lo, hi, form[, least
-# heads[, most heads]]), ...) on the items axis, first match wins (a head bound None: no bound); no row = None (off: the
-# one general item loop). "switch": per role a flush loop,
-# then a non-flush loop, then the general loop; "split": one loop, each item branches once to a flush or a non-flush
-# body (gdp_stages). Both cut the i-cache misses of the general body at large B; neither changes the arithmetic (out,
-# state, rings and scales byte-identical to the form off in every timed cell). B200, H80, norm on, NVFP4 in_proj, no
-# caller table, CuTe DSL 4.8, write L2 flush; the form vs the same fused plan without it, 2 processes x 3 decision sets,
-# placed (B2048 placed (2 shifts)), post %:
-#   T1 split B256 / B384 / B512 / B1024 -0.5 / -0.7 / -1.0 / -1.3 (switch B512 / B1024 -0.1 / -1.3)
-#   T4 switch B512 / B768 / B1024 / B2048 -1.3 / -1.6 / -1.9 / -2.2 (B256 / B384 +1.4 / +1.1, where the family is
-#   separate); split spills at T4 (+3.7..+5.0 %)
-#   T5 split B128 / B192 / B256 / B384 / B512 / B768 / B1024 / B2048 -1.5 / -1.5 / -1.7 / -1.8 / -1.1 / -1.3 / -1.4 /
-#   -1.7; switch
-#   spills (2 LDL / STL) and loses +1.5..+2.0
-#   T7 split B256 / B512 / B768 / B1024 -2.0 / -3.2 / -3.4 / -3.6 (switch -1.1 / -2.6 / -2.8 / -3.1)
-#   T8 split B256 / B512 / B768 / B1024 / B2048 -0.6 / -2.0 / -2.4 / -2.4 / -4.0 (switch spills 4..6 LDL / STL:
-#   +0.7 / -0.5 / -1.0 / -1.3); split loses at T8 B128 (+1.0 %)
-#   T6 split B128 / B256 -2.1 / -2.1; from 25601 (with FP8_FUSED_DELTA's fused_v_conv_32_lanes row) vs that row alone
-#   B384 / B512 / B1024 / B2048 -1.2 / -1.1 / -1.3 / -1.6 (screens), norm off B512 -3.1. With W1's V conv on fewer
-#   lanes (the norm-on rows from 25601 before) split spilled 2 / 2 in W1's item loop and lost +2.8..+3.3.
-# The rows start at the fused family's start or at the first timed B with a win (T5 B128; untimed below). 4-layer
-# decode-step loop (A_layer = layers 2..4, 8 seed sets; this form's rows on vs off, or the dispatch
-# with vs without these rows and FP8_FUSED_ITEMS'): T1 split B256 / B384 / B512 / B1024 -0.18 / -0.41 / -0.55 /
-# -0.71 %, T4 B512 / B1024 -0.44 / -0.56 %, T7 B512 / B1024 -0.84 / -0.99 %, T8 B256 / B512 / B1024 -0.23 / -0.49 /
-# -0.24 % (every one better, A/A within 0.04 %), T6 B128 / B256 -0.55 / -0.58 % (split; A/A -0.07 / -0.06 %). Rows
-# are open-ended above the last timed B; other H, sm_103 and the
-# caller-table fused path untimed. The forms need an item order that groups flush items: without a caller table the
-# fused kernel turns them off where its in-kernel path order is off (T1 above PATH_ORDER_MAX_BATCH_T[1] = 1,254
-# requests, other T above 4,096), where T1 H80 B1280 / B1536 / B2048 split lost +7.2 / +7.1 / +7.3 % post and the
-# 4-layer loop +3.7 / +3.8 % A_layer at B1536 / B2048 vs the one item loop.
-# Head-count coverage (H80 / H40 / H20 / H10 / H8, screens; the form vs the same fused plan without it; then
-# with FP8_FUSED_ITEMS' placed / loop checks): the forms win from the new FP8_FUSED_ITEMS starts at every H (T1 7680
-# -0.5 % at H80, 10240 / 15360 -0.3..-1.0 %, 3840 / 5120 lose at H80 +2.3 / +0.4 % and tie elsewhere; T5 8960 -0.1..-1.6
-# %; T6 7680 -0.6..-1.9 % at H80 / H40 / H20 / H8 (H10 tie), 5120 ties; T7 10240 / 15360 -0.9..-1.6 %; T8 7680
-# -0.9..-1.5 % at H80 / H40 / H20 (H8 +0.2 %, tie); T4 switch 35840 -0.0..-0.6 %), so the rows start with their
-# families' fused rows (T6 at 7680). Above the fused kernel's T1 path-order cap (1,254 requests below 20 heads) the
-# kernel turns the T1 form off by itself.
-# T1 7680..8959 items from 10 heads: at H8 the form loses at B960 / B1024 (placed, the plan without it: post -0.55 /
-# -0.38 %, layer -0.31 / -0.25 %) and wins from B1120 (8960 items: +1.65 % without it; B1200 +0.29, B1254 tie); H10 /
-# H16 / H20 / H32 / H40 at 7680..20064 items tie or win (H16 B768 / H20 B384 +0.7 % without it). Dispatch H8 B960 /
-# B1024 -0.5 / -0.6 % post, -0.3 / -0.4 % layer (norm off H8 B960 -0.8 / -0.4 %); loop H8 B1024 -0.39 %.
-# T7 from 8960 (was 10240): vs the fused plan without it, 8960 items -1.0 / -0.2 / -0.8 / -0.7 / -0.7 % at H8 / H10 /
-# H16 / H20 / H40 (screens); 6400 / 7040 lose +1.0..+1.7 %, 7680 mixed (-0.4..+0.6 %). T2 from 20480 with
-# FP8_FUSED_ITEMS' T2 row (see there).
-FP8_FUSED_PHASE = {
-    "sm_100": {1: ((7680, 8959, "split", 10), (8960, _UNBOUNDED, "split")), 2: ((20480, _UNBOUNDED, "split"),),
-               4: ((35840, _UNBOUNDED, "switch"),), 5: ((8960, _UNBOUNDED, "split"),), 6: ((7680, _UNBOUNDED, "split"),),
-               7: ((8960, _UNBOUNDED, "split"),), 8: ((7680, _UNBOUNDED, "split"),)},
-    "sm_103": {},
-}
-
-
-# FP8 fused phase form per role (knob fused_fp8_phase_roles = GdpStages.fp8_phase_roles): per architecture, per T,
-# ((lo, hi, roles), ...) on the items axis, first match wins; no row = every role (None). Applied only where
-# FP8_FUSED_PHASE gives a form. The roles not listed run the one general item loop. W0's flush / non-flush bodies differ
-# by ~20 instructions per item and W1's by ~25..65, but each specialized copy is a whole role body, so a role whose two
-# bodies are nearly the same pays more in instruction fetch than it saves (ncu: the fused kernel's hot code is ~40 KB
-# and loses 4-8 % of its warp-cycles to fetch). Same arithmetic and bytes either way.
-# B200, DSL 4.8, H80 unless stated, norm on, no table, vs the form on every role: placed post % (placed, 2 processes,
-#) and the 4-layer decode-step loop's A_layer % (layers 2..4, 8 seed sets; T4 B2048: 3 layers):
-#   T4 switch, math only: B512 / B768 / B1024 / B2048 -1.89 / -1.63 / -1.39 / -1.15, loop -0.54 / -0.48 / -0.40 /
-#   -0.34; H40 B1024 -1.74, loop -0.55. Static instructions about -26 % (T4 B512 9720 -> 7080).
-#   T5 split, W1 + math: B128 -0.39 (loop tie, post -0.19), H20 B512 -0.62 (loop -0.22); B192 tie (loop A_post -0.14);
-#   B240 tie (loop A_post +0.07), B384 tie, B1024 +0.23: the row stops at 15360.
-#   T6 split, W1 + math: B128 / B256 / B288 / B320 / B384 / B512 / B1024 -0.80 / -0.38 / -0.24 / -0.29 / -0.24 / -0.31 /
-#   -0.14, loop tie (post -0.65) / -0.09 / -0.07 / -0.12 / -0.11 / -0.06 / tie (post -0.12); H40 B512 -0.22, loop -0.06.
-# Math-only split loses at T6 / T7 / T8 (+0.6..+2.0 % screens): W1's specialized bodies pay there. T7 / T8 / T1
-# untimed or no gain (screens: T8 B1024 +0.3). Rows are open-ended above the last timed B; sm_103 untimed.
-# The rows start with FP8_FUSED_PHASE's (T4 35840, T5 8960, T6 7680 items): at those starts, vs the form on every role,
-# screens T4 H80 B448 / H40 B896 / H20 B1792 -1.4 / -1.6 / -1.8 %, T5 H80 B112 / H40 B224 / H20 B448 -0.6 / -0.3 / -0.6
-# %, T6 H80 B96 / H40 B192 / H20 B384 / H8 B960 -0.9 / -1.0 / -0.8 / -0.5 %; placed post / layer T4 H80 B448 -1.5 /
-# -0.6, H40 B896 -1.6 / -0.7 (norm off H80 B448 -1.3 / -0.5), T5 H80 B112 -0.5 / -0.2, H20 B448 -0.7 / -0.3, T6 H80 B96
-# -1.0 / -0.3, H40 B192 -1.0 / -0.3 %; loops T4 H80 B448 -0.47, T5 H80 B112 -0.12, T6 H40 B192 -0.19 %.
-FP8_FUSED_PHASE_ROLES = {
-    "sm_100": {4: ((35840, _UNBOUNDED, ("math",)),), 5: ((8960, 15360, ("w1", "math")),),
-               6: ((7680, _UNBOUNDED, ("w1", "math")),)},
-    "sm_103": {},
-}
-
-
-def fp8_fused_phase_roles(arch, tokens, items):
-    """The roles that take the FP8 fused phase form at `items` (FP8_FUSED_PHASE_ROLES), default None (every role)."""
-    return next((r for lo, hi, r in FP8_FUSED_PHASE_ROLES.get(arch, {}).get(tokens, ()) if lo <= items <= hi), None)
-
-
-def fp8_fused_phase(arch, tokens, items, heads=None):
-    """The FP8 fused phase form at `items` (FP8_FUSED_PHASE; knob fused_fp8_phase), default None. A row's optional
-    fourth / fifth fields are the least / most head count it applies to (heads=None: any row)."""
-    return next((r[2] for r in FP8_FUSED_PHASE.get(arch, {}).get(tokens, ())
-                 if r[0] <= items <= r[1] and _fp8_heads_in(r, 3, heads)), None)
-
-
 # FP8 fused kernel with a caller-built work table (op work_table=): per architecture, per T, ((lo, hi), ...) on
 # the items axis (B * H) where the fused kernel takes the caller's table; elsewhere the op drops the table for the fused
-# kernel (it runs as without one; the separate pair takes the table everywhere).
-# (B200, H80, post, norm on, placement-averaged): fused + rec table vs fused without one at T8 B64 / B128 -0.8..-1.0 /
-# -0.25..-0.9 % (W2 deferred claim, FP8_WT_CLAIM_DEFER_T); on B64 -1.03 / B128 -0.40 %, B256
-# -0.25 / -0.31 %, B384 -0.13 % tie, B512 -0.07 % tie (+0.2..+0.3 % on), so the row ends
-# at the last measured win, B256 H80 (20480 items). Other T untimed on (T1 / T2 B64 / B128 and T4 B64
-# -0.6..-1.1 %, T4 B128 / B512 tie / +0.1 %): no rows at first (superseded by the
-# rows below). sm_103 untimed: no rows.
-# (B200, H80, post, 12 sets): fused + rec vs fused T1 B64 / B128 -0.76 / -0.62 %, T2 B64 / B128 -1.27 /
-# -0.87 %, T4 B64 -0.85 %, T4 B128 +0.45 % (worse): rows T1 / T2 to B128 H80 (10240 items), T4 to B64 H80 (5120).
-# (+ the T5 / T6 spread epilogue rows, B200, post, norm on, fused + rec vs fused): T5 H80 B128 / B512
-# -0.38 / -0.30 % (placed, faster on post and layer), B64 / B256 -0.93 / -0.37 % (screens); T6 H80 B64 / B128 -0.57 /
-# -0.43 %, H8 B1280 -1.96 % (placed, faster on post and layer), B32 -0.60 % and H20 B512 -0.22 % (placement ties), B256
-# -0.25 % (screen). Rows to the last measured win: T5 to B512 H80 (40960 items), T6 to B256 H80 (20480). Not T7: B64
-# -0.25 % (placement tie), B128 +0.10 % (screen tie).
-# (+ FP8_WT_CLAIM_DEFER_T {3, 6, 7, 8}, B200, H80, post, norm on, fused + caller rec table (forced) vs fused
-# without one (in-kernel order built), placed unless noted, effect = table - no table): T1 B512 -0.37 %,
-# T2 B512 -0.53 %, T3 B64 / B128 -0.66 / -0.36 % (B512 tie), T4 B128 / B512 -0.33 / -0.19 %, T6 B512 -0.49 %,
-# T7 B64 -0.52 % (B128 tie): rows to B512 H80 (40960 items) at T1..T6 (T3's B512 tie taken: one uniform row), T7 to
-# B64 H80 (5120; the B128 tie keeps the old state); T6 B64 -1.06 % (inside the old row). Not T7 B512 (+0.26 %) or
-# T8 B512 (+0.17 %): the table loses there, and not through start-up stagger (README).
-# Plain screens (base) at the cells already inside the old rows: T5 B64 / B128 / B512 -0.54 / -0.26 / -0.17 %,
-# T8 B64 / B128 -1.22 / -0.80 %, T6 B128 -0.13 % (tie), T1 / T2 B64 -2.15 / -1.53 %.
-# T7 B512 stays out (+0.29 %; README). T8 at every item count, with k_after_inverse off from 20481 (FP8_FUSED_DELTA T8;
-# see there): with k_after_inverse off, H80 B384 takes the table too (-0.24 %).
-# side finding (x6) / T6 at every item count (the old row stopped at 40960 = H80 B512, the largest
-# measured cell, not a measured loss): fused + rec vs fused without one, B200 H80, placed (with the two-rounding D /
-# hoist): T6 B1024 -1.30 % (faster on post and layer). T4 stays at 40960: unbounding it placed a tie at T4 B1024 (-0.02 %; with the two-rounding D
-# on at fused T4; alone read -0.33 %).
-# (B200, post, norm on, NVFP4 in_proj): T7 up to 57920. The table wins at every T7 cell up to H80 B512 (fused + rec vs fused ignoring the table,
-# in-kernel order built): placed H80 B128 -0.56 %, B512 with history_prewait -0.57 %, B72 with the
-# 4401..6270 row below -1.42 %; screens H80 B72 / B96 / B128 / B256 / B512 -1.03 / -0.55 / -0.70..-0.77 /
-# -0.40 / -0.36..-0.43 %, H20 B2048 -0.74..-0.76 %, H8 B1280 -0.75 %. Not above 57920: H80 B1024 table -0.06 % (tie) and
-# with history_prewait the table loses its gain (-0.03 % vs -0.54 % without the table).
-# A second measurement found the same T7 table gain: fused + rec vs fused without one, B200 H80 post, norm on: B512 -0.40 % (screen), B128
-# -0.74 % (screen); with the table-only early U-row-scale loads (fused.FP8_W0_USCALE_EARLY_T) B512 -0.70 %
-# (placed, faster on post and layer), B128 -0.64 % (screen). The edge stays at 57920 (B1024 measured a
-# tie above it).
-# Read only when a caller work table is passed (op._fp8_private_options, benchmarking; not part of the API).
+# kernel (it runs as without one; the separate pair takes the table everywhere). Read only when a caller work table is
+# passed (op._fp8_private_options, benchmarking; not part of the API). sm_103 untimed: no rows.
+# Fused + caller rec table vs fused without one (in-kernel order built), B200, H80 unless stated, post, norm on:
+#   T1 / T2 B64 / B128 / B512 -0.37..-2.15 %; T3 B64 / B128 -0.66 / -0.36 % (B512 tie: one uniform row to 40960);
+#   T4 B64 / B128 / B512 -0.85 / -0.33 / -0.19 % (B1024 tie: the row ends at 40960); T5 B64..B512 -0.17..-0.93 %;
+#   T6 B64..B1024 -0.13..-1.30 %, H8 B1280 -1.96 % (every item count); T7 B72..B512 -0.36..-1.42 %, H20 B2048 /
+#   H8 B1280 -0.75 % (B1024 tie: the row ends at 57920); T8 B64 / B128 / B256 -0.25..-1.22 %, B384 -0.24 % with
+#   k_after_inverse off (every item count).
 # TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2, mostly with a caller work table (fused + rec).
 FP8_FUSED_WORK_TABLE = {
     "sm_100": {1: ((1, 40960),), 2: ((1, 40960),), 3: ((1, 40960),), 4: ((1, 40960),), 5: ((1, 40960),),
                6: ((1, _UNBOUNDED),), 7: ((1, 57920),), 8: ((1, _UNBOUNDED),)},
-    "sm_103": {},
-}
-
-
-# the fused ports that stay off while W1 builds the gate tables, as a dispatch row (fused knob
-# fused_fp8_w1_ports_balance_off) so the knob stage can re-sweep it. Per T: ((lo, hi, ports), ...) on the items axis, first match;
-# ports = a tuple of 'U' / 'STAGING_INV' / 'SCALE'. No row = the class default (GdpStages.FUSED_BAL_W1_TABLES_OFF =
-# ('U', 'SCALE') at FUSED_BAL_W1_TABLES_OFF_T = T2 / T4, placed: fused T4 B128 / B256 / B512 / H20 B512
-# -0.32 / -0.71 / -0.40 / -0.17 %, T2 B128 -0.49 % vs the ports on), so default plans keep their knobs and SASS.
-FP8_FUSED_BAL_W1_OFF = {"sm_100": {}, "sm_103": {}}
-
-
-def fp8_fused_bal_w1_off(arch, tokens, items):
-    """The fused knob fused_fp8_w1_ports_balance_off of an FP8 fused call (FP8_FUSED_BAL_W1_OFF), or None (the class default)."""
-    return next((tuple(p) for lo, hi, p in FP8_FUSED_BAL_W1_OFF.get(arch, {}).get(tokens, ()) if lo <= items <= hi),
-                None)
-
-
-# flush_min compiled into the FP8 fused kernel (knob fused_fp8_flush_min_ct) at these (T, items) rows; per T
-# ((lo, hi), ...) on the items axis. The separate GDP / conv keep the run-time flush_min (compiled in, separate
-# T1 / T2 / T4 lost +0.3..+0.8 %). Evidence: README.
-# (B200, post, norm on, NVFP4 in_proj, fused + caller rec table): T6 from 6271.
-# placed (faster on post and layer): H80 B96 / B128 / B512 -0.19 / -0.21 / -0.15 %;
-# screens: H80 B96 / B128 / B256 / B512 -0.35 / -0.32..-0.35 / -0.30 / -0.31..-0.34 %, H8 B1280 -0.65 %; ties H80 B1024
-# (-0.10 / +0.05 %), H20 B512 (-0.01 %), H20 B2048 (-0.18 %). Not below 6271: H80 B48 / B64 +0.27 / +0.08..+0.17 %, H20
-# B256 +0.54 % (worse); B72 tie (the edge is the B64 / B96 midpoint, the T6 rows' own 6271 edge).
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2, mostly with a caller work table (fused + rec).
-FP8_FUSED_FLUSH_MIN_CT = {"sm_100": {2: ((1, 1 << 30),), 4: ((1, 1 << 30),), 6: ((6271, 1 << 30),)}, "sm_103": {}}
-
-
-# (see gdp_stages.FP8_D_SINGLE_ROUNDING): the two-rounding D (knob fused_fp8_fad) at these
-# (T, items) rows of the fused T that FusedConvGdpKernel.FP8_D_SINGLE_T keeps on the single-rounding D; per T
-# ((lo, hi), ...) on the items axis.
-# T8 (FP8_D_SINGLE_T keeps it on single rounding): the two-rounding form True up to 2560 items. B200 post, the two-rounding D at every fused T
-# vs the single-rounding D: placed H20 B64 / B128 (1280 / 2560) -0.66 / -0.79 %; screen H80 B24 / B32 -1.13 / -1.22 %, H40
-# B64 -1.24 %, H8 B320 -0.88 % (better); H8 B64, H80 B16 ties (merged); worse from 3200 items: H80 B40 / H40 B80
-# +1.1 / +0.9 %, H80 B48 / H40 B96 (3840) +1.0 / +0.9 % (H20 B192 tie), H80 B64 (5120) +0.5 %.
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2, mostly with a caller work table (fused + rec).
-FP8_FUSED_FAD = {"sm_100": {8: ((1, 2560),)}, "sm_103": {}}
-
-
-# FP8 fused launches below about one wave: fused knob updates per T, ((lo, hi, norm, update[, least heads[, most
-# heads]]), ...): items lo..hi, gated norm on (True) / off (False) / either (None), heads within the optional bounds
-# (None: no bound), first match wins; applied after every other FP8 knob source.
-# The update moves the first item's old-K / checkpoint loads before the PDL wait (fused_prewait_history_max_waves=2;
-# on a math warp where fused_prewait_history_on_math_warp). B200, DSL 4.8, H80 unless stated, no table, placed, 2 processes
-# processes, post vs the plan without the row (output bytes identical): norm on T3 B1 / B2 -3.65 / -2.90 %, T4 B1
-# -2.38 %, T5 B2 -3.44 %, T6 B1 / B2 -2.85 / -2.60 %, T7 B1 / B2 -2.07 / -1.92 %, T8 B1 / B2 -4.21 / -3.23 %, T3 B8
-# H20 -3.56 %, T4 B4 H20 -4.92 %, T6 B2 H40 -3.63 %, T7 B4 H40 -2.32 %, T8 B4 H40 -3.48 %, T8 B8 H20 -4.89 %; norm off
-# T4 B1 -3.68 %, T5 B2 -2.98 %, T7 B1 / B2 -4.52 / -3.71 %, T8 B1 / B2 -2.65 / -3.21 %. 4-layer loop (T3 B1, T4 B1, T6
-# B1, T7 B2, T8 B1 / B2, norm on): layer ties (within 0.1 %), so the kernel result decides. Screened worse, no row: T1
-# / T2 B1..B4 (+2.6..+10.8 %), T4 B2 / B4, T5 B1, T3 / T6 norm off.
-# T4 81..160 items, norm on: W0 issues the item's history loads (old K, checkpoint TMA) before it builds the gate tables
-# (fused_fp8_w0_loads_first) and takes the 3 history U-row scales with its item-top gate loads
-# (fused_fp8_u_scale_early_nt), so the old-K expansion is not queued behind the table chain. 2 processes x 6 sets, post /
-# layer vs the plan without the row: H80 B2 -2.3 / -0.3 %, H40 B4 -5.2 / -0.8 %, H20 B8 -6.1 / -1.7 %; 4-layer loop
-# A_layer -0.14 / -0.48 / -0.71 %. Not at 320 items (H80 B4 +0.4..+0.6 %, H40 B8 +0.8..+1.1 %), T5 / T6 B4 (+1.8..+2.5
-# %), T7 / T8 (ties) or T3 (mixed, within the placement noise).
-# Head-count coverage (H40 / H20 / H10 / H8 and H80, norm on, screens then placed): the rows' item edges
-# hold at every H (each side of 80 / 160 items: the other row's update ties or loses, the rows' own update wins
-# +2..+14 % over none), except the T3 and T8 upper edges, which were not timed above 160 items: T3's update -2..-4 %
-# at 200..320 items and 400 at H40 / H8 (-2.0..-2.4 %; ties at 480 / 560 and at H80), T8's -3..-6 % at 200..280 items
-# (H80 240 -3.4 %; 320 ties): T3 to 400, T8 to 320 (norm on; norm off untimed).
-# T4 up to 80 items, norm on, up to 20 heads: the 81..160 update (fused_fp8_u_scale_early_nt, fused_fp8_w0_loads_first)
-# on top of the 1..80 row's fused_prewait_history_max_waves=2. placed vs the 1..80 row alone, post: H8 B3 / B4 / B5 / B10 -2.5 / -3.6 / -3.2 / -3.5 %, H10 B5 / B8 -1.9 / -1.7, H16 B4 / B5 -3.4 / -2.5, H20
-# B3 / B4 -2.1 / -1.6 (layer -0.3..-1.1 %); H40 B2 / H80 B1 tie (-0.6 / -1.0 %, layer +0.1 / -0.0). Dispatch H8 B4 / B10,
-# H16 B5 -3.4 / -3.9 / -3.0 % post, -1.0 / -1.1 / -0.8 % layer; loops H8 B10 -0.47 %, H20 B4 tie (-0.08 %; post -2.1 %).
-# Norm off and H8 B1 / B2 (a screen tie) untimed.
-FP8_FUSED_SMALL_B = {
-    "sm_100": {
-        3: ((1, 400, True, dict(fused_prewait_history_max_waves=2)),),
-        4: ((1, 80, True, dict(fused_prewait_history_max_waves=2, fused_fp8_u_scale_early_nt=True, fused_fp8_w0_loads_first=True),
-             None, 20),
-            (1, 80, None, dict(fused_prewait_history_max_waves=2)),
-            (81, 160, True, dict(fused_fp8_u_scale_early_nt=True, fused_fp8_w0_loads_first=True))),
-        5: ((81, 160, None, dict(fused_prewait_history_max_waves=2)),),
-        6: ((1, 80, True, dict(fused_prewait_history_max_waves=2, fused_prewait_history_on_math_warp=True)), (81, 160, True, dict(fused_prewait_history_max_waves=2)),),
-        7: ((1, 80, False, dict(fused_prewait_history_max_waves=2, fused_prewait_history_on_math_warp=True)), (1, 160, None, dict(fused_prewait_history_max_waves=2)),),
-        8: ((1, 160, None, dict(fused_prewait_history_max_waves=2, fused_prewait_history_on_math_warp=True)),
-            (161, 320, True, dict(fused_prewait_history_max_waves=2, fused_prewait_history_on_math_warp=True))),
-    },
-    "sm_103": {},
-}
-
-
-def fp8_fused_small_b(arch, tokens, items, norm, heads=None):
-    """The FP8 fused knob update at `items` below about one wave (FP8_FUSED_SMALL_B), or None. A row's optional fifth /
-    sixth fields are the least / most head count it applies to (heads=None: any row)."""
-    return next((r[3] for r in FP8_FUSED_SMALL_B.get(arch, {}).get(tokens, ())
-                 if r[0] <= items <= r[1] and r[2] in (None, norm) and _fp8_heads_in(r, 4, heads)), None)
-
-
-def fp8_fused_fad(arch, tokens, items):
-    """Whether an FP8 fused launch takes the two-rounding D where its T keeps the single-rounding D (FP8_FUSED_FAD; knob fused_fp8_fad)."""
-    return any(lo <= items <= hi for lo, hi in FP8_FUSED_FAD.get(arch, {}).get(tokens, ()))
-
-
-# the fused TMEM-base hoist (knob fused_fp8_tmem_hoist) at these (T, items) rows of the T in
-# GdpStages.GLUE_TMEM_HOIST_FUSED_KNOB_T. T4 from 8961 items = the prefix-prefetch knob set (standalone norm or norm off);
-# B200 post, placed: H80 B128 -0.25 %, H20 B512 -0.23 % (better), H80 B512 tie (README). Below 8961 the T4 knob
-# set spills with the hoist (epilogue_smem_rows and norm-off builds).
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2, mostly with a caller work table (fused + rec).
-FP8_FUSED_TMEM_HOIST = {"sm_100": {4: ((8961, 1 << 30),)}, "sm_103": {}}
-
-
-def fp8_fused_tmem_hoist(arch, tokens, items):
-    """Whether an FP8 fused launch takes the TMEM-base hoist (FP8_FUSED_TMEM_HOIST; knob fused_fp8_tmem_hoist)."""
-    return any(lo <= items <= hi for lo, hi in FP8_FUSED_TMEM_HOIST.get(arch, {}).get(tokens, ()))
-
-
-# W0's early U-row-scale loads (fused knob fused_fp8_u_scale_early True; fused + caller rec table only) at these
-# (T, items) rows of the T NOT in FusedConvGdpKernel.FP8_W0_USCALE_EARLY_T; per T ((lo, hi), ...) on the items axis.
-# Evidence: README.
-# T7: on from 7011 items only. B200 H80 post, fused + rec, W2 off
-# vs on, screens: B32 / B48 / B56 / B64 / B72 / B80 -0.29 / -0.62 / -0.37 / -0.15 / -0.30 / -0.23 % (off better),
-# B96 / B128 ties (-0.03 / +0.02 %), B512 +0.21 % (off worse; +0.24 %); H20 B256 / B320 -0.15 (tie) /
-# -0.41 %, H40 B128 -0.33 %. Edge 7011 = the geometric midpoint of 6400 (B80, H20 B320) and 7680 (B96). placed
-# with the row vs H80 B64 / B80 -0.19 / -0.20 % better, B72 -0.13 % tie.
-# TODO(retune on DSL 4.8): rows timed on CuTe DSL 4.6.2, mostly with a caller work table (fused + rec).
-FP8_FUSED_USCALE_EARLY = {"sm_100": {7: ((7011, 1 << 30),)}, "sm_103": {}}
-
-
-def fp8_fused_uscale_early(arch, tokens, items):
-    """Whether an FP8 fused launch takes W0's early U-row-scale loads at a T outside FP8_W0_USCALE_EARLY_T
-    (FP8_FUSED_USCALE_EARLY; knob fused_fp8_u_scale_early)."""
-    return any(lo <= items <= hi for lo, hi in FP8_FUSED_USCALE_EARLY.get(arch, {}).get(tokens, ()))
-
-
-# (CuTe DSL >= 4.8 only): FP8 fused builds that spill on 4.8 (ptxas -v LDL / STL) take a spill-free
-# form. Rows (lo, hi, norm, knob update) per T on the items axis; norm True = a norm-on call, False = norm off.
-# With the in-kernel new-Gram TiledMma (FP8_48_GRAM_MMA_LOCAL) every T4 build is spill-free at -O3 except the rows here
-# (B200 H80 census, 4.8): T4 161-400 norm on spills 9 / 7 LDL / STL at -O3 (fused_v_addr "solve": 0), T4 1-240 norm off
-# 6 / 3 (-O2: 0), T7 up to 49 / 10 (-O2: 0); at T4 563-640 norm on fused_conv_row_mask clears it at -O3.
-# B200 H80 fused, no table, placed (decision sets), post vs the -O2 rows these replace: T4 B3 norm on -4.9 %, B40 norm
-# on -2.9 %, B12 norm on / off -1.9 / -2.6 %, B40 norm off -0.9 %; B1 / B2 norm on -O3 +0.2 / +0.4 % (ties; -O2 dropped).
-# T4 4160-8960 norm on: the knob table's fused_gate_tables_on_math_warp (a 16-bit row) costs 16 % on FP8 at either DSL;
-# off spills on 4.8 without the in-kernel Gram MMA (24 / 9), spill-free with it: post T4 B64 / B96 -13.8 / -13.4 %, layer
-# -4.9 / -5.2 % (norm off at T4 compiles the same SASS either way). Rows outside FP8_FUSED_ITEMS are for forced-fused
-# plans (fused=True).
-FP8_FUSED_48_SPILL_FIX = {
-    "sm_100": {
-        4: ((161, 400, True, {"fused_v_addr": "solve"}), (563, 640, True, {"fused_conv_row_mask": True}),
-            (4160, 8960, True, {"fused_gate_tables_on_math_warp": False}), (1, 240, False, _PTXAS_O2)),
-        7: ((1201, 2000, True, _PTXAS_O2), (1121, 2000, False, _PTXAS_O2)),
-    },
     "sm_103": {},
 }
 
@@ -29510,88 +28662,9 @@ def fp8_gram_mma_local(arch):
     return arch in FP8_48_GRAM_MMA_LOCAL and dsl_version() >= (4, 8)
 
 
-def fp8_fused_48_spill_fix(arch, tokens, items, norm):
-    """The FP8 fused knob update of FP8_FUSED_48_SPILL_FIX at (T, items, norm on / off), or None; None on CuTe DSL
-    before 4.8 (the rows fix 4.8 spills; 4.6.2 builds stay as tuned)."""
-    from .host import dsl_version
-    if dsl_version() < (4, 8):
-        return None
-    return next((d for lo, hi, n, d in FP8_FUSED_48_SPILL_FIX.get(arch, {}).get(tokens, ())
-                 if lo <= items <= hi and n == bool(norm)), None)
-
-
-def fp8_fused_flush_min_ct(arch, tokens, items):
-    """Whether an FP8 fused launch compiles flush_min in (FP8_FUSED_FLUSH_MIN_CT; knob fused_fp8_flush_min_ct)."""
-    return any(lo <= items <= hi for lo, hi in FP8_FUSED_FLUSH_MIN_CT.get(arch, {}).get(tokens, ()))
-
-
 def fp8_fused_work_table(arch, tokens, items):
     """Whether an FP8 fused launch takes the caller's work table at `items` (FP8_FUSED_WORK_TABLE)."""
     return any(lo <= items <= hi for lo, hi in FP8_FUSED_WORK_TABLE[arch].get(tokens, ()))
-
-
-def fp8_fused_delta(arch, tokens, items, heads=None):
-    """(norm placement or None, fused knob update) of an FP8 fused call (FP8_FUSED_DELTA), or None. A row's optional
-    fifth field is the least head count it applies to (heads=None: any row)."""
-    return next(((r[2], r[3]) for r in FP8_FUSED_DELTA[arch].get(tokens, ())
-                 if r[0] <= items <= r[1] and (heads is None or heads >= (r[4] if len(r) > 4 else 1))), None)
-
-
-def fp8_separate_delta(arch, tokens, items, heads=None):
-    """(conv set or None, conv update) of an FP8 (float8_e4m3fn) separate call (FP8_SEPARATE_DELTA), or None. A row's
-    optional fifth field is the least head count it applies to (heads=None: any row)."""
-    return next(((r[2], r[3]) for r in FP8_SEPARATE_DELTA[arch].get(tokens, ())
-                 if r[0] <= items <= r[1] and (heads is None or heads >= (r[4] if len(r) > 4 else 1))), None)
-
-
-def fp8_fused_update(arch, tokens, items, heads, knobs, norm):
-    """An FP8 fused knob set from a 16-bit one (FP8_FUSED_HEADS' row): FP8_FUSED_DELTA's update, then the FP8 knob
-    rows (evict-first, W1 ports, flush_min, the two-rounding D, TMEM hoist, early U scales, phase form and roles, the DSL 4.8
-    spill fixes and the small-batch updates; norm: a norm-on call). Not the in-kernel new-Gram MMA (_select_fp8)."""
-    knobs = dict(knobs)
-    fdelta = fp8_fused_delta(arch, tokens, items, heads)
-    if fdelta is not None:
-        knobs.update(fdelta[1])
-    if arch in FP8_FUSED_EVICT_FIRST_ARCHS and "fused_state_evict_first" not in knobs:
-        knobs["fused_state_evict_first"] = "waves"
-    w1_off = fp8_fused_bal_w1_off(arch, tokens, items)
-    if w1_off is not None:
-        knobs["fused_fp8_w1_ports_balance_off"] = w1_off
-    if fp8_fused_flush_min_ct(arch, tokens, items):
-        knobs["fused_fp8_flush_min_ct"] = True
-    if fp8_fused_fad(arch, tokens, items):
-        knobs["fused_fp8_fad"] = True
-    if fp8_fused_tmem_hoist(arch, tokens, items):
-        knobs["fused_fp8_tmem_hoist"] = True
-    if fp8_fused_uscale_early(arch, tokens, items):
-        knobs["fused_fp8_u_scale_early"] = True
-    phase = fp8_fused_phase(arch, tokens, items, heads)
-    if phase is not None:
-        knobs["fused_fp8_phase"] = phase
-        roles = fp8_fused_phase_roles(arch, tokens, items)
-        if roles is not None:
-            knobs["fused_fp8_phase_roles"] = roles
-    fix = fp8_fused_48_spill_fix(arch, tokens, items, norm)
-    if fix is not None:
-        knobs.update(fix)                                       # (DSL 4.8 spills)
-    small = fp8_fused_small_b(arch, tokens, items, norm, heads)
-    if small is not None:
-        knobs.update(small)                                     # (below about one wave)
-    return knobs
-
-
-def fp8_separate_update(arch, tokens, items, heads, conv, gdp):
-    """FP8 separate options from 16-bit ones: FP8_SEPARATE_DELTA on the conv, the GDP options every FP8 separate plan
-    adds (fp8_separate_gdp_update) and FP8_SEPARATE_ISD_FROM. Not the in-kernel new-Gram MMA (_select_fp8)."""
-    conv, gdp = dict(conv), dict(gdp)
-    delta = fp8_separate_delta(arch, tokens, items, heads)
-    if delta is not None:
-        conv = dict(delta[0] if delta[0] is not None else conv, **delta[1])   # the FP8 conv set / update
-    gdp.update(fp8_separate_gdp_update(arch, tokens))
-    isd_from = FP8_SEPARATE_ISD_FROM.get(arch, {}).get(tokens)
-    if isd_from is not None and items >= isd_from and gdp.get("column_inverse"):
-        gdp["inverse_branchless_select"] = True
-    return conv, gdp
 
 
 def tuned_heads(heads):

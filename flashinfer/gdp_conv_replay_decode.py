@@ -193,7 +193,7 @@ def gdp_conv_replay(
         Rows whose state_indices value is <= null_block_id are padding (-1: the negative values; 0: also slot 0).
         Compiled in.
     workspace : torch.Tensor, optional
-        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H)`] scratch for the conv -> GDP pair's
+        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H, state.dtype)`] scratch for the conv -> GDP pair's
         intermediates; allocated per call if None. workspace_bytes is a multiple of 256, so workspaces carved back to
         back from an aligned buffer stay aligned. Contents are scratch (on multi-wave launches the GDP drops the Q / V
         lines from L2 without write-back). In use until the step's kernels finish on the stream: calls that may run
@@ -293,12 +293,9 @@ def gdp_conv_replay(
       kernels (about 2 s on a B200). Different B, H and T therefore can compile different variants: warm up at every
       batch size and shape you will call or capture, before CUDA graph capture; a warm-up at one B does not cover
       other batch sizes in general. The calls are graph-capturable and do not synchronize.
-    - Inside FlashInfer the 16-bit kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and
-      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError (unless
-      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process). The float8_e4m3fn kernels
-      compile in process, without the disk cache: each new process compiles them again, also under
-      FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 / FP32
-      states only: float8_e4m3fn calls are not traced.
+    - Inside FlashInfer the kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and with
+      FLASHINFER_DISABLE_JIT=1 a call whose kernels are not cached raises MissingJITCacheError (unless
+      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process); every state dtype alike.
     - Host cost of an eager call (B200): about 120 / 210 us (fused / separate pair; float8_e4m3fn state about
       190 / 330 us) for the first call of a form (options, shapes, strides, dtypes, device; with a float8_e4m3fn
       state also `scale`), plus compilation on first use; later calls of the same form about 10-17 us through a
@@ -481,7 +478,9 @@ def ring_start_modulus(
 
 
 @flashinfer_api
-def workspace_bytes(tokens: int, batch_size: int, heads: int, fp8: bool = False) -> int:
+def workspace_bytes(
+    tokens: int, batch_size: int, heads: int, state_dtype: torch.dtype = torch.float16
+) -> int:
     """Bytes of the optional ``workspace`` of ``gdp_conv_replay``.
 
     Parameters
@@ -492,8 +491,10 @@ def workspace_bytes(tokens: int, batch_size: int, heads: int, fp8: bool = False)
         B, the requests of the step.
     heads : int
         H, the GDP heads.
-    fp8 : bool, default False
-        The size for a float8_e4m3fn state (the FP8 path's intermediates: E4M3 Q codes and their scales).
+    state_dtype : torch.dtype, default torch.float16
+        The checkpoint dtype of the calls: torch.float16, torch.bfloat16 and torch.float32 take the same size,
+        torch.float8_e4m3fn the FP8 path's intermediates (E4M3 Q codes and their scales); another dtype raises
+        ValueError.
 
     Returns
     -------
@@ -507,7 +508,7 @@ def workspace_bytes(tokens: int, batch_size: int, heads: int, fp8: bool = False)
     ValueError
         tokens outside 1..8.
     """
-    return _op.workspace_bytes(tokens, batch_size, heads, fp8)
+    return _op.workspace_bytes(tokens, batch_size, heads, state_dtype)
 
 
 @flashinfer_api

@@ -251,14 +251,22 @@ def gdp_gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, ep
     return out
 
 
-def workspace_bytes(tokens: int, batch_size: int, heads: int, fp8: bool = False) -> int:
-    """Bytes of the optional `workspace` of a step of T tokens, B requests and H heads: the separate pair's
-    intermediates (q, v, gate values; pair.workspace_layout; fp8: the FP8 path's, E4M3 Q codes and their scales). A
-    larger workspace also works; the fused kernel uses none. A caller's workspace must be 128-B aligned;
-    workspace_bytes is a multiple of 256, so workspaces carved back to back from an aligned buffer stay aligned."""
+# The state dtypes workspace_bytes accepts (the op's state dtypes).
+WORKSPACE_STATE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float8_e4m3fn)
+
+
+def workspace_bytes(tokens: int, batch_size: int, heads: int, state_dtype: torch.dtype = torch.float16) -> int:
+    """Bytes of the optional `workspace` of a step of T tokens, B requests and H heads with a `state_dtype` checkpoint:
+    the separate pair's intermediates (q, v, gate values; pair.workspace_layout). FP16 / BF16 / FP32 states take the
+    same size; torch.float8_e4m3fn the FP8 path's (E4M3 Q codes and their scales). A larger workspace also works; the
+    fused kernel uses none. A caller's workspace must be 128-B aligned; workspace_bytes is a multiple of 256, so
+    workspaces carved back to back from an aligned buffer stay aligned. Raises ValueError for T outside 1..8 or
+    another state_dtype."""
     if not 1 <= int(tokens) <= 8:
         raise ValueError("tokens 1..8")
-    return workspace_layout(int(batch_size), int(tokens), int(heads), bool(fp8))[1]
+    if state_dtype not in WORKSPACE_STATE_DTYPES:
+        raise ValueError(f"state_dtype: one of {WORKSPACE_STATE_DTYPES}, got {state_dtype!r}")
+    return workspace_layout(int(batch_size), int(tokens), int(heads), state_dtype == torch.float8_e4m3fn)[1]
 
 
 def _check_call(x, ab, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_hist,
@@ -349,11 +357,10 @@ def _validate_values(inputs, out, workspace, *, tokens, null_block_id, hist_layo
 def _scale_tail(norm, state_scale, k_scale=None, u_scale=None, work_table=None):
     """The separate pair's arguments after flush_min: the gated norm's (z, weight) and, on the FP8 path, the state's,
     the K history's and the U history's row scales ((None, None) for the norm when off; gdp.fp8_tail), then the work
-    table when given."""
+    table (None when off: every launch passes every parameter, host.norm_call_args)."""
     if state_scale is None:
         return tuple(norm)
-    return (tuple(norm) or (None, None)) + (state_scale, k_scale, u_scale) + (
-        () if work_table is None else (work_table,))
+    return (tuple(norm) or (None, None)) + (state_scale, k_scale, u_scale, work_table)
 
 
 def check_k_hist_dtype(k_hist, state):
@@ -520,8 +527,9 @@ class _Launcher:
                     or u_scale.dim() != 4 or u_scale.shape[0] != pool:
                 return None
             state, k_hist, u_hist = state.view(torch.uint8), k_hist.view(torch.uint8), u_hist.view(torch.uint8)
-            # the trailing scale arguments (fused.fused_tail / _scale_tail; K takes u_scale's tensor, never read)
-            norm = (tuple(norm) or (None, None)) + (state_scale, u_scale, u_scale)
+            # the trailing scale arguments and no work table (fused.fused_tail / _scale_tail; K takes u_scale's
+            # tensor, never read)
+            norm = (tuple(norm) or (None, None)) + (state_scale, u_scale, u_scale, None)
             scale = self.q_mul
         # int32 / int64 metadata exactly (the compiled checks also accept uint32 / uint64)
         if select_kernels is not self.select or self.hist_layout != hist_layout \
@@ -736,7 +744,7 @@ def gdp_conv_replay(
         Rows whose state_indices value is <= null_block_id are padding (-1: the negative values; 0: also slot 0).
         Compiled in.
     workspace : torch.Tensor, optional
-        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H)`] scratch for the conv -> GDP pair's
+        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H, state.dtype)`] scratch for the conv -> GDP pair's
         intermediates; allocated per call if None. workspace_bytes is a multiple of 256, so workspaces carved back to
         back from an aligned buffer stay aligned. Contents are scratch (on multi-wave launches the GDP drops the Q / V
         lines from L2 without write-back). In use until the step's kernels finish on the stream: calls that may run
@@ -836,12 +844,9 @@ def gdp_conv_replay(
       kernels (about 2 s on a B200). Different B, H and T therefore can compile different variants: warm up at every
       batch size and shape you will call or capture, before CUDA graph capture; a warm-up at one B does not cover
       other batch sizes in general. The calls are graph-capturable and do not synchronize.
-    - Inside FlashInfer the 16-bit kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and
-      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError (unless
-      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process). The float8_e4m3fn kernels
-      compile in process, without the disk cache: each new process compiles them again, also under
-      FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 / FP32
-      states only: float8_e4m3fn calls are not traced.
+    - Inside FlashInfer the kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and with
+      FLASHINFER_DISABLE_JIT=1 a call whose kernels are not cached raises MissingJITCacheError (unless
+      FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 is also set, which compiles them in process); every state dtype alike.
     - Host cost of an eager call (B200): about 120 / 210 us (fused / separate pair; float8_e4m3fn state about
       190 / 330 us) for the first call of a form (options, shapes, strides, dtypes, device; with a float8_e4m3fn
       state also `scale`), plus compilation on first use; later calls of the same form about 10-17 us through a
@@ -966,8 +971,8 @@ def gdp_conv_replay(
     diagnostic_u = _unused_diagnostic_u(batch_size, tokens, heads, x.device)
     need = workspace_layout(batch_size, tokens, heads, fp8)[1]
     if workspace is not None and not _workspace_ok(workspace, need, x.device):
-        raise ValueError(f"workspace must be a contiguous 128-B aligned uint8 tensor of >= workspace_bytes(T, B, H"
-                         f"{', fp8=True' if fp8 else ''}) = {need} bytes on x's device")
+        raise ValueError(f"workspace must be a contiguous 128-B aligned uint8 tensor of >= workspace_bytes(T, B, H, "
+                         f"state.dtype) = {need} bytes on x's device")
     check_k_hist_dtype(k_hist, state)
     check_u_scale(u_scale, u_hist, state)
     if fp8_scale_fit not in ("norm", "lsq"):

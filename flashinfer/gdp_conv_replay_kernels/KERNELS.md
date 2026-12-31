@@ -333,8 +333,8 @@ Materialize and `gdp_gated_rmsnorm` have no B-derived choice.
 
 FP8 builds (float8_e4m3fn state: the fused kernel, the separate GDP and the pair's host function) keep B static: every
 layout but the pool tensors' slot count is compiled in, and so is the item count (`grid_ctas`), which the FP8 path
-order and its SMEM table read at trace time. Each B therefore compiles its own FP8 build (about 2 s on a B200), in
-process: the FP8 builds do not go to FlashInfer's disk cache (`host.compile_kernel` without a cache key).
+order and its SMEM table read at trace time. Each B therefore compiles its own FP8 build (about 2 s on a B200); like
+the 16-bit builds, it goes to FlashInfer's disk cache with B in its entry's key (`host.compile_kernel`).
 
 The retire (`_retire_item`) ends every item in every role, padding items included: all prior waits and async
 completions observed, then named barrier 2 (or the `item_retire` mbarrier on the small-batch path). After it every
@@ -380,7 +380,7 @@ Per item (CLC loop):
 - Math: warp 2 loads log_alpha, the history g values and builds the tables (`_gate_inputs`, `_gate_tables`), arrive
   barrier 11; wait `gram_done`, sync barrier 6; D (`_build_d`) after `u_full` (fused float8_e4m3fn at
   `FusedConvGdpKernel.FP8_D_EARLY_T` = T2..T8, early D: the non-flush D, and at `FP8_D_EARLY_FLUSH_T` = T5 / T6 (and
-  where the knob `fused_fp8_d_early_flush` is set: fused T2 up to 7680 items at H >= 60, an `FP8_FUSED_DELTA` row)
+  where an FP8 table row sets the knob `fused_fp8_d_early_flush`)
   the flush D too, is built right after `gate_tables_ready` and `u_full`, BEFORE the Gram waits: FP8's TMEM A is cols
   0..31, so D's cols 32.. are not read by the new / history Gram; it fills the math warps' wait behind the
   spec-literal `s2t_done`); non-flush: warp 3 stores the history Gram to SC; arrive barrier 5; flush: fold drain
@@ -561,22 +561,18 @@ The FP8 path is a set of `cutlass.const_expr` branches on `state_fp8` inside the
   `_fp8_u_quant_xpose` on the wide panel). `_build_d` reads the old U codes by ldmatrix .b8 and the U scale rides on
   the history weights (`_gate_tables`). The flush D is built in the two-rounding form fl16(fl16(c) x code)
   (`GdpStages.FP8_D_SINGLE_ROUNDING` = False; True builds the single-rounding D everywhere).
-- **Compiles.** `Fp8GdpEntry`, `Fp8ConvEntry`, `Fp8PairEntry` and `Fp8FusedEntry` compile with B static and no disk
-  cache; the 16-bit entries are unchanged.
+- **Compiles.** `Fp8GdpEntry`, `Fp8ConvEntry`, `Fp8PairEntry` and `Fp8FusedEntry` compile with B static (B in the
+  compile key; "Batch plan" above); the 16-bit entries take B at run time.
 - **Dispatch.** `dispatch._select(..., fp8=True)` (`_select_fp8`). Norm on: the complete plans of
   `FP8_GATED_NORM_TABLE_SM100` / `_SM103` (the form and head buckets of `GATED_NORM_TABLE_SM100` / `_SM103`: family,
   fused knob set, separate options per T, bucket and item range), with `FP8_GATED_NORM_LAYOUT` for the canonical
   history layout. Norm off: the norm-on plan of the same call without the norm (no placement; the norm-only knobs and
   options of `FP8_NORM_ONLY_OPTIONS` dropped; no PDL trigger or grid for a standalone norm). On sm_103, a head bucket
-  outside `FP8_GATED_NORM_OWN_HEADS` takes the sm_100 plan where that plan is fused, norm on and off. The tables were
-  built from the 16-bit norm-on plans with the FP8 rules: the family `FP8_FUSED_ITEMS`, a fused plan the H80 16-bit
-  knob set with `fp8_fused_update` (`FP8_FUSED_DELTA`, `FP8_FUSED_FAD`, `FP8_FUSED_PHASE`, `FP8_FUSED_SMALL_B`,
-  `FP8_FUSED_48_SPILL_FIX` on DSL >= 4.8, ...), a separate plan the 16-bit one with `fp8_separate_update`
-  (`FP8_SEPARATE_DELTA`, ...); plans do not read these rules. Rows of `FP8_FUSED_ITEMS`, `FP8_FUSED_PHASE` and
-  `FP8_FUSED_SMALL_B` may carry a least and a most head count after their other fields (`dispatch._fp8_heads_in`;
-  None = no bound). Every FP8 plan adds the plan fields `FP8_PDL_TRIGGER`, `FP8_FUSED_WORK_TABLE` and
-  `FP8_NORM_GRID` (norm off: trigger "none", grid None) and, on DSL >= 4.8, the in-kernel new-Gram MMA (`FP8_48_GRAM_MMA_LOCAL`). A caller-built work table (`work_table.py`) is a private benchmarking
-  path (`op._fp8_private_options`), not part of the API.
+  outside `FP8_GATED_NORM_OWN_HEADS` takes the sm_100 plan where that plan is fused, norm on and off. Every FP8
+  plan adds the plan fields `FP8_PDL_TRIGGER`, `FP8_FUSED_WORK_TABLE` and `FP8_NORM_GRID` (a table row's
+  `FP8_TABLE_PLAN_KEYS` replace them; norm off: trigger "none", grid None) and, on DSL >= 4.8, the in-kernel new-Gram
+  MMA (`FP8_48_GRAM_MMA_LOCAL`). A caller-built work table (`work_table.py`) is a private benchmarking path
+  (`op._fp8_private_options`), not part of the API.
 - **Not on FP8 yet.** `materialize.py` (prefix caching) raises NotImplementedError for a float8_e4m3fn state.
 
 ## Appendix: terms

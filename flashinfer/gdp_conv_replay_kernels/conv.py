@@ -82,7 +82,7 @@ than vec 8, so K / Q may differ by 1 ulp between the two):
   meta_early             (no record table) the request's six metadata words are gathered in one batch at kernel entry
                          and the record words a caller table would carry (x_0's conv row, the K window's first slot) are
                          derived there; every path then runs its record form. Default off (16-bit and FP8 rows
-                         without it compile the code as before). Pays on the plain regs path, where the metadata
+                         without it compile the code without the early gathers). Pays on the plain regs path, where the metadata
                          loads otherwise sit behind the role branch and the bank word behind the active test; the
                          hoisted path already gathers the six words at entry (its derivation stays after the weight
                          loads there, which the entry derivation loses).
@@ -137,7 +137,7 @@ KQ_FIXED_SCALE_MAX = 1.0
 # are left out: there the rowpair form spills at B64 / B128 (64 registers, 2 LDL / 1 STL; the zero-extend form: 70 / 68
 # registers, no spill).
 KQ_FIXED_ROWPAIR_T = (1, 2, 3, 4, 7, 8)
-# the conv option kq_rowpair_nt (FP8_SEPARATE_DELTA's T6 group-1 row at H >= 20) also takes the rowpair form,
+# the conv option kq_rowpair_nt (FP8 separate T6 group-1 rows at H >= 20) also takes the rowpair form,
 # but only in builds without a caller record table (rec / rec_aos; a 'perm' table never reaches the conv, so perm-table
 # calls take it too): the group-1 T6 conv does not spill with it (64 registers, 0 LDL /
 # STL). Post, separate T6 without the table: H80 B128 -0.50 % (placed, better), B64 / B512 -0.63 / -0.65 %, H20 B512
@@ -146,7 +146,7 @@ KQ_FIXED_ROWPAIR_T = (1, 2, 3, 4, 7, 8)
 # with the fixed K / Q grid the conv stores NO K / Q row scales (k_scale / q_scale are neither written nor read: the GDP
 # takes the constant, GdpStages.fp8_kq_free_x / _hist). k_scale stays an accepted pool tensor whose contents are ignored
 # (the stored-format contract: every K / Q row's scale is fl32(1/448), implied). False: the conv stores fl32(1/448)
-# per row as before.
+# per row.
 KQ_FIXED_SCALE_STORE = False
 # The FP8 conv implements the fixed-grid form only (KQ_FIXED_SCALE on, KQ_FIXED_SCALE_STORE off): it has no row-amax
 # quantizer and stores no row scales (gdp_stages / fused / the tests read both flags).
@@ -1394,7 +1394,7 @@ def prepare_conv(x, conv_weight, conv_state, q_buf, k_ring, v_buf, state_indices
     codes, q_scale FP32 [B, H, T] and k_scale FP32 [pool, H, R, 3] (check_kq_scales) the row-scale tensors (neither
     read nor written with the fixed K / Q grid); kq_dump (test only): FP32 [B, H, T, 4, 128], the values before the
     quantizer (row 0 Q, 1..3 K u0..u2) of the stored tokens.
-    FP8 builds compile Fp8ConvEntry in process (no disk cache)."""
+    FP8 builds compile Fp8ConvEntry; its launch arguments end with the work table's pointer (None without one)."""
     T = int(tokens)
     heads = q_buf.shape[1]
     banked = ring_layout == "banked"
@@ -1481,8 +1481,8 @@ def prepare_conv(x, conv_weight, conv_state, q_buf, k_ring, v_buf, state_indices
             gate_prep_ctas, stream)
     if kq_fp8:
         args += (k_scale.data_ptr(), q_scale.data_ptr(), None if kq_dump is None else kq_dump.data_ptr())
-        if wt_rec:
-            args += (work_table.data_ptr(),)
+        # the work table's pointer, None when off (every launch passes every parameter: host.compile_kernel)
+        args += (work_table.data_ptr() if wt_rec else None,)
     if key not in _KERNELS:
         _KERNELS[key] = RingConvKernel(
             T, R, pdl_wait=pdl_wait, trigger=trigger, channels_per_thread=int(cfg["channels_per_thread"]),
@@ -1509,13 +1509,13 @@ def prepare_conv(x, conv_weight, conv_state, q_buf, k_ring, v_buf, state_indices
                           for i, t in enumerate(gate_pointers)),
                         Int32(gate_prep_ctas))
         if kq_fp8:
-            # FP8: Fp8ConvEntry (the trailing row-scale / dump / work-table pointers), compiled in process.
+            # FP8: Fp8ConvEntry (the trailing row-scale / dump / work-table pointers).
             fp8_args = (_gmem_ptr(k_scale, Float32), _gmem_ptr(q_scale, Float32),
                         None if kq_dump is None else _gmem_ptr(kq_dump, Float32))
             if wt_rec:
                 fp8_args += (_gmem_ptr(work_table, Int32),)
             _COMPILED[key] = compile_ffi(Fp8ConvEntry(_KERNELS[key]), compile_arch(capability), *compile_args,
-                                         make_fake_stream(), *fp8_args)
+                                         make_fake_stream(), *fp8_args, cache_key=("conv", key))
         else:
             _COMPILED[key] = compile_ffi(_KERNELS[key], compile_arch(capability), *compile_args, make_fake_stream(),
                                          cache_key=("conv", key))
