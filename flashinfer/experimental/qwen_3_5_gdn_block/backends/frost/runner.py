@@ -4,9 +4,12 @@
 ``FrostGdnVerify`` (verify, per-token state layout: ``journal=False``).
 
 The wrappers compile per binding (their ``key``: step shape, strides, launch policy) and own their output buffers per
-row count. A runner owns one wrapper, binds the caller's FP8 output (and BF16 output when asked) into the wrapper's
-output slots before each launch, and shares the compiled kernels with every runner whose wrapper compiles the same
-code: the wrappers' keys leave out the device, ``eps`` and the parameter dtypes, so those key the shared table.
+row count. The kernels write both an FP8 and a BF16 output: before each launch a runner binds the caller's output
+(FP8 or BF16) into the wrapper's output slot of that type and its own scratch buffer into the other (with a unit scale
+when the caller's output is BF16, which has no scale), or, next to an FP8 output, the caller's deprecated
+``out_bf16`` into the BF16 slot. Runners share the compiled kernels with every runner whose
+wrapper compiles the same code: the wrappers' keys leave out the device, ``eps`` and the parameter dtypes, so those
+key the shared table.
 """
 
 from __future__ import annotations
@@ -31,6 +34,30 @@ def _shared_compiled(spec: Qwen35GdnPlanSpec) -> Dict[tuple, Any]:
         return _COMPILED.setdefault(key, {})
 
 
+class _Outputs:
+    """The wrapper's two output slots and the runner's scratch buffers behind them."""
+
+    def __init__(self, buffers: dict, device: torch.device):
+        self.buffers = buffers
+        self.scratch_fp8 = buffers["qout"]
+        self.scratch_bf16 = buffers["out"]
+        self.unit_scale = torch.ones(1, dtype=torch.float32, device=device)
+
+    def scale(self, x: Qwen35GdnInputs) -> torch.Tensor:
+        return self.unit_scale if x.out_scale is None else x.out_scale
+
+    def bind(self, x: Qwen35GdnInputs) -> None:
+        """The caller's output into its slot; the other slot gets ``out_bf16`` when set (FP8 ``out`` only), else
+        scratch."""
+        if x.out.dtype == torch.bfloat16:
+            self.buffers["qout"], self.buffers["out"] = self.scratch_fp8, x.out
+        else:
+            self.buffers["qout"] = x.out
+            self.buffers["out"] = (
+                self.scratch_bf16 if x.out_bf16 is None else x.out_bf16
+            )
+
+
 def _not_compiled(form: str) -> RuntimeError:
     return RuntimeError(
         f"qwen_3_5_gdn_block (frost, {form}): no kernel is compiled for this binding (its strides); run the same "
@@ -44,7 +71,7 @@ class FrostDecodeRunner:
         self.kernel = FrostGdnConsumer(spec.device, spec.geometry.norm_eps)
         self.kernel.compiled = _shared_compiled(spec)
         self.buffers = self.kernel.outputs(spec.rows)
-        self.scratch_bf16 = self.buffers["out"]
+        self.outputs = _Outputs(self.buffers, spec.device)
 
     def _args(self, x: Qwen35GdnInputs) -> tuple:
         return (
@@ -58,7 +85,7 @@ class FrostDecodeRunner:
             x.state_indices,
             x.z,
             x.norm_weight,
-            x.out_scale,
+            self.outputs.scale(x),
             x.hidden,
             x.ba_weight,
         )
@@ -71,10 +98,7 @@ class FrostDecodeRunner:
         rows, x, cs, state, z = args[0], args[1], args[2], args[6], args[8]
         if self.kernel.key(rows, x, cs, state, z) not in self.kernel.compiled:
             raise _not_compiled("decode")
-        self.buffers["qout"] = inputs.out
-        self.buffers["out"] = (
-            self.scratch_bf16 if inputs.out_bf16 is None else inputs.out_bf16
-        )
+        self.outputs.bind(inputs)
         self.kernel(*args)
 
 
@@ -94,7 +118,7 @@ class FrostVerifyRunner:
         )
         self.kernel.compiled = _shared_compiled(spec)
         self.buffers = self.kernel.outputs(spec.rows)
-        self.scratch_bf16 = self.buffers["out"]
+        self.outputs = _Outputs(self.buffers, spec.device)
 
     def _args(self, x: Qwen35GdnInputs) -> tuple:
         return (
@@ -109,7 +133,7 @@ class FrostVerifyRunner:
             x.cu_seqlens,
             x.num_accepted_tokens,
             x.norm_weight,
-            x.out_scale,
+            self.outputs.scale(x),
             x.conv_state,
             x.conv_weight,
         )
@@ -128,10 +152,7 @@ class FrostVerifyRunner:
         qkv, z, state, indices, cs = args[0], args[1], args[6], args[7], args[12]
         if self.kernel.key(qkv, z, state, indices, cs) not in self.kernel.compiled:
             raise _not_compiled("verify")
-        self.buffers["qout"] = inputs.out
-        self.buffers["out"] = (
-            self.scratch_bf16 if inputs.out_bf16 is None else inputs.out_bf16
-        )
+        self.outputs.bind(inputs)
         self.kernel(self.spec.rows, self.spec.requests, *args)
 
 

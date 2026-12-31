@@ -650,6 +650,7 @@ def test_host_entries_launch_on_the_current_stream(name):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+@pytest.mark.gpu_resources(count=2)
 @requires_sm100
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second CUDA device")
 @pytest.mark.parametrize(

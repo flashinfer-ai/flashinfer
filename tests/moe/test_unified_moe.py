@@ -4729,6 +4729,10 @@ class TestFusedSharedExpertsBackendGating:
             if r.supports_fused_shared_experts
         }
         assert supporting == {
+            "ColonelsRunnerBF16",
+            "ColonelsRunnerFP8",
+            "SM80Mxfp4Runner",
+            "SM80Nvfp4Runner",
             "TrtllmFp4RoutedRunner",
             "TrtllmFp8BlockRunner",
         }, (

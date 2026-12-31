@@ -4,7 +4,9 @@ from dataclasses import dataclass
 
 import torch
 
-from b12x._lib.quant.block_codec import block_codec
+from b12x._lib.quant.block_codec import (
+    block_codec,
+)
 
 
 @dataclass(frozen=True)

@@ -1132,7 +1132,9 @@ class Sm100DenseGemmBf16Fp4Kernel:
                         group_idx = cutlass.Int32(group_count)
                         distance_to_boundary = cutlass.Int32(-1)
                         if is_dense_tile:
-                            route_start = route_tile_idx * self.cta_tile_shape_mnk[1]
+                            route_start = cutlass.Int32(
+                                route_tile_idx * self.cta_tile_shape_mnk[1]
+                            )
                             group_idx = cutlass.Int32(0)
                             distance_to_boundary = dense_n - route_start
                         with cute.arch.elect_one():
@@ -1187,7 +1189,9 @@ class Sm100DenseGemmBf16Fp4Kernel:
                         group_idx = cutlass.Int32(group_count)
                         distance_to_boundary = cutlass.Int32(-1)
                         if not_last_tile:
-                            route_start = route_tile_idx * self.cta_tile_shape_mnk[1]
+                            route_start = cutlass.Int32(
+                                route_tile_idx * self.cta_tile_shape_mnk[1]
+                            )
                             group_idx = cutlass.Int32(0)
                             distance_to_boundary = dense_n - route_start
                         cur_sTile_info = sTile_info[
@@ -1235,7 +1239,7 @@ class Sm100DenseGemmBf16Fp4Kernel:
                             group_idx = cutlass.Int32(group_count)
                             distance_to_boundary = cutlass.Int32(-1)
                             if is_dense_tile:
-                                route_start = (
+                                route_start = cutlass.Int32(
                                     route_tile_idx * self.cta_tile_shape_mnk[1]
                                 )
                                 group_idx = cutlass.Int32(0)

@@ -39,6 +39,12 @@ MAX_SPLITS_KV = 128
 MAX_SWAPS_TILE_SIZE_Q = 32
 
 
+# Widest Q tile, in Q rows per KV head, with an FP8 E4M3 K/V band transform
+# for BF16 Q: the fixed-Q Q64 KeepsMmaAb tile is the one measured and tested.
+# Planning refuses wider groups and the group recommendation stays within it.
+MAX_FP8_TRANSFORM_TILE_SIZE_Q = 64
+
+
 # Widest group, in Q rows per KV head, for which the D256 policy takes a
 # SwapsMmaAb recipe. Measured on GB300 (QToken sparse, real indexer top-k,
 # 0-64K prefix, 1-4096 queries): Swaps Q8/Q16 tiles can beat the 64-row Keeps
@@ -88,16 +94,16 @@ class LatencyModel(NamedTuple):
 # context its last query sees (``mean_route_union_tokens``).
 LATENCY_MODELS = {
     False: LatencyModel(
-        tile_us={64: 2.072, 128: 3.332},
-        item_us={64: 13.834, 128: 16.355},
-        metadata_us={4: 8.156, 8: 10.829, 16: 12.911, 32: 18.033},
-        reduce_us=1.861,
+        tile_us={64: 1.68, 128: 1.98},
+        item_us={64: 9.80, 128: 11.80},
+        metadata_us={4: 5.80, 8: 7.20, 16: 8.40, 32: 13.80},
+        reduce_us=0.45,
     ),
     True: LatencyModel(
-        tile_us={64: 1.446, 128: 2.232},
-        item_us={64: 9.827, 128: 12.048},
-        metadata_us={4: 5.898, 8: 9.522, 16: 11.238, 32: 14.935},
-        reduce_us=0.718,
+        tile_us={64: 1.60, 128: 1.88},
+        item_us={64: 9.50, 128: 11.40},
+        metadata_us={4: 5.70, 8: 7.10, 16: 8.30, 32: 13.60},
+        reduce_us=0.40,
     ),
 }
 
@@ -175,7 +181,8 @@ def prefers_nvfp4_keeps(q_dtype_key: str, group_size: int, heads_q_per_kv: int) 
     recipe's per-K-row softmax over transformed NVFP4, and for groups of more
     than ``SWAPS_MAX_ROWS_D256`` rows. The choice cannot depend on the scale
     layout, which plan() does not see; below that row bound neither recipe
-    wins for both layouts.
+    wins for both layouts. BF16 Q over FP8 E4M3 K/V consults the same rule
+    and therefore always takes Keeps.
     """
     rows = group_size * heads_q_per_kv
     if rows > MAX_SWAPS_TILE_SIZE_Q or group_size > 8:
@@ -184,6 +191,83 @@ def prefers_nvfp4_keeps(q_dtype_key: str, group_size: int, heads_q_per_kv: int) 
     if q_dtype_key == "float8_e4m3fn":
         return group_size >= 5 or rows > SWAPS_MAX_ROWS_D256
     return q_dtype_key == "bfloat16"
+
+
+def cap_nvfp4_prims_cluster_splits(
+    logical_routes: int,
+    multi_processor_count: int,
+    *,
+    group_size: int,
+    split_kv: bool,
+    work_tokens: int,
+    maximum: int,
+) -> tuple[int, int | None]:
+    """Cap NVFP4 BF16-Q split fanout to 1-wave hardware cluster occupancy.
+
+    Returns ``(updated_maximum, forced_splits)``. When ``forced_splits`` is
+    not None, the caller returns that split count directly (multi-wave
+    Cluster-2 DSMEM for large grouped routes or 1-wave L2 fused S=9 when
+    16 routes would otherwise overflow the 15-cluster hardware cap at S=8).
+    """
+    # 1-wave hardware cluster capacities on 152-SM Blackwell (scaled conservatively
+    # by multi_processor_count on smaller SM counts such as 148-SM B200):
+    # S=8 -> 15 clusters, S=6 -> 23, S=5 -> 28, S=4 -> 36, S=3 -> 46, S=2 -> 76.
+    scale = min(1.0, multi_processor_count / 152.0)
+    cap_16 = max(1, int(4 * scale))
+    cap_8 = max(1, int(15 * scale))
+    cap_6 = max(1, int(23 * scale))
+    cap_5 = max(1, int(28 * scale))
+    cap_4 = max(1, int(36 * scale))
+    cap_3 = max(1, int(46 * scale))
+    cap_2 = max(1, int(76 * scale))
+
+    if group_size == 1:
+        if not split_kv:
+            return maximum, None
+        if logical_routes <= cap_16:
+            return min(maximum, 16), None
+        if logical_routes <= cap_8:
+            return min(maximum, 8), None
+        if (
+            logical_routes == cap_8 + 1
+            and maximum >= 9
+            and multi_processor_count >= logical_routes * 9
+        ):
+            # 16 routes x 9 splits = 144 CTAs (1-wave L2 fused; avoids 16-cluster S=8 overflow).
+            return maximum, 9
+        if logical_routes <= cap_6:
+            return min(maximum, 6), None
+        if logical_routes <= cap_5:
+            return min(maximum, 5), None
+        if logical_routes <= cap_4:
+            return min(maximum, 4), None
+        if logical_routes <= cap_3:
+            return min(maximum, 3), None
+        if logical_routes <= cap_2:
+            return min(maximum, 2), None
+        return 1, None
+
+    if logical_routes <= cap_8:
+        return min(maximum, 8), None
+    if logical_routes <= cap_6:
+        return min(maximum, 6), None
+    if logical_routes <= cap_5:
+        return min(maximum, 5), None
+    if logical_routes <= cap_4:
+        return min(maximum, 4), None
+    if logical_routes <= cap_3:
+        return min(maximum, 3), None
+    if logical_routes <= cap_2:
+        return min(maximum, 2), None
+    if (
+        split_kv
+        and group_size >= 8
+        and work_tokens > 4096
+        and (cap_2 < logical_routes <= min(128, max(2 * multi_processor_count, 64)))
+    ):
+        # Multi-wave Cluster-2 DSMEM eliminates wave-quantization stragglers.
+        return maximum, 2
+    return maximum, None
 
 
 def select_sparse_launch(
@@ -251,6 +335,17 @@ def select_sparse_launch(
     def fanout(instances: int) -> int:
         maximum = MAX_SPLITS_KV
         minimum_iterations = MIN_LOOP_ITERS_PER_SPLIT
+        if nvfp4_kv and q_dtype_key == "bfloat16" and group_size >= 2:
+            maximum, forced = cap_nvfp4_prims_cluster_splits(
+                num_routes * num_kv_heads,
+                multi_processor_count,
+                group_size=group_size,
+                split_kv=split_kv,
+                work_tokens=work_tokens,
+                maximum=maximum,
+            )
+            if forced is not None:
+                return forced
         if group_size == 1:
             # Staged FP8 Keeps has one KV tile per iteration, whereas Swaps
             # has two. Preserve a two-tile work floor for FP8 in either recipe:
@@ -264,6 +359,17 @@ def select_sparse_launch(
             maximum = min(
                 maximum, max(1, work_tokens // (TILE_SIZE_KV * minimum_tiles))
             )
+            if nvfp4_kv and q_dtype_key == "bfloat16" and split_kv:
+                maximum, forced = cap_nvfp4_prims_cluster_splits(
+                    num_routes * num_kv_heads,
+                    multi_processor_count,
+                    group_size=1,
+                    split_kv=True,
+                    work_tokens=work_tokens,
+                    maximum=maximum,
+                )
+                if forced is not None:
+                    return forced
         return select_splits_kv(
             seq_len_kv=work_tokens,
             batch_size=num_routes,
@@ -357,8 +463,14 @@ def suggest_sparse_group(
     kv_tokens: int = 0,
     packed_query: bool = False,
     nvfp4_interleaved_kv: bool = False,
+    max_tile_size_q: int = MAX_TILE_SIZE_Q,
 ) -> int:
     """Choose G by an estimated-latency model of the whole sparse call.
+
+    ``max_tile_size_q`` bounds the Q rows per KV head of every candidate
+    (``G * heads_q_per_kv``): TileQ128 by default, and
+    ``MAX_FP8_TRANSFORM_TILE_SIZE_Q`` for BF16 Q over FP8 E4M3 K/V, so the
+    result is a group planning accepts for that cache.
 
     For each legal G (powers of two up to G32 with at most TileQ128 rows),
     the selected recipe's configured split fanout is applied to the group's
@@ -396,8 +508,9 @@ def suggest_sparse_group(
             q_dtype_key=q_dtype_key,
             split_kv=split_kv,
             block_size=block_size,
+            max_tile_size_q=max_tile_size_q,
         )
-    largest = min(MAX_GROUP_SIZE, seq_len_q, MAX_TILE_SIZE_Q // heads_q_per_kv)
+    largest = min(MAX_GROUP_SIZE, seq_len_q, max_tile_size_q // heads_q_per_kv)
     costs = LATENCY_MODELS[bool(nvfp4_interleaved_kv)]
     best_group, best_cost = 1, None
     candidates = sorted({g for g in CANDIDATE_GROUPS if g <= largest} | {largest})
@@ -467,6 +580,7 @@ def suggest_sparse_group_by_coverage(
     q_dtype_key: str,
     split_kv: bool,
     block_size: int,
+    max_tile_size_q: int = MAX_TILE_SIZE_Q,
 ) -> int:
     """Prefer grouping, then splitting; shrink G only for better SM coverage.
 
@@ -474,14 +588,14 @@ def suggest_sparse_group_by_coverage(
     its live rows. A fully-shared per-query KV proxy estimates useful active
     splits, rather than counting every capacity-based split as active. Padding
     breaks ties in wave coverage; it must not keep an otherwise under-filled
-    GPU grouped.
+    GPU grouped. No candidate exceeds ``max_tile_size_q`` Q rows per KV head.
     """
     from ..decode.kernel.selection import (
         compute_runtime_active_splits_kv,
         enumerate_grouped_q_mma_candidates,
     )
 
-    largest = min(8, seq_len_q, MAX_TILE_SIZE_Q // heads_q_per_kv)
+    largest = min(8, seq_len_q, max_tile_size_q // heads_q_per_kv)
     dense_candidates = enumerate_grouped_q_mma_candidates(
         heads_q_per_kv=heads_q_per_kv, seq_len_q=largest
     )

@@ -42,7 +42,7 @@ from cutlass.experimental.task_scheduling.pipeline import (
 )
 from cutlass.experimental.task_scheduling.task import Task
 from cutlass.experimental.task_scheduling.resources import MemoryResource
-from cutlass.experimental.task_scheduling.enums import PipelineType
+from cutlass.experimental.task_scheduling.enums import PipelineType, ScheduleStage
 from cutlass.experimental.task_scheduling.pipeline_group import PipelineGroup
 from cutlass.pipeline.sm100 import PipelineTmaUmma, PipelineUmmaAsync
 
@@ -64,6 +64,9 @@ from .batched_gemm_cga import (
 # ``_leader_cta_gate`` as the producer-gate hook); older TS does not. CgaTask
 # overrides both, so it picks the matching variant at import time.
 _TS_HAS_SELECTED_BODY = hasattr(Task, "_run_selected_body")
+# Newer TS lowers each schedule ``Step`` through step-taking pipeline hooks and
+# ``_run_work``; older TS passes ``(resource, stage_info)`` to per-stage hooks.
+_TS_LOWERS_STEPS = hasattr(Task, "_run_work")
 
 
 class CgaTask(Task):
@@ -93,7 +96,8 @@ class CgaTask(Task):
         super().__init__(*args, **kwargs)
         self.cga_policy = cga_policy
 
-    def _check_leader_cta_signaling(self, resource, signaling_threads, side):
+    def _check_leader_cta_signaling(self, resource, signaling_threads, side="consumer"):
+        # Newer TS checks only consumer waits and passes no ``side``.
         if (
             self.cfg.is_static_persistent
             and resource.name == "WorkQueue"
@@ -105,6 +109,8 @@ class CgaTask(Task):
             assert resource.pipeline_config.cta_layout_vmnk is None
             assert self.run_only_on_cta_id in (None, 0)
             return
+        if _TS_LOWERS_STEPS:
+            return super()._check_leader_cta_signaling(resource, signaling_threads)
         return super()._check_leader_cta_signaling(resource, signaling_threads, side)
 
     @cute.jit
@@ -173,6 +179,11 @@ class CgaTask(Task):
         is_selected = self.is_selected()
         if cutlass.const_expr(_TS_HAS_SELECTED_BODY):
             self._seed_route_slots()
+            # ``Task.__init__`` seeds ``dummy`` with a trace-time constant.
+            # Rebinding it to a runtime value here makes the writes inside the
+            # branch below, and in the Task body, updates rather than PyIR
+            # meta-to-staged promotions.
+            self.dummy = is_selected
 
         if is_selected:
             if cutlass.const_expr(_TS_HAS_SELECTED_BODY):
@@ -220,39 +231,80 @@ class InputTmaTask(CgaTask):
         policy = self._member_policy(resource)
         return policy != CgaPolicy.ALL and policy != self.cga_policy
 
-    @cute.jit
-    def _producer_try_acquire(self, resource, stage_info):
-        if cutlass.const_expr(self._member_needs_gate(resource)):
-            # TS uses an explicit if-result to preserve SSA dominance of the
-            # producer status across the surrounding persistent/K loops.
-            self._producer_try_acquire_if(
-                resource, cga_policy_selected(self.cfg, self._member_policy(resource))
-            )
-        else:
-            Task._producer_try_acquire(self, resource, stage_info)
-
-    @cute.jit
-    def _producer_acquire(self, resource, stage_info):
-        if cutlass.const_expr(self._member_needs_gate(resource)):
-            if cga_policy_selected(self.cfg, self._member_policy(resource)):
-                Task._producer_acquire(self, resource, stage_info)
-        else:
-            Task._producer_acquire(self, resource, stage_info)
-
-    @cute.jit
-    def _producer_work(self, resource, stage_info, work_method, work_kwargs=None):
+    def _issuers_need_gate(self, resource):
         control = self.input_control(resource)
-        if cutlass.const_expr(
+        return (
             control is not None
             and control.issuers != CgaPolicy.ALL
             and control.issuers != self.cga_policy
-        ):
-            if cga_policy_selected(self.cfg, control.issuers):
+        )
+
+    if _TS_LOWERS_STEPS:
+
+        @cute.jit
+        def _producer_try_acquire(self, step):
+            resource = step.memory_resource
+            if cutlass.const_expr(self._member_needs_gate(resource)):
+                if cga_policy_selected(self.cfg, self._member_policy(resource)):
+                    Task._producer_try_acquire(self, step)
+            else:
+                Task._producer_try_acquire(self, step)
+
+        @cute.jit
+        def _producer_acquire(self, step):
+            resource = step.memory_resource
+            if cutlass.const_expr(self._member_needs_gate(resource)):
+                if cga_policy_selected(self.cfg, self._member_policy(resource)):
+                    Task._producer_acquire(self, step)
+            else:
+                Task._producer_acquire(self, step)
+
+        @cute.jit
+        def _run_work(self, step, ctx):
+            resource = step.memory_resource
+            if cutlass.const_expr(
+                step.schedule_stage is ScheduleStage.ProducerWork
+                and self._issuers_need_gate(resource)
+            ):
+                if cga_policy_selected(self.cfg, self.input_control(resource).issuers):
+                    Task._run_work(self, step, ctx)
+            else:
+                Task._run_work(self, step, ctx)
+
+    else:
+
+        @cute.jit
+        def _producer_try_acquire(self, resource, stage_info):
+            if cutlass.const_expr(self._member_needs_gate(resource)):
+                # TS uses an explicit if-result to preserve SSA dominance of the
+                # producer status across the surrounding persistent/K loops.
+                self._producer_try_acquire_if(
+                    resource,
+                    cga_policy_selected(self.cfg, self._member_policy(resource)),
+                )
+            else:
+                Task._producer_try_acquire(self, resource, stage_info)
+
+        @cute.jit
+        def _producer_acquire(self, resource, stage_info):
+            if cutlass.const_expr(self._member_needs_gate(resource)):
+                if cga_policy_selected(self.cfg, self._member_policy(resource)):
+                    Task._producer_acquire(self, resource, stage_info)
+            else:
+                Task._producer_acquire(self, resource, stage_info)
+
+        @cute.jit
+        def _producer_work(self, resource, stage_info, work_method, work_kwargs=None):
+            control = self.input_control(resource)
+            if cutlass.const_expr(self._issuers_need_gate(resource)):
+                if cga_policy_selected(self.cfg, control.issuers):
+                    Task._producer_work(
+                        self, resource, stage_info, work_method, work_kwargs
+                    )
+            else:
                 Task._producer_work(
                     self, resource, stage_info, work_method, work_kwargs
                 )
-        else:
-            Task._producer_work(self, resource, stage_info, work_method, work_kwargs)
 
     @cute.jit
     def _producer_tail(self, resource):
@@ -279,76 +331,115 @@ class DenseTmaLoadTask(InputTmaTask):
             and resource.name != self.dst_resources[0].name
         )
 
-    @cute.jit
-    def _producer_try_acquire(self, resource, stage_info):
-        if cutlass.const_expr(not self._is_fused_cursor_alias(resource)):
-            super()._producer_try_acquire(resource, stage_info)
-
-    @cute.jit
-    def _producer_acquire(self, resource, stage_info):
-        # Keep both logical members in the schedule verifier, but acquire
-        # their shared physical stage only once in the fused loader.
-        if cutlass.const_expr(not self._is_fused_cursor_alias(resource)):
-            super()._producer_acquire(resource, stage_info)
-
-    @cute.jit
-    def _create_stage_info(
-        self,
-        resource,
-        idx,
-        work_tile=None,
-        is_producer=None,
-        resolved_domain=None,
-        label=None,
-        schedule_stage=None,
-        routing_slot=None,
-    ):
+    def _cursor_owner(self):
         # The fused loader uses B's cursor; a split loader uses its operand's.
         # Its scale-factor member shares that cursor and never advances twice.
-        stage_resource = (
-            self.dst_resources[
-                0
-                if self.cfg.dense_split_tma_pipeline or self.cfg.fuse_operand_sf_loads
-                else 1
-            ]
-            if cutlass.const_expr(resource.pipeline_group is not None)
-            else resource
-        )
-        return super()._create_stage_info(
-            stage_resource,
-            idx,
-            work_tile,
-            is_producer,
-            resolved_domain,
-            label,
-            schedule_stage,
-            routing_slot,
+        return self.dst_resources[
+            0
+            if self.cfg.dense_split_tma_pipeline or self.cfg.fuse_operand_sf_loads
+            else 1
+        ]
+
+    def _owns_group_cursor(self, resource):
+        return (
+            resource.pipeline_group is None
+            or resource.name == self._cursor_owner().name
         )
 
-    @cute.jit
-    def _producer_commit_memory_resource(self, resource):
-        if cutlass.const_expr(
-            resource.pipeline_group is None
-            or resource.name
-            == self.dst_resources[
-                0
-                if self.cfg.dense_split_tma_pipeline or self.cfg.fuse_operand_sf_loads
-                else 1
-            ].name
+    if _TS_LOWERS_STEPS:
+
+        @cute.jit
+        def _producer_try_acquire(self, step):
+            if cutlass.const_expr(
+                not self._is_fused_cursor_alias(step.memory_resource)
+            ):
+                super()._producer_try_acquire(step)
+
+        @cute.jit
+        def _producer_acquire(self, step):
+            # Keep both logical members in the schedule verifier, but acquire
+            # their shared physical stage only once in the fused loader.
+            if cutlass.const_expr(
+                not self._is_fused_cursor_alias(step.memory_resource)
+            ):
+                super()._producer_acquire(step)
+
+        def _create_stage_info(self, step, ctx):
+            owner = self._cursor_owner()
+            resource = step.memory_resource
+            if resource.pipeline_group is not None and resource is not owner:
+                # The owner's cursor at the member's slot and offset is the
+                # shared stage only while neither splits acquire from commit.
+                assert not resource.pipeline_config.advance_on_acquire
+                assert not owner.pipeline_config.advance_on_acquire
+                # The replacement has a new identity; the base lookup keyed by
+                # id(step) would silently miss a routed stage selector.
+                assert id(step) not in getattr(self, "_step_state_indices", {})
+                binding = step.state_binding
+                step = replace(
+                    step,
+                    memory_resource=owner,
+                    state_binding=(
+                        None if binding is None else replace(binding, resource=owner)
+                    ),
+                )
+            return super()._create_stage_info(step, ctx)
+
+        @cute.jit
+        def _producer_commit(self, step):
+            if cutlass.const_expr(self._owns_group_cursor(step.memory_resource)):
+                super()._producer_commit(step)
+
+    else:
+
+        @cute.jit
+        def _producer_try_acquire(self, resource, stage_info):
+            if cutlass.const_expr(not self._is_fused_cursor_alias(resource)):
+                super()._producer_try_acquire(resource, stage_info)
+
+        @cute.jit
+        def _producer_acquire(self, resource, stage_info):
+            # Keep both logical members in the schedule verifier, but acquire
+            # their shared physical stage only once in the fused loader.
+            if cutlass.const_expr(not self._is_fused_cursor_alias(resource)):
+                super()._producer_acquire(resource, stage_info)
+
+        @cute.jit
+        def _create_stage_info(
+            self,
+            resource,
+            idx,
+            work_tile=None,
+            is_producer=None,
+            resolved_domain=None,
+            label=None,
+            schedule_stage=None,
+            routing_slot=None,
         ):
-            super()._producer_commit_memory_resource(resource)
+            stage_resource = (
+                self._cursor_owner()
+                if cutlass.const_expr(resource.pipeline_group is not None)
+                else resource
+            )
+            return super()._create_stage_info(
+                stage_resource,
+                idx,
+                work_tile,
+                is_producer,
+                resolved_domain,
+                label,
+                schedule_stage,
+                routing_slot,
+            )
+
+        @cute.jit
+        def _producer_commit_memory_resource(self, resource):
+            if cutlass.const_expr(self._owns_group_cursor(resource)):
+                super()._producer_commit_memory_resource(resource)
 
     @cute.jit
     def _producer_tail(self, resource):
-        if cutlass.const_expr(
-            resource.pipeline_group is None
-            or resource.name
-            == self.dst_resources[
-                0
-                if self.cfg.dense_split_tma_pipeline or self.cfg.fuse_operand_sf_loads
-                else 1
-            ].name
-        ):
+        if cutlass.const_expr(self._owns_group_cursor(resource)):
             super()._producer_tail(resource)
 
 
@@ -459,7 +550,8 @@ class LdgstsPipelineGroup(PipelineGroup):
 
     gemm_cfg: cutlass.Constexpr[object]
 
-    def _make_full_sync_object(self, cfg, full_ptr):
+    def _make_full_sync_object(self, cfg, full_ptr, **kwargs):
+        # Newer TS passes ``defer_init``; forward it unchanged.
         if (
             self.gemm_cfg.fuse_operand_sf_loads
             and not self.gemm_cfg.is_swap_ab
@@ -472,7 +564,7 @@ class LdgstsPipelineGroup(PipelineGroup):
                     self.gemm_cfg.warp_layout.num_load_a_warps * 32,
                 ),
             )
-        return super()._make_full_sync_object(cfg, full_ptr)
+        return super()._make_full_sync_object(cfg, full_ptr, **kwargs)
 
     def _build_member_pipeline(
         self, member, member_cfg, sync_object_full, sync_object_empty, cta_layout
@@ -510,9 +602,10 @@ class DenseTmaPipelineGroup(PipelineGroup):
             self.gemm_cfg, control.release_scope, control.participants
         )
 
-    def _make_full_sync_object(self, cfg, full_ptr):
+    def _make_full_sync_object(self, cfg, full_ptr, **kwargs):
+        # Newer TS passes ``defer_init``; forward it unchanged.
         if not self.input_control.single_full_arrival:
-            return super()._make_full_sync_object(cfg, full_ptr)
+            return super()._make_full_sync_object(cfg, full_ptr, **kwargs)
         # The owning operand advances in every atom, even when another atom
         # supplies its multicast payload. The even CTA arms the local barrier
         # once for all bytes in this group.
@@ -521,9 +614,10 @@ class DenseTmaPipelineGroup(PipelineGroup):
                 cfg, producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
             ),
             full_ptr,
+            **kwargs,
         )
 
-    def _make_empty_sync_object(self, cfg, empty_ptr):
+    def _make_empty_sync_object(self, cfg, empty_ptr, **kwargs):
         if not has_multiple_umma_atoms(self.gemm_cfg):
             count = input_tma_arrival_count(
                 self.input_control.release_scope,
@@ -538,6 +632,7 @@ class DenseTmaPipelineGroup(PipelineGroup):
                     ),
                 ),
                 empty_ptr,
+                **kwargs,
             )
         _, count = self._release_mask_and_count()
         return PipelineTmaUmma._make_sync_object(
@@ -547,6 +642,7 @@ class DenseTmaPipelineGroup(PipelineGroup):
                 pipeline.PipelineOp.TCGen05Mma,
                 pipeline.CooperativeGroup(pipeline.Agent.Thread, count),
             ),
+            **kwargs,
         )
 
     def _build_member_pipeline(
@@ -688,16 +784,17 @@ def umma_atom_mask() -> Int32:
     Supported wider/flexible shapes always have even X, so clearing bit zero
     never crosses a Y-row boundary and does not require active dimensions.
     """
-    rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-    atom_leader = rank & Int32(~1)
-    return (Int32(1) << atom_leader) | (Int32(1) << (atom_leader + Int32(1)))
+    # No local assignments: TS calls the pipeline ops that use this under a
+    # leader gate that may fold to a compile-time condition, and PyIR rejects
+    # writes under such conditions (UNSUP_META_CONDITIONAL_WRITE).
+    return Int32(3) << umma_atom_leader_rank()
 
 
 @cute.jit
 def umma_atom_leader_rank() -> Int32:
     """Return the even physical rank that owns the current atom's barriers."""
-    rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-    return rank & Int32(~1)
+    # Single expression for the same reason as umma_atom_mask.
+    return cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) & Int32(~1)
 
 
 @dataclass(frozen=True)
@@ -728,7 +825,7 @@ class CgaPipelineAsyncUmma(TSPipelineAsyncUmma):
     """Async-to-UMMA pipeline with an atom-relative UMMA release mask."""
 
     def producer_commit(self, state, *, loc=None, ip=None) -> None:
-        if (
+        if cutlass.const_expr(
             self.producer_op == pipeline.PipelineOp.AsyncThread
             and self.cta_group is cute.nvgpu.tcgen05.CtaGroup.TWO
         ):

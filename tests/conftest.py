@@ -174,7 +174,13 @@ def _monkeypatch_add_torch_compile(func):
 
 
 def pytest_addoption(parser):
-    """moe_ep-specific CLI flags."""
+    """GPU resource selection and moe_ep backend options."""
+    parser.addoption(
+        "--gpu-resources-mode",
+        choices=("all", "single", "multi"),
+        default="all",
+        help="Select ordinary or declared distributed GPU cases without launching ranks",
+    )
     parser.addoption(
         "--backend",
         action="store",
@@ -196,10 +202,12 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "nvep: requires a moe_ep-enabled install (default)"
     )
+    config.addinivalue_line(
+        "markers",
+        "gpu_resources(count, launcher='self', ranks=None): physical GPUs and process launcher",
+    )
     config.addinivalue_line("markers", "gpu: requires at least one CUDA GPU")
-    config.addinivalue_line("markers", "gpu_2: requires >=2 GPUs")
-    config.addinivalue_line("markers", "gpu_4: requires >=4 GPUs")
-    config.addinivalue_line("markers", "gpu_8: requires >=8 GPUs")
+    config.addinivalue_line("markers", "megamoe_bi: strict MegaMoE BI qualification")
     config.addinivalue_line("markers", "arch_blackwell: requires sm_100 or sm_103")
     config.addinivalue_line("markers", "arch_hopper: requires sm_90 (Hopper)")
     config.addinivalue_line("markers", "arch_rubin: requires sm_107 (Rubin)")
@@ -213,7 +221,7 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers",
         "node_exclusive: run this whole file alone across the allocation, after "
-        "parallel work, with all GPUs visible; use only for allocation-wide "
+        "parallel work; GPU visibility is declared separately; use for allocation-wide "
         "requirements such as multi-GPU execution or host-memory OOM risk",
     )
     config.addinivalue_line(
@@ -290,6 +298,39 @@ def pytest_collection_modifyitems(config, items):
         else (0, 0)
     )
 
+    from scripts.infra.test_sharding.gpu_resources import (
+        RESOURCE_SKIP_PREFIX,
+        matches_gpu_mode,
+        launched_rank_count,
+        resources_for_item,
+    )
+
+    mode = config.getoption("gpu_resources_mode")
+    collecting_resources = (
+        config.getoption("--flashinfer-collection-json", default=None) is not None
+    )
+    native_batch = config.getoption("--flashinfer-node-file", default=None) is not None
+    native_run = collecting_resources or native_batch
+    has_bi = any(item.get_closest_marker("megamoe_bi") for item in items)
+    direct_ep_world = (
+        launched_rank_count("torchrun") if has_bi and not native_run else 0
+    )
+    selected, excluded = [], []
+    for item in items:
+        matches_mode = matches_gpu_mode(item, mode)
+        if direct_ep_world > 1 and item.get_closest_marker("megamoe_bi"):
+            params = getattr(getattr(item, "callspec", None), "params", {})
+            matches_mode = matches_mode and (
+                params.get("ep_world_size", direct_ep_world) == direct_ep_world
+            )
+        (selected if matches_mode else excluded).append(item)
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
+        items[:] = selected
+    if native_run and has_bi:
+        from tests.moe_ep.qualify_batch_invariant import configure_native_qualification
+
+        configure_native_qualification(config, items, cc, collecting_resources)
     for item in items:
         if "nvep" in item.keywords and not nvep_built:
             item.add_marker(
@@ -298,33 +339,26 @@ def pytest_collection_modifyitems(config, items):
                     "check install log for skipped-backend warnings)"
                 )
             )
-        launched_ranks = int(os.environ.get("WORLD_SIZE", "0"))
-        for mk, req in (("gpu_2", 2), ("gpu_4", 4), ("gpu_8", 8)):
-            if mk not in item.keywords:
-                continue
-            if "WORLD_SIZE" not in os.environ:
-                # Runners that exist only to run multi-rank tests set this so
-                # that a missing launcher fails instead of skipping silently.
-                if os.environ.get("FAIL_ON_DISTRIBUTED_SKIP") == "1":
-                    raise pytest.UsageError(
-                        f"{item.nodeid} needs a torchrun or MPI launch "
-                        "(WORLD_SIZE unset)"
+        resources = resources_for_item(item)
+        if resources is not None and not collecting_resources:
+            if resources.launcher == "self":
+                if ngpu < resources.count:
+                    item.add_marker(
+                        pytest.mark.skip(
+                            reason=RESOURCE_SKIP_PREFIX
+                            + f"requires {resources.count} physical GPUs"
+                        )
                     )
-                # Multi-rank tests must be launched via torchrun (see
-                # tests/moe_ep/run_tests.sh); under plain pytest auto-discovery
-                # (e.g. CI unit-test sweeps) they would hang on dist init.
-                item.add_marker(
-                    pytest.mark.skip(
-                        reason="requires torchrun launch (WORLD_SIZE unset)"
-                    )
+            elif launched_rank_count(resources.launcher) < resources.ranks:
+                reason = (
+                    RESOURCE_SKIP_PREFIX
+                    + f"requires {resources.launcher} launch with at least {resources.ranks} ranks"
                 )
-            elif ngpu < req and launched_ranks < req:
-                # An explicit torchrun with WORLD_SIZE >= req overrides the
-                # physical GPU count: single-GPU sm_12x boxes (RTX/GB10,
-                # DGX-Spark style) run multirank with ranks sharing one GPU
-                # (the sm120 kernel drop's bootstrap maps
-                # local_rank % device_count and supports MEGA_SINGLE_GPU_GLOO).
-                item.add_marker(pytest.mark.skip(reason=f"needs >= {req} GPUs"))
+                if os.environ.get("FAIL_ON_DISTRIBUTED_SKIP") == "1":
+                    raise pytest.UsageError(f"{item.nodeid}: {reason}")
+                item.add_marker(pytest.mark.skip(reason=reason))
+        # Explicitly launched external groups retain their backend's physical
+        # device checks, including the opt-in single-GPU Gloo sharing mode.
         # SM100 kernels cannot compile for Rubin (10.7).
         if "arch_blackwell" in item.keywords and (cc < (10, 0) or cc >= (10, 7)):
             item.add_marker(pytest.mark.skip(reason="needs sm_100/sm_103 (Blackwell)"))

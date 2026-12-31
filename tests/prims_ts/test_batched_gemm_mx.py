@@ -1397,14 +1397,10 @@ class TestMxFc1HighThroughput:
             "use_max_tmem_overlap": 1,
             "use_tma_store": 1,
             "epilogue_regs": 112,
-            "mma_regs": 88,
-            "load_regs": 88,
-            "load_sf_regs": 88,
+            # Keep the base control budgets to match Rubin's SF relay and
+            # leave room for the extra warp group inside 65536 registers.
             "load_b_regs": 56,
             "load_sfb_regs": 56,
-            "copy_sf_regs": 88,
-            "workid_regs": 88,
-            "padding_regs": 88,
         }
         _run_mx_fc1(
             cfg,

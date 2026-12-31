@@ -35,6 +35,7 @@ from .trace.templates.sampling import (
     min_p_sampling_trace,
     sampling_from_logits_trace,
     sampling_from_probs_trace,
+    softcap_sampling_from_logits_trace,
     softmax_trace_dispatch,
     top_k_mask_logits_trace,
     top_k_renorm_probs_trace,
@@ -46,10 +47,12 @@ from .trace.templates.sampling import (
 )
 from .utils import (
     _get_cache_buf,
+    backend_requirement,
     device_support_pdl,
     get_default_generators,
     register_custom_op,
     register_fake_op,
+    supported_compute_capability,
 )
 
 
@@ -1341,7 +1344,7 @@ def sampling_from_logits(
     (``flashinfer/batch_invariant/README.md``): the inverse CDF over the canonical sum tree of the
     row's weights ``e_j = ex2.approx.ftz((x_j - m) log2(e))`` (the class ``lse.row`` behind
     :func:`log_probs`, so the drawn token's log-probability under :func:`log_probs` is the
-    probability it was drawn with), read at the fp32 uniform of a request-keyed stream: the row's
+    log of the probability it was drawn with), read at the fp32 uniform of a request-keyed stream: the row's
     key is ``(seed, offset)`` and the token is a function of the row's values, its seed and its
     offset alone -- never of its slot in the batch, the batch size or the configuration. The
     fingerprint is ``flashinfer.batch_invariant.fingerprint("sampling_from_logits", N=, dtype=)``.
@@ -3184,3 +3187,136 @@ def chain_speculative_sampling(
         offset,
     )
     return output_token_ids, output_accepted_token_num, output_emitted_draft_token_num
+
+
+@supported_compute_capability([90, 100, 103])
+def _check_softcap_sampling_from_logits(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: Union[int, torch.Tensor],
+    softcap: float,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> bool:
+    """Common check of :func:`softcap_sampling_from_logits`: the compute capability gate
+    (this decorator) and the argument checks of the kernels, imported on first use."""
+    from .cute_dsl.softcap_sampling.checks import check_softcap_sampling_from_logits
+
+    return check_softcap_sampling_from_logits(logits, temperature, seed, softcap, out)
+
+
+@backend_requirement({}, common_check=_check_softcap_sampling_from_logits)
+@flashinfer_api(trace=softcap_sampling_from_logits_trace)
+def softcap_sampling_from_logits(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: Union[int, torch.Tensor],
+    softcap: float,
+    *,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""Fused final-logit softcap, softmax statistics and Gumbel-max sampling of every row.
+
+    Built for diffusion-LM decoding (e.g. DiffusionGemma), which samples every canvas position
+    of every request each step and feeds the probabilities into a self-conditioning matmul.
+    For each row ``r`` of ``logits`` (``R`` rows, ``V`` columns), with
+    ``t = temperature[r // (R // temperature.numel())]``, ``inv = 1 / max(t, 1e-10)`` and all
+    math in FP32:
+
+    1. ``x = tanh(logits[r] / softcap) * softcap``.
+    2. ``argmax[r]``: the argmax of ``x``; ties go to the lowest index.
+    3. ``probs[r] = bf16(softmax(x * inv))``, rounded to BF16 once.
+    4. ``entropy[r]``: the entropy (in nats) of ``softmax(x * inv)``.
+    5. ``sample[r] = argmax(x * inv + g)``: a Gumbel-max draw from ``softmax(x * inv)``; ties
+       go to the lowest index, and for ``t == 0`` the noise is off, so
+       ``sample[r] == argmax[r]``.
+
+    ``inv`` is ``1 / t`` for every ``t >= 1e-10``; below that (including ``t == 0``, greedy)
+    all three outputs use ``t = 1e-10``, i.e. the limit distribution over the maxima of ``x``.
+
+    The Gumbel noise is ``g = -log(-log(max(u, 1e-20)))``, where ``u`` comes from
+    Philox4x32-10 with key ``(seed, 0)``. One Philox call serves four consecutive columns:
+    column ``c`` of row ``r`` uses output word ``(r * V + c) & 3`` of the call at counter
+    ``((r * V + c) >> 2, 0, 0, 0)`` (low word first). Each word is turned into a uniform the
+    way Triton's ``tl.uint_to_uniform_float`` does it. The stream is
+    ``tl.philox(seed, (r * V + c) >> 2, 0, 0, 0)``, so a Triton kernel draws the same samples.
+
+    There is no top-k / top-p filtering and no fallback: the API runs CuTe-DSL kernels for
+    compute capability 9.0, 10.0 and 10.3 and raises on any call they cannot serve. Callers
+    keep their own sampler for those.
+
+    Parameters
+    ----------
+    logits : torch.Tensor
+        BF16 ``[R, 262144]`` (the Gemma vocabulary), contiguous and 16-byte aligned, on a
+        compute capability 9.0, 10.0 or 10.3 device (H100 / H200, B200, B300), with
+        ``R <= 65535``.
+    temperature : torch.Tensor
+        Contiguous FP32 ``[N]`` with ``N`` dividing ``R``: rows ``[i * R / N, (i + 1) * R / N)``
+        use ``temperature[i]`` (``N = R`` gives one temperature per row). Values must be finite
+        and non-negative.
+    seed : Union[int, torch.Tensor]
+        Philox key: an ``int`` in ``[0, 2**32)``, or a contiguous 1-D int64 tensor on the
+        logits' device whose element 0 is read on the device (its low 32 bits are the key),
+        which makes a CUDA-graph replay draw fresh noise after the tensor is updated in place.
+    softcap : float
+        The softcap, in ``[2**-16, 64]`` (Gemma uses 30).
+    out : Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+        Preallocated contiguous ``(argmax int64 [R], sample int64 [R], entropy float32 [R],
+        probs bfloat16 [R, V])`` on the logits' device, ``probs`` 16-byte aligned, overlapping
+        neither each other nor the inputs. Allocated when ``None``.
+
+    Returns
+    -------
+    Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ``(argmax, sample, entropy, probs)``.
+
+    Raises
+    ------
+    BackendSupportedError
+        On a device other than compute capability 9.0, 10.0 or 10.3.
+    ValueError
+        On arguments outside the ones above.
+    RuntimeError
+        Without the ``nvidia-cutlass-dsl`` package, or when the kernels are not compiled yet
+        and the stream is capturing a CUDA graph. An int seed and a tensor seed use different
+        kernels, so before capturing, make one eager call with at least one row on each device,
+        with the seed form the capture will use (an int64 tensor seed if the graph takes one).
+
+    Notes
+    -----
+    The kernels use fast-math (``tanh.approx``, ``ex2.approx``, ``lg2.approx``) and
+    fixed-order reductions: their results are bitwise reproducible for the same inputs, row
+    count and device. Against an FP32 evaluation they agree to within two BF16 ulps per
+    probability (probabilities below ``2**-126`` flush to zero), about 5e-4 in entropy, and on
+    ``argmax`` / ``sample`` except at FP32 near-ties.
+
+    Results are not batch invariant: whether a row is reduced by a cooperative row group or
+    by a helper CTA depends on ``R`` and the SM count, so the same row can round differently
+    in batches of different sizes.
+
+    Launches run on the current CUDA stream without host synchronization and may be captured
+    in a CUDA graph. The main kernel is a cooperative launch of one 1024-thread CTA per SM (up
+    to ``8 * floor(#SMs / 8)`` CTAs) and exchanges row partials through a small workspace that
+    every launch leaves zeroed. Eager calls on one stream are ordered and share that stream's
+    workspace. Each call captured in a CUDA graph gets its own workspace from the graph's
+    memory pool, zeroed by a captured memset on every replay, so graphs captured on one stream
+    may be replayed in any order, or concurrently on different streams.
+
+    ``skip_check=True`` skips both the argument checks and the compute capability gate. The
+    caller must then guarantee a supported device and arguments the checks would accept. See
+    ``flashinfer/cute_dsl/softcap_sampling/README.md``.
+    """
+    from .cute_dsl.softcap_sampling import launch
+
+    rows, vocab = logits.shape
+    if out is None:
+        dev = logits.device
+        out = (
+            torch.empty(rows, dtype=torch.int64, device=dev),
+            torch.empty(rows, dtype=torch.int64, device=dev),
+            torch.empty(rows, dtype=torch.float32, device=dev),
+            torch.empty(rows, vocab, dtype=torch.bfloat16, device=dev),
+        )
+    if rows:
+        launch.run(logits, temperature, seed, float(softcap), *out)
+    return tuple(out)

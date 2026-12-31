@@ -63,7 +63,7 @@ Resource and task flow:
                 | UmmaAsync |
                 +-----+-----+
                       |
-                      | StoreTask preloads optional rowcol scales,
+                      | StoreTask: PDL wait, preloads optional rowcol scales,
                       | waits accumulator, Tmem to Regs load,
                       | scales / bias, optional gated SiLU, TMA store
                       v
@@ -73,11 +73,12 @@ Resource and task flow:
                  +---------+
 
 WorkQueue: every task advances the same persistent tile stream.
-PdlWait runs before LoadATask; LoadATask signals PdlLaunch after the loop.
+Under ``enable_pdl``, LoadATask and StoreTask wait on PdlWait before their
+first global access, and LoadATask signals PdlLaunch after the loop.
 """
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Optional, Tuple, Type
 
 import cutlass
@@ -147,6 +148,10 @@ _NVFP4_GLOBAL_MAX = _FP8_E4M3_MAX * _FP4_E2M1_MAX
 # One E4M3 block scale per 16 FP4 K elements. E8M0 is not supported.
 _SF_VEC_SIZE = 16
 sf_dtype = cutlass.Float8E4M3FN
+# Compile-time: programmatic dependent launch. Decides the launch attribute,
+# every griddepcontrol.wait and the griddepcontrol.launch_dependents; False
+# emits none of them.
+enable_pdl = True
 # Compile-time: FP8 per-token (M) and per-channel (N) epilogue scales.
 use_per_token_channel_scale = False
 # Compile-time: fused SwiGLU in the epilogue. B/bias/weight_scale are
@@ -503,6 +508,9 @@ debug_print = False
 # False for static persistent.
 # Can also be overridden via --clc-dynamic-scheduler CLI flag.
 use_clc_dynamic_scheduler = False
+# Compatibility barrier for CUTLASS DSL builds whose CLC WorkQueue tail does
+# not drain CTA 0's empty barriers.
+use_clc_exit_cluster_barrier = False
 
 
 # Fallback cluster: when set, the kernel supports a smaller fallback cluster.
@@ -597,6 +605,111 @@ class GmemAbResource(MemoryResource):
             + rank_in_pair * mma_tiler_mnk_per_cta[1]
         )
         return coord_k, coord_m, coord_n
+
+
+def _non_writer_mask(layout, operand: str) -> int:
+    """Cluster ranks whose load warp neither issues ``operand``'s TMA nor arms its full barrier.
+
+    Mirrors ``is_leader`` in SmemAbResource / SmemSfResource._init_smem_state,
+    the SFB box split in SmemSfResource.tma_load, and the V == 0 full-barrier
+    arm in PipelineTmaUmma.producer_acquire.
+    """
+    v_size, pair_rows, pair_cols, cluster_k = tuple(layout)
+    assert v_size == num_mma_ctas and cluster_k == 1, layout
+    mask = 0
+    for rank in range(v_size * pair_rows * pair_cols):
+        pair_id, v = divmod(rank, num_mma_ctas)
+        pair_row, pair_col = divmod(pair_id, pair_cols)
+        if operand in ("a", "sfa"):
+            issues = pair_col == 0
+        elif operand == "b":
+            issues = pair_row == 0
+        else:
+            issues = pair_row == 0 and v < (mma_tiler_mnk[1] + 127) // 128
+        if v != 0 and not issues:
+            mask |= 1 << rank
+    return mask
+
+
+@dataclass(frozen=True)
+class _WriterOnlyTmaUmma(pipeline.PipelineTmaUmma):
+    """PipelineTmaUmma whose empty barrier is used only by CTAs that write the stage.
+
+    The load task runs in every CTA, and TmaUmma acquires and tails the empty
+    barrier in each of them. No MMA waits on a non-writer, so its load warp can
+    fall a full ring behind and then wait on a phase two behind the barrier,
+    outside what mbarrier.try_wait.parity supports, so the wait may never
+    return. Non-writers therefore never probe, wait on or drain the empty
+    barrier, and consumer_mask leaves them out of the release multicast, so no
+    release targets a CTA that skipped its tail.
+    """
+
+    skips_empty: Any
+
+    def producer_try_acquire(self, state, *, loc=None, ip=None):
+        return cutlass.if_generate(
+            self.skips_empty,
+            lambda: cutlass.Int32(1),
+            lambda: cutlass.Int32(
+                self.sync_object_empty.try_wait(
+                    state.index, state.phase, loc=loc, ip=ip
+                )
+            ),
+            None,
+            [cutlass.Int32],
+            loc=loc,
+            ip=ip,
+        )
+
+    def producer_acquire(
+        self, state, try_acquire_token=None, *, expected_tx=None, loc=None, ip=None
+    ):
+        token = cutlass.Int32(self.skips_empty)
+        if try_acquire_token is not None:
+            token = token | cutlass.Int32(try_acquire_token)
+        pipeline.PipelineTmaUmma.producer_acquire(
+            self, state, token, expected_tx=expected_tx, loc=loc, ip=ip
+        )
+
+    def producer_tail(self, state, *, loc=None, ip=None):
+        cutlass.if_generate(
+            self.skips_empty,
+            lambda: None,
+            lambda: pipeline.PipelineTmaUmma.producer_tail(
+                self, state.clone(), loc=loc, ip=ip
+            ),
+            loc=loc,
+            ip=ip,
+        )
+
+
+def _cluster_tma_umma_pipeline(pipe, layout, operand: str):
+    """Release every TMA -> UMMA empty barrier to all writers of the cluster.
+
+    PipelineTmaUmma.create() sets consumer_mask = producer_mask (the TMA
+    multicast pattern), which only covers CTAs sharing A or B data. For the
+    empty barrier, tcgen05_commit must reach every writer in the cluster so
+    that every pair leader's arrival is counted. Without this, diagonal pairs
+    (e.g. CTA 0 and CTA 6 in a 4x2 cluster) would miss each other's commits
+    and deadlock. Non-writers (see _non_writer_mask) leave the empty-barrier
+    protocol (see _WriterOnlyTmaUmma).
+    """
+    if cutlass.const_expr(layout is None):
+        return pipe
+    cluster_total = 1
+    for d in layout:
+        cluster_total *= d
+    if cutlass.const_expr(cluster_total > 2):
+        object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
+    non_writers = _non_writer_mask(layout, operand)
+    if cutlass.const_expr(non_writers == 0):
+        return pipe
+    rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+    bit = (cutlass.Int32(non_writers) >> rank) & cutlass.Int32(1)
+    skips_empty = bit == cutlass.Int32(1)
+    state = {f.name: getattr(pipe, f.name) for f in fields(pipe)}
+    state["consumer_mask"] = ((1 << cluster_total) - 1) & ~non_writers
+    return _WriterOnlyTmaUmma(**state, skips_empty=skips_empty)
 
 
 @dataclass
@@ -756,24 +869,11 @@ class SmemAbResource(MemoryResource):
         return [self._alloc]
 
     def create_pipeline(self, pipeline_config: PipelineConfig) -> object:
-        """Override to set a cluster-wide consumer_mask on the empty barrier.
-
-        PipelineTmaUmma.create() sets consumer_mask = producer_mask (the
-        TMA multicast pattern), which only covers CTAs sharing A or B data.
-        For the empty barrier, tcgen05_commit must reach ALL CTAs in the
-        cluster so that every pair leader's arrival is counted.  Without
-        this, diagonal pairs (e.g. CTA 0 and CTA 6 in a 4x2 cluster)
-        would miss each other's commits and deadlock.
-        """
+        """Set the cluster-wide release set; see _cluster_tma_umma_pipeline."""
         pipe = super().create_pipeline(pipeline_config)
-        layout = pipeline_config.cta_layout_vmnk
-        if layout is not None:
-            cluster_total = 1
-            for d in layout:
-                cluster_total *= d
-            if cluster_total > 2:
-                object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
-        return pipe
+        return _cluster_tma_umma_pipeline(
+            pipe, pipeline_config.cta_layout_vmnk, self.operand
+        )
 
     @consumer_work(returns=desc_a_base)
     @cute.jit
@@ -1017,16 +1117,11 @@ class SmemSfResource(MemoryResource):
         return [self._alloc]
 
     def create_pipeline(self, pipeline_config: PipelineConfig) -> object:
-        """Same empty-barrier consumer mask as the A/B TMA pipelines."""
+        """Same empty-barrier release set as the A/B TMA pipelines."""
         pipe = super().create_pipeline(pipeline_config)
-        layout = pipeline_config.cta_layout_vmnk
-        if layout is not None:
-            cluster_total = 1
-            for d in layout:
-                cluster_total *= d
-            if cluster_total > 2:
-                object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
-        return pipe
+        return _cluster_tma_umma_pipeline(
+            pipe, pipeline_config.cta_layout_vmnk, "sfa" if self.is_a else "sfb"
+        )
 
     @cute.jit
     def _init_smem_state(self, stage_info: StageInfo) -> None:
@@ -2766,14 +2861,19 @@ def create_work_queue(
 def create_load_a_task(
     gmem_ab_resource: GmemAbResource,
     smem_a_resource: SmemAbResource,
-    pdl_wait: PdlWaitBarrier,
-    pdl_launch: PdlLaunchBarrier,
+    pdl_wait: Optional[PdlWaitBarrier],
+    pdl_launch: Optional[PdlLaunchBarrier],
     work_queue: WorkQueue,
     num_k_tiles: int,
     smem_sf_resource: SmemSfResource = None,
 ) -> Task:
     """
     Create the A TMA load task. NVFP4 also loads SFA on this warp.
+
+    Under ``enable_pdl`` the task waits on ``pdl_wait`` before its first A
+    (and SFA) load and signals ``pdl_launch`` after its last one. Without it
+    both barriers are ``None``. ``@schedule`` rejects ``None``, so they are
+    left out of the call and of the task's resources.
     """
 
     if cutlass.const_expr(use_nvfp4_block_scale):
@@ -2783,11 +2883,11 @@ def create_load_a_task(
             gmem_ab: GmemAbResource,
             smem_a: SmemAbResource,
             smem_sf: SmemSfResource,
-            pdl_wait_resource: PdlWaitBarrier,
-            pdl_launch_resource: PdlLaunchBarrier,
             wq: WorkQueue,
+            *pdl_resources,
         ) -> None:
-            pdl_wait_resource.wait_griddep()
+            if cutlass.const_expr(enable_pdl):
+                pdl_resources[0].wait_griddep()
             smem_a.init_load_state()
             smem_sf.init_load_state()
             with work_tile_loop(wq):
@@ -2823,29 +2923,36 @@ def create_load_a_task(
                 wq.wait()
                 wq.get_and_advance_work_tile()
                 wq.release()
-            pdl_launch_resource.launch_griddep()
+            if cutlass.const_expr(enable_pdl):
+                pdl_resources[1].launch_griddep()
 
-        result = load_a_schedule(
-            gmem_ab_resource,
-            smem_a_resource,
-            smem_sf_resource,
-            pdl_wait,
-            pdl_launch,
-            work_queue,
-        )
-        dst_resources = [smem_a_resource, smem_sf_resource, pdl_launch]
+        if cutlass.const_expr(enable_pdl):
+            result = load_a_schedule(
+                gmem_ab_resource,
+                smem_a_resource,
+                smem_sf_resource,
+                work_queue,
+                pdl_wait,
+                pdl_launch,
+            )
+            dst_resources = [smem_a_resource, smem_sf_resource, pdl_launch]
+        else:
+            result = load_a_schedule(
+                gmem_ab_resource, smem_a_resource, smem_sf_resource, work_queue
+            )
+            dst_resources = [smem_a_resource, smem_sf_resource]
     else:
 
         @schedule
         def load_a_schedule(
             gmem_ab: GmemAbResource,
             smem_a: SmemAbResource,
-            pdl_wait_resource: PdlWaitBarrier,
-            pdl_launch_resource: PdlLaunchBarrier,
             wq: WorkQueue,
+            *pdl_resources,
         ) -> None:
-            # PDL wait gates the A-load stream before any persistent work is issued.
-            pdl_wait_resource.wait_griddep()
+            if cutlass.const_expr(enable_pdl):
+                # PDL wait gates the A-load stream before any persistent work is issued.
+                pdl_resources[0].wait_griddep()
             smem_a.init_load_state()
             with work_tile_loop(wq):
                 gmem_ab.init_tile_coords()
@@ -2862,15 +2969,24 @@ def create_load_a_task(
                 wq.wait()
                 wq.get_and_advance_work_tile()
                 wq.release()
-            # PDL launch is emitted only after all persistent A-load work completes.
-            pdl_launch_resource.launch_griddep()
+            if cutlass.const_expr(enable_pdl):
+                # PDL launch is emitted only after all persistent A-load work completes.
+                pdl_resources[1].launch_griddep()
 
-        result = load_a_schedule(
-            gmem_ab_resource, smem_a_resource, pdl_wait, pdl_launch, work_queue
-        )
-        dst_resources = [smem_a_resource, pdl_launch]
+        if cutlass.const_expr(enable_pdl):
+            result = load_a_schedule(
+                gmem_ab_resource, smem_a_resource, work_queue, pdl_wait, pdl_launch
+            )
+            dst_resources = [smem_a_resource, pdl_launch]
+        else:
+            result = load_a_schedule(gmem_ab_resource, smem_a_resource, work_queue)
+            dst_resources = [smem_a_resource]
+    if cutlass.const_expr(enable_pdl):
+        src_resources = [gmem_ab_resource, pdl_wait, work_queue]
+    else:
+        src_resources = [gmem_ab_resource, work_queue]
     return Task(
-        src_resources=[gmem_ab_resource, pdl_wait, work_queue],
+        src_resources=src_resources,
         dst_resources=dst_resources,
         warp_idx=num_epilogue_warps,
         num_warps=1,
@@ -2891,6 +3007,13 @@ def create_load_b_task(
 ) -> Task:
     """
     Create the B TMA load task. NVFP4 also loads SFB on this warp.
+
+    B and SFB are the weights. Under ``enable_pdl`` this task loads them
+    without waiting on the preceding grid, so the first ``ab_stages`` B and
+    SFB stages of each CTA overlap that grid's tail. Later stages are
+    reacquired behind the MMA's release, which follows A data that LoadATask
+    loaded after its wait. A kernel that may still be running when this GEMM
+    starts must therefore not write the weights.
     """
 
     if cutlass.const_expr(use_nvfp4_block_scale):
@@ -2950,7 +3073,7 @@ def create_load_b_task(
             smem_b: SmemAbResource,
             wq: WorkQueue,
         ) -> None:
-            # B-load schedule has the same coordinate flow as A but no PDL dependency.
+            # Same coordinate flow as A, but no PDL wait: B holds the weights.
             smem_b.init_load_state()
             with work_tile_loop(wq):
                 gmem_ab.init_tile_coords()
@@ -3204,12 +3327,16 @@ def create_store_task(
     """
     Create the epilogue store task.
 
-    ``pdl_wait`` is the same barrier LoadATask waits on. It is passed into
-    the schedule only for the per-token/per-channel epilogue, which reads
-    ``x_scale``/``weight_scale`` from global memory before the first
-    accumulator wait and cannot inherit the grid dependency through
-    TMA -> MMA -> TMEM. ``@schedule`` rejects ``None``, so the unused
-    barrier is omitted from the call rather than passed as a null.
+    ``pdl_wait`` is the same barrier LoadATask waits on. Under ``enable_pdl``
+    the store task waits on it before anything else, for every epilogue.
+    Before its first accumulator wait the epilogue reads per-call inputs
+    (``x_scale``, ``weight_scale``, ``positions``) and stages the Q/K norm
+    weights, and on a CTA's first tile nothing orders those reads after
+    LoadATask's wait through TMA -> MMA -> TMEM. The epilogue's next step is
+    the first accumulator wait, which already needs LoadATask's wait and a
+    full mainloop, so waiting first delays only those few reads.
+    Without ``enable_pdl`` the barrier is ``None``. ``@schedule`` rejects
+    ``None``, so it is left out of the call and of the task's resources.
     """
     subtile_cnt = mma_tiler_mnk[1] // (num_epilogue_warps // 4) // _EPILOGUE_TILE_N
     overlap_prefix_subtiles = (
@@ -3224,9 +3351,9 @@ def create_store_task(
         *optional_resources,
     ) -> None:
         # t2r_rmem flows from TmemCResource.load_subtile() into GmemDResource.store().
-        if cutlass.const_expr(use_per_token_channel_scale):
+        if cutlass.const_expr(enable_pdl):
             pdl_wait_resource = optional_resources[0]
-            # Gate the scale loads on the producing kernel under PDL.
+            # Every global read and write of the epilogue follows the preceding grid.
             pdl_wait_resource.wait_griddep()
         tmem_c.init_store_state()
         if cutlass.const_expr(use_fused_qknorm_rope):
@@ -3296,7 +3423,7 @@ def create_store_task(
             wq.get_and_advance_work_tile()
             wq.release()
 
-    if cutlass.const_expr(use_per_token_channel_scale):
+    if cutlass.const_expr(enable_pdl):
         # CuTe DSL 4.9 rejects mutating a Python list while tracing this
         # staged branch. Keep the source schedule and resources identical
         # while constructing the two constexpr variants directly.
@@ -3497,8 +3624,9 @@ def _create_gemm_pipeline(
             act_b_mcast_template,
         )
         smem_sfb_resource._alloc = smem_sfb_alloc
-    pdl_wait = PdlWaitBarrier(name="PdlWait")
-    pdl_launch = PdlLaunchBarrier(name="PdlLaunch")
+    # Without PDL the kernel has no grid-dependency barriers at all.
+    pdl_wait = PdlWaitBarrier(name="PdlWait") if enable_pdl else None
+    pdl_launch = PdlLaunchBarrier(name="PdlLaunch") if enable_pdl else None
 
     tmem_c_resource = create_tmem_c_resource(
         num_epilogue_warps,
@@ -3593,7 +3721,7 @@ def _create_gemm_pipeline(
         work_queue,
         num_k_tiles,
         num_epilogue_warps,
-        pdl_wait if use_per_token_channel_scale else None,
+        pdl_wait,
     )
     task_list = [load_a_task, load_b_task, mma_task, store_task]
 
@@ -3613,32 +3741,34 @@ def _create_gemm_pipeline(
         )
         task_list.append(work_schedule_task)
 
-    # Dependency graph records value/pipeline flow between resources.
-    resource_dependency_graph = {
-        pdl_launch: [],
-        smem_a_resource: [gmem_ab_resource, pdl_wait, work_queue],
-        smem_b_resource: [gmem_ab_resource, work_queue],
-        tmem_c_resource: (
-            [
-                smem_a_resource,
-                smem_b_resource,
-                smem_sfa_resource,
-                smem_sfb_resource,
-                work_queue,
-            ]
-            if use_nvfp4_block_scale
-            else [smem_a_resource, smem_b_resource, work_queue]
-        ),
-        gmem_d_resource: (
-            [tmem_c_resource, work_queue, pdl_wait]
-            if use_per_token_channel_scale
-            else [tmem_c_resource, work_queue]
-        ),
-    }
+    # Dependency graph records value/pipeline flow between resources. Under
+    # PDL, the pdl_wait edges make the TaskManager check that A, SFA and every
+    # epilogue global access follow a wait_griddep in the task that produces
+    # them. B and SFB are the weights (see create_load_b_task).
+    pdl_upstream = [pdl_wait] if enable_pdl else []
+    resource_dependency_graph = {pdl_launch: []} if enable_pdl else {}
+    resource_dependency_graph.update(
+        {
+            smem_a_resource: [gmem_ab_resource, *pdl_upstream, work_queue],
+            smem_b_resource: [gmem_ab_resource, work_queue],
+            tmem_c_resource: (
+                [
+                    smem_a_resource,
+                    smem_b_resource,
+                    smem_sfa_resource,
+                    smem_sfb_resource,
+                    work_queue,
+                ]
+                if use_nvfp4_block_scale
+                else [smem_a_resource, smem_b_resource, work_queue]
+            ),
+            gmem_d_resource: [tmem_c_resource, work_queue, *pdl_upstream],
+        }
+    )
     if cutlass.const_expr(use_nvfp4_block_scale):
         resource_dependency_graph[smem_sfa_resource] = [
             gmem_ab_resource,
-            pdl_wait,
+            *pdl_upstream,
             work_queue,
         ]
         resource_dependency_graph[smem_sfb_resource] = [gmem_ab_resource, work_queue]
@@ -3736,6 +3866,14 @@ def _run_gemm_execution(
         ):
             pass
 
+    # CLC consumers in every CTA release into CTA 0's empty barriers,
+    # including for the final response. Keep cluster SMEM alive until every
+    # CTA has delivered those releases on DSL builds that do not drain them.
+    if cutlass.const_expr(use_clc_exit_cluster_barrier):
+        prims.barrier_cluster_arrive()
+        prims.barrier_cluster_wait()
+
+    if warp_idx == tmem_allocator_warp_id:
         prims.tcgen05_dealloc(tmem_ptr, num_tmem_cols, group="cta_2")
 
 
@@ -4329,7 +4467,7 @@ def host_function(
             cluster=cluster_shape_mnk,
             fallback_cluster=fallback_cluster_shape_mnk,
             stream=stream,
-            use_pdl=True,
+            use_pdl=enable_pdl,
         )
     else:
         kernel(
@@ -4359,5 +4497,5 @@ def host_function(
             block=[block_size, 1, 1],
             cluster=cluster_shape_mnk,
             stream=stream,
-            use_pdl=True,
+            use_pdl=enable_pdl,
         )

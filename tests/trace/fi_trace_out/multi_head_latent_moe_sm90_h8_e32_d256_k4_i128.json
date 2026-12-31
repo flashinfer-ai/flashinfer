@@ -1,0 +1,127 @@
+{
+  "name": "multi_head_latent_moe_sm90_h8_e32_d256_k4_i128",
+  "description": "BF16 multi-head latent MoE with native sm90 prepared weights.",
+  "op_type": "multi_head_latent_moe",
+  "tags": [
+    "fi_api:flashinfer.fused_moe.multi_head_latent_moe.api.multi_head_latent_moe"
+  ],
+  "axes": {
+    "num_tokens": {
+      "type": "var"
+    },
+    "num_heads": {
+      "type": "const",
+      "value": 8
+    },
+    "num_experts": {
+      "type": "const",
+      "value": 32
+    },
+    "head_dim": {
+      "type": "const",
+      "value": 256
+    },
+    "top_k": {
+      "type": "const",
+      "value": 4
+    },
+    "router_parts": {
+      "type": "const",
+      "value": 3
+    },
+    "expert_groups": {
+      "type": "const",
+      "value": 256
+    },
+    "intermediate_size": {
+      "type": "const",
+      "value": 128
+    },
+    "gate_up_width": {
+      "type": "const",
+      "value": 256
+    }
+  },
+  "constraints": [
+    "expert_groups == num_heads * num_experts",
+    "1 <= top_k <= num_experts",
+    "gate_up_width == 2 * intermediate_size"
+  ],
+  "inputs": {
+    "x": {
+      "shape": [
+        "num_tokens",
+        "num_heads",
+        "head_dim"
+      ],
+      "dtype": "bfloat16"
+    },
+    "expert_bias": {
+      "shape": [
+        "num_heads",
+        "num_experts"
+      ],
+      "dtype": "float32"
+    },
+    "top_k": {
+      "shape": null,
+      "dtype": "int32"
+    },
+    "route_scale": {
+      "shape": null,
+      "dtype": "float32",
+      "optional": true
+    },
+    "norm_eps": {
+      "shape": null,
+      "dtype": "float32",
+      "optional": true
+    },
+    "swiglu_alpha": {
+      "shape": null,
+      "dtype": "float32",
+      "optional": true
+    },
+    "swiglu_limit": {
+      "shape": null,
+      "dtype": "float32",
+      "optional": true
+    },
+    "router3": {
+      "shape": [
+        "router_parts",
+        "num_heads",
+        "num_experts",
+        "head_dim"
+      ],
+      "dtype": "bfloat16"
+    },
+    "w13": {
+      "shape": [
+        "expert_groups",
+        "gate_up_width",
+        "head_dim"
+      ],
+      "dtype": "bfloat16"
+    },
+    "w2": {
+      "shape": [
+        "expert_groups",
+        "head_dim",
+        "intermediate_size"
+      ],
+      "dtype": "bfloat16"
+    }
+  },
+  "outputs": {
+    "out": {
+      "shape": [
+        "num_tokens",
+        "num_heads",
+        "head_dim"
+      ],
+      "dtype": "bfloat16"
+    }
+  },
+  "check": "def standard_check(\n    reference_outputs: Any,\n    actual_outputs: Any,\n    *,\n    rtol: Optional[float] = None,\n    atol: Optional[float] = None,\n    max_mismatch_pct: float = 0.0,\n    min_cos_sim: Optional[float] = 1.0 - 1e-3,\n) -> bool:\n    \"\"\"Default trace correctness check used when a template does not override it.\"\"\"\n    from flashinfer.trace import default_check\n\n    return default_check(\n        reference_outputs,\n        actual_outputs,\n        rtol=rtol,\n        atol=atol,\n        max_mismatch_pct=max_mismatch_pct,\n        min_cos_sim=min_cos_sim,\n    )\n"
+}

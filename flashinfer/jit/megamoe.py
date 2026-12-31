@@ -367,17 +367,36 @@ def _sm120_world_flags(wide: bool) -> tuple[str, list[str]]:
     return "_w32", [f"-DFLASHINFER_MEGAMOE_SM120_MAX_WORLD={SM120_WIDE_MAX_WORLD}"]
 
 
+SM120_ACT_FORMATS = (
+    "mxfp8",
+    "mxfp4",
+    "nvfp4",
+)  # FLASHINFER_MEGAMOE_SM120_ACT = the index
+
+
 def gen_megamoe_sm120_mxfp4_module(
-    fast_math: bool, gin_type: int | None = None, wide: bool = False
+    fast_math: bool,
+    gin_type: int | None = None,
+    wide: bool = False,
+    act_format: str = "mxfp8",
 ) -> JitSpec:
     """SM120 MXFP4 nosync MegaMoE. Shapes are runtime arguments: one module per fast-math policy,
     P2P only (``gin_type`` None) or with NIC (GIN) pairs built for one NCCL GIN backend, so that
     the kernel inlines only that backend's put / signal code. ``wide``: the build for groups of 9
-    to 32 ranks."""
+    to 32 ranks. ``act_format``: the activation format the kernel quantizes to and multiplies in
+    (one of ``SM120_ACT_FORMATS``; the weights are MXFP4 / NVFP4 E2M1)."""
     csrc = _csrc_dir()
     tag, world_flags = _sm120_world_flags(wide)
-    uri = "megamoe_sm120_mxfp4"
-    cflags = ["-std=c++17", *world_flags]
+    if act_format not in SM120_ACT_FORMATS:
+        raise ValueError(
+            f"act_format must be one of {SM120_ACT_FORMATS}, got {act_format!r}"
+        )
+    uri = "megamoe_sm120_mxfp4" + ("" if act_format == "mxfp8" else f"_a_{act_format}")
+    cflags = [
+        "-std=c++17",
+        f"-DFLASHINFER_MEGAMOE_SM120_ACT={SM120_ACT_FORMATS.index(act_format)}",
+        *world_flags,
+    ]
     ldflags: list[str] = []
     includes: list[str | Path] = [csrc, jit_env.FLASHINFER_CSRC_DIR]
     if gin_type is not None:

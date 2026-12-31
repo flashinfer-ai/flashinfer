@@ -242,7 +242,7 @@ validate_jit_cache_cuda_toolchain() {
 # Args:
 #   $1 - Python executable used to invoke the build frontend.
 #   $2 - Expected CUDA major.minor version.
-#   $3 - PyTorch index label (e.g. "cu130" or "nightly/cu134").
+#   $3 - PyTorch index label (e.g. "cu130" or "nightly/cu135").
 #
 # Exports: PIP_CONSTRAINT, PIP_BUILD_CONSTRAINT, PIP_EXTRA_INDEX_URL, and
 # PIP_PRE for nightly indexes.

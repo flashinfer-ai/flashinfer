@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from copy import deepcopy
 
 import torch
 
@@ -32,7 +33,7 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning_protocol impor
 )
 
 from .....config import FinalizeMode
-from .....core.selection import Collective, record_key
+from .....core.selection import Collective, plain, record_key
 from .....core.validation.common import MoEEpConfigError
 from ..variant_selection import VariantBackend
 from .forward_tuning import ForwardExecution
@@ -51,7 +52,7 @@ def _workspace_type(variant):
     )
 
 
-def _candidates(cfg, live_tokens, *, allow_nondeterministic=False):
+def _candidates(cfg, live_tokens, *, allow_nondeterministic=False, constraints=None):
     if cfg.kernel_variant == "genphase":
         return sm100_genphase_candidates(
             cfg,
@@ -59,22 +60,24 @@ def _candidates(cfg, live_tokens, *, allow_nondeterministic=False):
                 torch.cuda.current_device()
             ).multi_processor_count,
             live_tokens=live_tokens,
+            constraints=constraints,
         )
     return sm100_standard_candidates(cfg, allow_nondeterministic=allow_nondeterministic)
 
 
 class BlackwellVariantBackend(VariantBackend):
+    supports_shared_expert = True
     variant_namespace = NAMESPACE
     native_namespace = NATIVE_NAMESPACE
     _validate_context = staticmethod(validate_context)
     _measurement_settings = staticmethod(measurement_settings)
 
-    def __init__(self, config, backend_type):
+    def __init__(self, config, backend_type, *, genphase_pins=None):
         if config.batch_invariant or config.finalize_mode is FinalizeMode.NONE:
             raise MoEEpConfigError(
                 "Batch-invariant and unfinalized execution require an explicit kernel_variant"
             )
-        if any(
+        if config.kernel_variant == "auto" and any(
             getattr(config, name) is not None
             for name in ("mma_tiler_mnk", "cluster_shape_mn", "schedule_policy")
         ):
@@ -82,13 +85,43 @@ class BlackwellVariantBackend(VariantBackend):
                 "GenPhase geometry overrides require kernel_variant='genphase'"
             )
         super().__init__(config, backend_type)
+        # A pinned GenPhase layer searching both variants passes its pins here.
+        # They constrain the GenPhase candidates; Standard takes its geometry
+        # from knobs and is searched without them.
+        self._genphase_pins = dict(genphase_pins or {})
 
-    def _protocol(self, workspace, weights, output):
-        return _VariantProtocol(self, workspace, weights, output)
+    def _backend(self, variant, knobs="auto"):
+        if variant != "genphase" or not self._genphase_pins:
+            return super()._backend(variant, knobs)
+        backend = self._backend_type(
+            dataclasses.replace(
+                self._config,
+                kernel_variant=variant,
+                knobs=deepcopy(knobs),
+                **self._genphase_pins,
+            )
+        )
+        backend.bind_ep_bootstrap(self._ep_bootstrap)
+        return backend
 
-    def _eligible(self, fleet):
+    def _protocol(
+        self, workspace, weights, output, *, install_winner=True, kernel_variant="auto"
+    ):
+        return _VariantProtocol(
+            self,
+            workspace,
+            weights,
+            output,
+            install_winner=install_winner,
+            kernel_variant=kernel_variant,
+        )
+
+    def _eligible(self, fleet, kernel_variant="auto"):
         configs = {}
-        for variant in ("inference", "genphase"):
+        variants = (
+            ("inference", "genphase") if kernel_variant == "auto" else (kernel_variant,)
+        )
+        for variant in variants:
             cfg, error = None, None
             try:
                 kernel = self._backend(variant)
@@ -110,8 +143,8 @@ class BlackwellVariantBackend(VariantBackend):
                 configs[variant] = cfg
             elif any(not unsupported for _, unsupported in errors):
                 raise RuntimeError(f"Blackwell {variant} preparation failed: {errors}")
-            elif variant == "inference":
-                raise MoEEpConfigError(f"Blackwell inference is unsupported: {errors}")
+            elif variant == "inference" or kernel_variant != "auto":
+                raise MoEEpConfigError(f"Blackwell {variant} is unsupported: {errors}")
         return configs
 
 
@@ -128,6 +161,7 @@ class _VariantProtocol:
         timed_iters=32,
         calls_per_sample=8,
         install_winner=True,
+        kernel_variant="auto",
     ):
         if owner.tensors is None:
             raise RuntimeError("Stage inputs before selecting a variant")
@@ -141,7 +175,16 @@ class _VariantProtocol:
         self.timed_iters = timed_iters
         self.calls_per_sample = calls_per_sample
         self.install_winner = install_winner
+        self.kernel_variant = kernel_variant
         self.collective = Collective(backend._ep_bootstrap)
+        self.constraints = (
+            owner.kernel._genphase_constraints()
+            if kernel_variant == "genphase"
+            else dict(getattr(backend, "_genphase_pins", None) or {})
+        )
+
+    def _constraints(self, variant):
+        return self.constraints if variant == "genphase" else {}
 
     def _execution(self, kernel):
         return ForwardExecution(
@@ -150,6 +193,12 @@ class _VariantProtocol:
             quantize_input=self.owner.quantize_input,
             output=self.output,
         )
+
+    def _execution_contract(self, execution, variant="genphase"):
+        contract = execution.contract()
+        if constraints := self._constraints(variant):
+            contract["genphase_constraints"] = plain(constraints)
+        return contract
 
     def _compatible(self, record, contract, configs, measurement, context):
         if not isinstance(record, dict) or record.get("contract") != contract:
@@ -160,7 +209,9 @@ class _VariantProtocol:
         if not isinstance(variant, str) or variant not in configs:
             return False
         try:
-            knobs = knob_cache._decode(record, configs[variant])
+            knobs = knob_cache._decode(
+                record, configs[variant], self._constraints(variant)
+            )
             allow_ikr = (
                 variant == "inference"
                 and contract["execution"]["allow_nondeterministic"]
@@ -172,16 +223,25 @@ class _VariantProtocol:
             inner = record.get("knob_record")
             if inner is not None:
                 key = contract["kernels"][variant]
+                layouts = contract["execution"]["layouts"]
+                if not self._constraints(variant):
+                    # The native search of a variant without pins recorded its
+                    # layouts without them; the outer identity keeps them.
+                    layouts = [
+                        {
+                            name: value
+                            for name, value in layout.items()
+                            if name != "genphase_constraints"
+                        }
+                        for layout in layouts
+                    ]
                 if (
                     not isinstance(inner, dict)
                     or contract["native_skipped"]
                     or any(inner.get(name) != value for name, value in key.items())
                     or inner.get("timing_boundary") != "complete_forward"
                     or inner.get("protocol_contract")
-                    != {
-                        "kernel": key,
-                        "execution": contract["execution"]["layouts"],
-                    }
+                    != {"kernel": key, "execution": layouts}
                     or inner.get("live_tokens") != max(contract["inputs"])
                     or knob_cache.allows_nondeterministic(inner) != allow_ikr
                     or knob_cache._decode(inner, configs[variant]) != knobs
@@ -239,6 +299,8 @@ class _VariantProtocol:
             kernel.stage_inputs(
                 self.tensors, workspace, quantize_input=owner.quantize_input
             )
+            if cfg.shared_expert is not None:
+                workspace.bind_shared_weights(self.weights.shared)
 
         try:
             _prepare_collectively(
@@ -276,7 +338,10 @@ class _VariantProtocol:
                     self.candidates[variant]
                     if self.candidates is not None
                     else _candidates(
-                        cfg, live_tokens, allow_nondeterministic=allow_nondeterministic
+                        cfg,
+                        live_tokens,
+                        allow_nondeterministic=allow_nondeterministic,
+                        constraints=self._constraints(variant),
                     )
                 )
                 protocol = BlackwellTuningProtocol(
@@ -284,8 +349,9 @@ class _VariantProtocol:
                     *self.weights,
                     workspace,
                     candidates=choices,
-                    execution_contract=execution.contract(),
+                    execution_contract=self._execution_contract(execution, variant),
                     allow_nondeterministic=allow_nondeterministic,
+                    constraints=self._constraints(variant),
                     remeasure_cached=True,
                     **counts,
                 )
@@ -324,8 +390,10 @@ class _VariantProtocol:
                 native.skipped,
                 measurement,
                 self.candidates,
+                self.constraints,
                 self.timed_iters,
                 self.install_winner,
+                self.kernel_variant,
             ),
             "Blackwell variant tuning controls",
         )
@@ -335,7 +403,7 @@ class _VariantProtocol:
         if min(self.warmup_iters, self.timed_iters, self.calls_per_sample) < 1:
             raise ValueError("Variant tuning requires positive iteration counts")
 
-        configs = backend._eligible(owner.fleet)
+        configs = backend._eligible(owner.fleet, self.kernel_variant)
         policies = {variant: knob_cache._key(cfg) for variant, cfg in configs.items()}
         self.collective.agree(policies, "Blackwell variant workload or device")
         live_tokens = self.collective.gather(self.tensors.num_tokens)
@@ -345,7 +413,7 @@ class _VariantProtocol:
             "execution": {
                 "allow_nondeterministic": backend._config.enable_in_kernel_fc2_reduce,
                 "layouts": self.collective.gather(
-                    self._execution(owner.kernel).contract()
+                    self._execution_contract(self._execution(owner.kernel))
                 ),
             },
             "native_skipped": native.skipped,
@@ -397,8 +465,14 @@ class _VariantProtocol:
                 backend._cache_identity(context),
                 backend._identity(context) if context.tuning_enabled else None,
             )
-        self.collective.publish(context, key, record)
-        if cache_hit and context.disk_cache_enabled and "knob_record" in record:
+        if not cache_hit or owner.workspace is not None:
+            self.collective.publish(context, key, record)
+        if (
+            owner.workspace is not None
+            and cache_hit
+            and context.disk_cache_enabled
+            and "knob_record" in record
+        ):
 
             def restore_knob_record():
                 if self.collective.rank == 0:

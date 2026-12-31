@@ -36,7 +36,7 @@ from .....quant_def import CombineFormat, QuantKind
 from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from .....helpers.constants import Nvfp4E2M1RcpLimit, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit, Fp32Max
 from .....helpers.cute_py_helpers import tcgen05_block_scaled_acc_dtype
-from .....helpers.dsl_helpers import mark_alignment
+from .....helpers.dsl_helpers import fc1_sf_needs_padding, mark_alignment, store_fc1_scale_factor
 from .....helpers.flag_batch import SysReleaseFlagBatchTracker, make_flag_batch_tracker
 from .....helpers.ptx_helpers import (
     cp_async_bulk_s2g,
@@ -928,6 +928,12 @@ class GatedActEpilogueArgs:
     # epilogue multiplies ``s_t`` back onto the raw accumulator before clamp / activation. It has
     # no other home: the e4m3 block scale cannot carry an fp32 factor and alpha is per-expert.
     fc1_activation_per_token_scale: Optional[cute.Tensor] = None
+    # (local_experts, hidden) fp32, or None: the FC2 bias, added to the scaled FC2 accumulator ahead of the BF16
+    # conversion (weighted by the token's score when the scores were applied ahead of the FC1 requant).
+    fc2_bias: Optional[cute.Tensor] = None
+    # (local_experts, FC1 output rows) fp32 in the kernel's row order, or None: the FC1 bias, added to the scaled FC1
+    # accumulator ahead of the clamp and the activation.
+    fc1_bias: Optional[cute.Tensor] = None
 
 
 class SwapABGatedActEpilogue(KernelComponent):
@@ -1017,6 +1023,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             # Publish fc2_done even without token-back (the internode rail peers gather relay rows after it).
             "publish_fc2_done": OptionalRequirement(bool),
             "fc2_output_ring_blocks": OptionalRequirement(int),
+            "token_back_ready_granularity": OptionalRequirement(str),
         }
 
     @staticmethod
@@ -1099,6 +1106,9 @@ class SwapABGatedActEpilogue(KernelComponent):
         # into slot b % fc2_output_ring_blocks (_fc2_output_row_start) and publishes its completion for the
         # block, not for the expert (signal_fc2_done). Nothing waits here.
         self.fc2_output_ring_blocks = impl_desc.get("fc2_output_ring_blocks", 0)
+        self.token_back_ready_granularity = impl_desc.get("token_back_ready_granularity", "expert")
+        if self.token_back_ready_granularity not in ("expert", "token_tile"):
+            raise ValueError(f"Unsupported token_back_ready_granularity {self.token_back_ready_granularity!r}.")
         # Release scope of the fc2_done publication: "gpu" for same-GPU consumers (the NVLink
         # token-back warps acquire at GPU scope), "sys" when another rank acquires the counter
         # (internode combine, design invariant I9).
@@ -1211,9 +1221,9 @@ class SwapABGatedActEpilogue(KernelComponent):
             self.fc2_tma_stages = 0
             self.fc2_staging_spec = None
 
-    def _make_fc2_epilogue(self, *args) -> "SwapABFc2Epilogue":
+    def _make_fc2_epilogue(self, *args, **kwargs) -> "SwapABFc2Epilogue":
         """Device-side FC2 epilogue factory; variants substitute their own ``SwapABFc2Epilogue`` subclass."""
-        return SwapABFc2Epilogue(self, *args)
+        return SwapABFc2Epilogue(self, *args, **kwargs)
 
     @classmethod
     def epilogue_sync_barrier(cls) -> pipeline.NamedBarrier:
@@ -1442,6 +1452,9 @@ class SwapABGatedActEpilogue(KernelComponent):
             fc1_done_counter,
             optional_epi_args,
         )
+        fc2_kwargs = {}
+        if cutlass.const_expr(optional_epi_args.fc2_bias is not None):
+            fc2_kwargs = {**fc2_kwargs, "kernel_extension": kernel_extension}
         fc2_epi = self._make_fc2_epilogue(
             tidx,
             fc2_smem_tensor,
@@ -1454,6 +1467,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             peer_rank_ptr_mapper,
             optional_epi_args,
             relay_landing,
+            **fc2_kwargs,
         )
 
         acc_consumer_state = pipeline.make_pipeline_state(
@@ -1598,6 +1612,10 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         fc1_done_counter: cute.Tensor,  # 1D tensor
         optional_epi_args: GatedActEpilogueArgs,
     ):
+        if optional_epi_args.fc1_bias is not None and optional_epi_args.fc1_activation_per_token_scale is not None:
+            # The per-token scale folds alpha into a multiplier that, for the second token half, exists only after
+            # the transpose; the bias is added ahead of it.
+            raise NotImplementedError("The FC1 bias is not supported together with fc1_activation_per_token_scale.")
         self.base = base
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
         self.warp_idx = self.tidx // 32
@@ -1701,14 +1719,19 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             ] = staged_scale
         cute.arch.sync_warp()
 
-    @cute.jit
-    def signal_fc1_done(self, work_tile_info, next_work_tile_info, flag_tracker):
-        # Only in-bound intermediate_downproj tiles signal; OOB -> null slot.
-        needs_intermediate_guard = (
+    def _needs_intermediate_guard(self) -> bool:
+        return (
             self.intermediate_downproj is None
             or self.intermediate_downproj % self.cluster_tile_intermediate_downproj != 0
         )
-        if cutlass.const_expr(needs_intermediate_guard):
+
+    def _needs_sf_padding(self) -> bool:
+        return fc1_sf_needs_padding(self.intermediate_downproj, self.sf_vec_size)
+
+    @cute.jit
+    def signal_fc1_done(self, work_tile_info, next_work_tile_info, flag_tracker):
+        # Only in-bound intermediate_downproj tiles signal; OOB -> null slot.
+        if cutlass.const_expr(self._needs_intermediate_guard()):
             in_bound = work_tile_info.tile_m_idx * self._EpilogueFc1IntermediateDownTileSize < self.fc1_output.shape[1]
         else:
             in_bound = True
@@ -1745,6 +1768,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             norm_const = self.optional_epi_args.fc1_norm_const[work_tile_info.expert_idx]
         else:
             norm_const = None
+        # FC1 bias: this thread's gate-row and up-row biases, once per CTA tile, ahead of the accumulator wait.
+        fc1_gate_bias = None
+        fc1_up_bias = None
+        if cutlass.const_expr(self.optional_epi_args.fc1_bias is not None):
+            fc1_gate_bias, fc1_up_bias = self._fc1_bias_vals(work_tile_info)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
         if cutlass.const_expr(self.optional_epi_args.fc1_activation_per_token_scale is not None):
             # (tokens_this_expert,), same pool-ordered view as topk scores. The first-half scales
@@ -1784,9 +1812,12 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             #   reg[0]/reg[1], reg[2]/reg[3] : top vs bot      -> 16 apart in tmem_dp
             #   reg[0]/reg[2], reg[1]/reg[3] : 1st vs 2nd half -> 32 apart in tmem_col
             # (so reg[0..1] = the first 128x32, reg[2..3] = the second 128x32 of the 128x64.)
-            # The per-lane (lane_idx, elem_idx) -> (tmem_dp, tmem_col) layout INSIDE each
-            # reg tensor is opaque -- do not assume it; it only becomes well-defined once
-            # the tmem transpose consumes them.
+            # Inside each reg tensor the layout is the raw-LDTM input distribution of
+            # TmemTranspose16x32: register e of lane L holds FC1 row (L % 2) * 8 + L // 4 of the
+            # 16-row block and token 2e + (L // 2) % 2 of the 32-token half. run_subtile relies on
+            # it: the FC1 bias add on the row part (_fc1_bias_vals), the per-token activation
+            # scale on the token part. Change load_subtile_raw_acc or the transposes only
+            # together with those.
             preload_subtile_first: Tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor] = (
                 _TmemTranspose16x32Core.load_subtile_raw_acc(
                     tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_first]
@@ -1799,7 +1830,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
             # preload_subtile_second: same 128 tmem_dp x 64 tmem_col footprint, but for
             # subtile_idx_second (the other token subtile, not the 2nd col-half). Same
-            # quadrant/offset invariants and opaque per-lane layout as above.
+            # quadrant/offset invariants and per-lane layout as above.
             preload_subtile_second: Tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor] = (
                 _TmemTranspose16x32Core.load_subtile_raw_acc(
                     tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_second]
@@ -1821,6 +1852,8 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                         alpha_val=alpha_val,
                         norm_const=norm_const,
                         act_scale_tensor=act_scale_tensor,
+                        fc1_gate_bias=fc1_gate_bias,
+                        fc1_up_bias=fc1_up_bias,
                     )
 
         for i in cutlass.range(remain_subtile_cnt, unroll=1):
@@ -1841,6 +1874,8 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     alpha_val=alpha_val,
                     norm_const=norm_const,
                     act_scale_tensor=act_scale_tensor,
+                    fc1_gate_bias=fc1_gate_bias,
+                    fc1_up_bias=fc1_up_bias,
                 )
 
         # Non-overlap-path release: at the natural task-tile boundary.
@@ -1849,13 +1884,36 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
+    def _fc1_bias_vals(self, work_tile_info: SwapAbFc12WorkTileInfo):
+        """This thread's two FC1 biases (gate row, up row). A TMEM accumulator load gives a thread one row of the
+        warp's 16 gate rows and the same row of its 16 up rows for all its token columns: row
+        (lane % 2) * 8 + lane // 4 (the transposes' input distribution). The FC1 output rows are blocks of 16 gate
+        rows followed by their 16 up rows, 32 rows per warp. Rows past the FC1 output size are never stored: they
+        read the last row."""
+        fc1_bias = self.optional_epi_args.fc1_bias
+        gate_row = (
+            work_tile_info.tile_m_idx * cutlass.Int32(self.cta_tile_m)
+            + self.warp_idx * cutlass.Int32(32)
+            + (self.lane_idx % cutlass.Int32(2)) * cutlass.Int32(8)
+            + self.lane_idx // cutlass.Int32(4)
+        )
+        up_row = gate_row + cutlass.Int32(16)
+        last_row = cutlass.Int32(fc1_bias.shape[1]) - cutlass.Int32(1)
+        if gate_row > last_row:
+            gate_row = last_row
+        if up_row > last_row:
+            up_row = last_row
+        return fc1_bias[work_tile_info.expert_idx, gate_row], fc1_bias[work_tile_info.expert_idx, up_row]
+
+    @cute.jit
     def run_subtile(
         self,
         work_tile_info: SwapAbFc12WorkTileInfo,
         subtile_idx: cutlass.Int32,
         # (intermedaite_gateup_tile, token_subtile), fundamentally (epi_tile_m, epi_tile_n)
         tmem_subtile_tensor: cute.Tensor,
-        # Rmems preloaded from tmem, contract with downstream tmem trans. Do not assume mapping here.
+        # Rmems preloaded from tmem, in the raw-LDTM input distribution of TmemTranspose16x32 (the same as
+        # the Step 0 loads): the FC1 bias add and the first-half per-token scale rely on its per-lane layout.
         preload_acc: Tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
         # (tokens_this_expert, intermediate_down, 1)
         fc1_output: cute.Tensor,
@@ -1864,6 +1922,9 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         norm_const: Optional[cutlass.Float32],
         # (tokens_this_expert,) fp32 per-token activation scale view, or None.
         act_scale_tensor: Optional[cute.Tensor] = None,
+        # This thread's FC1 biases (gate row, up row), or None.
+        fc1_gate_bias: Optional[cutlass.Float32] = None,
+        fc1_up_bias: Optional[cutlass.Float32] = None,
     ):
         if cutlass.const_expr(self.optional_epi_args.topk_scores is not None):
             # This means we need to perform DeepGEMM computation graph, topk_score at fc1 pre-quant
@@ -1979,6 +2040,16 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                 wrap_into_copy_standard_layout(tmem_subtile_tensor_in_first_load_view[None, 3]),
                 wrap_into_copy_standard_layout(up_token_32_64),
             )
+
+        if cutlass.const_expr(fc1_gate_bias is not None):
+            # FC1 bias. The raw accumulator registers (loaded here or preloaded) hold one gate row / one up row
+            # per thread, so the scaled accumulator plus the bias is formed here for both token halves and the
+            # activation gets no alpha. The 32x32 transpose below only moves these words.
+            gate_token_0_32 = _fc1_scaled_biased(gate_token_0_32, activation_alpha, fc1_gate_bias)
+            up_token_0_32 = _fc1_scaled_biased(up_token_0_32, activation_alpha, fc1_up_bias)
+            gate_token_32_64 = _fc1_scaled_biased(gate_token_32_64, activation_alpha, fc1_gate_bias)
+            up_token_32_64 = _fc1_scaled_biased(up_token_32_64, activation_alpha, fc1_up_bias)
+            activation_alpha = None
 
         # Step 1: perform swiglu on the first part, interleave with the second's 32x32 tmem transpose.
         token_0_32_pre_quant_pre_trans = self.alpha_swiglu_clamp(
@@ -2345,14 +2416,16 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             # 3) scale-factor store (predicate const-elided when statically in-bound, mirroring
             #    signal_fc1_done's intermediate predicate).
             if stores_scale_factor:
-                if cutlass.const_expr(
-                    self.intermediate_downproj is None
-                    or self.intermediate_downproj % self.cluster_tile_intermediate_downproj != 0
-                ):
-                    if intermediate_idx < intermediate_output_size:
-                        fc1_output_sf[token_idx_pair[half], intermediate_idx, 0] = sf_regs[half]
-                else:
-                    fc1_output_sf[token_idx_pair[half], intermediate_idx, 0] = sf_regs[half]
+                store_fc1_scale_factor(
+                    fc1_output_sf,
+                    intermediate_output_size,
+                    self._needs_intermediate_guard(),
+                    self.sf_vec_size,
+                    self._needs_sf_padding(),
+                    token_idx_pair[half],
+                    intermediate_idx,
+                    sf_regs[half],
+                )
 
             # 4) STS the quantized values into this subtile's shared output stage.
             # ((1, 16), (token_tile_size, warp_cnt)) -> (16)
@@ -2392,9 +2465,12 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         peer_rank_ptr_mapper: Optional[SymmetricBufferDevice],
         optional_epi_args: GatedActEpilogueArgs,
         relay_landing: Optional[cute.Tensor] = None,
+        kernel_extension: Optional[BlockScaledSwapAbFc12Extension] = None,
     ):
         self.base = base
         self.relay_landing = relay_landing
+        # Resolves the rows of an expert in the pools: the FC2 bias reads its scores through it.
+        self.kernel_extension = kernel_extension
         self.tidx = tidx % (base._EpilogueWarpCnt * 32)
         self.warp_idx = self.tidx // 32
         self.lane_idx = self.tidx % 32
@@ -2406,6 +2482,13 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         self.fc2_output_sf = fc2_output_sf
         self.peer_rank_ptr_mapper = peer_rank_ptr_mapper
         self.optional_epi_args = optional_epi_args
+        if optional_epi_args.fc2_bias is not None and (
+            base.fc2_use_tma or not base.fc2_use_ublk or base.combine_format.is_quantized
+        ):
+            # The bias add relies on the BF16 bulk load: one hidden row per lane, one register per token column.
+            raise NotImplementedError(
+                "The FC2 bias needs the BF16 bulk FC2 store (fc2_use_bulk with a bf16 combine format)."
+            )
         if cutlass.const_expr(base.fc2_use_tma):
             self.smem_tensor = smem_tensor
             self.process_pipeline = make_fc2_tma_process_pipeline(
@@ -2455,11 +2538,12 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         publish: cutlass.Constexpr = self.publish_fc2_done
         flag_address = Int64(0)
         if cutlass.const_expr(publish):
-            if cutlass.const_expr(self.fc2_output_ring_blocks > 0):
-                # Local FC2 output in the ring: completion per pool token block. Every CTA tile of the block
-                # publishes once, the padded hidden tiles of the last cluster tile included.
-                block = work_tile_info.cumulative_token_block_count + work_tile_info.tile_n_idx
-                flag_address = (self.fc2_done_counter.iterator + block).toint()
+            if cutlass.const_expr(self.fc2_output_ring_blocks > 0 or self.token_back_ready_granularity == "token_tile"):
+                # Completion per pool token block: the local FC2 output in the ring, or token-tile return
+                # readiness. The scheduler maps every fallback CTA into the preferred logical cluster, so every
+                # CTA tile of the block publishes once, the padded hidden tiles of the last cluster tile included.
+                slot = work_tile_info.cumulative_token_block_count + work_tile_info.tile_n_idx
+                flag_address = (self.fc2_done_counter.iterator + slot).toint()
             else:
                 flag_address = (self.fc2_done_counter.iterator + work_tile_info.expert_idx).toint()
         no_fire: cutlass.Constexpr = not publish
@@ -2478,6 +2562,53 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         return work_tile_info.cumulative_data_physical_row + work_tile_info.tile_n_idx * cutlass.Int32(
             self.cta_tile_n
         )
+
+    @cute.jit
+    def _fc2_bias_val(self, work_tile_info: SwapAbFc12WorkTileInfo):
+        """This thread's FC2 bias. The BF16 bulk load gives each lane one hidden row of the CTA tile
+        (warp * 32 + lane) for every token column of the subtile, so the bias is one scalar per thread. Hidden rows
+        past the hidden size are never stored: they read the last bias row."""
+        bias_row = (
+            work_tile_info.tile_m_idx * cutlass.Int32(self.cta_tile_m)
+            + self.warp_idx * cutlass.Int32(32)
+            + self.lane_idx
+        )
+        fc2_bias = self.optional_epi_args.fc2_bias
+        last_row = cutlass.Int32(fc2_bias.shape[1]) - cutlass.Int32(1)
+        if bias_row > last_row:
+            bias_row = last_row
+        return fc2_bias[work_tile_info.expert_idx, bias_row]
+
+    @cute.jit
+    def _fc2_bias_scores(self, work_tile_info: SwapAbFc12WorkTileInfo, subtile_idx: cutlass.Int32):
+        """The scores of this thread's token columns in registers, for a bias that joins the term weighted (scores
+        applied ahead of the FC1 requant): element i is the score of register i's token column. An expert's pool
+        rows start on a multiple of the token padding block and the pool is 16-byte aligned, so the scores of a
+        subtile are aligned 128-bit loads. Token columns past the valid tokens are never stored: they read pool
+        padding, the rows the FC1 epilogue reads its scores from."""
+        score_count: cutlass.Constexpr[int] = self._EpilogueTokenTileSize
+        # The scores of this expert's tokens, from where every reader takes the rows of an expert (the kernel
+        # extension, as the FC1 epilogue does), and the subtile's first token column in them.
+        expert_scores, _ = self.kernel_extension.get_gmem_tensor(
+            "topk", self.optional_epi_args.topk_scores, work_tile_info
+        )
+        score_token_base = work_tile_info.tile_n_idx * cutlass.Int32(self.cta_tile_n) + subtile_idx * cutlass.Int32(
+            self._EpilogueTokenTileSize
+        )
+        score_view = cute.make_tensor(
+            cute.make_ptr(
+                cutlass.Float32,
+                expert_scores.iterator.toint()
+                + cutlass.Int64(score_token_base) * cutlass.Int64(4),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            cute.make_layout((score_count,)),
+        )
+        scores = cute.make_rmem_tensor((score_count,), cutlass.Float32)
+        score_load_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.Float32, num_bits_per_copy=128)
+        cute.copy(score_load_atom, score_view, scores)
+        return scores
 
     @cute.jit
     def _make_output_router(self, work_tile_info: SwapAbFc12WorkTileInfo) -> "Fc2OutputRouter":
@@ -2648,6 +2779,14 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         acc_consumer_state,
     ):
         process_pipeline = self.process_pipeline
+        bias_val = None
+        bias_scores = None
+        if cutlass.const_expr(self.optional_epi_args.fc2_bias is not None):
+            # This thread's bias and, with the scores applied ahead of the FC1 requant, its token columns' scores:
+            # loaded ahead of the TMEM read.
+            bias_val = self._fc2_bias_val(work_tile_info)
+            if cutlass.const_expr(self.optional_epi_args.topk_scores is not None):
+                bias_scores = self._fc2_bias_scores(work_tile_info, subtile_idx)
         if cutlass.const_expr(preload_acc is None):
             loaded = process_pipeline.tmem_acc_load(tmem_subtile_tensor=tmem_subtile_tensor, epi=self)
             if release_after_ldtm:
@@ -2656,7 +2795,10 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         else:
             loaded = preload_acc
 
-        casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val)
+        if cutlass.const_expr(bias_val is not None):
+            casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val, bias_val=bias_val, bias_scores=bias_scores)
+        else:
+            casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val)
         # reorder returns a bare RMEM fragment in the store's expected pre-store
         # distribution; reorder + store are paired 1:1 inside the pipeline.
         pre_store = process_pipeline.post_f2fp_reorder(casted=casted, tmem_subtile_view=tmem_subtile_tensor)
@@ -3032,7 +3174,27 @@ def wrap_into_copy_standard_layout(tensor: cute.Tensor):
 
 
 @cute.jit
-def fc2_f2fp(*tensors, alpha_val: Optional[cutlass.Float32] = None, **_) -> cute.Tensor:
+def _fc1_scaled_biased(acc_rmem: cute.Tensor, alpha_val: Optional[cutlass.Float32], bias_val: cutlass.Float32):
+    """The scaled FC1 accumulator plus the FC1 bias, as a new register tensor: fma(acc, alpha, bias) per register
+    (one fused multiply-add), acc + bias for a kind without alpha. ``acc_rmem`` is a raw accumulator load, where
+    every register of a thread belongs to one FC1 output row, so ``bias_val`` is that row's bias."""
+    register_count: cutlass.Constexpr[int] = cute.size(acc_rmem)
+    biased = cute.make_rmem_tensor((register_count,), cutlass.Float32)
+    bias_pair = (bias_val, bias_val)
+    for i in cutlass.range_constexpr(0, register_count, 2):
+        if cutlass.const_expr(alpha_val is None):
+            b0, b1 = cute.arch.add_packed_f32x2((acc_rmem[i], acc_rmem[i + 1]), bias_pair)
+        else:
+            b0, b1 = cute.arch.fma_packed_f32x2((acc_rmem[i], acc_rmem[i + 1]), (alpha_val, alpha_val), bias_pair)
+        biased[i] = b0
+        biased[i + 1] = b1
+    return biased
+
+
+@cute.jit
+def fc2_f2fp(
+    *tensors, alpha_val: Optional[cutlass.Float32] = None, bias_val=None, bias_scores=None, **_
+) -> cute.Tensor:
     reorder_dtype = cutlass.BFloat16
     total_size = 0
     for t in tensors:
@@ -3042,7 +3204,29 @@ def fc2_f2fp(*tensors, alpha_val: Optional[cutlass.Float32] = None, **_) -> cute
     for t in tensors:
         current_tensor_size = cute.size(t)
         dst = cute.make_tensor(converted_acc.iterator + elems_processed, cute.make_layout((current_tensor_size,)))
-        if cutlass.const_expr(alpha_val is None):
+        if cutlass.const_expr(bias_val is not None):
+            # FC2 bias: one fp32 add on the scaled accumulator ahead of the BF16 conversion. bias_val is this
+            # thread's hidden row; register i is token column i. With bias_scores (the scores were applied ahead of
+            # the FC1 requant) the bias joins the term weighted by the token's score.
+            if cutlass.const_expr(len(tensors) != 1 or current_tensor_size % 2 != 0):
+                raise NotImplementedError("The FC2 bias needs one register per token column (BF16 bulk load).")
+            biased = cute.make_rmem_tensor((current_tensor_size,), cutlass.Float32)
+            bias_pair = (bias_val, bias_val)
+            for i in cutlass.range_constexpr(0, current_tensor_size, 2):
+                if cutlass.const_expr(bias_scores is not None):
+                    if cutlass.const_expr(alpha_val is None):
+                        a0, a1 = t[i], t[i + 1]
+                    else:
+                        a0, a1 = cute.arch.mul_packed_f32x2((t[i], t[i + 1]), (alpha_val, alpha_val))
+                    b0, b1 = cute.arch.fma_packed_f32x2((bias_scores[i], bias_scores[i + 1]), bias_pair, (a0, a1))
+                elif cutlass.const_expr(alpha_val is None):
+                    b0, b1 = cute.arch.add_packed_f32x2((t[i], t[i + 1]), bias_pair)
+                else:
+                    b0, b1 = cute.arch.fma_packed_f32x2((t[i], t[i + 1]), (alpha_val, alpha_val), bias_pair)
+                biased[i] = b0
+                biased[i + 1] = b1
+            dst.store(biased.load().to(reorder_dtype))
+        elif cutlass.const_expr(alpha_val is None):
             dst.store(t.load().to(reorder_dtype))
         else:
             if cutlass.const_expr(current_tensor_size % 2 != 0):

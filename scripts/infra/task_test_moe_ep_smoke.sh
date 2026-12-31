@@ -26,7 +26,7 @@ esac
 
 # Multi-rank correctness — torchrun-launched, one process group, one backend
 # per invocation (pytest collects fixtures lazily; --backend selects).
-# Uses the gpu_4 marker (a GB200 compute tray = 4 B200; relaxed from gpu_8).
+# Resource declarations select distributed cases; a GB200 compute tray has four GPUs.
 RAN_BACKEND=0
 for BE in "${BACKENDS[@]}"; do
     if ! python - "${BE}" <<'PY'
@@ -63,7 +63,7 @@ PY
     echo "=== multi-rank ${BE} (nproc=${NPROC}) ==="
     torchrun --nproc_per_node="${NPROC}" \
         -m pytest "${TEST_FILES[@]}" \
-        -v -m "nvep and gpu_4" --backend="${BE}" ${PYTEST_EXTRA:-}
+        -v --gpu-resources-mode multi -m "nvep and gpu_resources" --backend="${BE}" ${PYTEST_EXTRA:-}
 done
 
 if [[ "${RAN_BACKEND}" == "0" ]]; then

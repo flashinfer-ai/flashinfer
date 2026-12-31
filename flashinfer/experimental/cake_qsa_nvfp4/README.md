@@ -38,9 +38,11 @@ out = qsa_sparse_paged_attention(
 
 `backend="auto"` (the default) runs this package on the exported compute
 capabilities above 9.0 (10.0, 10.3, 10.7, 12.0) when
-`FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1` is set and raises `RuntimeError`
-there otherwise, and the existing implementation on 8.x
-and 9.0 and on any other device, which it then reports as unsupported; `"cake"` selects this package (with a one-time `ExperimentalWarning`) and `"default"` the existing
+`FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1` is set. Without it, `"auto"`
+runs the existing implementation on 12.0, which it serves, and raises
+`RuntimeError` on 10.x. Everywhere else `"auto"` runs the existing
+implementation, which serves 8.x, 9.0 and 12.x and reports any other device as
+unsupported; `"cake"` selects this package (with a one-time `ExperimentalWarning`) and `"default"` the existing
 implementation explicitly; any other value raises `ValueError`. This package's
 results agree with the existing implementation within the test suites'
 tolerances but are not bit-identical to it: callers that need the existing

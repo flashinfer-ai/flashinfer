@@ -20,6 +20,7 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 
+#include "flashinfer/trtllm/common/config.h"
 #include "flashinfer/trtllm/common/cudaBf16Fallbacks.cuh"
 #include "flashinfer/trtllm/common/cudaBf16Wrapper.h"
 #include "flashinfer/trtllm/common/cudaFp8Utils.h"
@@ -27,7 +28,7 @@
 #include <cuda_bf16.h>
 #endif
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace common {
 
 template <typename T>
@@ -658,4 +659,4 @@ __device__ inline __nv_fp8_e5m2 cuda_cast<__nv_fp8_e5m2, float>(float val) {
 #endif  // ENABLE_FP8
 
 }  // namespace common
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

@@ -628,7 +628,7 @@ def test_sm120_w4a8_two_layers_share_workspace() -> None:
 
 
 @pytest.mark.usefixtures("require_sm120_w4a8_green_context")
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
     "tokens_by_rank",

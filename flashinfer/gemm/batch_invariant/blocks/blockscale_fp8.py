@@ -61,7 +61,6 @@ from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 from ....batch_invariant.fp_interface.cute import CuteF32
 from ..generator import Knobs, MainloopBlock
 from ..spec import BLOCK_K, SCALE_BLOCK_N, EpilogueChain
-from .epilogue import apply_chain_pre_cvt
 from .mainloop import mma_fold
 from .operands import (
     ACC_DTYPE,
@@ -102,6 +101,14 @@ PROMO_BATCH = 2  # subtiles of a group's half loaded from TMEM before their fmas
 NUM_SCALE_STAGES = 16  # the scale ring's depth in blocks: blocks whose scales wait in smem ahead of the promotion; deeper than the operand
 # ring plus the accumulator ring, so the operand stage is always the producer's binding wait (empirical)
 SCALE_GROUP_NATIVE_K = 4  # the K-native staging (a few rows, K-layout scales): blocks per ring stage, a row's four block scales one 16-byte copy
+
+
+def apply_chain_pre_cvt(chain, frag, alpha):
+    """The chain's ops before the conversion, per element, in fp32 through ``CuteF32``; the conversion itself is the
+    vector ``.to(out dtype)`` that follows in the caller."""
+    if chain.pre:
+        for i in range(cute.size(frag)):
+            frag[i] = chain.apply_pre(CuteF32, frag[i], alpha)
 
 
 def scale_ring_bytes(knobs: Knobs) -> int:

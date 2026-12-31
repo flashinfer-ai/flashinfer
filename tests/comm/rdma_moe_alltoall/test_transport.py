@@ -26,6 +26,11 @@ from .reference import (
 )
 
 
+pytestmark = pytest.mark.gpu_resources(
+    count=4, launcher="torchrun", ranks=4, architecture=120
+)
+
+
 @pytest.mark.parametrize("tokens", (0, 1, 8))
 @pytest.mark.parametrize("topk", (1, 8))
 @pytest.mark.parametrize("pattern", ("uniform", "skew", "empty_rank", "invalid"))

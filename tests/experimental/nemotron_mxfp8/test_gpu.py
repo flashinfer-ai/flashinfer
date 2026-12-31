@@ -37,6 +37,7 @@ class NativeNemotronTest(unittest.TestCase):
         from flashinfer.fused_moe.nemotron_mxfp8 import (
             pack_nemotron_mxfp8_weights,
             prepare_nemotron_mxfp8_local_experts,
+            refit_nemotron_mxfp8_weights,
         )
 
         torch.manual_seed(17)
@@ -69,7 +70,8 @@ class NativeNemotronTest(unittest.TestCase):
             rows = torch.arange(scale.shape[1], device="cuda")[None, :, None]
             columns = torch.arange(scale.shape[2], device="cuda")[None, None, :]
             scale.copy_((126 + (experts + rows + columns) % 3).to(torch.uint8))
-        weights = pack_nemotron_mxfp8_weights(w1, s1, w2, s2)
+        with torch.inference_mode():
+            weights = pack_nemotron_mxfp8_weights(w1, s1, w2, s2)
         x = torch.randn((9, hidden), device="cuda", dtype=torch.bfloat16)
         ids = torch.full((9, 10), -1, device="cuda", dtype=torch.int64)
         ids[:, 0], ids[:, 1] = 256, 383
@@ -185,6 +187,19 @@ class NativeNemotronTest(unittest.TestCase):
         ids[:, 0] = 383
         plan.run(x, ids, probs, out=out)
         torch.testing.assert_close(limit.run(x, ids, probs), out, rtol=0, atol=0)
+        torch.cuda.synchronize()
+        # Refit all four buffers while the captured graph still owns their pointers.
+        graph.replay()
+        before = out.clone()
+        w1[127].copy_(w1[0])
+        w2[127].copy_(w2[0])
+        s1[127, ::2].add_(1)
+        s2[127, 1::2].sub_(1)
+        expected = reference(x, 127) * probs[:, :1]
+        refit_nemotron_mxfp8_weights(weights, w1, s1, w2, s2)
+        graph.replay()
+        self.assertFalse(torch.equal(out, before))
+        self.assertLessEqual(((out - expected).norm() / expected.norm()).item(), 0.015)
         torch.cuda.synchronize()
         limit.close()
         dense.close()

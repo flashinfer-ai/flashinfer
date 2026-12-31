@@ -974,6 +974,90 @@ def test_restarted_slot_drops_its_pending_tail():
         assert torch.equal(out, ref[p : p + 1]), p
 
 
+def _packed(xs, a, lens):
+    return tuple(
+        torch.cat([x[j][a : a + n] for (x, _), n in zip(xs, lens, strict=True)])
+        for j in range(5)
+    )
+
+
+def _default_slots(pool, rows, offs, **kwargs):
+    return flashinfer.chunk_gated_delta_rule(
+        *rows,
+        initial_state=pool,
+        cu_seqlens=offs if isinstance(offs, torch.Tensor) else _i32(offs),
+        use_qk_l2norm_in_kernel=True,
+        gate_domain="log",
+        batch_invariant=True,
+        **kwargs,
+    )
+
+
+@needs_device
+@pytest.mark.parametrize("lens", [(128, 64, 192), (70, 5, 200), (64, 64, 64)])
+def test_default_slots_prefill_then_decode(lens):
+    """Without state_indices sequence i is slot i: every slot's chunk count restarts, and tails wait as usual."""
+    HQ, HV = 4, 8
+    xs = [_inputs(260, HQ, HV, 6200 + i) for i in range(3)]
+    refs = [_reference(*x)[0] for x in xs]
+    pool = _pool(HV, 4)
+    offs = [0]
+    for n in lens:
+        offs.append(offs[-1] + n)
+    gp = get_pool(pool, HQ)
+    for _ in range(2):
+        for i, (_, s0) in enumerate(xs):
+            pool[i] = s0
+        out = _default_slots(pool, _packed(xs, 0, lens), offs)
+        for i, n in enumerate(lens):
+            assert torch.equal(out[offs[i] : offs[i + 1]], refs[i][:n]), i
+        assert sorted(gp.pending) == [i for i, n in enumerate(lens) if n % 64]
+        for p in range(3):
+            step = tuple(
+                torch.cat(
+                    [
+                        x[j][n + p : n + p + 1]
+                        for (x, _), n in zip(xs, lens, strict=True)
+                    ]
+                )
+                for j in range(5)
+            )
+            row = _default_slots(pool, step, [0, 1, 2, 3])
+            for i, n in enumerate(lens):
+                assert torch.equal(row[i : i + 1], refs[i][n + p : n + p + 1]), (i, p)
+    assert not gp.pending
+
+
+@needs_device
+@pytest.mark.parametrize("explicit", [False, True])
+def test_captured_whole_chunk_prefill_keeps_pending_tails(explicit):
+    """A whole-chunk prefill being captured has not run: the tails earlier calls left stay pending on the host."""
+    HQ, HV = 4, 8
+    xs = [_inputs(400, HQ, HV, 6100 + i) for i in range(3)]
+    ref = _reference(*xs[0])[0]
+    pool = _pool(HV, 4)
+    for i, (_, s0) in enumerate(xs):
+        pool[i] = s0
+    _default_slots(pool, _packed(xs, 0, [70, 5, 200]), [0, 70, 75, 275])
+    gp = get_pool(pool, HQ)
+    before = dict(gp.pending)
+    assert before == {0: 6, 1: 5, 2: 8}
+    extra = dict(state_indices=_i32([0, 1, 2])) if explicit else {}
+    rows, cu = _packed(xs, 300, [64, 64, 64]), _i32([0, 64, 128, 192])
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _default_slots(pool, rows, cu, cu_seqlens_cpu=[0, 64, 128, 192], **extra)
+    torch.cuda.synchronize()
+    assert gp.pending == before
+    step, slot, cu1 = _cut(xs[0][0], 70, 71), _i32([0]), _i32([0, 1])
+    graph2 = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="open tail"), torch.cuda.graph(graph2):
+        _default_slots(pool, step, cu1, state_indices=slot)
+    torch.cuda.synchronize()
+    assert torch.equal(_bi(pool, [0], _cut(xs[0][0], 70, 71)), ref[70:71])
+
+
 def _misaligned(t):
     flat = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)
     flat[1:] = t.flatten()

@@ -65,6 +65,10 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.comm import (
     resolve_gate_up_clamp,
     sym_zeros,
 )
+from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_launch_cache import (
+    adopt_launch,
+    launch_cached,
+)
 from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
     default_fp4_fc2_act_scale_k,
     MegaMoEHopperMxfp4Config,
@@ -72,8 +76,12 @@ from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
     MegaMoEHopperMxfp4Inputs,
     MegaMoEHopperMxfp4SymmBuffer,
     _allocate_fp4_symm_buffer,
+    _apply_fp4_push_policy,
+    _OPTIONAL_VALUES,
     _build_fp4_inputs,
+    _forget_caller_output_launch,
     _Mxfp4InputBuffer,
+    _reducer_can_write,
 )
 from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_fp8 import (
     MegaMoEHopperFp8Frontend,
@@ -241,6 +249,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
         self._nvfp4_workspace_key: Optional[tuple] = None
         self._nvfp4_workspace_signature: Optional[tuple] = None
         self._nvfp4_schedule_cache: Dict[bool, _CompiledMega] = {}
+        self._nvfp4_schedule_keys: Dict[bool, tuple] = {}
         self._nvfp4_workspace_generation = 0
 
     def _select_nvfp4_fc1_schedule(
@@ -304,7 +313,9 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             # A warm schedule switch is rank-local and capture-safe. Only a
             # cache miss requires compilation outside CUDA Graph capture.
             self._mega = compiled
-            self._mega_key = self._mega_compile_key() if self._mega else None
+            self._mega_key = (
+                self._nvfp4_schedule_keys.get(enabled) if self._mega else None
+            )
 
     def prepare_launch(
         self,
@@ -342,6 +353,17 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
         self._select_nvfp4_fc1_schedule(
             inputs, num_tokens=num_tokens, selection_tokens=selection_tokens
         )
+        if not self._config.split_reduce_tail:
+            # Repeats the branch MegaMoEHopperMxfp4Frontend.run takes without a
+            # split tail, so that call is skipped. A change to that branch has
+            # to be made here too.
+            return MegaMoEHopperFp8Frontend.run(
+                self,
+                inputs,
+                num_tokens=num_tokens,
+                sync=sync,
+                reset_counters=reset_counters,
+            )
         return super().run(
             inputs, num_tokens=num_tokens, sync=sync, reset_counters=reset_counters
         )
@@ -367,6 +389,26 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             thunk()
 
         return launch
+
+    def _nvfp4_schedule_is_fixed(self) -> bool:
+        """Whether every launch of this frontend uses one compiled kernel (the
+        launch cache needs that): the FC1 schedule is overridden or the shape
+        is outside the rule that picks it per launch."""
+        c = self.config
+        return c.nvfp4_fc1_k256_overlap is not None or not (
+            nvfp4_fc1_auto_shape_eligible(
+                num_tokens=4096,  # any count the rule covers
+                hidden=c.hidden,
+                intermediate=c.intermediate,
+                num_total_experts=c.num_total_experts,
+                num_topk=c.num_topk,
+                world_size=c.world_size,
+                mma_tiler_mnk=c.mma_tiler_mnk,
+                cluster_shape_mnk=c.cluster_shape_mnk,
+                fp8_scale_mode=c.fp8_scale_mode,
+                pingpong=c.pingpong,
+            )
+        )
 
     @property
     def config(self) -> MegaMoEHopperNvfp4Config:
@@ -396,6 +438,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             ("fc2_act_scale_k", c.fc2_act_scale_k),
             ("dispatch_pull", c.dispatch_pull_batch, c.dispatch_pull_rotate),
             ("fc2_row_store", c.fc2_row_store),
+            ("optional_fields", _OPTIONAL_VALUES(c)),
             *MegaMoEHopperFp8Frontend._mega_compile_key(self),
         )
 
@@ -484,6 +527,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
             ensure_not_capturing("NVFP4 workspace release (symmetric-heap free)")
             free_sym_tensor(owner.shared_workspace)
         self._nvfp4_schedule_cache.clear()
+        self._nvfp4_schedule_keys.clear()
         self._nvfp4_workspace_owner = None
         self._nvfp4_workspace_key = None
         self._nvfp4_workspace_signature = None
@@ -523,9 +567,13 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
         ):
             self._release_workspace()
         cached = self._nvfp4_schedule_cache.get(self._nvfp4_fc1_k256_overlap)
-        if cached is not None:
+        if (
+            cached is not None
+            and self._nvfp4_schedule_keys.get(self._nvfp4_fc1_k256_overlap) == key
+        ):
             self._mega, self._mega_key = cached, key
-        return cached
+            return cached
+        return None
 
     @staticmethod
     def _kernel_class():
@@ -535,7 +583,22 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
 
         return Sm90MegaMoESwapABNvfp4Fp8Kernel
 
+    @staticmethod
+    def _push_kernel_class():
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.nvfp4_kernels import (
+            Sm90MegaMoESwapABNvfp4Fp8PushKernel,
+        )
+
+        return Sm90MegaMoESwapABNvfp4Fp8PushKernel
+
     def _kernel_extra_kwargs(self) -> Dict[str, Any]:
+        return {
+            **super()._kernel_extra_kwargs(),
+            "nvfp4_fc1_k256_overlap": self._nvfp4_fc1_k256_overlap,
+            "nvfp4_conversion": self.config.nvfp4_conversion,
+        }
+
+    def _push_kernel_extra_kwargs(self) -> Dict[str, Any]:
         return {
             "nvfp4_fc1_k256_overlap": self._nvfp4_fc1_k256_overlap,
             "nvfp4_conversion": self.config.nvfp4_conversion,
@@ -549,6 +612,7 @@ class MegaMoEHopperNvfp4Frontend(MegaMoEHopperMxfp4Frontend):
 
     def _after_compile(self, mega: _CompiledMega, key: tuple) -> None:
         self._nvfp4_schedule_cache[self._nvfp4_fc1_k256_overlap] = mega
+        self._nvfp4_schedule_keys[self._nvfp4_fc1_k256_overlap] = key
         self._mega_key = key
 
 
@@ -798,10 +862,12 @@ def _resolve_hopper_nvfp4_mega_moe_config(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     nvfp4_kperm: int = 64,
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperNvfp4Config:
     """Resolve the complete NVFP4 constructor request without allocation."""
     if fc2_act_scale_k is None:
@@ -932,12 +998,15 @@ def _resolve_hopper_nvfp4_mega_moe_config(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=1.0 if cluster_scale is None else cluster_scale,
         nvfp4_kperm=nvfp4_kperm,
         routing_profile=routing_profile,
         # Placeholder valid for the M=128 base geometry; the requested h
         # block is applied together with the resolved geometry below.
         fc2_act_scale_k=64,
     )
+    if cluster_scale is not None:
+        resolved.pop("cluster_scale", None)
     if resolved or fc2_act_scale_k != config.fc2_act_scale_k:
         # External knob/cache/heuristic dicts were already validated as a
         # complete tactic (legacy 17/19-field inputs reset omitted strategies).
@@ -969,6 +1038,25 @@ def _resolve_hopper_nvfp4_mega_moe_config(
     if nvfp4_fc1_k256_overlap is not None:
         # The override is checked against the final geometry: a forced K256
         # schedule with a knob tactic must not meet the K128 default above.
+        config = dataclasses.replace(
+            config, nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap
+        )
+    config = cast(
+        MegaMoEHopperNvfp4Config,
+        _apply_fp4_push_policy(
+            config,
+            dispatch_mode=dispatch_mode,
+            manual_selector=manual_selector,
+            knobs=knobs,
+            token_back_mode=token_back_mode,
+            weight_format="nvfp4",
+        ),
+    )
+    if (
+        nvfp4_fc1_k256_overlap is not None
+        and config.dispatch_mode == "push"
+        and config.mma_tiler_mnk[2] == 256
+    ):
         config = dataclasses.replace(
             config, nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap
         )
@@ -1013,10 +1101,12 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
     num_sched_stages: Optional[int] = None,
     flag_batch: int = 1,
     epi_flag_batch: Tuple[int, int] = (2, 4),
+    cluster_scale: Optional[float] = None,
     nvfp4_kperm: int = 64,
     nvfp4_fc1_k256_overlap: Optional[bool] = None,
     routing_profile: str = SM90_ROUTING_PROFILE_BLOCK_PERMUTATION,
     fc2_act_scale_k: Optional[int] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
 ) -> MegaMoEHopperNvfp4SymmBuffer:
     """Allocate symmetric inputs and a fused NVFP4 frontend.
 
@@ -1068,10 +1158,12 @@ def get_symm_buffer_for_hopper_nvfp4_mega_moe(
         num_sched_stages=num_sched_stages,
         flag_batch=flag_batch,
         epi_flag_batch=epi_flag_batch,
+        cluster_scale=cluster_scale,
         nvfp4_kperm=nvfp4_kperm,
         nvfp4_fc1_k256_overlap=nvfp4_fc1_k256_overlap,
         routing_profile=routing_profile,
         fc2_act_scale_k=fc2_act_scale_k,
+        dispatch_mode=dispatch_mode,
     )
     return _get_symm_buffer_for_hopper_nvfp4_mega_moe_from_resolved_config(config)
 
@@ -1136,8 +1228,12 @@ def hopper_nvfp4_mega_moe(
     activation_clamp: Optional[float] = None,
     fast_math: bool = True,
     sync: bool = False,
+    direct_output: bool = False,
 ) -> Optional[torch.Tensor]:
-    """Launch fused dispatch + NVFP4 FC1/FC2 + combine with no fallback."""
+    """Launch fused dispatch + NVFP4 FC1/FC2 + combine with no fallback.
+
+    ``direct_output`` is that of :func:`.hopper_mxfp4.hopper_mxfp4_mega_moe`.
+    """
     if not fast_math:
         warnings.warn(
             "fast_math=False has no effect in the CuTeDSL SM90 NVFP4 path.",
@@ -1170,16 +1266,26 @@ def hopper_nvfp4_mega_moe(
         symm_buffer._frontend.set_gate_up_clamp(clamp)
 
     inputs = _build_nvfp4_inputs(symm_buffer, transformed_l1, transformed_l2)
-    # Launch the full padded workspace.  topk_idx[n:] == -1 masks tail rows;
-    # this matches the kernel-team fused driver and keeps compile shape stable.
-    out = symm_buffer._frontend.run(
-        inputs, num_tokens=None, sync=False, selection_tokens=n
-    )
+    direct = direct_output and _reducer_can_write(y, n, symm_buffer._frontend)
+    if direct:
+        inputs.output_activation = y
+    if direct and launch_cached(symm_buffer._frontend, inputs):
+        out = y
+    else:
+        # Launch the full padded workspace.  topk_idx[n:] == -1 masks tail rows;
+        # this matches the kernel-team fused driver and keeps compile shape stable.
+        out = symm_buffer._frontend.run(
+            inputs, num_tokens=None, sync=False, selection_tokens=n
+        )
+        if direct:
+            if symm_buffer._frontend._nvfp4_schedule_is_fixed():
+                adopt_launch(symm_buffer._frontend, inputs)
+            _forget_caller_output_launch(symm_buffer._frontend)
     if y is None:
         result = out[:n] if out is not None else symm_buffer.output_activation[:0]
     else:
         result = None
-        if out is not None:
+        if out is not None and not direct:
             y.copy_(out[:n])
     if sync and not torch.cuda.is_current_stream_capturing():
         torch.cuda.synchronize()

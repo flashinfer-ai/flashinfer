@@ -21,7 +21,7 @@ namespace ffi = tvm::ffi;
 
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input) {
+         ffi::TensorView layer_input, float rms_eps, float post_mult) {
   const int T = static_cast<int>(residual.shape()[0]);
   if (T <= 0) return;
   cudaStream_t stream =
@@ -83,7 +83,7 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
       static_cast<const float*>(fn.data_ptr()), static_cast<const float*>(hc_scale.data_ptr()),
       static_cast<const float*>(hc_base.data_ptr()), static_cast<float*>(post_mix.data_ptr()),
       static_cast<float*>(comb.data_ptr()), static_cast<__nv_bfloat16*>(layer_input.data_ptr()),
-      split_pairs);
+      split_pairs, rms_eps, post_mult);
 }
 
 }  // namespace persistent_split

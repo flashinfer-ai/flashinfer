@@ -12,7 +12,7 @@ Full NVFP4/MXFP8 kernels also replay changing routes with poisoned combine cells
 Launched via torchrun (any even world size >= 2; runs at world size 2+):
     torchrun --nproc_per_node=2 -m pytest \\
         tests/moe_ep/test_mega_cuda_graph_multirank.py -v \\
-        -m "gpu_2 and arch_blackwell"
+        -m "gpu_resources and arch_blackwell"
 """
 
 import os
@@ -31,7 +31,7 @@ from .test_moe_ep_nvfp4_cutedsl_mega_multirank import (
 _REPLAYS = 4
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("capacity", [65, 129, 1024])
 @pytest.mark.parametrize("early", [True, False])
@@ -45,7 +45,7 @@ def test_blackwell_genphase_graph(
     _run_blackwell_genphase_graph(rank, world, capacity, early, tile_n, cluster_m)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("kind", ["mxfp8_e5m2", "nvfp4", "mxfp4_mxfp8"])
 @pytest.mark.parametrize("early", [True, False])
@@ -57,7 +57,7 @@ def test_blackwell_genphase_dtype_graph(sparse_ep_runtime, kind, early):
     _run_blackwell_genphase_graph(rank, world, 129, early, 128, 4, kind)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "mode,token_back_mode,tuning,in_kernel_fc2_reduce,alpha_source",
@@ -365,7 +365,7 @@ def _tail_probe(world, sm_count, *, ncu=False):
     return Probe()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "count,ncu", [(16, False), (4096, False), (4097, False), (16, True)]
@@ -617,7 +617,7 @@ def _sparse_dispatch_probe(world, sm_count, capacity, topk, sparse, local_expert
     return Probe()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("capacity,topk,local_experts", [(129, 4, 4), (1024, 10, 128)])
 @pytest.mark.parametrize("sparse", [False, True])
@@ -796,7 +796,7 @@ def sparse_ep_runtime():
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "dtype,early", [("nvfp4", False), ("nvfp4", True), ("mxfp8", True)]

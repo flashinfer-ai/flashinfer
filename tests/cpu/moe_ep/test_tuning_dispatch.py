@@ -515,3 +515,51 @@ def test_standard_blackwell_dispatch(kind, options, implementation, dispatched):
         == 17
     )
     assert dispatched == [".backends.mega.kernel.sm100.next_tuning"]
+
+
+@pytest.mark.parametrize(
+    ("arch", "dtype", "module"),
+    [
+        ("sm100", "nvfp4", ".backends.mega.kernel.sm100.next_tuning"),
+        (
+            "sm107",
+            "mxfp4_mxfp8",
+            ".backends.mega.kernel.sm107.mxfp8_mxfp4_bf16_cutedsl.tuner",
+        ),
+    ],
+)
+def test_internal_provider_tuner_dispatch(arch, dtype, module, dispatched):
+    assert (
+        tune.main(
+            [
+                *_GEOMETRY,
+                "--arch",
+                arch,
+                "--dtype",
+                dtype,
+                "--implementation",
+                "internal",
+            ]
+        )
+        == 17
+    )
+    assert dispatched == [module]
+
+
+def test_internal_provider_rejects_non_block_scaled_tuning(dispatched, capsys):
+    result = tune.main(
+        [
+            *_GEOMETRY,
+            "--arch",
+            "sm100",
+            "--dtype",
+            "bf16",
+            "--implementation",
+            "internal",
+        ]
+    )
+    assert result == 2
+    assert (
+        "requires SM100 or SM107 block-scaled quantization" in capsys.readouterr().err
+    )
+    assert dispatched == []

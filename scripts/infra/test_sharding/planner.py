@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Mapping, Sequence, TypedDict, TypeVar
 
+from .gpu_resources import GpuResources
 from .estimates import EstimateBook
 from .models import ALGORITHM_VERSION, Batch, CollectedNode, Plan, PlanningOptions, Unit
 
@@ -14,6 +15,10 @@ from .models import ALGORITHM_VERSION, Batch, CollectedNode, Plan, PlanningOptio
 class CapacityMetrics(TypedDict):
     configured_workers_by_shard: dict[str, int]
     estimated_shard_load_ms: dict[str, int]
+    estimated_shard_makespan_ms: dict[str, int]
+    estimated_shard_overhead_ms: dict[str, int]
+    units_by_shard: dict[str, int]
+    batches_by_shard: dict[str, int]
     estimated_worker_load_ms: dict[str, list[int]]
     estimated_makespan_ms: int
     total_estimated_load_ms: int
@@ -241,6 +246,13 @@ def build_plan(
     nodes = tuple(sorted(collected_nodes, key=lambda node: node.order))
     if len({node.nodeid for node in nodes}) != len(nodes):
         raise ValueError("collection contains duplicate node IDs")
+    groups = {}
+    for node in nodes:
+        if node.shard_group is not None:
+            key = (node.source_file, node.shard_group)
+            if key in groups and groups[key] != node.gpu_resources:
+                raise ValueError(f"incompatible GPU resources in shard_group {key!r}")
+            groups[key] = node.gpu_resources
     duration_ms: dict[str, int] = {}
     fallback_counts: Counter[str] = Counter()
     fallback_sources: dict[str, str] = {}
@@ -254,13 +266,18 @@ def build_plan(
         if lookup.source != "provided":
             fallback_sources[node.nodeid] = lookup.source
 
-    source_nodes: dict[str, list[CollectedNode]] = defaultdict(list)
+    source_nodes: dict[tuple[str, GpuResources | None], list[CollectedNode]] = (
+        defaultdict(list)
+    )
     for node in nodes:
-        source_nodes[node.source_file].append(node)
+        source_nodes[(node.source_file, node.gpu_resources)].append(node)
 
     batches: list[Batch] = []
     node_exclusive_sources = {node.source_file for node in nodes if node.node_exclusive}
-    for source_file in sorted(source_nodes, key=lambda value: value.encode("utf-8")):
+    for source_key in sorted(
+        source_nodes, key=lambda value: (value[0].encode("utf-8"), repr(value[1]))
+    ):
+        source_file, resources = source_key
         overhead_ms = estimate_book.overhead_ms_runtime(
             source_file, options.default_source_overhead_seconds
         )
@@ -273,12 +290,13 @@ def build_plan(
         item_capacity = max(baseline_capacity, overhead_aware_capacity)
         if source_file in node_exclusive_sources:
             batch_nodes = tuple(
-                sorted(source_nodes[source_file], key=lambda node: node.order)
+                sorted(source_nodes[source_key], key=lambda node: node.order)
             )
             nodeids = tuple(node.nodeid for node in batch_nodes)
             item_ms = sum(duration_ms[nodeid] for nodeid in nodeids)
             batches.append(
                 Batch(
+                    gpu_resources=resources,
                     id=_stable_id("batch", nodeids),
                     source_file=source_file,
                     nodeids=nodeids,
@@ -288,7 +306,7 @@ def build_plan(
                 )
             )
             continue
-        atomic = _atomic_items(source_nodes[source_file], duration_ms)
+        atomic = _atomic_items(source_nodes[source_key], duration_ms)
         item_bins = _pack_with_soft_target(
             atomic,
             item_capacity,
@@ -318,6 +336,7 @@ def build_plan(
             item_ms = sum(duration_ms[nodeid] for nodeid in nodeids)
             batches.append(
                 Batch(
+                    gpu_resources=resources,
                     id=_stable_id("batch", nodeids),
                     source_file=source_file,
                     nodeids=nodeids,
@@ -327,14 +346,17 @@ def build_plan(
                 )
             )
 
-    batches_by_source: dict[str, list[Batch]] = defaultdict(list)
+    batches_by_source: dict[tuple[str, GpuResources | None], list[Batch]] = defaultdict(
+        list
+    )
     for batch in batches:
-        batches_by_source[batch.source_file].append(batch)
+        batches_by_source[(batch.source_file, batch.gpu_resources)].append(batch)
     unit_bins: list[list[Batch]] = []
-    for source_file in sorted(
-        batches_by_source, key=lambda value: value.encode("utf-8")
+    for source_key in sorted(
+        batches_by_source, key=lambda value: (value[0].encode("utf-8"), repr(value[1]))
     ):
-        source_batches = batches_by_source[source_file]
+        source_file, resources = source_key
+        source_batches = batches_by_source[source_key]
         if source_file in node_exclusive_sources:
             unit_bins.extend(
                 [batch]
@@ -419,7 +441,9 @@ def _estimated_worker_loads(
 
 
 def _unit_is_node_exclusive(unit: Unit, node_exclusive_sources: frozenset[str]) -> bool:
-    return any(batch.source_file in node_exclusive_sources for batch in unit.batches)
+    return unit.requires_serial_gpu or any(
+        batch.source_file in node_exclusive_sources for batch in unit.batches
+    )
 
 
 def capacity_metrics(
@@ -437,8 +461,11 @@ def capacity_metrics(
 
     configured = workers_by_shard or {}
     shard_loads: dict[str, int] = {}
+    shard_makespans: dict[str, int] = {}
+    shard_overheads: dict[str, int] = {}
+    unit_counts: dict[str, int] = {}
+    batch_counts: dict[str, int] = {}
     worker_loads: dict[str, list[int]] = {}
-    makespans: list[int] = []
     required_by_shard: dict[str, int | None] = {}
     deadline_ms = deadline_seconds * 1000
     node_exclusive_sources = frozenset(
@@ -464,7 +491,12 @@ def capacity_metrics(
                 batch.source_file in host_memory_heavy_sources for batch in unit.batches
             )
         )
-        makespans.append(max(max(loads, default=0), serial_floor_ms))
+        shard_makespans[str(shard_index)] = max(max(loads, default=0), serial_floor_ms)
+        unit_counts[str(shard_index)] = len(units)
+        batch_counts[str(shard_index)] = sum(len(unit.batches) for unit in units)
+        shard_overheads[str(shard_index)] = sum(
+            batch.overhead_ms for unit in units for batch in unit.batches
+        )
         if deadline_ms <= 0:
             required_by_shard[str(shard_index)] = None
         elif not units:
@@ -507,12 +539,14 @@ def capacity_metrics(
             for index in range(plan.options.shard_count)
         },
         "estimated_shard_load_ms": shard_loads,
+        "estimated_shard_makespan_ms": shard_makespans,
+        "estimated_shard_overhead_ms": shard_overheads,
+        "units_by_shard": unit_counts,
+        "batches_by_shard": batch_counts,
         "estimated_worker_load_ms": worker_loads,
-        "estimated_makespan_ms": max(makespans, default=0),
+        "estimated_makespan_ms": max(shard_makespans.values(), default=0),
         "total_estimated_load_ms": sum(shard_loads.values()),
-        "total_estimated_overhead_ms": sum(
-            batch.overhead_ms for unit in plan.units for batch in unit.batches
-        ),
+        "total_estimated_overhead_ms": sum(shard_overheads.values()),
         "estimated_overhead_by_source_ms": dict(sorted(overhead_by_source.items())),
         "deadline_seconds": deadline_seconds,
         "required_workers_by_shard": required_by_shard,

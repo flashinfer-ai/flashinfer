@@ -238,8 +238,9 @@ class TokenCommProblemDesc:
     # per-expert balance on each full E-token block and randomized tails.
     # ``power_law``: select by a Zipf rank-frequency distribution.
     route_distribution: Literal["balanced", "power_law"] = "balanced"
-    # Exponent for power-law routing: 1 is Zipf, 0 is uniform, and larger
-    # values concentrate the routes on fewer experts.
+    # Only consulted when route_distribution == "power_law".  1.0 = classic
+    # Zipf (top ~10% experts absorb ~50% tokens); larger = more skewed; 0
+    # degenerates to uniform.
     power_law_exponent: float = 1.0
     # DeepSeek-V4 ``config.swiglu_limit``: asymmetric clamp on the real
     # (post-fc1_alpha) gate/up pre-activations before SiLU
@@ -408,8 +409,10 @@ def _generate_topk_idx_power_law(
 ) -> np.ndarray:
     """Power-law (Zipf-rank-frequency) routing.
 
-    The expert ranked ``r`` receives weight ``1 / r ** exponent``, with
-    ranks starting at one. Exponent zero gives uniform weights.
+    The expert with popularity rank ``r`` (1-indexed) receives
+    probability proportional to ``1 / r ** exponent``.  ``exponent = 1.0``
+    is the classic Zipf law (top ~10% experts absorb ~50% of tokens);
+    larger exponents skew further; ``exponent = 0`` degenerates to uniform.
 
     A random permutation of expert ids carries the popularity rank, so
     "which experts are hot" varies with the seed instead of always
@@ -647,10 +650,15 @@ def _compute_peer_offsets(
         local_base = int(sym_tensor.data_ptr())
         return local_base, tuple(0 for _ in range(world_size))
     import nvshmem.core
+    from nvshmem.bindings import my_pe
+
     local_base = int(sym_tensor.data_ptr())
+    local_pe = int(my_pe())
+    # NVSHMEM4Py 0.3.0 retains an extra owner reference for a self-peer view.
+    # Its offset is already known; querying it prevents the allocation freeing.
     peer_offsets_list = tuple(
-        int(nvshmem.core.get_peer_tensor(sym_tensor, peer).data_ptr())
-        - local_base
+        0 if peer == local_pe else
+        int(nvshmem.core.get_peer_tensor(sym_tensor, peer).data_ptr()) - local_base
         for peer in range(world_size)
     )
     return local_base, peer_offsets_list
@@ -1478,7 +1486,7 @@ class MegaMoETester:
         nbytes = numel * torch.empty((), dtype=dtype).element_size()
         return arena.narrow(0, byte_offset, nbytes).view(dtype).reshape(shape)
 
-    def allocate_workspaces(self) -> None:
+    def allocate_workspaces(self, *, shared_workspace: Optional[torch.Tensor] = None) -> None:
         """Allocate local memory and the peer-accessible communication arena.
 
         Legacy intranode mode preserves the NVSHMEM allocations and its one
@@ -1501,9 +1509,19 @@ class MegaMoETester:
             (local_ws_bytes,), dtype=torch.uint8, device="cuda",
         )
 
+        if shared_workspace is not None:
+            if self.impl.enable_internode_relay:
+                raise ValueError("reserved NVSHMEM workspace is intranode-only")
+            if (shared_workspace.device != torch.device("cuda", torch.cuda.current_device())
+                    or shared_workspace.dtype != torch.uint8
+                    or tuple(shared_workspace.shape) != (shared_ws_bytes,)
+                    or not shared_workspace.is_contiguous()):
+                raise ValueError("reserved symmetric workspace does not match the device and kernel layout")
+
         if not self.impl.enable_internode_relay:
-            self.shared_workspace = _sym_zeros(
-                (shared_ws_bytes,), torch.uint8,
+            self.shared_workspace = (
+                _sym_zeros((shared_ws_bytes,), torch.uint8)
+                if shared_workspace is None else shared_workspace
             )
             self.symmetric_base, self.peer_offsets_list = _compute_peer_offsets(
                 self.shared_workspace, self.world_size,

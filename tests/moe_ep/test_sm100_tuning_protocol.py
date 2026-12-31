@@ -1034,7 +1034,7 @@ def test_standard_n64_preserves_cache_contract(kind):
     candidates = tuning.sm100_standard_candidates(cfg)
     small = [k for k in candidates if k["mma_tiler_mnk"][1] == 64]
     key = knob_cache._key(cfg, device="test")
-    if kind == "nvfp4":
+    if kind in ("nvfp4", "mxfp4_mxfp8"):
         assert small
         assert key["backend_revision"] == "sm100-standard-auto-v1"
         assert key["problem"]["token_padding_block"] == 64

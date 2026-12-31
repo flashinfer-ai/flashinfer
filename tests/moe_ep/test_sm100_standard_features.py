@@ -11,7 +11,7 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize(
     "kind,activation,mode,early,wire,in_kernel",
     [
@@ -232,7 +232,7 @@ def test_standard_features(
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("capacity", [1024, 2048, 8192])
 @pytest.mark.parametrize("native", [False, True])
 def test_standard_nvfp4_large_capacity(capacity, native, monkeypatch):
@@ -376,7 +376,7 @@ def test_standard_cake_finalizer(mode, monkeypatch):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize(
     "activation,mode,early,wire,in_kernel",
     [

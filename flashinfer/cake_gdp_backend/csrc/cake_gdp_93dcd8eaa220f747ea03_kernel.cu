@@ -526,7 +526,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             int q7_lane_quad = lane & 3;
                             int q7_stsm_row = sub0 * 32 + khs0 * 16 + (lane & 7) + (lane & 8);
                             int q7_stsm_col = (lane & 16) / 2;
-                            float kq7[32];
+                            alignas(8) float kq7[32];
                             asm volatile(
                                 "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                                 " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -538,7 +538,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             float q7_r1 = smem_ecs[kk_gb0 + q7_i1];
                             int q7_d0 = q7_i0 - q7_lane_quad * 2;
                             int q7_d1 = q7_i1 - q7_lane_quad * 2;
-                            unsigned int q7_cw[16];
+                            alignas(8) unsigned int q7_cw[16];
                             #pragma unroll
                             for (int q7_k = 0; q7_k < 8; q7_k++) {
                                 asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
@@ -546,7 +546,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                                     : "r"(smem_eics_addr + (unsigned int)((kk_gb0 + q7_k * 8 + q7_lane_quad * 2) * 4)));
                             }
                             asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                            float lq7[32];
+                            alignas(8) float lq7[32];
                             #pragma unroll
                             for (int q7_q = 0; q7_q < 16; q7_q++) {
                                 float q7_r = (((q7_q & 1) != 0) ? q7_r1 : q7_r0);
@@ -563,7 +563,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             }
                             #pragma unroll
                             for (int q7_w = 0; q7_w < 4; q7_w++) {
-                                unsigned int lq7b[4];
+                                alignas(8) unsigned int lq7b[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 4; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((lq7 + q7_w * 8)[_lp*2 + 0], (lq7 + q7_w * 8)[_lp*2+1 + 0]));
@@ -583,7 +583,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             int kkb_lane_row = lane / 4;
                             int kkb_stsm_row = sub0 * 32 + khf0 * 16 + (lane & 7) + (lane & 8);
                             int kkb_stsm_col = (lane & 16) / 2;
-                            float kk[32];
+                            alignas(8) float kk[32];
                             asm volatile(
                                 "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                                 " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -596,7 +596,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             float kkb_cs_i1 = smem_cs[kk_gb0 + kkb_i1];
                             float kkb_b_i0 = smem_beta[kk_gb0 + kkb_i0];
                             float kkb_b_i1 = smem_beta[kk_gb0 + kkb_i1];
-                            float lt[32];
+                            alignas(8) float lt[32];
                             #pragma unroll
                             for (int jk = 0; jk < 32; jk++) {
                                 int kkb_jc = jk / 4 * 8 + kkb_lane_quad * 2 + (jk & 1);
@@ -611,7 +611,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             }
                             #pragma unroll
                             for (int rk = 0; rk < 4; rk++) {
-                                unsigned int ltb[4];
+                                alignas(8) unsigned int ltb[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 4; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((lt + rk * 8)[_lp*2 + 0], (lt + rk * 8)[_lp*2+1 + 0]));
@@ -632,11 +632,11 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     int gj_lane_in = lane & 7;
                     int gj_col0 = gj_blk * 8;
                     int gj_row = tid64_0;
-                    unsigned int gj_words[4];
+                    alignas(8) unsigned int gj_words[4];
                     asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&gj_words[0])), "=r"(*reinterpret_cast<uint32_t*>(&gj_words[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&gj_words[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&gj_words[(0) + 3]))
                         : "r"(inv_base0 + (unsigned int)(gj_row * 128 + ((gj_col0 * 2 >> 4 ^ gj_row & 7) << 4) + (gj_col0 * 2 & 15))));
-                    float gj_v[8];
+                    alignas(8) float gj_v[8];
                     #pragma unroll
                     for (int _pair = 0; _pair < 4; _pair++) {
                         (&gj_v[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(gj_words[_pair]) << 16);
@@ -759,7 +759,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     if (gj_lane_in > 6) {
                         gj_v[6] = gj_scale_6;
                     }
-                    unsigned int gj_out[4];
+                    alignas(8) unsigned int gj_out[4];
                     #pragma unroll
                     for (int _lp = 0; _lp < 4; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(gj_v[_lp*2 + 0], gj_v[_lp*2+1 + 0]));
@@ -770,13 +770,13 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     #pragma unroll
                     for (int l1b0 = 0; l1b0 < 2; l1b0++) {
                         int l1_r = lane & 7;
-                        unsigned int l1_d[2];
-                        unsigned int l1_c[1];
-                        float l1_t[4];
-                        unsigned int l1_tp[2];
-                        unsigned int l1_a[1];
-                        float l1_o[4];
-                        unsigned int l1_op[2];
+                        alignas(8) unsigned int l1_d[2];
+                        alignas(8) unsigned int l1_c[1];
+                        alignas(8) float l1_t[4];
+                        alignas(8) unsigned int l1_tp[2];
+                        alignas(8) unsigned int l1_a[1];
+                        alignas(8) float l1_o[4];
+                        alignas(8) unsigned int l1_op[2];
                         asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                             : "=r"(l1_d[0])
                             : "r"(inv_base0 + (unsigned int)((sub0 * 32 + l1b0 * 16 + 8 + l1_r) * 128 + (((sub0 * 32 + l1b0 * 16 + 8) * 2 >> 4 ^ sub0 * 32 + l1b0 * 16 + 8 + l1_r & 7) << 4) + ((sub0 * 32 + l1b0 * 16 + 8) * 2 & 15)))
@@ -822,13 +822,13 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     __syncwarp();
                     int l2_row = lane & 15;
                     int l2_col = lane / 16 * 8;
-                    unsigned int l2_d[4];
-                    unsigned int l2_c[4];
-                    float l2_t[8];
-                    unsigned int l2_tp[4];
-                    unsigned int l2_a[4];
-                    float l2_o[8];
-                    unsigned int l2_op[4];
+                    alignas(8) unsigned int l2_d[4];
+                    alignas(8) unsigned int l2_c[4];
+                    alignas(8) float l2_t[8];
+                    alignas(8) unsigned int l2_tp[4];
+                    alignas(8) unsigned int l2_a[4];
+                    alignas(8) float l2_o[8];
+                    alignas(8) unsigned int l2_op[4];
                     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                         : "=r"(l2_d[0]), "=r"(l2_d[1]), "=r"(l2_d[2]), "=r"(l2_d[3])
                         : "r"(inv_base0 + (unsigned int)((sub0 * 32 + 16 + l2_row) * 128 + (((sub0 * 32 + 16 + l2_col) * 2 >> 4 ^ sub0 * 32 + 16 + l2_row & 7) << 4) + ((sub0 * 32 + 16 + l2_col) * 2 & 15)))
@@ -876,13 +876,13 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     int f3_row = lane & 15;
                     int f3_col = lane / 16 * 8;
                     int f3_rd = 32 + sub0 * 16 + f3_row;
-                    unsigned int f3_d[8];
-                    unsigned int f3_c[16];
-                    float f3_t[16];
-                    unsigned int f3_tp[8];
-                    unsigned int f3_a[16];
-                    float f3_o[16];
-                    unsigned int f3_op[8];
+                    alignas(8) unsigned int f3_d[8];
+                    alignas(8) unsigned int f3_c[16];
+                    alignas(8) float f3_t[16];
+                    alignas(8) unsigned int f3_tp[8];
+                    alignas(8) unsigned int f3_a[16];
+                    alignas(8) float f3_o[16];
+                    alignas(8) unsigned int f3_op[8];
                     #pragma unroll
                     for (int f3_vs = 0; f3_vs < 2; f3_vs++) {
                         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -990,8 +990,8 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         mbarrier_wait((_selected_wait_cond_13 ? (a_empty_addr + (((a_cur0 + 1 < 3) ? a_cur0 + 1 : (unsigned int)0)) * 8) : (a_empty_addr + (a_cur0) * 8)), (_selected_wait_cond_13 ? (((a_cur0 + 1 < 3) ? _phase_a_empty : _phase_a_empty ^ 1)) : (_phase_a_empty)));
                     }
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float qa3[32];
-                    float qb3[32];
+                    alignas(8) float qa3[32];
+                    alignas(8) float qb3[32];
                     if (do_a0 != 0) {
                         unsigned int a_cols3 = 256 + 64 * a_acc_slot0;
                         asm volatile(
@@ -1032,14 +1032,14 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                                 int s7_e1 = s7_t1 * num_hh + num_hh - 1 - ((a_m0 != 0) ? cb01 : cb00) * 64 - s7_lane_quad * 2;
                                 s7_e0 = ((s7_t0 < ((a_m0 != 0) ? vt01 : vt00)) ? s7_e0 : -1);
                                 s7_e1 = ((s7_t1 < ((a_m0 != 0) ? vt01 : vt00)) ? s7_e1 : -1);
-                                unsigned int s7_bw[16];
+                                alignas(8) unsigned int s7_bw[16];
                                 #pragma unroll
                                 for (int s7_k = 0; s7_k < 8; s7_k++) {
                                     asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
                                         : "=r"(*reinterpret_cast<uint32_t*>(&s7_bw[s7_k * 2])), "=r"(*reinterpret_cast<uint32_t*>(&s7_bw[(s7_k * 2) + 1]))
                                         : "r"(smem_eib_addr + (unsigned int)((a_gb3s + s7_k * 8 + s7_lane_quad * 2) * 4)));
                                 }
-                                float st7[32];
+                                alignas(8) float st7[32];
                                 #pragma unroll
                                 for (int s7_q = 0; s7_q < 16; s7_q++) {
                                     int s7_e = (((s7_q & 1) != 0) ? s7_e1 : s7_e0);
@@ -1056,7 +1056,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                                 }
                                 #pragma unroll
                                 for (int s7_w = 0; s7_w < 4; s7_w++) {
-                                    unsigned int st7b[4];
+                                    alignas(8) unsigned int st7b[4];
                                     #pragma unroll
                                     for (int _lp = 0; _lp < 4; _lp++) {
                                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((st7 + s7_w * 8)[_lp*2 + 0], (st7 + s7_w * 8)[_lp*2+1 + 0]));
@@ -1080,14 +1080,14 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                                 int a7_e1 = a7_t1 * num_hh + num_hh - 1 - ((a_m0 != 0) ? cb01 : cb00) * 64 - a7_lane_quad * 2;
                                 a7_e0 = ((a7_t0 < ((a_m0 != 0) ? vt01 : vt00)) ? a7_e0 : -1);
                                 a7_e1 = ((a7_t1 < ((a_m0 != 0) ? vt01 : vt00)) ? a7_e1 : -1);
-                                unsigned int a7_bw[16];
+                                alignas(8) unsigned int a7_bw[16];
                                 #pragma unroll
                                 for (int a7_k = 0; a7_k < 8; a7_k++) {
                                     asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
                                         : "=r"(*reinterpret_cast<uint32_t*>(&a7_bw[a7_k * 2])), "=r"(*reinterpret_cast<uint32_t*>(&a7_bw[(a7_k * 2) + 1]))
                                         : "r"(smem_blk_addr + (unsigned int)((a_gb3s + a7_k * 8 + a7_lane_quad * 2) * 4)));
                                 }
-                                float a7_x[32];
+                                alignas(8) float a7_x[32];
                                 #pragma unroll
                                 for (int a7_p = 0; a7_p < 16; a7_p++) {
                                     float a7_ct = (((a7_p & 1) != 0) ? a7_ct1 : a7_ct0);
@@ -1098,7 +1098,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                                     a7_x[a7_p * 2 + 1] = _exp2_19;
                                 }
                                 float2 a7_sc = make_float2(scale, scale);
-                                float at7[32];
+                                alignas(8) float at7[32];
                                 #pragma unroll
                                 for (int a7_q = 0; a7_q < 16; a7_q++) {
                                     int a7_e = (((a7_q & 1) != 0) ? a7_e1 : a7_e0);
@@ -1113,7 +1113,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                                 }
                                 #pragma unroll
                                 for (int a7_r = 0; a7_r < 4; a7_r++) {
-                                    unsigned int at7b[4];
+                                    alignas(8) unsigned int at7b[4];
                                     #pragma unroll
                                     for (int _lp = 0; _lp < 4; _lp++) {
                                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((at7 + a7_r * 8)[_lp*2 + 0], (at7 + a7_r * 8)[_lp*2+1 + 0]));
@@ -1229,7 +1229,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                 int seed_init1 = ((abs0_1 == 0 && (flags & 1) != 0 && rd_ok != 0) ? 1 : 0);
                 #pragma unroll
                 for (int half = 0; half < 2; half++) {
-                    float frag[32];
+                    alignas(8) float frag[32];
                     frag[0] = 0.0f;
                     frag[1] = 0.0f;
                     frag[2] = 0.0f;
@@ -1268,7 +1268,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         #pragma unroll
                         for (int group = 0; group < 8; group++) {
                             int col_pair = half * 64 + group * 8 + lane_quad1 * 2;
-                            unsigned int sp_w[2];
+                            alignas(8) unsigned int sp_w[2];
                             {
                                 sp_w[0] = *reinterpret_cast<const uint32_t*>(initial_state + base_top + (long long)col_pair);
                             }
@@ -1320,8 +1320,8 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int st_addr0 = taddr + (unsigned int)row_base1;
                     int st_addr1 = st_addr0 + 64;
-                    float s0[32];
-                    float s1[32];
+                    alignas(8) float s0[32];
+                    alignas(8) float s1[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1333,8 +1333,8 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         : "=r"(*reinterpret_cast<uint32_t*>(&s1[0])), "=r"(*reinterpret_cast<uint32_t*>(&s1[1])), "=r"(*reinterpret_cast<uint32_t*>(&s1[2])), "=r"(*reinterpret_cast<uint32_t*>(&s1[3])), "=r"(*reinterpret_cast<uint32_t*>(&s1[4])), "=r"(*reinterpret_cast<uint32_t*>(&s1[5])), "=r"(*reinterpret_cast<uint32_t*>(&s1[6])), "=r"(*reinterpret_cast<uint32_t*>(&s1[7])), "=r"(*reinterpret_cast<uint32_t*>(&s1[8])), "=r"(*reinterpret_cast<uint32_t*>(&s1[9])), "=r"(*reinterpret_cast<uint32_t*>(&s1[10])), "=r"(*reinterpret_cast<uint32_t*>(&s1[11])), "=r"(*reinterpret_cast<uint32_t*>(&s1[12])), "=r"(*reinterpret_cast<uint32_t*>(&s1[13])), "=r"(*reinterpret_cast<uint32_t*>(&s1[14])), "=r"(*reinterpret_cast<uint32_t*>(&s1[15])), "=r"(*reinterpret_cast<uint32_t*>(&s1[16])), "=r"(*reinterpret_cast<uint32_t*>(&s1[17])), "=r"(*reinterpret_cast<uint32_t*>(&s1[18])), "=r"(*reinterpret_cast<uint32_t*>(&s1[19])), "=r"(*reinterpret_cast<uint32_t*>(&s1[20])), "=r"(*reinterpret_cast<uint32_t*>(&s1[21])), "=r"(*reinterpret_cast<uint32_t*>(&s1[22])), "=r"(*reinterpret_cast<uint32_t*>(&s1[23])), "=r"(*reinterpret_cast<uint32_t*>(&s1[24])), "=r"(*reinterpret_cast<uint32_t*>(&s1[25])), "=r"(*reinterpret_cast<uint32_t*>(&s1[26])), "=r"(*reinterpret_cast<uint32_t*>(&s1[27])), "=r"(*reinterpret_cast<uint32_t*>(&s1[28])), "=r"(*reinterpret_cast<uint32_t*>(&s1[29])), "=r"(*reinterpret_cast<uint32_t*>(&s1[30])), "=r"(*reinterpret_cast<uint32_t*>(&s1[31]))
                         : "r"(st_addr1));
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                    unsigned int s0b[16];
-                    unsigned int s1b[16];
+                    alignas(8) unsigned int s0b[16];
+                    alignas(8) unsigned int s1b[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(s0[_lp*2 + 0], s0[_lp*2+1 + 0]));
@@ -1389,7 +1389,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         :: "r"(st_addr1), "r"(*reinterpret_cast<const uint32_t*>(&s1[0])), "r"(*reinterpret_cast<const uint32_t*>(&s1[1])), "r"(*reinterpret_cast<const uint32_t*>(&s1[2])), "r"(*reinterpret_cast<const uint32_t*>(&s1[3])), "r"(*reinterpret_cast<const uint32_t*>(&s1[4])), "r"(*reinterpret_cast<const uint32_t*>(&s1[5])), "r"(*reinterpret_cast<const uint32_t*>(&s1[6])), "r"(*reinterpret_cast<const uint32_t*>(&s1[7])), "r"(*reinterpret_cast<const uint32_t*>(&s1[8])), "r"(*reinterpret_cast<const uint32_t*>(&s1[9])), "r"(*reinterpret_cast<const uint32_t*>(&s1[10])), "r"(*reinterpret_cast<const uint32_t*>(&s1[11])), "r"(*reinterpret_cast<const uint32_t*>(&s1[12])), "r"(*reinterpret_cast<const uint32_t*>(&s1[13])), "r"(*reinterpret_cast<const uint32_t*>(&s1[14])), "r"(*reinterpret_cast<const uint32_t*>(&s1[15])), "r"(*reinterpret_cast<const uint32_t*>(&s1[16])), "r"(*reinterpret_cast<const uint32_t*>(&s1[17])), "r"(*reinterpret_cast<const uint32_t*>(&s1[18])), "r"(*reinterpret_cast<const uint32_t*>(&s1[19])), "r"(*reinterpret_cast<const uint32_t*>(&s1[20])), "r"(*reinterpret_cast<const uint32_t*>(&s1[21])), "r"(*reinterpret_cast<const uint32_t*>(&s1[22])), "r"(*reinterpret_cast<const uint32_t*>(&s1[23])), "r"(*reinterpret_cast<const uint32_t*>(&s1[24])), "r"(*reinterpret_cast<const uint32_t*>(&s1[25])), "r"(*reinterpret_cast<const uint32_t*>(&s1[26])), "r"(*reinterpret_cast<const uint32_t*>(&s1[27])), "r"(*reinterpret_cast<const uint32_t*>(&s1[28])), "r"(*reinterpret_cast<const uint32_t*>(&s1[29])), "r"(*reinterpret_cast<const uint32_t*>(&s1[30])), "r"(*reinterpret_cast<const uint32_t*>(&s1[31])));
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                     mbarrier_wait(v_full_addr + (v_cur1) * 8, _phase_v_full);
-                    unsigned int vwh[16];
+                    alignas(8) unsigned int vwh[16];
                     unsigned int v_stage_addrh = smem_v_addr + (unsigned int)(v_cur1 * 8192);
                     #pragma unroll
                     for (int q4h = 0; q4h < 4; q4h++) {
@@ -1398,7 +1398,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             : "r"(v_stage_addrh + (unsigned int)(((q4h * 2 + mtx1 / 2) * 8 + row_in_mtx1) * 128 + (((warp1 * 16 + (mtx1 & 1) * 8) * 2 >> 4 ^ (q4h * 2 + mtx1 / 2) * 8 + row_in_mtx1 & 7) << 4) + ((warp1 * 16 + (mtx1 & 1) * 8) * 2 & 15)))
                             : "memory");
                     }
-                    unsigned int ewh[16];
+                    alignas(8) unsigned int ewh[16];
                     #pragma unroll
                     for (int k8h = 0; k8h < 8; k8h++) {
                         asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
@@ -1411,9 +1411,9 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int ks_addr = taddr + 384 + (unsigned int)row_base1;
                     int y_addr = taddr + 448 + (unsigned int)row_base1;
-                    unsigned int yb[16];
-                    float yv[32];
-                    float ksh[32];
+                    alignas(8) unsigned int yb[16];
+                    alignas(8) float yv[32];
+                    alignas(8) float ksh[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1429,13 +1429,13 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         ksh[p2h * 2] = kseh.x;
                         ksh[p2h * 2 + 1] = kseh.y;
                     }
-                    unsigned int ksbh[16];
+                    alignas(8) unsigned int ksbh[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ksh[_lp*2 + 0], ksh[_lp*2+1 + 0]));
                         ksbh[_lp] = *(uint32_t*)&_bf2;
                     }
-                    float ksrh[32];
+                    alignas(8) float ksrh[32];
                     #pragma unroll
                     for (int p3p = 0; p3p < 16; p3p++) {
                         uint32_t ypw;
@@ -1452,8 +1452,8 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     mbarrier_arrive(v_empty_addr + (v_cur1) * 8);
                     v_cur1 += 1;
                     if (v_cur1 == 2) { v_cur1 = 0; _phase_v_full ^= 1; }
-                    unsigned int bw3[16];
-                    unsigned int dw3[16];
+                    alignas(8) unsigned int bw3[16];
+                    alignas(8) unsigned int dw3[16];
                     mbarrier_wait(u_full_addr, _phase_u_full_0);
                     _phase_u_full_0 ^= 1;
                     asm volatile("tcgen05.fence::after_thread_sync;");
@@ -1466,7 +1466,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                             : "=r"(*reinterpret_cast<uint32_t*>(&dw3[k83w * 2])), "=r"(*reinterpret_cast<uint32_t*>(&dw3[(k83w * 2) + 1]))
                             : "r"(smem_edec_addr + (unsigned int)((gbase1 + k83w * 8 + lane_quad1 * 2) * 4)));
                     }
-                    float uu[32];
+                    alignas(8) float uu[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1482,7 +1482,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         uu[p4u * 2] = ub2.x;
                         uu[p4u * 2 + 1] = ub2.y;
                     }
-                    unsigned int ub[16];
+                    alignas(8) unsigned int ub[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(uu[_lp*2 + 0], uu[_lp*2+1 + 0]));
@@ -1504,7 +1504,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         uu[p5 * 2] = du2.x;
                         uu[p5 * 2 + 1] = du2.y;
                     }
-                    unsigned int dub[16];
+                    alignas(8) unsigned int dub[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(uu[_lp*2 + 0], uu[_lp*2+1 + 0]));
@@ -1518,7 +1518,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("tcgen05.fence::before_thread_sync;");
                     mbarrier_arrive(du_ready_addr);
                     if (is_head1 != 0) {
-                        unsigned int ew5[16];
+                        alignas(8) unsigned int ew5[16];
                         #pragma unroll
                         for (int k85 = 0; k85 < 8; k85++) {
                             asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
@@ -1529,7 +1529,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         _phase_qs_full_0 ^= 1;
                         asm volatile("tcgen05.fence::after_thread_sync;");
                         int o_addr = taddr + 128 + (unsigned int)row_base1;
-                        float oq[32];
+                        alignas(8) float oq[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1565,7 +1565,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         _phase_o_full_0 ^= 1;
                         asm volatile("tcgen05.fence::after_thread_sync;");
                         int o_addr2 = taddr + 128 + (unsigned int)row_base1;
-                        float oo[32];
+                        alignas(8) float oo[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1577,7 +1577,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         if (write1 != 0) {
                             mbarrier_wait(o_stage_empty_addr, _phase_o_stage_empty_0);
                             _phase_o_stage_empty_0 ^= 1;
-                            unsigned int oob[16];
+                            alignas(8) unsigned int oob[16];
                             #pragma unroll
                             for (int _lp = 0; _lp < 16; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(oo[_lp*2 + 0], oo[_lp*2+1 + 0]));
@@ -1618,8 +1618,8 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                     long long rd_head_0 = (long long)rd_s_0 * initial_state_stride_slot + (long long)head_1 * 8192ll;
                     long long ctr1 = (((flags & 1) != 0 && rd_ok_0 != 0) ? rd_head_0 : wr_head);
                     long long s16_top = wr_head + (long long)row_top1 * 128ll;
-                    float s16_lo[32];
-                    float s16_hi[32];
+                    alignas(8) float s16_lo[32];
+                    alignas(8) float s16_hi[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.16x256b.x8.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1631,8 +1631,8 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         : "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[0])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[1])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[2])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[3])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[4])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[5])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[6])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[7])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[8])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[9])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[10])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[11])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[12])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[13])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[14])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[15])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[16])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[17])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[18])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[19])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[20])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[21])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[22])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[23])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[24])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[25])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[26])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[27])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[28])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[29])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[30])), "=r"(*reinterpret_cast<uint32_t*>(&s16_hi[31]))
                         : "r"(taddr + (unsigned int)row_base1 + 64));
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                    unsigned int s16_pk[1];
-                    unsigned int s16_rb[4];
+                    alignas(8) unsigned int s16_pk[1];
+                    alignas(8) unsigned int s16_rb[4];
                     int s16_par = lane_quad1 & 1;
                     if (philox_rounds == 0) {
                         uint32_t _cvt_rn_f16x2_f32_17;
@@ -1769,7 +1769,7 @@ kernel_cake_gdp_93dcd8eaa220f747ea03(const __grid_constant__ CUtensorMap Q, cons
                         unsigned int s16_key_lo = (unsigned int)s16_seed;
                         unsigned int s16_key_hi = (unsigned int)(s16_seed >> 32ll);
                         long long s16_base = ctr1 + (long long)(row_top1 + 8 * s16_par) * 128ll + (long long)((lane_quad1 >> 1) * 4);
-                        unsigned int s16_w[16];
+                        alignas(8) unsigned int s16_w[16];
                         unsigned int key0 = s16_key_lo;
                         unsigned int key1 = s16_key_hi;
                         long long o_0 = s16_base;

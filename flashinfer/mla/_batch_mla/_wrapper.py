@@ -496,7 +496,8 @@ class BatchMLAPagedAttentionWrapper:
         DSL CUDA graph plans require supplied contiguous ``int32`` dense
         metadata on the wrapper device. Retain and update those device tensors
         in place for replay; CPU and CSR-only graph metadata are rejected.
-        Query offsets and lengths must remain fixed after graph planning.
+        Query offsets and lengths must remain fixed after graph planning,
+        except for the CuTe DSL monolithic case described under ``max_q_len``.
         ``backend="autotune"`` instead snapshots metadata during planning;
         modifying caller metadata does not update that plan. Replan eagerly,
         or create a new wrapper for a different CUDA graph workload.

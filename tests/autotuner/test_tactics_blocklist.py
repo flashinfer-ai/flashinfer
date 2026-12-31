@@ -11,7 +11,7 @@ import tempfile
 import pytest
 
 from flashinfer import ReplayCoverage
-from flashinfer.autotune_cache import autotune_v2
+from flashinfer.autotune_cache import ManagedAutotuneCache, autotune_v2
 from flashinfer.autotuner import (
     AutoTuner,
     TunableRunner,
@@ -686,18 +686,13 @@ class TestAutotunerIntegration:
 
 
 # ---------------------------------------------------------------------------
-# Tests: blocklist applied to autotune cache-file entries
+# Tests: blocklist applied to cached winners (cache files, managed v2 store,
+# bundled configs)
 # ---------------------------------------------------------------------------
 
 
-class TestBlocklistCacheFiles:
-    """Entries loaded from a cache file obey the blocklist like fresh tuning.
-
-    A cache file tuned before a tactic was listed must not keep serving that
-    tactic: the entry becomes a cache miss (re-profiled without the listed
-    tactic inside a tuning context, the default tactic -1 otherwise),
-    whether the blocklist is loaded before or after the cache file.
-    """
+class _BlocklistHarness:
+    """A tuner with stubbed profiling; tactic 1 wins unless it is listed."""
 
     OP = "cache_file_op"
     OTHER_OP = "cache_file_other_op"
@@ -761,6 +756,16 @@ class TestBlocklistCacheFiles:
         else:
             load_cache()
             load_blocklist()
+
+
+class TestBlocklistCacheFiles(_BlocklistHarness):
+    """Entries loaded from a cache file obey the blocklist like fresh tuning.
+
+    A cache file tuned before a tactic was listed must not keep serving that
+    tactic: the entry becomes a cache miss (re-profiled without the listed
+    tactic inside a tuning context, the default tactic -1 otherwise),
+    whether the blocklist is loaded before or after the cache file.
+    """
 
     def test_is_blocked(self, monkeypatch):
         monkeypatch.setattr(
@@ -1082,6 +1087,135 @@ class TestBlocklistCacheFiles:
         )
         assert self._lookup(self.OTHER_OP, runner, inputs)[:3] == (True, 0, 1)
         assert self.tuner._blocklisted_file_keys == set()
+
+
+class TestBlocklistAllSources(_BlocklistHarness):
+    """The managed v2 store and bundled configs obey the blocklist too.
+
+    Both can hold a winner tuned before its tactic was listed, by another
+    process or in a package.  It is a miss like a listed cache-file entry:
+    re-profiled without the tactic in tuning mode, the default tactic
+    otherwise.  The blocklist belongs to one process, so nothing on disk is
+    deleted because of it.
+    """
+
+    def _inputs(self):
+        import torch
+
+        return [torch.empty((4, 8), dtype=torch.float32)]
+
+    def _fresh_tuner(self, monkeypatch, blocklist_path):
+        """A new process that loads *blocklist_path* at startup."""
+        monkeypatch.setenv("FLASHINFER_TACTICS_BLOCKLIST", blocklist_path)
+        AutoTuner._instance = None
+        self.tuner = AutoTuner.get()
+        assert self.tuner._blocklist.is_blocked(self.OP, "StubRunnerA", 1)
+
+    def _publish(self, root, runner, inputs, *ops):
+        """Tune *ops* into the managed store at *root*; return entry paths."""
+        paths = {}
+        with autotune_v2(cache_root=root):
+            store = self.tuner._active_managed_store
+            for op in ops:
+                _, tactic = self.tuner.choose_one(op, [runner], TuningConfig(), inputs)
+                assert tactic == 1
+                key = self.tuner._get_cache_key(
+                    op,
+                    runner,
+                    (tuple(inputs[0].shape),),
+                    TuningConfig(),
+                    runner.get_cache_key_extras(inputs),
+                )
+                paths[op] = store._entry_path(key.file_key)
+                assert paths[op].is_file()
+        return paths
+
+    def test_managed_store_entry_tuned_by_another_process(self, monkeypatch, tmp_path):
+        """Rejected before promotion and kept on disk; a retune overwrites it."""
+        profiled = self._patch_env(monkeypatch)
+        runner = StubRunnerA(valid_tactics=[0, 1, 2])
+        inputs = self._inputs()
+        root = tmp_path / "store"
+        entry = self._publish(root, runner, inputs, self.OP)[self.OP]
+        before = entry.read_text()
+
+        self._fresh_tuner(monkeypatch, self._blocklist_path(tmp_path))
+        reads = []
+        lookup_record = ManagedAutotuneCache._lookup_record
+        monkeypatch.setattr(
+            ManagedAutotuneCache,
+            "_lookup_record",
+            lambda store, key: reads.append(key) or lookup_record(store, key),
+        )
+        report = ReplayCoverage()
+        with autotune_v2(mode="replay", cache_root=root, replay_report=report):
+            _, tactic = self.tuner.choose_one(self.OP, [runner], TuningConfig(), inputs)
+            assert tactic == -1
+            disk_reads = len(reads)
+            _, tactic = self.tuner.choose_one(self.OP, [runner], TuningConfig(), inputs)
+            assert tactic == -1
+            # The warm miss is served from the decoded memo, not the store.
+            assert len(reads) == disk_reads
+        assert [r["reasons"] for r in report.records] == [("blocklisted_tactic",)] * 2
+        assert entry.read_text() == before
+        assert not self.tuner.profiling_cache
+        assert not any(self.tuner._winner_partitions.values())
+
+        profiled.clear()
+        with autotune_v2(cache_root=root):
+            _, tactic = self.tuner.choose_one(self.OP, [runner], TuningConfig(), inputs)
+        assert tactic == 2
+        assert 1 not in profiled
+        with open(entry) as f:
+            assert json.load(f)["tactic"] == 2
+
+    def test_retiring_a_key_keeps_a_blocklisted_managed_record(
+        self, monkeypatch, tmp_path
+    ):
+        """Distributed tuning retires a key's winners before profiling.
+
+        A listed managed record stays for processes that run without the
+        blocklist; a record this process may serve is still removed.  The
+        group-level path is covered by the ``blocklisted_record_*`` cases in
+        ``tests/cpu/autotuner/test_autotuner_distributed.py``.
+        """
+        self._patch_env(monkeypatch)
+        runner = StubRunnerA(valid_tactics=[0, 1, 2])
+        inputs = self._inputs()
+        root = tmp_path / "store"
+        entries = self._publish(root, runner, inputs, self.OP, self.OTHER_OP)
+        listed = entries[self.OP].read_text()
+
+        self._fresh_tuner(monkeypatch, self._blocklist_path(tmp_path))
+        with autotune_v2(cache_root=root):
+            for op in (self.OP, self.OTHER_OP):
+                self.tuner._discard_profile_cache(
+                    op, [runner], (tuple(inputs[0].shape),), TuningConfig(), inputs
+                )
+        assert entries[self.OP].read_text() == listed
+        assert not entries[self.OTHER_OP].exists()
+
+    def test_bundled_config_is_filtered_at_lookup(self, monkeypatch, tmp_path):
+        self._patch_env(monkeypatch)
+        monkeypatch.setenv("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "1")
+        monkeypatch.setattr(
+            "flashinfer.autotuner.autotuner.load_from_file",
+            lambda file_key: (True, 0, 1, None),
+        )
+        runner = StubRunnerA(valid_tactics=[0, 1, 2])
+        inputs = self._inputs()
+        self._fresh_tuner(monkeypatch, self._blocklist_path(tmp_path))
+
+        is_hit, _, tactic, _ = self._lookup(self.OP, runner, inputs)
+        assert (is_hit, tactic) == (False, -1)
+        is_hit, _, tactic, _ = self._lookup(self.OTHER_OP, runner, inputs)
+        assert (is_hit, tactic) == (True, 1)
+
+        report = ReplayCoverage()
+        with autotune_v2(mode="replay", persistent_cache=False, replay_report=report):
+            _, tactic = self.tuner.choose_one(self.OP, [runner], TuningConfig(), inputs)
+        assert tactic == -1
+        assert report.records[0]["reasons"] == ("blocklisted_tactic",)
 
 
 # ---------------------------------------------------------------------------
