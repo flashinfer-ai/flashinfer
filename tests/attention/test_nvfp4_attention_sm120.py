@@ -34,6 +34,7 @@ def _patch_cutlass_dsl_operand_major_mode():
 _patch_cutlass_dsl_operand_major_mode()
 
 import flashinfer
+from flashinfer.nvfp4_attention_sm120 import get_nvfp4_attention_sm120_module
 from flashinfer.utils import is_sm120a_supported, is_sm121a_supported
 
 
@@ -50,6 +51,63 @@ def _pad_seq_len_to_128(x):
     if pad_len == 0:
         return x.contiguous()
     return torch.nn.functional.pad(x, (0, 0, 0, pad_len), value=0).contiguous()
+
+
+@pytest.mark.parametrize(
+    "quantize_name",
+    ["scaled_fp4_quant", "scaled_fp4_quant_permute", "scaled_fp4_quant_trans"],
+)
+@pytest.mark.parametrize(
+    "head_dim,dtype",
+    [(64, torch.float16), (128, torch.bfloat16)],
+)
+def test_nvfp4_attention_sm120_nhd_quantize_matches_hnd(quantize_name, head_dim, dtype):
+    _require_sm120()
+    quantize = getattr(get_nvfp4_attention_sm120_module(), quantize_name)
+    batch_size, num_heads, padded_tokens = 2, 3, 384
+    num_tokens = padded_tokens if quantize_name == "scaled_fp4_quant" else 257
+    device = torch.device("cuda")
+    input_hnd = torch.randn(
+        (batch_size, num_heads, num_tokens, head_dim),
+        device=device,
+        dtype=dtype,
+        generator=torch.Generator(device=device).manual_seed(42),
+    )
+    input_nhd = input_hnd.transpose(1, 2).contiguous()
+
+    if quantize_name == "scaled_fp4_quant_trans":
+        num_rows, row_length = head_dim, padded_tokens
+    else:
+        num_rows, row_length = padded_tokens, head_dim
+    out_hnd = torch.empty(
+        (batch_size, num_heads, num_rows, row_length // 2),
+        dtype=torch.uint8,
+        device=device,
+    )
+    out_nhd = torch.empty(
+        (batch_size, num_rows, num_heads, row_length // 2),
+        dtype=torch.uint8,
+        device=device,
+    )
+    # 0xFF is an E4M3 NaN, distinguishable from valid finite group scales and padding.
+    sf_hnd = torch.full(
+        (batch_size, num_heads, num_rows, row_length // 16),
+        0xFF,
+        dtype=torch.uint8,
+        device=device,
+    )
+    sf_nhd = torch.full(
+        (batch_size, num_rows, num_heads, row_length // 16),
+        0xFF,
+        dtype=torch.uint8,
+        device=device,
+    )
+    quantize(input_hnd, out_hnd, sf_hnd.view(torch.float8_e4m3fn), 1)
+    quantize(input_nhd, out_nhd, sf_nhd.view(torch.float8_e4m3fn), 0)
+
+    assert torch.all(sf_nhd != 0xFF)
+    torch.testing.assert_close(sf_nhd.transpose(1, 2), sf_hnd, rtol=0, atol=0)
+    torch.testing.assert_close(out_nhd.transpose(1, 2), out_hnd, rtol=0, atol=0)
 
 
 def _preprocess_qkv_ref(q, k, v):
