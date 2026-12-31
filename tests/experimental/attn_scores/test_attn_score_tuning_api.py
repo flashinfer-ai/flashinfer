@@ -173,65 +173,102 @@ def test_autotune_picks_a_faster_unstored_pairing(tmp_path, monkeypatch):
 
 def test_warmed_prefill_reselects_on_cache_load_and_override(tmp_path):
     """A warmed wrapper reselects on tactic_overrides, cache load, and clear_cache."""
+    from contextlib import nullcontext
     import json
 
     from flashinfer.autotuner import AutoTuner, autotune
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        attn_score_arch,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        serving_key,
+        shortlist,
+        use_probe_table,
+    )
 
     tuner = AutoTuner.get()
     tuner.clear_cache()
     case = prefill_case(
         256, PREFILL_KEYS * PREFILL_RATIO, 64, seed=5, compression_ratio=PREFILL_RATIO
     )
-    wrapper = prefill_wrapper(case)
-    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
-    out = torch.empty((case.rows, 512), device="cuda", dtype=torch.int32)
-    args = (case.q, case.weights, case.keys)
+    # Non-shortlisted SM100-family GPUs fall back to the single planner route
+    # unless a probe table supplies two distinct prefill K2 tactics.
+    device = case.q.device
+    props = torch.cuda.get_device_properties(device)
+    arch = attn_score_arch(torch.cuda.get_device_capability(device))
+    band_key = serving_key(
+        arch.name,
+        64,
+        128,
+        PREFILL_KEYS,
+        rows=case.rows,
+        sms=props.multi_processor_count,
+        top_k=512,
+        math_mode="relu_fast",
+    )
+    probe_offers = (
+        {"route": "auto", "k2_candidate": {"tile_kv": 128, "tmem_ld_wait": "eager"}},
+        {"route": "auto", "k2_candidate": {"tile_kv": 128, "tmem_ld_wait": "chunk"}},
+    )
+    probe_ctx = (
+        use_probe_table({band_key: probe_offers})
+        if len(shortlist(band_key)) < 2
+        else nullcontext()
+    )
 
-    def run_kernels():
-        check_prefill(wrapper.run(*args, k_scale=case.key_scales, out=out), case, 512)
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CUDA]
-        ) as prof:
-            indices = wrapper.run(*args, k_scale=case.key_scales, out=out)
-            torch.cuda.synchronize()
-        check_prefill(indices, case, 512)
-        return frozenset(
-            e.key
-            for e in prof.key_averages()
-            if e.device_type == torch.profiler.DeviceType.CUDA
-        )
+    with probe_ctx:
+        wrapper = prefill_wrapper(case)
+        wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        out = torch.empty((case.rows, 512), device="cuda", dtype=torch.int32)
+        args = (case.q, case.weights, case.keys)
 
-    default_kernels = run_kernels()
-    assert default_kernels
+        def run_kernels():
+            check_prefill(
+                wrapper.run(*args, k_scale=case.key_scales, out=out), case, 512
+            )
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]
+            ) as prof:
+                indices = wrapper.run(*args, k_scale=case.key_scales, out=out)
+                torch.cuda.synchronize()
+            check_prefill(indices, case, 512)
+            return frozenset(
+                e.key
+                for e in prof.key_averages()
+                if e.device_type == torch.profiler.DeviceType.CUDA
+            )
 
-    override = {
-        "overrides": [
-            {
-                "op": "prims_ts_prefill_chain",
-                "runner": "PrimsTsAttnScoreRunner",
-                "tactic": 1,
-            }
-        ]
-    }
-    with autotune(False, tactic_overrides=override):
-        alt_kernels = run_kernels()
-    assert alt_kernels and alt_kernels != default_kernels
-    assert run_kernels() == default_kernels
+        default_kernels = run_kernels()
+        assert default_kernels
 
-    cache_path = tmp_path / "prefill_alt.json"
-    with autotune(True, cache=str(cache_path)):
-        wrapper.run(*args, k_scale=case.key_scales)
-    payload = json.loads(cache_path.read_text())
-    for key, value in payload.items():
-        if key != "_metadata" and isinstance(value, list) and len(value) >= 2:
-            value[1] = 1
-    cache_path.write_text(json.dumps(payload))
+        override = {
+            "overrides": [
+                {
+                    "op": "prims_ts_prefill_chain",
+                    "runner": "PrimsTsAttnScoreRunner",
+                    "tactic": 1,
+                }
+            ]
+        }
+        with autotune(False, tactic_overrides=override):
+            alt_kernels = run_kernels()
+        assert alt_kernels and alt_kernels != default_kernels
+        assert run_kernels() == default_kernels
 
-    tuner.clear_cache()
-    assert run_kernels() == default_kernels
-    with autotune(False, cache=str(cache_path)):
+        cache_path = tmp_path / "prefill_alt.json"
+        with autotune(True, cache=str(cache_path)):
+            wrapper.run(*args, k_scale=case.key_scales)
+        payload = json.loads(cache_path.read_text())
+        for key, value in payload.items():
+            if key != "_metadata" and isinstance(value, list) and len(value) >= 2:
+                value[1] = 1
+        cache_path.write_text(json.dumps(payload))
+
+        tuner.clear_cache()
+        assert run_kernels() == default_kernels
+        with autotune(False, cache=str(cache_path)):
+            assert run_kernels() == alt_kernels
+        tuner.clear_cache()
+        assert tuner.load_configs(str(cache_path))
         assert run_kernels() == alt_kernels
-    tuner.clear_cache()
-    assert tuner.load_configs(str(cache_path))
-    assert run_kernels() == alt_kernels
-    tuner.clear_cache()
+        tuner.clear_cache()
