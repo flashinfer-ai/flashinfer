@@ -202,6 +202,30 @@ def test_logits_sampling_split_vocab_matches_single_cta(
     assert torch.equal(opt, ref)
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_logits_sampling_split_vocab_nan_in_later_split(deterministic):
+    module = sampling.gen_sampling_module().build_and_load()
+    logits = torch.zeros((4, 131072), dtype=torch.float32, device="cuda")
+    logits[:, 1] = float("inf")
+    # A later split starts here. The same thread sees finite values after the NaN.
+    later = 98304
+    logits[0, later] = float("nan")
+    logits[1, 0] = logits[1, later + 4] = float("nan")
+    logits[2].fill_(float("nan"))
+    expected = torch.tensor([later, later + 4, 131071, 1], device="cuda")
+    workspace = torch.full(
+        (sampling._SPLIT_VOCAB_WORKSPACE_BYTES,), 0xA5, dtype=torch.uint8, device="cuda"
+    )
+    output = torch.empty(4, dtype=torch.int32, device="cuda")
+    for scratch in (None, workspace):
+        output.fill_(-1)
+        module.sampling_from_logits(
+            logits, output, None, deterministic, None, 12345, None, 16, scratch
+        )
+        assert torch.equal(output, expected)
+    assert (workspace != 0xA5).any(), "split-vocab path did not write to workspace"
+
+
 def test_logits_sampling_split_vocab_gate():
     module = sampling.gen_sampling_module().build_and_load()
     threads = 1024 if torch.cuda.get_device_capability()[0] >= 8 else 512
