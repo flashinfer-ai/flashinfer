@@ -579,10 +579,11 @@ def get_fast_topk_clusters(batch_size: int) -> int:
 def _clusters_overflow_stride(max_model_len: int, num_clusters: int) -> int:
     # Phase 1 deals the row out to the CTAs of a cluster in 4096-element chunks,
     # so one CTA can see up to a full chunk more than max_model_len // num_clusters.
-    # Size each CTA's overflow for its largest possible share, which is never
-    # more than the whole row.
+    # CTA 0 also takes the scalar tail (up to 3 entries) of a row whose length is
+    # not a multiple of 4. Size each CTA's overflow for its largest possible share,
+    # which is never more than the whole row.
     chunk = 4096 * num_clusters
-    return min((max_model_len + chunk - 1) // chunk * 4096, max_model_len)
+    return min((max_model_len + chunk - 1) // chunk * 4096 + 3, max_model_len)
 
 
 def topk_clusters_exact(

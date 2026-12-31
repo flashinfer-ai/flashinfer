@@ -3976,15 +3976,27 @@ def test_topk_clusters_exact_two_clusters_repeated(batch_size):
         )
 
 
-@pytest.mark.parametrize("seq_len", [36864, 40000, 70000])
-def test_topk_clusters_large_k_uneven_split(seq_len):
+@pytest.mark.parametrize(
+    "seq_len,k",
+    [(36864, 16384), (40000, 16384), (70000, 16384), (32767, "max")],
+)
+def test_topk_clusters_large_k_uneven_split(seq_len, k):
     """Large k with every score in one radix bin: candidates spill to the global
-    overflow buffer, and the CTA that gets the extra 4096-element chunk must not
-    run out of room."""
+    overflow buffer, and the CTA that gets the extra 4096-element chunk (plus
+    the scalar tail of a row whose length is not a multiple of 4) must not run
+    out of room."""
     _require_sm100_or_sm103()
 
+    if k == "max":
+        # Largest k that still leaves shared-memory cache space, so almost
+        # everything goes through the overflow buffer.
+        device = torch.device("cuda")
+        k = 16384
+        while flashinfer.topk.get_num_cached_for_topk(device, k + 1) >= 0:
+            k += 1
+
     torch.manual_seed(0)
-    rows, k = 8, 16384
+    rows = 8
     scores = torch.rand(rows, seq_len, device="cuda") + 0.5
     ref_values = torch.topk(scores, k, dim=-1).values
 
