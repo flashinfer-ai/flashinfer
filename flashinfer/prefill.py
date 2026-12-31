@@ -10967,6 +10967,12 @@ def fmha_varlen(
     o_scale: Optional[float] = None,
     return_lse: bool = False,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    # CUTLASS assumes dense output strides and writes any supplied LSE buffer.
+    if out is not None and not out.is_contiguous():
+        raise ValueError("out must be contiguous for the cutlass backend")
+    if lse is not None and not lse.is_contiguous():
+        raise ValueError("lse must be contiguous for the cutlass backend")
+
     workspace_buffer = _get_cache_buf(
         "fmha_varlen_cutlass_workspace", 32 * 1024 * 1024, q.device
     )
