@@ -336,20 +336,24 @@ def test_mm_fp4_b12x_rejects_invalid_views(monkeypatch, operand, misaligned):
         gemm_base, "_cudnn_available_or_raise_for_backend", lambda _: False
     )
 
-    # Observe the candidates after auto handles both False and ValueError.
-    # Stop before ranking or allocating a CUDA workspace on this CPU lane.
+    # Read the decorator's selection before the CPU test allocates a CUDA workspace.
     class Candidates(Exception):
         pass
 
-    def capture(backends, *args, **kwargs):
-        raise Candidates(backends)
+    def capture(*_):
+        raise Candidates(mm_fp4.suitable_auto_backends)
 
-    monkeypatch.setattr(gemm_base, "_heuristic_func_mm_fp4", capture)
+    monkeypatch.setattr(gemm_base, "_get_stream_cache_buf", capture)
 
     def eligible():
-        with pytest.raises(Candidates) as result:
+        try:
             mm_fp4(**args, backend="auto")
-        return result.value.args[0]
+        except BackendSupportedError as exc:
+            assert "No suitable auto backends" in str(exc)
+            return []
+        except Candidates as exc:
+            return exc.args[0]
+        pytest.fail("Expected backend selection to stop before launch")
 
     assert "b12x" in eligible()
 
@@ -370,8 +374,11 @@ def test_mm_fp4_b12x_rejects_invalid_views(monkeypatch, operand, misaligned):
         assert "cutlass" not in candidates
         with pytest.raises(ValueError, match="packed scale"):
             mm_fp4(**args, backend="cutlass")
-    with pytest.raises(ValueError, match="align" if misaligned else "contiguous"):
-        mm_fp4(**args, backend="b12x")
+        with pytest.raises(ValueError, match="packed scale"):
+            mm_fp4(**args, backend="b12x")
+    else:
+        with pytest.raises(ValueError, match="align" if misaligned else "contiguous"):
+            mm_fp4(**args, backend="b12x")
 
 
 def test_mm_fp4_b12x_native_operands():

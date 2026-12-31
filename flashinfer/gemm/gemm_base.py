@@ -11285,6 +11285,10 @@ def _fp4_short_scale_problem(
     )
 
 
+def _is_packed_fp4_scale(matrix: torch.Tensor) -> bool:
+    return matrix.is_contiguous() or (matrix.ndim == 2 and matrix.t().is_contiguous())
+
+
 def _fp4_scale_byte_order_problem(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -11293,14 +11297,12 @@ def _fp4_scale_byte_order_problem(
     block_size: int,
     a_is_128x4: bool = True,
 ) -> Optional[str]:
-    """Describe a 128x4 block-scale tensor that is a transposed copy of the quantizer output.
+    """Check storage, packing and byte order for pointer-based FP4 scale reads.
 
     The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
     tensors' bytes from the data pointer in the order fp4 quantization writes
-    them. The SM12x CuTe DSL path checks shape and stride itself. For the others,
-    shape and strides do not change what they read. So any tensor over the
-    quantizer's bytes gives the documented result: A's scales as returned, the
-    transpose of B's, a view of either, or a reshape to another shape. A copy
+    them. Each backend may impose additional layout requirements. For an
+    accepted tensor, shape and strides do not change the bytes read. A copy
     that holds the same values in a different byte order gives a wrong result.
     Shape and strides identify two such copies of an ``(r, c)`` quantizer output
     when ``r != c``. One is a contiguous ``(c, r)`` tensor, a contiguous copy of
@@ -11309,19 +11311,18 @@ def _fp4_scale_byte_order_problem(
     ``(c, r)`` looks the same as the first copy and is rejected too. This check
     looks only at 2-D shapes and strides. A tensor of another rank whose other
     dimensions have size 1, such as a batch of one, is checked as the 2-D matrix
-    it holds; other layouts are left to the backend. A's scales
-    are checked only when ``a_is_128x4``; TRT-LLM can take them in its 8x4
-    layout.
+    it holds. Only check A for a transposed copy when ``a_is_128x4``;
+    TRT-LLM can take A scales in its 8x4 layout.
 
     The storage check ``_fp4_short_scale_check`` runs first. It rejects a scale
     tensor with fewer bytes behind its data pointer than the backend reads,
-    whatever its rank.
+    whatever its rank. Gaps between rows would be read as scale values, so
+    both inputs must be packed, including TRT-LLM's 8x4 A scales.
     One limit remains: a tensor of the full size with its scales in a different
     order looks the same in shape, strides and storage, so neither check can
     see it.
 
-    Returns ``None`` when neither scale tensor is a transposed copy or too short,
-    else a message.
+    Returns ``None`` on success, otherwise an error message.
     """
     sf_m, sf_n, sf_k = _calculate_block_scale_dims(
         a.shape[0], b.shape[1], a.shape[1] * 2, block_size
@@ -11341,6 +11342,8 @@ def _fp4_scale_byte_order_problem(
         return short
     a_matrix = _fp4_scale_matrix(a_descale)
     b_matrix = _fp4_scale_matrix(b_descale)
+    if not (_is_packed_fp4_scale(a_matrix) and _is_packed_fp4_scale(b_matrix)):
+        return "Expected packed scale buffers without gaps between rows."
     problems = []
     if a_is_128x4 and _fp4_transposed_copy(a_matrix, sf_m, sf_k):
         problems.append(
@@ -11556,13 +11559,6 @@ def _trtllm_gemm_fp4_requirement(
     return True
 
 
-def _is_packed_fp4_scale(t: torch.Tensor) -> bool:
-    if t.is_contiguous():
-        return True
-    matrix = _fp4_scale_matrix(t)
-    return matrix.ndim == 2 and matrix.t().is_contiguous()
-
-
 @supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
     a: torch.Tensor,
@@ -11596,14 +11592,6 @@ def _cutlass_gemm_fp4_requirement(
             "The CUTLASS FP4 GEMM backend requires a contiguous (M, K) tensor "
             "and a column-major (K, N) tensor."
         )
-    # The SM12x CUTLASS fallback reads the same packed bytes as b12x.
-    if (
-        not (_is_packed_fp4_scale(a_descale) and _is_packed_fp4_scale(b_descale))
-        and get_compute_capability(a.device)[0] == 12
-    ):
-        if backend != "cutlass":
-            return False
-        raise ValueError("SM12x CUTLASS FP4 GEMM requires packed scale buffers.")
     problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
     if problem is not None:
         if backend != "cutlass":
@@ -11775,17 +11763,10 @@ def _b12x_gemm_fp4_requirement(
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
     # The kernel reconstructs packed layouts from pointers, ignoring strides.
-    # Swizzled scales may be passed as a dense buffer or its transpose.
-    if not (
-        _is_contiguous_a_column_major_b(a, b)
-        and _is_packed_fp4_scale(a_descale)
-        and _is_packed_fp4_scale(b_descale)
-    ):
+    if not _is_contiguous_a_column_major_b(a, b):
         if backend != "b12x":
             return False
-        raise ValueError(
-            "b12x FP4 GEMM requires contiguous a and b.T and packed scale buffers."
-        )
+        raise ValueError("b12x FP4 GEMM requires contiguous a and b.T.")
     if out is not None and not out.is_contiguous():
         if backend != "b12x":
             return False
@@ -13485,36 +13466,6 @@ _BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
 )
 
 
-# Keep the full candidate order for tuning. The decorator's diagnostic
-# attribute is shared and can change between selection and runner construction.
-_fp4_auto_choices = ContextVar("fp4_auto_choices", default=None)
-
-
-def _select_fp4_auto_backends(*args, **kwargs):
-    choices = _heuristic_func_mm_fp4(*args, **kwargs)
-    _fp4_auto_choices.set(choices.copy())
-    return choices
-
-
-def _scope_fp4_auto_choices(fn):
-    @functools.wraps(fn)
-    def scoped(*args, **kwargs):
-        backend = args[9] if len(args) > 9 else kwargs.get("backend", "auto")
-        if backend != "auto" or kwargs.get("batch_invariant", False):
-            return fn(*args, **kwargs)
-        # Auto always needs a fresh selection, even with skip_check=True.
-        kwargs.pop("skip_check", None)
-        token = _fp4_auto_choices.set(None)
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _fp4_auto_choices.reset(token)
-
-    scoped.__dict__ = fn.__dict__
-    return scoped
-
-
-@_scope_fp4_auto_choices
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -13526,7 +13477,7 @@ def _scope_fp4_auto_choices(fn):
         "cake": cake_mm_fp4_requirement,
     },
     common_check=_check_mm_fp4_problem_size,
-    heuristic_func=_select_fp4_auto_backends,
+    heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
     bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_fp4_trace, pdl_static=("b", "b_descale"))
@@ -13665,8 +13616,8 @@ def mm_fp4(
     scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
 
     On these devices, b12x and CUTLASS require contiguous ``a``, ``b.T`` and
-    output, and packed scale buffers. ``"auto"`` skips incompatible layouts
-    even with ``skip_check=True``.
+    output. Backends that read scales by pointer require packed scale buffers
+    without gaps between rows.
 
     For NVFP4 with cuDNN or CUTLASS, use the 128x4 scale layout for both
     operands with ``nvfp4_quantize(..., do_shuffle=False)``. For MXFP4 with
@@ -13745,9 +13696,7 @@ def mm_fp4(
 
     # Auto-select the best backend
     if backend == "auto":
-        backends = _fp4_auto_choices.get()
-        if not backends:
-            raise ValueError("No auto backend resolved for this mm_fp4 call")
+        backends = mm_fp4.suitable_auto_backends
     else:
         backends = [backend]
 
