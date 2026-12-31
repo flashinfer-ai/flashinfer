@@ -1273,3 +1273,56 @@ def test_native_fp16_paged_decode(value_gen, monkeypatch, tmp_path):
             else []
         )
         assert not any("pooled_selector" in line for line in new_builds), new_builds
+
+
+def test_non_shortlisted_fp16_paged_decode_planner_fallback(monkeypatch):
+    """Non-shortlisted SM10x targets serve FP16 paged decode via the planner twin."""
+    from flashinfer.experimental.attn_scores.prims_ts import attn_score_shortlists
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        AttnScoreTactic,
+        use_tactic,
+    )
+
+    monkeypatch.setattr(attn_score_shortlists, "shortlist", lambda *a, **kw: ())
+    next_n, top_k = 5, 512
+    case = head_split_decode_case(2, next_n, 8, keys=8192, page_size=32, top_k=top_k)
+    wrapper = make_wrapper(
+        case,
+        heads=8,
+        max_keys=8192,
+        top_k=top_k,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        weights_dtype=torch.float16,
+        logits_dtype=torch.float16,
+    )
+    odd = (torch.arange(2 * next_n, device="cuda") % 2).view(2, next_n)
+
+    def set_weights(flip):
+        side = odd ^ flip
+        case.weights[..., 0] = torch.where(side == 0, 1 / 128, 1 / 1024)
+        case.weights[..., 1] = torch.where(side == 1, 1 / 128, 1 / 1024)
+        winners = torch.arange(top_k, device="cuda", dtype=torch.int32)
+        return winners + top_k * (side[..., None] + 1).to(torch.int32)
+
+    expected = set_weights(0)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+    actual = wrapper.run(case.q, case.weights, case.pool)
+    assert torch.equal(actual.view(2, next_n, top_k).sort().values, expected)
+    assert list(wrapper._impl._tactic_plans.values()) == [None]
+    assert wrapper._last_workspace.candidate_plan.kernel.cfg.math_mode == "native_fp16"
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.seq_lens, case.block_table, next_n=next_n)
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    indices.fill_(-2)
+    expected = set_weights(1)
+    graph.replay()
+    assert torch.equal(indices.view(2, next_n, top_k).sort().values, expected)
+
+    with (
+        use_tactic(AttnScoreTactic(tile_kv=128)),
+        pytest.raises(ValueError, match="without tactic overrides"),
+    ):
+        wrapper.run(case.q, case.weights, case.pool)

@@ -1938,6 +1938,122 @@ def test_decode_tuning_pool_limit_non_shortlisted_and_high_memory(monkeypatch):
         _capacity_tuning_inputs(fake_inputs, keys)
 
 
+def test_non_shortlisted_fp16_decode_uses_planner_twin(monkeypatch):
+    """Non-shortlisted SM10x targets return empty shortlist offers for FP16 decode
+    and fall back to a planner-derived FP16 twin without weakening shortlisted checks."""
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreArchitectures,
+        AttnScoreConfig,
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        decode_shape,
+        pool_pages,
+        resolve_fp16_decode_planner_plan,
+        table_decode_offers,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        serving_key,
+        shortlist,
+        use_probe_table,
+    )
+
+    arch = AttnScoreArchitectures.targets["sm_107a"]
+    cases = [
+        (2, 5, 8, 8192, 32, 512, 1, False, False),
+        (2, 5, 4, 8192, 32, 1024, 1, False, False),
+        (2, 5, 32, 8192, 32, 1024, 1, False, False),
+        (2, 5, 8, 8192, 32, 2048, 1, False, False),
+        (2, 5, 64, 8192, 32, 2048, 1, False, False),
+        (2, 1, 4, 131072 + 64, 64, 512, 1, False, False),
+        (32, 1, 4, 131072, 64, 512, 4, True, True),
+        (1, 2, 4, 16384, 64, 512, 1, False, False),
+    ]
+    for batch, next_n, heads, keys, page, top_k, cr, uqw, unit_scale in cases:
+        shape = decode_shape(
+            arch,
+            rows=batch * next_n,
+            keys=keys,
+            heads=heads,
+            next_n=next_n,
+            page_size=page,
+            top_k=top_k,
+            math_mode="native_fp16",
+            compression_ratio=cr,
+            uniform_query_weight=uqw,
+        )
+        pages = max(5, pool_pages(shape))
+        assert (
+            list(
+                table_decode_offers(
+                    shape,
+                    num_pages=pages,
+                    compression_ratio=cr,
+                    alternates=True,
+                    unit_scale=unit_scale,
+                )
+            )
+            == []
+        )
+        plan = resolve_fp16_decode_planner_plan(
+            shape,
+            num_pages=pages,
+            compression_ratio=cr,
+            unit_scale=unit_scale,
+        )
+        assert plan.kernel.cfg.math_mode == "native_fp16"
+        assert plan.kernel.cfg.rescale_q == (not unit_scale)
+        assert plan.kernel.cfg.uniform_query_weight == uqw
+
+    # When a probe table supplies a shortlist on sm_107a, table_decode_offers still
+    # binds FP16 twins and still raises when no twin binds a non-empty shortlist.
+    probe_shape = decode_shape(
+        arch,
+        rows=10,
+        keys=8192,
+        heads=8,
+        next_n=5,
+        page_size=32,
+        top_k=512,
+        math_mode="native_fp16",
+        compression_ratio=1,
+    )
+    key = serving_key(
+        arch.name,
+        8,
+        128,
+        8192,
+        rows=10,
+        sms=arch.num_sms,
+        top_k=512,
+        math_mode="relu_fast",
+        next_n=5,
+    )
+    assert shortlist(key) == ()
+    probe_offers = ({"route": "sampled", "k2_candidate": {"tile_kv": 128}},)
+    with use_probe_table({key: probe_offers}):
+        entries = list(
+            table_decode_offers(
+                probe_shape, num_pages=pool_pages(probe_shape), alternates=True
+            )
+        )
+        assert len(entries) >= 1
+        assert entries[0][1].k2.math_mode == "native_fp16"
+
+        def _reject_twin(self, *, unit_scale):
+            raise TacticRejected("forced FP16 twin rejection")
+
+        monkeypatch.setattr(AttnScoreConfig, "fp16_twin", _reject_twin)
+        with pytest.raises(
+            TacticRejected, match="no FP16 twin binds this paged shortlist"
+        ):
+            list(
+                table_decode_offers(
+                    probe_shape, num_pages=pool_pages(probe_shape), alternates=True
+                )
+            )
+
+
 def test_bench_decode_audit_uses_whole_row_capacity():
     """Decode audit checks counts against whole-row capacity (args[-3]), not per-bank span (args[-2])."""
     from types import SimpleNamespace

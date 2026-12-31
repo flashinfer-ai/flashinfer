@@ -535,49 +535,63 @@ class PagedSelectiveTopK:
             )
             if selected is not None:
                 return self._launch(selected, out=out)
-        if self.acc_dtype == torch.float16:
+        elif self.acc_dtype == torch.float16:
             raise ValueError(
                 "FP16 accumulation requires a supported paged shortlist plan without tactic overrides"
             )
 
         # The selected sampler determines whether K2 needs a written range.
-        plan_key = (batch, next_n, tactic_key, sampler_tactic)
+        plan_key = (
+            (batch, next_n, inputs.block_table.shape[1], inputs.pages.shape[0])
+            if self.acc_dtype == torch.float16
+            else (batch, next_n, tactic_key, sampler_tactic)
+        )
         if plan_key not in self._candidate_plans:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("run each input shape once eagerly before capture")
-            from flashinfer.experimental.attn_scores.selective_decode import (
-                decode_candidate_plan,
-            )
-            from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-                attn_score_arch,
-            )
-
-            props = torch.cuda.get_device_properties(self.device)
-
-            def choice(name, default):
-                value = getattr(requested, name, None)
-                return default if value is None else value
-
-            with use_tactic(requested, sampler=sampler_tactic):
-                self._candidate_plans[plan_key] = decode_candidate_plan(
-                    compression_ratio=self._compression_ratio,
-                    batch=batch,
-                    num_heads=self.num_heads,
-                    next_n=next_n,
-                    page_size=self.page_size,
-                    max_keys=self.max_keys,
-                    top_k=self.top_k,
-                    math_mode=self.math_mode,
-                    uniform_query_weight=self.uniform_query_weight,
-                    num_sms=props.multi_processor_count,
-                    arch=attn_score_arch(torch.cuda.get_device_capability(self.device)),
-                    global_pooled=choice("_global_pooled", self._global_pooled),
-                    balanced_kv=choice("_balanced_kv", self._split_kv),
-                    l2_raster=choice("_l2_raster", self._l2_raster),
-                    max_batch_size=self.max_batch_size,
-                    max_chunk_size=self.max_chunk_size,
-                    l2_cache_bytes=props.L2_cache_size,
+            if self.acc_dtype == torch.float16:
+                self._candidate_plans[plan_key] = self._fp16_planner_plan(
+                    batch,
+                    next_n,
+                    inputs.block_table.shape[1],
+                    inputs.pages.shape[0],
                 )
+            else:
+                from flashinfer.experimental.attn_scores.selective_decode import (
+                    decode_candidate_plan,
+                )
+                from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+                    attn_score_arch,
+                )
+
+                props = torch.cuda.get_device_properties(self.device)
+
+                def choice(name, default):
+                    value = getattr(requested, name, None)
+                    return default if value is None else value
+
+                with use_tactic(requested, sampler=sampler_tactic):
+                    self._candidate_plans[plan_key] = decode_candidate_plan(
+                        compression_ratio=self._compression_ratio,
+                        batch=batch,
+                        num_heads=self.num_heads,
+                        next_n=next_n,
+                        page_size=self.page_size,
+                        max_keys=self.max_keys,
+                        top_k=self.top_k,
+                        math_mode=self.math_mode,
+                        uniform_query_weight=self.uniform_query_weight,
+                        num_sms=props.multi_processor_count,
+                        arch=attn_score_arch(
+                            torch.cuda.get_device_capability(self.device)
+                        ),
+                        global_pooled=choice("_global_pooled", self._global_pooled),
+                        balanced_kv=choice("_balanced_kv", self._split_kv),
+                        l2_raster=choice("_l2_raster", self._l2_raster),
+                        max_batch_size=self.max_batch_size,
+                        max_chunk_size=self.max_chunk_size,
+                        l2_cache_bytes=props.L2_cache_size,
+                    )
         candidate_plan = self._candidate_plans[plan_key]
         mode = candidate_plan.dispatch
         key = (binding, mode.global_pooled, mode.balanced_kv, mode.l2_raster)
@@ -688,25 +702,17 @@ class PagedSelectiveTopK:
         self._tactic_bindings.put(binding, state, watched)
         return state
 
-    def _tactic_offers(self, batch, next_n, page_table_extent, num_pages):
+    def _decode_shape(self, batch, next_n, page_table_extent):
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
             attn_score_arch,
         )
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
             DecodeShape,
-            decode_shortlist,
-            table_decode_offers,
-        )
-        from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-            offer_key,
-        )
-        from flashinfer.experimental.attn_scores.prims_ts.runner import (
-            decode_winner_source_digest,
         )
 
         props = torch.cuda.get_device_properties(self.device)
         arch = attn_score_arch(torch.cuda.get_device_capability(self.device))
-        shape = DecodeShape(
+        return DecodeShape(
             arch=arch.name,
             uniform_query_weight=self.uniform_query_weight,
             num_sms=props.multi_processor_count,
@@ -727,6 +733,37 @@ class PagedSelectiveTopK:
             balanced=self._split_kv,
             l2_raster=self._l2_raster,
         )
+
+    def _fp16_planner_plan(self, batch, next_n, page_table_extent, num_pages):
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+            resolve_fp16_decode_planner_plan,
+        )
+
+        return resolve_fp16_decode_planner_plan(
+            self._decode_shape(batch, next_n, page_table_extent),
+            num_pages=num_pages,
+            limits=dict(
+                max_batch_size=self.max_batch_size,
+                max_chunk_size=self.max_chunk_size,
+            ),
+            compression_ratio=self._compression_ratio,
+            spec=self._spec,
+            unit_scale=self._unit_scale,
+        )
+
+    def _tactic_offers(self, batch, next_n, page_table_extent, num_pages):
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+            decode_shortlist,
+            table_decode_offers,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+            offer_key,
+        )
+        from flashinfer.experimental.attn_scores.prims_ts.runner import (
+            decode_winner_source_digest,
+        )
+
+        shape = self._decode_shape(batch, next_n, page_table_extent)
         entries = tuple(
             table_decode_offers(
                 shape,

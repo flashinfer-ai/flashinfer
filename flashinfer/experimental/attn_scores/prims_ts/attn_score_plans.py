@@ -594,6 +594,9 @@ def table_decode_offers(
 ):
     native = shape.math_mode == "native_fp16"
     source = replace(shape, math_mode="relu_fast") if native else shape
+    base = _decode_base_shortlist(source)
+    if not base:
+        return
     found = set()
     early_offers = []
     for index, offer, plan in _fp32_decode_offers(
@@ -602,6 +605,7 @@ def table_decode_offers(
         limits=limits,
         compression_ratio=compression_ratio,
         spec=spec,
+        base=base,
     ):
         try:
             cfg = offer.k2
@@ -665,6 +669,30 @@ def table_decode_offers(
         raise TacticRejected("no FP16 twin binds this paged shortlist")
 
 
+def resolve_fp16_decode_planner_plan(
+    shape,
+    *,
+    num_pages,
+    limits=None,
+    compression_ratio=None,
+    spec=None,
+    unit_scale=False,
+):
+    """Derive the single untuned FP16 decode plan from the FP32 planner."""
+    source = replace(shape, math_mode="relu_fast")
+    offer = resolve_decode_offer(
+        source,
+        num_pages=num_pages,
+        limits=limits,
+        compression_ratio=compression_ratio,
+        spec=spec,
+    )
+    cfg = offer.k2.fp16_twin(unit_scale=unit_scale)
+    _, plan = _fit_decode_offer(source, offer, None, cfg, num_pages)
+    resolve_shape_decode(source, plan, num_pages=num_pages, spec=spec)
+    return plan
+
+
 def _fit_decode_offer(shape, offer, plan, cfg, num_pages):
     # FP16 inherits FP32 geometry, not the FP32 weight register footprint.
     cfg = cfg.fit_decode_drain()
@@ -674,8 +702,11 @@ def _fit_decode_offer(shape, offer, plan, cfg, num_pages):
     return offer, bind_decode_offer(shape, offer, num_pages=num_pages)
 
 
-def _fp32_decode_offers(shape, *, num_pages, limits, compression_ratio, spec):
-    base = _decode_base_shortlist(shape)
+def _fp32_decode_offers(
+    shape, *, num_pages, limits, compression_ratio, spec, base=None
+):
+    if base is None:
+        base = _decode_base_shortlist(shape)
     if not base:
         return
 
