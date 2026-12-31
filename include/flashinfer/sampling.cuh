@@ -746,6 +746,14 @@ struct LogitsArgMaxOp {
   }
 };
 
+// The same order for blocks with no NaN: larger value wins, ties to the larger position.
+struct LogitsArgMaxFiniteOp {
+  template <typename T>
+  __device__ __forceinline__ T operator()(const T& a, const T& b) const {
+    return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
+  }
+};
+
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
           typename DType, typename IdType>
@@ -788,9 +796,16 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
       nan_data = value != value ? Candidate{value, token_idx} : nan_data;
     }
   }
-  if (nan_data.data != nan_data.data) max_data = nan_data;
-  max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
-                 .Reduce(max_data, LogitsArgMaxOp());
+  const bool thread_has_nan = nan_data.data != nan_data.data;
+  if (thread_has_nan) max_data = nan_data;
+  // The flag is block-uniform, so exactly one of the two reductions runs on temp_storage.
+  if (__syncthreads_or(thread_has_nan)) {
+    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                   .Reduce(max_data, LogitsArgMaxOp());
+  } else {
+    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                   .Reduce(max_data, LogitsArgMaxFiniteOp());
+  }
   if (tx == 0) {
     output[bx] = max_data.index < d ? max_data.index : 0;
   }
