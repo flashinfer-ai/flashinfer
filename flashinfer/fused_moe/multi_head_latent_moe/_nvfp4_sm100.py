@@ -83,6 +83,8 @@ _FC2_SCALE = 1.0 / _ACC_UNIT
 class CuteDslSm100Nvfp4RouterConfig:
     """KernelConfig deriving SM100 3-in-1 router+encode+peak CuTe components, layouts, and SMEM/TMEM buffers."""
 
+    SBIAS_HEADS = 4
+
     def __init__(
         self,
         dim: int = D_DIM,
@@ -93,10 +95,11 @@ class CuteDslSm100Nvfp4RouterConfig:
         epi_n: int = 32,
         normalize: bool = True,
         rank: bool = True,
+        use_sbias: bool = True,
     ) -> None:
         if bm != 128 or bk != 64 or epi_n != 32:
             raise ValueError(f"unsupported router tile: bm={bm} bk={bk} epi_n={epi_n}")
-        if dim != D_DIM or experts <= 0 or experts > 256:
+        if dim not in (256, 512) or experts <= 0 or experts > 256:
             raise ValueError(f"unsupported router shape: D={dim} E={experts}")
         if top_k <= 0 or top_k > min(experts, 32):
             raise ValueError(f"unsupported router top_k: E={experts} K={top_k}")
@@ -107,6 +110,8 @@ class CuteDslSm100Nvfp4RouterConfig:
         self.bm = bm
         self.bk = bk
         self.epi_n = epi_n
+        self.sbias_heads = self.SBIAS_HEADS
+        self.use_sbias = bool(use_sbias)
         self.normalize = bool(normalize)
         self.rank = bool(rank)
         self.a_dtype = cutlass.BFloat16
@@ -130,7 +135,7 @@ class CuteDslSm100Nvfp4RouterConfig:
 
         a_bytes = self.a_stages * bm * bk * 2
         b_stage_bytes = self.ep * bk * 2
-        bias_bytes = 2 * self.ep * 4 + 16
+        bias_bytes = (self.sbias_heads * self.ep * 4 if self.use_sbias else 4) + 16
         lists_bytes = (
             self.nlist * bm * (3 * top_k + 1) * 4
             + 16
@@ -173,6 +178,7 @@ class CuteDslSm100Nvfp4RouterConfig:
             self.epi_n,
             int(self.normalize),
             int(self.rank),
+            int(self.use_sbias),
         )
 
     def __eq__(self, other: object) -> bool:
@@ -281,7 +287,11 @@ class CuteDslSm100Nvfp4RouterConfig:
                 16,
             ]
             bias: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Float32, 2 * cfg.ep], 16
+                cute.struct.MemRange[
+                    cutlass.Float32,
+                    (cfg.sbias_heads * cfg.ep) if cfg.use_sbias else 1,
+                ],
+                16,
             ]
 
         return SharedStorage
@@ -1173,6 +1183,22 @@ def _rmem_to_gmem_v2(addr, w0, w1, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _rmem_to_gmem_v4(addr, w0, w1, w2, w3, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [cutlass.Uint32(val).ir_value(loc=loc, ip=ip) for val in (w0, w1, w2, w3)],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _pack_quad_u8(sc_u8: cutlass.Uint32, lane_in_quad: cutlass.Int32) -> cutlass.Uint32:
     """Pack 4 low-byte scales from each 4-lane quad into one uint32 across all 4 lanes."""
@@ -1670,26 +1696,44 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
                             w1,
                         )
                     w_chunk = _pack_quad_u8(sc_u8, blk_local)
-                    sc_s0[pass_idx] = cutlass.select_(
-                        d_chunk == chunk_lo, w_chunk, sc_s0[pass_idx]
-                    )
-                    sc_s1[pass_idx] = cutlass.select_(
-                        d_chunk == chunk_hi, w_chunk, sc_s1[pass_idx]
-                    )
+                    if cutlass.const_expr(cfg.dim == 256):
+                        sc_s0[pass_idx] = cutlass.select_(
+                            d_chunk == blk_local, w_chunk, sc_s0[pass_idx]
+                        )
+                    else:
+                        sc_s0[pass_idx] = cutlass.select_(
+                            d_chunk == chunk_lo, w_chunk, sc_s0[pass_idx]
+                        )
+                        sc_s1[pass_idx] = cutlass.select_(
+                            d_chunk == chunk_hi, w_chunk, sc_s1[pass_idx]
+                        )
                 enc_bar.arrive_and_wait()
                 if enc_tid == 0:
                     cute.arch.mbarrier_arrive(enc_done_ptr + a_idx)
                 enc_step = enc_step + cutlass.Int32(1)
-            for pass_idx in cutlass.range_constexpr(4):
-                row_idx = row_local + pass_idx * 32
-                token_idx = token_blk * cfg.bm + row_idx
-                if token_idx < tokens:
-                    global_row = cutlass.Int64(token_idx) * heads + head_idx
-                    _rmem_to_gmem_v2(
-                        as_base + global_row * (cfg.dim >> 4) + blk_local * 8,
-                        sc_s0[pass_idx],
-                        sc_s1[pass_idx],
-                    )
+            if cutlass.const_expr(cfg.dim == 256):
+                quad_base = enc_lane & ~3
+                for pass_idx in cutlass.range_constexpr(4):
+                    v0 = cute.arch.shuffle_sync(sc_s0[pass_idx], quad_base)
+                    v1 = cute.arch.shuffle_sync(sc_s0[pass_idx], quad_base | 1)
+                    v2 = cute.arch.shuffle_sync(sc_s0[pass_idx], quad_base | 2)
+                    v3 = cute.arch.shuffle_sync(sc_s0[pass_idx], quad_base | 3)
+                    row_idx = row_local + pass_idx * 32
+                    token_idx = token_blk * cfg.bm + row_idx
+                    if blk_local == 0 and token_idx < tokens:
+                        global_row = cutlass.Int64(token_idx) * heads + head_idx
+                        _rmem_to_gmem_v4(as_base + global_row * 16, v0, v1, v2, v3)
+            else:
+                for pass_idx in cutlass.range_constexpr(4):
+                    row_idx = row_local + pass_idx * 32
+                    token_idx = token_blk * cfg.bm + row_idx
+                    if token_idx < tokens:
+                        global_row = cutlass.Int64(token_idx) * heads + head_idx
+                        _rmem_to_gmem_v2(
+                            as_base + global_row * (cfg.dim >> 4) + blk_local * 8,
+                            sc_s0[pass_idx],
+                            sc_s1[pass_idx],
+                        )
             tile_idx += grid_ctas
 
         for off in cutlass.range_constexpr(5):
@@ -1861,11 +1905,12 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
         tmem_ptr = tmem.retrieve_ptr(cfg.acc_dtype)
         tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
         t2r_atom = cfg.make_t2r_copy_atom()
-        tAcc0 = tCtAcc_base[((None, None), 0, 0, 0)]
-        tiled_t2r = tcgen05.make_tmem_copy(
-            t2r_atom, cute.flat_divide(tAcc0, (cfg.bm, cfg.epi_n))[(None, None, 0, 0)]
+        tAcc_div = cute.flat_divide(
+            tCtAcc_base[((None, None), 0, 0, None)], (cfg.bm, cfg.epi_n)
         )
+        tiled_t2r = tcgen05.make_tmem_copy(t2r_atom, tAcc_div[(None, None, 0, 0, 0)])
         thr_t2r = tiled_t2r.get_slice(epi_tid)
+        tTR_tAcc = thr_t2r.partition_S(tAcc_div)
         tTR_rAcc = cute.make_rmem_tensor(
             thr_t2r.partition_D(cute.make_identity_tensor((cfg.bm, cfg.epi_n))).shape,
             cfg.acc_dtype,
@@ -1884,28 +1929,29 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
         pend_rank = cute.make_rmem_tensor((top_k,), cutlass.Int32)
         pend_row = cute.make_rmem_tensor((1,), cutlass.Int64)
         pend_row[0] = cutlass.Int64(-1)
-        use_sbias = heads <= cutlass.Int32(2)
         tile_idx = bidx
         while tile_idx < num_tiles:
             token_blk = tile_idx // heads
             head_idx = tile_idx - token_blk * heads
             head_exp_base = head_idx * experts
             acc_full = acc_consumer.wait_and_advance()
-            tAcc = tCtAcc_base[((None, None), 0, 0, acc_full.index)]
-            tTR_tAcc = thr_t2r.partition_S(cute.flat_divide(tAcc, (cfg.bm, cfg.epi_n)))
             for top_idx in cutlass.range_constexpr(top_k):
                 best_key[top_idx] = cutlass.Int32(_I32_MIN)
                 best_exp[top_idx] = cutlass.Int32(1 << 30)
                 best_score[top_idx] = 0.0
             for sub_iter in cutlass.range(cfg.n_sub, unroll=1):
                 subtile = sub_iter * cfg.epi_wgs + wg_idx
-                cute.copy(tiled_t2r, tTR_tAcc[(None, None, None, 0, subtile)], tTR_rAcc)
+                cute.copy(
+                    tiled_t2r,
+                    tTR_tAcc[(None, None, None, 0, subtile, acc_full.index)],
+                    tTR_rAcc,
+                )
                 cute.arch.fence_view_async_tmem_load()
                 if sub_iter == cfg.n_sub - 1:
                     with cute.arch.elect_one():
                         acc_full.release()
                 col_base = subtile * cfg.epi_n
-                if use_sbias:
+                if cutlass.const_expr(cfg.use_sbias):
                     gBias = cute.make_tensor(
                         sBias.iterator
                         + cute.assume(head_idx * cfg.ep + col_base, divby=4),
@@ -1960,7 +2006,7 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
                         score = _bits_f32(sQ[cand_col, tidx])
                         bias_val = cutlass.Float32(0.0)
                         if low_bit != 0:
-                            if use_sbias:
+                            if cutlass.const_expr(cfg.use_sbias):
                                 bias_val = sBias[
                                     head_idx * cfg.ep + col_base + cand_col
                                 ]
@@ -2016,24 +2062,26 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
                 total_score = best_score[0]
                 for top_idx in cutlass.range_constexpr(1, top_k):
                     total_score = total_score + best_score[top_idx]
+                denom = cute.arch.fmax(total_score, norm_eps)
                 global_row = cutlass.Int64(token_idx) * heads + head_idx
                 for top_idx in cutlass.range_constexpr(top_k):
+                    e_sel = best_exp[top_idx]
                     score = best_score[top_idx]
                     prob = (
-                        _div_full(score, cute.arch.fmax(total_score, norm_eps))
+                        _div_full(score, denom)
                         if cutlass.const_expr(cfg.normalize)
                         else score
                     )
-                    mIdx[global_row * top_k + top_idx] = best_exp[top_idx]
+                    mIdx[global_row * top_k + top_idx] = e_sel
                     mProb[global_row * top_k + top_idx] = prob * route_scale
-                if cutlass.const_expr(cfg.rank):
-                    for top_idx in cutlass.range_constexpr(top_k):
+                    if cutlass.const_expr(cfg.rank):
                         pend_rank[top_idx] = cute.arch.atomic_add(
-                            mCnt.iterator + (head_exp_base + best_exp[top_idx]),
+                            mCnt.iterator + (head_exp_base + e_sel),
                             cutlass.Int32(1),
                             sem="relaxed",
                             scope="gpu",
                         )
+                if cutlass.const_expr(cfg.rank):
                     pend_row[0] = global_row
             tile_idx += grid_ctas
         if cutlass.const_expr(cfg.rank):
@@ -2086,9 +2134,11 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
                 (cfg.epi_n, cfg.bm * cfg.epi_wgs), stride=(cfg.bm * cfg.epi_wgs, 1)
             )
         )
-        sBias = storage.bias.get_tensor(cute.make_layout(2 * cfg.ep))
+        sBias = storage.bias.get_tensor(
+            cute.make_layout((cfg.sbias_heads * cfg.ep) if cfg.use_sbias else 1)
+        )
         sPeak = storage.enc_peak.get_tensor(cute.make_layout(4))
-        if heads <= cutlass.Int32(2):
+        if cutlass.const_expr(cfg.use_sbias):
             bias_idx = tidx
             while bias_idx < heads * cfg.ep:
                 head_b = bias_idx // cfg.ep
@@ -2253,8 +2303,13 @@ class CuteDslSm100Nvfp4RouterEncodePeak:
 class CuteDslSm100Nvfp4GainReencode:
     """Finalize device gain from router peak and conditionally re-encode aq/scales when boost > 1."""
 
-    def __init__(self, warps_per_cta: int = 8):
+    def __init__(self, warps_per_cta: int = 8, dim: int = D_DIM):
+        if dim not in (256, 512):
+            raise ValueError(
+                f"unsupported gain reencode dim={dim}, expected 256 or 512"
+            )
         self.warps_per_cta = warps_per_cta
+        self.dim = dim
         self.threads = 32 * warps_per_cta
 
     @cute.jit
@@ -2309,33 +2364,75 @@ class CuteDslSm100Nvfp4GainReencode:
             x_base = mX.iterator.toint()
             q_base = mAQ.iterator.toint()
             s_base = mAS.iterator.toint()
-            row_step = grid_ctas * self.warps_per_cta
-            row_idx = bidx * self.warps_per_cta + warp_idx
-            while row_idx < rows:
-                row_x = (
-                    x_base
-                    + cutlass.Int64(row_idx) * 1024
-                    + cutlass.Int64(lane_idx) * 32
-                )
-                u0, u1, u2, u3 = _gmem_to_rmem_v4(row_x)
-                u4, u5, u6, u7 = _gmem_to_rmem_v4(row_x + 16)
-                w0, w1, sc_u8, _ = _quant_bf16x16_to_nvfp4_peak(
-                    u0, u1, u2, u3, u4, u5, u6, u7, scale32
-                )
-                _rmem_to_gmem_v2(
-                    q_base + cutlass.Int64(row_idx) * 256 + cutlass.Int64(lane_idx) * 8,
-                    w0,
-                    w1,
-                )
-                sc_w0 = _pack_quad_u8(sc_u8, lane_idx & 3)
-                sc_w1 = cute.arch.shuffle_sync_bfly(sc_w0, 4)
-                if (lane_idx & 7) == 0:
-                    _rmem_to_gmem_v2(
-                        s_base + cutlass.Int64(row_idx) * 32 + cutlass.Int64(lane_idx),
-                        sc_w0,
-                        sc_w1,
+            if cutlass.const_expr(self.dim == 256):
+                half_w = lane_idx >> 4
+                lane16 = lane_idx & 15
+                row_step = grid_ctas * (self.warps_per_cta * 2)
+                warp_row0 = bidx * (self.warps_per_cta * 2) + warp_idx * 2
+                while warp_row0 < rows:
+                    row_idx = warp_row0 + half_w
+                    sc_u8 = cutlass.Uint32(0)
+                    if row_idx < rows:
+                        row_x = (
+                            x_base
+                            + cutlass.Int64(row_idx) * 512
+                            + cutlass.Int64(lane16) * 32
+                        )
+                        u0, u1, u2, u3 = _gmem_to_rmem_v4(row_x)
+                        u4, u5, u6, u7 = _gmem_to_rmem_v4(row_x + 16)
+                        w0, w1, sc_u8, _ = _quant_bf16x16_to_nvfp4_peak(
+                            u0, u1, u2, u3, u4, u5, u6, u7, scale32
+                        )
+                        _rmem_to_gmem_v2(
+                            q_base
+                            + cutlass.Int64(row_idx) * 128
+                            + cutlass.Int64(lane16) * 8,
+                            w0,
+                            w1,
+                        )
+                    w_q = _pack_quad_u8(sc_u8, lane_idx & 3)
+                    half_base = half_w << 4
+                    s0 = cute.arch.shuffle_sync(w_q, half_base)
+                    s1 = cute.arch.shuffle_sync(w_q, half_base | 4)
+                    s2 = cute.arch.shuffle_sync(w_q, half_base | 8)
+                    s3 = cute.arch.shuffle_sync(w_q, half_base | 12)
+                    if lane16 == 0 and row_idx < rows:
+                        _rmem_to_gmem_v4(
+                            s_base + cutlass.Int64(row_idx) * 16, s0, s1, s2, s3
+                        )
+                    warp_row0 += row_step
+            else:
+                row_step = grid_ctas * self.warps_per_cta
+                row_idx = bidx * self.warps_per_cta + warp_idx
+                while row_idx < rows:
+                    row_x = (
+                        x_base
+                        + cutlass.Int64(row_idx) * 1024
+                        + cutlass.Int64(lane_idx) * 32
                     )
-                row_idx += row_step
+                    u0, u1, u2, u3 = _gmem_to_rmem_v4(row_x)
+                    u4, u5, u6, u7 = _gmem_to_rmem_v4(row_x + 16)
+                    w0, w1, sc_u8, _ = _quant_bf16x16_to_nvfp4_peak(
+                        u0, u1, u2, u3, u4, u5, u6, u7, scale32
+                    )
+                    _rmem_to_gmem_v2(
+                        q_base
+                        + cutlass.Int64(row_idx) * 256
+                        + cutlass.Int64(lane_idx) * 8,
+                        w0,
+                        w1,
+                    )
+                    sc_w0 = _pack_quad_u8(sc_u8, lane_idx & 3)
+                    sc_w1 = cute.arch.shuffle_sync_bfly(sc_w0, 4)
+                    if (lane_idx & 7) == 0:
+                        _rmem_to_gmem_v2(
+                            s_base
+                            + cutlass.Int64(row_idx) * 32
+                            + cutlass.Int64(lane_idx),
+                            sc_w0,
+                            sc_w1,
+                        )
+                    row_idx += row_step
 
 
 class CuteDslSm100Nvfp4ChunkPairUnits:
@@ -4293,14 +4390,14 @@ def _compiled_route_encode_peak(cfg: CuteDslSm100Nvfp4RouterConfig, dev_idx: int
 
 
 @functools.cache
-def _compiled_gain_reencode(dev_idx: int):
+def _compiled_gain_reencode(dev_idx: int, dim: int = D_DIM):
     bf16, u8, i32, f32 = cutlass.BFloat16, cutlass.Uint8, cutlass.Int32, cutlass.Float32
     major, minor = _check_sm100(dev_idx)
     return cute.compile(
-        CuteDslSm100Nvfp4GainReencode(warps_per_cta=8),
-        _fake_2d(bf16, D_DIM),
-        _fake_2d(u8, D_DIM // 2),
-        _fake_2d(u8, D_DIM // 16),
+        CuteDslSm100Nvfp4GainReencode(warps_per_cta=8, dim=dim),
+        _fake_2d(bf16, dim),
+        _fake_2d(u8, dim // 2),
+        _fake_2d(u8, dim // 16),
         _fake_vec(i32),
         _fake_vec(f32),
         _fake_vec(f32),
@@ -4431,7 +4528,12 @@ def select_nvfp4_sm100_configs(
             else 2
         )
     router_cfg = CuteDslSm100Nvfp4RouterConfig(
-        dim=dim, experts=experts, top_k=top_k, normalize=True, rank=True
+        dim=dim,
+        experts=experts,
+        top_k=top_k,
+        normalize=True,
+        rank=True,
+        use_sbias=(heads <= CuteDslSm100Nvfp4RouterConfig.SBIAS_HEADS),
     )
     fc1_cfg = CuteDslSm100Nvfp4FC1Config(
         k_dim=dim, n_dim=2 * inter, cta_group=cta_group
@@ -4467,9 +4569,9 @@ def run_route_encode_nvfp4_sm100(
         )
     tokens, heads, dim = x.shape
     target_device = x.device
-    if heads <= 0 or dim != D_DIM:
+    if heads <= 0 or dim not in (256, 512):
         raise ValueError(
-            f"SM100 NVFP4 kernel requires heads > 0 and D == {D_DIM}, got heads={heads} D={dim}"
+            f"SM100 NVFP4 kernel requires heads > 0 and D in (256, 512), got heads={heads} D={dim}"
         )
     if (
         router3.ndim != 4
@@ -4486,7 +4588,12 @@ def run_route_encode_nvfp4_sm100(
         )
     experts = router3.shape[2]
     router_cfg = CuteDslSm100Nvfp4RouterConfig(
-        dim=dim, experts=experts, top_k=top_k, normalize=True, rank=True
+        dim=dim,
+        experts=experts,
+        top_k=top_k,
+        normalize=True,
+        rank=True,
+        use_sbias=(heads <= CuteDslSm100Nvfp4RouterConfig.SBIAS_HEADS),
     )
     if (
         expert_bias.device != target_device
@@ -4570,8 +4677,9 @@ def run_route_encode_nvfp4_sm100(
         float(norm_eps),
         int(min(sms, tiles)),
     )
-    grid_re = max(1, min(_ceil_div(rows, 8), sms * 8))
-    _compiled_gain_reencode(dev)(
+    rows_per_cta = 16 if dim == 256 else 8
+    grid_re = max(1, min(_ceil_div(rows, rows_per_cta), sms * 8))
+    _compiled_gain_reencode(dev, dim)(
         flat, aq, s_u8, peak, fc1_bound.reshape(1), gain, int(rows), int(grid_re)
     )
     return aq, s_u8.view(torch.float8_e4m3fn), gain
@@ -4818,23 +4926,42 @@ def run_fused(
     chunk_cap: int = 524288,
     cta_group: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Full SM100 NVFP4 MHL-MoE path: fused route+encode -> plan -> 1/2-CTA FC1/FC2 -> combine."""
+    """Full SM100 NVFP4 MHL-MoE path: unified route+encode -> plan -> fused MLP (D=256) or 2-GEMM (D=512) -> combine."""
     tokens, heads, dim = x.shape
     experts = router3.shape[2]
     n_slots = tokens * heads * top_k
     groups = heads * experts
-    _, fc1_cfg, fc2_cfg, eff_chunk = select_nvfp4_sm100_configs(
-        tokens,
-        heads,
-        experts,
-        top_k,
-        dim,
-        I_DIM,
-        chunk_cap=chunk_cap,
-        cta_group=cta_group,
-    )
+    use_fused_mlp = dim == 256
+    if use_fused_mlp:
+        if cta_group not in (None, 2):
+            raise ValueError(
+                f"SM100 NVFP4 fused backend only supports cta_group=2, got {cta_group}"
+            )
+        if len(expert_weights) < 5 or expert_weights[2].ndim != 2:
+            raise ValueError(
+                "SM100 NVFP4 fused backend expects 5 packed expert tensors (w1, sf1, w2, sf2, fc1_bound)"
+            )
+        from . import _nvfp4_sm100_fused
+
+        inter = expert_weights[2].shape[1] * 2
+        fused_cfg = _nvfp4_sm100_fused.CuteDslSm100Nvfp4FusedConfig(
+            dim=dim, inter=inter
+        )
+    else:
+        _, fc1_cfg, fc2_cfg, eff_chunk = select_nvfp4_sm100_configs(
+            tokens,
+            heads,
+            experts,
+            top_k,
+            dim,
+            I_DIM,
+            chunk_cap=chunk_cap,
+            cta_group=cta_group,
+        )
     m_max = _plan_cute.max_sorted_rows(n_slots, groups, BLOCK_M)
-    ws = _plan_cute.Workspace(n_slots, groups, BLOCK_M, m_max, x.device, units=False)
+    ws = _plan_cute.Workspace(
+        n_slots, groups, BLOCK_M, m_max, x.device, units=use_fused_mlp
+    )
     aq, scales, gain = run_route_encode_nvfp4_sm100(
         x,
         router3,
@@ -4849,19 +4976,33 @@ def run_fused(
         norm_eps=norm_eps,
     )
     _plan_cute.plan_into(ws, top_k, heads, experts, BLOCK_M)
-    slots = run_experts_nvfp4_sm100(
-        aq,
-        scales,
-        gain,
-        ws.src,
-        ws.blk_e,
-        ws.nvb,
-        expert_weights,
-        m_max,
-        fc1_cfg=fc1_cfg,
-        fc2_cfg=fc2_cfg,
-        chunk_cap=eff_chunk,
-    )
+    if use_fused_mlp:
+        slots = _nvfp4_sm100_fused.run_experts_fused_nvfp4_sm100(
+            aq,
+            scales,
+            gain,
+            ws.src,
+            ws.blk_e,
+            ws.nvb,
+            ws.units,
+            expert_weights,
+            m_max,
+            cfg=fused_cfg,
+        )
+    else:
+        slots = run_experts_nvfp4_sm100(
+            aq,
+            scales,
+            gain,
+            ws.src,
+            ws.blk_e,
+            ws.nvb,
+            expert_weights,
+            m_max,
+            fc1_cfg=fc1_cfg,
+            fc2_cfg=fc2_cfg,
+            chunk_cap=eff_chunk,
+        )
     out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=x.device)
     _combine_cute.combine(slots, ws.pos, ws.probs.view(-1, top_k), out)
     return out.view(tokens, heads, dim), ws.idx, ws.probs

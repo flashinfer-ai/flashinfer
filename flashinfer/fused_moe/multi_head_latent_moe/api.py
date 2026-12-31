@@ -119,6 +119,22 @@ def _quantized_module(precision, device):
     )
 
 
+def _valid_quantized_shape(
+    backend: str, quantization: str, heads: int, experts: int, dim: int, inter: int
+) -> bool:
+    if (heads, experts, dim, inter) == (2, 256, 512, 2048):
+        return True
+    return (
+        backend == "sm100"
+        and quantization == "nvfp4"
+        and (heads, experts, dim, inter) == (3, 256, 256, 1280)
+    )
+
+
+def _expected_quantized_top_k(dim: int) -> int:
+    return 6 if dim == 256 else 8
+
+
 @torch.no_grad()
 def prepare_weights(
     w_gate: torch.Tensor,
@@ -135,7 +151,8 @@ def prepare_weights(
     Quantization defaults to "bf16". For two local heads, D512/I2048, E256
     and top-8, "fp8" selects E4M3 on SM90/100/103/120 and "mxfp8" selects
     block-scaled E4M3 on SM90/100/103/120 (software scaling on SM90). "nvfp4" selects
-    block-scaled E2M1 on SM100/103/120. Pack finite weights before graph capture.
+    block-scaled E2M1 on SM100/103/120 (and also supports SM100/103 native 2-CTA
+    fused MLP for H=3, E=256, D=256, I=1280, top-6). Pack finite weights before graph capture.
     Use paired=True for the optional SM90 D512/I2048 cluster and half-tile schedule.
 
     ``w_gate`` / ``w_up`` [H*E, D, I] and ``w_down`` [H*E, I, D] bf16 (``y = x @ W``), ``router_weight`` fp32 [H, E, D].
@@ -160,9 +177,11 @@ def prepare_weights(
     if localize_experts and (backend != "sm100" or quantization != "bf16"):
         raise ValueError("localize_experts requires bf16 weights on SM100")
     if quantization != "bf16":
-        if paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
+        if paired or not _valid_quantized_shape(
+            backend, quantization, heads, experts, dim, inter
+        ):
             raise ValueError(
-                "quantized experts require H2 E256 D512 I2048 without paired"
+                "quantized experts require H2 E256 D512 I2048 (or SM100 NVFP4 H3 E256 D256 I1280) without paired"
             )
         if (
             w_gate.shape != (heads * experts, dim, inter)
@@ -253,13 +272,20 @@ def _check_weights(
         if (
             weights.paired
             or weights.localized_experts is not None
-            or (heads, experts, dim, inter) != (2, 256, 512, 2048)
+            or not _valid_quantized_shape(
+                arch, weights.quantization, heads, experts, dim, inter
+            )
         ):
             raise ValueError("invalid quantized weight configuration")
         _quantized_module(weights.quantization, device)
         layout = tuple(
             quantized_layout(
-                arch, weights.quantization, gate_bound=len(weights.experts) == 5
+                arch,
+                weights.quantization,
+                gate_bound=len(weights.experts) == 5,
+                groups=groups,
+                dim=dim,
+                inter=inter,
             )
         )
         if len(weights.experts) != len(layout) or any(
@@ -371,7 +397,7 @@ def multi_head_latent_moe(
     sum accumulates in float32 in a fixed order and rounds once to bfloat16.
     BF16 output is bitwise deterministic and batch invariant. Low precision
     requires the default normalization and activation constants, positive
-    route scale and top-8. NVFP4 uses a batch-dependent input gain.
+    route scale and top-8 (or top-6 for SM100 NVFP4 D=256/I=1280). NVFP4 uses a batch-dependent input gain.
 
     Parameters
     ----------
@@ -433,22 +459,23 @@ def multi_head_latent_moe(
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
     if weights.quantization != "bf16":
+        expected_top_k = _expected_quantized_top_k(dim)
         if (top_k, norm_eps, swiglu_alpha, swiglu_limit) != (
-            8,
+            expected_top_k,
             1e-12,
             1.702,
             7.0,
         ) or route_scale <= 0:
             raise ValueError(
-                "quantized experts require top-8, positive scaling and default activation and normalization"
+                f"quantized experts require top-{expected_top_k}, positive scaling and default activation and normalization"
             )
         if not tokens:
             if not return_routing:
                 return torch.empty_like(x)
             return (
                 torch.empty_like(x),
-                x.new_empty((0, 2, 8), dtype=torch.int32),
-                x.new_empty((0, 2, 8), dtype=torch.float32),
+                x.new_empty((0, heads, top_k), dtype=torch.int32),
+                x.new_empty((0, heads, top_k), dtype=torch.float32),
             )
         backend = _quantized_module(weights.quantization, device)
     else:

@@ -51,13 +51,19 @@ def _make_trace(backend, return_routing):
         "expert_groups == num_heads * num_experts",
         "1 <= top_k <= num_experts",
     ]
-    if backend.endswith(("_nvfp4", "_mxfp8")) or "_fp8" in backend:
-        # Packed D512 banks always have two heads of 256 experts.
-        axes["expert_groups"] = Const(value=512, abbrev="")
+    if backend.endswith(("_nvfp4", "_nvfp4_fused", "_mxfp8")) or "_fp8" in backend:
         from ...fused_moe.multi_head_latent_moe._layout import quantized_layout
 
         arch, precision, *suffixes = backend.split("_")
-        layout = quantized_layout(arch, precision, gate_bound="bound" in suffixes)
+        if "fused" in suffixes:
+            axes["expert_groups"] = Const(value=3 * 256, abbrev="")
+            layout = quantized_layout(
+                arch, precision, gate_bound=False, groups=3 * 256, dim=256, inter=1280
+            )
+        else:
+            # Packed D512 banks always have two heads of 256 experts.
+            axes["expert_groups"] = Const(value=512, abbrev="")
+            layout = quantized_layout(arch, precision, gate_bound="bound" in suffixes)
         for index, (name, shape, dtype) in enumerate(layout, 1):
             dims = []
             for size in shape:
@@ -128,6 +134,7 @@ _TRACES = {
         "sm100_mxfp8",
         "sm120_mxfp8",
         "sm100_nvfp4",
+        "sm100_nvfp4_fused",
         "sm120_nvfp4",
     )
     for return_routing in (False, True)
@@ -146,6 +153,8 @@ def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
         backend = f"{backend}_{precision}"
         if backend == "sm120_fp8" and len(weights.experts) == 5:
             backend += "_bound"
+        elif backend == "sm100_nvfp4" and weights.router3.shape[-1] == 256:
+            backend += "_fused"
     elif backend == "sm120" and weights.router3.shape[-1] == 512:
         backend = "sm120_d512"
     return _TRACES.get((backend, bool(return_routing)))

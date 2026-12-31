@@ -570,6 +570,168 @@ def test_nvfp4_sm100_1cta_2cta_parity_and_corners():
         assert torch.equal(g_out, eager)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="SM100/SM103 NVFP4 native 2-CTA fused backend",
+)
+def test_nvfp4_sm100_fused():
+    pytest.importorskip("triton")
+    from flashinfer.fused_moe.multi_head_latent_moe import (
+        _nvfp4_sm100,
+        _nvfp4_sm100_fused,
+    )
+    from flashinfer.trace.templates.multi_head_latent_moe import (
+        multi_head_latent_moe_trace,
+    )
+
+    problem, reference = _prepared(256, 1280, 256, 3, 513, seed=97)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization="nvfp4"
+    )
+    assert multi_head_latent_moe_trace(weights=weights) is not None
+    assert (
+        multi_head_latent_moe_trace(weights=weights).name_prefix
+        == "multi_head_latent_moe_sm100_nvfp4_fused"
+    )
+    weight_sums = [t.float().sum().item() for t in weights.experts]
+
+    skew_bias = bias.clone()
+    skew_bias[:, :16] += 4.0
+
+    for sample, sample_bias, rs in (
+        (x, bias, 1.0),
+        (x[:17] * 2**-16, bias, 1.0),
+        (x[:129] * 2**-16, skew_bias, 4.9),
+        (x[:1], bias, 1.0),
+        (x, skew_bias, 1.0),
+    ):
+        target, ids, probs = multi_head_latent_moe(
+            sample, reference, sample_bias, top_k=6, route_scale=rs, return_routing=True
+        )
+        result, indices, scores = multi_head_latent_moe(
+            sample, weights, sample_bias, top_k=6, route_scale=rs, return_routing=True
+        )
+        assert torch.equal(ids, indices)
+        assert torch.equal(probs, scores)
+        err = (
+            result.float() - target.float()
+        ).norm() / target.float().norm().clamp_min(1e-12)
+        assert err < 0.35, (sample.shape, rs, err)
+
+    # T=0 early return, invalid top_k rejection, unaligned view, 3x determinism, all-zero, NaN gain.
+    empty_out, empty_idx, empty_probs = multi_head_latent_moe(
+        x[:0], weights, bias, top_k=6, return_routing=True
+    )
+    assert empty_out.shape == (0, 3, 256)
+    assert empty_idx.shape == (0, 3, 6)
+    assert empty_probs.shape == (0, 3, 6)
+    with pytest.raises(ValueError, match="top-6"):
+        multi_head_latent_moe(x, weights, bias, top_k=8)
+    with pytest.raises(ValueError, match="cta_group=2"):
+        _nvfp4_sm100.run_fused(
+            x[:1],
+            weights.router3,
+            bias,
+            weights.experts,
+            top_k=6,
+            route_scale=1.0,
+            cta_group=1,
+        )
+
+    unaligned = torch.empty((130, 3, 257), dtype=torch.bfloat16, device=x.device)
+    unaligned[:129, :, 1:] = x[:129]
+    x_ua = unaligned[:129, :, 1:]
+    o_ref = multi_head_latent_moe(x[:129], weights, bias, top_k=6)
+    o_ua = multi_head_latent_moe(x_ua, weights, bias, top_k=6)
+    assert torch.equal(o_ua, o_ref)
+    for _ in range(2):
+        assert torch.equal(
+            multi_head_latent_moe(x[:129], weights, bias, top_k=6), o_ref
+        )
+
+    assert torch.equal(
+        multi_head_latent_moe(torch.zeros_like(x[:64]), weights, bias, top_k=6),
+        torch.zeros_like(x[:64]),
+    )
+    x_nan = x[:64].clone()
+    x_nan[-1, -1, -1] = float("nan")
+    counts = torch.zeros(3 * 256, dtype=torch.int32, device=x.device)
+    ranks = torch.empty(64 * 3 * 6, dtype=torch.int32, device=x.device)
+    idx_buf = torch.empty_like(ranks)
+    prob_buf = torch.empty(64 * 3 * 6, dtype=torch.float32, device=x.device)
+    _, _, nan_gain = _nvfp4_sm100.run_route_encode_nvfp4_sm100(
+        x_nan,
+        weights.router3,
+        bias,
+        weights.experts[-1],
+        6,
+        1.0,
+        counts,
+        ranks,
+        idx_buf,
+        prob_buf,
+    )
+    assert torch.equal(nan_gain, torch.ones(2, dtype=torch.float32, device=x.device))
+
+    # Single captured CUDA Graph cross-gain replay (normal -> tiny -> zero -> normal).
+    buf = x[:129].clone()
+    b_buf = bias.clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        multi_head_latent_moe(buf, weights, b_buf, top_k=6, route_scale=4.9)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            g_out = multi_head_latent_moe(buf, weights, b_buf, top_k=6, route_scale=4.9)
+    torch.cuda.current_stream().wait_stream(stream)
+    for sample, sample_bias in (
+        (x[:129], bias),
+        (x[:129] * 2**-16, skew_bias),
+        (torch.zeros_like(x[:129]), bias),
+        (x[:129] * 0.5, bias),
+    ):
+        buf.copy_(sample)
+        b_buf.copy_(sample_bias)
+        graph.replay()
+        eager = multi_head_latent_moe(
+            sample, weights, sample_bias, top_k=6, route_scale=4.9
+        )
+        assert torch.equal(g_out, eager)
+
+    # Direct capacity==0 and nvb==0 (idle-cluster exit) checks + read-only weight immutability.
+    aq0 = torch.empty((0, 128), dtype=torch.uint8, device=x.device)
+    sc0 = torch.empty((0, 16), dtype=torch.float8_e4m3fn, device=x.device)
+    g1 = torch.ones((2,), dtype=torch.float32, device=x.device)
+    z1 = torch.zeros((1,), dtype=torch.int32, device=x.device)
+    s_empty = _nvfp4_sm100_fused.run_experts_fused_nvfp4_sm100(
+        aq0,
+        sc0,
+        g1,
+        torch.empty((0,), dtype=torch.int32, device=x.device),
+        torch.empty((0,), dtype=torch.int32, device=x.device),
+        z1,
+        (torch.empty((0,), dtype=torch.int32, device=x.device), z1),
+        weights.experts,
+        0,
+    )
+    assert s_empty.shape == (0, 256)
+    s_idle = _nvfp4_sm100_fused.run_experts_fused_nvfp4_sm100(
+        torch.zeros((16, 128), dtype=torch.uint8, device=x.device),
+        torch.ones((16, 16), dtype=torch.float8_e4m3fn, device=x.device),
+        g1,
+        torch.zeros((256,), dtype=torch.int32, device=x.device),
+        torch.zeros((2,), dtype=torch.int32, device=x.device),
+        z1,
+        (torch.zeros((2,), dtype=torch.int32, device=x.device), z1),
+        weights.experts,
+        256,
+    )
+    assert s_idle.shape == (256, 256)
+    assert [t.float().sum().item() for t in weights.experts] == weight_sums
+
+
 @pytest.mark.skipif(ARCH != 9, reason="SM90 paired router")
 def test_paired_routing():
     problem, reference = _prepared(512, 2048, 256, 2, 129, seed=19)
