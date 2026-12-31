@@ -80,6 +80,38 @@ def test_mm_mxfp8_sm120_tail_n_tactics_and_graph(out_dtype):
         torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "m,n,k,tile_m",
+    [
+        (16, 1024, 2048, 16),
+        (17, 1025, 512, 32),
+        (32, 1536, 256, 32),
+        (33, 1024, 256, None),
+        (16, 1537, 256, None),
+        (16, 1024, 384, None),
+    ],
+)
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_mm_mxfp8_sm120_narrow_tactic(m, n, k, tile_m, out_dtype):
+    """Exercise both 32-column tiles and check the tuning boundaries."""
+    _skip_if_b12x_unavailable()
+    from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import _b12x_gemm_mxfp8_runner
+
+    runner = _b12x_gemm_mxfp8_runner(12, 0, True, out_dtype)
+    a, b, sa, sb, reference = _exact_mxfp8_operands(m, n, k)
+    out = torch.empty((m, n), device="cuda", dtype=out_dtype)
+    inputs = [a, b, sa, sb, None, out, None]
+    narrow = [t for t in runner.get_valid_tactics(inputs, None) if t[0][1] == 32]
+    if tile_m is None:
+        assert not narrow
+        return
+    assert narrow
+    for tactic in narrow:
+        assert tactic[0] == (tile_m, 32)
+        runner.forward(inputs, tactic=tactic)
+        torch.testing.assert_close(out, reference.to(out_dtype), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("backend", ["b12x", "auto"])
 def test_mm_mxfp8_sm120_tail_n_autotune(backend):
     """Tuned tactics remain correct across M buckets and output alignments."""

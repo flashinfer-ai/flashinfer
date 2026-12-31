@@ -234,7 +234,7 @@ class DenseGemmKernel:
             * FP4: tile_m divisible by 64, tile_n divisible by 16 and <= 128
               (tile_n < 64 requires swap_ab)
             * MXFP8: tile_m and tile_n divisible by 64 with tile_n <= 128,
-              plus the small-M tiles (16|32, 64|128)
+              plus the small-M tiles (16|32, 32|64|128)
             * tile_k must be divisible by 64 (sf_vec_size=16) or 128 (sf_vec_size=32)
     """
 
@@ -296,7 +296,10 @@ class DenseGemmKernel:
         # const_expr so the default specialization contains no tracing ops.
         self.enable_iket = enable_iket
         mma_atom_mn = (self.mma_tile_shape_mnk[0], self.mma_tile_shape_mnk[1])
-        if mma_atom_mn in ((16, 64), (16, 128)):
+        if mma_atom_mn in ((16, 32), (32, 32)):
+            # One warp per 16 rows keeps all four N atoms in the same warp.
+            self.atom_shape = (mma_atom_mn[0] // 16, 1, 1)
+        elif mma_atom_mn in ((16, 64), (16, 128)):
             self.atom_shape = (1, 2, 1)
         elif mma_atom_mn in ((32, 64), (32, 128)):
             self.atom_shape = (2, 2, 1)
@@ -305,12 +308,7 @@ class DenseGemmKernel:
 
         self.tiled_mma = None
         self.occupancy = 1
-        if mma_atom_mn in ((16, 64), (16, 128)):
-            self.num_mma_warps = 2
-        elif mma_atom_mn in ((32, 64), (32, 128)):
-            self.num_mma_warps = 4
-        else:
-            self.num_mma_warps = 8
+        self.num_mma_warps = self.atom_shape[0] * self.atom_shape[1]
         self.tma_load_warp_id = self.num_mma_warps
         self.num_threads_per_warp = 32
         self.threads_per_cta = (
@@ -2932,7 +2930,10 @@ class DenseGemmKernel:
         # SF smem still allocates full 128-element blocks even when the live
         # MMA tile uses only 16 or 32 rows or columns.
         if is_mxfp8:
-            if mma_tiler_mn not in ((16, 64), (16, 128), (32, 64), (32, 128)) and (
+            if mma_tiler_mn in ((16, 32), (32, 32)):
+                if k % 256:
+                    return False
+            elif mma_tiler_mn not in ((16, 64), (16, 128), (32, 64), (32, 128)) and (
                 mma_tiler_mn[0] % 64 != 0
                 or mma_tiler_mn[1] % 64 != 0
                 or mma_tiler_mn[1] > 128

@@ -166,7 +166,7 @@ def _b12x_gemm_mxfp8_runner(
 
             valid_tactics = []
 
-            def _add(mma_tiler_mn, swap_ab):
+            def _add(mma_tiler_mn, swap_ab, prefetch_options=(False, True)):
                 # can_implement takes no m, so validity is M-independent.
                 if not Sm120B12xBlockScaledDenseGemmKernel.can_implement(
                     ab_dtype,
@@ -184,7 +184,7 @@ def _b12x_gemm_mxfp8_runner(
                     swap_ab=swap_ab,
                 ):
                     return
-                for use_prefetch in (False, True):
+                for use_prefetch in prefetch_options:
                     tac = (mma_tiler_mn, (1, 1), swap_ab, use_prefetch, "sm120", None)
                     if tac not in valid_tactics:
                         valid_tactics.append(tac)
@@ -204,6 +204,11 @@ def _b12x_gemm_mxfp8_runner(
             # than static.
             plan = _default_dense_plan(m, n, real_k, a.device)
             _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
+            # Expose more CTAs for short, narrow projections. The 32-column
+            # tile uses BK256, which needs whole K tiles.
+            if m <= 32 and n <= 1536:
+                tile_m = 16 if m <= 16 else 32
+                _add((tile_m, 32), swap_ab=False, prefetch_options=(False,))
             return valid_tactics
 
         def forward(
@@ -275,7 +280,7 @@ def _b12x_gemm_mxfp8_runner(
                 mma_tiler_mn,
                 cluster_shape_mn,
                 mma_k=32,
-                tile_k=128,
+                tile_k=256 if mma_tiler_mn[1] == 32 else 128,
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
