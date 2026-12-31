@@ -61,7 +61,9 @@ assert next_out.shape == (2, 1, 12, 64) and pool[0].count_nonzero() > 0
 
 ## Contract and limits
 
-- SM120 or SM121 with Triton JIT.
+- SM120 or SM121 with Triton 3.9 or newer. Older releases are rejected
+  before launch because on Triton 3.8 changing the snapshot destination
+  can change the FP32 recurrence and the stored FP16 values.
   Use 1–16 tokens, 1–4 Householder updates, equal Q/K/V head counts,
   K=128 and V=64. An empty batch or window is a no-op.
 - Q/K/V and the raw gates `a` and `b` share a BF16 or FP16 dtype.

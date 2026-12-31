@@ -38,24 +38,17 @@ def _pool_tile(ptr):
 
 
 @triton.jit
-def _sum_k(x):
-    # Fix all seven levels of the FP32 tree for K=128. Even the last
-    # warp reduction can otherwise vary with the layout of the stores.
-    for i in tl.static_range(7):
-        halves = tl.reshape(x, (x.shape[0], 2, 64 >> i))
-        lo, hi = tl.split(tl.permute(halves, (0, 2, 1)))
-        x = lo + hi
-    return tl.reshape(x, (x.shape[0],))
-
-
-@triton.jit
 def _row_dot(state, vector):
-    return _sum_k(state * vector[None, :])
-
-
-@triton.jit
-def _normalize(x):
-    return x * tl.rsqrt(_sum_k((x * x)[None, :]) + 1e-6)
+    # Add the four FP32 products at each lane's stride in a fixed order.
+    # A flat reduction can choose a different tree for 16-bit pool stores.
+    products = state * vector[None, :]
+    lo, hi = tl.split(
+        tl.permute(tl.reshape(products, (state.shape[0], 2, 64)), (0, 2, 1))
+    )
+    even, odd = tl.split(
+        tl.permute(tl.reshape(lo + hi, (state.shape[0], 2, 32)), (0, 2, 1))
+    )
+    return tl.sum(even + odd, 1)
 
 
 @triton.jit
@@ -147,7 +140,7 @@ def decode(
                 K + row * sk[0] + t * sk[1] + j * sk[2] + h * sk[3] + vk * sk[4]
             ).to(tl.float32)
             if NORM:
-                key = _normalize(key)
+                key *= tl.rsqrt(tl.sum(key * key, 0) + 1e-6)
             value = tl.load(
                 V + row * sv[0] + t * sv[1] + j * sv[2] + h * sv[3] + vv * sv[4]
             ).to(tl.float32)
@@ -161,7 +154,7 @@ def decode(
             tl.float32
         )
         if NORM:
-            query = _normalize(query)
+            query *= tl.rsqrt(tl.sum(query * query, 0) + 1e-6)
         result = _row_dot(state, query) * scale
         tl.store(Out + row * so[0] + t * so[1] + h * so[2] + vv * so[3], result)
         if Scatter is not None:

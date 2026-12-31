@@ -14,9 +14,27 @@
 
 """Launch the SM12x GDP recurrence without host reads of any slot or gate."""
 
+from functools import cache
+
 import torch
+from packaging.version import Version
 
 from ... import cake_gdp_backend as gdp
+
+
+@cache
+def _get_kernel():
+    import triton
+
+    # On 3.8 the FP32 recurrence can change with the snapshot destination.
+    if Version(triton.__version__) < Version("3.9"):
+        raise RuntimeError(
+            f"SM12x GDP decode requires Triton >= 3.9, found {triton.__version__}"
+        )
+
+    from .kernel import decode
+
+    return decode
 
 
 def run(
@@ -160,7 +178,7 @@ def run(
     if B == 0 or T == 0:
         return output, pool
 
-    from .kernel import decode
+    decode = _get_kernel()
 
     # One warp reduces each K row locally. Split V for parallelism even at B=1.
     block_v = 8

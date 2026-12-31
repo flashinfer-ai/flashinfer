@@ -100,10 +100,10 @@ def cake_gated_delta_product_mtp(
 
     The default is Cake. On SM120 or SM121, explicitly select the experimental
     ``backend="triton_sm12x"`` for 1–16 tokens and 1–4 Householder updates.
-    This JIT backend reads float16 activations directly and writes the requested
-    output dtype without a bfloat16 round trip. Empty batches and windows do
-    not update state. The Cake layout and conversion notes below describe the
-    default backend.
+    This JIT backend requires Triton >= 3.9. It reads float16 activations
+    directly and writes the requested output dtype without a bfloat16 round
+    trip. Empty batches and windows do not update state. The Cake layout and
+    conversion notes below describe the default backend.
 
     One fused kernel per call: for every batch row and head the state is read
     from its pool slot, decayed once per token, updated by the token's

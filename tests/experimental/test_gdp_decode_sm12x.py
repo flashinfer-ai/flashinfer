@@ -33,6 +33,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def triton_kernel():
+    pytest.importorskip("triton", minversion="3.9")
+
+
 def _inputs(t, n, dtype=torch.float16, pool_dtype=torch.float32):
     generator = torch.Generator(device="cuda").manual_seed(760)
 
@@ -93,6 +98,20 @@ def _reference(args):
     return out, pool, touched
 
 
+def test_unsupported_triton_preserves_state():
+    from packaging.version import Version
+
+    triton = pytest.importorskip("triton")
+    if Version(triton.__version__) >= Version("3.9"):
+        pytest.skip("requires Triton < 3.9")
+    args = _inputs(1, 1, pool_dtype=torch.float16)
+    pool = args["initial_state"]
+    before = pool.clone()
+    with pytest.raises(RuntimeError, match=r"requires Triton >= 3\.9"):
+        decode(**args)
+    assert torch.equal(pool, before)
+
+
 @pytest.mark.parametrize(
     "t,n,dtype,pool_dtype,mode",
     [
@@ -102,6 +121,7 @@ def _reference(args):
         (16, 4, torch.float16, torch.float16, "scatter"),
     ],
 )
+@pytest.mark.usefixtures("triton_kernel")
 def test_decode_and_verify(t, n, dtype, pool_dtype, mode):
     args = _inputs(t, n, dtype, pool_dtype)
     if mode != "inplace":
@@ -148,6 +168,7 @@ def test_decode_and_verify(t, n, dtype, pool_dtype, mode):
         assert torch.equal(pool, twin_pool.half())
 
 
+@pytest.mark.usefixtures("triton_kernel")
 def test_stochastic_stores_match_philox_bits():
     # Reuse Cake's CPU model, without running any Cake device code. This seed
     # exposed a one-bit difference when FP32 contraction depended on the pool dtype.
@@ -170,6 +191,7 @@ def test_stochastic_stores_match_philox_bits():
     assert torch.equal(actual, torch.from_numpy(expected))
 
 
+@pytest.mark.usefixtures("triton_kernel")
 def test_graph_reads_current_slots_and_rounding_seed():
     args = _inputs(3, 3, pool_dtype=torch.float16)
     seed = torch.tensor([42], device="cuda")
@@ -205,6 +227,7 @@ def test_graph_reads_current_slots_and_rounding_seed():
     "state_dtype,seed",
     [(torch.float32, None), (torch.float16, None), (torch.float16, 42)],
 )
+@pytest.mark.usefixtures("triton_kernel")
 def test_verify_into_separate_state_checkpoints(
     t, n, normalize, padded, state_dtype, seed
 ):
@@ -259,6 +282,7 @@ def test_verify_into_separate_state_checkpoints(
         )
 
 
+@pytest.mark.usefixtures("triton_kernel")
 def test_out_of_range_slots_skip_only_the_affected_row_or_store():
     args = _inputs(2, 3)
     # Keep a guard slot just past each view so an erroneous store is observable.
