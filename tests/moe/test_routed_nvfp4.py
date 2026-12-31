@@ -1253,3 +1253,50 @@ def test_pre_fc2_output_zeroing_falls_back_to_memset_above_the_size_limit(
     monkeypatch.setattr(fc1, "ZERO_OUTPUT_MAX_BYTES", nbytes - 16)
     with pytest.raises(ValueError, match="zero_output"):
         run()
+
+
+def test_sm107_packed_pre_fc2_replay(gpu, monkeypatch):
+    """Exercise a partial local tile, padding, then an empty shard on replay."""
+    if get_compute_capability(gpu) != (10, 7):
+        pytest.skip("Requires SM107")
+    from flashinfer.fused_moe.cute_dsl import _packed_nvfp4, _routed_nvfp4
+
+    tokens = 12289
+    inputs, _ = _case(tokens, gpu, True, 1536, 4096, top_k=4)
+    ids = inputs["token_selected_experts"]
+    # At most one local route per token fixes the BF16 reduction order.
+    ids[:] = torch.tensor([2, 0, 1, 5], device=gpu)
+    ids[:, 0] = 2 + torch.arange(tokens, device=gpu) % 3
+    ids[::7, 0] = 6
+    options = dict(
+        num_experts=8,
+        top_k=4,
+        num_local_experts=3,
+        local_expert_offset=2,
+        activation_type=ActivationType.ClampedRelu2.value,
+        clamped_relu2_limit=torch.tensor([0.15], device=gpu),
+        routing_weights_before_fc2=True,
+        tactic=DEFAULT_BLACKWELL_MOE_TACTIC,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(_routed_nvfp4, "_use_packed_projections", lambda *args: False)
+        expected = cute_dsl_fused_moe(**inputs, **options)
+    calls = []
+    run = _packed_nvfp4.run
+
+    def record(*args):
+        calls.append(True)
+        return run(*args)
+
+    monkeypatch.setattr(_packed_nvfp4, "run", record)
+    actual = torch.empty_like(expected)
+    cute_dsl_fused_moe(**inputs, **options, moe_output=actual)
+    assert calls
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cute_dsl_fused_moe(**inputs, **options, moe_output=actual)
+    graph.replay()
+    assert torch.equal(expected, actual)
+    ids[:, 0] = 6
+    graph.replay()
+    assert not actual.count_nonzero()
