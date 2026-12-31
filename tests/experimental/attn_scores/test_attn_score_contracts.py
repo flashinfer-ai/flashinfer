@@ -1663,6 +1663,39 @@ def test_balanced_direct_publish_config_contracts():
         "raster_parts": 2,
     }
 
+    # Packed FP16 raster requires 32 queries/math-WG (tile_q=128 at H=4) and 2 Q streams.
+    ok_paired = prefill_binding.banked_raster_config(
+        arch,
+        4,
+        "native_fp16",
+        True,
+        uniform_query_weight=True,
+        tactic=AttnScoreTactic(
+            sched_mode="balanced",
+            tile_q=128,
+            raster_q_streams=2,
+            raster_direct_publish=False,
+        ),
+    )
+    assert ok_paired.paired_raster and ok_paired.queries_per_epi_wg == 32
+    for overrides, match in (
+        (dict(tile_q=16, raster_q_streams=2), "32 queries per math warpgroup"),
+        (dict(tile_q=32, raster_q_streams=2), "32 queries per math warpgroup"),
+        (dict(tile_q=64, raster_q_streams=2), "32 queries per math warpgroup"),
+        (dict(tile_q=128, raster_q_streams=1), "two Q streams"),
+    ):
+        with pytest.raises(TacticRejected, match=match):
+            prefill_binding.banked_raster_config(
+                arch,
+                4,
+                "native_fp16",
+                True,
+                uniform_query_weight=True,
+                tactic=AttnScoreTactic(
+                    sched_mode="balanced", raster_direct_publish=False, **overrides
+                ),
+            )
+
     # CodeRabbit #4: direct-publish balanced layouts require MMA N = queries_per_epi_wg * num_heads % 16 == 0.
     for heads, tile_q in ((4, 4), (4, 8), (8, 4)):
         for q_streams in (1, 2):

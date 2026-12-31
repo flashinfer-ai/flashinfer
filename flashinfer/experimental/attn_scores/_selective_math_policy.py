@@ -51,16 +51,25 @@ def supports_native_recovery(num_heads, *, primsts_fp16):
     )
 
 
-def acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+def _fp16_weights_allowed(weights_dtype, *, backend):
+    if backend == "primsts":
+        return weights_dtype == torch.float16
+    return weights_dtype in (torch.float32, torch.bfloat16, torch.float16)
+
+
+def acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype, *, backend="primsts"):
     """Return True when ``math_mode`` is already resolved for ``acc_dtype``."""
     if math_mode is None:
         return False
     return acc_dtype != torch.float16 or (
-        math_mode == "native_fp16" and weights_dtype == torch.float16
+        math_mode == "native_fp16"
+        and _fp16_weights_allowed(weights_dtype, backend=backend)
     )
 
 
-def resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype, *, default=None):
+def resolve_acc_math_mode(
+    acc_dtype, math_mode, weights_dtype, *, default=None, backend="primsts"
+):
     """Validate the FP16 input contract before choosing a backend."""
     if acc_dtype == torch.float16:
         if math_mode is not None and math_mode != "native_fp16":
@@ -68,9 +77,14 @@ def resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype, *, default=None):
                 "acc_dtype=torch.float16 requires math_mode='native_fp16'; "
                 f"got math_mode={math_mode!r}"
             )
-        if weights_dtype != torch.float16:
+        if not _fp16_weights_allowed(weights_dtype, backend=backend):
+            expected = (
+                "weights_dtype=torch.float16"
+                if backend == "primsts"
+                else "weights_dtype in (torch.float32, torch.bfloat16, torch.float16)"
+            )
             raise ValueError(
-                "acc_dtype=torch.float16 requires weights_dtype=torch.float16 "
+                f"acc_dtype=torch.float16 requires {expected} "
                 f"and math_mode='native_fp16'; got weights_dtype={weights_dtype!r}"
             )
         return "native_fp16"
@@ -94,8 +108,10 @@ def validate_acc_dtype(
         return acc_dtype
     if acc_dtype != torch.float16:
         raise ValueError("acc_dtype must be torch.float32 or torch.float16")
-    if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
-        math_mode = resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype)
+    if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype, backend=backend):
+        math_mode = resolve_acc_math_mode(
+            acc_dtype, math_mode, weights_dtype, backend=backend
+        )
     if supported is None:
         supported = (
             _PRIMS_TS_FP16_ACC_TOP_K if backend == "primsts" else _FP16_ACC_TOP_K
@@ -190,12 +206,13 @@ def resolve_prefill_backend(
     """Resolve the input contract once, before binding captured stage launches."""
     if backend not in ("cutedsl", "primsts"):
         raise ValueError("unsupported selective prefill backend")
-    if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+    if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype, backend=backend):
         math_mode = resolve_acc_math_mode(
             acc_dtype,
             math_mode,
             weights_dtype,
             default="relu_strict" if qkv_dtype == "mxfp8" else "relu_fast",
+            backend=backend,
         )
     validate_math_mode(
         math_mode,
@@ -244,7 +261,7 @@ def resolve_prefill_backend(
         cutedsl_geometry
         and qkv_dtype in ("fp8", "mxfp4", "mxfp8")
         and (
-            weights_dtype == torch.float16
+            weights_dtype in (torch.float32, torch.bfloat16, torch.float16)
             if acc_dtype == torch.float16
             else weights_dtype in (torch.float32, torch.bfloat16)
         )

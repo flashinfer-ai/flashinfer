@@ -481,7 +481,9 @@ def vc_quantize(
     if k.dim() != 4 or k.shape != v.shape or k.dtype != v.dtype:
         raise ValueError("k and v must be [B, S, H, D] with matching shapes and dtype")
     validate_prepare_inputs(k)
-    from .kernel.prepare import vc_prepare
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel.prepare import (
+        vc_prepare,
+    )
 
     if perm is None:
         perm = vc_token_permutation(v, iters=kmeans_iters, generator=generator)[0]
@@ -516,7 +518,9 @@ def vc_quantize_fp8(
     enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
     """``quantize_qk8`` with E4M3 Q/K codes."""
-    from .kernel.prepare import vc_prepare_fp8
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel.prepare import (
+        vc_prepare_fp8,
+    )
 
     return quantize_qk8(
         q,
@@ -543,7 +547,9 @@ def vc_quantize_int8(
     enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
     """``quantize_qk8`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
-    from .kernel.prepare import vc_prepare_int8
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel.prepare import (
+        vc_prepare_int8,
+    )
 
     return quantize_qk8(
         q,
@@ -567,7 +573,9 @@ def vc_quantize_repair(
     enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
     """``quantize_repair`` with E4M3 Q/K codes under QK8."""
-    from .kernel.prepare import vc_prepare_repair
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel.prepare import (
+        vc_prepare_repair,
+    )
 
     return quantize_repair(
         k, v, prepare_fn=vc_prepare_repair, budget=budget, q=q, enable_pdl=enable_pdl
@@ -583,7 +591,9 @@ def vc_quantize_repair_int8(
     enable_pdl: Optional[bool] = None,
 ) -> VCAttentionOperands:
     """``quantize_repair`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
-    from .kernel.prepare import vc_prepare_repair_int8
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel.prepare import (
+        vc_prepare_repair_int8,
+    )
 
     return quantize_repair(
         k,

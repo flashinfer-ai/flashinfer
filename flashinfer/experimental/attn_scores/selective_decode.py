@@ -1444,6 +1444,7 @@ class DecodeSelectiveWorkspace:
                 candidate_signature,
                 compile_spill_free_decode_scorer,
                 metadata_signature,
+                pooled_selector_signature,
                 ptxas_register_flags,
                 signature_arguments,
             )
@@ -1456,6 +1457,8 @@ class DecodeSelectiveWorkspace:
                 stage, signature = candidate_signature(stage, args)
             elif signature is None:
                 stage, signature = metadata_signature(stage, args)
+                if signature is None:
+                    stage, signature = pooled_selector_signature(stage, args)
                 persistent |= signature is not None
             if registers:
                 flags += ptxas_register_flags(stage)

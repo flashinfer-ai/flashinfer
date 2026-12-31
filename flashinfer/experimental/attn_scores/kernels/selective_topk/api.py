@@ -31,20 +31,28 @@ DTYPES = {
 }
 
 
-def _prefill_weights(q, weights, uniform_query_weight, math_mode, acc_dtype):
+def _prefill_weights(
+    q, weights, uniform_query_weight, math_mode, acc_dtype, *, backend="cutedsl"
+):
     weights = validate_uniform_query_weight(
         weights, uniform_query_weight=uniform_query_weight, math_mode=math_mode
     )
     if uniform_query_weight:
         return weights, acc_dtype
     if acc_dtype == torch.float16:
+        allowed = (
+            (torch.float16,)
+            if backend == "primsts"
+            else (torch.float32, torch.bfloat16, torch.float16)
+        )
+        label = "FP16" if backend == "primsts" else "FP32, BF16, or FP16"
         if (
             not isinstance(weights, torch.Tensor)
-            or weights.dtype != torch.float16
             or weights.shape != q.shape[:2]
+            or weights.dtype not in allowed
         ):
             raise ValueError(
-                "FP16 weights [M,H] required; "
+                f"{label} weights [M,H] required; "
                 f"got dtype={getattr(weights, 'dtype', None)!r}"
             )
         return weights, weights.dtype
@@ -152,15 +160,18 @@ class ThrowawayTopK:
         resolved_weights_dtype = (
             acc_dtype if uniform_query_weight else getattr(weights, "dtype", None)
         )
-        if not acc_math_mode_resolved(acc_dtype, math_mode, resolved_weights_dtype):
+        if not acc_math_mode_resolved(
+            acc_dtype, math_mode, resolved_weights_dtype, backend=backend
+        ):
             math_mode = resolve_acc_math_mode(
                 acc_dtype,
                 math_mode,
                 resolved_weights_dtype,
                 default="relu_strict",
+                backend=backend,
             )
         weights, weights_dtype = _prefill_weights(
-            q, weights, uniform_query_weight, math_mode, acc_dtype
+            q, weights, uniform_query_weight, math_mode, acc_dtype, backend=backend
         )
         if backend == "primsts" and acc_dtype == torch.float16:
             if (_filter_config or {}).get("publish_blocks"):

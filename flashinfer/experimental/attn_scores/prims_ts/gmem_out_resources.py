@@ -1256,6 +1256,9 @@ class GmemThrowawayOutResource(MemoryResource):
                             Int64(self.values.layout.stride[0]) * Int64(g * 8)
                         )
                 self.cursors[g] = Int32(0)
+            if cutlass.const_expr(_defer_score_round(cfg)):
+                for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
+                    self.row_thr[g] = filter_boundary(self.row_thr[g], Float16)
             if cutlass.const_expr(cfg.can_pair_banked_appends and cfg.skip_popc):
                 # Raster capacity reserves private headroom per piece; scale back to
                 # one piece's effective candidate budget so sparsity skips match grid-stride.

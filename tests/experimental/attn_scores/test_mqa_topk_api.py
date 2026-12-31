@@ -680,7 +680,6 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         logits_dtype=torch.float16,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
-        weights_dtype=torch.float16,
         return_topk_scores=True,
     )
     assert seen["return_topk_scores"] is scored.return_topk_scores is True
@@ -803,6 +802,11 @@ _FP16_ACC = dict(
         (
             "FP8MQATopKWrapper",
             dict(weights_dtype=torch.float32, uniform_query_weight=True),
+            "weights_dtype=torch.float16",
+        ),
+        (
+            "FP8MQATopKWrapper",
+            dict(weights_dtype=torch.bfloat16),
             "weights_dtype=torch.float16",
         ),
         (

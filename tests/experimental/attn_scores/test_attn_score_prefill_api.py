@@ -1621,23 +1621,75 @@ def test_native_fp16_mirror_scores_match_k2_bits(route, value_gen, max_ulp, min_
 
 
 @pytest.mark.parametrize(
-    ("heads", "backend", "keys", "top_k", "model_config", "value_gen"),
+    ("heads", "backend", "keys", "top_k", "model_config", "value_gen", "tactic_fields"),
     [
-        (4, "auto", 16384, 2048, None, _full_range_fp16_values),
-        (4, "primsts", 4 * 131072, 512, "Qwen3.8-Flash-Next", _qwen_unit_scale_values),
-        (32, "primsts", 16384, 2048, None, _full_range_fp16_values),
-        (32, "primsts", 8192, 512, None, _full_range_fp16_values),
-        (8, "primsts", 8192, 512, None, _full_range_fp16_values),
-        (8, "primsts", 16384, 2048, None, _full_range_fp16_values),
-        (64, "primsts", 16384, 2048, None, _full_range_fp16_values),
+        (4, "auto", 16384, 2048, None, _full_range_fp16_values, None),
+        (
+            4,
+            "primsts",
+            4 * 131072,
+            512,
+            "Qwen3.8-Flash-Next",
+            _qwen_unit_scale_values,
+            None,
+        ),
+        (
+            8,
+            "primsts",
+            16384,
+            512,
+            None,
+            _full_range_fp16_values,
+            dict(
+                sched_mode="balanced",
+                tile_q=8,
+                num_umma_stages=2,
+                raster_q_streams=1,
+                raster_direct_publish=True,
+                raster_wide_tma=True,
+                raster_parts=2,
+                skip_popc=True,
+            ),
+        ),
+        (
+            4,
+            "primsts",
+            4 * 32768,
+            512,
+            "Qwen3.8-Flash-Next",
+            _qwen_unit_scale_values,
+            dict(
+                sched_mode="balanced",
+                tile_q=128,
+                raster_q_streams=2,
+                raster_direct_publish=False,
+            ),
+        ),
+        (32, "primsts", 16384, 2048, None, _full_range_fp16_values, None),
+        (32, "primsts", 8192, 512, None, _full_range_fp16_values, None),
+        (8, "primsts", 8192, 512, None, _full_range_fp16_values, None),
+        (8, "primsts", 16384, 2048, None, _full_range_fp16_values, None),
+        (64, "primsts", 16384, 2048, None, _full_range_fp16_values, None),
     ],
 )
 def test_native_fp16_rescaled_prefill(
-    monkeypatch, heads, backend, keys, top_k, model_config, value_gen
+    monkeypatch, heads, backend, keys, top_k, model_config, value_gen, tactic_fields
 ):
+    from contextlib import nullcontext
+
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        AttnScoreTactic,
+        use_tactic,
+    )
+
     monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
     qwen = model_config == "Qwen3.8-Flash-Next"
-    rows_n = 8192 if qwen else (1024 if top_k == 512 else 256)
+    rows_n = (
+        8192 if qwen else (2048 if tactic_fields else (1024 if top_k == 512 else 256))
+    )
     case = prefill_case(
         rows_n,
         keys,
@@ -1652,23 +1704,40 @@ def test_native_fp16_rescaled_prefill(
         else case.weights
     )
     rows = slice(0, 128, 32) if qwen else slice(None, None, 17)
-    wrapper = make_wrapper(
-        backend,
-        case,
+    wrapper_opts = dict(
         top_k=top_k,
         model_config=model_config,
         math_mode="native_fp16",
         acc_dtype=torch.float16,
         logits_dtype=torch.float16,
     )
-    assert wrapper.resolved_backend == "primsts"
-    first = run_eager(wrapper, case).clone()
-    outputs = [first]
-    if not qwen:
-        graph, indices = capture_prefill(wrapper, case)
-        indices.fill_(-2)
-        graph.replay()
-        outputs.append(indices)
+    if tactic_fields and qwen:
+        # Packed FP16 raster must reject <32 queries/math-WG and 1 Q stream on live wrappers.
+        for bad, match in (
+            (dict(tile_q=16), "32 queries per math warpgroup"),
+            (dict(tile_q=32), "32 queries per math warpgroup"),
+            (dict(tile_q=64), "32 queries per math warpgroup"),
+            (dict(raster_q_streams=1), "MMA N exceeds 256 columns|two Q streams"),
+        ):
+            with (
+                use_tactic(AttnScoreTactic(**{**tactic_fields, **bad})),
+                pytest.raises(TacticRejected, match=match),
+            ):
+                bad_wrapper = make_wrapper(backend, case, **wrapper_opts)
+                run_eager(bad_wrapper, case)
+    ctx = (
+        use_tactic(AttnScoreTactic(**tactic_fields)) if tactic_fields else nullcontext()
+    )
+    with ctx:
+        wrapper = make_wrapper(backend, case, **wrapper_opts)
+        assert wrapper.resolved_backend == "primsts"
+        first = run_eager(wrapper, case).clone()
+        outputs = [first]
+        if not qwen and not tactic_fields:
+            graph, indices = capture_prefill(wrapper, case)
+            indices.fill_(-2)
+            graph.replay()
+            outputs.append(indices)
     assert wrapper.error.item() == wrapper.repair_error.item() == 0
     scores = reference_scores(
         case.q[rows], ref_weights[rows], case.keys, case.key_scales

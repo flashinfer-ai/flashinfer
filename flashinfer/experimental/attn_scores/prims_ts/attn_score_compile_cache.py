@@ -247,6 +247,48 @@ def metadata_signature(kernel, arguments):
     return kernel, tuple(bind(operand) for operand in arguments)
 
 
+def pooled_selector_signature(kernel, arguments):
+    """Declare symbolic row and page-table layouts for boundary-aware pooled K3."""
+    import torch
+
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
+        PooledSelector,
+    )
+
+    if not isinstance(kernel, PooledSelector):
+        return kernel, None
+
+    def bind_rows(operand):
+        if isinstance(operand, torch.Tensor):
+            return TensorSignature.bind(operand, axes=(0,))
+        if isinstance(operand, float):
+            return 1.0
+        if isinstance(operand, tuple):
+            return tuple(bind_rows(item) for item in operand)
+        return operand
+
+    def bind_2d(tensor):
+        return TensorSignature.bind(tensor, axes=(0, 1), strides=((0, 1),))
+
+    # select_args: (candidates, reservations, counts, starts, ends, output, thresholds, samples, recovery)
+    *head, samples, recovery = arguments
+    if isinstance(samples, tuple) and len(samples) == 4:
+        upper, qview, pageview, (table, weight) = samples
+        samples_sig = (
+            bind_2d(upper),
+            bind_rows(qview),
+            bind_rows(pageview),
+            (bind_2d(table), bind_rows(weight)),
+        )
+    else:
+        samples_sig = (
+            bind_2d(samples)
+            if isinstance(samples, torch.Tensor)
+            else bind_rows(samples)
+        )
+    return kernel, (*(bind_rows(arg) for arg in head), samples_sig, bind_rows(recovery))
+
+
 def ptxas_register_flags(kernel):
     kernel = getattr(kernel, "__self__", kernel)
     cap = getattr(kernel, "ptxas_max_registers", None)

@@ -5258,6 +5258,9 @@ def explore_rescaled_prefill(args):
     Rescaling belongs to the input ABI, not the FP32 shortlist. Filter the
     resolved FP16 offers instead of writing that ABI into a tuning record.
     """
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        base_relu_math_mode,
+    )
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
         prefill_offers,
         table_prefill_choices,
@@ -5267,6 +5270,7 @@ def explore_rescaled_prefill(args):
         raise ValueError("k2.rescale_q requires single-request prefill exploration")
     arch = attn_score_arch(torch.cuda.get_device_capability())
     args.compression_ratio = _decode_compression_ratio(args)
+    args.math_mode = base_relu_math_mode("native_fp16")
     table = parse_shortlists(json.loads(args.explore_shape_cells.read_bytes()))
     with use_probe_table(table):
         binding = _prefill_binding(

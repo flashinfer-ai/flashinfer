@@ -94,15 +94,16 @@ requires unit K scales; no other model skips query rescaling, even when using
 a scalar weight. Other inputs with the same shape retain the general numerical
 contract.
 
-Use `acc_dtype=torch.float16`, `weights_dtype=torch.float16` (also for
-scalar weights), and `logits_dtype=torch.float16` with FP8 inputs.
-`math_mode="native_fp16"` is implied; an explicitly conflicting mode is
-rejected. With
-`FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`, `backend="auto"` prefers
-PrimsTS for single-request H4 prefill with default index-only output within
-its capacity limits. For named Qwen opt into scalar weights with
-`uniform_query_weight=True`; auto otherwise preserves tensor weights.
-Explicit `backend="cutedsl"` and FP32 accumulation keep their existing routes.
+Use `acc_dtype=torch.float16` and `logits_dtype=torch.float16` with FP8 inputs
+(plus `weights_dtype=torch.float16` when resolved to `backend="primsts"`,
+including for scalar weights; `backend="cutedsl"` retains FP32, BF16, and FP16
+weights). `math_mode="native_fp16"` is implied; an explicitly conflicting mode
+is rejected. With `FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`,
+`backend="auto"` prefers PrimsTS for single-request H4 prefill with default
+index-only output within its capacity limits. For named Qwen opt into scalar
+weights with `uniform_query_weight=True`; auto otherwise preserves tensor
+weights. Explicit `backend="cutedsl"` and FP32 accumulation keep their existing
+routes.
 
 Paged decode supports the same FP16 options for H4/H8/H32/H64, D128,
 TopK 512/1024/2048 and page sizes 32/64/128, with unsorted, nondeterministic indices

@@ -196,15 +196,18 @@ class ThrowawayTopK:
         resolved_weights_dtype = (
             acc_dtype if uniform_query_weight else getattr(weights, "dtype", None)
         )
-        if not acc_math_mode_resolved(acc_dtype, math_mode, resolved_weights_dtype):
+        if not acc_math_mode_resolved(
+            acc_dtype, math_mode, resolved_weights_dtype, backend=backend
+        ):
             math_mode = resolve_acc_math_mode(
                 acc_dtype,
                 math_mode,
                 resolved_weights_dtype,
                 default="relu_strict",
+                backend=backend,
             )
         weights, weights_dtype = _prefill_weights(
-            q, weights, uniform_query_weight, math_mode, acc_dtype
+            q, weights, uniform_query_weight, math_mode, acc_dtype, backend=backend
         )
         acc_dtype = validate_acc_dtype(
             acc_dtype,

@@ -1198,8 +1198,11 @@ def _qwen_decode_tie_values(table, pages):
     [_qwen_decode_clear_values, _qwen_decode_tie_values],
     ids=["clear_winners", "fp16_tie_cutoff"],
 )
-def test_native_fp16_paged_decode(value_gen):
+def test_native_fp16_paged_decode(value_gen, monkeypatch, tmp_path):
     from flashinfer import FP8PagedMQATopKWrapper
+
+    build_log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(build_log))
 
     wrapper = FP8PagedMQATopKWrapper(
         max_context_length=4 * 131072,
@@ -1241,3 +1244,32 @@ def test_native_fp16_paged_decode(value_gen):
         else wrapper.run(q, weight, pool)
     )
     assert torch.equal(indices.sort().values, expected)
+
+    if value_gen is _qwen_decode_clear_values:
+        # A second batch size, page-table width, and scalar weight must reuse
+        # the already-compiled boundary-aware pooled K3 binary.
+        before_len = len(build_log.read_text()) if build_log.exists() else 0
+        wrapper_small = FP8PagedMQATopKWrapper(
+            max_context_length=4 * 65536,
+            max_chunk_size=2,
+            max_batch_size=2,
+            device="cuda",
+            num_heads=4,
+            compression_ratio=4,
+            page_size=64,
+            model_config="Qwen3.8-Flash-Next",
+            acc_dtype=torch.float16,
+            weights_dtype=torch.float16,
+            logits_dtype=torch.float16,
+        )
+        wrapper_small.plan(
+            lengths[:2].clamp_max(65536), table[:2, :1024].contiguous(), next_n=1
+        )
+        indices_small = wrapper_small.run(q[:2].contiguous(), 0.5, pool)
+        assert torch.equal(indices_small.sort().values, expected[:2])
+        new_builds = (
+            build_log.read_text()[before_len:].splitlines()
+            if build_log.exists()
+            else []
+        )
+        assert not any("pooled_selector" in line for line in new_builds), new_builds

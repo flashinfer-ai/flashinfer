@@ -216,8 +216,9 @@ class FP8MQATopKWrapper:
         ``"native_fp16"`` and rejects any other mode.
     acc_dtype : torch.dtype
         QK dot accumulation type in the filter (``torch.float32`` or
-        ``torch.float16``). ``torch.float16`` requires FP8 inputs, FP16 weights
-        and logits, and H4 (``top_k=512``, 1024 or 2048), H32
+        ``torch.float16``). ``torch.float16`` requires FP8 inputs, FP16 logits
+        (plus ``weights_dtype=torch.float16`` on ``backend="primsts"``; CuTeDSL
+        also accepts FP32 or BF16 weights), and H4 (``top_k=512``, 1024 or 2048), H32
         (``top_k=2048`` or 512) or H64 (``top_k=2048``). PrimsTS also supports
         H8 with ``top_k=512`` or 2048 and serves FP16 across all H64 context
         lengths. On CuTeDSL, the dense H64 route with at most ``32 * top_k``
@@ -244,8 +245,10 @@ class FP8MQATopKWrapper:
         ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
     weights_dtype : torch.dtype
         Head-weight storage dtype (FP32 or BF16 for FP32 accumulation).
-        FP16 accumulation requires ``torch.float16`` even when passing a
-        scalar or ``None`` with ``uniform_query_weight=True``.
+        With ``acc_dtype=torch.float16``, ``backend="primsts"`` requires
+        ``torch.float16`` (even when passing a scalar or ``None`` with
+        ``uniform_query_weight=True``), while ``backend="cutedsl"`` accepts
+        FP32, BF16, or FP16.
     model_config : str, optional
         Model policy matching the head geometry, TopK and compression ratio.
     publish_candidate_blocks : bool
@@ -379,7 +382,9 @@ class FP8MQATopKWrapper:
                 resolve_acc_math_mode,
             )
 
-            math_mode = resolve_acc_math_mode(acc_dtype, math_mode, weights_dtype)
+            math_mode = resolve_acc_math_mode(
+                acc_dtype, math_mode, weights_dtype, backend=backend
+            )
 
         options = dict(
             max_context_length=max_context_length,
@@ -617,9 +622,10 @@ class FP8MQATopKWrapper:
             MXFP4 uses packed int8 or uint8 ``[Q, H, D/2]``.
         weights : torch.Tensor, float, or None
             CUDA head weights ``[Q, H]`` with the configured dtype when
-            ``uniform_query_weight=False``. FP16 accumulation accepts only
-            FP16 weight tensors. With FP32 accumulation, FP32 weights are
-            contiguous and BF16 rows may be padded. With
+            ``uniform_query_weight=False``. On ``backend="primsts"``, FP16
+            accumulation accepts only FP16 weight tensors; ``backend="cutedsl"``
+            accepts FP32, BF16, or FP16. FP32 weights are contiguous and BF16
+            rows may be padded. With
             ``uniform_query_weight=True``, pass a finite Python float scalar
             applied to every head at runtime without
             recompiling, or omit this operand to use ``1.0``.

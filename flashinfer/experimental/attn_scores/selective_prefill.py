@@ -274,9 +274,15 @@ class _CapacitySelectiveTopKPlan:
             raise ValueError("qkv_dtype must be 'fp8', 'mxfp4' or 'mxfp8'")
         if logits_dtype not in (torch.float16, torch.bfloat16, torch.float32):
             raise ValueError("logits_dtype must be float16, bfloat16 or float32")
-        if not acc_math_mode_resolved(acc_dtype, math_mode, weights_dtype):
+        if not acc_math_mode_resolved(
+            acc_dtype, math_mode, weights_dtype, backend=backend
+        ):
             math_mode = resolve_acc_math_mode(
-                acc_dtype, math_mode, weights_dtype, default="relu_strict"
+                acc_dtype,
+                math_mode,
+                weights_dtype,
+                default="relu_strict",
+                backend=backend,
             )
         if acc_dtype != torch.float16 and weights_dtype not in (
             torch.float32,
@@ -1303,7 +1309,8 @@ class _CapacitySelectiveTopKPlan:
         if self._uniform_query_weight:
             uniform_weight, weights = weights, None
         elif (
-            self._acc_dtype == torch.float16
+            self._backend == "primsts"
+            and self._acc_dtype == torch.float16
             and getattr(weights, "dtype", None) != torch.float16
         ):
             raise ValueError(

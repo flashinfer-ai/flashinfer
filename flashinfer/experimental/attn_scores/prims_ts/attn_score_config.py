@@ -768,6 +768,15 @@ class AttnScoreConfig:
                 raise TacticRejected(
                     "balanced banked publication requires the two-stream prefill layout"
                 )
+            if self.paired_raster:
+                if self.queries_per_epi_wg != WARP_SIZE:
+                    raise TacticRejected(
+                        "packed FP16 raster requires 32 queries per math warpgroup"
+                    )
+                if self.epi_stream_q < 2:
+                    raise TacticRejected(
+                        "packed FP16 raster requires two Q streams (raster_q_streams=2)"
+                    )
         if self.banked_candidates:
             # Each static split or raster piece owns four warp cursors.
             for invalid, reason in (
