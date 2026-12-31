@@ -15,7 +15,7 @@ def fi_sm107_mixed(
     """FlashInfer's ``Sm107BlockScaledPersistentDenseGemmKernel`` on its mixed path (``A{e4m3} x B{e2m1}``: the same
     ``kind::mxf8f6f4`` K = 64 instruction, the packed e2m1 operand, two steps per stage, K ascending, alpha then one
     conversion), driven through its pointer entry (the tensor entry rejects mixed dtypes): the bit-equality oracle of
-    ``gemm.mxfp4w8a.kfold64``. That kernel rounds alpha to the output type, so a power-of-two alpha for bf16 / f16 outputs."""
+    ``gemm.mxfp4w8a.kfold64``."""
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_ptr

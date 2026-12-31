@@ -1316,10 +1316,8 @@ class Sm107BlockScaledPersistentDenseGemmKernel(Sm100BlockScaledPersistentDenseG
         """
         GPU device kernel implementation performing the Persistent batched GEMM computation.
         """
-        if cutlass.const_expr(mSFC_mnl is not None):
-            alpha_value = alpha[0]
-        else:
-            alpha_value = alpha[0].to(self.c_dtype)
+        # Scale in Float32: rounding alpha to c_dtype first would round twice.
+        alpha_value = alpha[0].to(cutlass.Float32)
 
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
@@ -3306,7 +3304,8 @@ class Sm107BlockScaledPersistentDenseGemmMixedClustersKernel(
         """
         GPU device kernel performing the Persistent batched GEMM computation.
         """
-        alpha_value = alpha[0].to(self.c_dtype)
+        # Scale in Float32: rounding alpha to c_dtype first would round twice.
+        alpha_value = alpha[0].to(cutlass.Float32)
 
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
