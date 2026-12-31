@@ -365,9 +365,26 @@ def test_dense_swiglu7_nan_propagation():
 @pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
 def test_fused_unpack_merge_a_evict_first_parity_and_guards():
     from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._fused_outer import (
+        _resolve_unpack_a_evict_first,
         fused_unpack_merge,
         make_counter,
     )
+
+    # Verify exact policy selection at 4096/4097 boundary and explicit overrides.
+    assert (
+        _resolve_unpack_a_evict_first(64, use_n192=False, a_evict_first=None) is False
+    )
+    assert (
+        _resolve_unpack_a_evict_first(4096, use_n192=False, a_evict_first=None) is False
+    )
+    assert (
+        _resolve_unpack_a_evict_first(4097, use_n192=False, a_evict_first=None) is True
+    )
+    assert _resolve_unpack_a_evict_first(64, use_n192=True, a_evict_first=None) is True
+    assert (
+        _resolve_unpack_a_evict_first(4096, use_n192=True, a_evict_first=False) is False
+    )
+    assert _resolve_unpack_a_evict_first(64, use_n192=False, a_evict_first=True) is True
 
     device = torch.device("cuda")
     rng = torch.Generator(device=device).manual_seed(777)
@@ -435,75 +452,105 @@ def test_fused_unpack_merge_a_evict_first_parity_and_guards():
             assert torch.equal(o_norm.view(torch.int16), o_auto.view(torch.int16))
 
 
-@pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
-def test_mxfp8_gather4_warps8_rpw_parity():
+def test_mxfp8_gather4_adaptive_policy_and_sm103_parity():
     from flashinfer.fused_moe.multi_head_latent_moe import _plan_cute
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused import (
+        _resolve_mxfp8_qg4_warps,
+    )
     from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._dispatch import (
         fast_scan,
     )
     from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._mxfp8_gather4 import (
+        _QG4_X_EF_MAX_ROWS,
+        _resolve_mxfp8_qg4_rpw,
         fast_quantize_gather4_mxfp8,
     )
 
+    # Verify exact adaptive policy boundaries across 200_000 / 200_001 and co_resident modes.
+    assert _QG4_X_EF_MAX_ROWS == 200_000
+    for n_rows, exp_w4, exp_w8 in (
+        (1, 1, 1),
+        (2, 2, 1),
+        (131, 2, 1),
+        (200_000, 2, 1),
+        (200_001, 2, 2),
+    ):
+        assert _resolve_mxfp8_qg4_rpw(4, n_rows) == exp_w4
+        assert _resolve_mxfp8_qg4_rpw(8, n_rows) == exp_w8
+    for co_res, heads_c, n_rows, exp_w in (
+        (False, 2, 50_592, 4),
+        (False, 4, 200_001, 4),
+        (True, 2, 50_592, 4),
+        (True, 2, 200_000, 4),
+        (True, 2, 200_001, 8),
+        (True, 4, 101_184, 8),
+        (True, 4, 200_001, 8),
+        (True, 1, 10_000, 8),
+    ):
+        assert _resolve_mxfp8_qg4_warps(co_res, heads_c, n_rows) == exp_w
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        return
+
     device = torch.device("cuda")
     rng = torch.Generator(device=device).manual_seed(909)
-    tokens, heads, dim, experts, top_k = 128, 2, 512, 256, 8
-    flat_x = torch.randn(
-        (tokens * heads, dim), dtype=torch.bfloat16, device=device, generator=rng
-    )
-    idx = torch.randint(
-        0,
-        experts,
-        (tokens * heads, top_k),
-        dtype=torch.int32,
-        device=device,
-        generator=rng,
-    )
-    counts = torch.zeros(heads * experts, dtype=torch.int32, device=device)
-    ranks = torch.empty_like(idx)
-    idx_h = idx.view(tokens, heads, top_k).cpu()
-    rk_h = torch.empty_like(idx_h)
-    for h_i in range(heads):
-        seen = [0] * experts
-        for t_i in range(tokens):
-            for k_i in range(top_k):
-                e = int(idx_h[t_i, h_i, k_i])
-                rk_h[t_i, h_i, k_i] = seen[e]
-                seen[e] += 1
-        counts[h_i * experts : (h_i + 1) * experts] = torch.tensor(
-            seen, dtype=torch.int32, device=device
+    dim, experts, top_k = 512, 256, 8
+    for tokens, heads in ((128, 2), (131, 1)):
+        n_rows = tokens * heads
+        flat_x = torch.randn(
+            (n_rows, dim), dtype=torch.bfloat16, device=device, generator=rng
         )
-    ranks.copy_(rk_h.view_as(ranks).to(device))
-    offs = torch.empty_like(counts)
-    ends = torch.empty_like(counts)
-    fast_scan(counts, offs, ends)
-    cap = _plan_cute.max_sorted_rows(tokens * heads * top_k, heads * experts, 128)
+        idx = torch.randint(
+            0,
+            experts,
+            (n_rows, top_k),
+            dtype=torch.int32,
+            device=device,
+            generator=rng,
+        )
+        counts = torch.zeros(heads * experts, dtype=torch.int32, device=device)
+        ranks = torch.empty_like(idx)
+        idx_h = idx.view(tokens, heads, top_k).cpu()
+        rk_h = torch.empty_like(idx_h)
+        for h_i in range(heads):
+            seen = [0] * experts
+            for t_i in range(tokens):
+                for k_i in range(top_k):
+                    e = int(idx_h[t_i, h_i, k_i])
+                    rk_h[t_i, h_i, k_i] = seen[e]
+                    seen[e] += 1
+            counts[h_i * experts : (h_i + 1) * experts] = torch.tensor(
+                seen, dtype=torch.int32, device=device
+            )
+        ranks.copy_(rk_h.view_as(ranks).to(device))
+        offs = torch.empty_like(counts)
+        ends = torch.empty_like(counts)
+        fast_scan(counts, offs, ends)
+        cap = _plan_cute.max_sorted_rows(n_rows * top_k, heads * experts, 128)
 
-    def _run(warps: int, rpw: int | None):
-        pos = torch.empty(tokens * heads * top_k, dtype=torch.int32, device=device)
-        src = torch.zeros(cap, dtype=torch.int32, device=device)
-        q_src = torch.empty((tokens * heads, dim), dtype=torch.uint8, device=device)
-        q_sf = torch.empty(
-            (tokens * heads, dim // 32), dtype=torch.uint8, device=device
-        )
-        fast_quantize_gather4_mxfp8(
-            flat_x,
-            idx.view(-1),
-            ranks.view(-1),
-            offs,
-            pos,
-            src,
-            q_src,
-            q_sf,
-            heads=heads,
-            warps=warps,
-            rows_per_warp=rpw,
-        )
-        torch.cuda.synchronize()
-        return pos, src, q_src, q_sf
+        def _run(warps: int, rpw: int | None):
+            pos = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
+            src = torch.zeros(cap, dtype=torch.int32, device=device)
+            q_src = torch.empty((n_rows, dim), dtype=torch.uint8, device=device)
+            q_sf = torch.empty((n_rows, dim // 32), dtype=torch.uint8, device=device)
+            fast_quantize_gather4_mxfp8(
+                flat_x,
+                idx.view(-1),
+                ranks.view(-1),
+                offs,
+                pos,
+                src,
+                q_src,
+                q_sf,
+                heads=heads,
+                warps=warps,
+                rows_per_warp=rpw,
+            )
+            torch.cuda.synchronize()
+            return pos, src, q_src, q_sf
 
-    ref = _run(4, 1)
-    for w, rpw in ((4, 2), (8, 1), (8, 2), (8, None)):
-        cand = _run(w, rpw)
-        for a, b in zip(ref, cand, strict=True):
-            assert torch.equal(a, b)
+        ref = _run(4, 1)
+        for w, rpw in ((4, 2), (8, 1), (8, 2), (8, None)):
+            cand = _run(w, rpw)
+            for a, b in zip(ref, cand, strict=True):
+                assert torch.equal(a, b)

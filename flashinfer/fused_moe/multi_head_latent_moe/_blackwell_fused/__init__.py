@@ -549,6 +549,14 @@ def _compile_mxfp8_sm100(
     )
 
 
+def _resolve_mxfp8_qg4_warps(co_resident: bool, heads: int, n_rows: int) -> int:
+    """Resolve MXFP8 gather4 quantizer warp count under optional dense co-residency."""
+    q_warps = 8 if co_resident else 4
+    return (
+        4 if (co_resident and heads == 2 and n_rows <= _QG4_X_EF_MAX_ROWS) else q_warps
+    )
+
+
 class _Mxfp8Backend:
     BLOCK_M = BLOCK_M
 
@@ -644,12 +652,7 @@ class _Mxfp8Backend:
             q_sf = torch.empty(
                 (tokens * heads, dim // 32), dtype=torch.uint8, device=device
             )
-            q_warps = 8 if co_resident else 4
-            mx_q_warps = (
-                4
-                if (co_resident and heads == 2 and flat.size(0) <= _QG4_X_EF_MAX_ROWS)
-                else q_warps
-            )
+            mx_q_warps = _resolve_mxfp8_qg4_warps(co_resident, heads, int(flat.size(0)))
             fast_quantize_gather4_mxfp8(
                 flat,
                 idx,

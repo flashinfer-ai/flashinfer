@@ -1499,6 +1499,17 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
 _QG4_X_EF_MAX_ROWS = 200_000
 
 
+def _resolve_mxfp8_qg4_rpw(warps: int, n_rows: int) -> int:
+    """Resolve adaptive rows_per_warp for SM103 MXFP8 gather4 quantization."""
+    return (
+        2
+        if (
+            (warps == 4 and n_rows >= 2) or (warps == 8 and n_rows > _QG4_X_EF_MAX_ROWS)
+        )
+        else 1
+    )
+
+
 @cache
 def _compile_gather4_dispatch_mxfp8(
     arch,
@@ -1647,14 +1658,7 @@ def fast_quantize_gather4_mxfp8(
     else:
         raise ValueError(f"x_ef must be a bool or None, got {x_ef!r}")
     if rows_per_warp is None:
-        resolved_rpw = (
-            2
-            if (
-                (warps == 4 and n_rows >= 2)
-                or (warps == 8 and n_rows > _QG4_X_EF_MAX_ROWS)
-            )
-            else 1
-        )
+        resolved_rpw = _resolve_mxfp8_qg4_rpw(warps, n_rows)
     elif (
         isinstance(rows_per_warp, int)
         and not isinstance(rows_per_warp, bool)

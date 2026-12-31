@@ -75,6 +75,16 @@ _EVICT_LAST = 0x14F0000000000000
 # evicting streaming A protects W_merge (_EVICT_LAST) and epilogue residual streams.
 _UNPACK_A_EF_MIN_ROWS = 4096
 
+
+def _resolve_unpack_a_evict_first(
+    rows: int, *, use_n192: bool, a_evict_first: bool | None
+) -> bool:
+    """Resolve 2-CTA unpack-merge TMA A-load L2::evict_first policy."""
+    if a_evict_first is not None:
+        return a_evict_first
+    return True if use_n192 else (rows > _UNPACK_A_EF_MIN_ROWS)
+
+
 _STAGES_1CTA = 4  # 4 * (16 KiB A + 32 KiB B) = 192 KiB SMEM (< 227 KiB SM103 limit)
 _B_BYTES_1CTA = _N_PAIR * _K_BYTES  # 32,768 bytes
 _STAGE_BYTES_1CTA = _A_BYTES + _B_BYTES_1CTA  # 49,152 bytes
@@ -2574,7 +2584,9 @@ def fused_unpack_merge(
             _STAGES_N192 if stages is None else stages, _STAGES_N192
         )
         eff_gn = _MERGE_GROUP_N_192 if group_n is None else group_n
-        eff_a_ef = True if a_evict_first is None else a_evict_first
+        eff_a_ef = _resolve_unpack_a_evict_first(
+            rows, use_n192=True, a_evict_first=a_evict_first
+        )
         m_tiles = (rows + _M_PAIR - 1) // _M_PAIR
         total_units = m_tiles * (n_dim // _N_PAIR_192)
         grid_ctas = _grid_ctas(recv.device, total_units)
@@ -2593,8 +2605,8 @@ def fused_unpack_merge(
     else:
         eff_stages = _validate_stages(_STAGES if stages is None else stages, _STAGES)
         eff_gn = _MERGE_GROUP_N if group_n is None else group_n
-        eff_a_ef = (
-            (rows > _UNPACK_A_EF_MIN_ROWS) if a_evict_first is None else a_evict_first
+        eff_a_ef = _resolve_unpack_a_evict_first(
+            rows, use_n192=False, a_evict_first=a_evict_first
         )
         m_tiles = (rows + _M_PAIR - 1) // _M_PAIR
         total_units = m_tiles * (n_dim // _N_PAIR)
