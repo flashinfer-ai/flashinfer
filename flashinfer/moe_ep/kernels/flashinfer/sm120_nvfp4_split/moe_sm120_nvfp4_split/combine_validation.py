@@ -28,7 +28,15 @@ def rank_local_staging_report(tester) -> dict:
         return value.reshape(spec.shape) if reshape else value
 
     mapping = local("rank_combine_route_map", torch.int32).long()
-    staged = local("rank_combine_route_output", torch.bfloat16)[:, 0]
+    staged_hi = local("rank_combine_route_output", torch.bfloat16)[:, 0]
+    alias_h = int(getattr(kernel, "rlc_alias_hidden_elems", 0))
+    if alias_h > 0:
+        staged_lo = local("l1_token_buffer", torch.bfloat16, reshape=False).reshape(
+            staged_hi.shape[0], alias_h
+        )
+        staged = torch.cat([staged_lo, staged_hi], dim=-1)
+    else:
+        staged = staged_hi
     # Metadata is declared as [capacity, 8] UInt8, not capacity Int64.
     metadata = local("token_src_metadata", torch.int64, reshape=False).flatten()
     tokens = t.problem.num_tokens_per_rank
@@ -96,8 +104,24 @@ def rank_local_staging_report(tester) -> dict:
     for slot in reversed(range(t.problem.num_topk)):
         hit = owners[:, slot][:, None] == torch.arange(t.world_size, device=owners.device)[None, :]
         first = torch.where(hit, slot, first)
+    xnuma_g = getattr(t, "_xnuma", None)
+    if t.combine_output.shape[1] < t.problem.num_topk and xnuma_g is not None:
+        cross_set_g = set(int(c) for c in xnuma_g.cross)
+        same_slot_list = []
+        s_idx = 0
+        for p_rk in range(t.world_size):
+            if p_rk in cross_set_g:
+                same_slot_list.append(0)
+            else:
+                same_slot_list.append(s_idx)
+                s_idx += 1
+        gather_idx = torch.tensor(
+            same_slot_list, dtype=torch.int64, device=first.device
+        )[None, :].expand(tokens, -1)
+    else:
+        gather_idx = first
     actual = torch.gather(
-        t.combine_output, 1, first[:, :, None].expand(-1, -1, t.combine_output.shape[2]))
+        t.combine_output, 1, gather_idx[:, :, None].expand(-1, -1, t.combine_output.shape[2]))
     epoch = int(t.rank_combine_ready[-1, 0])
     ready = t.rank_combine_ready[:-1]
     xnuma = getattr(t, "_xnuma", None)

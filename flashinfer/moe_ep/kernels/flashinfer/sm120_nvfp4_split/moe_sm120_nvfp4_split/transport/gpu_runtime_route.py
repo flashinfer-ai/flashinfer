@@ -603,7 +603,7 @@ class GpuChunkedOwnerRoutePlanBuilder:
                         Int32(expert) * Int32(self.world_size)
                         + source
                     )
-                    * Int32(self.max_routes_per_source)
+                    * Int32(self.num_tokens)
                     + position
                 )
                 src_token_topk_idx[metadata_index] = route_in_source

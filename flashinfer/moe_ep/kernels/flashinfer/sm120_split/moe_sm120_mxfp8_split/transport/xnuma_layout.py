@@ -114,6 +114,85 @@ def select_xnuma_compact_shadow_co(rlc: bool = False) -> bool:
     return bool(req and rlc)
 
 
+
+def select_xnuma_fuse_scatter_k3(
+    tokens_per_rank: int,
+    world: int,
+    hidden: int,
+    ocomb: bool = False,
+    env_val: Optional[str] = None,
+) -> bool:
+    """Select zero-copy fused scatter_index + scatter_k3 combine."""
+    raw = os.environ.get("MEGAMOE_XNUMA_FUSE_SCATTER_K3") if env_val is None else env_val
+    if raw is not None and raw.strip() != "":
+        sv = raw.strip().lower()
+        if sv in ("0", "false", "no", "off"):
+            req = False
+        elif sv in ("1", "true", "yes", "on"):
+            req = not ocomb
+        else:
+            req = (not ocomb) and (tokens_per_rank >= 128 or world >= 16)
+    else:
+        req = (not ocomb) and (tokens_per_rank >= 128 or world >= 16)
+    return bool(req and hidden > 0 and hidden % 8 == 0)
+
+
+def select_xnuma_combine_k(
+    rlc: bool,
+    ocomb: bool,
+    direct_ret: bool,
+    fuse_scatter_k3: bool,
+    compact_shadow_co: bool,
+    world: int,
+    n_cross: int,
+    topk: int,
+    env_val: Optional[str] = None,
+) -> int:
+    """Select slot count (dim-1) of seg0.combine_output (P1-4).
+
+    When p2p_split RLC uses fused scatter+K3 (cross-NUMA partials stay in
+    xnuma.ret and never touch seg0.combine_output), only same-NUMA owners
+    write to seg0.combine_output, so n_same = world - n_cross slots suffice
+    whenever n_same < topk. Opt out with MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO=0.
+    """
+    raw = os.environ.get("MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO", "1") if env_val is None else env_val
+    req = raw.strip().lower() not in ("0", "false", "no", "off")
+    if req and rlc and not ocomb and not direct_ret and fuse_scatter_k3 and compact_shadow_co:
+        n_same = int(world) - int(n_cross)
+        if 0 < n_same < int(topk):
+            return n_same
+    return int(topk)
+
+
+DEFAULT_STAGE_RING_SLOTS = 512
+
+
+def select_xnuma_stage_ring_slots(
+    rlc: bool,
+    ocomb: bool,
+    direct_ret: bool,
+    ret_cta_slots: int,
+    env_val: Optional[str] = None,
+) -> int:
+    """Select per-(peer, fsplit) send-stage ring capacity in slots (P1-2).
+
+    Returns 0 to disable ringing (stage_stride == ret_stride), or a positive
+    slot count (< ret_cta_slots) when RLC non-direct-ret forwarders use a
+    bounded send staging ring with gin.quiet(fw) on wrap.
+    """
+    if not (rlc and not ocomb and not direct_ret):
+        return 0
+    raw = os.environ.get("MEGAMOE_XNUMA_STAGE_RING_SLOTS") if env_val is None else env_val
+    if raw is None or raw.strip() == "":
+        ring = DEFAULT_STAGE_RING_SLOTS
+    else:
+        s = raw.strip().lower()
+        if s in ("0", "false", "no", "off", "none"):
+            return 0
+        ring = max(128, _up(int(s), 64))
+    return ring if ret_cta_slots > ring else 0
+
+
 def select_xnuma_fp8_combine(
     rlc: bool = False, direct_ret: bool = False, hidden: int = 0
 ) -> bool:
@@ -169,6 +248,11 @@ class XnumaLayout:
     # workspaces where RLC prefill buckets use FP8 return slots while smaller
     # non-RLC decode buckets still use BF16 per-route slots in the same region.
     min_ret_stride: int = 0
+    # P1-2: Per-(peer, fsplit) send-stage ring capacity in slots for RLC forwarders.
+    # -1 = auto from MEGAMOE_XNUMA_STAGE_RING_SLOTS (default 512), 0 = full ret_cta_slots.
+    stage_ring_slots: int = -1
+    # Minimum per-(peer, fsplit) send-stage stride in bytes (for mixed-bucket workspaces).
+    min_stage_stride: int = 0
 
     def __post_init__(self):
         if self.fsplit not in (1, 2, 4):
@@ -316,6 +400,26 @@ class XnumaLayout:
         return max(self.ret_cta_slots * self.slot_bytes, int(self.min_ret_stride))
 
     @property
+    def effective_stage_ring_slots(self) -> int:
+        if not (self.rlc and not self.ocomb and not self.direct_ret):
+            return 0
+        if self.stage_ring_slots < 0:
+            return select_xnuma_stage_ring_slots(
+                self.rlc, self.ocomb, self.direct_ret, self.ret_cta_slots
+            )
+        if self.stage_ring_slots == 0 or self.ret_cta_slots <= self.stage_ring_slots:
+            return 0
+        return int(self.stage_ring_slots)
+
+    @property
+    def stage_stride(self) -> int:
+        if self.direct_ret:
+            return max(0, int(self.min_stage_stride))
+        ring = self.effective_stage_ring_slots
+        base = ring * self.slot_bytes if ring > 0 else self.ret_cta_slots * self.slot_bytes
+        return max(base, int(self.min_stage_stride))
+
+    @property
     def offsets(self) -> Dict[str, int]:
         o = {}
         o["inbox"] = 0
@@ -333,8 +437,9 @@ class XnumaLayout:
         pscr_bytes = self.n_cross * (SENDER_THREADS + self.tokens_per_rank) * 4 if self.pack else 0
         o["ret"] = _up(o["pscr"] + pscr_bytes, 4096)
         ret_bytes = self.n_cross * self.fsplit * self.ret_stride
+        stage_bytes = self.n_cross * self.fsplit * self.stage_stride
         o["stage"] = o["ret"] + _up(ret_bytes, 4096)
-        o["pstage"] = o["stage"] + _up(ret_bytes, 4096)
+        o["pstage"] = o["stage"] + _up(stage_bytes, 4096)
         o["end"] = o["pstage"] + (self.n_cross * self.pack_stride if self.pack else 0)
         if self.chunks:
             G = self.chunks
@@ -380,4 +485,6 @@ __all__ = [
     "select_xnuma_direct_ret",
     "select_xnuma_fp8_combine",
     "select_xnuma_compact_shadow_co",
+    "select_xnuma_fuse_scatter_k3",
+    "select_xnuma_combine_k",
 ]

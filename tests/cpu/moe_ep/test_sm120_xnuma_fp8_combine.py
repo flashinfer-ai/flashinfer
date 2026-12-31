@@ -167,3 +167,211 @@ def test_p0_3_shim_fp8_combine_default_on(monkeypatch):
     monkeypatch.setenv("MEGAMOE_XNUMA_FP8_COMBINE", "0")
     for rt in (w8a8_rt, w4a8_rt, nvfp4_rt):
         assert rt._xnuma_fp8_combine_enabled() is False
+
+
+@pytest.mark.parametrize("xl_mod", _layout_modules())
+def test_p1_2_stage_ring_defaults_and_mixed_bucket_min_stage_stride(xl_mod, monkeypatch):
+    monkeypatch.delenv("MEGAMOE_XNUMA_STAGE_RING_SLOTS", raising=False)
+    layout_cls = xl_mod.XnumaLayout
+    full = layout_cls(
+        world=8,
+        n_cross=7,
+        experts_per_rank=48,
+        tokens_per_rank=8192,
+        topk=6,
+        hidden=5120,
+        fsplit=1,
+        chunks=8,
+        rlc=True,
+        fp8_combine=True,
+        stage_ring_slots=0,
+    )
+    ring = layout_cls(
+        world=8,
+        n_cross=7,
+        experts_per_rank=48,
+        tokens_per_rank=8192,
+        topk=6,
+        hidden=5120,
+        fsplit=1,
+        chunks=8,
+        rlc=True,
+        fp8_combine=True,
+    )
+    assert ring.effective_stage_ring_slots == xl_mod.DEFAULT_STAGE_RING_SLOTS == 512
+    assert ring.stage_stride == 512 * ring.slot_bytes
+    assert ring.stage_stride < full.stage_stride
+    assert full.reserved_bytes - ring.reserved_bytes > 250 * 1024 * 1024
+
+    # Opt-out via env var restores full stage_stride == ret_stride.
+    monkeypatch.setenv("MEGAMOE_XNUMA_STAGE_RING_SLOTS", "0")
+    opt_out = layout_cls(
+        world=8,
+        n_cross=7,
+        experts_per_rank=48,
+        tokens_per_rank=8192,
+        topk=6,
+        hidden=5120,
+        fsplit=1,
+        chunks=8,
+        rlc=True,
+        fp8_combine=True,
+    )
+    assert opt_out.effective_stage_ring_slots == 0
+    assert opt_out.stage_stride == opt_out.ret_stride
+
+    # Mixed-bucket min_stage_stride expands region.stage_stride to cover non-RLC buckets.
+    monkeypatch.delenv("MEGAMOE_XNUMA_STAGE_RING_SLOTS", raising=False)
+    non_rlc = layout_cls(
+        world=8,
+        n_cross=7,
+        experts_per_rank=48,
+        tokens_per_rank=128,
+        topk=6,
+        hidden=5120,
+        fsplit=1,
+        chunks=8,
+        rlc=False,
+        fp8_combine=False,
+    )
+    mixed = layout_cls(
+        world=8,
+        n_cross=7,
+        experts_per_rank=48,
+        tokens_per_rank=8192,
+        topk=6,
+        hidden=5120,
+        fsplit=1,
+        chunks=8,
+        rlc=True,
+        fp8_combine=True,
+        min_ret_stride=non_rlc.ret_stride,
+        min_stage_stride=non_rlc.stage_stride,
+    )
+    assert mixed.stage_stride >= non_rlc.stage_stride
+
+
+@pytest.mark.parametrize("xl_mod", _layout_modules())
+def test_p1_4_compact_same_numa_combine_k(xl_mod, monkeypatch):
+    monkeypatch.delenv("MEGAMOE_XNUMA_FUSE_SCATTER_K3", raising=False)
+    monkeypatch.delenv("MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO", raising=False)
+    assert xl_mod.select_xnuma_fuse_scatter_k3(8192, 8, 5120, ocomb=False) is True
+    assert xl_mod.select_xnuma_fuse_scatter_k3(8192, 8, 5120, ocomb=True) is False
+    # EP8 self (n_cross=7, n_same=1): combine_k shrinks 6 -> 1
+    assert (
+        xl_mod.select_xnuma_combine_k(
+            rlc=True,
+            ocomb=False,
+            direct_ret=False,
+            fuse_scatter_k3=True,
+            compact_shadow_co=True,
+            world=8,
+            n_cross=7,
+            topk=6,
+        )
+        == 1
+    )
+    # EP8 2-NUMA (n_cross=4, n_same=4): combine_k shrinks 6 -> 4
+    assert (
+        xl_mod.select_xnuma_combine_k(
+            rlc=True,
+            ocomb=False,
+            direct_ret=False,
+            fuse_scatter_k3=True,
+            compact_shadow_co=True,
+            world=8,
+            n_cross=4,
+            topk=6,
+        )
+        == 4
+    )
+    # Non-RLC or non-fused falls back to full topk
+    assert (
+        xl_mod.select_xnuma_combine_k(
+            rlc=False,
+            ocomb=False,
+            direct_ret=False,
+            fuse_scatter_k3=True,
+            compact_shadow_co=True,
+            world=8,
+            n_cross=7,
+            topk=6,
+        )
+        == 6
+    )
+    assert (
+        xl_mod.select_xnuma_combine_k(
+            rlc=True,
+            ocomb=False,
+            direct_ret=False,
+            fuse_scatter_k3=False,
+            compact_shadow_co=True,
+            world=8,
+            n_cross=7,
+            topk=6,
+        )
+        == 6
+    )
+    # Opt-out via env var restores full topk
+    monkeypatch.setenv("MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO", "0")
+    assert (
+        xl_mod.select_xnuma_combine_k(
+            rlc=True,
+            ocomb=False,
+            direct_ret=False,
+            fuse_scatter_k3=True,
+            compact_shadow_co=True,
+            world=8,
+            n_cross=7,
+            topk=6,
+        )
+        == 6
+    )
+
+
+def test_p1_1_and_p1_3_kernel_workspace_contracts(monkeypatch):
+    import cutlass
+    from flashinfer.moe_ep.kernels.flashinfer.sm120_nvfp4_split.moe_sm120_nvfp4_split.megamoe_kernel import (
+        Sm120MegaMoENvfp4SwapABKernel,
+    )
+    from flashinfer.moe_ep.kernels.flashinfer.sm120_split.moe_sm120_mxfp4mxfp8_split.megamoe_kernel import (
+        Sm120MegaMoEMxfp8SwapABKernel as Sm120MegaMoEW4A8SwapABKernel,
+    )
+    from flashinfer.moe_ep.kernels.flashinfer.sm120_split.moe_sm120_mxfp8_split.megamoe_kernel import (
+        Sm120MegaMoEMxfp8SwapABKernel,
+    )
+
+    common_pos = ((128, 64, 128), (1, 1, 1), False, 48, 64, 64)
+    common_kw = dict(
+        static_expert_shape=(48, 9216, 5120),
+        dispatch_compute_overlap=True,
+        world_size=8,
+        local_rank=0,
+        num_topk=6,
+        max_tokens_per_rank=8192,
+        hidden=5120,
+        comm_backend="p2p_direct",
+        ibgda_dispatch_chunk_tokens=32,
+        fc2_output_dtype=cutlass.BFloat16,
+        rank_local_combine=True,
+        split_role="k1",
+    )
+    for k_cls, extra_kw, expected_alias_h in (
+        (Sm120MegaMoEW4A8SwapABKernel, {}, 2560),
+        (Sm120MegaMoEMxfp8SwapABKernel, {}, 2560),
+        (Sm120MegaMoENvfp4SwapABKernel, {"sf_vec_size": 16}, 1280),
+    ):
+        monkeypatch.delenv("MEGAMOE_RLC_ALIAS_L1_BUF", raising=False)
+        k_on = k_cls(*common_pos, **extra_kw, **common_kw)
+        assert k_on.rlc_alias_hidden_elems == expected_alias_h
+        # P1-3: src_token_topk_idx is [E_loc, W, T] (not [E_loc, W, T * K])
+        src_spec = k_on._shared_region_by_name["src_token_topk_idx"]
+        assert tuple(src_spec.shape) == (48, 8, 8192)
+        loc_on, _ = k_on.get_workspace_sizes()
+
+        monkeypatch.setenv("MEGAMOE_RLC_ALIAS_L1_BUF", "0")
+        k_off = k_cls(*common_pos, **extra_kw, **common_kw)
+        assert k_off.rlc_alias_hidden_elems == 0
+        loc_off, _ = k_off.get_workspace_sizes()
+        # P1-1 saves pool_capacity * alias_h * 2 bytes of local_workspace
+        assert loc_off - loc_on >= k_on.pool_token_capacity * expected_alias_h * 2 - 4096

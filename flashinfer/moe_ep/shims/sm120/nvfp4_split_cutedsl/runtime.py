@@ -1818,6 +1818,7 @@ def allocate_workspace(
             and (config.hidden % 32 == 0)
         )
         min_ret_stride = 0
+        min_stage_stride = 0
         if any_rlc and not region_direct_ret:
             for b in split_buckets:
                 if planned._execution_plans[b][0].kernel.rank_local_combine:
@@ -1843,6 +1844,8 @@ def allocate_workspace(
                 )
                 if b_layout.ret_stride > min_ret_stride:
                     min_ret_stride = b_layout.ret_stride
+                if b_layout.stage_stride > min_stage_stride:
+                    min_stage_stride = b_layout.stage_stride
         region = XnumaLayout(
             fsplit=xnuma_fsplit,
             world=config.world_size,
@@ -1859,6 +1862,7 @@ def allocate_workspace(
             direct_ret=region_direct_ret,
             fp8_combine=region_fp8_combine,
             min_ret_stride=min_ret_stride,
+            min_stage_stride=min_stage_stride,
         )
         bridge_mode = _xnuma_bridge_p2p_mode(True)
         bridge_eligible = _is_single_node_symmetric_2numa(topology, shadow)

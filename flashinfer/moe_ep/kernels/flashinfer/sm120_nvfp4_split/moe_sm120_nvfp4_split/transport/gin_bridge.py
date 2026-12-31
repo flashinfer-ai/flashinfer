@@ -12,7 +12,7 @@ NET_ARENA=None;NET_CURSOR=0;NET_EXPECTED=[];NET_INDEX=0
 # p2p_split shadow segments: segment 0 = own buffers [0, LIMIT) + reserved
 # control region [LIMIT, SEGMENT0); segment k >= 1 mirrors the k-th
 # cross-NUMA peer's segment 0 buffers (SEGMENT bytes each).
-SHADOW=None;LIMIT=0;SEGMENT0=0;SEGMENT=0;RESERVED_BYTES=0
+SHADOW=None;LIMIT=0;SEGMENT0=0;SEGMENT=0;RESERVED_BYTES=0;BRIDGE_PROBE=False
 BRIDGE_P2P=False;BRIDGE_AVAILABLE=False;BRIDGE_OFFSETS=None;NETWORK=False
 BRIDGE_SAME_RANKS=();BRIDGE_CROSS_RANKS=();BRIDGE_LOCAL_IDX=0
 BRIDGE_PARTNER=-1;BRIDGE_PARTNER_BASE=0;BRIDGE_SAME_BASES=()
@@ -22,7 +22,7 @@ def check(rc):
  if rc: raise RuntimeError(HOST.eq_error().decode())
 
 def initialize(context, arena_bytes, shadow=None, reserved_bytes=0, bridge_p2p=False, bridge_probe=False, shadow_segment_bytes=None):
- global STATE,HANDLE,HOST,POOL,ARENA,CONTEXT,OFFSETS,SIDE,ALLOCATOR,SHADOW,LIMIT,SEGMENT0,SEGMENT,RESERVED_BYTES
+ global STATE,HANDLE,HOST,POOL,ARENA,CONTEXT,OFFSETS,SIDE,ALLOCATOR,SHADOW,LIMIT,SEGMENT0,SEGMENT,RESERVED_BYTES,BRIDGE_PROBE
  global BRIDGE_P2P,BRIDGE_AVAILABLE,BRIDGE_OFFSETS,NETWORK,BRIDGE_SAME_RANKS,BRIDGE_CROSS_RANKS,BRIDGE_LOCAL_IDX,BRIDGE_PARTNER,BRIDGE_PARTNER_BASE,BRIDGE_SAME_BASES
  if CONTEXT is not None:raise RuntimeError('One NCCL memory session per process')
  CONTEXT=context
@@ -65,6 +65,7 @@ def initialize(context, arena_bytes, shadow=None, reserved_bytes=0, bridge_p2p=F
   if not network and not BRIDGE_P2P:raise ValueError('shadow segments need the GIN network session')
   if shadow.world!=world or shadow.rank!=rank:raise ValueError('shadow layout does not match the EP world')
   SHADOW=shadow
+  BRIDGE_PROBE=bool(bridge_probe)
   if shadow_segment_bytes is not None:
    if int(shadow_segment_bytes)<=0:raise ValueError(f"shadow_segment_bytes must be positive, got {shadow_segment_bytes}")
    SEGMENT=min((int(shadow_segment_bytes)+4095)//4096*4096,capacity)
@@ -185,16 +186,17 @@ def p2p_shadow_segment_bytes(tokens, hidden, topk, world, rank_local, push_shado
  sizes.append(tokens*co_k*hidden*2)
  return sum(page(n) for n in sizes)
 
-def p2p_capacity(tokens, hidden, topk, experts, world, rank_local, push_shadow=False):
+def p2p_capacity(tokens, hidden, topk, experts, world, rank_local, push_shadow=False, combine_k=None):
  # Inputs, BF16 top-k output, shared dispatch metadata, rank-combine flags.
  # Mirrors the public shared region layout; include per-region alignment slack.
+ co_k=topk if combine_k is None else int(combine_k)
  sizes=[tokens*hidden//2, tokens*hidden//16, tokens*topk*8,
-        tokens*topk*4, tokens*topk*hidden*2]
+        tokens*topk*4, tokens*co_k*hidden*2]
  if push_shadow:
   inputs=[tokens*hidden//2, tokens*((hidden//16+3)//4*4), tokens*topk*8, tokens*topk*4]
   # Push dispatch: one shadow of the (page-aligned) input span per EP rank.
   sizes.append(world*sum((n+4095)//4096*4096 for n in inputs))
- shared=experts*tokens*topk*4+experts*8+(experts//world)*8+34*world*4
+ shared=experts*tokens*4+experts*8+(experts//world)*8+34*world*4
  if rank_local:shared+=(2*world*tokens+world)*4
  sizes.append(shared+6*16)
  if rank_local:sizes.append((tokens+1)*world*4)

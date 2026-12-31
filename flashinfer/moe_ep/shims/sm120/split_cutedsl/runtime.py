@@ -1381,6 +1381,11 @@ class MegaMoESm120W4A8Frontend:
         elif spec.kernel.rank_local_combine:
             if rank_combine_ready is None:
                 raise RuntimeError("rank-local combine ready storage is missing")
+            if combine_bucket.shape[1] != self.config.num_topk:
+                raise RuntimeError(
+                    "compact same-NUMA combine_output requires fused scatter_k3; "
+                    "set MEGAMOE_XNUMA_COMPACT_SAME_NUMA_CO=0 for standalone K3"
+                )
             compiled_k3, runtime_k3 = compile_rank_local_combine(
                 combine_bucket,
                 rank_combine_ready,
@@ -1895,23 +1900,14 @@ def allocate_workspace(
             (bundle.shared_workspace_bytes for _, bundle in plans.values()),
             default=0,
         )
-        shared_co_bytes = (
-            config.max_tokens_per_rank * config.num_topk * config.hidden * 2
-        )
+        bucket_combine_k = {bucket: config.num_topk for bucket in plans}
         # Segment 0 allocation order:
         #   [inputs[:4] | (push_shadow) | shared_combine_output]  <-- shadowed prefix
         #   [output | shared_shared_workspace | per-bucket rank_combine_ready] <-- unshadowed tail
-        sizes = list(input4_sizes)
+        prefix_sizes = list(input4_sizes)
         if push_dispatch:
-            sizes.append(config.world_size * _push_stride(config))
-        inputs_and_push_bytes = sum(page_bytes(n) for n in sizes)
-        sizes.append(shared_co_bytes)
-        sizes.append(output_size)
-        if max_shared_ws_bytes > 0:
-            sizes.append(max_shared_ws_bytes)
-        for bucket, (spec, _bundle) in plans.items():
-            if spec.kernel.rank_local_combine:
-                sizes.append((bucket + 1) * config.world_size * 4)
+            prefix_sizes.append(config.world_size * _push_stride(config))
+        inputs_and_push_bytes = sum(page_bytes(n) for n in prefix_sizes)
         shadow = None
         reserved_bytes = 0
         shadow_segment_bytes = None
@@ -1922,8 +1918,10 @@ def allocate_workspace(
             from moe_sm120_mxfp4mxfp8_split.transport.nccl.shadow import ShadowLayout
             from moe_sm120_mxfp4mxfp8_split.transport.xnuma_layout import (
                 XnumaLayout,
+                select_xnuma_combine_k,
                 select_xnuma_compact_shadow_co,
                 select_xnuma_direct_ret,
+                select_xnuma_fuse_scatter_k3,
                 select_xnuma_tile_fwd,
             )
 
@@ -2023,6 +2021,7 @@ def allocate_workspace(
             # combine while smaller non-RLC decode buckets still use BF16 ret,
             # ensure region.ret_stride covers the largest non-RLC bucket too.
             min_ret_stride = 0
+            min_stage_stride = 0
             if any_rlc and not region_direct_ret:
                 for bucket, (spec, _bundle) in plans.items():
                     if spec.kernel.rank_local_combine:
@@ -2058,6 +2057,8 @@ def allocate_workspace(
                     )
                     if b_layout.ret_stride > min_ret_stride:
                         min_ret_stride = b_layout.ret_stride
+                    if b_layout.stage_stride > min_stage_stride:
+                        min_stage_stride = b_layout.stage_stride
             # One control-region placement for every bucket: commit words are
             # cumulative signal-adds keyed by address (done[j] expects a uniform
             # fsplit across every bucket sharing this epoch). It carries the
@@ -2080,6 +2081,7 @@ def allocate_workspace(
                 direct_ret=region_direct_ret,
                 fp8_combine=region_fp8_combine,
                 min_ret_stride=min_ret_stride,
+                min_stage_stride=min_stage_stride,
             )
             bridge_mode = _xnuma_bridge_p2p_mode(True)
             bridge_eligible = _is_single_node_symmetric_2numa(topology, shadow)
@@ -2157,6 +2159,45 @@ def allocate_workspace(
             workspace._xnuma_epoch = torch.full(
                 (1,), init_epoch, dtype=torch.int64, device="cuda"
             )
+            # P1-4: shrink same-NUMA segment-0 combine_output to [T, n_same, H]
+            # on non-bridge RLC buckets that fuse scatter+K3.
+            for bucket, (spec, _bundle) in plans.items():
+                b_rlc = bool(spec.kernel.rank_local_combine)
+                b_oc = workspace._xnuma_options[bucket][1]
+                b_tf = select_xnuma_tile_fwd(
+                    config.world_size, bucket, rlc=b_rlc, ocomb=b_oc
+                )
+                b_dr = select_xnuma_direct_ret(
+                    tile_fwd=b_tf, rlc=b_rlc, ocomb=b_oc, pack=False
+                )
+                b_bridge = bridge_p2p or (bucket in workspace._xnuma_bridge_offsets)
+                b_fuse = (not b_bridge) and select_xnuma_fuse_scatter_k3(
+                    bucket, config.world_size, config.hidden, ocomb=b_oc
+                )
+                b_compact_sh = select_xnuma_compact_shadow_co(rlc=b_rlc) and not b_bridge
+                bucket_combine_k[bucket] = select_xnuma_combine_k(
+                    rlc=b_rlc,
+                    ocomb=b_oc,
+                    direct_ret=b_dr,
+                    fuse_scatter_k3=b_fuse,
+                    compact_shadow_co=b_compact_sh,
+                    world=config.world_size,
+                    n_cross=shadow.num_cross,
+                    topk=config.num_topk,
+                )
+        max_co_rows = max(
+            (b * bucket_combine_k[b] for b in plans),
+            default=config.max_tokens_per_rank * config.num_topk,
+        )
+        shared_co_bytes = max_co_rows * config.hidden * 2
+        sizes = list(prefix_sizes)
+        sizes.append(shared_co_bytes)
+        sizes.append(output_size)
+        if max_shared_ws_bytes > 0:
+            sizes.append(max_shared_ws_bytes)
+        for bucket, (spec, _bundle) in plans.items():
+            if spec.kernel.rank_local_combine:
+                sizes.append((bucket + 1) * config.world_size * 4)
         session = create_session(
             rank=config.rank,
             world_size=config.world_size,
@@ -2200,7 +2241,7 @@ def allocate_workspace(
             # followed by UNSHADOWED output, shared_workspace, and per-bucket
             # rank_combine_ready.
             shared_co, co_root = sym_byte_view(
-                (config.max_tokens_per_rank, config.num_topk, config.hidden),
+                (max_co_rows, config.hidden),
                 torch.bfloat16,
                 session=session,
             )
@@ -2229,8 +2270,9 @@ def allocate_workspace(
                         session=session,
                     )
                     roots.append(rcr)
+                b_ck = bucket_combine_k[bucket]
                 workspace._symmetric_buffers[bucket] = (
-                    shared_co[:bucket],
+                    shared_co[: bucket * b_ck].view(bucket, b_ck, config.hidden),
                     shared_sw[: bundle.shared_workspace_bytes]
                     if shared_sw is not None
                     else sym_zeros((0,), torch.uint8, session=None),

@@ -1089,10 +1089,16 @@ class Sm120SwapABSwigluNvfp4Fc12Kernel:
             # the hidden dim to its codegen-time const but keep ``topk``
             # caller-supplied (lean = 1 const, MegaMoE = num_topk const,
             # both already folded by the caller) and ``token_max`` runtime.
+            fc2_output_hidden_static = (
+                self.rlc_hi_hidden
+                if getattr(self, "rlc_alias_hidden_elems", 0) > 0
+                and getattr(self, "rank_local_combine", False)
+                else hidden_static
+            )
             fc2_output = cute.make_tensor(
                 fc2_output.iterator,
                 cute.make_layout(
-                    (fc2_output.shape[0], fc2_output.shape[1], hidden_static),
+                    (fc2_output.shape[0], fc2_output.shape[1], fc2_output_hidden_static),
                     stride=fc2_output.stride,
                 ),
             )

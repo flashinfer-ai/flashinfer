@@ -84,7 +84,7 @@ from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Float32, Int32, Int64, T as mlir_T, dsl_user_op
 
-from .xnuma_layout import CSCR_SMALL, MAX_SCATTER_Q, SENDER_THREADS, TXC_STRIDE, XnumaLayout, select_xnuma_tile_fwd, select_xnuma_compact_shadow_co
+from .xnuma_layout import CSCR_SMALL, MAX_SCATTER_Q, SENDER_THREADS, TXC_STRIDE, XnumaLayout, select_xnuma_combine_k, select_xnuma_compact_shadow_co, select_xnuma_fuse_scatter_k3, select_xnuma_tile_fwd
 
 
 def _up4k(value: int) -> int:
@@ -458,6 +458,8 @@ class XnumaK2RlcConfig:
     cross_mask: int
     tokens_per_rank: int
     compact_shadow_co: bool = False
+    combine_k: int = 0
+    same_numa_slot: int = -1
 
 
 # Forwarder / scatter rows in flight per CTA from this many tokens per rank
@@ -535,7 +537,8 @@ class XnumaTransport:
                 or (layout.ocomb and not region.ocomb) or (layout.rflags and not region.rflags)
                 or (layout.rlc and not region.rlc)
                 or (layout.direct_ret != region.direct_ret)
-                or (region.ret_stride < layout.ret_stride)):
+                or (region.ret_stride < layout.ret_stride)
+                or (region.stage_stride < layout.stage_stride)):
             raise ValueError("xnuma region layout does not cover the call's dispatch / combine mode")
         self.region = region
         shadow = session.shadow
@@ -582,9 +585,43 @@ class XnumaTransport:
         co_hi = co_lo + combine.numel() * combine.element_size()
         if not (arena <= span_lo and span_hi <= self.reserved and (co_hi <= span_lo or co_lo >= span_hi)):
             raise RuntimeError("xnuma needs the input buffers contiguous in segment 0, disjoint from combine_output")
-        if tuple(combine.shape) != (layout.tokens_per_rank, layout.topk, layout.hidden) or combine.dtype != torch.bfloat16:
-            raise RuntimeError("xnuma expects a per-slot BF16 combine_output")
         self._compact_shadow_co = select_xnuma_compact_shadow_co(rlc=layout.rlc)
+        self._fuse_scatter_k3 = bool(allow_fused_k3) and select_xnuma_fuse_scatter_k3(
+            layout.tokens_per_rank, layout.world, layout.hidden, ocomb=layout.ocomb
+        )
+        _exp_combine_k = select_xnuma_combine_k(
+            rlc=layout.rlc,
+            ocomb=layout.ocomb,
+            direct_ret=layout.direct_ret,
+            fuse_scatter_k3=self._fuse_scatter_k3,
+            compact_shadow_co=self._compact_shadow_co,
+            world=layout.world,
+            n_cross=layout.n_cross,
+            topk=layout.topk,
+        )
+        _n_same = layout.world - layout.n_cross
+        _actual_ck = int(combine.shape[1]) if combine.ndim == 3 else -1
+        if (
+            combine.ndim != 3
+            or int(combine.shape[0]) != layout.tokens_per_rank
+            or int(combine.shape[2]) != layout.hidden
+            or combine.dtype != torch.bfloat16
+            or not (
+                _actual_ck == layout.topk
+                or (_exp_combine_k < layout.topk and _n_same <= _actual_ck <= layout.topk)
+            )
+        ):
+            raise RuntimeError(
+                f"xnuma expects a per-slot BF16 combine_output with dim-1 in ({_exp_combine_k}, {layout.topk}), got {tuple(combine.shape)}"
+            )
+        self._combine_k = _actual_ck
+        self._compact_same_numa_co = _actual_ck < layout.topk
+        _same_mask = ((1 << layout.world) - 1) ^ sum(1 << p for p in self.cross)
+        self._same_numa_slot = (
+            bin(_same_mask & ((1 << self.rank) - 1)).count("1")
+            if self._compact_same_numa_co
+            else -1
+        )
         shadow_co_bytes = (
             layout.tokens_per_rank * layout.hidden * 2
             if self._compact_shadow_co
@@ -673,16 +710,7 @@ class XnumaTransport:
         # Zero-copy scatter_index + scatter_k3 combine (Opt 2c): eliminates the
         # ret -> combine_output BF16 copy for large non-OC decode/prefill sizes
         # (both plain and rank_local_combine).
-        _fuse_env = os.environ.get("MEGAMOE_XNUMA_FUSE_SCATTER_K3", "").strip().lower()
-        if _fuse_env in ("0", "false", "no", "off"):
-            _fuse_req = False
-        elif _fuse_env in ("1", "true", "yes", "on"):
-            _fuse_req = not layout.ocomb
-        else:
-            _fuse_req = (not layout.ocomb) and (
-                layout.tokens_per_rank >= 128 or layout.world >= 16
-            )
-        self._fuse_scatter_k3 = bool(allow_fused_k3) and _fuse_req and layout.hidden % 8 == 0
+        # self._fuse_scatter_k3 already resolved above via select_xnuma_fuse_scatter_k3.
         self._fused_k3_output_ptr = 0
         self.ret_ptrs = (
             torch.zeros((layout.max_routes,), dtype=torch.int64, device="cuda")
@@ -842,6 +870,8 @@ class XnumaTransport:
             epoch_addr=int(self.epoch.data_ptr()),
             cross_mask=sum(1 << p for p in self.cross), tokens_per_rank=L.tokens_per_rank,
             compact_shadow_co=self._compact_shadow_co,
+            combine_k=self._combine_k,
+            same_numa_slot=self._same_numa_slot,
         )
 
     def k2_tile_fwd_config(self):
@@ -879,9 +909,13 @@ class XnumaTransport:
         ROW, SLOT, MAXR = L.row_bytes, L.slot_bytes, L.max_routes
         FP8_COMBINE = bool(L.fp8_combine)
         COMPACT_SHADOW_CO = bool(self._compact_shadow_co)
+        COMBINE_K = int(self._combine_k)
+        SAME_MASK = ((1 << L.world) - 1) ^ sum(1 << p for p in self.cross)
         H = L.hidden
         FP8_NBLK = H // 32
-        STRIDE = RG.ret_stride  # return / stage slot stride (shared-region placement)
+        STRIDE = RG.ret_stride  # return slot stride (shared-region placement)
+        STAGE_STRIDE = RG.stage_stride  # send-stage stride (shared-region placement)
+        STAGE_RING = L.effective_stage_ring_slots
         DIRECT_RET = bool(L.direct_ret)
         REGIONS = self.input_regions
         SPAN_LO, SPAN_B = self.span_lo, self.span_bytes
@@ -2704,7 +2738,7 @@ class XnumaTransport:
             else:
                 scr = cute.make_tensor(ptr(Int32, Int64(A["fscr"]) + Int64(b) * Int64(L.scratch_bytes), 4), cute.make_layout(E + 2))
             shadow_comb = tbl(j, 4)
-            stage = Int64(A["stage"]) + Int64(b) * Int64(STRIDE)
+            stage = Int64(A["stage"]) + Int64(b) * Int64(STAGE_STRIDE)
             ret_base = tbl(j, 5) + Int64(h) * Int64(STRIDE)
             sent = Int64(half_masks[0])
             for hh in cutlass.range_constexpr(1, FS):
@@ -2861,7 +2895,7 @@ class XnumaTransport:
                     m = cute.arch.load(mp, Int64, sem="acquire", scope="gpu")
             cute.arch.barrier(barrier_id=0, number_of_threads=128)
             shadow_comb = tbl(j, 4)
-            stage = Int64(A["stage"]) + Int64(b) * Int64(STRIDE)
+            stage = Int64(A["stage"]) + Int64(b) * Int64(STAGE_STRIDE)
             ret_base = tbl(j, 5) + Int64(h) * Int64(STRIDE)
             tag = epoch & Int64(0xFFFFFFFF)
             counts_base = cute.arch.load(ptr(Int64, Int64(RLC_COUNTS), 8), Int64, sem="relaxed", scope="gpu")
@@ -2886,6 +2920,7 @@ class XnumaTransport:
                 nmine = (D - h + Int32(FS - 1)) // Int32(FS)
             word = Int64(A["txf"]) + Int64(b) * Int64(8)
             i = Int32(0)
+            rpos = Int32(0)
             committed = Int32(0)
             sr_m0 = (nmine * Int32(3)) // Int32(4)
             sr_m1 = (nmine * Int32(7)) // Int32(8)
@@ -2895,8 +2930,18 @@ class XnumaTransport:
             if sr_next < Int32(32):
                 sr_next = Int32(32)
             while i < nmine:
+                if cutlass.const_expr(STAGE_RING > 0):
+                    if rpos >= Int32(STAGE_RING):
+                        gin.quiet(fw)
+                        cute.arch.barrier(barrier_id=0, number_of_threads=128)
+                        rpos = Int32(0)
                 if tid == Int32(0):
                     n = Int32(0)
+                    max_n = Int32(RLC_SMEM_B)
+                    if cutlass.const_expr(STAGE_RING > 0):
+                        rem_r = Int32(STAGE_RING) - rpos
+                        if rem_r < max_n:
+                            max_n = rem_r
                     go = Int32(1)
                     while go == Int32(1):
                         e = cute.arch.load(
@@ -2908,13 +2953,14 @@ class XnumaTransport:
                             n = n + Int32(1)
                             if i + n >= nmine:
                                 go = Int32(0)
-                            if n >= Int32(RLC_SMEM_B):
+                            if n >= max_n:
                                 go = Int32(0)
                         else:
                             go = Int32(0)
                     s_scr[RLC_SMEM_B] = n
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 n_all = s_scr[RLC_SMEM_B]
+                st_base = rpos if cutlass.const_expr(STAGE_RING > 0) else i
                 k = Int32(0)
                 if cutlass.const_expr(FP8_COMBINE):
                     if cutlass.const_expr(RB_COPY > 1):
@@ -2923,7 +2969,7 @@ class XnumaTransport:
                             srcs = []
                             for rr in cutlass.range_constexpr(RB_COPY):
                                 v = Int64(s_scr[k + Int32(rr)])
-                                slot = stage + Int64(i + k + Int32(rr)) * Int64(SLOT)
+                                slot = stage + Int64(st_base + k + Int32(rr)) * Int64(SLOT)
                                 if tid == Int32(0):
                                     cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                                 dsts.append(slot + Int64(16))
@@ -2933,7 +2979,7 @@ class XnumaTransport:
                             k = k + Int32(RB_COPY)
                     while k < n_all:
                         v = Int64(s_scr[k])
-                        slot = stage + Int64(i + k) * Int64(SLOT)
+                        slot = stage + Int64(st_base + k) * Int64(SLOT)
                         if tid == Int32(0):
                             cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                         row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
@@ -2946,7 +2992,7 @@ class XnumaTransport:
                             srcs = []
                             for rr in cutlass.range_constexpr(RB_COPY):
                                 v = Int64(s_scr[k + Int32(rr)])
-                                slot = stage + Int64(i + k + Int32(rr)) * Int64(SLOT)
+                                slot = stage + Int64(st_base + k + Int32(rr)) * Int64(SLOT)
                                 if tid == Int32(0):
                                     cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                                 dsts.append(slot + Int64(16))
@@ -2956,7 +3002,7 @@ class XnumaTransport:
                             k = k + Int32(RB_COPY)
                     while k < n_all:
                         v = Int64(s_scr[k])
-                        slot = stage + Int64(i + k) * Int64(SLOT)
+                        slot = stage + Int64(st_base + k) * Int64(SLOT)
                         if tid == Int32(0):
                             cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                         row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
@@ -2980,7 +3026,7 @@ class XnumaTransport:
                             gin.put_fused(
                                 fw,
                                 u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                u8(stage + Int64(i) * Int64(SLOT), nbytes),
+                                u8(stage + Int64(st_base) * Int64(SLOT), nbytes),
                                 cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
                                 cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
                                 source,
@@ -3001,7 +3047,7 @@ class XnumaTransport:
                             gin.put_fused(
                                 fw,
                                 u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                u8(stage + Int64(i) * Int64(SLOT), nbytes),
+                                u8(stage + Int64(st_base) * Int64(SLOT), nbytes),
                                 cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
                                 cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
                                 source,
@@ -3021,7 +3067,7 @@ class XnumaTransport:
                             pstamp(tid, "fwd_first_put")
                             pstamp(tid, "fwd_last_put")
                             gin.put_nbi_block(fw, u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                              u8(stage + Int64(i) * Int64(SLOT), nbytes), source)
+                                              u8(stage + Int64(st_base) * Int64(SLOT), nbytes), source)
                     elif cutlass.const_expr(FWD_FUSED_COMMIT):
                         if i + n_all == nmine:
                             if tid == Int32(0):
@@ -3033,7 +3079,7 @@ class XnumaTransport:
                             gin.put_fused(
                                 fw,
                                 u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                u8(stage + Int64(i) * Int64(SLOT), nbytes),
+                                u8(stage + Int64(st_base) * Int64(SLOT), nbytes),
                                 cute.make_tensor(ptr(Int64, tbl(j, 6), 8), cute.make_layout(1)),
                                 cute.make_tensor(ptr(Int64, word, 8), cute.make_layout(1)),
                                 source,
@@ -3045,16 +3091,18 @@ class XnumaTransport:
                             pstamp(tid, "fwd_first_put")
                             pstamp(tid, "fwd_last_put")
                             gin.put_nbi_block(fw, u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                              u8(stage + Int64(i) * Int64(SLOT), nbytes), source)
+                                              u8(stage + Int64(st_base) * Int64(SLOT), nbytes), source)
                     else:
                         cute.arch.fence_acq_rel_sys()
                         cute.arch.barrier(barrier_id=0, number_of_threads=128)
                         pstamp(tid, "fwd_first_put")
                         pstamp(tid, "fwd_last_put")
                         gin.put_nbi_block(fw, u8(ret_base + Int64(i) * Int64(SLOT), nbytes),
-                                          u8(stage + Int64(i) * Int64(SLOT), nbytes), source)
+                                          u8(stage + Int64(st_base) * Int64(SLOT), nbytes), source)
                 cute.arch.barrier(barrier_id=0, number_of_threads=128)
                 i = i + n_all
+                if cutlass.const_expr(STAGE_RING > 0):
+                    rpos = rpos + n_all
             if committed == Int32(0):
                 gin.fence()
                 if tid == Int32(0):
@@ -3151,7 +3199,7 @@ class XnumaTransport:
             scr = cute.make_tensor(ptr(Int32, Int64(A["fscr"]) + Int64(b) * Int64(L.scratch_bytes), 4),
                                    cute.make_layout(OC_B + 8))
             shadow_comb = tbl(j, 4)
-            stage = Int64(A["stage"]) + Int64(b) * Int64(STRIDE)
+            stage = Int64(A["stage"]) + Int64(b) * Int64(STAGE_STRIDE)
             ret_base = tbl(j, 5) + Int64(h) * Int64(STRIDE)
             # Expert of every local route of my tokens (unique per (token, slot)).
             for e in cutlass.range_constexpr(E):
@@ -3338,7 +3386,7 @@ class XnumaTransport:
                 cute.make_layout(TILE_FWD_B + 2),
             )
             shadow_comb = tbl(j, 4)
-            stage = Int64(A["stage"]) + Int64(b) * Int64(STRIDE)
+            stage = Int64(A["stage"]) + Int64(b) * Int64(STAGE_STRIDE)
             ret_base = tbl(j, 5) + Int64(h) * Int64(STRIDE)
             tag = epoch & Int64(0xFFFFFFFF)
             i = Int32(0)
@@ -3560,7 +3608,7 @@ class XnumaTransport:
             if cutlass.const_expr(OC):
                 forwarder_oc_kernel().launch(grid=[N * FS, 1, 1], block=[128, 1, 1], stream=stream)
             elif cutlass.const_expr(RLC):
-                forwarder_rlc_kernel().launch(grid=[N * FS, 1, 1], block=[128, 1, 1], stream=stream)
+                forwarder_rlc_kernel().launch(grid=[N * FS, 1, 1], block=[128, 1, 1], min_blocks_per_mp=3, stream=stream)
             elif cutlass.const_expr(TILE_FWD):
                 forwarder_tile_kernel().launch(grid=[N * FS, 1, 1], block=[128, 1, 1], stream=stream)
             else:
@@ -4203,12 +4251,15 @@ class XnumaTransport:
                         for rk in cutlass.range_constexpr(WORLD):
                             sl_rk = owner_slot[rk]
                             if sl_rk >= Int32(0):
+                                _is_c = 1 if ((cross_mask >> rk) & 1) else 0
+                                _same_idx = bin(SAME_MASK & ((1 << rk) - 1)).count("1")
                                 for ci in cutlass.range_constexpr(TOPK):
                                     if Int32(ci) == nact:
-                                        act_slot[ci] = sl_rk
-                                        act_cross[ci] = Int32(
-                                            1 if ((cross_mask >> rk) & 1) else 0
-                                        )
+                                        if cutlass.const_expr(COMBINE_K < TOPK and _is_c == 0):
+                                            act_slot[ci] = Int32(_same_idx)
+                                        else:
+                                            act_slot[ci] = sl_rk
+                                        act_cross[ci] = Int32(_is_c)
                                 nact = nact + Int32(1)
                         if cutlass.const_expr(FP8_COMBINE):
                             rk_regs = [
@@ -4225,7 +4276,7 @@ class XnumaTransport:
                                     if Int32(ci) < nact and act_cross[ci] == Int32(0):
                                         raddr = (
                                             Int64(CO)
-                                            + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                            + Int64(token_idx * Int32(COMBINE_K) + act_slot[ci])
                                             * Int64(ROW)
                                         )
                                         in_t = cute.make_tensor(
@@ -4253,7 +4304,7 @@ class XnumaTransport:
                                         else:
                                             raddr = (
                                                 Int64(CO)
-                                                + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                                + Int64(token_idx * Int32(COMBINE_K) + act_slot[ci])
                                                 * Int64(ROW)
                                             )
                                             in_t = cute.make_tensor(
@@ -4296,7 +4347,7 @@ class XnumaTransport:
                                     if Int32(ci) < nact and act_cross[ci] == Int32(0):
                                         raddr = (
                                             Int64(CO)
-                                            + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                            + Int64(token_idx * Int32(COMBINE_K) + act_slot[ci])
                                             * Int64(ROW)
                                         )
                                         in_t = cute.make_tensor(
@@ -4333,7 +4384,7 @@ class XnumaTransport:
                                         else:
                                             raddr = (
                                                 Int64(CO)
-                                                + Int64(token_idx * Int32(TOPK) + act_slot[ci])
+                                                + Int64(token_idx * Int32(COMBINE_K) + act_slot[ci])
                                                 * Int64(ROW)
                                             )
                                         in_t = cute.make_tensor(
@@ -4686,11 +4737,26 @@ class XnumaTransport:
                                                         sem="acquire",
                                                         scope="sys",
                                                     )
-                                            raddr_rk = (
-                                                Int64(CO)
-                                                + Int64(tok_loc * Int32(TOPK) + sl_rk)
-                                                * Int64(ROW)
-                                            )
+                                            if cutlass.const_expr(COMBINE_K == 1):
+                                                raddr_rk = Int64(CO) + Int64(tok_loc) * Int64(ROW)
+                                            elif cutlass.const_expr(COMBINE_K < TOPK):
+                                                same_sl = Int32(
+                                                    cute.arch.popc(
+                                                        Int32(SAME_MASK)
+                                                        & ((Int32(1) << tid) - Int32(1))
+                                                    )
+                                                )
+                                                raddr_rk = (
+                                                    Int64(CO)
+                                                    + Int64(tok_loc * Int32(COMBINE_K) + same_sl)
+                                                    * Int64(ROW)
+                                                )
+                                            else:
+                                                raddr_rk = (
+                                                    Int64(CO)
+                                                    + Int64(tok_loc * Int32(TOPK) + sl_rk)
+                                                    * Int64(ROW)
+                                                )
                                 if cutlass.const_expr(FP8_COMBINE):
                                     hit_i = Int32(0)
                                     hit_c = Int32(0)
@@ -4818,13 +4884,27 @@ class XnumaTransport:
                                                             sem="acquire",
                                                             scope="sys",
                                                         )
-                                                ra = (
-                                                    Int64(CO)
-                                                    + Int64(
-                                                        tok_loc * Int32(TOPK) + sl_rk
+                                                if cutlass.const_expr(COMBINE_K == 1):
+                                                    ra = Int64(CO) + Int64(tok_loc) * Int64(ROW)
+                                                elif cutlass.const_expr(COMBINE_K < TOPK):
+                                                    same_sl2 = Int32(
+                                                        bin(SAME_MASK & ((1 << rk) - 1)).count("1")
                                                     )
-                                                    * Int64(ROW)
-                                                )
+                                                    ra = (
+                                                        Int64(CO)
+                                                        + Int64(
+                                                            tok_loc * Int32(COMBINE_K) + same_sl2
+                                                        )
+                                                        * Int64(ROW)
+                                                    )
+                                                else:
+                                                    ra = (
+                                                        Int64(CO)
+                                                        + Int64(
+                                                            tok_loc * Int32(TOPK) + sl_rk
+                                                        )
+                                                        * Int64(ROW)
+                                                    )
                                             s_raddr[n_i] = ra
                                             n_i = n_i + Int32(1)
                                 n_tot = n_i

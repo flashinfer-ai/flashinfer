@@ -63,18 +63,20 @@ def _store_fragment(peer_words, h, values):
 
 @cute.jit
 def _fixed_reduce(route_words, peer_words, first, second, chunk_base, lane,
-                  chunk_hidden: cutlass.Constexpr, count: cutlass.Constexpr):
+                  chunk_hidden: cutlass.Constexpr, count: cutlass.Constexpr,
+                  src_chunk_base=None):
+    src_base = chunk_base if cutlass.const_expr(src_chunk_base is None) else src_chunk_base
     source = cute.make_rmem_tensor((16, count, 2), cutlass.BFloat16)
     values = cute.make_rmem_tensor((16, 2), Float32)
     for offset in cutlass.range(0, chunk_hidden, 512):
         # Issue both independent fragments before the first reduce/store.
         for b in cutlass.range_constexpr(2):
-            h = chunk_base + offset + b * 256 + (lane % 16) * 8
+            hs = src_base + offset + b * 256 + (lane % 16) * 8
             for c in cutlass.range_constexpr(count):
                 src_offset = first
                 if cutlass.const_expr(c == 1):
                     src_offset = second
-                _load_fragment(route_words, src_offset, h, source[None, c, b])
+                _load_fragment(route_words, src_offset, hs, source[None, c, b])
         values.fill(Float32(0.0))
         for b in cutlass.range_constexpr(2):
             for c in cutlass.range_constexpr(count):
@@ -87,7 +89,9 @@ def _fixed_reduce(route_words, peer_words, first, second, chunk_base, lane,
 @cute.jit
 def _dense_reduce(route_output, peer_row, mapping, key, lane, chunk_base,
                   hidden: cutlass.Constexpr, pool_capacity: cutlass.Constexpr,
-                  topk: cutlass.Constexpr, chunk_hidden: cutlass.Constexpr):
+                  topk: cutlass.Constexpr, chunk_hidden: cutlass.Constexpr,
+                  src_chunk_base=None):
+    src_base = chunk_base if cutlass.const_expr(src_chunk_base is None) else src_chunk_base
     # Keep original top-k order and zero additions for count >= 3.
     offset_dtype: cutlass.Constexpr = (
         Int32 if pool_capacity * (hidden // 4) < (1 << 31) else Int64
@@ -104,12 +108,12 @@ def _dense_reduce(route_output, peer_row, mapping, key, lane, chunk_base,
         for pair in cutlass.range_constexpr((topk + 1) // 2):
             source.fill(cutlass.BFloat16(0.0))
             for b in cutlass.range_constexpr(2):
-                h = chunk_base + offset + b * 256 + (lane % 16) * 8
+                hs = src_base + offset + b * 256 + (lane % 16) * 8
                 for item in cutlass.range_constexpr(2):
                     if cutlass.const_expr(pair * 2 + item < topk):
                         if offsets[pair * 2 + item] >= 0:
                             _load_fragment(route_words, offsets[pair * 2 + item],
-                                           h, source[None, item, b])
+                                           hs, source[None, item, b])
             for b in cutlass.range_constexpr(2):
                 for item in cutlass.range_constexpr(2):
                     if cutlass.const_expr(pair * 2 + item < topk):
@@ -124,7 +128,7 @@ def _dense_reduce(route_output, peer_row, mapping, key, lane, chunk_base,
 def reduce_owner_partial(route_output, peer_row, mapping, plans, key, lane,
                          chunk_base, hidden: cutlass.Constexpr,
                          pool_capacity: cutlass.Constexpr, topk: cutlass.Constexpr,
-                         chunk_hidden: cutlass.Constexpr):
+                         chunk_hidden: cutlass.Constexpr, src_chunk_base=None):
     # Called only for a last-contributor winner, hence count >= 1. Source
     # count release/admission and the existing completion acquire order all
     # plan/map/payload reads. Bases/rows are 16-byte aligned; host layout
@@ -143,20 +147,23 @@ def reduce_owner_partial(route_output, peer_row, mapping, plans, key, lane,
         peer_words = cute.recast_ptr(peer_row.iterator, dtype=Int64)
         if count == 1:
             _fixed_reduce(route_words, peer_words, first, second, chunk_base, lane,
-                          chunk_hidden, 1)
+                          chunk_hidden, 1, src_chunk_base=src_chunk_base)
         else:
             _fixed_reduce(route_words, peer_words, first, second, chunk_base, lane,
-                          chunk_hidden, 2)
+                          chunk_hidden, 2, src_chunk_base=src_chunk_base)
     else:
         _dense_reduce(route_output, peer_row, mapping, key, lane, chunk_base,
-                      hidden, pool_capacity, topk, chunk_hidden)
+                      hidden, pool_capacity, topk, chunk_hidden,
+                      src_chunk_base=src_chunk_base)
 
 
 @cute.jit
 def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                       hidden: cutlass.Constexpr, pool_capacity: cutlass.Constexpr,
-                      topk: cutlass.Constexpr, chunk_hidden: cutlass.Constexpr):
+                      topk: cutlass.Constexpr, chunk_hidden: cutlass.Constexpr,
+                      src_chunk_base=None):
     """Whole-warp 128-bit coalesced BF16 reducer for chunk_hidden % 256 == 0 (e.g. H=5120)."""
+    src_base = chunk_base if cutlass.const_expr(src_chunk_base is None) else src_chunk_base
     offset_dtype: cutlass.Constexpr = (
         Int32 if pool_capacity * (hidden // 4) < (1 << 31) else Int64
     )
@@ -183,8 +190,8 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
         buf = cute.make_rmem_tensor((8, n_steps), cutlass.BFloat16)
         buf_i32 = cute.recast_tensor(buf, Int32)
         for st in cutlass.range_constexpr(n_steps):
-            h = chunk_base + Int32(st * 256) + lane * Int32(8)
-            d0, d1, d2, d3 = _load128((route_words + r0 + offset_dtype(h // 4)).toint())
+            hs = src_base + Int32(st * 256) + lane * Int32(8)
+            d0, d1, d2, d3 = _load128((route_words + r0 + offset_dtype(hs // 4)).toint())
             buf_i32[0, st] = d0
             buf_i32[1, st] = d1
             buf_i32[2, st] = d2
@@ -204,9 +211,9 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
         s1_i32 = cute.recast_tensor(s1, Int32)
         for ps in cutlass.range_constexpr(pair_steps):
             for b in cutlass.range_constexpr(2):
-                h = chunk_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
-                a0, a1, a2, a3 = _load128((route_words + r0 + offset_dtype(h // 4)).toint())
-                b0, b1, b2, b3 = _load128((route_words + r1 + offset_dtype(h // 4)).toint())
+                hs = src_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
+                a0, a1, a2, a3 = _load128((route_words + r0 + offset_dtype(hs // 4)).toint())
+                b0, b1, b2, b3 = _load128((route_words + r1 + offset_dtype(hs // 4)).toint())
                 s0_i32[0, b] = a0
                 s0_i32[1, b] = a1
                 s0_i32[2, b] = a2
@@ -223,8 +230,9 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                           s0_i32[0, b], s0_i32[1, b], s0_i32[2, b], s0_i32[3, b])
         if cutlass.const_expr(rem_step == 1):
             h = chunk_base + Int32(pair_steps * 512) + lane * Int32(8)
-            a0, a1, a2, a3 = _load128((route_words + r0 + offset_dtype(h // 4)).toint())
-            b0, b1, b2, b3 = _load128((route_words + r1 + offset_dtype(h // 4)).toint())
+            hs = src_base + Int32(pair_steps * 512) + lane * Int32(8)
+            a0, a1, a2, a3 = _load128((route_words + r0 + offset_dtype(hs // 4)).toint())
+            b0, b1, b2, b3 = _load128((route_words + r1 + offset_dtype(hs // 4)).toint())
             s0_i32[0, 0] = a0
             s0_i32[1, 0] = a1
             s0_i32[2, 0] = a2
@@ -249,13 +257,13 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
             for pair in cutlass.range_constexpr((topk + 1) // 2):
                 src.fill(cutlass.BFloat16(0.0))
                 for b in cutlass.range_constexpr(2):
-                    h = chunk_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
+                    hs = src_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
                     for item in cutlass.range_constexpr(2):
                         if cutlass.const_expr(pair * 2 + item < topk):
                             route_offset = offsets[pair * 2 + item]
                             if route_offset >= offset_dtype(0):
                                 words = cute.recast_tensor(src[None, item, b], Int32)
-                                d0, d1, d2, d3 = _load128((route_words + route_offset + offset_dtype(h // 4)).toint())
+                                d0, d1, d2, d3 = _load128((route_words + route_offset + offset_dtype(hs // 4)).toint())
                                 words[0] = d0
                                 words[1] = d1
                                 words[2] = d2
@@ -273,6 +281,7 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                           packed_i32[0, b], packed_i32[1, b], packed_i32[2, b], packed_i32[3, b])
         if cutlass.const_expr(rem_step == 1):
             h = chunk_base + Int32(pair_steps * 512) + lane * Int32(8)
+            hs = src_base + Int32(pair_steps * 512) + lane * Int32(8)
             values.fill(Float32(0.0))
             for pair in cutlass.range_constexpr((topk + 1) // 2):
                 src.fill(cutlass.BFloat16(0.0))
@@ -281,7 +290,7 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                         route_offset = offsets[pair * 2 + item]
                         if route_offset >= offset_dtype(0):
                             words = cute.recast_tensor(src[None, item, 0], Int32)
-                            d0, d1, d2, d3 = _load128((route_words + route_offset + offset_dtype(h // 4)).toint())
+                            d0, d1, d2, d3 = _load128((route_words + route_offset + offset_dtype(hs // 4)).toint())
                             words[0] = d0
                             words[1] = d1
                             words[2] = d2

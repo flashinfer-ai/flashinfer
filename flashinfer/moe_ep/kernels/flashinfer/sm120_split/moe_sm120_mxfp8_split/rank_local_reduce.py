@@ -32,7 +32,9 @@ def store128(addr: Int64, a: Int32, b: Int32, c: Int32, d: Int32, *, loc=None, i
 @cute.jit
 def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                       hidden: cutlass.Constexpr, pool_capacity: cutlass.Constexpr,
-                      topk: cutlass.Constexpr, chunk_hidden: cutlass.Constexpr):
+                      topk: cutlass.Constexpr, chunk_hidden: cutlass.Constexpr,
+                      src_chunk_base=None):
+    src_base = chunk_base if cutlass.const_expr(src_chunk_base is None) else src_chunk_base
     offset_dtype: cutlass.Constexpr = (
         Int32 if pool_capacity * (hidden // 4) < (1 << 31) else Int64
     )
@@ -62,8 +64,8 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
         buf = cute.make_rmem_tensor((8, n_steps), cutlass.BFloat16)
         buf_i32 = cute.recast_tensor(buf, Int32)
         for st in cutlass.range_constexpr(n_steps):
-            h = chunk_base + Int32(st * 256) + lane * Int32(8)
-            d0, d1, d2, d3 = load128((route_words + r0 + offset_dtype(h // 4)).toint())
+            hs = src_base + Int32(st * 256) + lane * Int32(8)
+            d0, d1, d2, d3 = load128((route_words + r0 + offset_dtype(hs // 4)).toint())
             buf_i32[0, st] = d0
             buf_i32[1, st] = d1
             buf_i32[2, st] = d2
@@ -85,9 +87,9 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
         s1_i32 = cute.recast_tensor(s1, Int32)
         for ps in cutlass.range_constexpr(pair_steps):
             for b in cutlass.range_constexpr(2):
-                h = chunk_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
-                a0, a1, a2, a3 = load128((route_words + r0 + offset_dtype(h // 4)).toint())
-                b0, b1, b2, b3 = load128((route_words + r1 + offset_dtype(h // 4)).toint())
+                hs = src_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
+                a0, a1, a2, a3 = load128((route_words + r0 + offset_dtype(hs // 4)).toint())
+                b0, b1, b2, b3 = load128((route_words + r1 + offset_dtype(hs // 4)).toint())
                 s0_i32[0, b] = a0
                 s0_i32[1, b] = a1
                 s0_i32[2, b] = a2
@@ -104,8 +106,9 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                          s0_i32[0, b], s0_i32[1, b], s0_i32[2, b], s0_i32[3, b])
         if cutlass.const_expr(rem_step == 1):
             h = chunk_base + Int32(pair_steps * 512) + lane * Int32(8)
-            a0, a1, a2, a3 = load128((route_words + r0 + offset_dtype(h // 4)).toint())
-            b0, b1, b2, b3 = load128((route_words + r1 + offset_dtype(h // 4)).toint())
+            hs = src_base + Int32(pair_steps * 512) + lane * Int32(8)
+            a0, a1, a2, a3 = load128((route_words + r0 + offset_dtype(hs // 4)).toint())
+            b0, b1, b2, b3 = load128((route_words + r1 + offset_dtype(hs // 4)).toint())
             s0_i32[0, 0] = a0
             s0_i32[1, 0] = a1
             s0_i32[2, 0] = a2
@@ -132,13 +135,13 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
             for pair in cutlass.range_constexpr((topk + 1) // 2):
                 src.fill(cutlass.BFloat16(0.0))
                 for b in cutlass.range_constexpr(2):
-                    h = chunk_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
+                    hs = src_base + Int32((ps * 2 + b) * 256) + lane * Int32(8)
                     for item in cutlass.range_constexpr(2):
                         if cutlass.const_expr(pair * 2 + item < topk):
                             route_offset = offsets[pair * 2 + item]
                             if route_offset >= offset_dtype(0):
                                 words = cute.recast_tensor(src[None, item, b], Int32)
-                                d0, d1, d2, d3 = load128((route_words + route_offset + offset_dtype(h // 4)).toint())
+                                d0, d1, d2, d3 = load128((route_words + route_offset + offset_dtype(hs // 4)).toint())
                                 words[0] = d0
                                 words[1] = d1
                                 words[2] = d2
@@ -156,6 +159,7 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                          packed_i32[0, b], packed_i32[1, b], packed_i32[2, b], packed_i32[3, b])
         if cutlass.const_expr(rem_step == 1):
             h = chunk_base + Int32(pair_steps * 512) + lane * Int32(8)
+            hs = src_base + Int32(pair_steps * 512) + lane * Int32(8)
             values.fill(cutlass.Float32(0.0))
             for pair in cutlass.range_constexpr((topk + 1) // 2):
                 src.fill(cutlass.BFloat16(0.0))
@@ -164,7 +168,7 @@ def reduce_whole_warp(route_output, peer_row, mapping, key, lane, chunk_base,
                         route_offset = offsets[pair * 2 + item]
                         if route_offset >= offset_dtype(0):
                             words = cute.recast_tensor(src[None, item, 0], Int32)
-                            d0, d1, d2, d3 = load128((route_words + route_offset + offset_dtype(h // 4)).toint())
+                            d0, d1, d2, d3 = load128((route_words + route_offset + offset_dtype(hs // 4)).toint())
                             words[0] = d0
                             words[1] = d1
                             words[2] = d2

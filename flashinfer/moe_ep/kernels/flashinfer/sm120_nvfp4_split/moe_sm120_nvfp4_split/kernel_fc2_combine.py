@@ -173,17 +173,47 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                         local_row.iterator, md.src_rank
                     )
                 else:
-                    store_token = pool_token
                     if cutlass.const_expr(
-                        (self.token_back_by_dispatch or self.rank_local_combine)
-                        and self.pool_token_capacity * self.hidden >= (1 << 31)
+                        self.rank_local_combine and self.rlc_alias_hidden_elems > 0
                     ):
-                        store_token = cutlass.Int64(pool_token)
-                    row_ptr = cute.slice_(
-                        fc2_output, (store_token, 0, None)
-                    ).iterator
-                dst = row_ptr + hidden_base + vec * cutlass.Int32(8)
-                _store128(dst.toint(), w0, w1, w2, w3)
+                        alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                        if hidden_base < alias_h:
+                            dst_addr = (
+                                token_comm_args.fc1_input_token_buffer.iterator.toint()
+                                + (
+                                    cutlass.Int64(pool_token) * cutlass.Int64(self.rlc_alias_hidden_elems)
+                                    + cutlass.Int64(hidden_base + vec * cutlass.Int32(8))
+                                ) * cutlass.Int64(2)
+                            )
+                            _store128(dst_addr, w0, w1, w2, w3)
+                        else:
+                            dst_addr = (
+                                fc2_output.iterator.toint()
+                                + (
+                                    cutlass.Int64(pool_token) * cutlass.Int64(self.rlc_hi_hidden)
+                                    + cutlass.Int64(hidden_base - alias_h + vec * cutlass.Int32(8))
+                                ) * cutlass.Int64(2)
+                            )
+                            _store128(dst_addr, w0, w1, w2, w3)
+                    else:
+                        store_token = pool_token
+                        if cutlass.const_expr(
+                            (self.token_back_by_dispatch or self.rank_local_combine)
+                            and self.pool_token_capacity * self.hidden >= (1 << 31)
+                        ):
+                            store_token = cutlass.Int64(pool_token)
+                        row_ptr = cute.slice_(
+                            fc2_output, (store_token, 0, None)
+                        ).iterator
+                        dst = row_ptr + hidden_base + vec * cutlass.Int32(8)
+                        _store128(dst.toint(), w0, w1, w2, w3)
+                if cutlass.const_expr(
+                    token_comm_args is not None
+                    and (not self.token_back_by_dispatch)
+                    and (not self.rank_local_combine)
+                ):
+                    dst = row_ptr + hidden_base + vec * cutlass.Int32(8)
+                    _store128(dst.toint(), w0, w1, w2, w3)
         cute.arch.barrier(
             barrier_id=self.epilog_sync_bar_id,
             number_of_threads=num_threads,
@@ -355,16 +385,24 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 if cutlass.const_expr(
                                     xrlc_w is not None and xrlc_w.compact_shadow_co
                                 ):
+                                    _ck_w = xrlc_w.combine_k if xrlc_w.combine_k > 0 else self.num_topk
                                     if (
                                         (cutlass.Int32(xrlc_w.cross_mask) >> whole_rank)
                                         & cutlass.Int32(1)
                                     ) != cutlass.Int32(0):
-                                        w_row_t = whole_token // cutlass.Int32(self.num_topk)
-                                        w_row_s = whole_token % cutlass.Int32(self.num_topk)
+                                        if cutlass.const_expr(_ck_w == 1):
+                                            w_row_t = whole_token
+                                            w_row_s = cutlass.Int32(0)
+                                        else:
+                                            w_row_t = whole_token // cutlass.Int32(_ck_w)
+                                            w_row_s = whole_token % cutlass.Int32(_ck_w)
                                     else:
-                                        w_row_s = self._rank_first_slot(
-                                            token_comm_args.combine_sf, whole_key
-                                        )
+                                        if cutlass.const_expr(xrlc_w.same_numa_slot >= 0):
+                                            w_row_s = cutlass.Int32(xrlc_w.same_numa_slot)
+                                        else:
+                                            w_row_s = self._rank_first_slot(
+                                                token_comm_args.combine_sf, whole_key
+                                            )
                                 else:
                                     w_row_s = self._rank_first_slot(
                                         token_comm_args.combine_sf, whole_key
@@ -378,13 +416,45 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                         whole_local.iterator, whole_rank
                                     ), whole_local.layout,
                                 )
-                                reduce_owner_partial_warp32(
-                                    route_output, whole_peer, token_comm_args.combine_sf,
-                                    token_comm_args.fc2_done_counter.iterator
-                                    + cutlass.Int32(source_tokens + self.world_size),
-                                    whole_key, lane_idx, chunk_base, self.hidden,
-                                    self.pool_token_capacity, self.num_topk, chunk_hidden,
-                                )
+                                if cutlass.const_expr(self.rlc_alias_hidden_elems > 0):
+                                    if chunk_base < cutlass.Int32(self.rlc_alias_hidden_elems):
+                                        lo_route = cute.make_tensor(
+                                            cute.make_ptr(
+                                                self.fc2_output_dtype,
+                                                token_comm_args.fc1_input_token_buffer.iterator.toint(),
+                                                cute.AddressSpace.gmem,
+                                                assumed_align=16,
+                                            ),
+                                            cute.make_layout(
+                                                (self.pool_token_capacity, 1, self.rlc_alias_hidden_elems),
+                                                stride=(self.rlc_alias_hidden_elems, self.rlc_alias_hidden_elems, 1),
+                                            ),
+                                        )
+                                        reduce_owner_partial_warp32(
+                                            lo_route, whole_peer, token_comm_args.combine_sf,
+                                            token_comm_args.fc2_done_counter.iterator
+                                            + cutlass.Int32(source_tokens + self.world_size),
+                                            whole_key, lane_idx, chunk_base, self.rlc_alias_hidden_elems,
+                                            self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                            src_chunk_base=chunk_base,
+                                        )
+                                    else:
+                                        reduce_owner_partial_warp32(
+                                            route_output, whole_peer, token_comm_args.combine_sf,
+                                            token_comm_args.fc2_done_counter.iterator
+                                            + cutlass.Int32(source_tokens + self.world_size),
+                                            whole_key, lane_idx, chunk_base, self.rlc_hi_hidden,
+                                            self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                            src_chunk_base=chunk_base - cutlass.Int32(self.rlc_alias_hidden_elems),
+                                        )
+                                else:
+                                    reduce_owner_partial_warp32(
+                                        route_output, whole_peer, token_comm_args.combine_sf,
+                                        token_comm_args.fc2_done_counter.iterator
+                                        + cutlass.Int32(source_tokens + self.world_size),
+                                        whole_key, lane_idx, chunk_base, self.hidden,
+                                        self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                    )
                     elif cutlass.const_expr(not self.rank_local_vector_reduce and chunk_hidden % 256 == 0):
                         for token_item in cutlass.range(2):
                             if token_item == 0 or remaining != cutlass.Int32(0):
@@ -397,16 +467,24 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 if cutlass.const_expr(
                                     xrlc_w is not None and xrlc_w.compact_shadow_co
                                 ):
+                                    _ck_w = xrlc_w.combine_k if xrlc_w.combine_k > 0 else self.num_topk
                                     if (
                                         (cutlass.Int32(xrlc_w.cross_mask) >> whole_rank)
                                         & cutlass.Int32(1)
                                     ) != cutlass.Int32(0):
-                                        w_row_t = whole_token // cutlass.Int32(self.num_topk)
-                                        w_row_s = whole_token % cutlass.Int32(self.num_topk)
+                                        if cutlass.const_expr(_ck_w == 1):
+                                            w_row_t = whole_token
+                                            w_row_s = cutlass.Int32(0)
+                                        else:
+                                            w_row_t = whole_token // cutlass.Int32(_ck_w)
+                                            w_row_s = whole_token % cutlass.Int32(_ck_w)
                                     else:
-                                        w_row_s = self._rank_first_slot(
-                                            token_comm_args.combine_sf, whole_key
-                                        )
+                                        if cutlass.const_expr(xrlc_w.same_numa_slot >= 0):
+                                            w_row_s = cutlass.Int32(xrlc_w.same_numa_slot)
+                                        else:
+                                            w_row_s = self._rank_first_slot(
+                                                token_comm_args.combine_sf, whole_key
+                                            )
                                 else:
                                     w_row_s = self._rank_first_slot(
                                         token_comm_args.combine_sf, whole_key
@@ -420,11 +498,39 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                         whole_local.iterator, whole_rank
                                     ), whole_local.layout,
                                 )
-                                reduce_whole_warp(
-                                    route_output, whole_peer, token_comm_args.combine_sf,
-                                    whole_key, lane_idx, chunk_base, self.hidden,
-                                    self.pool_token_capacity, self.num_topk, chunk_hidden,
-                                )
+                                if cutlass.const_expr(self.rlc_alias_hidden_elems > 0):
+                                    if chunk_base < cutlass.Int32(self.rlc_alias_hidden_elems):
+                                        lo_route = cute.make_tensor(
+                                            cute.make_ptr(
+                                                self.fc2_output_dtype,
+                                                token_comm_args.fc1_input_token_buffer.iterator.toint(),
+                                                cute.AddressSpace.gmem,
+                                                assumed_align=16,
+                                            ),
+                                            cute.make_layout(
+                                                (self.pool_token_capacity, 1, self.rlc_alias_hidden_elems),
+                                                stride=(self.rlc_alias_hidden_elems, self.rlc_alias_hidden_elems, 1),
+                                            ),
+                                        )
+                                        reduce_whole_warp(
+                                            lo_route, whole_peer, token_comm_args.combine_sf,
+                                            whole_key, lane_idx, chunk_base, self.rlc_alias_hidden_elems,
+                                            self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                            src_chunk_base=chunk_base,
+                                        )
+                                    else:
+                                        reduce_whole_warp(
+                                            route_output, whole_peer, token_comm_args.combine_sf,
+                                            whole_key, lane_idx, chunk_base, self.rlc_hi_hidden,
+                                            self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                            src_chunk_base=chunk_base - cutlass.Int32(self.rlc_alias_hidden_elems),
+                                        )
+                                else:
+                                    reduce_whole_warp(
+                                        route_output, whole_peer, token_comm_args.combine_sf,
+                                        whole_key, lane_idx, chunk_base, self.hidden,
+                                        self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                    )
                     else:
                         if has_token:
                             xrlc_s = getattr(self, "xnuma_rlc", None)
@@ -433,16 +539,24 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                             if cutlass.const_expr(
                                 xrlc_s is not None and xrlc_s.compact_shadow_co
                             ):
+                                _ck_s = xrlc_s.combine_k if xrlc_s.combine_k > 0 else self.num_topk
                                 if (
                                     (cutlass.Int32(xrlc_s.cross_mask) >> src_rank)
                                     & cutlass.Int32(1)
                                 ) != cutlass.Int32(0):
-                                    s_row_t = src_token // cutlass.Int32(self.num_topk)
-                                    s_row_s = src_token % cutlass.Int32(self.num_topk)
+                                    if cutlass.const_expr(_ck_s == 1):
+                                        s_row_t = src_token
+                                        s_row_s = cutlass.Int32(0)
+                                    else:
+                                        s_row_t = src_token // cutlass.Int32(_ck_s)
+                                        s_row_s = src_token % cutlass.Int32(_ck_s)
                                 else:
-                                    s_row_s = self._rank_first_slot(
-                                        token_comm_args.combine_sf, key
-                                    )
+                                    if cutlass.const_expr(xrlc_s.same_numa_slot >= 0):
+                                        s_row_s = cutlass.Int32(xrlc_s.same_numa_slot)
+                                    else:
+                                        s_row_s = self._rank_first_slot(
+                                            token_comm_args.combine_sf, key
+                                        )
                             else:
                                 s_row_s = self._rank_first_slot(
                                     token_comm_args.combine_sf, key
@@ -458,13 +572,45 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 local_row.layout,
                             )
                             if cutlass.const_expr(self.rank_local_vector_reduce):
-                                reduce_owner_partial(
-                                    route_output, peer_row, token_comm_args.combine_sf,
-                                    token_comm_args.fc2_done_counter.iterator
-                                    + cutlass.Int32(source_tokens + self.world_size),
-                                    key, lane_idx, chunk_base, self.hidden,
-                                    self.pool_token_capacity, self.num_topk, chunk_hidden,
-                                )
+                                if cutlass.const_expr(self.rlc_alias_hidden_elems > 0):
+                                    if chunk_base < cutlass.Int32(self.rlc_alias_hidden_elems):
+                                        lo_route = cute.make_tensor(
+                                            cute.make_ptr(
+                                                self.fc2_output_dtype,
+                                                token_comm_args.fc1_input_token_buffer.iterator.toint(),
+                                                cute.AddressSpace.gmem,
+                                                assumed_align=16,
+                                            ),
+                                            cute.make_layout(
+                                                (self.pool_token_capacity, 1, self.rlc_alias_hidden_elems),
+                                                stride=(self.rlc_alias_hidden_elems, self.rlc_alias_hidden_elems, 1),
+                                            ),
+                                        )
+                                        reduce_owner_partial(
+                                            lo_route, peer_row, token_comm_args.combine_sf,
+                                            token_comm_args.fc2_done_counter.iterator
+                                            + cutlass.Int32(source_tokens + self.world_size),
+                                            key, lane_idx, chunk_base, self.rlc_alias_hidden_elems,
+                                            self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                            src_chunk_base=chunk_base,
+                                        )
+                                    else:
+                                        reduce_owner_partial(
+                                            route_output, peer_row, token_comm_args.combine_sf,
+                                            token_comm_args.fc2_done_counter.iterator
+                                            + cutlass.Int32(source_tokens + self.world_size),
+                                            key, lane_idx, chunk_base, self.rlc_hi_hidden,
+                                            self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                            src_chunk_base=chunk_base - cutlass.Int32(self.rlc_alias_hidden_elems),
+                                        )
+                                else:
+                                    reduce_owner_partial(
+                                        route_output, peer_row, token_comm_args.combine_sf,
+                                        token_comm_args.fc2_done_counter.iterator
+                                        + cutlass.Int32(source_tokens + self.world_size),
+                                        key, lane_idx, chunk_base, self.hidden,
+                                        self.pool_token_capacity, self.num_topk, chunk_hidden,
+                                    )
                             else:
                                 values = cute.make_rmem_tensor(
                                     (vector_elems,), cutlass.Float32
@@ -486,8 +632,21 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 route_offsets = cute.make_rmem_tensor(
                                     (self.num_topk,), offset_dtype
                                 )
-                                route_words = cute.recast_ptr(
-                                    route_output.iterator, dtype=cutlass.Int64
+                                src_h_bias_fb = cutlass.Int32(0)
+                                src_stride_q_fb = offset_dtype(self.hidden // 4)
+                                route_base_addr = route_output.iterator.toint()
+                                if cutlass.const_expr(self.rlc_alias_hidden_elems > 0):
+                                    if chunk_base < cutlass.Int32(self.rlc_alias_hidden_elems):
+                                        src_stride_q_fb = offset_dtype(self.rlc_alias_hidden_elems // 4)
+                                        route_base_addr = token_comm_args.fc1_input_token_buffer.iterator.toint()
+                                    else:
+                                        src_h_bias_fb = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                        src_stride_q_fb = offset_dtype(self.rlc_hi_hidden // 4)
+                                route_words = cute.make_ptr(
+                                    cutlass.Int64,
+                                    route_base_addr,
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=16,
                                 )
                                 peer_words = cute.recast_ptr(
                                     peer_row.iterator, dtype=cutlass.Int64
@@ -496,7 +655,7 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                     route = token_comm_args.combine_sf[key, slot]
                                     route_offsets[slot] = (
                                         offset_dtype(route)
-                                        * offset_dtype(self.hidden // 4)
+                                        * src_stride_q_fb
                                     )
                                 for offset in cutlass.range(
                                     0,
@@ -512,6 +671,7 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                         )
                                         * cutlass.Int32(vector_elems)
                                     )
+                                    hs = h - src_h_bias_fb
                                     values.fill(cutlass.Float32(0.0))
                                     for pair in cutlass.range_constexpr(
                                         (self.num_topk + 1) // 2
@@ -535,7 +695,7 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                                             item * words_per_vector + word
                                                         ] = route_words[
                                                             route_offset
-                                                            + offset_dtype(h // 4 + word)
+                                                            + offset_dtype(hs // 4 + word)
                                                         ]
                                         for item in cutlass.range_constexpr(2):
                                             if cutlass.const_expr(
@@ -1700,14 +1860,25 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                                 if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
                                                     md0 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(TokenSrcMetadata.nbytes))
                                                     local_row0 = cute.slice_(fc2_output, (md0.src_token, md0.src_topk, None))
-                                                    row0 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank), local_row0.layout)
+                                                    row0_ptr = token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank)
+                                                    h0_off, h1_off = hidden0, hidden1
+                                                elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                                    alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                                    row0_addr = cutlass.Int64(0)
+                                                    h0_off = hidden0
+                                                    h1_off = hidden1
+                                                    if hidden_base < alias_h:
+                                                        row0_addr = token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(self.rlc_alias_hidden_elems * 2)
+                                                    else:
+                                                        row0_addr = fc2_output.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(self.rlc_hi_hidden * 2)
+                                                        h0_off = hidden0 - alias_h
+                                                        h1_off = hidden1 - alias_h
+                                                    row0_ptr = cute.make_ptr(self.fc2_output_dtype, row0_addr, cute.AddressSpace.gmem, assumed_align=16)
                                                 else:
-                                                    row0 = cute.slice_(
-                                                        fc2_output,
-                                                        (fc2_store_token0, 0, None),
-                                                    )
-                                                row0_hidden0 = (row0.iterator + hidden0).align(4)
-                                                row0_hidden1 = (row0.iterator + hidden1).align(4)
+                                                    row0_ptr = cute.slice_(fc2_output, (fc2_store_token0, 0, None)).iterator
+                                                    h0_off, h1_off = hidden0, hidden1
+                                                row0_hidden0 = (row0_ptr + h0_off).align(4)
+                                                row0_hidden1 = (row0_ptr + h1_off).align(4)
                                                 row0_i32_0 = cute.make_tensor(cute.recast_ptr(row0_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
                                                 row0_i32_1 = cute.make_tensor(cute.recast_ptr(row0_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
                                                 iket.range_pop()
@@ -1724,6 +1895,22 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                             iket.range_push('sm120_fc2_store_stg_issue')
                                             peer_row0[hidden0] = scaled_acc0.to(self.fc2_output_dtype)
                                             peer_row0[hidden1] = scaled_acc2.to(self.fc2_output_dtype)
+                                            iket.range_pop()
+                                        elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                            iket.range_push('sm120_fc2_store_metadata_address')
+                                            iket.range_pop()
+                                            iket.range_push('sm120_fc2_store_stg_issue')
+                                            alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                            if hidden_base < alias_h:
+                                                lo_row0 = cute.make_tensor(
+                                                    cute.make_ptr(self.fc2_output_dtype, token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(self.rlc_alias_hidden_elems * 2), cute.AddressSpace.gmem, assumed_align=16),
+                                                    cute.make_layout(self.rlc_alias_hidden_elems),
+                                                )
+                                                lo_row0[hidden0] = scaled_acc0.to(self.fc2_output_dtype)
+                                                lo_row0[hidden1] = scaled_acc2.to(self.fc2_output_dtype)
+                                            else:
+                                                fc2_output[fc2_store_token0, 0, hidden0 - alias_h] = scaled_acc0.to(self.fc2_output_dtype)
+                                                fc2_output[fc2_store_token0, 0, hidden1 - alias_h] = scaled_acc2.to(self.fc2_output_dtype)
                                             iket.range_pop()
                                         else:
                                             iket.range_push('sm120_fc2_store_metadata_address')
@@ -1751,14 +1938,25 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                                 if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
                                                     md1 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(TokenSrcMetadata.nbytes))
                                                     local_row1 = cute.slice_(fc2_output, (md1.src_token, md1.src_topk, None))
-                                                    row1 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank), local_row1.layout)
+                                                    row1_ptr = token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank)
+                                                    h0_off, h1_off = hidden0, hidden1
+                                                elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                                    alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                                    row1_addr = cutlass.Int64(0)
+                                                    h0_off = hidden0
+                                                    h1_off = hidden1
+                                                    if hidden_base < alias_h:
+                                                        row1_addr = token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(self.rlc_alias_hidden_elems * 2)
+                                                    else:
+                                                        row1_addr = fc2_output.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(self.rlc_hi_hidden * 2)
+                                                        h0_off = hidden0 - alias_h
+                                                        h1_off = hidden1 - alias_h
+                                                    row1_ptr = cute.make_ptr(self.fc2_output_dtype, row1_addr, cute.AddressSpace.gmem, assumed_align=16)
                                                 else:
-                                                    row1 = cute.slice_(
-                                                        fc2_output,
-                                                        (fc2_store_token1, 0, None),
-                                                    )
-                                                row1_hidden0 = (row1.iterator + hidden0).align(4)
-                                                row1_hidden1 = (row1.iterator + hidden1).align(4)
+                                                    row1_ptr = cute.slice_(fc2_output, (fc2_store_token1, 0, None)).iterator
+                                                    h0_off, h1_off = hidden0, hidden1
+                                                row1_hidden0 = (row1_ptr + h0_off).align(4)
+                                                row1_hidden1 = (row1_ptr + h1_off).align(4)
                                                 row1_i32_0 = cute.make_tensor(cute.recast_ptr(row1_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
                                                 row1_i32_1 = cute.make_tensor(cute.recast_ptr(row1_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
                                                 iket.range_pop()
@@ -1775,6 +1973,22 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                             iket.range_push('sm120_fc2_store_stg_issue')
                                             peer_row1[hidden0] = scaled_acc1.to(self.fc2_output_dtype)
                                             peer_row1[hidden1] = scaled_acc3.to(self.fc2_output_dtype)
+                                            iket.range_pop()
+                                        elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                            iket.range_push('sm120_fc2_store_metadata_address')
+                                            iket.range_pop()
+                                            iket.range_push('sm120_fc2_store_stg_issue')
+                                            alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                            if hidden_base < alias_h:
+                                                lo_row1 = cute.make_tensor(
+                                                    cute.make_ptr(self.fc2_output_dtype, token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(self.rlc_alias_hidden_elems * 2), cute.AddressSpace.gmem, assumed_align=16),
+                                                    cute.make_layout(self.rlc_alias_hidden_elems),
+                                                )
+                                                lo_row1[hidden0] = scaled_acc1.to(self.fc2_output_dtype)
+                                                lo_row1[hidden1] = scaled_acc3.to(self.fc2_output_dtype)
+                                            else:
+                                                fc2_output[fc2_store_token1, 0, hidden0 - alias_h] = scaled_acc1.to(self.fc2_output_dtype)
+                                                fc2_output[fc2_store_token1, 0, hidden1 - alias_h] = scaled_acc3.to(self.fc2_output_dtype)
                                             iket.range_pop()
                                         else:
                                             iket.range_push('sm120_fc2_store_metadata_address')
@@ -2138,14 +2352,25 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                         if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
                                             md0 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(TokenSrcMetadata.nbytes))
                                             local_row0 = cute.slice_(fc2_output, (md0.src_token, md0.src_topk, None))
-                                            row0 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank), local_row0.layout)
+                                            row0_ptr = token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row0.iterator, md0.src_rank)
+                                            h0_off, h1_off = hidden0, hidden1
+                                        elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                            alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                            row0_addr = cutlass.Int64(0)
+                                            h0_off = hidden0
+                                            h1_off = hidden1
+                                            if hidden_base < alias_h:
+                                                row0_addr = token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(self.rlc_alias_hidden_elems * 2)
+                                            else:
+                                                row0_addr = fc2_output.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(self.rlc_hi_hidden * 2)
+                                                h0_off = hidden0 - alias_h
+                                                h1_off = hidden1 - alias_h
+                                            row0_ptr = cute.make_ptr(self.fc2_output_dtype, row0_addr, cute.AddressSpace.gmem, assumed_align=16)
                                         else:
-                                            row0 = cute.slice_(
-                                                fc2_output,
-                                                (fc2_store_token0, 0, None),
-                                            )
-                                        row0_hidden0 = (row0.iterator + hidden0).align(4)
-                                        row0_hidden1 = (row0.iterator + hidden1).align(4)
+                                            row0_ptr = cute.slice_(fc2_output, (fc2_store_token0, 0, None)).iterator
+                                            h0_off, h1_off = hidden0, hidden1
+                                        row0_hidden0 = (row0_ptr + h0_off).align(4)
+                                        row0_hidden1 = (row0_ptr + h1_off).align(4)
                                         row0_i32_0 = cute.make_tensor(cute.recast_ptr(row0_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
                                         row0_i32_1 = cute.make_tensor(cute.recast_ptr(row0_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
                                         iket.range_pop()
@@ -2162,6 +2387,22 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                     iket.range_push('sm120_fc2_store_stg_issue')
                                     peer_row0[hidden0] = scaled_acc0.to(self.fc2_output_dtype)
                                     peer_row0[hidden1] = scaled_acc2.to(self.fc2_output_dtype)
+                                    iket.range_pop()
+                                elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                    iket.range_push('sm120_fc2_store_metadata_address')
+                                    iket.range_pop()
+                                    iket.range_push('sm120_fc2_store_stg_issue')
+                                    alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                    if hidden_base < alias_h:
+                                        lo_row0 = cute.make_tensor(
+                                            cute.make_ptr(self.fc2_output_dtype, token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token0) * cutlass.Int64(self.rlc_alias_hidden_elems * 2), cute.AddressSpace.gmem, assumed_align=16),
+                                            cute.make_layout(self.rlc_alias_hidden_elems),
+                                        )
+                                        lo_row0[hidden0] = scaled_acc0.to(self.fc2_output_dtype)
+                                        lo_row0[hidden1] = scaled_acc2.to(self.fc2_output_dtype)
+                                    else:
+                                        fc2_output[fc2_store_token0, 0, hidden0 - alias_h] = scaled_acc0.to(self.fc2_output_dtype)
+                                        fc2_output[fc2_store_token0, 0, hidden1 - alias_h] = scaled_acc2.to(self.fc2_output_dtype)
                                     iket.range_pop()
                                 else:
                                     iket.range_push('sm120_fc2_store_metadata_address')
@@ -2189,14 +2430,25 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                         if cutlass.const_expr(token_comm_args is not None and (not self.token_back_by_dispatch) and (not self.rank_local_combine)):
                                             md1 = TokenSrcMetadata.load(token_comm_args.token_src_metadata.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(TokenSrcMetadata.nbytes))
                                             local_row1 = cute.slice_(fc2_output, (md1.src_token, md1.src_topk, None))
-                                            row1 = cute.make_tensor(token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank), local_row1.layout)
+                                            row1_ptr = token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(local_row1.iterator, md1.src_rank)
+                                            h0_off, h1_off = hidden0, hidden1
+                                        elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                            alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                            row1_addr = cutlass.Int64(0)
+                                            h0_off = hidden0
+                                            h1_off = hidden1
+                                            if hidden_base < alias_h:
+                                                row1_addr = token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(self.rlc_alias_hidden_elems * 2)
+                                            else:
+                                                row1_addr = fc2_output.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(self.rlc_hi_hidden * 2)
+                                                h0_off = hidden0 - alias_h
+                                                h1_off = hidden1 - alias_h
+                                            row1_ptr = cute.make_ptr(self.fc2_output_dtype, row1_addr, cute.AddressSpace.gmem, assumed_align=16)
                                         else:
-                                            row1 = cute.slice_(
-                                                fc2_output,
-                                                (fc2_store_token1, 0, None),
-                                            )
-                                        row1_hidden0 = (row1.iterator + hidden0).align(4)
-                                        row1_hidden1 = (row1.iterator + hidden1).align(4)
+                                            row1_ptr = cute.slice_(fc2_output, (fc2_store_token1, 0, None)).iterator
+                                            h0_off, h1_off = hidden0, hidden1
+                                        row1_hidden0 = (row1_ptr + h0_off).align(4)
+                                        row1_hidden1 = (row1_ptr + h1_off).align(4)
                                         row1_i32_0 = cute.make_tensor(cute.recast_ptr(row1_hidden0, dtype=cutlass.Int32), cute.make_layout(1))
                                         row1_i32_1 = cute.make_tensor(cute.recast_ptr(row1_hidden1, dtype=cutlass.Int32), cute.make_layout(1))
                                         iket.range_pop()
@@ -2213,6 +2465,22 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                     iket.range_push('sm120_fc2_store_stg_issue')
                                     peer_row1[hidden0] = scaled_acc1.to(self.fc2_output_dtype)
                                     peer_row1[hidden1] = scaled_acc3.to(self.fc2_output_dtype)
+                                    iket.range_pop()
+                                elif cutlass.const_expr(self.rank_local_combine and self.rlc_alias_hidden_elems > 0):
+                                    iket.range_push('sm120_fc2_store_metadata_address')
+                                    iket.range_pop()
+                                    iket.range_push('sm120_fc2_store_stg_issue')
+                                    alias_h = cutlass.Int32(self.rlc_alias_hidden_elems)
+                                    if hidden_base < alias_h:
+                                        lo_row1 = cute.make_tensor(
+                                            cute.make_ptr(self.fc2_output_dtype, token_comm_args.fc1_input_token_buffer.iterator.toint() + cutlass.Int64(pool_token1) * cutlass.Int64(self.rlc_alias_hidden_elems * 2), cute.AddressSpace.gmem, assumed_align=16),
+                                            cute.make_layout(self.rlc_alias_hidden_elems),
+                                        )
+                                        lo_row1[hidden0] = scaled_acc1.to(self.fc2_output_dtype)
+                                        lo_row1[hidden1] = scaled_acc3.to(self.fc2_output_dtype)
+                                    else:
+                                        fc2_output[fc2_store_token1, 0, hidden0 - alias_h] = scaled_acc1.to(self.fc2_output_dtype)
+                                        fc2_output[fc2_store_token1, 0, hidden1 - alias_h] = scaled_acc3.to(self.fc2_output_dtype)
                                     iket.range_pop()
                                 else:
                                     iket.range_push('sm120_fc2_store_metadata_address')

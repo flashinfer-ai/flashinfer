@@ -678,7 +678,7 @@ class TokenInPullTokenBackPush:
                             scope="cta",
                         )
                         token_topk_word = Int32(token_global * self.num_topk + topk_slot)
-                        MAX_SLOT_C: cutlass.Constexpr[int] = num_tokens * self.num_topk
+                        MAX_SLOT_C: cutlass.Constexpr[int] = src_token_topk_idx.shape[2]
                         elem_off = (
                             (local_expert * Int32(self.world_size) + Int32(local_rank))
                             * Int32(MAX_SLOT_C)

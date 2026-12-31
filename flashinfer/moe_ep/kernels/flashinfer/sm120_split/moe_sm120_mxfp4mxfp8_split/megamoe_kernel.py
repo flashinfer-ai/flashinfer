@@ -846,6 +846,37 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             self.ibgda_direct_stage_map_offset_i32
         )
 
+        # P1-1: Row-for-row alias the low slice of rank_combine_route_output
+        # into l1_token_buffer (dead once K1 finishes FC1 for a tile and K2
+        # enters its epilogue after waiting on all fc1_done_counter bundles).
+        _rlc_alias_env = os.environ.get("MEGAMOE_RLC_ALIAS_L1_BUF", "1").strip().lower()
+        _rlc_alias_req = _rlc_alias_env not in ("0", "false", "no", "off")
+        _rlc_groups = (
+            RANK_COMBINE_MAX_GROUPS
+            if self.hidden >= 2048
+            and self.hidden % (RANK_COMBINE_MAX_GROUPS * max(128, self.mma_tiler[0])) == 0
+            and self.mma_tiler[1] >= RANK_COMBINE_MAX_GROUPS
+            else 1
+        )
+        _rlc_chunk = self.hidden // _rlc_groups
+        _alias_cand = self.hidden_bytes // 2
+        self.rlc_alias_hidden_elems = (
+            _alias_cand
+            if (
+                _rlc_alias_req
+                and self.rank_local_combine
+                and self.split_role in ("k1", "k2")
+                and not self.k2_n16_dual_group
+                and self.fc2_output_dtype == cutlass.BFloat16
+                and self.hidden_bytes % 2 == 0
+                and 0 < _alias_cand < self.hidden
+                and _alias_cand % max(128, self.mma_tiler[0]) == 0
+                and _alias_cand % _rlc_chunk == 0
+            )
+            else 0
+        )
+        self.rlc_hi_hidden = self.hidden - self.rlc_alias_hidden_elems
+
         # Region layout (same call drives both get_workspace_sizes() and
         # the __call__ partition).
         self._local_region_specs = self._build_local_region_specs()
@@ -1187,7 +1218,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                     _RegionSpec(
                         "rank_combine_route_output",
                         self.fc2_output_dtype,
-                        (pool_token_capacity, 1, self.hidden),
+                        (pool_token_capacity, 1, self.rlc_hi_hidden),
                         128,
                     ),
                     _RegionSpec(
@@ -1253,7 +1284,8 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
 
         # ``MAX_SLOT`` in ``_dispatch_prep`` round 3: every (token, topk)
         # edge any peer might publish for this rank's local experts.
-        max_slot = max_tokens_per_rank * num_topk
+        # P1-3: each token routes to distinct experts, so each (expert, src_rank) receives <= T rows.
+        max_slot = max_tokens_per_rank
 
         specs = [
             _RegionSpec(
