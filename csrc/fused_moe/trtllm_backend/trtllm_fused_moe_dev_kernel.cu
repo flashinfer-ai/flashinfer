@@ -1609,6 +1609,10 @@ __global__ void __launch_bounds__(smallBatchThreads(KernelParams::TopKUnrollFact
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   if constexpr (KernelParams::UsePdl) {
+    // Triggering too early lets waiting CTAs compete with the larger staged tiles.
+    if constexpr (Inputs == 1 && Slots <= 16) {
+      cudaTriggerProgrammaticLaunchCompletion();
+    }
     cudaGridDependencySynchronize();
   }
 #endif
@@ -1653,7 +1657,7 @@ __global__ void __launch_bounds__(smallBatchThreads(KernelParams::TopKUnrollFact
   __pipeline_wait_prior(0);
   bool const hasLocalExpert = __syncthreads_or(local);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  if constexpr (KernelParams::UsePdl) {
+  if constexpr (KernelParams::UsePdl && Inputs == 1 && Slots > 16) {
     cudaTriggerProgrammaticLaunchCompletion();
   }
 #endif
