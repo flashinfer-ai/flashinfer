@@ -547,11 +547,10 @@ def compute_sf_index_swizzled_128x4_gpu(
 ) -> Int64:
     """Compute swizzled 128x4 scale factor index on GPU."""
     # Coordinates are non-negative, so power-of-two shifts/masks avoid signed
-    # 64-bit division fixups while keeping Int32 row inputs in 32-bit math
-    # until the final row-group stride multiply.
+    # 64-bit division fixups while keeping small intra-tile terms in Int32 and
+    # widening before the row-group and column-group strides.
     columnIdxInGroup0 = col_idx & Int32(3)
     columnGroupIdx = col_idx >> Int32(2)
-    columnGroupStride = Int32(512)
 
     is_i64 = isinstance(row_idx, Int64) or (
         hasattr(row_idx, "dtype") and row_idx.dtype == Int64
@@ -565,17 +564,11 @@ def compute_sf_index_swizzled_128x4_gpu(
         rowIdxInGroup1 = (row_idx >> Int32(5)) & Int32(3)
         rowGroupIdx = Int64(row_idx >> Int32(7))
 
-    rowGroup1Stride = Int32(4)
-    rowGroup0Stride = Int32(16)
-    rowGroupStride = Int64(Int32(128) * padded_cols)
-
-    intra = (
-        columnIdxInGroup0
-        + columnGroupIdx * columnGroupStride
-        + rowIdxInGroup0 * rowGroup0Stride
-        + rowIdxInGroup1 * rowGroup1Stride
+    rowGroupStride = Int64(padded_cols) << Int64(7)
+    intra = (Int64(columnGroupIdx) << Int64(9)) + Int64(
+        columnIdxInGroup0 + (rowIdxInGroup0 << Int32(4)) + (rowIdxInGroup1 << Int32(2))
     )
-    return Int64(intra) + rowGroupIdx * rowGroupStride
+    return intra + rowGroupIdx * rowGroupStride
 
 
 @cute.jit
@@ -601,9 +594,9 @@ def compute_sf_index_swizzled_8x4_gpu(
         innerMIdx = row_idx & Int32(7)
         mTileIdx = Int64(row_idx >> Int32(3))
 
-    numKTiles = (padded_cols + Int32(3)) >> Int32(2)
-    intra = kTileIdx * Int32(32) + innerMIdx * Int32(4) + innerKIdx
-    return mTileIdx * Int64(numKTiles * Int32(32)) + Int64(intra)
+    numKTiles = (Int64(padded_cols) + Int64(3)) >> Int64(2)
+    intra = (Int64(kTileIdx) << Int64(5)) + Int64((innerMIdx << Int32(2)) + innerKIdx)
+    return mTileIdx * (numKTiles << Int64(5)) + intra
 
 
 @cute.jit
