@@ -20,9 +20,7 @@ from flashinfer.decode import BatchDecodeWithPagedKVCacheWrapper
     "num_qo_heads,num_kv_heads,group_size",
     [(1, 1, 1), (8, 4, 2), (32, 8, 4), (33, 33, 1), (64, 2, 32)],
 )
-def test_divisible_heads_return_the_group_size(
-    num_qo_heads, num_kv_heads, group_size
-):
+def test_divisible_heads_return_the_group_size(num_qo_heads, num_kv_heads, group_size):
     assert validate_gqa_head_counts(num_qo_heads, num_kv_heads) == group_size
 
 
@@ -30,9 +28,7 @@ def test_divisible_heads_return_the_group_size(
     "num_qo_heads,num_kv_heads",
     [(33, 16), (7, 4), (16, 0), (0, 4), (-8, 4), (8, -4)],
 )
-def test_non_divisible_or_non_positive_heads_are_rejected(
-    num_qo_heads, num_kv_heads
-):
+def test_non_divisible_or_non_positive_heads_are_rejected(num_qo_heads, num_kv_heads):
     with pytest.raises(ValueError, match="positive multiple of num_kv_heads"):
         validate_gqa_head_counts(num_qo_heads, num_kv_heads)
 
@@ -48,9 +44,7 @@ def make_bare_wrapper(kv_layout="NHD"):
 
 
 @pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(33, 16), (16, 0)])
-def test_plan_rejects_before_touching_the_page_table(
-    num_qo_heads, num_kv_heads
-):
+def test_plan_rejects_before_touching_the_page_table(num_qo_heads, num_kv_heads):
     wrapper = make_bare_wrapper()
     indptr = torch.tensor([0, 1, 2], dtype=torch.int32)
     indices = torch.tensor([0, 1], dtype=torch.int32)
