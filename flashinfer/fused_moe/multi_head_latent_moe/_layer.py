@@ -103,7 +103,7 @@ class MultiHeadLatentMoELayer:
         deterministic: bool = True,
         emu_tanh: bool = False,
         route_scale: float = 1.0,
-        norm_eps: float = 1e-20,
+        norm_eps: float = 1e-12,
         swiglu_alpha: float = 1.702,
         swiglu_limit: float = 7.0,
     ):
