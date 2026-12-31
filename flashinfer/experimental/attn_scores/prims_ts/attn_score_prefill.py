@@ -285,7 +285,10 @@ def build_prefill_candidate(
             resolved_config, engine.top_k, getattr(engine, "_max_candidates", None)
         )
         width = capacity + resolved_config.candidate_header_words
-        values = engine._candidate_arena[: m * width].view(m, width)
+        if hasattr(engine, "_raster_candidates"):
+            values = engine._raster_candidates(m, width)
+        else:
+            values = engine._candidate_arena[: m * width].view(m, width)
     else:
         capacity = values.shape[1] - 8
     if resolved_config is None:

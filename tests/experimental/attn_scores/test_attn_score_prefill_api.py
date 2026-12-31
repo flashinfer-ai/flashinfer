@@ -1188,18 +1188,108 @@ def test_uniform_query_weight_runtime_scalar_multiplier():
         wrapper.run_scaled(case.q, kv, True)
 
 
-def test_qwen38_primsts_auto_enables_uniform_query_weight():
-    """Explicit Qwen uses unit head weight without dropping the real key scales."""
+@pytest.mark.parametrize("uniform_query_weight", [None, False])
+def test_qwen38_primsts_auto_enables_uniform_query_weight(uniform_query_weight):
+    """Qwen auto-enables uniform weights when omitted; explicit False keeps [Q, H] tensors."""
     case = serving_case(seed=38)
     wrapper = make_wrapper(
-        "primsts", case, model_config="Qwen3.8-Flash-Next", return_topk_scores=True
+        "primsts",
+        case,
+        model_config="Qwen3.8-Flash-Next",
+        uniform_query_weight=uniform_query_weight,
+        return_topk_scores=True,
     )
-    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
-    indices, scores = wrapper.run(case.q, k=case.keys, k_scale=case.key_scales)
-    ref = reference_scores(case.q, case.weights.fill_(1), case.keys, case.key_scales)
-    assert_topk_rows(indices, ref, case.visible(int(case.kv_indptr[-1])), 512)
-    torch.testing.assert_close(
-        scores.cpu(), ref.gather(1, indices.cpu().long()), rtol=1e-4, atol=1e-4
+    visible = case.visible(int(case.kv_indptr[-1]))
+
+    def check(result, ref_weights):
+        indices, scores = result
+        ref = reference_scores(case.q, ref_weights, case.keys, case.key_scales)
+        assert_topk_rows(indices, ref, visible, 512)
+        torch.testing.assert_close(
+            scores.cpu(), ref.gather(1, indices.cpu().long()), rtol=1e-4, atol=1e-4
+        )
+
+    if uniform_query_weight is None:
+        assert wrapper.uniform_query_weight is True
+        wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        check(
+            wrapper.run(case.q, k=case.keys, k_scale=case.key_scales),
+            case.weights.fill_(1),
+        )
+        with pytest.raises(ValueError, match="uniform_query_weight=True"):
+            wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+        return
+
+    assert wrapper.uniform_query_weight is False
+    staged = wrapper.input_buffers()
+    assert tuple(staged["weights"].shape) == (case.rows, 4)
+    gen = torch.Generator().manual_seed(40)
+    w1 = torch.randn(case.weights.shape, generator=gen).cuda().to(case.weights.dtype)
+    w2 = torch.randn(case.weights.shape, generator=gen).cuda().to(case.weights.dtype)
+    staged["q"].copy_(case.q)
+    staged["weights"].copy_(w1)
+    staged["qo_indptr"].copy_(case.qo_indptr)
+    staged["kv_indptr"].copy_(case.kv_indptr)
+    wrapper.plan(staged["qo_indptr"], staged["kv_indptr"], num_query_rows=case.rows)
+    check(
+        wrapper.run(staged["q"], staged["weights"], case.keys, k_scale=case.key_scales),
+        w1,
     )
-    with pytest.raises(ValueError, match="uniform_query_weight=True"):
-        wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(staged["qo_indptr"], staged["kv_indptr"], num_query_rows=case.rows)
+        replayed = wrapper.run(
+            staged["q"], staged["weights"], case.keys, k_scale=case.key_scales
+        )
+    staged["weights"].copy_(w2)
+    graph.replay()
+    torch.cuda.synchronize()
+    check(replayed, w2)
+    with pytest.raises(
+        ValueError, match="scalar weights require uniform_query_weight=True"
+    ):
+        wrapper.run(staged["q"], 1.0, case.keys, k_scale=case.key_scales)
+
+
+@pytest.mark.parametrize("heads", [4, 8])
+def test_prefill_raster_arena_allocated_lazily_on_bind(heads):
+    """Offered raster does not inflate wrapper memory until a raster tactic binds."""
+    import gc
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(8192, 32768, heads, seed=41, compression_ratio=1)
+    gc.collect()
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+
+    wrapper = make_wrapper("primsts", case, top_k=512, math_mode="relu_fast")
+    check_result(wrapper, run_eager(wrapper, case), case, top_k=512)
+    torch.cuda.synchronize()
+    unbound_mib = (torch.cuda.memory_allocated() - before) / (1 << 20)
+    # Incumbent 8192x32K H4/H8 wrapper holds ~415 MiB (was ~1056 MiB with eager raster).
+    assert unbound_mib < 520.0, f"H{heads} unbound footprint {unbound_mib:.1f} MiB"
+    wrapper.clear_pools()
+    del wrapper
+
+    # Explicit balanced raster binds, replays in a CUDA graph, and shares scratch across layers.
+    with use_tactic(AttnScoreTactic(sched_mode="balanced")):
+        raster_wrapper = make_wrapper("primsts", case, top_k=512, math_mode="relu_fast")
+        check_result(raster_wrapper, run_eager(raster_wrapper, case), case, top_k=512)
+        graph, replayed = capture_prefill(raster_wrapper, case)
+        graph.replay()
+        torch.cuda.synchronize()
+        check_result(raster_wrapper, replayed, case, top_k=512)
+
+        keys2, scales2 = case.keys.clone(), case.key_scales.clone()
+        torch.cuda.synchronize()
+        before_layer2 = torch.cuda.memory_allocated()
+        raster_wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        indices2 = raster_wrapper.run(case.q, case.weights, keys2, k_scale=scales2)
+        torch.cuda.synchronize()
+        layer2_delta_mib = (torch.cuda.memory_allocated() - before_layer2) / (1 << 20)
+        assert layer2_delta_mib < 64.0, f"layer 2 grew by {layer2_delta_mib:.1f} MiB"
+        check_result(raster_wrapper, indices2, case, top_k=512)
+        raster_wrapper.clear_pools()
+    del raster_wrapper, keys2, scales2
+    gc.collect()
+    torch.cuda.synchronize()

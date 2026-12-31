@@ -66,21 +66,17 @@ def resolve_uniform_query_weight(
 
     On ``backend="primsts"``, ``model_config="Qwen3.8-Flash-Next"`` turns on
     uniform weights automatically when ``uniform_query_weight`` is omitted
-    (``None``) and rejects an explicit ``False``. Other model configs and
-    ``model_config=None`` keep uniform weights opt-in.
+    (``None``), while an explicit ``False`` keeps the explicit per-head weight
+    tensor contract. Other model configs and ``model_config=None`` keep uniform
+    weights opt-in.
     """
     if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
         raise TypeError("uniform_query_weight must be bool or None")
-    if backend == "primsts" and model_config == "Qwen3.8-Flash-Next":
-        if uniform_query_weight is False:
-            raise ValueError(
-                f"model_config={model_config!r} with backend='primsts' requires "
-                "uniform_query_weight=True; omit uniform_query_weight or pass True"
-            )
-        return True
-    if uniform_query_weight is True and backend != "primsts":
+    if uniform_query_weight is None:
+        return backend == "primsts" and model_config == "Qwen3.8-Flash-Next"
+    if uniform_query_weight and backend != "primsts":
         raise ValueError("uniform_query_weight requires backend='primsts'")
-    return bool(uniform_query_weight)
+    return uniform_query_weight
 
 
 def validate_uniform_query_weight(weight, *, uniform_query_weight: bool, math_mode):

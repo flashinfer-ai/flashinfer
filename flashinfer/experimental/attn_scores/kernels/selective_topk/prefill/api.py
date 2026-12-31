@@ -669,7 +669,6 @@ class ThrowawayTopK:
         offered_raster = None
         # Plans the raster table of a balanced config's tiles for this workload.
         self._raster_planner = None
-        raster_words = 0
         header_slots = 8
         if use_banked:
             from flashinfer.experimental.attn_scores.prims_ts import attn_score_prefill_binding as prefill_binding
@@ -722,8 +721,6 @@ class ThrowawayTopK:
                 raster_cols = prefill_binding.raster_capacity(cfg, top_k, self._max_candidates)
                 if raster_cfg is not None:
                     candidate_cols, header_slots = raster_cols, cfg.candidate_header_words
-                else:
-                    raster_words = rows * (raster_cols + cfg.candidate_header_words)
                 # Live bounds can change on replay without another table upload.
                 self._candidate_raster = starts.new_tensor(table)
                 self._candidate_offsets = starts.new_tensor(
@@ -754,8 +751,9 @@ class ThrowawayTopK:
             rows * (sample_extent + 32) * score_bytes // 8,
         )
         # K2/K3 variants never run concurrently. Keep the incumbent row stride
-        # and K4 recovery geometry independent of the alternative arena view.
-        self._candidate_arena = empty((max(arena_words, raster_words),), torch.int64)
+        # and K4 recovery geometry independent of any raster view, allocating a
+        # larger raster arena only if a raster offer actually binds.
+        self._candidate_arena = empty((arena_words,), torch.int64)
         self.candidates = (
             self._candidate_arena[:candidate_words]
             .view(torch.int32 if self.packed else torch.int64)
@@ -2100,6 +2098,19 @@ class ThrowawayTopK:
 
     def _append_output_sort(self, capacity, score_buffers):
         self.stages.append(self._output_sort_stage(capacity, score_buffers))
+
+    def _raster_candidates(self, rows, width):
+        """Return a [rows, width] int64 raster arena view, allocating on first bind."""
+        words = rows * width
+        if words <= self._candidate_arena.numel():
+            return self._candidate_arena[:words].view(rows, width)
+        # Store in the shared workspace dict so shallow-copied pool bindings
+        # reuse one raster arena per layout template and release it on clear_pools().
+        arena = self.workspace.get("raster_arena")
+        if arena is None or arena.numel() < words:
+            arena = self._candidate_arena.new_empty((words,))
+            self.workspace["raster_arena"] = arena
+        return arena[:words].view(rows, width)
 
     def _raster_plan(self, cfg):
         """Raster table and writer offsets of a balanced config's tile geometry."""

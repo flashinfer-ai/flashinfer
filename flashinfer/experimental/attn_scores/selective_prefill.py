@@ -547,6 +547,11 @@ class _CapacitySelectiveTopKPlan:
         owners.extend(v for k, v in vars(self._state).items() if k != "q_scale_input")
         if self._engine is not None:
             owners.extend(self._engine.__dict__.values())
+            if isinstance(getattr(self._engine, "workspace", None), dict):
+                owners.extend(self._engine.workspace.values())
+        for template, _, _ in self._templates.values():
+            if isinstance(getattr(template, "workspace", None), dict):
+                owners.extend(template.workspace.values())
         owners.extend(binding[0] for binding in self._pool_bindings.values())
         owners.extend(self._scale_owners.values())
         self._protected_ranges = _merge_byte_ranges(owners)
@@ -1577,6 +1582,10 @@ class _CapacitySelectiveTopKPlan:
             self._guard_key_capacity(key)
             self._prepare_layer_inputs(kv_fused, key)
             engine = self._engine
+            workspace = getattr(engine, "workspace", None)
+            prev_raster = (
+                workspace.get("raster_arena") if isinstance(workspace, dict) else None
+            )
             stages = engine.stages
             direct = None
             if out is not None and out.data_ptr() != selected.data_ptr():
@@ -1594,6 +1603,12 @@ class _CapacitySelectiveTopKPlan:
                 wrote_out = direct is not None and engine.stages is direct
                 if wrote_out:
                     engine.stages = stages
+            if (
+                not capturing
+                and isinstance(workspace, dict)
+                and workspace.get("raster_arena") is not prev_raster
+            ):
+                self._cache_protected_ranges()
             self._localize_indices()
             if self._scores is not None:
                 scores = self._scores[: q.shape[0]]

@@ -1469,6 +1469,44 @@ def test_uniform_query_weight_requires_bool(wrapper_name):
 
 def test_qwen38_uniform_query_weight_resolution_and_conflicts():
     import flashinfer
+    from flashinfer.experimental.attn_scores.indexer_config import (
+        resolve_uniform_query_weight,
+    )
+
+    assert (
+        resolve_uniform_query_weight(
+            None, backend="primsts", model_config="Qwen3.8-Flash-Next"
+        )
+        is True
+    )
+    assert (
+        resolve_uniform_query_weight(
+            True, backend="primsts", model_config="Qwen3.8-Flash-Next"
+        )
+        is True
+    )
+    assert (
+        resolve_uniform_query_weight(
+            False, backend="primsts", model_config="Qwen3.8-Flash-Next"
+        )
+        is False
+    )
+    assert (
+        resolve_uniform_query_weight(None, backend="primsts", model_config=None)
+        is False
+    )
+    assert (
+        resolve_uniform_query_weight(
+            None, backend="cutedsl", model_config="Qwen3.8-Flash-Next"
+        )
+        is False
+    )
+    assert (
+        resolve_uniform_query_weight(
+            False, backend="cutedsl", model_config="Qwen3.8-Flash-Next"
+        )
+        is False
+    )
 
     qwen_common = dict(
         num_heads=4,
@@ -1481,12 +1519,6 @@ def test_qwen38_uniform_query_weight_resolution_and_conflicts():
         device="cuda",
         model_config="Qwen3.8-Flash-Next",
     )
-    with pytest.raises(ValueError, match="uniform_query_weight=True"):
-        flashinfer.FP8MQATopKWrapper(
-            backend="primsts", uniform_query_weight=False, **qwen_common
-        )
-    with pytest.raises(ValueError, match="uniform_query_weight=True"):
-        flashinfer.FP8PagedMQATopKWrapper(uniform_query_weight=False, **qwen_common)
     with pytest.raises(ValueError, match="requires backend='primsts'"):
         flashinfer.FP8MQATopKWrapper(
             backend="cutedsl", uniform_query_weight=True, **qwen_common
@@ -1576,18 +1608,29 @@ def test_balanced_direct_publish_config_contracts():
                     ),
                 )
 
-    # CodeRabbit #5: AttnScoreTactic.key() distinguishes all four raster_* fields.
-    base_key = AttnScoreTactic(sched_mode="balanced").key()
-    for field_name, value in (
-        ("raster_direct_publish", True),
-        ("raster_parts", 2),
-        ("raster_q_streams", 1),
-        ("raster_wide_tma", True),
-    ):
-        assert (
-            AttnScoreTactic(sched_mode="balanced", **{field_name: value}).key()
-            != base_key
-        )
+    # AttnScoreTactic.key() and prefill_tuning_tactics distinguish all four raster_* fields.
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+        CandidatePlan,
+    )
+
+    base_tactic = AttnScoreTactic(sched_mode="balanced")
+    variants = [
+        base_tactic,
+        *(
+            AttnScoreTactic(sched_mode="balanced", **{field_name: value})
+            for field_name, value in (
+                ("raster_direct_publish", True),
+                ("raster_parts", 2),
+                ("raster_q_streams", 1),
+                ("raster_wide_tma", True),
+            )
+        ),
+    ]
+    assert len({t.key() for t in variants}) == len(variants)
+    plans = tuple(
+        CandidatePlan(split_kv="auto", epi_wg_kv=1, tactic=t) for t in variants
+    )
+    assert len(prefill_binding.prefill_tuning_tactics(plans, 16)) == len(plans)
 
 
 def test_banked_raster_caps_ctas_on_high_sm_count_devices():
@@ -1626,6 +1669,20 @@ def test_banked_raster_caps_ctas_on_high_sm_count_devices():
             prefill_binding._banked_raster(
                 cfg, 8192, 32768, 224, 4, max_num_banks=too_few
             )
+
+    # Automatic raster_offer requires full-device occupancy on SM100/SM103.
+    assert prefill_binding.raster_offer(
+        arch, 8, 256, 8192, 512, "relu_fast", 148, 4, True, False
+    ) == (None, None)
+    assert prefill_binding.raster_offer(
+        arch, 4, 2048, 32768, 512, "relu_fast", 148, 1, True, False
+    ) == (None, None)
+    assert (
+        prefill_binding.raster_offer(
+            arch, 4, 8192, 32768, 512, "relu_fast", 148, 1, True, False
+        )[0]
+        is not None
+    )
 
 
 def test_decode_nonsharded_preserves_explicit_pipeline_overrides():
@@ -1736,9 +1793,16 @@ def test_decode_tuning_pool_limit_non_shortlisted_and_high_memory(monkeypatch):
         {"route": "sampled", "k2_candidate": {"tile_kv": 128}},
         {"route": "sampled", "k2_candidate": {"tile_kv": 128}, "inline_meta": False},
     )
+    import dataclasses
+
     with use_probe_table({key: probe_offers}):
         entries = list(table_decode_offers(shape, num_pages=4096, alternates=True))
+        small_shape = dataclasses.replace(shape, rows=1)
+        small_entries = list(
+            table_decode_offers(small_shape, num_pages=16, alternates=True)
+        )
     assert len(entries) >= 2
+    assert len(small_entries) >= 2
 
     # High-memory GPU simulation (1 TiB total where 0.05 * total > needed).
     batch, keys, page = 256, 1 << 20, 64

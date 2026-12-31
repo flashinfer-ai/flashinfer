@@ -1048,11 +1048,40 @@ def test_uniform_query_weight_runtime_scalar_multiplier():
         wrapper.run(case.q, 1e100, case.pool)
 
 
-def test_qwen38_paged_decode_auto_enables_uniform_query_weight():
-    """Only an explicitly named Qwen model can omit the paged weights."""
-    case = decode_case([4096], 1, 4, page_size=64, max_keys=4096)
+@pytest.mark.parametrize("uniform_query_weight", [None, False])
+def test_qwen38_paged_decode_auto_enables_uniform_query_weight(uniform_query_weight):
+    """Qwen auto-enables uniform weights when omitted; explicit False keeps [B, next_n, H] tensors."""
+    case = decode_case([4096], 1, 4, page_size=64, max_keys=4096, seed=42)
     options = dict(heads=4, max_keys=4 * 4096, compression_ratio=4)
-    wrapper = make_wrapper(case, **options, model_config="Qwen3.8-Flash-Next")
+    wrapper = make_wrapper(
+        case,
+        **options,
+        model_config="Qwen3.8-Flash-Next",
+        uniform_query_weight=uniform_query_weight,
+        return_topk_scores=uniform_query_weight is False,
+    )
     wrapper.plan(case.seq_lens, case.block_table, next_n=1)
-    case.weights.fill_(1)
-    check_decode(wrapper.run(case.q, kv_fused=case.pool), case, 512)
+    if uniform_query_weight is None:
+        assert wrapper.uniform_query_weight is True
+        case.weights.fill_(1)
+        check_decode(wrapper.run(case.q, kv_fused=case.pool), case, 512)
+        return
+
+    assert wrapper.uniform_query_weight is False
+    indices, scores = wrapper.run(case.q, case.weights, case.pool)
+    check_decode(indices, case, 512)
+    check_returned_scores(indices, scores, case)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replayed_ids, replayed_scores = wrapper.run(case.q, case.weights, case.pool)
+    case.weights.neg_()
+    graph.replay()
+    torch.cuda.synchronize()
+    check_decode(replayed_ids, case, 512)
+    check_returned_scores(replayed_ids, replayed_scores, case)
+    with pytest.raises(ValueError, match="weights must be contiguous"):
+        wrapper.run(case.q, None, case.pool)
+    with pytest.raises(
+        ValueError, match="scalar weights require uniform_query_weight=True"
+    ):
+        wrapper.run(case.q, 1.0, case.pool)

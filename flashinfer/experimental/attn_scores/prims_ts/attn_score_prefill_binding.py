@@ -150,7 +150,15 @@ def _try_raster_table(stages, prefix, total, active_ctas, max_pieces):
 
 
 def _banked_raster(
-    cfg, rows, keys, ctas, compression_ratio, *, max_partitions=None, max_num_banks=None
+    cfg,
+    rows,
+    keys,
+    ctas,
+    compression_ratio,
+    *,
+    max_partitions=None,
+    max_num_banks=None,
+    require_full_grid=False,
 ):
     """Balance nominal causal stages. The queue clips to live bounds on replay.
 
@@ -175,7 +183,7 @@ def _banked_raster(
     stages = [max(1, (end + cfg.tile_kv - 1) // cfg.tile_kv) for end in ends]
     prefix = list(accumulate(stages, initial=0))
     total = prefix[-1]
-    if total < 1 or ctas < 1:
+    if total < (ctas if require_full_grid else 1) or ctas < 1:
         raise TacticRejected("banked raster needs a stage per CTA")
     # K2 assigns consecutive segments to each piece's writer warps.
     # The selector reserves space for all pieces, including unused ones.
@@ -196,6 +204,10 @@ def _banked_raster(
     table = _try_raster_table(stages, prefix, total, active_ctas, max_pieces)
     if table is not None:
         return table
+    if require_full_grid:
+        if piece_limit is not None and piece_limit < cfg.selector_kv_parts:
+            raise TacticRejected("balanced raster exceeds max_num_banks")
+        raise TacticRejected("banked raster exceeds query piece capacity")
     max_stage = max(stages)
     # Any CTA width >= ceil((max_stage - 1) / (max_pieces - 1)) guarantees at
     # most max_pieces pieces per query tile; search downward from a tight upper
@@ -309,6 +321,7 @@ def raster_offer(
             compression_ratio,
             max_partitions=max_partitions,
             max_num_banks=max_num_banks,
+            require_full_grid=True,
         )
     except TacticRejected:
         # A serving band can include partial tiles and over-split schedules.

@@ -72,10 +72,11 @@ dot products and partial sums to remain within FP16 range (`<= 65504`). See
 `model_config` may select a named model policy. Its shape must match the
 wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` on
 `backend="cutedsl"` requires weights of `1/sqrt(128)` rounded to the planned
-weight dtype and unit K scales for FP8. On `backend="primsts"`, it automatically
+weight dtype and unit K scales for FP8. On `backend="primsts"`, omitting `uniform_query_weight` automatically
 enables `uniform_query_weight=True` (keeping real K scales; omit `weights` in
-`run()` for `1.0` or pass a float) and raises `ValueError` on
-`uniform_query_weight=False` or tensor weights. Other inputs with the same shape
+`run()` for `1.0` or pass a float), while passing `uniform_query_weight=False`
+explicitly keeps the per-head weight tensor contract (including
+`input_buffers()["weights"]`). Other inputs with the same shape
 retain the general numerical contract.
 
 > [!NOTE]

@@ -218,8 +218,9 @@ class FP8MQATopKWrapper:
         ``weights`` to use ``1.0``. ``None`` (the default) enables this
         automatically for ``model_config="Qwen3.8-Flash-Next"`` when resolved
         to PrimsTS (keeping real key scales) and leaves other configs opt-in.
-        Passing ``False`` with ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS
-        raises ``ValueError``.
+        Pass ``False`` explicitly to keep the ``[Q, H]`` head-weight tensor
+        contract (including ``input_buffers()["weights"]``) for
+        ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS.
     weights_dtype : torch.dtype
         Head-weight storage dtype (FP32 or BF16).
     model_config : str, optional

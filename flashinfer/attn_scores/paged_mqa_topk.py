@@ -134,9 +134,9 @@ class FP8PagedMQATopKWrapper:
         model_config : str, optional
             Model name that must agree with ``num_heads``, ``head_dim``,
             ``top_k`` and ``compression_ratio``. ``"Qwen3.8-Flash-Next"``
-            automatically enables ``uniform_query_weight`` (while keeping real
-            key scales) and raises ``ValueError`` if ``uniform_query_weight=False``
-            is passed explicitly.
+            automatically enables ``uniform_query_weight`` when omitted
+            (while keeping real key scales); pass ``uniform_query_weight=False``
+            explicitly to keep the ``[B, next_n, H]`` head-weight tensor contract.
         max_context_length : int
             Positive context capacity in original tokens. The compressed-key
             capacity ``max_keys = max_context_length // compression_ratio``

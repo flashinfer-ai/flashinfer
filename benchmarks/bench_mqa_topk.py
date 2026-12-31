@@ -191,11 +191,11 @@ def tree_source_info(tree):
             ["git", "-C", str(resolved), "status", "--porcelain"],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
         )
         if status.returncode == 0:
             dirty = bool(status.stdout.strip())
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return {"tree": str(resolved), "commit": commit, "dirty": dirty}
 
