@@ -533,7 +533,7 @@ class NVFP4QuantizeSwizzledKernel:
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         """Compute scale factor offset based on layout (compile-time dispatch)."""
         if cutlass.const_expr(self.sf_is_128x4):
             return compute_sf_index_swizzled_128x4_gpu(row_idx, col_idx, padded_cols)
@@ -1052,7 +1052,7 @@ class NVFP4QuantizePerTokenKernel:
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         if cutlass.const_expr(self.sf_rows_per_group):
             row_idx = (
                 row_idx // self.rows_per_group * self.sf_rows_per_group
@@ -1614,7 +1614,7 @@ class NVFP4QuantizeTMAKernel:
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         if cutlass.const_expr(self.sf_is_128x4):
             return compute_sf_index_swizzled_128x4_gpu(row_idx, col_idx, padded_cols)
         else:
@@ -2582,7 +2582,7 @@ def _get_compiled_kernel_nvfp4_per_token(
     cutlass_dtype = _dtype_map[dtype_key]
 
     sym_m = cute.sym_int()
-    sym_scale_size = cute.sym_int()
+    sym_scale_size = cute.sym_int64()
 
     input_fake = cute.runtime.make_fake_compact_tensor(
         cutlass_dtype, (sym_m, K), stride_order=(1, 0), assumed_align=16

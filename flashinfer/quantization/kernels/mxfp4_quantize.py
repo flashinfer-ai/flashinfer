@@ -447,7 +447,7 @@ class MXFP4QuantizeSwizzledKernel:
     @cute.jit
     def _compute_sf_offset(
         self, row_idx: Int32, col_idx: Int32, padded_cols: Int32
-    ) -> Int32:
+    ) -> Int64:
         """Compute scale factor offset based on layout (compile-time dispatch)."""
         if cutlass.const_expr(self.sf_is_128x4):
             return compute_sf_index_swizzled_128x4_gpu(row_idx, col_idx, padded_cols)

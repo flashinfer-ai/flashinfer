@@ -544,7 +544,7 @@ def compute_sf_index_swizzled_128x4_gpu(
     row_idx: Int32,
     col_idx: Int32,
     padded_cols: Int32,
-) -> Int32:
+) -> Int64:
     """Compute swizzled 128x4 scale factor index on GPU."""
     kColumnGroup0Size = Int32(4)
     kRowGroup0Size = Int32(32)
@@ -560,14 +560,16 @@ def compute_sf_index_swizzled_128x4_gpu(
 
     rowGroup1Stride = Int32(4)
     rowGroup0Stride = Int32(16)
-    rowGroupStride = kRowGroup1Size * padded_cols
+    rowGroupStride = Int64(kRowGroup1Size) * Int64(padded_cols)
 
     offset = (
-        columnIdxInGroup0
-        + columnGroupIdx * columnGroupStride
-        + rowIdxInGroup0 * rowGroup0Stride
-        + rowIdxInGroup1 * rowGroup1Stride
-        + rowGroupIdx * rowGroupStride
+        Int64(
+            columnIdxInGroup0
+            + columnGroupIdx * columnGroupStride
+            + rowIdxInGroup0 * rowGroup0Stride
+            + rowIdxInGroup1 * rowGroup1Stride
+        )
+        + Int64(rowGroupIdx) * rowGroupStride
     )
 
     return offset
@@ -578,7 +580,7 @@ def compute_sf_index_swizzled_8x4_gpu(
     row_idx: Int32,
     col_idx: Int32,
     padded_cols: Int32,
-) -> Int32:
+) -> Int64:
     """Compute swizzled 8x4 scale factor index on GPU.
 
     Layout: [numMTiles, numKTiles, 8 (mTile), 4 (kTile)]
@@ -595,11 +597,8 @@ def compute_sf_index_swizzled_8x4_gpu(
 
     numKTiles = (padded_cols + kKTileSize - Int32(1)) // kKTileSize
 
-    offset = (
-        mTileIdx * (numKTiles * kTileElements)
-        + kTileIdx * kTileElements
-        + innerMIdx * kKTileSize
-        + innerKIdx
+    offset = Int64(mTileIdx) * Int64(numKTiles * kTileElements) + Int64(
+        kTileIdx * kTileElements + innerMIdx * kKTileSize + innerKIdx
     )
 
     return offset
@@ -610,9 +609,9 @@ def compute_sf_index_linear_gpu(
     row_idx: Int32,
     col_idx: Int32,
     num_cols: Int32,
-) -> Int32:
+) -> Int64:
     """Compute linear (row-major) scale factor index on GPU."""
-    return row_idx * num_cols + col_idx
+    return Int64(row_idx) * Int64(num_cols) + Int64(col_idx)
 
 
 # =============================================================================

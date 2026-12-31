@@ -812,7 +812,7 @@ class Sm100BlockScaledMoeEpilogue:
         converted = cute.make_rmem_tensor((16,), self.output_dtype)
         if cutlass.const_expr(self.generate_sfc):
             sf, scale = quantization
-            sf_row = row + row // self.tile_n * (
+            sf_row = cutlass.Int64(row) + cutlass.Int64(row // self.tile_n) * (
                 cute.ceil_div(self.tile_n, 128) * 128 - self.tile_n
             )
             if channel % self.sf_vec_size == 0:
@@ -832,7 +832,11 @@ class Sm100BlockScaledMoeEpilogue:
             // self.output_dtype.width
         )
         target = cute.recast_tensor(
-            cute.coalesce(cute.local_tile(output, (1, count), (row, channel // count))),
+            cute.coalesce(
+                cute.local_tile(
+                    output, (1, count), (cutlass.Int64(row), channel // count)
+                )
+            ),
             converted.element_type,
         )
         if cutlass.const_expr(self.use_fused_finalize):

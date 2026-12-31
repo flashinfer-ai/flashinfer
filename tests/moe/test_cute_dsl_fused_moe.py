@@ -3348,6 +3348,29 @@ class TestCuteDslFusedMoeFunctional:
                 None,
                 id="w4a16-swiglu-n32-int64-offset",
             ),
+            # Swap-AB FC2 per-row output offset row * hidden_size crosses 2^31
+            # on both TMA full slabs and partial-N tail stores (_store_converted).
+            pytest.param(
+                "w4a4",
+                ActivationType.Swiglu,
+                16385,
+                16,
+                8192,
+                256,
+                16,
+                False,
+                True,
+                (
+                    32,
+                    ((128, 32), (1, 1), False),
+                    ((128, 32), (1, 1), False),
+                    (None, None),
+                    True,
+                ),
+                None,
+                None,
+                id="w4a4-swiglu-swap-ab-n32-int64-offset",
+            ),
         ],
     )
     def test_deterministic_finalize_numerical_accuracy(
