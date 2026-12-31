@@ -134,8 +134,48 @@ void CutlassGroupGemmMXFP4GroupwiseScaledSM100(TensorView int_workspace_buffer,
                                                int64_t k, int64_t mma_sm, int64_t tile_m,
                                                int64_t tile_n, int64_t tile_k, bool swap_ab) {
   ffi::CUDADeviceGuard device_guard(float_workspace_buffer.device().device_id);
+  CHECK_CUDA(A);
   auto stream = get_stream(A.device());
+  CHECK_DEVICE(B, A);
+  CHECK_DEVICE(SFA, A);
+  CHECK_DEVICE(SFB, A);
+  CHECK_DEVICE(D, A);
+  CHECK_DEVICE(m_indptr, A);
+  CHECK_DIM(2, A);
+  CHECK_DIM(3, B);
+  CHECK_DIM(2, SFA);
+  CHECK_DIM(3, SFB);
+  CHECK_DIM(2, D);
+  CHECK_DIM(1, m_indptr);
+  TVM_FFI_ICHECK_GE(m_indptr.size(0), 1) << "m_indptr must have at least 1 element";
+
+  int64_t cum_m = A.size(0);
   int num_groups = m_indptr.size(0) - 1;
+  TVM_FFI_ICHECK_EQ(B.size(0), num_groups) << "B.size(0) must equal num_groups";
+  TVM_FFI_ICHECK_EQ(D.size(0), cum_m) << "D.size(0) must equal A.size(0)";
+  TVM_FFI_ICHECK_EQ(D.size(1), n) << "D.size(1) must equal n";
+  constexpr int64_t kAlignmentSwizzledMN = 128;
+  constexpr int64_t kScaleGranularity = 32;
+  int64_t sf_k = ((k + kScaleGranularity * 4 - 1) / (kScaleGranularity * 4)) * 4;
+  int64_t sf_n = ((n + kAlignmentSwizzledMN - 1) / kAlignmentSwizzledMN) * kAlignmentSwizzledMN;
+  int64_t min_sfa_rows =
+      (cum_m > 0 && num_groups > 0)
+          ? ((cum_m + (kAlignmentSwizzledMN - 1) * num_groups) / kAlignmentSwizzledMN) *
+                kAlignmentSwizzledMN
+          : 0;
+  TVM_FFI_ICHECK_GE(SFA.size(0), min_sfa_rows)
+      << "a_scale must have at least " << min_sfa_rows << " rows, but got " << SFA.size(0);
+  TVM_FFI_ICHECK_EQ(SFA.size(1), sf_k)
+      << "a_scale.shape[1] must equal " << sf_k << ", but got " << SFA.size(1);
+  TVM_FFI_ICHECK_EQ(SFB.size(0), num_groups)
+      << "b_scale.shape[0] must equal " << num_groups << ", but got " << SFB.size(0);
+  TVM_FFI_ICHECK_GE(SFB.size(1), sf_n)
+      << "b_scale.shape[1] must be at least " << sf_n << ", but got " << SFB.size(1);
+  TVM_FFI_ICHECK_EQ(SFB.size(2), sf_k)
+      << "b_scale.shape[2] must equal " << sf_k << ", but got " << SFB.size(2);
+  if (cum_m == 0 || num_groups == 0) {
+    return;
+  }
   DISPATCH_DLPACK_INPUT_OUTPUT_DTYPE(
       A.dtype(), B.dtype(), SFA.dtype(), SFB.dtype(), D.dtype(), c_type_in_a, c_type_in_b,
       c_type_sf_a, c_type_sf_b, c_type_out, [&] {
