@@ -143,6 +143,8 @@ _PARENT_ENV = "FLASHINFER_BF16_CUTE_DSL_PRECOMPILE_PARENT"
 def _exit_with_parent() -> None:
     """End this worker once the process that started it is gone (also if it
     was already gone when the worker started)."""
+    if os.name != "posix":
+        return
     parent = int(os.environ[_PARENT_ENV])
     if os.getppid() != parent:
         os._exit(1)
