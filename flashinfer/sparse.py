@@ -2295,12 +2295,19 @@ class VariableBlockSparseAttentionWrapper:
 
 _QSA_HEAD_DIM = 256
 _QSA_MAX_GROUP_SIZE = 16
+# Upper bound of the explicit score scale, k_scale * log2(e) * sm_scale. The kernel multiplies the
+# FP32 q @ k accumulator by it with no overflow guard, so a scaled logit is finite whenever
+# |q @ k| <= 2**111; a larger scale could turn finite logits into Inf and the softmax into NaN.
+_QSA_MAX_SCORE_SCALE = 2.0**16
 # kernel format code and tile tokens by cache dtype
 _QSA_FORMATS = {
     torch.uint8: (0, 64),
     torch.float8_e4m3fn: (1, 64),
     torch.bfloat16: (2, 32),
 }
+# A float8_e4m3fn cache with FP32 scales per 128 values (kv_row_scales): the fp8_ds_mla row.
+# Compute capability 8.x only: the decode (2 BF16 multiplies per code) is checked on SM8x.
+_QSA_FP8_ROW_FORMAT = 3
 
 
 @functools.cache
@@ -2309,10 +2316,12 @@ def get_qsa_sparse_paged_module() -> Any:
 
 
 @functools.cache
-def _qsa_resident_ctas(device_index: int, kv_format: int) -> Tuple[int, int]:
+def _qsa_resident_ctas(
+    device_index: int, kv_format: int, has_gate: bool = True
+) -> Tuple[int, int]:
     """SM count and resident CTAs per SM."""
     with torch.cuda.device(device_index):
-        ctas_per_sm = get_qsa_sparse_paged_module().ctas_per_sm(kv_format)
+        ctas_per_sm = get_qsa_sparse_paged_module().ctas_per_sm(kv_format, has_gate)
     num_sms = torch.cuda.get_device_properties(device_index).multi_processor_count
     return num_sms, ctas_per_sm
 
@@ -2373,9 +2382,11 @@ def _qsa_sparse_paged_attention_default(
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
     *,
-    output_gate: torch.Tensor,
+    output_gate: Optional[torch.Tensor] = None,
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
+    sm_scale: Optional[float] = None,
+    kv_row_scales: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     del (
         use_prefill_config
@@ -2398,6 +2409,17 @@ def _qsa_sparse_paged_attention_default(
     )
     kv_format, tile_tokens = _QSA_FORMATS[k_cache.dtype]
     nvfp4 = k_cache.dtype == torch.uint8
+    row_scaled = kv_row_scales is not None
+    if row_scaled:
+        _qsa_check(
+            k_cache.dtype == torch.float8_e4m3fn,
+            "kv_row_scales needs a float8_e4m3fn cache",
+        )
+        _qsa_check(
+            major == 8,
+            f"kv_row_scales is served on SM80 through SM89, got SM{major}x",
+        )
+        kv_format = _QSA_FP8_ROW_FORMAT
     _qsa_check(
         cache_dim == (head_dim // 2 if nvfp4 else head_dim),
         "k_cache must hold head_dim / 2 packed bytes (uint8 is NVFP4; view an FP8 cache "
@@ -2428,6 +2450,25 @@ def _qsa_sparse_paged_attention_default(
         _qsa_check(
             k_sf is None and v_sf is None, "k_sf and v_sf are only taken with NVFP4"
         )
+    if row_scaled:
+        scale_shape = (num_blocks, page_size, num_kv_heads, 4)
+        _qsa_check(
+            kv_row_scales.dtype == torch.float32 and kv_row_scales.shape == scale_shape,
+            f"kv_row_scales must be a float32 view of shape {scale_shape}: the K and V "
+            "scales of each 128 values, [K0, K1, V0, V1]",
+        )
+        _qsa_check(
+            all(
+                not isinstance(s, bool) and s in (None, 1.0) for s in (k_scale, v_scale)
+            ),
+            "k_scale and v_scale must be 1.0 with kv_row_scales; the row scales are the "
+            "dequantization scales",
+        )
+        _qsa_check(
+            output_gate is None,
+            "kv_row_scales takes no output_gate",
+        )
+        k_scale = v_scale = 1.0
     _qsa_check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
     _qsa_check(
         num_qo_heads % num_kv_heads == 0
@@ -2460,11 +2501,42 @@ def _qsa_sparse_paged_attention_default(
     _qsa_check(
         k_scale is not None and v_scale is not None, "k_scale and v_scale are required"
     )
+    if output_gate is None:
+        _qsa_check(
+            k_cache.dtype == torch.bfloat16 or row_scaled,
+            "output_gate may be omitted only with a bfloat16 cache or kv_row_scales",
+        )
+    else:
+        _qsa_check(
+            output_gate.shape == q.shape
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.is_contiguous(),
+            "output_gate must be contiguous bfloat16 with the shape of q",
+        )
     _qsa_check(
-        output_gate.shape == q.shape
-        and output_gate.dtype == torch.bfloat16
-        and output_gate.is_contiguous(),
-        "output_gate must be contiguous bfloat16 with the shape of q",
+        not isinstance(k_scale, bool)
+        and not isinstance(v_scale, bool)
+        and math.isfinite(float(k_scale))
+        and math.isfinite(float(v_scale)),
+        "k_scale and v_scale must be finite floats",
+    )
+    _qsa_check(
+        sm_scale is None
+        or (
+            not isinstance(sm_scale, bool) and math.isfinite(sm_scale) and sm_scale > 0
+        ),
+        "sm_scale must be a positive finite float",
+    )
+    if sm_scale is None:
+        score_scale = float(k_scale) * math.log2(math.e) / math.sqrt(head_dim)
+    else:
+        score_scale = float(k_scale) * math.log2(math.e) * float(sm_scale)
+    _qsa_check(
+        score_scale == 0.0
+        or (torch.finfo(torch.float32).tiny <= score_scale <= _QSA_MAX_SCORE_SCALE),
+        "k_scale * log2(e) * sm_scale must be in "
+        f"[{torch.finfo(torch.float32).tiny:.3g}, {_QSA_MAX_SCORE_SCALE:.0f}] (or 0) so that "
+        "scaled logits stay finite for |q @ k| <= 2**111",
     )
     if out is None:
         out = torch.empty_like(q)
@@ -2472,7 +2544,16 @@ def _qsa_sparse_paged_attention_default(
         out.shape == q.shape and out.dtype == q.dtype,
         "out must match q in shape and dtype",
     )
-    tensors = (q, k_cache, v_cache, k_sf, v_sf, logical_indices, block_table)
+    tensors = (
+        q,
+        k_cache,
+        v_cache,
+        k_sf,
+        v_sf,
+        kv_row_scales,
+        logical_indices,
+        block_table,
+    )
     _qsa_check(
         all(
             x is None or x.device == device
@@ -2488,7 +2569,12 @@ def _qsa_sparse_paged_attention_default(
         sf_stride = k_sf.stride()
         _qsa_check_aligned(k_sf, "k_sf", 16, sf_stride)
         _qsa_check_aligned(v_sf, "v_sf", 16, sf_stride)
-    _qsa_check_aligned(output_gate, "output_gate", 16, output_gate.stride())
+    if row_scaled:
+        # The scales of a row are one 16-byte vector of the kernel's row copy.
+        _qsa_check_aligned(kv_row_scales, "kv_row_scales", 16, kv_row_scales.stride())
+        k_sf = v_sf = kv_row_scales
+    if output_gate is not None:
+        _qsa_check_aligned(output_gate, "output_gate", 16, output_gate.stride())
     _qsa_check_aligned(out, "out", 16, out.stride())
     if num_rows == 0:
         return out
@@ -2499,7 +2585,7 @@ def _qsa_sparse_paged_attention_default(
         num_kv_heads,
         num_tiles,
         kv_format,
-        _qsa_resident_ctas(device.index, kv_format),
+        _qsa_resident_ctas(device.index, kv_format, output_gate is not None),
     )
     get_qsa_sparse_paged_module().run(
         q,
@@ -2512,7 +2598,7 @@ def _qsa_sparse_paged_attention_default(
         token_to_req,
         output_gate,
         out,
-        float(k_scale) * math.log2(math.e) / math.sqrt(head_dim),
+        score_scale,
         float(v_scale),
         kv_format,
         num_splits,
@@ -2574,6 +2660,9 @@ def _qsa_specialized_unservable_reason(
     v_scale: Optional[float],
     k_sf: Optional[torch.Tensor],
     v_sf: Optional[torch.Tensor],
+    has_gate: bool = True,
+    sm_scale: Optional[float] = None,
+    kv_row_scales: Optional[torch.Tensor] = None,
 ) -> Optional[str]:
     """Why the "specialized" backend cannot serve this call, or None.
 
@@ -2586,6 +2675,10 @@ def _qsa_specialized_unservable_reason(
         return f"{_QSA_SPECIALIZED_KILL_SWITCH}=1 disables the specialized kernel"
     if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
         return "specialized serves float8_e4m3fn caches only"
+    if kv_row_scales is not None:
+        return "specialized takes no kv_row_scales"
+    if not has_gate or sm_scale is not None:
+        return "specialized takes an output_gate and no sm_scale"
     if k_sf is not None or v_sf is not None:
         return "specialized takes no NVFP4 block scales"
     if q.ndim != 3 or q.shape[1:] != (_QSA_SPECIALIZED_NUM_QO_HEADS, _QSA_HEAD_DIM):
@@ -2754,12 +2847,14 @@ def qsa_sparse_paged_attention(
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
     *,
-    output_gate: torch.Tensor,
+    output_gate: Optional[torch.Tensor] = None,
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
+    sm_scale: Optional[float] = None,
+    kv_row_scales: Optional[torch.Tensor] = None,
     backend: str = "auto",
 ) -> torch.Tensor:
-    r"""Gated sparse paged GQA attention over an NVFP4, FP8 or BF16 KV cache.
+    r"""Sparse paged GQA attention over an NVFP4, FP8 or BF16 KV cache, with an optional output gate.
 
     This is vLLM's ``qsa_sparse_paged_attention`` (Qwen QSA) contract: the same arguments in the
     same order, plus the block scales ``k_sf`` / ``v_sf`` of an NVFP4 cache. The default
@@ -2791,15 +2886,72 @@ def qsa_sparse_paged_attention(
         Optional BF16 output with the shape of ``q``.
     k_scale, v_scale : float
         Global (NVFP4) or per-tensor (FP8) dequantization scales of K and V; required for those
-        caches and ignored for BF16.
-    output_gate : torch.Tensor
+        caches (except with ``kv_row_scales``, where only 1.0 is accepted) and ignored for BF16.
+    output_gate : Optional[torch.Tensor]
         Contiguous BF16 gate with the shape of ``q``; the output is
         ``bf16(attention) * sigmoid(output_gate)``, with the attention rounded to BF16 before
-        the FP32 gate.
+        the FP32 gate. ``None`` (BF16 caches or FP8 caches with ``kv_row_scales`` on the default
+        backend only) returns the BF16 attention output ungated.
     k_sf, v_sf : Optional[torch.Tensor]
         NVFP4 only: E4M3 block scales ``[num_blocks, page_size, num_kv_heads, 16]``, one per 16
         dims. Data and scales use the layout that
         ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes.
+    sm_scale : Optional[float]
+        Softmax scale applied to ``q @ k``; ``None`` is ``1 / sqrt(256)``. The default backend
+        only; the Cake and specialized backends serve ``None`` only, so under ``"auto"`` an
+        explicit value, even ``1 / sqrt(256)``, selects ``"default"``: pass ``None`` for the
+        default scale. ``k_scale * log2(e) * sm_scale`` must be in ``[2**-126, 2**16]``: the
+        kernel scales the FP32 ``q @ k`` with no overflow guard, so the logits stay finite for
+        ``|q @ k| <= 2**111``. Masked entries use ``-inf`` so valid logits below any finite
+        threshold keep their exact softmax. When the selection is split across CTAs, each split
+        stores its running max and sum ``(m, l)`` separately and the merge weighs split ``i`` by
+        ``exp2(m_i - max_m) * l_i``, preserving unequal split masses even at large scaled log2
+        logits.
+    kv_row_scales : Optional[torch.Tensor]
+        FP8 caches on the default backend: FP32 ``[num_blocks, page_size, num_kv_heads, 4]``,
+        the dequantization scales of the row's K and V, ``[K0, K1, V0, V1]`` for dims
+        ``[0, 128)`` and ``[128, 256)``, which scale ``k_cache`` / ``v_cache`` (the ``fp8_ds_mla``
+        row ``[K e4m3 256 | V e4m3 256 | 4 x fp32]`` is these three views of one buffer). Each
+        scale must be zero or ``2**k`` for an integer ``k`` (an FP32 subnormal one included); the
+        ``fp8_ds_mla`` writer itself produces zero or ``2**-126`` and above. Any other value is
+        truncated to BF16 precision, and a negative one is not supported. A ``NaN`` row scale
+        propagates ``NaN``. For the 254 finite E4M3 codes (E4M3FN ``NaN`` codes ``0x7F``/``0xFF``
+        decode as ``±480 * scale``) and finite non-negative power-of-two or zero scales, with
+        ``ref = float32(code) * scale`` (IEEE, subnormals kept), each operand is ``ref`` bit for
+        bit, ``-0`` and the overflow ``Inf`` included, whenever BF16 can hold ``ref``: every
+        ``|ref| >= 2**-126`` (a code has four significant bits) and the multiples of ``2**-133``
+        below it. Otherwise (``|ref| < 2**-126`` with a bit below ``2**-133``, where no BF16
+        operand equals ``ref``) it is ``ref`` rounded once to BF16 (round to nearest even): a BF16
+        subnormal or zero. A zero scale gives a signed zero. Supported domain: every dequantized K
+        and V operand is finite in BF16, and every FP32 accumulation the kernel forms is finite:
+        (1) ``q @ k`` of each attended row, so the scaled logit is too (``|q @ k| <= 2**111`` for
+        an explicit ``sm_scale``, see above; the default ``sm_scale`` needs a finite accumulation
+        only); (2) the unnormalized sum of V rows, ``sum(p_i * v_i)`` with each softmax weight
+        ``p_i <= 1``, which the kernel forms before dividing by ``sum(p_i)``, so it can overflow
+        although every V and the exact attention output are finite (a merge of split outputs forms
+        the sum weighted by ``exp2(m_i - max_m) * l_i`` before its final division, with
+        ``v_scale`` applied after normalization). As an estimate, keep
+        ``(number of valid entries) * max |V|`` well below ``2**128`` (``|V|`` well below ``2**117``
+        for 2048 entries); it is a bound on the real-valued sum, not a proof for every rounding of
+        the FP32 steps. A scale up to ``2**119`` is sufficient for the finite operands alone, as every
+        E4M3 code times it is finite, but for neither accumulation: two K codes of 448 at scale
+        ``2**119`` against ``q = 1`` overflow (1), and two valid entries with ``q = 0`` and the same
+        V component of 448 at scale ``2**119`` overflow (2). The kernel checks none of it and does
+        not clamp: a product with ``abs(code * scale)`` past the BF16 range is ``Inf`` (as it is in
+        FP32 for ``abs(code * scale) >= 2**128``), an accumulation past the FP32 range is ``Inf``,
+        and attention over such an operand or accumulation is undefined (``NaN`` logits or
+        ``Inf - Inf`` in the softmax may be zeroed by the ``l > 0`` guard), so a writer must keep
+        its codes finite, for example by clamping a group's
+        absolute maximum to ``448 * 2**119``, and the caller must keep both accumulations finite;
+        the clamp alone guarantees only the operands. The ``fp8_ds_mla`` writer does not clamp:
+        for finite BF16 input it rounds a scale up to a power of two without a clamp, so a group
+        whose absolute maximum exceeds ``224 * 2**120`` gets scale ``2**120``, and each of its
+        elements with ``abs(x) >= 248 * 2**120`` (within about 3 % of the BF16 maximum) is stored as
+        code ``+-256``, sign kept, which decodes to ``+-Inf``. The scales of a row are read from the
+        same page and offset as its K and V, with a contiguous last dim and 16-byte alignment. Takes
+        no ``output_gate``, ``k_sf`` / ``v_sf``, or ``k_scale`` / ``v_scale`` other than 1.0
+        (``None`` is 1.0): ``q`` is scaled by ``sm_scale`` alone. It is served by the default
+        backend on compute capability 8.x only, and scores and ``P @ V`` use BF16 operands.
     backend : str
         ``"default"`` runs the default implementation (compute capability 8.x, 9.0 and 12.x).
         ``"cake"`` runs the experimental Cake kernels of
@@ -2861,7 +3013,17 @@ def qsa_sparse_paged_attention(
     automatic = backend == "auto"
     if automatic:
         reason = _qsa_specialized_unservable_reason(
-            q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            k_scale,
+            v_scale,
+            k_sf,
+            v_sf,
+            output_gate is not None,
+            sm_scale,
+            kv_row_scales,
         )
         if reason is None:
             # Tensor metadata passes. The runner checks the layout values.
@@ -2875,9 +3037,17 @@ def qsa_sparse_paged_attention(
                 # An SM107 FP8 call the specialized backend declined: record
                 # why, because "default" is about to report the device.
                 qsa_sparse_paged_attention_fallback_reasons.append(reason)
-            # The Cake package takes NVFP4 caches only.
+            # The Cake package takes NVFP4 caches only, and takes no sm_scale,
+            # missing output_gate, or kv_row_scales.
             fp8_or_bf16 = k_cache.dtype in (torch.float8_e4m3fn, torch.bfloat16)
-            backend = "default" if fp8_or_bf16 else _qsa_auto_backend(q.device)
+            backend = (
+                "default"
+                if fp8_or_bf16
+                or sm_scale is not None
+                or output_gate is None
+                or kv_row_scales is not None
+                else _qsa_auto_backend(q.device)
+            )
             if backend == "cake":
                 require_experimental_auto_backends("qsa_sparse_paged_attention -> cake")
                 warn_experimental_backend_once(
@@ -2887,7 +3057,17 @@ def qsa_sparse_paged_attention(
         warn_experimental_backend_once("qsa_sparse_paged_attention", "cake")
     elif backend == "specialized":
         reason = _qsa_specialized_unservable_reason(
-            q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            k_scale,
+            v_scale,
+            k_sf,
+            v_sf,
+            output_gate is not None,
+            sm_scale,
+            kv_row_scales,
         )
         if reason is not None:
             qsa_sparse_paged_attention_fallback_reasons.append(reason)
@@ -2910,6 +3090,10 @@ def qsa_sparse_paged_attention(
             automatic=automatic,
         )
     if backend == "cake":
+        _qsa_check(
+            output_gate is not None and sm_scale is None and kv_row_scales is None,
+            "the cake backend needs output_gate and takes no sm_scale or kv_row_scales",
+        )
         from .experimental.cake_qsa_nvfp4.cake_backend import (
             qsa_sparse_paged_attention as run_cake,
         )
@@ -2945,4 +3129,6 @@ def qsa_sparse_paged_attention(
         output_gate=output_gate,
         k_sf=k_sf,
         v_sf=v_sf,
+        sm_scale=sm_scale,
+        kv_row_scales=kv_row_scales,
     )

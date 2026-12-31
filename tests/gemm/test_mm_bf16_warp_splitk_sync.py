@@ -11,15 +11,17 @@ import re
 
 import pytest
 
-# K = 6144 is 24 tiles of 256 over a 16-stage ring, so stages are reused.
+# K = 6144 is 24 tiles of 256 over a 16-stage ring (8 on SM120, whose 99 KB
+# per CTA holds no more), so stages are reused.
 _N, _K = 1024, 6144
 # (output_tile, token_tile, k_tile, stages, b_loader_warps)
 _TACTIC = (16, 8, 256, 16, 2)
+_STAGES = {"sm_100a": 16, "sm_103a": 16, "sm_120a": 8}
 _LOADER_THREADS = (2 + _TACTIC[4]) * 32
 _COMPUTE_THREADS = 4 * 32
 
 
-@pytest.fixture(scope="module", params=["sm_100a", "sm_103a"])
+@pytest.fixture(scope="module", params=list(_STAGES))
 def ptx(request, tmp_path_factory) -> str:
     from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
 
@@ -46,7 +48,11 @@ def ptx(request, tmp_path_factory) -> str:
     output = make_fake_tensor(bf16, (cute.sym_int32(), _N), (_N, 1), assumed_align=32)
     dump_dir = tmp_path_factory.mktemp(request.param)
     compiled = cute_ext.compile(
-        CpAsyncWarpSplitKKernel(WarpSplitKTactic(*_TACTIC), True, False),
+        CpAsyncWarpSplitKKernel(
+            WarpSplitKTactic(*_TACTIC[:3], _STAGES[request.param], _TACTIC[4]),
+            True,
+            False,
+        ),
         weight,
         activation,
         bias,

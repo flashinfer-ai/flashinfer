@@ -29,7 +29,10 @@ _FEATURE = (
     "DSA indexer top-k selection (sm120: FP8 / MXFP4 32/64x128 on SM120; "
     "sm90: BF16 4x128 on SM90)"
 )
-_LOGITS_FEATURE = "DSA indexer logits (sm90: BF16 4x128 on SM90)"
+_LOGITS_FEATURE = (
+    "DSA indexer logits (sm90: BF16 4x128 on SM90; "
+    "sm80: FP8 8x128 with head weights and key scales on SM8x)"
+)
 
 _CAKE_REMOVED = (
     "the Cake DSA indexer training form was removed from FlashInfer; "
@@ -368,6 +371,7 @@ def dsa_indexer_logits(
     backend: str,
     block_table: Optional[torch.Tensor] = None,
     context_lens: Optional[torch.Tensor] = None,
+    k_scale: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""DSA indexer scores (logits) without the selection: the scoring half of
     :func:`dsa_indexer_det_topk`, for callers that select with
@@ -391,13 +395,18 @@ def dsa_indexer_logits(
     Parameters
     ----------
     q : torch.Tensor
-        BF16 ``[T, 4, 128]``; the paged form: ``[B, next_n, 4, 128]``,
-        ``next_n <= 4`` (a head slice of a wider tensor is read in place).
+        ``backend="sm90"``: BF16 ``[T, 4, 128]`` (paged: ``[B, next_n, 4, 128]``,
+        ``next_n <= 4``; a head slice of a wider tensor is read in place).
+        ``backend="sm80"``: ``float8_e4m3fn [T, 8, 128]`` (paged: ``[B, next_n, 8, 128]``,
+        ``next_n`` in ``{1, 2, 4}``).
     k : torch.Tensor
-        BF16 ``[Tkv, 128]`` (or ``[Tkv, 1, 128]``) packed keys; the paged form:
-        a cache of 16-key pages ``[pages, 16, 128]`` (or ``[pages, 16, 1, 128]``).
+        ``backend="sm90"``: BF16 ``[Tkv, 128]`` (or ``[Tkv, 1, 128]``) packed keys;
+        paged: a cache of 16-key pages ``[pages, 16, 128]`` (or ``[pages, 16, 1, 128]``).
+        ``backend="sm80"``: ``float8_e4m3fn [Tkv, 128]`` (or ``[Tkv, 1, 128]``);
+        paged: ``uint8 [pages, block_size, 1, 132]`` where ``block_size`` is a power of two >= 16.
     w : Optional[torch.Tensor]
-        Head weights; must be ``None`` (``backend="sm90"`` has none).
+        Head weights. ``backend="sm90"``: must be ``None`` (no head weights).
+        ``backend="sm80"``: required float32 ``[T, 8]`` (ragged) or ``[B * next_n, 8]`` (paged).
     row_starts, row_ends : Optional[torch.Tensor]
         int32 ``[T]`` on the device: row ``r`` scores keys ``[row_starts[r],
         row_ends[r])`` of ``k`` (any windows, e.g. a request's causal prefix).
@@ -410,41 +419,85 @@ def dsa_indexer_logits(
         stay unwritten): pass the top-k's ``k`` when the top-k selects every
         key of such rows without reading them, as
         :func:`flashinfer.top_k_ragged_transform` does on SM90 for ``k == 512``.
+        Must be ``0`` on ``backend="sm80"``.
     out : Optional[torch.Tensor]
-        Caller-owned fp32 output: ragged ``[T, >= logits_width(max_row_keys)]``
-        with a unit column stride, a row pitch that is a multiple of 4 and a
-        16-byte aligned base; paged ``[B * next_n, >= block_table.shape[1] *
-        16]`` with a unit column stride.  Allocated when omitted.
+        Caller-owned fp32 output; must not overlap any input storage on ``backend="sm80"``.
+        Allocated when omitted.
+        ``backend="sm90"``: ragged ``[T, >= logits_width(max_row_keys)]`` with a unit column
+        stride, a row pitch that is a multiple of 4 and a 16-byte aligned base; paged
+        ``[B * next_n, >= block_table.shape[1] * 16]`` with a unit column stride.
+        ``backend="sm80"``: ragged ``[T, >= max_row_keys]`` with a unit column stride; paged
+        ``[B * next_n, W]`` with a unit column stride (pass ``W >= min(block_table.shape[1] *
+        block_size, max_context_len)`` to avoid truncating keys, or pass ``max_row_keys`` when
+        ``out`` is omitted).
     backend : str
         Required; ``"sm90"``: ``s[t, j] = sum_h relu(q[t, h] . k[j])`` in fp32,
         unscaled, bit-identical to SGLang's TileLang QSA scorers at unit
         scale.  Only SM90 GPUs are supported.
+        ``"sm80"``: ``s[t, j] = k_scale[j] * sum_h w[t, h] * relu(q[t, h] .
+        k[j])`` in fp32 for float8_e4m3fn ``q [T, 8, 128]`` and ``k [Tkv, 128]``
+        (paged: a ``uint8 [pages, block_size, 1, 132]`` cache whose pages hold
+        the keys' values, then their fp32 scales), float32 ``w [T, 8]`` and
+        ``k_scale [Tkv]`` (ragged only).  Ragged requires ``|w| <= FLT_MAX / 2**8``.
+        Paged requires ``|w|`` and the cache's key scales ``<= FLT_MAX / 16``
+        (compiled without FTZ; FP8 NaN bytes are preserved, finite subnormals map to normal FP16).
+        Ragged columns start at 0 for every row (``col_starts`` is ``None``);
+        paged columns are absolute positions.  The output width is the width
+        of ``out``, or ``max_row_keys`` when ``out`` is omitted (the paged
+        form needs one of them, and its ``block_table.shape[1] * 16`` bound
+        above does not apply: a token's context may be as long as
+        ``block_table.shape[1] * block_size``).  Keys at or beyond that width
+        are not scored, so pass at least the longest window or context.
+        SM8x GPUs only.
+    k_scale : Optional[torch.Tensor]
+        ``backend="sm80"`` ragged form: float32 ``[Tkv]`` key scales; ``None``
+        with ``backend="sm90"``.
     block_table, context_lens : Optional[torch.Tensor]
         The paged form: int32 ``[B, max_blocks]`` and int32 ``[B, next_n]``;
-        row ``j`` of request ``b`` scores the request's keys ``[0,
-        context_lens[b, j])`` (every length at most ``block_table.shape[1] *
-        16``, not checked on the device).
+        row ``j`` of request ``b`` scores keys ``[0, context_lens[b, j])``
+        (``backend="sm90"``: length at most ``block_table.shape[1] * 16``;
+        ``backend="sm80"``: clamped to ``min(block_table.shape[1] * block_size, out.shape[1])``,
+        with out-of-range page IDs ``< 0`` or ``>= k.shape[0]`` guarded and writing ``0.0``).
 
     Returns
     -------
     logits : torch.Tensor
         fp32.  Ragged: ``[T, width]``, row ``r``'s score of key ``row_starts[r]
-        + j`` at column ``col_starts[r] + j``.  Paged: ``[B * next_n,
-        block_table.shape[1] * 16]``, the score of key ``j`` at column ``j``.
+        + j`` at column ``col_starts[r] + j`` (``backend="sm80"``: column ``j``).
+        Paged: ``[B * next_n, width]``, where ``width`` is ``block_table.shape[1] * 16``
+        on ``backend="sm90"`` and ``out.shape[1]`` (or ``max_row_keys``) on ``backend="sm80"``;
+        the score of key ``j`` is at column ``j``.
         Columns outside a row's keys are unspecified.
     col_starts : Optional[torch.Tensor]
-        Ragged: int32 ``[T]``, each row's first column (``row_starts % 64``),
+        ``backend="sm90"`` ragged: int32 ``[T]``, each row's first column (``row_starts % 64``),
         the ``row_starts`` argument of :func:`flashinfer.top_k_ragged_transform`.
-        Paged: ``None`` (rows start at column 0).
+        ``backend="sm90"`` paged and all ``backend="sm80"`` forms: ``None`` (rows start at
+        column 0).
 
     No call synchronizes with the host, so calls can be captured into a CUDA
     graph; the launches depend only on shapes and on ``max_row_keys`` /
     ``block_table.shape[1]``.
     """
+    if backend == "sm80":
+        return _dsa_indexer_logits_sm80(
+            q,
+            k,
+            k_scale,
+            w,
+            row_starts,
+            row_ends,
+            max_row_keys=max_row_keys,
+            min_scored_len=min_scored_len,
+            out=out,
+            block_table=block_table,
+            context_lens=context_lens,
+        )
     if backend != "sm90":
         raise ValueError(
-            f"DSA indexer logits support backend='sm90' only, got {backend!r}"
+            f"DSA indexer logits support backend='sm90' or 'sm80', got {backend!r}"
         )
+    if k_scale is not None:
+        raise ValueError("backend='sm90' has no key scales: pass k_scale=None")
     if w is not None:
         raise ValueError("backend='sm90' has no head weights: pass w=None")
     if block_table is not None or context_lens is not None:
@@ -473,4 +526,58 @@ def dsa_indexer_logits(
         max_row_keys=max_row_keys,
         min_scored_len=min_scored_len,
         out=out,
+    )
+
+
+def _dsa_indexer_logits_sm80(
+    q,
+    k,
+    k_scale,
+    w,
+    row_starts,
+    row_ends,
+    *,
+    max_row_keys,
+    min_scored_len,
+    out,
+    block_table,
+    context_lens,
+):
+    if w is None:
+        raise ValueError("backend='sm80' requires head weights w")
+    if min_scored_len:
+        raise ValueError("backend='sm80' scores every row: pass min_scored_len=0")
+    if block_table is not None or context_lens is not None:
+        if block_table is None or context_lens is None:
+            raise ValueError("the paged form needs both block_table and context_lens")
+        if row_starts is not None or row_ends is not None:
+            raise ValueError("the paged form takes row_starts=None and row_ends=None")
+        if k_scale is not None:
+            raise ValueError(
+                "the paged cache carries its key scales: pass k_scale=None"
+            )
+        from .experimental.sm80_dsa_indexer import dsa_indexer_logits_paged
+
+        return (
+            dsa_indexer_logits_paged(
+                q, k, w, context_lens, block_table, max_row_keys=max_row_keys, out=out
+            ),
+            None,
+        )
+    if (
+        k_scale is None
+        or row_starts is None
+        or row_ends is None
+        or max_row_keys is None
+    ):
+        raise ValueError(
+            "the ragged form needs k_scale, row_starts, row_ends and max_row_keys"
+        )
+    from .experimental.sm80_dsa_indexer import dsa_indexer_logits as sm80_logits
+
+    return (
+        sm80_logits(
+            q, k, k_scale, w, row_starts, row_ends, max_row_keys=max_row_keys, out=out
+        ),
+        None,
     )

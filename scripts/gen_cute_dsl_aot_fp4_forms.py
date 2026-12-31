@@ -1,12 +1,16 @@
 """Regenerate flashinfer/gemm/gemm_mm_fp4_cute_dsl_aot_forms.py.
 
-Enumerates, without a GPU, the SM100 kernels ``mm_fp4(backend="cute-dsl")``
+Enumerates, without a GPU, the kernels ``mm_fp4(backend="cute-dsl")``
 compiles for the per-rank (N, K) linears of the model table: NVFP4, BF16
 output, scalar alpha, PDL on. For every autotune bucket it takes the ranked
 candidates the runner profiles, and for every M the untuned default; each
 becomes the runner's cache key, with the L2 policy evaluated over the M range
 that maps to the bucket. Tactic pruning reads the SM count, so the lists are
-the union over ``SM_COUNTS``.
+the union over the target's ``SM_COUNTS``.
+
+A tuning call at M also profiles M itself as a terminal bucket. Those are
+covered only for ``TERMINAL_MS``; at any other M the few tactics missing from
+the provider compile on demand.
 
 usage: python scripts/gen_cute_dsl_aot_fp4_forms.py [--check]
 """
@@ -72,11 +76,22 @@ MODEL_SHAPES = {
     **{f"MiniMax-M2.5/tp{t}": _dense(3072, 0, 48, 8, 128, t)[:2] for t in (4, 8)},
 }
 
-#: Blackwell parts the provider targets; tactic pruning depends on the count.
-SM_COUNTS = (148, 152, 160)
-ARCHS = {"sm100a": (10, 0), "sm103a": (10, 3)}
+#: SM107 parts: a span of SM counts, so the lists hold for every SKU.
+SM107_SM_COUNTS = tuple(range(144, 257, 16))
+#: Target -> (compute capability, SM counts of the parts it serves); tactic
+#: pruning depends on the count.
+_BLACKWELL_SM_COUNTS = (148, 152, 160)
+ARCHS = {
+    "sm100a": ((10, 0), _BLACKWELL_SM_COUNTS),
+    "sm103a": ((10, 3), _BLACKWELL_SM_COUNTS),
+    "sm107a": ((10, 7), SM107_SM_COUNTS),
+}
 #: Largest autotune bucket; larger M clamps to it.
 MAX_M = 8192
+#: Tuning extents off the fixed schedule whose terminal profile is shipped: the
+#: midpoints of the power-of-two phase, where the gaps are widest, and one
+#: extent above MAX_M.
+TERMINAL_MS = (3, 6, 12, 24, 48, 96, 192, 2 * MAX_M)
 
 OUT = (
     Path(__file__).resolve().parents[1]
@@ -131,28 +146,37 @@ def _forms_for(cc, sm_count, shapes):
             )
             forms.add((*key[:8], "bfloat16", *key[9:]))
 
+        def profile(n, k, opt, ms):
+            a = torch.empty((opt, k // 2), dtype=torch.uint8, device="meta")
+            b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
+            out = torch.empty((opt, n), dtype=torch.bfloat16, device="meta")
+            alpha = torch.empty((1,), device="meta")
+            inputs = [a, b, None, None, alpha, None, out, None, None, None]
+            for tactic in runner.get_valid_tactics(inputs, None):
+                for m in ms:
+                    add(tactic, m)
+
         for n, k in shapes:
             low = 1
             for bucket in buckets:
-                a = torch.empty((bucket, k // 2), dtype=torch.uint8, device="meta")
-                b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
-                out = torch.empty((bucket, n), dtype=torch.bfloat16, device="meta")
-                alpha = torch.empty((1,), device="meta")
-                inputs = [a, b, None, None, alpha, None, out, None, None, None]
                 # Runtime M in (previous bucket, bucket] replays this bucket's
                 # pick; above the top bucket it clamps to it.
-                ms = (low, bucket) if bucket < MAX_M else (low, bucket, 1 << 20)
-                for tactic in runner.get_valid_tactics(inputs, None):
-                    for m in ms:
-                        add(tactic, m)
+                profile(
+                    n,
+                    k,
+                    bucket,
+                    (low, bucket) if bucket < MAX_M else (low, bucket, 1 << 20),
+                )
                 low = bucket + 1
+            for terminal in TERMINAL_MS:
+                # The terminal profile serves (previous bucket, terminal] and
+                # everything above it.
+                below = max((b for b in buckets if b < terminal), default=0)
+                profile(n, k, terminal, (below + 1, terminal, 1 << 20))
             for m in (*range(1, MAX_M + 1), 2 * MAX_M, 8 * MAX_M):
                 add(
-                    gemm_base._select_sm100_mm_fp4_splitk_tactic(
-                        m, n, k, sm_count, True, cc[1]
-                    )
-                    or gemm_base._select_sm100_mm_fp4_cute_dsl_tactic(
-                        m, n, k, sm_count, 16
+                    gemm_base._select_mm_fp4_cute_dsl_untuned_tactic(
+                        m, n, k, sm_count, cc[1], True, True, cc == (10, 7)
                     ),
                     m,
                 )
@@ -164,9 +188,9 @@ def _forms_for(cc, sm_count, shapes):
 def generate():
     shapes = sorted({s for model in MODEL_SHAPES.values() for s in model})
     result = {}
-    for arch, cc in ARCHS.items():
+    for arch, (cc, sm_counts) in ARCHS.items():
         union = set()
-        for sm_count in SM_COUNTS:
+        for sm_count in sm_counts:
             union |= _forms_for(cc, sm_count, shapes)
         result[arch] = sorted(union, key=repr)
     return result
@@ -177,8 +201,8 @@ def render(forms) -> str:
     lines = [
         '"""Generated by scripts/gen_cute_dsl_aot_fp4_forms.py; do not edit.',
         "",
-        "mm_fp4 CuTe-DSL SM100 kernels shipped in jit-cache providers, per target,",
-        "as the runner's cache key (sf_vec_size, mma_tiler_mn, cluster_shape_mn,",
+        "mm_fp4 CuTe-DSL kernels shipped in jit-cache providers, per target, as",
+        "the runner's cache key (sf_vec_size, mma_tiler_mn, cluster_shape_mn,",
         "swap_ab, use_prefetch, kernel_type, use_tma_store, enable_pdl, out dtype,",
         "per_token_alpha, l2_policy). NVFP4, BF16 output, scalar alpha, PDL on.",
         models,

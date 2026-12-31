@@ -340,6 +340,20 @@ def _mm_tf32_init(
 cast(Any, _mm_tf32_init)._trace_init_const_axes = ("N", "K")
 
 
+def _mm_tf32_reference(A, B):
+    """C = A @ B in fp32 from TF32 operands: each fp32 operand is rounded to TF32 (10 mantissa bits, to nearest even), as
+    the TF32 MMA reads it, and the products are summed in binary64."""
+
+    def to_tf32(x):
+        bits = x.view(torch.int32)
+        rounded = ((bits + 0x0FFF + ((bits >> 13) & 1)) & ~0x1FFF).view(torch.float32)
+        # The integer rounding would turn a NaN payload in the dropped bits into an infinity or a zero.
+        return torch.where(torch.isfinite(x), rounded, x)
+
+    # B is physically [K, N] (column-major weight), so C = A @ B.
+    return torch.matmul(to_tf32(A).double(), to_tf32(B).double()).float()
+
+
 mm_tf32_trace = TraceTemplate(
     op_type="gemm_tf32",
     description=(
@@ -363,7 +377,7 @@ mm_tf32_trace = TraceTemplate(
         "C": Tensor(["M", "N"], dtype_from="a"),
     },
     tags=["status:verified"],
-    reference=_mm_reference,
+    reference=_mm_tf32_reference,
     check=_gemm_check,
     init=_mm_tf32_init,
 )
@@ -1656,11 +1670,12 @@ def _gemv_bf16_fp4_gather_reference(
     )
     sf = b_descale.view(torch.float8_e4m3fn).float()
     for m in range(a.shape[0]):
-        keep = row_ids[m] >= 0
+        keep = (row_ids[m] >= 0) & (row_ids[m] < b.shape[0])
         rows = row_ids[m][keep].long()
         codes = b[rows].long()
         w = torch.stack((lut[codes & 15], lut[codes >> 4]), dim=-1)
-        w = w.reshape(rows.numel(), -1) * sf[rows].repeat_interleave(16, dim=1)
+        w = w.reshape(rows.numel(), a.shape[1])
+        w = w * sf[rows].repeat_interleave(16, dim=1)
         if alpha is not None:
             w = w * alpha.float()
         out[m, out_col_offset + rows] = (w @ a[m].float()).to(out.dtype)
@@ -1673,7 +1688,7 @@ def _gemv_bf16_fp4_gather_init(
     J: int = 4096,
     K: int = 2560,
     R: int = 32768,
-    N: int = 0,  # derived: R + out_col_offset
+    N: int = 0,  # R + out_col_offset; 0 means R + 128
     K_packed: int = 0,  # derived
     K_sf: int = 0,  # derived
     device: str = "cuda",
@@ -1681,7 +1696,7 @@ def _gemv_bf16_fp4_gather_init(
 ):
     """Rows from fp4_quantize with linear scales; out zero-filled so untouched
     columns compare equal."""
-    del N, K_packed, K_sf
+    del K_packed, K_sf
     from flashinfer import fp4_quantize  # noqa: PLC0415
 
     if not torch.cuda.is_available() or torch.device(device).type != "cuda":
@@ -1689,20 +1704,26 @@ def _gemv_bf16_fp4_gather_init(
     if torch.cuda.get_device_capability(torch.device(device))[0] != 12:
         raise NotImplementedError("gemv_bf16_fp4_gather requires SM120/121")
     torch.manual_seed(seed)
-    offset = 128
+    N = N or R + 128
+    if N < R:
+        raise ValueError(f"N ({N}) must be at least R ({R})")
+    offset = N - R
     w = torch.randn(R, K, dtype=torch.bfloat16, device=device) * 0.02
     g_w = 2688.0 / w.float().abs().max()
     b, sf = fp4_quantize(w, g_w.reshape(1), is_sf_swizzled_layout=False)
-    row_ids = torch.randn(M, R, device=device).topk(J, sorted=False).indices
+    row_ids = torch.randn(M, R, device=device).topk(J, sorted=False).indices.int()
     return dict(
         a=torch.randn(M, K, dtype=torch.bfloat16, device=device),
         b=b,
         b_descale=sf.view(torch.float8_e4m3fn).reshape(R, K // 16),
         alpha=g_w.reciprocal().reshape(1).float(),
         row_ids=row_ids,
-        out=torch.zeros(M, R + offset, dtype=torch.bfloat16, device=device),
+        out=torch.zeros(M, N, dtype=torch.bfloat16, device=device),
         out_col_offset=offset,
     )
+
+
+cast(Any, _gemv_bf16_fp4_gather_init)._trace_init_const_axes = ("K", "R", "N")
 
 
 gemv_bf16_fp4_gather_trace = TraceTemplate(
@@ -1711,7 +1732,7 @@ gemv_bf16_fp4_gather_trace = TraceTemplate(
     description=(
         "Per-token GEMV over gathered row-major NVFP4 rows (linear E4M3 block "
         "scales), each result written to out[m, out_col_offset + row_ids[m, j]]. "
-        "Negative ids are skipped; other columns of out are left untouched. "
+        "Ids outside [0, R) are skipped; other columns of out are left untouched. "
         "SM120/121. Mutates ``out`` in place."
     ),
     axes={

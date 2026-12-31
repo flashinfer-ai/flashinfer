@@ -441,12 +441,18 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
             False,
             gate.TargetSelectionError("502"),
         ]
-        with self.assertRaises(gate.TargetSelectionError):
+        fixture.publisher.request.side_effect = [
+            None,
+            gate.TargetSelectionError("status write failed"),
+        ]
+        with self.assertRaisesRegex(gate.TargetSelectionError, "status write failed"):
             gate.run_pr(
                 fixture.client, 42, event_name="issue_comment", comment_action="created"
             )
-        status = fixture.publisher.request.call_args.args[2]
+        success_write, error_write = fixture.publisher.request.call_args_list
+        status = success_write.args[2]
         self.assertEqual("success", status["state"])
+        self.assertEqual("error", error_write.args[2]["state"])
         posts = []
 
         def fake_open(req, timeout=60):
