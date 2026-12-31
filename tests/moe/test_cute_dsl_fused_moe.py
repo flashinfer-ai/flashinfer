@@ -1270,6 +1270,173 @@ class TestKernelInputValidation:
                 **kwargs, c_dtype="bfloat16"
             )
 
+    @staticmethod
+    def _swap_ab_inputs(num_tokens, scale_val=1.0):
+        device = "cuda"
+        k, n, tile_size = 128, 256, 128
+        a = torch.full((num_tokens, k // 2), 0x22, dtype=torch.uint8, device=device)
+        a_scale = torch.full(
+            (num_tokens, k // 16), 0x38, dtype=torch.uint8, device=device
+        )
+        b = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device=device)
+        b_scale = torch.full(
+            (32, 4, n // 128, 4, k // 64, 1), 0x38, dtype=torch.uint8, device=device
+        )
+        alpha = torch.full((1,), 1.0 / k, dtype=torch.float32, device=device)
+        mapping = torch.full((tile_size,), -1, dtype=torch.int32, device=device)
+        mapping[:num_tokens] = torch.arange(
+            num_tokens, dtype=torch.int32, device=device
+        )
+        expert_idx = torch.zeros(1, dtype=torch.int32, device=device)
+        mn_limit = torch.full((1,), num_tokens, dtype=torch.int32, device=device)
+        num_tiles = torch.tensor([1], dtype=torch.int32, device=device)
+        a2 = torch.full((tile_size, k // 2), 0x22, dtype=torch.uint8, device=device)
+        a2_scale = torch.full(
+            (32, 4, tile_size // 128, 4, k // 64, 1),
+            0x38,
+            dtype=torch.uint8,
+            device=device,
+        )
+        scales = torch.full(
+            (num_tokens, 1), scale_val, dtype=torch.float32, device=device
+        )
+        fin_map = torch.arange(num_tokens, dtype=torch.int32, device=device).view(
+            num_tokens, 1
+        )
+        gather_kw = dict(
+            a=a,
+            b=b,
+            a_scale=a_scale,
+            b_scale=b_scale,
+            alpha=alpha,
+            tile_idx_to_expert_idx=expert_idx,
+            tile_idx_to_mn_limit=mn_limit,
+            token_id_mapping=mapping,
+            num_non_exiting_tiles=num_tiles,
+            topk=1,
+            c_dtype="bfloat16",
+            mma_tiler_mn=(128, tile_size),
+            cluster_shape_mn=(1, 1),
+            enable_pdl=False,
+        )
+        fin_kw = dict(
+            a=a2,
+            b=b,
+            a_scale=a2_scale,
+            b_scale=b_scale,
+            alpha=alpha,
+            tile_idx_to_expert_idx=expert_idx,
+            num_non_exiting_tiles=num_tiles,
+            tile_idx_to_mn_limit=mn_limit,
+            permuted_idx_to_expanded_idx=mapping,
+            token_final_scales=scales,
+            a_dtype="float4_e2m1fn",
+            b_dtype="float4_e2m1fn",
+            mma_tiler_mn=(128, tile_size),
+            cluster_shape_mn=(1, 1),
+            enable_pdl=False,
+            use_fused_finalize=False,
+        )
+        return gather_kw, fin_kw, fin_map, scales, n, tile_size
+
+    def test_swap_ab_and_finalize_reject_misaligned_and_invalid_routes(self):
+        if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+            pytest.skip("Swap-AB requires Blackwell SM100 or SM103")
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import moe_unpermute
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab import (
+            launch_finalize_gemm,
+            launch_gather_gemm,
+        )
+
+        def _misaligned(tensor):
+            return torch.empty(
+                tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device
+            )[1:].view(tensor.shape)
+
+        num_tokens = 8
+        gather_kw, fin_kw, fin_map, scales, n, tile_size = self._swap_ab_inputs(
+            num_tokens
+        )
+        # Warm caches first so negative checks exercise the TVM-FFI cache-hit path.
+        out_g, _ = launch_gather_gemm(**gather_kw)
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            launch_gather_gemm(**{**gather_kw, "b": _misaligned(gather_kw["b"])})
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            launch_gather_gemm(**{**gather_kw, "out": _misaligned(out_g)})
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            launch_gather_gemm(
+                **{**gather_kw, "b_scale": _misaligned(gather_kw["b_scale"])}
+            )
+
+        out_f = launch_finalize_gemm(**fin_kw)
+        with pytest.raises(ValueError, match="32-byte aligned"):
+            launch_finalize_gemm(**{**fin_kw, "out": _misaligned(out_f)})
+        bad_mapping = torch.zeros(tile_size + 1, dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="Unsupported split block-scaled GEMM"):
+            launch_finalize_gemm(
+                **{**fin_kw, "permuted_idx_to_expanded_idx": bad_mapping}
+            )
+
+        fin_out = torch.empty((num_tokens, n), dtype=torch.bfloat16, device="cuda")
+        moe_unpermute(out_f, fin_out, fin_map, scales, num_tokens, 1)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            moe_unpermute(out_f, _misaligned(fin_out), fin_map, scales, num_tokens, 1)
+
+    def test_swap_ab_and_finalize_non_default_stream(self, monkeypatch):
+        if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+            pytest.skip("Swap-AB requires Blackwell SM100 or SM103")
+        from flashinfer.fused_moe.cute_dsl.blackwell import (
+            moe_finalize,
+            moe_swap_ab,
+        )
+
+        num_tokens = 16
+        gather_kw, fin_kw, fin_map, scales, n, _ = self._swap_ab_inputs(
+            num_tokens, scale_val=0.75
+        )
+
+        def run_all():
+            out_g, _ = moe_swap_ab.launch_gather_gemm(**gather_kw)
+            out_f = moe_swap_ab.launch_finalize_gemm(**fin_kw)
+            fin_out = torch.empty((num_tokens, n), dtype=torch.bfloat16, device="cuda")
+            moe_finalize.moe_unpermute(out_f, fin_out, fin_map, scales, num_tokens, 1)
+            return out_g, fin_out
+
+        ref_g, ref_fin = run_all()
+        torch.cuda.synchronize()
+
+        launched_streams = []
+
+        def _record_stream(fn):
+            def _wrapped(*args):
+                launched_streams.append(args[-1])
+                return fn(*args)
+
+            return _wrapped
+
+        monkeypatch.setattr(
+            moe_swap_ab,
+            "_blockscaled_kernel_cache",
+            {
+                key: _record_stream(fn)
+                for key, fn in moe_swap_ab._blockscaled_kernel_cache.items()
+            },
+        )
+        monkeypatch.setattr(
+            moe_finalize,
+            "_kernel_cache",
+            {key: _record_stream(fn) for key, fn in moe_finalize._kernel_cache.items()},
+        )
+
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            s_g, s_fin = run_all()
+        stream.synchronize()
+
+        assert launched_streams == [stream.cuda_stream] * 3
+        assert torch.equal(s_g[:num_tokens], ref_g[:num_tokens])
+        assert torch.equal(s_fin, ref_fin)
+
 
 # =============================================================================
 # Test Class: Tactic-enumeration structural invariants (no GPU required)

@@ -7,11 +7,16 @@ trtllm-gen otherwise (prefill). The route must produce the explicit trtllm-gen b
 """
 
 import math
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import flashinfer
+from flashinfer.prefill import (
+    _cudnn_supports_paged_auto_head_dim,
+    cudnn_batch_prefill_with_kv_cache,
+)
 from flashinfer.utils import get_compute_capability
 
 pytestmark = pytest.mark.skipif(
@@ -217,6 +222,25 @@ def test_decode_auto_under_cuda_graphs_needs_the_caller_table():
     _, ref = _decode("trtllm-gen", q, kv, indptr, indices, last, hq, hk, d)
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
 
+    # A soft cap would leave the captured route. The rejected plan also has
+    # shorter KV lengths, so it must leave the replay metadata intact.
+    with pytest.raises(ValueError, match="frozen cudagraph shape"):
+        w.plan(
+            indptr,
+            indices,
+            short,
+            hq,
+            hk,
+            d,
+            PAGE,
+            logits_soft_cap=30.0,
+            **kw,
+        )
+    assert w.resolved_backend == "trtllm-gen"
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
 
 def _prefill(
     backend,
@@ -315,8 +339,7 @@ def test_prefill_auto_routes_against_trtllm_gen(
 
 
 def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
-    """Explicit cuDNN takes sinks; an auto plan that picked cuDNN where trtllm-gen also
-    serves runs its sink calls on trtllm-gen, bit for bit."""
+    """Runtime sinks and LSE can change the launch backend on one auto plan."""
     _skip_without_cudnn_frontend()
     hq, hk, d = 64, 8, 64
     q_lens, kv_lens = [128] * 2, [16384] * 2
@@ -325,13 +348,46 @@ def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
     qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
     sinks = torch.randn(hq, device="cuda")
     args = (q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d)
-    _, ref = _prefill("trtllm-gen", *args, sinks=sinks)
-    _, cudnn_out = _prefill("cudnn", *args, sinks=sinks)
-    torch.testing.assert_close(cudnn_out, ref, rtol=2e-2, atol=2e-2)
-    w, out = _prefill("auto", *args, sinks=sinks)
-    if w._backend != "cudnn":
-        pytest.skip("this cuDNN install does not serve the paged auto rule")
-    assert torch.equal(out, ref)
+    cache = (kv[:, 0], kv[:, 1])
+    _, trtllm_ref = _prefill("trtllm-gen", *args, sinks=sinks)
+    cudnn, cudnn_out = _prefill("cudnn", *args, sinks=sinks)
+    torch.testing.assert_close(cudnn_out, trtllm_ref, rtol=2e-2, atol=2e-2)
+    if not _cudnn_supports_paged_auto_head_dim(d):
+        pytest.skip("requires cuDNN paged auto support for head_dim=64")
+    cudnn_no_sinks = cudnn.run(q, cache)
+    cudnn_out, cudnn_lse = cudnn.run(q, cache, sinks=sinks, return_lse=True)
+
+    auto, _ = _prefill("auto", *args)
+    assert auto._backend == "cudnn"
+    with (
+        patch.object(
+            auto,
+            "_run_cudnn_plan_on_trtllm_gen",
+            wraps=auto._run_cudnn_plan_on_trtllm_gen,
+        ) as trtllm_run,
+        patch(
+            "flashinfer.prefill.cudnn_batch_prefill_with_kv_cache",
+            wraps=cudnn_batch_prefill_with_kv_cache,
+        ) as cudnn_run,
+    ):
+        torch.testing.assert_close(
+            auto.run(q, cache), cudnn_no_sinks, rtol=2e-2, atol=2e-2
+        )
+        trtllm_run.assert_not_called()
+
+        assert torch.equal(auto.run(q, cache, sinks=sinks), trtllm_ref)
+        trtllm_run.assert_called_once()
+
+        cudnn_run.reset_mock()
+        out, lse = auto.run(q, cache, sinks=sinks, return_lse=True)
+        cudnn_run.assert_called_once()
+        trtllm_run.assert_called_once()
+        torch.testing.assert_close(out, cudnn_out, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(lse, cudnn_lse, rtol=2e-2, atol=2e-2)
+
+        assert torch.equal(auto.run(q, cache, sinks=sinks), trtllm_ref)
+        assert trtllm_run.call_count == 2
+        cudnn_run.assert_called_once()
 
 
 def test_prefill_auto_with_independent_query_lengths_keeps_cudnn():

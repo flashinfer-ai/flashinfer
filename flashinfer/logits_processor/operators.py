@@ -306,7 +306,12 @@ class ProbsSampleOp(ParameterizedOp):
         generator = self._get_param("generator", kwargs, required=False)
 
         samples = get_sampling_module().sampling_from_probs(
-            tensor.data, indices, deterministic, generator
+            tensor.data,
+            indices,
+            deterministic,
+            generator,
+            seed=kwargs.get("seed"),
+            offset=kwargs.get("offset"),
         )
 
         return TaggedTensor(samples, output_type)
@@ -346,7 +351,12 @@ class LogitsSampleOp(ParameterizedOp):
         generator = self._get_param("generator", kwargs, required=False)
 
         samples = get_sampling_module().sampling_from_logits(
-            tensor.data, indices, deterministic, generator
+            tensor.data,
+            indices,
+            deterministic,
+            generator,
+            seed=kwargs.get("seed"),
+            offset=kwargs.get("offset"),
         )
 
         return TaggedTensor(samples, output_type)
@@ -447,7 +457,14 @@ class FusedProbsTopKSampleOp(ParameterizedOp):
         generator = self._get_param("generator", kwargs, required=False)
 
         samples = get_sampling_module().top_k_sampling_from_probs(
-            tensor.data, indices, maybe_top_k_arr, top_k_val, deterministic, generator
+            tensor.data,
+            indices,
+            maybe_top_k_arr,
+            top_k_val,
+            deterministic,
+            generator,
+            seed=kwargs.get("seed"),
+            offset=kwargs.get("offset"),
         )
 
         return TaggedTensor(samples, output_type)
@@ -498,7 +515,14 @@ class FusedProbsTopPSampleOp(ParameterizedOp):
         generator = self._get_param("generator", kwargs, required=False)
 
         samples = get_sampling_module().top_p_sampling_from_probs(
-            tensor.data, indices, maybe_top_p_arr, top_p_val, deterministic, generator
+            tensor.data,
+            indices,
+            maybe_top_p_arr,
+            top_p_val,
+            deterministic,
+            generator,
+            seed=kwargs.get("seed"),
+            offset=kwargs.get("offset"),
         )
 
         return TaggedTensor(samples, output_type)
@@ -549,7 +573,14 @@ class FusedProbsMinPSampleOp(ParameterizedOp):
         generator = self._get_param("generator", kwargs, required=False)
 
         samples = get_sampling_module().min_p_sampling_from_probs(
-            tensor.data, indices, maybe_min_p_arr, min_p_val, deterministic, generator
+            tensor.data,
+            indices,
+            maybe_min_p_arr,
+            min_p_val,
+            deterministic,
+            generator,
+            seed=kwargs.get("seed"),
+            offset=kwargs.get("offset"),
         )
 
         return TaggedTensor(samples, output_type)
@@ -618,6 +649,8 @@ class FusedProbsTopKTopPSampleOp(ParameterizedOp):
             top_p_val,
             deterministic,
             generator,
+            seed=kwargs.get("seed"),
+            offset=kwargs.get("offset"),
         )
 
         return TaggedTensor(samples, output_type)

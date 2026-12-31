@@ -3274,6 +3274,7 @@ def run_mtp_decode(
     use_replayssm_hmma = (
         (target.major, target.minor) == (12, 0)
         and cache_replayssm
+        and verify_parents is None
         and disable_state_update
         and not cache_intermediate_states
         and not per_token_pool_scatter

@@ -83,6 +83,7 @@ exclude = [
 
 [tool.setuptools.package-data]
 "flashinfer.experimental.qla_cute" = ["LICENSE", "NOTICE", "README.md"]
+"flashinfer.experimental.qsa_cute" = ["LICENSE", "NOTICE", "README.md"]
 "flashinfer.fused_moe.specialized" = ["*.json"]
 "flashinfer.mamba.specialized" = ["*.json"]
 "flashinfer.cute_dsl.attention.fmha.rubin_gqa" = ["LICENSE"]
