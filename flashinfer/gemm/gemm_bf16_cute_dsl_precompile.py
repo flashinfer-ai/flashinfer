@@ -191,10 +191,14 @@ class _CompileWorkers:
     """
 
     _ENTRY = (
-        "import os, pickle, sys; sys.path = pickle.load(sys.stdin.buffer); "
+        "import os, pickle, site, sys; "
         "os.name == 'nt' and ("
+        "sys.stdout and sys.stdout.flush(), "
         f"os.environ.__setitem__({_WORKER_ENV!r}, str(os.dup(1))), "
-        "os.dup2(2, 1)); "
+        "os.dup2(2, 1), "
+        "site.main()"
+        "); "
+        "sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_main; "
         "_worker_main()"
     )
@@ -214,9 +218,9 @@ class _CompileWorkers:
                 if os.name == "nt":
                     # pass_fds is POSIX-only; the worker returns its results on
                     # stdout, which _ENTRY duplicates and redirects to stderr
-                    # before importing FlashInfer.
+                    # before site startup or importing FlashInfer.
                     proc = subprocess.Popen(
-                        [sys.executable, "-c", self._ENTRY],
+                        [sys.executable, "-S", "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         env=dict(
