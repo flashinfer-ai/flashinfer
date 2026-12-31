@@ -2434,9 +2434,9 @@ def test_rope_quantize_fp8_rejects_mismatched_cos_sin_cache_width(width_factor):
         )
 
     cache = tuple(
-        torch.zeros(
-            1, nnz, num_heads, head_dim, dtype=torch.uint8, device=device
-        ).view(torch.float8_e4m3fn)
+        torch.zeros(1, nnz, num_heads, head_dim, dtype=torch.uint8, device=device).view(
+            torch.float8_e4m3fn
+        )
         for _ in range(2)
     )
     kv_indices = torch.zeros(1, dtype=torch.int32, device=device)
@@ -2478,6 +2478,51 @@ def test_rope_quantize_fp8_rejects_mismatched_cos_sin_cache_width(width_factor):
             batch_indices,
             pos,
             page_size=nnz,
+        )
+
+    k_rope_mla = k_rope[:, 0, :]
+    k_nope_mla = k_nope[:, 0, :]
+    with pytest.raises(ValueError, match=r"cos_sin_cache must have shape"):
+        flashinfer.rope.rope_quantize_fp8(
+            q_rope,
+            k_rope_mla,
+            q_nope,
+            k_nope_mla,
+            bad_cos_sin,
+            pos,
+            is_neox=False,
+            backend="cutile",
+        )
+    with pytest.raises(ValueError, match=r"cos_sin_cache must be a 2D tensor"):
+        flashinfer.rope.rope_quantize_fp8(
+            q_rope,
+            k_rope_mla,
+            q_nope,
+            k_nope_mla,
+            good_cos_sin.reshape(-1),
+            pos,
+            is_neox=False,
+            backend="cutile",
+        )
+
+    from flashinfer.cutile.cutile_common import is_cuda_tile_available
+
+    if is_cuda_tile_available() and get_compute_capability(torch.device(device)) >= (
+        9,
+        0,
+    ):
+        q_cutile_ok, _, _, _ = flashinfer.rope.rope_quantize_fp8(
+            q_rope,
+            k_rope_mla,
+            q_nope,
+            k_nope_mla,
+            good_cos_sin,
+            pos,
+            is_neox=False,
+            backend="cutile",
+        )
+        torch.testing.assert_close(
+            q_cutile_ok.float(), torch.ones_like(q_rope, dtype=torch.float32)
         )
 
 

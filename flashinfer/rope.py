@@ -1477,6 +1477,16 @@ def rope_quantize_fp8(
             )
         if cos_sin_cache.dtype != torch.float32:
             raise ValueError("cos_sin_cache should be float32")
+        if cos_sin_cache.ndim != 2:
+            raise ValueError(
+                f"cos_sin_cache must be a 2D tensor, got {cos_sin_cache.ndim}D"
+            )
+        rope_dim = q_rope.shape[-1]
+        if cos_sin_cache.shape[1] != rope_dim:
+            raise ValueError(
+                "cos_sin_cache must have shape (max_seq_len, rope_dim), "
+                f"expected width {rope_dim}, got {cos_sin_cache.shape[1]}"
+            )
         capability = get_compute_capability(q_rope.device)
         # cuda.tile (tileiras) has no FP8 lowering for sm_89 despite Ada hardware support.
         if capability < (9, 0):
