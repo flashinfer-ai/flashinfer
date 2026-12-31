@@ -563,6 +563,21 @@ def _blockscaled_atomic_add_pair(values, output, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _atomic_add_bf16x8(values, output, loc=None, ip=None):
+    """Reduce four adjacent BF16 pairs with per-element atomicity."""
+    words = cute.recast_tensor(values, cutlass.Int32)
+    llvm.inline_asm(
+        None,
+        [output.iterator.llvm_ptr, *[words[i].ir_value() for i in range(4)]],
+        "red.global.add.noftz.v4.bf16x2 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class Sm100BlockScaledMoeEpilogue:
     """Process each CTA's 128-channel slice of a one/two-CTA GEMM."""
 
@@ -585,6 +600,7 @@ class Sm100BlockScaledMoeEpilogue:
         sf_vec_size,
         sf_dtype,
         generate_sfc,
+        vectorize_finalize=False,
     ):
         if mma_tiler_mnk[0] != 128:
             raise ValueError(
@@ -648,6 +664,7 @@ class Sm100BlockScaledMoeEpilogue:
         self.situ_linear_beta = situ_linear_beta
         self.use_per_token_scale = use_per_token_scale
         self.use_fused_finalize = use_fused_finalize
+        self.vectorize_finalize = vectorize_finalize
         self.top_k = top_k
         self.output_dtype = output_dtype
         self.final_scale_dtype = final_scale_dtype
@@ -838,12 +855,17 @@ class Sm100BlockScaledMoeEpilogue:
         if cutlass.const_expr(self.use_fused_finalize):
             converted = cute.recast_tensor(converted, self.output_dtype)
             target = cute.recast_tensor(target, self.output_dtype)
-            for i in cutlass.range_constexpr(0, count, 2):
-                pair = cute.make_tensor(converted.iterator + i, cute.make_layout((2,)))
-                target_pair = cute.make_tensor(
-                    target.iterator + i, cute.make_layout((2,))
-                )
-                _blockscaled_atomic_add_pair(pair, target_pair)
+            # The 32-byte aligned output and 128-channel row granularity
+            # keep each eight-channel group aligned to 16 bytes.
+            width = 8 if cutlass.const_expr(self.vectorize_finalize) else 2
+            layout = cute.make_layout((width,))
+            for i in cutlass.range_constexpr(0, count, width):
+                src = cute.make_tensor(converted.iterator + i, layout)
+                dst = cute.make_tensor(target.iterator + i, layout)
+                if cutlass.const_expr(self.vectorize_finalize):
+                    _atomic_add_bf16x8(src, dst)
+                else:
+                    _blockscaled_atomic_add_pair(src, dst)
         else:
             cute.copy(
                 cute.make_copy_atom(
@@ -1598,6 +1620,7 @@ class Sm100BlockScaledGroupedGemmKernel:
         publish_routing_before_signal=False,
         activation_cache_policy=0,
         enable_iket=False,
+        vectorize_finalize=False,
     ):
         if not self.is_valid_dtypes(
             activation_dtype, weight_dtype, sf_dtype, sf_vec_size
@@ -1798,6 +1821,7 @@ class Sm100BlockScaledGroupedGemmKernel:
             situ_linear_beta=situ_linear_beta,
             use_per_token_scale=use_per_token_scale,
             use_fused_finalize=use_fused_finalize,
+            vectorize_finalize=vectorize_finalize,
             top_k=top_k,
             output_dtype=output_dtype,
             final_scale_dtype=final_scale_dtype,

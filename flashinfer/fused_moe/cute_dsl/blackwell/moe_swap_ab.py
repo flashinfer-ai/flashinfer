@@ -342,6 +342,14 @@ def _run_blockscaled_gemm(
                 situ_linear_beta=situ_linear_beta,
                 use_per_token_scale=per_token_scale_ptr is not None,
                 use_fused_finalize=use_fused_finalize,
+                vectorize_finalize=(
+                    use_fused_finalize
+                    and output_dtype is cutlass.BFloat16
+                    and native_mma_k == 64
+                    and sf_vec_size == 16
+                    and route_tile >= 32
+                    and get_compute_capability(activation.device) == (10, 7)
+                ),
                 enable_pdl=enable_pdl,
                 max_active_clusters=max_active_clusters,
             )
