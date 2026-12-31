@@ -112,13 +112,15 @@ def _b12x_gemm_mxfp8_runner(
     """Create a b12x MXFP8 GEMM runner for SM12x.
 
     Same warp-level MMA kernel as the b12x FP4 backend, driven with MXFP8
-    operands (m16n8k32 atom, UE8M0 scales, BK128) and the MXFP8 tile regimes.
+    operands (m16n8k32 atom, UE8M0 scales, BK128 or BK256) and the MXFP8 tile regimes.
     """
     import cutlass
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _MXFP8_NARROW_N_MAX,
         _default_raster_along_m,
+        _mxfp8_tile_k,
         _select_default_dense_gemm_plan,
     )
 
@@ -206,7 +208,7 @@ def _b12x_gemm_mxfp8_runner(
             _add(plan.mma_tiler_mn, swap_ab=plan.swap_ab)
             # Expose more CTAs for short, narrow projections. The 32-column
             # tile uses BK256, which needs whole K tiles.
-            if m <= 32 and n <= 1536:
+            if m <= 32 and n <= _MXFP8_NARROW_N_MAX:
                 tile_m = 16 if m <= 16 else 32
                 _add((tile_m, 32), swap_ab=False, prefetch_options=(False,))
             return valid_tactics
@@ -280,7 +282,7 @@ def _b12x_gemm_mxfp8_runner(
                 mma_tiler_mn,
                 cluster_shape_mn,
                 mma_k=32,
-                tile_k=256 if mma_tiler_mn[1] == 32 else 128,
+                tile_k=_mxfp8_tile_k(mma_tiler_mn),
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
