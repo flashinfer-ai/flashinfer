@@ -34,16 +34,96 @@ BOT_ID = 236526959  # Stable GitHub account ID; never rely on copied display tex
 PUBLIC_NOTE = "<!-- flashinfer-bot:ci-bot-commands-note -->"
 # Python source is compared locally and does not consume model context.
 MAX_PYTHON_DOC_SOURCE_BYTES = 1_000_000
+MAX_STACK_DEPTH = 100
 OPEN_HEADS_QUERY = """
 query($owner: String!, $repo: String!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
-    pullRequests(first: 100, after: $cursor, states: OPEN, baseRefName: "main") {
+    pullRequests(first: 100, after: $cursor, states: OPEN) {
       nodes { number headRefOid }
       pageInfo { hasNextPage endCursor }
     }
   }
 }
 """
+
+
+def eligible_pr(client, pr, expected_head=None):
+    """Keep direct main PRs and verify upper layers against GitHub's own stack."""
+    if pr["state"] != "open" or (expected_head and pr["head"]["sha"] != expected_head):
+        return False
+    if pr["base"]["ref"] == "main":
+        return True
+    stack = pr.get("stack")
+    if not stack:
+        return False
+
+    # A branch with an open PR is not proof of stack membership. Read the
+    # ordered stack once, without resolving arbitrary branch names or forks.
+    try:
+        if stack["base"]["ref"] != "main":
+            return False
+        repo = pr["base"]["repo"]
+        head_repo = pr["head"]["repo"]
+        if (
+            repo["full_name"] != client.repository
+            or head_repo["full_name"] != client.repository
+        ):
+            return False
+        number = stack["number"]
+        if (
+            type(number) is not int
+            or number <= 0
+            or type(repo["id"]) is not int
+            or head_repo["id"] != repo["id"]
+        ):
+            raise ValueError("invalid stack or repository identity")
+        snapshot = client.request(f"repos/{client.repository}/stacks/{number}")
+        members = snapshot["pull_requests"]
+        if (
+            snapshot.get("errors")
+            or snapshot["number"] != number
+            or snapshot["open"] is not True
+            or snapshot["base"]["ref"] != "main"
+            or not isinstance(members, list)
+            or not 2 <= len(members) <= MAX_STACK_DEPTH
+        ):
+            raise ValueError("invalid stack")
+        parent = "main"
+        refs = {parent}
+        numbers = set()
+        for member in members:
+            # GitHub keeps merged layers in the list after retargeting the
+            # first remaining PR to main. Never skip gaps in the open chain.
+            if not numbers and member["state"] == "closed" and member.get("merged_at"):
+                continue
+            head, base = member["head"], member["base"]
+            if (
+                member["state"] != "open"
+                or head["repo"]["id"] != repo["id"]
+                or base["repo"]["id"] != repo["id"]
+                or base["ref"] != parent
+                or not isinstance(head["ref"], str)
+                or not head["ref"]
+                or head["ref"] in refs
+                or type(member["number"]) is not int
+                or member["number"] in numbers
+            ):
+                raise ValueError("invalid stack member")
+            if member["number"] == pr["number"]:
+                if (
+                    base["ref"] == pr["base"]["ref"]
+                    and head["ref"] == pr["head"]["ref"]
+                    and head["sha"] == pr["head"]["sha"]
+                ):
+                    return True
+                break
+            parent = head["ref"]
+            refs.add(parent)
+            numbers.add(member["number"])
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        # An unverifiable peer must not be silently ignored by shared_head.
+        raise TargetSelectionError("GitHub stack evidence is incomplete") from error
+    raise TargetSelectionError("Current PR missing or changed in GitHub stack")
 
 
 def is_run_command(body):
@@ -374,10 +454,19 @@ class Client(GitHub):
                     number, sha = other["number"], other["headRefOid"]
                     if type(number) is not int or not isinstance(sha, str) or not sha:
                         raise ValueError("missing PR head")
-                    if sha == pr["head"]["sha"]:
-                        if number != pr["number"]:
-                            return True
-                        found_current_head = True
+                    if sha != pr["head"]["sha"]:
+                        continue
+                    # Keep the sweep narrow. Only matching heads need PR details.
+                    candidate = self.get_pr_details(number)
+                    if candidate["number"] != number or candidate["head"]["sha"] != sha:
+                        raise ValueError("PR head changed during lookup")
+                    if not eligible_pr(self, candidate):
+                        continue
+                    if number != pr["number"]:
+                        return True
+                    if candidate["base"]["ref"] != pr["base"]["ref"]:
+                        raise ValueError("current PR base changed during lookup")
+                    found_current_head = True
                 info = page["pageInfo"]
                 if info["hasNextPage"] is False:
                     if not found_current_head:
@@ -473,9 +562,7 @@ def run_pr(
 ):
     for attempt in range(2):
         pr = copy.deepcopy(client.get_pr_details(number))
-        if pr["state"] != "open" or pr["base"]["ref"] != "main":
-            return None
-        if expected_head and pr["head"]["sha"] != expected_head:
+        if not eligible_pr(client, pr, expected_head):
             return None
         run_url = client.run_url()
         base_sha = None
@@ -504,19 +591,14 @@ def run_pr(
         if result.reason != "evidence_error":
             try:
                 latest = client.get_pr_details(number)
+                eligible = eligible_pr(client, latest, expected_head)
                 fresh = (
-                    latest["head"]["sha"] == pr["head"]["sha"]
+                    eligible
+                    and latest["head"]["sha"] == pr["head"]["sha"]
                     and latest["base"]["ref"] == pr["base"]["ref"]
-                    and latest["state"] == "open"
                 )
                 if not fresh:
-                    retry = (
-                        latest["state"] == "open"
-                        and latest["base"]["ref"] == "main"
-                        and (
-                            not expected_head or latest["head"]["sha"] == expected_head
-                        )
-                    )
+                    retry = eligible
                     result = stale_result(attempt == 0 and retry)
                 elif result.conclusion == "success" and client.shared_head(pr):
                     result = shared_head_result()

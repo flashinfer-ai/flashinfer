@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "scripts/infra/pr_checks"))
 import check_bot_run_request as gate
 
 
-def comment(body, bot=False, ident=1):
+def comment(body, bot=False, ident=1, pr_number=42):
     return {
         "id": ident,
         "body": body,
@@ -26,7 +26,7 @@ def comment(body, bot=False, ident=1):
             "login": "flashinfer-bot" if bot else "contributor",
             "id": 236526959 if bot else 12,
         },
-        "html_url": f"https://github.com/flashinfer-ai/flashinfer/pull/42#issuecomment-{ident}",
+        "html_url": f"https://github.com/flashinfer-ai/flashinfer/pull/{pr_number}#issuecomment-{ident}",
     }
 
 
@@ -248,6 +248,188 @@ class TransportTests(unittest.TestCase):
         self.publisher.get_current_base_sha = self.client.get_current_base_sha
         self.publisher.request = Mock(return_value={})
         self.client.set_status.side_effect = self.publisher.set_status
+
+    def stack(self, size=3):
+        self.client.repository = self.publisher.repository
+        repo = {"id": 1, "full_name": self.client.repository}
+        members = []
+        base = "main"
+        for i in range(size):
+            head = f"layer-{i}"
+            members.append(
+                {
+                    **self.pr,
+                    "number": 41 + i,
+                    "base": {"ref": base, "repo": repo},
+                    "head": {"ref": head, "repo": repo, "sha": f"{i + 1:040x}"},
+                    "stack": {
+                        "number": 7,
+                        "base": {"ref": "main"},
+                        "position": i + 1,
+                        "size": size,
+                    },
+                }
+            )
+            base = head
+        self.client.get_pr_details.side_effect = lambda n: copy.deepcopy(
+            members[n - 41]
+        )
+        self.client.request.return_value = {
+            "number": 7,
+            "open": True,
+            "base": {"ref": "main"},
+            "pull_requests": copy.deepcopy(members),
+        }
+        return members
+
+    def test_stack_evidence_and_status_belong_to_each_head(self):
+        for size in (2, 3):
+            members = self.stack(size)
+            self.client.get_pr_files.return_value = [{"filename": "csrc/kernel.cu"}]
+            self.client.get_pr_files_at.reset_mock()
+            replies = {
+                41: [comment(ACK, True, pr_number=41)],
+                42: [comment("/bot run")],
+                43: [comment("**Stacked PR** (3 of 3)\n\n" + ACK, True, pr_number=43)],
+            }
+            self.client.comments.side_effect = replies.__getitem__
+            for member in members:
+                expected = "failure" if member["number"] == 42 else "success"
+                with self.subTest(size=size, number=member["number"]):
+                    self.publisher.request.reset_mock()
+                    self.client.comments.reset_mock()
+                    sha = member["head"]["sha"]
+                    result = gate.run_pr(
+                        self.client, member["number"], expected_head=sha
+                    )
+                    self.client.comments.assert_called_once_with(member["number"])
+                    self.assertEqual(expected, result.conclusion)
+                    self.assertIn(
+                        f"/pull/{member['number']}#issuecomment-", result.summary
+                    )
+                    writes = self.publisher.request.call_args_list
+                    self.assertEqual(expected, writes[-1].args[2]["state"])
+                    for write in writes:
+                        self.assertEqual(
+                            f"repos/upstream/flashinfer/statuses/{sha}", write.args[0]
+                        )
+                        self.assertEqual(gate.STATUS_CONTEXT, write.args[2]["context"])
+            self.client.get_pr_files_at.assert_called_once_with(members[1], "b" * 40)
+            self.client.request.assert_called_with("repos/upstream/flashinfer/stacks/7")
+
+    def test_stack_retains_merged_layers_before_the_open_root(self):
+        self.stack()
+        merged, root, _ = self.client.request.return_value["pull_requests"]
+        merged.update(state="closed", merged_at="2026-12-20T12:00:00Z")
+        root["base"]["ref"] = "main"
+        self.client.comments.return_value = [comment(ACK, True, pr_number=43)]
+        self.assertEqual("bot_response_found", gate.run_pr(self.client, 43).reason)
+        self.client.comments.assert_called_once_with(43)
+        merged["merged_at"] = None
+        with self.assertRaises(gate.TargetSelectionError):
+            gate.run_pr(self.client, 43)
+
+    def test_non_main_requires_a_same_repository_stack_targeting_main(self):
+        pr = self.stack()[2]
+        fork = {"id": 2, "full_name": "fork/flashinfer"}
+        for item, change in (
+            (pr, {"stack": None}),
+            (pr["stack"]["base"], {"ref": "release"}),
+            (pr["head"], {"repo": fork}),
+            (pr["base"], {"repo": fork}),
+            (pr, {"state": "closed"}),
+        ):
+            with self.subTest(change=change), patch.dict(item, change):
+                self.assertIsNone(gate.run_pr(self.client, 43))
+        self.client.request.assert_not_called()
+        self.client.comments.assert_not_called()
+        self.publisher.request.assert_not_called()
+
+    def test_unverifiable_stack_stops_before_evidence_or_publication(self):
+        pr = self.stack()[2]
+        snapshot = self.client.request.return_value
+        root, middle, top = snapshot["pull_requests"]
+        for item, change in (
+            (pr["head"], {"repo": None}),
+            (root["base"], {"ref": "release"}),
+            (middle["head"], {"ref": root["head"]["ref"]}),
+            (middle["head"], {"repo": {"id": 2}}),
+            (middle, {"state": "closed"}),
+            (middle, {"number": root["number"]}),
+            (top["head"], {"sha": "f" * 40}),
+            (snapshot, {"pull_requests": [root, top]}),
+            (snapshot, {"pull_requests": [root, middle]}),
+            (snapshot, {"errors": [{}]}),
+        ):
+            with (
+                self.subTest(fields=change.keys()),
+                patch.dict(item, change),
+                self.assertRaises(gate.TargetSelectionError),
+            ):
+                gate.run_pr(self.client, 43)
+        deep = self.stack(gate.MAX_STACK_DEPTH + 1)
+        with self.assertRaises(gate.TargetSelectionError):
+            gate.run_pr(self.client, deep[-1]["number"])
+        self.stack()
+        self.client.request.side_effect = gate.TargetSelectionError("stack unavailable")
+        with self.assertRaisesRegex(gate.TargetSelectionError, "stack unavailable"):
+            gate.run_pr(self.client, 43)
+        self.client.comments.assert_not_called()
+        self.publisher.request.assert_not_called()
+
+    def test_stack_retry_rechecks_membership_and_expected_head(self):
+        pr = self.stack()[1]
+        original = {**pr, "base": {"ref": "main"}}
+        self.client.get_pr_details.side_effect = [original, pr, pr, pr]
+        self.client.comments.return_value = [comment(ACK, True)]
+        result = gate.run_pr(self.client, 42, expected_head=pr["head"]["sha"])
+        self.assertEqual("bot_response_found", result.reason)
+        self.assertEqual(
+            ["failure", "success"],
+            [c.args[2]["state"] for c in self.publisher.request.call_args_list],
+        )
+        for latest in (
+            {**pr, "stack": None},
+            {**pr, "head": {**pr["head"], "sha": "d" * 40}},
+        ):
+            self.client.get_pr_details.side_effect = [pr, latest]
+            result = gate.run_pr(self.client, 42, expected_head=pr["head"]["sha"])
+            self.assertEqual("stale_evaluation", result.reason)
+            self.assertNotIn("Re-evaluating", result.summary)
+
+    def test_shared_head_sweep_includes_only_eligible_matches(self):
+        lower, upper = self.stack(2)
+        sha = upper["head"]["sha"]
+        peer = {**lower, "head": {**lower["head"], "sha": sha}}
+        client = self.publisher
+        client.get_pr_details = Mock(side_effect=lambda n: {41: peer, 42: upper}[n])
+        page = {
+            "nodes": [
+                {"number": 44, "headRefOid": "b" * 40},
+                {"number": 42, "headRefOid": sha},
+                {"number": 41, "headRefOid": sha},
+            ],
+            "pageInfo": {"hasNextPage": False},
+        }
+
+        def lookup(endpoint, **kwargs):
+            if endpoint == "graphql":
+                self.assertNotIn('baseRefName: "main"', kwargs["data"]["query"])
+                return {"data": {"repository": {"pullRequests": page}}}
+            return self.client.request(endpoint)
+
+        client.request.side_effect = lookup
+        self.assertTrue(client.shared_head(peer))
+        self.assertTrue(client.shared_head(upper))
+        peer["base"] = {"ref": "release"}
+        peer["stack"] = None
+        self.assertFalse(client.shared_head(upper))
+        self.client.request.side_effect = gate.TargetSelectionError("stack unavailable")
+        with self.assertRaises(gate.TargetSelectionError):
+            client.shared_head(upper)
+        peer["base"] = {"ref": "main"}
+        with self.assertRaises(gate.TargetSelectionError):
+            client.shared_head(peer)
 
     def test_status_lifecycle_cli_exit_codes_and_redaction(self):
         # Single status gate links to run summary; docs fast-path never invokes LLM or check-runs.
@@ -552,7 +734,8 @@ class TransportTests(unittest.TestCase):
                 }
             }
 
-        pr = {"number": 42, "head": {"sha": head}}
+        pr = self.pr
+        client.get_pr_details = Mock(side_effect=lambda n: {**self.pr, "number": n})
         with (
             patch.object(
                 gate.subprocess,
