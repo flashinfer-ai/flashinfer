@@ -561,6 +561,48 @@ if not hasattr(cutlass, "__version__"):
     cutlass.utils.StaticPersistentTileScheduler._get_cluster_work_idx_with_fastdivmod = hooked_get_cluster_work_idx_with_fastdivmod
 
 
+def _pre_fc2_act(xs, alpha_val, clamp_limit, route_weight, staged=False):
+    """Pre-FC2 activation of a list of FP32 values (trace-time unrolled).
+
+    Per element, the reference's operations:
+    v = bf16(x * alpha) (skipped when ``staged``: xs already hold it),
+    v = bf16(L * tanh.approx(div.full(v, L))), v = max(v, 0),
+    v = bf16(v * v), result = bf16(v * route_weight),
+    with each BF16 rounding done for a pair of values by one packed cvt.
+    """
+    assert len(xs) % 2 == 0
+
+    def rnd(vs):
+        out = []
+        for j in range(0, len(vs), 2):
+            out.extend(_round_to_bf16x2(vs[j], vs[j + 1]))
+        return out
+
+    if staged:
+        v = list(xs)
+    else:
+        v = rnd([x * cutlass.Float32(alpha_val) for x in xs])
+    d = [_div_full_f32(x, clamp_limit) for x in v]
+    v = rnd([clamp_limit * _tanh_approx_f32(x) for x in d])
+    v = [cute.arch.fmax(x, cutlass.Float32(0.0)) for x in v]
+    v = rnd([x * x for x in v])
+    return rnd([x * route_weight for x in v])
+
+
+def _pre_fc2_act_into(dst, xs, alpha_val, clamp_limit, route_weight, staged=False):
+    """_pre_fc2_act of xs[0..n) (a list or a register vector), into dst[0..n)."""
+    n = cute.size(dst)
+    vals = _pre_fc2_act(
+        [xs[i] for i in range(n)],
+        alpha_val,
+        clamp_limit,
+        route_weight,
+        staged=staged,
+    )
+    for i in range(n):
+        dst[i] = vals[i]
+
+
 def _identity_epilogue(x):
     return x
 
@@ -3295,7 +3337,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         if cutlass.const_expr(self.pre_fc2_routing):
                             # BF16 rounding after FC1, the soft clamp, the square
                             # and the route weighting, as in the reference.
-                            self._pre_fc2_act_into(
+                            _pre_fc2_act_into(
                                 tCompute, acc_vec, alpha_val, clamp_limit, route_weight
                             )
                         elif large_limit:
@@ -4045,48 +4087,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         )
         return tma_atom_c, bSG_sC, bSG_gC
 
-    def _pre_fc2_act(self, xs, alpha_val, clamp_limit, route_weight, staged=False):
-        """Pre-FC2 activation of a list of FP32 values (trace-time unrolled).
-
-        Per element, the reference's operations:
-        v = bf16(x * alpha) (skipped when ``staged``: xs already hold it),
-        v = bf16(L * tanh.approx(div.full(v, L))), v = max(v, 0),
-        v = bf16(v * v), result = bf16(v * route_weight),
-        with each BF16 rounding done for a pair of values by one packed cvt.
-        """
-        assert len(xs) % 2 == 0
-
-        def rnd(vs):
-            out = []
-            for j in range(0, len(vs), 2):
-                out.extend(_round_to_bf16x2(vs[j], vs[j + 1]))
-            return out
-
-        if staged:
-            v = list(xs)
-        else:
-            v = rnd([x * cutlass.Float32(alpha_val) for x in xs])
-        d = [_div_full_f32(x, clamp_limit) for x in v]
-        v = rnd([clamp_limit * _tanh_approx_f32(x) for x in d])
-        v = [cute.arch.fmax(x, cutlass.Float32(0.0)) for x in v]
-        v = rnd([x * x for x in v])
-        return rnd([x * route_weight for x in v])
-
-    def _pre_fc2_act_into(
-        self, dst, xs, alpha_val, clamp_limit, route_weight, staged=False
-    ):
-        """_pre_fc2_act of xs[0..n) (a list or a register vector), into dst[0..n)."""
-        n = cute.size(dst)
-        vals = self._pre_fc2_act(
-            [xs[i] for i in range(n)],
-            alpha_val,
-            clamp_limit,
-            route_weight,
-            staged=staged,
-        )
-        for i in range(n):
-            dst[i] = vals[i]
-
     @cute.jit
     def _pre_fc2_compact_tile(
         self,
@@ -4179,9 +4179,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 rw = _ld_shared_f32(roww_base + r * 4)
                 v1 = [x for w in (*w_lo, *w_hi) for x in _bf16x2_unpack(w)]
                 tCompute = cute.make_rmem_tensor((self.sf_vec_size,), cutlass.Float32)
-                self._pre_fc2_act_into(
-                    tCompute, v1, alpha_val, clamp_limit, rw, staged=True
-                )
+                _pre_fc2_act_into(tCompute, v1, alpha_val, clamp_limit, rw, staged=True)
                 #
                 # Block amax -> E4M3 scale -> NVFP4, as in the full path.
                 #
