@@ -107,12 +107,23 @@ def select_xnuma_direct_ret(
     return bool(req and tile_fwd and not rlc and not ocomb and not pack)
 
 
+def select_xnuma_compact_shadow_co(rlc: bool = False) -> bool:
+    """Compact cross-NUMA RLC shadow combine buffer ([T, 1, H] vs [T, K, H])."""
+    env = os.environ.get("MEGAMOE_XNUMA_COMPACT_SHADOW_CO", "1").strip().lower()
+    req = env not in ("0", "false", "no", "off")
+    return bool(req and rlc)
+
+
 def select_xnuma_fp8_combine(
     rlc: bool = False, direct_ret: bool = False, hidden: int = 0
 ) -> bool:
-    """Opt-in FP8 (E4M3 + FP32 scale per 32 elems) quantized cross-NUMA RLC combine."""
-    env = os.environ.get("MEGAMOE_XNUMA_FP8_COMBINE", "0").strip().lower()
-    req = env in ("1", "true", "yes", "on")
+    """FP8 (E4M3 + FP32 scale per 32 elems) quantized cross-NUMA RLC combine.
+
+    Enabled by default when RLC is active without direct_ret and hidden % 32 == 0;
+    opt out with ``MEGAMOE_XNUMA_FP8_COMBINE=0``.
+    """
+    env = os.environ.get("MEGAMOE_XNUMA_FP8_COMBINE", "1").strip().lower()
+    req = env not in ("0", "false", "no", "off")
     return bool(req and rlc and not direct_ret and hidden > 0 and hidden % 32 == 0)
 
 
@@ -154,6 +165,8 @@ class XnumaLayout:
     direct_ret: bool = False
     # Opt-in FP8 quantized cross-NUMA RLC combine: E4M3 payload + FP32 scale per 32 elems.
     fp8_combine: bool = False
+    # Minimum per-(peer, fsplit) return/stage stride in bytes for mixed-bucket workspaces.
+    min_ret_stride: int = 0
 
     def __post_init__(self):
         if self.fsplit not in (1, 2, 4):
@@ -298,7 +311,7 @@ class XnumaLayout:
 
     @property
     def ret_stride(self) -> int:
-        return self.ret_cta_slots * self.slot_bytes
+        return max(self.ret_cta_slots * self.slot_bytes, int(self.min_ret_stride))
 
     @property
     def offsets(self) -> Dict[str, int]:
@@ -359,4 +372,10 @@ class XnumaLayout:
         return _up(self.offsets["end"], 4096)
 
 
-__all__ = ["XnumaLayout", "select_xnuma_tile_fwd", "select_xnuma_direct_ret", "select_xnuma_fp8_combine"]
+__all__ = [
+    "XnumaLayout",
+    "select_xnuma_tile_fwd",
+    "select_xnuma_direct_ret",
+    "select_xnuma_fp8_combine",
+    "select_xnuma_compact_shadow_co",
+]

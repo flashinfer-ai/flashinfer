@@ -21,7 +21,7 @@ _ALIGN=2*1024**2
 def check(rc):
  if rc: raise RuntimeError(HOST.eq_error().decode())
 
-def initialize(context, arena_bytes, shadow=None, reserved_bytes=0, bridge_p2p=False, bridge_probe=False):
+def initialize(context, arena_bytes, shadow=None, reserved_bytes=0, bridge_p2p=False, bridge_probe=False, shadow_segment_bytes=None):
  global STATE,HANDLE,HOST,POOL,ARENA,CONTEXT,OFFSETS,SIDE,ALLOCATOR,SHADOW,LIMIT,SEGMENT0,SEGMENT,RESERVED_BYTES
  global BRIDGE_P2P,BRIDGE_AVAILABLE,BRIDGE_OFFSETS,NETWORK,BRIDGE_SAME_RANKS,BRIDGE_CROSS_RANKS,BRIDGE_LOCAL_IDX,BRIDGE_PARTNER,BRIDGE_PARTNER_BASE,BRIDGE_SAME_BASES
  if CONTEXT is not None:raise RuntimeError('One NCCL memory session per process')
@@ -65,10 +65,13 @@ def initialize(context, arena_bytes, shadow=None, reserved_bytes=0, bridge_p2p=F
   if not network and not BRIDGE_P2P:raise ValueError('shadow segments need the GIN network session')
   if shadow.world!=world or shadow.rank!=rank:raise ValueError('shadow layout does not match the EP world')
   SHADOW=shadow
+  if shadow_segment_bytes is not None:
+   if int(shadow_segment_bytes)<=0:raise ValueError(f"shadow_segment_bytes must be positive, got {shadow_segment_bytes}")
+   SEGMENT=min((int(shadow_segment_bytes)+4095)//4096*4096,capacity)
   SEGMENT0=(capacity+int(reserved_bytes)+4095)//4096*4096
   RESERVED_BYTES=SEGMENT0-capacity
   n_shadow_segs=1 if BRIDGE_P2P else shadow.num_cross
-  total=((SEGMENT0+capacity*n_shadow_segs)+_ALIGN-1)//_ALIGN*_ALIGN
+  total=((SEGMENT0+SEGMENT*n_shadow_segs)+_ALIGN-1)//_ALIGN*_ALIGN
  with torch.cuda.use_mem_pool(POOL):ARENA=torch.empty((total,),dtype=torch.uint8,device='cuda')
  assert ARENA.data_ptr()%4096==0
  check(HOST.eq_register(HANDLE,ARENA.data_ptr(),ARENA.numel()))
@@ -149,6 +152,8 @@ class ShadowSession:
  @property
  def reserved_bytes(self):return RESERVED_BYTES
  @property
+ def segment_bytes(self):return SEGMENT
+ @property
  def network(self):return NETWORK
  @property
  def bridge_p2p(self):return BRIDGE_P2P
@@ -168,6 +173,17 @@ class ShadowSession:
  def bridge_same_bases(self):return BRIDGE_SAME_BASES
  segment_offset=staticmethod(segment_offset)
  reserved_view=staticmethod(reserved_view)
+
+def p2p_shadow_segment_bytes(tokens, hidden, topk, world, rank_local, push_shadow=False, compact_shadow_co=True):
+ """Tight page-aligned capacity needed in each cross-NUMA shadow segment."""
+ page=lambda n:(n+4095)//4096*4096
+ inputs=[tokens*hidden//2, tokens*((hidden//16+3)//4*4), tokens*topk*8, tokens*topk*4]
+ sizes=list(inputs)
+ if push_shadow:
+  sizes.append(world*sum(page(n) for n in inputs))
+ co_k=1 if (rank_local and compact_shadow_co) else topk
+ sizes.append(tokens*co_k*hidden*2)
+ return sum(page(n) for n in sizes)
 
 def p2p_capacity(tokens, hidden, topk, experts, world, rank_local, push_shadow=False):
  # Inputs, BF16 top-k output, shared dispatch metadata, rank-combine flags.

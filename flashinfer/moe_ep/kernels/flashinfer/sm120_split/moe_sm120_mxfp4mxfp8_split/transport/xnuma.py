@@ -83,7 +83,7 @@ from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Float32, Int32, Int64, T as mlir_T, dsl_user_op
 
-from .xnuma_layout import CSCR_SMALL, SENDER_THREADS, XnumaLayout, select_xnuma_tile_fwd
+from .xnuma_layout import CSCR_SMALL, SENDER_THREADS, XnumaLayout, select_xnuma_compact_shadow_co, select_xnuma_tile_fwd
 
 
 def _up4k(value: int) -> int:
@@ -417,6 +417,7 @@ class XnumaK2RlcConfig:
     epoch_addr: int
     cross_mask: int
     tokens_per_rank: int
+    compact_shadow_co: bool = False
 
 
 # Forwarder / scatter rows in flight per CTA from this many tokens per rank.
@@ -548,6 +549,17 @@ class XnumaTransport:
             raise RuntimeError("xnuma needs the input buffers contiguous in segment 0, disjoint from combine_output")
         if tuple(combine.shape) != (layout.tokens_per_rank, layout.topk, layout.hidden) or combine.dtype != torch.bfloat16:
             raise RuntimeError("xnuma expects a per-slot BF16 combine_output")
+        self._compact_shadow_co = select_xnuma_compact_shadow_co(rlc=layout.rlc)
+        shadow_co_bytes = (
+            layout.tokens_per_rank * layout.hidden * 2
+            if self._compact_shadow_co
+            else combine.numel() * combine.element_size()
+        )
+        if (span_hi - arena) > session.segment_bytes or (co_lo - arena + shadow_co_bytes) > session.segment_bytes:
+            raise RuntimeError(
+                f"xnuma shadow segment too small: span_end={span_hi - arena}, "
+                f"shadow_co_end={co_lo - arena + shadow_co_bytes}, segment_bytes={session.segment_bytes}"
+            )
         self.span_lo, self.span_bytes = span_lo, span_hi - span_lo
         if input_regions is None:
             regions = ((span_lo, span_hi - span_lo),)
@@ -778,6 +790,7 @@ class XnumaTransport:
             queue_addr=self.addr["rlcq"], count_addr=self.addr["rlcn"],
             epoch_addr=int(self.epoch.data_ptr()),
             cross_mask=sum(1 << p for p in self.cross), tokens_per_rank=L.tokens_per_rank,
+            compact_shadow_co=self._compact_shadow_co,
         )
 
     def k2_tile_fwd_config(self):
@@ -815,7 +828,9 @@ class XnumaTransport:
         REC_S = RG.record_stride  # inbox / txrec stride (record + map + aux if chunked)
         ROW, SLOT, MAXR = L.row_bytes, L.slot_bytes, L.max_routes
         FP8_COMBINE = bool(L.fp8_combine)
-        FP8_NBLK = L.hidden // 32
+        COMPACT_SHADOW_CO = bool(self._compact_shadow_co)
+        H = L.hidden
+        FP8_NBLK = H // 32
         STRIDE = RG.ret_stride
         DIRECT_RET = bool(L.direct_ret)
         REGIONS = self.input_regions
@@ -2755,7 +2770,8 @@ class XnumaTransport:
                                 if tid == Int32(0):
                                     cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                                 dsts.append(slot + Int64(16))
-                                srcs.append(shadow_comb + v * Int64(ROW))
+                                row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                                srcs.append(shadow_comb + row_idx * Int64(ROW))
                             quant_rows_bf16_to_fp8(dsts, srcs, tid)
                             k = k + Int32(RB_COPY)
                     while k < n_all:
@@ -2763,7 +2779,8 @@ class XnumaTransport:
                         slot = stage + Int64(i + k) * Int64(SLOT)
                         if tid == Int32(0):
                             cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
-                        quant_row_bf16_to_fp8(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
+                        row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                        quant_row_bf16_to_fp8(slot + Int64(16), shadow_comb + row_idx * Int64(ROW), tid)
                         k = k + Int32(1)
                 else:
                     if cutlass.const_expr(RB_COPY > 1):
@@ -2776,7 +2793,8 @@ class XnumaTransport:
                                 if tid == Int32(0):
                                     cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                                 dsts.append(slot + Int64(16))
-                                srcs.append(shadow_comb + v * Int64(ROW))
+                                row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                                srcs.append(shadow_comb + row_idx * Int64(ROW))
                             copy_rows128(dsts, srcs, tid)
                             k = k + Int32(RB_COPY)
                     while k < n_all:
@@ -2784,7 +2802,8 @@ class XnumaTransport:
                         slot = stage + Int64(i + k) * Int64(SLOT)
                         if tid == Int32(0):
                             cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
-                        copy_row128(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
+                        row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                        copy_row128(slot + Int64(16), shadow_comb + row_idx * Int64(ROW), tid)
                         k = k + Int32(1)
                 if n_all > Int32(0):  # CTA-uniform
                     nbytes = Int64(n_all) * Int64(SLOT)
@@ -3043,7 +3062,8 @@ class XnumaTransport:
                                             if tid == Int32(0):
                                                 cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                                             dsts.append(slot + Int64(16))
-                                            srcs.append(shadow_comb + v * Int64(ROW))
+                                            row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                                            srcs.append(shadow_comb + row_idx * Int64(ROW))
                                         quant_rows_bf16_to_fp8(dsts, srcs, tid)
                                         k = k + Int32(RB_COPY)
                                 while k < n_all:
@@ -3051,7 +3071,8 @@ class XnumaTransport:
                                     slot = stage + Int64(ip + k) * Int64(SLOT)
                                     if tid == Int32(0):
                                         cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
-                                    quant_row_bf16_to_fp8(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
+                                    row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                                    quant_row_bf16_to_fp8(slot + Int64(16), shadow_comb + row_idx * Int64(ROW), tid)
                                     k = k + Int32(1)
                             else:
                                 if cutlass.const_expr(RB_COPY > 1):
@@ -3064,7 +3085,8 @@ class XnumaTransport:
                                             if tid == Int32(0):
                                                 cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
                                             dsts.append(slot + Int64(16))
-                                            srcs.append(shadow_comb + v * Int64(ROW))
+                                            row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                                            srcs.append(shadow_comb + row_idx * Int64(ROW))
                                         copy_rows128(dsts, srcs, tid)
                                         k = k + Int32(RB_COPY)
                                 while k < n_all:
@@ -3072,7 +3094,8 @@ class XnumaTransport:
                                     slot = stage + Int64(ip + k) * Int64(SLOT)
                                     if tid == Int32(0):
                                         cute.arch.store(ptr(Int64, slot, 8), v, sem="relaxed", scope="gpu")
-                                    copy_row128(slot + Int64(16), shadow_comb + v * Int64(ROW), tid)
+                                    row_idx = (v // Int64(TOPK)) if cutlass.const_expr(COMPACT_SHADOW_CO) else v
+                                    copy_row128(slot + Int64(16), shadow_comb + row_idx * Int64(ROW), tid)
                                     k = k + Int32(1)
                             nbytes = Int64(n_all) * Int64(SLOT)
                             if cutlass.const_expr(STREAM_RET):

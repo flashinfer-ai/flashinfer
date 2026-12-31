@@ -80,6 +80,7 @@ def create_session(
     p2p_bytes: int,
     shadow: Any = None,
     reserved_bytes: int = 0,
+    shadow_segment_bytes: Optional[int] = None,
     bridge_p2p: bool = False,
     bridge_probe: bool = False,
 ):
@@ -110,6 +111,7 @@ def create_session(
         p2p_bytes,
         shadow is not None,
         reserved_bytes,
+        shadow_segment_bytes,
         bool(bridge_p2p),
         bool(bridge_probe),
     )
@@ -124,6 +126,7 @@ def create_session(
         network=(shadow is not None and not bridge_p2p),
         shadow=shadow,
         reserved_bytes=reserved_bytes,
+        shadow_segment_bytes=shadow_segment_bytes,
         bridge_p2p=bridge_p2p,
         bridge_probe=bridge_probe,
     )

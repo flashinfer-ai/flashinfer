@@ -666,25 +666,29 @@ class TokenInPullTokenBackPush:
                 expert_id = Int32(topk_idx[token_global, topk_slot])
                 if expert_id >= Int32(0):
                     dst_rank = expert_id // Int32(self.num_experts_per_rank)
-                    local_expert = expert_id % Int32(self.num_experts_per_rank)
-                    slot = cute.arch.atomic_add(
-                        smem_count_ptr + expert_id,
-                        Int32(1),
-                        sem="relaxed",
-                        scope="cta",
-                    )
-                    token_topk_word = Int32(token_global * self.num_topk + topk_slot)
-                    MAX_SLOT_C: cutlass.Constexpr[int] = num_tokens * self.num_topk
-                    elem_off = (
-                        (local_expert * Int32(self.world_size) + Int32(local_rank))
-                        * Int32(MAX_SLOT_C)
-                        + slot
-                    ) * Int32(4)
-                    peer_addr = peer_rank_ptr_mapper.map(
-                        src_token_topk_idx.iterator.toint(),
-                        dst_rank, Int64(elem_off),
-                    )
-                    stg_b32_raw(peer_addr, token_topk_word)
+                    _do_peer_list = Int32(1)
+                    if cutlass.const_expr(getattr(self, "xnuma", None) is not None):
+                        _do_peer_list = (Int32(self.barrier_peer_mask) >> dst_rank) & Int32(1)
+                    if _do_peer_list != Int32(0):
+                        local_expert = expert_id % Int32(self.num_experts_per_rank)
+                        slot = cute.arch.atomic_add(
+                            smem_count_ptr + expert_id,
+                            Int32(1),
+                            sem="relaxed",
+                            scope="cta",
+                        )
+                        token_topk_word = Int32(token_global * self.num_topk + topk_slot)
+                        MAX_SLOT_C: cutlass.Constexpr[int] = num_tokens * self.num_topk
+                        elem_off = (
+                            (local_expert * Int32(self.world_size) + Int32(local_rank))
+                            * Int32(MAX_SLOT_C)
+                            + slot
+                        ) * Int32(4)
+                        peer_addr = peer_rank_ptr_mapper.map(
+                            src_token_topk_idx.iterator.toint(),
+                            dst_rank, Int64(elem_off),
+                        )
+                        stg_b32_raw(peer_addr, token_topk_word)
             cute.arch.sync_warp()
             t += grid_token_stride
 

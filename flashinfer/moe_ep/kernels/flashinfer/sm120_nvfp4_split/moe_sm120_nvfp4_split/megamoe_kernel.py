@@ -777,6 +777,7 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         # Region layout (same call drives both get_workspace_sizes() and
         # the __call__ partition).
         self._local_region_specs = self._build_local_region_specs()
+        self._shared_route_count_min_bytes = 0
         self._shared_region_specs = self._build_shared_region_specs()
         self._local_offsets, self._local_total = _layout_regions(
             self._local_region_specs
@@ -919,6 +920,15 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
         )
 
         specs: List[_RegionSpec] = [
+            # Keep persistent monotonic barrier generation counter at fixed
+            # offset 0 so multi-bucket workspaces sharing one local_workspace
+            # buffer never clobber it across bucket switches.
+            _RegionSpec(
+                "nvlink_barrier_counter",
+                cutlass.Int32,
+                (_NvlinkCounterCount,),
+                16,
+            ),
             # Keep the dispatch release atomics below the 4-GiB workspace
             # boundary.  Large DSV4 pools place this counter after >4 GiB of
             # token/SF storage if it follows the data buffers; on SM120 that
@@ -980,12 +990,6 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
                 "grid_sync_counter",
                 cutlass.Int32,
                 (_GridSyncSlotCount,),
-                16,
-            ),
-            _RegionSpec(
-                "nvlink_barrier_counter",
-                cutlass.Int32,
-                (_NvlinkCounterCount,),
                 16,
             ),
             _RegionSpec(
@@ -1155,9 +1159,9 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
 
         specs = [
             _RegionSpec(
-                "src_token_topk_idx",
+                "nvlink_barrier_signal",
                 cutlass.Int32,
-                (num_experts_per_rank, world_size, max_slot),
+                (_NvlinkSlotCount * world_size,),
                 16,
             ),
             _RegionSpec(
@@ -1172,27 +1176,54 @@ class Sm120MegaMoENvfp4SwapABKernel(Sm120SwapABSwigluNvfp4Fc12Kernel):
                 (num_experts_per_rank,),
                 16,
             ),
-            _RegionSpec(
-                "nvlink_barrier_signal",
-                cutlass.Int32,
-                (_NvlinkSlotCount * world_size,),
-                16,
-            ),
         ]
+        rc_min_bytes = int(getattr(self, "_shared_route_count_min_bytes", 0))
         if self.rank_local_combine:
+            rc_elems = (
+                (2 if self.rank_local_vector_reduce else 1)
+                * world_size * max_tokens_per_rank + world_size
+            )
             specs.append(
                 _RegionSpec(
                     "rank_combine_route_count",
                     cutlass.Int32,
-                    (
-                        # Counts, source epochs, then optional packed plans.
-                        (2 if self.rank_local_vector_reduce else 1)
-                        * world_size * max_tokens_per_rank + world_size,
-                    ),
+                    (rc_elems,),
                     16,
                 )
             )
+            rc_pad = max(0, rc_min_bytes - rc_elems * 4)
+            if rc_pad > 0:
+                specs.append(
+                    _RegionSpec("_rank_combine_route_count_pad", cutlass.Uint8, (rc_pad,), 16)
+                )
+        elif rc_min_bytes > 0:
+            specs.append(
+                _RegionSpec("_rank_combine_route_count_pad", cutlass.Uint8, (rc_min_bytes,), 16)
+            )
+        specs.append(
+            _RegionSpec(
+                "src_token_topk_idx",
+                cutlass.Int32,
+                (num_experts_per_rank, world_size, max_slot),
+                16,
+            )
+        )
         return specs
+
+    def reserve_shared_route_count_bytes(self, min_bytes: int) -> None:
+        """Reserve a uniform prefix for rank_combine_route_count across buckets
+        sharing one shared_workspace so src_token_topk_idx never overlaps it."""
+        min_bytes = ((max(int(min_bytes), 0) + 15) // 16) * 16
+        if min_bytes == getattr(self, "_shared_route_count_min_bytes", 0):
+            return
+        self._shared_route_count_min_bytes = min_bytes
+        self._shared_region_specs = self._build_shared_region_specs()
+        self._shared_offsets, self._shared_total = _layout_regions(
+            self._shared_region_specs
+        )
+        self._shared_region_by_name = {
+            r.name: r for r in self._shared_region_specs
+        }
 
     # =========================================================================
     # Public: workspace size query

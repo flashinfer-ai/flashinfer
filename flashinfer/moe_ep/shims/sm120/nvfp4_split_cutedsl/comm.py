@@ -297,6 +297,11 @@ class PeerMemorySession:
         if rc:
             raise RuntimeError(self.host.eq_error().decode())
 
+    @property
+    def segment_bytes(self) -> int:
+        """Byte size of each shadow segment (or full capacity without shadows)."""
+        return self.shadow_limit if self.shadow is not None else self.capacity
+
     def segment_offset(self, segment: int) -> int:
         """Byte offset of shadow segment ``segment`` (0 = own buffers)."""
         if segment == 0:

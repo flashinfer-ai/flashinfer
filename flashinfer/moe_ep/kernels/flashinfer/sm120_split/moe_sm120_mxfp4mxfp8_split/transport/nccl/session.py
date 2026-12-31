@@ -109,7 +109,7 @@ class NcclSession:
 
     def __init__(self, context, p2p_bytes: int, network: bool, lsa_required_mask: Optional[int] = None,
                  shadow=None, reserved_bytes: int = 0, bridge_p2p: bool = False,
-                 bridge_probe: bool = False):
+                 bridge_probe: bool = False, shadow_segment_bytes: Optional[int] = None):
         self.context = context
         self.rank = context.ep_rank
         self.world = context.ep_size
@@ -191,12 +191,18 @@ class NcclSession:
             # mirror the peer's buffers (no reserved region), so the reserved
             # memory is not multiplied by the number of shadows.
             # bridge_p2p only needs 1 shadow segment (mirroring its 1-to-1 cross partner).
-            self.segment_bytes = capacity
+            if shadow_segment_bytes is not None:
+                if shadow_segment_bytes <= 0:
+                    raise ValueError(f"shadow_segment_bytes must be positive, got {shadow_segment_bytes}")
+                shadow_cap = min(_round_up(int(shadow_segment_bytes), _ALIGN), capacity)
+            else:
+                shadow_cap = capacity
+            self.segment_bytes = shadow_cap
             self.segment0_bytes = segment_bytes(capacity, reserved_bytes, _ALIGN)
             self.reserved_offset = capacity
             self.reserved_bytes = self.segment0_bytes - capacity
             n_shadow_segs = 1 if self.bridge_p2p else shadow.num_cross
-            total = _round_up(self.segment0_bytes + capacity * n_shadow_segs, _ARENA_ALIGN)
+            total = _round_up(self.segment0_bytes + self.segment_bytes * n_shadow_segs, _ARENA_ALIGN)
             self.p2p = self._new_arena(total, "p2p")
             self.p2p.limit = capacity  # the allocator never enters the reserved region or shadows
             if lsa_required_mask is None:
@@ -395,7 +401,7 @@ _SESSION: Optional[NcclSession] = None
 
 def initialize(context, p2p_bytes: int, network: bool, lsa_required_mask: Optional[int] = None,
                shadow=None, reserved_bytes: int = 0, bridge_p2p: bool = False,
-               bridge_probe: bool = False) -> NcclSession:
+               bridge_probe: bool = False, shadow_segment_bytes: Optional[int] = None) -> NcclSession:
     """``lsa_required_mask``: peers that must be LSA-reachable (default: every
     peer, or every non-network peer when ``network``)."""
     global _SESSION
@@ -404,6 +410,7 @@ def initialize(context, p2p_bytes: int, network: bool, lsa_required_mask: Option
     _SESSION = NcclSession(
         context, p2p_bytes, network, lsa_required_mask, shadow, reserved_bytes,
         bridge_p2p=bridge_p2p, bridge_probe=bridge_probe,
+        shadow_segment_bytes=shadow_segment_bytes,
     )
     out = os.environ.get("MEGAMOE_NCCL_RECEIPT_DIR")
     if out:

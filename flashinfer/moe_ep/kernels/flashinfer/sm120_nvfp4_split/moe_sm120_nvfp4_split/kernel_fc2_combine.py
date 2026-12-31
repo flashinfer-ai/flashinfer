@@ -349,15 +349,29 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 whole_key = cute.arch.shuffle_sync(key, offset=token_item * 16)
                                 whole_token = cute.arch.shuffle_sync(src_token, offset=token_item * 16)
                                 whole_rank = cute.arch.shuffle_sync(src_rank, offset=token_item * 16)
+                                xrlc_w = getattr(self, "xnuma_rlc", None)
+                                w_row_t = whole_token
+                                w_row_s = cutlass.Int32(0)
+                                if cutlass.const_expr(
+                                    xrlc_w is not None and xrlc_w.compact_shadow_co
+                                ):
+                                    if (
+                                        (cutlass.Int32(xrlc_w.cross_mask) >> whole_rank)
+                                        & cutlass.Int32(1)
+                                    ) != cutlass.Int32(0):
+                                        w_row_t = whole_token // cutlass.Int32(self.num_topk)
+                                        w_row_s = whole_token % cutlass.Int32(self.num_topk)
+                                    else:
+                                        w_row_s = self._rank_first_slot(
+                                            token_comm_args.combine_sf, whole_key
+                                        )
+                                else:
+                                    w_row_s = self._rank_first_slot(
+                                        token_comm_args.combine_sf, whole_key
+                                    )
                                 whole_local = cute.slice_(
                                     token_comm_args.combine_output,
-                                    (
-                                        whole_token,
-                                        self._rank_first_slot(
-                                            token_comm_args.combine_sf, whole_key
-                                        ),
-                                        None,
-                                    ),
+                                    (w_row_t, w_row_s, None),
                                 )
                                 whole_peer = cute.make_tensor(
                                     token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
@@ -377,15 +391,29 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 whole_key = cute.arch.shuffle_sync(key, offset=token_item * 16)
                                 whole_token = cute.arch.shuffle_sync(src_token, offset=token_item * 16)
                                 whole_rank = cute.arch.shuffle_sync(src_rank, offset=token_item * 16)
+                                xrlc_w = getattr(self, "xnuma_rlc", None)
+                                w_row_t = whole_token
+                                w_row_s = cutlass.Int32(0)
+                                if cutlass.const_expr(
+                                    xrlc_w is not None and xrlc_w.compact_shadow_co
+                                ):
+                                    if (
+                                        (cutlass.Int32(xrlc_w.cross_mask) >> whole_rank)
+                                        & cutlass.Int32(1)
+                                    ) != cutlass.Int32(0):
+                                        w_row_t = whole_token // cutlass.Int32(self.num_topk)
+                                        w_row_s = whole_token % cutlass.Int32(self.num_topk)
+                                    else:
+                                        w_row_s = self._rank_first_slot(
+                                            token_comm_args.combine_sf, whole_key
+                                        )
+                                else:
+                                    w_row_s = self._rank_first_slot(
+                                        token_comm_args.combine_sf, whole_key
+                                    )
                                 whole_local = cute.slice_(
                                     token_comm_args.combine_output,
-                                    (
-                                        whole_token,
-                                        self._rank_first_slot(
-                                            token_comm_args.combine_sf, whole_key
-                                        ),
-                                        None,
-                                    ),
+                                    (w_row_t, w_row_s, None),
                                 )
                                 whole_peer = cute.make_tensor(
                                     token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(
@@ -399,15 +427,29 @@ class Sm120Fc2CombineKernel(Sm120MegaMoENvfp4SwapABKernel):
                                 )
                     else:
                         if has_token:
+                            xrlc_s = getattr(self, "xnuma_rlc", None)
+                            s_row_t = src_token
+                            s_row_s = cutlass.Int32(0)
+                            if cutlass.const_expr(
+                                xrlc_s is not None and xrlc_s.compact_shadow_co
+                            ):
+                                if (
+                                    (cutlass.Int32(xrlc_s.cross_mask) >> src_rank)
+                                    & cutlass.Int32(1)
+                                ) != cutlass.Int32(0):
+                                    s_row_t = src_token // cutlass.Int32(self.num_topk)
+                                    s_row_s = src_token % cutlass.Int32(self.num_topk)
+                                else:
+                                    s_row_s = self._rank_first_slot(
+                                        token_comm_args.combine_sf, key
+                                    )
+                            else:
+                                s_row_s = self._rank_first_slot(
+                                    token_comm_args.combine_sf, key
+                                )
                             local_row = cute.slice_(
                                 token_comm_args.combine_output,
-                                (
-                                    src_token,
-                                    self._rank_first_slot(
-                                        token_comm_args.combine_sf, key
-                                    ),
-                                    None,
-                                ),
+                                (s_row_t, s_row_s, None),
                             )
                             peer_row = cute.make_tensor(
                                 token_comm_args.peer_rank_ptr_mapper.ptr_map_to_rank(

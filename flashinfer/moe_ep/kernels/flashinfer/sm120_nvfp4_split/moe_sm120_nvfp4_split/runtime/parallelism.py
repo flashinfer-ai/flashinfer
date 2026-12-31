@@ -238,11 +238,13 @@ def init_parallel_context(
 
 def init_nccl_memory(context: ParallelContext, arena_bytes: int, shadow=None,
                      reserved_bytes: int = 0, bridge_p2p: bool = False,
-                     bridge_probe: bool = False) -> ParallelContext:
+                     bridge_probe: bool = False,
+                     shadow_segment_bytes: Optional[int] = None) -> ParallelContext:
     from ..transport import gin_bridge
     gin_bridge.initialize(
         context, arena_bytes, shadow=shadow, reserved_bytes=reserved_bytes,
         bridge_p2p=bridge_p2p, bridge_probe=bridge_probe,
+        shadow_segment_bytes=shadow_segment_bytes,
     )
     return context
 
