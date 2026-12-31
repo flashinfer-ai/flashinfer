@@ -5,7 +5,8 @@
 Preserves the exact tcgen05 MMA accumulation order (chunk -> term hi/mid/lo -> k16),
 exact sigmoid (``ex2.approx.ftz.f32`` + ``div.full.f32``), exact tie-breaking
 (lowest expert index), and exact L1-normalized ``probs * route_scale`` of
-``_route_cute_sm100.py`` (0-bit diff: ``torch.equal`` on ``idx`` and ``probs``).
+``_route_cute_sm100.py`` for finite activations and weights (0-bit diff: ``torch.equal``
+on ``idx`` and ``probs``; NaN biases fall back to integer-key selection).
 """
 
 from __future__ import annotations
@@ -221,7 +222,7 @@ def _ld_shared_v4_f32(smem_ptr, byte_off: cutlass.Constexpr, *, loc=None, ip=Non
 
 @dsl_user_op
 def _score_add_rcp_x2(a0, a1, b0, b1, *, loc=None, ip=None):
-    """Packed f32x2 sigmoid + bias using rcp.approx.ftz (exact vs div.full for acc > -87.0)."""
+    """Packed f32x2 sigmoid + bias using rcp.approx.ftz (verified bitwise equal to div.full on SM103 for acc > -87.0)."""
     ty = T.f32()
     res = llvm.inline_asm(
         llvm.StructType.get_literal([ty] * 4),
@@ -268,7 +269,7 @@ def _score_add_mask_rcp_x2(
     loc=None,
     ip=None,
 ):
-    """Fused f32x2 sigmoid + bias + predicated OR candidate mask (exact for acc > -87.0)."""
+    """Fused f32x2 sigmoid + bias + predicated OR candidate mask (verified bitwise equal to div.full on SM103 for acc > -87.0)."""
     ty_f = T.f32()
     ty_i = T.i32()
     b0_u = int(bit0) & 0xFFFFFFFF
@@ -937,7 +938,7 @@ class FastRouter2CtaTileParSm100:
         bs,
         neg_inf,
     ):
-        """SM103 tcgen05.ld.red.min.NaN div.full-bypass top-8 selection (bitwise exact)."""
+        """SM103 tcgen05.ld.red.min.NaN div.full-bypass top-8 selection (bitwise exact for finite logits)."""
         K = self.K
         rcp_thresh = cutlass.Float32(-87.0)
         for k in cutlass.range_constexpr(K):
