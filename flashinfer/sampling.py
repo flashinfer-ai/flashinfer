@@ -17,7 +17,7 @@ limitations under the License.
 import functools
 from math import gcd
 from numbers import Real
-from threading import Lock
+from threading import Lock, get_ident
 from types import SimpleNamespace
 from typing import Optional, Tuple, Union
 import torch
@@ -77,7 +77,11 @@ def _split_vocab_has_enough_tiles(device: torch.device, vocab_size: int) -> bool
 
 
 @functools.lru_cache(maxsize=16)
-def _cached_split_vocab_workspace(device_index: int, stream_ptr: int) -> torch.Tensor:
+def _cached_split_vocab_workspace(
+    device_index: int, stream_ptr: int, thread_id: int
+) -> torch.Tensor:
+    # Keyed by (device, stream, thread) so concurrent host threads sharing a
+    # stream cannot interleave split/reduce launches over the same partials.
     # All uses are on the allocation stream, so eviction needs no synchronization.
     return torch.empty(
         _SPLIT_VOCAB_WORKSPACE_BYTES, dtype=torch.uint8, device=device_index
@@ -110,7 +114,7 @@ def _split_vocab_workspace(
         if _get_current_raw_stream is not None
         else torch.cuda.current_stream(device).cuda_stream
     )
-    return _cached_split_vocab_workspace(index, stream_ptr)
+    return _cached_split_vocab_workspace(index, stream_ptr, get_ident())
 
 
 def get_seed_and_offset(
