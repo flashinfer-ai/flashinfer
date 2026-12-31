@@ -308,9 +308,19 @@ The FP8 Q codes do not carry the attention scale: the GDP applies it as a compil
 tests' FP8 standard, ``tests/fp8_reference/standard.py``) against an FP64 oracle with the same storage points. The
 fused kernel and the separate pair are not byte-identical on FP8; each meets the gates.
 
-Not provided for FP8 yet: ``gdp_conv_replay_materialize`` (prefix caching) raises NotImplementedError for a
-float8_e4m3fn state, and there is no prefill helper that quantizes a prompt's final state rows into E4M3 codes and
-row scales; the caller writes the codes and scales (value = scale x code) for a new request.
+Prefill handoff (``fp8_state.py``):
+
+- ``gdp_conv_replay_quantize_state(state, state_out=None, state_scale_out=None, *, fp8_scale_fit="lsq", rand_seed=None,
+  stochastic_rounding=None)`` turns a 16- or 32-bit state ([..., 64, 128], e.g. a prefill kernel's final state) into
+  E4M3 codes and FP32 ``state_scale`` with the flush's row quantizer: the same r, codes and fit, with stochastic rounding
+  from a ``rand_seed`` or round to nearest. Write the result into the new request's pool slot; nothing 16-bit has to stay
+  resident.
+- ``gdp_conv_replay_dequantize_state(state, state_scale, dtype=torch.float32, out=None)`` decodes codes and row scales to
+  FP32 / FP16 / BF16 (one rounding of scale x code), for a prefill kernel that reads only 16- or 32-bit states (e.g.
+  the next chunk of a request whose state was published by prefix caching): expand into a temporary buffer for that
+  prefill, then quantize its output back.
+
+Both run on the GPU without a host synchronization and are CUDA-graph capturable.
 
 Numerics
 ~~~~~~~~
@@ -444,9 +454,8 @@ Prefix caching
 
 ``gdp_conv_replay_materialize`` (``flashinfer/gdp_conv_replay_kernels/materialize.py``) publishes a request's state at a history
 position (its checkpoint replayed through the first m history entries, folded on tcgen05) and the matching conv window
-into another pool slot (16-bit states only; a float8_e4m3fn state raises NotImplementedError), all layers in one
-call, with ``gdp_conv_replay``'s ``rand_seed`` / ``stochastic_rounding``. Its per-layer pointer / stride tables come from
-``gdp_conv_replay_materialize_tables``. It takes the same selection arrays as
+into another pool slot, all layers in one call, with ``gdp_conv_replay``'s ``rand_seed`` / ``stochastic_rounding``. Its
+per-layer pointer / stride tables come from ``gdp_conv_replay_materialize_tables``. It takes the same selection arrays as
 FlashInfer's Mamba-2 ``replayssm_materialize`` and GDN ``gdn_prefix_materialize``. Call it after the step's tracker update.
 Its ``hist_slots`` is the history buffers' slot count as ``hist_slots(T, layout)`` gives it (S per bank banked, R
 canonical), and the tables accept the same banked [pool, H, 2, S, ...] buffers as the op. Each ``src_slots`` /
@@ -454,6 +463,15 @@ canonical), and the tables accept the same banked [pool, H, 2, S, ...] buffers a
 request's ``state_indices`` and ``conv_state_indices`` must be equal (vLLM and TensorRT-LLM index both by one block / slot
 id). With independently indexed pools it would publish one request's state with another's conv window; this is not
 checked.
+
+A float8_e4m3fn state is published as E4M3 codes and ``state_scale``, the format the op reads, so the published slot
+costs what a live one does. Pass the scale tables from ``gdp_conv_replay_materialize_scale_tables(state_scales,
+u_scales)`` as the keywords ``state_scale_ptrs``, ``state_scale_slot_strides``, ``u_scale_ptrs``, ``u_scale_slot_strides``,
+and the op's ``fp8_scale_fit``. The fold decodes the checkpoint, K (fixed 1/448 grid), U (with ``u_scale``) and g with the
+separate pair's flush arithmetic and quantizes each dv row as the flush does (stochastic rounding from ``rand_seed``, or
+round to nearest). Against the separate pair's flush of the same entries the codes are identical and the scales within
+a few FP32 ulps; against the fused kernel's flush, which rounds the fold operand once instead of twice, codes can
+differ by one step on a small share of elements. At m = 0 it copies codes and scales.
 
 Dispatch
 --------
@@ -612,3 +630,6 @@ API
     workspace_bytes
     gdp_conv_replay_materialize
     gdp_conv_replay_materialize_tables
+    gdp_conv_replay_materialize_scale_tables
+    gdp_conv_replay_quantize_state
+    gdp_conv_replay_dequantize_state

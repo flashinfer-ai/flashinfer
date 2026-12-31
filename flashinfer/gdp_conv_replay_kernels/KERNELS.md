@@ -573,7 +573,13 @@ The FP8 path is a set of `cutlass.const_expr` branches on `state_fp8` inside the
   `FP8_TABLE_PLAN_KEYS` replace them; norm off: trigger "none", grid None) and, on DSL >= 4.8, the in-kernel new-Gram
   MMA (`FP8_48_GRAM_MMA_LOCAL`). A caller-built work table (`work_table.py`) is a private benchmarking path
   (`op._fp8_private_options`), not part of the API.
-- **Not on FP8 yet.** `materialize.py` (prefix caching) raises NotImplementedError for a float8_e4m3fn state.
+- **Materialize** (`MaterializeKernel._item_fp8`, materialize.py). Per (request, layer, head) item: the checkpoint's
+  codes and `state_scale`, K codes as FP16 (exact) for the B operand, A = fl16(fl16(c) x code_u) with
+  c = fl32(fl32(w x fl32(2^8 / 448)) x u_scale) and w = exp(g_last - g_s) (ex2.approx; the separate pair's two-rounding flush
+  operand), M64 N128 K16 MMAs into TMEM, then the drain adds fl32(decay x state_scale) x 2^8 x code (decay = exp(g_last)) and quantizes each
+  dv row with the flush's r, conversion (`cvt.rs` with the request's noise, or `cvt.rn`) and compiled-in
+  `fp8_scale_fit`; the row amax pairs lanes l and l ^ 16. The scale tables
+  (`gdp_conv_replay_materialize_scale_tables`) are four extra kernel arguments; the 16-bit kernel ignores them.
 
 ## Appendix: terms
 

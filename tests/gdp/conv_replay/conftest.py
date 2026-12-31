@@ -83,6 +83,16 @@ SMOKE = {
     "test_materialize.py::test_chain_boundaries_and_restart": {"4-banked-16-float16"},
     "test_materialize.py::test_input_checks": ALL,
     "test_materialize.py::test_stochastic_rounding_bits": {"banked-float16"},
+    "test_materialize.py::test_fp8_matches_standard": {
+        "8-banked-16-sr-lsq",
+        "8-banked-16-rn-norm",
+    },
+    "test_materialize.py::test_fp8_matches_decode_flush": {
+        "4-banked-False",
+        "8-canonical-True",
+    },
+    "test_materialize.py::test_fp8_input_checks": ALL,
+    "test_fp8_state.py::test_gpu_and_graph": ALL,
     "test_gate_prep.py::test_gate_prep_identity": {"8-1-80"},
     "test_gate_prep.py::test_gate_prep_launch_configs": {"cfg0-canonical-False"},
     "test_gate_prep.py::test_gate_prep_misaligned": {"cfg0-canonical-logits"},

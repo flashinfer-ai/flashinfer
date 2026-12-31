@@ -52,6 +52,7 @@ CELLS = (
     "materialize",
     "fp8_fused",
     "fp8_separate",
+    "fp8_materialize",
 )
 
 
@@ -313,7 +314,7 @@ def test_disable_jit(tmp_path):
     raises MissingJITCacheError (nothing compiles); after a process has filled the cache, a DISABLE_JIT process loads
     every kernel (no build) and writes the bytes of the filling process; with FLASHINFER_CUTE_DSL_DISABLE_CACHE=1 as
     well, kernels compile in process."""
-    cells = ("separate", "fp8_fused", "fp8_separate")
+    cells = ("separate", "fp8_fused", "fp8_separate", "fp8_materialize")
     jit = tmp_path / "jit"
     cold, _ = _run_worker(jit, tmp_path / "cold", cells=cells, disable_jit=True)
     assert cold["builds"] == 0 and cold["errors"] == dict.fromkeys(
@@ -531,7 +532,7 @@ def _cell_outputs(cell, pkg):
         )
         weight = torch.randn(64 * heads, generator=g, device="cuda").to(torch.bfloat16)
         return {"out": bits(kernels.gdp_gated_rmsnorm(x, z, weight, 1e-5))}
-    assert cell == "materialize"
+    assert cell in ("materialize", "fp8_materialize")
     ring = kernels.hist_slots(tokens, "banked")  # S slots per bank
     rows = kernels.conv_state_rows(tokens)
     pool = 2 * batch + 4
@@ -547,7 +548,14 @@ def _cell_outputs(cell, pkg):
         hist_layout="banked",
         flush_share=0.5,
     )
-    bufs = step.mutable()
+    fp8 = cell == "fp8_materialize"
+    if fp8:
+        from fixtures import fp8_bufs
+
+        bufs = fp8_bufs(step)
+        bufs.pop("k_scale")
+    else:
+        bufs = step.mutable()
     bufs["conv_state"] = bufs["conv_state"][:pool].contiguous()
     slots = step.state_indices
     used = set(slots.tolist())
@@ -557,6 +565,13 @@ def _cell_outputs(cell, pkg):
     active = torch.arange(batch, dtype=torch.int32, device="cuda")
     tables = kernels.gdp_conv_replay_materialize_tables(
         *([bufs[n]] for n in ("state", "k_hist", "u_hist", "g_hist", "conv_state"))
+    )
+    scales = (
+        kernels.gdp_conv_replay_materialize_scale_tables(
+            [bufs["state_scale"]], [bufs["u_scale"]]
+        )._asdict()
+        if fp8
+        else {}
     )
     kernels.gdp_conv_replay_materialize(
         *tables,
@@ -573,6 +588,7 @@ def _cell_outputs(cell, pkg):
         hist_layout="banked",
         hist_bank=step.hist_bank,
         stochastic_rounding="none",
+        **scales,
     )
     return {n: bits(t) for n, t in bufs.items()}
 

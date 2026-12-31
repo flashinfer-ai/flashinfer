@@ -19,14 +19,18 @@ The functions here are thin wrappers; the kernels (CuTe DSL, sm_100a / sm_103a) 
 ``flashinfer/gdp_conv_replay_kernels/`` (see its ``README.md`` and ``KERNELS.md``).
 """
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 
 from .api_logging import flashinfer_api
+from .gdp_conv_replay_kernels import fp8_state as _fp8_state
 from .gdp_conv_replay_kernels import materialize as _materialize
 from .gdp_conv_replay_kernels import op as _op
-from .gdp_conv_replay_kernels.materialize import MaterializeTables
+from .gdp_conv_replay_kernels.materialize import (
+    MaterializeScaleTables,
+    MaterializeTables,
+)
 from .gdp_conv_replay_kernels.op import DEFAULT_HIST_LAYOUT, HIST_LAYOUTS
 from .trace.templates.gdp import gdp_conv_replay_trace, gdp_gated_rmsnorm_trace
 
@@ -530,11 +534,14 @@ def gdp_conv_replay_materialize_tables(
     Parameters
     ----------
     states : list of torch.Tensor
-        [pool, H, 64, 128] FP16 / BF16 / FP32 checkpoints.
+        [pool, H, 64, 128] FP16 / BF16 / FP32 checkpoints, or float8_e4m3fn codes (their scales go to
+        ``gdp_conv_replay_materialize_scale_tables``).
     k_hists : list of torch.Tensor
-        FP16 K history buffers: [pool, H, 2, S, 3, 128] banked, [pool, H, R, 3, 128] canonical.
+        FP16 K history buffers (float8_e4m3fn codes with an FP8 state): [pool, H, 2, S, 3, 128] banked,
+        [pool, H, R, 3, 128] canonical.
     u_hists : list of torch.Tensor
-        FP16 U history buffers: [pool, H, 2, S, 3, 64] banked, [pool, H, R, 3, 64] canonical.
+        FP16 U history buffers (float8_e4m3fn codes with an FP8 state): [pool, H, 2, S, 3, 64] banked,
+        [pool, H, R, 3, 64] canonical.
     g_hists : list of torch.Tensor
         FP32 g history buffers: [pool, H, 2, S] banked, [pool, H, R] canonical.
     conv_states : list of torch.Tensor
@@ -554,6 +561,39 @@ def gdp_conv_replay_materialize_tables(
     return _materialize.gdp_conv_replay_materialize_tables(
         states, k_hists, u_hists, g_hists, conv_states
     )
+
+
+@flashinfer_api
+def gdp_conv_replay_materialize_scale_tables(
+    state_scales: List[torch.Tensor],
+    u_scales: List[torch.Tensor],
+) -> MaterializeScaleTables:
+    """The scale tables of ``gdp_conv_replay_materialize`` for a float8_e4m3fn state.
+
+    Every list holds one tensor per layer, the ``state_scale`` / ``u_scale`` tensors ``gdp_conv_replay`` takes, in the
+    layer order of ``gdp_conv_replay_materialize_tables``: slot-dense pools with 16-B aligned bases, every layer the
+    same H and slot count, on one CUDA device. Their pool sizes, H and slot counts must be those of the layers' state
+    and history buffers (not checked here). Build the tables once at load time, as the other tables.
+
+    Parameters
+    ----------
+    state_scales : list of torch.Tensor
+        FP32 [pool, H, 64], one scale per dv row of each checkpoint.
+    u_scales : list of torch.Tensor
+        FP32 [pool, H, 2, S, 3] banked (adjacent banks), [pool, H, R, 3] canonical, one scale per U row.
+
+    Returns
+    -------
+    MaterializeScaleTables
+        int64 [L] base addresses and slot strides (elements), named as ``gdp_conv_replay_materialize``'s keyword
+        arguments: pass them as ``**scale_tables._asdict()``.
+
+    Raises
+    ------
+    ValueError
+        A layer count, shape, dtype, device or layout mismatch.
+    """
+    return _materialize.gdp_conv_replay_materialize_scale_tables(state_scales, u_scales)
 
 
 @flashinfer_api
@@ -585,6 +625,11 @@ def gdp_conv_replay_materialize(
     rand_seed: Optional[torch.Tensor] = None,
     stochastic_rounding: Optional[str] = None,
     max_ctas: Optional[int] = None,
+    state_scale_ptrs: Optional[torch.Tensor] = None,
+    state_scale_slot_strides: Optional[torch.Tensor] = None,
+    u_scale_ptrs: Optional[torch.Tensor] = None,
+    u_scale_slot_strides: Optional[torch.Tensor] = None,
+    fp8_scale_fit: str = "lsq",
 ) -> None:
     """Materialize GDP replay states for prefix caching.
 
@@ -605,11 +650,13 @@ def gdp_conv_replay_materialize(
     ----------
     state_ptrs, state_slot_strides : torch.Tensor
         int64 [L]: base address and slot (dim-0) stride in elements of each layer's checkpoint [pool, H, 64, 128]
-        (FP16 / BF16 / FP32). ``gdp_conv_replay_materialize_tables`` builds every table.
+        (FP16 / BF16 / FP32, or float8_e4m3fn codes). ``gdp_conv_replay_materialize_tables`` builds every table.
     k_hist_ptrs, k_hist_slot_strides : torch.Tensor
-        int64 [L], the K history buffers FP16 [pool, H, R, 3, 128] (banked: [pool, H, 2, S, 3, 128]).
+        int64 [L], the K history buffers FP16 [pool, H, R, 3, 128] (banked: [pool, H, 2, S, 3, 128]); float8_e4m3fn
+        codes with an FP8 state.
     u_hist_ptrs, u_hist_slot_strides : torch.Tensor
-        int64 [L], the U history buffers FP16 [pool, H, R, 3, 64] (banked: [pool, H, 2, S, 3, 64]).
+        int64 [L], the U history buffers FP16 [pool, H, R, 3, 64] (banked: [pool, H, 2, S, 3, 64]); float8_e4m3fn
+        codes with an FP8 state.
     g_hist_ptrs, g_hist_slot_strides : torch.Tensor
         int64 [L], the g history buffers FP32 [pool, H, R] (banked: [pool, H, 2, S]).
     conv_state_ptrs, conv_state_slot_strides : torch.Tensor
@@ -644,7 +691,7 @@ def gdp_conv_replay_materialize(
     conv_rows : int
         R_c, at most 12 (``conv_state_rows(8)``); compiled in.
     state_dtype : torch.dtype, default torch.float16
-        The checkpoint dtype: float16, bfloat16 or float32.
+        The checkpoint dtype: float16, bfloat16, float32 or float8_e4m3fn.
     hist_layout : {"banked", "canonical"}, default "banked"
         The source history buffers' layout: the one every ``gdp_conv_replay`` call on them passes.
     hist_bank : torch.Tensor, optional
@@ -655,14 +702,22 @@ def gdp_conv_replay_materialize(
     rand_seed : torch.Tensor, optional
         CUDA int64 [1] with a fresh value per call (e.g. the step's ``gdp_conv_replay`` rand_seed): the published
         FP16 / BF16 state is rounded stochastically, with one 32-bit value shared by every element (only the low 32
-        bits are read). None (default): round to nearest. Recommended with an FP16 / BF16 state.
+        bits are read). None (default): round to nearest. Recommended with an FP16 / BF16 / FP8 state (FP8: the
+        decode flush's 16-bit noise per code from that value).
     stochastic_rounding : {None, "shared_value", "none"}, default None
         The rounding mode, with ``gdp_conv_replay``'s names and modes: None follows ``rand_seed`` ("shared_value"
-        with one, round to nearest without); "shared_value" requires ``rand_seed`` with an FP16 / BF16 state
+        with one, round to nearest without); "shared_value" requires ``rand_seed`` with an FP16 / BF16 / FP8 state
         (ValueError otherwise); "none" rounds to nearest. An FP32 state is never rounded.
     max_ctas : int, optional
         The grid; default one CTA per SM, which runs 3 items at a time. Any grid computes every selected item; a grid
         above the SM count runs one item per CTA (up to 4 CTAs per SM).
+    state_scale_ptrs, state_scale_slot_strides, u_scale_ptrs, u_scale_slot_strides : torch.Tensor, optional
+        float8_e4m3fn state only, and required there: int64 [L] tables of the ``state_scale`` and ``u_scale`` pools
+        from ``gdp_conv_replay_materialize_scale_tables`` (pass ``**scale_tables._asdict()``). The published state is
+        E4M3 codes and ``state_scale``, the op's format.
+    fp8_scale_fit : {"lsq", "norm"}, default "lsq"
+        float8_e4m3fn state: the row scale fit, the ``fp8_scale_fit`` of the ``gdp_conv_replay`` calls on these
+        pools; compiled in.
 
     Raises
     ------
@@ -685,6 +740,11 @@ def gdp_conv_replay_materialize(
     - The fold runs tcgen05 MMAs of FP16 operands with FP32 accumulation and one final rounding. The published state is
       within the checkpoint-fold tolerance of the FP64 replay, but not bit-identical to the checkpoint a decode flush
       at the same position stores (another accumulation order).
+    - float8_e4m3fn: the checkpoint, K (fixed grid 1/448), U (with ``u_scale``) and g are decoded exactly, folded with
+      the separate decode kernels' flush arithmetic, and each dv row is re-quantized as the flush does (the op's
+      ``fp8_scale_fit``, stochastic or nearest rounding). The codes equal the ones the separate decode kernels' flush
+      of the same entries stores (same rand_seed) and the scales are within a few FP32 ulps; the result meets the
+      FP8 numerics gates against the FP64 replay. m = 0 copies codes and scales.
     - Options are compile-time (one build per combination, including whether num_active is given); the grid does not
       depend on B, L or H. Graph capture: no host sync, no allocation; warm up (compile) before capture. Device-side
       values are not checked (out-of-range slots or bank words are undefined behaviour). L * H * B must be below 2^31
@@ -717,7 +777,111 @@ def gdp_conv_replay_materialize(
         rand_seed=rand_seed,
         stochastic_rounding=stochastic_rounding,
         max_ctas=max_ctas,
+        state_scale_ptrs=state_scale_ptrs,
+        state_scale_slot_strides=state_scale_slot_strides,
+        u_scale_ptrs=u_scale_ptrs,
+        u_scale_slot_strides=u_scale_slot_strides,
+        fp8_scale_fit=fp8_scale_fit,
     )
+
+
+@flashinfer_api
+def gdp_conv_replay_quantize_state(
+    state: torch.Tensor,
+    state_out: Optional[torch.Tensor] = None,
+    state_scale_out: Optional[torch.Tensor] = None,
+    *,
+    fp8_scale_fit: str = "lsq",
+    rand_seed: Optional[torch.Tensor] = None,
+    stochastic_rounding: Optional[str] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 16 / 32-bit GDP state into ``gdp_conv_replay``'s FP8 state format.
+
+    The row quantizer of the op's flush on a float8_e4m3fn state, e.g. for a prefill kernel's final state written into
+    an FP8 pool slot. Per dv row x of 128 keys (in FP32): den = max(max |x|, 448 x 2^-117), r = fl32(448 / den),
+    y = fl32(x r), code = E4M3(y) (satfinite), scale = fl32(den / 448) x c rounded once to FP32, with the fit c
+    computed in FP64 (1 when every code of the row is 0). The codes are the op's for the same FP32 rows; the op's FP32
+    sums can move its scale by a few FP32 ulps.
+
+    Parameters
+    ----------
+    state : torch.Tensor
+        [..., 64, 128] FP16 / BF16 / FP32 (V x K, as the op stores it), any device.
+    state_out : torch.Tensor, optional
+        float8_e4m3fn [..., 64, 128] on the state's device that receives the codes (e.g. ``pool_state[slot]``).
+    state_scale_out : torch.Tensor, optional
+        FP32 [..., 64] on the state's device that receives the scales (e.g. ``pool_state_scale[slot]``).
+    fp8_scale_fit : {"lsq", "norm"}, default "lsq"
+        The op's ``fp8_scale_fit``: "lsq" c = sum y q / sum q^2 (least squares), "norm" c = sqrt(sum y^2 / sum q^2).
+    rand_seed : torch.Tensor, optional
+        int64 [1] on the state's device: stochastic rounding with the op's scheme (one 32-bit value, the seed's low 32
+        bits, shared by every row). None (default): round to nearest even.
+    stochastic_rounding : {None, "shared_value", "none"}, default None
+        None follows ``rand_seed``; "shared_value" requires it; "none" rounds to nearest.
+
+    Returns
+    -------
+    tuple of torch.Tensor
+        (codes, scales): float8_e4m3fn [..., 64, 128] and FP32 [..., 64] (``state_out`` / ``state_scale_out`` when
+        given); value = scale[row] x code.
+
+    Raises
+    ------
+    ValueError
+        A shape, dtype, device or option mismatch.
+
+    Notes
+    -----
+    No host synchronization (CUDA-graph capturable). A non-finite input gives unspecified codes and scales.
+    """
+    return _fp8_state.gdp_conv_replay_quantize_state(
+        state,
+        state_out,
+        state_scale_out,
+        fp8_scale_fit=fp8_scale_fit,
+        rand_seed=rand_seed,
+        stochastic_rounding=stochastic_rounding,
+    )
+
+
+@flashinfer_api
+def gdp_conv_replay_dequantize_state(
+    state: torch.Tensor,
+    state_scale: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Decode an FP8 GDP state (E4M3 codes and row scales) to FP16 / BF16 / FP32.
+
+    For a prefill kernel that reads 16 / 32-bit states only: expand the stored FP8 state into a temporary buffer per
+    call, so the pool keeps the FP8 format. Each value is scale[row] x code rounded once to ``dtype``.
+
+    Parameters
+    ----------
+    state : torch.Tensor
+        float8_e4m3fn [..., 64, 128] codes.
+    state_scale : torch.Tensor
+        FP32 [..., 64] row scales on the codes' device.
+    dtype : torch.dtype, default torch.float32
+        torch.float32, torch.float16 or torch.bfloat16. FP16 overflows to inf where |scale x code| > 65504.
+    out : torch.Tensor, optional
+        ``dtype`` [..., 64, 128] on the codes' device that receives the values.
+
+    Returns
+    -------
+    torch.Tensor
+        The values (``out`` when given).
+
+    Raises
+    ------
+    ValueError
+        A shape, dtype or device mismatch.
+
+    Notes
+    -----
+    No host synchronization (CUDA-graph capturable).
+    """
+    return _fp8_state.gdp_conv_replay_dequantize_state(state, state_scale, dtype, out)
 
 
 __all__ = [
@@ -732,4 +896,8 @@ __all__ = [
     "gdp_conv_replay_materialize",
     "gdp_conv_replay_materialize_tables",
     "MaterializeTables",
+    "gdp_conv_replay_materialize_scale_tables",
+    "MaterializeScaleTables",
+    "gdp_conv_replay_quantize_state",
+    "gdp_conv_replay_dequantize_state",
 ]
