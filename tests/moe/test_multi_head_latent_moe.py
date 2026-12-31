@@ -1292,13 +1292,17 @@ def test_blackwell_router_unified_wg_and_dec_popc():
         if mode == "subnormal":
             # Logit -88.0 gives 1/(1+exp(88)) ~ 6.05e-39 (FP32 subnormal): rcp.approx.ftz
             # flushes it to 0.0 whereas exact div.full preserves non-zero probs.
+            # Force experts across all three selection regions (s=0 seed [0,1],
+            # s=0 filter [16,17], and s>=1 [32..35]) into top-8.
+            forced_experts = (0, 1, 16, 17, 32, 33, 34, 35)
             x = torch.ones((tokens, heads, 512), device=device, dtype=torch.bfloat16)
             w_fp32 = torch.zeros((heads, 256, 512), device=device, dtype=torch.float32)
             w_fp32[:, :, 0] = -88.5
-            w_fp32[:, 32:40, 0] = -88.0
-            router3 = _route_cute.split_router_weight(w_fp32)
             bias = torch.zeros((heads, 256), device=device, dtype=torch.float32)
-            bias[:, 32:40] = 10.0
+            for e_idx in forced_experts:
+                w_fp32[:, e_idx, 0] = -88.0
+                bias[:, e_idx] = 10.0
+            router3 = _route_cute.split_router_weight(w_fp32)
         else:
             x = torch.randn(
                 (tokens, heads, 512), device=device, dtype=torch.bfloat16
@@ -1347,7 +1351,13 @@ def test_blackwell_router_unified_wg_and_dec_popc():
         )
         if mode == "subnormal":
             assert torch.all(ref_probs > 0)
-            assert torch.all((ref_idx >= 32) & (ref_idx < 40))
+            expected_forced = torch.tensor(
+                (0, 1, 16, 17, 32, 33, 34, 35), device=device, dtype=torch.int32
+            )
+            assert torch.equal(
+                torch.sort(ref_idx, dim=-1).values,
+                expected_forced.expand_as(ref_idx),
+            )
         assert torch.equal(idx.view(-1, 8), ref_idx)
         assert torch.equal(
             probs.view(-1, 8).view(torch.int32), ref_probs.view(torch.int32)
