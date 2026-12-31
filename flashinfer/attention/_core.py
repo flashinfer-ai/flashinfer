@@ -291,8 +291,8 @@ class BatchAttention:
             on first use. Call :meth:`prewarm_paged_kv_stride_variant` before
             CUDA graph capture when these strides differ.
         out : Optional[torch.Tensor]
-            Optional output buffer.  If ``None``, a new tensor is allocated with the same
-            shape as ``q``.
+            Optional contiguous output buffer.  If ``None``, a new contiguous tensor is
+            allocated with the same shape as ``q``.
         lse : Optional[torch.Tensor]
             Optional log-sum-exp buffer, shape ``[total_qo_tokens, num_qo_heads]``, dtype
             ``float32``.  Allocated if ``None``.
@@ -327,8 +327,12 @@ class BatchAttention:
             )
 
         k_cache, v_cache = _unpack_paged_kv_cache(kv_cache, self._kv_layout)
+        # The persistent kernel writes output with contiguous NHD strides,
+        # regardless of the input query strides.
         if out is None:
-            out = torch.empty_like(q)
+            out = torch.empty_like(q, memory_format=torch.contiguous_format)
+        elif not out.is_contiguous():
+            raise ValueError("out must be contiguous")
         if lse is None:
             # lse shape: [batch_size, num_qo_heads]
             lse = torch.empty(
