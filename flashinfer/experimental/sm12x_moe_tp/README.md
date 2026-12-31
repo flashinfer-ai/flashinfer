@@ -55,7 +55,10 @@ retry destruction collectively to release any remaining IPC mappings or
 owned control group; released resources are not released again.
 
 Only explicit `tune` searches the six FC2 `(BM8/16, release512/1024/2048)`
-choices; FC1 retains its core heuristic. Each candidate measures the full
+choices for small batches (`T < 1024`) or the three column-band Copy Engine
+ring choices `(BM128, B=1/2/4)` for large batches (`T >= 1024`, when `H/B` is
+128-aligned with a power-of-2 count of 16-byte packs); FC1 retains its core
+heuristic. Each candidate measures the full
 prefix and fused FC2 in a 20-call CUDA Graph; the objective is the median
 of per-sample slowest-rank CUDA Event latency. WORLD gets an owned Gloo
 control group; TP subgroups require an explicit ordered Gloo `tune_group`.

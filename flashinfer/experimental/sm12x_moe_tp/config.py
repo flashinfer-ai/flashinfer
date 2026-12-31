@@ -24,6 +24,25 @@ def _keys(value, expected, name):
         raise ValueError(f"{name} must contain exactly {tuple(expected)}")
 
 
+CE_RING_MIN_TOKENS = 1024
+CE_RING_TP8_FUSED_MIN_TOKENS = 12288
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def is_ce_ring_plan(plan: dict) -> bool:
+    return type(plan["fc2"]["bm"]) is int and plan["fc2"]["bm"] in (32, 64, 128)
+
+
+def supports_colband_ce(hidden_size: int, num_bands: int) -> bool:
+    if num_bands not in (1, 2, 4) or hidden_size % num_bands != 0:
+        return False
+    width = hidden_size // num_bands
+    return width % 128 == 0 and _is_power_of_two(width // 8)
+
+
 def _validate_plan(plan, config):
     _keys(plan, ("version", "kind", "fc1", "fc2"), "plan")
     if type(plan["version"]) is not int or plan["version"] != 1 or plan["kind"] != "tp":
@@ -45,13 +64,27 @@ def _validate_plan(plan, config):
         raise ValueError("ReLU2 FC1 BM8 requires BN128")
     if config.local_intermediate_size % tile[1]:
         raise ValueError("FC1 output width must be divisible by its tile BN")
-    if (
-        type(plan["fc2"]["bm"]) is not int
-        or plan["fc2"]["bm"] not in (8, 16)
-        or type(plan["fc2"]["release_columns"]) is not int
-        or plan["fc2"]["release_columns"] not in (512, 1024, 2048)
-    ):
-        raise ValueError("plan.fc2 requires BM8/16 and release_columns 512/1024/2048")
+    fc2_bm = plan["fc2"]["bm"]
+    fc2_cols = plan["fc2"]["release_columns"]
+    if type(fc2_bm) is not int or type(fc2_cols) is not int:
+        raise ValueError("plan.fc2 bm and release_columns must be ints")
+    if fc2_bm in (8, 16):
+        if fc2_cols not in (512, 1024, 2048):
+            raise ValueError(
+                "plan.fc2 requires BM8/16 and release_columns 512/1024/2048"
+            )
+    elif fc2_bm in (32, 64, 128):
+        if fc2_cols <= 0 or config.hidden_size % fc2_cols != 0:
+            raise ValueError(
+                "CE ring release_columns must divide hidden_size into 1, 2, or 4 bands"
+            )
+        num_bands = config.hidden_size // fc2_cols
+        if not supports_colband_ce(config.hidden_size, num_bands):
+            raise ValueError(
+                "CE ring requires 1, 2, or 4 bands of 128-aligned power-of-2 16B packs"
+            )
+    else:
+        raise ValueError("plan.fc2 requires BM8/16 or CE-ring BM32/64/128")
     json.dumps(plan, allow_nan=False)
     return deepcopy(plan)
 

@@ -12,7 +12,11 @@ import torch.distributed as dist
 
 from ...autotuner import AutoTuner, autotune
 from ...autotuner.protocol import TuningResult
-from .config import _validate_plan
+from .config import (
+    CE_RING_MIN_TOKENS,
+    _validate_plan,
+    supports_colband_ce,
+)
 
 
 def _namespace(layer):
@@ -138,7 +142,12 @@ class _TpTuningProtocol:
         measured, rejected = [], []
         previous = deepcopy(layer._plans.get(tokens))
         try:
-            for bm, width in itertools.product((8, 16), (512, 1024, 2048)):
+            candidates = list(itertools.product((8, 16), (512, 1024, 2048)))
+            if tokens >= CE_RING_MIN_TOKENS and supports_colband_ce(
+                layer.config.hidden_size, 4
+            ):
+                candidates = [(128, layer.config.hidden_size // b) for b in (1, 2, 4)]
+            for bm, width in candidates:
                 plan = {
                     "version": 1,
                     "kind": "tp",
@@ -154,6 +163,7 @@ class _TpTuningProtocol:
                 outcomes = self._agree(error)
                 if any(outcomes):
                     layer._workspace._prepared = None
+                    layer._workspace._ce_prepared = None
                     sync_error = None
                     try:
                         torch.cuda.synchronize(layer.device)

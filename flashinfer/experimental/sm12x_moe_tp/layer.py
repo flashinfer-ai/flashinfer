@@ -12,7 +12,15 @@ import torch.distributed as dist
 
 from ...api_logging import flashinfer_experimental_api
 from ...comm.pcie_ipc_collectives._lifecycle import joint_check
-from .config import Sm12xMoETpConfig, _canonical_weights, _validate_plan
+from .config import (
+    CE_RING_MIN_TOKENS,
+    CE_RING_TP8_FUSED_MIN_TOKENS,
+    Sm12xMoETpConfig,
+    _canonical_weights,
+    _validate_plan,
+    is_ce_ring_plan,
+    supports_colband_ce,
+)
 
 
 class Sm12xMoETpLayer:
@@ -156,6 +164,23 @@ class Sm12xMoETpLayer:
             num_sms=self.num_sms,
             activation=cfg.activation.type,
         )
+        if tokens >= CE_RING_MIN_TOKENS and supports_colband_ce(cfg.hidden_size, 4):
+            fc1_bm = max(32, tile[0])
+            fc1_bn = tile[1] if tile[0] >= 32 else 128
+            use_b1 = (
+                self.world_size == 8 and tokens < CE_RING_TP8_FUSED_MIN_TOKENS
+            ) or (
+                cfg.output_layout == "replicated"
+                and self.world_size > 2
+                and tokens < CE_RING_TP8_FUSED_MIN_TOKENS
+            )
+            num_bands = 1 if use_b1 else 4
+            return {
+                "version": 1,
+                "kind": "tp",
+                "fc1": {"tile": [fc1_bm, fc1_bn], "gather": False},
+                "fc2": {"bm": 128, "release_columns": cfg.hidden_size // num_bands},
+            }
         bm, width = _select_fc2_tactic(
             tokens, cfg, self.num_sms, world_size=self.world_size
         )
@@ -255,8 +280,11 @@ class Sm12xMoETpLayer:
         else:
             meta = route.make_nvfp4_q0_route_workspace(x, ids, cfg.num_experts)
             q0, sf0, raw = meta.q_out, meta.scale_out, None
-        shared_wl = gather and decode and tile[0] == bm
-        if shared_wl:
+        ce_ring = is_ce_ring_plan(plan)
+        shared_wl = not ce_ring and gather and decode and tile[0] == bm
+        if ce_ring:
+            fc2_work = (None, None)
+        elif shared_wl:
             fc2_work = meta.worklist, meta.workcount
         else:
             fc2_work = route.make_nvfp4_worklist_workspace(
@@ -298,14 +326,60 @@ class Sm12xMoETpLayer:
         self._buckets[key] = bucket
         return bucket
 
-    def _prefix(self, x, ids, topk_weights, bucket, plan):
+    def _prefix(self, x, ids, topk_weights, bucket, plan, *, shared_out=None):
         from ...fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_fc1_act_q1 as fc1
+        from ...fused_moe.cute_dsl.blackwell_sm12x import (
+            moe_fp4_q0_route_triton as route,
+        )
         from ...quantization.nvfp4_quantization_utils import nvfp4_4over6_code
         from .kernels import routing
 
         cfg, weights = self.config, self.weights
         fc1_bm = bucket.tile[0] if bucket.tile[0] == 8 else None
-        if bucket.gather:
+        if is_ce_ring_plan(plan):
+            stream = torch.cuda.current_stream(self.device)
+            if bucket.gather:
+                route.nvfp4_route_meta_triton(
+                    ids,
+                    topk_weights,
+                    cfg.num_experts,
+                    workspace=bucket.meta,
+                    tile_m=fc1_bm,
+                    enable_pdl=cfg.enable_pdl,
+                )
+                bucket.quantizer.fp4_quantize(
+                    x,
+                    weights["w1_input_global_scale"],
+                    bucket.q0,
+                    bucket.sf0,
+                    16,
+                    False,
+                    False,
+                    False,
+                    False,
+                    cfg.enable_pdl,
+                    nvfp4_4over6_code(None),
+                )
+            else:
+                route.nvfp4_q0_route_triton(
+                    x,
+                    ids,
+                    topk_weights,
+                    cfg.num_experts,
+                    weights["w1_input_global_scale"],
+                    workspace=bucket.meta,
+                    enable_pdl=cfg.enable_pdl,
+                )
+            num_bands = cfg.hidden_size // plan["fc2"]["release_columns"]
+            self._workspace.prepare_ce_ring(
+                bucket.meta.offsets,
+                bucket.tokens,
+                plan["fc2"]["bm"],
+                num_bands,
+                shared_out,
+                stream,
+            )
+        elif bucket.gather:
             routing.route_meta_prepare(
                 ids,
                 topk_weights,
@@ -368,7 +442,7 @@ class Sm12xMoETpLayer:
         error, bucket = None, None
         try:
             bucket = self._make_bucket(num_tokens, plan)
-            if not with_shared:
+            if not with_shared and not is_ce_ring_plan(plan):
                 self._workspace.zero_shared(num_tokens)
         except Exception as exception:
             error = f"{type(exception).__name__}: {exception}"
@@ -468,15 +542,27 @@ class Sm12xMoETpLayer:
                 raise RuntimeError("warmup or tune this token count before forward")
             plan = self._plans[tokens]
             bucket = self._make_bucket(tokens, plan)
+            self._workspace.check_stream()
+            stream = torch.cuda.current_stream(self.device)
+            for tensor in (hidden_states, topk_ids, topk_weights):
+                tensor.record_stream(stream)
+            if is_ce_ring_plan(plan):
+                self._prefix(
+                    hidden_states,
+                    topk_ids,
+                    topk_weights,
+                    bucket,
+                    plan,
+                    shared_out=shared_out,
+                )
+                return self._workspace.run_fc2_ce_ring(
+                    self.weights, bucket, plan, shared_out, out=out
+                )
             shared = (
                 self._workspace.zero_shared(tokens)
                 if shared_out is None
                 else shared_out
             )
-            self._workspace.check_stream()
-            stream = torch.cuda.current_stream(self.device)
-            for tensor in (hidden_states, topk_ids, topk_weights):
-                tensor.record_stream(stream)
             self._prefix(hidden_states, topk_ids, topk_weights, bucket, plan)
             return self._workspace.run_fc2_tp_fusion(
                 self.weights, bucket, plan, shared, out=out

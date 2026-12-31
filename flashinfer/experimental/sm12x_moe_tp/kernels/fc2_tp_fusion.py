@@ -3,8 +3,11 @@
 """Collective storage, staged IPC ownership, and compiled FC2 launches."""
 
 import ctypes
+import inspect
 
+import cutlass
 import cutlass.cute as cute
+from cutlass.cute.runtime import from_dlpack
 from cuda.bindings import driver as cuda
 import torch
 import torch.distributed as dist
@@ -15,14 +18,38 @@ from ....comm.pcie_ipc_collectives._lifecycle import bind_stream, joint_check
 from ....comm.pcie_ipc_collectives._topology import collect_pcie_ipc_topology
 from ....fused_moe.cute_dsl.blackwell_sm12x import moe_fp4_fc1_act_q1 as fc1
 from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.heuristic import tile_count
+from ....fused_moe.cute_dsl.blackwell_sm12x._moe_utils.moe_epilogue import EpiMethod
+from ....fused_moe.cute_dsl.blackwell_sm12x.kernel_moe_fp4_fc2_finalize import (
+    make_args as prod_fc2_make_args,
+)
+from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_fc2_finalize import (
+    CuteDslSm120GroupedNvfp4Fc2FinalizeOp,
+    compiled_kernel as prod_fc2_compiled,
+)
 from ....fused_moe.cute_dsl.blackwell_sm12x.moe_fp4_q0_route_triton import _overlaps
 from ....utils import ceil_div
+from ..config import is_ce_ring_plan
+from .kernel_fc2_colband import (
+    FC2_COLBAND_RESERVE_SMS,
+    get_compiled_band_pack_shared,
+    get_compiled_colband_fc2,
+    get_compiled_prepare_colband,
+    make_cfg as colband_make_cfg,
+    make_colband_fc2_args,
+    resolve_stage as colband_resolve_stage,
+)
 from .kernel_fc2_tp_fusion import CuteDslSm120MoeNvfp4Fc2TpFusion, make_args, make_cfg
 from .comm import (
+    CE_ADD_DEFAULT_CTAS,
     TpCollective,
+    make_pcie_ce_tp_comm,
     make_pcie_tp_comm,
     pcie_tp_comm_regime_key,
     tp8_signal_layout,
+)
+
+_PROD_FC2_ACCEPTS_WORK_CNT = (
+    "work_cnt" in inspect.signature(prod_fc2_make_args).parameters
 )
 
 
@@ -179,6 +206,16 @@ class Nvfp4Fc2TpFusionWorkspace:
         )
         self._export, self._opened, self._zero_shared = None, {}, None
         self._ops: dict = {}
+        self._ce_ring = None
+        self._ce_routed = None
+        self._ce_work_cnt = None
+        self._ce_band_done = None
+        self._ce_band_ready = None
+        self._ce_band_tiles_total = None
+        self._ce_zero_stream = None
+        self._ce_ev_route_done = None
+        self._ce_ev_zero_done = None
+        self._ce_prepared = None
         props = torch.cuda.get_device_properties(device)
         self.num_sms, self.sm_version = (
             props.multi_processor_count,
@@ -325,7 +362,7 @@ class Nvfp4Fc2TpFusionWorkspace:
         self._check_open()
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("rebind_stream must run outside CUDA Graph capture")
-        self._stream, self._prepared = None, None
+        self._stream, self._prepared, self._ce_prepared = None, None, None
 
     def zero_shared(self, tokens):
         self._check_open()
@@ -342,7 +379,7 @@ class Nvfp4Fc2TpFusionWorkspace:
         return self._zero_shared[:tokens]
 
     def _internal(self):
-        return [
+        tensors = [
             getattr(self, name)
             for name in (
                 "routed",
@@ -354,18 +391,28 @@ class Nvfp4Fc2TpFusionWorkspace:
                 "_comm_peer_ptrs",
                 "_local_ipc",
                 "_zero_shared",
+                "_ce_routed",
+                "_ce_work_cnt",
+                "_ce_band_done",
+                "_ce_band_ready",
+                "_ce_band_tiles_total",
             )
             if isinstance(getattr(self, name, None), torch.Tensor)
         ]
+        if self._ce_ring is not None:
+            tensors.extend(self._ce_ring.internal_tensors())
+        return tensors
 
     def _aliases_ipc(self, tensor):
         start = tensor.data_ptr()
         end = start + tensor.numel() * tensor.element_size()
         nbytes = self._ipc_nbytes
-        return tensor.numel() and any(
+        if tensor.numel() and any(
             p < end and start < p + nbytes
             for p in [self._export, *self._opened.values()]
-        )
+        ):
+            return True
+        return self._ce_ring is not None and self._ce_ring.aliases_ipc(tensor)
 
     def validate_external(self, inputs, shared, out, tokens):
         self._check_open()
@@ -547,8 +594,246 @@ class Nvfp4Fc2TpFusionWorkspace:
             t.record_stream(stream)
         return out
 
+    def _ensure_ce_ring(self):
+        self._check_open()
+        if self._ce_ring is not None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("warmup CE ring plan before CUDA Graph capture")
+        ring_order = (
+            tuple(self.hier_order)
+            if self.hier_order is not None
+            else tuple(range(self.world_size))
+        )
+        max_shard_rows = ceil_div(self.max_num_tokens, self.world_size)
+        max_chunk_bytes = max_shard_rows * self.hidden_size * 2
+        cap_mib = 16 if self.world_size == 2 else (11 if self.world_size == 4 else 8)
+        cap_slot_bytes = cap_mib * 1024 * 1024
+        if self.collective is TpCollective.ALL_REDUCE and self.world_size == 2:
+            full_bytes = self.max_num_tokens * self.hidden_size * 2
+            slot_bytes = min(full_bytes, cap_slot_bytes)
+            max_pieces = max(4, ceil_div(full_bytes, slot_bytes))
+            ring_slots = 2
+        else:
+            slot_bytes = min(max_chunk_bytes, cap_slot_bytes)
+            needed_pieces = ceil_div(max_chunk_bytes, slot_bytes)
+            max_pieces = max(4, needed_pieces)
+            ring_slots = (
+                2
+                if self.world_size == 2
+                else (
+                    max(4, needed_pieces + 1)
+                    if self.collective is TpCollective.ALL_REDUCE
+                    else 4
+                )
+            )
+
+        self._ce_ring = make_pcie_ce_tp_comm(
+            self.group,
+            self.device,
+            slot_bytes,
+            ring_order,
+            collective=self.collective,
+            ring_slots=ring_slots,
+            ce_add_ctas=CE_ADD_DEFAULT_CTAS,
+            max_pieces=max_pieces,
+        )
+        max_t_pad = self.world_size * max_shard_rows
+        self._ce_routed = torch.zeros(
+            (max_t_pad, self.hidden_size), dtype=torch.bfloat16, device=self.device
+        )
+        self._ce_work_cnt = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        self._ce_band_done = torch.zeros((4,), dtype=torch.int32, device=self.device)
+        self._ce_band_ready = torch.zeros((4,), dtype=torch.int32, device=self.device)
+        self._ce_band_tiles_total = torch.zeros(
+            (1,), dtype=torch.int32, device=self.device
+        )
+        self._ce_zero_stream = torch.cuda.Stream(device=self.device, priority=0)
+        self._ce_ev_route_done = torch.cuda.Event()
+        self._ce_ev_zero_done = torch.cuda.Event()
+
+    def _build_ce_ring_fc2(self, weights, bucket, plan, stream):
+        bm = plan["fc2"]["bm"]
+        num_bands = self.hidden_size // plan["fc2"]["release_columns"]
+        shard_rows = ceil_div(bucket.tokens, self.world_size)
+        t_pad = self.world_size * shard_rows
+        width = self.hidden_size // num_bands
+        routed_4d = self._ce_routed[:t_pad].view(
+            num_bands, self.world_size, shard_rows, width
+        )
+        routed_2d = routed_4d.view(num_bands * t_pad, width)
+        tile = (bm, 128, 128)
+        if num_bands == 1:
+            op = CuteDslSm120GroupedNvfp4Fc2FinalizeOp(
+                self.hidden_size,
+                self.config.local_intermediate_size,
+                tile,
+                EpiMethod.WG_SCATTER,
+                self.config.enable_pdl,
+            )
+            extra = (
+                {"work_cnt": self._ce_work_cnt} if _PROD_FC2_ACCEPTS_WORK_CNT else {}
+            )
+            args = prod_fc2_make_args(
+                bucket.q1,
+                bucket.sf1,
+                weights["w2"],
+                weights["w2_scale"],
+                self._ce_routed[: bucket.tokens],
+                bucket.meta.token_map,
+                bucket.meta.token_weights,
+                bucket.meta.offsets,
+                weights["w2_global_scale"],
+                weights["w2_input_global_scale"],
+                op.cfg.epi,
+                op.cfg.TILE,
+                **extra,
+            )
+            fn = prod_fc2_compiled(
+                args, op=op, grid_x=self.num_sms, sm_version=self.sm_version
+            )
+        else:
+            ab_stage = colband_resolve_stage(tile, EpiMethod.WG_SCATTER)
+            cfg = colband_make_cfg(
+                tile, ab_stage, EpiMethod.WG_SCATTER, enable_pdl=self.config.enable_pdl
+            )
+            grid_x = max(1, self.num_sms - FC2_COLBAND_RESERVE_SMS)
+            args = make_colband_fc2_args(
+                bucket.q1,
+                bucket.sf1,
+                weights["w2"],
+                weights["w2_scale"],
+                routed_2d,
+                bucket.meta.token_map,
+                bucket.meta.token_weights,
+                bucket.meta.offsets,
+                weights["w2_global_scale"],
+                weights["w2_input_global_scale"],
+                self._ce_work_cnt,
+                self._ce_band_done,
+                self._ce_band_ready,
+                self._ce_band_tiles_total,
+                t_pad,
+                cfg,
+                stream,
+            )
+            _, fn = get_compiled_colband_fc2(
+                args,
+                tile=tile,
+                num_bands=num_bands,
+                grid_x=grid_x,
+                enable_pdl=self.config.enable_pdl,
+                sm_version=self.sm_version,
+            )
+        return fn, args, routed_4d, num_bands
+
+    def _compile_ce_ring(self, weights, bucket, plan):
+        self._ensure_ce_ring()
+        num_bands = self.hidden_size // plan["fc2"]["release_columns"]
+        get_compiled_prepare_colband(num_bands, self.device)
+        get_compiled_band_pack_shared(self.num_sms, self.device)
+        self._build_ce_ring_fc2(
+            weights, bucket, plan, torch.cuda.current_stream(self.device)
+        )
+
+    def prepare_ce_ring(
+        self, offsets, tokens: int, bm: int, num_bands: int, shared_out, stream
+    ):
+        self.check_stream()
+        if self._ce_ring is None:
+            raise RuntimeError("warmup CE ring plan before forward")
+        shard_rows = ceil_div(tokens, self.world_size)
+        t_pad = self.world_size * shard_rows
+        width = self.hidden_size // num_bands
+        band_packs = width // 8
+        routed_2d = self._ce_routed[:t_pad].view(num_bands * t_pad, width)
+
+        self._ce_ev_route_done.record(stream)
+        prep_fn = get_compiled_prepare_colband(num_bands, self.device)
+        with torch.cuda.stream(self._ce_zero_stream):
+            self._ce_zero_stream.wait_event(self._ce_ev_route_done)
+            prep_fn(
+                from_dlpack(offsets, assumed_align=4).mark_layout_dynamic(),
+                from_dlpack(self._ce_work_cnt, assumed_align=4).mark_layout_dynamic(),
+                from_dlpack(self._ce_band_done, assumed_align=4).mark_layout_dynamic(),
+                from_dlpack(self._ce_band_ready, assumed_align=4).mark_layout_dynamic(),
+                from_dlpack(
+                    self._ce_band_tiles_total, assumed_align=4
+                ).mark_layout_dynamic(),
+                cutlass.Int32(self.config.num_experts),
+                cutlass.Int32(bm),
+                cutlass.Int32((self.hidden_size // 128) // num_bands),
+                cuda.CUstream(self._ce_zero_stream.cuda_stream),
+            )
+            if shared_out is not None:
+                if num_bands == 1 and t_pad == tokens:
+                    routed_2d.copy_(shared_out)
+                else:
+                    pack_fn = get_compiled_band_pack_shared(self.num_sms, self.device)
+                    pack_fn(
+                        cutlass.Int64(shared_out.data_ptr()),
+                        cutlass.Int64(routed_2d.data_ptr()),
+                        cutlass.Int32(tokens),
+                        cutlass.Int32(t_pad),
+                        cutlass.Int32(num_bands),
+                        cutlass.Int32(band_packs.bit_length() - 1),
+                        cutlass.Int32(band_packs - 1),
+                        cutlass.Int32(self.hidden_size // 8),
+                        cuda.CUstream(self._ce_zero_stream.cuda_stream),
+                    )
+            else:
+                routed_2d.zero_()
+            self._ce_ev_zero_done.record(self._ce_zero_stream)
+            offsets.record_stream(self._ce_zero_stream)
+            if shared_out is not None:
+                shared_out.record_stream(self._ce_zero_stream)
+            for tensor in self._internal():
+                tensor.record_stream(self._ce_zero_stream)
+        self._ce_prepared = (tokens, bm, num_bands)
+
+    def run_fc2_ce_ring(self, weights, bucket, plan, shared_out, *, out=None):
+        self.check_stream()
+        bm = plan["fc2"]["bm"]
+        num_bands = self.hidden_size // plan["fc2"]["release_columns"]
+        if self._ce_ring is None or self._ce_prepared != (
+            bucket.tokens,
+            bm,
+            num_bands,
+        ):
+            raise RuntimeError("prepare CE ring state before launch")
+        if out is None:
+            out = self.output[: self.output_rows(bucket.tokens)]
+        inputs = (
+            bucket.q1,
+            bucket.sf1,
+            *weights.values(),
+            *vars(bucket.meta).values(),
+            *((shared_out,) if shared_out is not None else ()),
+        )
+        self._validate_out(out, bucket.tokens, inputs)
+        self._ce_prepared = None
+        stream = torch.cuda.current_stream(self.device)
+        stream.wait_event(self._ce_ev_zero_done)
+        fn, args, routed_4d, num_bands = self._build_ce_ring_fc2(
+            weights, bucket, plan, stream
+        )
+        fn(*args)
+        self._ce_ring.run(
+            routed_4d,
+            out,
+            t_valid=bucket.tokens,
+            caller_stream=stream,
+            band_ready_ptr=None if num_bands == 1 else self._ce_band_ready.data_ptr(),
+            fork_event=None if num_bands == 1 else self._ce_ev_zero_done,
+            join_caller=True,
+        )
+        for t in (*inputs, out, *self._internal()):
+            t.record_stream(stream)
+        return out
+
     def warmup(self, layer, bucket, plan):
         cfg, weights = self.config, layer.weights
+        ce_ring = is_ce_ring_plan(plan)
         shared = bucket.dummy[0]
         error = None
         try:
@@ -587,24 +872,33 @@ class Nvfp4Fc2TpFusionWorkspace:
                 ),
                 sm_version=self.sm_version,
             )
-            self.compile_fc2(
-                weights,
-                bucket,
-                plan,
-                shared,
-                self.output[: self.output_rows(bucket.tokens)],
-            )
+            if ce_ring:
+                self._compile_ce_ring(weights, bucket, plan)
+            else:
+                self.compile_fc2(
+                    weights,
+                    bucket,
+                    plan,
+                    shared,
+                    self.output[: self.output_rows(bucket.tokens)],
+                )
         except Exception as exception:
             error = f"{type(exception).__name__}: {exception}"
         self._phase(error, "compiling warmed kernels")
         error = None
         try:
-            layer._prefix(*bucket.dummy, bucket, plan)
+            if ce_ring:
+                layer._prefix(*bucket.dummy, bucket, plan, shared_out=shared)
+            else:
+                layer._prefix(*bucket.dummy, bucket, plan)
             torch.cuda.synchronize(self.device)
         except Exception as exception:
             error = f"{type(exception).__name__}: {exception}"
         self._phase(error, "warming the prefix")
-        self.run_fc2_tp_fusion(weights, bucket, plan, shared)
+        if ce_ring:
+            self.run_fc2_ce_ring(weights, bucket, plan, shared)
+        else:
+            self.run_fc2_tp_fusion(weights, bucket, plan, shared)
         torch.cuda.synchronize(self.device)
 
     def destroy(self):
@@ -614,6 +908,9 @@ class Nvfp4Fc2TpFusionWorkspace:
             raise RuntimeError("destroy must run outside CUDA Graph capture")
         self._retired = True
         with torch.cuda.device(self.device):
+            if self._ce_ring is not None:
+                self._ce_ring.destroy()
+                self._ce_ring = None
             error = None
             try:
                 torch.cuda.synchronize(self.device)
@@ -648,8 +945,13 @@ class Nvfp4Fc2TpFusionWorkspace:
                 "_comm_peer_ptrs",
                 "_local_ipc",
                 "_zero_shared",
+                "_ce_routed",
+                "_ce_work_cnt",
+                "_ce_band_done",
+                "_ce_band_ready",
+                "_ce_band_tiles_total",
             ):
                 if hasattr(self, name):
                     setattr(self, name, None)
             self._ops.clear()
-            self._prepared, self._closed = None, True
+            self._prepared, self._ce_prepared, self._closed = None, None, True

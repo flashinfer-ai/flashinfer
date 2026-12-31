@@ -14,6 +14,15 @@ from .all_reduce import (
     CuteDslSm120PcieAllReduceTp8Flat,
     CuteDslSm120PcieAllReduceTp8Hier,
 )
+from .ce_ring import (
+    CE_ADD_DEFAULT_CTAS,
+    CuteDslSm120PcieCeAllReduceRing,
+    CuteDslSm120PcieCeAllReduceTp2Direct,
+    CuteDslSm120PcieCeReduceScatter,
+    CuteDslSm120PcieCeRingBase,
+    RingAddMode,
+    make_pcie_ce_tp_comm,
+)
 from .ipc_primitives import (
     IPC_BAR_ID,
     TP8_DEFAULT_MAX_CTAS,
@@ -131,6 +140,11 @@ def make_pcie_tp_comm(
 
 
 __all__ = [
+    "CE_ADD_DEFAULT_CTAS",
+    "CuteDslSm120PcieCeAllReduceRing",
+    "CuteDslSm120PcieCeAllReduceTp2Direct",
+    "CuteDslSm120PcieCeReduceScatter",
+    "CuteDslSm120PcieCeRingBase",
     "IPC_BAR_ID",
     "TP4_AR_SHARD_THRESH_PACKS",
     "TP8_AR_NOFENCE_MAX_BYTES",
@@ -147,12 +161,14 @@ __all__ = [
     "CuteDslSm120PcieReduceScatter",
     "CuteDslSm120PcieReduceScatterTp8Flat",
     "CuteDslSm120PcieReduceScatterTp8Hier",
+    "RingAddMode",
     "TpCollective",
     "add_bf16x2",
     "add_completion",
     "encode_zero",
     "gmem_to_rmem",
     "has_zero",
+    "make_pcie_ce_tp_comm",
     "make_pcie_tp_comm",
     "pcie_tp_comm_regime_key",
     "rmem_to_gmem",

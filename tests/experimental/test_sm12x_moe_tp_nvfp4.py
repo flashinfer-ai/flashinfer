@@ -1068,3 +1068,194 @@ def test_tp8_ar_5d_mixed_regimes(group):
             dist.all_gather(gathered, g_out, group=group)
             for r_i in range(1, world):
                 assert torch.equal(gathered[0], gathered[r_i])
+
+
+def _ce_ring_plan(hidden_size: int, num_bands: int, bm: int = 128):
+    return {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": [128, 128], "gather": False},
+        "fc2": {"bm": bm, "release_columns": hidden_size // num_bands},
+    }
+
+
+def _check_ce_ring_output(
+    group, data, output, shared, *, output_layout: str, factor=1.0
+):
+    from flashinfer.utils import ceil_div
+
+    world = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    tokens = data.x.shape[0]
+    local_ref = (data.reference * factor).float()
+    if shared is not None:
+        local_ref = local_ref + shared.float()
+    parts = [torch.empty_like(local_ref) for _ in range(world)]
+    dist.all_gather(parts, local_ref, group=group)
+    reduced = sum(parts)
+    if output_layout == "replicated":
+        assert tuple(output.shape) == (tokens, data.x.shape[1])
+        assert calc_diff(output, reduced) < 5e-3
+        return
+    shard_rows = ceil_div(tokens, world)
+    r0 = rank * shard_rows
+    r1 = min(tokens, (rank + 1) * shard_rows)
+    valid = max(0, r1 - r0)
+    assert tuple(output.shape) == (shard_rows, data.x.shape[1])
+    if valid > 0:
+        assert calc_diff(output[:valid], reduced[r0:r1]) < 5e-3
+    if valid < shard_rows:
+        assert torch.count_nonzero(output[valid:]).item() == 0
+
+
+@pytest.mark.parametrize("output_layout", ["sharded", "replicated"])
+@pytest.mark.parametrize("num_bands", [1, 2, 4])
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_ce_ring_bands_and_non_divisible_tail(
+    group, output_layout, num_bands, with_shared
+):
+    tokens = 513
+    data, weights = _fixture(tokens, SwiGLU())
+    cfg = Sm12xMoETpConfig(
+        num_experts=data.w2.shape[0],
+        hidden_size=data.x.shape[1],
+        local_intermediate_size=data.w2.shape[2] * 2,
+        top_k=data.ids.shape[1],
+        max_total_tokens=tokens,
+        activation=SwiGLU(),
+        output_layout=output_layout,
+        enable_pdl=False,
+        plan=_ce_ring_plan(data.x.shape[1], num_bands),
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=with_shared)
+        shared = (
+            (torch.randn_like(data.x) * 0.1).bfloat16().contiguous()
+            if with_shared
+            else None
+        )
+        out = layer.forward(data.x, data.ids, data.router_weights, shared)
+        torch.cuda.synchronize()
+        _check_ce_ring_output(group, data, out, shared, output_layout=output_layout)
+
+
+@pytest.mark.parametrize("output_layout", ["sharded", "replicated"])
+def test_ce_ring_cuda_graph_replays_and_20call(group, output_layout):
+    from flashinfer.utils import ceil_div
+
+    tokens = 513
+    data, weights = _fixture(tokens, SwiGLU())
+    cfg = Sm12xMoETpConfig(
+        num_experts=data.w2.shape[0],
+        hidden_size=data.x.shape[1],
+        local_intermediate_size=data.w2.shape[2] * 2,
+        top_k=data.ids.shape[1],
+        max_total_tokens=tokens,
+        activation=SwiGLU(),
+        output_layout=output_layout,
+        enable_pdl=True,
+        plan=_ce_ring_plan(data.x.shape[1], 4),
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=True)
+        sx = data.x.clone()
+        ssh = (torch.randn_like(data.x) * 0.1).bfloat16().contiguous()
+        sids = data.ids.clone()
+        swt = data.router_weights.clone()
+        out_rows = (
+            tokens
+            if output_layout == "replicated"
+            else ceil_div(tokens, dist.get_world_size(group))
+        )
+        out = torch.empty(
+            (out_rows, data.x.shape[1]), dtype=torch.bfloat16, device=data.x.device
+        )
+        cap_s = torch.cuda.Stream(device=data.x.device)
+        layer.rebind_stream()
+        with torch.cuda.stream(cap_s):
+            layer.forward(sx, sids, swt, ssh, out=out)
+        cap_s.synchronize()
+        dist.barrier(group=group)
+
+        g1 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g1, stream=cap_s):
+            layer.forward(sx, sids, swt, ssh, out=out)
+        dist.barrier(group=group)
+
+        for step, scale in enumerate((1.0, -0.5, 0.75, 1.25)):
+            swt.copy_(data.router_weights * scale)
+            ssh.fill_(0.05 * (step + 1))
+            out.fill_(float("nan"))
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            g1.replay()
+            torch.cuda.synchronize()
+            _check_ce_ring_output(
+                group, data, out, ssh, output_layout=output_layout, factor=scale
+            )
+        del g1
+
+        g20 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g20, stream=cap_s):
+            for _ in range(20):
+                layer.forward(sx, sids, swt, ssh, out=out)
+        dist.barrier(group=group)
+        swt.copy_(data.router_weights)
+        ssh.fill_(0.125)
+        out.fill_(float("nan"))
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        g20.replay()
+        torch.cuda.synchronize()
+        _check_ce_ring_output(
+            group, data, out, ssh, output_layout=output_layout, factor=1.0
+        )
+        del g20
+
+
+@pytest.mark.parametrize("output_layout", ["sharded", "replicated"])
+def test_ce_ring_and_sm_push_coexistence(group, output_layout):
+    from flashinfer.experimental.sm12x_moe_tp.config import is_ce_ring_plan
+
+    small_t = 16
+    large_t = 2048
+    d_large, weights = _fixture(large_t, SwiGLU())
+    d_small = SimpleNamespace(
+        x=d_large.x[:small_t].contiguous(),
+        ids=d_large.ids[:small_t].contiguous(),
+        router_weights=d_large.router_weights[:small_t].contiguous(),
+        reference=d_large.reference[:small_t].contiguous(),
+    )
+    cfg = Sm12xMoETpConfig(
+        num_experts=d_large.w2.shape[0],
+        hidden_size=d_large.x.shape[1],
+        local_intermediate_size=d_large.w2.shape[2] * 2,
+        top_k=d_large.ids.shape[1],
+        max_total_tokens=large_t,
+        activation=SwiGLU(),
+        output_layout=output_layout,
+        enable_pdl=True,
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(small_t, with_shared=True)
+        layer.warmup(large_t, with_shared=True)
+        assert not is_ce_ring_plan(layer.get_selected_plan(small_t))
+        assert is_ce_ring_plan(layer.get_selected_plan(large_t))
+
+        sh_small = (torch.randn_like(d_small.x) * 0.1).bfloat16().contiguous()
+        out_small = layer.forward(
+            d_small.x, d_small.ids, d_small.router_weights, sh_small
+        )
+        torch.cuda.synchronize()
+        _check_ce_ring_output(
+            group, d_small, out_small, sh_small, output_layout=output_layout
+        )
+
+        sh_large = (torch.randn_like(d_large.x) * 0.1).bfloat16().contiguous()
+        out_large = layer.forward(
+            d_large.x, d_large.ids, d_large.router_weights, sh_large
+        )
+        torch.cuda.synchronize()
+        _check_ce_ring_output(
+            group, d_large, out_large, sh_large, output_layout=output_layout
+        )

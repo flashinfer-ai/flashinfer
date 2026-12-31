@@ -578,3 +578,61 @@ def test_detect_tp8_islands_and_tactic_pure():
     for t in (8, 16, 32, 64, 128):
         _, w = _select_fc2_tactic(t, cfg, 110, world_size=8)
         assert w == 2048
+
+
+def test_ce_ring_plan_validation_cpu():
+    from flashinfer.experimental.sm12x_moe_tp.config import (
+        _validate_plan,
+        is_ce_ring_plan,
+        supports_colband_ce,
+    )
+
+    for layout in ("sharded", "replicated"):
+        cfg = Sm12xMoETpConfig(
+            num_experts=8,
+            hidden_size=4096,
+            local_intermediate_size=256,
+            top_k=2,
+            max_total_tokens=4096,
+            output_layout=layout,
+        )
+        for num_bands in (1, 2, 4):
+            assert supports_colband_ce(4096, num_bands)
+            plan = _validate_plan(
+                {
+                    "version": 1,
+                    "kind": "tp",
+                    "fc1": {"tile": [128, 128], "gather": False},
+                    "fc2": {"bm": 128, "release_columns": 4096 // num_bands},
+                },
+                cfg,
+            )
+            assert is_ce_ring_plan(plan)
+
+    cfg_bad_hidden = Sm12xMoETpConfig(
+        num_experts=8,
+        hidden_size=3072,
+        local_intermediate_size=256,
+        top_k=2,
+        max_total_tokens=4096,
+        output_layout="sharded",
+    )
+    assert not supports_colband_ce(3072, 4)
+    with pytest.raises(ValueError, match="power-of-2 16B packs"):
+        _validate_plan(
+            {
+                "version": 1,
+                "kind": "tp",
+                "fc1": {"tile": [128, 128], "gather": False},
+                "fc2": {"bm": 128, "release_columns": 3072 // 4},
+            },
+            cfg_bad_hidden,
+        )
+
+    sm_push_plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": [8, 64], "gather": True},
+        "fc2": {"bm": 16, "release_columns": 1024},
+    }
+    assert not is_ce_ring_plan(_validate_plan(sm_push_plan, cfg))
