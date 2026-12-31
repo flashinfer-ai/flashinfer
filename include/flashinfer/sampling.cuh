@@ -733,11 +733,21 @@ __device__ __forceinline__ vec_t<DType, VEC_SIZE> GenerateGumbelNoise(uint64_t p
   }
 }
 
-// Equal values resolve to the larger position, as they did when each vocabulary tile was
-// reduced separately: CUB folds left to right, DataAndIndex::operator+ keeps the right
-// operand on a tie, and later tiles replaced earlier ones. Deciding ties by position makes
-// the result independent of reduction order, so each thread keeps a single candidate.
+// Strict total order on (value, position): NaN above every number, ties to the larger position.
 struct LogitsArgMaxOp {
+  template <typename T>
+  __device__ __forceinline__ T operator()(const T& a, const T& b) const {
+    const bool a_nan = a.data != a.data;
+    const bool b_nan = b.data != b.data;
+    if (a_nan || b_nan) {
+      return (a_nan == b_nan) ? (a.index > b.index ? a : b) : (a_nan ? a : b);
+    }
+    return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
+  }
+};
+
+// The same order for blocks with no NaN: larger value wins, ties to the larger position.
+struct LogitsArgMaxFiniteOp {
   template <typename T>
   __device__ __forceinline__ T operator()(const T& a, const T& b) const {
     return (a.data > b.data || (a.data == b.data && a.index > b.index)) ? a : b;
@@ -774,6 +784,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
   vec_t<DType, VEC_SIZE> logits_vec;
   Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
+  Candidate nan_data = max_data;
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
@@ -788,11 +799,20 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
       const DType value = token_idx < d ? logits_vec[j] + gumbel_noise[j]
                                         : -cuda::std::numeric_limits<DType>::infinity();
-      max_data = LogitsArgMaxOp()(max_data, Candidate{value, token_idx});
+      max_data = max_data.data > value ? max_data : Candidate{value, token_idx};
+      nan_data = value != value ? Candidate{value, token_idx} : nan_data;
     }
   }
-  max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
-                 .Reduce(max_data, LogitsArgMaxOp());
+  const bool thread_has_nan = nan_data.data != nan_data.data;
+  if (thread_has_nan) max_data = nan_data;
+  // The flag is block-uniform, so exactly one of the two reductions runs on temp_storage.
+  if (__syncthreads_or(thread_has_nan)) {
+    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                   .Reduce(max_data, LogitsArgMaxOp());
+  } else {
+    max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                   .Reduce(max_data, LogitsArgMaxFiniteOp());
+  }
   if (tx == 0) {
     output[bx] = max_data.index < d ? max_data.index : 0;
   }
