@@ -921,6 +921,80 @@ def test_q_code_mul_guard(fused, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("fused", [True, False])
+def test_fp8_launcher_reuse(fused, monkeypatch):
+    """FP8 calls keep a cached launcher (op._LAUNCHERS), as 16-bit calls do: the route key holds `scale` (compiled into
+    the FP8 kernels) and whether state_scale / u_scale are given; the scale tensors are passed per call. A second call of
+    the same form on other buffers, with other scale tensors and values (state_scale and u_scale doubled, the codes
+    unchanged), launches through the cached launcher (no prepare_* call) and stores the same bytes as the full path on
+    the same inputs. Another `scale` takes the full path once and keeps its own launcher; a call with the private
+    options (op._fp8_private_options) and a call with a uint8 k_hist (not float8_e4m3fn: the full path's ValueError)
+    take the full path."""
+    step = make_step(4, 8, 8, seed=7400, flush_share=0.5)
+    ws = fp8_workspace(step)
+
+    def scaled():
+        b = fp8_bufs(step)
+        b["state_scale"].mul_(2.0)
+        b["u_scale"].mul_(2.0)
+        return b
+
+    op_module._clear_launchers()
+    run8(step, fp8_bufs(step), ws, fused=fused, zero_inactive_out=True)
+    assert len(op_module._LAUNCHERS) == 1
+    cached = dict(op_module._LAUNCHERS)
+    # the full path on the scaled inputs (no launcher)
+    op_module._clear_launchers()
+    ref = scaled()
+    out_ref = run8(step, ref, ws, fused=fused, zero_inactive_out=True)
+    # the cached launcher on the same inputs: no prepare_* call
+    op_module._clear_launchers()
+    op_module._LAUNCHERS.update(cached)
+
+    class FullPath(Exception):
+        pass
+
+    def no_prepare(*a, **k):
+        raise FullPath
+
+    for name in ("prepare_fused", "prepare_conv", "prepare_gdp", "prepare_pair"):
+        monkeypatch.setattr(op_module, name, no_prepare)
+    new = scaled()
+    out_new = run8(step, new, ws, fused=fused, zero_inactive_out=True)
+    assert op_module.LAST_FP8_FOLD.get("fused") is fused
+    for name in ref:
+        assert torch.equal(bits(ref[name]), bits(new[name])), name
+    assert torch.equal(bits(out_ref), bits(out_new))
+    with pytest.raises(FullPath):  # private options: the full path
+        run8(
+            step,
+            fp8_bufs(step),
+            ws,
+            fused=fused,
+            zero_inactive_out=True,
+            norm_grid="flat",
+        )
+    with pytest.raises(FullPath):  # another scale: another route
+        run8(
+            step,
+            fp8_bufs(step),
+            ws,
+            fused=fused,
+            zero_inactive_out=True,
+            scale=SCALE / 2,
+        )
+    monkeypatch.undo()
+    bad = fp8_bufs(step)
+    bad["k_hist"] = bad["k_hist"].view(torch.uint8)
+    with pytest.raises(ValueError, match="k_hist"):
+        run8(step, bad, ws, fused=fused, zero_inactive_out=True)
+    run8(step, fp8_bufs(step), ws, fused=fused, zero_inactive_out=True, scale=SCALE / 2)
+    assert len(op_module._LAUNCHERS) == 2
+    log(
+        f"launcher_reuse fused={fused}: the cached FP8 launcher takes new scale tensors, same bytes as the full path"
+    )
+
+
 @pytest.mark.skipif(not conv_module.KQ_FIXED_SCALE, reason="kqfix only")
 def test_kq_fixed_gate_saturation():
     """The fixed-grid conv-role gate (std2.conv_row_gate_fixed) FAILS on saturated rows: rows normalized to |q| = 2 / 4
@@ -3241,10 +3315,15 @@ def test_fp8_fused_raw_v_after_flush(monkeypatch):
     import dataclasses
     import random
 
-    plan = op_module.select_kernels(
-        4, 512, 80, torch.device("cuda"), fp8=True, gated_norm=True
-    )
-    assert plan.fused and dict(plan.knobs).get("fused_fp8_v_tma_after_retire") is False
+    # (B200: the dispatched T4 B512 H80 plan is such a row. B300 dispatches the separate pair there; the stress below
+    # forces its own fused knobs, so it runs on both.)
+    if gdp_kernels.dispatch.device_arch(torch.device("cuda")) == "sm_100":
+        plan = op_module.select_kernels(
+            4, 512, 80, torch.device("cuda"), fp8=True, gated_norm=True
+        )
+        assert (
+            plan.fused and dict(plan.knobs).get("fused_fp8_v_tma_after_retire") is False
+        )
     step = make_step(4, 2048, 8, seed=62, flush_share=0.3, padding=False, short=False)
     orig = op_module.select_kernels
     extra = {}

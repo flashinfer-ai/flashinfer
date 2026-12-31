@@ -150,6 +150,7 @@ SMOKE = {
     "test_fp8.py::test_bits_state_multi": ALL,
     "test_fp8.py::test_kq_fixed_scale_guard": ALL,
     "test_fp8.py::test_q_code_mul_guard": ALL,
+    "test_fp8.py::test_fp8_launcher_reuse": ALL,
     "test_fp8.py::test_kq_fixed_gate_saturation": ALL,
     # FP8 state flavours: the default tier runs the default one only (stochastic rounding, least-squares fit,
     # "sr-lsq"); --full runs RNE and the norm fit too.

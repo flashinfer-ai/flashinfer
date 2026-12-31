@@ -627,16 +627,21 @@ def _u_scale_for(step):
 @pytest.mark.parametrize("scale_name", ["u_scale", "state_scale"])
 @pytest.mark.parametrize("fused", [True, False])
 def test_fp8_scales_skip_launcher_cache(scale_name, fused, monkeypatch):
-    """A call with state_scale or u_scale never takes a cached launcher (the route key holds neither): the full path
-    runs and rejects either on a 16-bit state, even when a launcher of the call's form is cached. CPU: every route maps
-    to a stand-in launcher that would return without any check."""
+    """A 16-bit call with state_scale or u_scale never takes the cached launcher of the same call without them (the
+    route key holds whether each is given; a launcher is stored only after the full path validated its form): the full
+    path runs and rejects either. CPU: the call without scales maps to a stand-in launcher that would return without
+    any check."""
     from flashinfer.gdp_conv_replay_kernels import op as op_module
 
     launches = []
 
     class Cached(dict):
+        route = None
+
         def get(self, key, default=None):
-            return self
+            if Cached.route is None:
+                Cached.route = key  # the cached form: the first call's
+            return self if key == Cached.route else default
 
         def launch(self, *args, **kwargs):
             launches.append(kwargs)

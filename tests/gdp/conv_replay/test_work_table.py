@@ -157,10 +157,22 @@ def test_work_table_hist_len_field():
     assert torch.equal(got, want)
 
 
+def _fused_plan_arch(arch, heads):
+    """The table a fused FP8 plan comes from on `arch`: an sm_103 head bucket outside FP8_GATED_NORM_OWN_HEADS takes
+    the sm_100 plan where it is fused (dispatch._select_fp8), so its work_table / pdl_trigger / norm_grid are sm_100's."""
+    own = dispatch.FP8_GATED_NORM_OWN_HEADS.get(arch)
+    return (
+        arch
+        if own is None or dispatch.gated_norm_heads(heads, arch) in own
+        else "sm_100"
+    )
+
+
 def test_fused_work_table_rule():
     """the fused kernel takes a caller's table only where FP8_FUSED_WORK_TABLE has a row (B200, /
     T1..T5 B * H <= 40960, T7 <= 57920, T6 / T8 every item count); elsewhere the op checks the table and runs the fused kernel without it (same bytes). The separate pair and
-    16-bit plans keep work_table True."""
+    16-bit plans keep work_table True. On B300 a head bucket without its own FP8 rows runs the B200 fused plan
+    (_fused_plan_arch), whose work_table is the B200 rule's."""
     dev = torch.device("cuda")
     arch = dispatch.device_arch(dev)
     for tokens, batch, heads in (
@@ -193,13 +205,14 @@ def test_fused_work_table_rule():
         (6, 1024, 80),
         (5, 513, 80),
     ):
-        want = dispatch.fp8_fused_work_table(arch, tokens, batch * heads)
-        assert (
-            dispatch.select_kernels(
-                tokens, batch, heads, dev, fused=True, fp8=True
-            ).work_table
-            is want
-        )
+        src = _fused_plan_arch(arch, heads)
+        want = dispatch.fp8_fused_work_table(src, tokens, batch * heads)
+        plan = dispatch.select_kernels(tokens, batch, heads, dev, fused=True, fp8=True)
+        assert plan.work_table is want
+        if src != arch:  # the whole fused plan is the sm_100 one
+            assert plan == dispatch._select(
+                src, tokens, batch, heads, True, "banked", None, True
+            )
         assert (
             dispatch.select_kernels(
                 tokens, batch, heads, dev, fused=False, fp8=True
@@ -226,9 +239,10 @@ def test_fused_work_table_rule():
     out_ref = run8(step, ref, workspace(step), fused=True)
     assert gdp_kernels.fused.LAST_LAUNCH["work_table"] is None
     out_on = run8(step, on, workspace(step), fused=True, work_table=table)
-    assert gdp_kernels.fused.LAST_LAUNCH["work_table"] == (
-        "rec" if dispatch.fp8_fused_work_table(arch, 8, 72) else None
-    )
+    wt = dispatch.select_kernels(
+        8, 9, 8, dev, fused=True, hist_layout="canonical", fp8=True
+    ).work_table  # run8's call
+    assert gdp_kernels.fused.LAST_LAUNCH["work_table"] == ("rec" if wt else None)
     with _fused_table(False):
         out_off = run8(step, off, workspace(step), fused=True, work_table=table)
         assert gdp_kernels.fused.LAST_LAUNCH["work_table"] is None

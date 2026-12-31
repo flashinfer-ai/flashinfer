@@ -227,7 +227,7 @@ def gdp_conv_replay(
         fused=True runs the FP8 fused kernel, False the conv -> GDP pair, None the family of the FP8 dispatch table
         (dispatch.FP8_GATED_NORM_TABLE, per T, head bucket and B * H items; with gated_norm=None the norm-on row
         without the norm); both paths keep one history / state contract, so calls with different `fused` may share
-        a pool. FP8 calls take the full host path every call (no cached launcher).
+        a pool.
     u_scale : torch.Tensor, optional
         float8_e4m3fn state only (required there, rejected otherwise): FP32 row scales of the U history rows (one per
         64-value U row), a 16-B aligned slot-dense pool tensor shaped as u_hist without the last dimension
@@ -282,16 +282,26 @@ def gdp_conv_replay(
       gated_norm. A predecessor that writes any of the former is outside this contract unless enable_pdl=False (the
       default) or those writes are synchronized before the op; the op does not detect a violation and may read stale
       values.
-    - Kernels compile on first use per build plan, not per B. B is a run-time value of the compiled code (the grid,
-      the item loops, the extents of the [B, ...] / [B*T, ...] tensors). A call compiles a new variant when anything
-      compiled in differs from every earlier call's: T; H; the dispatch row that B * H falls in at this T, H and GPU
-      (fused or separate pair, tuning knobs, gated-norm placement); the choices the host derives from B * H (CLC or
-      one item per CTA, the pre-wait loads, EVICT_FIRST, the z L2 prefetch, the unified staging, 64-bit row offsets,
-      the separate conv's configuration, the standalone norm's lanes; KERNELS.md, "Batch plan"); and the other
-      parameters (history layout, dtypes, strides and inner sizes, options). Different B, H and T therefore can
-      compile different variants: warm up at every batch size and shape you will call or capture, before CUDA graph
-      capture; a warm-up at one B does not cover other batch sizes in general. The calls are graph-capturable and do
-      not synchronize.
+    - Kernels compile on first use. A call compiles a new variant when anything compiled in differs from every
+      earlier call's: T; H; the dispatch row that B * H falls in at this T, H and GPU (fused or separate pair, tuning
+      knobs, gated-norm placement); the choices the host derives from B * H (CLC or one item per CTA, the pre-wait
+      loads, EVICT_FIRST, the z L2 prefetch, the unified staging, 64-bit row offsets, the separate conv's
+      configuration, the standalone norm's lanes; KERNELS.md, "Batch plan"); and the other parameters (history
+      layout, dtypes, strides and inner sizes, options). With an FP16 / BF16 / FP32 state B is a run-time value of
+      the compiled code (the grid, the item loops, the extents of the [B, ...] / [B*T, ...] tensors), so the kernels
+      compile per build plan, not per B. A float8_e4m3fn state compiles B in: every new batch size compiles new
+      kernels (about 2 s on a B200). Different B, H and T therefore can compile different variants: warm up at every
+      batch size and shape you will call or capture, before CUDA graph capture; a warm-up at one B does not cover
+      other batch sizes in general. The calls are graph-capturable and do not synchronize.
+    - Inside FlashInfer the 16-bit kernels go to FlashInfer's CuTe DSL disk cache, so a later process loads them, and
+      with FLASHINFER_DISABLE_JIT=1 a 16-bit call whose kernels are not cached raises MissingJITCacheError. The
+      float8_e4m3fn kernels compile in process, without the disk cache: each new process compiles them again, also
+      under FLASHINFER_DISABLE_JIT=1. FlashInfer's API trace (flashinfer.trace) has definitions for FP16 / BF16 /
+      FP32 states only: float8_e4m3fn calls are not traced.
+    - Host cost of an eager call (B200): about 120 / 210 us (fused / separate pair; float8_e4m3fn state about
+      190 / 330 us) for the first call of a form (options, shapes, strides, dtypes, device; with a float8_e4m3fn
+      state also `scale`), plus compilation on first use; later calls of the same form about 10-17 us through a
+      cached launcher (the scale tensors are passed on every call). Replayed CUDA graphs have no per-call host cost.
     """
     return _op.gdp_conv_replay(
         x,

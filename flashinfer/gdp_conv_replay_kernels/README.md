@@ -324,21 +324,26 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
 ### Launch, PDL and host cost
 
 - One conv kernel and one GDP kernel (one compiled host function launches both, `pair.py`), or
-  the fused kernel, on the current torch stream of `x`'s device. Kernels compile on first use and stay cached. B is a
-  run-time value of the compiled code (grid, item loops, the extents of the batch tensors), so a compile happens per
-  distinct build plan, not per B: a call compiles a new variant when T, H, the dispatch row that B * H falls in (fused
-  or separate, tuning knobs, gated-norm placement), the choices derived from B * H on the host (CLC or one item per
-  CTA, pre-wait loads, EVICT_FIRST, z L2 prefetch, unified staging, 64-bit row offsets, the separate conv's
-  configuration, the standalone norm's lanes; `KERNELS.md`, "Batch plan"), or another compiled-in parameter (history
-  layout, dtypes, strides and inner sizes, options) differs from every earlier call. Different B, H and T can
-  therefore compile different variants: during warmup run one step at every batch size and shape you will call or
-  capture, before CUDA graph capture; one batch size does not warm up the others in general. The calls are
-  graph-capturable.
-  Inside FlashInfer the compiled kernels also go to FlashInfer's CuTe DSL disk cache (module `gdp_conv_replay` in
-  `FLASHINFER_JIT_DIR`; `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` turns it off), so a later process loads them instead of
-  compiling; an entry is keyed by everything its compile depends on (`host.py`,
-  `compile_kernel`). Standalone use, or an older FlashInfer without a compatible disk-cache API, compiles the
-  kernels separately in each process.
+  the fused kernel, on the current torch stream of `x`'s device. Kernels compile on first use and stay cached in the
+  process. A call compiles a new variant when T, H, the dispatch row that B * H falls in (fused or separate, tuning
+  knobs, gated-norm placement), the choices derived from B * H on the host (CLC or one item per CTA, pre-wait loads,
+  EVICT_FIRST, z L2 prefetch, unified staging, 64-bit row offsets, the separate conv's configuration, the standalone
+  norm's lanes; `KERNELS.md`, "Batch plan"), or another compiled-in parameter (history layout, dtypes, strides and
+  inner sizes, options) differs from every earlier call. With an FP16 / BF16 / FP32 state, B is a run-time value of
+  the compiled code (grid, item loops, the extents of the batch tensors), so a compile happens per distinct build
+  plan, not per B. A float8_e4m3fn state compiles B in (the grid size and the FP8 path order read B * H at compile
+  time), so every new batch size compiles new FP8 kernels, about 2 s on a B200. Different B, H and T can therefore
+  compile different variants: during warmup run one step at every batch size and shape you will call or capture,
+  before CUDA graph capture; one batch size does not warm up the others in general (with an FP8 state, never). The
+  calls are graph-capturable.
+  Inside FlashInfer the 16-bit path's compiled kernels also go to FlashInfer's CuTe DSL disk cache (module
+  `gdp_conv_replay` in `FLASHINFER_JIT_DIR`; `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` turns it off), so a later process
+  loads them instead of compiling; an entry is keyed by everything its compile depends on
+  (`host.py`, `compile_kernel`). With `FLASHINFER_DISABLE_JIT=1` a 16-bit call whose kernels
+  are not in that cache raises FlashInfer's `MissingJITCacheError`. The FP8 kernels compile in process and never go
+  to the disk cache: every new process compiles them again, and they compile and run under `FLASHINFER_DISABLE_JIT=1`
+  too. Standalone use, or an older FlashInfer without a compatible disk-cache API, compiles every kernel separately in
+  each process.
 - **`enable_pdl=` is opt-in (default False).** `enable_pdl=True` launches the op's first kernel as a PDL dependent of
   the caller's kernel launched just before it, under the PDL contract below. With `enable_pdl=False` the first kernel
   starts after its
@@ -366,11 +371,14 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
   dependent's wait still covers the op's full completion. On a B200 with an NVFP4 out_proj launched with PDL this saves
   0.9-1.6 us per layer, most of the layer's gain at low batch.
 - **Host cost of eager calls.** The first call of a form (options, shapes, strides, dtypes, device) runs every host
-  check, the dispatch and the compile-cache lookup: about 120 / 210 us on a B200 (fused / separate), plus compilation
-  on first use. Later calls of the same form reuse its launch through compiled TVM-FFI wrappers that check every
-  tensor's dtype, shape, strides, alignment and device before launching; a call that fails those checks falls back to
-  the full path, which raises its ValueError or validates the new form. They cost about 11 us (fused) / 15 us
-  (separate pair), or 9 / 12 us when the caller passes a long-lived `out` and, for the separate pair, `workspace=`.
+  check, the dispatch and the compile-cache lookup: about 120 / 210 us on a B200 (fused / separate; with an FP8 state
+  about 190 / 330 us), plus compilation on first use. Later calls of the same form reuse its launch through compiled
+  TVM-FFI wrappers that check every tensor's dtype, shape, strides, alignment and device before launching; a call that
+  fails those checks falls back to the full path, which raises its ValueError or validates the new form. They cost
+  about 11 us (fused) / 15 us (separate pair), or 9 / 12 us when the caller passes a long-lived `out` and, for the
+  separate pair, `workspace=`. With an FP8 state the form includes `scale` (compiled in) and whether `state_scale` /
+  `u_scale` are given; the scale tensors themselves are passed on every call, so new scale tensors or values reuse
+  the launch: about 14 / 17 us with `out` and `workspace=` given.
   Buffers allocated per call save nothing: the op allocates from the same torch caching allocator. Replayed CUDA
   graphs have no per-call host cost. `GDP_CONV_REPLAY_VALIDATE=1` (read at import) sends every call through the full
   path (a debugging aid; without it no host check that guards memory or results is skipped) and adds the checks of

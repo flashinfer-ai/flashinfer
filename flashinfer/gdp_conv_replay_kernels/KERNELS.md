@@ -309,7 +309,7 @@ At the PDL release many CTAs are not resident yet (their SMs still drain the con
 so their items ran as second items while their slots idled (~150 of 640 items at B8 H80), and a surplus
 item claimed behind a flush item set the launch's critical path.
 
-**Batch plan.** B is a run-time value in every kernel: the grid (B H items), the one-wave item loop's bound and the
+**Batch plan.** B is a run-time value in every 16-bit build (FP8 builds compile B in: below): the grid (B H items), the one-wave item loop's bound and the
 last-wave PDL trigger test (`num_items`; a CLC loop ends at the claim sentinel `ITEM_END`, a constant), the dim-0
 extents of the [B, ...] and [B*T, ...] tensors (`host.run_time_views`: one shared symbol per extent, which the
 compiled TVM-FFI wrapper checks across the tensors) and, in `pair.SeparatePair`, the workspace regions' offsets. Every
@@ -330,6 +330,11 @@ B, like a tuning knob. A compile happens per distinct (dispatch row, plan), not 
 The separate conv takes B H as a run-time argument already; its B-derived configuration (`conv.resolve_config`) is in
 its key. The standalone gated norm's B-derived choices are its lanes per row (`lanes_for_rows`) and `wide_rows`.
 Materialize and `gdp_gated_rmsnorm` have no B-derived choice.
+
+FP8 builds (float8_e4m3fn state: the fused kernel, the separate GDP and the pair's host function) keep B static: every
+layout but the pool tensors' slot count is compiled in, and so is the item count (`grid_ctas`), which the FP8 path
+order and its SMEM table read at trace time. Each B therefore compiles its own FP8 build (about 2 s on a B200), in
+process: the FP8 builds do not go to FlashInfer's disk cache (`host.compile_kernel` without a cache key).
 
 The retire (`_retire_item`) ends every item in every role, padding items included: all prior waits and async
 completions observed, then named barrier 2 (or the `item_retire` mbarrier on the small-batch path). After it every
