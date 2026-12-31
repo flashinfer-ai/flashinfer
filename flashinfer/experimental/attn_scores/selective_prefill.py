@@ -20,6 +20,13 @@ from ._topk_capacity import (
     _bind_metadata_module_lifetime,
     _drain_deferred_metadata_modules,
 )
+from ._topk_runtime import (
+    _byte_range,
+    _current_stream,
+    _merge_byte_ranges,
+    _overlap,
+    _overlaps_ranges,
+)
 
 
 # NOTE: Do NOT add global constants here.
@@ -156,24 +163,67 @@ def _complete_candidate_domain(options):
     )
 
 
-def _rebase_output(arg, out, bounds):
-    """Replace operands that alias the shared output with the caller's ``out``.
+def _identity_out(out):
+    return out
 
-    Module level, so the recursion holds no closure cycle that would keep
-    ``out`` alive until a cyclic collection.
-    """
+
+def _bind_output_slot(arg, expected, bounds):
+    """Return a builder ``(out) -> rebound`` for operands aliasing ``bounds``, or None."""
     if isinstance(arg, tuple):
-        return tuple(_rebase_output(item, out, bounds) for item in arg)
+        builders = tuple(_bind_output_slot(item, expected, bounds) for item in arg)
+        slots = [i for i, b in enumerate(builders) if b is not None]
+        if not slots:
+            return None
+        if len(slots) == 1:
+            idx = slots[0]
+            sub, prefix, suffix = builders[idx], arg[:idx], arg[idx + 1 :]
+            if sub is _identity_out:
+                return lambda out, p=prefix, s=suffix: (*p, out, *s)
+            return lambda out, p=prefix, s=suffix, f=sub: (*p, f(out), *s)
+        return lambda out, items=arg, bs=builders: tuple(
+            b(out) if b is not None else item for item, b in zip(items, bs, strict=True)
+        )
     low, high = bounds
     if not isinstance(arg, torch.Tensor) or not low <= arg.data_ptr() < high:
-        return arg
-    if arg.data_ptr() != low or (arg.dtype, arg.shape, arg.stride()) != (
-        out.dtype,
-        out.shape,
-        out.stride(),
-    ):
+        return None
+    if arg.data_ptr() != low or (arg.dtype, arg.shape, arg.stride()) != expected:
         raise LookupError
-    return out
+    return _identity_out
+
+
+def _compile_output_runners(engine):
+    """Compile per-stage direct-out launchers for ``engine.stages``, or None."""
+    output = engine.output
+    low = output.data_ptr()
+    bounds = (low, low + output.numel() * output.element_size())
+    expected = (output.dtype, output.shape, output.stride())
+    runners, has_slot = [], False
+    try:
+        for _, stage in engine.stages:
+            args, kwargs = stage.arguments.args, stage.arguments.kwargs
+            arg_b = _bind_output_slot(args, expected, bounds)
+            kw_b = {
+                k: b
+                for k, v in kwargs.items()
+                if (b := _bind_output_slot(v, expected, bounds)) is not None
+            }
+            if arg_b is None and not kw_b:
+                runners.append((stage.run, False))
+                continue
+            has_slot = True
+            fn = stage.compiled_fn
+            if not kwargs:
+                runners.append((lambda out, f=fn, b=arg_b: f(*b(out)), True))
+            else:
+
+                def _call(out, f=fn, a=args, ab=arg_b, kw=kwargs, kwb=kw_b):
+                    merged = {**kw, **{k: b(out) for k, b in kwb.items()}}
+                    return f(*(ab(out) if ab is not None else a), **merged)
+
+                runners.append((_call, True))
+    except LookupError:
+        return None
+    return (expected, tuple(runners)) if has_slot else None
 
 
 class _CapacitySelectiveTopKPlan:
@@ -413,8 +463,14 @@ class _CapacitySelectiveTopKPlan:
             from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
                 warn_untuned_attn_score,
             )
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
+                ensure_prefill_candidate,
+            )
 
             warn_untuned_attn_score(capability)
+            self._ensure_prefill_candidate = ensure_prefill_candidate
+        else:
+            self._ensure_prefill_candidate = None
         self._complete_candidates = _complete_candidates
         self._sparse_candidates = bool(
             candidate_capacity and not self._complete_candidates
@@ -520,8 +576,6 @@ class _CapacitySelectiveTopKPlan:
         return self._state.input_buffers()
 
     def _cache_protected_ranges(self):
-        from ._topk_runtime import _merge_byte_ranges
-
         # The metadata and bounds buffers also belong to the plan.
         owners = list(self.__dict__.values())
         owners.extend(v for k, v in vars(self._state).items() if k != "q_scale_input")
@@ -532,8 +586,6 @@ class _CapacitySelectiveTopKPlan:
         self._protected_ranges = _merge_byte_ranges(owners)
 
     def _overlaps_plan(self, bounds):
-        from ._topk_runtime import _overlaps_ranges
-
         return _overlaps_ranges(bounds, self._protected_ranges)
 
     @staticmethod
@@ -590,6 +642,8 @@ class _CapacitySelectiveTopKPlan:
                 else "k_scale must be contiguous FP32[N] or MXFP4 UE8M0 uint8[N,4]"
             )
             raise ValueError(message)
+        if scale.is_neg():
+            raise ValueError("k_scale must not be a negative view")
         return (
             keys.data_ptr(),
             scale.data_ptr(),
@@ -1059,8 +1113,6 @@ class _CapacitySelectiveTopKPlan:
             engine.counts[rows:].zero_()
 
     def _prepare_layer_inputs(self, keys, key=None, *, warmup=False):
-        from ._topk_runtime import _current_stream
-
         if key is None:
             key = self._pool_key(keys)
         self._engine = engine = self._engines[key]
@@ -1214,8 +1266,6 @@ class _CapacitySelectiveTopKPlan:
                 or not out.is_contiguous()
             ):
                 raise ValueError("out must be contiguous CUDA int32 [Q, top_k]")
-            from ._topk_runtime import _byte_range, _overlap
-
             if _overlap(_byte_range(out), _byte_range(k_scale)):
                 raise ValueError("out must not overlap k_scale")
         if not self._step_prepared:
@@ -1236,13 +1286,8 @@ class _CapacitySelectiveTopKPlan:
                 q_scale = q_scale.view(torch.int32).reshape(q.shape[:2])
             if q_scale.dtype != torch.int32 or q_scale.shape != q.shape[:2]:
                 raise ValueError("q_scale must be int32 [R,H] or UE8M0 bytes [R,H,4]")
-            if out is not None:
-                from ._topk_runtime import _byte_range, _overlap
-
-                if isinstance(out, torch.Tensor) and _overlap(
-                    _byte_range(out), _byte_range(q_scale)
-                ):
-                    raise ValueError("out must not overlap q_scale")
+            if out is not None and _overlap(_byte_range(out), _byte_range(q_scale)):
+                raise ValueError("out must not overlap q_scale")
             self._state.q_scale_input = q_scale
         if self._candidate_capacity:
             if (
@@ -1255,13 +1300,10 @@ class _CapacitySelectiveTopKPlan:
                 raise ValueError(
                     "candidate_blocks must be contiguous CUDA int32 [Q, 2048]"
                 )
-            if out is not None:
-                from ._topk_runtime import _byte_range, _overlap
-
-                if _overlap(_byte_range(out), _byte_range(candidate_blocks)):
-                    raise ValueError("out must not overlap candidate_blocks")
-            from ._topk_runtime import _byte_range, _overlap
-
+            if out is not None and _overlap(
+                _byte_range(out), _byte_range(candidate_blocks)
+            ):
+                raise ValueError("out must not overlap candidate_blocks")
             if candidate_blocks.numel() and (
                 candidate_blocks.data_ptr() != self._candidate_input.data_ptr()
             ):
@@ -1507,23 +1549,29 @@ class _CapacitySelectiveTopKPlan:
             self._guard_key_capacity(key)
             self._prepare_layer_inputs(kv_fused, key)
             engine = self._engine
-            stages = engine.stages
-            direct = None
-            if out is not None and out.data_ptr() != selected.data_ptr():
-                direct = self._output_stages(out)
-            if direct is not None:
-                engine.stages = direct
-            try:
-                if candidate_blocks is None:
-                    engine.run()
-                else:
-                    engine.run(candidate_blocks)
-            finally:
-                # An offer selected during the run replaces the stages, and
-                # its stages write the shared output.
-                wrote_out = direct is not None and engine.stages is direct
-                if wrote_out:
-                    engine.stages = stages
+            runners = None
+            if (
+                out is not None
+                and out.data_ptr() != selected.data_ptr()
+                and candidate_blocks is None
+                and self._rows_bindable
+                and out.shape[0] == self._capacity.max_chunk_size
+                and out.data_ptr() % 16 == 0
+                and not out.is_neg()
+            ):
+                if self._ensure_prefill_candidate is not None and getattr(
+                    engine, "_prims_banked_candidates", False
+                ):
+                    self._ensure_prefill_candidate(engine)
+                runners = self._output_runners(engine, out)
+            wrote_out = runners is not None
+            if runners is not None:
+                for run_stage, takes_out in runners:
+                    run_stage(out) if takes_out else run_stage()
+            elif candidate_blocks is None:
+                engine.run()
+            else:
+                engine.run(candidate_blocks)
             self._localize_indices()
             if self._scores is not None:
                 scores = self._scores[: q.shape[0]]
@@ -1542,72 +1590,36 @@ class _CapacitySelectiveTopKPlan:
         indices = selected if out is None else out
         return indices if self._scores is None else (indices, scores)
 
-    def _output_stages(self, out):
-        """Return the bound stages with ``out`` as their output, or None.
-
-        Only a step whose Q fills the capacity binds the full shared output,
-        so only then may every stage write ``out`` instead. The stages are
-        compiled for 16-byte aligned tensors, so an output at another
-        alignment keeps the copy. Plans that do not rebind rows (packed,
-        candidate publishers and consumers) and stages that read the output
-        under another layout keep the copy.
-        """
-        engine = self._engine
+    def _output_runners(self, engine, out):
+        """Return cached per-stage direct-out launchers for ``engine``, or None."""
+        stages = engine.stages
+        cached = getattr(engine, "_direct_out_cache", None)
         if (
-            not self._rows_bindable
-            or out.shape[0] != self._capacity.max_chunk_size
-            or out.data_ptr() % 16
-            or out.is_neg()
+            cached is not None
+            and cached[0] is engine.output
+            and len(cached[1]) == len(stages)
+            and all(a is b for a, (_, b) in zip(cached[1], stages, strict=True))
         ):
+            compiled = cached[2]
+        else:
+            compiled = _compile_output_runners(engine)
+            engine._direct_out_cache = (
+                engine.output,
+                tuple(stage for _, stage in stages),
+                compiled,
+            )
+        if compiled is None or (out.dtype, out.shape, out.stride()) != compiled[0]:
             return None
-        from dataclasses import replace
-        from cutlass import testing
-
-        # Bind per call: cached stages would keep the caller's out alive after
-        # the caller drops it. A captured graph keeps only the launch addresses.
-        output = engine.output
-        low = output.data_ptr()
-        bounds = (low, low + output.numel() * output.element_size())
-
-        def rebase(arg):
-            return _rebase_output(arg, out, bounds)
-
-        try:
-            stages = [
-                (
-                    name,
-                    replace(
-                        stage,
-                        arguments=testing.JitArguments(
-                            *rebase(stage.arguments.args),
-                            **{
-                                field: rebase(value)
-                                for field, value in stage.arguments.kwargs.items()
-                            },
-                        ),
-                    ),
-                )
-                for name, stage in engine.stages
-            ]
-        except LookupError:
-            stages = None
-        return stages
+        return compiled[1]
 
     def _check_output(self, q, weights, kv_fused, out):
-        from ._topk_runtime import _byte_range, _overlap
-
         selected = self._selected[: q.shape[0]]
-        if out is not None:
-            if out.data_ptr() != selected.data_ptr():
-                bounds = _byte_range(out)
-                static_overlap = self._overlaps_plan(bounds)
-                inputs = tuple(
-                    _byte_range(tensor)
-                    for tensor in (q, weights, kv_fused, *self._state.step_prefixes)
-                    if isinstance(tensor, torch.Tensor)
-                )
-                if static_overlap or any(_overlap(bounds, other) for other in inputs):
-                    raise ValueError(
-                        "out must not overlap inputs or plan-owned storage"
-                    )
+        if out is not None and out.data_ptr() != selected.data_ptr():
+            bounds = _byte_range(out)
+            if self._overlaps_plan(bounds) or any(
+                _overlap(bounds, _byte_range(t))
+                for t in (q, weights, kv_fused, *self._state.step_prefixes)
+                if isinstance(t, torch.Tensor)
+            ):
+                raise ValueError("out must not overlap inputs or plan-owned storage")
         return selected

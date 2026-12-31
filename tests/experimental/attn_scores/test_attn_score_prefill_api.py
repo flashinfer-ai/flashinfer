@@ -500,6 +500,51 @@ def test_prefill_returns_scores_for_direct_out():
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_direct_out_reuses_distinct_buffers_eager_and_graphed(backend):
+    case = prefill_case(64, 4096, 4, seed=75)
+    wrapper = make_wrapper(backend, case, top_k=512)
+    shared = run_eager(wrapper, case)
+    shared.fill_(-1)
+    args = (case.q, case.weights, case.keys)
+
+    out1, out2 = torch.empty_like(shared), torch.empty_like(shared)
+    assert wrapper.run(*args, k_scale=case.key_scales, out=out1) is out1
+    assert wrapper.run(*args, k_scale=case.key_scales, out=out2) is out2
+    torch.cuda.synchronize()
+    assert (shared == -1).all()
+    check_result(wrapper, out1, case, 512)
+    check_result(wrapper, out2, case, 512)
+    released = weakref.ref(out1)
+    del out1
+    assert released() is None
+
+    graph_out = torch.empty_like(shared)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        assert wrapper.run(*args, k_scale=case.key_scales, out=graph_out) is graph_out
+    case.kv_indptr[-1] = 2048
+    graph.replay()
+    torch.cuda.synchronize()
+    assert (shared == -1).all()
+    check_result(wrapper, graph_out, case, 512, live_tokens=2048)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_negative_k_scale_view_rejected_before_launch(backend):
+    case = serving_case(seed=14)
+    wrapper = make_wrapper(backend, case)
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    neg_scale = torch._neg_view(-case.key_scales)
+    assert neg_scale.is_contiguous() and neg_scale.is_neg()
+    with pytest.raises(ValueError, match="k_scale must not be a negative view"):
+        wrapper.prepare_pool(case.keys, k_scale=neg_scale)
+    with pytest.raises(ValueError, match="k_scale must not be a negative view"):
+        wrapper.run(case.q, case.weights, case.keys, k_scale=neg_scale)
+    check_result(wrapper, run_eager(wrapper, case), case)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_negative_prefix_views_use_logical_values(backend):
     case = serving_case(seed=13)
     wrapper = make_wrapper(backend, case)

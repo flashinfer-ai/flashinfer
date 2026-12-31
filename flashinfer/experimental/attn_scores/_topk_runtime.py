@@ -14,6 +14,7 @@
 """Shared capture, validation and compilation boundaries for MQA TopK."""
 
 from __future__ import annotations
+from bisect import bisect_left
 import importlib.util
 from typing import Any, Tuple
 import torch
@@ -53,6 +54,9 @@ _STREAM_CACHE: dict[Tuple[int, int], Any] = {}
 
 def _byte_range(tensor: torch.Tensor) -> Tuple[int, int]:
     """Return the occupied positive-stride byte interval for alias checks."""
+    begin = tensor.data_ptr()
+    if tensor.is_contiguous():
+        return (begin, begin + max(1, tensor.numel()) * tensor.element_size())
     elements = 1
     if tensor.numel() != 0:
         elements += sum(
@@ -61,7 +65,6 @@ def _byte_range(tensor: torch.Tensor) -> Tuple[int, int]:
                 for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
             )
         )
-    begin = tensor.data_ptr()
     return (begin, begin + elements * tensor.element_size())
 
 
@@ -86,8 +89,6 @@ def _merge_byte_ranges(tensors: Any) -> Tuple[Tuple[int, int], ...]:
 def _overlaps_ranges(
     bounds: Tuple[int, int], ranges: Tuple[Tuple[int, int], ...]
 ) -> bool:
-    from bisect import bisect_left
-
     index = bisect_left(ranges, (bounds[1],))
     return index > 0 and _overlap(bounds, ranges[index - 1])
 

@@ -18,7 +18,7 @@ from dataclasses import replace
 import cutlass.cute as cute
 import torch
 
-from flashinfer.autotuner import AutoTuner
+from flashinfer.autotuner import AutoTuner, autotuner as _autotuner_mod
 
 from .attn_score_compile_cache import (
     _decode_compile_spec,
@@ -141,16 +141,38 @@ def _select_prefill_offer(engine, *, lookup_only):
     select_prefill_candidate(engine, choice)
 
 
-def run_prefill_candidate(engine, *, lookup_only=False):
-    """Select a joint sampler and candidate plan with recovery included in tuning."""
+def ensure_prefill_candidate(engine, *, lookup_only=False):
+    """Select the active prefill candidate chain when tuner sources change."""
     if not torch.cuda.is_current_stream_capturing() and engine._candidate_choices:
         tuner = AutoTuner.get()
-        if tuner.is_tuning_mode or not getattr(
-            engine, "_candidate_offer_selected", False
+        generation = _autotuner_mod._winner_sources_generation
+        v2_local = tuner._v2_local
+        transient = (
+            tuner._has_active_tactic_overrides()
+            or tuner._active_managed_store is not None
+            or v2_local.replay_report is not None
+            or v2_local.strict_replay
+        )
+        if (
+            tuner.is_tuning_mode
+            or transient
+            or getattr(engine, "_candidate_offer_generation", None) != generation
         ):
             _select_prefill_offer(engine, lookup_only=lookup_only)
-            if not (lookup_only and tuner.is_tuning_mode):
-                engine._candidate_offer_selected = True
+            engine._candidate_offer_generation = (
+                None
+                if transient or (lookup_only and tuner.is_tuning_mode)
+                else (
+                    _autotuner_mod._winner_sources_generation
+                    if tuner.is_tuning_mode
+                    else generation
+                )
+            )
+
+
+def run_prefill_candidate(engine, *, lookup_only=False):
+    """Select a joint sampler and candidate plan with recovery included in tuning."""
+    ensure_prefill_candidate(engine, lookup_only=lookup_only)
     for _, stage in engine.stages:
         stage.run()
     return engine.output
