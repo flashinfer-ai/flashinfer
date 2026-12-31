@@ -135,6 +135,10 @@ def _gemm_fp8_nt_groupwise_fingerprint(
 ) -> str:
     from ..gemm.batch_invariant.spec import spec_fingerprint
 
+    if K <= 0 or K % 128:
+        raise ValueError(
+            f"fingerprint('gemm_fp8_nt_groupwise'): K {K} must be a positive multiple of 128"
+        )
     return spec_fingerprint(
         K, _out_fmt(out_dtype, "gemm_fp8_nt_groupwise"), 1, "e4m3_bs"
     )

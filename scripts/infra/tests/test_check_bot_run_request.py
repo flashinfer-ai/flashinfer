@@ -522,6 +522,71 @@ class TransportTests(unittest.TestCase):
             [c.args[2]["state"] for c in self.publisher.request.call_args_list],
         )
 
+        self.publisher.request.reset_mock()
+        self.client.shared_head.side_effect = [
+            False,
+            gate.TargetSelectionError("incomplete head lookup"),
+        ]
+        self.assertEqual("evidence_error", gate.run_pr(self.client, 42).reason)
+        self.assertEqual(
+            ["pending", "success", "error"],
+            [c.args[2]["state"] for c in self.publisher.request.call_args_list],
+        )
+
+    def test_shared_head_follows_pages_and_rejects_incomplete_data(self):
+        client = gate.Client("upstream/flashinfer")
+        head = "a" * 40
+
+        def page(number, more, sha=head):
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "nodes": [{"number": number, "headRefOid": sha}],
+                            "pageInfo": {
+                                "hasNextPage": more,
+                                "endCursor": "next" if more else None,
+                            },
+                        }
+                    }
+                }
+            }
+
+        pr = {"number": 42, "head": {"sha": head}}
+        with (
+            patch.object(
+                gate.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CalledProcessError(1, ["gh", "api", "graphql"]),
+                    Mock(stdout=json.dumps(page(42, True))),
+                    Mock(stdout=json.dumps(page(43, False))),
+                ],
+            ) as run,
+            patch.object(gate.time, "sleep"),
+        ):
+            self.assertTrue(client.shared_head(pr))
+        self.assertEqual(
+            [None, None, "next"],
+            [
+                json.loads(call.kwargs["input"])["variables"]["cursor"]
+                for call in run.call_args_list
+            ],
+        )
+        client.request = Mock(return_value=page(42, False))
+        self.assertFalse(client.shared_head(pr))
+        client.request = Mock(return_value=page(44, False, sha="b" * 40))
+        with self.assertRaises(gate.TargetSelectionError):
+            client.shared_head(pr)
+        malformed = page(42, False)
+        malformed["data"]["repository"]["pullRequests"]["nodes"] = {}
+        client.request = Mock(side_effect=[page(42, True), malformed])
+        with self.assertRaises(gate.TargetSelectionError):
+            client.shared_head(pr)
+        client.request = Mock(return_value={**page(42, False), "errors": [{}]})
+        with self.assertRaises(gate.TargetSelectionError):
+            client.shared_head(pr)
+
     def test_pinned_compare_and_comment_pagination(self):
         client = gate.Client("upstream/flashinfer")
         client.request = Mock(

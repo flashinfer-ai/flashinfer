@@ -573,6 +573,16 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
         mm_bf16_batch_invariant(
             a, b, bias=torch.zeros(4096, dtype=torch.float32, device="cuda")
         )
+    # A lazy negative view's storage holds the opposite sign (a check every cuDNN GEMM class shares).
+    bias = torch.ones(4096, dtype=torch.bfloat16, device="cuda")
+    for name, run in (
+        ("A", lambda: bi_mm(torch._neg_view(a), b)),
+        ("bias", lambda: bi_mm(a, b, bias=torch._neg_view(bias))),
+    ):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match=f"{name} with the negative bit"
+        ):
+            run()
 
 
 @needs_device

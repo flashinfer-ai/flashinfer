@@ -23,16 +23,16 @@ from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
     parametrize_product,
 )
-from tests.utils.test_helpers.pdl import late_store
 
 import flashinfer
 from flashinfer.jit import env as jit_env
 from flashinfer.jit.core import gen_jit_spec
 from flashinfer.utils import device_support_pdl
-from tests.trace.test_helpers.pdl_race import (
+from tests.utils.test_helpers.pdl import (
     PDL_REPEATS,
     PDL_SPIN_CYCLES,
     assert_bitwise,
+    late_store,
     pdl_launcher,
     pdl_race_module,
     skip_unless_pdl,

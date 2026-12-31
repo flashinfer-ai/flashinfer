@@ -209,8 +209,8 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
 @pytest.mark.parametrize("length", [8192, 16384])
 def test_long_split_replay_with_one_persistent_head(route, length):
     """Changing one head's gates on a captured call must change the device decision."""
-    if _arch() not in ("sm_103a", "sm_107a"):
-        pytest.skip("the long H40 route requires SM103 or SM107")
+    if _arch() not in ("sm_100a", "sm_103a", "sm_107a"):
+        pytest.skip("the long H40 route requires SM100, SM103 or SM107")
     lengths, heads = [length], 40
     route(True)
     launch = _launch(lengths, heads)
@@ -370,22 +370,37 @@ def test_two_routed_calls_of_one_capture_take_buffers_of_the_graph(route):
 
 
 def test_three_way_probe_preserves_csr_and_guard():
-    """Only eligible record-cut tables can switch to three active rows per head."""
-    if _arch() != "sm_103a":
-        pytest.skip("the three-way split targets SM103")
+    """Only eligible H40 tables can switch to three active rows per head."""
+    arch = _arch()
+    if arch not in ("sm_100a", "sm_103a"):
+        pytest.skip("the three-way split targets SM100 and SM103")
     device = bw._device()
+    default_grid = 148 if arch == "sm_100a" else 152
+    other_grid = 152 if arch == "sm_100a" else 148
+    factor = 6 if arch == "sm_100a" else 10
     g = torch.full((14337, 40), 0.985, device=device, dtype=torch.float32)
-    ctab = torch.arange(800, device=device, dtype=torch.int32)
+    g_mid = torch.full((22529, 40), 0.994, device=device, dtype=torch.float32)
+    ctab = torch.arange(1400, device=device, dtype=torch.int32)
     out = torch.empty_like(ctab)
     mode = torch.empty(1, device=device, dtype=torch.int32)
     flags = torch.empty_like(mode)
 
-    def check(length, expected, *, rows=152, grid=152, guard=3, **kwargs):
+    def check(
+        length,
+        expected,
+        *,
+        rows=default_grid,
+        grid=default_grid,
+        guard=3,
+        gate=g,
+        bound=None,
+        **kwargs,
+    ):
         csr = 4 * rows
         size = csr + grid + 1 + guard
         out.fill_(-1)
         pkg._zx_probe.zx_probe(
-            g.data_ptr(),
+            gate.data_ptr(),
             ctab.data_ptr(),
             size,
             out.data_ptr(),
@@ -399,10 +414,10 @@ def test_three_way_probe_preserves_csr_and_guard():
             total=length,
             window=64,
             windows=8,
-            bound=-945684 * 64 * 10 // length,
+            bound=(-945684 * 64 * factor // length) if bound is None else bound,
             csr_at=csr,
             csr_words=grid + 1,
-            arch=_arch(),
+            arch=arch,
             device_index=device.index or 0,
             stream=torch.cuda.current_stream().cuda_stream,
             **kwargs,
@@ -427,39 +442,80 @@ def test_three_way_probe_preserves_csr_and_guard():
     check(8191, False, record_cuts=True)
     check(14337, False, record_cuts=True)
     check(8192, False, record_cuts=True, rows=119)
-    check(8192, False, record_cuts=True, grid=151)
+    check(8192, False, record_cuts=True, grid=default_grid - 1)
+    check(8192, False, record_cuts=True, grid=other_grid)
     check(8192, False, record_cuts=True, guard=4)
+    if arch == "sm_100a":
+        # Seven-piece two-wave SM100 plans (280 rows, record_cuts=False) also
+        # switch to three rows per head on mid-range decays.
+        check(18432, True, rows=280, gate=g_mid, bound=-23500)
+        check(21504, True, rows=280, gate=g_mid, bound=-14073)
+        check(22528, True, rows=280, gate=g_mid, bound=-13434)
+        check(22529, False, rows=280, gate=g_mid, bound=-13434)
+        check(18432, False, rows=296, gate=g_mid, bound=-23500)
+        check(18432, False, rows=280, record_cuts=True, gate=g_mid, bound=-23500)
+        check(18432, False, rows=280, grid=other_grid, gate=g_mid, bound=-23500)
+        check(18432, False, rows=280, guard=4, gate=g_mid, bound=-23500)
 
 
 @needs_cudnn
 def test_three_way_split_replay(route):
     """Change a single head across all three paths without recapturing the graph."""
-    if _arch() != "sm_103a" or loader.sm_count(bw._device().index or 0) != 152:
-        pytest.skip("the three-way split targets a 152-SM SM103 grid")
-    lengths = [8192]
-    launch = _routed(lengths, 40, route)
-    assert launch.flags & loader.V6_FLAG_RECORD_CUTS
-    inputs = bw._inputs(lengths, 40, [1], seed=43)
-    inputs["g"].fill_(0.95)
-    bw._call(inputs, "cake")
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out, state = bw._call(inputs, "cake")
+    arch = _arch()
+    expected_sm = {"sm_100a": 148, "sm_103a": 152}.get(arch)
+    if expected_sm is None or loader.sm_count(bw._device().index or 0) != expected_sm:
+        pytest.skip("the three-way split targets a 148-SM SM100 or 152-SM SM103 grid")
+    cases = [
+        (
+            [8192],
+            True,
+            (
+                (0, 8192, 0.985, 0, 120),
+                (0, 2048, 0.9999, 0, 120),
+                (6144, 8192, 0.9999, 0, None),
+                (0, 8192, 0.9999, 1, 0),
+                (0, 8192, 0.95, 0, None),
+            ),
+        )
+    ]
+    if arch == "sm_100a":
+        cases.append(
+            (
+                [18432],
+                False,
+                (
+                    (0, 18432, 0.994, 0, 120),
+                    (0, 18432, 0.9999, 1, 0),
+                    (0, 18432, 0.95, 0, None),
+                ),
+            )
+        )
     raw = torch.cuda.current_stream().cuda_stream
-    for start, end, gate, mode, active in (
-        (0, 8192, 0.985, 0, 120),
-        (0, 2048, 0.9999, 0, 120),
-        (6144, 8192, 0.9999, 0, launch.num_items),
-        (0, 8192, 0.9999, 1, 0),
-        (0, 8192, 0.95, 0, launch.num_items),
-    ):
+    for lengths, expect_record_cuts, transitions in cases:
+        launch = _routed(lengths, 40, route)
+        assert bool(launch.flags & loader.V6_FLAG_RECORD_CUTS) is expect_record_cuts
+        inputs = bw._inputs(lengths, 40, [1], seed=43)
         inputs["g"].fill_(0.95)
-        inputs["g"][start:end, -1] = gate
-        graph.replay()
-        eager_out, eager_state = bw._call(inputs, "cake")
-        assert _mode(launch) == mode
-        buf = pkg._ZX_BUFS_EAGER[(bw._device().index or 0, raw)]
-        assert buf.ctab[4 * launch.num_items + launch.grid].item() == active
-        assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
-        ref_out, ref_state = bw._call(inputs, "cudnn")
-        _check_all(out, state, ref_out, ref_state, lengths, f"{start}:{end} g={gate}")
+        bw._call(inputs, "cake")
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, state = bw._call(inputs, "cake")
+        for start, end, gate, mode, active in transitions:
+            want_active = launch.num_items if active is None else active
+            inputs["g"].fill_(0.95)
+            inputs["g"][start:end, -1] = gate
+            graph.replay()
+            eager_out, eager_state = bw._call(inputs, "cake")
+            assert _mode(launch) == mode
+            buf = pkg._ZX_BUFS_EAGER[(bw._device().index or 0, raw)]
+            assert buf.ctab[4 * launch.num_items + launch.grid].item() == want_active
+            assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+            ref_out, ref_state = bw._call(inputs, "cudnn")
+            _check_all(
+                out,
+                state,
+                ref_out,
+                ref_state,
+                lengths,
+                f"T={lengths[0]} {start}:{end} g={gate}",
+            )

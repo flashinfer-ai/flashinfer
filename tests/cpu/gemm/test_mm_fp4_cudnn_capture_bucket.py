@@ -142,12 +142,20 @@ def sm121_fp4(request, monkeypatch):
 
     k = 256
     block_size = 16 if use_nvfp4 else 32
+
+    # Scales in the 128x4 layout the quantizer returns and mm_fp4 reads: rows
+    # padded to a multiple of 128 (k // block_size is already a multiple of 4).
+    # Linear (m, k // block_size) scales at m = 129 are shorter than that layout,
+    # so the storage check would skip cuDNN.
+    def padded_rows(rows):
+        return (rows + 127) // 128 * 128
+
     run = functools.partial(
         mm_fp4,
         torch.zeros((m, k // 2), dtype=torch.uint8),
         torch.zeros((n, k // 2), dtype=torch.uint8).T,
-        torch.zeros((m, k // block_size), dtype=torch.uint8),
-        torch.zeros((n, k // block_size), dtype=torch.uint8).T,
+        torch.zeros((padded_rows(m), k // block_size), dtype=torch.uint8),
+        torch.zeros((padded_rows(n), k // block_size), dtype=torch.uint8).T,
         alpha=torch.ones(1) if use_nvfp4 else None,
         out_dtype=out_dtype,
         out=torch.empty((m, n), dtype=out_dtype),

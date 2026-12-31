@@ -5,7 +5,7 @@ tactic runner and the bodies of the flat trtllm / cutlass MoE APIs that ``core``
 
 import functools
 import torch
-from .prepare import W4A16_SM80_TACTICS, _w4a16_sm80_geometry
+from .prepare import W4A16_SM80_TACTICS, _sm80_wide_scales, _w4a16_sm80_geometry
 from .shared.validation import resolve_moe_act_sf_layout
 from .trtllm_gen_routing import (
     _check_trtllm_gen_routing_supported,
@@ -46,10 +46,14 @@ from .core import (
 
 @functools.cache
 def _w4a16_moe_sm80_module(
-    nvfp4_4over6_config=None, disable_fp4_quant_fast_math=False, act=None, f16=False
+    nvfp4_4over6_config=None,
+    disable_fp4_quant_fast_math=False,
+    act=None,
+    f16=False,
+    wide=False,
 ):
     return gen_w4a16_moe_sm80_module(
-        nvfp4_4over6_config, disable_fp4_quant_fast_math, act, f16
+        nvfp4_4over6_config, disable_fp4_quant_fast_math, act, f16, wide=wide
     ).build_and_load()
 
 
@@ -159,7 +163,7 @@ def _w4a16_moe_sm80(
     x, topk_ids, topk_weights, r1, alpha1, r2, alpha2, out, intermediate_size, gated,
     tactic=-1, x_scale=None, fc2_scale=None, fc2_den=None, slot_experts=None,
     per_token_scale=None, sf_swizzled=False, nvfp4_4over6_config=None,
-    disable_fp4_quant_fast_math=False, ext=None,
+    disable_fp4_quant_fast_math=False, ext=None, wide=False,
 ) -> torch.Tensor:  # fmt: skip
     """SM80 W4A16 MoE for NVFP4 weights on SM8x (prep routing, GEMM1 with the activation, GEMM2
     and the top-k sum) at ``tactic`` of ``W4A16_SM80_TACTICS`` (-1: row tile 64). ``x``: BF16 or
@@ -175,7 +179,9 @@ def _w4a16_moe_sm80(
     ``slot_experts`` they are slots, ``slot_experts[slot]`` their experts. ``out``: the top-k sum
     [tokens, K], or None to return GEMM2's rows [tokens * top_k, K] in (token, k) order. The
     NVFP4 activation quantizers run the 4over6 ``nvfp4_4over6_config`` (or the standard one),
-    without fast math if ``disable_fp4_quant_fast_math``. ``ext``: a ``_Sm80EpilogueExt``."""
+    without fast math if ``disable_fp4_quant_fast_math``. ``ext``: a ``_Sm80EpilogueExt``.
+    ``wide``: ``r1`` and ``r2`` hold BF16-exponent block scales (``prepare_sm80_mxfp4_weights``),
+    for BF16 only."""
     _check_sm80_device(
         x, topk_ids, topk_weights, r1, alpha1, r2, alpha2, out, x_scale, fc2_scale,
         fc2_den, slot_experts, per_token_scale, *(vars(ext).values() if ext else ()),
@@ -247,8 +253,13 @@ def _w4a16_moe_sm80(
     y = rest.pop(0).view(m, hidden) if finalize else y
     act = rest[0].view(xrows, hidden) if dq else x
     f16 = xt == torch.float16
+    if wide and f16:
+        raise ValueError(
+            "On SM8x FP16 activations take at most 30 binades of block scales per expert; these "
+            "packed weights hold more (prepare_sm80_mxfp4_weights): use BF16."
+        )
     module = _w4a16_moe_sm80_module(
-        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16
+        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, wide
     )
     xa = None if ext is None else int(ext.act)  # the extension module's activation
     m1 = m2 = module
@@ -256,7 +267,7 @@ def _w4a16_moe_sm80(
     g1, g2 = (None, None) if ext is None else ext.gemms(m, w16)
     if (g1, g2) != (None, None):
         mx = _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
         )
         m1, e1 = (mx, g1) if g1 is not None else (m1, e1)
         m2, e2 = (mx, g2) if g2 is not None else (m2, e2)
@@ -295,7 +306,9 @@ def _w4a16_moe_sm80(
             )
     # MX inputs: the extension module's prep
     (
-        _w4a16_moe_sm80_module(nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16)
+        _w4a16_moe_sm80_module(
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
+        )
         if xf
         else module
     ).prep(
@@ -315,7 +328,9 @@ def _w4a16_moe_sm80(
     rs2 = row_scales[0].view(torch.float32) if pt else None
     if ext is not None and ext.fq:  # GEMM2's MX or FP8 input, in place
         f4 = ext.fq == 4  # FP8 per row: rs2 alpha2 over the row's quant scale
-        _w4a16_moe_sm80_module(nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16).row_mx(
+        _w4a16_moe_sm80_module(
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
+        ).row_mx(
             blocked, meta, row_tile, max_blocks, ext.fq, alpha2 if f4 else ext.fq_inv,
             rs2 if f4 else None,
         )  # fmt: skip
@@ -325,7 +340,7 @@ def _w4a16_moe_sm80(
             module
             if fo is None
             else _w4a16_moe_sm80_module(
-                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16
+                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, wide
             )
         )
         rq.row_quant(
@@ -428,9 +443,10 @@ class _W4A16Sm80Runner(TunableRunner):
 
     def __init__(
         self, intermediate_size, gated, sf_swizzled=False, nvfp4_4over6_config=None,
-        disable_fp4_quant_fast_math=False, ext=None,
+        disable_fp4_quant_fast_math=False, ext=None, wide=False,
     ):  # fmt: skip
         self.intermediate_size, self.gated, self.ext = intermediate_size, gated, ext
+        self.wide = wide  # the packed weights' block-scale encoding
         self.sf_swizzled, self.nvfp4_4over6_config, self.disable_fp4_quant_fast_math = (
             sf_swizzled,
             nvfp4_4over6_config,
@@ -448,6 +464,7 @@ class _W4A16Sm80Runner(TunableRunner):
                 nvfp4_4over6_key,
                 self.disable_fp4_quant_fast_math,
                 ext,
+                self.wide,
             )
         )
 
@@ -464,6 +481,7 @@ class _W4A16Sm80Runner(TunableRunner):
             inputs[0].dtype,
             out,
             pe,
+            self.wide,
         )
 
     def get_valid_tactics(self, inputs, profile) -> List[Tuple[int, int, int]]:
@@ -475,6 +493,7 @@ class _W4A16Sm80Runner(TunableRunner):
             *inputs[:8], self.intermediate_size, self.gated, tactic, *inputs[8:],
             sf_swizzled=self.sf_swizzled, nvfp4_4over6_config=self.nvfp4_4over6_config,
             disable_fp4_quant_fast_math=self.disable_fp4_quant_fast_math, ext=self.ext,
+            wide=self.wide,
         )  # fmt: skip
 
 
@@ -498,9 +517,10 @@ def _sm80_moe(
     experts = r1.shape[0]
     hidden = (ext or _Sm80EpilogueExt(0)).hidden(x)
     rows1 = intermediate_size * (2 if gated else 1)
+    wide = _sm80_wide_scales(r1, rows1, hidden, gated)
     expected = (
-        (experts, _w4a16_sm80_geometry(rows1, hidden, gated)[3]),
-        (experts, _w4a16_sm80_geometry(hidden, intermediate_size, False)[3]),
+        (experts, _w4a16_sm80_geometry(rows1, hidden, gated, wide)[3]),
+        (experts, _w4a16_sm80_geometry(hidden, intermediate_size, False, wide)[3]),
     )
     if (
         (tuple(r1.shape), tuple(r2.shape)) != expected
@@ -527,6 +547,7 @@ def _sm80_moe(
         sf_swizzled,
         nvfp4_4over6_config,
         disable_fp4_quant_fast_math,
+        wide=wide,
     )
     if tactic is None:  # the profiles do not write fc2_out
         x_fmt = 0 if ext is None else ext.x_fmt

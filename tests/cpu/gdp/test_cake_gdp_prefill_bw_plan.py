@@ -1910,7 +1910,9 @@ def test_cut_batches_take_the_sequence_slots(arch, monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("arch,sm,pieces", [("sm_103a", 152, 3), ("sm_107a", 212, 5)])
+@pytest.mark.parametrize(
+    "arch,sm,pieces", [("sm_100a", 148, 3), ("sm_103a", 152, 3), ("sm_107a", 212, 5)]
+)
 def test_checkpoint_prefix_layout(arch, sm, pieces):
     """Check the two item tables, workspace reuse and an incomplete final block."""
     split = cake_package("cake_gdp", "cake_checkpoint_split")
@@ -1953,7 +1955,9 @@ def test_checkpoint_prefix_layout(arch, sm, pieces):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("arch,sm", [("sm_103a", 152), ("sm_107a", 212)])
+@pytest.mark.parametrize(
+    "arch,sm", [("sm_100a", 148), ("sm_103a", 152), ("sm_107a", 212)]
+)
 def test_isolated_checkpoint_layout(arch, sm):
     split = cake_package("cake_gdp", "cake_checkpoint_split")
     for total in (16384, 16385, 32768, 65535, 131071, 262144):
