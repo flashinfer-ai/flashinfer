@@ -178,7 +178,7 @@ class Sm12xMoETpLayer:
             return {
                 "version": 1,
                 "kind": "tp",
-                "fc1": {"tile": [fc1_bm, fc1_bn], "gather": False},
+                "fc1": {"tile": [fc1_bm, fc1_bn], "gather": gather},
                 "fc2": {"bm": 128, "release_columns": cfg.hidden_size // num_bands},
             }
         bm, width = _select_fc2_tactic(

@@ -8,6 +8,8 @@ from typing import Dict, List, Optional, Tuple, Type
 
 import cutlass
 import cutlass.cute as cute
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cuda.bindings import driver as cuda_drv
 import torch
 import torch.distributed as dist
@@ -33,8 +35,11 @@ _WAIT_GEQ = cuda_drv.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ.value
 _WRITE_DEFAULT = cuda_drv.CUstreamWriteValue_flags.CU_STREAM_WRITE_VALUE_DEFAULT.value
 
 CE_ADD_DEFAULT_CTAS = 8
+CE_ADD_IDLE_CTAS = 64
 CE_ADD_THREADS = 512
 CE_RING_FLAG_STRIDE_BYTES = 128
+CE_PIPED_MAX_BANDS = 4
+CE_PIPED_MAX_DEPTH = 4
 
 
 class RingAddMode(enum.Enum):
@@ -334,6 +339,100 @@ def _get_ring_add_kernels(
     return ops
 
 
+@dsl_user_op
+def _ld_acquire_sys_u32(addr: cutlass.Int64, *, loc=None, ip=None) -> cutlass.Int32:
+    return cutlass.Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.acquire.sys.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_volatile_u32(addr: cutlass.Int64, val: cutlass.Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [addr.ir_value(loc=loc, ip=ip), val.ir_value(loc=loc, ip=ip)],
+        "st.volatile.global.u32 [$0], $1;",
+        "l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+class BinaryWaitClearOp:
+    """Single-thread SM120 binary flag spin-wait and volatile clear."""
+
+    @cute.jit
+    def __call__(self, flag_addr: cutlass.Int64, stream):
+        self.kernel(flag_addr).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(self, flag_addr: cutlass.Int64):
+        i32 = cutlass.Int32
+        tidx, _, _ = cute.arch.thread_idx()
+        if tidx == i32(0):
+            val = _ld_acquire_sys_u32(flag_addr)
+            while val < i32(1):
+                val = _ld_acquire_sys_u32(flag_addr)
+            _st_volatile_u32(flag_addr, i32(0))
+
+
+_COMPILED_WAIT_CLEAR: Optional[object] = None
+
+
+def _get_binary_wait_clear_kernel(device: torch.device):
+    global _COMPILED_WAIT_CLEAR
+    if _COMPILED_WAIT_CLEAR is None:
+        stream = cuda_drv.CUstream(torch.cuda.current_stream(device).cuda_stream)
+        _COMPILED_WAIT_CLEAR = cute.compile(
+            BinaryWaitClearOp(), cutlass.Int64(0), stream
+        )
+    return _COMPILED_WAIT_CLEAR
+
+
+def _compute_piped_row_geometry(
+    t_work: int, world: int, slow_hops: int, w_big: int, depth: int
+) -> Tuple[List[int], List[int]]:
+    """Derive uneven row chunk boundaries and piece counts matching fabric slow hops."""
+    big = [False] * world
+    for h in range(world):
+        if (slow_hops >> h) & 1:
+            big[(h + 1) % world] = True
+            big[(h + 2) % world] = True
+    num_big = sum(1 for flag in big if flag)
+    even = num_big == 0 or num_big == world
+    wb = w_big
+    if not even and world > 2 * num_big:
+        cap = 2 * (world - num_big) // (world - 2 * num_big)
+        wb = min(wb, cap)
+    weights = [1 if even else (wb if big[c] else 1) for c in range(world)]
+    pieces = [depth if (even or big[c]) else 1 for c in range(world)]
+    total_w = sum(weights)
+    starts = [0] * (world + 1)
+    acc = 0
+    for c in range(world):
+        starts[c] = (t_work * acc) // total_w
+        acc += weights[c]
+    starts[world] = t_work
+    for c in range(world):
+        rlen = starts[c + 1] - starts[c]
+        if rlen < pieces[c]:
+            pieces[c] = max(1, rlen)
+    return starts, pieces
+
+
 def _split_rows(total_rows: int, num_pieces: int) -> List[Tuple[int, int]]:
     base = total_rows // num_pieces
     rem = total_rows % num_pieces
@@ -397,6 +496,7 @@ class CuteDslSm120PcieCeRingBase:
         ring_slots: int = 4,
         ce_add_ctas: int = CE_ADD_DEFAULT_CTAS,
         max_pieces: int = 4,
+        slow_hops: int = 0,
     ):
         self.group = group
         self.device = device
@@ -414,19 +514,8 @@ class CuteDslSm120PcieCeRingBase:
         self.ring_slots = int(ring_slots)
         self.ce_add_ctas = int(ce_add_ctas)
         self.max_pieces = int(max_pieces)
-        self.slot_bytes = ceil_div(int(max_slot_bytes), 256) * 256
-
-        self.ring_buf_ofs = 0
-        self.ring_ready_ofs = self.ring_slots * self.slot_bytes
-        self.ring_ack_ofs = (
-            self.ring_ready_ofs + self.ring_slots * CE_RING_FLAG_STRIDE_BYTES
-        )
-        self.ipc_slab_bytes = (
-            ceil_div(
-                self.ring_ack_ofs + self.ring_slots * CE_RING_FLAG_STRIDE_BYTES, 256
-            )
-            * 256
-        )
+        self.slow_hops = int(slow_hops)
+        self._init_slab_layout(int(max_slot_bytes))
 
         self._export = None
         self._opened: Dict[int, int] = {}
@@ -472,9 +561,8 @@ class CuteDslSm120PcieCeRingBase:
                         ptr = int(cudart.cudaIpcOpenMemHandle(entry["handle"]).value)
                         self._opened[peer] = ptr
                         self.peer_slab_ptrs[peer] = ptr
-                acc_parities = 2 if (self.NEEDS_LOCAL_ACC and self.world > 2) else 0
                 self.local_acc = torch.empty(
-                    (acc_parities, self.max_pieces, self.slot_bytes),
+                    self._local_acc_shape(),
                     dtype=torch.uint8,
                     device=device,
                 )
@@ -483,8 +571,9 @@ class CuteDslSm120PcieCeRingBase:
                 self.ops = _get_ring_add_kernels(
                     self.ce_add_ctas, device, self.REQUIRED_MODES
                 )
+                self._init_extra_kernels(device)
                 self._ev_pool: List[torch.cuda.Event] = [
-                    torch.cuda.Event() for _ in range(256)
+                    torch.cuda.Event() for _ in range(512)
                 ]
                 torch.cuda.synchronize(device)
             except Exception as exception:
@@ -500,6 +589,27 @@ class CuteDslSm120PcieCeRingBase:
             except Exception:
                 self.destroy()
                 raise
+
+    def _init_slab_layout(self, max_slot_bytes: int):
+        self.slot_bytes = ceil_div(max_slot_bytes, 256) * 256
+        self.ring_buf_ofs = 0
+        self.ring_ready_ofs = self.ring_slots * self.slot_bytes
+        self.ring_ack_ofs = (
+            self.ring_ready_ofs + self.ring_slots * CE_RING_FLAG_STRIDE_BYTES
+        )
+        self.ipc_slab_bytes = (
+            ceil_div(
+                self.ring_ack_ofs + self.ring_slots * CE_RING_FLAG_STRIDE_BYTES, 256
+            )
+            * 256
+        )
+
+    def _local_acc_shape(self) -> Tuple[int, ...]:
+        acc_parities = 2 if (self.NEEDS_LOCAL_ACC and self.world > 2) else 0
+        return (acc_parities, self.max_pieces, self.slot_bytes)
+
+    def _init_extra_kernels(self, device: torch.device):
+        del device
 
     def aliases_ipc(self, tensor: torch.Tensor) -> bool:
         if self._closed or not tensor.numel():
@@ -977,106 +1087,86 @@ class CuteDslSm120PcieCeAllReduceTp2Direct(CuteDslSm120PcieCeRingBase):
 
 
 class CuteDslSm120PcieCeAllReduceRing(CuteDslSm120PcieCeRingBase):
-    """Pipelined flat-ring ReduceScatter + zero-bounce CE->CE AllGather for TP4 and TP8."""
+    """Zero-ACK slow-hop-aware pipelined CE Ring AllReduce with step-outer band interleaving."""
 
     REQUIRED_MODES = tuple(RingAddMode)
 
-    def choose_num_pieces(self, transfer_bytes: int, num_bands: int) -> int:
-        k = super().choose_num_pieces(transfer_bytes, num_bands)
-        if k > self.ring_slots - 1:
-            raise ValueError(
-                f"zero-bounce AllGather requires ring_slots({self.ring_slots}) >= pieces+1({k + 1})"
-            )
-        return k
+    def _init_slab_layout(self, max_slot_bytes: int):
+        self.steps = 2 * (self.world - 1)
+        self.slot_bytes = ceil_div(max_slot_bytes, 4096) * 4096
+        num_flags = CE_PIPED_MAX_BANDS * self.steps * CE_PIPED_MAX_DEPTH
+        self.ring_ready_ofs = 0
+        self.ring_buf_ofs = ceil_div(num_flags * CE_RING_FLAG_STRIDE_BYTES, 256) * 256
+        self.ring_ack_ofs = 0
+        self.ipc_slab_bytes = self.ring_buf_ofs + self.steps * self.slot_bytes
 
-    def _run_all_gather_band(
+    def _local_acc_shape(self) -> Tuple[int, ...]:
+        return (2, self.slot_bytes)
+
+    def _init_extra_kernels(self, device: torch.device):
+        self.ops_idle = _get_ring_add_kernels(
+            CE_ADD_IDLE_CTAS, device, self.REQUIRED_MODES
+        )
+        self.wait_clear = _get_binary_wait_clear_kernel(device)
+
+    def _piped_flag_addr(self, peer: int, band: int, step: int, piece: int) -> int:
+        idx = (band * self.steps + step) * CE_PIPED_MAX_DEPTH + piece
+        return self.peer_slab_ptrs[peer] + idx * CE_RING_FLAG_STRIDE_BYTES
+
+    def _piped_slot_ptr(
+        self, peer: int, num_bands: int, band: int, step: int, byte_ofs: int
+    ) -> int:
+        band_slot = self.slot_bytes // num_bands
+        return (
+            self.peer_slab_ptrs[peer]
+            + self.ring_buf_ofs
+            + step * self.slot_bytes
+            + band * band_slot
+            + byte_ofs
+        )
+
+    def _piped_acc_ptr(
+        self, num_bands: int, band: int, parity: int, byte_ofs: int
+    ) -> int:
+        band_slot = self.slot_bytes // num_bands
+        return (
+            self.local_acc.data_ptr()
+            + parity * self.slot_bytes
+            + band * band_slot
+            + byte_ofs
+        )
+
+    def _launch_with(
         self,
-        tracker: _RingSlotTracker,
-        *,
-        out_base: int,
-        num_bands: int,
-        shard_rows: int,
-        row_bytes: int,
-        band_packs: int,
-        band_packs_shift: int,
-        band_packs_mask: int,
-        band_col_pack_begin: int,
-        out_row_packs: int,
-        pieces: List[Tuple[int, int]],
-        t_valid: int,
+        ops: Dict[RingAddMode, object],
+        stream: torch.cuda.Stream,
+        mode: RingAddMode,
+        a_ptr: int,
+        b_ptr: int = 0,
+        contig_dst_ptr: int = 0,
+        out_ptr: int = 0,
+        total_packs: int = 0,
+        valid_packs: int = 0,
+        row_begin: int = 0,
+        band_packs_shift: int = 0,
+        band_packs_mask: int = 0,
+        band_col_pack_begin: int = 0,
+        out_row_packs: int = 0,
     ):
-        """Execute P-1 zero-bounce CE->CE AllGather hops for one band."""
-        world = self.world
-        hops = world - 1
-        rs_out_par = (hops - 1) & 1
-        hidden_row_bytes = out_row_packs * 16
-        prev_slots: Dict[int, Tuple[int, int, int]] = {}
-
-        for g in range(hops):
-            ag_recv_chunk = self.order[(self.my_pos - 1 - g) % world]
-            cur_slots: Dict[int, Tuple[int, int, int]] = {}
-
-            for k_idx, (r_start, r_len) in enumerate(pieces):
-                slot, u, tot_u = tracker.next_slot()
-                cur_slots[k_idx] = (slot, u, tot_u)
-                nbytes = r_len * row_bytes
-
-                if g == 0:
-                    self.copy_stream.wait_event(
-                        tracker.ev_add_done[(rs_out_par, k_idx)]
-                    )
-                    self._emit_send(slot, u, self._acc_ptr(rs_out_par, k_idx), nbytes)
-                    ev_sd = tracker.next_event()
-                    ev_sd.record(self.copy_stream)
-                    tracker.ev_src_done[(rs_out_par, k_idx)] = ev_sd
-                else:
-                    p_slot, p_u, p_tot_u = prev_slots[k_idx]
-                    _wait_u32(
-                        self.copy_stream,
-                        self._ready_addr(self.rank, p_slot),
-                        p_u,
-                        _WAIT_EQ,
-                    )
-                    self._emit_send(slot, u, self._recv_ptr(self.rank, p_slot), nbytes)
-                    ev_fwd = tracker.next_event()
-                    ev_fwd.record(self.copy_stream)
-                    self.comm_stream.wait_event(ev_fwd)
-                    self._emit_recv_ack(p_slot, p_u, p_tot_u)
-
-                _wait_u32(
-                    self.comm_stream, self._ready_addr(self.rank, slot), u, _WAIT_EQ
-                )
-                recv_ptr = self._recv_ptr(self.rank, slot)
-                global_r0 = ag_recv_chunk * shard_rows + r_start
-                v_rows = max(0, min(r_len, t_valid - global_r0))
-                if v_rows > 0:
-                    v_packs = v_rows * band_packs
-                    if num_bands == 1:
-                        self._launch_op(
-                            RingAddMode.COPY_CONTIG,
-                            recv_ptr,
-                            out_ptr=out_base + global_r0 * hidden_row_bytes,
-                            total_packs=v_packs,
-                            valid_packs=v_packs,
-                        )
-                    else:
-                        self._launch_op(
-                            RingAddMode.COPY_STRIDED,
-                            recv_ptr,
-                            out_ptr=out_base,
-                            total_packs=v_packs,
-                            valid_packs=v_packs,
-                            row_begin=global_r0,
-                            band_packs_shift=band_packs_shift,
-                            band_packs_mask=band_packs_mask,
-                            band_col_pack_begin=band_col_pack_begin,
-                            out_row_packs=out_row_packs,
-                        )
-
-                if g == hops - 1:
-                    self._emit_recv_ack(slot, u, tot_u)
-
-            prev_slots = cur_slots
+        ops[mode](  # type: ignore[operator]
+            cutlass.Int64(a_ptr),
+            cutlass.Int64(b_ptr),
+            cutlass.Int64(contig_dst_ptr),
+            cutlass.Int64(out_ptr),
+            cutlass.Int32(total_packs),
+            cutlass.Int32(valid_packs),
+            cutlass.Int32(row_begin),
+            cutlass.Int32(band_packs_shift),
+            cutlass.Int32(band_packs_mask),
+            cutlass.Int32(band_col_pack_begin),
+            cutlass.Int32(out_row_packs),
+            cuda_drv.CUstream(stream.cuda_stream),
+        )
 
     def run(
         self,
@@ -1090,6 +1180,7 @@ class CuteDslSm120PcieCeAllReduceRing(CuteDslSm120PcieCeRingBase):
         fork_event: Optional[torch.cuda.Event] = None,
         join_caller: bool = True,
     ):
+        del num_pieces
         assert self.world > 2 and t_valid is not None
         if local_in.ndim == 3:
             local_in = local_in.unsqueeze(0)
@@ -1097,60 +1188,272 @@ class CuteDslSm120PcieCeAllReduceRing(CuteDslSm120PcieCeRingBase):
         assert world == self.world and band_width % 8 == 0
         hidden = num_bands * band_width
         assert tuple(out.shape) == (t_valid, hidden)
+        assert num_bands <= CE_PIPED_MAX_BANDS
 
         row_bytes = band_width * 2
-        if num_pieces is None:
-            num_pieces = self.choose_num_pieces(shard_rows * row_bytes, num_bands)
-        pieces = _split_rows(shard_rows, num_pieces)
-        assert self.ring_slots >= len(pieces) + 1
-        if max(ln for _, ln in pieces) * row_bytes > self.slot_bytes:
-            raise ValueError("CE ring AllReduce piece exceeds slot_bytes")
-
+        t_pad = world * shard_rows
+        band_stride = t_pad * row_bytes
         band_packs = band_width // 8
         assert band_packs > 0 and (band_packs & (band_packs - 1)) == 0
         band_packs_shift = band_packs.bit_length() - 1
         band_packs_mask = band_packs - 1
         out_row_packs = hidden // 8
-        tracker = _RingSlotTracker(
-            self.ring_slots, num_bands * 2 * (world - 1) * len(pieces), self._ev_pool
+        hidden_row_bytes = hidden * 2
+
+        use_padded = t_valid < world
+        t_work = t_pad if use_padded else t_valid
+        w_big = 3 if (not use_padded and self.slow_hops and t_work >= 16) else 1
+        depth = 3 if (num_bands == 1 and not use_padded and t_work >= world * 3) else 1
+        starts, pieces_per_chunk = _compute_piped_row_geometry(
+            t_work, world, 0 if use_padded else self.slow_hops, w_big, depth
         )
-        stream = self._enter_streams(tracker, caller_stream, fork_event)
-        band_stride = world * shard_rows * row_bytes
+        max_chunk_rows = max(starts[c + 1] - starts[c] for c in range(world))
+        if max_chunk_rows * row_bytes > self.slot_bytes // num_bands:
+            raise ValueError("CE ring AllReduce chunk exceeds per-step slot_bytes")
 
-        for b in range(num_bands):
-            self._wait_band_ready(tracker, band_ready_ptr, b)
-            self._run_reduce_scatter_band(
-                tracker,
-                band_base=local_in.data_ptr() + b * band_stride,
-                out_base=out.data_ptr(),
-                num_bands=num_bands,
-                shard_rows=shard_rows,
-                row_bytes=row_bytes,
-                band_packs=band_packs,
-                band_packs_shift=band_packs_shift,
-                band_packs_mask=band_packs_mask,
-                band_col_pack_begin=b * band_packs,
-                out_row_packs=out_row_packs,
-                pieces=pieces,
-                emit_dual_for_all_gather=True,
-                t_valid=t_valid,
-            )
-            self._run_all_gather_band(
-                tracker,
-                out_base=out.data_ptr(),
-                num_bands=num_bands,
-                shard_rows=shard_rows,
-                row_bytes=row_bytes,
-                band_packs=band_packs,
-                band_packs_shift=band_packs_shift,
-                band_packs_mask=band_packs_mask,
-                band_col_pack_begin=b * band_packs,
-                out_row_packs=out_row_packs,
-                pieces=pieces,
-                t_valid=t_valid,
-            )
+        ev_idx = 0
 
-        self._leave_streams(tracker, stream, local_in, out, join_caller)
+        def next_event() -> torch.cuda.Event:
+            nonlocal ev_idx
+            if ev_idx >= len(self._ev_pool):
+                self._ev_pool.append(torch.cuda.Event())
+            ev = self._ev_pool[ev_idx]
+            ev_idx += 1
+            return ev
+
+        stream = caller_stream or torch.cuda.current_stream(self.device)
+        use_caller_for_comm = band_ready_ptr is None
+        work_stream = stream if use_caller_for_comm else self.comm_stream
+        use_out_as_acc = num_bands == 1 and not use_padded
+
+        if fork_event is None:
+            fork_event = next_event()
+            fork_event.record(stream)
+        self.copy_stream.wait_event(fork_event)
+        if not use_caller_for_comm:
+            self.comm_stream.wait_event(fork_event)
+
+        steps = self.steps
+        pos = self.my_pos
+        send_rank = self.send_rank
+        in_base_all = local_in.data_ptr()
+        out_base = out.data_ptr()
+
+        def chunk_at(step: int, is_send: bool) -> int:
+            if step < world - 1:
+                return (pos - step - (0 if is_send else 1)) % world
+            kk = step - (world - 1)
+            return (pos + (1 if is_send else 0) - kk) % world
+
+        def piece_rows(chunk: int, piece: int) -> Tuple[int, int]:
+            c0, c1 = starts[chunk], starts[chunk + 1]
+            clen = c1 - c0
+            np_ = pieces_per_chunk[chunk]
+            return (clen * piece) // np_, (clen * (piece + 1)) // np_
+
+        ev_ready_for_send: Dict[Tuple[int, int, int], torch.cuda.Event] = {}
+        ev_acc_src_done: Dict[Tuple[int, int], List[torch.cuda.Event]] = {
+            (b, par): [] for b in range(num_bands) for par in (0, 1)
+        }
+        band_waited = [False] * num_bands
+
+        def wait_band(band: int):
+            if band_ready_ptr is not None and not band_waited[band]:
+                band_waited[band] = True
+                _wait_u32(self.copy_stream, band_ready_ptr + band * 4, 1, _WAIT_GEQ)
+                ev_br = next_event()
+                ev_br.record(self.copy_stream)
+                work_stream.wait_event(ev_br)
+
+        def emit_send(band: int, step: int, piece: int):
+            chunk = chunk_at(step, True)
+            lo, hi = piece_rows(chunk, piece)
+            rlen = hi - lo
+            nbytes = rlen * row_bytes
+            lo_bytes = lo * row_bytes
+            band_in = in_base_all + band * band_stride
+            used_acc_par = -1
+            if step == 0:
+                src = band_in + (starts[chunk] + lo) * row_bytes
+            elif step >= world:
+                src = self._piped_slot_ptr(
+                    self.rank, num_bands, band, step - 1, lo_bytes
+                )
+            elif use_out_as_acc:
+                src = out_base + (starts[chunk] + lo) * hidden_row_bytes
+            else:
+                used_acc_par = (step - 1) & 1
+                src = self._piped_acc_ptr(num_bands, band, used_acc_par, lo_bytes)
+            if step > 0:
+                self.copy_stream.wait_event(ev_ready_for_send[(band, step - 1, piece)])
+            dst = self._piped_slot_ptr(send_rank, num_bands, band, step, lo_bytes)
+            _d2d_async(dst, src, nbytes, self.copy_stream)
+            _write_u32(
+                self.copy_stream,
+                self._piped_flag_addr(send_rank, band, step, piece),
+                1,
+            )
+            if used_acc_par >= 0:
+                ev_sd = next_event()
+                ev_sd.record(self.copy_stream)
+                ev_acc_src_done[(band, used_acc_par)].append(ev_sd)
+
+        def emit_recv_step(
+            band: int,
+            step: int,
+            ops: Dict[RingAddMode, object],
+            *,
+            trigger_next_send: bool,
+        ):
+            reduce_phase = step < world - 1
+            is_last_rs = step == world - 2
+            chunk = chunk_at(step, False)
+            band_in = in_base_all + band * band_stride
+            col_begin = band * band_packs
+            for piece in range(pieces_per_chunk[chunk]):
+                lo, hi = piece_rows(chunk, piece)
+                rlen = hi - lo
+                lo_bytes = lo * row_bytes
+                packs = rlen * band_packs
+                global_r0 = starts[chunk] + lo
+                v_rows = max(0, min(rlen, t_valid - global_r0))
+                my_flag = self._piped_flag_addr(self.rank, band, step, piece)
+                self.wait_clear(
+                    cutlass.Int64(my_flag), cuda_drv.CUstream(work_stream.cuda_stream)
+                )
+                landed = self._piped_slot_ptr(
+                    self.rank, num_bands, band, step, lo_bytes
+                )
+                if reduce_phase:
+                    local_ptr = band_in + global_r0 * row_bytes
+                    if use_out_as_acc:
+                        self._launch_with(
+                            ops,
+                            work_stream,
+                            RingAddMode.ADD_CONTIG,
+                            local_ptr,
+                            landed,
+                            contig_dst_ptr=out_base + global_r0 * hidden_row_bytes,
+                            total_packs=packs,
+                            valid_packs=packs,
+                        )
+                    elif is_last_rs:
+                        for prev_sd in ev_acc_src_done[(band, step & 1)]:
+                            work_stream.wait_event(prev_sd)
+                        ev_acc_src_done[(band, step & 1)].clear()
+                        self._launch_with(
+                            ops,
+                            work_stream,
+                            RingAddMode.ADD_DUAL,
+                            local_ptr,
+                            landed,
+                            contig_dst_ptr=self._piped_acc_ptr(
+                                num_bands, band, step & 1, lo_bytes
+                            ),
+                            out_ptr=out_base,
+                            total_packs=packs,
+                            valid_packs=v_rows * band_packs,
+                            row_begin=global_r0,
+                            band_packs_shift=band_packs_shift,
+                            band_packs_mask=band_packs_mask,
+                            band_col_pack_begin=col_begin,
+                            out_row_packs=out_row_packs,
+                        )
+                    else:
+                        for prev_sd in ev_acc_src_done[(band, step & 1)]:
+                            work_stream.wait_event(prev_sd)
+                        ev_acc_src_done[(band, step & 1)].clear()
+                        self._launch_with(
+                            ops,
+                            work_stream,
+                            RingAddMode.ADD_CONTIG,
+                            local_ptr,
+                            landed,
+                            contig_dst_ptr=self._piped_acc_ptr(
+                                num_bands, band, step & 1, lo_bytes
+                            ),
+                            total_packs=packs,
+                            valid_packs=packs,
+                        )
+                    ev_ad = next_event()
+                    ev_ad.record(work_stream)
+                    ev_ready_for_send[(band, step, piece)] = ev_ad
+                    if trigger_next_send and step + 1 < steps:
+                        emit_send(band, step + 1, piece)
+                else:
+                    ev_arr = next_event()
+                    ev_arr.record(work_stream)
+                    ev_ready_for_send[(band, step, piece)] = ev_arr
+                    if trigger_next_send and step + 1 < steps:
+                        emit_send(band, step + 1, piece)
+                    if v_rows > 0:
+                        v_packs = v_rows * band_packs
+                        if num_bands == 1:
+                            self._launch_with(
+                                ops,
+                                work_stream,
+                                RingAddMode.COPY_CONTIG,
+                                landed,
+                                out_ptr=out_base + global_r0 * hidden_row_bytes,
+                                total_packs=v_packs,
+                                valid_packs=v_packs,
+                            )
+                        else:
+                            self._launch_with(
+                                ops,
+                                work_stream,
+                                RingAddMode.COPY_STRIDED,
+                                landed,
+                                out_ptr=out_base,
+                                total_packs=v_packs,
+                                valid_packs=v_packs,
+                                row_begin=global_r0,
+                                band_packs_shift=band_packs_shift,
+                                band_packs_mask=band_packs_mask,
+                                band_col_pack_begin=col_begin,
+                                out_row_packs=out_row_packs,
+                            )
+
+        c0 = chunk_at(0, True)
+        if num_bands == 1:
+            wait_band(0)
+            for piece in range(pieces_per_chunk[c0]):
+                emit_send(0, 0, piece)
+            for step in range(steps):
+                emit_recv_step(0, step, self.ops_idle, trigger_next_send=True)
+        else:
+            hs = min(2 if num_bands >= 4 else 1, steps)
+            wait_band(0)
+            for piece in range(pieces_per_chunk[c0]):
+                emit_send(0, 0, piece)
+            for step in range(hs):
+                emit_recv_step(0, step, self.ops, trigger_next_send=(step + 1 < hs))
+            for band in range(1, num_bands):
+                wait_band(band)
+                for piece in range(pieces_per_chunk[c0]):
+                    emit_send(band, 0, piece)
+            if hs < steps:
+                c_hs = chunk_at(hs, True)
+                for piece in range(pieces_per_chunk[c_hs]):
+                    emit_send(0, hs, piece)
+            for step in range(steps):
+                for band in range(num_bands):
+                    if band == 0 and step < hs:
+                        continue
+                    emit_recv_step(band, step, self.ops_idle, trigger_next_send=True)
+
+        if join_caller:
+            ev_c = next_event()
+            ev_c.record(self.copy_stream)
+            stream.wait_event(ev_c)
+            if not use_caller_for_comm:
+                ev_m = next_event()
+                ev_m.record(self.comm_stream)
+                stream.wait_event(ev_m)
+            local_in.record_stream(self.copy_stream)
+            if not use_caller_for_comm:
+                local_in.record_stream(self.comm_stream)
+                out.record_stream(self.comm_stream)
 
 
 def make_pcie_ce_tp_comm(
@@ -1163,6 +1466,7 @@ def make_pcie_ce_tp_comm(
     ring_slots: int = 4,
     ce_add_ctas: int = CE_ADD_DEFAULT_CTAS,
     max_pieces: int = 4,
+    slow_hops: int = 0,
 ) -> CuteDslSm120PcieCeRingBase:
     """Select the concrete Copy Engine collective strategy by (world_size, collective)."""
     col_name = getattr(collective, "name", None)
@@ -1186,4 +1490,5 @@ def make_pcie_ce_tp_comm(
         ring_slots=ring_slots,
         ce_add_ctas=ce_add_ctas,
         max_pieces=max_pieces,
+        slow_hops=slow_hops,
     )

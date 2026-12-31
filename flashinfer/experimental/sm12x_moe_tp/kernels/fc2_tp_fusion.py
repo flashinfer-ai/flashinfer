@@ -114,6 +114,24 @@ def _validate_single_host_topology(topologies, world_size):
     return by_rank, uuids
 
 
+def _detect_ring_slow_hops(topologies, ring_order):
+    """Bit h is set when ring_order[h] -> ring_order[(h + 1) % N] crosses SYSTEM level."""
+    by_rank = {t.rank: t for t in topologies}
+    world = len(ring_order)
+    if set(by_rank) != set(ring_order):
+        return 0
+    mask = 0
+    for hop in range(world):
+        src = by_rank[ring_order[hop]]
+        dst = by_rank[ring_order[(hop + 1) % world]]
+        if src.probe_error or src.system_level is None or not dst.device_uuid:
+            continue
+        level = src.peer_ancestors.get(dst.device_uuid)
+        if level is not None and level >= src.system_level:
+            mask |= 1 << hop
+    return mask
+
+
 def _detect_tp8_islands(topologies):
     """Detect two symmetric 4-GPU PCIe islands under a single-host 8-GPU topology."""
     validated = _validate_single_host_topology(topologies, 8)
@@ -285,10 +303,12 @@ class Nvfp4Fc2TpFusionWorkspace:
             self.destroy()
             raise
         self.hier_order = None
+        self._ring_slow_hops = 0
         if (
             self.world_size == 4 and self.collective is TpCollective.ALL_REDUCE
         ) or self.world_size == 8:
             candidate = None
+            slow_hops = 0
             try:
                 topo = collect_pcie_ipc_topology(group, device)
                 if self.world_size == 4:
@@ -302,16 +322,24 @@ class Nvfp4Fc2TpFusionWorkspace:
                         and candidate != tuple(range(8))
                     ):
                         candidate = None
+                ring_probe = (
+                    candidate
+                    if candidate is not None
+                    else tuple(range(self.world_size))
+                )
+                slow_hops = _detect_ring_slow_hops(topo, ring_probe)
             except Exception:
                 candidate = None
+                slow_hops = 0
             agreed = [None] * self.world_size
             try:
-                dist.all_gather_object(agreed, candidate, group=group)
+                dist.all_gather_object(agreed, (candidate, slow_hops), group=group)
             except Exception:
                 self.destroy()
                 raise
-            if candidate is not None and all(v == candidate for v in agreed):
+            if all(v == (candidate, slow_hops) for v in agreed):
                 self.hier_order = candidate
+                self._ring_slow_hops = slow_hops
         error = None
         try:
             canonical = tuple(range(self.world_size))
@@ -614,19 +642,16 @@ class Nvfp4Fc2TpFusionWorkspace:
             slot_bytes = min(full_bytes, cap_slot_bytes)
             max_pieces = max(4, ceil_div(full_bytes, slot_bytes))
             ring_slots = 2
+        elif self.collective is TpCollective.ALL_REDUCE and self.world_size > 2:
+            max_payload_bytes = max_shard_rows * self.world_size * self.hidden_size * 2
+            slot_bytes = ceil_div(2 * max_payload_bytes, self.world_size) + 4096
+            max_pieces = 4
+            ring_slots = 2 * (self.world_size - 1)
         else:
             slot_bytes = min(max_chunk_bytes, cap_slot_bytes)
             needed_pieces = ceil_div(max_chunk_bytes, slot_bytes)
             max_pieces = max(4, needed_pieces)
-            ring_slots = (
-                2
-                if self.world_size == 2
-                else (
-                    max(4, needed_pieces + 1)
-                    if self.collective is TpCollective.ALL_REDUCE
-                    else 4
-                )
-            )
+            ring_slots = 2 if self.world_size == 2 else 4
 
         max_t_pad = self.world_size * max_shard_rows
         error = None
@@ -660,6 +685,7 @@ class Nvfp4Fc2TpFusionWorkspace:
             ring_slots=ring_slots,
             ce_add_ctas=CE_ADD_DEFAULT_CTAS,
             max_pieces=max_pieces,
+            slow_hops=self._ring_slow_hops,
         )
         self._ce_routed = ce_routed
         self._ce_work_cnt = ce_work_cnt
