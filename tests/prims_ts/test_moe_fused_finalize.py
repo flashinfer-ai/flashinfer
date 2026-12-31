@@ -4,6 +4,7 @@
 """Native Rubin FC2 weighting/scatter, including replay and local expert tails."""
 
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -83,6 +84,7 @@ def test_fused_finalize_replay(
     from flashinfer.autotuner import AutoTuner
     from flashinfer.fused_moe import PrimsTsConfig, prims_ts_fp4_block_scale_moe
     from flashinfer.fused_moe.api import QuantConfig, QuantFormat
+    from flashinfer.fused_moe.core import get_trtllm_moe_sm100_module
     from flashinfer.fused_moe.shared.inputs import RoutingInputMode
     from flashinfer.tllm_enums import RoutingMethodType, WeightLayout
 
@@ -285,15 +287,25 @@ def test_fused_finalize_replay(
     assert torch.count_nonzero(out) == 0
 
     inputs_for(3)
-    reference = run(False)[0]
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    try:
-        torch.use_deterministic_algorithms(True)
-        actual = run()[0]
-        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-    finally:
-        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+    # Both paths could round the weights identically and still agree on the output.
+    moe_op = get_trtllm_moe_sm100_module().moe_op
+    with patch.object(
+        moe_op, "trtllm_moe_run_finalize", wraps=moe_op.trtllm_moe_run_finalize
+    ) as finalize:
+        reference = run(False)[0]
+        assert finalize.call_count == 1
+        deterministic = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        try:
+            torch.use_deterministic_algorithms(True)
+            actual = run()[0]
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        finally:
+            torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+        assert [call.args[2].dtype for call in finalize.call_args_list] == [
+            router_weight_dtype,
+            router_weight_dtype,
+        ]
     partials = run(do_finalize=False)
     assert len(partials) == 3 and partials[0].numel() > 0
     # A deferred reduction consumes the caller's weights in the router dtype.
