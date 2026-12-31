@@ -33,8 +33,11 @@ from flashinfer.gdp_conv_replay_kernels.gdp_stages import GdpStages  # noqa: E40
 # ---- Section 1: what runs / per-call buffers ---------------------------------------------------------------------
 def test_s1_block_size_and_launch():
     # S1 / S4: both GDP kernels launch 192-thread CTAs with min_blocks_per_mp 4.
-    for cls in (GdpReplayKernel, FusedConvGdpKernel):
-        src = inspect.getsource(cls.__call__)
+    # (Both __call__ methods delegate to _launch, which the FP8 entry points Fp8GdpEntry / Fp8FusedEntry share.)
+    for src in (
+        inspect.getsource(GdpReplayKernel._launch),
+        inspect.getsource(FusedConvGdpKernel._launch),
+    ):
         assert "block=(192, 1, 1)" in src
         assert "min_blocks_per_mp=self.min_blocks" in src
     assert (
@@ -160,7 +163,7 @@ def test_s3_conv_options():
 
 # ---- Section 4: GDP stages ----------------------------------------------------------------------------------------
 def test_s4_named_barrier_ids():
-    # S4.3 named-barrier table: ids 1, 2, 4, 5, 6, 7 (+1), 9, 11, 12, 13, 14 (+1); 3 and 10 unused.
+    # S4.3 named-barrier table: ids 1, 2, 4, 5, 6, 7 (+1), 9, 11, 12, 13, 14 (+1); 10 float8_e4m3fn only; 3 unused.
     ids = {
         name: value
         for name, value in vars(gdp_stages).items()
@@ -178,13 +181,14 @@ def test_s4_named_barrier_ids():
         NBAR_GRAM_C_FREE=12,
         NBAR_FOLD0_FREE=13,
         NBAR_STORE_READY_W1=14,
+        NBAR_U_AMAX=10,
     )
     used = (
         {0}
         | set(ids.values())
         | {ids["NBAR_STORE_READY_W0"] + 1, ids["NBAR_STORE_READY_W1"] + 1}
     )
-    assert set(range(16)) - used == {3, 10}
+    assert set(range(16)) - used == {3}
 
 
 def test_s4_named_barrier_thread_counts():
@@ -203,10 +207,11 @@ def test_s4_named_barrier_thread_counts():
         NBAR_TABLES_TO_MATH={128},
         NBAR_STORE_READY_W0={160},
         NBAR_STAGING_DONE={192},
-        NBAR_TABLES_TO_W0={160},
+        NBAR_TABLES_TO_W0={64, 160},
         NBAR_GRAM_C_FREE={64},
         NBAR_FOLD0_FREE={160},
         NBAR_STORE_READY_W1={160},
+        NBAR_U_AMAX={128},
     )
 
 
@@ -216,6 +221,9 @@ def test_s4_mbarrier_counts():
     inits = dict(
         re.findall(r'mbarrier_init\(smem_plan\["(\w+)"\](?:\[\d\])?, ([^)]+)\)', src)
     )
+    # float8_e4m3fn balance options widen gram_a_ready's count (65 / 66 / 33 / 34); 1 for 16-bit states.
+    assert re.search(r'mbarrier_init\(smem_plan\["gram_a_ready"\],\s+\(66 if', src)
+    inits["gram_a_ready"] = "1"
     assert inits["x_full"] == "x_full_arrivals"
     expected = dict(
         state_full="1",
@@ -394,8 +402,8 @@ def _fused(tokens, ring, rows, items=5120, **kw):
 
 
 def test_s6_fused_knobs_and_defaults():
-    # S6: 29 knobs and the defaults the page lists.
-    assert len(FusedConvGdpKernel.KNOBS) == 29
+    # S6: 33 knobs and the defaults the page lists.
+    assert len(FusedConvGdpKernel.KNOBS) == 33
     k = FusedConvGdpKernel
     assert (
         k.fused_prewait_history_max_waves,
@@ -422,14 +430,21 @@ def test_s6_fused_knobs_and_defaults():
         "fused_v_addr",
         "fused_kq_conv_tap_major",
     }
+    cuts = {
+        "fused_solve_v_lane",
+        "fused_stage_row_limit",
+        "fused_gwait_literal",
+        "fused_cursor_word",
+    }
+    assert all(getattr(k, name) is None for name in cuts), cuts
+    others -= cuts
     assert all(getattr(k, name) is False for name in others), others
     assert k.column_inverse and k.raw_gates
 
 
 def test_s6_fused_ptxas_o2():
-    # S6: fused_ptxas_o2 compiles with ptxas -O2. The B200 and B300 tables set it in norm-off knob sets and norm-on
-    # GATED_NORM_TABLE deltas (where a 4.8 spill makes -O3 slower than -O2); norm-on rows also turn it off over a
-    # norm-off set that has it.
+    # S6: fused_ptxas_o2 compiles with ptxas -O2. The B200 and B300 tables set it in norm-off and norm-on
+    # (GATED_NORM_TABLE) knob sets where a 4.8 spill makes -O3 slower than -O2.
     on, off = _fused(7, 30, 12, knobs=(("fused_ptxas_o2", True),)), _fused(7, 30, 12)
     assert on.ptxas_options == "-O2" and off.ptxas_options is None
     assert fused.FusedThenNorm(on, None).ptxas_options == on.ptxas_options
@@ -453,20 +468,27 @@ def test_s6_fused_ptxas_o2():
             for t, rows in layout.get(arch, {}).items()
             if any(k.get("fused_ptxas_o2") for _, _, k in rows)
         }
-        return out | {
+        out |= {
             ("on", t)
             for t, by_h in dispatch.GATED_NORM_TABLE[arch].items()
-            for rows in by_h.values()
-            if any((r[5] or {}).get("fused_ptxas_o2") for r in rows)
+            for tables in by_h.values()
+            if any(k.get("fused_ptxas_o2") for _, _, k in tables["knobs"])
+        }
+        return out | {
+            ("on", t)
+            for layout in dispatch.GATED_NORM_LAYOUT.values()
+            for t, by_h in layout.get(arch, {}).items()
+            for tables in by_h.values()
+            if any(k.get("fused_ptxas_o2") for _, _, k in tables.get("knobs", ()))
         }
 
-    assert setting("sm_100") == {("off", 7), ("on", 4), ("on", 5), ("on", 7)}
+    assert setting("sm_100") == {("off", 7), ("on", 4), ("on", 7)}
     assert setting("sm_103") == {
         ("off", 4),
         ("off", 5),
-        ("off", 7),
         ("off", 8),
         ("on", 4),
+        ("on", 5),
         ("on", 7),
         ("on", 8),
     }
@@ -510,13 +532,13 @@ def test_s6_fused_ptxas_o2():
         },
         "sm_103": {
             (7, 30, 20, False): False,
-            (8, 20, 24, False): True,
+            (8, 20, 24, False): False,
             (8, 1, 10, False): False,
             (8, 40, 10, False): True,
             (7, 10, 40, False): False,
             (7, 11, 40, False): False,
-            (4, 30, 40, False): False,
-            (4, 128, 40, False): False,
+            (4, 30, 40, False): True,
+            (4, 128, 40, False): True,
             (4, 232, 20, False): False,
             (4, 94, 6, False): False,
             (5, 54, 6, False): True,
@@ -525,22 +547,20 @@ def test_s6_fused_ptxas_o2():
             (6, 3, 80, False): False,
             (4, 193, 24, True): True,
             (7, 5, 40, True): False,
-            (7, 6, 40, True): True,
+            (7, 6, 40, True): False,
             (7, 28, 80, True): False,
             (7, 30, 80, True): False,
             (7, 1, 80, True): False,
-            (8, 8, 80, True): True,
+            (8, 8, 80, True): False,
             (8, 7, 40, True): False,
-            (8, 25, 20, True): True,
+            (8, 25, 20, True): False,
             (8, 21, 24, True): True,
             (8, 24, 24, True): True,
             (8, 25, 24, True): True,
             (8, 25, 24, False): False,
-            (8, 20, 30, True): False,
-            (8, 21, 30, True): True,
             (8, 27, 24, True): False,
-            (8, 24, 30, True): True,
-            (8, 25, 30, True): False,
+            (8, 21, 30, True): True,
+            (8, 22, 30, True): False,
             (5, 54, 6, True): False,
         },
     }
@@ -594,7 +614,10 @@ def test_s6_knob_set_letters():
 
 def test_s6_raw_input_tma_bytes():
     # S4.3 / S6: x_full expects 1024 T bytes (raw K + Q), v_full 384 T (raw V), weights_full 4096 (K / Q weights).
-    raw = inspect.getsource(FusedConvGdpKernel._issue_raw_x)
+    raw = "".join(
+        inspect.getsource(getattr(FusedConvGdpKernel, f))
+        for f in ("_issue_raw_x", "_issue_raw_kq", "_issue_raw_v")
+    )
     assert "mbarrier_arrive_and_expect_tx(x_full, 1024 * T)" in raw
     assert "mbarrier_arrive_and_expect_tx(v_full, NU * DV * T * 2)" in raw
     assert conv_math.NU * conv_math.DV * 2 == 384
@@ -624,7 +647,63 @@ def test_s8_only_the_conv_triggers_dependents():
     assert gdp_stages.GdpStages.launch_dependents is False
     for module in (gdp, fused):
         assert "griddepcontrol_launch_dependents" not in inspect.getsource(module)
-    assert inspect.getsource(gdp_stages).count("griddepcontrol_launch_dependents") == 1
+    # Two sites: the wave trigger and the float8_e4m3fn pdl_trigger positions (_launch_dependents_at).
+    assert inspect.getsource(gdp_stages).count("griddepcontrol_launch_dependents") == 2
     assert "griddepcontrol_launch_dependents()" in inspect.getsource(
         gdp_stages.GdpStages._maybe_launch_dependents
     )
+
+
+# ---- Section 10: FP8 state ------------------------------------------------------------------------------------------
+def test_s10_fp8_norm_off_takes_norm_on_row():
+    # S10 (Dispatch): an FP8 norm-off call (gated_norm None) on sm_100 and sm_103 runs the norm-on (gated_norm True)
+    # plan of the same call (the bucket's family, fused knob set or separate options; the sm_103 fallback to sm_100's
+    # fused plans included) without the norm: no placement, no FP8_NORM_ONLY_OPTIONS, pdl_trigger "none", norm_grid
+    # None; the work-table field kept.
+    from dataclasses import replace
+    from types import MappingProxyType
+
+    drop = dispatch.FP8_NORM_ONLY_OPTIONS
+    seen = set()
+    for arch in ("sm_100", "sm_103"):
+        for tokens in range(1, 9):
+            for heads in (5, 8, 20, 40, 80, 96):
+                for batch in (1, 2, 8, 16, 64, 128, 256, 512, 2048):
+                    for fused_arg in (None, True, False):
+                        for layout in ("banked", "canonical"):
+                            args = (arch, tokens, batch, heads, fused_arg, layout)
+                            on = dispatch._select(*args, True, True)
+                            off = dispatch._select(*args, None, True)
+                            assert off == replace(
+                                on,
+                                gated_norm=None,
+                                pdl_trigger="none",
+                                norm_grid=None,
+                                knobs=tuple(kv for kv in on.knobs if kv[0] not in drop),
+                                gdp=MappingProxyType(
+                                    {k: v for k, v in on.gdp.items() if k not in drop}
+                                ),
+                            ), args
+                            seen |= {(arch, k) for k, _ in on.knobs if k in drop} | {
+                                (arch, k) for k in on.gdp if k in drop
+                            }
+                            if (
+                                arch == "sm_103"
+                                and fused_arg is None
+                                and dispatch.gated_norm_heads(heads, arch) != 80
+                            ):
+                                ref = dispatch._select(
+                                    "sm_100",
+                                    tokens,
+                                    batch,
+                                    heads,
+                                    None,
+                                    layout,
+                                    None,
+                                    True,
+                                )
+                                assert off == ref or not ref.fused, (
+                                    args
+                                )  # sm_100's plan where it is fused
+    # the rule removes options the tables set, on both architectures
+    assert {a for a, _ in seen} == {"sm_100", "sm_103"}, seen

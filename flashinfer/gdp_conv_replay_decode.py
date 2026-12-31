@@ -67,6 +67,9 @@ def gdp_conv_replay(
     gated_norm_placement: Optional[str] = None,
     launch_dependents: bool = False,
     lower_bound: Optional[float] = None,
+    state_scale: Optional[torch.Tensor] = None,
+    u_scale: Optional[torch.Tensor] = None,
+    fp8_scale_fit: str = "lsq",
 ) -> torch.Tensor:
     """One speculative-decode step of a gated delta product (GDP) layer after in_proj: the causal conv of the step's
     draft tokens, then the GDP replay recurrence on each request's checkpoint and history buffers.
@@ -121,10 +124,11 @@ def gdp_conv_replay(
     gate_params : torch.Tensor
         FP32 [2, H], contiguous: row 0 A_log, row 1 dt_bias.
     state : torch.Tensor
-        FP16, BF16 or FP32 [pool, H, 64, 128] (V x K) checkpoint, a pool tensor, folded in place on flush steps. FP32
-        runs the conv -> GDP pair only.
+        FP16, BF16, FP32 or float8_e4m3fn [pool, H, 64, 128] (V x K) checkpoint, a pool tensor, folded in place on
+        flush steps. FP32 runs the conv -> GDP pair only; float8_e4m3fn runs both paths (see state_scale).
     k_hist, u_hist, g_hist : torch.Tensor
-        The history buffers, pool tensors appended in place: FP16 normalized K, FP16 U and FP32 cumulative log decay.
+        The history buffers, pool tensors appended in place: FP16 normalized K, FP16 U and FP32 cumulative log decay
+        (float8_e4m3fn state: E4M3 K and U codes, U with u_scale).
         They need no initialization. canonical: [pool, H, R, 3, 128], [pool, H, R, 3, 64] and [pool, H, R], R slots
         per (pool slot, head). banked: [pool, H, 2, S, 3, 128], [pool, H, 2, S, 3, 64] and [pool, H, 2, S], two banks
         of S slots, adjacent (bank stride = S x the slot stride, as in a [.., 2, S, ..] allocation or any view of
@@ -141,10 +145,10 @@ def gdp_conv_replay(
         hist_len P (canonical 0 <= P <= min(16, R - T), banked 0 <= P <= min(16, S)) and the step's live tokens n
         (1 <= n <= T on active rows). All zero (with hist_bank 0) for a new request.
     rand_seed : torch.Tensor, optional
-        Stochastic rounding of an FP16 / BF16 checkpoint fold: an int64 [1] device tensor holding a fresh random value
-        every step; only the low 32 bits are read. Under CUDA graphs, allocate it once before capture and refill it in
-        place before each replay (rand_seed.copy_(torch.randint(0, 2**32, (1,), ...))): a graph reads the address it
-        captured. None (default): the fold rounds to nearest. Recommended with an FP16 / BF16 state:
+        Stochastic rounding of an FP16 / BF16 / float8_e4m3fn checkpoint fold: an int64 [1] device tensor holding a
+        fresh random value every step; only the low 32 bits are read. Under CUDA graphs, allocate it once before capture
+        and refill it in place before each replay (rand_seed.copy_(torch.randint(0, 2**32, (1,), ...))): a graph reads
+        the address it captured. None (default): the fold rounds to nearest. Recommended with an FP16 / BF16 state:
         stochastic rounding keeps a long decode's many checkpoint folds unbiased in expectation, where round to nearest
         can accumulate a systematic error. Ignored with an FP32 state
         and with stochastic_rounding="none".
@@ -153,11 +157,12 @@ def gdp_conv_replay(
     flush_min : int, default 9
         History length at which a step flushes: an int (not a bool), 1 <= flush_min <= 9 and flush_min + T - 1 <= 16.
     stochastic_rounding : {None, "shared_value", "none"}, default None
-        The rounding mode of the checkpoint fold from FP32 to FP16 / BF16. None: follow rand_seed ("shared_value" with
-        a rand_seed, round to nearest without one). "shared_value": stochastic, with the step's 32-bit rand_seed value
-        shared by every element (the even key of a pair takes its low half-word, the odd key the high one); requires
-        rand_seed with an FP16 / BF16 state (ValueError otherwise). "none": round to nearest, rand_seed ignored. An
-        FP32 state is never rounded. Compiled in (the effective mode).
+        The rounding mode of the checkpoint fold from FP32 to FP16 / BF16 / E4M3. None: follow rand_seed ("shared_value"
+        with a rand_seed, round to nearest without one). "shared_value": stochastic, with the step's 32-bit rand_seed
+        value shared by every element (FP16 / BF16: the even key of a pair takes its low half-word, the odd key the high
+        one; E4M3: see state_scale); requires rand_seed with an FP16 / BF16 / float8_e4m3fn state (ValueError
+        otherwise). "none": round to nearest, rand_seed ignored. An FP32 state is never rounded. Compiled in (the
+        effective mode).
     out : torch.Tensor, optional
         Contiguous, 16-B aligned BF16 [B, T, H, 64] output on x's device; allocated per call if None.
     zero_inactive_out : bool, default False
@@ -209,6 +214,30 @@ def gdp_conv_replay(
         in FP32 after every gate computation (as g.clamp_min(L); a model's decay clamp c is L = -c). A negative float
         with -L in FP32's normal range (>= 2^-126). None (default) or -inf: no bound. Compiled in (unlike
         cake_gated_delta_product_mtp, where it is a kernel argument).
+    state_scale : torch.Tensor, optional
+        float8_e4m3fn state only (required there, rejected otherwise): FP32 [pool, H, 64] row scales, a slot-dense pool
+        tensor: state value = state_scale[row] x code. On flush the fold is quantized per dv row (128 keys):
+        r = 448 / max(amax, 448 * 2^-117), code = E4M3(value r) (stochastic with stochastic_rounding "shared_value":
+        the step's 32-bit rand_seed value shared by every element; RN otherwise), scale = (1 / r) sum y q / sum q^2
+        (the least-squares fit; fp8_scale_fit selects the fit). The FP8 path also stores K, Q and U as E4M3:
+        k_hist and u_hist are float8_e4m3fn codes, U with u_scale. K / Q rows sit on one constant grid (code =
+        RNE_e4m3(448 x the L2-normalized row), row scale 1/448, so K takes no scale tensor); Q's codes do not carry
+        the attention scale, which the GDP applies as the compile-time constant fl32(fl32(scale) fl32(1/448)), so
+        each distinct scale compiles its own kernels; |scale| <= 1.
+        fused=True runs the FP8 fused kernel, False the conv -> GDP pair, None the family of the FP8 dispatch table
+        (dispatch.FP8_GATED_NORM_TABLE, per T, head bucket and B * H items; with gated_norm=None the norm-on row
+        without the norm); both paths keep one history / state contract, so calls with different `fused` may share
+        a pool. FP8 calls take the full host path every call (no cached launcher).
+    u_scale : torch.Tensor, optional
+        float8_e4m3fn state only (required there, rejected otherwise): FP32 row scales of the U history rows (one per
+        64-value U row), a 16-B aligned slot-dense pool tensor shaped as u_hist without the last dimension
+        ([pool, H, R, 3] canonical, [pool, H, 2, S, 3] banked).
+    fp8_scale_fit : {"lsq", "norm"}, default "lsq"
+        float8_e4m3fn state only (ignored otherwise; compiled in): the fit of the flushed rows' state_scale. "lsq":
+        scale = (1/r) sum y q / sum q^2, the least-squares fit of the decode scale (minimizes ||x - scale q||, q the
+        row's codes). "norm": scale = (1/r) sqrt(sum y^2 / sum q^2), the decoded row keeps the row's L2 norm
+        (||scale q|| = ||x||; its decoded rows are slightly larger than the lsq fit's). Either way the scale is 1/r when
+        every code of the row is 0, and the codes are the same.
 
     Returns
     -------
@@ -296,6 +325,9 @@ def gdp_conv_replay(
         gated_norm_placement=gated_norm_placement,
         launch_dependents=launch_dependents,
         lower_bound=lower_bound,
+        state_scale=state_scale,
+        u_scale=u_scale,
+        fp8_scale_fit=fp8_scale_fit,
     )
 
 
@@ -438,7 +470,7 @@ def ring_start_modulus(
 
 
 @flashinfer_api
-def workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
+def workspace_bytes(tokens: int, batch_size: int, heads: int, fp8: bool = False) -> int:
     """Bytes of the optional ``workspace`` of ``gdp_conv_replay``.
 
     Parameters
@@ -449,6 +481,8 @@ def workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
         B, the requests of the step.
     heads : int
         H, the GDP heads.
+    fp8 : bool, default False
+        The size for a float8_e4m3fn state (the FP8 path's intermediates: E4M3 Q codes and their scales).
 
     Returns
     -------
@@ -462,7 +496,7 @@ def workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
     ValueError
         tokens outside 1..8.
     """
-    return _op.workspace_bytes(tokens, batch_size, heads)
+    return _op.workspace_bytes(tokens, batch_size, heads, fp8)
 
 
 @flashinfer_api

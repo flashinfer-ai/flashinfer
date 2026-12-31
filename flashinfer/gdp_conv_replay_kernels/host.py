@@ -249,12 +249,14 @@ def check_conv_inputs(x, conv_weight, conv_state, tokens, heads):
 
 
 def check_gdp_tensors(batch_size, heads, state, state_indices, out, diagnostic_u, k_ring, u_ring, g_ring, hist_len,
-                      ring_start, valid_len, seed, *, flush_min, tokens, write_diagnostic_fp32_u, state_dtypes):
+                      ring_start, valid_len, seed, *, flush_min, tokens, write_diagnostic_fp32_u, state_dtypes,
+                      k_dtype=torch.float16, u_dtype=torch.float16):
     """The replay state, rings and metadata: dtypes, shapes, layouts, one device, sm_100 / sm_103. The pool tensors
     (state, k_ring, u_ring, g_ring) must be slot-dense (is_slot_dense: any 16-B multiple slot stride), the others
     contiguous; diagnostic_u (the diagnostic FP32 copy of the step's U rows) may have any strides when
     write_diagnostic_fp32_u is False (it is never written). state_dtypes: the checkpoint dtypes the kernel accepts.
-    Returns the device capability."""
+    Returns the device capability. k_dtype: the K ring's dtype (FP16; the FP8 path's E4M3 codes: float8_e4m3fn, or
+    their uint8 view). u_dtype: the U ring's (FP16; the FP8 path's E4M3 codes)."""
     # Ranks first, so a wrong-rank tensor raises the ValueError below instead of an IndexError.
     if out.dim() != 4 or k_ring.dim() != 5 or state.dim() != 4:
         raise ValueError(f"requires out [B, T, H, {DV}], k_hist [pool, H, R, 3, {DK}] and state [pool, H, {DV}, {DK}], "
@@ -274,7 +276,7 @@ def check_gdp_tensors(batch_size, heads, state, state_indices, out, diagnostic_u
         raise ValueError(f"state dtype {state.dtype} is not supported; supported: {', '.join(state_dtypes)}")
     state_dtype = state.dtype
     dtypes = (state_dtype, torch.int32, torch.bfloat16, torch.float32,
-              torch.float16, torch.float16, torch.float32, torch.int32, torch.int32, torch.int32, torch.int64)
+              k_dtype, u_dtype, torch.float32, torch.int32, torch.int32, torch.int32, torch.int64)
     shapes = ((pool, heads, DV, DK), (batch_size,), (batch_size, tokens, heads, DV),
               (batch_size, tokens, heads, 3, DV), (pool, heads, ring_slots, 3, DK), (pool, heads, ring_slots, 3, DV),
               (pool, heads, ring_slots), (batch_size,), (batch_size,), (batch_size,), (1,))
@@ -294,6 +296,26 @@ def check_gdp_tensors(batch_size, heads, state, state_indices, out, diagnostic_u
     if capability not in ((10, 0), (10, 3)):
         raise ValueError("B200/B300 required")
     return capability
+
+
+def check_state_scale(state_scale, state):
+    """The FP8 state's row scales: required iff state is torch.float8_e4m3fn, then an FP32 [pool, H, 64] slot-dense
+    pool tensor (is_slot_dense) on the state's device (any slot stride, independent of the state's)."""
+    fp8 = state.dtype == torch.float8_e4m3fn
+    if state_scale is None:
+        if fp8:
+            raise ValueError("a float8_e4m3fn state needs state_scale: FP32 [pool, H, 64], one scale per dv row")
+        return
+    if not fp8:
+        raise ValueError(f"state_scale is for a float8_e4m3fn state only (state dtype {state.dtype})")
+    shape = tuple(state.shape[:3])
+    if not isinstance(state_scale, torch.Tensor) or state_scale.dtype != torch.float32 \
+            or tuple(state_scale.shape) != shape or not is_slot_dense(state_scale) \
+            or state_scale.device != state.device:
+        got = (f"{state_scale.dtype} {tuple(state_scale.shape)} stride {tuple(state_scale.stride())}"
+               if isinstance(state_scale, torch.Tensor) else type(state_scale).__name__)
+        raise ValueError(f"state_scale must be a slot-dense (each slot contiguous, 16-B slot stride and base) FP32 "
+                         f"{shape} tensor on the state's device, got {got}")
 
 
 def ffi_views(tensors):
@@ -508,6 +530,34 @@ def dsl_version():
     return tuple(int(p) for p in re.findall(r"\d+", str(cutlass.__version__))[:3])
 
 
+class QCodeMulChecked:
+    """A prepared FP8 q_full function (prepare_fused / prepare_conv / prepare_pair with E4M3 K / Q under
+    conv.KQ_Q_FULL_RANGE): the compiled function `fn` behind a host check of its run-time Float32 argument
+    q_code_mul (positional index `index`, right after the tensors / pointers). On this path the kernels compile the
+    attention scale in (q_attn_scale) and multiply the Q code factor 448 by q_code_mul, so the only valid value is
+    exactly 1.0 (fused.fused_q_code_mul / conv.conv_q_code_mul give it). Passing the attention scale there would scale
+    the Q codes twice: any value other than 1.0 raises ValueError before anything is launched. `fn` is the unchecked
+    compiled function (the op's cached launcher calls it directly with the helper's 1.0: no per-call host cost).
+    flush_min (the fused knob fused_fp8_flush_min_ct): the compiled flush_min; the run-time Int32 after q_code_mul must
+    equal it (None: not checked)."""
+    __slots__ = ("fn", "index", "flush_min")
+
+    def __init__(self, fn, index, flush_min=None):
+        self.fn, self.index, self.flush_min = fn, int(index), flush_min
+
+    def __call__(self, *args):
+        if self.flush_min is not None and (len(args) <= self.index + 1 or int(args[self.index + 1]) != self.flush_min):
+            got = args[self.index + 1] if len(args) > self.index + 1 else "nothing"
+            raise ValueError(f"FP8 fused: flush_min is compiled in (fused_fp8_flush_min_ct) as {self.flush_min}, the run-time "
+                             f"flush_min (position {self.index + 1}) is {got}: prepare_fused with that flush_min")
+        if len(args) <= self.index or float(args[self.index]) != 1.0:
+            got = args[self.index] if len(args) > self.index else "nothing"
+            raise ValueError(f"FP8 q_full (conv.KQ_Q_FULL_RANGE): the run-time argument q_code_mul (position "
+                             f"{self.index}) must be exactly 1.0, got {got}; the attention scale is compiled in "
+                             "(prepare_*(scale=)); use fused.fused_q_code_mul / conv.conv_q_code_mul")
+        return self.fn(*args)
+
+
 def stream_of(device):
     """The current torch stream of `device` as a CUstream."""
     import cuda.bindings.driver as cuda
@@ -548,3 +598,55 @@ def norm_call_args(gated_norm):
     parameter of the kernel's __call__, also the ones its compile left at their defaults, so in-process and
     cache-loaded functions get identical calls."""
     return (None, None) if gated_norm is None else tuple(gated_norm[:2])
+
+
+E4M3_MAX = 448.0
+E4M3_AMAX_FLOOR = 448.0 * 2.0 ** -117      # gdp_stages.E4M3_AMAX_FLOOR
+
+
+def quantize_state_e4m3(state, norm=True, fit="norm"):
+    """An FP8 checkpoint (float8_e4m3fn codes, FP32 [..., 64] row scales) of `state` [..., 64, 128] (any float dtype,
+    any device; e.g. a prefill state handed to an FP8 pool), with the FP8 state's row quantizer and round to nearest:
+    per dv row of 128 keys, den = max(amax, 448 * 2^-117), r = fl32(448 / den), code = RN_e4m3(fl32(x r)) (satfinite),
+    scale = fl32(den / 448) x sqrt(sum y^2 / sum q^2) in FP64 (norm=True; 1/r when every code is 0) or fl32(den / 448)
+    (norm=False). fit="lsq" (with norm=True; the kernels' fp8_scale_fit): fl32(den / 448) x sum y q / sum q^2
+    instead of the sqrt. Returns (codes, scales). Non-finite input: unspecified."""
+    x = state.float()
+    den = torch.clamp(x.abs().amax(dim=-1), min=E4M3_AMAX_FLOOR)
+    r = torch.full_like(den, E4M3_MAX) / den
+    inv_r = den / E4M3_MAX
+    y = x * r[..., None]
+    codes = torch.clamp(y, -E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
+    scale = inv_r
+    if norm:
+        q = codes.double()
+        if fit not in ("norm", "lsq"):
+            raise ValueError("fit: norm | lsq")
+        sum_y2, sum_q2 = y.double().square().sum(-1), q.square().sum(-1)
+        if fit == "lsq":
+            sum_y2 = (y.double() * q).sum(-1)     # sum y q (the ratio taken without the sqrt below)
+        nonzero = sum_q2 > 0
+        ratio = torch.where(nonzero, sum_y2, 1.0) / torch.where(nonzero, sum_q2, 1.0)
+        scale = (inv_r.double() * torch.where(nonzero, ratio if fit == "lsq" else ratio.sqrt(), 1.0)).float()
+    return codes, scale
+
+
+def quantize_rows_e4m3(rows):
+    """E4M3 rows (float8_e4m3fn codes, FP32 [...] scales) of `rows` [..., n] (any float dtype and device) with the FP8
+    path's K / Q / U row quantizer: per row, den = max(amax, 448 * 2^-117), r = fl32(448 / den), code =
+    RN_e4m3(fl32(x r)) (satfinite), scale = fl32(den / 448); no norm correction. E.g. an FP16 K ring handed to the
+    FP8 path (k_ring, k_scale). A non-finite row gives NaN codes / scale (unspecified; such rows must not be read)."""
+    return quantize_state_e4m3(rows, norm=False)
+
+
+KQ_GRID_SCALE = 1.0 / E4M3_MAX      # conv.KQ_FIXED_SCALE's constant K / Q row scale (fl32(1/448))
+
+
+def quantize_k_rows_kqfix(rows):
+    """E4M3 K rows on the fixed K / Q grid (conv.KQ_FIXED_SCALE; the earlier ring contract): code = RN_e4m3(fl32(x 448))
+    (satfinite), scale = fl32(1/448) for every row. For L2-normalized rows (|x| <= 1), e.g. an FP16 K ring handed to
+    the FP8 path (k_ring, k_scale): the GDP takes every K-ring row scale as that constant (GdpStages.fp8_kq_free_hist),
+    so a ring quantized with quantize_rows_e4m3 (per-row amax grid) must not be passed. |x| > 1 saturates."""
+    x = rows.float()
+    codes = torch.clamp(x * E4M3_MAX, -E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
+    return codes, torch.full(x.shape[:-1], KQ_GRID_SCALE, dtype=torch.float32, device=x.device)

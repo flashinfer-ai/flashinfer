@@ -7,7 +7,8 @@ For each (T, B) it reports three timings:
   layer  an in_proj-shaped NVFP4 GEMM followed by the op, from the GEMM's start to the op's end;
   GEMM   the in_proj GEMM alone.
 The GEMM maps the hidden width D (--hidden) to 772 H columns and writes the op's x / ab buffer (BF16); its weight is
-[772 H, D], as nn.Linear's. --inproj nvfp4 (default): W4A4 NVFP4 through flashinfer.mm_fp4 (its default backend, else
+[772 H, D], as nn.Linear's. For an odd H the weight gets four zero rows (772 H + 4 columns), the padding the op needs
+for a 16-B row stride. --inproj nvfp4 (default): W4A4 NVFP4 through flashinfer.mm_fp4 (its default backend, else
 its "cute-dsl" backend), the weight and the hidden activations quantized once, outside the timed graphs (as if the
 activation quant were fused into the preceding norm); if mm_fp4 does not run, the cell uses BF16 and says so (each
 record's "inproj" names what ran). --inproj bf16: a BF16 torch.mm. Under PDL the op's first kernel launches while the
@@ -48,10 +49,17 @@ at T8. --draws hist_len vectors are drawn (seeded, the same for every path and t
 each draw is timed for iters / draws iterations and the reported time is the mean over draws of each draw's median (the
 expected step cost under the workload law). Kernels are compiled and graphs captured before timing.
 
+--state-dtype fp8 times the float8_e4m3fn state: the same inputs, with the checkpoint quantized by
+host.quantize_state_e4m3 (fit "lsq", the op's default fp8_scale_fit), the K history rows by host.quantize_k_rows_kqfix
+and the U history rows by host.quantize_rows_e4m3 (state_scale and u_scale are restored before every sample as well).
+The op runs with its defaults (fp8_scale_fit "lsq", stochastic rounding from rand_seed). The default, fp16, is the
+FP16 state.
+
   python benchmarks/bench_gdp_conv_replay.py --T 8 4 --batches 1 16 64 256
   python benchmarks/bench_gdp_conv_replay.py --T 8 --batches 64 --fused off      # the separate conv -> GDP pair
   python benchmarks/bench_gdp_conv_replay.py --T 1 3 --heads 24 --no-gated-norm   # without the gated RMSNorm
   python benchmarks/bench_gdp_conv_replay.py --T 3 --draft-length 2 --mean-acceptance 2.4   # another acceptance law
+  python benchmarks/bench_gdp_conv_replay.py --T 8 4 2 1 --batches 1 16 64 256 --state-dtype fp8   # the FP8 state
 
 By default, both layer and op timings include the gated RMSNorm: gated_norm=(proj[:, :64 H], w, 1e-5), the gate z
 being the leading 64 H columns of the in_proj output. The dispatch places the norm in the epilogue or the standalone
@@ -112,6 +120,13 @@ NORM_EPS = 1e-5  # the gated norm's eps
 # in_proj output columns per head: [z (the gate, 64) | the conv channels (C_HEAD = 704) | b, a logits (3 + 1)].
 Z_HEAD, AB_HEAD = 64, 4
 PROJ_HEAD = Z_HEAD + C_HEAD + AB_HEAD
+
+
+def proj_pitch(heads):
+    """in_proj output row width: 772 H, plus 4 zero columns for an odd H (the op needs a 16-B row stride)."""
+    return PROJ_HEAD * heads + (4 if heads % 2 else 0)
+
+
 FLUSH_MIN = 9  # a request whose history is at least this long flushes it
 # P(draft token i + 1 accepted | draft token i accepted) of the one-parameter geometric acceptance law, 0.778 by default
 # (mean accepted length 3.9 at T8, verifier token included).
@@ -182,12 +197,13 @@ def stationary_hist_len(batch, tokens, g, p=ACCEPT_P):
     )
 
 
-def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
-    """The op's keyword arguments for one step (default history layout) and the in_proj output buffer they view."""
+def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P, fp8=False):
+    """The op's keyword arguments for one step (default history layout) and the in_proj output buffer they view.
+    fp8: the same values as a float8_e4m3fn state (E4M3 checkpoint, K and U history, with state_scale and u_scale)."""
     layout = gdp_kernels.op.DEFAULT_HIST_LAYOUT
     g = torch.Generator().manual_seed(seed)
     dev = "cuda"
-    channels, pitch = C_HEAD * heads, PROJ_HEAD * heads
+    channels, pitch = C_HEAD * heads, proj_pitch(heads)
     proj = (
         (0.3 * torch.randn((batch * tokens, pitch), generator=g))
         .to(torch.bfloat16)
@@ -205,7 +221,7 @@ def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
     i32 = lambda t: t.to(torch.int32).to(dev)  # noqa: E731
     args = dict(
         x=proj[:, Z_HEAD * heads : (Z_HEAD + C_HEAD) * heads],
-        ab=proj[:, (Z_HEAD + C_HEAD) * heads :],
+        ab=proj[:, (Z_HEAD + C_HEAD) * heads : PROJ_HEAD * heads],
         conv_weight=(weight / weight.norm(dim=1, keepdim=True))
         .to(torch.bfloat16)
         .to(dev),
@@ -243,6 +259,18 @@ def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
     )
     if layout == "banked":
         args["hist_bank"] = i32(torch.randint(0, 2, (batch,), generator=g))
+    if fp8:
+        from flashinfer.gdp_conv_replay_kernels.host import (
+            quantize_k_rows_kqfix,
+            quantize_rows_e4m3,
+            quantize_state_e4m3,
+        )
+
+        args["state"], args["state_scale"] = quantize_state_e4m3(
+            args["state"], fit="lsq"
+        )
+        args["k_hist"] = quantize_k_rows_kqfix(args["k_hist"])[0]
+        args["u_hist"], args["u_scale"] = quantize_rows_e4m3(args["u_hist"])
     return proj, args
 
 
@@ -663,6 +691,12 @@ def main(argv=None):
         help="auto: the dispatch's choice; on / off: gdp_conv_replay's fused=True / False",
     )
     ap.add_argument(
+        "--state-dtype",
+        choices=("fp16", "fp8"),
+        default="fp16",
+        help="fp16: the FP16 state (default); fp8: the float8_e4m3fn state, with E4M3 K and U history",
+    )
+    ap.add_argument(
         "--no-pdl",
         action="store_true",
         help="launch without programmatic dependent launch",
@@ -727,6 +761,8 @@ def main(argv=None):
         ap.error(
             "--gated-norm-placement / --gated-norm-compare need the gated norm (drop --no-gated-norm)"
         )
+    if opts.baseline and opts.state_dtype == "fp8":
+        ap.error("--baseline runs the FP16 state (drop --state-dtype fp8)")
     if opts.baseline == "cake-verify" and opts.no_gated_norm:
         ap.error(
             "--baseline cake-verify includes the gated norm (drop --no-gated-norm)"
@@ -760,6 +796,9 @@ def main(argv=None):
         )
         * (0.3 / opts.hidden**0.5)
     ).to(torch.bfloat16)
+    w_in = torch.nn.functional.pad(
+        w_in, (0, 0, 0, proj_pitch(opts.heads) - w_in.shape[0])
+    )  # odd H: 4 zero rows
     w_fp4 = None
     if opts.inproj == "nvfp4":
         try:
@@ -778,8 +817,10 @@ def main(argv=None):
         if have_cupti()
         else "CUDA events, CUDA graph, warm L2 (no cupti-python)"
     )
+    state_note = ", FP8 (float8_e4m3fn) state" if opts.state_dtype == "fp8" else ""
     print(
-        f"{torch.cuda.get_device_name()}, H {opts.heads}, hidden {opts.hidden}, in_proj {opts.inproj}, timer {timer} "
+        f"{torch.cuda.get_device_name()}{state_note}, H {opts.heads}, hidden {opts.hidden}, in_proj {opts.inproj}, "
+        f"timer {timer} "
         f"({method}), PDL {not opts.no_pdl}, stationary hist_len (acceptance p = "
         f"{accept_p:.6g}), {opts.draws} draws, mean over draws of the median of {opts.iters} iterations split across "
         f"them (us)"
@@ -810,7 +851,13 @@ def main(argv=None):
     records = []
     for tokens in opts.T:
         for batch in opts.batches:
-            proj, args = make_inputs(tokens, batch, opts.heads, accept_p=accept_p)
+            proj, args = make_inputs(
+                tokens,
+                batch,
+                opts.heads,
+                accept_p=accept_p,
+                fp8=opts.state_dtype == "fp8",
+            )
             hidden = torch.randn((batch * tokens, opts.hidden), device="cuda").to(
                 torch.bfloat16
             )
@@ -842,6 +889,7 @@ def main(argv=None):
                 gated_norm=None
                 if not opts.gated_norm
                 else opts.gated_norm_placement or True,
+                fp8=opts.state_dtype == "fp8",
             )
 
             def op():
@@ -929,7 +977,11 @@ def main(argv=None):
             )
             if separate_norm is not None:
                 layer_then_norm()
-            initial = {k: args[k].clone() for k in EVOLVED}
+            initial = {
+                k: args[k].clone()
+                for k in EVOLVED + ("state_scale", "u_scale")
+                if k in args
+            }
 
             def prepare(i):
                 """Sample i: the step's initial tensors and draw i // per_draw (the graphs read hist_len)."""
@@ -975,6 +1027,7 @@ def main(argv=None):
                 T=tokens,
                 B=batch,
                 H=opts.heads,
+                state_dtype=opts.state_dtype,
                 hidden=opts.hidden,
                 inproj=inproj,
                 items=batch * opts.heads,

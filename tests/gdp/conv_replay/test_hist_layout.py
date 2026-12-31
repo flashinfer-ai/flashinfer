@@ -13,7 +13,18 @@ from __future__ import annotations
 import pytest
 import torch
 
-from fixtures import GPU, SCALE, b200_fused, bank_hist, bits, make_step, tier
+from fixtures import (
+    FP8,
+    GPU,
+    SCALE,
+    STATE_DTYPES,
+    b200_fused,
+    bank_hist,
+    bits,
+    make_step,
+    state_bufs,
+    tier,
+)
 
 import flashinfer.gdp_conv_replay_kernels as gdp_kernels
 
@@ -24,17 +35,21 @@ R, RB = (
     32,
 )  # the T8 sizes, the maxima (R >= 8 + 2T and banks >= 8 + T also work: the "minimal" cases)
 HIST_NAMES = ("k_hist", "u_hist", "g_hist")
+# float8_e4m3fn: the U ring's row scales are a history buffer too (banked like u_hist); the K ring's scales are implied
+# (no op argument).
+FP8_HIST_NAMES = HIST_NAMES + ("u_scale",)
 # The banked history buffers here are the kernels' [pool, H, RB = 2 S, ...] views (slot S k + s); _run passes the op
 # their [pool, H, 2, S, ...] form (fixtures.bank_hist, the same memory).
 
 
-def to_banked(step, bank, rb=RB):
-    """Canonical history buffers -> banked (rb = 2 S slots, banks of S): request r's history entry t < P at slot S
-    bank[r] + t; every other slot NaN."""
+def to_banked(step, bank, rb=RB, src=None, names=HIST_NAMES):
+    """Canonical history buffers (step's, or the dict src's) -> banked (rb = 2 S slots, banks of S): request r's history
+    entry t < P at slot S bank[r] + t; every other slot NaN."""
     out = {}
     ring = step.k_hist.shape[2]
-    for name in HIST_NAMES:
-        c = getattr(step, name)
+    get = (lambda n: getattr(step, n)) if src is None else src.__getitem__  # noqa: E731
+    for name in names:
+        c = get(name)
         out[name] = torch.full(
             (c.shape[0], c.shape[1], rb) + tuple(c.shape[3:]),
             float("nan"),
@@ -46,9 +61,9 @@ def to_banked(step, bank, rb=RB):
         if slot < 0:
             continue
         ring_start, p, k = int(step.ring_start[r]), int(step.hist_len[r]), int(bank[r])
-        for name in HIST_NAMES:
+        for name in names:
             for t in range(p):
-                out[name][slot, :, rb // 2 * k + t] = getattr(step, name)[
+                out[name][slot, :, rb // 2 * k + t] = get(name)[
                     slot, :, (ring_start + t) % ring
                 ]
     return out
@@ -61,7 +76,7 @@ def append_slots(ring_start, hist_len, valid_len, bank, flush_min=9, ring=R, rb=
     return [((ring_start + hist_len + t) % ring, first + t) for t in range(valid_len)]
 
 
-def decode_banked(banked, meta, bank, state_indices):
+def decode_banked(banked, meta, bank, state_indices, names=HIST_NAMES):
     """The logical history of every active request as {(slot, t): (K, U, g)} from banked history buffers (slot S bank +
     t)."""
     hist = {}
@@ -71,8 +86,7 @@ def decode_banked(banked, meta, bank, state_indices):
         if slot >= 0:
             for t in range(int(meta["hist_len"][r])):
                 hist[(slot, t)] = tuple(
-                    banked[n][slot, :, bank_slots * int(bank[r]) + t]
-                    for n in HIST_NAMES
+                    banked[n][slot, :, bank_slots * int(bank[r]) + t] for n in names
                 )
     return hist
 
@@ -83,6 +97,13 @@ def _run(step, bufs, meta, fused, **layout):
     layout.setdefault("hist_layout", "canonical")
     as_banked = layout.pop("banked", layout["hist_layout"] == "banked")
     hists = [bank_hist(bufs[n]) if as_banked else bufs[n] for n in HIST_NAMES]
+    if (
+        "state_scale" in bufs
+    ):  # float8_e4m3fn (fixtures.fp8_bufs): the scales, u_scale in the history layout
+        layout.update(
+            state_scale=bufs["state_scale"],
+            u_scale=bank_hist(bufs["u_scale"]) if as_banked else bufs["u_scale"],
+        )
     out = torch.zeros(
         (step.state_indices.shape[0], step.tokens, step.heads, 64),
         dtype=torch.bfloat16,
@@ -142,9 +163,12 @@ CASES = [
         lambda c: (c[3:], b200_fused(*c[:2], 80, c[2])),
     ),
 )
-def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes, state_dtype):
     """sizes "padded": canonical R 24 / banked 2 x 16; "minimal": canonical R = 8 + 2T (ring_start < lcm(R, R_c)),
-    banked 2 x (8 + T)."""
+    banked 2 x (8 + T). float8_e4m3fn: checkpoint codes and scales, and the U-ring scales as a history buffer."""
+    fp8 = state_dtype == FP8
+    names = FP8_HIST_NAMES if fp8 else HIST_NAMES
     ring = R if sizes == "padded" else gdp_kernels.hist_slots(tokens, "canonical")
     rb = (
         RB if sizes == "padded" else 2 * gdp_kernels.hist_slots(tokens, "banked")
@@ -187,20 +211,14 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
     banked_meta = dict(
         meta, ring_start=meta["ring_start"] % rows
     )  # banked: ring_start wraps at R_c
-    canon = dict(
-        conv_state=step.conv_state.clone(),
-        state=step.state.clone(),
-        **{n: getattr(step, n).clone() for n in HIST_NAMES},
-    )
-    banked = dict(
-        conv_state=step.conv_state.clone(),
-        state=step.state.clone(),
-        **to_banked(step, bank, rb),
-    )
+    canon = state_bufs(step, state_dtype)
+    canon.pop("k_scale", None)  # the K ring's implied scales: no op argument
+    banked = {n: t.clone() for n, t in canon.items() if n not in names}
+    banked.update(to_banked(step, bank, rb, src=canon, names=names))
     # The canonical run takes the banked dispatch's path (the layouts' T8 large-batch rows differ).
     canon_fused = (
         gdp_kernels.dispatch.select_kernels(
-            tokens, batch, step.heads, step.x.device
+            tokens, batch, step.heads, step.x.device, fp8=fp8
         ).fused
         if fused is None
         else fused
@@ -209,19 +227,19 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
         if it:
             nxt = make_step(tokens, batch, seed=tokens * 1000 + batch + 7 * it)
             step.x, step.ab, step.seed = nxt.x, nxt.ab, nxt.seed
-        before = {n: banked[n].clone() for n in HIST_NAMES}
+        before = {n: banked[n].clone() for n in names}
         out_c = _run(step, canon, meta, canon_fused)
         out_b = _run(
             step, banked, banked_meta, fused, hist_layout="banked", hist_bank=bank
         )
         assert torch.equal(bits(out_c), bits(out_b)), "out"
-        assert torch.equal(bits(canon["state"]), bits(banked["state"])), "checkpoint"
-        assert torch.equal(bits(canon["conv_state"]), bits(banked["conv_state"])), (
-            "conv state"
-        )
+        for n in (
+            ("state", "state_scale", "conv_state") if fp8 else ("state", "conv_state")
+        ):
+            assert torch.equal(bits(canon[n]), bits(banked[n])), n
         written = {
             n: torch.zeros(banked[n].shape[:3], dtype=torch.bool, device="cuda")
-            for n in HIST_NAMES
+            for n in names
         }
         for r in range(batch):
             slot = int(step.state_indices[r])
@@ -235,12 +253,12 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
                 ring=ring,
                 rb=rb,
             ):
-                for n in HIST_NAMES:
+                for n in names:
                     written[n][slot, :, bs] = True
                     assert torch.equal(
                         bits(canon[n][slot, :, cs]), bits(banked[n][slot, :, bs])
                     ), (n, r)
-        for n in HIST_NAMES:
+        for n in names:
             assert torch.equal(
                 bits(banked[n][~written[n]]), bits(before[n][~written[n]])
             ), f"{n}: stray write"
@@ -282,10 +300,10 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
         ).to(torch.int32)
         banked_meta["valid_len"] = meta["valid_len"]
         for (slot, t), entries in decode_banked(
-            banked, meta, bank, step.state_indices
+            banked, meta, bank, step.state_indices, names
         ).items():
             r = step.state_indices.tolist().index(slot)
-            for n, e in zip(HIST_NAMES, entries, strict=True):
+            for n, e in zip(names, entries, strict=True):
                 assert torch.equal(
                     bits(canon[n][slot, :, (int(meta["ring_start"][r]) + t) % ring]),
                     bits(e),

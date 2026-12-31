@@ -534,6 +534,8 @@ def gdp_conv_replay_materialize_tables(states, k_hists, u_hists, g_hists, conv_s
     heads, R = s0.shape[1], groups[1][0].shape[2] if groups[1][0].dim() == 5 else 0
     if str(s0.dtype).removeprefix("torch.") not in STATE_DTYPES:
         raise ValueError(f"state dtype: one of {STATE_DTYPES}")
+    if s0.dtype == torch.float8_e4m3fn:
+        raise NotImplementedError("materialize: a float8_e4m3fn state is not supported yet")
     expect = [((heads, DV, DK), s0.dtype), ((heads, R, NU, DK), torch.float16),
               ((heads, R, NU, DV), torch.float16), ((heads, R), torch.float32),
               ((c0.shape[1] if c0.dim() == 3 else 0, C_HEAD * heads), torch.bfloat16)]
@@ -701,6 +703,8 @@ def gdp_conv_replay_materialize(
     dtype_name = str(state_dtype).removeprefix("torch.")
     if dtype_name not in STATE_DTYPES:
         raise ValueError(f"state_dtype: one of {STATE_DTYPES}")
+    if dtype_name == "float8_e4m3fn":
+        raise NotImplementedError("materialize: a float8_e4m3fn state is not supported yet")
     banked = hist_layout == "banked"
     heads, slots, conv_rows = int(num_heads), int(hist_slots), int(conv_rows)
     max_slots, max_rows = min_ring_slots(8, hist_layout) // (2 if banked else 1), CONV_STATE_ROWS[8]
