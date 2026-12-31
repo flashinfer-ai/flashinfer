@@ -1402,40 +1402,54 @@ def per_token_group_quant_8bit(
         If ``True``, pad the scale tensor's leading dimension for TMA alignment.
     scale_ue8m0 : bool
         If ``True``, encode scales in the UE8M0 format (Blackwell / sm100+).
-    backend : str
-        Implementation backend, keyword ``"auto"`` by default. ``"auto"``
-        behaves exactly like the stock ``"cutile"`` route except that, on
-        sm90 with the optional ``nvidia-cutlass-dsl`` runtime installed and
-        the call in the default form (2D contiguous bf16 input,
-        ``group_size=128``, ``float8_e4m3fn`` output, row-major scales), it
-        dispatches to a specialized CuTe-DSL kernel gated by the packaged
-        allowlist ``ptgq_fp8_g128_sm90_dispatch.json``. It matches stock
-        scale rounding, but finite FP8 payloads can differ near rounding
-        boundaries. Warm the op up once before
-        CUDA graph capture: a not-yet-compiled variant cannot JIT under
-        capture, so ``"auto"`` records the stock ``cutile`` kernel into the
-        graph (fallback reason ``capturing_before_jit``) and
-        ``"specialized"`` raises. A JIT or launch failure in ``"auto"`` outside
-        capture disables the specialized path for the rest of the process, so later
-        ``"auto"`` calls skip the compile attempt. ``"specialized"``
-        requests that kernel explicitly;
-        a call it cannot serve (off-contract, kill switch, JIT or launch
-        failure) raises ``NotImplementedError`` with the refusal reason
-        (also recorded in the module's fallback stats) — an explicitly
-        selected backend never falls back; only ``"auto"`` routes around a
-        refusal. ``"cutile"`` and
-        ``"cuda"`` are never rerouted: ``"cutile"`` always runs the stock
-        cuda.tile Python backend, and ``"cuda"`` always runs the stock
-        register-resident native CUDA kernel (``group_size=128`` with
-        FP16/BF16 input). Setting ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
-        (or, deprecated for one release,
-        ``FLASHINFER_DISABLE_PER_TOKEN_GROUP_QUANT_CUTE_DSL=1``) disables the
-        specialized kernel: ``"auto"`` keeps the stock paths, explicit
-        ``"specialized"`` raises. The stock backends compute the scale with
-        IEEE float32 division and, for ``dst_dtype=torch.int8``, round half
-        up (``floor(x + 0.5)``); the specialized kernel computes the scale with IEEE division
-        by 448 and multiplies inputs by the correctly rounded reciprocal
-        of that scale, matching the stock scale-rounding contract.
+    backend : {``"auto"``, ``"specialized"``, ``"cutile"``, ``"cuda"``}
+        ``"auto"`` (default) selects the specialized CuTe-DSL kernel on SM90
+        (compute capability major 9) with ``nvidia-cutlass-dsl`` and a valid
+        ``ptgq_fp8_g128_sm90_dispatch.json``. The kernel requires a nonempty,
+        contiguous, 16-byte-aligned 2D CUDA ``bfloat16`` input whose last
+        dimension is divisible by 128, ``group_size=128``, ``float8_e4m3fn``
+        output and row-major float32 scales.
+
+        If any requirement is unmet (e.g. 3D or misaligned inputs or a
+        non-SM90 device), ``"auto"`` falls back to ``"cutile"``, subject to
+        its input requirements. Enabling ``column_major_scales``,
+        ``scale_tma_aligned`` or ``scale_ue8m0`` also forces this fallback.
+        ``"auto"`` also falls back when ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE``
+        or its deprecated alias ``FLASHINFER_DISABLE_PER_TOKEN_GROUP_QUANT_CUTE_DSL``
+        is set to any nonempty value other than ``0``.
+
+        Warm up each kernel variant before CUDA graph capture. If the variant
+        has not been compiled on that device, ``"auto"`` records ``"cutile"``
+        in the graph (``capturing_before_jit``). On JIT or launch failure,
+        ``"auto"`` falls back to ``"cutile"`` and, outside capture, disables
+        the specialized kernel for the rest of the process.
+
+        Explicit backends never fall back. ``"specialized"`` requests the
+        CuTe-DSL kernel, raises ``NotImplementedError`` on refusal or failure
+        and records the reason in the fallback stats. ``"cutile"`` uses
+        ``cuda.tile`` and ``"cuda"`` uses the register-resident CUDA kernel
+        (``group_size=128``, contiguous FP16/BF16 input). Both compute scales
+        by IEEE float32 division and round INT8 half up (``floor(x + 0.5)``).
+
+        For ``float8_e4m3fn``, the specialized kernel computes
+        ``scale = max(absmax, eps) / 448`` by IEEE float32 division.
+        Multiplication by the rounded reciprocal can change finite FP8
+        values near rounding boundaries. In builds with the CuTe-DSL fix
+        from PR #11173, a NaN in the group or in ``eps`` makes the scale and
+        every output in the group NaN. With an infinite scale, ``+inf`` and
+        ``-inf`` map to ``+448`` and ``-448``, respectively, and finite inputs
+        become signed zeros. A zero scale preserves signed zeros. For
+        subnormal scales with ``0 < scale <= 2**-128``, the kernel rescales
+        both inputs and scale by ``2**32`` to avoid reciprocal overflow
+        without changing the returned scale.
+
+        For the same output dtype, ``"cutile"`` (including ``"auto"`` fallbacks)
+        and ``"cuda"`` currently map NaNs and both infinities to ``-448``.
+        They also return ``-448`` for every element of an all-zero group
+        when its scale is zero (e.g. with ``eps=0``).
+        They can ignore NaNs when computing the scale. Eager execution and
+        a graph captured before warmup can therefore give different results
+        for the same model, including different scales for groups with NaNs.
 
     Returns
     -------
