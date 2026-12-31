@@ -163,8 +163,31 @@ def _alloc_like(
     from flashinfer.trace.template import Tensor, _get_tensor
 
     desc = template.outputs[json_key]
+    if axes is None:
+        extractors = template._build_axis_extractors()
+        axes = {
+            dim: size
+            for dim in desc.dim_names
+            if dim in extractors and (size := extractors[dim](namespace)) is not None
+        }
+
     src = namespace.get(desc.dtype_from)
     if isinstance(src, torch.Tensor):
+        # dtype_from supplies the dtype and device, not the head count.
+        # GDN prefill, for example, can have more value heads than queries.
+        if all(dim in axes for dim in desc.dim_names):
+            shape = tuple(axes[dim] for dim in desc.dim_names)
+            # Only override a source layout when the trace describes the
+            # live rank and declares a different set of output axes. RMSNorm
+            # also accepts [B, H, D] despite its [B, D] trace.
+            if shape != src.shape and any(
+                isinstance(inp, Tensor)
+                and (inp.param or key) == desc.dtype_from
+                and len(inp.dim_names) == src.ndim
+                and inp.dim_names != desc.dim_names
+                for key, inp in template.inputs.items()
+            ):
+                return src.new_empty(shape)
         return torch.empty_like(src)
 
     dtype = namespace.get(desc.dtype_from_scalar) if desc.dtype_from else None
@@ -185,13 +208,6 @@ def _alloc_like(
         raise RuntimeError(
             f"Trace Apply: cannot resolve device for output {json_key!r}"
         )
-    if axes is None:
-        extractors = template._build_axis_extractors()
-        axes = {
-            dim: size
-            for dim in desc.dim_names
-            if dim in extractors and (size := extractors[dim](namespace)) is not None
-        }
     if any(dim not in axes for dim in desc.dim_names):
         raise RuntimeError(f"Trace Apply: cannot resolve shape for output {json_key!r}")
     return torch.empty(

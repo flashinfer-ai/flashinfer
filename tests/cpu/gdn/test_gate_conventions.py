@@ -91,6 +91,85 @@ def test_invalid_gate_metadata(problem):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("definition_source", ["generated", "checked_in"])
+@pytest.mark.parametrize(
+    "alpha,beta", [(0.5, 0.25), (None, 0.0), (0.5, None), (None, None)]
+)
+def test_default_trace_replays_precomputed_gates(definition_source, alpha, beta):
+    # Two sequences, the first empty. With q=1 and k=0.5, a single update is
+    # (1 - beta / 4) * alpha * previous + beta * value / 2.
+    q = torch.ones(1, 1, 1, dtype=torch.bfloat16)
+    k = torch.full_like(q, 0.5)
+    v = torch.full_like(q, 6)
+    state = torch.tensor([3.0, 8.0], dtype=torch.bfloat16).reshape(2, 1, 1, 1)
+    cu = torch.tensor([0, 0, 1], dtype=torch.int64)
+    g = None if alpha is None else torch.tensor([[alpha]])
+    b = None if beta is None else torch.tensor([[beta]])
+    if definition_source == "generated":
+        definition = chunk_gated_delta_rule.fi_trace(
+            q=q,
+            k=k,
+            v=v,
+            initial_state=state,
+            g=g,
+            beta=b,
+            cu_seqlens=cu,
+            output_final_state=True,
+        )
+    else:
+        path = (
+            Path(__file__).parents[2]
+            / "trace/fi_trace_out/gdn_prefill_qk4_v8_d128.json"
+        )
+        definition = json.loads(path.read_text())
+
+    namespace = {}
+    exec(definition["reference"], namespace)
+    reference = namespace["_gdn_prefill_reference"]
+    decay = 1.0 if alpha is None else alpha
+    update = 1.0 if beta is None else beta
+    expected = (1 - update / 4) * decay * 8 + update * 3
+    gates = {key: val for key, val in (("a", g), ("b", b)) if val is not None}
+    # Positional replay supplies None. Keyword replay can omit absent inputs.
+    for output, final in (
+        reference(q, k, v, state, None, g, None, b, cu, None),
+        reference(q=q, k=k, v=v, state=state, cu_seqlens=cu, **gates),
+    ):
+        torch.testing.assert_close(output, torch.full_like(q, expected))
+        torch.testing.assert_close(final.flatten(), torch.tensor([3.0, expected]))
+    if alpha is None and beta is None:
+        output, final = reference(q=q, k=k, v=v, cu_seqlens=cu)
+        torch.testing.assert_close(output, torch.full_like(q, 3))
+        torch.testing.assert_close(final.flatten(), torch.tensor([0.0, 3.0]))
+        with pytest.raises(ValueError, match="cu_seqlens"):
+            reference(q=q, k=k, v=v)
+    assert definition["inputs"]["a"]["optional"]
+    assert definition["inputs"]["b"]["optional"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("with_gates", [False, True])
+def test_linear_gates_replay_qk_normalization(with_gates):
+    # With unit gates, QK normalization gives 5 instead of 3 * 2 * 5.
+    q = torch.tensor([[[3.0]]])
+    k = torch.tensor([[[2.0]]])
+    v = torch.tensor([[[5.0]]])
+    cu = torch.tensor([0, 1])
+    gates = dict(g=torch.ones(1, 1), beta=torch.ones(1, 1)) if with_gates else {}
+    definition = chunk_gated_delta_rule.fi_trace(
+        q=q, k=k, v=v, cu_seqlens=cu, use_qk_l2norm_in_kernel=True, **gates
+    )
+    assert "use_qk_l2norm_in_kernel" in definition["inputs"]
+    namespace = {}
+    exec(definition["reference"], namespace)
+    inputs = dict(a=gates["g"], b=gates["beta"]) if with_gates else {}
+    output, _ = namespace["_gdn_prefill_gates_reference"](
+        q=q, k=k, v=v, cu_seqlens=cu, use_qk_l2norm_in_kernel=True, **inputs
+    )
+    torch.testing.assert_close(output, v)
+
+
+@pytest.mark.cpu_only
 def test_transformed_trace_preserves_default_definition_and_runs_standalone():
     default = gdn_prefill_trace()
     transformed = gdn_prefill_trace(use_gate_in_kernel=True)
