@@ -102,6 +102,7 @@ def test_nvfp4_fc1_tuning_reuses_public_entry(monkeypatch, gather, explicit_tact
                 swiglu_limit=7.0,
                 situ_beta=1.5,
                 situ_linear_beta=0.5,
+                fastmath=False,
                 out_q=out[0],
                 out_sf=out[1],
                 token_map=inputs[8] if gather else None,

@@ -470,7 +470,7 @@ def _route_meta(
             NVFP4_SF_M_ALIGN,
             DECODE_BLOCK_N,
             total_scale,
-            1 if scale_out is None else scale_out.shape[0],
+            1 if scale_out is None else scale_out.shape[1],
             1 if scale_out is None else scale_out.stride(0),
             1 if scale_out is None else scale_out.stride(1),
             True,
