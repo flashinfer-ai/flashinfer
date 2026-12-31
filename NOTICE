@@ -80,3 +80,9 @@ The backend's planner, launcher and weight preparation are adapted from the same
 vendor/deep_gemm.json records the upstream hashes. The vendored headers include CUTLASS/CuTe headers,
 which FlashInfer bundles in 3rdparty/cutlass.
 Source: https://github.com/sgl-project/DeepGEMM/tree/1ff3932f0f9d9187b92afb476da4e3ade10a6575
+
+The ALiBi reference (tests/attention/test_helpers/alibi_reference.py) is adapted
+from labmlai/annotated_deep_learning_paper_implementations,
+Copyright (c) 2020 Varuna Jayasiri, under the MIT License
+(licenses/LICENSE.labml-annotated.txt).
+Source: https://github.com/labmlai/annotated_deep_learning_paper_implementations/tree/285cb3735bde02fbc8c19ddeb24d0ae7e77135c1/labml_nn/transformers
