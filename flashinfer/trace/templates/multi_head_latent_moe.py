@@ -154,3 +154,20 @@ def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
 
 
 multi_head_latent_moe_trace.templates = tuple(_TRACES.values())  # type: ignore[attr-defined]
+
+
+def multi_head_latent_moe_layer_trace(save_dir=None, name=None, **kwargs):
+    """Decline local single-rank replay of distributed ``MultiHeadLatentMoELayer.forward``.
+
+    ``MultiHeadLatentMoELayer`` requires a live 4- or 8-rank collective communicator
+    with matching per-rank inputs for dual P2P/NCCL All-to-All exchanges, so there is
+    no single-rank local replay definition. Returning ``None`` follows the standard
+    FlashInfer distributed trace boundary (``fi_trace`` returns ``{}`` and writes no
+    replay JSON without initializing CUDA/NCCL), while ``@flashinfer_api`` still
+    provides full API logging on ``forward``.
+    """
+    return None
+
+
+# No single-rank local replay variant is available for registry enumeration.
+multi_head_latent_moe_layer_trace.templates = ()  # type: ignore[attr-defined]

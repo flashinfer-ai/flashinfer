@@ -15,6 +15,8 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from ...api_logging import flashinfer_api
+from ...trace.templates.multi_head_latent_moe import multi_head_latent_moe_layer_trace
 from .api import MultiHeadLatentMoEWeights, _check_weights
 
 if TYPE_CHECKING:
@@ -686,6 +688,7 @@ class MultiHeadLatentMoELayer:
         return_routing: Literal[True],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
+    @flashinfer_api(trace=multi_head_latent_moe_layer_trace)
     def forward(
         self,
         x: torch.Tensor,
