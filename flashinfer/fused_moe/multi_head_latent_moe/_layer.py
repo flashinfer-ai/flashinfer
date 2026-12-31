@@ -52,6 +52,43 @@ def compute_modality_runs(modality_ids: torch.Tensor) -> list[tuple[int, int, in
     return runs
 
 
+def _validate_modality_runs(
+    modality_runs: Sequence[tuple[int, int, int]], rows: int
+) -> list[tuple[int, int, int]]:
+    """Validate host-side modality runs without any GPU synchronization."""
+    runs: list[tuple[int, int, int]] = []
+    cursor = 0
+    for item in modality_runs:
+        if len(item) != 3:
+            raise ValueError(
+                f"Each modality run must be a 3-tuple (start, count, modality_id), got {item!r}"
+            )
+        s, c, m = item
+        if (
+            isinstance(s, bool)
+            or isinstance(c, bool)
+            or isinstance(m, bool)
+            or not isinstance(s, int)
+            or not isinstance(c, int)
+            or not isinstance(m, int)
+        ):
+            raise TypeError(
+                f"modality_runs entries must be ints, got {(type(s).__name__, type(c).__name__, type(m).__name__)}"
+            )
+        if s != cursor or c <= 0 or not (0 <= m < _NUM_MODALITIES):
+            raise ValueError(
+                f"Invalid modality run {(s, c, m)!r}: expected contiguous non-empty runs "
+                f"covering [0, {rows}) with modality_id in 0..{_NUM_MODALITIES - 1}"
+            )
+        runs.append((s, c, m))
+        cursor += c
+    if cursor != rows:
+        raise ValueError(
+            f"modality_runs cover {cursor} rows, expected exact partition of {rows} rows"
+        )
+    return runs
+
+
 @dataclass(frozen=True)
 class MultiHeadLatentMoELayerWeights:
     """Complete layer weights for :class:`MultiHeadLatentMoELayer`.
@@ -86,6 +123,12 @@ class MultiHeadLatentMoELayer:
     (serial reference schedule with identical per-kernel arithmetic for deterministic
     ``serial == overlap`` verification), as well as zero-SM NVLink Copy Engine P2P
     (``transport="p2p"`` / ``"auto"``) and NCCL fallback (``transport="nccl"``).
+
+    Preconditions (call :meth:`validate_inputs` outside CUDA Graph capture when inputs change):
+    - Every rank in ``group`` must supply the exact same local row count ``rows``
+      (``0 < rows <= max_local_rows``) for both P2P and NCCL ``all_to_all_single`` exchanges.
+    - ``modality_runs`` must equal ``compute_modality_runs(modality_ids)`` for the tensor
+      contents used at capture and at every replay.
     """
 
     def __init__(
@@ -501,6 +544,83 @@ class MultiHeadLatentMoELayer:
         work.wait()
         return recv, specific
 
+    def validate_inputs(
+        self,
+        x: torch.Tensor,
+        modality_ids: torch.Tensor,
+        modality_runs: Sequence[tuple[int, int, int]],
+    ) -> None:
+        """Collectively validate inputs outside CUDA Graph capture.
+
+        Checks local tensor contracts, exact ``compute_modality_runs(modality_ids) == modality_runs``
+        agreement, and equal local row counts across all ranks in ``self.group``. Do not call
+        inside CUDA Graph capture (performs host inspection and a collective ``all_gather``).
+        """
+        local_rows = -1
+        local_err: Exception | None = None
+        try:
+            rows = self._check_forward_args(x, modality_ids, modality_runs)[0]
+            expected_runs = compute_modality_runs(modality_ids)
+            runs = _validate_modality_runs(modality_runs, rows)
+            if runs != expected_runs:
+                raise ValueError(
+                    f"modality_runs {runs!r} does not match compute_modality_runs(modality_ids) "
+                    f"{expected_runs!r}"
+                )
+            local_rows = rows
+        except (TypeError, ValueError) as exc:
+            local_err = exc
+
+        header = torch.tensor([local_rows], dtype=torch.int64, device=self.device)
+        gathered = header.new_empty((self.world_size,))
+        dist.all_gather_into_tensor(gathered, header, group=self.group)
+        if local_err is not None:
+            raise local_err
+        vals = gathered.cpu().tolist()
+        if any(v <= 0 for v in vals):
+            raise ValueError(
+                f"One or more ranks supplied invalid MultiHeadLatentMoELayer inputs (rows={vals})"
+            )
+        if len(set(vals)) != 1:
+            raise ValueError(
+                f"All ranks must supply equal local row counts for P2P/NCCL exchange, got {vals}"
+            )
+
+    def _check_forward_args(
+        self,
+        x: torch.Tensor,
+        modality_ids: torch.Tensor,
+        modality_runs: Sequence[tuple[int, int, int]],
+    ) -> tuple[int, list[tuple[int, int, int]]]:
+        if (
+            not x.is_cuda
+            or x.device != self.device
+            or x.dtype != torch.bfloat16
+            or x.ndim != 2
+            or x.shape[1] != _HIDDEN_SIZE
+            or not x.is_contiguous()
+            or x.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"Expected 16B-aligned contiguous BF16 x [rows, {_HIDDEN_SIZE}] on {self.device}, "
+                f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+            )
+        rows = x.shape[0]
+        if not (0 < rows <= self.max_local_rows):
+            raise ValueError(f"Expected 0 < rows <= {self.max_local_rows}, got {rows}")
+        if (
+            not modality_ids.is_cuda
+            or modality_ids.device != self.device
+            or modality_ids.dtype != torch.int64
+            or modality_ids.shape != (rows,)
+            or not modality_ids.is_contiguous()
+        ):
+            raise ValueError(
+                f"Expected contiguous int64 modality_ids [{rows}] on {self.device}"
+            )
+        runs = _validate_modality_runs(modality_runs, rows)
+        return rows, runs
+
     @overload
     def forward(
         self,
@@ -529,34 +649,17 @@ class MultiHeadLatentMoELayer:
         *,
         return_routing: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run one complete distributed MoELayer forward pass (CUDA Graph capture safe)."""
-        if (
-            not x.is_cuda
-            or x.device != self.device
-            or x.dtype != torch.bfloat16
-            or x.ndim != 2
-            or x.shape[1] != _HIDDEN_SIZE
-            or not x.is_contiguous()
-            or x.data_ptr() % 16 != 0
-        ):
-            raise ValueError(
-                f"Expected 16B-aligned contiguous BF16 x [rows, {_HIDDEN_SIZE}] on {self.device}, "
-                f"got {x.dtype} {tuple(x.shape)} on {x.device}"
-            )
-        rows = x.shape[0]
-        if not (0 < rows <= self.max_local_rows):
-            raise ValueError(f"Expected 0 < rows <= {self.max_local_rows}, got {rows}")
-        if (
-            not modality_ids.is_cuda
-            or modality_ids.device != self.device
-            or modality_ids.dtype != torch.int64
-            or modality_ids.shape != (rows,)
-            or not modality_ids.is_contiguous()
-        ):
-            raise ValueError(
-                f"Expected contiguous int64 modality_ids [{rows}] on {self.device}"
-            )
-        runs = [(int(s), int(c), int(m)) for s, c, m in modality_runs]
+        """Run one complete distributed MoELayer forward pass (CUDA Graph capture safe).
+
+        Preconditions (not synchronized on GPU inside ``forward``; call :meth:`validate_inputs`
+        outside graph capture whenever batch size or modality layout changes):
+        - Every rank in ``self.group`` must pass the exact same ``x.shape[0]`` (both P2P and NCCL).
+        - ``modality_runs`` must equal ``compute_modality_runs(modality_ids)`` for the tensor
+          contents used at capture and at every replay. After CUDA Graph capture, ``modality_ids``
+          contents must continue matching the captured ``modality_runs``; changing modality
+          assignments requires recapturing the graph with matching ``modality_runs``.
+        """
+        rows, runs = self._check_forward_args(x, modality_ids, modality_runs)
         main = torch.cuda.current_stream()
         w = self.weights
 

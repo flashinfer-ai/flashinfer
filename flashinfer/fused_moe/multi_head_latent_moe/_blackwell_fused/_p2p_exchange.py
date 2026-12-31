@@ -189,8 +189,10 @@ class P2PExchange:
 
         # Measure how much symmetric memory torch.cuda.memory_allocated() accounts for
         # so callers can report 100% honest workspace without under- or double-counting.
-        # Reach collective consensus on local allocation BEFORE entering symm_mem.rendezvous
-        # so a rank-local allocation failure cannot deadlock peers.
+        # Reach collective consensus on local allocation BEFORE entering symm_mem.rendezvous,
+        # and again AFTER rendezvous + peer buffer mapping, so any allocation/rendezvous/
+        # mapping failure on any rank falls back to NCCL identically across all ranks
+        # without stranding peers at dist.barrier(group).
         before = torch.cuda.memory_allocated(device)
         sig_t: torch.Tensor | None = None
         buf_t: torch.Tensor | None = None
@@ -214,35 +216,66 @@ class P2PExchange:
                 buf_t = None
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
         if int(ok.item()) == 0:
-            del sig_t, buf_t
+            del sig_t, buf_t, ok
             raise SymmMemUnavailableError(
                 "torch.distributed._symmetric_memory allocation unavailable on one or more ranks"
             ) from alloc_err
-        del ok
         assert symm_mem is not None and sig_t is not None and buf_t is not None
-        with _short_tmpdir():
-            self._sig = sig_t
-            self._sig_hdl = symm_mem.rendezvous(self._sig, group=group)
-            self._buf = buf_t
-            self._buf_hdl = symm_mem.rendezvous(self._buf, group=group)
-        tracked = torch.cuda.memory_allocated(device) - before
+
+        ok.zero_()
+        sig_hdl = None
+        buf_hdl = None
+        peer_sig_ptrs: torch.Tensor | None = None
+        peer_buf_ptrs: tuple[int, ...] | None = None
+        tracked = 0
+        rdv_err: Exception | None = None
+        try:
+            with _short_tmpdir():
+                sig_hdl = symm_mem.rendezvous(sig_t, group=group)
+                buf_hdl = symm_mem.rendezvous(buf_t, group=group)
+            tracked = torch.cuda.memory_allocated(device) - before
+            peer_sig_ptrs = torch.tensor(
+                [
+                    sig_hdl.get_buffer(p, (self.world,), torch.int32).data_ptr()
+                    for p in range(self.world)
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            peer_buf_ptrs = tuple(
+                buf_hdl.get_buffer(
+                    p, (self.world, self.n, self.width), torch.bfloat16
+                ).data_ptr()
+                for p in range(self.world)
+            )
+            ok.fill_(1)
+        except Exception as exc:
+            rdv_err = exc
+            sig_hdl = None
+            buf_hdl = None
+            peer_sig_ptrs = None
+            peer_buf_ptrs = None
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        if int(ok.item()) == 0:
+            del peer_sig_ptrs, peer_buf_ptrs, sig_hdl, buf_hdl, sig_t, buf_t, ok
+            raise SymmMemUnavailableError(
+                "torch.distributed._symmetric_memory rendezvous or peer mapping unavailable on one or more ranks"
+            ) from rdv_err
+        del ok
+        assert (
+            sig_hdl is not None
+            and buf_hdl is not None
+            and peer_sig_ptrs is not None
+            and peer_buf_ptrs is not None
+        )
+        self._sig = sig_t
+        self._sig_hdl = sig_hdl
+        self._buf = buf_t
+        self._buf_hdl = buf_hdl
         actual_symm_bytes = self._sig.nbytes + self._buf.nbytes
         self.untracked_bytes = max(0, actual_symm_bytes - tracked)
-
-        self._peer_sig_ptrs = torch.tensor(
-            [
-                self._sig_hdl.get_buffer(p, (self.world,), torch.int32).data_ptr()
-                for p in range(self.world)
-            ],
-            dtype=torch.int64,
-            device=device,
-        )
-        self._peer_buf_ptrs = tuple(
-            self._buf_hdl.get_buffer(
-                p, (self.world, self.n, self.width), torch.bfloat16
-            ).data_ptr()
-            for p in range(self.world)
-        )
+        self._peer_sig_ptrs = peer_sig_ptrs
+        self._peer_buf_ptrs = peer_buf_ptrs
         self._epoch = torch.zeros((1,), dtype=torch.int32, device=device)
 
         # High-priority comm and Copy Engine streams minimize barrier launch latency.
@@ -267,7 +300,12 @@ class P2PExchange:
             src.record_stream(cs)
 
     def exchange_1d(self, src: torch.Tensor) -> torch.Tensor:
-        """All-to-all on contiguous [world, n, width] BF16 buffers using 0-SM 1D Copy Engines (n <= max_n)."""
+        """All-to-all on contiguous [world, n, width] BF16 buffers using 0-SM 1D Copy Engines (n <= max_n).
+
+        Precondition: all ranks in ``group`` must supply the exact same local row count ``n``
+        (``0 < n <= self.n``); use ``MultiHeadLatentMoELayer.validate_inputs`` outside graph
+        capture to verify cross-rank agreement when shapes change.
+        """
         if (
             src.ndim != 3
             or src.shape[0] != self.world

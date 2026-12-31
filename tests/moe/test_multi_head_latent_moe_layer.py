@@ -33,11 +33,29 @@ def _ref_swiglu7(
 
 
 def test_compute_modality_runs_cpu():
+    from flashinfer.fused_moe.multi_head_latent_moe._layer import (
+        _validate_modality_runs,
+    )
+
     ids = torch.tensor([0, 0, 0, 1, 1, 2], dtype=torch.int64)
-    assert compute_modality_runs(ids) == [(0, 3, 0), (3, 2, 1), (5, 1, 2)]
+    runs = compute_modality_runs(ids)
+    assert runs == [(0, 3, 0), (3, 2, 1), (5, 1, 2)]
+    assert _validate_modality_runs(runs, 6) == runs
     assert compute_modality_runs(torch.empty(0, dtype=torch.int64)) == []
     with pytest.raises(ValueError):
         compute_modality_runs(torch.zeros((2, 2), dtype=torch.int64))
+    with pytest.raises(ValueError):
+        _validate_modality_runs([], 6)
+    with pytest.raises(ValueError):
+        _validate_modality_runs([(0, 2, 0), (3, 3, 1)], 6)  # gap
+    with pytest.raises(ValueError):
+        _validate_modality_runs([(0, 4, 0), (3, 3, 1)], 6)  # overlap
+    with pytest.raises(ValueError):
+        _validate_modality_runs([(0, 6, 3)], 6)  # invalid modality id
+    with pytest.raises(ValueError):
+        _validate_modality_runs([(0, 5, 0)], 6)  # incomplete partition
+    with pytest.raises(TypeError):
+        _validate_modality_runs([(0, True, 0)], 1)  # type: ignore[list-item]
 
 
 @pytest.mark.skipif(not _is_blackwell(), reason="Requires Blackwell SM100/SM103 GPU")
