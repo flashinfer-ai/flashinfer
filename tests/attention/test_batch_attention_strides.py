@@ -342,3 +342,26 @@ def test_noncontiguous_output_rejected(layout):
     # A contiguous kernel store to a sliced output would overwrite elements
     # belonging to the other view of the same backing tensor.
     assert torch.all(backing == 42)
+
+
+@pytest.mark.parametrize("layout", ["transposed", "sliced"])
+def test_noncontiguous_lse_rejected(layout):
+    q, k, v, _, gpu, _ = _inputs()
+    wrapper = _plan(gpu)
+    if layout == "transposed":
+        backing = torch.full(
+            (q.shape[1], q.shape[0]), 42, dtype=torch.float32, device=q.device
+        )
+        lse = backing.T
+    else:
+        backing = torch.full(
+            (q.shape[0], 2 * q.shape[1]), 42, dtype=torch.float32, device=q.device
+        )
+        lse = backing[:, ::2]
+    out = torch.full_like(q, 42)
+    assert not lse.is_contiguous()
+    with pytest.raises(ValueError, match="lse must be contiguous"):
+        _run(wrapper, q, (k, v), out=out, lse=lse)
+    # The kernel must not execute or overwrite another view's storage.
+    assert torch.all(backing == 42)
+    assert torch.all(out == 42)
