@@ -3,9 +3,37 @@
 flashinfer.qsa
 =============
 
-Packed BF16 query sparse attention (QSA), backed by cuDNN Frontend 1.32 or
-newer. These APIs compute attention over caller-selected four-token blocks.
-They do not generate selections or register an autograd function.
+Paged token selection
+---------------------
+
+On SM80 and newer GPUs, :func:`flashinfer.qsa.qsa_fused_scorer_topk` scores
+FP16 or BF16 paged keys and selects tokens without materializing a score
+matrix. Each query row sees a request-local prefix of length ``seq_lens[t]``.
+The indexer heads and attention heads can have different dimensions.
+
+For packed attention, pass the same ``blk_base`` as the forward call and
+set ``num_blocks`` to the number of entries in ``block_first``. Each byte
+selects an entire four-token block. The forward call clips that block to
+the row's inclusive token bounds. To attend to exactly the selected tokens
+instead, append the valid count to each row of request-local indices for
+:func:`flashinfer.sparse.qsa_sparse_paged_attention`.
+
+.. code-block:: python
+
+   ids, sel_blocks = flashinfer.qsa_fused_scorer_topk(
+       index_q, index_k_cache, kv_page_indices, kv_indptr, hi - tok_base + 1,
+       top_k=64, token_to_req=token_to_req, return_bitmap=True,
+       blk_base=blk_base, num_blocks=block_first.numel(),
+   )
+   out, out_fp32, lse = flashinfer.qsa_forward(
+       q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last,
+   )
+
+Packed BF16 attention
+---------------------
+
+These forward APIs use cuDNN Frontend 1.32 or newer and do not register
+an autograd function.
 
 .. list-table:: Supported forward configurations
    :header-rows: 1
@@ -69,5 +97,6 @@ with Rubin support. These APIs are separate from the paged-cache
 .. autosummary::
    :toctree: ../generated
 
+   qsa_fused_scorer_topk
    qsa_forward
    qsa_indexed_forward

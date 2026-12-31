@@ -30,6 +30,7 @@ Results:
 - ulysses_scatter_qkv_sage2_sm89_sm120_h8_d128_p8_u513.json
 - We would get these example json files under fi_trace_out directory:
 qsa_forward_h12_kv1_d256.json
+qsa_fused_scorer_topk_h4_kv1_d128_ps16_k8.json
 qsa_indexed_forward_h12_kv1_d256.json
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json
 deco_attention_h16_d128.json
@@ -571,6 +572,23 @@ def main() -> None:
     flashinfer.apply_rope_with_cos_sin_cache_inplace(
         rope_positions, rope_query.clone(), rope_key.clone(), rope_D, rope_cos_sin
     )
+
+    def example_qsa_fused_scorer_topk():
+        if torch.cuda.get_device_capability(device)[0] < 8:
+            return
+        flashinfer.qsa_fused_scorer_topk(
+            torch.randn(2, 4, 128, dtype=torch.bfloat16, device=device),
+            torch.randn(3, 16, 1, 128, dtype=torch.bfloat16, device=device),
+            torch.tensor([2, 0, 1], dtype=torch.int32, device=device),
+            torch.tensor([0, 2, 3], dtype=torch.int32, device=device),
+            torch.tensor([29, 13], dtype=torch.int32, device=device),
+            top_k=8,
+            return_bitmap=True,
+            blk_base=torch.tensor([0, 8], dtype=torch.int32, device=device),
+            num_blocks=12,
+        )
+
+    example_qsa_fused_scorer_topk()
 
     def example_qsa():
         capability = torch.cuda.get_device_capability(device)

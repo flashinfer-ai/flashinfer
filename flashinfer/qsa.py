@@ -2,7 +2,7 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Packed BF16 query sparse attention through cuDNN Frontend."""
+"""Query sparse attention and paged key selection."""
 
 import collections
 import functools
@@ -12,10 +12,15 @@ from typing import Optional
 import torch
 
 from .api_logging import flashinfer_api, flashinfer_experimental_api
-from .trace.templates.qsa import qsa_forward_trace, qsa_indexed_forward_trace
+from .trace.templates.qsa import (
+    qsa_forward_trace,
+    qsa_fused_scorer_topk_trace,
+    qsa_indexed_forward_trace,
+)
 
 __all__ = [
     "qsa_forward",
+    "qsa_fused_scorer_topk",
     "qsa_indexed_forward",
     "qsa_paged_decode",
     "qsa_topk_indexer",
@@ -69,6 +74,196 @@ qsa_prefill_topk_indexer_dispatch_stats: dict = {"specialized": 0}
 qsa_prefill_topk_indexer_fallback_reasons: collections.deque = collections.deque(
     maxlen=QSA_PREFILL_TOPK_INDEXER_FALLBACK_HISTORY
 )
+
+
+@functools.cache
+def _qsa_scorer_topk_module():
+    from .jit.qsa_scorer_topk import gen_qsa_scorer_topk_module
+
+    return gen_qsa_scorer_topk_module().build_and_load()
+
+
+@flashinfer_api(trace=qsa_fused_scorer_topk_trace)
+def qsa_fused_scorer_topk(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    kv_page_indices: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    seq_lens: torch.Tensor,
+    top_k: int,
+    *,
+    token_to_req: Optional[torch.Tensor] = None,
+    reduction: str = "max",
+    return_bitmap: bool = False,
+    blk_base: Optional[torch.Tensor] = None,
+    num_blocks: Optional[int] = None,
+    validate_metadata: bool = True,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Score paged keys and select request-local tokens for each query on SM80+.
+
+    Each query head scores a token by an FP32 dot product with its GQA
+    group's key. Reduce the dots within each group and sum the group scores
+    to obtain one selection shared by all heads. The kernel keeps only a
+    tile and the running top K on chip. Inputs and FP32 scores must be finite.
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        FP16 or BF16 indexer queries, shape [T, Hq, D], D in {64, 128, 256}.
+    k_cache : torch.Tensor
+        Same dtype, shape [pages, page_size, Hkv, D]. Hq must be a multiple
+        of Hkv and page_size a positive multiple of four. Both tensors need
+        contiguous, 16-byte aligned head vectors.
+    kv_page_indices, kv_indptr : torch.Tensor
+        Flat int32 physical page IDs and nondecreasing CSR offsets [B + 1]
+        starting at zero and ending at the number of page IDs.
+    seq_lens : torch.Tensor
+        Int32 [T] visible prefix lengths. Use the request-local query
+        position plus one for causal prefill. Zero gives an empty selection.
+    top_k : int
+        Positive int32 selection width. Rows with more than 3072 winners
+        are rescored in batches to bound on-chip storage.
+    token_to_req : Optional[torch.Tensor]
+        Int32 [T] request per row. Omit for one query per request in order.
+    reduction : str
+        Group reduction, "max", "mean", or "sum_relu" (sum of positive
+        dots as in the compressed QSA indexer). Here each key names one token.
+    return_bitmap : bool
+        Also return the uint8 [T, num_blocks] bitmap for qsa_forward.
+    blk_base : Optional[torch.Tensor]
+        Int32 [T] first global four-token block per row, as in qsa_forward.
+        Omit for request-local bitmaps with base zero.
+    num_blocks : Optional[int]
+        Bitmap columns. Pass block_first.numel() and blk_base for a packed
+        batch. Defaults to the capacity of the concatenated page lists in
+        blocks, including unused slots.
+    validate_metadata : bool
+        In eager mode, read one device error flag to diagnose invalid CSR
+        offsets, page IDs, request IDs, lengths or bitmap bounds. Set False
+        for prevalidated serving inputs. Capture omits this synchronization.
+        Warm up before capture and supply valid metadata on every replay.
+
+    Returns
+    -------
+    indices : torch.Tensor
+        Int32 [T, top_k] logical token IDs by decreasing score, lower ID
+        first on ties, with -1 padding.
+    sel_blocks : torch.Tensor, optional
+        A byte per block, set if any selected token belongs to the block.
+        Attention includes every token in a marked block within lo and hi.
+    """
+    if type(top_k) is not int or not 1 <= top_k < 2**31:
+        raise ValueError("top_k must be a positive int32")
+    reductions = ("max", "mean", "sum_relu")
+    if reduction not in reductions:
+        raise ValueError(f"reduction must be one of {reductions}")
+    if not isinstance(return_bitmap, bool) or not isinstance(validate_metadata, bool):
+        raise ValueError("return_bitmap and validate_metadata must be bool")
+    if not return_bitmap and (blk_base is not None or num_blocks is not None):
+        raise ValueError("blk_base and num_blocks require return_bitmap=True")
+    if q.ndim != 3 or k_cache.ndim != 4:
+        raise ValueError("expected q [T, Hq, D] and k_cache [pages, page_size, Hkv, D]")
+    rows, heads, dim = q.shape
+    pages, page_size, kv_heads, key_dim = k_cache.shape
+    if q.dtype not in (torch.float16, torch.bfloat16) or k_cache.dtype != q.dtype:
+        raise ValueError("q and k_cache must have the same float16 or bfloat16 dtype")
+    if dim not in (64, 128, 256) or key_dim != dim:
+        raise ValueError("head_dim must match and be 64, 128 or 256")
+    if not heads or not kv_heads or heads % kv_heads:
+        raise ValueError("Hq must be a positive multiple of Hkv")
+    if not page_size or page_size % 4:
+        raise ValueError("page_size must be a positive multiple of four")
+    if not q.is_cuda or k_cache.device != q.device:
+        raise ValueError("q and k_cache must be on the same CUDA device")
+    for name, x in (("q", q), ("k_cache", k_cache)):
+        if (
+            x.is_neg()
+            or x.stride(-1) != 1
+            or x.data_ptr() % 16
+            or any(s % 8 for s in x.stride()[:-1])
+        ):
+            raise ValueError(
+                f"{name} needs 16-byte aligned contiguous head vectors without lazy negation"
+            )
+    if kv_indptr.ndim != 1 or kv_indptr.numel() < 1:
+        raise ValueError("kv_indptr must have shape [B + 1]")
+    if token_to_req is None and kv_indptr.numel() != rows + 1:
+        raise ValueError("without token_to_req, kv_indptr must have T + 1 entries")
+    if kv_page_indices.ndim != 1:
+        raise ValueError("kv_page_indices must be one-dimensional")
+    for name, x in (
+        ("kv_page_indices", kv_page_indices),
+        ("kv_indptr", kv_indptr),
+        ("seq_lens", seq_lens),
+        ("token_to_req", token_to_req),
+        ("blk_base", blk_base),
+    ):
+        if x is None and name in ("token_to_req", "blk_base"):
+            continue
+        if (
+            x is None
+            or x.device != q.device
+            or x.dtype != torch.int32
+            or not x.is_contiguous()
+            or x.is_neg()
+        ):
+            raise ValueError(
+                f"{name} must be contiguous int32 on {q.device} without lazy negation"
+            )
+        if name not in ("kv_page_indices", "kv_indptr") and x.shape != (rows,):
+            raise ValueError(f"{name} must have shape [T]")
+    if (
+        max(rows, heads, pages, page_size, kv_indptr.numel(), kv_page_indices.numel())
+        >= 2**31
+    ):
+        raise ValueError("QSA dimensions must fit in int32")
+    if torch.cuda.get_device_capability(q.device)[0] < 8:
+        raise NotImplementedError("qsa_fused_scorer_topk requires SM80 or newer")
+
+    bitmap = None
+    if return_bitmap:
+        if num_blocks is None:
+            num_blocks = kv_page_indices.numel() * (page_size // 4)
+        if (
+            type(num_blocks) is not int
+            or not 0 <= num_blocks < 2**31
+            or (num_blocks == 0 and kv_page_indices.numel())
+        ):
+            raise ValueError(
+                "num_blocks must be a positive int32 for a nonempty page table"
+            )
+        bitmap = torch.empty((rows, num_blocks), dtype=torch.uint8, device=q.device)
+    indices = torch.empty((rows, top_k), dtype=torch.int32, device=q.device)
+    error = None
+    with torch.cuda.device(q.device):
+        if validate_metadata and not torch.cuda.is_current_stream_capturing():
+            error = torch.zeros((), dtype=torch.int32, device=q.device)
+    _qsa_scorer_topk_module().run(
+        q,
+        k_cache,
+        kv_page_indices,
+        kv_indptr,
+        seq_lens,
+        token_to_req,
+        blk_base,
+        reductions.index(reduction),
+        indices,
+        bitmap,
+        error,
+    )
+    if error is not None:
+        status = int(error.item())
+        if status & 1:
+            raise ValueError(
+                "kv_indptr must start at zero, be nondecreasing and span kv_page_indices"
+            )
+        if status & 2:
+            raise ValueError("kv_page_indices contains an invalid physical page")
+        if status & 4:
+            raise ValueError(
+                "token_to_req, seq_lens or blk_base exceeds request or bitmap bounds"
+            )
+    return indices if bitmap is None else (indices, bitmap)
 
 
 @functools.cache

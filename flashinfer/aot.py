@@ -243,6 +243,7 @@ from .jit.quantization import gen_quantization_module
 from .jit.q_token_kv_block_sparse_metadata import (
     gen_prims_ts_q_token_kv_block_sparse_metadata_module,
 )
+from .jit.qsa_scorer_topk import gen_qsa_scorer_topk_module
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
@@ -861,6 +862,20 @@ def gen_all_modules(
         jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
+    if any(
+        (
+            has_sm80,
+            has_sm89,
+            has_sm90,
+            has_sm100,
+            has_sm103,
+            has_sm107,
+            has_sm110,
+            has_sm120,
+            has_sm121,
+        )
+    ):
+        jit_specs.append(gen_qsa_scorer_topk_module())
     # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
     # targets.
     if has_sm80 or has_sm90 or has_sm120 or has_sm121:
