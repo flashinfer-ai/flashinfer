@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Sequence, overload
+from typing import TYPE_CHECKING, Callable, Literal, Sequence, overload
 
 import torch
 import torch.distributed as dist
@@ -287,6 +287,15 @@ class MultiHeadLatentMoELayer:
         self._cnt_sp_dn = _dense_mlp.make_counter(device)
         self._cnt_aux_up = _dense_mlp.make_counter(device)
         self._cnt_aux_dn = _dense_mlp.make_counter(device)
+        self._routed_counts = torch.zeros(
+            local_heads * _EXPERTS_PER_HEAD, dtype=torch.int32, device=device
+        )
+        self._routed_counter = torch.zeros(1, dtype=torch.int32, device=device)
+        self._nvfp4_peak_done: torch.Tensor | None = (
+            torch.zeros(2, dtype=torch.int32, device=device)
+            if self.quantization == "nvfp4"
+            else None
+        )
 
         self.p2p: P2PExchange | None = None
         if transport in ("auto", "p2p"):
@@ -314,6 +323,9 @@ class MultiHeadLatentMoELayer:
                 self._cnt_sp_dn,
                 self._cnt_aux_up,
                 self._cnt_aux_dn,
+                self._routed_counts,
+                self._routed_counter,
+                self._nvfp4_peak_done,
             )
             if c is not None
         )
@@ -453,8 +465,15 @@ class MultiHeadLatentMoELayer:
             limit=self.swiglu_limit,
         )
 
+    def _prezero_routed(self) -> None:
+        self._routed_counts.zero_()
+        self._routed_counter.zero_()
+
     def _run_routed(
-        self, local_heads_x: torch.Tensor
+        self,
+        local_heads_x: torch.Tensor,
+        *,
+        prezeroed: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rw = self.weights.routed_weights
         bias = self.weights.expert_bias
@@ -469,6 +488,10 @@ class MultiHeadLatentMoELayer:
                 emu_tanh=self.emu_tanh,
                 fc2_output_format=self.fc2_output_format,
                 deterministic=self.deterministic,
+                counts=self._routed_counts,
+                counter=self._routed_counter,
+                peak_done=self._nvfp4_peak_done,
+                prezeroed=prezeroed,
             )
         return self._mxfp8_backend.run_full(
             local_heads_x,
@@ -480,6 +503,9 @@ class MultiHeadLatentMoELayer:
             fc2_output_format=self.fc2_output_format,
             deterministic=self.deterministic,
             co_resident=self.overlap,
+            counts=self._routed_counts,
+            counter=self._routed_counter,
+            prezeroed=prezeroed,
         )
 
     def _exchange_in(
@@ -487,6 +513,8 @@ class MultiHeadLatentMoELayer:
         send: torch.Tensor,
         normed: torch.Tensor,
         main: torch.cuda.Stream,
+        *,
+        pre_wait_fn: Callable[[], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.overlap:
             if self.p2p is not None:
@@ -508,6 +536,8 @@ class MultiHeadLatentMoELayer:
             normed.record_stream(ds)
             with torch.cuda.stream(ds):
                 shared = self._run_shared(normed)
+            if pre_wait_fn is not None:
+                pre_wait_fn()
             main.wait_stream(comm)
             local.record_stream(main)
             return local, shared
@@ -697,12 +727,15 @@ class MultiHeadLatentMoELayer:
                 counter=self._split_counter,
             )
 
-        local, shared = self._exchange_in(send, normed, main)
+        routed_prezeroed = bool(self.overlap and self.p2p is not None)
+        pre_zero_fn = self._prezero_routed if routed_prezeroed else None
+        local, shared = self._exchange_in(send, normed, main, pre_wait_fn=pre_zero_fn)
         del send
 
         global_tokens = rows * self.world_size
         routed_out, idx, probs = self._run_routed(
-            local.view(global_tokens, self.local_heads, _HEAD_DIM)
+            local.view(global_tokens, self.local_heads, _HEAD_DIM),
+            prezeroed=routed_prezeroed,
         )
         del local
 

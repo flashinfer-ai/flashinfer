@@ -191,7 +191,7 @@ def _atomic_max_i32_gpu(ptr_addr, val, *, loc=None, ip=None):
                 cutlass.Int32(val).ir_value(loc=loc, ip=ip),
             ],
             "atom.global.relaxed.gpu.max.s32 $0, [$1], $2;",
-            "=r,l,r",
+            "=r,l,r,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -211,7 +211,7 @@ def _atomic_add_acqrel_gpu(ptr_addr, val, *, loc=None, ip=None):
                 cutlass.Int32(val).ir_value(loc=loc, ip=ip),
             ],
             "atom.global.acq_rel.gpu.add.s32 $0, [$1], $2;",
-            "=r,l,r",
+            "=r,l,r,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -228,13 +228,29 @@ def _ld_acquire_i32_gpu(ptr_addr, *, loc=None, ip=None):
             T.i32(),
             [cutlass.Int64(ptr_addr).ir_value(loc=loc, ip=ip)],
             "ld.acquire.gpu.global.s32 $0, [$1];",
-            "=r,l",
+            "=r,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _reset_peak_done_u64(ptr_addr, *, loc=None, ip=None):
+    """GPU-scoped release 64-bit reset of the 8-byte [peak, done] scratch pair."""
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(ptr_addr).ir_value(loc=loc, ip=ip)],
+        "st.release.gpu.global.u64 [$0], 0;",
+        "l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -450,6 +466,157 @@ class GainFallback:
                 if prev == gdim - 1:
                     final_bits = _ld_acquire_i32_gpu(mPeak.iterator.toint())
                     _write_gain_from_peak(final_bits, mBound[0], mGain)
+
+
+class FastScanAndGain1Wave:
+    """Single-kernel 1-wave group scan + NVFP4 global-gain probe + self-resetting full fallback.
+
+    Eliminates the second GainFallback launch on unit-gain inputs while widening the fallback
+    grid to ``sms * 1024`` threads. ``mPeakDone`` is a persistent, initially-zeroed, 8-byte
+    aligned ``int32[2]`` pair ``[peak_bits, done_ctas]`` reset to ``[0, 0]`` by the last CTA
+    on the fallback path (and untouched on the certified unit-gain path).
+    """
+
+    def __init__(self, *, bm: int = _BLOCK):
+        if isinstance(bm, bool) or not isinstance(bm, int) or bm <= 0:
+            raise ValueError(f"Expected positive integer block size bm, got {bm!r}")
+        self.bm = bm
+
+    @cute.jit
+    def __call__(
+        self,
+        mCnt: cute.Tensor,
+        mOffs: cute.Tensor,
+        mEnds: cute.Tensor,
+        mX: cute.Tensor,
+        mBound: cute.Tensor,
+        mPeakDone: cute.Tensor,
+        mGain: cute.Tensor,
+        x_words: cutlass.Int64,
+        grid_x: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(mCnt, mOffs, mEnds, mX, mBound, mPeakDone, mGain, x_words).launch(
+            grid=[grid_x, 1, 1],
+            block=[_SCAN_THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mCnt: cute.Tensor,
+        mOffs: cute.Tensor,
+        mEnds: cute.Tensor,
+        mX: cute.Tensor,
+        mBound: cute.Tensor,
+        mPeakDone: cute.Tensor,
+        mGain: cute.Tensor,
+        x_words: cutlass.Int64,
+    ):
+        BM = self.bm
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        gdim, _, _ = cute.arch.grid_dim()
+        lane = tidx & 31
+        warp = tidx >> 5
+        groups = cute.size(mCnt)
+
+        @cute.struct
+        class SharedStorage:
+            warp_sum: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 33], 16]
+            warp_max: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 32], 16]
+            probe_cert: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 1], 16]
+
+        storage = cutlass.utils.SmemAllocator().allocate(SharedStorage)
+        sWarp = storage.warp_sum.get_tensor(cute.make_layout(33))
+        sMax = storage.warp_max.get_tensor(cute.make_layout(32))
+        sCert = storage.probe_cert.get_tensor(cute.make_layout(1))
+
+        # 1) CTA 0 computes exact padded offs[g] and ends[g].
+        if bidx == 0:
+            per = (groups + _SCAN_THREADS - 1) // _SCAN_THREADS
+            g0 = tidx * per
+            g1 = cutlass.min(g0 + per, groups)
+            s = cutlass.Int32(0)
+            for g in cutlass.range(g0, g1, unroll=1):
+                s = s + (mCnt[g] + BM - 1) // BM
+            v = _warp_scan_add(s, lane)
+            if lane == 31:
+                sWarp[warp] = v
+            cute.arch.sync_threads()
+            if warp == 0:
+                w = sWarp[lane]
+                w = _warp_scan_add(w, lane)
+                sWarp[lane] = w
+            cute.arch.sync_threads()
+            if warp > 0:
+                v = v + sWarp[warp - 1]
+            run = v - s
+            for g in cutlass.range(g0, g1, unroll=1):
+                mOffs[g] = run * BM
+                run = run + (mCnt[g] + BM - 1) // BM
+                mEnds[g] = run * BM
+
+        # 2) Every CTA independently probes the immutable first 512 BF16 elements (1 KiB L2-hot).
+        if tidx < 256:
+            pmax = cutlass.Int32(0)
+            if x_words >= 256:
+                pmax = _bf16x2_abs_or_inf_bits(mX[tidx])
+            pmax = cute.arch.warp_redux_sync(pmax, "max")
+            if lane == 0:
+                sMax[warp] = pmax
+        cute.arch.sync_threads()
+        if tidx == 0:
+            cert = cutlass.Int32(0)
+            if x_words >= 256:
+                pb = sMax[0]
+                for wi in cutlass.range_constexpr(1, 8):
+                    pb = cutlass.max(pb, sMax[wi])
+                a = _i32_to_f32(pb) * cutlass.max(mBound[0], cutlass.Float32(1.0))
+                cert = cutlass.select_(
+                    a > cutlass.Float32(0.25), cutlass.Int32(1), cutlass.Int32(0)
+                )
+            sCert[0] = cert
+            if (bidx == 0) & (cert != 0):
+                mGain[0] = cutlass.Float32(1.0)
+                mGain[1] = cutlass.Float32(1.0)
+        cute.arch.sync_threads()
+
+        # 3) Cold fallback path: full-tensor reduction + last-CTA gain write & 64-bit self-reset.
+        if sCert[0] == 0:
+            local_max = cutlass.Int32(0)
+            vec_words = x_words >> 2
+            idx = cutlass.Int64(bidx) * _SCAN_THREADS + tidx
+            stride = cutlass.Int64(gdim) * _SCAN_THREADS
+            while idx < vec_words:
+                tW = cute.make_rmem_tensor((4,), cutlass.Int32)
+                cute.autovec_copy(cute.local_tile(mX, (4,), (idx,)), tW)
+                for j in cutlass.range_constexpr(4):
+                    local_max = cutlass.max(local_max, _bf16x2_abs_or_inf_bits(tW[j]))
+                idx = idx + stride
+            tail_base = vec_words << 2
+            if bidx == 0 and tail_base + tidx < x_words:
+                local_max = cutlass.max(
+                    local_max, _bf16x2_abs_or_inf_bits(mX[tail_base + tidx])
+                )
+            local_max = cute.arch.warp_redux_sync(local_max, "max")
+            if lane == 0:
+                sMax[warp] = local_max
+            cute.arch.sync_threads()
+            if tidx == 0:
+                blk_max = sMax[0]
+                for wi in cutlass.range_constexpr(1, 32):
+                    blk_max = cutlass.max(blk_max, sMax[wi])
+                pd_ptr = mPeakDone.iterator.toint()
+                _atomic_max_i32_gpu(pd_ptr, blk_max)
+                prev = _atomic_add_acqrel_gpu(
+                    pd_ptr + cutlass.Int64(4), cutlass.Int32(1)
+                )
+                if prev == gdim - 1:
+                    final_bits = _ld_acquire_i32_gpu(pd_ptr)
+                    _write_gain_from_peak(final_bits, mBound[0], mGain)
+                    _reset_peak_done_u64(pd_ptr)
 
 
 @dsl_user_op
@@ -1043,6 +1210,137 @@ def fast_scan_and_gain(
         scratch_peak.view(-1),
         gain.view(-1),
         scratch_done.view(-1),
+        x_words,
+        grid_x,
+    )
+
+
+@cache
+def _compile_scan_gain_1wave(arch, bm: int):
+    i32_vec = lambda: cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (cute.sym_int(),), assumed_align=4
+    )
+    i32_64 = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (cute.sym_int64(),), assumed_align=16
+    )
+    f32_1 = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (1,), assumed_align=4
+    )
+    f32_2 = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (2,), assumed_align=4
+    )
+    i32_2 = cute.runtime.make_fake_compact_tensor(cutlass.Int32, (2,), assumed_align=8)
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    start = perf_counter()
+    fn = cute.compile(
+        FastScanAndGain1Wave(bm=bm),
+        i32_vec(),
+        i32_vec(),
+        i32_vec(),
+        i32_64,
+        f32_1,
+        i32_2,
+        f32_2,
+        cutlass.Int64(256),
+        cutlass.Int32(1),
+        stream,
+        options="--enable-tvm-ffi --opt-level 3",
+    )
+    _LOG.info(
+        "compile fast_scan_and_gain_1wave bm=%s sm%s%s %.3f s",
+        bm,
+        *arch,
+        perf_counter() - start,
+    )
+    return fn
+
+
+def fast_scan_and_gain_1wave(
+    counts: torch.Tensor,
+    offs: torch.Tensor,
+    ends: torch.Tensor,
+    flat_x: torch.Tensor,
+    bound: torch.Tensor,
+    gain: torch.Tensor,
+    peak_done: torch.Tensor,
+    *,
+    bm: int = _BLOCK,
+) -> None:
+    """Single-kernel 1-wave padded scan + exact NVFP4 global gain (self-resetting peak_done[2])."""
+    if isinstance(bm, bool) or not isinstance(bm, int) or bm <= 0:
+        raise ValueError(f"Expected positive integer bm, got {bm!r}")
+    if (
+        flat_x.dtype != torch.bfloat16
+        or not flat_x.is_contiguous()
+        or flat_x.data_ptr() % 16
+    ):
+        raise ValueError("Expected 16-byte aligned contiguous BF16 flat_x")
+    if flat_x.numel() % 2:
+        raise ValueError("Expected even number of BF16 elements")
+    if (
+        peak_done.device != flat_x.device
+        or peak_done.dtype != torch.int32
+        or peak_done.shape != (2,)
+        or not peak_done.is_contiguous()
+        or peak_done.data_ptr() % 8
+    ):
+        raise ValueError(
+            "Expected 8-byte aligned contiguous int32[2] peak_done on flat_x device"
+        )
+    if counts.numel() <= 0:
+        raise ValueError("Expected non-empty counts tensor")
+    for name, buf in (("counts", counts), ("offs", offs), ("ends", ends)):
+        if (
+            buf.device != flat_x.device
+            or buf.dtype != torch.int32
+            or not buf.is_contiguous()
+            or buf.numel() != counts.numel()
+        ):
+            raise ValueError(
+                f"Expected contiguous int32 {name} matching counts on flat_x device"
+            )
+    if (
+        bound.device != flat_x.device
+        or bound.dtype != torch.float32
+        or not bound.is_contiguous()
+        or bound.numel() != 1
+    ):
+        raise ValueError("Expected contiguous 1-element float32 bound on flat_x device")
+    if (
+        gain.device != flat_x.device
+        or gain.dtype != torch.float32
+        or not gain.is_contiguous()
+        or gain.numel() != 2
+    ):
+        raise ValueError("Expected contiguous 2-element float32 gain on flat_x device")
+    pd0 = peak_done.data_ptr()
+    pd1 = pd0 + peak_done.nbytes
+    for name, buf in (
+        ("counts", counts),
+        ("offs", offs),
+        ("ends", ends),
+        ("flat_x", flat_x),
+        ("bound", bound),
+        ("gain", gain),
+    ):
+        b0 = buf.data_ptr()
+        b1 = b0 + buf.nbytes
+        if not (pd1 <= b0 or b1 <= pd0):
+            raise ValueError(f"peak_done must not alias {name}")
+    arch = torch.cuda.get_device_capability(flat_x.device)
+    if arch not in ((10, 0), (10, 3)):
+        raise ValueError("Expected SM100 or SM103")
+    x_words = flat_x.numel() // 2
+    sms = torch.cuda.get_device_properties(flat_x.device).multi_processor_count
+    grid_x = max(1, min(sms, (x_words + _SCAN_THREADS * 4 - 1) // (_SCAN_THREADS * 4)))
+    _compile_scan_gain_1wave(arch, bm)(
+        counts.view(-1),
+        offs.view(-1),
+        ends.view(-1),
+        flat_x.view(-1).view(torch.int32),
+        bound.view(-1),
+        peak_done.view(-1),
+        gain.view(-1),
         x_words,
         grid_x,
     )

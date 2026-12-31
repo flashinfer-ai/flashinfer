@@ -20,6 +20,7 @@ from ._dispatch import (
     fast_plan_quantize_fanout_nvfp4,
     fast_scan,
     fast_scan_and_gain,
+    fast_scan_and_gain_1wave,
 )
 from ._mxfp8_gather4 import (
     _QG4_X_EF_MAX_ROWS,
@@ -287,6 +288,104 @@ def _compile_nvfp4_sm100(
     )
 
 
+def _resolve_routed_scratch(
+    device: torch.device,
+    groups: int,
+    counts: torch.Tensor | None,
+    counter: torch.Tensor | None,
+    prezeroed: bool,
+    *,
+    peak_done: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate and resolve per-call or pre-zeroed caller-owned routed scratch buffers.
+
+    All type, shape, device, alignment, and pairwise non-aliasing checks execute before
+    any caller-owned buffer is mutated.
+    """
+    if not isinstance(prezeroed, bool):
+        raise ValueError("prezeroed must be a bool")
+    if prezeroed and (counts is None or counter is None):
+        raise ValueError("prezeroed=True requires caller-owned counts and counter")
+
+    caller_bufs: list[tuple[str, torch.Tensor]] = []
+    if counts is not None:
+        if not isinstance(counts, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor for counts, got {type(counts).__name__}"
+            )
+        if (
+            counts.device != device
+            or counts.dtype != torch.int32
+            or counts.shape != (groups,)
+            or not counts.is_contiguous()
+            or counts.data_ptr() % 4 != 0
+        ):
+            raise ValueError(
+                f"Expected contiguous int32[{groups}] counts on {device}, "
+                f"got {counts.dtype} {tuple(counts.shape)} on {counts.device}"
+            )
+        caller_bufs.append(("counts", counts))
+    if counter is not None:
+        if not isinstance(counter, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor for counter, got {type(counter).__name__}"
+            )
+        if (
+            counter.device != device
+            or counter.dtype != torch.int32
+            or counter.shape != (1,)
+            or not counter.is_contiguous()
+            or counter.data_ptr() % 4 != 0
+        ):
+            raise ValueError(
+                f"Expected contiguous int32[1] counter on {device}, "
+                f"got {counter.dtype} {tuple(counter.shape)} on {counter.device}"
+            )
+        caller_bufs.append(("counter", counter))
+    if peak_done is not None:
+        if not isinstance(peak_done, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor for peak_done, got {type(peak_done).__name__}"
+            )
+        if (
+            peak_done.device != device
+            or peak_done.dtype != torch.int32
+            or peak_done.shape != (2,)
+            or not peak_done.is_contiguous()
+            or peak_done.data_ptr() % 8 != 0
+        ):
+            raise ValueError(
+                f"Expected 8-byte aligned contiguous int32[2] peak_done on {device}, "
+                f"got {peak_done.dtype} {tuple(peak_done.shape)} on {peak_done.device}"
+            )
+        caller_bufs.append(("peak_done", peak_done))
+
+    for i in range(len(caller_bufs)):
+        n0, b0 = caller_bufs[i]
+        s0 = b0.data_ptr()
+        e0 = s0 + b0.nbytes
+        for j in range(i + 1, len(caller_bufs)):
+            n1, b1 = caller_bufs[j]
+            s1 = b1.data_ptr()
+            e1 = s1 + b1.nbytes
+            if not (e0 <= s1 or e1 <= s0):
+                raise ValueError(f"{n0} and {n1} buffers must not alias")
+
+    if counts is None:
+        counts_buf = torch.zeros(groups, dtype=torch.int32, device=device)
+    else:
+        counts_buf = counts
+        if not prezeroed:
+            counts_buf.zero_()
+    if counter is None:
+        counter_buf = torch.zeros(1, dtype=torch.int32, device=device)
+    else:
+        counter_buf = counter
+        if not prezeroed:
+            counter_buf.zero_()
+    return counts_buf, counter_buf
+
+
 class _Nvfp4Backend:
     BLOCK_M = BLOCK_M
 
@@ -317,6 +416,10 @@ class _Nvfp4Backend:
         emu_tanh: bool = False,
         fc2_output_format: Literal["bf16", "int8_b64"] = "bf16",
         deterministic: bool = True,
+        counts: torch.Tensor | None = None,
+        counter: torch.Tensor | None = None,
+        peak_done: torch.Tensor | None = None,
+        prezeroed: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if fc2_output_format not in ("bf16", "int8_b64"):
             raise ValueError(
@@ -342,7 +445,9 @@ class _Nvfp4Backend:
         capacity = _plan_cute.max_sorted_rows(rows, groups, BLOCK_M)
         sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
 
-        counts = torch.zeros(groups, dtype=torch.int32, device=device)
+        counts_buf, counter_buf = _resolve_routed_scratch(
+            device, groups, counts, counter, prezeroed, peak_done=peak_done
+        )
         ranks = torch.empty(rows, dtype=torch.int32, device=device)
         idx = torch.empty(rows, dtype=torch.int32, device=device)
         probs = torch.empty(rows, dtype=torch.float32, device=device)
@@ -350,7 +455,7 @@ class _Nvfp4Backend:
             x,
             router3,
             expert_bias,
-            counts,
+            counts_buf,
             ranks,
             idx,
             probs,
@@ -362,13 +467,19 @@ class _Nvfp4Backend:
         offs = torch.empty(groups, dtype=torch.int32, device=device)
         ends = torch.empty(groups, dtype=torch.int32, device=device)
         gain = torch.empty(2, dtype=torch.float32, device=device)
-        peak_buf = torch.empty(2, dtype=torch.int32, device=device)
-        done_buf = torch.empty(1, dtype=torch.int32, device=device)
-        fast_scan_and_gain(counts, offs, ends, flat, bound, gain, peak_buf, done_buf)
-        del peak_buf, done_buf
+        if peak_done is not None:
+            fast_scan_and_gain_1wave(
+                counts_buf, offs, ends, flat, bound, gain, peak_done
+            )
+        else:
+            peak_buf = torch.empty(2, dtype=torch.int32, device=device)
+            done_buf = torch.empty(1, dtype=torch.int32, device=device)
+            fast_scan_and_gain(
+                counts_buf, offs, ends, flat, bound, gain, peak_buf, done_buf
+            )
+            del peak_buf, done_buf
 
         pos = torch.empty(rows, dtype=torch.int32, device=device)
-        counter = torch.zeros(1, dtype=torch.int32, device=device)
 
         if arch == (10, 3):
             src = torch.zeros(capacity, dtype=torch.int32, device=device)
@@ -414,14 +525,14 @@ class _Nvfp4Backend:
                 gain,
                 *w_i32,
                 ends,
-                counts,
-                counter,
+                counts_buf,
+                counter_buf,
                 y_buf.view(-1),
                 sms,
             )
-            del x_desc, src, q_src, q_sf, counts, ends, counter, gain
+            del x_desc, src, q_src, q_sf, counts_buf, ends, counter_buf, gain
         else:
-            del counts
+            del counts_buf
             q = torch.zeros((capacity, dim // 2), dtype=torch.uint8, device=device)
             sf = torch.zeros((capacity, dim // 16), dtype=torch.uint8, device=device)
             fast_plan_quantize_fanout_nvfp4(
@@ -453,11 +564,11 @@ class _Nvfp4Backend:
                 gain,
                 *w_i32,
                 ends,
-                counter,
+                counter_buf,
                 y_buf.view(-1),
                 sms,
             )
-            del q, sf, ends, counter, gain
+            del q, sf, ends, counter_buf, gain
 
         out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
         if out_int8:
@@ -599,6 +710,9 @@ class _Mxfp8Backend:
         fc2_output_format: Literal["bf16", "int8_b64"] = "bf16",
         deterministic: bool = True,
         co_resident: bool = False,
+        counts: torch.Tensor | None = None,
+        counter: torch.Tensor | None = None,
+        prezeroed: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if fc2_output_format not in ("bf16", "int8_b64"):
             raise ValueError(
@@ -621,7 +735,9 @@ class _Mxfp8Backend:
         capacity = _plan_cute.max_sorted_rows(rows, groups, BLOCK_M)
         sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
 
-        counts = torch.zeros(groups, dtype=torch.int32, device=device)
+        counts_buf, counter_buf = _resolve_routed_scratch(
+            device, groups, counts, counter, prezeroed
+        )
         ranks = torch.empty(rows, dtype=torch.int32, device=device)
         idx = torch.empty(rows, dtype=torch.int32, device=device)
         probs = torch.empty(rows, dtype=torch.float32, device=device)
@@ -629,7 +745,7 @@ class _Mxfp8Backend:
             x,
             router3,
             expert_bias,
-            counts,
+            counts_buf,
             ranks,
             idx,
             probs,
@@ -640,11 +756,10 @@ class _Mxfp8Backend:
         flat = x.view(-1, dim)
         offs = torch.empty(groups, dtype=torch.int32, device=device)
         ends = torch.empty(groups, dtype=torch.int32, device=device)
-        fast_scan(counts, offs, ends)
-        del counts
+        fast_scan(counts_buf, offs, ends)
+        del counts_buf
 
         pos = torch.empty(rows, dtype=torch.int32, device=device)
-        counter = torch.zeros(1, dtype=torch.int32, device=device)
 
         if arch == (10, 3):
             src = torch.zeros(capacity, dtype=torch.int32, device=device)
@@ -686,11 +801,11 @@ class _Mxfp8Backend:
                 capacity,
                 *w_i32,
                 ends,
-                counter,
+                counter_buf,
                 y_buf.view(-1),
                 sms,
             )
-            del x_desc, src, q_src, q_sf, ends, counter
+            del x_desc, src, q_src, q_sf, ends, counter_buf
         else:
             q = torch.zeros((capacity, dim), dtype=torch.uint8, device=device)
             sf = torch.zeros((capacity, dim // 32), dtype=torch.uint8, device=device)
@@ -721,12 +836,12 @@ class _Mxfp8Backend:
                 capacity,
                 *w_i32,
                 ends,
-                counter,
+                counter_buf,
                 y_buf.view(-1),
                 0,
                 sms,
             )
-            del q, sf, ends, counter
+            del q, sf, ends, counter_buf
 
         out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
         if out_int8:

@@ -554,3 +554,334 @@ def test_mxfp8_gather4_adaptive_policy_and_sm103_parity():
             cand = _run(w, rpw)
             for a, b in zip(ref, cand, strict=True):
                 assert torch.equal(a, b)
+
+
+def test_fused_unpack_merge_v5_policy_peel_and_gn12():
+    """Verify N192-over-1CTA priority, N256 small-T group_n=12 policy, and N192 peel bit-exactness."""
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._fused_outer import (
+        _compile_unpack_merge_n192,
+        _grid_ctas,
+        _resolve_unpack_n256_group_n,
+        _resolve_unpack_variant,
+        fused_unpack_merge,
+        make_counter,
+    )
+
+    # On 152-SM rows=3162, auto prefers 2-CTA n192 over 1cta; use_n192=False falls back to 1cta.
+    assert (
+        _resolve_unpack_variant(3162, 6144, 152, use_1cta=None, use_n192=None) == "n192"
+    )
+    assert (
+        _resolve_unpack_variant(3162, 6144, 152, use_1cta=None, use_n192=False)
+        == "1cta"
+    )
+    assert (
+        _resolve_unpack_variant(3162, 6144, 152, use_1cta=True, use_n192=None) == "1cta"
+    )
+    assert (
+        _resolve_unpack_variant(3162, 6144, 152, use_1cta=False, use_n192=False)
+        == "n256"
+    )
+    # Small-T N256 group_n=12 boundary at rows=16384/16385 and a_evict_first gating.
+    assert (
+        _resolve_unpack_n256_group_n(6324, 6144, a_evict_first=True, group_n=None) == 12
+    )
+    assert (
+        _resolve_unpack_n256_group_n(16384, 6144, a_evict_first=True, group_n=None)
+        == 12
+    )
+    assert (
+        _resolve_unpack_n256_group_n(16385, 6144, a_evict_first=True, group_n=None) == 8
+    )
+    assert (
+        _resolve_unpack_n256_group_n(6324, 6144, a_evict_first=False, group_n=None) == 8
+    )
+    assert _resolve_unpack_n256_group_n(6324, 6144, a_evict_first=True, group_n=6) == 6
+
+    if not _is_blackwell():
+        return
+
+    device = torch.device("cuda")
+    arch = torch.cuda.get_device_capability(device)
+    rng = torch.Generator(device=device).manual_seed(2026)
+    w_merge = torch.randn(
+        (6144, 8192), dtype=torch.bfloat16, device=device, generator=rng
+    ).mul_(8192**-0.5)
+    for peers, rows in ((8, 3162), (4, 6324), (8, 11725)):
+        width = 8192 // peers
+        recv = torch.randn(
+            (peers, rows, width), dtype=torch.bfloat16, device=device, generator=rng
+        )
+        sh = torch.randn(
+            (rows, 6144), dtype=torch.bfloat16, device=device, generator=rng
+        )
+        sp = torch.randn(
+            (rows, 6144), dtype=torch.bfloat16, device=device, generator=rng
+        )
+        cnt = make_counter(device)
+        got_auto = fused_unpack_merge(recv, w_merge, sh, sp, counter=cnt)
+        got_n256 = fused_unpack_merge(
+            recv, w_merge, sh, sp, counter=cnt, use_1cta=False, use_n192=False
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(cnt, torch.zeros_like(cnt))
+        assert torch.equal(got_auto.view(torch.int16), got_n256.view(torch.int16))
+        if rows <= 6324:
+            m_tiles = (rows + 255) // 256
+            gctas = _grid_ctas(device, m_tiles * 32)
+            # Exercise every stage count 1..8 (including non-divisors 3, 5, 6, 7 of 128 K-tiles)
+            # for both peel=False and peel=True to verify barrier slot/phase wraparound.
+            for stg in (1, 2, 3, 4, 5, 6, 7, 8):
+                for peel in (False, True):
+                    out = torch.empty_like(got_auto)
+                    _compile_unpack_merge_n192(
+                        arch, peers, width, 6144, True, stg, 16, True, peel
+                    )(
+                        recv.view(-1),
+                        w_merge.view(-1),
+                        sh.view(-1),
+                        sp.view(-1),
+                        out.view(-1),
+                        cnt,
+                        rows,
+                        gctas,
+                    )
+                    torch.cuda.synchronize()
+                    assert torch.equal(cnt, torch.zeros_like(cnt))
+                    assert torch.equal(
+                        out.view(torch.int16), got_auto.view(torch.int16)
+                    )
+    # Explicitly overprovisioned grid (more clusters than total_units -> empty clusters with unit_idx == -1)
+    # under peel=True and non-divisor stages=5 verifies clean termination and self-resetting counter.
+    recv_tiny = torch.randn(
+        (8, 17, 1024), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    sh_tiny = torch.randn(
+        (17, 6144), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    sp_tiny = torch.randn(
+        (17, 6144), dtype=torch.bfloat16, device=device, generator=rng
+    )
+    cnt_tiny = make_counter(device)
+    ref_tiny = fused_unpack_merge(
+        recv_tiny,
+        w_merge,
+        sh_tiny,
+        sp_tiny,
+        counter=cnt_tiny,
+        use_1cta=False,
+        use_n192=False,
+    )
+    out_over = torch.empty_like(ref_tiny)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    over_ctas = max((sms // 2) * 2, 68)  # strictly > 32 total_units * 2 = 64 CTAs
+    _compile_unpack_merge_n192(arch, 8, 1024, 6144, True, 5, 16, True, True)(
+        recv_tiny.view(-1),
+        w_merge.view(-1),
+        sh_tiny.view(-1),
+        sp_tiny.view(-1),
+        out_over.view(-1),
+        cnt_tiny,
+        17,
+        over_ctas,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(cnt_tiny, torch.zeros_like(cnt_tiny))
+    assert torch.equal(out_over.view(torch.int16), ref_tiny.view(torch.int16))
+
+
+def test_routed_scratch_prezero_guards_and_layer_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify _resolve_routed_scratch validation, zero-mutation on error, and behavioral prezero ordering."""
+    from contextlib import nullcontext
+
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused import (
+        _resolve_routed_scratch,
+        mxfp8_backend,
+        nvfp4_backend,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._layer import (
+        MultiHeadLatentMoELayer,
+    )
+
+    dev = torch.device("cpu")
+    cnt = torch.full((256,), 7, dtype=torch.int32, device=dev)
+    ctr = torch.full((1,), 5, dtype=torch.int32, device=dev)
+    pd = torch.zeros((2,), dtype=torch.int32, device=dev)
+
+    # Validation failures must NOT mutate caller-owned buffers before raising.
+    with pytest.raises(ValueError, match="must not alias"):
+        _resolve_routed_scratch(dev, 256, cnt, ctr, False, peak_done=cnt[:2])
+    assert int(cnt[0].item()) == 7 and int(ctr[0].item()) == 5
+
+    with pytest.raises(ValueError, match="must not alias"):
+        _resolve_routed_scratch(dev, 256, cnt, cnt[:1], False)
+    assert int(cnt[0].item()) == 7
+
+    with pytest.raises(ValueError, match="counter"):
+        _resolve_routed_scratch(dev, 256, cnt, torch.zeros(2, dtype=torch.int32), False)
+    assert int(cnt[0].item()) == 7
+
+    with pytest.raises(TypeError, match="counts"):
+        _resolve_routed_scratch(dev, 256, "bad", ctr, False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="counter"):
+        _resolve_routed_scratch(dev, 256, cnt, "bad", False)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="peak_done"):
+        _resolve_routed_scratch(dev, 256, cnt, ctr, False, peak_done="bad")  # type: ignore[arg-type]
+
+    # prezeroed=False zeros caller-owned buffers; prezeroed=True preserves caller-zeroed state.
+    c_out, k_out = _resolve_routed_scratch(dev, 256, cnt, ctr, False, peak_done=pd)
+    assert c_out is cnt and k_out is ctr
+    assert int(cnt.abs().sum().item()) == 0 and int(ctr.abs().sum().item()) == 0
+
+    cnt.fill_(9)
+    ctr.fill_(3)
+    c_out2, k_out2 = _resolve_routed_scratch(dev, 256, cnt, ctr, True, peak_done=pd)
+    assert c_out2 is cnt and k_out2 is ctr
+    assert int(cnt[0].item()) == 9 and int(ctr[0].item()) == 3
+
+    with pytest.raises(ValueError, match="prezeroed must be a bool"):
+        _resolve_routed_scratch(dev, 256, cnt, ctr, 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="prezeroed=True requires"):
+        _resolve_routed_scratch(dev, 256, None, ctr, True)
+    with pytest.raises(ValueError, match="prezeroed=True requires"):
+        _resolve_routed_scratch(dev, 256, cnt, None, True)
+    with pytest.raises(ValueError, match="counts"):
+        _resolve_routed_scratch(
+            dev, 256, torch.zeros(128, dtype=torch.int32), ctr, False
+        )
+    with pytest.raises(ValueError, match="peak_done"):
+        _resolve_routed_scratch(
+            dev, 256, cnt, ctr, False, peak_done=torch.zeros(3, dtype=torch.int32)[1:]
+        )
+
+    # Behavioral verification of _exchange_in hidden P2P prezero ordering:
+    # _prezero_routed must run AFTER exchange_1d & _run_shared enqueue and BEFORE main.wait_stream(comm).
+    events: list[str] = []
+
+    class _FakeTensor:
+        def __init__(self, name: str):
+            self.name = name
+
+        def record_stream(self, s):
+            events.append(f"{self.name}.record_stream({s.name})")
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(f"{self.name}.wait_stream({other.name})")
+
+    comm_s = _FakeStream("comm")
+    dense_s = _FakeStream("dense")
+    main_s = _FakeStream("main")
+
+    class _FakeP2P:
+        comm_stream = comm_s
+
+        def exchange_1d(self, _send):
+            events.append("p2p.exchange_1d")
+            return _FakeTensor("local")
+
+    layer = object.__new__(MultiHeadLatentMoELayer)
+    layer.overlap = True
+    layer._dense_stream = dense_s  # type: ignore[assignment]
+    layer.p2p = _FakeP2P()  # type: ignore[assignment]
+    layer._routed_counts = torch.full((256,), 11, dtype=torch.int32, device=dev)
+    layer._routed_counter = torch.full((1,), 22, dtype=torch.int32, device=dev)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+
+    def _fake_run_shared(_normed):
+        events.append("run_shared")
+        return _FakeTensor("shared")
+
+    monkeypatch.setattr(layer, "_run_shared", _fake_run_shared)
+
+    def _tracked_prezero():
+        events.append("prezero_routed")
+        MultiHeadLatentMoELayer._prezero_routed(layer)
+
+    layer._exchange_in(
+        _FakeTensor("send"),  # type: ignore[arg-type]
+        _FakeTensor("normed"),  # type: ignore[arg-type]
+        main_s,  # type: ignore[arg-type]
+        pre_wait_fn=_tracked_prezero,
+    )
+    assert events.index("p2p.exchange_1d") < events.index("prezero_routed")
+    assert events.index("run_shared") < events.index("prezero_routed")
+    assert events.index("prezero_routed") < events.index("main.wait_stream(comm)")
+    assert int(layer._routed_counts.abs().sum().item()) == 0
+    assert int(layer._routed_counter.abs().sum().item()) == 0
+
+    # On Blackwell GPU, verify real backend run_full bitwise parity between default and prezeroed caller-owned scratch
+    # across two consecutive calls with mutated inputs (both NVFP4 1-wave and MXFP8).
+    if not _is_blackwell():
+        return
+    from flashinfer.fused_moe.multi_head_latent_moe import (
+        prepare_multi_head_latent_moe_weights,
+    )
+
+    gpu = torch.device("cuda")
+    rng = torch.Generator(device=gpu).manual_seed(2026)
+    tokens, heads, dim, inter, experts = 64, 2, 512, 2048, 256
+    groups = heads * experts
+    w_gate = torch.randn(
+        (groups, dim, inter), dtype=torch.bfloat16, device=gpu, generator=rng
+    ).mul_(dim**-0.5)
+    w_up = torch.randn(
+        (groups, dim, inter), dtype=torch.bfloat16, device=gpu, generator=rng
+    ).mul_(dim**-0.5)
+    w_down = torch.randn(
+        (groups, inter, dim), dtype=torch.bfloat16, device=gpu, generator=rng
+    ).mul_(inter**-0.5)
+    w_router = torch.randn(
+        (heads, experts, dim), dtype=torch.float32, device=gpu, generator=rng
+    ).mul_(dim**-0.5)
+    bias = torch.randn(
+        (heads, experts), dtype=torch.float32, device=gpu, generator=rng
+    ).mul_(0.05)
+
+    for quant, backend in (("nvfp4", nvfp4_backend), ("mxfp8", mxfp8_backend)):
+        w_prep = prepare_multi_head_latent_moe_weights(
+            w_gate, w_up, w_down, w_router, quantization=quant
+        )
+        cnt_gpu = torch.zeros(groups, dtype=torch.int32, device=gpu)
+        ctr_gpu = torch.zeros(1, dtype=torch.int32, device=gpu)
+        pd_gpu = torch.zeros(2, dtype=torch.int32, device=gpu)
+        for scale in (1.0, 1e-4):
+            x_in = torch.randn(
+                (tokens, heads, dim), dtype=torch.bfloat16, device=gpu, generator=rng
+            ).mul_(scale)
+            ref_y, ref_idx, ref_p = backend.run_full(
+                x_in,
+                w_prep.router3,
+                bias,
+                w_prep.experts,
+                route_scale=5.16,
+                norm_eps=1e-12,
+                fc2_output_format="int8_b64",
+            )
+            cnt_gpu.zero_()
+            ctr_gpu.zero_()
+            extra = {"peak_done": pd_gpu} if quant == "nvfp4" else {}
+            got_y, got_idx, got_p = backend.run_full(
+                x_in,
+                w_prep.router3,
+                bias,
+                w_prep.experts,
+                route_scale=5.16,
+                norm_eps=1e-12,
+                fc2_output_format="int8_b64",
+                counts=cnt_gpu,
+                counter=ctr_gpu,
+                prezeroed=True,
+                **extra,
+            )
+            torch.cuda.synchronize()
+            assert torch.equal(got_y.view(torch.int16), ref_y.view(torch.int16))
+            assert torch.equal(got_idx, ref_idx)
+            assert torch.equal(got_p.view(torch.int32), ref_p.view(torch.int32))
+            if quant == "nvfp4":
+                assert pd_gpu.cpu().tolist() == [0, 0]

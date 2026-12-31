@@ -1472,3 +1472,329 @@ def test_blackwell_norm_split_pack_two_stage_peel_parity():
             assert torch.equal(out_n.view(torch.int16), ref_n.view(torch.int16))
             assert torch.equal(out_s.view(torch.int16), ref_s.view(torch.int16))
             assert torch.equal(st, torch.zeros_like(st))
+
+
+def test_blackwell_router_s567_early_release_shfl_bias_and_mutated_graph():
+    """Verify SM103 s=5,6,7 early TMEM release, shuffle_sync bias drain, AS3 LDS.128, and mutated CUDA Graph."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103 Blackwell GPU")
+    from flashinfer.fused_moe.multi_head_latent_moe import _route_cute
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._router import (
+        _compile_router,
+    )
+
+    device = torch.device("cuda")
+    arch = torch.cuda.get_device_capability(device)
+    g = torch.Generator(device=device).manual_seed(20261231)
+
+    for tokens, heads in ((513, 1), (513, 3), (513, 4), (769, 2)):
+        x = (
+            torch.randn(
+                (tokens, heads, 512), dtype=torch.bfloat16, device=device, generator=g
+            )
+            * 0.5
+        ).contiguous()
+        w_fp32 = torch.randn(
+            (heads, 256, 512), dtype=torch.float32, device=device, generator=g
+        ) * (512**-0.5)
+        # Force strongly negative logits (<= -90) inside s=0 and s=5,6,7 subtiles.
+        w_fp32[:, 17, :] = -1.5
+        w_fp32[:, 165, :] = -1.5
+        w_fp32[:, 200, :] = -1.5
+        w_fp32[:, 250, :] = -1.5
+        x[0, :, :] = 1.0
+        router3 = _route_cute.split_router_weight(w_fp32)
+        bias = (
+            torch.randn((heads, 256), dtype=torch.float32, device=device, generator=g)
+            * 0.2
+            + torch.arange(heads, device=device, dtype=torch.float32).view(heads, 1)
+            * 0.35
+        ).contiguous()
+
+        ref_idx, ref_probs, _, _, _, _, _ = _route_cute.route_plan(
+            x, router3, bias, 8, 5.16, 128
+        )
+        n = tokens * heads * 8
+        idx = torch.empty(n, dtype=torch.int32, device=device)
+        probs = torch.empty(n, dtype=torch.float32, device=device)
+        counts = torch.zeros(heads * 256, dtype=torch.int32, device=device)
+        ranks = torch.empty(n, dtype=torch.int32, device=device)
+        wide_st = (
+            idx.data_ptr() % 32 == 0
+            and probs.data_ptr() % 32 == 0
+            and ranks.data_ptr() % 32 == 0
+        )
+        fn = _compile_router(arch, 512, 256, 8, wide_st)
+        fn(
+            x.view(tokens * heads, 512),
+            router3.view(-1, 512),
+            bias.reshape(-1),
+            idx,
+            probs,
+            counts,
+            ranks,
+            tokens,
+            heads,
+            5.16,
+            1e-12,
+            1,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(idx.view(-1, 8), ref_idx)
+        assert torch.equal(
+            probs.view(-1, 8).view(torch.int32), ref_probs.view(torch.int32)
+        )
+
+        if heads == 4:
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+                counts.zero_()
+                fn(
+                    x.view(tokens * heads, 512),
+                    router3.view(-1, 512),
+                    bias.reshape(-1),
+                    idx,
+                    probs,
+                    counts,
+                    ranks,
+                    tokens,
+                    heads,
+                    5.16,
+                    1e-12,
+                    1,
+                )
+            x.copy_(
+                torch.randn(x.shape, dtype=x.dtype, device=device, generator=g) * 0.5
+            )
+            bias.add_(
+                torch.randn(bias.shape, dtype=bias.dtype, device=device, generator=g)
+                * 0.5
+            )
+            ref_idx2, ref_probs2, _, _, _, _, _ = _route_cute.route_plan(
+                x, router3, bias, 8, 5.16, 128
+            )
+            assert not torch.equal(ref_idx, ref_idx2)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            assert torch.equal(idx.view(-1, 8), ref_idx2)
+            assert torch.equal(
+                probs.view(-1, 8).view(torch.int32), ref_probs2.view(torch.int32)
+            )
+
+
+def test_blackwell_fast_scan_and_gain_1wave_parity_and_mutated_graph():
+    """Verify single-kernel 1-wave scan+gain parity, self-resetting peak_done, mutated graph, and guards."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103 Blackwell GPU")
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._dispatch import (
+        fast_scan_and_gain,
+        fast_scan_and_gain_1wave,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(42)
+    bound = torch.tensor([1.0], device=device, dtype=torch.float32)
+    counts = torch.randint(0, 900, (1024,), device=device, dtype=torch.int32)
+    pd = torch.zeros(2, device=device, dtype=torch.int32)
+
+    late_peak = torch.zeros((4096, 512), device=device, dtype=torch.bfloat16)
+    late_peak[-1, -1] = 1e-2
+    cases: list[tuple[str, torch.Tensor]] = [
+        ("unit", torch.randn((4096, 512), device=device, dtype=torch.bfloat16)),
+        (
+            "tiny_1e-4",
+            torch.randn((4096, 512), device=device, dtype=torch.bfloat16) * 1e-4,
+        ),
+        ("all_zero", torch.zeros((4096, 512), device=device, dtype=torch.bfloat16)),
+        ("late_peak", late_peak),
+        (
+            "thresh_below",
+            torch.full((64, 512), 0.25, device=device, dtype=torch.bfloat16),
+        ),
+        (
+            "thresh_above",
+            torch.full((64, 512), 0.252, device=device, dtype=torch.bfloat16),
+        ),
+        (
+            "has_nan",
+            torch.cat(
+                [
+                    torch.zeros((1024, 512), device=device, dtype=torch.bfloat16),
+                    torch.full(
+                        (1, 512), float("nan"), device=device, dtype=torch.bfloat16
+                    ),
+                ]
+            ),
+        ),
+        (
+            "has_inf",
+            torch.cat(
+                [
+                    torch.zeros((1024, 512), device=device, dtype=torch.bfloat16),
+                    torch.full(
+                        (1, 512), float("inf"), device=device, dtype=torch.bfloat16
+                    ),
+                ]
+            ),
+        ),
+        (
+            "short_lt256w",
+            torch.randn((1, 128), device=device, dtype=torch.bfloat16) * 1e-3,
+        ),
+        ("empty", torch.empty((0, 512), device=device, dtype=torch.bfloat16)),
+    ]
+    for rem_w in (1, 2, 3):
+        t_rem = torch.zeros((1, 512 + rem_w * 2), device=device, dtype=torch.bfloat16)
+        t_rem[0, -1] = 1e-2
+        cases.append((f"rem_tail_{rem_w}", t_rem))
+
+    for groups in (256, 512, 1024, 1536):
+        cnt_g = torch.randint(0, 900, (groups,), device=device, dtype=torch.int32)
+        o0, e0, g0 = (
+            torch.empty_like(cnt_g),
+            torch.empty_like(cnt_g),
+            torch.empty(2, device=device),
+        )
+        o1, e1, g1 = (
+            torch.empty_like(cnt_g),
+            torch.empty_like(cnt_g),
+            torch.empty(2, device=device),
+        )
+        pk = torch.empty(2, device=device, dtype=torch.int32)
+        dn = torch.empty(1, device=device, dtype=torch.int32)
+        x_g = torch.randn((64, 512), device=device, dtype=torch.bfloat16) * 1e-4
+        fast_scan_and_gain(cnt_g, o0, e0, x_g, bound, g0, pk, dn)
+        fast_scan_and_gain_1wave(cnt_g, o1, e1, x_g, bound, g1, pd)
+        torch.cuda.synchronize()
+        assert torch.equal(o0, o1)
+        assert torch.equal(e0, e1)
+        assert torch.equal(g0.view(torch.int32), g1.view(torch.int32))
+        assert pd.cpu().tolist() == [0, 0]
+
+    # Certified unit-gain path must leave nonzero sentinel scratch untouched.
+    pd_sentinel = torch.tensor([123, 456], device=device, dtype=torch.int32)
+    x_u = torch.randn((64, 512), device=device, dtype=torch.bfloat16)
+    o_u, e_u, g_u = (
+        torch.empty_like(counts),
+        torch.empty_like(counts),
+        torch.empty(2, device=device),
+    )
+    fast_scan_and_gain_1wave(counts, o_u, e_u, x_u, bound, g_u, pd_sentinel)
+    torch.cuda.synchronize()
+    assert pd_sentinel.cpu().tolist() == [123, 456]
+
+    for _name, flat in cases:
+        o0, e0, g0 = (
+            torch.empty_like(counts),
+            torch.empty_like(counts),
+            torch.empty(2, device=device),
+        )
+        o1, e1, g1 = (
+            torch.empty_like(counts),
+            torch.empty_like(counts),
+            torch.empty(2, device=device),
+        )
+        pk = torch.empty(2, device=device, dtype=torch.int32)
+        dn = torch.empty(1, device=device, dtype=torch.int32)
+        fast_scan_and_gain(counts, o0, e0, flat, bound, g0, pk, dn)
+        fast_scan_and_gain_1wave(counts, o1, e1, flat, bound, g1, pd)
+        torch.cuda.synchronize()
+        assert torch.equal(o0, o1)
+        assert torch.equal(e0, e1)
+        assert torch.equal(g0.view(torch.int32), g1.view(torch.int32))
+        assert pd.cpu().tolist() == [0, 0]
+
+    # Mutated CUDA Graph replay alternating unit-gain and non-unit fallback inputs.
+    x_mut = torch.randn((4096, 512), device=device, dtype=torch.bfloat16)
+    o1, e1, g1 = (
+        torch.empty_like(counts),
+        torch.empty_like(counts),
+        torch.empty(2, device=device),
+    )
+    st = torch.cuda.Stream()
+    st.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(st):
+        fast_scan_and_gain_1wave(counts, o1, e1, x_mut, bound, g1, pd)
+    st.synchronize()
+    g_mut = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_mut, stream=st):
+        fast_scan_and_gain_1wave(counts, o1, e1, x_mut, bound, g1, pd)
+    for rep_x in (
+        torch.randn((4096, 512), device=device, dtype=torch.bfloat16),
+        torch.randn((4096, 512), device=device, dtype=torch.bfloat16) * 1e-4,
+        torch.randn((4096, 512), device=device, dtype=torch.bfloat16),
+        torch.zeros((4096, 512), device=device, dtype=torch.bfloat16),
+        late_peak,
+        torch.randn((4096, 512), device=device, dtype=torch.bfloat16),
+    ):
+        x_mut.copy_(rep_x)
+        o0, e0, g0 = (
+            torch.empty_like(counts),
+            torch.empty_like(counts),
+            torch.empty(2, device=device),
+        )
+        pk = torch.empty(2, device=device, dtype=torch.int32)
+        dn = torch.empty(1, device=device, dtype=torch.int32)
+        fast_scan_and_gain(counts, o0, e0, x_mut, bound, g0, pk, dn)
+        st.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(st):
+            g_mut.replay()
+        st.synchronize()
+        assert torch.equal(o0, o1)
+        assert torch.equal(e0, e1)
+        assert torch.equal(g0.view(torch.int32), g1.view(torch.int32))
+        assert pd.cpu().tolist() == [0, 0]
+
+    with pytest.raises(ValueError):
+        fast_scan_and_gain_1wave(
+            counts,
+            o1,
+            e1,
+            x_mut,
+            bound,
+            g1,
+            torch.zeros(1, device=device, dtype=torch.int32),
+        )
+    with pytest.raises(ValueError):
+        fast_scan_and_gain_1wave(
+            counts,
+            o1,
+            e1,
+            x_mut,
+            bound,
+            g1,
+            torch.zeros(2, device=device, dtype=torch.float32),
+        )
+    with pytest.raises(ValueError):
+        fast_scan_and_gain_1wave(
+            counts,
+            o1,
+            e1,
+            x_mut,
+            bound,
+            g1,
+            torch.zeros(3, device=device, dtype=torch.int32)[1:],
+        )
+    # Odd last dim with even total elements must succeed via flat view, while oversized bound/gain or aliasing peak_done fail.
+    odd_last = torch.randn((2, 3), device=device, dtype=torch.bfloat16) * 1e-3
+    fast_scan_and_gain_1wave(counts, o1, e1, odd_last, bound, g1, pd)
+    torch.cuda.synchronize()
+    assert pd.cpu().tolist() == [0, 0]
+    with pytest.raises(ValueError):
+        fast_scan_and_gain_1wave(
+            counts, o1, e1, x_mut, torch.ones(2, device=device), g1, pd
+        )
+    with pytest.raises(ValueError):
+        fast_scan_and_gain_1wave(
+            counts, o1, e1, x_mut, bound, torch.ones(3, device=device), pd
+        )
+    with pytest.raises(ValueError, match="alias"):
+        fast_scan_and_gain_1wave(counts, o1, e1, x_mut, bound, g1, counts[:2])
+    with pytest.raises(ValueError, match="alias"):
+        fast_scan_and_gain_1wave(
+            counts, o1, e1, x_mut, bound, g1, x_mut.view(-1).view(torch.int32)[:2]
+        )

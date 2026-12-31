@@ -91,7 +91,49 @@ _STAGE_BYTES_1CTA = _A_BYTES + _B_BYTES_1CTA  # 49,152 bytes
 
 _SPLIT_GROUP_N = 11  # 33 MiB B per strip (<= 64 MiB per-die L2), 3 strips instead of 4 (-19.3% DRAM reads)
 _MERGE_GROUP_N = 8  # 32 MiB B per strip (3 exact strips of 8 N-tiles)
-_MERGE_GROUP_N_192 = 11  # 33 MiB B per strip for N=192 (3 strips covering 32 N-tiles)
+_MERGE_SMALL_GROUP_N = (
+    12  # 48 MiB B per strip (2 exact strips) for small-T rows<=16384 with a_evict_first
+)
+_MERGE_SMALL_GN_MAX_ROWS = 16384
+_MERGE_GROUP_N_192 = (
+    16  # 48 MiB B per strip for N=192 (2 exact strips of 16 covering 32 N-tiles)
+)
+
+
+def _resolve_unpack_n256_group_n(
+    rows: int, n_dim: int, *, a_evict_first: bool, group_n: int | None
+) -> int:
+    """Resolve 2-CTA 256x256 unpack-merge N-strip width."""
+    if group_n is not None:
+        return group_n
+    if (
+        a_evict_first
+        and rows <= _MERGE_SMALL_GN_MAX_ROWS
+        and (n_dim // _N_PAIR) % _MERGE_SMALL_GROUP_N == 0
+    ):
+        return _MERGE_SMALL_GROUP_N
+    return _MERGE_GROUP_N
+
+
+def _resolve_unpack_variant(
+    rows: int,
+    n_dim: int,
+    sms: int,
+    *,
+    use_1cta: bool | None,
+    use_n192: bool | None,
+) -> str:
+    """Resolve unpack-merge tile variant, preferring 2-CTA 256x192 ahead of 1-CTA."""
+    if use_1cta is True:
+        return "1cta"
+    if use_n192 is True:
+        return "n192"
+    if use_n192 is None and _should_use_n192_unpack_merge(rows, n_dim, sms):
+        return "n192"
+    if use_1cta is None and _should_use_1cta_unpack_merge(rows, n_dim, sms):
+        return "1cta"
+    return "n256"
+
 
 _TMA_WARP = 4
 _MMA_WARP = 5
@@ -1505,6 +1547,7 @@ class FusedUnpackMerge2CtaN192Sm103:
         stages: int = _STAGES_N192,
         group_n: int = _MERGE_GROUP_N_192,
         a_evict_first: bool = True,
+        peel_first: bool = True,
     ):
         if peers not in (4, 8) or peers * width != 8192 or width % _K_TILE != 0:
             raise ValueError("Expected HP4 (4x2048) or HP8 (8x1024) layout")
@@ -1514,6 +1557,8 @@ class FusedUnpackMerge2CtaN192Sm103:
             raise ValueError("group_n must be positive")
         if not isinstance(a_evict_first, bool):
             raise ValueError("a_evict_first must be a bool")
+        if not isinstance(peel_first, bool):
+            raise ValueError("peel_first must be a bool")
         stages = _validate_stages(stages, _STAGES_N192)
         self.peers = peers
         self.width = width
@@ -1526,6 +1571,7 @@ class FusedUnpackMerge2CtaN192Sm103:
         self.stages = stages
         self.group_n = group_n
         self.a_policy = _EVICT_FIRST if a_evict_first else _EVICT_NORMAL
+        self.peel_first = peel_first and (stages < self.k_tiles_per_peer)
         self.storage = stages * _STAGE_BYTES_192
         self.full_off = 0
         self.empty_off = stages
@@ -1654,17 +1700,48 @@ class FusedUnpackMerge2CtaN192Sm103:
                     u0 = raw0 if raw0 < total_units else Int32(-1)
                     _publish_pair_unit(bar_meta, meta_ptr, seq, u0)
                 unit_idx = _read_unit(bar_meta, meta_ptr, seq)
-                while unit_idx >= 0:
-                    m_tile, n_tile = _decode_tile_nstrip(
-                        unit_idx, m_tiles, self.n_units, self.group_n
-                    )
-                    m_cta = m_tile * _M_PAIR + rank * _M_CTA
-                    n_cta = n_tile * _N_PAIR_192 + rank * _N_CTA_96
-                    for peer in cutlass.range_constexpr(self.peers):
-                        peer_k_base = peer * self.width * 2
-                        for lk in cutlass.range(self.k_tiles_per_peer, unroll=1):
-                            if primed != 0:
-                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                if cutlass.const_expr(self.peel_first):
+                    if unit_idx >= 0:
+                        m_tile, n_tile = _decode_tile_nstrip(
+                            unit_idx, m_tiles, self.n_units, self.group_n
+                        )
+                        m_cta = m_tile * _M_PAIR + rank * _M_CTA
+                        n_cta = n_tile * _N_PAIR_192 + rank * _N_CTA_96
+                        for lk0 in cutlass.range_constexpr(self.stages):
+                            full_addr = _bar_address(
+                                bar + self.full_off + lk0, Int32(0)
+                            )
+                            a_dst = base + lk0 * _STAGE_BYTES_192
+                            b_dst = a_dst + _A_BYTES
+                            lk_bytes = lk0 * _K_BYTES
+                            _transfer(
+                                a_dst,
+                                a_desc,
+                                (lk_bytes, m_cta, Int32(0)),
+                                full_addr,
+                                None,
+                                self.a_policy,
+                            )
+                            _transfer(
+                                b_dst,
+                                b_desc,
+                                (lk_bytes, n_cta),
+                                full_addr,
+                                None,
+                                _EVICT_LAST,
+                            )
+                            _asm(
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                "r,r",
+                                full_addr,
+                                Int32(_STAGE_BYTES_192),
+                            )
+                        slot = Int32(0)
+                        phase = Int32(1)
+                        for lk in cutlass.range(
+                            self.stages, self.k_tiles_per_peer, unroll=1
+                        ):
+                            _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
                             full_addr = _bar_address(
                                 bar + self.full_off + slot, Int32(0)
                             )
@@ -1674,7 +1751,7 @@ class FusedUnpackMerge2CtaN192Sm103:
                             _transfer(
                                 a_dst,
                                 a_desc,
-                                (lk_bytes, m_cta, Int32(peer)),
+                                (lk_bytes, m_cta, Int32(0)),
                                 full_addr,
                                 None,
                                 self.a_policy,
@@ -1682,7 +1759,7 @@ class FusedUnpackMerge2CtaN192Sm103:
                             _transfer(
                                 b_dst,
                                 b_desc,
-                                (peer_k_base + lk_bytes, n_cta),
+                                (lk_bytes, n_cta),
                                 full_addr,
                                 None,
                                 _EVICT_LAST,
@@ -1697,13 +1774,149 @@ class FusedUnpackMerge2CtaN192Sm103:
                             if slot == self.stages:
                                 slot = Int32(0)
                                 phase ^= 1
-                                primed = Int32(1)
-                    seq += 1
-                    if rank == 0:
-                        raw = _take(cnt_ptr, Int32(1))
-                        u_next = raw if raw < total_units else Int32(-1)
-                        _publish_pair_unit(bar_meta, meta_ptr, seq, u_next)
-                    unit_idx = _read_unit(bar_meta, meta_ptr, seq)
+                        for peer in cutlass.range_constexpr(1, self.peers):
+                            peer_k_base = peer * self.width * 2
+                            for lk in cutlass.range(self.k_tiles_per_peer, unroll=1):
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                                full_addr = _bar_address(
+                                    bar + self.full_off + slot, Int32(0)
+                                )
+                                a_dst = base + slot * _STAGE_BYTES_192
+                                b_dst = a_dst + _A_BYTES
+                                lk_bytes = lk * _K_BYTES
+                                _transfer(
+                                    a_dst,
+                                    a_desc,
+                                    (lk_bytes, m_cta, Int32(peer)),
+                                    full_addr,
+                                    None,
+                                    self.a_policy,
+                                )
+                                _transfer(
+                                    b_dst,
+                                    b_desc,
+                                    (peer_k_base + lk_bytes, n_cta),
+                                    full_addr,
+                                    None,
+                                    _EVICT_LAST,
+                                )
+                                _asm(
+                                    "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                    "r,r",
+                                    full_addr,
+                                    Int32(_STAGE_BYTES_192),
+                                )
+                                slot += 1
+                                if slot == self.stages:
+                                    slot = Int32(0)
+                                    phase ^= 1
+                        seq += 1
+                        if rank == 0:
+                            raw = _take(cnt_ptr, Int32(1))
+                            u_next = raw if raw < total_units else Int32(-1)
+                            _publish_pair_unit(bar_meta, meta_ptr, seq, u_next)
+                        unit_idx = _read_unit(bar_meta, meta_ptr, seq)
+                    while unit_idx >= 0:
+                        m_tile, n_tile = _decode_tile_nstrip(
+                            unit_idx, m_tiles, self.n_units, self.group_n
+                        )
+                        m_cta = m_tile * _M_PAIR + rank * _M_CTA
+                        n_cta = n_tile * _N_PAIR_192 + rank * _N_CTA_96
+                        for peer in cutlass.range_constexpr(self.peers):
+                            peer_k_base = peer * self.width * 2
+                            for lk in cutlass.range(self.k_tiles_per_peer, unroll=1):
+                                _wait_relaxed(bar + self.empty_off + slot, phase ^ 1)
+                                full_addr = _bar_address(
+                                    bar + self.full_off + slot, Int32(0)
+                                )
+                                a_dst = base + slot * _STAGE_BYTES_192
+                                b_dst = a_dst + _A_BYTES
+                                lk_bytes = lk * _K_BYTES
+                                _transfer(
+                                    a_dst,
+                                    a_desc,
+                                    (lk_bytes, m_cta, Int32(peer)),
+                                    full_addr,
+                                    None,
+                                    self.a_policy,
+                                )
+                                _transfer(
+                                    b_dst,
+                                    b_desc,
+                                    (peer_k_base + lk_bytes, n_cta),
+                                    full_addr,
+                                    None,
+                                    _EVICT_LAST,
+                                )
+                                _asm(
+                                    "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                    "r,r",
+                                    full_addr,
+                                    Int32(_STAGE_BYTES_192),
+                                )
+                                slot += 1
+                                if slot == self.stages:
+                                    slot = Int32(0)
+                                    phase ^= 1
+                        seq += 1
+                        if rank == 0:
+                            raw = _take(cnt_ptr, Int32(1))
+                            u_next = raw if raw < total_units else Int32(-1)
+                            _publish_pair_unit(bar_meta, meta_ptr, seq, u_next)
+                        unit_idx = _read_unit(bar_meta, meta_ptr, seq)
+                else:
+                    while unit_idx >= 0:
+                        m_tile, n_tile = _decode_tile_nstrip(
+                            unit_idx, m_tiles, self.n_units, self.group_n
+                        )
+                        m_cta = m_tile * _M_PAIR + rank * _M_CTA
+                        n_cta = n_tile * _N_PAIR_192 + rank * _N_CTA_96
+                        for peer in cutlass.range_constexpr(self.peers):
+                            peer_k_base = peer * self.width * 2
+                            for lk in cutlass.range(self.k_tiles_per_peer, unroll=1):
+                                if primed != 0:
+                                    _wait_relaxed(
+                                        bar + self.empty_off + slot, phase ^ 1
+                                    )
+                                full_addr = _bar_address(
+                                    bar + self.full_off + slot, Int32(0)
+                                )
+                                a_dst = base + slot * _STAGE_BYTES_192
+                                b_dst = a_dst + _A_BYTES
+                                lk_bytes = lk * _K_BYTES
+                                _transfer(
+                                    a_dst,
+                                    a_desc,
+                                    (lk_bytes, m_cta, Int32(peer)),
+                                    full_addr,
+                                    None,
+                                    self.a_policy,
+                                )
+                                _transfer(
+                                    b_dst,
+                                    b_desc,
+                                    (peer_k_base + lk_bytes, n_cta),
+                                    full_addr,
+                                    None,
+                                    _EVICT_LAST,
+                                )
+                                _asm(
+                                    "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$0], $1;",
+                                    "r,r",
+                                    full_addr,
+                                    Int32(_STAGE_BYTES_192),
+                                )
+                                slot += 1
+                                if slot == self.stages:
+                                    slot = Int32(0)
+                                    phase ^= 1
+                                    primed = Int32(1)
+                        seq += 1
+                        if rank == 0:
+                            raw = _take(cnt_ptr, Int32(1))
+                            u_next = raw if raw < total_units else Int32(-1)
+                            _publish_pair_unit(bar_meta, meta_ptr, seq, u_next)
+                        unit_idx = _read_unit(bar_meta, meta_ptr, seq)
 
         elif warp == _MMA_WARP:
             if rank == 0:
@@ -2244,7 +2457,15 @@ def _compile_unpack_merge_1cta(
 
 @cache
 def _compile_unpack_merge_n192(
-    arch, peers, width, n_dim, add_residuals, stages, group_n, a_evict_first=True
+    arch,
+    peers,
+    width,
+    n_dim,
+    add_residuals,
+    stages,
+    group_n,
+    a_evict_first=True,
+    peel_first=True,
 ):
     def vec():
         return cute.runtime.make_fake_compact_tensor(
@@ -2258,7 +2479,14 @@ def _compile_unpack_merge_n192(
     t0 = perf_counter()
     fn = cute.compile(
         FusedUnpackMerge2CtaN192Sm103(
-            peers, width, n_dim, add_residuals, stages, group_n, a_evict_first
+            peers,
+            width,
+            n_dim,
+            add_residuals,
+            stages,
+            group_n,
+            a_evict_first,
+            peel_first,
         ),
         vec(),
         vec(),
@@ -2272,13 +2500,14 @@ def _compile_unpack_merge_n192(
         options=f"--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_{arch[0]}{arch[1]}a",
     )
     _LOG.info(
-        "compile fused_unpack_merge_n192 peers=%s width=%s add=%s stages=%s gn=%s a_ef=%s sm%s%s %.3f s",
+        "compile fused_unpack_merge_n192 peers=%s width=%s add=%s stages=%s gn=%s a_ef=%s peel=%s sm%s%s %.3f s",
         peers,
         width,
         add_residuals,
         stages,
         group_n,
         int(a_evict_first),
+        int(peel_first),
         *arch,
         perf_counter() - t0,
     )
@@ -2451,8 +2680,8 @@ def fused_unpack_merge(
 ) -> torch.Tensor:
     """Compute F.linear(recv.transpose(0, 1).contiguous().view(M, 8192), weight) (+ shared + specific).
 
-    When ``use_1cta`` and ``use_n192`` are ``None``, automatically dispatches 1-CTA 128x256
-    (wave lift >= 15%), 2-CTA 256x192 (wave lift >= 5% for ``rows <= 32768``), or 2-CTA 256x256.
+    When ``use_1cta`` and ``use_n192`` are ``None``, automatically dispatches 2-CTA 256x192
+    (wave lift >= 5% for ``rows <= 32768``), 1-CTA 128x256 (wave lift >= 15%), or 2-CTA 256x256.
     Pass ``use_1cta=False, use_n192=False`` to force the 2-CTA 256x256 path explicitly.
     ``a_evict_first`` controls TMA ``L2::evict_first`` on ``recv`` for the 2-CTA paths
     (defaults to ``True`` for 2-CTA 256x192 and ``rows > 4096`` for 2-CTA 256x256; ignored on
@@ -2540,26 +2769,10 @@ def fused_unpack_merge(
     s_arg = shared if add_residuals else out
     p_arg = specific if add_residuals else out
     sms = torch.cuda.get_device_properties(recv.device).multi_processor_count
-    if use_1cta is True:
-        pick_1cta, pick_n192 = True, False
-    elif use_n192 is True:
-        pick_1cta, pick_n192 = False, True
-    else:
-        pick_1cta = (
-            _should_use_1cta_unpack_merge(rows, n_dim, sms)
-            if use_1cta is None
-            else False
-        )
-        pick_n192 = (
-            False
-            if pick_1cta
-            else (
-                _should_use_n192_unpack_merge(rows, n_dim, sms)
-                if use_n192 is None
-                else False
-            )
-        )
-    if pick_1cta:
+    variant = _resolve_unpack_variant(
+        rows, n_dim, sms, use_1cta=use_1cta, use_n192=use_n192
+    )
+    if variant == "1cta":
         eff_stages = _validate_stages(
             _STAGES_1CTA if stages is None else stages, _STAGES_1CTA
         )
@@ -2579,7 +2792,7 @@ def fused_unpack_merge(
             rows,
             grid_ctas,
         )
-    elif pick_n192:
+    elif variant == "n192":
         eff_stages = _validate_stages(
             _STAGES_N192 if stages is None else stages, _STAGES_N192
         )
@@ -2591,7 +2804,15 @@ def fused_unpack_merge(
         total_units = m_tiles * (n_dim // _N_PAIR_192)
         grid_ctas = _grid_ctas(recv.device, total_units)
         _compile_unpack_merge_n192(
-            arch, peers, width, n_dim, add_residuals, eff_stages, eff_gn, eff_a_ef
+            arch,
+            peers,
+            width,
+            n_dim,
+            add_residuals,
+            eff_stages,
+            eff_gn,
+            eff_a_ef,
+            True,
         )(
             recv.view(-1),
             weight.view(-1),
@@ -2604,9 +2825,11 @@ def fused_unpack_merge(
         )
     else:
         eff_stages = _validate_stages(_STAGES if stages is None else stages, _STAGES)
-        eff_gn = _MERGE_GROUP_N if group_n is None else group_n
         eff_a_ef = _resolve_unpack_a_evict_first(
             rows, use_n192=False, a_evict_first=a_evict_first
+        )
+        eff_gn = _resolve_unpack_n256_group_n(
+            rows, n_dim, a_evict_first=eff_a_ef, group_n=group_n
         )
         m_tiles = (rows + _M_PAIR - 1) // _M_PAIR
         total_units = m_tiles * (n_dim // _N_PAIR)
