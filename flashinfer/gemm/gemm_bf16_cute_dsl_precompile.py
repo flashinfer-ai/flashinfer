@@ -189,11 +189,12 @@ class _CompileWorkers:
     """
 
     _ENTRY = (
-        "import os, pickle, sys; "
+        "import os, pickle, site, sys; "
         f"os.name == 'nt' and os.environ.get({_WORKER_ENV!r}) == '1' and ("
         "sys.stdout and sys.stdout.flush(), "
         f"os.environ.__setitem__({_WORKER_ENV!r}, str(os.dup(1))), "
-        "os.dup2(2, 1)"
+        "os.dup2(2, 1), "
+        "site.main()"
         "); "
         "sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_main; "
@@ -214,10 +215,10 @@ class _CompileWorkers:
             for _ in range(workers):
                 if os.name == "nt":
                     # Windows Popen does not support pass_fds; carry the result
-                    # stream on stdout and move it off fd 1 in _ENTRY before
-                    # importing FlashInfer or compiling.
+                    # stream on stdout, defer site startup with -S until _ENTRY
+                    # has moved fd 1 to stderr, then restore site.
                     proc = subprocess.Popen(
-                        [sys.executable, "-c", self._ENTRY],
+                        [sys.executable, "-S", "-c", self._ENTRY],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         env=dict(
