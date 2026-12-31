@@ -1863,6 +1863,24 @@ def test_sampling(batch_size, vocab_size):
         assert torch.all(samples < vocab_size) and torch.all(samples >= 0)
 
 
+@pytest.mark.parametrize("vocab_size", [1028, 151936])
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_sampling_from_logits_philox_offset(vocab_size, deterministic):
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    logits = torch.randn(32, vocab_size, device="cuda", generator=generator)
+
+    def sample(seed, offset):
+        return flashinfer.sampling_from_logits(
+            logits, deterministic=deterministic, seed=seed, offset=offset
+        )
+
+    # Tensor offsets always use the general path, including for aligned values.
+    seed = torch.tensor([17], device="cuda")
+    for offset in (0, 1, 2, 3, 4, (1 << 34) + 4):
+        expected = sample(seed, torch.tensor([offset], device="cuda"))
+        torch.testing.assert_close(sample(17, offset), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 def test_sampling_from_logits(batch_size, vocab_size):

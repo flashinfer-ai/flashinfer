@@ -294,6 +294,7 @@ SINGLE_KERNEL_TMP_SIZE = 32 * 1024 * 1024
 
 _cache_buf: Dict[Tuple[str, torch.device], torch.Tensor] = {}
 _cache_buf_retired: List[torch.Tensor] = []
+_cache_buf_views: Dict[Tuple[str, torch.device], tuple] = {}
 
 
 def _get_cache_buf(
@@ -311,6 +312,24 @@ def _get_cache_buf(
             buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
         _cache_buf[key] = buf
     return buf
+
+
+def _get_cache_buf_view(
+    name: str, shape: Sequence[int], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Return the ``name`` scratch buffer viewed as a ``dtype`` tensor of ``shape``.
+
+    The view is reused while the buffer and the request are unchanged: building
+    it takes several microseconds of host time, which adds up on per-layer paths.
+    """
+    key = (name, device)
+    buf, request, view = _cache_buf_views.get(key, (None, None, None))
+    if buf is None or buf is not _cache_buf.get(key) or request != (shape, dtype):
+        num_bytes = math.prod(shape) * dtype.itemsize
+        buf = _get_cache_buf(name, num_bytes, device)
+        view = buf[:num_bytes].view(dtype).view(shape)
+        _cache_buf_views[key] = (buf, (shape, dtype), view)
+    return view
 
 
 def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:

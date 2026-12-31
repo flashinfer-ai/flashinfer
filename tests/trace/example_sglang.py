@@ -16,20 +16,19 @@ import shutil
 from pathlib import Path
 
 
-# Must be set before any flashinfer / sglang import.
-SAVE_DIR = Path(__file__).parent / "fi_trace_out_sglang"
-os.environ["FLASHINFER_TRACE_DUMP_DIR"] = str(SAVE_DIR)
-os.environ["FLASHINFER_TRACE_DUMP"] = "1"
-# Disable cubin cache download to avoid network hit.
-os.environ.setdefault("SGLANG_SKIP_CUBIN_DOWNLOAD", "1")
-
-if SAVE_DIR.exists():
-    shutil.rmtree(SAVE_DIR)
-
-from sglang.srt.entrypoints.engine import Engine  # noqa: E402
-
-
 def main() -> None:
+    # Must be set before any flashinfer / sglang import.
+    SAVE_DIR = Path(__file__).parent / "fi_trace_out_sglang"
+    os.environ["FLASHINFER_TRACE_DUMP_DIR"] = str(SAVE_DIR)
+    os.environ["FLASHINFER_TRACE_DUMP"] = "1"
+    # Disable cubin cache download to avoid network hit.
+    os.environ.setdefault("SGLANG_SKIP_CUBIN_DOWNLOAD", "1")
+
+    if SAVE_DIR.exists():
+        shutil.rmtree(SAVE_DIR)
+
+    from sglang.srt.entrypoints.engine import Engine
+
     model = os.environ.get("FI_TRACE_SGLANG_MODEL", "meta-llama/Llama-3.2-3B-Instruct")
     print(f"Loading sglang Engine with model={model} (attention_backend=flashinfer)")
     engine = Engine(
