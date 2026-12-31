@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The block-scale fp8 GEMM body (class `gemm.e4m3.kblock128`, :func:`flashinfer.gemm_fp8_nt_groupwise` under
+"""The block-scale fp8 GEMM body (class `gemm.e4m3.kblock128`, :func:`flashinfer.gemm.gemm_fp8_nt_groupwise` under
 ``batch_invariant=True``): the dense fp8 blocks with a per-block promotion.
 
 The spec (`spec.reduction_blockscale`) folds K in blocks of ``BLOCK_K`` elements: each block is an ``mma32`` fold
