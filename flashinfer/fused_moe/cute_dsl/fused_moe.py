@@ -1024,10 +1024,12 @@ def _moe_core_impl(
         gemm1_options: Dict[str, Any] = {
             "k_steps": gemm1_k_steps,
             "use_dynamic_scheduler": gemm1_use_dynamic_scheduler,
+            "sm_count": sm_count,
         }
         gemm2_options: Dict[str, Any] = {
             "k_steps": gemm2_k_steps,
             "use_dynamic_scheduler": gemm2_use_dynamic_scheduler,
+            "sm_count": sm_count,
         }
     else:
         gather_gemm = blockscaled_contiguous_gather_grouped_gemm_act_fusion
@@ -1035,10 +1037,12 @@ def _moe_core_impl(
         gemm1_options = {
             "mma_tiler": gemm1_mma_tiler,
             "mma_inst_shape": gemm1_mma_inst_shape,
+            "sm_count": sm_count,
         }
         gemm2_options = {
             "mma_tiler": gemm2_mma_tiler,
             "mma_inst_shape": gemm2_mma_inst_shape,
+            "sm_count": sm_count,
         }
     # Reject before routing so an unsupported call does no GPU work. A Rubin tactic
     # implies SM107; MXFP8 runs the SM100-family kernels on SM107, so without a Rubin
@@ -1973,6 +1977,7 @@ class CuteDslMoEWrapper:
         *,
         per_token_scale: Optional[torch.Tensor] = None,
         nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+        sm_count: Optional[int] = None,
     ) -> torch.Tensor:
         r"""Run the CuTe-DSL fused-MoE forward pass.
 
@@ -2134,8 +2139,9 @@ class CuteDslMoEWrapper:
         recipe_kwargs = _cute_dsl_recipe_kwargs(
             nvfp4_4over6, self.quant_mode, per_token_scale
         )
+        sm_kwargs = {"sm_count": sm_count} if sm_count is not None else {}
         if tactic is not None:
-            return runner(inputs, tactic=tactic, **recipe_kwargs)
+            return runner(inputs, tactic=tactic, **sm_kwargs, **recipe_kwargs)
 
         _, best_tactic = tuner.choose_one(
             op_name,
@@ -2152,7 +2158,9 @@ class CuteDslMoEWrapper:
             runner_kwargs = {}
         else:
             raise RuntimeError(f"Unexpected quant_mode {self.quant_mode!r}")
-        return runner(inputs, tactic=best_tactic, **runner_kwargs, **recipe_kwargs)
+        return runner(
+            inputs, tactic=best_tactic, **runner_kwargs, **sm_kwargs, **recipe_kwargs
+        )
 
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""
