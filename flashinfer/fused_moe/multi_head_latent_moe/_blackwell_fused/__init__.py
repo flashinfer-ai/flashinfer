@@ -30,9 +30,12 @@ from ._mxfp8_gather4 import (
 )
 from ._mxfp8_sm100 import GroupedMxfp8Sm100
 from ._nvfp4_gather4 import (
+    _COMBINE_OVERLAP_MAX_STAGES,
     GroupedNvfp4K96TanhPipeGather4,
     encode_nvfp4_gather4_tma_bytes,
     fast_quantize_gather4_nvfp4,
+    resolve_bf16_combine_overlap_plan,
+    run_nvfp4_gather4_bf16_combine_overlap,
 )
 from ._nvfp4_n256_tanh import GroupedNvfp4N256Tanh
 from ._primitives import _asm, _pack_grouped, pack_grouped_n256
@@ -296,14 +299,33 @@ def _resolve_routed_scratch(
     prezeroed: bool,
     *,
     peak_done: torch.Tensor | None = None,
+    min_counters: int = 1,
+    max_counters: int | None = None,
+    readonly_inputs: tuple[tuple[str, torch.Tensor], ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate and resolve per-call or pre-zeroed caller-owned routed scratch buffers.
 
-    All type, shape, device, alignment, and pairwise non-aliasing checks execute before
-    any caller-owned buffer is mutated.
+    All type, shape, device, alignment, pairwise non-aliasing (including against
+    ``readonly_inputs``), and missing-buffer allocations complete before any
+    caller-owned buffer is mutated.
     """
     if not isinstance(prezeroed, bool):
         raise ValueError("prezeroed must be a bool")
+    if (
+        isinstance(min_counters, bool)
+        or not isinstance(min_counters, int)
+        or min_counters < 1
+    ):
+        raise ValueError(f"min_counters must be a positive int, got {min_counters!r}")
+    resolved_max_counters = min_counters if max_counters is None else max_counters
+    if (
+        isinstance(resolved_max_counters, bool)
+        or not isinstance(resolved_max_counters, int)
+        or resolved_max_counters < min_counters
+    ):
+        raise ValueError(
+            f"max_counters must be an int >= {min_counters}, got {max_counters!r}"
+        )
     if prezeroed and (counts is None or counter is None):
         raise ValueError("prezeroed=True requires caller-owned counts and counter")
 
@@ -333,12 +355,18 @@ def _resolve_routed_scratch(
         if (
             counter.device != device
             or counter.dtype != torch.int32
-            or counter.shape != (1,)
+            or counter.ndim != 1
+            or not (min_counters <= counter.numel() <= resolved_max_counters)
             or not counter.is_contiguous()
             or counter.data_ptr() % 4 != 0
         ):
+            expected_shape = (
+                f"[{min_counters}]"
+                if min_counters == resolved_max_counters
+                else f"[{min_counters}..{resolved_max_counters}]"
+            )
             raise ValueError(
-                f"Expected contiguous int32[1] counter on {device}, "
+                f"Expected contiguous 1D int32{expected_shape} counter on {device}, "
                 f"got {counter.dtype} {tuple(counter.shape)} on {counter.device}"
             )
         caller_bufs.append(("counter", counter))
@@ -360,25 +388,55 @@ def _resolve_routed_scratch(
             )
         caller_bufs.append(("peak_done", peak_done))
 
+    def _span(t: torch.Tensor) -> tuple[int, int]:
+        lo = t.data_ptr()
+        if t.numel() == 0:
+            return lo, lo
+        hi_elem = sum(
+            (s - 1) * st for s, st in zip(t.shape, t.stride(), strict=True) if st > 0
+        )
+        lo_elem = sum(
+            (s - 1) * st for s, st in zip(t.shape, t.stride(), strict=True) if st < 0
+        )
+        es = t.element_size()
+        return lo + lo_elem * es, lo + (hi_elem + 1) * es
+
     for i in range(len(caller_bufs)):
         n0, b0 = caller_bufs[i]
-        s0 = b0.data_ptr()
-        e0 = s0 + b0.nbytes
+        s0, e0 = _span(b0)
         for j in range(i + 1, len(caller_bufs)):
             n1, b1 = caller_bufs[j]
-            s1 = b1.data_ptr()
-            e1 = s1 + b1.nbytes
-            if not (e0 <= s1 or e1 <= s0):
+            s1, e1 = _span(b1)
+            if s0 < e1 and s1 < e0:
                 raise ValueError(f"{n0} and {n1} buffers must not alias")
+        for n_in, b_in in readonly_inputs:
+            if b_in.device != device:
+                continue
+            s1, e1 = _span(b_in)
+            if s0 < e1 and s1 < e0:
+                raise ValueError(f"{n0} and {n_in} buffers must not alias")
 
+    # Allocate any missing buffers BEFORE mutating caller-owned buffers so OOM leaves caller state untouched.
+    alloc_counts = (
+        torch.zeros(groups, dtype=torch.int32, device=device)
+        if counts is None
+        else None
+    )
+    alloc_counter = (
+        torch.zeros(min_counters, dtype=torch.int32, device=device)
+        if counter is None
+        else None
+    )
     if counts is None:
-        counts_buf = torch.zeros(groups, dtype=torch.int32, device=device)
+        assert alloc_counts is not None
+        counts_buf = alloc_counts
     else:
         counts_buf = counts
         if not prezeroed:
             counts_buf.zero_()
     if counter is None:
-        counter_buf = torch.zeros(1, dtype=torch.int32, device=device)
+        assert alloc_counter is not None
+        counter_buf = alloc_counter
     else:
         counter_buf = counter
         if not prezeroed:
@@ -445,8 +503,32 @@ class _Nvfp4Backend:
         capacity = _plan_cute.max_sorted_rows(rows, groups, BLOCK_M)
         sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
 
+        can_bf16_overlap = arch == (10, 3) and (not out_int8) and (not emu_tanh)
+        overlap_plan = (
+            resolve_bf16_combine_overlap_plan(tokens, heads)
+            if can_bf16_overlap
+            else None
+        )
+        needed_counters = overlap_plan[0] if overlap_plan is not None else 1
         counts_buf, counter_buf = _resolve_routed_scratch(
-            device, groups, counts, counter, prezeroed, peak_done=peak_done
+            device,
+            groups,
+            counts,
+            counter,
+            prezeroed,
+            peak_done=peak_done,
+            min_counters=needed_counters,
+            max_counters=_COMBINE_OVERLAP_MAX_STAGES if can_bf16_overlap else 1,
+            readonly_inputs=(
+                ("x", x),
+                ("router3", router3),
+                ("expert_bias", expert_bias),
+                ("b1", b1),
+                ("s1", s1),
+                ("b2", b2),
+                ("s2", s2),
+                ("bound", bound),
+            ),
         )
         ranks = torch.empty(rows, dtype=torch.int32, device=device)
         idx = torch.empty(rows, dtype=torch.int32, device=device)
@@ -515,6 +597,47 @@ class _Nvfp4Backend:
                 q_src.data_ptr(), max(int(q_src.shape[0]), 1)
             )
             x_desc = _write_tma_desc_graph_safe(raw, device, arch)
+            if overlap_plan is not None:
+                out = torch.empty(
+                    (tokens * heads, dim), dtype=torch.bfloat16, device=device
+                )
+                stages, comb_tokens = overlap_plan
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    x_desc,
+                    src,
+                    q_sf,
+                    gain,
+                    (b1, s1, b2, s2),
+                    ends,
+                    counts_buf,
+                    counter_buf,
+                    y_buf,
+                    pos,
+                    probs.view(-1, _TOP_K),
+                    out,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    dim=dim,
+                    hidden=_INTER,
+                    prezeroed=True,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+                del (
+                    x_desc,
+                    src,
+                    q_src,
+                    q_sf,
+                    counts_buf,
+                    ends,
+                    counter_buf,
+                    gain,
+                    y_buf,
+                    pos,
+                )
+                return out.view(tokens, heads, dim), idx, probs
             kernel = _compile_nvfp4_sm103(
                 arch, fc2_output_format, emu_tanh, deterministic
             )
@@ -526,7 +649,7 @@ class _Nvfp4Backend:
                 *w_i32,
                 ends,
                 counts_buf,
-                counter_buf,
+                counter_buf[:1],
                 y_buf.view(-1),
                 sms,
             )
@@ -736,7 +859,17 @@ class _Mxfp8Backend:
         sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
 
         counts_buf, counter_buf = _resolve_routed_scratch(
-            device, groups, counts, counter, prezeroed
+            device,
+            groups,
+            counts,
+            counter,
+            prezeroed,
+            readonly_inputs=(
+                ("x", x),
+                ("router3", router3),
+                ("expert_bias", expert_bias),
+                *((f"experts[{i}]", w) for i, w in enumerate(experts[:4])),
+            ),
         )
         ranks = torch.empty(rows, dtype=torch.int32, device=device)
         idx = torch.empty(rows, dtype=torch.int32, device=device)

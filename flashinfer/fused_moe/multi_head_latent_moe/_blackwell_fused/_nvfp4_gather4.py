@@ -55,6 +55,15 @@ _SF_ROW_BYTES = 32  # D/16 = 32 E4M3 scale bytes/row
 _QG4_X_EF_MAX_ROWS = 1_000_000  # SM103 ISO + co-resident L2::evict_first crossover
 _GATHER4_GROUPS = _M // 4  # 32 groups of 4 rows per 128-row CTA tile
 _GATHER4_BYTES = 4 * _K_BYTES  # 512 B per tile::gather4 op
+# SM103 228-warp BF16 combine-overlap dispatch thresholds (pure hardware tanh, 0-bit exact):
+# - T < 46,968: single-launch avoids split drain at the cold-weight HBM floor.
+# - 46,968 <= T < 93,800 (or H % 4 != 0): 2-stage split hides ~45% of BF16 combine.
+# - T >= 93,800 and H % 4 == 0: 4-stage split hides ~67.5% of BF16 combine.
+_COMBINE_OVERLAP_MIN_TOKENS = 46_968
+_COMBINE_OVERLAP_4STAGE_MIN_TOKENS = 93_800
+_COMBINE_OVERLAP_FRAC = 0.90
+_COMBINE_OVERLAP_MAX_STAGES = 4
+_BF16_COMP_EVICT_MAX_ROWS = 200_000
 _QG4_FLOOR_F32 = "0f3dc00000"  # 0.09375f * (1/6) == 2^-6 (0x3c800000)
 _E4M3_INV_PRECON = (
     0x43000000,
@@ -1262,3 +1271,1209 @@ def fast_quantize_gather4_nvfp4(
         q_scales.view(torch.int32).view(-1),
         n_rows,
     )
+
+
+def resolve_bf16_combine_overlap_plan(
+    tokens: int, heads: int
+) -> tuple[int, int] | None:
+    """Return ``(stages, comb_tokens)`` for SM103 228-warp BF16 combine overlap, or ``None``.
+
+    Returns ``None`` when ``heads < 2`` or ``tokens < 46,968``. For ``heads % 4 == 0`` and
+    ``tokens >= 93,800`` selects a 4-stage head split (hiding ``~67.5%`` of BF16 combine);
+    otherwise selects a 2-stage split (hiding ``~45%`` of BF16 combine).
+    """
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+        raise ValueError(f"tokens must be a non-negative int, got {tokens!r}")
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads < 1:
+        raise ValueError(f"heads must be a positive int, got {heads!r}")
+    if heads < 2 or tokens < _COMBINE_OVERLAP_MIN_TOKENS:
+        return None
+    comb_tokens = int(tokens * _COMBINE_OVERLAP_FRAC)
+    if comb_tokens <= 0:
+        return None
+    stages = (
+        4 if (heads % 4 == 0 and tokens >= _COMBINE_OVERLAP_4STAGE_MIN_TOKENS) else 2
+    )
+    return stages, comb_tokens
+
+
+@dsl_user_op
+def _combine_bf16_lowreg_k8(
+    y_base,
+    out_addr,
+    pks,
+    weights,
+    *,
+    prefetch: int = 6,
+    ld_hint: str = "evict",
+    st_ef: bool = True,
+    loc=None,
+    ip=None,
+):
+    """Low-register 0-bit-exact BF16 top-8 combine (8x i32 row indices, REG<=96 zero spills)."""
+    if prefetch not in (4, 6, 8):
+        raise ValueError(f"prefetch must be 4, 6, or 8, got {prefetch!r}")
+    if ld_hint not in ("noalloc", "evict"):
+        raise ValueError(f"Unsupported ld_hint: {ld_hint!r}")
+    qual = {
+        "noalloc": ".L1::no_allocate",
+        "evict": ".L1::no_allocate.L2::evict_first",
+    }[ld_hint]
+    bufs = prefetch
+    code = [
+        "{ .reg .b64 acc<8>, wp, pair;",
+        ".reg .u64 addr;",
+        ".reg .f32 f0, f1;",
+        ".reg .b32 o<8>;",
+    ]
+    for b in range(bufs):
+        code.append(f".reg .b32 r{b}_<8>;")
+    for i in range(8):
+        code.append(f"mov.b64 acc{i}, 0x0000000000000000;")
+
+    def emit_load(slot_idx: int, k_idx: int) -> None:
+        p_op = 2 + k_idx
+        regs = ",".join(f"r{slot_idx}_{i}" for i in range(8))
+        code.append(
+            f"mad.wide.s32 addr, ${p_op}, 1024, $0; "
+            f"ld.global{qual}.v8.b32 {{{regs}}}, [addr];"
+        )
+
+    def emit_fma(slot_idx: int, k_idx: int) -> None:
+        w_op = 10 + k_idx
+        code.append(f"mov.b64 wp, {{${w_op}, ${w_op}}};")
+        for i in range(8):
+            wreg = f"r{slot_idx}_{i}"
+            code.append(
+                f"shl.b32 f0, {wreg}, 16; and.b32 f1, {wreg}, 0xffff0000; "
+                f"mov.b64 pair, {{f0, f1}}; fma.rn.f32x2 acc{i}, wp, pair, acc{i};"
+            )
+
+    for k in range(bufs):
+        emit_load(k, k)
+    for k in range(_TOP_K):
+        b = k % bufs
+        emit_fma(b, k)
+        if bufs < _TOP_K and k + bufs < _TOP_K:
+            emit_load(b, k + bufs)
+
+    for i in range(8):
+        code.append(f"mov.b64 {{f0, f1}}, acc{i}; cvt.rn.bf16x2.f32 o{i}, f1, f0;")
+    st_qual = ".L1::no_allocate.L2::evict_first" if st_ef else ".L1::no_allocate"
+    code.append(f"st.global{st_qual}.v8.b32 [$1], {{o0,o1,o2,o3,o4,o5,o6,o7}};")
+    code.append("}")
+    _asm(
+        " ".join(code),
+        "l,l," + "r," * 8 + "f," * 7 + "f",
+        y_base,
+        out_addr,
+        *pks,
+        *weights,
+        loc=loc,
+        ip=ip,
+    )
+
+
+class GroupedNvfp4K96TanhPipeGather4Range(GroupedNvfp4K96TanhPipeGather4):
+    """19-warp SM103 pure-TANH NVFP4 gather4 kernel restricted to experts ``[expert_begin, expert_end)``."""
+
+    @cute.jit
+    def __call__(
+        self,
+        mXDesc: cute.Tensor,
+        mSrc: cute.Tensor,
+        mQScales: cute.Tensor,
+        mGain: cute.Tensor,
+        mB1: cute.Tensor,
+        mS1: cute.Tensor,
+        mB2: cute.Tensor,
+        mS2: cute.Tensor,
+        mEnd: cute.Tensor,
+        mCnt: cute.Tensor,
+        mCounter: cute.Tensor,
+        mOut: cute.Tensor,
+        expert_begin: Int32,
+        expert_end: Int32,
+        sms: Int32,
+        stream: cuda.CUstream,
+    ):
+        b1, s1 = self._weights(mB1, mS1)
+        b2, s2 = self._weights(mB2, mS2)
+        self.kernel_range(
+            mXDesc,
+            mSrc,
+            mQScales,
+            mGain,
+            b1,
+            s1,
+            b2,
+            s2,
+            mEnd,
+            mCnt,
+            mCounter,
+            mOut,
+            expert_begin,
+            expert_end,
+        ).launch(
+            grid=(sms, 1, 1),
+            block=(self.threads, 1, 1),
+            cluster=(2, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_range(
+        self,
+        mXDesc,
+        mSrc,
+        mQScales,
+        mGain,
+        b1,
+        s1,
+        b2,
+        s2,
+        mEnd,
+        mCnt,
+        mCounter,
+        mOut,
+        expert_begin,
+        expert_end,
+    ):
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        smem = cutlass.memory.SmemAllocator()
+        buf = smem.allocate_tensor(
+            Uint8, cute.make_layout((self.storage,)), byte_alignment=1024
+        )
+        base = shared_address(buf.iterator)
+        bar = smem.allocate_tensor(
+            Int64, cute.make_layout((len(self.counts),)), byte_alignment=16
+        ).iterator
+        meta = smem.allocate_tensor(
+            Int32, cute.make_layout((self.meta_words + 2,)), byte_alignment=16
+        )
+        s_src = smem.allocate_tensor(Int32, cute.make_layout((_M,)), byte_alignment=16)
+        s_src_addr = shared_address(s_src.iterator)
+        holder = shared_address(meta.iterator + self.meta_words + 1)
+        x_desc_addr = mXDesc.iterator.toint()
+        if warp == 0:
+            with cute.arch.elect_one():
+                acquire_tensormap_global(x_desc_addr)
+                prefetch_tensormap_global(x_desc_addr)
+            cpasync.prefetch_descriptor(b1)
+            cpasync.prefetch_descriptor(s1)
+            cpasync.prefetch_descriptor(b2)
+            cpasync.prefetch_descriptor(s2)
+        if warp == self.weight_warp:
+            with cute.arch.elect_one():
+                for i in cutlass.range_constexpr(len(self.counts)):
+                    cute.arch.mbarrier_init(bar + i, Int32(self.counts[i]))
+                cute.arch.mbarrier_init_fence()
+        if warp == self.mma_warp:
+            _asm(
+                "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [$0], 512; "
+                "tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;",
+                "r",
+                holder,
+            )
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        tbase = Int32(ld_shared_u32(holder))
+        if warp == self.work_warp:
+            acquire_tensormap_global(x_desc_addr)
+            cute.arch.sync_warp()
+            self._schedule_gather4_range(
+                x_desc_addr,
+                mSrc,
+                mQScales,
+                mEnd,
+                mCnt,
+                mCounter,
+                base,
+                s_src_addr,
+                bar,
+                meta,
+                rank,
+                lane,
+                expert_begin,
+                expert_end,
+            )
+        elif warp == self.weight_warp:
+            with cute.arch.elect_one():
+                self._load_weights(
+                    _descriptor(b1),
+                    _descriptor(s1),
+                    _descriptor(b2),
+                    _descriptor(s2),
+                    base,
+                    bar,
+                    meta,
+                    rank,
+                )
+        elif warp == self.mma_warp:
+            if rank == 0:
+                with cute.arch.elect_one():
+                    self._compute(base, tbase, bar, meta, Int32(3))
+        else:
+            self._epilogue(mGain, mOut, base, tbase, bar, meta, warp, lane)
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        if warp == self.mma_warp:
+            _asm("tcgen05.dealloc.cta_group::2.sync.aligned.b32 $0, 512;", "r", tbase)
+
+    @cute.jit
+    def _schedule_gather4_range(
+        self,
+        x_desc_addr,
+        mSrc,
+        mQScales,
+        mEnd,
+        mCnt,
+        mCounter,
+        base,
+        s_src_addr,
+        bar,
+        meta,
+        rank,
+        lane,
+        expert_begin,
+        expert_end,
+    ):
+        width = _M * 2
+        seq = Int32(0)
+        epoch = Int32(0)
+        expert = expert_begin - Int32(1)
+        last = Int32(0)
+        if expert_begin > Int32(0):
+            last = mEnd[expert_begin - Int32(1)]
+        first = Int32(0)
+        real_end = Int32(0)
+        boundary = Int32(0)
+        previous = Int32(0)
+        done = Int32(0)
+        while done == 0:
+            start = cute.arch.block_idx()[0] // 2
+            if epoch != 0:
+                prefix = cute.arch.grid_dim()[0] // 2
+                ticket = self._claim(
+                    mCounter, bar, meta, rank, lane, epoch - 1, Int32(1)
+                )
+                start = prefix + ticket
+            tile = start
+            while (tile >= boundary) & (expert + 1 < expert_end):
+                expert += 1
+                first = last
+                last = mEnd[expert]
+                real_end = first + mCnt[expert]
+                previous = boundary
+                length = last - first
+                boundary += length // width + Int32(length % width != 0)
+            if tile < boundary:
+                origin = first + (tile - previous) * width
+                begin = origin + cutlass.min(rank * _M, last - origin)
+                valid_real = cutlass.max(
+                    cutlass.min(Int32(_M), real_end - begin), Int32(0)
+                )
+                self._publish(bar, meta, seq, expert, begin, valid_real)
+                load_x_gather4_nvfp4(
+                    x_desc_addr,
+                    mSrc,
+                    mQScales,
+                    base + self.x_base,
+                    base + self.xs_base,
+                    s_src_addr,
+                    bar + self.p_ready,
+                    bar + self.p_free,
+                    lane,
+                    begin,
+                    valid_real,
+                    seq,
+                    x_hint=self.x_hint,
+                )
+                seq += 1
+            else:
+                done = Int32(1)
+            epoch += 1
+        if seq > 0:
+            _spin_then_cluster_acquire(bar + self.p_free, (seq - 1) & 1)
+        self._publish(bar, meta, seq, Int32(-1), Int32(0), Int32(0))
+
+
+class GroupedNvfp4K96TanhPipeGather4W228(GroupedNvfp4K96TanhPipeGather4Range):
+    """20-warp (5+5+5+5 warps/SMSP, REG=96, 0 spills) SM103 BF16 expert + 228-warp combine overlap.
+
+    Reuses the idle 20th warp slot on SMSP 3 (both cluster ranks) plus the idle rank-1 ``mma_warp``
+    on SMSP 1 (3 combine warps per 2-CTA cluster) through one unified call site to combine
+    already-completed prior head groups strictly 0-bit exact while Warps 0..18 execute
+    ``[expert_begin, expert_end)``.
+    """
+
+    def __init__(
+        self,
+        dim: int = 512,
+        hidden: int = 2048,
+        *,
+        out_int8: bool = False,
+        emu_tanh: bool = False,
+        comb_prefetch: int = 6,
+        comb_ld_ef: bool = True,
+        comb_st_ef: bool = True,
+    ):
+        if out_int8:
+            raise ValueError(
+                "GroupedNvfp4K96TanhPipeGather4W228 targets BF16 output (out_int8=False)"
+            )
+        if emu_tanh:
+            raise ValueError(
+                "GroupedNvfp4K96TanhPipeGather4W228 requires hardware tanh (emu_tanh=False)"
+            )
+        if (
+            isinstance(comb_prefetch, bool)
+            or not isinstance(comb_prefetch, int)
+            or comb_prefetch not in (4, 6, 8)
+        ):
+            raise ValueError(f"comb_prefetch must be 4, 6, or 8, got {comb_prefetch!r}")
+        if not isinstance(comb_ld_ef, bool) or not isinstance(comb_st_ef, bool):
+            raise ValueError("comb_ld_ef and comb_st_ef must be bools")
+        super().__init__(dim, hidden, out_int8=False, emu_tanh=False)
+        self.combine_warp = 19
+        self.threads = 20 * 32
+        self.comb_prefetch = comb_prefetch
+        self.comb_ld_ef = comb_ld_ef
+        self.comb_st_ef = comb_st_ef
+
+    @cute.jit
+    def __call__(
+        self,
+        mXDesc: cute.Tensor,
+        mSrc: cute.Tensor,
+        mQScales: cute.Tensor,
+        mGain: cute.Tensor,
+        mB1: cute.Tensor,
+        mS1: cute.Tensor,
+        mB2: cute.Tensor,
+        mS2: cute.Tensor,
+        mEnd: cute.Tensor,
+        mCnt: cute.Tensor,
+        mCounter: cute.Tensor,
+        mOut: cute.Tensor,
+        mPos: cute.Tensor,
+        mProbs: cute.Tensor,
+        mFinalOut: cute.Tensor,
+        expert_begin: Int32,
+        expert_end: Int32,
+        comb_tokens: Int32,
+        heads: Int32,
+        comb_h_lo: Int32,
+        comb_nh: Int32,
+        sms: Int32,
+        stream: cuda.CUstream,
+    ):
+        b1, s1 = self._weights(mB1, mS1)
+        b2, s2 = self._weights(mB2, mS2)
+        self.kernel_w228(
+            mXDesc,
+            mSrc,
+            mQScales,
+            mGain,
+            b1,
+            s1,
+            b2,
+            s2,
+            mEnd,
+            mCnt,
+            mCounter,
+            mOut,
+            mPos,
+            mProbs,
+            mFinalOut,
+            expert_begin,
+            expert_end,
+            comb_tokens,
+            heads,
+            comb_h_lo,
+            comb_nh,
+        ).launch(
+            grid=(sms, 1, 1),
+            block=(self.threads, 1, 1),
+            cluster=(2, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel_w228(
+        self,
+        mXDesc,
+        mSrc,
+        mQScales,
+        mGain,
+        b1,
+        s1,
+        b2,
+        s2,
+        mEnd,
+        mCnt,
+        mCounter,
+        mOut,
+        mPos,
+        mProbs,
+        mFinalOut,
+        expert_begin,
+        expert_end,
+        comb_tokens,
+        heads,
+        comb_h_lo,
+        comb_nh,
+    ):
+        warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        lane = cute.arch.lane_idx()
+        rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        smem = cutlass.memory.SmemAllocator()
+        buf = smem.allocate_tensor(
+            Uint8, cute.make_layout((self.storage,)), byte_alignment=1024
+        )
+        base = shared_address(buf.iterator)
+        bar = smem.allocate_tensor(
+            Int64, cute.make_layout((len(self.counts),)), byte_alignment=16
+        ).iterator
+        meta = smem.allocate_tensor(
+            Int32, cute.make_layout((self.meta_words + 2,)), byte_alignment=16
+        )
+        s_src = smem.allocate_tensor(Int32, cute.make_layout((_M,)), byte_alignment=16)
+        s_src_addr = shared_address(s_src.iterator)
+        holder = shared_address(meta.iterator + self.meta_words + 1)
+        x_desc_addr = mXDesc.iterator.toint()
+        if warp == 0:
+            with cute.arch.elect_one():
+                acquire_tensormap_global(x_desc_addr)
+                prefetch_tensormap_global(x_desc_addr)
+            cpasync.prefetch_descriptor(b1)
+            cpasync.prefetch_descriptor(s1)
+            cpasync.prefetch_descriptor(b2)
+            cpasync.prefetch_descriptor(s2)
+        if warp == self.weight_warp:
+            with cute.arch.elect_one():
+                for i in cutlass.range_constexpr(len(self.counts)):
+                    cute.arch.mbarrier_init(bar + i, Int32(self.counts[i]))
+                cute.arch.mbarrier_init_fence()
+        if warp == self.mma_warp:
+            _asm(
+                "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [$0], 512; "
+                "tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;",
+                "r",
+                holder,
+            )
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        tbase = Int32(ld_shared_u32(holder))
+        if warp == self.work_warp:
+            acquire_tensormap_global(x_desc_addr)
+            cute.arch.sync_warp()
+            self._schedule_gather4_range(
+                x_desc_addr,
+                mSrc,
+                mQScales,
+                mEnd,
+                mCnt,
+                mCounter,
+                base,
+                s_src_addr,
+                bar,
+                meta,
+                rank,
+                lane,
+                expert_begin,
+                expert_end,
+            )
+        elif warp == self.weight_warp:
+            with cute.arch.elect_one():
+                self._load_weights(
+                    _descriptor(b1),
+                    _descriptor(s1),
+                    _descriptor(b2),
+                    _descriptor(s2),
+                    base,
+                    bar,
+                    meta,
+                    rank,
+                )
+        elif (warp == self.mma_warp) & (rank == 0):
+            with cute.arch.elect_one():
+                self._compute(base, tbase, bar, meta, Int32(3))
+        elif (warp == self.combine_warp) | (warp == self.mma_warp):
+            cluster_id = cute.arch.block_idx()[0] // 2
+            n_workers = (cute.arch.grid_dim()[0] // 2) * Int32(3)
+            w_sub = Int32(2) if warp == self.mma_warp else rank
+            worker_id = cluster_id * Int32(3) + w_sub
+            n_comb = comb_tokens * comb_nh
+            if n_comb > Int32(0):
+                col_bytes = Int64(lane) * 32
+                y_base = mOut.iterator.toint() + col_bytes
+                out_base = mFinalOut.iterator.toint() + col_bytes
+                ld_hint = "evict" if self.comb_ld_ef else "noalloc"
+                idx = worker_id
+                while idx < n_comb:
+                    t = idx // comb_nh
+                    h = comb_h_lo + (idx - t * comb_nh)
+                    row = t * heads + h
+                    p_lane = Int32(0)
+                    w_lane = cutlass.Float32(0.0)
+                    if lane < _TOP_K:
+                        slot = Int64(row) * _TOP_K + lane
+                        p_lane = mPos[slot]
+                        w_lane = mProbs[slot]
+                    pks = []
+                    weights = []
+                    for k in cutlass.range_constexpr(_TOP_K):
+                        pks.append(cute.arch.shuffle_sync(p_lane, offset=k))
+                        weights.append(cute.arch.shuffle_sync(w_lane, offset=k))
+                    out_addr = out_base + Int64(row) * (_DIM * 2)
+                    _combine_bf16_lowreg_k8(
+                        y_base,
+                        out_addr,
+                        pks,
+                        weights,
+                        prefetch=self.comb_prefetch,
+                        ld_hint=ld_hint,
+                        st_ef=self.comb_st_ef,
+                    )
+                    idx += n_workers
+        else:
+            self._epilogue(mGain, mOut, base, tbase, bar, meta, warp, lane)
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        if warp == self.mma_warp:
+            _asm("tcgen05.dealloc.cta_group::2.sync.aligned.b32 $0, 512;", "r", tbase)
+
+
+class ComplementCombineBf16:
+    """Standalone BF16 combine for all rows NOT covered by ``[0, comb_tokens) x [0, h_split)``."""
+
+    def __init__(self, *, ld_hint: str = "noalloc", st_ef: bool = False):
+        if ld_hint not in ("noalloc", "evict"):
+            raise ValueError(f"Unsupported ld_hint: {ld_hint!r}")
+        if not isinstance(st_ef, bool):
+            raise ValueError("st_ef must be a bool")
+        self.ld_hint = ld_hint
+        self.st_ef = st_ef
+
+    @cute.jit
+    def __call__(
+        self,
+        mY: cute.Tensor,
+        mPos: cute.Tensor,
+        mProbs: cute.Tensor,
+        mOut: cute.Tensor,
+        tokens: Int32,
+        heads: Int32,
+        h_split: Int32,
+        comb_tokens: Int32,
+        stream: cuda.CUstream,
+    ):
+        n_a_rem = (tokens - comb_tokens) * h_split
+        n_b = tokens * (heads - h_split)
+        n_total = n_a_rem + n_b
+        self.kernel(
+            mY, mPos, mProbs, mOut, heads, h_split, comb_tokens, n_a_rem, n_total
+        ).launch(
+            grid=[n_total, 1, 1],
+            block=[32, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self, mY, mPos, mProbs, mOut, heads, h_split, comb_tokens, n_a_rem, n_total
+    ):
+        idx, _, _ = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+        if idx < n_total:
+            row = Int32(0)
+            if idx < n_a_rem:
+                t = comb_tokens + idx // h_split
+                h = idx - (t - comb_tokens) * h_split
+                row = t * heads + h
+            else:
+                j = idx - n_a_rem
+                h_b = heads - h_split
+                t = j // h_b
+                h = h_split + (j - t * h_b)
+                row = t * heads + h
+            col_bytes = Int64(lane) * 32
+            p_lane = Int32(0)
+            w_lane = cutlass.Float32(0.0)
+            if lane < _TOP_K:
+                slot = Int64(row) * _TOP_K + lane
+                p_lane = mPos[slot]
+                w_lane = mProbs[slot]
+            pks = []
+            weights = []
+            for k in cutlass.range_constexpr(_TOP_K):
+                pks.append(cute.arch.shuffle_sync(p_lane, offset=k))
+                weights.append(cute.arch.shuffle_sync(w_lane, offset=k))
+            y_base = mY.iterator.toint() + col_bytes
+            out_addr = mOut.iterator.toint() + Int64(row) * (_DIM * 2) + col_bytes
+            _combine_bf16_lowreg_k8(
+                y_base,
+                out_addr,
+                pks,
+                weights,
+                prefetch=6,
+                ld_hint=self.ld_hint,
+                st_ef=self.st_ef,
+            )
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compile_grouped_k96_gather4_range(
+    arch: tuple[int, int],
+    dim: int,
+    hidden: int,
+):
+    if arch != (10, 3):
+        raise ValueError(
+            f"gather4 K=96 NVFP4 range requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}"
+        )
+    desc_t = cute.runtime.make_fake_compact_tensor(
+        Int64, (_TENSORMAP_WORDS,), assumed_align=64
+    )
+    i32_64 = lambda: cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int64(),), assumed_align=16
+    )
+    mQScales_t = cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int64(),), assumed_align=32
+    )
+    i32_vec = lambda: cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int(),), assumed_align=4
+    )
+    mGain = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (2,), assumed_align=4
+    )
+    mOut = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (cute.sym_int64(),), assumed_align=32
+    )
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    start = perf_counter()
+    kernel = GroupedNvfp4K96TanhPipeGather4Range(
+        dim,
+        hidden,
+        out_int8=False,
+        emu_tanh=False,
+    )
+    fn = cute.compile(
+        kernel,
+        desc_t,
+        i32_64(),
+        mQScales_t,
+        mGain,
+        i32_64(),
+        i32_64(),
+        i32_64(),
+        i32_64(),
+        i32_vec(),
+        i32_vec(),
+        i32_vec(),
+        mOut,
+        Int32(0),
+        Int32(256),
+        Int32(2),
+        stream,
+        options="--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_103a",
+    )
+    _LOG.info(
+        "compile grouped_nvfp4_k96_gather4_range dim=%s hidden=%s sm%s%s %.3f s",
+        dim,
+        hidden,
+        *arch,
+        perf_counter() - start,
+    )
+    return fn
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compile_grouped_k96_gather4_w228(
+    arch: tuple[int, int],
+    dim: int,
+    hidden: int,
+):
+    if arch != (10, 3):
+        raise ValueError(
+            f"gather4 K=96 NVFP4 W228 requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}"
+        )
+    desc_t = cute.runtime.make_fake_compact_tensor(
+        Int64, (_TENSORMAP_WORDS,), assumed_align=64
+    )
+    i32_64 = lambda: cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int64(),), assumed_align=16
+    )
+    mQScales_t = cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int64(),), assumed_align=32
+    )
+    i32_vec = lambda: cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int(),), assumed_align=4
+    )
+    mGain = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (2,), assumed_align=4
+    )
+    mOut = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (cute.sym_int64(),), assumed_align=32
+    )
+    mPos = cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int64(divisibility=_TOP_K),), assumed_align=4
+    )
+    mProbs = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (cute.sym_int64(divisibility=_TOP_K),), assumed_align=4
+    )
+    mFinal = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (cute.sym_int64(divisibility=16),), assumed_align=32
+    )
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    start = perf_counter()
+    kernel = GroupedNvfp4K96TanhPipeGather4W228(
+        dim,
+        hidden,
+        out_int8=False,
+        emu_tanh=False,
+        comb_prefetch=6,
+        comb_ld_ef=True,
+        comb_st_ef=True,
+    )
+    fn = cute.compile(
+        kernel,
+        desc_t,
+        i32_64(),
+        mQScales_t,
+        mGain,
+        i32_64(),
+        i32_64(),
+        i32_64(),
+        i32_64(),
+        i32_vec(),
+        i32_vec(),
+        i32_vec(),
+        mOut,
+        mPos,
+        mProbs,
+        mFinal,
+        Int32(256),
+        Int32(512),
+        Int32(1024),
+        Int32(2),
+        Int32(0),
+        Int32(1),
+        Int32(2),
+        stream,
+        options="--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_103a",
+    )
+    _LOG.info(
+        "compile grouped_nvfp4_k96_gather4_w228 dim=%s hidden=%s sm%s%s %.3f s",
+        dim,
+        hidden,
+        *arch,
+        perf_counter() - start,
+    )
+    return fn
+
+
+@lru_cache(maxsize=None, typed=True)
+def _compile_complement_combine_bf16(arch: tuple[int, int], ld_hint: str, st_ef: bool):
+    if arch != (10, 3):
+        raise ValueError(
+            f"ComplementCombineBf16 requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}"
+        )
+    mY = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (cute.sym_int64(divisibility=16),), assumed_align=32
+    )
+    mPos = cute.runtime.make_fake_compact_tensor(
+        Int32, (cute.sym_int64(divisibility=_TOP_K),), assumed_align=4
+    )
+    mProbs = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (cute.sym_int64(divisibility=_TOP_K),), assumed_align=4
+    )
+    mOut = cute.runtime.make_fake_compact_tensor(
+        cutlass.BFloat16, (cute.sym_int64(divisibility=16),), assumed_align=32
+    )
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    start = perf_counter()
+    fn = cute.compile(
+        ComplementCombineBf16(ld_hint=ld_hint, st_ef=st_ef),
+        mY,
+        mPos,
+        mProbs,
+        mOut,
+        Int32(1),
+        Int32(2),
+        Int32(1),
+        Int32(1),
+        stream,
+        options="--enable-tvm-ffi --opt-level 3 --gpu-arch=sm_103a",
+    )
+    _LOG.info(
+        "compile complement_combine_bf16 hint=%s st_ef=%s sm%s%s %.3f s",
+        ld_hint,
+        st_ef,
+        *arch,
+        perf_counter() - start,
+    )
+    return fn
+
+
+def run_nvfp4_gather4_bf16_combine_overlap(
+    x_desc: torch.Tensor,
+    src: torch.Tensor,
+    q_scales: torch.Tensor,
+    gain: torch.Tensor,
+    weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ends: torch.Tensor,
+    counts: torch.Tensor,
+    counters: torch.Tensor,
+    y_buf: torch.Tensor,
+    pos: torch.Tensor,
+    probs: torch.Tensor,
+    out_rows: torch.Tensor,
+    *,
+    tokens: int,
+    heads: int,
+    sms: int,
+    dim: int = 512,
+    hidden: int = 2048,
+    prezeroed: bool = False,
+    stages: int | None = None,
+    comb_tokens: int | None = None,
+    q_src: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute SM103 228-warp head-split BF16 NVFP4 gather4 experts overlapped with exact combine."""
+    if (
+        isinstance(dim, bool)
+        or not isinstance(dim, int)
+        or dim != _DIM
+        or isinstance(hidden, bool)
+        or not isinstance(hidden, int)
+        or hidden != 2048
+    ):
+        raise ValueError(
+            f"Expected integer dim=512, hidden=2048, got dim={dim!r}, hidden={hidden!r}"
+        )
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+        raise ValueError(f"tokens must be a non-negative int, got {tokens!r}")
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads < 2:
+        raise ValueError(f"Combine overlap requires integer heads >= 2, got {heads!r}")
+    if (
+        isinstance(sms, bool)
+        or not isinstance(sms, int)
+        or sms < 2
+        or sms >= 2**31
+        or sms % 2 != 0
+    ):
+        raise ValueError(
+            f"Expected positive even signed int32 SM count for 2-CTA clusters, got {sms!r}"
+        )
+    if not isinstance(prezeroed, bool):
+        raise ValueError(f"prezeroed must be a bool, got {prezeroed!r}")
+    if stages is None or comb_tokens is None:
+        plan = resolve_bf16_combine_overlap_plan(tokens, heads)
+        if plan is None:
+            raise ValueError(
+                f"Combine overlap unsupported for tokens={tokens}, heads={heads}"
+            )
+        plan_stages, plan_comb_tokens = plan
+        stages = plan_stages if stages is None else stages
+        comb_tokens = plan_comb_tokens if comb_tokens is None else comb_tokens
+    if isinstance(stages, bool) or not isinstance(stages, int) or stages not in (2, 4):
+        raise ValueError(f"Expected stages in (2, 4), got {stages!r}")
+    if stages == 4 and heads % 4 != 0:
+        raise ValueError(
+            f"4-stage overlap requires heads divisible by 4, got heads={heads}"
+        )
+    if (
+        isinstance(comb_tokens, bool)
+        or not isinstance(comb_tokens, int)
+        or not (0 <= comb_tokens <= tokens)
+    ):
+        raise ValueError(f"Expected 0 <= comb_tokens <= {tokens}, got {comb_tokens!r}")
+    n_rows = tokens * heads
+    groups = heads * _EXPERTS
+    n_slots = n_rows * _TOP_K
+    max_padded_slots = ((n_slots + min(n_slots, groups) * (_M - 1)) // _M) * _M
+    if n_rows >= 2**31 or max_padded_slots >= 2**31:
+        raise ValueError(
+            f"Row/slot count overflows signed int32: n_rows={n_rows}, max_padded_slots={max_padded_slots}"
+        )
+    if not isinstance(weights, tuple) or len(weights) != 4:
+        raise ValueError("Expected weights to be a 4-tuple (b1, s1, b2, s2)")
+    if (
+        x_desc.dtype != torch.int64
+        or x_desc.shape != (_TENSORMAP_WORDS,)
+        or not x_desc.is_contiguous()
+        or x_desc.data_ptr() % 64 != 0
+    ):
+        raise ValueError(
+            f"Expected 64-byte aligned contiguous int64[{_TENSORMAP_WORDS}] x_desc"
+        )
+    if (
+        src.dtype != torch.int32
+        or src.ndim != 1
+        or not src.is_contiguous()
+        or src.data_ptr() % 16 != 0
+        or src.numel() < max_padded_slots
+        or src.numel() >= 2**31
+    ):
+        raise ValueError(
+            f"Expected 16-byte aligned contiguous 1D int32 src[>={max_padded_slots}] (< 2^31)"
+        )
+    output_rows = int(src.numel())
+    if (
+        q_scales.dtype != torch.uint8
+        or q_scales.shape != (n_rows, _SF_ROW_BYTES)
+        or not q_scales.is_contiguous()
+        or q_scales.data_ptr() % 32 != 0
+    ):
+        raise ValueError(
+            f"Expected 32-byte aligned contiguous uint8 q_scales[{n_rows}, {_SF_ROW_BYTES}]"
+        )
+    if (
+        gain.dtype != torch.float32
+        or gain.shape != (2,)
+        or not gain.is_contiguous()
+        or gain.data_ptr() % 4 != 0
+    ):
+        raise ValueError("Expected 4-byte aligned contiguous float32 gain[2]")
+    if (
+        ends.dtype != torch.int32
+        or ends.shape != (groups,)
+        or not ends.is_contiguous()
+        or ends.data_ptr() % 4 != 0
+    ):
+        raise ValueError(f"Expected 4-byte aligned contiguous int32 ends[{groups}]")
+    if (
+        counts.dtype != torch.int32
+        or counts.shape != (groups,)
+        or not counts.is_contiguous()
+        or counts.data_ptr() % 4 != 0
+    ):
+        raise ValueError(f"Expected 4-byte aligned contiguous int32 counts[{groups}]")
+    if (
+        counters.dtype != torch.int32
+        or counters.ndim != 1
+        or not counters.is_contiguous()
+        or counters.data_ptr() % 4 != 0
+        or counters.numel() < stages
+    ):
+        raise ValueError(
+            f"Expected 4-byte aligned contiguous 1D int32 counters[>={stages}]"
+        )
+    if (
+        y_buf.dtype != torch.bfloat16
+        or y_buf.shape != (output_rows, _DIM)
+        or not y_buf.is_contiguous()
+        or y_buf.data_ptr() % 32 != 0
+    ):
+        raise ValueError(
+            f"Expected 32-byte aligned contiguous BF16 y_buf[{output_rows}, {_DIM}]"
+        )
+    if (
+        out_rows.dtype != torch.bfloat16
+        or out_rows.shape != (n_rows, _DIM)
+        or not out_rows.is_contiguous()
+        or out_rows.data_ptr() % 32 != 0
+    ):
+        raise ValueError(
+            f"Expected 32-byte aligned contiguous BF16 out_rows[{n_rows}, {_DIM}]"
+        )
+    if (
+        pos.dtype != torch.int32
+        or pos.shape not in ((n_slots,), (n_rows, _TOP_K))
+        or not pos.is_contiguous()
+        or pos.data_ptr() % 4 != 0
+    ):
+        raise ValueError(
+            f"Expected 4-byte aligned contiguous int32 pos[{n_rows}, {_TOP_K}] or [{n_slots}]"
+        )
+    if (
+        probs.dtype != torch.float32
+        or probs.shape != (n_rows, _TOP_K)
+        or not probs.is_contiguous()
+        or probs.data_ptr() % 4 != 0
+    ):
+        raise ValueError(
+            f"Expected 4-byte aligned contiguous float32 probs[{n_rows}, {_TOP_K}]"
+        )
+    dev = out_rows.device
+    if not out_rows.is_cuda or dev.index != torch.cuda.current_device():
+        raise ValueError("Expected out_rows on the current CUDA device")
+    expected_weight_bytes = (
+        groups * (2 * hidden) * (dim // 2),
+        groups * (2 * hidden) * (dim // 16),
+        groups * dim * (hidden // 2),
+        groups * dim * (hidden // 16),
+    )
+    for wi, (w, exp_bytes) in enumerate(
+        zip(weights, expected_weight_bytes, strict=True)
+    ):
+        if (
+            not isinstance(w, torch.Tensor)
+            or w.device != dev
+            or w.dtype not in (torch.uint8, torch.int32, torch.float8_e4m3fn)
+            or not w.is_contiguous()
+            or w.numel() * w.element_size() != exp_bytes
+            or w.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"Invalid packed weight tensor weights[{wi}]: expected 16B-aligned contiguous uint8/int32/float8_e4m3fn of {exp_bytes} bytes"
+            )
+    if (
+        not isinstance(q_src, torch.Tensor)
+        or q_src.device != dev
+        or q_src.dtype != torch.uint8
+        or q_src.shape != (n_rows, _ROW_BYTES)
+        or not q_src.is_contiguous()
+        or q_src.data_ptr() % 16 != 0
+    ):
+        raise ValueError(
+            f"Expected 16-byte aligned contiguous uint8 q_src[{n_rows}, {_ROW_BYTES}] on {dev}"
+        )
+    for name, tensor in (
+        ("x_desc", x_desc),
+        ("src", src),
+        ("q_scales", q_scales),
+        ("gain", gain),
+        ("ends", ends),
+        ("counts", counts),
+        ("counters", counters),
+        ("y_buf", y_buf),
+        ("pos", pos),
+        ("probs", probs),
+    ):
+        if tensor.device != dev:
+            raise ValueError(f"Expected {name} on {dev}, got {tensor.device}")
+
+    def _span(t: torch.Tensor) -> tuple[int, int]:
+        lo = t.data_ptr()
+        return lo, lo + t.numel() * t.element_size()
+
+    def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return a[0] < b[1] and b[0] < a[1]
+
+    writable = (
+        ("y_buf", _span(y_buf)),
+        ("out_rows", _span(out_rows)),
+        ("counters", _span(counters)),
+    )
+    inputs = (
+        ("x_desc", _span(x_desc)),
+        ("q_src", _span(q_src)),
+        ("src", _span(src)),
+        ("q_scales", _span(q_scales)),
+        ("gain", _span(gain)),
+        ("ends", _span(ends)),
+        ("counts", _span(counts)),
+        ("pos", _span(pos)),
+        ("probs", _span(probs)),
+        *((f"weights[{wi}]", _span(w)) for wi, w in enumerate(weights)),
+    )
+    for i in range(len(writable)):
+        na, sa = writable[i]
+        for j in range(i + 1, len(writable)):
+            nb, sb = writable[j]
+            if _overlaps(sa, sb):
+                raise ValueError(
+                    f"Writable buffers {na} and {nb} must not alias or overlap"
+                )
+        for ni, si in inputs:
+            if _overlaps(sa, si):
+                raise ValueError(
+                    f"Writable buffer {na} must not alias or overlap input {ni}"
+                )
+
+    arch = torch.cuda.get_device_capability(dev)
+    if arch != (10, 3):
+        raise ValueError(
+            f"NVFP4 BF16 combine overlap requires SM103, got sm{arch[0]}{arch[1]}"
+        )
+    max_sms = torch.cuda.get_device_properties(dev).multi_processor_count // 2 * 2
+    if sms > max_sms:
+        raise ValueError(
+            f"SM count {sms} exceeds resident 2-CTA cluster limit ({max_sms}) on {dev}"
+        )
+
+    if n_rows == 0:
+        return out_rows
+
+    qsf_i32 = q_scales.reshape(-1).view(torch.int32)
+    w_i32 = tuple(
+        (w if w.dtype == torch.int32 else w.view(torch.uint8))
+        .reshape(-1)
+        .view(torch.int32)
+        for w in weights
+    )
+    y_flat = y_buf.reshape(-1)
+    pos_flat = pos.reshape(-1)
+    probs_flat = probs.reshape(-1)
+    out_flat = out_rows.reshape(-1)
+    x_desc_flat = x_desc.reshape(-1)
+    src_flat = src.reshape(-1)
+    gain_flat = gain.reshape(-1)
+    ends_flat = ends.reshape(-1)
+    counts_flat = counts.reshape(-1)
+
+    fn_range = _compile_grouped_k96_gather4_range(arch, dim, hidden)
+    fn_w228 = _compile_grouped_k96_gather4_w228(arch, dim, hidden)
+    small = n_rows <= _BF16_COMP_EVICT_MAX_ROWS
+    fn_comp = _compile_complement_combine_bf16(
+        arch, "evict" if small else "noalloc", small
+    )
+
+    if not prezeroed:
+        counters[:stages].zero_()
+
+    head_ranges: tuple[tuple[int, int], ...]
+    if stages == 2:
+        h_split = heads // 2
+        head_ranges = ((0, h_split), (h_split, heads))
+    else:
+        step = heads // 4
+        h_split = 3 * step
+        head_ranges = tuple((st * step, (st + 1) * step) for st in range(4))
+
+    h0_lo, h0_hi = head_ranges[0]
+    fn_range(
+        x_desc_flat,
+        src_flat,
+        qsf_i32,
+        gain_flat,
+        *w_i32,
+        ends_flat,
+        counts_flat,
+        counters[0:1],
+        y_flat,
+        h0_lo * _EXPERTS,
+        h0_hi * _EXPERTS,
+        sms,
+    )
+    for st in range(1, stages):
+        h_lo, h_hi = head_ranges[st]
+        prev_lo, prev_hi = head_ranges[st - 1]
+        fn_w228(
+            x_desc_flat,
+            src_flat,
+            qsf_i32,
+            gain_flat,
+            *w_i32,
+            ends_flat,
+            counts_flat,
+            counters[st : st + 1],
+            y_flat,
+            pos_flat,
+            probs_flat,
+            out_flat,
+            h_lo * _EXPERTS,
+            h_hi * _EXPERTS,
+            comb_tokens,
+            heads,
+            prev_lo,
+            prev_hi - prev_lo,
+            sms,
+        )
+    fn_comp(y_flat, pos_flat, probs_flat, out_flat, tokens, heads, h_split, comb_tokens)
+    return out_rows

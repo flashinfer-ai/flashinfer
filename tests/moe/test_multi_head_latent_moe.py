@@ -1798,3 +1798,833 @@ def test_blackwell_fast_scan_and_gain_1wave_parity_and_mutated_graph():
         fast_scan_and_gain_1wave(
             counts, o1, e1, x_mut, bound, g1, x_mut.view(-1).view(torch.int32)[:2]
         )
+
+
+def test_blackwell_nvfp4_bf16_w228_plan_policy_and_guards():
+    """Verify SM103 228-warp BF16 combine-overlap head/token planning and constructor guards."""
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._nvfp4_gather4 import (
+        ComplementCombineBf16,
+        GroupedNvfp4K96TanhPipeGather4W228,
+        resolve_bf16_combine_overlap_plan,
+    )
+
+    assert resolve_bf16_combine_overlap_plan(0, 4) is None
+    assert resolve_bf16_combine_overlap_plan(25296, 4) is None
+    assert resolve_bf16_combine_overlap_plan(678120, 1) is None
+    assert resolve_bf16_combine_overlap_plan(46968, 4) == (2, int(46968 * 0.90))
+    assert resolve_bf16_combine_overlap_plan(46968, 2) == (2, int(46968 * 0.90))
+    assert resolve_bf16_combine_overlap_plan(93800, 4) == (4, int(93800 * 0.90))
+    assert resolve_bf16_combine_overlap_plan(678120, 4) == (4, int(678120 * 0.90))
+    assert resolve_bf16_combine_overlap_plan(678120, 2) == (2, int(678120 * 0.90))
+    assert resolve_bf16_combine_overlap_plan(678120, 3) == (2, int(678120 * 0.90))
+    assert resolve_bf16_combine_overlap_plan(678120, 8) == (4, int(678120 * 0.90))
+    for bad_t, bad_h in ((-1, 4), (True, 4), (46968, 0), (46968, False)):
+        with pytest.raises(ValueError):
+            resolve_bf16_combine_overlap_plan(bad_t, bad_h)
+    with pytest.raises(ValueError, match="BF16"):
+        GroupedNvfp4K96TanhPipeGather4W228(512, 2048, out_int8=True)
+    with pytest.raises(ValueError, match="emu_tanh"):
+        GroupedNvfp4K96TanhPipeGather4W228(512, 2048, emu_tanh=True)
+    with pytest.raises(ValueError, match="comb_prefetch"):
+        GroupedNvfp4K96TanhPipeGather4W228(512, 2048, comb_prefetch=5)
+    with pytest.raises(ValueError, match="comb_prefetch"):
+        GroupedNvfp4K96TanhPipeGather4W228(512, 2048, comb_prefetch=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ld_hint"):
+        ComplementCombineBf16(ld_hint="bad")
+    with pytest.raises(ValueError, match="st_ef"):
+        ComplementCombineBf16(st_ef=1)  # type: ignore[arg-type]
+
+
+def test_blackwell_nvfp4_bf16_w228_combine_overlap_parity_and_mutated_graph(
+    monkeypatch,
+):
+    """Verify SM103 228-warp BF16 combine overlap 0-bit parity, guards, mutated graph, and backend wiring."""
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103 GPU (B300/GB300)")
+
+    from flashinfer.fused_moe.multi_head_latent_moe import _blackwell_fused as bf
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused import (
+        _compile_nvfp4_sm103,
+        _write_tma_desc_graph_safe,
+        nvfp4_backend,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._combine import (
+        fast_combine,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._dispatch import (
+        fast_scan_and_gain_1wave,
+    )
+    from flashinfer.fused_moe.multi_head_latent_moe._blackwell_fused._nvfp4_gather4 import (
+        encode_nvfp4_gather4_tma_bytes,
+        fast_quantize_gather4_nvfp4,
+        run_nvfp4_gather4_bf16_combine_overlap,
+    )
+
+    device = torch.device("cuda")
+    arch = (10, 3)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
+    fn_ref = _compile_nvfp4_sm103(arch, "bf16", False, True)
+
+    def build_routing(
+        tokens: int, heads: int, seed: int, *, empty_h0: bool = False
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        int,
+    ]:
+        groups = heads * 256
+        n_rows = tokens * heads
+        gen = torch.Generator(device=device).manual_seed(seed)
+        idx_2d = torch.empty((n_rows, 8), device=device, dtype=torch.int32)
+        cnt = torch.zeros((groups,), device=device, dtype=torch.int32)
+        rank_2d = torch.empty((n_rows, 8), device=device, dtype=torch.int32)
+        offsets = torch.randint(
+            0, 256, (n_rows,), device=device, dtype=torch.int32, generator=gen
+        ).tolist()
+        for r in range(n_rows):
+            h = r % heads
+            base_e = offsets[r]
+            for k in range(8):
+                e = k if (empty_h0 and h == 0) else ((base_e + k * 7) & 255)
+                idx_2d[r, k] = e
+                g = h * 256 + e
+                rank_2d[r, k] = int(cnt[g].item())
+                cnt[g] += 1
+        offs_list: list[int] = []
+        ends_list: list[int] = []
+        cur = 0
+        for c_val in cnt.tolist():
+            offs_list.append(cur)
+            cur += ((c_val + 127) // 128) * 128
+            ends_list.append(cur)
+        offs = torch.tensor(offs_list, dtype=torch.int32, device=device)
+        ends = torch.tensor(ends_list, dtype=torch.int32, device=device)
+        n_slots = n_rows * 8
+        max_pad = ((n_slots + min(n_slots, groups) * 127) // 128) * 128
+        cap = max(cur, max_pad, 128)
+        pos = torch.empty((n_rows, 8), device=device, dtype=torch.int32)
+        src = torch.full((cap,), -999999, device=device, dtype=torch.int32)
+        for r in range(n_rows):
+            h = r % heads
+            for k in range(8):
+                e = int(idx_2d[r, k].item())
+                rk = int(rank_2d[r, k].item())
+                slot = offs_list[h * 256 + e] + rk
+                pos[r, k] = slot
+                src[slot] = r
+        return idx_2d.view(-1), rank_2d.view(-1), cnt, offs, ends, pos, src, cap
+
+    for ci, (tokens, heads, stages, gain_val, force_empty_h0) in enumerate(
+        (
+            (1, 2, 2, 1.0, False),
+            (3, 4, 4, 8.0, True),
+            (129, 4, 4, 32768.0, True),
+            (129, 3, 2, 1.0, False),
+            (512, 4, 2, 1.0, False),
+            (512, 4, 4, 1.0, False),
+            (512, 2, 2, 8.0, False),
+            (64, 8, 4, 1.0, False),
+        )
+    ):
+        groups = heads * 256
+        n_rows = tokens * heads
+        gen = torch.Generator(device=device).manual_seed(4100 + ci)
+        x = torch.randn(
+            (n_rows, 512), device=device, dtype=torch.bfloat16, generator=gen
+        )
+        probs = (
+            torch.rand((n_rows, 8), device=device, dtype=torch.float32, generator=gen)
+            * 0.65
+        )
+        gain = torch.tensor(
+            [gain_val, 1.0 / gain_val], device=device, dtype=torch.float32
+        )
+
+        idx, rank, cnt, offs, ends, pos, src, cap = build_routing(
+            tokens, heads, 4200 + ci, empty_h0=force_empty_h0
+        )
+        q_src = torch.zeros((n_rows, 256), device=device, dtype=torch.uint8)
+        q_sf = torch.zeros((n_rows, 32), device=device, dtype=torch.uint8)
+        fast_quantize_gather4_nvfp4(
+            x, gain, idx, rank, offs, pos, src, q_src, q_sf, heads=heads, warps=8
+        )
+        raw = encode_nvfp4_gather4_tma_bytes(q_src.data_ptr(), n_rows)
+        desc = _write_tma_desc_graph_safe(raw, device, arch)
+
+        b1 = torch.randint(
+            0,
+            256,
+            (groups * 4096 * 256,),
+            device=device,
+            dtype=torch.uint8,
+            generator=gen,
+        )
+        s1 = torch.randint(
+            0x30,
+            0x48,
+            (groups * 4096 * 32,),
+            device=device,
+            dtype=torch.uint8,
+            generator=gen,
+        ).view(torch.float8_e4m3fn)
+        b2 = torch.randint(
+            0,
+            256,
+            (groups * 512 * 1024,),
+            device=device,
+            dtype=torch.uint8,
+            generator=gen,
+        )
+        s2 = torch.randint(
+            0x30,
+            0x48,
+            (groups * 512 * 128,),
+            device=device,
+            dtype=torch.uint8,
+            generator=gen,
+        ).view(torch.float8_e4m3fn)
+        weights = (b1, s1, b2, s2)
+        w_i32 = tuple(w.view(torch.uint8).view(torch.int32).view(-1) for w in weights)
+
+        y_ref = torch.full(
+            (cap, 512), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        out_ref = torch.full(
+            (n_rows, 512), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        ctr_ref = torch.zeros((1,), device=device, dtype=torch.int32)
+        fn_ref(
+            desc,
+            src,
+            q_sf.view(torch.int32).view(-1),
+            gain,
+            *w_i32,
+            ends,
+            cnt,
+            ctr_ref,
+            y_ref.view(-1),
+            sms,
+        )
+        fast_combine(y_ref, pos.view(-1), probs, out_ref)
+
+        y_ovl = torch.full(
+            (cap, 512), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        out_ovl = torch.full(
+            (n_rows, 512), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        ctr_ovl = torch.zeros((4,), device=device, dtype=torch.int32)
+        comb_tokens = max(0, int(tokens * 0.90))
+        run_nvfp4_gather4_bf16_combine_overlap(
+            desc,
+            src,
+            q_sf,
+            gain,
+            weights,
+            ends,
+            cnt,
+            ctr_ovl,
+            y_ovl,
+            pos,
+            probs,
+            out_ovl,
+            tokens=tokens,
+            heads=heads,
+            sms=sms,
+            stages=stages,
+            comb_tokens=comb_tokens,
+            q_src=q_src,
+        )
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_ovl).all()
+        assert torch.equal(out_ovl.view(torch.int16), out_ref.view(torch.int16))
+
+        if ci == 4:
+            # Verify boundary comb_tokens=0 and comb_tokens=tokens plus prezeroed=True and validation guards.
+            for ct_bound in (0, tokens):
+                out_ovl.fill_(float("nan"))
+                ctr_ovl.zero_()
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=ct_bound,
+                    prezeroed=True,
+                    q_src=q_src,
+                )
+                torch.cuda.synchronize()
+                assert torch.equal(out_ovl.view(torch.int16), out_ref.view(torch.int16))
+
+            # Validation & zero-mutation aliasing guards.
+            with pytest.raises(ValueError, match="q_src"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                )
+            with pytest.raises(ValueError, match="q_src"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf[:0],
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos[:0],
+                    probs[:0],
+                    out_ovl[:0],
+                    tokens=0,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=0,
+                )
+            with pytest.raises(ValueError, match="y_buf"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl[:1],
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            with pytest.raises(ValueError, match="counters"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl.view(2, 2),
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            ends_before = ends.clone()
+            with pytest.raises(ValueError, match="alias|overlap"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ends[:4],
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            assert torch.equal(ends, ends_before)
+            with pytest.raises(ValueError, match="alias|overlap"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    y_ovl[:n_rows],
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            big_out = torch.empty(
+                (n_rows * 512 + 8,), device=device, dtype=torch.bfloat16
+            )
+            mis_out = big_out[8:].view(n_rows, 512)
+            assert mis_out.data_ptr() % 32 != 0
+            with pytest.raises(ValueError, match="out_rows"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    mis_out,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            with pytest.raises(ValueError, match="probs"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs.view(8, n_rows),
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            with pytest.raises(ValueError, match="weights"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    (b1[: b1.numel() // 2], s1, b2, s2),
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            q_src_before = q_src.clone()
+            with pytest.raises(ValueError, match="alias|overlap"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    q_src.view(torch.int32).view(-1)[:4],
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            assert torch.equal(q_src, q_src_before)
+            # Scalar validation guards (float dim/hidden, out-of-range int32 sms).
+            with pytest.raises(ValueError, match="dim"):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    dim=512.0,  # type: ignore[arg-type]
+                    stages=stages,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            for bad_sms in (2**32, sms + 2):
+                with pytest.raises(ValueError, match="SM count"):
+                    run_nvfp4_gather4_bf16_combine_overlap(
+                        desc,
+                        src,
+                        q_sf,
+                        gain,
+                        weights,
+                        ends,
+                        cnt,
+                        ctr_ovl,
+                        y_ovl,
+                        pos,
+                        probs,
+                        out_ovl,
+                        tokens=tokens,
+                        heads=heads,
+                        sms=bad_sms,
+                        stages=stages,
+                        comb_tokens=comb_tokens,
+                        q_src=q_src,
+                    )
+
+        if ci == 6:
+            # True 0-tile empty-stage (seq == 0) checks for BOTH Stage-0 Range and Stage-1 W228.
+            for empty_stage in (0, 1):
+                cnt_e = cnt.clone()
+                if empty_stage == 0:
+                    cnt_e[:256].zero_()
+                else:
+                    cnt_e[256:].zero_()
+                ends_e_list: list[int] = []
+                cur_e = 0
+                for cv in cnt_e.tolist():
+                    cur_e += ((cv + 127) // 128) * 128
+                    ends_e_list.append(cur_e)
+                ends_e = torch.tensor(ends_e_list, dtype=torch.int32, device=device)
+                # Point every row's pos slots into populated slots of the non-empty stage.
+                non_empty_slots = [
+                    s
+                    for g in range(groups)
+                    if int(cnt_e[g].item()) > 0
+                    for s in range(
+                        (ends_e_list[g - 1] if g > 0 else 0),
+                        (ends_e_list[g - 1] if g > 0 else 0) + int(cnt_e[g].item()),
+                    )
+                ]
+                assert len(non_empty_slots) >= 8
+                src_e = torch.full((cap,), -999999, device=device, dtype=torch.int32)
+                for si, slot_v in enumerate(non_empty_slots):
+                    src_e[slot_v] = si % n_rows
+                pos_e = torch.tensor(
+                    [
+                        [
+                            non_empty_slots[(r * 8 + k) % len(non_empty_slots)]
+                            for k in range(8)
+                        ]
+                        for r in range(n_rows)
+                    ],
+                    dtype=torch.int32,
+                    device=device,
+                )
+                y_ref_e = torch.full(
+                    (cap, 512), float("nan"), device=device, dtype=torch.bfloat16
+                )
+                out_ref_e = torch.full(
+                    (n_rows, 512), float("nan"), device=device, dtype=torch.bfloat16
+                )
+                ctr_ref.zero_()
+                fn_ref(
+                    desc,
+                    src_e,
+                    q_sf.view(torch.int32).view(-1),
+                    gain,
+                    *w_i32,
+                    ends_e,
+                    cnt_e,
+                    ctr_ref,
+                    y_ref_e.view(-1),
+                    sms,
+                )
+                fast_combine(y_ref_e, pos_e.view(-1), probs, out_ref_e)
+
+                y_ovl_e = torch.full(
+                    (cap, 512), float("nan"), device=device, dtype=torch.bfloat16
+                )
+                out_ovl_e = torch.full(
+                    (n_rows, 512), float("nan"), device=device, dtype=torch.bfloat16
+                )
+                ctr_ovl.zero_()
+                # When stage 0 is empty, head-0 outputs are not yet produced before stage 1, so comb_tokens=0;
+                # when stage 1 is empty, stage 0 populated all slots so stage 1 runs 0 expert tiles + full 228-warp combine!
+                ct_e = 0 if empty_stage == 0 else tokens
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src_e,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends_e,
+                    cnt_e,
+                    ctr_ovl,
+                    y_ovl_e,
+                    pos_e,
+                    probs,
+                    out_ovl_e,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=2,
+                    comb_tokens=ct_e,
+                    q_src=q_src,
+                )
+                torch.cuda.synchronize()
+                assert torch.isfinite(out_ovl_e).all()
+                assert torch.equal(
+                    out_ovl_e.view(torch.int16), out_ref_e.view(torch.int16)
+                )
+
+        if ci == 5:
+            # Mutated CUDA-Graph A -> B -> A replay changing inputs, gain, and routing.
+            x_b = -x.clone()
+            idx_b, rank_b, cnt_b, offs_b, ends_b, pos_b, src_b, _ = build_routing(
+                tokens, heads, 9999
+            )
+            gain_b = torch.tensor([8.0, 0.125], device=device, dtype=torch.float32)
+            bound = torch.tensor([1.0], device=device, dtype=torch.float32)
+            peak_b = torch.zeros(2, device=device, dtype=torch.int32)
+            fast_scan_and_gain_1wave(cnt_b, offs_b, ends_b, x_b, bound, gain_b, peak_b)
+            gain_b[0], gain_b[1] = 8.0, 0.125
+            q_src_b = torch.zeros_like(q_src)
+            q_sf_b = torch.zeros_like(q_sf)
+            fast_quantize_gather4_nvfp4(
+                x_b,
+                gain_b,
+                idx_b,
+                rank_b,
+                offs_b,
+                pos_b,
+                src_b,
+                q_src_b,
+                q_sf_b,
+                heads=heads,
+                warps=8,
+            )
+            saved_a = (
+                q_src.clone(),
+                q_sf.clone(),
+                gain.clone(),
+                ends.clone(),
+                cnt.clone(),
+                pos.clone(),
+                src.clone(),
+            )
+            st = torch.cuda.Stream()
+            st.wait_stream(torch.cuda.current_stream())
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(st), torch.cuda.graph(g, stream=st):
+                run_nvfp4_gather4_bf16_combine_overlap(
+                    desc,
+                    src,
+                    q_sf,
+                    gain,
+                    weights,
+                    ends,
+                    cnt,
+                    ctr_ovl,
+                    y_ovl,
+                    pos,
+                    probs,
+                    out_ovl,
+                    tokens=tokens,
+                    heads=heads,
+                    sms=sms,
+                    stages=4,
+                    comb_tokens=comb_tokens,
+                    q_src=q_src,
+                )
+            out_ovl.fill_(float("nan"))
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                g.replay()
+            st.synchronize()
+            assert torch.equal(out_ovl.view(torch.int16), out_ref.view(torch.int16))
+
+            q_src.copy_(q_src_b)
+            q_sf.copy_(q_sf_b)
+            gain.copy_(gain_b)
+            ends.copy_(ends_b)
+            cnt.copy_(cnt_b)
+            pos.copy_(pos_b)
+            src.copy_(src_b)
+            ctr_ref.zero_()
+            fn_ref(
+                desc,
+                src,
+                q_sf.view(torch.int32).view(-1),
+                gain,
+                *w_i32,
+                ends,
+                cnt,
+                ctr_ref,
+                y_ref.view(-1),
+                sms,
+            )
+            out_ref_b = torch.empty_like(out_ref)
+            fast_combine(y_ref, pos.view(-1), probs, out_ref_b)
+            assert not torch.equal(
+                out_ref_b.view(torch.int16), out_ref.view(torch.int16)
+            )
+            out_ovl.fill_(float("nan"))
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                g.replay()
+            st.synchronize()
+            assert torch.equal(out_ovl.view(torch.int16), out_ref_b.view(torch.int16))
+
+            for dst_t, src_t in zip(
+                (q_src, q_sf, gain, ends, cnt, pos, src), saved_a, strict=True
+            ):
+                dst_t.copy_(src_t)
+            out_ovl.fill_(float("nan"))
+            st.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st):
+                g.replay()
+            st.synchronize()
+            assert torch.equal(out_ovl.view(torch.int16), out_ref.view(torch.int16))
+
+    # Verify live _Nvfp4Backend.run_full end-to-end wiring at threshold T=46,968, H=2
+    # for BOTH default scratch (prezeroed=False, counter=None) and caller-owned prezeroed scratch,
+    # plus zero-mutation readonly_inputs alias rejection before any scratch zeroing.
+    problem, _ = _prepared(512, 2048, 256, 2, 64, seed=4242)
+    _, router, bias, gate, up, down = problem
+    w_prep = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization="nvfp4"
+    )
+    gen_be = torch.Generator(device=device).manual_seed(4243)
+    x_be = torch.randn(
+        (46968, 2, 512), device=device, dtype=torch.bfloat16, generator=gen_be
+    )
+    # Alias checks must fail BEFORE zeroing caller weights/inputs.
+    b1_head_before = w_prep.experts[0].view(-1)[:2048].clone()
+    with pytest.raises(ValueError, match="must not alias"):
+        nvfp4_backend.run_full(
+            x_be,
+            w_prep.router3,
+            bias,
+            w_prep.experts,
+            route_scale=5.16,
+            norm_eps=1e-12,
+            fc2_output_format="bf16",
+            counter=w_prep.experts[0].view(-1).view(torch.int32)[:4],
+            prezeroed=False,
+        )
+    assert torch.equal(w_prep.experts[0].view(-1)[:2048], b1_head_before)
+    with pytest.raises(ValueError, match="must not alias"):
+        nvfp4_backend.run_full(
+            x_be,
+            w_prep.router3,
+            bias,
+            w_prep.experts,
+            route_scale=5.16,
+            norm_eps=1e-12,
+            fc2_output_format="bf16",
+            counts=w_prep.experts[0].view(-1).view(torch.int32)[: 2 * 256],
+            prezeroed=False,
+        )
+    assert torch.equal(w_prep.experts[0].view(-1)[:2048], b1_head_before)
+
+    y_def_be, idx_def_be, p_def_be = nvfp4_backend.run_full(
+        x_be,
+        w_prep.router3,
+        bias,
+        w_prep.experts,
+        route_scale=5.16,
+        norm_eps=1e-12,
+        fc2_output_format="bf16",
+    )
+    cnt_be = torch.zeros(2 * 256, dtype=torch.int32, device=device)
+    ctr_be = torch.zeros(4, dtype=torch.int32, device=device)
+    pd_be = torch.zeros(2, dtype=torch.int32, device=device)
+    y_ovl_be, idx_ovl_be, p_ovl_be = nvfp4_backend.run_full(
+        x_be,
+        w_prep.router3,
+        bias,
+        w_prep.experts,
+        route_scale=5.16,
+        norm_eps=1e-12,
+        fc2_output_format="bf16",
+        counts=cnt_be,
+        counter=ctr_be,
+        peak_done=pd_be,
+        prezeroed=True,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(bf, "resolve_bf16_combine_overlap_plan", lambda _t, _h: None)
+        y_ref_be, idx_ref_be, p_ref_be = nvfp4_backend.run_full(
+            x_be,
+            w_prep.router3,
+            bias,
+            w_prep.experts,
+            route_scale=5.16,
+            norm_eps=1e-12,
+            fc2_output_format="bf16",
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(y_def_be.view(torch.int16), y_ref_be.view(torch.int16))
+    assert torch.equal(idx_def_be, idx_ref_be)
+    assert torch.equal(p_def_be.view(torch.int32), p_ref_be.view(torch.int32))
+    assert torch.equal(y_ovl_be.view(torch.int16), y_ref_be.view(torch.int16))
+    assert torch.equal(idx_ovl_be, idx_ref_be)
+    assert torch.equal(p_ovl_be.view(torch.int32), p_ref_be.view(torch.int32))
+    assert pd_be.cpu().tolist() == [0, 0]

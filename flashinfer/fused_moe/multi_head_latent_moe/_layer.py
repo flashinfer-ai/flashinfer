@@ -231,6 +231,7 @@ class MultiHeadLatentMoELayer:
 
         # Lazy import CuTe DSL Blackwell backends only when constructing a live layer.
         from ._blackwell_fused import (
+            _COMBINE_OVERLAP_MAX_STAGES,
             _dense_mlp,
             _fused_outer,
             _norm_split_pack,
@@ -292,7 +293,20 @@ class MultiHeadLatentMoELayer:
         self._routed_counts = torch.zeros(
             local_heads * _EXPERTS_PER_HEAD, dtype=torch.int32, device=device
         )
-        self._routed_counter = torch.zeros(1, dtype=torch.int32, device=device)
+        n_routed_counters = (
+            _COMBINE_OVERLAP_MAX_STAGES
+            if (
+                self.quantization == "nvfp4"
+                and self.arch == (10, 3)
+                and self.fc2_output_format == "bf16"
+                and not self.emu_tanh
+                and self.local_heads >= 2
+            )
+            else 1
+        )
+        self._routed_counter = torch.zeros(
+            n_routed_counters, dtype=torch.int32, device=device
+        )
         self._nvfp4_peak_done: torch.Tensor | None = (
             torch.zeros(2, dtype=torch.int32, device=device)
             if self.quantization == "nvfp4"

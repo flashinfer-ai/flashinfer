@@ -756,6 +756,59 @@ def test_routed_scratch_prezero_guards_and_layer_behavior(
             dev, 256, cnt, ctr, False, peak_done=torch.zeros(3, dtype=torch.int32)[1:]
         )
 
+    # Multi-stage counter range validation (SM103 NVFP4 BF16 combine overlap) preserves zero-mutation on error.
+    ctr4 = torch.full((4,), 6, dtype=torch.int32, device=dev)
+    c_m, k_m = _resolve_routed_scratch(
+        dev, 256, cnt, ctr4, False, min_counters=1, max_counters=4
+    )
+    assert c_m is cnt and k_m is ctr4 and int(ctr4.abs().sum().item()) == 0
+    cnt.fill_(13)
+    with pytest.raises(ValueError, match="counter"):
+        _resolve_routed_scratch(
+            dev, 256, cnt, ctr, False, min_counters=2, max_counters=4
+        )
+    assert int(cnt[0].item()) == 13
+    with pytest.raises(ValueError, match="counter"):
+        _resolve_routed_scratch(
+            dev,
+            256,
+            cnt,
+            torch.zeros(5, dtype=torch.int32, device=dev),
+            False,
+            min_counters=2,
+            max_counters=4,
+        )
+    assert int(cnt[0].item()) == 13
+    _, k_alloc = _resolve_routed_scratch(
+        dev, 256, None, None, False, min_counters=4, max_counters=4
+    )
+    assert k_alloc.shape == (4,) and int(k_alloc.abs().sum().item()) == 0
+    ro_buf = torch.full((1024,), 31, dtype=torch.int32, device=dev)
+    with pytest.raises(ValueError, match="must not alias"):
+        _resolve_routed_scratch(
+            dev,
+            256,
+            cnt,
+            ro_buf[:4],
+            False,
+            min_counters=2,
+            max_counters=4,
+            readonly_inputs=(("b1", ro_buf),),
+        )
+    assert int(cnt[0].item()) == 13 and int(ro_buf[0].item()) == 31
+    with pytest.raises(ValueError, match="must not alias"):
+        _resolve_routed_scratch(
+            dev,
+            256,
+            ro_buf[:256],
+            ctr4,
+            False,
+            min_counters=1,
+            max_counters=4,
+            readonly_inputs=(("b1", ro_buf),),
+        )
+    assert int(ro_buf[0].item()) == 31
+
     # Behavioral verification of _exchange_in hidden P2P prezero ordering:
     # _prezero_routed must run AFTER exchange_1d & _run_shared enqueue and BEFORE main.wait_stream(comm).
     events: list[str] = []
@@ -790,7 +843,7 @@ def test_routed_scratch_prezero_guards_and_layer_behavior(
     layer._dense_stream = dense_s  # type: ignore[assignment]
     layer.p2p = _FakeP2P()  # type: ignore[assignment]
     layer._routed_counts = torch.full((256,), 11, dtype=torch.int32, device=dev)
-    layer._routed_counter = torch.full((1,), 22, dtype=torch.int32, device=dev)
+    layer._routed_counter = torch.full((4,), 22, dtype=torch.int32, device=dev)
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
 
     def _fake_run_shared(_normed):
