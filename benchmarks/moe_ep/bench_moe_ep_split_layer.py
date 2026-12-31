@@ -223,7 +223,8 @@ def _time_layer(
     ``flashinfer.autotune_v2``, which profiles the tactics of the step's
     ``expert_rows`` (the token rows the experts receive) unless
     ``autotune_cache`` (a shared v2 cache directory) covers them;
-    without it the kernels take their cached or fallback tactics.
+    without it the kernels take their cached or fallback tactics. After tuning
+    into a shared cache, a second untimed forward selects the stored winner.
     Returns what :func:`moe_ep_bench_utils.time_windows` returns.
     """
     from flashinfer import autotune_v2, autotune_v2_reload
@@ -233,17 +234,23 @@ def _time_layer(
     forward_kwargs = {"graph_state": graph_state} if use_cuda_graph else {}
     # Only the step's own row count is profiled, not every bucket up to the
     # layer's tuning ceiling.
-    with autotune_v2(
-        mode="tune" if tune else "replay",
+    cache_kwargs = dict(
         persistent_cache=bool(autotune_cache),
         cache_root=autotune_cache,
         tuning_buckets=(expert_rows,),
-    ):
+    )
+    with autotune_v2(mode="tune" if tune else "replay", **cache_kwargs):
         layer.forward(t, **forward_kwargs)
     sync()
     if tune and autotune_cache:
-        # All ranks have published. Time the same winners on every rank.
+        # All ranks have published. Time the same winners on every rank. The
+        # expert layer keeps its own winner across the reload, so clear it and
+        # select again from the store in an eager forward, before any capture.
         autotune_v2_reload()
+        layer._kernel._compute.reset_winner()
+        with autotune_v2(mode="replay", **cache_kwargs):
+            layer.forward(t, **forward_kwargs)
+        sync()
 
     windows, hook, around = _scope_windows(scope, stage_breakdown, stages, iters)
 
