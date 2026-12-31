@@ -33,7 +33,7 @@ from typing import Callable, Tuple
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import Float32, Int32, Uint8, Uint64
+from cutlass import Float32, Int32, Int64, Uint8, Uint64
 
 from ...cute_dsl.fp4_common import (
     fmax_f32,
