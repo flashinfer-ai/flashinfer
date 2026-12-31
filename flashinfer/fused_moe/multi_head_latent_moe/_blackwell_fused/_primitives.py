@@ -6,7 +6,7 @@ import inspect  # noqa: I001
 
 import cutlass
 import cutlass.cute as cute  # noqa: PLR0402
-from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32, Uint64
+from cutlass import Float32, Int32, Int64, Uint16, Uint32, Uint64
 from cutlass._mlir.dialects import cute as cute_ir
 from cutlass._mlir.dialects import cute_nvgpu, llvm, nvvm
 from cutlass.cute.nvgpu import tcgen05
@@ -53,14 +53,24 @@ def _i32(v, loc, ip):
 
 
 def shared_address(pointer, *, loc=None, ip=None) -> cutlass.Int32:
-    return cutlass.Int32(llvm.ptrtoint(cutlass.Int32.mlir_type, pointer.llvm_ptr, loc=loc, ip=ip))
+    return cutlass.Int32(
+        llvm.ptrtoint(cutlass.Int32.mlir_type, pointer.llvm_ptr, loc=loc, ip=ip)
+    )
 
 
 @dsl_user_op
 def ld_shared_u32(address: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Uint32:
-    res = llvm.inline_asm(T.i32(), [_i32(address, loc, ip)], "ld.shared.b32 $0, [$1];", "=r,r",
-                          has_side_effects=True, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT,
-                          loc=loc, ip=ip)
+    res = llvm.inline_asm(
+        T.i32(),
+        [_i32(address, loc, ip)],
+        "ld.shared.b32 $0, [$1];",
+        "=r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
     return cutlass.Uint32(res)
 
 
@@ -68,7 +78,8 @@ def ld_shared_u32(address: cutlass.Int32, *, loc=None, ip=None) -> cutlass.Uint3
 def st_shared_v4_u32(address: cutlass.Int32, a, b, c, d, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
-        [_i32(address, loc, ip)] + [cutlass.Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b, c, d)],
+        [_i32(address, loc, ip)]
+        + [cutlass.Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b, c, d)],
         "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
         "r,r,r,r,r",
         has_side_effects=True,
@@ -81,14 +92,32 @@ def st_shared_v4_u32(address: cutlass.Int32, a, b, c, d, *, loc=None, ip=None) -
 
 @dsl_user_op
 def tcgen05_fence_after(*, loc=None, ip=None) -> None:
-    llvm.inline_asm(None, [], "tcgen05.fence::after_thread_sync;", "", has_side_effects=True,
-                    is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [],
+        "tcgen05.fence::after_thread_sync;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def tcgen05_fence_before(*, loc=None, ip=None) -> None:
-    llvm.inline_asm(None, [], "tcgen05.fence::before_thread_sync;", "", has_side_effects=True,
-                    is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    llvm.inline_asm(
+        None,
+        [],
+        "tcgen05.fence::before_thread_sync;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -99,7 +128,9 @@ def _descriptor(atom, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _transfer(dst, desc, coords, barrier, mask, policy, elect=False, *, loc=None, ip=None):
+def _transfer(
+    dst, desc, coords, barrier, mask, policy, elect=False, *, loc=None, ip=None
+):
     """Only elect inside a converged warp. Some callers already elected a lane to arm barriers."""
     arity = len(coords)
     group = ".multicast::cluster" if mask is not None else ""
@@ -115,7 +146,13 @@ def _transfer(dst, desc, coords, barrier, mask, policy, elect=False, *, loc=None
     params = [dst, desc, barrier, Int64(policy), *(Int32(x) for x in coords)]
     if mask is not None:
         params.append(Uint16(mask))
-    _asm(ptx, "r,l,r,l" + ",r" * arity + (",h" if mask is not None else ""), *params, loc=loc, ip=ip)
+    _asm(
+        ptx,
+        "r,l,r,l" + ",r" * arity + (",h" if mask is not None else ""),
+        *params,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -150,7 +187,9 @@ def _load_words(address, width, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Uint32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(width))
+    return tuple(
+        Uint32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(width)
+    )
 
 
 @dsl_user_op
@@ -177,7 +216,9 @@ def _read_acc(addr, gap, up_first=False, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Float32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(64))
+    return tuple(
+        Float32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(64)
+    )
 
 
 def _tree_max(registers):
@@ -223,13 +264,19 @@ def _release_smem():
 
 @cute.jit
 def _acquire_smem():
-    _asm("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;", "")
+    _asm(
+        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;", ""
+    )
 
 
 @cute.jit
 def _notify(bar, target):
     # Ordering comes from the proxy or TMEM fence on each side of the signal.
-    _asm("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$0];", "r", _bar_address(bar, target))
+    _asm(
+        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$0];",
+        "r",
+        _bar_address(bar, target),
+    )
 
 
 @cute.jit
@@ -268,9 +315,13 @@ _EVICT_NORMAL = 0x1000000000000000
 
 
 @dsl_user_op
-def _tcgen05_gemm(acc, a, b, sa, sb, accumulate, byte, n, nv, wide, ts=False, *, loc=None, ip=None):
+def _tcgen05_gemm(
+    acc, a, b, sa, sb, accumulate, byte, n, nv, wide, ts=False, *, loc=None, ip=None
+):
     # Each pair has 256 rows. K96 and MX select bytes in a shared word.
-    code = "mxf4nvf4.block_scale.block16" if nv else "mxf8f6f4.block_scale.scale_vec::1X"
+    code = (
+        "mxf4nvf4.block_scale.block16" if nv else "mxf8f6f4.block_scale.scale_vec::1X"
+    )
     fmt = ((1 << 7) | (1 << 10)) if nv else (1 << 23)
     desc = (1 << 28) | ((n // 8) << 17) | fmt | (byte << 29) | (byte << 4)
     if wide:
@@ -301,7 +352,9 @@ def _read_16rows(addr, *, loc=None, ip=None):
     for part in range(4):
         regs = ",".join("$" + str(16 * part + j) for j in range(16))
         base = 64 + part // 2
-        code.append(f"tcgen05.ld.sync.aligned.16x32bx2.x16.b32 {{{regs}}}, [${base}+{32 * (part % 2)}], 16;")
+        code.append(
+            f"tcgen05.ld.sync.aligned.16x32bx2.x16.b32 {{{regs}}}, [${base}+{32 * (part % 2)}], 16;"
+        )
     code.append("tcgen05.wait::ld.sync.aligned;")
     result = llvm.inline_asm(
         llvm.StructType.get_literal([ty] * 64),
@@ -314,7 +367,9 @@ def _read_16rows(addr, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Float32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(64))
+    return tuple(
+        Float32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(64)
+    )
 
 
 @dsl_user_op
@@ -359,7 +414,9 @@ def _encode_nvfp4_block(words, gain, *, loc=None, ip=None):
         "mov.b64 factor, {c32, c32}; mov.b64 gpair, {$11, $11};",
     ]
     for i in range(8):
-        code.append(f"shl.b32 h{2 * i}, ${3 + i}, 16; and.b32 h{2 * i + 1}, ${3 + i}, 0xffff0000;")
+        code.append(
+            f"shl.b32 h{2 * i}, ${3 + i}, 16; and.b32 h{2 * i + 1}, ${3 + i}, 0xffff0000;"
+        )
     for i in range(0, 16, 2):
         pair = f"{{h{i},h{i + 1}}}"
         code.append(
@@ -381,7 +438,9 @@ def _encode_nvfp4_block(words, gain, *, loc=None, ip=None):
     )
     for i in range(0, 16, 2):
         pair = f"{{h{i},h{i + 1}}}"
-        code.append(f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;")
+        code.append(
+            f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;"
+        )
         code.append(f"cvt.rn.satfinite.e2m1x2.f32 n{(i // 2) % 4}, h{i + 1}, h{i};")
         if i == 6:
             code.append("mov.b32 $0, {n0,n1,n2,n3};")
@@ -400,7 +459,10 @@ def _encode_nvfp4_block(words, gain, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(3))
+    return tuple(
+        cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip))
+        for i in range(3)
+    )
 
 
 def _grouped_stages(payload, scales, atoms):
@@ -416,7 +478,12 @@ def _grouped_stages(payload, scales, atoms):
         scales = pad(scales, scale_padding)
 
     prefix = (experts, parts, steps)
-    q = payload.reshape(*prefix, width, tiles, 128).transpose(3, 4).contiguous().flatten(2, 3)
+    q = (
+        payload.reshape(*prefix, width, tiles, 128)
+        .transpose(3, 4)
+        .contiguous()
+        .flatten(2, 3)
+    )
     # Four adjacent scales make a word. Within a 128-row panel, store the
     # four words belonging to the same lane together.
     sf = scales.reshape(*prefix, panels, 4, 32, tiles, atoms, 4)
@@ -425,7 +492,19 @@ def _grouped_stages(payload, scales, atoms):
 
 
 def _pack_grouped(
-    wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf, parts, n_step, atoms, k64, *, down_step, interleave_fc1=False
+    wg_q,
+    wg_sf,
+    wu_q,
+    wu_sf,
+    w2_q,
+    w2_sf,
+    parts,
+    n_step,
+    atoms,
+    k64,
+    *,
+    down_step,
+    interleave_fc1=False,
 ):
     experts, inter_dim, _ = wg_q.shape
     dim = w2_q.size(1)
@@ -453,7 +532,9 @@ def _pack_grouped(
             # The narrow FC1 tile consumes adjacent gate and up scales.
             # Each CTA still fetches its own half of the full weight tile.
             left = inter_dim % (n_step // 2)
-            packed[:, :, -1, left : 2 * left].copy_(packed[:, :, -1, n_step // 2 : n_step // 2 + left])
+            packed[:, :, -1, left : 2 * left].copy_(
+                packed[:, :, -1, n_step // 2 : n_step // 2 + left]
+            )
         return packed
 
     def split_columns(t):
@@ -462,7 +543,9 @@ def _pack_grouped(
         if extra_k or extra_d:
             divisor = inter_dim // t.size(-1)
             t = pad(t, (0, extra_k // divisor, 0, extra_d))
-        return t.view(experts, t.size(1) // down_step, down_step, parts, -1).permute(0, 3, 1, 2, 4)
+        return t.view(experts, t.size(1) // down_step, down_step, parts, -1).permute(
+            0, 3, 1, 2, 4
+        )
 
     first = _grouped_stages(pair(wg_q, wu_q), pair(wg_sf, wu_sf, scales=True), atoms)
     second = _grouped_stages(split_columns(w2_q), split_columns(w2_sf), atoms)
@@ -484,7 +567,9 @@ def pack_grouped_n256(wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf):
     def split_w2(t):
         return t.view(experts, 2, 256, 1, -1).permute(0, 3, 1, 2, 4)
 
-    first = _grouped_stages(pair_interleaved(wg_q, wu_q), pair_interleaved(wg_sf, wu_sf), 4)
+    first = _grouped_stages(
+        pair_interleaved(wg_q, wu_q), pair_interleaved(wg_sf, wu_sf), 4
+    )
     second = _grouped_stages(split_w2(w2_q), split_w2(w2_sf), 4)
     return *first, *second
 
@@ -504,7 +589,9 @@ def _ld_shared_v4_s32(address: cutlass.Int32, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4))
+    return tuple(
+        Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(4)
+    )
 
 
 @dsl_user_op
@@ -539,299 +626,3 @@ def _write_pair_oai_streamed(values, prob, out, rows, width, *, loc=None, ip=Non
         loc=loc,
         ip=ip,
     )
-
-
-@dsl_user_op
-def _swiglu_oai_x64_fast(
-    tm_addr,
-    data,
-    scale,
-    gain,
-    restore,
-    release,
-    z_in_tmem=None,
-    *,
-    xorsign: bool = True,
-    cross_blk: bool = True,
-    static_z_in_tmem: bool | None = None,
-    fast_e4m3: bool = True,
-    loc=None,
-    ip=None,
-):
-    """Bit-exact x64 TMEM load + sliding-window EX2/RCP/FMUL2 OAI SwiGLU + NVFP4 block-16 quant."""
-    code = [
-        "{ .reg .f32 g<32>, u<32>, h<16>, peak<16>, fac, inv, sa, sb, ea, eb, ra, rb;",
-        ".reg .b32 bits, p<4>, sf<2>;",
-        ".reg .b64 pair, factor, gx2, ux2, sx2, c_alpha, c_log2e, c_one, c_bias, c_rest, c_gain;",
-        ".reg .b16 halfw; .reg .b8 nibble<4>; .reg .pred is_unit;",
-        "setp.eq.f32 is_unit, $4, 0f3f800000;",
-        "mov.b64 c_alpha, 0xb859db23b859db23;",
-        "mov.b64 c_log2e, 0x3fb8aa3b3fb8aa3b;",
-        "mov.b64 c_one,   0x3f8000003f800000;",
-        "mov.b64 c_bias,  0x4700000047000000;",
-        "mov.b64 c_rest,  {$4,$4};",
-        "mov.b64 c_gain,  {$3,$3};",
-    ]
-    all64 = ",".join([f"g{i}" for i in range(32)] + [f"u{i}" for i in range(32)])
-    code.append(f"tcgen05.ld.sync.aligned.32x32b.x64.b32 {{{all64}}}, [$2];")
-    code.append("tcgen05.wait::ld.sync.aligned;")
-    code.append(
-        "{ .reg .pred issue; tcgen05.fence::before_thread_sync; "
-        "elect.sync _|issue, 0xffffffff; "
-        "@issue mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$5]; }"
-    )
-    code.append("@is_unit bra.uni L_sw_start;")
-    for i in range(0, 32, 2):
-        code.append(
-            f"mov.b64 gx2, {{g{i},g{i + 1}}}; mul.rn.f32x2 gx2, gx2, c_rest; mov.b64 {{g{i},g{i + 1}}}, gx2;"
-            f" mov.b64 ux2, {{u{i},u{i + 1}}}; mul.rn.f32x2 ux2, ux2, c_rest; mov.b64 {{u{i},u{i + 1}}}, ux2;"
-        )
-    code.append("L_sw_start:")
-
-    def clamp_u(ui, uj):
-        if xorsign:
-            return f"min.xorsign.abs.f32 {ui}, {ui}, 0f48600000; min.xorsign.abs.f32 {uj}, {uj}, 0f48600000;"
-        return (
-            f"max.f32 {ui}, {ui}, 0fc8600000; max.f32 {uj}, {uj}, 0fc8600000;"
-            f" min.f32 {ui}, {ui}, 0f48600000; min.f32 {uj}, {uj}, 0f48600000;"
-        )
-
-    def scale_and_inv(blk_id, peak_reg):
-        if fast_e4m3:
-            # Lower clamp to 2^-6 (0x08) + satfinite upper saturation to 448.0 (0x7E) guarantees
-            # a positive normal E4M3FN byte in [0x08, 0x7E]. Adding 0x48800000 = (120+25)<<23
-            # reconstructs exact FP32(scale * 2^25), folding the 2^-25 factor directly into rcp.
-            # Keep shl.b32 + add.u32 (not mad.lo.u32, which degrades SM103 ptxas ILP scheduling).
-            return [
-                f"mul.rn.f32 fac, {peak_reg}, 0f31aaaaab;",
-                "max.f32 fac, fac, 0f3c800000;",
-                "cvt.rn.satfinite.e4m3x2.f32 halfw, 0f00000000, fac;",
-                f"cvt.u32.u16 sf{blk_id}, halfw;",
-                f"shl.b32 bits, sf{blk_id}, 20; add.u32 bits, bits, 0x48800000; mov.b32 fac, bits;",
-                "rcp.approx.ftz.f32 inv, fac;",
-                "mov.b64 factor, {inv,inv};",
-            ]
-        return [
-            f"mul.rn.f32 fac, {peak_reg}, 0f31aaaaab;",
-            "max.f32 fac, fac, 0f3c800000; min.f32 fac, fac, 0f43e00000;",
-            "cvt.rn.satfinite.e4m3x2.f32 halfw, 0f00000000, fac;",
-            f"cvt.u32.u16 sf{blk_id}, halfw;",
-            "cvt.rn.f16x2.e4m3x2 bits, halfw; mov.b32 {halfw,_}, bits;",
-            "cvt.f32.f16 fac, halfw; rcp.approx.ftz.f32 inv, fac;",
-            "mul.rn.f32 inv, inv, 0f33000000;",
-            "mov.b64 factor, {inv,inv};",
-        ]
-
-    if not cross_blk:
-        for blk in range(2):
-            b = blk * 16
-            code.append(
-                f"min.f32 g{b}, g{b}, 0f48600000; min.f32 g{b+1}, g{b+1}, 0f48600000;"
-                f" mov.b64 gx2, {{g{b},g{b+1}}}; mul.rn.f32x2 sx2, gx2, c_alpha;"
-                f" mul.rn.f32x2 sx2, sx2, c_log2e; mov.b64 {{sa,sb}}, sx2;"
-                f" ex2.approx.ftz.f32 ea, sa; ex2.approx.ftz.f32 eb, sb;"
-                f" {clamp_u(f'u{b}', f'u{b+1}')}"
-            )
-            for p in range(8):
-                i = 2 * p
-                gi, gj = f"g{b+i}", f"g{b+i+1}"
-                ui, uj = f"u{b+i}", f"u{b+i+1}"
-                code.append(
-                    f"mov.b64 sx2, {{ea,eb}}; add.rn.f32x2 sx2, sx2, c_one; mov.b64 {{sa,sb}}, sx2;"
-                    f" rcp.approx.ftz.f32 ra, sa; rcp.approx.ftz.f32 rb, sb;"
-                    f" mov.b64 ux2, {{{ui},{uj}}}; add.rn.f32x2 ux2, ux2, c_bias; mov.b64 {{{ui},{uj}}}, ux2;"
-                )
-                if p + 1 < 8:
-                    ni, nj = b + i + 2, b + i + 3
-                    code.append(
-                        f"min.f32 g{ni}, g{ni}, 0f48600000; min.f32 g{nj}, g{nj}, 0f48600000;"
-                        f" mov.b64 gx2, {{g{ni},g{nj}}}; mul.rn.f32x2 sx2, gx2, c_alpha;"
-                        f" mul.rn.f32x2 sx2, sx2, c_log2e; mov.b64 {{sa,sb}}, sx2;"
-                        f" ex2.approx.ftz.f32 ea, sa; ex2.approx.ftz.f32 eb, sb;"
-                        f" {clamp_u(f'u{ni}', f'u{nj}')}"
-                    )
-                code.append(
-                    f"mov.b64 gx2, {{{gi},{gj}}}; mov.b64 sx2, {{ra,rb}};"
-                    f" mul.rn.f32x2 sx2, gx2, sx2; mov.b64 ux2, {{{ui},{uj}}};"
-                    f" mul.rn.f32x2 sx2, sx2, ux2; mov.b64 {{h{i},h{i+1}}}, sx2;"
-                )
-            code.append(f"@is_unit bra.uni L_swq_{blk};")
-            for i in range(0, 16, 2):
-                code.append(
-                    f"mov.b64 sx2, {{h{i},h{i+1}}}; mul.rn.f32x2 sx2, sx2, c_gain; mov.b64 {{h{i},h{i+1}}}, sx2;"
-                )
-            code.append(f"L_swq_{blk}:")
-            ops, peak = _tree_max([f"h{i}" for i in range(16)])
-            code.extend(ops)
-            code.extend(scale_and_inv(blk, peak))
-            for i in range(0, 16, 2):
-                code.append(
-                    f"mov.b64 pair, {{h{i},h{i+1}}}; mul.rn.f32x2 pair, pair, factor; mov.b64 {{h{i},h{i+1}}}, pair;"
-                    f" cvt.rn.satfinite.e2m1x2.f32 nibble{(i // 2) % 4}, h{i+1}, h{i};"
-                )
-                if i == 6:
-                    code.append(f"mov.b32 p{2 * blk}, {{nibble0,nibble1,nibble2,nibble3}};")
-                elif i == 14:
-                    code.append(f"mov.b32 p{2 * blk + 1}, {{nibble0,nibble1,nibble2,nibble3}};")
-    else:
-        # Cross-block continuous 16-pair sliding window: interleave blk=1 ex2+rcp into blk=0 quant tail
-        # using dead g0..15/u0..15 (0 extra registers).
-        code.append(
-            "min.f32 g0, g0, 0f48600000; min.f32 g1, g1, 0f48600000;"
-            " mov.b64 gx2, {g0,g1}; mul.rn.f32x2 sx2, gx2, c_alpha;"
-            " mul.rn.f32x2 sx2, sx2, c_log2e; mov.b64 {sa,sb}, sx2;"
-            " ex2.approx.ftz.f32 ea, sa; ex2.approx.ftz.f32 eb, sb;"
-            f" {clamp_u('u0', 'u1')}"
-        )
-        for p in range(8):
-            i = 2 * p
-            gi, gj, ui, uj = f"g{i}", f"g{i+1}", f"u{i}", f"u{i+1}"
-            code.append(
-                f"mov.b64 sx2, {{ea,eb}}; add.rn.f32x2 sx2, sx2, c_one; mov.b64 {{sa,sb}}, sx2;"
-                f" rcp.approx.ftz.f32 ra, sa; rcp.approx.ftz.f32 rb, sb;"
-                f" mov.b64 ux2, {{{ui},{uj}}}; add.rn.f32x2 ux2, ux2, c_bias; mov.b64 {{{ui},{uj}}}, ux2;"
-            )
-            if p + 1 < 8:
-                ni, nj = i + 2, i + 3
-                code.append(
-                    f"min.f32 g{ni}, g{ni}, 0f48600000; min.f32 g{nj}, g{nj}, 0f48600000;"
-                    f" mov.b64 gx2, {{g{ni},g{nj}}}; mul.rn.f32x2 sx2, gx2, c_alpha;"
-                    f" mul.rn.f32x2 sx2, sx2, c_log2e; mov.b64 {{sa,sb}}, sx2;"
-                    f" ex2.approx.ftz.f32 ea, sa; ex2.approx.ftz.f32 eb, sb;"
-                    f" {clamp_u(f'u{ni}', f'u{nj}')}"
-                )
-            else:
-                # Immediately kick off blk=1 pair 0 (g16, g17) while finishing blk=0 pair 7!
-                code.append(
-                    "min.f32 g16, g16, 0f48600000; min.f32 g17, g17, 0f48600000;"
-                    " mov.b64 gx2, {g16,g17}; mul.rn.f32x2 sx2, gx2, c_alpha;"
-                    " mul.rn.f32x2 sx2, sx2, c_log2e; mov.b64 {sa,sb}, sx2;"
-                    " ex2.approx.ftz.f32 ea, sa; ex2.approx.ftz.f32 eb, sb;"
-                    f" {clamp_u('u16', 'u17')}"
-                )
-            code.append(
-                f"mov.b64 gx2, {{{gi},{gj}}}; mov.b64 sx2, {{ra,rb}};"
-                f" mul.rn.f32x2 sx2, gx2, sx2; mov.b64 ux2, {{{ui},{uj}}};"
-                f" mul.rn.f32x2 sx2, sx2, ux2; mov.b64 {{h{i},h{i+1}}}, sx2;"
-            )
-        code.append("@is_unit bra.uni L_swq_0;")
-        for i in range(0, 16, 2):
-            code.append(
-                f"mov.b64 sx2, {{h{i},h{i+1}}}; mul.rn.f32x2 sx2, sx2, c_gain; mov.b64 {{h{i},h{i+1}}}, sx2;"
-            )
-        code.append("L_swq_0:")
-        ops0, peak0 = _tree_max([f"h{i}" for i in range(16)])
-        code.extend(ops0)
-        code.extend(scale_and_inv(0, peak0))
-        # Interleave blk=0 quant (8 pairs) with blk=1 full SwiGLU (8 pairs -> results stored in dead u0..15)!
-        for p in range(8):
-            i = 2 * p
-            gi, gj = f"g{16 + i}", f"g{17 + i}"
-            ui, uj = f"u{16 + i}", f"u{17 + i}"
-            code.append(
-                f"mov.b64 sx2, {{ea,eb}}; add.rn.f32x2 sx2, sx2, c_one; mov.b64 {{sa,sb}}, sx2;"
-                f" rcp.approx.ftz.f32 ra, sa; rcp.approx.ftz.f32 rb, sb;"
-                f" mov.b64 ux2, {{{ui},{uj}}}; add.rn.f32x2 ux2, ux2, c_bias; mov.b64 {{{ui},{uj}}}, ux2;"
-                f" mov.b64 pair, {{h{i},h{i+1}}}; mul.rn.f32x2 pair, pair, factor; mov.b64 {{h{i},h{i+1}}}, pair;"
-                f" cvt.rn.satfinite.e2m1x2.f32 nibble{p % 4}, h{i+1}, h{i};"
-            )
-            if p == 3:
-                code.append("mov.b32 p0, {nibble0,nibble1,nibble2,nibble3};")
-            elif p == 7:
-                code.append("mov.b32 p1, {nibble0,nibble1,nibble2,nibble3};")
-            if p + 1 < 8:
-                ni, nj = 16 + i + 2, 16 + i + 3
-                code.append(
-                    f"min.f32 g{ni}, g{ni}, 0f48600000; min.f32 g{nj}, g{nj}, 0f48600000;"
-                    f" mov.b64 gx2, {{g{ni},g{nj}}}; mul.rn.f32x2 sx2, gx2, c_alpha;"
-                    f" mul.rn.f32x2 sx2, sx2, c_log2e; mov.b64 {{sa,sb}}, sx2;"
-                    f" ex2.approx.ftz.f32 ea, sa; ex2.approx.ftz.f32 eb, sb;"
-                    f" {clamp_u(f'u{ni}', f'u{nj}')}"
-                )
-            # h[i], h[i+1] are NOW DEAD after cvt.e2m1x2 -> write blk=1 SwiGLU directly into h[i], h[i+1]!
-            code.append(
-                f"mov.b64 gx2, {{{gi},{gj}}}; mov.b64 sx2, {{ra,rb}};"
-                f" mul.rn.f32x2 sx2, gx2, sx2; mov.b64 ux2, {{{ui},{uj}}};"
-                f" mul.rn.f32x2 sx2, sx2, ux2; mov.b64 {{h{i},h{i+1}}}, sx2;"
-            )
-        code.append("@is_unit bra.uni L_swq_1;")
-        for i in range(0, 16, 2):
-            code.append(
-                f"mov.b64 sx2, {{h{i},h{i+1}}}; mul.rn.f32x2 sx2, sx2, c_gain; mov.b64 {{h{i},h{i+1}}}, sx2;"
-            )
-        code.append("L_swq_1:")
-        ops1, peak1 = _tree_max([f"h{i}" for i in range(16)])
-        code.extend(ops1)
-        code.extend(scale_and_inv(1, peak1))
-        for i in range(0, 16, 2):
-            code.append(
-                f"mov.b64 pair, {{h{i},h{i+1}}}; mul.rn.f32x2 pair, pair, factor; mov.b64 {{h{i},h{i+1}}}, pair;"
-                f" cvt.rn.satfinite.e2m1x2.f32 nibble{(i // 2) % 4}, h{i+1}, h{i};"
-            )
-            if i == 6:
-                code.append("mov.b32 p2, {nibble0,nibble1,nibble2,nibble3};")
-            elif i == 14:
-                code.append("mov.b32 p3, {nibble0,nibble1,nibble2,nibble3};")
-
-    code.append("shl.b32 sf1, sf1, 8; or.b32 sf0, sf0, sf1; st.shared.b16 [$1], sf0;")
-    if static_z_in_tmem is True:
-        code.extend(
-            [
-                "tcgen05.st.sync.aligned.32x32b.x4.b32 [$0], {p0,p1,p2,p3};",
-                "tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;",
-                "}",
-            ]
-        )
-        _asm(
-            " ".join(code),
-            "r,r,r,f,f,r",
-            data,
-            scale,
-            tm_addr,
-            gain,
-            restore,
-            release,
-            loc=loc,
-            ip=ip,
-        )
-    elif static_z_in_tmem is False:
-        code.extend(["st.shared.v4.b32 [$0], {p0,p1,p2,p3};", "}"])
-        _asm(
-            " ".join(code),
-            "r,r,r,f,f,r",
-            data,
-            scale,
-            tm_addr,
-            gain,
-            restore,
-            release,
-            loc=loc,
-            ip=ip,
-        )
-    else:
-        code.extend(
-            [
-                "{ .reg .pred p_tm; setp.ne.s32 p_tm, $6, 0;",
-                "@p_tm bra.uni L_st_tm;",
-                "st.shared.v4.b32 [$0], {p0,p1,p2,p3};",
-                "bra.uni L_st_done;",
-                "L_st_tm:",
-                "tcgen05.st.sync.aligned.32x32b.x4.b32 [$0], {p0,p1,p2,p3};",
-                "tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;",
-                "L_st_done: }",
-                "}",
-            ]
-        )
-        _asm(
-            " ".join(code),
-            "r,r,r,f,f,r,r",
-            data,
-            scale,
-            tm_addr,
-            gain,
-            restore,
-            release,
-            z_in_tmem,
-            loc=loc,
-            ip=ip,
-        )

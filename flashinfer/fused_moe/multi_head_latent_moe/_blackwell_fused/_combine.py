@@ -32,7 +32,9 @@ _TOP_K = 8
 _DIM = 512
 _INT8_SCALE_BLK = 64
 _INT8_SCALES_PER_ROW = _DIM // _INT8_SCALE_BLK  # 8 BF16 scales = 16 bytes/row
-INT8_OUT_ROW_BYTES = _DIM + _INT8_SCALES_PER_ROW * 2  # 528 bytes/row (-48.4% vs 1024B BF16)
+INT8_OUT_ROW_BYTES = (
+    _DIM + _INT8_SCALES_PER_ROW * 2
+)  # 528 bytes/row (-48.4% vs 1024B BF16)
 
 _LD_QUALIFIERS = {
     "default": "",
@@ -107,7 +109,9 @@ def _combine_row_k8(
         code.append(f"mov.b64 {{f0, f1}}, acc{i}; cvt.rn.bf16x2.f32 o{i}, f1, f0;")
 
     if words == 8 and wide_st:
-        code.append("st.global.L1::no_allocate.v8.b32 [$16], {o0,o1,o2,o3,o4,o5,o6,o7};")
+        code.append(
+            "st.global.L1::no_allocate.v8.b32 [$16], {o0,o1,o2,o3,o4,o5,o6,o7};"
+        )
     elif words == 8:
         code.append("st.global.L1::no_allocate.v4.b32 [$16], {o0,o1,o2,o3};")
         code.append("st.global.L1::no_allocate.v4.b32 [$16+16], {o4,o5,o6,o7};")
@@ -151,7 +155,9 @@ class FastCombineSm103:
         self.words = vec // 2
         self.warps_per_row = (_DIM // vec) // 32  # 2 for vec=8, 1 for vec=16
         if warps % self.warps_per_row != 0:
-            raise ValueError(f"warps={warps} must be divisible by warps_per_row={self.warps_per_row}")
+            raise ValueError(
+                f"warps={warps} must be divisible by warps_per_row={self.warps_per_row}"
+            )
         self.rows_per_cta = warps // self.warps_per_row
         self.wide_ld = wide_ld and vec == 16
         self.wide_st = wide_st and vec == 16
@@ -205,7 +211,9 @@ class FastCombineSm103:
                 wk = cute.arch.shuffle_sync(w_lane, offset=k)
                 addrs.append(y_base + cutlass.Int64(pk) * (_DIM * 2))
                 weights.append(wk)
-            out_addr = mOut.iterator.toint() + cutlass.Int64(row) * (_DIM * 2) + col_bytes
+            out_addr = (
+                mOut.iterator.toint() + cutlass.Int64(row) * (_DIM * 2) + col_bytes
+            )
             _combine_row_k8(
                 addrs,
                 weights,
@@ -220,7 +228,13 @@ class FastCombineSm103:
 
 @cache
 def _compile_combine(
-    arch, vec: int, wide_ld: bool, wide_st: bool, prefetch: int, warps: int, ld_hint: str
+    arch,
+    vec: int,
+    wide_ld: bool,
+    wide_st: bool,
+    prefetch: int,
+    warps: int,
+    ld_hint: str,
 ):
     y_align = 32 if (vec == 16 and wide_ld) else 16
     out_align = 32 if (vec == 16 and wide_st) else 16
@@ -292,7 +306,11 @@ def fast_combine(
         or y.data_ptr() % 16
     ):
         raise ValueError(f"Expected 16-byte aligned contiguous BF16 y [M, {_DIM}]")
-    if out_rows.dtype != torch.bfloat16 or not out_rows.is_contiguous() or out_rows.data_ptr() % 16:
+    if (
+        out_rows.dtype != torch.bfloat16
+        or not out_rows.is_contiguous()
+        or out_rows.data_ptr() % 16
+    ):
         raise ValueError("Expected 16-byte aligned contiguous BF16 out_rows [R, 512]")
     if (
         probs.dtype != torch.float32
@@ -388,8 +406,8 @@ def write_pair_oai_int8_b64_bf16(
             for q in range(4):
                 o = z_op + 4 * q
                 code.append(
-                    f"mov.b64 xy, {{${o},${o+1}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i0,i1}}, xy;"
-                    f" mov.b64 xy, {{${o+2},${o+3}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i2,i3}}, xy;"
+                    f"mov.b64 xy, {{${o},${o + 1}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i0,i1}}, xy;"
+                    f" mov.b64 xy, {{${o + 2},${o + 3}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i2,i3}}, xy;"
                     f" prmt.b32 i0, i0, i1, 0x0040; prmt.b32 i2, i2, i3, 0x0040; prmt.b32 {dst_p}{q}, i0, i2, 0x5410;"
                 )
         # Batched 4-word butterfly exchange: lo16 gets [0..31], hi16 gets [32..63].
@@ -398,7 +416,9 @@ def write_pair_oai_int8_b64_bf16(
         for q in range(4):
             code.append(f"shfl.sync.bfly.b32 s{q}, s{q}, 16, 0x1f, 0xffffffff;")
         for q in range(4):
-            code.append(f"selp.b32 q{q}, q{q}, s{q}, is_lo16; selp.b32 r{q}, s{q}, r{q}, is_lo16;")
+            code.append(
+                f"selp.b32 q{q}, q{q}, s{q}, is_lo16; selp.b32 r{q}, s{q}, r{q}, is_lo16;"
+            )
         code.append(
             f"@!is_32b bra L_fb_{row};"
             f" @alive st.global.L1::no_allocate.L2::evict_first.v8.b32 [q_addr+{row_byte_off}], {{q0,q1,q2,q3,r0,r1,r2,r3}};"
@@ -451,7 +471,10 @@ def read_16rows_maxabs_sm103(addr, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    vals = tuple(cutlass.Float32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(64))
+    vals = tuple(
+        cutlass.Float32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip))
+        for i in range(64)
+    )
     red0 = cutlass.Float32(llvm.extractvalue(ty, result, [64], loc=loc, ip=ip))
     red1 = cutlass.Float32(llvm.extractvalue(ty, result, [65], loc=loc, ip=ip))
     return vals, red0, red1
@@ -516,8 +539,8 @@ def write_pair_oai_int8_b64_bf16_sm103(
             for q in range(4):
                 o = z_op + 4 * q
                 code.append(
-                    f"mov.b64 xy, {{${o},${o+1}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i0,i1}}, xy;"
-                    f" mov.b64 xy, {{${o+2},${o+3}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i2,i3}}, xy;"
+                    f"mov.b64 xy, {{${o},${o + 1}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i0,i1}}, xy;"
+                    f" mov.b64 xy, {{${o + 2},${o + 3}}}; fma.rn.f32x2 xy, xy, einv2, c_magic; mov.b64 {{i2,i3}}, xy;"
                     f" prmt.b32 i0, i0, i1, 0x0040; prmt.b32 i2, i2, i3, 0x0040; prmt.b32 {dst_p}{q}, i0, i2, 0x5410;"
                 )
         code.append(
@@ -663,7 +686,14 @@ def _combine_int8_b64_bf16_v32(
 class FastCombineInt8B64Bf16Sm103:
     """0-B SMEM deterministic SM103 combine reading per-64-col BF16-scaled INT8 routed outputs."""
 
-    def __init__(self, *, warps: int = 1, wide_st: bool = True, ld_ef: bool = False, bufs: int = 6):
+    def __init__(
+        self,
+        *,
+        warps: int = 1,
+        wide_st: bool = True,
+        ld_ef: bool = False,
+        bufs: int = 6,
+    ):
         if warps not in (1, 2, 4, 8):
             raise ValueError("warps must be 1, 2, 4, or 8")
         if bufs not in (4, 6, 8):
@@ -814,11 +844,23 @@ def fast_combine_int8_b64(
     if out_rows.ndim != 2 or out_rows.size(1) != _DIM:
         raise ValueError(f"Expected out_rows [R, {_DIM}], got {tuple(out_rows.shape)}")
     n_rows = out_rows.size(0)
-    if out_rows.dtype != torch.bfloat16 or not out_rows.is_contiguous() or out_rows.data_ptr() % 16:
+    if (
+        out_rows.dtype != torch.bfloat16
+        or not out_rows.is_contiguous()
+        or out_rows.data_ptr() % 16
+    ):
         raise ValueError("Expected 16-byte aligned contiguous BF16 out_rows [R, 512]")
-    if probs.dtype != torch.float32 or probs.shape != (n_rows, _TOP_K) or not probs.is_contiguous():
+    if (
+        probs.dtype != torch.float32
+        or probs.shape != (n_rows, _TOP_K)
+        or not probs.is_contiguous()
+    ):
         raise ValueError(f"Expected contiguous FP32 probs [{n_rows}, {_TOP_K}]")
-    if pos.dtype != torch.int32 or pos.numel() != n_rows * _TOP_K or not pos.is_contiguous():
+    if (
+        pos.dtype != torch.int32
+        or pos.numel() != n_rows * _TOP_K
+        or not pos.is_contiguous()
+    ):
         raise ValueError(f"Expected contiguous INT32 pos of length {n_rows * _TOP_K}")
 
     if scales is None:
@@ -862,11 +904,18 @@ def fast_combine_int8_b64(
     if n_rows == 0:
         return out_rows
     if m_rows == 0:
-        raise ValueError("Cannot combine non-empty out_rows from empty expert output buffer (M=0)")
+        raise ValueError(
+            "Cannot combine non-empty out_rows from empty expert output buffer (M=0)"
+        )
     if not out_rows.is_cuda or out_rows.device.index != torch.cuda.current_device():
         raise ValueError("Expected tensors on the current CUDA device")
     dev = out_rows.device
-    for t_name, tensor in (("y_q", y_q), ("y_sf", y_sf), ("pos", pos), ("probs", probs)):
+    for t_name, tensor in (
+        ("y_q", y_q),
+        ("y_sf", y_sf),
+        ("pos", pos),
+        ("probs", probs),
+    ):
         if tensor.device != dev:
             raise ValueError(f"Expected {t_name} on {dev}, got {tensor.device}")
     arch = torch.cuda.get_device_capability(dev)

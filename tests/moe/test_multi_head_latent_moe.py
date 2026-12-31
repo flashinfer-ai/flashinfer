@@ -746,3 +746,114 @@ def test_sm100_localized_graph_concurrency_and_release():
     gc.collect()
     torch.cuda.synchronize()
     assert not rt._slot.bufs
+
+
+@pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("heads", [1, 3, 4])
+def test_blackwell_quantized_multi_heads(precision, heads):
+    """SM100/SM103 fused nvfp4/mxfp8 supports arbitrary H >= 1, T=0 shapes, and cross-gain graph replay."""
+    pytest.importorskip("triton")
+    cc = torch.cuda.get_device_capability()
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("requires Blackwell datacenter GPU (SM100/SM103)")
+    from flashinfer.trace.templates.multi_head_latent_moe import (
+        multi_head_latent_moe_trace,
+    )
+
+    problem, reference = _prepared(512, 2048, 256, heads, 129, seed=77 + heads)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization=precision
+    )
+    assert multi_head_latent_moe_trace(weights=weights, return_routing=False) is None
+
+    for a in (x, x[:17] * 2**-16):
+        target, ids, probs = _op(a, reference, bias, 8)
+        result, indices, scores = _op(a, weights, bias, 8)
+        assert torch.isfinite(result).all()
+        assert torch.equal(ids, indices)
+        assert torch.equal(probs, scores)
+        error = (result.float() - target.float()).norm() / target.float().norm()
+        assert error < (0.35 if precision == "nvfp4" else 0.12), error
+
+    empty_out, empty_idx, empty_probs = _op(x[:0], weights, bias, 8)
+    assert empty_out.shape == (0, heads, 512)
+    assert empty_idx.shape == (0, heads, 8) and empty_idx.dtype == torch.int32
+    assert empty_probs.shape == (0, heads, 8) and empty_probs.dtype == torch.float32
+
+    # Single captured CUDA Graph replayed across normal -> tiny -> zero -> normal inputs.
+    static_x, static_b = x[:33].clone(), bias.clone()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        _op(static_x, weights, static_b, 8)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _op(static_x, weights, static_b, 8)
+    for step_x in (
+        x[:33],
+        x[:33] * 2**-16,
+        torch.zeros_like(static_x),
+        x[:33] * 0.5,
+    ):
+        static_x.copy_(step_x)
+        graph.replay()
+        eager = _op(static_x.clone(), weights, static_b.clone(), 8)
+        for got, exp in zip(captured, eager, strict=True):
+            assert torch.equal(got, exp)
+
+
+@pytest.mark.parametrize("precision", ["nvfp4", "mxfp8"])
+def test_blackwell_quantized_internal_compile_keys(precision):
+    """Verify internal _blackwell_fused compile keys (int8_b64 and SM103 emu_tanh)."""
+    pytest.importorskip("triton")
+    cc = torch.cuda.get_device_capability()
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("requires Blackwell datacenter GPU (SM100/SM103)")
+    from flashinfer.fused_moe.multi_head_latent_moe import _blackwell_fused
+
+    problem, reference = _prepared(512, 2048, 256, 2, 129, seed=91)
+    x, router, bias, gate, up, down = problem
+    weights = prepare_multi_head_latent_moe_weights(
+        gate, up, down, router, quantization=precision
+    )
+    target, ref_ids, ref_probs = _op(x, reference, bias, 8)
+    backend = (
+        _blackwell_fused.nvfp4_backend
+        if precision == "nvfp4"
+        else _blackwell_fused.mxfp8_backend
+    )
+    out_i8, idx_i8, probs_i8 = backend.run_full(
+        x,
+        weights.router3,
+        bias,
+        weights.experts,
+        route_scale=SCALE,
+        norm_eps=1e-12,
+        fc2_output_format="int8_b64",
+        deterministic=True,
+    )
+    assert torch.isfinite(out_i8).all()
+    assert torch.equal(idx_i8.view_as(ref_ids), ref_ids)
+    assert torch.equal(probs_i8.view_as(ref_probs), ref_probs)
+    err = (out_i8.float() - target.float()).norm() / target.float().norm()
+    assert err < (0.35 if precision == "nvfp4" else 0.12), err
+
+    if precision == "nvfp4" and cc == (10, 3):
+        out_emu, idx_emu, probs_emu = backend.run_full(
+            x,
+            weights.router3,
+            bias,
+            weights.experts,
+            route_scale=SCALE,
+            norm_eps=1e-12,
+            emu_tanh=True,
+            fc2_output_format="bf16",
+            deterministic=True,
+        )
+        assert torch.isfinite(out_emu).all()
+        assert torch.equal(idx_emu.view_as(ref_ids), ref_ids)
+        assert torch.equal(probs_emu.view_as(ref_probs), ref_probs)
+        err_emu = (out_emu.float() - target.float()).norm() / target.float().norm()
+        assert err_emu < 0.35, err_emu

@@ -164,9 +164,19 @@ def prepare_weights(
     if localize_experts and (backend != "sm100" or quantization != "bf16"):
         raise ValueError("localize_experts requires bf16 weights on SM100")
     if quantization != "bf16":
-        if paired or (heads, experts, dim, inter) != (2, 256, 512, 2048):
+        cc = torch.cuda.get_device_capability(w_gate.device)
+        blackwell_fused = quantization in ("nvfp4", "mxfp8") and cc in (
+            (10, 0),
+            (10, 3),
+        )
+        if (
+            paired
+            or (experts, dim, inter) != (256, 512, 2048)
+            or (not blackwell_fused and heads != 2)
+        ):
             raise ValueError(
-                "quantized experts require H2 E256 D512 I2048 without paired"
+                "quantized experts require E256 D512 I2048 without paired"
+                + ("" if blackwell_fused else " and H2")
             )
         if (
             w_gate.shape != (heads * experts, dim, inter)
@@ -254,16 +264,25 @@ def _check_weights(
     if arch == "sm120" and dim == 512 and inter != 2048:
         raise ValueError("SM120 D=512 requires I=2048")
     if weights.quantization != "bf16":
+        cc = torch.cuda.get_device_capability(device)
+        blackwell_fused = weights.quantization in ("nvfp4", "mxfp8") and cc in (
+            (10, 0),
+            (10, 3),
+        )
         if (
             weights.paired
             or weights.localized_experts is not None
-            or (heads, experts, dim, inter) != (2, 256, 512, 2048)
+            or (experts, dim, inter) != (256, 512, 2048)
+            or (not blackwell_fused and heads != 2)
         ):
             raise ValueError("invalid quantized weight configuration")
         _quantized_module(weights.quantization, device)
         layout = tuple(
             quantized_layout(
-                arch, weights.quantization, gate_bound=len(weights.experts) == 5
+                arch,
+                weights.quantization,
+                gate_bound=len(weights.experts) == 5,
+                heads=heads,
             )
         )
         if len(weights.experts) != len(layout) or any(
@@ -451,8 +470,8 @@ def multi_head_latent_moe(
                 return torch.empty_like(x)
             return (
                 torch.empty_like(x),
-                x.new_empty((0, 2, 8), dtype=torch.int32),
-                x.new_empty((0, 2, 8), dtype=torch.float32),
+                x.new_empty((0, heads, 8), dtype=torch.int32),
+                x.new_empty((0, heads, 8), dtype=torch.float32),
             )
         backend = _quantized_module(weights.quantization, device)
     else:

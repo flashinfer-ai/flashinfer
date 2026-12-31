@@ -116,7 +116,9 @@ def _ld_v8_noalloc(addr, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(8))
+    return tuple(
+        cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
 
 
 @dsl_user_op
@@ -134,7 +136,9 @@ def _ld_v4x2_noalloc(addr, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(8))
+    return tuple(
+        cutlass.Int32(llvm.extractvalue(ty, res, [i], loc=loc, ip=ip)) for i in range(8)
+    )
 
 
 @dsl_user_op
@@ -182,7 +186,10 @@ def _atomic_max_i32_gpu(ptr_addr, val, *, loc=None, ip=None):
     return cutlass.Int32(
         llvm.inline_asm(
             T.i32(),
-            [cutlass.Int64(ptr_addr).ir_value(loc=loc, ip=ip), cutlass.Int32(val).ir_value(loc=loc, ip=ip)],
+            [
+                cutlass.Int64(ptr_addr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+            ],
             "atom.global.relaxed.gpu.max.s32 $0, [$1], $2;",
             "=r,l,r",
             has_side_effects=True,
@@ -199,7 +206,10 @@ def _atomic_add_acqrel_gpu(ptr_addr, val, *, loc=None, ip=None):
     return cutlass.Int32(
         llvm.inline_asm(
             T.i32(),
-            [cutlass.Int64(ptr_addr).ir_value(loc=loc, ip=ip), cutlass.Int32(val).ir_value(loc=loc, ip=ip)],
+            [
+                cutlass.Int64(ptr_addr).ir_value(loc=loc, ip=ip),
+                cutlass.Int32(val).ir_value(loc=loc, ip=ip),
+            ],
             "atom.global.acq_rel.gpu.add.s32 $0, [$1], $2;",
             "=r,l,r",
             has_side_effects=True,
@@ -238,12 +248,18 @@ def _warp_scan_add(v: cutlass.Int32, lane: cutlass.Int32) -> cutlass.Int32:
 
 
 @cute.jit
-def _write_gain_from_peak(peak_bits: cutlass.Int32, bound: cutlass.Float32, mGain: cute.Tensor):
+def _write_gain_from_peak(
+    peak_bits: cutlass.Int32, bound: cutlass.Float32, mGain: cute.Tensor
+):
     peak = _i32_to_f32(peak_bits)
     eff_bound = cutlass.max(bound, cutlass.Float32(1.0))
     a = peak * eff_bound
     exp = _f32_to_i32(a) >> 23
-    shift = cutlass.select_(a <= cutlass.Float32(0.25), cutlass.min(cutlass.Int32(24), cutlass.Int32(126) - exp), cutlass.Int32(0))
+    shift = cutlass.select_(
+        a <= cutlass.Float32(0.25),
+        cutlass.min(cutlass.Int32(24), cutlass.Int32(126) - exp),
+        cutlass.Int32(0),
+    )
     mGain[0] = _i32_to_f32((cutlass.Int32(127) + shift) << 23)
     mGain[1] = _i32_to_f32((cutlass.Int32(127) - shift) << 23)
 
@@ -269,7 +285,9 @@ class FastScanAndProbe:
         x_words: cutlass.Int64,
         stream: cuda.CUstream,
     ):
-        self.kernel(mCnt, mOffs, mEnds, mX, mBound, mPeak, mGain, mDone, x_words).launch(
+        self.kernel(
+            mCnt, mOffs, mEnds, mX, mBound, mPeak, mGain, mDone, x_words
+        ).launch(
             grid=[1, 1, 1],
             block=[_SCAN_THREADS, 1, 1],
             stream=stream,
@@ -347,7 +365,9 @@ class FastScanAndProbe:
                     peak_f = _i32_to_f32(peak_bits)
                     bound = mBound[0]
                     a = peak_f * cutlass.max(bound, cutlass.Float32(1.0))
-                    certified = cutlass.select_(a > cutlass.Float32(0.25), cutlass.Int32(1), cutlass.Int32(0))
+                    certified = cutlass.select_(
+                        a > cutlass.Float32(0.25), cutlass.Int32(1), cutlass.Int32(0)
+                    )
                     mPeak[0] = peak_bits
                     mPeak[1] = certified
                     if certified != 0:
@@ -413,7 +433,9 @@ class GainFallback:
             # Tail words if x_words is not divisible by 4 (only happens for tiny unit tests).
             tail_base = vec_words << 2
             if bidx == 0 and tail_base + tidx < x_words:
-                local_max = cutlass.max(local_max, _bf16x2_abs_or_inf_bits(mX[tail_base + tidx]))
+                local_max = cutlass.max(
+                    local_max, _bf16x2_abs_or_inf_bits(mX[tail_base + tidx])
+                )
 
             local_max = cute.arch.warp_redux_sync(local_max, "max")
             if lane == 0:
@@ -464,7 +486,9 @@ def _encode_nvfp4_block_lut(words, gain, lut_addr, *, loc=None, ip=None):
         "mov.b64 factor, {c32, c32}; mov.b64 gpair, {$11, $11};",
     ]
     for i in range(8):
-        code.append(f"shl.b32 h{2 * i}, ${3 + i}, 16; and.b32 h{2 * i + 1}, ${3 + i}, 0xffff0000;")
+        code.append(
+            f"shl.b32 h{2 * i}, ${3 + i}, 16; and.b32 h{2 * i + 1}, ${3 + i}, 0xffff0000;"
+        )
     for i in range(0, 16, 2):
         pair = f"{{h{i},h{i + 1}}}"
         code.append(
@@ -485,7 +509,9 @@ def _encode_nvfp4_block_lut(words, gain, lut_addr, *, loc=None, ip=None):
     )
     for i in range(0, 16, 2):
         pair = f"{{h{i},h{i + 1}}}"
-        code.append(f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;")
+        code.append(
+            f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;"
+        )
         code.append(f"cvt.rn.satfinite.e2m1x2.f32 n{(i // 2) % 4}, h{i + 1}, h{i};")
         if i == 6:
             code.append("mov.b32 $0, {n0,n1,n2,n3};")
@@ -496,7 +522,10 @@ def _encode_nvfp4_block_lut(words, gain, lut_addr, *, loc=None, ip=None):
     result = llvm.inline_asm(
         llvm.StructType.get_literal([ty] * 3),
         [w.ir_value(loc=loc, ip=ip) for w in words]
-        + [gain.ir_value(loc=loc, ip=ip), cutlass.Int32(lut_addr).ir_value(loc=loc, ip=ip)],
+        + [
+            gain.ir_value(loc=loc, ip=ip),
+            cutlass.Int32(lut_addr).ir_value(loc=loc, ip=ip),
+        ],
         " ".join(code),
         "=r,=r,=r," + ",".join(["r"] * 8) + ",f,r",
         has_side_effects=False,
@@ -505,7 +534,10 @@ def _encode_nvfp4_block_lut(words, gain, lut_addr, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(3))
+    return tuple(
+        cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip))
+        for i in range(3)
+    )
 
 
 _MXFP8_MIN_EXP = 127 - 22
@@ -521,7 +553,9 @@ def _encode_mxfp8_half(words, *, loc=None, ip=None):
         ".reg .b32 bits, exponent; .reg .b16 small<2>; .reg .b64 factor, pair;",
     ]
     for i in range(8):
-        code.append(f"shl.b32 h{2 * i}, ${5 + i}, 16; and.b32 h{2 * i + 1}, ${5 + i}, 0xffff0000;")
+        code.append(
+            f"shl.b32 h{2 * i}, ${5 + i}, 16; and.b32 h{2 * i + 1}, ${5 + i}, 0xffff0000;"
+        )
     ops, peak = _tree_max([f"h{i}" for i in range(16)])
     code.extend(ops)
     code.extend(
@@ -536,7 +570,9 @@ def _encode_mxfp8_half(words, *, loc=None, ip=None):
     )
     for i in range(0, 16, 2):
         pair = f"{{h{i},h{i + 1}}}"
-        code.append(f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;")
+        code.append(
+            f"mov.b64 pair, {pair}; mul.rn.f32x2 pair, pair, factor; mov.b64 {pair}, pair;"
+        )
         code.append(f"cvt.rn.satfinite.e4m3x2.f32 small{i // 2 % 2}, h{i + 1}, h{i};")
         if i % 4 == 2:
             code.append(f"mov.b32 ${i // 4}, {{small0,small1}};")
@@ -553,7 +589,10 @@ def _encode_mxfp8_half(words, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip)) for i in range(5))
+    return tuple(
+        cutlass.Int32(llvm.extractvalue(ty, result, [i], loc=loc, ip=ip))
+        for i in range(5)
+    )
 
 
 class FusedPlanQuantizeFanoutNvfp4:
@@ -567,8 +606,8 @@ class FusedPlanQuantizeFanoutNvfp4:
         warps: int = _WARPS,
         use_lut: bool = True,
     ):
-        if heads not in (2, 4):
-            raise ValueError("Expected HP8 (2 local heads) or HP4 (4 local heads)")
+        if heads < 1:
+            raise ValueError(f"heads must be >= 1, got {heads}")
         if warps not in (4, 8):
             raise ValueError("warps must be 4 or 8")
         self.heads = heads
@@ -591,7 +630,9 @@ class FusedPlanQuantizeFanoutNvfp4:
         stream: cuda.CUstream,
     ):
         blocks = (n_rows + self.warps - 1) // self.warps
-        self.kernel(mX, mGain, mIdx, mRank, mOffs, mPos, mGrouped, mScales, n_rows).launch(
+        self.kernel(
+            mX, mGain, mIdx, mRank, mOffs, mPos, mGrouped, mScales, n_rows
+        ).launch(
             grid=[blocks, 1, 1],
             block=[_LANES, self.warps, 1],
             stream=stream,
@@ -633,7 +674,12 @@ class FusedPlanQuantizeFanoutNvfp4:
                 s_idx = cutlass.Int64(row) * _TOP_K + lane
                 e = mIdx[s_idx]
                 rk = mRank[s_idx]
-                h = row & (self.heads - 1)
+                if cutlass.const_expr(self.heads == 1):
+                    h = cutlass.Int32(0)
+                elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+                    h = row & (self.heads - 1)
+                else:
+                    h = row % self.heads
                 slot = mOffs[h * _EXPERTS + e] + rk
                 _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
             gain = mGain[0]
@@ -670,8 +716,8 @@ class FusedPlanQuantizeFanoutMxfp8:
         wide_ld: bool = True,
         warps: int = _WARPS,
     ):
-        if heads not in (2, 4):
-            raise ValueError("Expected HP8 (2 local heads) or HP4 (4 local heads)")
+        if heads < 1:
+            raise ValueError(f"heads must be >= 1, got {heads}")
         if warps not in (4, 8):
             raise ValueError("warps must be 4 or 8")
         self.heads = heads
@@ -720,7 +766,12 @@ class FusedPlanQuantizeFanoutMxfp8:
                 s_idx = cutlass.Int64(row) * _TOP_K + lane
                 e = mIdx[s_idx]
                 rk = mRank[s_idx]
-                h = row & (self.heads - 1)
+                if cutlass.const_expr(self.heads == 1):
+                    h = cutlass.Int32(0)
+                elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+                    h = row & (self.heads - 1)
+                else:
+                    h = row % self.heads
                 slot = mOffs[h * _EXPERTS + e] + rk
                 _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
             x_addr = mX.iterator.toint() + (cutlass.Int64(row) * _LANES + lane) * 32
@@ -821,7 +872,9 @@ def _compile_fused_fanout(
     mX = cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int64(),), assumed_align=x_align
     )
-    mGain = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (2,), assumed_align=4)
+    mGain = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (2,), assumed_align=4
+    )
     i32_64 = lambda: cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int64(),), assumed_align=4
     )
@@ -959,7 +1012,11 @@ def fast_scan_and_gain(
     bm: int = _BLOCK,
 ) -> None:
     """Compute direct padded offs/ends and exact NVFP4 global gain (zero Triton / zero searchsorted)."""
-    if flat_x.dtype != torch.bfloat16 or not flat_x.is_contiguous() or flat_x.data_ptr() % 16:
+    if (
+        flat_x.dtype != torch.bfloat16
+        or not flat_x.is_contiguous()
+        or flat_x.data_ptr() % 16
+    ):
         raise ValueError("Expected 16-byte aligned contiguous BF16 flat_x")
     if flat_x.numel() % 2:
         raise ValueError("Expected even number of BF16 elements")
@@ -1027,7 +1084,11 @@ def fast_plan_quantize_fanout_nvfp4(
     n_rows = flat_x.size(0)
     if n_rows == 0:
         return
-    device = flat_x.device.index if flat_x.device.index is not None else torch.cuda.current_device()
+    device = (
+        flat_x.device.index
+        if flat_x.device.index is not None
+        else torch.cuda.current_device()
+    )
     arch = torch.cuda.get_device_capability(device)
     if arch not in ((10, 0), (10, 3)):
         raise ValueError("Expected SM100 or SM103")
@@ -1066,7 +1127,11 @@ def fast_plan_quantize_fanout_mxfp8(
     n_rows = flat_x.size(0)
     if n_rows == 0:
         return
-    device = flat_x.device.index if flat_x.device.index is not None else torch.cuda.current_device()
+    device = (
+        flat_x.device.index
+        if flat_x.device.index is not None
+        else torch.cuda.current_device()
+    )
     arch = torch.cuda.get_device_capability(device)
     if arch not in ((10, 0), (10, 3)):
         raise ValueError("Expected SM100 or SM103")

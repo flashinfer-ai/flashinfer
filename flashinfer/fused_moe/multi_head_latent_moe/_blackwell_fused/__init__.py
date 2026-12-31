@@ -33,13 +33,11 @@ from ._nvfp4_gather4 import (
     fast_quantize_gather4_nvfp4,
 )
 from ._nvfp4_n256_tanh import GroupedNvfp4N256Tanh
-from ._primitives import _EVICT_NORMAL, _pack_grouped, pack_grouped_n256
+from ._primitives import _pack_grouped, pack_grouped_n256
 from ._router import fast_route_rank
 
 BLOCK_M = 128
-_HEADS = 2
 _EXPERTS = 256
-_GROUPS = _HEADS * _EXPERTS
 _DIM = 512
 _INTER = 2048
 _TOP_K = 8
@@ -71,7 +69,23 @@ class _WriteTmaDescKernel:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            mOut, w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15
+            mOut,
+            w0,
+            w1,
+            w2,
+            w3,
+            w4,
+            w5,
+            w6,
+            w7,
+            w8,
+            w9,
+            w10,
+            w11,
+            w12,
+            w13,
+            w14,
+            w15,
         ).launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream)
 
     @cute.kernel
@@ -117,7 +131,9 @@ class _WriteTmaDescKernel:
 
 @functools.cache
 def _compile_write_tma_desc(arch: tuple[int, int]):
-    out_t = cute.runtime.make_fake_compact_tensor(cutlass.Int64, (16,), assumed_align=64)
+    out_t = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int64, (16,), assumed_align=64
+    )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
         _WriteTmaDescKernel(),
@@ -128,27 +144,41 @@ def _compile_write_tma_desc(arch: tuple[int, int]):
     )
 
 
-def _write_tma_desc_graph_safe(raw: bytes, device: torch.device, arch: tuple[int, int]) -> torch.Tensor:
+def _write_tma_desc_graph_safe(
+    raw: bytes, device: torch.device, arch: tuple[int, int]
+) -> torch.Tensor:
     words = struct.unpack("<16q", raw)
     desc = torch.empty(16, dtype=torch.int64, device=device)
     _compile_write_tma_desc(arch)(desc, *words)
     return desc
 
 
-def _unpack_reference(b1: torch.Tensor, s1: torch.Tensor, b2: torch.Tensor, s2: torch.Tensor, *, nv: bool):
+def _unpack_reference(
+    b1: torch.Tensor,
+    s1: torch.Tensor,
+    b2: torch.Tensor,
+    s2: torch.Tensor,
+    *,
+    nv: bool,
+):
     block, pack = (16, 2) if nv else (32, 1)
+    groups = b1.shape[0] // (2 * _INTER)
 
     def compact(scales: torch.Tensor, n: int, k: int) -> torch.Tensor:
-        return scales.view(torch.uint8).permute(0, 3, 2, 1, 4).reshape(_GROUPS, n, k // block)
+        return (
+            scales.view(torch.uint8)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(groups, n, k // block)
+        )
 
-    paired = b1.view(torch.uint8).view(_GROUPS, 2 * _INTER, _DIM // pack)
+    paired = b1.view(torch.uint8).view(groups, 2 * _INTER, _DIM // pack)
     scales = compact(s1, 2 * _INTER, _DIM)
     return (
         paired[:, 0::2].contiguous(),
         scales[:, 0::2].contiguous(),
         paired[:, 1::2].contiguous(),
         scales[:, 1::2].contiguous(),
-        b2.view(torch.uint8).view(_GROUPS, _DIM, _INTER // pack),
+        b2.view(torch.uint8).view(groups, _DIM, _INTER // pack),
         compact(s2, _DIM, _INTER),
     )
 
@@ -164,7 +194,9 @@ def _compile_nvfp4_sm103(
     deterministic: bool,
 ):
     out_int8 = fc2_output_format == "int8_b64"
-    desc_t = cute.runtime.make_fake_compact_tensor(cutlass.Int64, (16,), assumed_align=64)
+    desc_t = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int64, (16,), assumed_align=64
+    )
     i32_64 = lambda: cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int64(),), assumed_align=16
     )
@@ -174,7 +206,9 @@ def _compile_nvfp4_sm103(
     i32_vec = lambda: cute.runtime.make_fake_compact_tensor(
         cutlass.Int32, (cute.sym_int(),), assumed_align=4
     )
-    gain_t = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (2,), assumed_align=4)
+    gain_t = cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32, (2,), assumed_align=4
+    )
     out_t = cute.runtime.make_fake_compact_tensor(
         cutlass.Uint8 if out_int8 else cutlass.BFloat16,
         (cute.sym_int64(),),
@@ -184,12 +218,8 @@ def _compile_nvfp4_sm103(
     kernel = GroupedNvfp4K96TanhPipeGather4(
         _DIM,
         _INTER,
-        x_hint=_EVICT_NORMAL,
-        interleave_strips=True,
-        unroll_g4=16,
         out_int8=out_int8,
-        hybrid_pairs=(3, 7, 11, 15) if emu_tanh else (),
-        poly_deg=9,
+        emu_tanh=emu_tanh,
     )
     return cute.compile(
         kernel,
@@ -220,7 +250,9 @@ def _compile_nvfp4_sm100(
     out_int8 = fc2_output_format == "int8_b64"
 
     def tensor(dtype, extent, align=16):
-        return cute.runtime.make_fake_compact_tensor(dtype, (extent,), assumed_align=align)
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (extent,), assumed_align=align
+        )
 
     def bulk():
         return tensor(cutlass.Int32, cute.sym_int64(divisibility=32))
@@ -245,7 +277,11 @@ def _compile_nvfp4_sm100(
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
-        kernel, *args, cutlass.Int32(1), stream, options="--enable-tvm-ffi --opt-level 3"
+        kernel,
+        *args,
+        cutlass.Int32(1),
+        stream,
+        options="--enable-tvm-ffi --opt-level 3",
     )
 
 
@@ -255,7 +291,9 @@ class _Nvfp4Backend:
     @staticmethod
     def prepare_weights(w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor):
         b1, s1, b2, s2, bound = _nvfp4.prepare_weights(w_gate, w_up, w_down)
-        wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf = _unpack_reference(b1, s1, b2, s2, nv=True)
+        wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf = _unpack_reference(
+            b1, s1, b2, s2, nv=True
+        )
         pb1, ps1, pb2, ps2 = pack_grouped_n256(wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf)
         return (
             pb1.view(torch.uint8).view(b1.shape),
@@ -286,18 +324,21 @@ class _Nvfp4Backend:
             raise ValueError("emu_tanh and deterministic must be bools")
         out_int8 = fc2_output_format == "int8_b64"
         tokens, heads, dim = x.shape
+        groups = heads * _EXPERTS
         device = x.device
         arch = torch.cuda.get_device_capability(device)
         if arch not in ((10, 0), (10, 3)):
             raise ValueError(f"Expected SM100 or SM103 device, got {arch}")
 
         b1, s1, b2, s2, bound = experts
-        w_i32 = tuple(w.view(torch.uint8).view(torch.int32).view(-1) for w in (b1, s1, b2, s2))
+        w_i32 = tuple(
+            w.view(torch.uint8).view(torch.int32).view(-1) for w in (b1, s1, b2, s2)
+        )
         rows = tokens * heads * _TOP_K
-        capacity = _plan_cute.max_sorted_rows(rows, _GROUPS, BLOCK_M)
+        capacity = _plan_cute.max_sorted_rows(rows, groups, BLOCK_M)
         sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
 
-        counts = torch.zeros(_GROUPS, dtype=torch.int32, device=device)
+        counts = torch.zeros(groups, dtype=torch.int32, device=device)
         ranks = torch.empty(rows, dtype=torch.int32, device=device)
         idx = torch.empty(rows, dtype=torch.int32, device=device)
         probs = torch.empty(rows, dtype=torch.float32, device=device)
@@ -311,12 +352,11 @@ class _Nvfp4Backend:
             probs,
             route_scale=route_scale,
             norm_eps=norm_eps,
-            safe_bias=False,
         )
 
         flat = x.view(-1, dim)
-        offs = torch.empty(_GROUPS, dtype=torch.int32, device=device)
-        ends = torch.empty(_GROUPS, dtype=torch.int32, device=device)
+        offs = torch.empty(groups, dtype=torch.int32, device=device)
+        ends = torch.empty(groups, dtype=torch.int32, device=device)
         gain = torch.empty(2, dtype=torch.float32, device=device)
         peak_buf = torch.empty(2, dtype=torch.int32, device=device)
         done_buf = torch.empty(1, dtype=torch.int32, device=device)
@@ -325,15 +365,15 @@ class _Nvfp4Backend:
 
         pos = torch.empty(rows, dtype=torch.int32, device=device)
         counter = torch.zeros(1, dtype=torch.int32, device=device)
-        if out_int8:
-            y_buf = torch.empty((capacity * INT8_OUT_ROW_BYTES,), dtype=torch.uint8, device=device)
-        else:
-            y_buf = torch.empty((capacity, dim), dtype=torch.bfloat16, device=device)
 
         if arch == (10, 3):
             src = torch.zeros(capacity, dtype=torch.int32, device=device)
-            q_src = torch.empty((tokens * heads, dim // 2), dtype=torch.uint8, device=device)
-            q_sf = torch.empty((tokens * heads, dim // 16), dtype=torch.uint8, device=device)
+            q_src = torch.empty(
+                (tokens * heads, dim // 2), dtype=torch.uint8, device=device
+            )
+            q_sf = torch.empty(
+                (tokens * heads, dim // 16), dtype=torch.uint8, device=device
+            )
             fast_quantize_gather4_nvfp4(
                 flat,
                 gain,
@@ -346,13 +386,23 @@ class _Nvfp4Backend:
                 q_sf,
                 heads=heads,
                 warps=8,
-                use_lut=False,
-                direct_u8_sf=True,
             )
             del ranks, offs
-            raw = encode_nvfp4_gather4_tma_bytes(q_src.data_ptr(), max(int(q_src.shape[0]), 1))
+            if out_int8:
+                y_buf = torch.empty(
+                    (capacity * INT8_OUT_ROW_BYTES,), dtype=torch.uint8, device=device
+                )
+            else:
+                y_buf = torch.empty(
+                    (capacity, dim), dtype=torch.bfloat16, device=device
+                )
+            raw = encode_nvfp4_gather4_tma_bytes(
+                q_src.data_ptr(), max(int(q_src.shape[0]), 1)
+            )
             x_desc = _write_tma_desc_graph_safe(raw, device, arch)
-            kernel = _compile_nvfp4_sm103(arch, fc2_output_format, emu_tanh, deterministic)
+            kernel = _compile_nvfp4_sm103(
+                arch, fc2_output_format, emu_tanh, deterministic
+            )
             kernel(
                 x_desc,
                 src,
@@ -365,7 +415,7 @@ class _Nvfp4Backend:
                 y_buf.view(-1),
                 sms,
             )
-            del x_desc, src, q_src, q_sf, counts
+            del x_desc, src, q_src, q_sf, counts, ends, counter, gain
         else:
             del counts
             q = torch.zeros((capacity, dim // 2), dtype=torch.uint8, device=device)
@@ -384,6 +434,14 @@ class _Nvfp4Backend:
                 use_lut=True,
             )
             del ranks, offs
+            if out_int8:
+                y_buf = torch.empty(
+                    (capacity * INT8_OUT_ROW_BYTES,), dtype=torch.uint8, device=device
+                )
+            else:
+                y_buf = torch.empty(
+                    (capacity, dim), dtype=torch.bfloat16, device=device
+                )
             kernel = _compile_nvfp4_sm100(arch, fc2_output_format, deterministic)
             kernel(
                 q.view(torch.int32).view(-1),
@@ -395,7 +453,7 @@ class _Nvfp4Backend:
                 y_buf.view(-1),
                 sms,
             )
-            del q, sf
+            del q, sf, ends, counter, gain
 
         out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
         if out_int8:
@@ -433,7 +491,9 @@ def _compile_mxfp8_sm100(
     out_int8 = fc2_output_format == "int8_b64"
 
     def tensor(dtype, extent, align=16):
-        return cute.runtime.make_fake_compact_tensor(dtype, (extent,), assumed_align=align)
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (extent,), assumed_align=align
+        )
 
     def bulk():
         return tensor(cutlass.Int32, cute.sym_int64(divisibility=32))
@@ -491,7 +551,9 @@ class _Mxfp8Backend:
     @staticmethod
     def prepare_weights(w_gate: torch.Tensor, w_up: torch.Tensor, w_down: torch.Tensor):
         b1, s1, b2, s2 = _mxfp8.prepare_weights(w_gate, w_up, w_down)
-        wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf = _unpack_reference(b1, s1, b2, s2, nv=False)
+        wg_q, wg_sf, wu_q, wu_sf, w2_q, w2_sf = _unpack_reference(
+            b1, s1, b2, s2, nv=False
+        )
         pb1, ps1, pb2, ps2 = _pack_grouped(
             wg_q,
             wg_sf,
@@ -533,17 +595,20 @@ class _Mxfp8Backend:
             raise ValueError("deterministic must be a bool")
         out_int8 = fc2_output_format == "int8_b64"
         tokens, heads, dim = x.shape
+        groups = heads * _EXPERTS
         device = x.device
         arch = torch.cuda.get_device_capability(device)
         if arch not in ((10, 0), (10, 3)):
             raise ValueError(f"Expected SM100 or SM103 device, got {arch}")
 
-        w_i32 = tuple(w.view(torch.uint8).view(torch.int32).view(-1) for w in experts[:4])
+        w_i32 = tuple(
+            w.view(torch.uint8).view(torch.int32).view(-1) for w in experts[:4]
+        )
         rows = tokens * heads * _TOP_K
-        capacity = _plan_cute.max_sorted_rows(rows, _GROUPS, BLOCK_M)
+        capacity = _plan_cute.max_sorted_rows(rows, groups, BLOCK_M)
         sms = torch.cuda.get_device_properties(device).multi_processor_count // 2 * 2
 
-        counts = torch.zeros(_GROUPS, dtype=torch.int32, device=device)
+        counts = torch.zeros(groups, dtype=torch.int32, device=device)
         ranks = torch.empty(rows, dtype=torch.int32, device=device)
         idx = torch.empty(rows, dtype=torch.int32, device=device)
         probs = torch.empty(rows, dtype=torch.float32, device=device)
@@ -557,26 +622,23 @@ class _Mxfp8Backend:
             probs,
             route_scale=route_scale,
             norm_eps=norm_eps,
-            safe_bias=False,
         )
 
         flat = x.view(-1, dim)
-        offs = torch.empty(_GROUPS, dtype=torch.int32, device=device)
-        ends = torch.empty(_GROUPS, dtype=torch.int32, device=device)
+        offs = torch.empty(groups, dtype=torch.int32, device=device)
+        ends = torch.empty(groups, dtype=torch.int32, device=device)
         fast_scan(counts, offs, ends)
         del counts
 
         pos = torch.empty(rows, dtype=torch.int32, device=device)
         counter = torch.zeros(1, dtype=torch.int32, device=device)
-        if out_int8:
-            y_buf = torch.empty((capacity * INT8_OUT_ROW_BYTES,), dtype=torch.uint8, device=device)
-        else:
-            y_buf = torch.empty((capacity, dim), dtype=torch.bfloat16, device=device)
 
         if arch == (10, 3):
             src = torch.zeros(capacity, dtype=torch.int32, device=device)
             q_src = torch.empty((tokens * heads, dim), dtype=torch.uint8, device=device)
-            q_sf = torch.empty((tokens * heads, dim // 32), dtype=torch.uint8, device=device)
+            q_sf = torch.empty(
+                (tokens * heads, dim // 32), dtype=torch.uint8, device=device
+            )
             fast_quantize_gather4_mxfp8(
                 flat,
                 idx,
@@ -590,7 +652,17 @@ class _Mxfp8Backend:
                 warps=8,
             )
             del ranks, offs
-            raw = encode_mxfp8_gather4_tma_bytes(q_src.data_ptr(), max(int(q_src.shape[0]), 1))
+            if out_int8:
+                y_buf = torch.empty(
+                    (capacity * INT8_OUT_ROW_BYTES,), dtype=torch.uint8, device=device
+                )
+            else:
+                y_buf = torch.empty(
+                    (capacity, dim), dtype=torch.bfloat16, device=device
+                )
+            raw = encode_mxfp8_gather4_tma_bytes(
+                q_src.data_ptr(), max(int(q_src.shape[0]), 1)
+            )
             x_desc = _write_tma_desc_graph_safe(raw, device, arch)
             kernel = _compile_mxfp8_sm103(arch, fc2_output_format, deterministic)
             kernel(
@@ -604,7 +676,7 @@ class _Mxfp8Backend:
                 y_buf.view(-1),
                 sms,
             )
-            del x_desc, src, q_src, q_sf
+            del x_desc, src, q_src, q_sf, ends, counter
         else:
             q = torch.zeros((capacity, dim), dtype=torch.uint8, device=device)
             sf = torch.zeros((capacity, dim // 32), dtype=torch.uint8, device=device)
@@ -620,6 +692,14 @@ class _Mxfp8Backend:
                 warps=8,
             )
             del ranks, offs
+            if out_int8:
+                y_buf = torch.empty(
+                    (capacity * INT8_OUT_ROW_BYTES,), dtype=torch.uint8, device=device
+                )
+            else:
+                y_buf = torch.empty(
+                    (capacity, dim), dtype=torch.bfloat16, device=device
+                )
             kernel = _compile_mxfp8_sm100(arch, fc2_output_format, deterministic)
             kernel(
                 q.view(torch.int32).view(-1),
@@ -632,7 +712,7 @@ class _Mxfp8Backend:
                 0,
                 sms,
             )
-            del q, sf
+            del q, sf, ends, counter
 
         out = torch.empty((tokens * heads, dim), dtype=torch.bfloat16, device=device)
         if out_int8:

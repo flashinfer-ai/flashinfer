@@ -143,6 +143,8 @@ def multi_head_latent_moe_trace(*, weights, return_routing=False, **kwargs):
     backend = weights.backend
     precision = getattr(weights, "quantization", "bf16")
     if precision != "bf16":
+        if weights.router3.shape[1] != 2:
+            return None
         backend = f"{backend}_{precision}"
         if backend == "sm120_fp8" and len(weights.experts) == 5:
             backend += "_bound"

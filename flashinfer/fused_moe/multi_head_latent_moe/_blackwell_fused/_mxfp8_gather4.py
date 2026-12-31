@@ -84,7 +84,6 @@ from ._primitives import _ld_shared_v4_s32
 from ._nvfp4_gather4 import (
     _GATHER4_BYTES,
     _GATHER4_GROUPS,
-    _TENSORMAP_WORDS,
     _tensormap_to_bytes,
     prefetch_tensormap_global,
     transfer_gather4_2cta,
@@ -117,7 +116,10 @@ def _try_peek_ready(bar_addr, phase, *, loc=None, ip=None):
     return Int32(
         llvm.inline_asm(
             T.i32(),
-            [Int32(bar_addr).ir_value(loc=loc, ip=ip), Int32(phase).ir_value(loc=loc, ip=ip)],
+            [
+                Int32(bar_addr).ir_value(loc=loc, ip=ip),
+                Int32(phase).ir_value(loc=loc, ip=ip),
+            ],
             "{ .reg .pred done; mbarrier.test_wait.parity.acquire.cta.shared::cta.b64 done, [$1], $2; selp.s32 $0, 1, 0, done; }",
             "=r,r,r",
             has_side_effects=True,
@@ -132,7 +134,9 @@ def _try_peek_ready(bar_addr, phase, *, loc=None, ip=None):
 def encode_mxfp8_gather4_tma_bytes(data_ptr: int, n_rows: int) -> bytes:
     """Encode an SM103 2D SWIZZLE_128B box=(128,1) 128-byte CUtensorMap for MXFP8 tile::gather4."""
     if data_ptr % 16 != 0:
-        raise ValueError(f"q_src base pointer must be 16-byte aligned, got 0x{data_ptr:x}")
+        raise ValueError(
+            f"q_src base pointer must be 16-byte aligned, got 0x{data_ptr:x}"
+        )
     if n_rows < 1:
         raise ValueError(f"n_rows must be >= 1 for TMA tensor map, got {n_rows}")
     err, tmap = cuda.cuTensorMapEncodeTiled(
@@ -153,46 +157,12 @@ def encode_mxfp8_gather4_tma_bytes(data_ptr: int, n_rows: int) -> bytes:
     return _tensormap_to_bytes(tmap)
 
 
-def make_mxfp8_gather4_desc(
-    q_src: torch.Tensor,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Build or update a 128-byte device-resident CUtensorMap (int64[16]) for q_src [n_rows, 512].
-
-    Safe to pre-build before CUDA graph capture; caller must keep ``q_src`` alive across replays.
-    """
-    if q_src.dtype != torch.uint8 or q_src.ndim != 2 or q_src.shape[1] != _ROW_BYTES:
-        raise ValueError(
-            f"Expected contiguous uint8 [n_rows, {_ROW_BYTES}], got {q_src.dtype} {tuple(q_src.shape)}"
-        )
-    if not q_src.is_contiguous() or not q_src.is_cuda:
-        raise ValueError("q_src must be a contiguous CUDA tensor")
-    raw = encode_mxfp8_gather4_tma_bytes(q_src.data_ptr(), max(int(q_src.shape[0]), 1))
-    host = torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(torch.int64)
-    if out is None:
-        out = torch.empty(_TENSORMAP_WORDS, dtype=torch.int64, device=q_src.device)
-    else:
-        if (
-            out.dtype != torch.int64
-            or out.shape != (_TENSORMAP_WORDS,)
-            or not out.is_contiguous()
-            or out.device != q_src.device
-        ):
-            raise ValueError(
-                f"out must be a contiguous int64[{_TENSORMAP_WORDS}] tensor on the same CUDA device as q_src"
-            )
-    if out.data_ptr() % 64 != 0:
-        raise RuntimeError(f"TMA descriptor buffer not 64B-aligned: 0x{out.data_ptr():x}")
-    out.copy_(host)
-    return out
-
-
 class FastQuantizeGather4Mxfp8:
     """1-pass linear MXFP8 E8M0 block-32 quantize + mPos + compact 4B mSrc inverse scatter."""
 
     def __init__(self, heads: int, *, wide_ld: bool = True, warps: int = _WARPS):
-        if heads not in (2, 4):
-            raise ValueError("Expected HP8 (2 local heads) or HP4 (4 local heads)")
+        if heads < 1:
+            raise ValueError(f"heads must be >= 1, got {heads}")
         if warps not in (4, 8):
             raise ValueError("warps must be 4 or 8")
         self.heads = heads
@@ -241,7 +211,12 @@ class FastQuantizeGather4Mxfp8:
                 s_idx = Int64(row) * _TOP_K + lane
                 e = mIdx[s_idx]
                 rk = mRank[s_idx]
-                h = row & (self.heads - 1)
+                if cutlass.const_expr(self.heads == 1):
+                    h = Int32(0)
+                elif cutlass.const_expr((self.heads & (self.heads - 1)) == 0):
+                    h = row & (self.heads - 1)
+                else:
+                    h = row % self.heads
                 slot = mOffs[h * _EXPERTS + e] + rk
                 _st_u32_noalloc(mPos.iterator.toint() + s_idx * 4, slot)
                 _st_u32_noalloc(mSrc.iterator.toint() + Int64(slot) * 4, row)
@@ -256,7 +231,11 @@ class FastQuantizeGather4Mxfp8:
             _st_v4_noalloc(q_addr, p0, p1, p2, p3)
             # Adjacent lane pairs share one E8M0 scale byte; even lanes write one coalesced 16B span.
             if (lane & 1) == 0:
-                sf_addr = mQScales.iterator.toint() + Int64(row) * _SF_ROW_BYTES + Int64(lane >> 1)
+                sf_addr = (
+                    mQScales.iterator.toint()
+                    + Int64(row) * _SF_ROW_BYTES
+                    + Int64(lane >> 1)
+                )
                 _st_u8_noalloc(sf_addr, exp_byte & Int32(0xFF))
 
 
@@ -299,9 +278,13 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             out_int8=out_int8,
         )
         if unroll_g4 not in (4, 8, 16, 32):
-            raise ValueError(f"unroll_g4 must be one of (4, 8, 16, 32), got {unroll_g4}")
+            raise ValueError(
+                f"unroll_g4 must be one of (4, 8, 16, 32), got {unroll_g4}"
+            )
         if pf_clusters not in (1, 2, 4, 8):
-            raise ValueError(f"pf_clusters must be one of (1, 2, 4, 8), got {pf_clusters}")
+            raise ValueError(
+                f"pf_clusters must be one of (1, 2, 4, 8), got {pf_clusters}"
+            )
         if pf_mode not in ("e0", "cluster"):
             raise ValueError(f"pf_mode must be 'e0' or 'cluster', got {pf_mode!r}")
         if not (1 <= fc1_to_fc2_pf <= 8):
@@ -339,16 +322,24 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         b2, s2 = self._weights(mB2, mS2, self.down_n)
         op = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.TWO)
         shape = (_K_BYTES, self.down_n, cute.size(mB2) // (self.down_n * 32))
-        view = cute.make_tensor(cute.recast_ptr(mB2.iterator, dtype=Uint8), cute.make_layout(shape))
+        view = cute.make_tensor(
+            cute.recast_ptr(mB2.iterator, dtype=Uint8), cute.make_layout(shape)
+        )
         box = (_K_BYTES, 64, 2)
-        dest = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout(box))
+        dest = cute.make_composed_layout(
+            cute.make_swizzle(3, 4, 3), 0, cute.make_layout(box)
+        )
         nt, _ = cpasync.make_tiled_tma_atom(op, view, dest, box)
         sshape = (128, 8, cute.size(mS2) // 256)
         sbox = (128, 4, 2)
-        sview = cute.make_tensor(cute.recast_ptr(mS2.iterator, dtype=Uint8), cute.make_layout(sshape))
+        sview = cute.make_tensor(
+            cute.recast_ptr(mS2.iterator, dtype=Uint8), cute.make_layout(sshape)
+        )
         ns, _ = cpasync.make_tiled_tma_atom(op, sview, cute.make_layout(sbox), sbox)
 
-        self.init_queue(mCounter).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+        self.init_queue(mCounter).launch(
+            grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+        )
         self.kernel_gather4(
             Int32(self.stages - 1),
             mXDesc,
@@ -396,10 +387,16 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         lane = cute.arch.lane_idx()
         rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         smem = cutlass.memory.SmemAllocator()
-        buf = smem.allocate_tensor(Uint8, cute.make_layout((self.storage,)), byte_alignment=1024)
+        buf = smem.allocate_tensor(
+            Uint8, cute.make_layout((self.storage,)), byte_alignment=1024
+        )
         base = shared_address(buf.iterator)
-        bar = smem.allocate_tensor(Int64, cute.make_layout((len(self.counts),)), byte_alignment=16).iterator
-        meta = smem.allocate_tensor(Int32, cute.make_layout((self.meta_words + 2,)), byte_alignment=16)
+        bar = smem.allocate_tensor(
+            Int64, cute.make_layout((len(self.counts),)), byte_alignment=16
+        ).iterator
+        meta = smem.allocate_tensor(
+            Int32, cute.make_layout((self.meta_words + 2,)), byte_alignment=16
+        )
         s_src = smem.allocate_tensor(Int32, cute.make_layout((_M,)), byte_alignment=16)
         s_src_addr = shared_address(s_src.iterator)
         holder = shared_address(meta.iterator + self.meta_words + 1)
@@ -484,7 +481,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                 with cute.arch.elect_one():
                     self._compute(ring_mask, base, tbase, bar, meta, Int32(3) << rank)
         else:
-            self._epilogue(None, None, mOut, base, tbase, bar, meta, warp, lane, rank & ~1, rows)
+            self._epilogue(
+                None, None, mOut, base, tbase, bar, meta, warp, lane, rank & ~1, rows
+            )
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
         if warp == self.mma_warp:
@@ -517,7 +516,11 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         tiles = mEnd[groups - 1] >> self.tile_shift
         clusters = cute.arch.grid_dim()[0] // self.cluster
         bulk = cutlass.max(Int32(0), tiles - (1 + 2) * clusters)
-        pairs = (bulk >> 1) * Int32(tiles >= groups * 8) if cutlass.const_expr(self.pairs_grain) else Int32(0)
+        pairs = (
+            (bulk >> 1) * Int32(tiles >= groups * 8)
+            if cutlass.const_expr(self.pairs_grain)
+            else Int32(0)
+        )
         seq = Int32(0)
         epoch = Int32(0)
         done = Int32(0)
@@ -542,7 +545,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                     odd = ea - eb
                     first = cute.arch.shuffle_sync(lo + (mid - lo) * odd, offset=eb)
                     last = cute.arch.shuffle_sync(mid + (hi - mid) * odd, offset=eb)
-                    previous = cute.arch.shuffle_sync(end_a - even_n * (1 - odd), offset=eb)
+                    previous = cute.arch.shuffle_sync(
+                        end_a - even_n * (1 - odd), offset=eb
+                    )
                     rel = tile - previous
                     origin = first + rel * width
                     begin = origin + cutlass.min(rank * _M, last - origin)
@@ -552,7 +557,16 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                         pub_expert = expert | (Int32(rel == 0) << _PF_BIT_SHIFT)
                     self._publish(bar, meta, seq, pub_expert, begin, valid)
                     self._load_x_gather4(
-                        desc_addr, mSrc, mQScales, base, s_src_addr, bar, lane, begin, valid, seq
+                        desc_addr,
+                        mSrc,
+                        mQScales,
+                        base,
+                        s_src_addr,
+                        bar,
+                        lane,
+                        begin,
+                        valid,
+                        seq,
                     )
                     seq += 1
                 else:
@@ -564,7 +578,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         self._publish(bar, meta, seq, Int32(-1), Int32(0), Int32(0))
 
     @cute.jit
-    def _load_x_gather4(self, desc_addr, mSrc, mQScales, base, s_src_addr, bar, lane, first, valid, seq):
+    def _load_x_gather4(
+        self, desc_addr, mSrc, mQScales, base, s_src_addr, bar, lane, first, valid, seq
+    ):
         leader = cute.arch.block_idx_in_cluster() & ~1
         _cluster_acquire(bar + self.p_free, (seq & 1) ^ 1)
 
@@ -574,7 +590,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         i2 = Int32(0)
         i3 = Int32(0)
         if (valid == _M) & ((first & 3) == 0):
-            w0, w1, w2, w3 = _load_words(mSrc.iterator.toint() + Int64(first + lane * 4) * 4, 4)
+            w0, w1, w2, w3 = _load_words(
+                mSrc.iterator.toint() + Int64(first + lane * 4) * 4, 4
+            )
             i0 = Int32(w0)
             i1 = Int32(w1)
             i2 = Int32(w2)
@@ -589,7 +607,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                 i2 = Int32(mSrc[first + r_base + 2])
             if r_base + 3 < valid:
                 i3 = Int32(mSrc[first + r_base + 3])
-        st_shared_v4_u32(s_src_addr + lane * 16, Uint32(i0), Uint32(i1), Uint32(i2), Uint32(i3))
+        st_shared_v4_u32(
+            s_src_addr + lane * 16, Uint32(i0), Uint32(i1), Uint32(i2), Uint32(i3)
+        )
         cute.arch.sync_warp()
 
         # Pack 16 B/row L2-cached MXFP8 mQScales into xs_base behind Panel-0 FC2.
@@ -665,12 +685,24 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             if cutlass.const_expr(self.hoist_xs_copy):
                 # fc1_scale_cols[0..1] (z_col-8, z_col-4) are disjoint from FC2 sfa/sfb.
                 _copy_sf(tbase + self.fc1_scale_cols[0], base + self.xs_base)
-                _copy_sf(tbase + self.fc1_scale_cols[1], base + self.xs_base + _SF_BYTES)
+                _copy_sf(
+                    tbase + self.fc1_scale_cols[1], base + self.xs_base + _SF_BYTES
+                )
             up_pos, down_pos = self._weight_offsets(seq)
             step = seq * self.steps
             self._product(ring_mask, base, tbase, bar, mask, up_pos, step, seq, True)
             _done(bar + self.p_free, mask)
-            self._product(ring_mask, base, tbase, bar, mask, down_pos, step + self.fc1_steps, seq, False)
+            self._product(
+                ring_mask,
+                base,
+                tbase,
+                bar,
+                mask,
+                down_pos,
+                step + self.fc1_steps,
+                seq,
+                False,
+            )
             _done(bar + self.z_free, mask)
             seq += 1
             expert, _, _ = self._read_item(bar, meta, seq)
@@ -684,18 +716,28 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             start = pos + index * (self.xt // 2)
             for j in cutlass.range_constexpr(self.xt):
                 if cutlass.const_expr(j % 2 == 0):
-                    slot, _, sb = self._stage_packet(ring_mask, base, tbase, bar, start + j // 2, True)
+                    slot, _, sb = self._stage_packet(
+                        ring_mask, base, tbase, bar, start + j // 2, True
+                    )
                 if index == 0:
                     _wait(bar + self.late_ready + j, seq & 1)
                     tcgen05_fence_after()
                     if cutlass.const_expr(not self.hoist_xs_copy or j >= 2):
-                        _copy_sf(tbase + self.fc1_scale_cols[j], base + self.xs_base + j * _SF_BYTES)
+                        _copy_sf(
+                            tbase + self.fc1_scale_cols[j],
+                            base + self.xs_base + j * _SF_BYTES,
+                        )
                 if cutlass.const_expr(j == 0):
                     _wait(bar + self.acc_free + half, (turn & 1) ^ 1)
                     tcgen05_fence_after()
                 sa = tbase + self.fc1_scale_cols[j]
                 a = base + self.x_base + j * _A_BYTES
-                b = base + self.up_base + slot * self.b_bytes + (j % 2) * (self.b_bytes // 2)
+                b = (
+                    base
+                    + self.up_base
+                    + slot * self.b_bytes
+                    + (j % 2) * (self.b_bytes // 2)
+                )
                 for byte in cutlass.range_constexpr(4):
                     ad = Int64(((a >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
                     bd = Int64(((b >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
@@ -737,7 +779,11 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
         previous = cute.arch.shuffle_sync(end_a - even_n * (1 - odd), offset=eb)
         rel = tile - previous
         cute.arch.mbarrier_arrive(bar + self.q_free)
-        raw = segment + expert - Int32(expert == _EXPERTS_PER_WARP) * (segment + _EXPERTS_PER_WARP + 1)
+        raw = (
+            segment
+            + expert
+            - Int32(expert == _EXPERTS_PER_WARP) * (segment + _EXPERTS_PER_WARP + 1)
+        )
         if raw >= 0:
             raw = raw | (Int32(rel == 0) << _PF_BIT_SHIFT)
         return raw
@@ -745,7 +791,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
     @cute.jit
     def _load_weights(self, initial, b1, s1, b2, s2, td, tsd, base, bar, meta, rank):
         if cutlass.const_expr(self.pf_mode != "e0"):
-            super()._load_weights(initial, b1, s1, b2, s2, td, tsd, base, bar, meta, rank)
+            super()._load_weights(
+                initial, b1, s1, b2, s2, td, tsd, base, bar, meta, rank
+            )
             return
         seq = Int32(0)
         packed = initial
@@ -841,14 +889,30 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                     u = i - 16
                     in_head = Int32(u < 4)
                     p1_half = Int32(((u >= 2) & (u < 4)) | (u >= 10))
-                    p1_pair = in_head * (6 + (u & 1)) + (1 - in_head) * (u - 4 - 6 * p1_half)
+                    p1_pair = in_head * (6 + (u & 1)) + (1 - in_head) * (
+                        u - 4 - 6 * p1_half
+                    )
                     f_half = f_half + is_p1 * (p1_half - f_half)
                     f_pair = f_pair + is_p1 * (p1_pair - f_pair)
                     f_k = begin + f_panel * 16 + f_pair * 2
                     if rank == 0:
                         sf = base + self.bs_base + slot * stride_s
-                        _transfer(sf, high_b, (0, f_half * 4, f_k), ready, Int32(self.panel_mask), policy)
-                    _transfer(dst, edge_b, (0, f_half * 128 + rank * 64, f_k), ready, None, policy)
+                        _transfer(
+                            sf,
+                            high_b,
+                            (0, f_half * 4, f_k),
+                            ready,
+                            Int32(self.panel_mask),
+                            policy,
+                        )
+                    _transfer(
+                        dst,
+                        edge_b,
+                        (0, f_half * 128 + rank * 64, f_k),
+                        ready,
+                        None,
+                        policy,
+                    )
                     if cutlass.const_expr(sender_override is not None):
                         sender = sender_override
                     else:
@@ -863,7 +927,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                     fu = fut_i - 16
                     fin_head = Int32(fu < 4)
                     fp1_half = Int32(((fu >= 2) & (fu < 4)) | (fu >= 10))
-                    fp1_pair = fin_head * (6 + (fu & 1)) + (1 - fin_head) * (fu - 4 - 6 * fp1_half)
+                    fp1_pair = fin_head * (6 + (fu & 1)) + (1 - fin_head) * (
+                        fu - 4 - 6 * fp1_half
+                    )
                     fut_half = fut_half + fis_p1 * (fp1_half - fut_half)
                     fut_pair = fut_pair + fis_p1 * (fp1_pair - fut_pair)
                     fut_k = begin + fut_panel * 16 + fut_pair * 2
@@ -886,8 +952,12 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                         if (in_tail & nready) != 0:
                             npacked = meta[3 * nslot]
                         nexp = npacked & Int32(_EXPERT_MASK)
-                        npf = Int32((npacked >= 0) & (((npacked >> _PF_BIT_SHIFT) & 1) != 0))
-                        nk = (nexp * self.b1 + (i - (count - _OAI_FC2_PREFETCH_DISTANCE))) * 2
+                        npf = Int32(
+                            (npacked >= 0) & (((npacked >> _PF_BIT_SHIFT) & 1) != 0)
+                        )
+                        nk = (
+                            nexp * self.b1 + (i - (count - _OAI_FC2_PREFETCH_DISTANCE))
+                        ) * 2
                         _asm(
                             "{ .reg .pred issue; setp.ne.b32 issue, $4, 0; "
                             "@issue cp.async.bulk.prefetch.tensor.3d.L2.global [$0, {$1, $2, $3}]; }",
@@ -901,8 +971,12 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                 else:
                     if rank == 0:
                         sf = base + self.bs_base + slot * stride_s
-                        _transfer(sf, s, (0, idx * 8), ready, Int32(self.panel_mask), policy)
-                    _transfer(dst, b, (0, rank * rows // 2, idx * 2), ready, None, policy)
+                        _transfer(
+                            sf, s, (0, idx * 8), ready, Int32(self.panel_mask), policy
+                        )
+                    _transfer(
+                        dst, b, (0, rank * rows // 2, idx * 2), ready, None, policy
+                    )
                     if cutlass.const_expr(sender_override is not None):
                         sender = sender_override
                     else:
@@ -976,8 +1050,12 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                             bp = b0 + pair * (self.b_bytes // 2)
                             ap = a + j * _A_BYTES
                             for byte in cutlass.range_constexpr(4):
-                                bd = Int64(((bp >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
-                                ad = Int64(((ap >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
+                                bd = Int64(((bp >> 4) & 0x3FFF) + byte * 2) | Int64(
+                                    _SW128_DESC
+                                )
+                                ad = Int64(((ap >> 4) & 0x3FFF) + byte * 2) | Int64(
+                                    _SW128_DESC
+                                )
                                 _tcgen05_gemm(
                                     p_acc,
                                     ad,
@@ -996,7 +1074,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
 
             # Physical packets 0..2 -> TMEM Z[0..5] (TS).
             for pkt in cutlass.range(3, unroll=1):
-                slot, _, sb = self._stage_packet(ring_mask, base, tbase, bar, body_start + pkt, False)
+                slot, _, sb = self._stage_packet(
+                    ring_mask, base, tbase, bar, body_start + pkt, False
+                )
                 if pkt == 0:
                     if index < 2:
                         _wait(bar + self.acc_free + half, (turn & 1) ^ 1)
@@ -1014,12 +1094,24 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                     for byte in cutlass.range_constexpr(4):
                         bd = Int64(((bp >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
                         at = tbase + self.z_col + j * 32 + byte * 8
-                        _tcgen05_gemm(acc, at, bd, sa, sb + pair * 4, (j * 4 + byte) + in_p1, byte, True, 128)
+                        _tcgen05_gemm(
+                            acc,
+                            at,
+                            bd,
+                            sa,
+                            sb + pair * 4,
+                            (j * 4 + byte) + in_p1,
+                            byte,
+                            True,
+                            128,
+                        )
                 tcgen05_fence_before()
                 _done(bar + self.b_free + slot, Int32(self.weight_senders))
 
             # Physical packet 3 -> bridge Z[6] (TS) + Z[7] (SS).
-            slot, _, sb = self._stage_packet(ring_mask, base, tbase, bar, body_start + 3, False)
+            slot, _, sb = self._stage_packet(
+                ring_mask, base, tbase, bar, body_start + 3, False
+            )
             b0 = base + self.b_base + slot * self.b_bytes
             if index == 0:
                 _wait(bar + self.z_ready + 6, seq & 1)
@@ -1029,7 +1121,17 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             _copy_sf(sa0, sf + 6 * _SF_BYTES)
             for byte in cutlass.range_constexpr(4):
                 bd = Int64(((b0 >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
-                _tcgen05_gemm(acc, tbase + self.z_col + 6 * 32 + byte * 8, bd, sa0, sb, 24 + byte, byte, True, 128)
+                _tcgen05_gemm(
+                    acc,
+                    tbase + self.z_col + 6 * 32 + byte * 8,
+                    bd,
+                    sa0,
+                    sb,
+                    24 + byte,
+                    byte,
+                    True,
+                    128,
+                )
             if index == 0:
                 _wait(bar + self.z_ready + 7, seq & 1)
                 _acquire_smem()
@@ -1047,7 +1149,9 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
 
             # Physical packets 4..ss_end-1 -> SMEM Z[8..15] (Panel 0) or Z[8..11] (Panel 1).
             for pkt in cutlass.range(4, ss_end, unroll=1):
-                slot, _, sb = self._stage_packet(ring_mask, base, tbase, bar, body_start + pkt, False)
+                slot, _, sb = self._stage_packet(
+                    ring_mask, base, tbase, bar, body_start + pkt, False
+                )
                 b0 = base + self.b_base + slot * self.b_bytes
                 for pair in cutlass.range_constexpr(2):
                     j = pkt * 2 + pair
@@ -1063,7 +1167,17 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
                     for byte in cutlass.range_constexpr(4):
                         bd = Int64(((bp >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
                         ad = Int64(((ap >> 4) & 0x3FFF) + byte * 2) | Int64(_SW128_DESC)
-                        _tcgen05_gemm(acc, ad, bd, sa, sb + pair * 4, j * 4 + byte, byte, False, 128)
+                        _tcgen05_gemm(
+                            acc,
+                            ad,
+                            bd,
+                            sa,
+                            sb + pair * 4,
+                            j * 4 + byte,
+                            byte,
+                            False,
+                            128,
+                        )
                 tcgen05_fence_before()
                 _done(bar + self.b_free + slot, Int32(self.weight_senders))
 
@@ -1076,9 +1190,15 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
 @cache
 def _compile_gather4_dispatch_mxfp8(arch, heads: int, wide_ld: bool, warps: int):
     x_align = 32 if wide_ld else 16
-    mX = cute.runtime.make_fake_compact_tensor(cutlass.Int32, (cute.sym_int64(),), assumed_align=x_align)
-    i32_vec = lambda: cute.runtime.make_fake_compact_tensor(cutlass.Int32, (cute.sym_int(),), assumed_align=4)
-    u8_64 = lambda: cute.runtime.make_fake_compact_tensor(cutlass.Uint8, (cute.sym_int64(),), assumed_align=16)
+    mX = cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (cute.sym_int64(),), assumed_align=x_align
+    )
+    i32_vec = lambda: cute.runtime.make_fake_compact_tensor(
+        cutlass.Int32, (cute.sym_int(),), assumed_align=4
+    )
+    u8_64 = lambda: cute.runtime.make_fake_compact_tensor(
+        cutlass.Uint8, (cute.sym_int64(),), assumed_align=16
+    )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     start = perf_counter()
     fn = cute.compile(
@@ -1121,7 +1241,9 @@ def fast_quantize_gather4_mxfp8(
 ) -> None:
     """Compute pos = offs[h*256+e] + rank, scatter compact 4B src[pos] = row, and write linear MXFP8."""
     if flat_x.ndim != 2 or flat_x.size(1) != _DIM or flat_x.dtype != torch.bfloat16:
-        raise ValueError(f"Expected BF16 flat_x [R, {_DIM}], got {flat_x.dtype} {tuple(flat_x.shape)}")
+        raise ValueError(
+            f"Expected BF16 flat_x [R, {_DIM}], got {flat_x.dtype} {tuple(flat_x.shape)}"
+        )
     n_rows = flat_x.size(0)
     if n_rows == 0:
         return
@@ -1133,8 +1255,8 @@ def fast_quantize_gather4_mxfp8(
     arch = torch.cuda.get_device_capability(device)
     if arch != (10, 3):
         raise ValueError(f"Expected SM103 (B300/GB300), got sm{arch[0]}{arch[1]}")
-    if heads not in (2, 4):
-        raise ValueError("Expected HP8 (heads=2) or HP4 (heads=4)")
+    if heads < 1:
+        raise ValueError(f"heads must be >= 1, got {heads}")
     groups = heads * _EXPERTS
     n_slots = n_rows * _TOP_K
     for name, buf, expected in (
@@ -1143,14 +1265,43 @@ def fast_quantize_gather4_mxfp8(
         ("offs", offs, groups),
         ("pos", pos, n_slots),
     ):
-        if buf.device != device or buf.dtype != torch.int32 or not buf.is_contiguous() or buf.numel() != expected:
-            raise ValueError(f"Invalid {name} buffer: expected contiguous int32[{expected}] on {device}")
-    if src.device != device or src.dtype != torch.int32 or not src.is_contiguous() or src.ndim != 1 or src.numel() < n_slots:
-        raise ValueError(f"Invalid src buffer: expected contiguous int32[>={n_slots}] on {device}")
-    if q_src.device != device or q_src.dtype != torch.uint8 or not q_src.is_contiguous() or q_src.shape != (n_rows, _ROW_BYTES):
-        raise ValueError(f"Expected contiguous uint8 [{n_rows}, {_ROW_BYTES}] q_src on {device}")
-    if q_sf.device != device or q_sf.dtype != torch.uint8 or not q_sf.is_contiguous() or q_sf.shape != (n_rows, _SF_ROW_BYTES):
-        raise ValueError(f"Expected contiguous uint8 [{n_rows}, {_SF_ROW_BYTES}] q_sf on {device}")
+        if (
+            buf.device != device
+            or buf.dtype != torch.int32
+            or not buf.is_contiguous()
+            or buf.numel() != expected
+        ):
+            raise ValueError(
+                f"Invalid {name} buffer: expected contiguous int32[{expected}] on {device}"
+            )
+    if (
+        src.device != device
+        or src.dtype != torch.int32
+        or not src.is_contiguous()
+        or src.ndim != 1
+        or src.numel() < n_slots
+    ):
+        raise ValueError(
+            f"Invalid src buffer: expected contiguous int32[>={n_slots}] on {device}"
+        )
+    if (
+        q_src.device != device
+        or q_src.dtype != torch.uint8
+        or not q_src.is_contiguous()
+        or q_src.shape != (n_rows, _ROW_BYTES)
+    ):
+        raise ValueError(
+            f"Expected contiguous uint8 [{n_rows}, {_ROW_BYTES}] q_src on {device}"
+        )
+    if (
+        q_sf.device != device
+        or q_sf.dtype != torch.uint8
+        or not q_sf.is_contiguous()
+        or q_sf.shape != (n_rows, _SF_ROW_BYTES)
+    ):
+        raise ValueError(
+            f"Expected contiguous uint8 [{n_rows}, {_SF_ROW_BYTES}] q_sf on {device}"
+        )
     if flat_x.data_ptr() % 16 or q_src.data_ptr() % 16 or q_sf.data_ptr() % 16:
         raise ValueError("flat_x, q_src, and q_sf must be 16-byte aligned")
     wide_ld = flat_x.data_ptr() % 32 == 0
@@ -1185,10 +1336,14 @@ def _compile_grouped_mxfp8_gather4(
     xtile_pf: bool = True,
 ):
     if arch != (10, 3):
-        raise ValueError(f"MXFP8 TMA tile::gather4 requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}")
+        raise ValueError(
+            f"MXFP8 TMA tile::gather4 requires SM103 (B300/GB300), got sm{arch[0]}{arch[1]}"
+        )
 
     def tensor(dtype, extent, align=16):
-        return cute.runtime.make_fake_compact_tensor(dtype, (extent,), assumed_align=align)
+        return cute.runtime.make_fake_compact_tensor(
+            dtype, (extent,), assumed_align=align
+        )
 
     def bulk():
         return tensor(cutlass.Int32, cute.sym_int64(divisibility=32))
