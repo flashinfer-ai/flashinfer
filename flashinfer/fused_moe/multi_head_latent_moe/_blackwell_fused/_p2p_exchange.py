@@ -183,12 +183,15 @@ class P2PExchange:
             raise ValueError("Expected SM100 or SM103")
         self._barrier_fn = _compile_barrier(arch, self.world)
 
+        # Preallocate the 4-byte collective consensus flag before symmetric allocation so
+        # a rank-local OOM cannot block dist.all_reduce and so `ok` is excluded from `tracked`.
+        ok = torch.zeros((1,), dtype=torch.int32, device=device)
+
         # Measure how much symmetric memory torch.cuda.memory_allocated() accounts for
         # so callers can report 100% honest workspace without under- or double-counting.
         # Reach collective consensus on local allocation BEFORE entering symm_mem.rendezvous
         # so a rank-local allocation failure cannot deadlock peers.
         before = torch.cuda.memory_allocated(device)
-        local_ok = 0
         sig_t: torch.Tensor | None = None
         buf_t: torch.Tensor | None = None
         alloc_err: Exception | None = None
@@ -204,18 +207,18 @@ class P2PExchange:
                         dtype=torch.bfloat16,
                         device=device,
                     )
-                local_ok = 1
+                ok.fill_(1)
             except Exception as exc:
                 alloc_err = exc
                 sig_t = None
                 buf_t = None
-        ok = torch.tensor([local_ok], dtype=torch.int32, device=device)
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
         if int(ok.item()) == 0:
             del sig_t, buf_t
             raise SymmMemUnavailableError(
                 "torch.distributed._symmetric_memory allocation unavailable on one or more ranks"
             ) from alloc_err
+        del ok
         assert symm_mem is not None and sig_t is not None and buf_t is not None
         with _short_tmpdir():
             self._sig = sig_t
