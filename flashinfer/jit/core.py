@@ -378,6 +378,18 @@ class JitSpec(abc.ABC):
         """
         ...
 
+    def _artifact_identity(self):
+        # Identity of the on-disk artifact; None for a missing file.
+        identity = []
+        for path in self.get_library_paths():
+            try:
+                stat = path.stat()
+            except OSError:
+                identity.append(None)
+            else:
+                identity.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+        return tuple(identity)
+
     def build_and_load(self) -> Any:
         cached = self.try_load()
         if cached is not None:
@@ -432,13 +444,17 @@ class JitSpec(abc.ABC):
             # corrupt AOT artifact with no JIT artifact yet): build once
             # more under the lock and retry, so the corrupt-AOT fallback
             # today's code provides is preserved.
+            failed_identity = self._artifact_identity()
             try:
                 lock = FileLock(self.lock_path, thread_local=False)
                 lock.acquire()
             except OSError as e:  # creating tmp/ or opening the lock file
                 return self._build_and_load_without_lock(e)
             try:
-                self._timed_build()
+                # Another rank may have rebuilt while we waited on the lock;
+                # only rebuild if the failed artifact is still the same one.
+                if self._artifact_identity() == failed_identity:
+                    self._timed_build()
             finally:
                 lock.release()
         return self.load()
