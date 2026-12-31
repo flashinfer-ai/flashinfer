@@ -7,7 +7,7 @@ from typing import Optional
 import cutlass
 import cutlass.cute as cute
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Float32, Int32, T, dsl_user_op
+from cutlass.cutlass_dsl import Float32, Int32, Int64, T, dsl_user_op
 
 from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import (
     _fma_bf16_pair,
@@ -110,12 +110,12 @@ class Bf16TopkReduce:
         # The caller bounds each worker by rows * hidden_tiles before reduction.
         # (token, topk, hidden) -> (topk, hidden_per_thread)
         terms = cute.zipped_divide(
-            combine_output[token_idx, None, None],
+            combine_output[Int64(token_idx), None, None],
             (num_topk, hidden_per_thread),
         )[(None, None), (0, hidden_tile_idx)]
         # (token, hidden) -> (hidden_per_thread)
         dst = cute.zipped_divide(
-            reduced_output[token_idx, None],
+            reduced_output[Int64(token_idx), None],
             (hidden_per_thread,),
         )[(None,), (hidden_tile_idx,)]
 
