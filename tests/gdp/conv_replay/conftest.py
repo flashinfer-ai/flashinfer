@@ -176,6 +176,7 @@ SMOKE = {
     "test_fp8.py::test_fp8_fused_phase_bytes": {"4-96-8-split-None"},
     "test_fp8.py::test_fp8_fused_phase_needs_order": ALL,
     "test_fp8.py::test_validation": ALL,
+    "test_fp8.py::test_l2qv_discard_matches_demote": ALL,
     "test_work_table.py::test_work_table_bytes": {
         "8-160-8-True-perm",
         "4-64-8-False-rec",
