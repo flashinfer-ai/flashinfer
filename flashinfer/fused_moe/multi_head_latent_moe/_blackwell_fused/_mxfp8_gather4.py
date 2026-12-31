@@ -94,6 +94,7 @@ from ._nvfp4_gather4 import (
     _GATHER4_BYTES,
     _GATHER4_GROUPS,
     _tensormap_to_bytes,
+    acquire_tensormap_global,
     prefetch_tensormap_global,
     transfer_gather4_2cta,
 )
@@ -645,6 +646,8 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             mid = mEnd[lane * 2]
             hi = mEnd[lane * 2 + 1]
         if warp == 0:
+            with cute.arch.elect_one():
+                acquire_tensormap_global(mXDesc.iterator.toint())
             prefetch_tensormap_global(mXDesc.iterator.toint())
             cpasync.prefetch_descriptor(b1)
             cpasync.prefetch_descriptor(s1)
@@ -680,6 +683,8 @@ class GroupedMxfp8Gather4(GroupedMxfp8Sm100):
             tbase = Int32(ld_shared_u32(holder))
 
         if warp == self.work_warp:
+            with cute.arch.elect_one():
+                acquire_tensormap_global(mXDesc.iterator.toint())
             self._schedule_gather4(
                 mXDesc.iterator.toint(),
                 mSrc,

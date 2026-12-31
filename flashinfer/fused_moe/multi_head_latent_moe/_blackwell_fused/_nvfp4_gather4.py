@@ -116,6 +116,18 @@ def encode_nvfp4_gather4_tma_bytes(data_ptr: int, n_rows: int) -> bytes:
 
 
 @dsl_user_op
+def acquire_tensormap_global(desc_addr, *, loc=None, ip=None):
+    """Establish tensormap-proxy visibility for a 128-byte device-written CUtensorMap."""
+    _asm(
+        "fence.proxy.tensormap::generic.acquire.gpu [$0], 128;",
+        "l",
+        Int64(desc_addr),
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def prefetch_tensormap_global(desc_addr, *, loc=None, ip=None):
     """Prefetch a 64B-aligned global CUtensorMap into the SM TMA descriptor cache."""
     _asm("prefetch.tensormap [$0];", "l", Int64(desc_addr), loc=loc, ip=ip)
@@ -567,6 +579,8 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
         holder = shared_address(meta.iterator + self.meta_words + 1)
         x_desc_addr = mXDesc.iterator.toint()
         if warp == 0:
+            with cute.arch.elect_one():
+                acquire_tensormap_global(x_desc_addr)
             prefetch_tensormap_global(x_desc_addr)
             cpasync.prefetch_descriptor(b1)
             cpasync.prefetch_descriptor(s1)
@@ -588,6 +602,8 @@ class GroupedNvfp4K96TanhPipeGather4(GroupedNvfp4K96Tanh):
         cute.arch.cluster_wait()
         tbase = Int32(ld_shared_u32(holder))
         if warp == self.work_warp:
+            with cute.arch.elect_one():
+                acquire_tensormap_global(x_desc_addr)
             self._schedule_gather4(
                 x_desc_addr,
                 mSrc,

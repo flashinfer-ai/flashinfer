@@ -33,7 +33,7 @@ from ._nvfp4_gather4 import (
     fast_quantize_gather4_nvfp4,
 )
 from ._nvfp4_n256_tanh import GroupedNvfp4N256Tanh
-from ._primitives import _pack_grouped, pack_grouped_n256
+from ._primitives import _asm, _pack_grouped, pack_grouped_n256
 from ._router import fast_route_rank
 
 BLOCK_M = 128
@@ -127,6 +127,7 @@ class _WriteTmaDescKernel:
             mOut[13] = w13
             mOut[14] = w14
             mOut[15] = w15
+            _asm("fence.proxy.tensormap::generic.release.gpu;", "")
 
 
 @functools.cache
@@ -140,7 +141,7 @@ def _compile_write_tma_desc(arch: tuple[int, int]):
         out_t,
         *(cutlass.Int64(0) for _ in range(16)),
         stream,
-        options="--enable-tvm-ffi --opt-level 2",
+        options=f"--enable-tvm-ffi --opt-level 2 --gpu-arch=sm_{arch[0]}{arch[1]}a",
     )
 
 
