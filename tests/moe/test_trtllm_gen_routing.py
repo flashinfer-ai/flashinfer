@@ -1626,10 +1626,14 @@ def test_minimax2_single_cta_force_block_per_token_override(override, expected_k
     else:
         env["FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN"] = override
 
+    profiler_unavailable = 77
     script = f"""
+import sys
+import pytest
 import torch
 from flashinfer.fused_moe import trtllm_gen_routing
 from flashinfer.tllm_enums import RoutingMethodType
+from tests.cake.test_helpers.cake_profiler import cuda_kernel_names
 from tests.moe.test_trtllm_gen_routing import (
     check_permutation,
     check_selection,
@@ -1643,23 +1647,42 @@ bias = bias_bf16.float()
 permute_info, ref_scores = routing_reference_minimax2(
     logits, bias, top_k, num_experts, tile, scale
 )
-# Warmup outside profiler so module load/init is excluded.
-trtllm_gen_routing(
-    logits, bias, RoutingMethodType.MiniMax2, top_k,
-    routed_scaling_factor=scale, tile_tokens_dim=tile, enable_pdl=False,
-)
-torch.cuda.synchronize()
-with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-    result = trtllm_gen_routing(
+
+def run_routing():
+    return trtllm_gen_routing(
         logits, bias, RoutingMethodType.MiniMax2, top_k,
         routed_scaling_factor=scale, tile_tokens_dim=tile, enable_pdl=False,
     )
+
+
+def profile_routing():
+    # Exclude module initialization and retain the last profiled result.
+    result = run_routing()
     torch.cuda.synchronize()
-check_selection(result, permute_info, ref_scores, top_k)
-check_permutation(result, permute_info, num_tokens, top_k)
-events = [e.key for e in prof.key_averages()]
+
+    def record_launch():
+        nonlocal result
+        result = run_routing()
+
+    try:
+        events = cuda_kernel_names(record_launch)
+    except pytest.skip.Exception:
+        events = None
+    check_selection(result, permute_info, ref_scores, top_k)
+    check_permutation(result, permute_info, num_tokens, top_k)
+    if events is None:
+        sys.exit({profiler_unavailable})
+    return events
+
+
+events = profile_routing()
 assert any({expected_kernel!r} in k for k in events), events
 if {override is not None!r}:
     assert not any("routingMiniMax2SingleCtaKernel" in k for k in events), events
 """
-    subprocess.run([sys.executable, "-c", script], env=env, check=True)
+    completed = subprocess.run([sys.executable, "-c", script], env=env)
+    if completed.returncode == profiler_unavailable:
+        pytest.skip(
+            "CUPTI-LOST-RECORDS: MiniMax2 routing kernel launch was not observable"
+        )
+    completed.check_returncode()
