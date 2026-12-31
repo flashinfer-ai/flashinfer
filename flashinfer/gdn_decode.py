@@ -399,17 +399,9 @@ def _run_cake_gdn_decode_pretranspose(
         raise _cake_gdn.CakeGDNUnsupportedError(
             "GDN non-CP FP32 T=1 decode requires contiguous inputs and state"
         )
-    if initial_state_indices.dtype != torch.int32:
-        raise _cake_gdn.CakeGDNUnsupportedError(
-            "GDN non-CP decode requires int32 state indices"
-        )
     write_indices = (
         initial_state_indices if output_state_indices is None else output_state_indices
     )
-    if write_indices.dtype != torch.int32:
-        raise _cake_gdn.CakeGDNUnsupportedError(
-            "GDN non-CP decode requires int32 output state indices"
-        )
     if write_indices.shape != (batch_size,) or not write_indices.is_contiguous():
         raise _cake_gdn.CakeGDNUnsupportedError(
             "GDN non-CP decode requires contiguous [B] output state indices"
@@ -523,6 +515,15 @@ def _run_cake_gdn_decode_pretranspose(
         cache_steps=cache_steps,
     )
     entry = _cake_gdn.load_cake_gdn_kernel(route.variant_name, arch)
+    # The rows read int32 slot indices. Convert only once a row is chosen, so calls
+    # that fall back are untouched; one tensor for reading and writing stays one.
+    aliased = write_indices is initial_state_indices
+    if initial_state_indices.dtype != torch.int32:
+        initial_state_indices = initial_state_indices.to(torch.int32)
+    if aliased:
+        write_indices = initial_state_indices
+    elif write_indices.dtype != torch.int32:
+        write_indices = write_indices.to(torch.int32)
     batch_size, seq_len = int(q.shape[0]), int(q.shape[1])
     num_v_heads = int(v.shape[2])
     if state_pool.dtype == torch.bfloat16:
@@ -1100,7 +1101,7 @@ def gated_delta_rule_decode_pretranspose(
         Per-batch indices of shape ``[B]`` (int32 or int64) mapping each
         batch entry to its slot in ``initial_state``.  Required when
         ``initial_state`` is provided.
-        int64 values are converted to int32, so slot indices must fit in int32.
+        int64 values may be converted to int32, so slot indices must fit in int32.
 
         **Padding / inactive sequences**: set the index to ``-1`` for any
         batch entry that should be treated as padding:
@@ -1215,19 +1216,6 @@ def gated_delta_rule_decode_pretranspose(
             f"output_state_indices must be int32 or int64, "
             f"got {output_state_indices.dtype}"
         )
-    # Convert int64 slot indices before the backend choice, so they take the same
-    # kernel as int32 ones; a tensor passed for reading and writing stays one tensor.
-    if use_pool:
-        aliased = output_state_indices is initial_state_indices
-        if initial_state_indices.dtype == torch.int64:
-            initial_state_indices = initial_state_indices.to(torch.int32)
-        if aliased:
-            output_state_indices = initial_state_indices
-        elif (
-            output_state_indices is not None
-            and output_state_indices.dtype == torch.int64
-        ):
-            output_state_indices = output_state_indices.to(torch.int32)
 
     ugpu_pool = use_pool and initial_state.dim() == 5
     if ugpu_pool:
