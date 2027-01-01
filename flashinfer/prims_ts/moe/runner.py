@@ -1958,7 +1958,17 @@ class PrimsTsNvfp4MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
                 dim=-1,
             ).values.to(torch.bfloat16)
         elif expert_weights.dtype != torch.bfloat16:
-            expert_weights = expert_weights.to(torch.bfloat16)
+            # A deferred consumer can require the router's original FP32
+            # weights. The separate finalizer accepts them too, including
+            # when a requested FC2 fusion falls back to a separate kernel.
+            keep_fp32 = (
+                not fuse_finalize
+                and expert_weights.dtype == torch.float32
+                and _staged_routing_mode(moe_inputs, kwargs)
+                is RoutingInputMode.UnpackedPrecomputed
+            )
+            if not keep_fp32:
+                expert_weights = expert_weights.to(torch.bfloat16)
         routed_token_capacity = _routed_token_capacity(
             self,
             moe_inputs,
