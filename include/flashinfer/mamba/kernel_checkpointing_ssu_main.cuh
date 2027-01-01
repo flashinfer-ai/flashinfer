@@ -994,37 +994,39 @@ __global__ __maxnreg__(main_maxnreg(NUM_STAGES)) void checkpointing_ssu_main_ker
   constexpr int META_RING = SmemT::META_RING;
   static_assert(STAGES < META_RING, "meta window must cover the process+prefetch span");
   auto fill_meta = [&](int base) {
-    int const unit = base + lane;
-    int const work_unit = blockIdx.x + unit * stride;
-    int const ring_slot = unit & (META_RING - 1);
-    int32_t cache_slot = -1;  // canonical pad / past-the-end sentinel
-    int pnat = 0, ring_start = 0;
-    int32_t seq_len = 0, bos = 0;
-    float D_val = 0.f, A_val = 0.f;
-    if (work_unit < total_work) {
-      int const seq = (work_unit / NHEADS) / D_SPLIT;  // compile-time NHEADS, D_SPLIT divisors
-      int64_t const raw_slot = sbi ? static_cast<int64_t>(sbi[seq]) : seq;
-      if (raw_slot != params.pad_slot_id) {
-        cache_slot = static_cast<int32_t>(raw_slot);  // cache slots ≪ 2^31
-        pnat = prev_ptr[tracker_offset(raw_slot, params.prev_num_accepted_stride)];
-        ring_start = __ldg(rsp + tracker_offset(raw_slot, params.ring_start_stride));
+    if (warp == 0) {
+      int const unit = base + lane;
+      int const work_unit = blockIdx.x + unit * stride;
+      int const ring_slot = unit & (META_RING - 1);
+      int32_t cache_slot = -1;  // canonical pad / past-the-end sentinel
+      int pnat = 0, ring_start = 0;
+      int32_t seq_len = 0, bos = 0;
+      float D_val = 0.f, A_val = 0.f;
+      if (work_unit < total_work) {
+        int const seq = (work_unit / NHEADS) / D_SPLIT;  // compile-time NHEADS, D_SPLIT divisors
+        int64_t const raw_slot = sbi ? static_cast<int64_t>(sbi[seq]) : seq;
+        if (raw_slot != params.pad_slot_id) {
+          cache_slot = static_cast<int32_t>(raw_slot);  // cache slots ≪ 2^31
+          pnat = prev_ptr[tracker_offset(raw_slot, params.prev_num_accepted_stride)];
+          ring_start = __ldg(rsp + tracker_offset(raw_slot, params.ring_start_stride));
+        }
+        D_val = D_ptr ? toFloat(D_ptr[work_unit % NHEADS]) : 0.f;
+        A_val = toFloat(A_ptr[work_unit % NHEADS]);
+        if constexpr (VARLEN) {
+          bos = __ldg(&cu[seq]);
+          seq_len = __ldg(&cu[seq + 1]) - bos;
+        }
       }
-      D_val = D_ptr ? toFloat(D_ptr[work_unit % NHEADS]) : 0.f;
-      A_val = toFloat(A_ptr[work_unit % NHEADS]);
+      smem.meta_cache_slot[ring_slot] = cache_slot;
+      smem.meta_pnat[ring_slot] = pnat;
+      smem.meta_ring_start[ring_slot] = ring_start;
+      smem.meta_D[ring_slot] = D_val;
+      smem.meta_A[ring_slot] = A_val;
       if constexpr (VARLEN) {
-        bos = __ldg(&cu[seq]);
-        seq_len = __ldg(&cu[seq + 1]) - bos;
+        smem.meta_cu[ring_slot] = (bos << SmemT::SEQLEN_BITS) | seq_len;
       }
     }
-    smem.meta_cache_slot[ring_slot] = cache_slot;
-    smem.meta_pnat[ring_slot] = pnat;
-    smem.meta_ring_start[ring_slot] = ring_start;
-    smem.meta_D[ring_slot] = D_val;
-    smem.meta_A[ring_slot] = A_val;
-    if constexpr (VARLEN) {
-      smem.meta_cu[ring_slot] = (bos << SmemT::SEQLEN_BITS) | seq_len;
-    }
-    __syncwarp();
+    __syncthreads();
   };
   auto load_meta = [&](int unit) -> HeadMetaSSU {
     int const ring_slot = unit & (META_RING - 1);

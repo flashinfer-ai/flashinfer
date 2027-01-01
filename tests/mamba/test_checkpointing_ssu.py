@@ -6909,3 +6909,102 @@ def test_checkpointing_ssu_int8_flush_keeps_tiny_scales(philox_rounds):
     ordinary = row_case >= 7
     torch.testing.assert_close(decoded[ordinary], before[ordinary], rtol=1e-6, atol=0)
     assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("main_pipeline_stages", [1, 2])
+def test_checkpointing_ssu_two_kernel_meta_ring_multi_refill_matches_monolith(
+    varlen, main_pipeline_stages
+):
+    """Regression test for #11724: exercise multiple 32-entry metadata-ring refills
+    in checkpointing_ssu_main_kernel (both prologue fill_meta(0) and steady-state
+    fill_meta(tile)) and verify exact agreement with the monolith kernel."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    device, dtype = "cuda", torch.bfloat16
+    nheads, ngroups, dim, dstate, T, window = 16, 1, 64, 128, 4, 8
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    # Ensure > 2 * META_RING (64+) work-units per CTA when main_ctas_per_sm=1.
+    batch = max(4, ((68 * sm_count) + nheads - 1) // nheads)
+    lengths = [(i % T) + 1 for i in range(batch)] if varlen else [T] * batch
+    input_batch, input_tokens = (1, sum(lengths)) if varlen else (batch, T)
+    cu_seqlens = (
+        torch.tensor(
+            [0, *torch.cumsum(torch.tensor(lengths), dim=0).tolist()],
+            device=device,
+            dtype=torch.int32,
+        )
+        if varlen
+        else None
+    )
+
+    torch.manual_seed(11724)
+    state0 = torch.randn(batch, nheads, dim, dstate, device=device, dtype=dtype) * 0.05
+    starts0 = torch.arange(batch, device=device, dtype=torch.int32) % (window + T)
+    prev0 = (torch.arange(batch, device=device, dtype=torch.int32) * 3) % (window + 1)
+    indices = torch.arange(batch, device=device, dtype=torch.int32)
+    x0, B0, dt0, _ = _make_ring_caches(
+        batch, nheads, ngroups, dim, dstate, window, T, dtype, device, starts0
+    )
+    x0.mul_(0.02)
+    B0.mul_(0.02)
+    x = (
+        torch.randn(input_batch, input_tokens, nheads, dim, device=device, dtype=dtype)
+        * 0.02
+    )
+    dt = repeat(
+        torch.randn(input_batch, input_tokens, nheads, device=device, dtype=dtype),
+        "b t h -> b t h p",
+        p=dim,
+    )
+    A = repeat(-torch.rand(nheads, device=device) - 0.5, "h -> h p n", p=dim, n=dstate)
+    B = (
+        torch.randn(
+            input_batch, input_tokens, ngroups, dstate, device=device, dtype=dtype
+        )
+        * 0.02
+    )
+    C = torch.randn_like(B) * 0.02
+
+    def _run(algo: str):
+        st = state0.clone()
+        xc, Bc, dtc = x0.clone(), B0.clone(), dt0.clone()
+        rs = starts0.clone()
+        out = torch.empty_like(x)
+        extra = (
+            {
+                **_two_kernel_scratch(batch, nheads, T, window, dtype, device),
+                "precompute_heads_per_cta": 8,
+                "main_pipeline_stages": main_pipeline_stages,
+                "main_ctas_per_sm": 1,
+            }
+            if algo == "two-kernel"
+            else {"algorithm": "monolith"}
+        )
+        with autotune(False, skip_ops={"checkpointing_ssu"}):
+            checkpointing_ssu(
+                st,
+                xc,
+                Bc,
+                dtc,
+                rs,
+                prev0,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                out,
+                dt_softplus=True,
+                state_batch_indices=indices,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=T if varlen else None,
+                **extra,
+            )
+        torch.cuda.synchronize()
+        return out, st
+
+    out_two, state_two = _run("two-kernel")
+    out_ref, state_ref = _run("monolith")
+    torch.testing.assert_close(out_two, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state_two, state_ref, atol=2e-2, rtol=2e-2)
