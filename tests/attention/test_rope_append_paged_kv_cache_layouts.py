@@ -361,3 +361,96 @@ def test_gqa_append_rejects_unaligned_v_rows(kv_layout):
     with pytest.raises(ValueError, match="v_cache"):
         _append(q, k, v, rope_dim, rope, batch, (k_cache, v_cache), kv_layout)
     _check_gqa_append(64, 64, kv_layout)
+
+
+@pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
+@pytest.mark.parametrize("target", ["both", "k_cache", "v_cache"])
+@pytest.mark.parametrize(
+    "mismatch", ["narrow_head_dim", "fewer_kv_heads", "wrong_page_size"]
+)
+def test_gqa_append_rejects_mismatched_cache_shape(kv_layout, target, mismatch):
+    """Caches narrower than rope_dim + no_rope_dim, short on num_kv_heads, or
+    mismatched with page_size must be rejected before launching the kernel."""
+    _skip_unless_fp8()
+    rope_dim, no_rope_dim = 64, 64
+    num_qo_heads, num_kv_heads = 8, 2
+    head_dim = rope_dim + no_rope_dim
+    batch = _append_batch()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q = _randn(gen, batch.nnz, num_qo_heads, head_dim)
+    k = _randn(gen, batch.nnz, num_kv_heads, head_dim)
+    v = _randn(gen, batch.nnz, num_kv_heads, head_dim)
+    rope = _rope(head_dim, rope_dim)
+
+    def make_page(ps, heads, dim):
+        return (heads, ps, dim) if kv_layout == "HND" else (ps, heads, dim)
+
+    good_page = make_page(_PAGE_SIZE, num_kv_heads, head_dim)
+    if mismatch == "narrow_head_dim":
+        bad_page = make_page(_PAGE_SIZE, num_kv_heads, head_dim - 16)
+        expected_msg = "head_dim mismatch"
+    elif mismatch == "fewer_kv_heads":
+        bad_page = make_page(_PAGE_SIZE, num_kv_heads - 1, head_dim)
+        expected_msg = "num_kv_heads mismatch"
+    else:
+        bad_page = make_page(_PAGE_SIZE // 2, num_kv_heads, head_dim)
+        expected_msg = "page_size mismatch"
+
+    k_store = _poisoned(
+        _NUM_PAGES, *(bad_page if target in ("both", "k_cache") else good_page)
+    )
+    v_store = _poisoned(
+        _NUM_PAGES, *(bad_page if target in ("both", "v_cache") else good_page)
+    )
+
+    with pytest.raises(ValueError, match=expected_msg):
+        _append(
+            q,
+            k,
+            v,
+            rope_dim,
+            rope,
+            batch,
+            (k_store.view(_FP8), v_store.view(_FP8)),
+            kv_layout,
+        )
+    assert (k_store == _POISON).all()
+    assert (v_store == _POISON).all()
+    _check_gqa_append(64, 64, kv_layout)
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["ckv_page_size", "kpe_page_size", "ckv_dim", "kpe_dim"]
+)
+def test_mla_append_rejects_mismatched_cache_shape(mismatch):
+    """MLA caches must match page_size and their respective no_rope_dim / rope_dim."""
+    _skip_unless_fp8()
+    rope_dim, no_rope_dim = 64, 512
+    head_dim = rope_dim + no_rope_dim
+    batch = _append_batch()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q = _randn(gen, batch.nnz, 16, head_dim)
+    k = _randn(gen, batch.nnz, head_dim)
+    rope = _rope(head_dim, rope_dim)
+
+    ckv_ps = _PAGE_SIZE // 2 if mismatch == "ckv_page_size" else _PAGE_SIZE
+    kpe_ps = _PAGE_SIZE // 2 if mismatch == "kpe_page_size" else _PAGE_SIZE
+    ckv_dim = no_rope_dim - 16 if mismatch == "ckv_dim" else no_rope_dim
+    kpe_dim = rope_dim - 16 if mismatch == "kpe_dim" else rope_dim
+    expected_msg = "page_size mismatch" if "page_size" in mismatch else "dim mismatch"
+
+    ckv_store = _poisoned(_NUM_PAGES, ckv_ps, ckv_dim)
+    kpe_store = _poisoned(_NUM_PAGES, kpe_ps, kpe_dim)
+
+    with pytest.raises(ValueError, match=expected_msg):
+        _append(
+            q,
+            k,
+            None,
+            rope_dim,
+            rope,
+            batch,
+            (ckv_store.view(_FP8), kpe_store.view(_FP8)),
+        )
+    assert (ckv_store == _POISON).all()
+    assert (kpe_store == _POISON).all()
