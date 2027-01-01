@@ -14,7 +14,7 @@ stack's own paged KV cache:
   decode tile).
 
 Every entry point is experimental (API and backend): calling one is the opt-in.  The kernels are CuTe DSL (Rubin, cc
-10.7, ``nvidia-cutlass-dsl >= 4.8.0``) vendored from cuDNN Frontend; everything backend-specific lives under
+10.7, ``nvidia-cutlass-dsl >= 4.8.0``) from cuDNN Frontend; everything backend-specific lives under
 ``flashinfer.experimental.qwen_3_5_block`` (its ``README.md`` is the feature page).  Nothing here imports the kernels or
 the DSL at import time.
 """
@@ -105,7 +105,7 @@ def qwen_3_5_block_support(
     Qwen35BlockSupport
         ``served``, ``reason``, the device and CuTe DSL facts, the served ``forms``, one record per form with the typed
         declines it can raise at plan time, the validated page sizes and layouts, the decode envelope, the served
-        ``rope_dims``, and ``source`` (the vendored cuDNN Frontend commit / version the kernels come from).  The geometry
+        ``rope_dims``, and ``source`` (cuDNN Frontend commit / version the kernels come from).  The geometry
         verdict is the one ``prepare_qwen_3_5_block_bf16`` applies (one shared gate), so a served geometry prepares on every form.
     """
     from .experimental.qwen_3_5_block import support as _impl

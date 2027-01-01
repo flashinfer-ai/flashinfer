@@ -23,3 +23,14 @@ def rubin():
     if not sup.served:
         pytest.skip(f"the Qwen 3.5 block is not served here: {sup.reason}")
     yield sup
+
+
+@pytest.fixture
+def cudnn_frontend():
+    """Skip unless the installed ``nvidia-cudnn-frontend`` serves the block (the support module's own version gate names the reason):
+    the host-only tests that read cuDNN Frontend's declarations need it as much as the GPU ones."""
+    from flashinfer.experimental.qwen_3_5_block import support
+
+    reason = support.cudnn_frontend_reason()
+    if reason is not None:
+        pytest.skip(reason)

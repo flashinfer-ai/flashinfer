@@ -111,7 +111,7 @@ def test_geometry_facts_of_the_27b_member():
 
 def test_probe_on_cpu_names_the_device_and_the_cache_spellings():
     """The probe never raises: on a CPU device the 27B member is declined by device for every form, and the static facts carry the three
-    cache spellings with one tensor shape each (the UNIFIED row = the vendored tree's unified pool layout)."""
+    cache spellings with one tensor shape each (the UNIFIED row = cuDNN Frontend's unified pool layout)."""
     from flashinfer.qwen_3_5_block import qwen_3_5_block_support
     from flashinfer.experimental.qwen_3_5_block import support
 
@@ -211,7 +211,7 @@ def _plan(form, case, g, **kw):
 def test_probe_serves_the_27b_member_and_declines_around_it_by_name(monkeypatch):
     """On the served device the probe advertises the 27B member on every form (rope_dim 64 and 128) with the three cache spellings, and
     the declines around the row agree between the probe and ``prepare``: a step past 32 decode rows is the decode envelope's typed
-    decline, a declined rope_dim / head dim / d_model is the geometry gate's before any vendored code, f16 the entry's dtype decline."""
+    decline, a declined rope_dim / head dim / d_model is the geometry gate's before any cuDNN Frontend code, f16 the entry's dtype decline."""
     from flashinfer.qwen_3_5_block import (
         prepare_qwen_3_5_block_bf16,
         qwen_3_5_block_support,
@@ -253,7 +253,7 @@ def test_probe_serves_the_27b_member_and_declines_around_it_by_name(monkeypatch)
 
     def reached():
         raise AssertionError(
-            "the vendored tree was reached for a geometry / dtype the gate declines"
+            "cuDNN Frontend was reached for a geometry / dtype the gate declines"
         )
 
     monkeypatch.setattr(impl, "_frost_block", reached)

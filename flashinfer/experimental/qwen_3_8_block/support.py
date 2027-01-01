@@ -3,21 +3,21 @@
 """Lightweight admission for the Qwen 3.8 Flash-Next gated attention block: the geometry, the device / DSL gates, the version probe.
 
 Imports torch, FlashInfer's own probes and the Qwen 3.5 package's light gates only -- never the kernels, the CuTe DSL or the
-vendored cuDNN Frontend tree -- so a serving stack's init-time dispatch question (:func:`qwen_3_8_block_support`) costs nothing
+cuDNN Frontend package -- so a serving stack's init-time dispatch question (:func:`qwen_3_8_block_support`) costs nothing
 when the answer is no.  The three forms -- ``decode`` (the in-block indexer's DECODE step), ``extend`` and ``prefill`` (its EXTEND
-step: a uniform chunk behind a cached prefix; ``prefill`` = the same step at an empty prefix) -- are ONE vendored declaration form
+step: a uniform chunk behind a cached prefix; ``prefill`` = the same step at an empty prefix) -- are ONE cuDNN Frontend declaration form
 (``QsaSpec(index_source="indexer")`` over the pools) and are served together: the decode envelope's decline table and the indexer
-facts are READ off the vendored serving envelope once every lighter gate has passed, and the indexer rules this module mirrors from
+facts are READ off cuDNN Frontend's serving envelope once every lighter gate has passed, and the indexer rules this module mirrors from
 that tree are re-read against it then (:func:`check_vendored_rules`).
 
 ONE geometry gate, :meth:`Qwen38BlockGeometry.unsupported_reason`, serves both callers -- the probe and ``api.prepare`` (through
 :func:`require_served`) -- so a geometry the probe advertises is one the forms' declaration admits, and a geometry it declines is
-a typed ``NotImplementedError`` at plan time before any vendored declaration is built (the geometry gate itself runs before any
-vendored import; the projection-route gate after it, :func:`proj_route_reason`, asks the vendored tile rule's host arithmetic and
+a typed ``NotImplementedError`` at plan time before any cuDNN Frontend declaration is built (the geometry gate itself runs before any
+cuDNN Frontend import; the projection-route gate after it, :func:`proj_route_reason`, asks cuDNN Frontend's tile rule's host arithmetic and
 declines the TP 2 / TP 4 shards).  One FlashInfer-side rows bound remains, on EVERY form, at this pin -- the launch-grid bound of ONE
-run, :data:`EXTEND_ROWS_GRID_MAX` rows (:func:`extend_rows_grid_reason`): the vendored indexer's query compress -- the DECODE step's and
+run, :data:`EXTEND_ROWS_GRID_MAX` rows (:func:`extend_rows_grid_reason`): cuDNN Frontend's indexer's query compress -- the DECODE step's and
 the EXTEND step's share the launch -- runs with the run's row count as a CUDA grid dimension, so a longer run is declined typed before any
-vendored code.
+cuDNN Frontend code.
 """
 
 from __future__ import annotations
@@ -36,12 +36,12 @@ SUPPORTED_CC: Tuple[int, int] = _s35.SUPPORTED_CC
 HEAD_DIM = _s35.HEAD_DIM
 CUTEDSL_REQUIRED = _s35.CUTEDSL_REQUIRED
 #: the forms this package serves (``ALL_FORMS``' order): ``prefill`` / ``extend`` = the in-block indexer's EXTEND step over the pools (a
-#: uniform ``[batch, T]`` chunk behind a cached prefix; ``prefill`` is the same vendored form at an empty prefix, ``seq_lens[b] == T``),
-#: ``decode`` = its DECODE step -- ONE vendored declaration form (``QsaSpec(index_source="indexer")`` with ``kv_source="paged"``), so the
+#: uniform ``[batch, T]`` chunk behind a cached prefix; ``prefill`` is the same cuDNN Frontend form at an empty prefix, ``seq_lens[b] == T``),
+#: ``decode`` = its DECODE step -- ONE cuDNN Frontend declaration form (``QsaSpec(index_source="indexer")`` with ``kv_source="paged"``), so the
 #: three are served together by the one geometry gate (the 4c8e24355 pin; before it the two prefill forms declined by name)
 FORMS: Tuple[str, ...] = ("prefill", "extend", "decode")
 ALL_FORMS: Tuple[str, ...] = ("prefill", "extend", "decode")
-#: the forms that run the EXTEND step (``index_select_form="extend"`` pinned on the vendored declaration)
+#: the forms that run the EXTEND step (``index_select_form="extend"`` pinned on cuDNN Frontend's declaration)
 EXTEND_FORMS: Tuple[str, ...] = ("prefill", "extend")
 PAGE_SIZES: Tuple[int, ...] = _s35.PAGE_SIZES
 PAGE_SIZE_ALIGN = _s35.PAGE_SIZE_ALIGN
@@ -51,10 +51,10 @@ DTYPES: Tuple[torch.dtype, ...] = (torch.bfloat16,)
 ROPE_DIMS: Tuple[int, ...] = _s35.ROPE_DIMS
 _PROJ_TILE = _s35._PROJ_TILE
 
-# The indexer rules this module mirrors from the vendored tree (``gated_attention_block.qsa_select_paged`` / ``qsa_select`` /
+# The indexer rules this module mirrors from cuDNN Frontend (``gated_attention_block.qsa_select_paged`` / ``qsa_select`` /
 # ``QsaSpec.validate`` / the envelope), so the init-time probe stays free of the kernels and the DSL; :func:`check_vendored_rules`
-# re-reads every one of them off ``DecodeEnvelope`` (``index_*`` fields) wherever the tree is imported, and ``test_admission.py``
-# plants a drift per constant -- a re-vendor that moves a rule fails loudly instead of advertising what the tree declines.
+# re-reads every one of them off ``DecodeEnvelope`` (``index_*`` fields) wherever cuDNN Frontend is imported, and ``test_admission.py``
+# plants a drift per constant -- a cuDNN Frontend release that moves a rule fails loudly instead of advertising what cuDNN Frontend declines.
 INDEX_HEAD_DIM = 128  # the head dim the paged scorer packs
 INDEX_KV_HEADS: Tuple[int, ...] = (
     1,
@@ -72,10 +72,10 @@ INDEX_STATE_ROWS_EXTRA = 3  # the raw-key ring needs cap >= S_q + 3 rows per blo
 INDEX_PAGE_SIZES: Tuple[int, ...] = (
     PAGE_SIZES  # the pages the paged scorer addresses (a power-of-two count of compressed rows)
 )
-# The in-block indexer's STEP FORMS over the pools and the EXTEND step's rows, mirrored from the vendored tree's DSL-free modules
+# The in-block indexer's STEP FORMS over the pools and the EXTEND step's rows, mirrored from cuDNN Frontend's DSL-free modules
 # (``gated_attention_block.api`` constants, ``gated_attention_block.cache_write_contract``) and the envelope's ``index_select_forms`` /
 # ``index_extend_ring_rows_min`` / ``index_extend_select_budget_bytes`` / ``index_compress_roundings`` rows (the 4c8e24355 pin): the
-# vocabulary of the vendored ``index_select_form`` declaration knob (``"auto"`` = the DECODE step inside the decode scorer's query-row
+# vocabulary of cuDNN Frontend's ``index_select_form`` declaration knob (``"auto"`` = the DECODE step inside the decode scorer's query-row
 # envelope ``q_len x next_pow2(index_heads) <= INDEX_QUERY_ROWS_MAX`` and the EXTEND step past it; the two pins) -- this package pins
 # ``"extend"`` on the ``extend`` / ``prefill`` forms and leaves the decode form at ``"auto"`` (the light gate confines it to the decode step);
 # the EXTEND step's ring floor (``cap >= block_size - 1 = 3`` rows per ring block: the straddling block reads at most three positions below
@@ -94,36 +94,36 @@ INDEX_EXTEND_SELECT_BUDGET_BYTES = (
 INDEX_COMPRESS_ROUNDINGS: Tuple[str, ...] = ("single", "hf")
 INDEX_COMPRESS_ROUNDING_DEFAULT = "single"
 #: the validated decode capture envelope: the band slab GEMM runs the small-M route's 128-row swap-AB tile at ``batch x q_len <= 128``
-#: rows -- the vendored ``kernels/proj_gemm.SMALL_M_MAX`` (re-read by the tripwire).  Past 128 rows the slab takes the GEMM engine's own
-#: baseline tile for its shape on the SAME JIT-only route since the 6b21be0e0 pin (the projection driver's large-M rule, re-read by the
+#: rows -- cuDNN Frontend's ``kernels/proj_gemm.SMALL_M_MAX`` (re-read by the tripwire).  Past 128 rows the slab takes the GEMM engine's own
+#: baseline tile for its shape on the SAME JIT-only route since cuDNN Frontend 1.36 (the projection driver's large-M rule, re-read by the
 #: tripwire too: ``band_slab_jit_tile_past_small_m``), so no FlashInfer-side PROJECTION rows bound exists on any form -- the ``extend`` /
-#: ``prefill`` forms take any ``batch x T`` the vendored block serves up to the launch-grid bound below (the previous pin's
+#: ``prefill`` forms take any ``batch x T`` cuDNN Frontend's block serves up to the launch-grid bound below (the previous pin's
 #: ``EXTEND_ROWS_MAX`` / ``extend_proj_slab_rows`` row is retired).
 DECODE_CAPTURE_ROWS_MAX = 128
-#: the FlashInfer-side bound of ONE run's rows (``batch_size x q_len_per_req``) on EVERY form at this pin: the vendored indexer's query
+#: the FlashInfer-side bound of ONE run's rows (``batch_size x q_len_per_req``) on EVERY form at this pin: cuDNN Frontend's indexer's query
 #: compress (the DECODE step's and the EXTEND step's execute in ``gated_attention_block/api.py`` -> ``kernels/qsa_compress.run_qsa_compress`` over the
 #: ``[rows, index_heads, index_head_dim]`` view of the band) launches with the run's ROW COUNT as the grid's y dimension (one grid row per
 #: query token, the heads along x), and CUDA caps a grid's y at 65,535 -- a run of more rows would pass every other gate and fail at launch.
 #: Not a projection fact (the band slab names a tile at every row count) and not an envelope row (never among :data:`DECLINE_KEYS`, which
-#: the tripwire reads off the envelope): the compressor's grid is flattened in cuDNN Frontend first, then a re-vendor lifts this bound.
+#: the tripwire reads off the envelope): the compressor's grid is flattened in cuDNN Frontend first, then a cuDNN Frontend release lifts this bound.
 #: The remedy: several uniform chunks of at most this many rows per run (extend / prefill), several decode steps, or a smaller batch.
 EXTEND_ROWS_GRID_MAX = 65535
 #: the FlashInfer-side decline row of that bound (the key keeps its first name; the row is EVERY form's): published under each form
-#: record's ``declines`` beside the vendored rows (:func:`extend_rows_grid_text`); ``api.prepare`` raises it typed, with the run's numbers,
-#: before any vendored code
+#: record's ``declines`` beside cuDNN Frontend's rows (:func:`extend_rows_grid_text`); ``api.prepare`` raises it typed, with the run's numbers,
+#: before any cuDNN Frontend code
 EXTEND_GRID_ROWS_KEY = "indexer_extend_grid_rows"
 #: the FlashInfer-side decline (not an envelope row): a tensor-parallel shard whose dense projection is off the capture-safe
-#: small-M route of the vendored projection GEMM on the device (the probe lists it under this key; ``prepare`` raises it typed)
+#: small-M route of cuDNN Frontend's projection GEMM on the device (the probe lists it under this key; ``prepare`` raises it typed)
 PROJ_SLAB_ROUTE_KEY = "proj_slab_route"
 #: the compressed-key cache dtypes this entry serves on EVERY form (``Qwen38BlockGeometry.index_cache_dtype``; ``None`` = bf16): the
-#: vendored tree's e4m3 arms -- the compress kernels' e4m3 store (the prefill / extend writers and the decode step), the paged scorer's
+#: cuDNN Frontend's e4m3 arms -- the compress kernels' e4m3 store (the prefill / extend writers and the decode step), the paged scorer's
 #: e4m3 read arm (decode), the extend step's gather + MXFP8 scorer arm -- are served since the 4c8e24355 pin (one cache, one chain: a
 #: decode step reads what a chunk wrote).  The FlashInfer-side ``indexer_e4m3_cache`` decline row of the previous pins is retired.
 INDEX_CACHE_DTYPES_SERVED: Tuple[torch.dtype, ...] = (
     torch.bfloat16,
     torch.float8_e4m3fn,
 )
-#: the decline keys of the README's Errors table every re-vendor must keep publishing under ``decode.declines``
+#: the decline keys of the README's Errors table every cuDNN Frontend release must keep publishing under ``decode.declines``
 DECLINE_KEYS: Tuple[str, ...] = (
     "indexer_f16",
     "indexer_head_dim",
@@ -134,7 +134,7 @@ DECLINE_KEYS: Tuple[str, ...] = (
     "indexer_shared_list",
     "shared_list_rows",
     "fuse_prepare_rope_tables_unfused",
-    # the EXTEND step's rows (the 4c8e24355 pin): the texts the vendored declaration raises on the extend / prefill forms
+    # the EXTEND step's rows (the 4c8e24355 pin): the texts cuDNN Frontend's declaration raises on the extend / prefill forms
     "indexer_extend_fuse_prepare",
     "indexer_extend_ring_slots",
     "indexer_extend_rope_tables_only",
@@ -142,7 +142,7 @@ DECLINE_KEYS: Tuple[str, ...] = (
     "indexer_extend_chunk_rows",
 )
 INDEX_LIST_FORMS: Tuple[Optional[str], ...] = (None, "per_row", "shared")
-# The sparse core's BODY knob, mirrored from the vendored tree (``sdpa.fwd.sparse_tile_rules``, the DSL-free home of the ``tile_form``
+# The sparse core's BODY knob, mirrored from cuDNN Frontend (``sdpa.fwd.sparse_tile_rules``, the DSL-free home of the ``tile_form``
 # vocabulary, the two bodies' ``kernel_template`` names and the placement rule since the 977757763 pin -- ``sdpa.fwd.heuristics``
 # re-exports them) and re-read against it by :func:`check_vendored_rules`.  The block-sparse decode step on cc 10.7 has two bodies: the
 # tcgen05 core (``sparse_d256_f16``) and, since the 7301fad21 pin, the LEAN decode tile (``sparse_lean_d256_f16``: ``mma.sync`` +
@@ -151,14 +151,14 @@ INDEX_LIST_FORMS: Tuple[Optional[str], ...] = (None, "per_row", "shared")
 # SPARSE_TILE_LEAN_MAX_UNITS`` CTAs per chunk (the bound's unit since the 977757763 pin: the lean grid's own, so the step width is NOT in
 # the bound) at every served ``q_len`` 1..4 where the body admits the step -- under the in-block indexer the list is per row, which the
 # lean body serves at ``q_len_per_req == 1`` only, so for this entry that is ``batch <= 2`` at ``q_len_per_req 1`` on two KV heads -- and
-# the tcgen05 core everywhere else; a performance-only knob: the same function under either body within the tree's fixed-order-sum
+# the tcgen05 core everywhere else; a performance-only knob: the same function under either body within cuDNN Frontend's fixed-order-sum
 # budget, never bitwise across the bodies.
 SPARSE_TILE_FORM_AUTO = "auto"
 SPARSE_TILE_FORMS: Tuple[str, ...] = ("auto", "lean", "tcgen05")
 SPARSE_TILE_TCGEN05 = "sparse_d256_f16"  # the tcgen05 core's kernel_template (the readback of ``plan.sparse_tile`` on that body)
 SPARSE_TILE_LEAN = "sparse_lean_d256_f16"  # the lean decode tile's kernel_template
 SPARSE_TILE_LEAN_MAX_UNITS = 4  # the AUTO placement bound on cc 10.7, in CTAs per chunk (``batch x H_kv``: B <= 2 on two KV heads, at every served q_len)
-# The bound's UNIT as behaviour, mirrored from the vendored placement rule and re-read by :func:`check_vendored_rules`: what
+# The bound's UNIT as behaviour, mirrored from cuDNN Frontend's placement rule and re-read by :func:`check_vendored_rules`: what
 # ``sparse_decode_lean_tile_selected`` answers on cc 10.7 at ``top_k`` 512 over two KV heads per ``(batch, q_len)`` cell -- True iff
 # ``batch x 2 <= 4``, whatever the step width.  A tree that counted ``batch x H_kv x q_len`` (the 7301fad21 pin) reads the (1, 3), (1, 4)
 # and (2, 4) cells False, so the tripwire fires on the previous unit.  The rule's reading, not this entry's route: under the in-block
@@ -203,6 +203,11 @@ def cutedsl_reason() -> Optional[str]:
     return None if r is None else r.replace("Qwen 3.5 block", "Qwen 3.8 block")
 
 
+def cudnn_frontend_reason() -> Optional[str]:
+    r = _s35.cudnn_frontend_reason()
+    return None if r is None else r.replace("Qwen 3.5 block", "Qwen 3.8 block")
+
+
 def top_k_reason(top_k: int) -> Optional[str]:
     lo, hi, align = INDEX_TOP_K_RANGE
     if not (lo <= int(top_k) <= hi) or int(top_k) % align:
@@ -231,16 +236,16 @@ def proj_route_reason(
 ) -> Optional[str]:
     """Why the block's two dense projections at this geometry cannot take the capture-safe route on ``device``, or None.
 
-    The vendored projection GEMM serves a CAPTURED decode step on its small-M route only (the graph route creates a cuDNN handle at the
+    cuDNN Frontend's projection GEMM serves a CAPTURED decode step on its small-M route only (the graph route creates a cuDNN handle at the
     first execute per stream, which cannot happen inside a CUDA-graph capture), and that route names a tile for an N that 256 divides,
-    or that 128 divides where its 64-row weight tiles overflow one wave of the part's SMs -- the vendored rule's own arithmetic
+    or that 128 divides where its 64-row weight tiles overflow one wave of the part's SMs -- cuDNN Frontend's rule's own arithmetic
     (``kernels.proj_gemm.small_m_tile_config``) is asked here, at ``m = 1``, with the device's SM count.  The TP 1 Flash-Next slab
     (N 13952 = 109 x 128, 218 64-row tiles) is on the route on every served part; the TP 2 / TP 4 shard slabs (N 7296 / 4224) are not.
-    Imports the vendored tree (host arithmetic only; called after the device gate passed)."""
+    Imports cuDNN Frontend (host arithmetic only; called after the device gate passed)."""
     sm = _sm_count(device)
     if sm is None:
         return None
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.proj_gemm import (
+    from cudnn.gated_attention_block.kernels.proj_gemm import (
         small_m_tile_config,
     )
 
@@ -267,7 +272,7 @@ def proj_route_reason(
 def extend_rows_grid_text() -> str:
     """The probe's text of the :data:`EXTEND_GRID_ROWS_KEY` row (no batch, no chunk): the bound and the remedy."""
     return (
-        f"one run of any form holds at most {EXTEND_ROWS_GRID_MAX} rows (batch_size x q_len_per_req) at this pin: the vendored "
+        f"one run of any form holds at most {EXTEND_ROWS_GRID_MAX} rows (batch_size x q_len_per_req) at this pin: cuDNN Frontend's "
         "indexer's query compress (the decode step's and the extend step's) launches with the run's row count as a CUDA grid "
         f"dimension, which CUDA caps at {EXTEND_ROWS_GRID_MAX} -- run a longer chunk as several uniform chunks of at most that many "
         "rows per run (runs grouped by their length), a wider decode step as several decode steps, or a smaller batch"
@@ -279,19 +284,19 @@ def extend_rows_grid_reason(
 ) -> Optional[str]:
     """Why one ``form`` run of ``batch_size x q_len_per_req`` rows is past the compressor's launch-grid bound at this pin, or None.
 
-    The vendored indexer's query compress -- the decode step's and the extend step's share the launch -- runs with the run's row count as
+    cuDNN Frontend's indexer's query compress -- the decode step's and the extend step's share the launch -- runs with the run's row count as
     the grid's y dimension (one grid row per query token, the geometry's ``index_heads`` along x), which CUDA caps at
     :data:`EXTEND_ROWS_GRID_MAX` = 65,535 -- so a run of more rows would pass every other gate and fail at launch.  The text names the
     bound, the rows and the remedy (several uniform chunks -- several decode steps on the decode form -- of at most that many rows per run
-    at this batch, or a smaller batch).  Device-free and free of vendored imports: a light gate (``api.prepare`` raises it typed before
-    any vendored code on every form; the probe publishes the row's generic text, :func:`extend_rows_grid_text`)."""
+    at this batch, or a smaller batch).  Device-free and free of cuDNN Frontend imports: a light gate (``api.prepare`` raises it typed before
+    any cuDNN Frontend code on every form; the probe publishes the row's generic text, :func:`extend_rows_grid_text`)."""
     rows = int(batch_size) * int(q_len_per_req)
     if rows <= EXTEND_ROWS_GRID_MAX:
         return None
     per_seq = EXTEND_ROWS_GRID_MAX // int(batch_size)
     return (
         f"batch_size={batch_size} x q_len_per_req={q_len_per_req} = {rows} rows in one {form} run exceed {EXTEND_ROWS_GRID_MAX} (the "
-        f"{EXTEND_GRID_ROWS_KEY} row: at this pin the vendored indexer's query compress launches with the run's row count as a CUDA grid "
+        f"{EXTEND_GRID_ROWS_KEY} row: at this pin cuDNN Frontend's indexer's query compress launches with the run's row count as a CUDA grid "
         f"dimension -- one grid row per query token, the {int(geometry.index_heads)} indexer heads along the other --, which CUDA caps at "
         f"{EXTEND_ROWS_GRID_MAX}) -- run it as several "
         + ("decode steps" if form == "decode" else "uniform chunks")
@@ -319,7 +324,7 @@ class Qwen38BlockGeometry:
     stack whose cache mixes rows another writer rounded that way; NOT bitwise that writer: the fp32 reduction orders differ); a frozen
     field, so it is part of every plan's key and a compile key of every indexer writer of the plan (the chunk / prefill compress, the decode
     step's recipes).  The constructor checks the FORM of the fields; :meth:`unsupported_reason` is the kernels' envelope (``head_dim`` 256,
-    ``d_model`` a multiple of the projection tile, ``rope_dim`` in :data:`ROPE_DIMS`, the indexer rows mirrored from the vendored tree)."""
+    ``d_model`` a multiple of the projection tile, ``rope_dim`` in :data:`ROPE_DIMS`, the indexer rows mirrored from cuDNN Frontend)."""
 
     d_model: int
     num_qo_heads: int
@@ -447,7 +452,7 @@ class Qwen38BlockGeometry:
 
     def unsupported_reason(self) -> Optional[str]:
         """Why the kernels do not serve this geometry (``None`` = served): the Qwen 3.5 rows, then the indexer rows mirrored from the
-        vendored tree; independent of the device."""
+        cuDNN Frontend; independent of the device."""
         if self.head_dim != HEAD_DIM:
             return f"the Qwen 3.8 block kernels serve head_dim={HEAD_DIM} only (the Rubin d256 flavor); got head_dim={self.head_dim}"
         if self.d_model % _PROJ_TILE:
@@ -476,7 +481,7 @@ class Qwen38BlockGeometry:
         ):
             return (
                 f"index_cache_dtype={self.index_cache_dtype}: the paged compressed-key cache is served in bf16 (index_cache_dtype=None) or "
-                "torch.float8_e4m3fn (the vendored compress kernels' e4m3 store arm, the paged scorer's and the extend gather's e4m3 read arms) "
+                "torch.float8_e4m3fn (cuDNN Frontend's compress kernels' e4m3 store arm, the paged scorer's and the extend gather's e4m3 read arms) "
                 "-- declare one of those"
             )
         if self.index_list_form == "shared":
@@ -487,8 +492,8 @@ class Qwen38BlockGeometry:
         return None
 
     def frost(self):
-        """The vendored cuDNN Frontend geometry with its ``QsaSpec`` (imports the vendored tree)."""
-        from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+        """cuDNN Frontend geometry with its ``QsaSpec`` (imports cuDNN Frontend)."""
+        from cudnn.gated_attention_block import (
             GatedAttentionBlockGeometry,
             QsaSpec,
         )
@@ -520,12 +525,12 @@ class Qwen38BlockGeometry:
         )
 
 
-#: the version probe's record: the SAME vendored tree as the Qwen 3.5 package's (one drop, one manifest), so the record type is its
+#: the version probe's record: the SAME installed cuDNN Frontend as the Qwen 3.5 package's, so the record type is its
 Qwen38BlockSource: TypeAlias = Qwen35BlockSource
 
 
 def source() -> Qwen38BlockSource:
-    """The version probe (cached in the Qwen 3.5 package): the vendored cuDNN Frontend commit / version / manifest digest."""
+    """The version probe (cached in the Qwen 3.5 package): the installed cuDNN Frontend version."""
     return _s35.source()
 
 
@@ -542,8 +547,8 @@ class Qwen38BlockFormSupport:
 class Qwen38BlockSupport:
     """The static answer to "can this process run the Qwen 3.8 block for this geometry / dtype on this device" -- read once at init by
     a serving stack's dispatch predicate instead of catching exceptions.  CPU-constructible; never raises for an unsupported device.
-    The Qwen 3.5 record's fields first, the indexer facts appended -- every appended value READ off the vendored envelope's
-    ``decode.index_*`` rows (``()`` / ``0`` where the tree was not read), never a second literal."""
+    The Qwen 3.5 record's fields first, the indexer facts appended -- every appended value READ off cuDNN Frontend's envelope's
+    ``decode.index_*`` rows (``()`` / ``0`` where cuDNN Frontend was not read), never a second literal."""
 
     served: bool
     reason: Optional[str]
@@ -566,7 +571,7 @@ class Qwen38BlockSupport:
     #: the pool dtypes the decode form serves at this geometry (bf16 under the indexer; the e4m3 pool is a typed decline until the sparse core's dequant arm)
     kv_cache_dtypes: Tuple[torch.dtype, ...] = ()
     rope_dims: Tuple[int, ...] = ROPE_DIMS
-    # appended: the indexer rows of the vendored envelope
+    # appended: the indexer rows of cuDNN Frontend's envelope
     index_sources: Tuple[str, ...] = ()
     index_list_forms: Tuple[str, ...] = ()
     index_list_form_default: str = ""
@@ -585,16 +590,16 @@ class Qwen38BlockSupport:
     # (``True`` on cc 10.7: the measured part); the per-cell reading (which body a ``[batch, q_len]`` step takes) is :func:`sparse_tile`
     sparse_tiles: Tuple[str, ...] = ()
     sparse_tile_lean_default: bool = False
-    # appended (the 4c8e24355 pin; the in-block indexer's EXTEND step): the step forms the vendored declaration knob takes, the EXTEND
+    # appended (the 4c8e24355 pin; the in-block indexer's EXTEND step): the step forms cuDNN Frontend's declaration knob takes, the EXTEND
     # step's ring floor (``cap >= 3``), its select-window budget (bytes) and the indexer writers' rounding conventions -- READ off the
-    # envelope (``()`` / ``0`` where the tree was not read)
+    # envelope (``()`` / ``0`` where cuDNN Frontend was not read)
     index_select_forms: Tuple[str, ...] = ()
     index_extend_ring_rows_min: int = 0
     index_extend_select_budget_bytes: int = 0
     index_compress_roundings: Tuple[str, ...] = ()
     # appended (this pin's one FlashInfer-side rows bound): the rows ONE run of ANY form may hold (``batch_size x q_len_per_req``) -- the
-    # vendored indexer's query compress (the decode step's and the extend step's) launches with the run's row count as a CUDA grid
-    # dimension (``EXTEND_ROWS_GRID_MAX``; the ``indexer_extend_grid_rows`` row of every form record); lifted by a re-vendor once the
+    # cuDNN Frontend indexer's query compress (the decode step's and the extend step's) launches with the run's row count as a CUDA grid
+    # dimension (``EXTEND_ROWS_GRID_MAX``; the ``indexer_extend_grid_rows`` row of every form record); lifted by a cuDNN Frontend release once the
     # compressor's grid is flattened
     extend_rows_grid_max: int = EXTEND_ROWS_GRID_MAX
 
@@ -607,12 +612,12 @@ class Qwen38BlockSupport:
 def _frost_decode_table(
     geometry: Qwen38BlockGeometry, dtype: torch.dtype, device, kv_cache_dtype
 ) -> Dict[str, Any]:
-    """The vendored tree's own decode envelope (imports the vendored tree: called after the light gates passed)."""
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    """cuDNN Frontend's own decode envelope (imports cuDNN Frontend: called after the light gates passed)."""
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd,
     )
 
-    check_vendored_rules()  # the mirrored indexer rules against the tree's: a drift is a loud refusal, never a false verdict
+    check_vendored_rules()  # the mirrored indexer rules against cuDNN Frontend's: a drift is a loud refusal, never a false verdict
     env = GatedAttentionBlockFwd.serving_envelope(
         geometry.frost(), dtype, torch.device(device), device_cc=SUPPORTED_CC
     )
@@ -646,7 +651,7 @@ def _frost_decode_table(
         index_list_form_default=str(d.index_list_form_default),
         index_cache_dtypes=tuple(
             d.index_cache_dtypes
-        ),  # bf16 and e4m3: served by the tree and by this entry on every form
+        ),  # bf16 and e4m3: served by cuDNN Frontend and by this entry on every form
         index_head_dims=tuple(int(x) for x in d.index_head_dims),
         index_kv_heads=tuple(int(x) for x in d.index_kv_heads),
         index_block_sizes=tuple(int(x) for x in d.index_block_sizes),
@@ -680,10 +685,10 @@ def sparse_tile(
     """Which BODY of the sparse core a ``[batch_size, q_len_per_req]`` decode step at ``geometry`` takes on ``device`` under
     ``sparse_tile_form`` -- :data:`SPARSE_TILE_LEAN` / :data:`SPARSE_TILE_TCGEN05` (the ``kernel_template`` ``plan.sparse_tile`` reads
     back), or ``None`` where no body of the sparse core runs (e4m3 pools) or where the explicit body does not admit the step (the plan
-    is then the typed decline).  READ off the vendored envelope's own per-cell rule (``DecodeEnvelope.sparse_tile``: one copy of the
-    placement arithmetic, never re-spelled here); imports the vendored tree.  ``device_cc_override`` (appended) stands in for the
+    is then the typed decline).  READ off cuDNN Frontend's envelope's own per-cell rule (``DecodeEnvelope.sparse_tile``: one copy of the
+    placement arithmetic, never re-spelled here); imports cuDNN Frontend.  ``device_cc_override`` (appended) stands in for the
     device's compute capability for a device-free reading (the host tests ask the cc 10.7 rule from a CPU host)."""
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd,
     )
 
@@ -725,6 +730,7 @@ def qwen_3_8_block_support(
         or dtype_reason(dtype)
         or device_reason(device)
         or dsl_reason
+        or cudnn_frontend_reason()
     )
     table: Dict[str, Any] = {}
     if common is not None:
@@ -735,21 +741,21 @@ def qwen_3_8_block_support(
         except Exception as exc:  # noqa: BLE001 - the probe reports, never raises
             table = dict(
                 served=False,
-                reason=f"the vendored cuDNN Frontend tree could not answer: {type(exc).__name__}: {exc}",
+                reason=f"cuDNN Frontend could not answer: {type(exc).__name__}: {exc}",
                 declines={},
             )
         declines = dict(table["declines"])
         if "index_sources" in table:
-            # the ONE FlashInfer-side row of every form record where the tree was read: the launch-grid bound of one run at this pin
+            # the ONE FlashInfer-side row of every form record where cuDNN Frontend was read: the launch-grid bound of one run at this pin
             # (EXTEND_GRID_ROWS_KEY: 65,535 rows -- the decode step's and the extend step's query compress share the launch; a per-run
             # fact, never the verdict)
             declines[EXTEND_GRID_ROWS_KEY] = extend_rows_grid_text()
         decode = Qwen38BlockFormSupport(
             "decode", bool(table["served"]), table["reason"], declines
         )
-    # the extend / prefill forms are the SAME vendored declaration form (the EXTEND step of the in-block indexer over the pools): served
+    # the extend / prefill forms are the SAME cuDNN Frontend declaration form (the EXTEND step of the in-block indexer over the pools): served
     # iff the decode envelope is, with the ONE decline table (the five indexer_extend_* rows and the launch-grid row among its keys).  No
-    # projection rows bound since the 6b21be0e0 pin (the band slab rides the JIT-only route at every row count: the tripwire re-reads the
+    # projection rows bound since cuDNN Frontend 1.36 (the band slab rides the JIT-only route at every row count: the tripwire re-reads the
     # rule)
     extend_declines = dict(decode.declines)
     prefill = Qwen38BlockFormSupport(
@@ -805,7 +811,7 @@ def qwen_3_8_block_support(
 
 @functools.lru_cache(maxsize=1)
 def check_vendored_rules() -> Dict[str, Any]:
-    """Re-read the indexer rules this module mirrors from the vendored tree (imports it) and refuse a drift.
+    """Re-read the indexer rules this module mirrors from cuDNN Frontend (imports it) and refuse a drift.
 
     The Qwen 3.5 package's tripwire runs first (the shared stage-(1) rules); then the decode envelope of the 24 / 2 Flash-Next geometry
     at bf16 with ``device_cc=(10, 7)`` -- device-free -- yields the indexer rows every mirrored constant is compared with
@@ -814,37 +820,37 @@ def check_vendored_rules() -> Dict[str, Any]:
     4 heads against ``decode_max_q_len``), the capture-safe row bound (``kernels.proj_gemm.SMALL_M_MAX``), the projection route's verdicts
     (``small_m_tile_config``: the 24 / 2 slab on it, the shard slabs off it), the lift of the extend forms' rows bound as BEHAVIOUR (the
     driver's ``_auto_tile_name`` names a JIT tile for the 24 / 2 slab PAST the small-M route -- 512 and 2048 rows at every served SM count,
-    the large-M rule of the 6b21be0e0 pin; a tree without it would put a chunk past 128 rows on the graph route the vendored root refuses),
+    the large-M rule of cuDNN Frontend 1.36; a tree without it would put a chunk past 128 rows on the graph route cuDNN Frontend's root refuses),
     the sparse core's body knob (the ``tile_form`` vocabulary,
     the two bodies' ``kernel_template`` names, the AUTO placement bound, its UNIT as the placement rule's reading over ``(batch, q_len)``
     cells -- CTAs per chunk, the step width outside the bound -- and the envelope's cc 10.7 reading: both bodies served, the lean rule
     consulted), the EXTEND step's rows (the ``index_select_form`` vocabulary, the ring floor -- ONE spelling with ``index_state_rows_extra``
-    --, the select-window budget and the rounding conventions, each read off the envelope AND off the tree's DSL-free module constants) and,
+    --, the select-window budget and the rounding conventions, each read off the envelope AND off cuDNN Frontend's DSL-free module constants) and,
     behaviourally, every
-    decline key the README's Errors table names present in ``decode.declines``.  Once per process (the probe's vendored read,
-    ``api.prepare``); returns the tree's constants.  Raises ``RuntimeError`` naming every drifted fact."""
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    decline key the README's Errors table names present in ``decode.declines``.  Once per process (the probe's cuDNN Frontend read,
+    ``api.prepare``); returns cuDNN Frontend's constants.  Raises ``RuntimeError`` naming every drifted fact."""
+    from cudnn.gated_attention_block import (
         INDEX_COMPRESS_ROUNDING_DEFAULT as _TREE_ROUNDING_DEFAULT,
     )
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         INDEX_COMPRESS_ROUNDINGS as _TREE_ROUNDINGS,
     )
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         QSA_EXTEND_SELECT_BUDGET_BYTES as _TREE_BUDGET,
     )
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         QSA_INDEX_SELECT_FORMS as _TREE_SELECT_FORMS,
     )
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd,
     )
-    from ..qwen_3_5_block._cudnn_frost.QSA import (  # the paged scorer's DSL-free host (``gated_attention_block/qsa_select_paged.py`` before the pinned commit)
+    from cudnn.QSA import (  # the paged scorer's DSL-free host (``gated_attention_block/qsa_select_paged.py`` before the pinned commit)
         selection_paged as qsa_select_paged,
     )
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block.kernels import (
+    from cudnn.gated_attention_block.kernels import (
         proj_gemm,
     )
-    from ..qwen_3_5_block._cudnn_frost.sdpa.fwd import (  # the DSL-free home of the tile_form vocabulary and the placement rule (the heuristics re-export them)
+    from cudnn.sdpa.fwd import (  # the DSL-free home of the tile_form vocabulary and the placement rule (the heuristics re-export them)
         sparse_tile_rules as _rules,
     )
 
@@ -862,7 +868,7 @@ def check_vendored_rules() -> Dict[str, Any]:
         "index_state_rows_extra": int(env.index_state_rows_extra),
         "index_page_sizes": tuple(int(x) for x in env.index_page_sizes),
         "decode_capture_rows_max": int(proj_gemm.SMALL_M_MAX),
-        # the extend forms' rows bound LIFTED (the 6b21be0e0 pin): the band slab (N 13952, K 2560) names a JIT tile past the small-M route
+        # the extend forms' rows bound LIFTED (cuDNN Frontend 1.36): the band slab (N 13952, K 2560) names a JIT tile past the small-M route
         # through the driver's own resolver, at every served SM count -- the premise of serving any chunk length on the extend / prefill forms
         "band_slab_jit_tile_past_small_m": tuple(
             proj_gemm._auto_tile_name(
@@ -907,7 +913,7 @@ def check_vendored_rules() -> Dict[str, Any]:
         ),
         "sparse_tiles_cc107": tuple(str(x) for x in env.sparse_tiles),
         "sparse_tile_lean_default_cc107": bool(env.sparse_tile_lean_default),
-        # the EXTEND step's rows (the 4c8e24355 pin): the envelope's four fields and the tree's DSL-free constants behind them -- one spelling
+        # the EXTEND step's rows (the 4c8e24355 pin): the envelope's four fields and cuDNN Frontend's DSL-free constants behind them -- one spelling
         "index_select_forms": tuple(str(x) for x in env.index_select_forms),
         "index_select_forms_tree": tuple(str(x) for x in _TREE_SELECT_FORMS),
         "index_extend_ring_rows_min": int(env.index_extend_ring_rows_min),
@@ -949,7 +955,7 @@ def check_vendored_rules() -> Dict[str, Any]:
         "index_compress_rounding_default_tree": INDEX_COMPRESS_ROUNDING_DEFAULT,
     }
     drift = [
-        f"{k}: support.py has {mirrored[k]!r}, the vendored tree {facts[k]!r}"
+        f"{k}: support.py has {mirrored[k]!r}, cuDNN Frontend {facts[k]!r}"
         for k in facts
         if mirrored[k] != facts[k]
     ]
@@ -971,7 +977,7 @@ def check_vendored_rules() -> Dict[str, Any]:
         drift.append(
             f"decode.declines lacks the row(s) {missing} the README's Errors table names"
         )
-    # the projection route's verdicts the probe rests on (the vendored rule's own arithmetic at m = 1): the 24 / 2 slab ON the
+    # the projection route's verdicts the probe rests on (cuDNN Frontend's rule's own arithmetic at m = 1): the 24 / 2 slab ON the
     # small-M route at every served part's SM count, the TP 2 / TP 4 shard slabs OFF it (the README's TP note)
     for sm in (148, 204, 212):
         if (
@@ -995,8 +1001,8 @@ def check_vendored_rules() -> Dict[str, Any]:
             )
     if drift:
         raise RuntimeError(
-            "qwen_3_8_block: the indexer rules support.py mirrors differ from the vendored cuDNN Frontend tree's; the gate "
-            "(Qwen38BlockGeometry.unsupported_reason) must be re-derived with the re-vendored tree: "
+            "qwen_3_8_block: the indexer rules support.py mirrors differ from cuDNN Frontend's; the gate "
+            "(Qwen38BlockGeometry.unsupported_reason) must be re-derived with the installed cuDNN Frontend: "
             + "; ".join(drift)
         )
     return facts
@@ -1005,7 +1011,7 @@ def check_vendored_rules() -> Dict[str, Any]:
 def require_served(
     device, geometry: Qwen38BlockGeometry, dtype: torch.dtype, form: str
 ) -> None:
-    """The plan-time gate: a typed ``NotImplementedError`` naming the form, the device, the DSL version, the dtype or the geometry."""
+    """The plan-time gate: a typed ``NotImplementedError`` naming the form, the device, the DSL or cuDNN Frontend version, the dtype or the geometry."""
     if form not in ALL_FORMS:
         raise ValueError(f"form must be one of {ALL_FORMS}, got {form!r}")
     # every form of ALL_FORMS is served by the one gate since the 4c8e24355 pin (FORMS == ALL_FORMS; no second check)
@@ -1014,6 +1020,7 @@ def require_served(
         or dtype_reason(dtype)
         or device_reason(device)
         or cutedsl_reason()
+        or cudnn_frontend_reason()
         or proj_route_reason(geometry, device, dtype)
     )
     if reason is not None:

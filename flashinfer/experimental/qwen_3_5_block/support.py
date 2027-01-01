@@ -2,24 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lightweight admission for the Qwen 3.5 gated attention block: the geometry, the device / DSL gates, the version probe.
 
-Imports torch and FlashInfer's own probes only -- never the kernels, the CuTe DSL or the vendored cuDNN Frontend tree --
-so a serving stack's init-time dispatch question (:func:`qwen_3_5_block_support`) costs nothing when the answer is no.
-The per-form decline table is read from the vendored tree only once every lighter gate has passed, and the geometry rules this
-module mirrors from that tree are re-read against it then (:func:`check_vendored_rules`).
+Imports torch and FlashInfer's own probes only -- never the kernels, the CuTe DSL or the installed cuDNN Frontend package
+(``nvidia-cudnn-frontend``, imported as ``cudnn``) -- so a serving stack's init-time dispatch question
+(:func:`qwen_3_5_block_support`) costs nothing when the answer is no.  The per-form decline table is read from cuDNN Frontend only
+once every lighter gate has passed (the installed version included, :func:`cudnn_frontend_reason`), and the geometry rules this
+module mirrors from it are re-read against it then (:func:`check_vendored_rules`).
 
 ONE geometry gate, :meth:`Qwen35BlockGeometry.unsupported_reason`, serves both callers -- the probe and ``api.prepare`` (through
 :func:`require_served`) -- so a geometry the probe advertises is one every form's declaration admits, and a geometry it declines is
-a typed ``NotImplementedError`` at plan time before any vendored code runs.
+a typed ``NotImplementedError`` at plan time before any cuDNN Frontend code runs.
 """
 
 from __future__ import annotations
 
 import functools
-import hashlib
 import importlib.metadata
-import json
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -33,13 +31,16 @@ FEATURE = "Qwen 3.5 gated attention block (bf16)"
 SUPPORTED_CC: Tuple[int, int] = (10, 7)
 HEAD_DIM = 256
 CUTEDSL_REQUIRED = "4.8.0"
+#: the first cuDNN Frontend release whose SM107 d256 decode kernel drains its K/V ring before the load warp exits; the block
+#: declines by name below it (FlashInfer's package-wide ``nvidia-cudnn-frontend`` floor stays lower: only this block needs it)
+CUDNN_FRONTEND_REQUIRED = "1.36.0"
 FORMS: Tuple[str, ...] = ("prefill", "extend", "decode")
 PAGE_SIZES: Tuple[int, ...] = (16, 32, 64, 128)
 PAGE_SIZE_ALIGN = 16
 #: the cache spellings: FlashInfer's NHD / HND (a 5-D ``[num_pages, 2, ...]`` buffer or a ``(k_cache, v_cache)`` pair) and the serving
 #: stacks' packed K|V pool, ``"UNIFIED"`` -- ONE ``[num_pages, H_kv, page_size, 2 x D]`` tensor per layer with K in columns ``[0, D)``
 #: and V in ``[D, 2D)`` of every row (the 24 / 4 model family's bf16 cache ``[pages, 4, 16 or 32, 512]``), bound as its two half views:
-#: the vendored tree's ``unified`` pool layout (its ``SERVING_POOL_LAYOUTS`` = ``hnd`` / ``nhd`` / ``unified``, one FlashInfer spelling each;
+#: cuDNN Frontend's ``unified`` pool layout (its ``SERVING_POOL_LAYOUTS`` = ``hnd`` / ``nhd`` / ``unified``, one FlashInfer spelling each;
 #: :func:`check_vendored_rules` compares the two vocabularies).  The Qwen 3.8 sibling package spells ITS stack's packed row -- the
 #: NHD-ordered ``[num_pages, page_size, H_kv, 2 x D]`` -- with the same word: the binding (K at ``+0``, V at ``+D`` of one row) is the
 #: same, the axis order is each stack's own.
@@ -58,24 +59,24 @@ DECODE_MAX_ROWS = (
 DTYPES: Tuple[torch.dtype, ...] = (torch.bfloat16,)
 KV_CACHE_DTYPES: Tuple[torch.dtype, ...] = (torch.bfloat16,)
 # The forced 256-wide projection GEMM tile: every projected width must be a multiple of it (the adapter's capture-safe route runs
-# the vendored GEMM on that tile only; ``kernels/proj_gemm.py`` ``_forced_tile_config``).
+# cuDNN Frontend's GEMM on that tile only; ``kernels/proj_gemm.py`` ``_forced_tile_config``).
 _PROJ_TILE = 256
 
-# The rope_dim envelope: the INTERSECTION of the two renderings stage (1) has in the vendored tree, so one geometry verdict holds
-# for every form and every row bucket.  The serving forms declare ``fuse_norm_rope=True``, and the vendored declaration LOWERS the
+# The rope_dim envelope: the INTERSECTION of the two renderings stage (1) has in cuDNN Frontend, so one geometry verdict holds
+# for every form and every row bucket.  The serving forms declare ``fuse_norm_rope=True``, and cuDNN Frontend's declaration LOWERS the
 # DECODE form to the unfused chain at decode row counts (``batch x q_len <= kernels.proj_gemm.SMALL_M_MAX``), so both rules bind:
-#   * the fused norm + RoPE projection fork (``_cudnn_frost/gated_attention_block/api.py``, ``_FusedQkvProjection.check_support``):
+#   * the fused norm + RoPE projection fork (``cudnn/gated_attention_block/api.py``, ``_FusedQkvProjection.check_support``):
 #     ``rope_dim`` a positive multiple of ``2 * _SUBTILE_N`` = 64 and below ``d_head`` -- each rotate_half pair spans whole epilogue
 #     subtiles;
-#   * the norm + RoPE kernels of the lowered chain (``_cudnn_frost/gated_attention_block/kernels/qk_norm_rope{,_tma}.py``,
+#   * the norm + RoPE kernels of the lowered chain (``cudnn/gated_attention_block/kernels/qk_norm_rope{,_tma}.py``,
 #     ``validate_shape``): ``rope_dim`` a multiple of ``2 * ELEMS_PER_ACCESS`` = 16 whose quotient is a power of two (the
 #     rotate_half partner is a whole-lane butterfly shuffle) and within the lanes one head row spans (the stage takes the TMA kernel
 #     where its tiling holds and the LDG kernel otherwise, so the LDG bound -- a warp of 16-byte accesses, 256 elements at
 #     head_dim 256 -- is the chain's).
-# Served at head_dim 256: 64 (Qwen3.5's value) and 128.  The constants are the vendored tree's, mirrored here so the init-time probe
-# stays free of the kernels and the DSL; :func:`check_vendored_rules` re-reads them from the tree wherever it is imported (the
-# probe's vendored read, ``api.prepare``) and ``test_admission.py`` pins the gate against the real stage checks, so a re-vendor
-# that moves a rule fails loudly instead of advertising what the tree declines.
+# Served at head_dim 256: 64 (Qwen3.5's value) and 128.  The constants are cuDNN Frontend's, mirrored here so the init-time probe
+# stays free of the kernels and the DSL; :func:`check_vendored_rules` re-reads them from the package wherever it is imported (the
+# probe's envelope read, ``api.prepare``) and ``test_admission.py`` pins the gate against the real stage checks, so a cuDNN
+# Frontend release that moves a rule fails loudly instead of advertising what the package declines.
 _ROPE_SUBTILE_PAIR = 64  # 2 * _FusedQkvProjection._SUBTILE_N: the fused fork rotates whole epilogue-subtile pairs
 _ROPE_ACCESS_ELEMS = (
     8  # ELEMS_PER_ACCESS of both norm + RoPE kernels: bf16 elements per 16-byte access
@@ -128,9 +129,6 @@ def rope_dim_reason(rope_dim: int, head_dim: int = HEAD_DIM) -> Optional[str]:
             f"shuffle the rotate_half partner across whole lanes); got rope_dim={rope_dim}; {served}"
         )
     return None
-
-
-_VENDORED = Path(__file__).resolve().parent / "_cudnn_frost"
 
 
 @dataclass(frozen=True)
@@ -202,8 +200,8 @@ class Qwen35BlockGeometry:
         return rope_dim_reason(self.rope_dim, self.head_dim)
 
     def frost(self):
-        """The vendored cuDNN Frontend geometry (imports the vendored tree)."""
-        from ._cudnn_frost.gated_attention_block import GatedAttentionBlockGeometry
+        """The cuDNN Frontend geometry (imports ``cudnn``)."""
+        from cudnn.gated_attention_block import GatedAttentionBlockGeometry
 
         return GatedAttentionBlockGeometry(
             d_model=self.d_model,
@@ -221,8 +219,9 @@ class Qwen35BlockGeometry:
 
 @dataclass(frozen=True)
 class Qwen35BlockSource:
-    """Where the kernels come from: the vendored cuDNN Frontend commit and version (``VENDOR_MANIFEST.json``), the CuTe DSL and
-    compute capability they were validated with, and the manifest's own digest."""
+    """Where the kernels come from: the installed cuDNN Frontend package (``nvidia-cudnn-frontend``) and its version, and the
+    CuTe DSL and compute capability the block was validated with.  ``commit``, ``files`` and ``manifest_sha256`` described the
+    retired cuDNN Frontend copy; they are kept for compatibility and read empty / 0."""
 
     origin: str
     commit: str
@@ -231,21 +230,30 @@ class Qwen35BlockSource:
     manifest_sha256: str
     validated_cutedsl: str = CUTEDSL_REQUIRED
     validated_compute_capability: str = "10.7"
+    #: the lowest ``nvidia-cudnn-frontend`` the block serves on (appended; :data:`CUDNN_FRONTEND_REQUIRED`)
+    cudnn_frontend_required: str = CUDNN_FRONTEND_REQUIRED
 
 
 @functools.lru_cache(maxsize=1)
 def source() -> Qwen35BlockSource:
-    """The version probe (cached): read once from the vendored manifest, no kernel import."""
-    path = _VENDORED / "VENDOR_MANIFEST.json"
-    raw = path.read_bytes()
-    m = json.loads(raw)
+    """The version probe (cached): the installed package's metadata, no kernel import."""
     return Qwen35BlockSource(
-        origin=str(m.get("origin", "")),
-        commit=str(m.get("commit", "")),
-        version=str(m.get("cudnn_frontend_version", "")),
-        files=len(m.get("files", [])),
-        manifest_sha256=hashlib.sha256(raw).hexdigest(),
+        origin="https://github.com/NVIDIA/cudnn-frontend (nvidia-cudnn-frontend)",
+        commit="",
+        version=cudnn_frontend_version() or "",
+        files=0,
+        manifest_sha256="",
     )
+
+
+def cudnn_frontend_version() -> Optional[str]:
+    """The installed ``nvidia-cudnn-frontend`` version, or ``None``."""
+    for dist in ("nvidia-cudnn-frontend", "nvidia_cudnn_frontend"):
+        try:
+            return importlib.metadata.version(dist)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    return None
 
 
 def cutedsl_version() -> Optional[str]:
@@ -286,6 +294,19 @@ def cutedsl_reason() -> Optional[str]:
         return (
             f"the installed nvidia-cutlass-dsl ({version or 'unknown version'}) has no Rubin target (cutlass.utils.rubin_helpers); "
             f"the Qwen 3.5 block kernels need nvidia-cutlass-dsl >= {CUTEDSL_REQUIRED}"
+        )
+    return None
+
+
+def cudnn_frontend_reason() -> Optional[str]:
+    """Why the installed cuDNN Frontend cannot serve the block (``None`` = it can): absent or below :data:`CUDNN_FRONTEND_REQUIRED`."""
+    version = cudnn_frontend_version()
+    if version is None:
+        return f"nvidia-cudnn-frontend is not installed; the Qwen 3.5 block kernels need nvidia-cudnn-frontend >= {CUDNN_FRONTEND_REQUIRED}"
+    if _version_tuple(version) < _version_tuple(CUDNN_FRONTEND_REQUIRED):
+        return (
+            f"nvidia-cudnn-frontend {version} is below the {CUDNN_FRONTEND_REQUIRED} the Qwen 3.5 block kernels need (the first "
+            "release whose SM107 d256 decode kernel drains its K/V ring before the load warp exits)"
         )
     return None
 
@@ -364,10 +385,10 @@ class Qwen35BlockSupport:
 def _frost_form_table(
     geometry: Qwen35BlockGeometry, dtype: torch.dtype, device
 ) -> Dict[str, Any]:
-    """The vendored tree's own envelope for the two paged forms (imports the vendored tree: called after the light gates passed)."""
-    from ._cudnn_frost.gated_attention_block import GatedAttentionBlockFwd
+    """cuDNN Frontend's own envelope for the two paged forms (imports ``cudnn``: called after the light gates passed)."""
+    from cudnn.gated_attention_block import GatedAttentionBlockFwd
 
-    check_vendored_rules()  # the mirrored geometry rules against the tree's: a drift is a loud refusal, never a false verdict
+    check_vendored_rules()  # the mirrored geometry rules against the package's: a drift is a loud refusal, never a false verdict
     env = GatedAttentionBlockFwd.serving_envelope(
         geometry.frost(), dtype, torch.device(device), device_cc=SUPPORTED_CC
     )
@@ -393,6 +414,7 @@ def qwen_3_5_block_support(
         or dtype_reason(dtype)
         or device_reason(device)
         or dsl_reason
+        or cudnn_frontend_reason()
     )
     forms: Dict[str, Qwen35BlockFormSupport] = {}
     if common is not None:
@@ -403,12 +425,12 @@ def qwen_3_5_block_support(
             table = _frost_form_table(geometry, dtype, device)
             prefill_reason = None
         except Exception as exc:  # noqa: BLE001 - the probe reports, never raises
-            why = f"the vendored cuDNN Frontend tree could not answer: {type(exc).__name__}: {exc}"
+            why = f"cuDNN Frontend could not answer: {type(exc).__name__}: {exc}"
             table = {name: (False, why, {}) for name in ("extend", "decode")}
             prefill_reason = why
-        # The dense prefill form has no row in the vendored envelope (its declaration meets no table row the gates above did not
+        # The dense prefill form has no row in cuDNN Frontend's envelope (its declaration meets no table row the gates above did not
         # already settle: the device, the DSL, the dtype, head_dim, d_model and rope_dim are the geometry gate's), so it is served
-        # exactly when the vendored tree answered -- never advertised when the tree could not be read.
+        # exactly when cuDNN Frontend answered -- never advertised when it could not be read.
         forms["prefill"] = Qwen35BlockFormSupport(
             "prefill", prefill_reason is None, prefill_reason
         )
@@ -442,17 +464,17 @@ def _passes(check, *args) -> bool:
 
 @functools.lru_cache(maxsize=1)
 def check_vendored_rules() -> Dict[str, Any]:
-    """Re-read the geometry rules this module mirrors from the vendored tree (imports it) and refuse a drift.
+    """Re-read the geometry rules this module mirrors from cuDNN Frontend (imports ``cudnn``) and refuse a drift.
 
-    A re-vendor that moves a rule must fail HERE, loudly -- before the probe advertises, or ``prepare`` declines, a geometry the
+    A cuDNN Frontend release that moves a rule must fail HERE, loudly -- before the probe advertises, or ``prepare`` declines, a geometry the
     tree reads the other way.  Compared: the fused fork's tile constants (``_FusedQkvProjection._TILE_N`` = head_dim, ``2 *
     _SUBTILE_N`` = the rope_dim pair), the lowered chain's rope rule as BEHAVIOUR (the TMA and the LDG norm + RoPE kernels'
     ``validate_shape`` over every even ``rope_dim`` up to the head dim, at a geometry the TMA tiling fits), the decode row cap,
-    the validated page sizes, the pool layout vocabulary (the tree's ``SERVING_POOL_LAYOUTS`` against :data:`KV_LAYOUTS`) and the
-    target cc.  Once per process (the probe's vendored read, ``api.prepare``); returns the
+    the validated page sizes, the pool layout vocabulary (cuDNN Frontend's ``SERVING_POOL_LAYOUTS`` against :data:`KV_LAYOUTS`) and the
+    target cc.  Once per process (the probe's cuDNN Frontend read, ``api.prepare``); returns the
     tree's constants.  Raises ``RuntimeError`` naming every drifted fact."""
-    from ._cudnn_frost.gated_attention_block import api as vendored
-    from ._cudnn_frost.gated_attention_block.kernels import (
+    from cudnn.gated_attention_block import api as vendored
+    from cudnn.gated_attention_block.kernels import (
         qk_norm_rope,
         qk_norm_rope_tma,
     )
@@ -481,7 +503,7 @@ def check_vendored_rules() -> Dict[str, Any]:
         "supported_cc": SUPPORTED_CC,
     }
     drift = [
-        f"{k}: support.py has {mirrored[k]!r}, the vendored tree {facts[k]!r}"
+        f"{k}: support.py has {mirrored[k]!r}, cuDNN Frontend {facts[k]!r}"
         for k in facts
         if mirrored[k] != facts[k]
     ]
@@ -499,8 +521,8 @@ def check_vendored_rules() -> Dict[str, Any]:
             )
     if drift:
         raise RuntimeError(
-            "qwen_3_5_block: the geometry rules support.py mirrors differ from the vendored cuDNN Frontend tree's; the gate "
-            "(Qwen35BlockGeometry.unsupported_reason) must be re-derived with the re-vendored tree: "
+            "qwen_3_5_block: the geometry rules support.py mirrors differ from the installed cuDNN Frontend's; the gate "
+            "(Qwen35BlockGeometry.unsupported_reason) must be re-derived against it: "
             + "; ".join(drift)
         )
     return facts
@@ -509,7 +531,8 @@ def check_vendored_rules() -> Dict[str, Any]:
 def require_served(
     device, geometry: Qwen35BlockGeometry, dtype: torch.dtype, form: str
 ) -> None:
-    """The plan-time gate: a typed ``NotImplementedError`` naming the device, the DSL version, the dtype or the geometry."""
+    """The plan-time gate: a typed ``NotImplementedError`` naming the device, the DSL or cuDNN Frontend version, the dtype or the
+    geometry."""
     if form not in FORMS:
         raise ValueError(f"form must be one of {FORMS}, got {form!r}")
     reason = (
@@ -517,6 +540,7 @@ def require_served(
         or dtype_reason(dtype)
         or device_reason(device)
         or cutedsl_reason()
+        or cudnn_frontend_reason()
     )
     if reason is not None:
         raise NotImplementedError(f"qwen_3_5_block ({form}): {reason}")

@@ -1,26 +1,24 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The adapter: FlashInfer arguments -> the vendored cuDNN Frontend block's declaration with the in-block indexer over the pools
+"""The adapter: FlashInfer arguments -> cuDNN Frontend block's declaration with the in-block indexer over the pools
 (the DECODE step, or the EXTEND step behind the ``extend`` / ``prefill`` forms); plans, workspaces and the forms' run.
 
-A :class:`Qwen38BlockPlan` is one compiled declaration of the vendored ``GatedAttentionBlockFwd`` for one shape bucket (the form, the
+A :class:`Qwen38BlockPlan` is one compiled declaration of cuDNN Frontend's ``GatedAttentionBlockFwd`` for one shape bucket (the form, the
 batch, the query rows per sequence, the page size and the pools' layout, the block table's row stride, the side caches' FORM -- the
 compressed-key cache's rows per page, the ring's capacity --, the input-contract flags, the knobs); ``prepare`` builds it outside
 CUDA-graph capture (it JIT-compiles the kernels and sizes the workspace), ``run`` launches it -- on the DECODE form the FIRST ``run``
 after ``prepare`` may already be captured (no plan constant, no allocation, no host read on the execute path); on the EXTEND forms a
 capture takes the run AFTER one eager warm-up on the capture stream (the first run uploads the select window plan's constants; every
-projection rides the capture-safe JIT route at every row count -- past 128 rows the band slab takes the GEMM engine's own baseline tile,
-the 6b21be0e0 pin).  The functional entry point keeps a small LRU of plans keyed on exactly the facts
+projection rides the capture-safe JIT route at every row count -- past 128 rows the band slab takes the GEMM engine's own baseline tile).  The functional entry point keeps a small LRU of plans keyed on exactly the facts
 a plan compiles in (the Qwen 3.5 package's rules: a plan a CUDA graph was captured over outlives its eviction and is released by
-``clear_plan_cache`` only).  The vendored tree is the Qwen 3.5 package's (``..qwen_3_5_block._cudnn_frost``) and so are the cache roots
-(``configure_vendored_tree``) and the operand helpers.
+``clear_plan_cache`` only).  The cache roots (``configure_vendored_tree``) are the Qwen 3.5 package's, and so are the operand helpers.
 
 The EXTEND step (``form="extend"`` / ``"prefill"``; the 4c8e24355 pin): a UNIFORM ``[batch, T]`` chunk of every sequence behind a cached
-prefix of ``P = seq_lens[b] - T`` tokens (``prefill`` = the same vendored form run at ``P = 0`` for every live sequence -- one form, two
+prefix of ``P = seq_lens[b] - T`` tokens (``prefill`` = the same cuDNN Frontend form run at ``P = 0`` for every live sequence -- one form, two
 names); the block selects for the chunk's rows over the prefix's compressed keys plus the chunk's own complete blocks and WRITES the
 serving caches: the chunk's K / V rows into the pools, its complete 4-token blocks into the paged compressed-key cache and its last
 ``cap`` raw keys into the ring (so a decode step reads what a chunk wrote, under ONE rounding convention,
-``Qwen38BlockGeometry.index_compress_rounding``).  The vendored declaration is pinned ``index_select_form="extend"`` (its ``"auto"`` rule
+``Qwen38BlockGeometry.index_compress_rounding``).  cuDNN Frontend's declaration is pinned ``index_select_form="extend"`` (its ``"auto"`` rule
 would build the DECODE step for a chunk of up to 16 rows and apply the decode ring rule ``cap >= T + 3``, which vLLM's cap 4 fails
 at ``T`` 2 .. 16), and the form REQUIRES the stack's ring slots (``ring_slots=True``: ``run(index_state_slot_mapping=)`` names the ring
 rows of the sequence's last ``cap`` tokens, ``-1`` elsewhere) and the per-token tables (``rope_position_tables_only=False``: ``rope_cos`` /
@@ -31,16 +29,16 @@ nothing written), a shorter live sequence reported ``-2`` and one past the table
 the ring INPUT contract (positions ``4 floor(P / 4) .. P - 1`` already in the ring: the stack's rule or the block's own previous chunk /
 step); mixed steps (decodes + prefills) = one decode plan and one extend plan per layer, run back to back; ragged chunks = several
 runs grouped by ``T``.  ONE run holds at most ``support.EXTEND_ROWS_GRID_MAX`` = 65,535 rows at this pin (``batch x T``; ``batch x q_len``
-on the decode form, whose step's query compress shares the launch) -- the vendored indexer's query compress launches with the run's row
+on the decode form, whose step's query compress shares the launch) -- cuDNN Frontend's indexer's query compress launches with the run's row
 count as a CUDA grid dimension -- so a longer chunk at a batch is several runs and a wider decode step several steps or a smaller batch;
-the light gates decline it typed, before any vendored code (the ``indexer_extend_grid_rows`` row of every form record of the probe).
+the light gates decline it typed, before any cuDNN Frontend code (the ``indexer_extend_grid_rows`` row of every form record of the probe).
 
 The sparse core's BODY knob (``sparse_tile_form``, appended with the 7301fad21 pin; performance-only): ``"auto"`` (the default) lets
-the vendored tree pick the body -- on cc 10.7 the LEAN decode tile at ``batch x H_kv <= 4`` CTAs per chunk (the bound's unit since the
+cuDNN Frontend pick the body -- on cc 10.7 the LEAN decode tile at ``batch x H_kv <= 4`` CTAs per chunk (the bound's unit since the
 977757763 pin: the step's rows ride inside the CTA, so ``q_len`` is not in it) at every served ``q_len`` 1..4 the body admits -- under the
 in-block indexer the list is per row, which the lean tile serves at ``q_len_per_req == 1`` only, so ``batch <= 2`` at ``q_len 1`` on two KV
 heads --, the tcgen05 core everywhere else --, ``"lean"`` /
-``"tcgen05"`` pin a body (an explicit body the step does not admit is the tree's typed decline).  The body a plan compiled reads back
+``"tcgen05"`` pin a body (an explicit body the step does not admit is cuDNN Frontend's typed decline).  The body a plan compiled reads back
 in ``plan.sparse_tile`` (its ``kernel_template``) and ``plan.declaration``; it is a plan-cache key.
 """
 
@@ -105,7 +103,7 @@ __all__ = [
 
 
 def _frost_block():
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd,
     )
 
@@ -113,11 +111,11 @@ def _frost_block():
 
 
 def _vendored_extend_select_budget_bytes() -> int:
-    """The select-window budget the vendored EXTEND stage lays its window plan out under: the ``gated_attention_block.api`` module
+    """The select-window budget cuDNN Frontend's EXTEND stage lays its window plan out under: the ``gated_attention_block.api`` module
     constant, read by the stage at its declaration -- so the value that module holds at prepare IS the budget a plan made in that prepare
     was made under (a lowered tree constant shows up here as the plan's; this package's mirror in ``support`` is the tripwire's business).
-    Imported lazily and reached from the extend branch only: the vendored tree stays off the package-import path."""
-    from ..qwen_3_5_block._cudnn_frost.gated_attention_block import api as _vendored
+    Imported lazily and reached from the extend branch only: cuDNN Frontend stays off the package-import path."""
+    from cudnn.gated_attention_block import api as _vendored
 
     return int(_vendored.QSA_EXTEND_SELECT_BUDGET_BYTES)
 
@@ -273,7 +271,7 @@ def _check_index_state_cache(
             raise ValueError(
                 f"{_PKG}: index_state_cache holds cap={int(x.shape[1])} rows per block; the EXTEND step needs at least block_size - 1 = {need} ring "
                 f"rows per block (the chunk compress reads the straddling block's up to {need} positions below the chunk; the decode rule "
-                f"cap >= q_len_per_req + {INDEX_STATE_ROWS_EXTRA} does not apply) -- the vendored indexer_extend_ring_rows row; a serving stack's ring of "
+                f"cap >= q_len_per_req + {INDEX_STATE_ROWS_EXTRA} does not apply) -- cuDNN Frontend's indexer_extend_ring_rows row; a serving stack's ring of "
                 f"one {geometry.block_size}-token group satisfies it"
             )
         raise ValueError(
@@ -356,7 +354,7 @@ def _resolve_contract_flags(
 ) -> Tuple[bool, bool]:
     """The two input-contract flags per form: ``None`` = the form's default -- the DECODE form's position-table arm (``True``) and derived
     ring rows (``False``); the EXTEND forms (``extend`` / ``prefill``) REQUIRE the per-token tables (``False``) and the stack's ring slots
-    (``True``), so ``None`` reads those.  An explicit value is kept: on the extend forms an explicit ``True`` / ``False`` reaches the vendored
+    (``True``), so ``None`` reads those.  An explicit value is kept: on the extend forms an explicit ``True`` / ``False`` reaches the cuDNN Frontend
     declaration, which declines it by name (``indexer_extend_rope_tables_only`` / ``indexer_extend_ring_slots``) -- one spelling, never
     re-worded here.  Any other type is a ``TypeError``."""
     extend = form in EXTEND_FORMS
@@ -391,7 +389,7 @@ def kv_views_unified(
     ``kv_cache`` is the ``[num_pages, page_size, H_kv, 2 x D]`` tensor whose row holds K at ``[..., :D]`` and V at ``[..., D:]`` (the
     Qwen 3.8 Flash-Next owner's main cache in vLLM; any strides the stack's layout planner chose).  Typed ``ValueError`` naming the
     operand on any other form; the pool contract the kernels bind (``D`` contiguous, every other stride a 16-byte multiple, 16-byte-aligned
-    bases) is checked here and again by the vendored block."""
+    bases) is checked here and again by cuDNN Frontend's block."""
     kv = _tensor(kv_cache, "kv_cache")
     h, p, d = geometry.num_kv_heads, int(page_size), geometry.head_dim
     if kv.dim() != 4 or tuple(int(s) for s in kv.shape[1:]) != (p, h, 2 * d):
@@ -513,10 +511,10 @@ class Qwen38BlockPlan:
     )  #: the pools' dtype (bf16; the e4m3 pool is a typed decline today)
     _position_tables: Optional[PositionTables] = field(default=None, repr=False)
     # appended (the lean decode tile): the sparse core's body this plan compiled -- the resolved form ("lean" / "tcgen05") and its
-    # kernel_template (support.SPARSE_TILE_LEAN / SPARSE_TILE_TCGEN05), pinned by the vendored block against the kernel that compiled
+    # kernel_template (support.SPARSE_TILE_LEAN / SPARSE_TILE_TCGEN05), pinned by cuDNN Frontend's block against the kernel that compiled
     sparse_tile_form: Optional[str] = None
     sparse_tile: Optional[str] = None
-    # appended (the EXTEND step; the 4c8e24355 pin): the vendored step-form knob this plan declared ("extend" on the extend / prefill forms,
+    # appended (the EXTEND step; the 4c8e24355 pin): cuDNN Frontend's step-form knob this plan declared ("extend" on the extend / prefill forms,
     # "auto" on decode), the indexer writers' rounding convention (the geometry's), whether a run must bind a ring of EXACTLY `ring_cap` rows
     # (the extend forms: the cache-write ring arm compiled the declared cap in) and whether a CUDA-graph capture needs one eager warm-up on
     # the capture stream first (the extend forms: the first run uploads the select window plan's constants)
@@ -850,11 +848,11 @@ def _light_decode_gates(
     *,
     batch_size: int,
 ) -> None:
-    """The decode form's typed declines that need no vendored code (the mirrored constants): the page sizes the paged scorer addresses,
+    """The decode form's typed declines that need no cuDNN Frontend code (the mirrored constants): the page sizes the paged scorer addresses,
     the scorer's query-row envelope, the launch-grid bound of one run (``batch_size x q_len <= EXTEND_ROWS_GRID_MAX`` = 65,535 at this pin:
     the decode step's query compress shares the extend step's launch, the run's row count as a CUDA grid dimension --
     :func:`support.extend_rows_grid_reason`, the same row and remedy as the extend forms'), the e4m3 pool, the sparse core's body
-    vocabulary.  The vendored declaration repeats the envelope rows with its own texts; the launch-grid row is this entry's."""
+    vocabulary.  cuDNN Frontend's declaration repeats the envelope rows with its own texts; the launch-grid row is this entry's."""
     if page_size not in PAGE_SIZES:
         raise NotImplementedError(
             f"{_PKG} (decode): the paged scorer splits a block id into its page and row by a shift, so page_size must be one of {PAGE_SIZES} "
@@ -877,14 +875,14 @@ def _light_decode_gates(
         )
     if use_pdl is not None and not isinstance(use_pdl, bool):
         raise TypeError(
-            f"{_PKG}: use_pdl must be None (the vendored default) or a bool, got {type(use_pdl).__name__}"
+            f"{_PKG}: use_pdl must be None (cuDNN Frontend's default) or a bool, got {type(use_pdl).__name__}"
         )
     if (
         not isinstance(sparse_tile_form, str)
         or sparse_tile_form not in SPARSE_TILE_FORMS
     ):
         raise ValueError(
-            f"{_PKG}: sparse_tile_form must be one of {SPARSE_TILE_FORMS} ('auto' = the vendored placement rule: the lean decode tile on cc 10.7 "
+            f"{_PKG}: sparse_tile_form must be one of {SPARSE_TILE_FORMS} ('auto' = cuDNN Frontend's placement rule: the lean decode tile on cc 10.7 "
             f"at batch x H_kv <= 4 CTAs per chunk where the body admits the step, the tcgen05 core elsewhere; 'lean' / 'tcgen05' explicit), got {sparse_tile_form!r}"
         )
 
@@ -901,17 +899,17 @@ def _light_extend_gates(
     batch_size: int,
     q_len_per_req: int,
 ) -> None:
-    """The extend / prefill forms' typed declines that need no vendored code: the page sizes the paged indexer addresses (both steps read
-    the compressed-key cache by a shift), the e4m3 pool (the vendored ``indexer_e4m3_pool`` row applies to both steps), the types of
-    ``use_pdl`` / ``fuse_prepare`` (an explicit ``fuse_prepare=True`` reaches the vendored declaration, which declines it by name:
+    """The extend / prefill forms' typed declines that need no cuDNN Frontend code: the page sizes the paged indexer addresses (both steps read
+    the compressed-key cache by a shift), the e4m3 pool (cuDNN Frontend's ``indexer_e4m3_pool`` row applies to both steps), the types of
+    ``use_pdl`` / ``fuse_prepare`` (an explicit ``fuse_prepare=True`` reaches cuDNN Frontend's declaration, which declines it by name:
     ``indexer_extend_fuse_prepare``), the sparse core's body vocabulary.  The decode scorer's query-row envelope (``INDEX_QUERY_ROWS_MAX``)
     is the DECODE form's row and does not apply: the EXTEND step serves any ``q_len_per_req`` up to the block table's reach (checked in
-    :func:`prepare` once the table's width is known) at any batch -- no projection rows bound since the 6b21be0e0 pin, where the band slab's
+    :func:`prepare` once the table's width is known) at any batch -- no projection rows bound since cuDNN Frontend 1.36, where the band slab's
     projection takes the GEMM engine's own baseline tile past 128 rows on the same JIT-only route (the previous pin's
     ``extend_proj_slab_rows`` decline is retired); the ONE rows bound that remains is the launch-grid bound of one run
-    (``batch_size x q_len_per_req <= EXTEND_ROWS_GRID_MAX`` = 65,535 at this pin: the vendored indexer's query compress launches with the
-    run's row count as a CUDA grid dimension), raised here typed and named (:func:`support.extend_rows_grid_reason`) before any vendored
-    code.  The vendored declaration repeats every envelope row with its own text."""
+    (``batch_size x q_len_per_req <= EXTEND_ROWS_GRID_MAX`` = 65,535 at this pin: cuDNN Frontend's indexer's query compress launches with the
+    run's row count as a CUDA grid dimension), raised here typed and named (:func:`support.extend_rows_grid_reason`) before any cuDNN Frontend
+    code.  cuDNN Frontend's declaration repeats every envelope row with its own text."""
     if page_size not in PAGE_SIZES:
         raise NotImplementedError(
             f"{_PKG} ({form}): the paged indexer splits a block id into its page and row by a shift, so page_size must be one of {PAGE_SIZES} "
@@ -927,30 +925,30 @@ def _light_extend_gates(
         )
     if use_pdl is not None and not isinstance(use_pdl, bool):
         raise TypeError(
-            f"{_PKG}: use_pdl must be None (the vendored default) or a bool, got {type(use_pdl).__name__}"
+            f"{_PKG}: use_pdl must be None (cuDNN Frontend's default) or a bool, got {type(use_pdl).__name__}"
         )
     if fuse_prepare is not None and not isinstance(fuse_prepare, bool):
         raise TypeError(
-            f"{_PKG}: fuse_prepare must be None (the vendored default) or a bool, got {type(fuse_prepare).__name__}"
+            f"{_PKG}: fuse_prepare must be None (cuDNN Frontend's default) or a bool, got {type(fuse_prepare).__name__}"
         )
     if (
         not isinstance(sparse_tile_form, str)
         or sparse_tile_form not in SPARSE_TILE_FORMS
     ):
         raise ValueError(
-            f"{_PKG}: sparse_tile_form must be one of {SPARSE_TILE_FORMS} ('auto' = the vendored placement rule: the lean decode tile on cc 10.7 "
+            f"{_PKG}: sparse_tile_form must be one of {SPARSE_TILE_FORMS} ('auto' = cuDNN Frontend's placement rule: the lean decode tile on cc 10.7 "
             f"at batch x H_kv <= 4 CTAs per chunk where the body admits the step, the tcgen05 core elsewhere; 'lean' / 'tcgen05' explicit), got {sparse_tile_form!r}"
         )
 
 
 def _check_extend_chunk_rows(form: str, q_len: int, pages: int, page_size: int) -> None:
     """The EXTEND step's chunk bound: ``q_len_per_req <= max_pages x page_size`` (a chunk longer than the table's reach has rows no sequence
-    of the declared table can hold; the vendored ``indexer_extend_chunk_rows`` row, a ``ValueError`` as there, naming both numbers)."""
+    of the declared table can hold; cuDNN Frontend's ``indexer_extend_chunk_rows`` row, a ``ValueError`` as there, naming both numbers)."""
     reach = int(pages) * int(page_size)
     if int(q_len) > reach:
         raise ValueError(
             f"{_PKG} ({form}): q_len_per_req={q_len} rows per sequence exceed the block table's reach max_pages x page_size = {pages} x {page_size} "
-            f"= {reach} tokens (the vendored indexer_extend_chunk_rows row: a chunk longer than the table's reach has rows no sequence of the "
+            f"= {reach} tokens (cuDNN Frontend's indexer_extend_chunk_rows row: a chunk longer than the table's reach has rows no sequence of the "
             "declared table can hold) -- plan with a wider block table or a shorter chunk"
         )
 
@@ -987,11 +985,11 @@ def prepare(
     sparse_tile_form: str = SPARSE_TILE_FORM_AUTO,
 ) -> Qwen38BlockPlan:
     """Declare, check and compile the block for one shape bucket of ``form`` (``"decode"``: a step of ``q_len_per_req`` rows; ``"extend"`` /
-    ``"prefill"``: a uniform chunk of ``q_len_per_req`` rows behind a cached prefix -- one vendored form, two names); see
+    ``"prefill"``: a uniform chunk of ``q_len_per_req`` rows behind a cached prefix -- one cuDNN Frontend form, two names); see
     :func:`flashinfer.qwen_3_8_block.prepare_qwen_3_8_block_bf16`.
 
     ``rope_position_tables_only`` / ``ring_slots`` ``None`` read the form's default (decode: ``True`` / ``False``; extend / prefill: the
-    REQUIRED ``False`` / ``True``).  ``_declaration_overrides`` is a test hook, not part of the API: extra keywords for the vendored
+    REQUIRED ``False`` / ``True``).  ``_declaration_overrides`` is a test hook, not part of the API: extra keywords for the cuDNN Frontend
     declaration; the public entry points never pass it."""
     if form not in _support.ALL_FORMS:
         raise ValueError(
@@ -1032,7 +1030,7 @@ def prepare(
     )
     if fuse_prepare is not None and not isinstance(fuse_prepare, bool):
         raise TypeError(
-            f"{_PKG}: fuse_prepare must be None (the vendored measured default) or a bool, got {type(fuse_prepare).__name__}"
+            f"{_PKG}: fuse_prepare must be None (cuDNN Frontend's measured default) or a bool, got {type(fuse_prepare).__name__}"
         )
     if decode_split_kv is not None and (
         isinstance(decode_split_kv, bool)
@@ -1121,10 +1119,10 @@ def prepare(
     if extend:
         _check_extend_chunk_rows(
             form, q, pages, page_size
-        )  # the chunk bound against the table's reach (the vendored indexer_extend_chunk_rows row)
+        )  # the chunk bound against the table's reach (cuDNN Frontend's indexer_extend_chunk_rows row)
         if max_seq_len is not None and q > max_seq_len:
             raise ValueError(
-                f"{_PKG} ({form}): q_len_per_req={q} rows per sequence exceed max_seq_len={max_seq_len} (the vendored indexer_extend_chunk_rows row: "
+                f"{_PKG} ({form}): q_len_per_req={q} rows per sequence exceed max_seq_len={max_seq_len} (cuDNN Frontend's indexer_extend_chunk_rows row: "
                 "the chunk's rows never exceed the declared KV bound) -- raise max_seq_len or shorten the chunk"
             )
     # the side caches (REQUIRED) and the ring block table (a zeros sample when None: form only)
@@ -1173,15 +1171,15 @@ def prepare(
     g = geometry.frost()
     dm, rope = geometry.d_model, geometry.rope_dim
     Fwd = _frost_block()
-    # The geometry gate require_served ran mirrors the vendored tree's rules; with the tree imported, re-read them -- a re-vendor that
-    # moved a rule fails here, loudly, never as a plan the gate and the tree read differently.
+    # The geometry gate require_served ran mirrors cuDNN Frontend's rules; with ``cudnn`` imported, re-read them -- a cuDNN Frontend release that
+    # moved a rule fails here, loudly, never as a plan the gate and cuDNN Frontend read differently.
     _support.check_vendored_rules()
 
     def mk(*shape):
         return torch.empty(*shape, dtype=dtype, device=dev)
 
     # the measured declaration: the unfused projection (the band's slab GEMM on the small-M route), the gate fused (the core's epilogue
-    # unsplit, the split combine otherwise), the prepare fusion / PDL at the vendored defaults unless asked
+    # unsplit, the split combine otherwise), the prepare fusion / PDL at cuDNN Frontend's defaults unless asked
     knobs: Dict[str, Any] = dict(fuse_norm_rope=False, fuse_gate=True)
     if _declaration_overrides:
         knobs.update(_declaration_overrides)
@@ -1216,7 +1214,7 @@ def prepare(
         index_state_slot_mapping_present=ring_slots,
         rope_position_tables_only=rope_position_tables_only,
         sparse_tile_form=sparse_tile_form,
-        # the step form of the indexer over the pools: PINNED "extend" on the extend / prefill forms (the vendored "auto" rule would build
+        # the step form of the indexer over the pools: PINNED "extend" on the extend / prefill forms (cuDNN Frontend's "auto" rule would build
         # the DECODE step for a chunk of <= 16 rows and apply its ring rule cap >= T + 3, which a serving stack's cap 4 fails at T 2 .. 16);
         # "auto" on the decode form, which the light gate above confines to the decode step
         index_select_form=INDEX_SELECT_FORM_EXTEND
@@ -1224,7 +1222,7 @@ def prepare(
         else INDEX_SELECT_FORM_AUTO,
         **knobs,
     )
-    # The hook reaches into the vendored block -- a re-vendor that renames these attributes must fail here, loudly, not drop the route.
+    # The hook reaches into cuDNN Frontend's block -- a cuDNN Frontend release that renames these attributes must fail here, loudly, not drop the route.
     stage_attr = "_indexer_extend" if extend else "_indexer_decode"
     missing = [
         a
@@ -1241,22 +1239,22 @@ def prepare(
     ]
     if missing:
         raise RuntimeError(
-            f"{_PKG}: the vendored GatedAttentionBlockFwd no longer carries {missing}; the adapter's capture-safe hook (api.prepare) must be "
-            "updated with the re-vendored tree"
+            f"{_PKG}: cuDNN Frontend's GatedAttentionBlockFwd no longer carries {missing}; the adapter's capture-safe hook (api.prepare) must be "
+            "updated with the installed cuDNN Frontend"
         )
     ixd = getattr(blk, stage_attr)
     if ixd is None or blk.index_select_form_resolved != (
         INDEX_SELECT_FORM_EXTEND if extend else "decode"
     ):
         raise RuntimeError(
-            f"{_PKG}: the vendored block resolved index_select_form {blk.index_select_form_resolved!r} on the {form} form (expected "
-            f"{'extend' if extend else 'decode'}); the adapter's form routing (api.prepare) must be updated with the re-vendored tree"
+            f"{_PKG}: cuDNN Frontend's block resolved index_select_form {blk.index_select_form_resolved!r} on the {form} form (expected "
+            f"{'extend' if extend else 'decode'}); the adapter's form routing (api.prepare) must be updated with the installed cuDNN Frontend"
         )
     if not extend:
         # The decode form forces the capture-safe JIT route on both projections (the band slab's 128-row small-M tile inside the validated
         # decode capture envelope; a route without a JIT tile would be the driver's typed decline at compile, never a silent graph route).
-        # On the extend forms the vendored block flags each paged projection stage itself at compile from its own (M, N, K) -- the small-M
-        # tile up to 128 rows, the GEMM engine's own baseline tile past them (the 6b21be0e0 pin): the JIT-only route at every row count,
+        # On the extend forms cuDNN Frontend's block flags each paged projection stage itself at compile from its own (M, N, K) -- the small-M
+        # tile up to 128 rows, the GEMM engine's own baseline tile past them (cuDNN Frontend 1.36): the JIT-only route at every row count,
         # read back below as proj_capture_safe / out_proj_capture_safe.
         for st in (blk._proj, blk._out_proj):
             if st is not None:
@@ -1302,8 +1300,8 @@ def prepare(
         + (1 if (out_proj_tile and "splitK" in str(out_proj_tile)) else 0)
     )
     n_windows = int(getattr(ixd, "n_windows", 0)) if extend else 0
-    # the vendored block's own capture-safe reading of its two projection stages after compile (True = the JIT-only route: no backend plan,
-    # no cuDNN handle; the decode form forces it, the extend forms read it off the tile resolver at every row count since the 6b21be0e0 pin)
+    # cuDNN Frontend's block's own capture-safe reading of its two projection stages after compile (True = the JIT-only route: no backend plan,
+    # no cuDNN handle; the decode form forces it, the extend forms read it off the tile resolver at every row count since cuDNN Frontend 1.36)
     proj_capture_safe = bool(getattr(blk._proj, "capture_safe", False))
     out_proj_capture_safe = bool(getattr(blk._out_proj, "capture_safe", False))
     declaration = dict(
@@ -1354,7 +1352,7 @@ def prepare(
         indexer_launches=int(ixd.launches_per_execute()),
         launches_per_execute=launches,
         capture_rows_max=DECODE_CAPTURE_ROWS_MAX,
-        # whether this plan's run may live in a CUDA graph: the extend forms read the vendored block's own flags on the two projection
+        # whether this plan's run may live in a CUDA graph: the extend forms read cuDNN Frontend's block's own flags on the two projection
         # stages (True at every row count at this pin: the band slab's small-M tile up to 128 rows, the engine's baseline past them), the
         # decode form the validated decode capture envelope (``DECODE_CAPTURE_ROWS_MAX`` rows: the small-M route's scope)
         capture_safe_rows=(
@@ -1364,16 +1362,16 @@ def prepare(
         ),
         position_table_rows=int(cos_pos.shape[1]),
         # appended: the sparse core's body (the lean decode tile beside the tcgen05 core): the declaration, the resolved body, its
-        # kernel_template (pinned by the vendored block against the compiled kernel) and the lean tile's sub-tiles per CTA (None on the core)
+        # kernel_template (pinned by cuDNN Frontend's block against the compiled kernel) and the lean tile's sub-tiles per CTA (None on the core)
         sparse_tile_form_requested=getattr(
             blk, "sparse_tile_form_requested", sparse_tile_form
         ),
         sparse_tile_form=getattr(blk, "sparse_tile_form", None),
         sparse_tile=getattr(blk, "sparse_tile", None),
         sparse_sub_tiles_per_cta=getattr(blk, "sparse_sub_tiles_per_cta", None),
-        # appended (the EXTEND step; the 4c8e24355 pin): the step-form knob as declared and as the tree resolved it, the indexer writers'
+        # appended (the EXTEND step; the 4c8e24355 pin): the step-form knob as declared and as cuDNN Frontend resolved it, the indexer writers'
         # rounding convention, the select window plan (one window at the default budget below 2048 rows x a 128K-token reach), the budget
-        # the plan was made under -- read off the vendored module the window plan reads it from, as it stands at prepare, NOT this
+        # the plan was made under -- read off cuDNN Frontend's module the window plan reads it from, as it stands at prepare, NOT this
         # package's mirror (the tripwire holds the two equal; a lowered tree constant is reported as the plan's) --, the exact-cap rule
         # and the capture rule of this form
         index_select_form=blk.index_select_form,
@@ -1441,7 +1439,7 @@ def workspace_size(
     sparse_tile_form: str = SPARSE_TILE_FORM_AUTO,
 ) -> int:
     """The workspace bytes a plan of this shape bucket needs, with no plan kept -- what a serving stack sizes its one shared
-    workspace with at init (before its memory profiling run, when the caches do not exist yet): the vendored block is declared on
+    workspace with at init (before its memory profiling run, when the caches do not exist yet): cuDNN Frontend's block is declared on
     stand-in samples of the bucket's FORM (one page, a zeros table of ``max_pages`` columns, a ring of ``ring_cap`` rows), checked,
     COMPILED (the carve includes the projection engines' scratch, which is the compiled plan's; the kernels come from the in-process
     memo or the compiled-plan cache after the first process) and its workspace carve read.  The carve depends on the bucket (the form,
@@ -1561,7 +1559,7 @@ def workspace_size(
         if extend
         else INDEX_SELECT_FORM_AUTO,
     )
-    if not extend:  # the extend forms: the vendored block flags each paged projection stage itself (api.prepare's note)
+    if not extend:  # the extend forms: cuDNN Frontend's block flags each paged projection stage itself (api.prepare's note)
         for st in (blk._proj, blk._out_proj):
             if st is not None:
                 st.capture_safe = True

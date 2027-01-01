@@ -240,7 +240,7 @@ def test_a_cold_bucket_under_capture_is_refused_typed(lru):
 
 
 class _RecordingBlock:
-    """A stand-in for the vendored block: records the position tables every execute binds."""
+    """A stand-in for cuDNN Frontend's block: records the position tables every execute binds."""
 
     def __init__(self):
         self.bound = []
@@ -251,7 +251,7 @@ class _RecordingBlock:
 
 @pytest.fixture
 def functional(lru, monkeypatch):
-    """The functional decode entry on CPU through the real LRU and the real ``Qwen38BlockPlan.run``: the vendored block is the
+    """The functional decode entry on CPU through the real LRU and the real ``Qwen38BlockPlan.run``: cuDNN Frontend's block is the
     recorder above and the per-call host checks that need device tensors (the weights, the operand binding, the workspace) are
     stubbed, so what reaches ``execute`` is exactly what the entry bound."""
     api, state = lru

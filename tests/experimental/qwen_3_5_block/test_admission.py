@@ -3,12 +3,12 @@
 """Admission consistency: what ``qwen_3_5_block_support`` advertises is what ``prepare`` admits.
 
 The probe and ``prepare`` share one geometry gate (``Qwen35BlockGeometry.unsupported_reason``); these tests pin that gate against
-the vendored tree's own checks -- the ones ``prepare`` runs through ``GatedAttentionBlockFwd.check_support`` for each form and row
+cuDNN Frontend's own checks -- the ones ``prepare`` runs through ``GatedAttentionBlockFwd.check_support`` for each form and row
 bucket -- on a CPU host with the device capability mocked to Rubin: the real declarations on host tensors, the real stage checks,
 no kernel compiled.  The SDPA stage's ``check_support`` binds a live device and is left out here; its geometry facts (``head_dim``,
-the mask, the window) are the rows of the vendored envelope table, which the probe reads verbatim into ``declines``.  On the GPU:
+the mask, the window) are the rows of cuDNN Frontend's envelope table, which the probe reads verbatim into ``declines``.  On the GPU:
 a served geometry at each served ``rope_dim`` prepares and runs, and a declined ``rope_dim`` is a typed ``NotImplementedError``
-before any vendored code is reached.
+before any cuDNN Frontend code is reached.
 """
 
 from unittest import mock
@@ -44,7 +44,7 @@ GRID = [
     (512, 4, 1, 256),  # the fused projection declines (below the head dim)
 ]
 # the declaration buckets of the three forms: dense prefill, the packed extend step, the DECODE form at decode row counts (the
-# vendored declaration lowers stage (1) to the unfused chain there) and above them (the fused projection)
+# cuDNN Frontend declaration lowers stage (1) to the unfused chain there) and above them (the fused projection)
 BUCKETS = (
     ("prefill", dict(batch=2, seq=64)),
     ("extend", dict(tokens=64)),
@@ -62,8 +62,8 @@ def _passes(check, *args) -> bool:
 
 
 def _declare(form, geometry, **bucket):
-    """The vendored declaration ``api.prepare`` builds for ``form`` (host tensors; no device, nothing compiled)."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    """cuDNN Frontend's declaration ``api.prepare`` builds for ``form`` (host tensors; no device, nothing compiled)."""
+    from cudnn.gated_attention_block import (
         GatedAttentionBlockFwd as Fwd,
     )
 
@@ -146,9 +146,9 @@ def _declare(form, geometry, **bucket):
 
 
 def _rubin_mocks():
-    """Device-capability discovery mocked to Rubin: torch's probes and the vendored tree's own (``frost.device``, what the norm +
+    """Device-capability discovery mocked to Rubin: torch's probes and cuDNN Frontend's own (``frost.device``, what the norm +
     RoPE stage reads to pick its kernel).  Nothing else is mocked -- the declarations and the stage checks are the real ones."""
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.frost import (
+    from cudnn.frost import (
         device as frost_device,
     )
 
@@ -174,6 +174,7 @@ def _stage_checks_pass(blk):
     return True, None
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 @pytest.mark.parametrize(
     "num_qo_heads, num_kv_heads", [(32, 2), (24, 2), (24, 4), (8, 1), (6, 2), (4, 4)]
 )
@@ -184,7 +185,7 @@ def test_rope_gate_is_the_vendored_stage_rules(num_qo_heads, num_kv_heads):
     pytest.importorskip("cutlass")
     from flashinfer.qwen_3_5_block import Qwen35BlockGeometry
     from flashinfer.experimental.qwen_3_5_block import support
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         api as vendored,
     )
 
@@ -223,8 +224,9 @@ def test_rope_gate_is_the_vendored_stage_rules(num_qo_heads, num_kv_heads):
     assert tuple(served) == support.ROPE_DIMS == (64, 128)
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_vendored_rule_tripwire_passes_and_fires_on_a_drift():
-    """The mirrored constants are re-read from the vendored tree (the probe's vendored read, ``prepare``); a moved rule is a loud
+    """The mirrored constants are re-read from cuDNN Frontend (the probe's cuDNN Frontend read, ``prepare``); a moved rule is a loud
     ``RuntimeError`` naming the fact, never a false verdict."""
     pytest.importorskip("cutlass")
     from flashinfer.experimental.qwen_3_5_block import support
@@ -257,6 +259,7 @@ def test_vendored_rule_tripwire_passes_and_fires_on_a_drift():
     assert support.check_vendored_rules()["rope_subtile_pair"] == 64
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 @pytest.mark.parametrize("d_model, num_qo_heads, num_kv_heads, rope_dim", GRID)
 def test_probe_verdict_matches_the_declaration_checks(
     d_model, num_qo_heads, num_kv_heads, rope_dim
@@ -296,7 +299,7 @@ def test_probe_verdict_matches_the_declaration_checks(
     else:
         assert f"rope_dim={rope_dim}" in sup.reason, sup.reason
         assert all(sup.form(f).reason == sup.reason for f in FORMS)
-        # the declines the vendored stages raise for this geometry are typed too, and name the same field (the fused projection
+        # the declines cuDNN Frontend's stages raise for this geometry are typed too, and name the same field (the fused projection
         # and the TMA norm + RoPE kernel spell the value, the LDG kernel its half-lane count)
         assert any(
             why is not None and "rope_dim" in why for _, why in verdicts.values()
@@ -305,7 +308,7 @@ def test_probe_verdict_matches_the_declaration_checks(
 
 def test_probe_declines_a_d_model_off_the_projection_tile_up_front():
     """``d_model % 256`` is the adapter's own rule (the capture-safe projection route runs the forced 256-wide tile only): declined
-    by the gate on every device, named, before any vendored code; the vendored stages read it only at compile."""
+    by the gate on every device, named, before any cuDNN Frontend code; cuDNN Frontend's stages read it only at compile."""
     from flashinfer.qwen_3_5_block import Qwen35BlockGeometry, qwen_3_5_block_support
 
     for dm in (4000, 384):
@@ -400,7 +403,7 @@ def test_served_rope_dims_prepare_and_run(rope_dim):
 @pytest.mark.parametrize("rope_dim", [32, 192, 256])
 def test_declined_rope_dim_is_typed_before_any_vendored_code(rope_dim, monkeypatch):
     """A rope_dim the gate declines: the probe says so for every form, and every form's ``prepare`` raises the typed
-    ``NotImplementedError`` naming it before the vendored tree is touched -- no declaration, no compile."""
+    ``NotImplementedError`` naming it before cuDNN Frontend is touched -- no declaration, no compile."""
     from flashinfer.qwen_3_5_block import (
         Qwen35BlockGeometry,
         prepare_qwen_3_5_block_bf16,
@@ -423,7 +426,7 @@ def test_declined_rope_dim_is_typed_before_any_vendored_code(rope_dim, monkeypat
 
     def reached():
         raise AssertionError(
-            "the vendored tree was reached for a geometry the gate declines"
+            "cuDNN Frontend was reached for a geometry the gate declines"
         )
 
     monkeypatch.setattr(impl, "_frost_block", reached)

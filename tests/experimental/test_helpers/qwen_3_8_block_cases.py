@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Step builders for the Qwen 3.8 Flash-Next gated attention block tests: the Qwen 3.5 ``PagedCase`` (vLLM-shaped pools, a dense block
 table, a flat slot mapping, logical KV lengths, the fp32 oracle of the whole sequence) extended with the in-block indexer's state --
-the indexer band's raw keys of every position from the oracle's own projection, the PREFIX blocks compressed through the vendored
+the indexer band's raw keys of every position from the oracle's own projection, the PREFIX blocks compressed through cuDNN Frontend's
 compress kernel into the paged compressed-key cache (page 0 the null page, NaN everywhere unwritten), the raw-key ring primed with the
 last ``cap`` raw keys below the step, the position tables over the table's whole reach -- and the TWO-STAGE oracle: (1) the selection
 (the counts rule, the canonical list form, the SET == the fp64 top-k of the kernel's own operands up to ties at the k-th boundary), (2)
@@ -199,7 +199,7 @@ class Qsa38PagedCase(PagedCase):
     """The Qwen 3.5 paged case plus the in-block indexer's state for ONE decode step over ``kv_lens`` sequences (0 = a padded entry) with
     ``q_len`` rows each (every live sequence the same ``q_len``: the uniform batch).  Beyond the 3.5 case: ``k_raw_full[b]`` the band's
     raw key of every position (the oracle's own projection, one rounding), ``index_kv_cache`` with the prefix blocks compressed through
-    the vendored kernel (``prime()``), ``index_state_cache`` with the last ``cap`` raw keys below the step, ``index_state_block_table``
+    cuDNN Frontend's kernel (``prime()``), ``index_state_cache`` with the last ``cap`` raw keys below the step, ``index_state_block_table``
     (block ``b + 1``; 0 for a padded entry), ``ring_slots`` (the stack's flat ring WRITE rows), ``position_tables`` over
     ``max_pages x page_size`` positions, ``block_ids_out`` / ``block_lens_out`` sentinel buffers; ``check_selection`` and
     ``check_out_from_list`` the two oracle stages, ``check_state`` the ring / cache rows."""
@@ -362,7 +362,7 @@ class Qsa38PagedCase(PagedCase):
         form (the step writes each of its rows)."""
         return True
 
-    # -- the vendored compress kernel (the chain the block's own arms compute, under the geometry's cache dtype and rounding) -----------
+    # -- cuDNN Frontend's compress kernel (the chain the block's own arms compute, under the geometry's cache dtype and rounding) -----------
     def compress(
         self,
         k_raw: torch.Tensor,
@@ -370,11 +370,11 @@ class Qsa38PagedCase(PagedCase):
         sin: torch.Tensor,
         pool: Optional[int] = None,
     ) -> torch.Tensor:
-        """The vendored prefill compress over ``k_raw [B', S, d_i]`` at ``pool`` (the block size by default) with the position tables
+        """cuDNN Frontend's prefill compress over ``k_raw [B', S, d_i]`` at ``pool`` (the block size by default) with the position tables
         ``cos / sin [1, S_pos, rope_dim]`` -> ``[B', floor(S / pool), d_i]`` in the geometry's CACHE dtype (the e4m3 store arm on an e4m3
         geometry) under the geometry's ``index_compress_rounding``; ``pool=1`` with the query norm = the indexer queries."""
         from flashinfer.experimental.qwen_3_5_block import api as _api
-        from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block.kernels.qsa_compress import (
+        from cudnn.gated_attention_block.kernels.qsa_compress import (
             compile_qsa_compress,
             run_qsa_compress,
         )
@@ -422,7 +422,7 @@ class Qsa38PagedCase(PagedCase):
 
     def prime(self) -> None:
         """The PREFIX blocks of every live sequence (``j < floor(pos0 / block_size)``) into the paged compressed-key cache through the
-        vendored compress kernel (what a prefill wrote), once per case."""
+        cuDNN Frontend compress kernel (what a prefill wrote), once per case."""
         if self._primed:
             return
         bs = self.block_size
@@ -732,7 +732,7 @@ class Qsa38PagedCase(PagedCase):
 class Qsa38ExtendCase(Qsa38PagedCase):
     """The same state as ONE CHUNK of the extend / prefill forms: every live sequence's last ``q_len = T`` tokens are the chunk, the
     ``kv_lens[b] - T`` tokens before them its cached prefix (``P = 0`` on a prefill chunk; ``kv_lens[b] = 0`` a dead entry), the pools
-    and the compressed-key cache primed with the prefix (``prime()``: the prefix blocks ``j < floor(P / 4)`` through the vendored compress
+    and the compressed-key cache primed with the prefix (``prime()``: the prefix blocks ``j < floor(P / 4)`` through cuDNN Frontend's compress
     under the geometry's cache dtype and rounding), the ring primed with the last ``cap`` positions below the chunk (the form's ring INPUT
     contract), the stack's ring slots for the sequence's LAST ``cap`` tokens and ``-1`` elsewhere (``ring_slots``), the per-token
     ``rope_cos`` / ``rope_sin`` of the chunk's rows, ``seq_lens`` = the lengths AFTER the chunk.  ``check_selection`` /

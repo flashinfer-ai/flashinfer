@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU: the weight packer against an independent spelling of the permutation at TP 1 / 2 / 4 / 8, and bitwise the vendored
+"""CPU: the weight packer against an independent spelling of the permutation at TP 1 / 2 / 4 / 8, and bitwise cuDNN Frontend's
 cuDNN Frontend loader where the CuTe DSL is importable."""
 
 import pytest
@@ -140,10 +140,11 @@ def test_pack_weights_refusals_are_typed():
     assert got.w_q_norm is None and got.w_k_norm is None
 
 
+@pytest.mark.usefixtures("cudnn_frontend")
 def test_pack_weights_is_bitwise_the_vendored_loader():
-    """Where the CuTe DSL is importable (the vendored tree imports it), the pure-torch packer equals cuDNN Frontend's ``qkvg_from_vllm``."""
+    """Where the CuTe DSL is importable (cuDNN Frontend imports it), the pure-torch packer equals cuDNN Frontend's ``qkvg_from_vllm``."""
     pytest.importorskip("cutlass")
-    from flashinfer.experimental.qwen_3_5_block._cudnn_frost.gated_attention_block import (
+    from cudnn.gated_attention_block import (
         qkvg_from_vllm,
     )
     from flashinfer.qwen_3_5_block import qwen_3_5_block_pack_weights
