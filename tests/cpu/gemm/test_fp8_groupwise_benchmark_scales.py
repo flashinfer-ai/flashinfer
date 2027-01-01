@@ -141,6 +141,28 @@ def test_quantize_dequantize_fp8_3d_partial_tiles(shape, tile_shape, scale_major
     assert torch.equal(x_dequant, ref_dequant)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("scale_major_mode", ["K", "MN"])
+@pytest.mark.parametrize("ndim", [2, 3])
+def test_quantize_fp8_low_precision_input(dtype, scale_major_mode, ndim):
+    # The first two maxima round down to the wrong scale in BF16 and FP16,
+    # respectively. The last is exactly on a power-of-two scale boundary.
+    x = torch.tensor([[466 * 2**-17, 0.00012, -3.5]], dtype=dtype)
+    if ndim == 3:
+        x = x.unsqueeze(0)
+    scale_shape = x.shape if scale_major_mode == "K" else x.transpose(-1, -2).shape
+    tile_shape = (1,) * ndim
+
+    q, scale = quantize_fp8(x, scale_shape, tile_shape, scale_major_mode)
+    ref_q, ref_scale = quantize_fp8(
+        x.float(), scale_shape, tile_shape, scale_major_mode
+    )
+
+    assert scale.dtype == torch.float32
+    assert torch.equal(scale, ref_scale)
+    assert torch.equal(q, ref_q)
+
+
 @pytest.mark.parametrize("scale_major_mode", ["K", "MN"])
 def test_dequantize_fp8_partial_last_tile_boundary(scale_major_mode):
     """For N=192 with tile_size=128, rows 0..127 must use tile 0 and rows
