@@ -123,12 +123,17 @@ def cuda_targets_from_nvcc_flags(flags: Iterable[str]) -> tuple[list[str], list[
     two-token spelling), ``-code`` / ``--gpu-code`` and ``-arch`` /
     ``--gpu-architecture``. SASS targets come back normalized like the binary
     inspection does (``sm89``, ``sm120a``) and PTX targets as ``compute89``.
-    ``-arch=sm_XX`` embeds both, as nvcc documents; ``-arch=native`` and the
-    other non-numeric spellings request nothing statically known and are skipped.
+    When no explicit ``-code`` / ``--gpu-code`` option is present,
+    ``-arch=sm_XX`` embeds both SASS and PTX and ``-arch=compute_XX`` embeds
+    PTX, as nvcc documents; when an explicit code option is given, ``-arch``
+    does not add PTX on its own. ``-arch=native`` and the other non-numeric
+    spellings request nothing statically known and are skipped.
     """
     flag_list = list(flags)
     sass: set[str] = set()
     ptx: set[str] = set()
+    arch_targets: set[tuple[str, str]] = set()
+    has_explicit_code = False
 
     def add_code_list(code_list: str) -> None:
         for token in code_list.strip("[]'\" ").split(","):
@@ -140,23 +145,41 @@ def cuda_targets_from_nvcc_flags(flags: Iterable[str]) -> tuple[list[str], list[
                 f"sm{arch}" if kind == "sm" else f"compute{arch}"
             )
 
-    for index, flag in enumerate(flag_list):
+    index = 0
+    while index < len(flag_list):
+        flag = flag_list[index]
         name, separator, value = flag.partition("=")
         if name in _NVCC_GENCODE_FLAGS:
             if not separator:
                 if index + 1 >= len(flag_list):
-                    continue
-                value = flag_list[index + 1]
+                    break
+                index += 1
+                value = flag_list[index]
             code_match = re.search(r"(?:^|,)code=(.*)$", value)
             if code_match is not None:
                 add_code_list(code_match.group(1))
-        elif name in _NVCC_CODE_FLAGS and separator:
+        elif name in _NVCC_CODE_FLAGS:
+            if not separator:
+                if index + 1 >= len(flag_list):
+                    break
+                index += 1
+                value = flag_list[index]
+            has_explicit_code = True
             add_code_list(value)
-        elif name in _NVCC_ARCH_FLAGS and separator:
+        elif name in _NVCC_ARCH_FLAGS:
+            if not separator:
+                if index + 1 >= len(flag_list):
+                    break
+                index += 1
+                value = flag_list[index]
             match = _NVCC_TARGET_PATTERN.fullmatch(value.strip())
-            if match is None:
-                continue
-            kind, arch = match.groups()
+            if match is not None:
+                kind, arch = match.groups()
+                arch_targets.add((kind, arch))
+        index += 1
+
+    if not has_explicit_code:
+        for kind, arch in arch_targets:
             ptx.add(f"compute{arch}")
             if kind == "sm":
                 sass.add(f"sm{arch}")

@@ -69,6 +69,19 @@ def lint_script():
         (["-arch=native"], [], []),
         (["-gencode=arch=compute_80,code=lto_80"], [], []),
         (["-gencode"], [], []),
+        (["-code", "sm_89"], ["sm89"], []),
+        (["--gpu-code", "sm_89,compute_89"], ["sm89"], ["compute89"]),
+        (["-code", "[sm_100a,compute_100a]"], ["sm100a"], ["compute100a"]),
+        (["-arch", "sm_90a"], ["sm90a"], ["compute90a"]),
+        (["--gpu-architecture", "compute_80"], [], ["compute80"]),
+        (["-arch", "native"], [], []),
+        (["-code"], [], []),
+        (["-arch"], [], []),
+        (["-arch", "compute_90", "-code=sm_90"], ["sm90"], []),
+        (["-arch=compute_90", "--gpu-code", "sm_90"], ["sm90"], []),
+        (["-code=sm_90", "-arch", "compute_90"], ["sm90"], []),
+        (["-arch", "sm_90a", "-code=sm_90a"], ["sm90a"], []),
+        (["-arch", "compute_90", "-code=sm_90,compute_90"], ["sm90"], ["compute90"]),
     ],
 )
 def test_cuda_targets_from_nvcc_flags(cuda_architecture, flags, sass, ptx):
@@ -83,6 +96,9 @@ def test_cuda_targets_from_nvcc_flags(cuda_architecture, flags, sass, ptx):
         ("sm89", ["-O3"], []),
         ("sm89", ["-gencode=arch=compute_89,code=sm_89"], []),
         ("sm90a", ["-gencode=arch=compute_90a,code=sm_90a"], []),
+        # Explicit SASS-only -code with -arch does not implicitly embed PTX.
+        ("sm90a", ["-arch", "compute_90", "-code=sm_90"], []),
+        ("sm90a", ["-arch=compute_90", "--gpu-code", "sm_90"], []),
         # An unsuffixed or family target runs on newer parts of its major.
         ("sm86", ["-gencode=arch=compute_80,code=sm_80"], []),
         ("sm121a", ["-gencode=arch=compute_120f,code=sm_120f"], []),
@@ -123,6 +139,17 @@ def test_provider_flag_issues_rejects_other_architecture_and_ptx(cuda_architectu
         ["-gencode=arch=compute_90a,code=[sm_90a,compute_90a]"], "sm90a"
     )
     assert len(issues) == 1 and "PTX" in issues[0] and "compute90a" in issues[0]
+
+    assert cuda_architecture.provider_flag_issues(["-code", "sm_100a"], "sm90a") == [
+        "emits sm100a, which sm90a cannot run"
+    ]
+
+    ptx_issues = cuda_architecture.provider_flag_issues(
+        ["-arch", "compute_90"], "sm90a"
+    )
+    assert (
+        len(ptx_issues) == 1 and "PTX" in ptx_issues[0] and "compute90" in ptx_issues[0]
+    )
 
 
 @pytest.mark.cpu_only
