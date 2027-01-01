@@ -1043,3 +1043,57 @@ def test_prefill_capacity_is_a_plan_descriptor(monkeypatch, supported, shape_ove
         assert larger.metadata.max_total_num_rows >= 384
     else:
         assert first.max_total_num_rows is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ({}, True),
+        ({"group": 6}, True),
+        ({"group": 4}, False),
+        ({"causal": True}, False),
+        ({"max_seq": 2048}, False),
+        ({"dtype": torch.float16}, False),
+        ({"head_dim": 64}, False),
+        ({"cc": (10, 3)}, False),
+        ({"backend": 92400}, False),
+        ({"window_left": 128}, False),
+    ],
+)
+def test_exact_long_ragged_class(monkeypatch, change, expected):
+    """Only the long non-causal GQA 5/6 d128 bf16 class skips the override envelope."""
+    args = {
+        "group": 5,
+        "causal": False,
+        "max_seq": 8192,
+        "dtype": torch.bfloat16,
+        "head_dim": 128,
+        "cc": (10, 0),
+        "backend": 92900,
+        "window_left": None,
+        **change,
+    }
+    monkeypatch.setattr(prefill, "get_compute_capability", lambda device: args["cc"])
+    monkeypatch.setattr(
+        prefill, "cudnn", SimpleNamespace(backend_version=lambda: args["backend"])
+    )
+    metadata = SimpleNamespace(
+        causal=args["causal"],
+        window_left=args["window_left"],
+        sinks=None,
+        block_tables=None,
+        max_token_per_sequence=args["max_seq"],
+        batch_offsets_q=SimpleNamespace(device=SimpleNamespace(type="cuda")),
+    )
+    assert (
+        prefill._cudnn_exact_long_ragged(
+            metadata,
+            args["dtype"],
+            8 * args["group"],
+            8,
+            args["head_dim"],
+            args["head_dim"],
+        )
+        is expected
+    )
