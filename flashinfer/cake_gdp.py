@@ -51,7 +51,7 @@ Usage::
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 
@@ -92,8 +92,18 @@ def cake_gated_delta_product_mtp(
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
     lower_bound: Optional[float] = None,
+    *,
+    backend: Literal["cake", "triton_sm12x"] = "cake",
+    state_checkpoints: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Gated DeltaProduct decode / MTP verification over an FP32 or FP16 state pool.
+
+    The default is Cake. On SM120 or SM121, explicitly select the experimental
+    ``backend="triton_sm12x"`` for 1–16 tokens and 1–4 Householder updates.
+    This JIT backend requires Triton >= 3.9. It reads float16 activations
+    directly and writes the requested output dtype without a bfloat16 round
+    trip. Empty batches and windows do not update state. The Cake layout and
+    conversion notes below describe the default backend.
 
     One fused kernel per call: for every batch row and head the state is read
     from its pool slot, decayed once per token, updated by the token's
@@ -211,22 +221,35 @@ def cake_gated_delta_product_mtp(
         ``lower_bound``.  The value is a kernel argument, so a captured CUDA
         graph replays the value it was captured with.
 
+    backend : {"cake", "triton_sm12x"}, optional
+        Select Cake (default) or the experimental SM12x Triton implementation.
+        On Triton a read index outside ``[0, pool_size)`` skips the entire row,
+        leaving its output untouched. An out-of-range write or snapshot index
+        skips only that store, including indices equal to the destination size.
+    state_checkpoints : torch.Tensor, optional
+        Triton only. With ``ssm_state_indices``, write per-token snapshots to a
+        separate contiguous writable ``[P, H, 64, 128]`` tensor of the pool's
+        dtype. Destinations outside ``[0, P)`` skip that snapshot. Reads and
+        rounding counters still use the unchanged ``initial_state`` pool.
+        The checkpoint byte span must be disjoint from all other arguments,
+        and ``output`` must also be disjoint from ``initial_state``.
+
     Returns
     -------
     tuple[torch.Tensor, torch.Tensor]
         ``(output, initial_state)``: the output ``[B, T, HV, 64]`` in the
         requested dtype and the pool with the writebacks / scatters applied
-        (unchanged when ``disable_state_update=True``).
+        (unchanged with ``disable_state_update=True`` or separate checkpoints).
 
     Notes
     -----
-    - Requires an SM90, SM100, SM103 or SM107 device (``sm_90a`` /
+    - Cake requires an SM90, SM100, SM103 or SM107 device (``sm_90a`` /
       ``sm_100a`` / ``sm_103a`` / ``sm_107a`` programs), for a float32 or a
       float16 pool.
-    - ``T`` is a runtime value up to the exported maximum (16); ``T`` of 1 to 8
+    - On Cake, ``T`` is a runtime value up to the exported maximum (16); ``T`` of 1 to 8
       and 16 with ``num_householder == 3`` run programs compiled for that token
       count, selected by ``B x HV``.
-    - The call reads no tensor contents on the host and synchronizes nothing.
+    - The Cake call reads no tensor contents on the host and synchronizes nothing.
       With bfloat16 activations, float32 ``A_log`` / ``dt_bias``, int32
       indices and a bfloat16 ``output`` it launches the kernel alone; it
       allocates only the output (when ``output`` is ``None``), when
@@ -252,6 +275,37 @@ def cake_gated_delta_product_mtp(
       equals the float32 pool's bit for bit when both pools hold the same
       values.
     """
+
+    if backend == "triton_sm12x":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.gdp_decode_sm12x import run
+
+        warn_experimental_backend_once("cake_gated_delta_product_mtp", backend)
+        return run(
+            q,
+            k,
+            v,
+            initial_state,
+            initial_state_indices,
+            A_log,
+            a,
+            dt_bias,
+            b,
+            scale,
+            output,
+            ssm_state_indices,
+            disable_state_update,
+            use_qk_l2norm,
+            output_state_indices,
+            rand_seed,
+            philox_rounds,
+            lower_bound,
+            state_checkpoints,
+        )
+    if backend != "cake":
+        raise ValueError(f'backend must be "cake" or "triton_sm12x", got {backend!r}')
+    if state_checkpoints is not None:
+        raise ValueError('state_checkpoints requires backend="triton_sm12x"')
 
     return _backend.cake_gated_delta_product_mtp(
         q,

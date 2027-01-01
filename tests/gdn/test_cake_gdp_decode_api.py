@@ -16,7 +16,7 @@ limitations under the License.
 Tests of the flashinfer public surface of the Cake Gated DeltaProduct (GDP)
 decode kernels (SM90 / SM100 / SM103 / SM107; FP32 or FP16 state pool): the
 ``flashinfer.cake_gdp`` facade and its re-export from the
-``flashinfer`` top-level package.  The facade's entry point is a pass-through
+``flashinfer`` top-level package.  The default path is a pass-through
 to ``flashinfer.cake_gdp_backend``;
 this module checks that identity (same objects at the top level, the
 ``gated_delta_rule_mtp`` parameter list and the trailing stochastic-rounding
@@ -104,7 +104,9 @@ def test_signature_follows_gated_delta_rule_mtp() -> None:
     (``rand_seed`` None: round to nearest even; ``philox_rounds`` 10, as FlashInfer's Mamba kernels) and the
     decay's ``lower_bound`` (None: no bound)."""
     signature = inspect.signature(cake_gated_delta_product_mtp)
-    assert tuple(signature.parameters) == PARAMETERS
+    assert tuple(signature.parameters) == PARAMETERS + ("backend", "state_checkpoints")
+    for name in ("backend", "state_checkpoints"):
+        assert signature.parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
     defaults = {
         name: p.default
         for name, p in signature.parameters.items()
@@ -120,8 +122,12 @@ def test_signature_follows_gated_delta_rule_mtp() -> None:
         "rand_seed": None,
         "philox_rounds": 10,
         "lower_bound": None,
+        "backend": "cake",
+        "state_checkpoints": None,
     }
-    assert inspect.signature(backend.cake_gated_delta_product_mtp) == signature
+    assert inspect.signature(backend.cake_gated_delta_product_mtp) == signature.replace(
+        parameters=[signature.parameters[name] for name in PARAMETERS]
+    )
     supported = inspect.signature(is_cake_gdp_supported).parameters["state_dtype"]
     assert supported.kind is inspect.Parameter.KEYWORD_ONLY
     assert supported.default is torch.float32
