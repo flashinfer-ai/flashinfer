@@ -41,8 +41,11 @@ struct CheckpointMapWords {
 };
 
 static __global__ void PublishCheckpointMap(uint64_t* destination, CheckpointMapWords source) {
-  if (threadIdx.x < sizeof(CUtensorMap) / sizeof(uint64_t)) {
-    destination[threadIdx.x] = source.words[threadIdx.x];
+  if (threadIdx.x == 0) {
+    for (uint32_t index = 0; index < sizeof(CUtensorMap) / sizeof(uint64_t); ++index) {
+      destination[index] = source.words[index];
+    }
+    asm volatile("fence.proxy.tensormap::generic.release.sys;" ::: "memory");
   }
 }
 
@@ -145,13 +148,13 @@ void RunM128N16Checkpoint(TensorView q, TensorView k, TensorView v, TensorView g
     const CUtensorMap value_map = EncodeCheckpointValueTma(v);
     CheckpointMapWords value_words{};
     std::memcpy(value_words.words, &value_map, sizeof(value_map));
-    PublishCheckpointMap<<<1, sizeof(CUtensorMap) / sizeof(uint64_t), 0, stream>>>(
+    PublishCheckpointMap<<<1, 1, 0, stream>>>(
         reinterpret_cast<uint64_t*>(descriptor_bytes + 2 * sizeof(CUtensorMap)), value_words);
     CheckCuda(cudaGetLastError(), "PublishCheckpointValueMap launch");
     const CUtensorMap checkpoint_map = EncodeCheckpointTma(state_checkpoints);
     CheckpointMapWords words{};
     std::memcpy(words.words, &checkpoint_map, sizeof(checkpoint_map));
-    PublishCheckpointMap<<<1, sizeof(CUtensorMap) / sizeof(uint64_t), 0, stream>>>(
+    PublishCheckpointMap<<<1, 1, 0, stream>>>(
         reinterpret_cast<uint64_t*>(descriptor_bytes + 6 * sizeof(CUtensorMap)), words);
     CheckCuda(cudaGetLastError(), "PublishCheckpointMap launch");
   }

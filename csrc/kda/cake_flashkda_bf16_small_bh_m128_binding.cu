@@ -81,9 +81,11 @@ struct SmallBHPacketTensorMapWords {
 
 static __global__ void PublishSmallBHPacketTensorMap(uint64_t* destination,
                                                      SmallBHPacketTensorMapWords source) {
-  const uint32_t index = threadIdx.x;
-  if (index < sizeof(source.words) / sizeof(source.words[0])) {
-    destination[index] = source.words[index];
+  if (threadIdx.x == 0) {
+    for (uint32_t index = 0; index < sizeof(source.words) / sizeof(source.words[0]); ++index) {
+      destination[index] = source.words[index];
+    }
+    asm volatile("fence.proxy.tensormap::generic.release.sys;" ::: "memory");
   }
 }
 
@@ -190,8 +192,8 @@ void RunSmallBHM128(TensorView q, TensorView k, TensorView v, TensorView g, Tens
     const CUtensorMap packet_map = EncodeSmallBHPacketTma(packet_workspace);
     SmallBHPacketTensorMapWords words{};
     std::memcpy(words.words, &packet_map, sizeof(packet_map));
-    PublishSmallBHPacketTensorMap<<<1, 32, 0, stream>>>(reinterpret_cast<uint64_t*>(packet_tma),
-                                                        words);
+    PublishSmallBHPacketTensorMap<<<1, 1, 0, stream>>>(reinterpret_cast<uint64_t*>(packet_tma),
+                                                       words);
     CheckCuda(cudaGetLastError(), "PublishSmallBHPacketTensorMap launch");
   }
   const int64_t beta_token_stride = beta.stride(beta.ndim() - 2);

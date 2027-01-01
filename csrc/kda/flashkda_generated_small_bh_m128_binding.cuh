@@ -49,9 +49,11 @@ struct GeneratedSmallBhPacketTensorMapWords {
 
 static __global__ void PublishGeneratedSmallBhPacketTensorMap(
     uint64_t* destination, GeneratedSmallBhPacketTensorMapWords source) {
-  const uint32_t index = threadIdx.x;
-  if (index < sizeof(source.words) / sizeof(source.words[0])) {
-    destination[index] = source.words[index];
+  if (threadIdx.x == 0) {
+    for (uint32_t index = 0; index < sizeof(source.words) / sizeof(source.words[0]); ++index) {
+      destination[index] = source.words[index];
+    }
+    asm volatile("fence.proxy.tensormap::generic.release.sys;" ::: "memory");
   }
 }
 
@@ -168,7 +170,7 @@ inline void RunSmallBhM128(
         EncodeGeneratedSmallBhPacketTma(packet_workspace);
     GeneratedSmallBhPacketTensorMapWords words{};
     std::memcpy(words.words, &packet_map, sizeof(packet_map));
-    PublishGeneratedSmallBhPacketTensorMap<<<1, 32, 0, p.stream>>>(
+    PublishGeneratedSmallBhPacketTensorMap<<<1, 1, 0, p.stream>>>(
         reinterpret_cast<uint64_t*>(a.packet_workspace_tma), words);
     CheckCuda(cudaGetLastError(),
               "PublishGeneratedSmallBhPacketTensorMap launch");
