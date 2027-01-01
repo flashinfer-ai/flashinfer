@@ -258,6 +258,7 @@ inline __host__ __device__ int64_t get_sf_out_offset_128x4(std::optional<int> ba
   return SFOffset;
 }
 
+// Only the group leader gets a scale pointer. Every thread still writes its packed output.
 template <class SFType, int CVT_NUM_THREADS_PER_SF>
 __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int rowIdx,
                                                 int colVecIdx, std::optional<int> numRows,
@@ -358,7 +359,9 @@ struct FP4Converter<
     auto SFOffset = cvt_quant_get_sf_out_offset<uint32_t, NUM_THREADS_PER_SF>(
         batchIdx, rowIdx, colIdx, numRows, numCols / SF_VEC_SIZE, SFout,
         QuantizationSFLayout::SWIZZLED);
-    *SFOffset = fp8SFVal;
+    if (SFOffset != nullptr) {
+      *SFOffset = fp8SFVal;
+    }
 
     // Guard the post-rounding SFValue, not vecMax: the fp8 SF conversion can underflow small
     // vecMax values to zero, and reciprocal(0) = inf turns zero elements into NaN (see #2441).
@@ -451,7 +454,9 @@ struct FP8Converter<
     auto SFOffset = cvt_quant_get_sf_out_offset<uint32_t, NUM_THREADS_PER_SF>(
         batchIdx, rowIdx, colIdx, numRows, numCols / SF_VEC_SIZE, SFout,
         QuantizationSFLayout::SWIZZLED);
-    *SFOffset = fp8SFVal;
+    if (SFOffset != nullptr) {
+      *SFOffset = fp8SFVal;
+    }
 
     float2 fp2Vals[ELTS_PER_THREAD_T / 2];
 #pragma unroll
