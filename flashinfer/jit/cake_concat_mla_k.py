@@ -16,7 +16,7 @@ token's broadcast k_rope row copied byte-exact into the caller-owned K buffer th
 byte strides): the one-CTA-per-window program for sm_100a, sm_103a and sm_107a and the
 slot-split program for sm_107a, where several CTAs share one token window. The host
 module ``flashinfer.concat_ops`` validates the tensors, selects the program and the grid
-and launches it.
+and launches it. Takes the program's kernel symbol from ``-DCAKE_KERNEL_SYMBOL``.
 
 Generated file: every value below is derived from the exported sources and checked
 against them; do not edit.
@@ -33,13 +33,25 @@ ONE_CTA = cake_program.CakeProgram(
     kernel="kernel_cake_concat_mla_k_2f4712b0770953f7b9ae",
     sources=(
         "cake_concat_mla_k_2f4712b0770953f7b9ae_kernel.cu",
-        "cake_concat_mla_k_2f4712b0770953f7b9ae_binding.cu",
+        "cake_concat_mla_k_binding.cu",
     ),
     targets=("sm_100a", "sm_103a", "sm_107a"),
     compile_options=(
-        ("sm_100a", ("--fmad=true",)),
-        ("sm_103a", ("--fmad=true",)),
-        ("sm_107a", ()),
+        (
+            "sm_100a",
+            (
+                "--fmad=true",
+                "-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",
+            ),
+        ),
+        (
+            "sm_103a",
+            (
+                "--fmad=true",
+                "-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",
+            ),
+        ),
+        ("sm_107a", ("-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_2f4712b0770953f7b9ae",)),
     ),
     args=(
         "k",
@@ -71,10 +83,12 @@ SPLIT = cake_program.CakeProgram(
     kernel="kernel_cake_concat_mla_k_1e22ce3ebf0f18dbe15f",
     sources=(
         "cake_concat_mla_k_1e22ce3ebf0f18dbe15f_kernel.cu",
-        "cake_concat_mla_k_1e22ce3ebf0f18dbe15f_binding.cu",
+        "cake_concat_mla_k_binding.cu",
     ),
     targets=("sm_107a",),
-    compile_options=(("sm_107a", ()),),
+    compile_options=(
+        ("sm_107a", ("-DCAKE_KERNEL_SYMBOL=cake_concat_mla_k_1e22ce3ebf0f18dbe15f",)),
+    ),
     args=(
         "k",
         "k_nope",
