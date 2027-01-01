@@ -184,7 +184,10 @@ def decode_cp_a2a_lse_reduce_create_workspace(
     state = _WorkspaceState(handle=handle, group_name=group_name, device=device)
     data_ptr = workspace.data_ptr()
     _workspace_keepalive[data_ptr] = state
-    weakref.finalize(workspace, _release_workspace, data_ptr, state)
+    # Tie the state to the storage, not to this tensor object: an alias that
+    # shares the storage (e.g. ``workspace.detach()``) keeps the allocation
+    # alive after the original tensor is dropped, and must still find it.
+    weakref.finalize(workspace.untyped_storage(), _release_workspace, data_ptr, state)
     return workspace
 
 
