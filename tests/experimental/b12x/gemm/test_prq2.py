@@ -1030,3 +1030,59 @@ def test_prq_weight_scale_2_matches_folded_block_scales(
         with prepared(source, weights["none"], **options) as plan:
             with pytest.raises(ValueError, match="weight scale semantics differ"):
                 blockscaled.mm(source, weights["scaled"], plan=plan, **call)
+
+
+def test_prq2_execution_mode_graph_replay():
+    """Replay both precisions at the same shape with one weight and plan."""
+    device = _device()
+    from b12x.gemm import blockscaled
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall
+    from ._blockscaled import prepared
+
+    seeds, scales, _ = _weights(256, 512)
+    weight = blockscaled.pack_weight(
+        seeds.to(device).view(torch.uint8), scales.to(device), recipe="prq2"
+    )
+    scale = torch.ones(1, device=device, dtype=torch.float32)
+    x = torch.randn(32, 512, device=device, dtype=torch.bfloat16)
+    fresh = torch.randn_like(x)
+    expected = {}
+    for mode in ("a16", "quantized"):
+        with prepared(
+            x, weight, activation_mode=mode, activation_global_scale=scale
+        ) as fixed:
+            expected[mode] = blockscaled.mm(
+                fresh, weight, plan=fixed, activation_global_scale=scale
+            )
+    assert not torch.equal(expected["a16"], expected["quantized"])
+
+    query = blockscaled.query_from_call(
+        x, weight, activation_mode="quantized", activation_global_scale=scale
+    )
+    plan = blockscaled.plan_regimes(query, prepare_both_modes=True)
+    parts = _weight_parts(weight)[:3]
+
+    def prepare(state):
+        return PreparedCall(run=lambda: state.run(x, *parts, activation_scale=scale))
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare((plan.request(name="dual", prepare_calls={32: prepare}),))
+        session.freeze()
+        graphs, outputs = {}, {}
+        for mode in expected:
+            graphs[mode] = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graphs[mode]):
+                outputs[mode] = blockscaled.mm(
+                    x,
+                    weight,
+                    plan=plan,
+                    activation_global_scale=scale,
+                    required_mode=mode,
+                )
+        x.copy_(fresh)
+        for mode in ("a16", "quantized", "a16"):
+            graphs[mode].replay()
+            torch.testing.assert_close(outputs[mode], expected[mode], rtol=0, atol=0)

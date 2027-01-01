@@ -233,6 +233,39 @@ class Caps(_impl.TPMoEScratchCaps):
         super().__post_init__()
 
 
+def activation_mode(caps):
+    # The fused PRQ A4 loop also uses the W4A16 backend.
+    return (
+        "a16" if caps.quant_mode == "w4a16" and not caps.w4a16_prq2_a4 else "quantized"
+    )
+
+
+def plan(caps: Caps, *, prewarm_launches=True, prepare_both_modes=False):
+    """Prepare a tensor plan. Optionally permit A16 and NVFP4 on the same weights.
+
+    Pass required_mode="a16" or "quantized" to bind. The default "any" uses
+    the original caps. Capture each precision separately for CUDA graph replay.
+    """
+    primary = _impl.plan_tp_moe_scratch(caps, prewarm_launches=prewarm_launches)
+    if not prepare_both_modes:
+        return primary
+    if (
+        caps.quant_mode not in ("nvfp4", "w4a16")
+        or not {"nvfp4", "w4a16"} <= caps.weight_plan.quant_modes
+    ):
+        raise ValueError("Both modes require NVFP4 and W4A16 in the weight plan")
+    other = replace(
+        caps,
+        quant_mode="nvfp4" if activation_mode(caps) == "a16" else "w4a16",
+        decode_config=None,
+        w4a16_prq2_a4=False,
+        w4a16_block_size_m=None,
+    )
+    alternate = _impl.plan_tp_moe_scratch(other, prewarm_launches=prewarm_launches)
+    larger = max(primary, alternate, key=lambda p: p.layout.total_nbytes)
+    return replace(primary, _alternate=alternate, _scratch_specs=larger.scratch_specs())
+
+
 def plan_execution(
     *,
     num_tokens,

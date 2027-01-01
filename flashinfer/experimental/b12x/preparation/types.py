@@ -597,6 +597,7 @@ class _CompositePlan(_PreparedSlot):
     capacity_metadata: FrozenMapping
     variants: Mapping[int, Plan]
     _assemble: Callable[[Mapping[int, object], DetectedDevice], object]
+    alternate_capacity: Plan | None = None
     composite_semantic_version: int = 1
     dependencies: tuple[str, ...] = ()
     shared: bool = False
@@ -627,6 +628,14 @@ class _CompositePlan(_PreparedSlot):
             self, "capacity_metadata", FrozenMapping(self.capacity_metadata)
         )
         _register_handle(self)
+
+    @property
+    def _children(self):
+        # The alternate uses the capacity call factory. Reserve zero internally
+        # so public token counts still describe only real input shapes.
+        if self.alternate_capacity is None:
+            return self.variants
+        return MappingProxyType({**self.variants, 0: self.alternate_capacity})
 
     @property
     def token_counts(self) -> tuple[int, ...]:
@@ -666,7 +675,7 @@ class _CompositePlan(_PreparedSlot):
 
     def memory_requirements(self):
         return MemoryRequirements.sequential(
-            child.memory_requirements() for child in self.variants.values()
+            child.memory_requirements() for child in self._children.values()
         )
 
 

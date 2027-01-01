@@ -38,7 +38,7 @@ def _execute(
                 out_features=values.shape[0],
                 global_scale_kind=global_scale_kind,
                 expected_m=expected_m,
-                activation_mode="a16" if required_mode == "a16" else "auto",
+                activation_mode="auto" if required_mode == "any" else required_mode,
                 activation_scale_available=activation_scale is not None,
                 source_contiguous=source.is_contiguous(),
                 source_aligned=source.data_ptr() % 16 == 0,
@@ -51,9 +51,11 @@ def _execute(
     state = require_prepared(declaration, "gemm.blockscaled_precision", source.device)
     resolve = getattr(state, "resolve", None)
     if resolve is not None:
-        state = resolve(source)
+        state = resolve(source, required_mode)
     if required_mode != "any" and state.config.mode != required_mode:
-        raise ValueError("this entry point requires an A16 prepared plan")
+        raise ValueError(
+            f"prepared plan does not support required_mode={required_mode!r} at this shape"
+        )
     if global_scale_kind != state.query.global_scale_kind and not (
         # The explicit A16 entry passes no global; A16 ignores the W2-s alpha.
         state.config.mode == "a16"
@@ -308,13 +310,7 @@ def _execute_nvfp4_input(
         raise ValueError("NVFP4-input packed execution requires a prepared plan")
     state = require_prepared(declaration, "gemm.blockscaled_precision", values.device)
     if hasattr(state, "resolve_rows"):
-        # The activation is already NVFP4, so only an A4 state can run it. A
-        # hybrid plan resolves M <= a16_max_tokens (and M == 0) to A16: use the
-        # exact A4 child of M if there is one, else the A4 capacity state.
-        # run_prequantized validates every input and returns at M == 0.
-        exact = state.exact.get(values.shape[0] if values.ndim else None)
-        quantized = exact is not None and exact.config.mode == "quantized"
-        state = exact if quantized else state.capacity
+        state = state.resolve_rows(values.shape[0] if values.ndim else 0, "quantized")
     if not hasattr(state, "run_prequantized"):
         raise ValueError("this plan does not accept a prequantized activation")
     return state.run_prequantized(

@@ -10,7 +10,7 @@ import torch
 from ..._lib.gating import default_is_supported
 from ...preparation.types import FrozenMapping, Plan, require_prepared
 from . import META
-from ._compat import Caps
+from ._compat import Caps, plan, activation_mode
 from ._impl import (
     TPMoEScratchPlan,
     TPMoEFP4Binding as Binding,
@@ -20,7 +20,6 @@ from ._impl import (
     build_tp_moe_route_binding,
     build_tp_moe_sparse_fp4_binding,
     clear_tp_moe_caches as clear_caches,
-    plan_tp_moe_scratch as plan,
 )
 from .config import TrellisConfig
 from ._tuning import MoeDecodeConfig, MoeDecodeQuery
@@ -180,6 +179,11 @@ def plan_fc2(
 def bind(plan: Plan, **kwargs: Any) -> Binding:
     """Bind live tensors within a prepared or heuristic scratch capacity."""
     if isinstance(plan, TPMoEScratchPlan):
+        required_mode = kwargs.pop("required_mode", "any")
+        if required_mode != "any" and required_mode != activation_mode(plan.caps):
+            plan = plan._alternate
+            if plan is None or required_mode != activation_mode(plan.caps):
+                raise ValueError(f"MoE plan does not support {required_mode=}")
         return plan.bind(**kwargs)
     state = require_prepared(plan, "moe.decode")
     return replace(state.bind(**kwargs), plan=plan)
