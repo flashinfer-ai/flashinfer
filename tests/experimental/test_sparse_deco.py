@@ -227,6 +227,39 @@ class TestSparseDeco:
                 ref[name].view(torch.uint8), got[name].view(torch.uint8)
             ), name
 
+    @pytest.mark.parametrize("keep", [7, 8, 9, 15, 16, 17, 23, 24, 25])
+    def test_mean_batch_boundaries(self, keep):
+        from flashinfer.experimental.deco_bsa import attention, prepare
+
+        # Exercise both sides of each eight-tile flush and reuse of a
+        # mean buffer. A single elevated score makes the probability
+        # sum inexact in BF16. The large key moves the anchor mid-batch.
+        n = 25
+        x = torch.zeros(1, 128 * n, 2, 128, device="cuda", dtype=torch.bfloat16)
+        buf = prepare(x, x, x, None, False)
+        buf["q4"].fill_(0x22)
+        buf["k4"].zero_()
+        buf["k4"][:, ::128, :, :32].fill_(0x22)
+        buf["k4"][:, 5 * 128, 1, :96].fill_(0x77)
+        buf["q_sf"].fill_(0x38)
+        buf["k_sf"].fill_(0x38)
+        buf["score_scale"].fill_(1 / 256)
+        buf["v8"].zero_()
+        buf["v8_scale"].fill_(1)
+        means = torch.arange(n, device=x.device, dtype=x.dtype) - 12
+        if "v_flags" in buf:
+            means = means.repeat_interleave(8)
+        buf["v_mean"].copy_(means[:, None])
+        ids = (
+            torch.arange(keep, device=x.device, dtype=torch.int32)
+            .expand(1, 2, n, keep)
+            .contiguous()
+        )
+        expected, z = _reference(buf, ids, False, False)
+        out, lse = attention(buf, ids, False, False)
+        torch.testing.assert_close(out.float(), expected, atol=1e-3, rtol=5e-3)
+        torch.testing.assert_close(lse, z, atol=5e-5, rtol=1e-5)
+
     def test_long_lists(self):
         # Stress repeated reuse of the K/V stages and the last, odd step.
         # With zero logits each complete block has equal weight.

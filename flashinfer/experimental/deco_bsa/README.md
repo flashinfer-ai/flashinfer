@@ -32,7 +32,11 @@ tcgen05. For H=1 they also split the V scan over more threads, preserving
 the dense token reduction order, the BF16 mean and the global V scale.
 SM120 gathers selected K, V, scale and mean tiles with TMA and
 reuses dense DeCo's warp-level MMAs. SM120 reduces each tile's probabilities
-in FP16 and rounds the 16-key sums for mean correction to BF16. Expect
+in FP16 and rounds the 16-key sums for mean correction to BF16. The
+default SM120 path keeps up to eight tile weights in FP32 and applies
+their means together. The BF16 MMA receives each weight as a high part
+and a residual. With PV mass skipping, SM120 uses the native paired
+correction. Expect
 small numerical differences across backends and KV traversal orders.
 The output is BF16. Warm up each shape and option combination before graph capture.
 
