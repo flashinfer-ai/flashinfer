@@ -114,6 +114,41 @@ def test_entry_name_keys(monkeypatch):
     assert _name(kernel, args) == base
 
 
+def test_module_settings_in_entry_name(monkeypatch):
+    """A package module setting read at trace time is in the entry name (host.module_settings): assigning it at run
+    time (gdp_stages.FP8_L2_QV, which test_fp8.py sets to "demote"; FP8_STATIC_BATCH; conv.KQ_Q_FULL_RANGE) gives
+    another entry, restoring it the same one. Launch records, compile caches and the host-only modules' state are not
+    in it."""
+    from flashinfer.gdp_conv_replay_kernels import conv, fused, gdp, gdp_stages, op
+
+    kernel, args = _rms_kernel_args()
+    base = _name(kernel, args)
+    settings = {(m, n): v for m, n, v in host.module_settings()}
+    assert settings[("gdp_stages", "FP8_L2_QV")] == gdp_stages.FP8_L2_QV
+    assert ("fused", "LAST_LAUNCH") not in settings and (
+        "op",
+        "VALIDATE",
+    ) not in settings
+    for module, name, value in (
+        (
+            gdp_stages,
+            "FP8_L2_QV",
+            "demote" if gdp_stages.FP8_L2_QV != "demote" else "discard",
+        ),
+        (fused, "FP8_STATIC_BATCH", 4),
+        (gdp, "FP8_STATIC_BATCH", 4),
+        (conv, "KQ_Q_FULL_RANGE", not conv.KQ_Q_FULL_RANGE),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(module, name, value)
+            assert _name(kernel, args) not in (base, None), name
+    with monkeypatch.context() as m:
+        m.setattr(fused, "LAST_LAUNCH", {"tokens": 3})
+        m.setattr(op, "VALIDATE", not op.VALIDATE)
+        assert _name(kernel, args) == base
+    assert _name(kernel, args) == base
+
+
 def test_fused_ptxas_o2_entry():
     """A fused kernel with fused_ptxas_o2 gets "-O2" and an entry of its own (the knob is in the key)."""
     from flashinfer.gdp_conv_replay_kernels import fused

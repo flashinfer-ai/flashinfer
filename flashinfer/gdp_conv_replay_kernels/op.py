@@ -484,8 +484,8 @@ class _Launcher:
       B * T = 1, where the full path still requires x's).
     - Checked here: x on the current CUDA device, ab a view of x's allocation at a valid offset, ending within x's row
       pitch (separate: the validated offset, which the conv reads through x; the pair's compiled checks cover ab's own
-      layout), the history pools' slot counts (each the state's: the compiled checks give every pool a run-time slot
-      count of its own), the call's history layout (the route key's; checked again here), the gate-parameter
+      layout), the history pools' slot counts (each the state's, at least one: the compiled checks give every pool a
+      run-time slot count of its own), conv_state's line count (at least one), the call's history layout (the route key's; checked again here), the gate-parameter
       alignment that picked the conv's gate-prep form, the workspace dtype and 128-B alignment, and that the compile
       cache (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars are in
       the route key.
@@ -514,9 +514,11 @@ class _Launcher:
         if seed is None or not self.reads_seed:
             seed = self.seed
         # The pools' slot counts are run-time extents the compiled checks do not relate (each pool has its own): the
-        # history pools must have the state's, as on the full path (check_gdp_tensors).
+        # history pools must have the state's, as on the full path (check_gdp_tensors). A pool or conv_state with no
+        # slots / lines takes the full path, which raises ValueError for it.
         pool = state.shape[0]
-        if k_hist.shape[0] != pool or u_hist.shape[0] != pool or g_hist.shape[0] != pool:
+        if pool == 0 or conv_state.shape[0] == 0 \
+                or k_hist.shape[0] != pool or u_hist.shape[0] != pool or g_hist.shape[0] != pool:
             return None
         if self.fp8:
             # The E4M3 code buffers go to the kernels as bytes: their dtypes and the scale tensors' slot counts

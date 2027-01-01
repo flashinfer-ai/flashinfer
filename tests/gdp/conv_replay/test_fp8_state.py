@@ -4,7 +4,7 @@
 quantizer bit for bit against the FP8 reference's checkpoint quantizer (fp8_reference/quant.py, the bit-exact model of
 the decode flush's conversions; test_fp8's bits tests hold the op's flush to the same model) for both roundings and
 fits, input dtypes and seeds; the host quantizer of the op's tests (host.quantize_state_e4m3); the dequantizer as one
-rounding of scale x code; the round trip; argument checks (CPU), and the same results on the GPU, inside a CUDA graph
+rounding of scale x code (against an exact once-rounded reference); the round trip; argument checks (CPU), and the same results on the GPU, inside a CUDA graph
 too."""
 
 from __future__ import annotations
@@ -111,16 +111,41 @@ def test_quantize_rounding_modes_and_outputs():
     assert not bits(pool[[0, 1, 3]]).any() and not bits(pool_scale[[0, 1, 3]]).any()
 
 
+# (significant bits, minimum and maximum normal exponent) per state dtype
+_FORMATS = {
+    torch.float32: (24, -126, 127),
+    torch.float16: (11, -14, 15),
+    torch.bfloat16: (8, -126, 127),
+}
+
+
+def _round_once(x, dtype):
+    """FP64 values x rounded once to nearest even in `dtype`, in exact FP64 arithmetic: the dtype's ulp at |x|,
+    u = 2^(max(e, emin) - (p - 1)) with 2^e <= |x| < 2^(e + 1), n = |x| / u rounded half to even (np.rint; n < 2^p),
+    n u, and inf past the largest finite value. The results are dtype values, so the final cast is exact."""
+    p, emin, emax = _FORMATS[dtype]
+    x = np.asarray(x, dtype=np.float64)
+    a = np.abs(x)
+    _, e = np.frexp(a)  # a = f 2^e, f in [0.5, 1)
+    q = np.maximum(e - 1, emin) - (p - 1)
+    v = np.ldexp(np.rint(np.ldexp(a, -q)), q)
+    v = np.where(v > (2.0 - 2.0 ** (1 - p)) * 2.0**emax, np.inf, v)
+    return torch.from_numpy(np.copysign(v, x)).to(dtype)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_dequantize(dtype):
-    """scale x code rounded once to dtype (the FP64 product is exact); out= receives it; the round trip of a state is
-    within one E4M3 grid step of its row grid (round to nearest: half a step, plus the fit's scale change)."""
+    """scale x code rounded once to dtype (the FP64 product is exact; _round_once); out= receives it; the round trip of
+    a state is within one E4M3 grid step of its row grid (round to nearest: half a step, plus the fit's scale
+    change)."""
     state = _states(torch.float32, seed=3)
     for fit in ("lsq", "norm"):
         codes, scale = quantize(state, fp8_scale_fit=fit)
         exact = torch.from_numpy(quant.decode_rows(bits(codes).numpy(), scale.numpy()))
         got = dequantize(codes, scale, dtype)
-        assert got.dtype == dtype and torch.equal(bits(got), bits(exact.to(dtype)))
+        assert got.dtype == dtype and torch.equal(
+            bits(got), bits(_round_once(exact.numpy(), dtype))
+        )
         out = torch.empty(state.shape, dtype=dtype)
         assert dequantize(codes, scale, dtype, out) is out and torch.equal(
             bits(out), bits(got)
@@ -136,6 +161,44 @@ def test_dequantize(dtype):
             assert (
                 np.abs(exact.numpy() - x) <= (0.5 * step + fit_change) * (1 + 2.0**-20)
             ).all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=GPU)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_dequantize_rounds_once(dtype, device):
+    """FP16 / BF16: scale x code rounded once, bit for bit against _round_once. Of 2^22 random pairs of a finite E4M3
+    code and an FP32 scale (random significand, 2^-20 .. 2^8: FP16 subnormals to BF16 normals), the rows hold every
+    pair whose FP64 -> FP32 -> dtype cast (two roundings) differs from the once-rounded value, in column 0, and random
+    codes elsewhere, plus 64 rows of random pairs. On the CPU and the GPU."""
+    g = torch.Generator().manual_seed(11)
+
+    def pairs(n):
+        raw = torch.randint(0, 254, (n,), generator=g, dtype=torch.int32)
+        codes = (
+            (raw + (raw >= 0x7F).to(torch.int32)).to(torch.uint8).view(FP8)
+        )  # skips the NaN codes 0x7F / 0xFF
+        sig = torch.randint(0, 1 << 23, (n,), generator=g, dtype=torch.int32)
+        exp = torch.randint(127 - 20, 127 + 9, (n,), generator=g, dtype=torch.int32)
+        return codes, ((exp << 23) | sig).view(torch.float32)
+
+    codes, scale = pairs(1 << 22)
+    exact = codes.double() * scale.double()
+    twice = bits(exact.float().to(dtype)) != bits(_round_once(exact.numpy(), dtype))
+    assert twice.any()
+    rows = int(twice.sum()) + 64
+    rows += -rows % 64
+    row_codes, row_scale = pairs(rows * 128)
+    row_codes, row_scale = row_codes.view(rows, 128), row_scale[:rows].clone()
+    row_codes[: int(twice.sum()), 0], row_scale[: int(twice.sum())] = (
+        codes[twice],
+        scale[twice],
+    )
+    row_codes, row_scale = row_codes.view(-1, 64, 128), row_scale.view(-1, 64)
+    want = _round_once(
+        (row_codes.double() * row_scale.double()[..., None]).numpy(), dtype
+    )
+    got = dequantize(row_codes.to(device), row_scale.to(device), dtype)
+    assert torch.equal(bits(got), bits(want)), int((bits(got) != bits(want)).sum())
 
 
 def test_argument_checks():

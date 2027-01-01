@@ -387,6 +387,36 @@ _UNKEYED_SOURCES = ("dispatch.py",)
 _CODEGEN_ENV = ("CUTE_DSL_DEBUG", "CUTE_DSL_LINEINFO", "CUTE_DSL_COMPILER_OPT", "CUTE_DSL_ENABLE_ASSERTIONS")
 # Set when the caller asks the DSL for compile artifacts (PTX, CUBIN, SASS, IR): a cache hit would write none.
 _DUMP_ENV = ("CUTE_DSL_KEEP", "CUTE_DSL_KEEP_IR", "CUTE_DSL_KEEP_PTX", "CUTE_DSL_KEEP_CUBIN", "CUTE_DSL_KEEP_SASS")
+# The package modules whose settings (module_settings) are not in the entry names: host-only code (op: the call path;
+# dispatch: the knob tables, whose picks are in each kernel's key).
+_HOST_ONLY_MODULES = ("__init__", "dispatch", "op")
+_SETTING_NAME = re.compile(r"_?[A-Z][A-Z0-9_]*")
+
+
+def _plain_setting(value):
+    """A module-level value module_settings keys on: None, bool, int, float, str, torch.dtype, or a tuple / frozenset
+    of them."""
+    if value is None or isinstance(value, (bool, int, float, str, torch.dtype)):
+        return True
+    return isinstance(value, (tuple, frozenset)) and all(_plain_setting(v) for v in value)
+
+
+def module_settings():
+    """The package modules' module-level settings, ((module, name, value), ...) sorted: every UPPER_CASE global (a
+    leading underscore allowed) bound to a plain value (_plain_setting) in every package module except
+    _HOST_ONLY_MODULES. Traced code reads some of them (e.g. gdp_stages.FP8_L2_QV), and a setting assigned at run time
+    leaves the key files unchanged, so disk_cache_name keys on their values: an assignment gives another entry, as a
+    patched class attribute does. Caches, launch records and other mutable module state (dicts, lists) are not keyed."""
+    import importlib
+    from pathlib import Path
+    settings = []
+    for path in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        if path.stem in _HOST_ONLY_MODULES:
+            continue
+        module = importlib.import_module(f"{__package__}.{path.stem}")
+        settings += [(path.stem, name, value) for name, value in vars(module).items()
+                     if _SETTING_NAME.fullmatch(name) and _plain_setting(value)]
+    return tuple(sorted(settings, key=lambda s: s[:2]))
 
 
 @functools.cache
@@ -505,7 +535,8 @@ def disk_cache_name(cache_key, kernel, arch, args, ptxas_options, tvm_ffi):
     compile depends on besides the key files' sources: the caller's compile key, the arch (cute.GPUArch), the ptxas
     options (cute.PtxasOptions, e.g. "-O2"), TVM-FFI, every argument's compile-time part (_describe_arg), the kernel
     object's fingerprint (its attributes and its class's, recursively: a class attribute patched at run time gives
-    another entry), the CuTe DSL version (cutlass.__version__; FlashInfer's meta.json also checks the installed
+    another entry), the package's module settings (module_settings: likewise for a module setting assigned at run
+    time), the CuTe DSL version (cutlass.__version__; FlashInfer's meta.json also checks the installed
     nvidia-cutlass-dsl stack) and the DSL's code-generation environment variables. None (compile in process) when a
     value has no stable description, or when the caller asked the DSL to dump compile artifacts."""
     import hashlib
@@ -516,7 +547,8 @@ def disk_cache_name(cache_key, kernel, arch, args, ptxas_options, tvm_ffi):
     family = str(cache_key[0])
     try:
         payload = _describe((DISK_CACHE_FORMAT, tuple(cache_key), str(arch), ptxas_options, bool(tvm_ffi),
-                             tuple(_describe_arg(a) for a in args), kernel, str(cutlass.__version__),
+                             tuple(_describe_arg(a) for a in args), kernel, module_settings(),
+                             str(cutlass.__version__),
                              tuple((name, os.environ.get(name)) for name in _CODEGEN_ENV)), frozenset())
     except _Uncacheable:
         return None

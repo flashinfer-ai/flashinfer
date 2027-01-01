@@ -760,17 +760,26 @@ class MaterializeScaleTables(NamedTuple):
     u_scale_slot_strides: torch.Tensor
 
 
-def gdp_conv_replay_materialize_scale_tables(state_scales, u_scales) -> MaterializeScaleTables:
+def gdp_conv_replay_materialize_scale_tables(state_scales, u_scales, *, states=None,
+                                             u_hists=None) -> MaterializeScaleTables:
     """The scale tables of `gdp_conv_replay_materialize` for a float8_e4m3fn state from per-layer scale tensors (lists
     of L tensors, the `state_scale` / `u_scale` gdp_conv_replay takes, in the layer order of
     `gdp_conv_replay_materialize_tables`): state_scale FP32 [pool, H, 64], u_scale FP32 [pool, H, R, 3] (canonical) or
     [pool, H, 2, S, 3] (banked, adjacent banks), slot-dense with 16-B aligned bases, every layer the same H and slot
     count, on one CUDA device. Their pool sizes, H and slot counts must be those of the layers' state and history
-    buffers (not checked here). Build once at load time, as the other tables. ValueError on a mismatch."""
+    buffers: given the layers' `states` and `u_hists` (the lists passed to `gdp_conv_replay_materialize_tables`;
+    optional, both or neither), each layer's state_scale must be [pool, H, 64] for its float8_e4m3fn state
+    [pool, H, 64, 128] and its u_scale u_hist's shape without the last dimension, on the state's device; without them
+    these are not checked. Build once at load time, as the other tables. ValueError on a mismatch."""
+    if (states is None) != (u_hists is None):
+        raise ValueError("states and u_hists: both or neither")
+    pools = None if states is None else (list(states), list(u_hists))
     states, us = list(state_scales), list(u_scales)
     layers = len(states)
     if layers == 0 or len(us) != layers:
         raise ValueError("one tensor per layer in every list")
+    if pools is not None:
+        _check_scales_match(states, us, *pools)
     banked = us[0].dim() == 5
     if banked:
         merged = [merge_banks(t) if t.dim() == 5 else None for t in us]
@@ -797,6 +806,27 @@ def gdp_conv_replay_materialize_scale_tables(state_scales, u_scales) -> Material
         tables += [_i64_table([t.data_ptr() for t in group], s0.device),
                    _i64_table([t.stride(0) for t in group], s0.device)]
     return MaterializeScaleTables(*tables)
+
+
+def _check_scales_match(state_scales, u_scales, states, u_hists):
+    """Each layer's scale tensors against its float8_e4m3fn state and u_hist (gdp_conv_replay's check_state_scale /
+    u_scale shapes): state_scale [pool, H, 64] of state [pool, H, 64, 128], u_scale u_hist's shape without the last
+    dimension, both on the state's device. ValueError on a mismatch."""
+    if len(states) != len(state_scales) or len(u_hists) != len(state_scales):
+        raise ValueError("one tensor per layer in every list")
+    for layer, (scale, u_scale, state, u_hist) in enumerate(zip(state_scales, u_scales, states, u_hists, strict=True)):
+        for name, t in (("state", state), ("u_hist", u_hist)):
+            if not isinstance(t, torch.Tensor) or t.dtype != torch.float8_e4m3fn:
+                raise ValueError(f"{name} (layer {layer}): the scale tables are for a float8_e4m3fn state and u_hist,"
+                                 f" got {t.dtype if isinstance(t, torch.Tensor) else type(t).__name__}")
+        if state.dim() != 4:
+            raise ValueError(f"state (layer {layer}): [pool, H, {DV}, {DK}], got {tuple(state.shape)}")
+        for name, t, shape in (("state_scale", scale, tuple(state.shape[:3])), ("u_scale", u_scale,
+                                                                              tuple(u_hist.shape[:-1]))):
+            if not isinstance(t, torch.Tensor) or tuple(t.shape) != shape or t.device != state.device:
+                got = f"{tuple(t.shape)} on {t.device}" if isinstance(t, torch.Tensor) else type(t).__name__
+                raise ValueError(f"{name} (layer {layer}): {shape} on {state.device} for the layer's state "
+                                 f"{tuple(state.shape)} and u_hist {tuple(u_hist.shape)}, got {got}")
 
 
 def _int32_vector(t, name, length=None):

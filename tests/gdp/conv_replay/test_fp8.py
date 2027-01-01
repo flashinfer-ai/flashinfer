@@ -98,9 +98,10 @@ pytestmark = GPU
 # the workspace Q / V lines from L2 without write-back once read, so after the op the workspace holds no valid Q / V.
 # The tests below that read the conv's stored Q / V from the workspace (bits_conv, bits_u, step, gated_norm, edge rows,
 # chains: judge2's stored-Q KQ gate and the GDP's window Q) run the "demote" build (applypriority evict_normal: the
-# same arithmetic and outputs, workspace intact). FP8_L2_QV is read at trace time and is not in the GDP's compile key,
-# so it is set here, at collection, before this process compiles any FP8 GDP. The shipped "discard" build is covered by
-# test_l2qv_discard_matches_demote (a subprocess: out, checkpoint and rings byte-identical to this build's).
+# same arithmetic and outputs, workspace intact). FP8_L2_QV is read at trace time and is not in the GDP's in-process
+# compile key, so it is set here, at collection, before this process compiles any FP8 GDP; the disk-cache entry names
+# include it (host.module_settings), so the "demote" builds have entries of their own. The shipped "discard" build is
+# covered by test_l2qv_discard_matches_demote (a subprocess: out, checkpoint and rings byte-identical to this build's).
 from flashinfer.gdp_conv_replay_kernels import gdp_stages as stages_module  # noqa: E402
 
 L2QV_SHIPPED = stages_module.FP8_L2_QV
@@ -2314,18 +2315,35 @@ def _count_builds(monkeypatch):
 
 
 def _shared_batches(tokens, batches, heads, fused):
-    """The batches whose dispatch plan on this GPU equals the first one's (the tables differ by architecture)."""
-
-    def plan(b):
-        return repr(
+    """The largest group of batches that share one dispatch plan on this GPU (the tables differ by architecture)."""
+    groups = {}
+    for b in batches:
+        plan = repr(
             op_module.select_kernels(
                 tokens, b, heads, "cuda", fused=fused, hist_layout="canonical", fp8=True
             )
         )
-
-    kept = [b for b in batches if plan(b) == plan(batches[0])]
-    assert len(kept) >= 2, kept
+        groups.setdefault(plan, []).append(b)
+    kept = max(groups.values(), key=len)
+    assert len(kept) >= 2, groups
     return kept
+
+
+def _last_batch_plan(fused):
+    """The batch plan of the last launch (the B-derived choices; they depend on B and on the GPU's resident slots)."""
+    from flashinfer.gdp_conv_replay_kernels import fused as fused_mod, gdp
+
+    return repr(sorted((fused_mod if fused else gdp).LAST_LAUNCH["batch_plan"].items()))
+
+
+def _check_build_reuse(plans, counts):
+    """A launch whose batch plan an earlier launch had builds nothing, a new batch plan builds, and at least one
+    launch reuses an earlier build (batch sizes near a plan boundary, e.g. the EVICT_FIRST waves, can differ by GPU)."""
+    seen = set()
+    for plan, count in zip(plans, counts, strict=False):
+        assert (count == 0) if plan in seen else (count >= 1), (plans, counts)
+        seen.add(plan)
+    assert len(seen) < len(plans), (plans, counts)
 
 
 def _order_off(monkeypatch):
@@ -2351,10 +2369,10 @@ def _order_off(monkeypatch):
 # One capacity bucket each (fused: the path-order table capacity 128 / 256 / 64; separate: 128 / 256 requests), with
 # the flush-first path order on (CLC launches).
 RUN_TIME_B_CASES = [
-    (4, (65, 100, 128), 80, True),
+    (4, (65, 80, 100, 128), 80, True),
     (8, (240, 248, 256), 80, True),
     (2, (40, 50, 64), 80, True),
-    (4, (65, 100, 128), 80, False),
+    (4, (65, 80, 100, 128), 80, False),
     (8, (232, 248, 256), 80, False),
 ]
 
@@ -2367,22 +2385,23 @@ RUN_TIME_B_CASES = [
 )
 def test_fp8_run_time_batch(tokens, batches, heads, fused, monkeypatch):
     """B is a run-time value of the FP8 builds: batch sizes of one dispatch row and one batch plan share their builds
-    (the first call builds, the others build nothing), and each launch stores the bytes of a build without the path
-    order (out, state, scales, rings, conv state: the order changes only which CTA runs which item), so the requests
-    past B in the order table's capacity are masked."""
+    (the first call of a batch plan builds, later calls with that plan build nothing), and each launch stores the
+    bytes of a build without the path order (out, state, scales, rings, conv state: the order changes only which CTA
+    runs which item), so the requests past B in the order table's capacity are masked."""
     batches = _shared_batches(tokens, batches, heads, fused)
     steps = [
         make_step(tokens, b, heads, seed=7500 + b, flush_share=0.5) for b in batches
     ]
     builds = _count_builds(monkeypatch)
-    results, counts = [], []
+    results, counts, plans = [], [], []
     for step in steps:
         before = len(builds)
         bufs = fp8_bufs(step)
         out = run8(step, bufs, fused=fused, zero_inactive_out=True)
         counts.append(len(builds) - before)
+        plans.append(_last_batch_plan(fused))
         results.append((out, bufs))
-    assert counts[0] >= 1 and counts[1:] == [0] * (len(steps) - 1), counts
+    _check_build_reuse(plans, counts)
     _order_off(monkeypatch)
     for step, (out, bufs) in zip(steps, results, strict=False):
         ref = fp8_bufs(step)
@@ -2402,13 +2421,13 @@ def test_fp8_run_time_batch(tokens, batches, heads, fused, monkeypatch):
 @GPU
 @pytest.mark.parametrize("fused", [True, False])
 def test_fp8_graph_run_time_batch(fused, monkeypatch):
-    """CUDA graphs captured at several batch sizes on one FP8 build: after an eager warm-up at the first B, warm-ups
-    and captures at the other B build nothing, and every replay stores the bytes of its own eager call."""
+    """CUDA graphs captured at several batch sizes on shared FP8 builds: warm-ups and captures at a B whose batch plan
+    an earlier B had build nothing, and every replay stores the bytes of its own eager call."""
     tokens, heads = 4, 80
-    batches = _shared_batches(tokens, (65, 100, 128), heads, fused)
+    batches = _shared_batches(tokens, (65, 80, 100, 128), heads, fused)
     builds = _count_builds(monkeypatch)
-    graphs = []
-    for i, batch in enumerate(batches):
+    graphs, counts, plans = [], [], []
+    for batch in batches:
         step = make_step(
             tokens, batch, heads, seed=7600 + batch, padding=False, flush_share=0.6
         )
@@ -2441,11 +2460,10 @@ def test_fp8_graph_run_time_batch(fused, monkeypatch):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             call()
-        assert (len(builds) - before >= 1) if i == 0 else (len(builds) == before), (
-            batch,
-            builds,
-        )
+        counts.append(len(builds) - before)
+        plans.append(_last_batch_plan(fused))
         graphs.append((graph, call, bufs, initial, out))
+    _check_build_reuse(plans, counts)
     for (graph, call, bufs, initial, out), batch in zip(graphs, batches, strict=False):
 
         def restore():
@@ -3279,11 +3297,15 @@ def test_fp8_fused_raw_v_after_flush(monkeypatch):
 
 
 def test_fp8_fused_phase_needs_order(monkeypatch):
-    """A phase form needs the in-kernel path order: at 320 items (no CLC, so no path order) and no caller table the
-    fused kernel runs the one item loop even when the plan asks for "split"."""
+    """A phase form needs the in-kernel path order: at one wave of items (B H <= the resident CTA slots: no CLC, so no
+    path order) and no caller table the fused kernel runs the one item loop even when the plan asks for "split". B is
+    40 (320 items at H8), fewer when the GPU's slots (host.resident_slots, 4 per SM) are fewer."""
     import dataclasses
 
-    step = make_step(1, 40, 8, seed=61, flush_share=0.5)
+    from flashinfer.gdp_conv_replay_kernels.host import resident_slots
+
+    batch = min(40, resident_slots("cuda") // 8)
+    step = make_step(1, batch, 8, seed=61, flush_share=0.5)
     orig = op_module.select_kernels
 
     def select(*a, **kw):
@@ -3300,6 +3322,7 @@ def test_fp8_fused_phase_needs_order(monkeypatch):
     bufs = fp8_bufs(step)
     run8(step, bufs, workspace(step), fused=True)
     assert dict(gdp_kernels.fused.LAST_LAUNCH["knobs"])["fused_fp8_phase"] == "split"
+    assert not gdp_kernels.fused.LAST_LAUNCH["batch_plan"]["clc"]
     assert gdp_kernels.fused.LAST_LAUNCH["fp8_phase"] is None
 
 

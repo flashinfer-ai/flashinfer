@@ -567,13 +567,17 @@ def gdp_conv_replay_materialize_tables(
 def gdp_conv_replay_materialize_scale_tables(
     state_scales: List[torch.Tensor],
     u_scales: List[torch.Tensor],
+    *,
+    states: Optional[List[torch.Tensor]] = None,
+    u_hists: Optional[List[torch.Tensor]] = None,
 ) -> MaterializeScaleTables:
     """The scale tables of ``gdp_conv_replay_materialize`` for a float8_e4m3fn state.
 
     Every list holds one tensor per layer, the ``state_scale`` / ``u_scale`` tensors ``gdp_conv_replay`` takes, in the
     layer order of ``gdp_conv_replay_materialize_tables``: slot-dense pools with 16-B aligned bases, every layer the
     same H and slot count, on one CUDA device. Their pool sizes, H and slot counts must be those of the layers' state
-    and history buffers (not checked here). Build the tables once at load time, as the other tables.
+    and history buffers; pass the layers' ``states`` and ``u_hists`` to have them checked. Build the tables once at
+    load time, as the other tables.
 
     Parameters
     ----------
@@ -581,6 +585,13 @@ def gdp_conv_replay_materialize_scale_tables(
         FP32 [pool, H, 64], one scale per dv row of each checkpoint.
     u_scales : list of torch.Tensor
         FP32 [pool, H, 2, S, 3] banked (adjacent banks), [pool, H, R, 3] canonical, one scale per U row.
+    states : list of torch.Tensor, optional
+        The layers' float8_e4m3fn [pool, H, 64, 128] checkpoints, the list given to
+        ``gdp_conv_replay_materialize_tables``. With ``u_hists`` (both or neither), each ``state_scale`` must be
+        [pool, H, 64] for its layer's state, on the state's device.
+    u_hists : list of torch.Tensor, optional
+        The layers' float8_e4m3fn U history buffers. Each ``u_scale`` must have its layer's u_hist shape without the
+        last dimension.
 
     Returns
     -------
@@ -593,7 +604,9 @@ def gdp_conv_replay_materialize_scale_tables(
     ValueError
         A layer count, shape, dtype, device or layout mismatch.
     """
-    return _materialize.gdp_conv_replay_materialize_scale_tables(state_scales, u_scales)
+    return _materialize.gdp_conv_replay_materialize_scale_tables(
+        state_scales, u_scales, states=states, u_hists=u_hists
+    )
 
 
 @flashinfer_api

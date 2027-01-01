@@ -465,8 +465,9 @@ checked.
 
 A float8_e4m3fn state is published as E4M3 codes and ``state_scale``, the format the op reads, so the published slot
 costs what a live one does. Pass the scale tables from ``gdp_conv_replay_materialize_scale_tables(state_scales,
-u_scales)`` as the keywords ``state_scale_ptrs``, ``state_scale_slot_strides``, ``u_scale_ptrs``, ``u_scale_slot_strides``,
-and the op's ``fp8_scale_fit``. The fold decodes the checkpoint, K (fixed 1/448 grid), U (with ``u_scale``) and g with the
+u_scales, states=states, u_hists=u_hists)`` (given the layers' state and u_hist pools, it checks each scale tensor's
+shape and device against them) as the keywords ``state_scale_ptrs``, ``state_scale_slot_strides``, ``u_scale_ptrs``,
+``u_scale_slot_strides``, and the op's ``fp8_scale_fit``. The fold decodes the checkpoint, K (fixed 1/448 grid), U (with ``u_scale``) and g with the
 separate pair's flush arithmetic and quantizes each dv row as the flush does (stochastic rounding from ``rand_seed``, or
 round to nearest). Against the separate pair's flush of the same entries the codes are identical and the scales within
 a few FP32 ulps; against the fused kernel's flush, which rounds the fold operand once instead of twice, codes can

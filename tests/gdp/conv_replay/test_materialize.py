@@ -1841,3 +1841,51 @@ def test_fp8_input_checks():
         gdp_kernels.gdp_conv_replay_materialize_scale_tables(
             [bufs["state_scale"]] * 2, [bufs["u_scale"]]
         )
+
+
+@pytest.mark.parametrize("layout", ["banked", "canonical"])
+def test_fp8_scale_tables_match_pools(layout):
+    """gdp_conv_replay_materialize_scale_tables with the layers' states and u_hists checks each scale tensor against
+    its layer's pools: a state_scale or u_scale with another H, slot count or pool size, on another device, or with a
+    16-bit state raises ValueError; matching tensors give the tables built without the check."""
+    step, bufs, *_ = _setup8(4, layout, 16, 4, seed=6)
+    build = gdp_kernels.gdp_conv_replay_materialize_scale_tables
+    ss, us, pools = (
+        [bufs["state_scale"]],
+        [bufs["u_scale"]],
+        dict(states=[bufs["state"]], u_hists=[bufs["u_hist"]]),
+    )
+    plain, checked = build(ss, us), build(ss, us, **pools)
+    for a, b in zip(plain, checked, strict=True):
+        assert torch.equal(a, b)
+    with pytest.raises(ValueError, match="both or neither"):
+        build(ss, us, states=pools["states"])
+    with pytest.raises(ValueError, match="one tensor per layer"):
+        build(ss, us, states=pools["states"] * 2, u_hists=pools["u_hists"])
+    slots = 3 if layout == "banked" else 2  # (u_scale's slot dimension)
+    bad = {
+        "state_scale": [
+            bufs["state_scale"][:, :8].clone(),  # another H
+            bufs["state_scale"][:-1].clone(),  # another pool size
+            bufs["state_scale"].cpu(),
+        ],  # another device
+        "u_scale": [
+            bufs["u_scale"][:, :8].clone(),  # another H
+            bufs["u_scale"]
+            .narrow(slots, 0, bufs["u_scale"].shape[slots] - 1)
+            .clone(),  # slot count
+            bufs["u_scale"][:-1].clone(),  # another pool size
+            bufs["u_scale"].cpu(),
+        ],
+    }  # another device
+    for name, tensors in bad.items():
+        for t in tensors:
+            with pytest.raises(ValueError, match=rf"{name} \(layer 0\)"):
+                build(
+                    [t] if name == "state_scale" else ss,
+                    [t] if name == "u_scale" else us,
+                    **pools,
+                )
+    bufs16 = _setup(4, layout, 16, 4, seed=6)[1]
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        build(ss, us, states=[bufs16["state"]], u_hists=pools["u_hists"])

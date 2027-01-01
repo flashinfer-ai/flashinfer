@@ -58,6 +58,19 @@ def _e4m3_sr(y, noise):
     return torch.copysign(v, y.double()).to(torch.float8_e4m3fn)
 
 
+def _to_fp32_odd(x):
+    """FP64 x rounded to FP32 with round to odd: truncated toward zero, the last significand bit set when inexact.
+    Rounding that to FP16 / BF16 (11 / 8 significant bits, at least two fewer than FP32's 24, in FP32's exponent range
+    or a narrower one) to nearest even gives x rounded once to nearest even; a direct cast rounds twice (FP64 -> FP32
+    -> the 16-bit type), which can differ near a 16-bit tie. Overflow and NaN stay as in the direct cast."""
+    y = x.to(torch.float32)
+    wide = y.double()
+    word = y.view(torch.int32)
+    # a magnitude rounded up steps down one ulp (the int32 view's magnitude bits), then the sticky bit
+    word = (word - (wide.abs() > x.abs()).to(torch.int32)) | (wide != x).to(torch.int32)
+    return word.view(torch.float32)
+
+
 def _check_out(out, shape, dtype, device, name):
     if out is not None and (not isinstance(out, torch.Tensor) or out.dtype != dtype or tuple(out.shape) != shape
                             or out.device != device):
@@ -152,7 +165,8 @@ def gdp_conv_replay_dequantize_state(
         raise ValueError("dtype: torch.float16, torch.bfloat16 or torch.float32")
     _check_out(out, tuple(state.shape), dtype, state.device, "out")
     # exact in FP64 (an E4M3 value has 4 significant bits, the scale 24), then one rounding
-    values = (state.double() * state_scale.double()[..., None]).to(dtype)
+    exact = state.double() * state_scale.double()[..., None]
+    values = exact.to(dtype) if dtype == torch.float32 else _to_fp32_odd(exact).to(dtype)
     if out is None:
         return values
     out.copy_(values)

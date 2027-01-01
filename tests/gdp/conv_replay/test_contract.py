@@ -797,6 +797,22 @@ def test_launcher_checks_pool_slot_counts(fused, state_dtype, monkeypatch):
         with pytest.raises(ValueError):
             call({name: bufs[name][:live].clone()}, **scale_over)
         assert len(launches) == 1, name
+    for pools, scale_over in _zero_line_forms(
+        bufs, scales
+    ):  # no slots / lines: the full path raises
+        with pytest.raises(ValueError):
+            call(pools, **scale_over)
+        assert len(launches) == 1, sorted(pools)
+
+
+def _zero_line_forms(bufs, scales):
+    """The zero-line forms of a call's pools: every pool with no slots (state, the history pools and, FP8, the scale
+    tensors), and conv_state with no lines. (pools, scale tensors) pairs."""
+    yield (
+        {n: bufs[n][:0] for n in ("state", "k_hist", "u_hist", "g_hist")},
+        {n: t[:0] for n, t in scales.items()},
+    )
+    yield {"conv_state": bufs["conv_state"][:0]}, dict(scales)
 
 
 @GPU
@@ -820,6 +836,26 @@ def test_short_history_pool_after_warm_call_raises(fused, state_dtype):
             run(step, bufs, fused=fused)
         for n, t in bufs.items():
             assert torch.equal(bits(t), bits(before[n])), (name, n)
+
+
+@GPU
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("fused", [True, False])
+def test_zero_line_pools_after_warm_call_raise(fused, state_dtype):
+    """After a validated call has cached its launcher, the same call with every pool empty (state, k_hist, u_hist,
+    g_hist and, FP8, state_scale / u_scale, each [:0]) or with an empty conv_state ([:0]) raises the full path's
+    ValueError and writes nothing."""
+    step = make_step(8, 4, seed=5320)
+    run(step, state_bufs(step, state_dtype), fused=fused)
+    full = state_bufs(step, state_dtype)
+    scales = scale_kwargs(full)
+    for pools, scale_over in _zero_line_forms(full, scales):
+        bufs = {**state_bufs(step, state_dtype), **pools, **scale_over}
+        before = {n: t.clone() for n, t in bufs.items()}
+        with pytest.raises(ValueError):
+            run(step, bufs, fused=fused)
+        for n, t in bufs.items():
+            assert torch.equal(bits(t), bits(before[n])), (sorted(pools), n)
 
 
 @GPU
