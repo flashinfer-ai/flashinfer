@@ -708,6 +708,14 @@ cudaError_t FusedAddRMSNormQuant(T* input, T* residual, T* weight, O* output, ui
 // block_scale; bf16 residual (hidden+residual, pre-norm, in place); bf16 normed_out. The fp8 is
 // quantized from the T-rounded normed so it exactly matches normed_out (a bf16 consumer's re-quant
 // is identical).
+__device__ __forceinline__ float fp8_block_quant_fmax_propagate_nan(float a, float b) {
+  // fmaxf drops a NaN operand in favor of the non-NaN one; bitwise check stays
+  // intact under -use_fast_math.
+  if ((__float_as_uint(a) & 0x7fffffffu) > 0x7f800000u) return a;
+  if ((__float_as_uint(b) & 0x7fffffffu) > 0x7f800000u) return b;
+  return fmaxf(a, b);
+}
+
 template <uint32_t VEC_SIZE, typename T, typename O>
 __global__ void FusedAddRMSNormFP8BlockQuantKernel(
     T* __restrict__ input, T* __restrict__ residual, T* __restrict__ weight, O* __restrict__ output,
@@ -772,15 +780,15 @@ __global__ void FusedAddRMSNormFP8BlockQuantKernel(
     T nb = (T)(x[j] * rms_rcp * float(weight_vec[j]));  // round to T before amax/quant
     normed[j] = float(nb);
     normed_vec[j] = nb;
-    lamax = fmaxf(lamax, fabsf(normed[j]));
+    lamax = fp8_block_quant_fmax_propagate_nan(lamax, fabsf(normed[j]));
   }
   normed_vec.store(normed_out + bx * stride_normed + col);
 
   // amax over the 1x128 block: kLanesPerBlock consecutive lanes reduce within their warp subgroup.
 #pragma unroll
   for (uint32_t offset = kLanesPerBlock / 2; offset > 0; offset /= 2)
-    lamax = fmaxf(lamax, math::shfl_xor_sync(lamax, offset));
-  const float amax = fmaxf(lamax, 1e-4f);
+    lamax = fp8_block_quant_fmax_propagate_nan(lamax, math::shfl_xor_sync(lamax, offset));
+  const float amax = fp8_block_quant_fmax_propagate_nan(lamax, 1e-4f);
   if ((thread_id % kLanesPerBlock) == 0)  // one scale per 1x128 block, column-major (TMA) layout
     block_scale[(col / kQuantBlock) * scale_stride_m + bx] = amax / max_val;
 

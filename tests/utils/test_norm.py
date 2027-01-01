@@ -809,6 +809,48 @@ def test_fused_add_rmsnorm_fp8_block_quant(batch_size, hidden_size, dtype, enabl
     )
 
 
+@pytest.mark.parametrize("hidden_size", [256, 16384])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("nan_source", ["input", "residual", "weight"])
+def test_fused_add_rmsnorm_fp8_block_quant_propagates_nan(
+    hidden_size, dtype, nan_source
+):
+    batch_size = 2
+    eps = 1e-6
+    x = torch.ones(batch_size, hidden_size, dtype=dtype, device="cuda") * 0.1
+    residual = torch.zeros_like(x)
+    weight = torch.ones(hidden_size, dtype=dtype, device="cuda")
+    if nan_source == "input":
+        x[0, 0] = float("nan")
+    elif nan_source == "residual":
+        residual[0, 0] = float("nan")
+    else:
+        weight[0] = float("nan")
+
+    m_pad = (batch_size + 3) & ~3
+    out = torch.empty(batch_size, hidden_size, dtype=torch.float8_e4m3fn, device="cuda")
+    block_scale = torch.empty(
+        hidden_size // 128, m_pad, dtype=torch.float32, device="cuda"
+    )
+    normed_out = torch.empty_like(x)
+    flashinfer.norm.fused_add_rmsnorm_fp8_block_quant(
+        out, block_scale, normed_out, x, residual, weight, eps
+    )
+
+    if nan_source in ("input", "residual"):
+        assert torch.isnan(block_scale[:, 0]).all()
+        assert torch.isnan(out[0].float()).all()
+        assert torch.isnan(normed_out[0]).all()
+        assert torch.isfinite(block_scale[:, 1]).all()
+        assert torch.isfinite(out[1].float()).all()
+        assert torch.isfinite(normed_out[1]).all()
+    else:
+        assert torch.isnan(block_scale[0, :batch_size]).all()
+        assert torch.isnan(out[:, :128].float()).all()
+        assert torch.isfinite(block_scale[1:, :batch_size]).all()
+        assert torch.isfinite(out[:, 128:].float()).all()
+
+
 @pytest.mark.parametrize("hidden_size", [1152, 32768])
 def test_fused_add_rmsnorm_fp8_block_quant_rejects_unsupported_hidden(hidden_size):
     # single-wave contract: hidden_size must be <= 16384 and a multiple of 32*vec_size
