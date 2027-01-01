@@ -1825,3 +1825,132 @@ def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     getattr(core, attr)(**call_kwargs, num_active_tokens=count)
     assert calls == ["solution", "original"]
     assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1
+
+
+@pytest.mark.cpu_only
+def test_single_prefill_custom_mask_keeps_legacy_signature():
+    def legacy(q, k, v):
+        return torch.ones_like(q)
+
+    def masked(q, k, v, custom_mask=None, packed_custom_mask=None):
+        assert custom_mask is not None or packed_custom_mask is not None
+        return torch.zeros_like(q)
+
+    def dense_hnd(q, k, v, causal=False):
+        assert k.shape == v.shape == (1, 5, 64)
+        return torch.full_like(q, 3)
+
+    def asymmetric(q, k, v, custom_mask=None, packed_custom_mask=None):
+        assert v.shape == (5, 1, 128)
+        return q.new_full((2, 2, 128), 4)
+
+    def masked_hnd(q, k, v, custom_mask=None, packed_custom_mask=None):
+        assert k.shape == v.shape == (1, 5, 64)
+        return torch.full_like(q, 2)
+
+    ta.enable_apply(
+        {
+            "single_prefill_h2_kv1_d64": legacy,
+            "single_prefill_hnd_h2_kv1_d64": dense_hnd,
+            "single_prefill_custom_mask_asym_h2_kv1_d64_dv128": asymmetric,
+            "single_prefill_custom_mask_hnd_h2_kv1_d64": masked_hnd,
+            "single_prefill_custom_mask_h2_kv1_d64": masked,
+        }
+    )
+    q = torch.zeros(2, 2, 64)
+    k = v = torch.zeros(5, 1, 64)
+    prefill = flashinfer.single_prefill_with_kv_cache
+    torch.testing.assert_close(prefill(q, k, v), torch.ones_like(q))
+    torch.testing.assert_close(
+        prefill(q, k, v, custom_mask=torch.ones(2, 5, dtype=torch.bool)), q
+    )
+    torch.testing.assert_close(
+        prefill(q, k, v, packed_custom_mask=torch.tensor([1, 2], dtype=torch.uint8)), q
+    )
+    hnd = prefill(
+        q,
+        k.transpose(0, 1),
+        v.transpose(0, 1),
+        kv_layout="HND",
+        custom_mask=torch.ones(2, 5, dtype=torch.bool),
+    )
+    torch.testing.assert_close(hnd, torch.full_like(q, 2))
+    torch.testing.assert_close(
+        prefill(q, k.transpose(0, 1), v.transpose(0, 1), kv_layout="HND"),
+        torch.full_like(q, 3),
+    )
+    torch.testing.assert_close(
+        prefill(
+            q, k, torch.zeros(5, 1, 128), custom_mask=torch.ones(2, 5, dtype=torch.bool)
+        ),
+        torch.full((2, 2, 128), 4.0),
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout,vo_dim", [("HND", 64), ("HND", 128), ("NHD", 128)])
+def test_single_prefill_apply_preserves_causal(layout, vo_dim):
+    q = torch.zeros(2, 2, 64)
+    k = torch.zeros(5, 1, 64)
+    v = torch.arange(5.0)[:, None, None].expand(5, 1, vo_dim).contiguous()
+    if layout == "HND":
+        k, v = k.transpose(0, 1), v.transpose(0, 1)
+
+    definition = flashinfer.single_prefill_with_kv_cache.fi_trace(
+        q=q, k=k, v=v, kv_layout=layout, causal=True
+    )
+    namespace = {}
+    exec(definition["reference"], namespace)
+    suffix = "_hnd" if layout == "HND" else ""
+    ta.enable_apply(
+        {definition["name"]: namespace[f"_single_prefill{suffix}_reference"]}
+    )
+
+    # The last query sees all five keys. The first sees four only in causal mode.
+    prefill = flashinfer.single_prefill_with_kv_cache
+    shape = (2, 2, vo_dim)
+    torch.testing.assert_close(
+        prefill(q, k, v, kv_layout=layout), torch.full(shape, 2.0)
+    )
+    torch.testing.assert_close(
+        prefill(q, k, v, kv_layout=layout, causal=True),
+        torch.tensor([1.5, 2.0])[:, None, None].expand(shape),
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("packed", [True, False], ids=["nvfp4", "fp8"])
+def test_single_prefill_scaled_kv_bypasses_dense_solution(monkeypatch, packed):
+    q = torch.zeros(2, 2, 128, dtype=torch.bfloat16)
+    layout = "NHD" if packed else "HND"
+    shape = (5, 1) if packed else (1, 5)
+    width = 64 if packed else 128
+    kv = torch.zeros(
+        *shape, width, dtype=torch.uint8 if packed else torch.float8_e4m3fn
+    )
+    sf = (
+        torch.zeros(*shape, 8, dtype=torch.float8_e4m3fn)
+        if packed
+        else torch.ones(*shape)
+    )
+    scales = (sf, sf)
+
+    # Warm the dense solution that a raw storage-width comparison would select.
+    k = q.new_zeros(*shape, 128)
+    v = q.new_zeros(*shape, width)
+    api = flashinfer.prefill.single_prefill_with_kv_cache
+    name = api.fi_trace(q=q, k=k, v=v, kv_layout=layout)["name"]
+
+    def original(q, k, v, **kwargs):
+        assert kwargs["kv_cache_sf"] is scales
+        return q
+
+    def dense(q, k, v, causal=False):
+        return v
+
+    monkeypatch.setattr(flashinfer.prefill, "single_prefill_with_kv_cache", original)
+    ta.enable_apply({name: dense})
+    prefill = flashinfer.prefill.single_prefill_with_kv_cache
+    assert prefill(q, k, v, kv_layout=layout) is v
+    assert prefill(q, kv, kv, kv_layout=layout, kv_cache_sf=scales) is q
+    assert not api.fi_trace(q=q, k=kv, v=kv, kv_layout=layout, kv_cache_sf=scales)

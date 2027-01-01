@@ -4573,7 +4573,7 @@ def _single_decode_reference(q, k, v, **kwargs):
 
 @torch.no_grad()
 def _single_prefill_reference(q, k, v, **kwargs):
-    """Single-request prefill: standard SDPA with optional causal mask."""
+    """Single-request prefill: SDPA with packed, boolean or causal masking."""
     qo_len, num_qo_heads, head_dim = q.shape
     kv_len, num_kv_heads, _ = k.shape
     gqa_ratio = num_qo_heads // num_kv_heads
@@ -4581,20 +4581,30 @@ def _single_prefill_reference(q, k, v, **kwargs):
     sm_scale = kwargs.get("sm_scale")
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(head_dim)
-    output = torch.zeros_like(q, dtype=torch.float32)
-    delta = kv_len - qo_len
+    output = q.new_empty((qo_len, num_qo_heads, v.shape[-1]), dtype=torch.float32)
+    mask = kwargs.get("custom_mask")
+    packed = kwargs.get("packed_custom_mask")
+    if packed is not None:
+        # The API packs the entire row-major mask, without padding individual rows.
+        shifts = torch.arange(8, device=packed.device, dtype=torch.uint8)
+        bits = (packed[:, None] >> shifts) & 1
+        mask = bits.flatten()[: qo_len * kv_len].view(qo_len, kv_len).bool()
+    elif mask is None and causal:
+        mask = torch.ones(qo_len, kv_len, dtype=torch.bool, device=q.device).tril(
+            diagonal=kv_len - qo_len
+        )
     for h in range(num_qo_heads):
         kv_h = h // gqa_ratio
         logits = (
             torch.matmul(q[:, h].to(torch.float32), k[:, kv_h].to(torch.float32).T)
             * sm_scale
         )
-        if causal:
-            mask = torch.full_like(logits, float("-inf"))
-            for qi in range(qo_len):
-                mask[qi, : qi + 1 + max(0, delta)] = 0.0
-            logits = logits + mask
+        if mask is not None:
+            logits.masked_fill_(~mask, float("-inf"))
         attn = torch.softmax(logits, dim=-1)
+        if mask is not None:
+            # A fully masked row has no probability mass.
+            attn.masked_fill_(~mask, 0.0)
         output[:, h] = torch.matmul(attn, v[:, kv_h].to(torch.float32))
     return output.to(q.dtype)
 
@@ -4658,6 +4668,8 @@ def _single_prefill_init(
     num_qo_heads: int = 32,
     num_kv_heads: int = 8,
     head_dim: int = 128,
+    head_dim_vo: int | None = None,
+    kv_layout: str = "NHD",
     device: str = "cuda",
     seed: int = 0,
 ):
@@ -4665,38 +4677,230 @@ def _single_prefill_init(
     torch.manual_seed(seed)
     q = torch.randn(qo_len, num_qo_heads, head_dim, dtype=torch.bfloat16, device=device)
     k = torch.randn(kv_len, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device)
-    v = torch.randn_like(k)
-    return {"q": q, "k": k, "v": v, "causal": True}
+    v = torch.randn(
+        kv_len, num_kv_heads, head_dim_vo or head_dim, dtype=q.dtype, device=device
+    )
+    inputs = {"q": q, "k": k, "v": v, "causal": True}
+    if kv_layout == "HND":
+        inputs["k"] = k.transpose(0, 1).contiguous()
+        inputs["v"] = v.transpose(0, 1).contiguous()
+        inputs["kv_layout"] = "HND"
+    return inputs
 
 
-single_prefill_with_kv_cache_trace = TraceTemplate(
-    op_type="single_prefill",
-    name_prefix="single_prefill",
-    description=(
-        "Single-request prefill. Q is [qo_len, H, D]; K, V are contiguous "
-        "[kv_len, Hkv, D]. No paging, no plan(). Optional causal mask and "
-        "custom_mask."
-    ),
-    axes={
+def _single_prefill_hnd_init(
+    *,
+    qo_len: int,
+    kv_len: int = 256,
+    num_qo_heads: int = 32,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    head_dim_vo: int | None = None,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    return _single_prefill_init(
+        qo_len=qo_len,
+        kv_len=kv_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        kv_layout="HND",
+        device=device,
+        seed=seed,
+    )
+
+
+def _single_prefill_custom_mask_init(
+    *,
+    qo_len: int,
+    kv_len: int = 256,
+    packed_mask_len: int = 0,
+    num_qo_heads: int = 32,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    head_dim_vo: int | None = None,
+    kv_layout: str = "NHD",
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build a masked example with one visible key out of every two."""
+    inputs = _single_prefill_init(
+        qo_len=qo_len,
+        kv_len=kv_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        kv_layout=kv_layout,
+        device=device,
+        seed=seed,
+    )
+    del inputs["causal"]
+    device = inputs["q"].device
+    if packed_mask_len and packed_mask_len == (qo_len * kv_len + 7) // 8:
+        inputs["packed_custom_mask"] = torch.full(
+            (packed_mask_len,), 0x55, dtype=torch.uint8, device=device
+        )
+    else:
+        mask = torch.ones(qo_len, kv_len, dtype=torch.bool, device=device)
+        mask.view(-1)[1::2] = False
+        inputs["custom_mask"] = mask
+    return inputs
+
+
+def _single_prefill_custom_mask_hnd_init(
+    *,
+    qo_len: int,
+    kv_len: int = 256,
+    packed_mask_len: int = 0,
+    num_qo_heads: int = 32,
+    num_kv_heads: int = 8,
+    head_dim: int = 128,
+    head_dim_vo: int | None = None,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build the same example with contiguous head-major K and V."""
+    return _single_prefill_custom_mask_init(
+        qo_len=qo_len,
+        kv_len=kv_len,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        kv_layout="HND",
+        device=device,
+        seed=seed,
+        packed_mask_len=packed_mask_len,
+    )
+
+
+def _single_prefill_hnd_reference(q, k, v, **kwargs):
+    return _single_prefill_reference(q, k.transpose(0, 1), v.transpose(0, 1), **kwargs)
+
+
+_single_prefill_hnd_reference._trace_reference_dependencies = (  # type: ignore[attr-defined]
+    _single_prefill_reference,
+)
+
+
+for _init in (
+    _single_prefill_init,
+    _single_prefill_hnd_init,
+    _single_prefill_custom_mask_init,
+    _single_prefill_custom_mask_hnd_init,
+):
+    _init._trace_init_const_axes = (  # type: ignore[attr-defined]
+        "num_qo_heads",
+        "num_kv_heads",
+        "head_dim",
+        "head_dim_vo",
+    )
+
+_single_prefill_hnd_init._trace_init_dependencies = (_single_prefill_init,)  # type: ignore[attr-defined]
+_single_prefill_custom_mask_init._trace_init_dependencies = (_single_prefill_init,)  # type: ignore[attr-defined]
+_single_prefill_custom_mask_hnd_init._trace_init_dependencies = (  # type: ignore[attr-defined]
+    _single_prefill_init,
+    _single_prefill_custom_mask_init,
+)
+
+
+def _make_single_prefill_trace(*, masked, hnd, asymmetric):
+    # Trace Apply looks up solutions by name. Keep the existing equal-width
+    # NHD name and Q/K/V signature, and distinguish every other input contract.
+    name = "single_prefill"
+    axes = {
         "num_qo_heads": Const(abbrev="h"),
         "num_kv_heads": Const(abbrev="kv"),
         "head_dim": Const(abbrev="d"),
         "qo_len": Var(description="Length of the query sequence."),
         "kv_len": Var(description="Length of the K/V sequence."),
-    },
-    inputs={
+    }
+    vo = "head_dim"
+    if asymmetric:
+        vo = "head_dim_vo"
+        axes[vo] = Const(abbrev="dv")
+    kv_axes = ["num_kv_heads", "kv_len"] if hnd else ["kv_len", "num_kv_heads"]
+    inputs = {
         "q": Tensor(["qo_len", "num_qo_heads", "head_dim"]),
-        "k": Tensor(["kv_len", "num_kv_heads", "head_dim"]),
-        "v": Tensor(["kv_len", "num_kv_heads", "head_dim"]),
-    },
-    outputs={
-        "output": Tensor(["qo_len", "num_qo_heads", "head_dim"], dtype_from="q"),
-    },
-    tags=["status:verified", "stage:prefill"],
-    reference=_single_prefill_reference,
-    check=_attention_check,
-    init=_single_prefill_init,
-)
+        "k": Tensor([*kv_axes, "head_dim"]),
+        "v": Tensor([*kv_axes, vo]),
+    }
+    description = "Single-request prefill with " + ("HND" if hnd else "NHD") + " K/V."
+    if masked:
+        name += "_custom_mask"
+        description += (
+            " A flattened little-endian packed mask overrides the boolean mask."
+            " Either overrides causal mode."
+        )
+        axes["packed_mask_len"] = Var(
+            description="Byte length of the optional packed mask."
+        )
+        inputs["custom_mask"] = Tensor(
+            ["qo_len", "kv_len"], dtype="bool", optional=True
+        )
+        inputs["packed_custom_mask"] = Tensor(
+            ["packed_mask_len"], dtype="uint8", optional=True
+        )
+        init = (
+            _single_prefill_custom_mask_hnd_init
+            if hnd
+            else _single_prefill_custom_mask_init
+        )
+    else:
+        # Legacy equal-width NHD solutions accept exactly Q, K and V.
+        if hnd or asymmetric:
+            inputs["causal"] = Scalar("bool", optional=True)
+        description += " Optional causal mask."
+        init = _single_prefill_hnd_init if hnd else _single_prefill_init
+    return TraceTemplate(
+        op_type="single_prefill",
+        name_prefix=name + ("_hnd" if hnd else "") + ("_asym" if asymmetric else ""),
+        description=description,
+        axes=axes,
+        inputs=inputs,
+        outputs={"output": Tensor(["qo_len", "num_qo_heads", vo], dtype_from="q")},
+        tags=["status:verified", "stage:prefill"],
+        reference=_single_prefill_hnd_reference if hnd else _single_prefill_reference,
+        check=_attention_check,
+        init=init,
+    )
+
+
+_SINGLE_PREFILL_TRACES = {
+    (masked, hnd, asymmetric): _make_single_prefill_trace(
+        masked=masked, hnd=hnd, asymmetric=asymmetric
+    )
+    for masked in (False, True)
+    for hnd in (False, True)
+    for asymmetric in (False, True)
+}
+single_prefill_with_kv_cache_trace = _SINGLE_PREFILL_TRACES[False, False, False]
+
+
+def single_prefill_trace_dispatch(**kwargs):
+    # Dense templates cannot carry NVFP4 or per-token FP8 scale factors.
+    # For NVFP4, the stored V width also counts bytes rather than elements.
+    if kwargs.get("kv_cache_sf") is not None:
+        return None
+    masked = (
+        kwargs.get("custom_mask") is not None
+        or kwargs.get("packed_custom_mask") is not None
+    )
+    q, v = kwargs.get("q"), kwargs.get("v")
+    asymmetric = (
+        isinstance(q, torch.Tensor)
+        and isinstance(v, torch.Tensor)
+        and q.ndim == v.ndim == 3
+        and q.shape[-1] != v.shape[-1]
+    )
+    return _SINGLE_PREFILL_TRACES[masked, kwargs.get("kv_layout") == "HND", asymmetric]
+
+
+single_prefill_trace_dispatch.templates = list(_SINGLE_PREFILL_TRACES.values())  # type: ignore[attr-defined]
+
 
 # ── TRTLLM paged attention ────────────────────────────────────────────────────
 # kv_cache shape is [num_pages, 1 or 2, num_kv_heads, page_size, head_dim] in HND
