@@ -220,3 +220,41 @@ def test_selected_per_layer_scalar_gains_broadcast() -> None:
         intermediate,
         torch.full((3, 3, 16), 0.5, dtype=torch.float16),
     )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "granularity,gains,expected_gate,expected_up",
+    [
+        (ScaleGranularity.UNIFORM, [2, 3], [2, 4, 8], [3, 6, 12]),
+        (ScaleGranularity.PER_LAYER, [2, 3], [2, 4, 8], [3, 6, 12]),
+        (ScaleGranularity.PER_EXPERT, [2, 3, 5], [2, 6, 20], [2, 6, 20]),
+    ],
+)
+def test_input_gains_preserve_projection_and_expert_axes(
+    device, granularity, gains, expected_gate, expected_up
+) -> None:
+    if device == "cuda" and (
+        torch.cuda.device_count() == 0 or torch.cuda.get_device_capability()[0] != 12
+    ):
+        pytest.skip("SM12x CUDA required")
+    vectors = torch.tensor([[1], [2], [4]], dtype=torch.float16, device=device)
+    gate, up = _effective_input_scales(
+        ScaleFactors(
+            vectors=vectors,
+            gains=torch.tensor(gains, dtype=torch.float16, device=device),
+        ),
+        TrellisScaleFactorsConfig(
+            vectors=ScaleGranularity.PER_EXPERT, gains=granularity
+        ),
+        num_experts=3,
+        hidden_size=1,
+        device=vectors.device,
+    )
+    torch.testing.assert_close(
+        gate,
+        torch.tensor(expected_gate, dtype=torch.float16, device=device).reshape(3, 1),
+    )
+    torch.testing.assert_close(
+        up, torch.tensor(expected_up, dtype=torch.float16, device=device).reshape(3, 1)
+    )
