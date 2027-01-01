@@ -40,8 +40,8 @@ struct SingleDecodeParams {
   uint32_t kv_len;
   uint32_t num_qo_heads;
   uint32_t num_kv_heads;
-  uint32_t q_stride_n;
-  uint32_t q_stride_h;
+  int64_t q_stride_n;
+  int64_t q_stride_h;
   uint32_t kv_stride_n;
   uint32_t kv_stride_h;
   int32_t window_left;
@@ -87,7 +87,7 @@ struct SingleDecodeParams {
         kv_len(seq_len),
         num_qo_heads(num_qo_heads),
         num_kv_heads(num_kv_heads),
-        q_stride_n(num_qo_heads * head_dim),
+        q_stride_n(static_cast<int64_t>(num_qo_heads) * head_dim),
         q_stride_h(head_dim),
         kv_stride_n((kv_layout == QKVLayout::kNHD) ? num_kv_heads * head_dim : head_dim),
         kv_stride_h((kv_layout == QKVLayout::kNHD) ? head_dim : seq_len * head_dim),
@@ -120,8 +120,8 @@ struct BatchDecodeParams {
   float* maybe_alibi_slopes;
   uint32_t padded_batch_size;
   uint32_t num_qo_heads;
-  IdType q_stride_n;
-  IdType q_stride_h;
+  int64_t q_stride_n;
+  int64_t q_stride_h;
   int32_t window_left;
   float logits_soft_cap;
   float sm_scale;
@@ -161,7 +161,7 @@ struct BatchDecodeParams {
   __device__ __host__ BatchDecodeParams(DTypeQ* q, IdType* q_rope_offset,
                                         paged_kv_t<DTypeKV, IdType> paged_kv, DTypeO* o, float* lse,
                                         float* maybe_alibi_slopes, uint32_t num_qo_heads,
-                                        IdType q_stride_n, IdType q_stride_h, int32_t window_left,
+                                        int64_t q_stride_n, int64_t q_stride_h, int32_t window_left,
                                         float logits_soft_cap, float sm_scale, float rope_scale,
                                         float rope_theta)
       : q(q),

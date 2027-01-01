@@ -83,7 +83,7 @@ void single_decode_with_kv_cache(TensorView q, TensorView k, TensorView v, Tenso
         params.kv_len = kv_len;
         params.num_qo_heads = num_qo_heads;
         params.num_kv_heads = num_kv_heads;
-        params.q_stride_n = num_qo_heads * head_dim_qk;
+        params.q_stride_n = static_cast<int64_t>(num_qo_heads) * head_dim_qk;
         params.q_stride_h = head_dim_qk;
         params.kv_stride_n =
             (kv_layout == QKVLayout::kNHD) ? num_kv_heads * head_dim_vo : head_dim_vo;

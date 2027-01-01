@@ -285,6 +285,81 @@ def test_batch_decode_with_paged_kv_cache(
     )
 
 
+def _plan_fa2_decode_shared_page(q, k, pos_encoding_mode="NONE"):
+    batch_size, num_qo_heads, head_dim = q.shape
+    _, page_size, num_kv_heads, _ = k.shape
+    workspace = torch.empty(8 << 20, dtype=torch.uint8, device="cuda")
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        workspace, "NHD", backend="fa2"
+    )
+    wrapper.plan(
+        torch.arange(batch_size + 1, dtype=torch.int32, device="cuda"),
+        torch.zeros(batch_size, dtype=torch.int32, device="cuda"),
+        torch.full((batch_size,), page_size, dtype=torch.int32, device="cuda"),
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        q_data_type=q.dtype,
+        pos_encoding_mode=pos_encoding_mode,
+    )
+    return wrapper
+
+
+def _require_free_gpu_memory(gib):
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < gib << 30:
+        pytest.skip(f"Requires {gib} GiB of free GPU memory")
+
+
+@pytest.mark.parametrize("pos_encoding_mode", ["NONE", "ROPE_LLAMA"])
+@pytest.mark.parametrize("stride", [512, 1 << 32])
+def test_fa2_decode_strided_q(stride, pos_encoding_mode):
+    # Test both stride fields independently of the page table's int32 dtype.
+    if stride == 1 << 32:
+        _require_free_gpu_memory(9)
+    gen = torch.Generator(device="cuda").manual_seed(11350)
+    q = torch.empty_strided(
+        (2, 2, 128), (stride, 128, 1), dtype=torch.float16, device="cuda"
+    )
+    q.copy_(torch.randn(q.shape, generator=gen, dtype=q.dtype, device=q.device))
+    k, v = torch.randn(
+        (2, 1, 16, 1, 128), generator=gen, dtype=q.dtype, device=q.device
+    )
+    wrapper = _plan_fa2_decode_shared_page(q, k, pos_encoding_mode)
+    for query in (q, q.transpose(0, 1)):
+        actual = wrapper.run(query, (k, v), return_lse=True)
+        expected = wrapper.run(query.contiguous(), (k, v), return_lse=True)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_fa2_decode_large_qo_offsets():
+    # Each of Q and O spans just over 8 GiB. The last row starts at element 2**32.
+    _require_free_gpu_memory(17)
+    num_heads, head_dim = 32, 256
+    batch_size = (1 << 32) // (num_heads * head_dim) + 1
+    q = torch.zeros(
+        (batch_size, num_heads, head_dim), dtype=torch.float16, device="cuda"
+    )
+    q[-1].fill_(1)
+    k = torch.ones((1, 16, 16, head_dim), dtype=q.dtype, device=q.device)
+    k[:, :8].fill_(-1)
+    wrapper = _plan_fa2_decode_shared_page(q, k)
+    out = torch.empty_like(q)
+    out[-1].fill_(float("nan"))  # Detect a wrapped store even if memory is reused.
+    _, lse = wrapper.run(q, (k, k), out=out, return_lse=True)
+
+    # All heads share identical keys and values. Check both sides of the alias.
+    kv = k[0, :, 0].float()
+    logits = q[[0, -1], 0].float() @ kv.T / math.sqrt(head_dim)
+    ref = (logits.softmax(-1) @ kv).to(q.dtype)
+    ref_lse = logits.logsumexp(-1) / math.log(2)
+    torch.testing.assert_close(
+        out[[0, -1]], ref[:, None].expand(-1, num_heads, -1), rtol=0, atol=0
+    )
+    torch.testing.assert_close(lse[[0, -1]], ref_lse[:, None].expand(-1, num_heads))
+
+
 global_override_indptr_cpu = None
 MAX_BATCH_SIZE = 128
 

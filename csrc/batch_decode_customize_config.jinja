@@ -40,8 +40,8 @@ struct Params {
 
   uint32_t padded_batch_size;
   uint32_t num_qo_heads;
-  IdType q_stride_n;
-  IdType q_stride_h;
+  int64_t q_stride_n;
+  int64_t q_stride_h;
   int32_t window_left;
   bool enable_pdl;
 
