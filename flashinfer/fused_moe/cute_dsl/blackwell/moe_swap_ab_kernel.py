@@ -831,11 +831,12 @@ class Sm100BlockScaledMoeEpilogue:
             * converted.element_type.width
             // self.output_dtype.width
         )
+        row_coord = (
+            cutlass.Int64(row) if cutlass.const_expr(self.use_fused_finalize) else row
+        )
         target = cute.recast_tensor(
             cute.coalesce(
-                cute.local_tile(
-                    output, (1, count), (cutlass.Int64(row), channel // count)
-                )
+                cute.local_tile(output, (1, count), (row_coord, channel // count))
             ),
             converted.element_type,
         )
@@ -974,7 +975,7 @@ class Sm100BlockScaledMoeEpilogue:
                     self._store_converted(
                         converted,
                         output_tensor,
-                        route_start + token_start + lane,
+                        token_start + lane,
                         channel,
                     )
         elif cutlass.const_expr(
@@ -990,8 +991,8 @@ class Sm100BlockScaledMoeEpilogue:
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_state)
             if token_start + lane < valid_tokens:
-                output_row = route_start + token_start + lane
-                if cutlass.const_expr(self.scatter_output):
+                output_row = token_start + lane
+                if cutlass.const_expr(self.use_fused_finalize):
                     output_row = fc2_output_row
                 for half in cutlass.range_constexpr(2):
                     channel = channel_start + warp * 32 + half * 16
@@ -1071,7 +1072,12 @@ class Sm100BlockScaledMoeEpilogue:
                             cute.make_layout((words_per_half,)),
                         )
                         target.store(fragment.load().bitcast(cutlass.Uint32))
-                    self._store_converted(converted, output_tensor, output_row, channel)
+                    store_row = (
+                        output_row
+                        if cutlass.const_expr(self.use_fused_finalize)
+                        else token_start + lane
+                    )
+                    self._store_converted(converted, output_tensor, store_row, channel)
 
     @cute.jit
     def run_overlapping_fc1(
@@ -1442,7 +1448,7 @@ class Sm100BlockScaledMoeEpilogue:
                                 self._store_converted(
                                     vec_buf,
                                     output_tensor,
-                                    route_start + group * tokens + r,
+                                    group * tokens + r,
                                     out_channel + vec * 8,
                                 )
                     else:
@@ -1465,7 +1471,7 @@ class Sm100BlockScaledMoeEpilogue:
                                 self._store_converted(
                                     vec_buf,
                                     output_tensor,
-                                    route_start + group * tokens + r,
+                                    group * tokens + r,
                                     out_channel + half * 64 + vec * 8,
                                 )
                     self.transpose_barrier.arrive_and_wait()
@@ -3695,6 +3701,15 @@ class Sm100BlockScaledGroupedGemmKernel:
                 if cutlass.const_expr(self.enable_iket):
                     _iket.range_pop()
                     _iket.range_push("epi_body")
+                # Hoist the Int64 route_start row offset once per tile when not
+                # scattering to arbitrary token rows so unrolled epilogue slabs
+                # index tile-local rows (< route_tile <= 256) in Int32 without
+                # blocking LLVM from folding constant slab offsets into STG.
+                tile_output = (
+                    output
+                    if cutlass.const_expr(self.use_fused_finalize)
+                    else cute.domain_offset((cutlass.Int64(route_start), 0), output)
+                )
                 if cutlass.const_expr(self.epilogue.bulk_tokens > 0):
                     epi_accumulator = cute.make_tensor(
                         tmem_ptr
@@ -3709,7 +3724,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     bulk_stage, tma_pending = Sm100BlockScaledMoeEpilogue.run_bulk_tile(
                         epilogue,
                         epi_accumulator,
-                        output,
+                        tile_output,
                         tma_output,
                         alpha[expert],
                         per_token_scale,
@@ -3737,7 +3752,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                     Sm100BlockScaledMoeEpilogue.run_overlapping_fc1(
                         epilogue,
                         epi_accumulator,
-                        output,
+                        tile_output,
                         output_sf,
                         alpha[expert],
                         norm,
@@ -3767,7 +3782,7 @@ class Sm100BlockScaledGroupedGemmKernel:
                         Sm100BlockScaledMoeEpilogue.run(
                             epilogue,
                             epi_accumulator,
-                            output,
+                            tile_output,
                             output_sf,
                             alpha[expert],
                             norm,
