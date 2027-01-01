@@ -2403,8 +2403,14 @@ register_program_cache(_MICRO_KERNEL_CACHE)
 register_program_cache(_DYNAMIC_KERNEL_CACHE)
 _MAC_CACHE: Dict[Tuple[int, str], int] = {}  # (device_idx, impl) → max_active_clusters
 # Micro owns the tiny tail below this routed-row cutover; dynamic owns the rest.
-# The measured GLM crossover under CUDA graph replay is 64 routed rows.
+# Small-SM SM12x devices (e.g. 36-SM RTX 5060 Ti, 48-SM GB10) spill dynamic's
+# persistent work queue across multiple waves and cross over around 64 pairs,
+# whereas large-die SM120 GPUs (>=128 SMs: RTX 6000D / 5090 / PRO 6000) fit the
+# persistent queue in a single wave and cross over at 16 routed pairs (#5561).
 _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT = 64
+_MICRO_DYNAMIC_CUTOVER_PAIRS_HIGH_SM120 = 16
+_HIGH_SM120_MIN_SMS = 128
+_NVFP4_CUTOVER_QUANT_MODES = frozenset(("nvfp4", "nvfp4_auto", "w4a8_nvfp4"))
 # Micro keeps the m tokens' activations resident in registers; 8 is the budget
 # ceiling. Micro is correct for any 1<=m<=8 (not just powers of two).
 _MICRO_MAX_TOKENS = 8
@@ -2412,7 +2418,9 @@ _MICRO_MAX_TOKENS = 8
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
 _W4A8_DECODE_MAX_ROUTED_ROWS = 64
 _DIRECT_ROUTING_MAX_ROUTED_ROWS = 32
-_MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE: Dict[str, int] = {}
+_MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE: Dict[
+    Tuple[str, Tuple[int, int] | None, int | None], int
+] = {}
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
 _DYNAMIC_DOWN_SCALE_CACHE: bool | None = None
 _DYNAMIC_SWAP_AB_OVERRIDE = os.environ.get("B12X_DYNAMIC_SWAP_AB")
@@ -2485,16 +2493,47 @@ def _first_env(*names: str) -> str | None:
     return None
 
 
-def _get_micro_dynamic_cutover_pairs(quant_mode: str = "nvfp4") -> int:
+def _resolve_cutover_hardware(
+    device: DeviceIdentity | torch.device | str | None = None,
+) -> tuple[tuple[int, int] | None, int | None]:
+    if isinstance(device, DeviceIdentity):
+        return device.compute_capability, int(device.sm_count)
+    if not torch.cuda.is_available():
+        return None, None
+    resolved = torch.device("cuda") if device is None else torch.device(device)
+    dev_idx = (
+        torch.cuda.current_device() if resolved.index is None else int(resolved.index)
+    )
+    capability = _DEVICE_CAPABILITY_CACHE.get(dev_idx)
+    if capability is None:
+        capability = tuple(torch.cuda.get_device_capability(dev_idx))
+        _DEVICE_CAPABILITY_CACHE[dev_idx] = capability
+    return capability, int(get_num_sm(resolved))
+
+
+def _get_micro_dynamic_cutover_pairs(
+    quant_mode: str = "nvfp4",
+    *,
+    device: DeviceIdentity | torch.device | str | None = None,
+) -> int:
     quant_mode = _normalize_quant_mode(quant_mode)
-    cached = _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE.get(quant_mode)
+    cutover = os.environ.get("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS")
+    if cutover is not None:
+        return max(0, int(cutover))
+    capability, sms = _resolve_cutover_hardware(device)
+    key = (quant_mode, capability, sms)
+    cached = _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE.get(key)
     if cached is None:
-        cutover = os.environ.get("B12X_MICRO_DYNAMIC_CUTOVER_PAIRS")
-        if cutover is None:
-            cached = _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT
+        if (
+            quant_mode in _NVFP4_CUTOVER_QUANT_MODES
+            and capability == (12, 0)
+            and sms is not None
+            and sms >= _HIGH_SM120_MIN_SMS
+        ):
+            cached = _MICRO_DYNAMIC_CUTOVER_PAIRS_HIGH_SM120
         else:
-            cached = max(0, int(cutover))
-        _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE[quant_mode] = cached
+            cached = _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT
+        _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE[key] = cached
     return cached
 
 
@@ -2505,6 +2544,7 @@ def _arena_core_token_counts(
     core_token_counts: tuple[int, ...] | None,
     quant_mode: str,
     bucket_w4a16_tokens: bool = True,
+    device: DeviceIdentity | torch.device | str | None = None,
 ) -> tuple[int, ...]:
     max_tokens = max(int(max_tokens), 1)
     num_topk = max(int(num_topk), 1)
@@ -2529,7 +2569,7 @@ def _arena_core_token_counts(
         if max_tokens not in normalized:
             normalized = (max_tokens, *normalized)
     normalized = tuple(dict.fromkeys(normalized))
-    micro_cutover_pairs = _get_micro_dynamic_cutover_pairs(quant_mode)
+    micro_cutover_pairs = _get_micro_dynamic_cutover_pairs(quant_mode, device=device)
     max_micro_tokens = micro_cutover_pairs // num_topk
     if max_micro_tokens >= 1:
         micro_boundary_tokens = min(max_tokens, max_micro_tokens)
@@ -2708,6 +2748,7 @@ def select_tp_moe_backend(
     num_tokens: int,
     num_topk: int,
     quant_mode: str = "nvfp4",
+    device: DeviceIdentity | torch.device | str | None = None,
 ) -> str:
     """Pick the fused MoE backend from the intrinsic routed workload shape.
 
@@ -2715,7 +2756,7 @@ def select_tp_moe_backend(
     owns all larger routed workloads.
     """
     routed_rows = num_tokens * num_topk
-    cutover = _get_micro_dynamic_cutover_pairs(quant_mode)
+    cutover = _get_micro_dynamic_cutover_pairs(quant_mode, device=device)
     if num_tokens <= _MICRO_MAX_TOKENS and routed_rows < cutover:
         return "micro"
     return "dynamic"
@@ -3072,6 +3113,7 @@ def _heuristic_moe_decode_config(
             num_tokens=query.num_tokens,
             num_topk=query.top_k,
             quant_mode=query.quant_mode,
+            device=device,
         )
         if backend == "micro" and not _policy_micro_supported(query):
             backend = "dynamic"
@@ -8859,6 +8901,7 @@ def plan_tp_moe_arena_layout(
         num_topk=num_topk,
         core_token_counts=core_token_counts,
         quant_mode=quant_mode,
+        device=device,
         # Trellis plans one fixed caller-owned capacity and its route-pack
         # wrapper already falls back to that exact capacity when the supplied
         # buffers are smaller than the generic compile bucket. Rounding a
@@ -10152,6 +10195,7 @@ def materialize_tp_moe_arena_workspaces(
         core_token_counts=caps.core_token_counts,
         quant_mode=quant_mode,
         bucket_w4a16_tokens=source_format not in _TRELLIS_SOURCE_FORMATS,
+        device=device,
     )
     resolved_block_size_m = _resolve_trellis_route_block_size(caps)
     t_counts = time.perf_counter() if _B12X_TIMING else 0.0
