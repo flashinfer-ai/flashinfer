@@ -140,6 +140,21 @@ def test_public_fp32_checkpoint_forwards_caller_cache_and_update(monkeypatch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", (torch.float32, torch.int16, torch.uint8))
+def test_public_rejects_non_integer_slot_dtype_before_cake(dtype, monkeypatch):
+    # The check must not depend on which backend ends up taking the call.
+    def fake_cake(**kwargs):
+        raise AssertionError("Cake reached with unchecked slot indices")
+
+    monkeypatch.setattr(gdn, "_CAKE_GDN_AVAILABLE", True)
+    monkeypatch.setattr(gdn, "_run_cake_gdn_decode_pretranspose", fake_cake)
+    tensors = _inputs(state_dtype=torch.bfloat16)
+    tensors["initial_state_indices"] = tensors["initial_state_indices"].to(dtype)
+    with pytest.raises(AssertionError, match="initial_state_indices must be int32"):
+        gdn.gated_delta_rule_decode_pretranspose(**tensors)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "kwargs,match",
     [

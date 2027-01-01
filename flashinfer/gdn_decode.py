@@ -1202,6 +1202,11 @@ def gated_delta_rule_decode_pretranspose(
     assert use_pool == (initial_state_indices is not None), (
         "initial_state and initial_state_indices must be provided together"
     )
+    if use_pool:
+        assert initial_state_indices.dtype in (torch.int32, torch.int64), (
+            f"initial_state_indices must be int32 or int64, "
+            f"got {initial_state_indices.dtype}"
+        )
     if output_state_indices is not None:
         assert use_pool, (
             "output_state_indices can only be used with initial_state (pool mode)"
@@ -1311,11 +1316,6 @@ def gated_delta_rule_decode_pretranspose(
         assert dt_bias.dtype in (torch.bfloat16, torch.float32), (
             f"dt_bias must be bfloat16 or float32, got {dt_bias.dtype}"
         )
-        if use_pool:
-            assert initial_state_indices.dtype in (torch.int32, torch.int64), (
-                f"initial_state_indices must be int32 or int64, "
-                f"got {initial_state_indices.dtype}"
-            )
         scale_val = K**-0.5 if scale is None else scale
         # The BF16 path is pool-only. When the caller uses non-pool semantics
         # (passes ``state`` instead of ``initial_state``), treat ``state`` as
@@ -1498,11 +1498,6 @@ def gated_delta_rule_decode_pretranspose(
     assert dt_bias.dtype in (torch.bfloat16, torch.float32), (
         f"dt_bias must be bfloat16 or float32, got {dt_bias.dtype}"
     )
-    if use_pool:
-        assert initial_state_indices.dtype in (torch.int32, torch.int64), (
-            f"initial_state_indices must be int32 or int64, "
-            f"got {initial_state_indices.dtype}"
-        )
 
     # Set default scale
     if scale is None:
