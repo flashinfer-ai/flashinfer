@@ -411,6 +411,22 @@ def test_routing_tile_n_tuned(experts, monkeypatch, num_tokens, do_finalize):
     assert bodies[-1] == tuned
     assert torch.equal(_result(num_tokens, out, do_finalize), want)
 
+    # Replay the same tactic explicitly, without consulting the tuning cache.
+    chosen.clear()
+    bodies.clear()
+    pinned = _run_with_tile_metadata(
+        view,
+        hidden_states,
+        scale,
+        routing,
+        do_finalize,
+        tile_n,
+        tactic_override=tuple(tuned),
+    )
+    assert not chosen
+    assert bodies and all(body == tuned for body in bodies)
+    assert torch.equal(_result(num_tokens, pinned, do_finalize), want)
+
 
 def test_routing_tile_n_tuned_narrow_output(experts, monkeypatch):
     """A narrow caller ``output`` keys the cache by its width; passing it finds the tuned tile."""

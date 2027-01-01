@@ -4200,6 +4200,7 @@ def _build_trtllm_moe_namespace(module):
         localized_streams: Optional[List[int]] = None,
         localized_sm_count: int = 0,
         fc2_input_out: Optional[List[torch.Tensor]] = None,
+        tactic_override: Optional[List[int]] = None,
     ) -> List[torch.Tensor]:
         localized_weights = list(localized_weights or [])
         localized_streams = list(localized_streams or [])
@@ -4355,13 +4356,23 @@ def _build_trtllm_moe_namespace(module):
         # capture (its batches can exceed the caller's rows, and the copy would be
         # timed into every tactic). TrtllmMoERunner.forward() honors the argument,
         # so a path that launches through it has to pass it explicitly.
-        _, tactic = tuner.choose_one(
-            "flashinfer::trtllm_fp4_block_scale_moe",
-            [moe_runner],
-            tuning_config,
-            moe_inputs.to_list(),
-            **runner_kwargs,
-        )
+        op_name = "flashinfer::trtllm_fp4_block_scale_moe"
+        if tactic_override is None:
+            _, tactic = tuner.choose_one(
+                op_name,
+                [moe_runner],
+                tuning_config,
+                moe_inputs.to_list(),
+                **runner_kwargs,
+            )
+        else:
+            # The native launcher checks the exact tile and configuration against
+            # the input shape. The tuner's candidate list only covers a subset of tiles.
+            if tuner._blocklist.is_blocked(
+                op_name, type(moe_runner).__name__, tactic_override
+            ):
+                raise ValueError(f"tactic_override {tactic_override} is blocklisted")
+            tactic = tactic_override
 
         if routing_metadata is not None:
             return _run_fp4_body_from_routing_metadata(
@@ -4457,6 +4468,7 @@ def _build_trtllm_moe_namespace(module):
             and gemm1_lora_delta is None
             and num_fused_shared_experts == 0
             and fc2_input_out is None
+            and tactic_override is None
             and 0 < num_experts <= DA_MAX_EXPERTS
             # The distribution-aware body runs the non-localized GEMMs.
             and not localized_weights
@@ -4550,11 +4562,12 @@ def _build_trtllm_moe_namespace(module):
         localized_streams: Optional[List[int]] = None,
         localized_sm_count: int = 0,
         fc2_input_out: Optional[List[torch.Tensor]] = None,
+        tactic_override: Optional[List[int]] = None,
     ):
         # Acknowledge mutation-only and fallback-only controls without executing the native op.
         _ = routing_replay_out, valid_intermediate_size
         _ = hidden_states_scale_layout, nvfp4_4over6_code
-        _ = routing_metadata, routing_metadata_tile_n
+        _ = routing_metadata, routing_metadata_tile_n, tactic_override
         _ = localized_weights, localized_streams, localized_sm_count
         _ = fc2_input_out
         # Derive the padded hidden size exactly as the eager op does (NVFP4
@@ -7751,6 +7764,28 @@ def split_fp4_moe_weights_by_locality_domain(
     ]
 
 
+def _fp4_moe_tactic_override(
+    tactic_override: Optional[Tuple[int, int]],
+    routing_metadata: Optional[TrtllmMoERoutingMetadataSlot] = None,
+) -> Optional[List[int]]:
+    """Validate a fixed tactic and convert it to the native [tile, config] pair."""
+    if tactic_override is None:
+        return None
+    if (
+        not isinstance(tactic_override, tuple)
+        or len(tactic_override) != 2
+        or any(type(value) is not int for value in tactic_override)
+        or not 0 < tactic_override[0] < 2**31
+        or not 0 <= tactic_override[1] < 2**63
+    ):
+        raise ValueError(
+            "tactic_override must be a tuple of integers (tile_n > 0, config_index >= 0)"
+        )
+    if routing_metadata is not None and tactic_override[0] != routing_metadata.tile_n:
+        raise ValueError("tactic_override tile_n must match routing_metadata.tile_n")
+    return list(tactic_override)
+
+
 @flashinfer_api(trace=trtllm_fp4_block_scale_moe_trace_dispatch)
 def trtllm_fp4_block_scale_moe(
     routing_logits: torch.Tensor,
@@ -7796,6 +7831,8 @@ def trtllm_fp4_block_scale_moe(
     localized_streams: Optional[List[Any]] = None,
     localized_sm_count: Optional[int] = None,
     fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    *,
+    tactic_override: Optional[Tuple[int, int]] = None,
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
@@ -8077,6 +8114,14 @@ def trtllm_fp4_block_scale_moe(
         separate kernel); not supported with fused shared experts. Autotuning
         profiles do not write it. Default ``None`` (no copy, no extra work).
 
+    tactic_override : Optional[Tuple[int, int]]
+        Pin ``(tile_n, config_index)`` for this call, for example to replay a
+        measured tactic with a matching :func:`trtllm_fused_moe_workspace_size`
+        allocation. Use a positive tile and a nonnegative configuration from
+        the same build and problem shape. This skips profiling and cache lookup.
+        Blocklisted or unsupported tactics raise an error. Unavailable on SM8x.
+        Default ``None`` preserves automatic selection.
+
     Returns
     -------
     List[torch.Tensor]
@@ -8092,6 +8137,7 @@ def trtllm_fp4_block_scale_moe(
         nvfp4_4over6, per_token_scale, hidden_states
     )
     _validate_fp4_nvfp4_hidden_size(hidden_states, hidden_states_scale)
+    fixed_tactic = _fp4_moe_tactic_override(tactic_override)
     _nfse = _validate_fused_shared_experts(
         num_fused_shared_experts,
         local_expert_offset,
@@ -8105,6 +8151,8 @@ def trtllm_fp4_block_scale_moe(
         num_tokens=hidden_states.shape[0],
     )
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+        if fixed_tactic is not None:
+            raise ValueError("tactic_override is unavailable on SM8x")
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_sm80
 
         return _trtllm_fp4_block_scale_sm80(locals())
@@ -8159,6 +8207,7 @@ def trtllm_fp4_block_scale_moe(
         localized_streams=localized[1],
         localized_sm_count=localized[2],
         fc2_input_out=fc2_input_out,
+        tactic_override=fixed_tactic,
     )
 
 
@@ -8207,6 +8256,8 @@ def trtllm_fp4_block_scale_routed_moe(
     localized_streams: Optional[List[Any]] = None,
     localized_sm_count: Optional[int] = None,
     fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    *,
+    tactic_override: Optional[Tuple[int, int]] = None,
 ) -> List[torch.Tensor]:
     """FP4 block scale MoE operation with pre-computed routing.
 
@@ -8463,6 +8514,16 @@ def trtllm_fp4_block_scale_routed_moe(
         separate kernel); not supported with fused shared experts. Autotuning
         profiles do not write it. Default ``None`` (no copy, no extra work).
 
+    tactic_override : Optional[Tuple[int, int]]
+        Pin ``(tile_n, config_index)`` for this call, for example to replay a
+        measured tactic with a matching :func:`trtllm_fused_moe_workspace_size`
+        allocation. Use a positive tile and a nonnegative configuration from
+        the same build and problem shape. This skips profiling and cache lookup.
+        Blocklisted or unsupported tactics raise an error. Unavailable on SM8x.
+        This also skips distribution-aware selection. If supplying
+        ``routing_metadata``, prepare it for the pinned tile.
+        Default ``None`` preserves automatic selection.
+
     Returns
     -------
     torch.Tensor or List[torch.Tensor]
@@ -8474,6 +8535,7 @@ def trtllm_fp4_block_scale_routed_moe(
         nvfp4_4over6, per_token_scale, hidden_states
     )
     _validate_fp4_nvfp4_hidden_size(hidden_states, hidden_states_scale)
+    fixed_tactic = _fp4_moe_tactic_override(tactic_override, routing_metadata)
     _nfse = _validate_fused_shared_experts(
         num_fused_shared_experts,
         local_expert_offset,
@@ -8483,6 +8545,8 @@ def trtllm_fp4_block_scale_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+        if fixed_tactic is not None:
+            raise ValueError("tactic_override is unavailable on SM8x")
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
         return _trtllm_fp4_block_scale_routed_sm80(locals())
@@ -8566,6 +8630,7 @@ def trtllm_fp4_block_scale_routed_moe(
         localized_streams=localized[1],
         localized_sm_count=localized[2],
         fc2_input_out=fc2_input_out,
+        tactic_override=fixed_tactic,
     )
 
 

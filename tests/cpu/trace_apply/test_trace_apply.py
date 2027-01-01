@@ -1669,6 +1669,29 @@ def _moe_definition_name(fi_api, call_kwargs):
 
 
 @pytest.mark.cpu_only
+def test_fp4_moe_apply_respects_tactic_override(monkeypatch):
+    import functools
+
+    import flashinfer.fused_moe.core as core
+
+    kwargs = _fp4_moe_kwargs(0)
+    name = _moe_definition_name(MOE_FP4_API, kwargs)
+    original_output = torch.ones(1)
+
+    @functools.wraps(core.trtllm_fp4_block_scale_moe)
+    def cpu_original(*args, **kwargs):
+        return original_output
+
+    monkeypatch.setattr(core, "trtllm_fp4_block_scale_moe", cpu_original)
+    assert ta.enable_apply({name: lambda **kw: torch.zeros(1)})
+    core.trtllm_fp4_block_scale_moe(**kwargs)
+    result = core.trtllm_fp4_block_scale_moe(**kwargs, tactic_override=(16, 0))
+    assert result is original_output
+    stats = ta.stats()[MOE_FP4_API]
+    assert stats["hit"] == stats["fallback_tactic_override"] == 1
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "fi_api, make_kwargs",
     [(MOE_FP8_API, _fp8_moe_kwargs), (MOE_FP4_API, _fp4_moe_kwargs)],
