@@ -365,9 +365,29 @@ def _w4a16_moe_sm80_tuning(
     sf_swizzled: bool = False,
     x_fmt: int = 0,
 ) -> TuningConfig:
-    """Tuning of ``_w4a16_moe_sm80``'s ``inputs`` at ``num_tokens``' bucket: seeded BF16 input
-    (or E2M1 codes with E4M3 scales in [2^-1, 2^2)), expert ids (or each (token, k) its own slot of
-    ascending slot experts) and softmaxed weights, and the written outputs, at a cold L2."""
+    """Tuning of ``_w4a16_moe_sm80``'s ``inputs`` at ``num_tokens``' bucket."""
+    given = tuple(i for i in (7, 11, 12) if len(inputs) > i and inputs[i] is not None)
+    codes = len(inputs) > 0 and inputs[0] is not None and inputs[0].dtype == torch.uint8
+    bucket = map_to_hybrid_bucket(num_tokens, tune_max_num_tokens)
+    return _w4a16_moe_sm80_bucket_tuning(
+        num_experts, bucket, tune_max_num_tokens, given, codes, sf_swizzled, x_fmt
+    )
+
+
+@functools.cache
+def _w4a16_moe_sm80_bucket_tuning(
+    num_experts: int,
+    bucket: int,
+    tune_max_num_tokens: int,
+    given: Tuple[int, ...],
+    codes: bool,
+    sf_swizzled: bool,
+    x_fmt: int,
+) -> TuningConfig:
+    """Seeded BF16 input (or, with ``codes``, E2M1 with E4M3 scales in [2^-1, 2^2)), expert ids (or
+    each (token, k) its own slot of ascending slot experts) and softmaxed weights, and the written
+    outputs, at a cold L2. ``given``: which of the optional inputs 7, 11 and 12 there are. Cached,
+    since AutoTuner keys its profiles on the constraints' identity; so it takes no tensors."""
 
     def seeded(fn, *args):
         def init(shape, dtype, device):
@@ -379,20 +399,17 @@ def _w4a16_moe_sm80_tuning(
     def empty(shape, dtype, device):
         return torch.empty(shape, dtype=dtype, device=device)
 
-    def given(i):
-        return len(inputs) > i and inputs[i] is not None
-
-    codes, slots = given(0) and inputs[0].dtype == torch.uint8, given(11)
+    slots = 11 in given
     randn = seeded(torch.randn)
-    dynamic = [0, 1, 2] + [7] * given(7) + [8] * (codes and not sf_swizzled)
-    dynamic += [11] * slots + [12] * given(12)
+    dynamic = [0, 1, 2] + [7] * (7 in given) + [8] * (codes and not sf_swizzled)
+    dynamic += [11] * slots + [12] * (12 in given)
     initializers = [
         (0, seeded(torch.randint, 0, 256) if codes else randn),
         (1, seeded(torch.randint, 0, num_experts)),
         (2, lambda *args: randn(*args).softmax(-1)),
     ]
-    initializers += [(7, empty)] * given(7)  # written
-    if given(12):  # per token: read with codes, else written
+    initializers += [(7, empty)] * (7 in given)  # written
+    if 12 in given:  # per token: read with codes, else written
         initializers.append((12, seeded(torch.rand) if codes else empty))
     if codes:  # the scales by their bytes: FP8 has no random fill
         scales = seeded(torch.randint, 48, 72)
@@ -427,7 +444,7 @@ def _w4a16_moe_sm80_tuning(
             DynamicTensorSpec(
                 tuple(dynamic),
                 (0,) * len(dynamic),
-                (map_to_hybrid_bucket(num_tokens, tune_max_num_tokens),),
+                (bucket,),
                 make_hybrid_bucket_mapper(tune_max_num_tokens),
             ),
         ),
