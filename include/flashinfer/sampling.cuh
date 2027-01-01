@@ -2235,11 +2235,20 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
   // - f(low) > f(min_gt_low) >= f(max_le_high) == f(high)
   // stopping condition
   // - f(low) >= p, f(min_gt_low) == f(max_le_high) == f(high) < p
+  uint32_t gap = 0;
   do {
-    // Use IEEE-754 arithmetic (no FTZ) to prevent -use_fast_math from flushing
-    // subnormal pivots to zero, which would stall the search (#769, #774).
-    float pivot_0 = ieee_div(ieee_add(high, ieee_mul(2.f, low)), 3.f);
-    float pivot_1 = ieee_div(ieee_add(ieee_mul(2.f, high), low), 3.f);
+    // Trisect the non-negative IEEE-754 binary32 bit representation rather than
+    // linear float space: adjacent non-negative floats are consecutive uint32_t
+    // values (subnormals included, with no FTZ flush under -use_fast_math), so
+    // 1-ULP and 2-ULP probability pairs are separated cleanly and the interval
+    // shrinks to <= 1 ULP in at most 21 iterations (#769, #774, #11649).
+    uint32_t low_bits = (low > 0.f) ? __float_as_uint(low) : 0u;
+    uint32_t high_bits = (high > 0.f) ? __float_as_uint(high) : 0u;
+    gap = (high_bits > low_bits) ? (high_bits - low_bits) : 0u;
+    uint32_t pivot_0_bits = (gap == 2u) ? (low_bits + 1u) : (low_bits + gap / 3u);
+    uint32_t pivot_1_bits = low_bits + static_cast<uint32_t>((2ull * gap) / 3ull);
+    float pivot_0 = __uint_as_float(pivot_0_bits);
+    float pivot_1 = __uint_as_float(pivot_1_bits);
 
     float aggregate_gt_pivot_0 = 0, aggregate_gt_pivot_1 = 0;
     min_gt_low = high;
@@ -2306,7 +2315,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
     } else {
       high = min(pivot_0, max_le_high);
     }
-  } while (min_gt_low < max_le_high && nextafterf(min_gt_low, max_le_high) < max_le_high);
+  } while (min_gt_low < max_le_high && gap > 1u);
 
   float normalizer = math::ptx_rcp(max(sum_low, 1e-8));
 

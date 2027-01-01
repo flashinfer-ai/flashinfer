@@ -2530,6 +2530,36 @@ def test_top_p_renorm_probs_per_request(batch_size, vocab_size):
     )
 
 
+@pytest.mark.parametrize("vocab_size", [64, 2047, 2048])
+@pytest.mark.parametrize("ulp_gap", [1, 2])
+@pytest.mark.parametrize("top_p", [0.49, 0.51])
+def test_top_p_renorm_probs_adjacent_float32_probabilities(
+    vocab_size, ulp_gap, top_p
+):
+    # Regression test for #11649: TopPRenormProbKernel (vocab_size < 2048) must
+    # separate 1-ULP and 2-ULP adjacent probabilities rather than exiting early.
+    a = torch.tensor(0.5, dtype=torch.float32)
+    b = a
+    for _ in range(ulp_gap):
+        b = torch.nextafter(b, torch.tensor(0.0, dtype=torch.float32))
+    c = torch.tensor(1.0, dtype=torch.float32) - a - b
+
+    probs = torch.zeros((1, vocab_size), dtype=torch.float32, device="cuda:0")
+    probs[0, 0] = a
+    probs[0, 1] = b
+    probs[0, 2] = max(float(c), 0.0)
+
+    out = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    expected = torch.zeros_like(probs)
+    if top_p <= float(a):
+        expected[0, 0] = 1.0
+    else:
+        denom = a + b
+        expected[0, 0] = a / denom
+        expected[0, 1] = b / denom
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-6)
+
+
 # top_p_renorm_probs on compute capability 10.3 (B300 / GB300): float32 ``probs`` with a per-row
 # float32 ``top_p`` tensor and ``is_deterministic=False`` are served by a thread-block-cluster
 # kernel (``flashinfer/_top_p_renorm_specialized.py``) for the exact (batch_size, vocab_size)
