@@ -42,6 +42,7 @@ from ..fused_moe.prepare import (
     _w4a16_sm80_geometry,
 )
 from ..jit.fused_moe import gen_w4a16_moe_sm80_module
+from ..jit.gemm import gen_mm_fp4_dequant_cublas_sm8x_module
 from ..quantization.nvfp4_quantization_utils import (
     _UNSET,
     NVFP44Over6Config,
@@ -58,6 +59,7 @@ _DEFAULT_TACTIC = (64, 0)
 _F16_ACC_CCS = ((8, 6), (8, 9))
 
 _ones_cache: dict = {}
+_zeros_cache: dict = {}
 
 
 def _ones(device: torch.device) -> torch.Tensor:
@@ -75,6 +77,23 @@ def _ones(device: torch.device) -> torch.Tensor:
             # published only once written, so another stream can read it without waiting
             torch.cuda.current_stream().synchronize()
         _ones_cache[key] = value
+    return value
+
+
+def _zeros(device: torch.device) -> torch.Tensor:
+    """The fp32 scalar 0 for cuBLAS beta (a constant, initialized outside graph capture)."""
+    key = (device.type, device.index)
+    value = _zeros_cache.get(key)
+    if value is None:
+        with torch.cuda.device(device):
+            if _is_current_stream_capturing():
+                raise RuntimeError(
+                    "SM8x dense FP4 dequant+cuBLAS needs a zero constant on the device; "
+                    "run one call before capturing it in a CUDA graph."
+                )
+            value = torch.zeros(1, dtype=torch.float32, device=device)
+            torch.cuda.current_stream().synchronize()
+        _zeros_cache[key] = value
     return value
 
 
@@ -726,6 +745,130 @@ def _runner(
     return Sm8xMmFp4Runner(shuffled, sf_8x4, f16_acc, f32_acc_rival)
 
 
+_DEQUANT_CHUNK_BUDGET_BYTES = 128 << 20
+
+
+@functools.cache
+def _dequant_cublas_module():
+    return gen_mm_fp4_dequant_cublas_sm8x_module().build_and_load()
+
+
+def _dequant_chunk_tactics(k: int, n: int) -> List[int]:
+    """Single chunk row count (multiple of 128) bounding each BF16 dequant workspace.
+
+    A fixed 128 MiB per-operand budget bounds both ``a_ws`` and ``w_ws`` (<= 256 MiB total
+    peak scratch for any M and N) while keeping large cuBLAS tiles. Returns an empty list
+    when even a single 128-row tile exceeds the budget."""
+    if k <= 0 or n <= 0:
+        return []
+    rows = (_DEQUANT_CHUNK_BUDGET_BYTES // (2 * k)) // 128 * 128
+    if rows < 128:
+        return []
+    return [rows]
+
+
+class Sm8xMmFp4DequantCublasRunner(TunableRunner):
+    """SM8x NVFP4 BF16 ``mm_fp4`` candidate: linear BF16 dequantization + cuBLAS BF16 GEMM
+    (FP32 compute, ``CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION``; matches
+    ``Sm8xMmFp4Runner`` bit-exact on tested ``alpha=None`` shapes, and within 1 BF16 ULP for
+    non-unit alpha except rare near-zero points within ``1e-6 * max(|alpha|, 1)``).
+    Tactic: chunk row count (multiple of 128) bounding both M and N dequant buffers."""
+
+    def __init__(self, disallow_rpr: bool = True):
+        self.disallow_rpr = disallow_rpr
+
+    def __hash__(self) -> int:
+        return hash((type(self).__name__, self.disallow_rpr))
+
+    def get_cache_key_extras(self, inputs) -> tuple:
+        return ("dequant_cublas", inputs[5], inputs[8], self.disallow_rpr)
+
+    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
+        a, b = inputs[0], inputs[1]
+        return _dequant_chunk_tactics(2 * int(a.shape[1]), int(b.shape[1]))
+
+    def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+        a, b, a_descale, b_descale, alpha, _, out = inputs[:7]
+        m = int(a.shape[0])
+        if m == 0:
+            return out
+        k = 2 * int(a.shape[1])
+        n = int(b.shape[1])
+        if tactic is None or tactic == -1:
+            tactics = _dequant_chunk_tactics(k, n)
+            if not tactics:
+                raise ValueError(
+                    f"Sm8xMmFp4DequantCublasRunner: K={k} exceeds the "
+                    f"{_DEQUANT_CHUNK_BUDGET_BYTES // (1 << 20)} MiB chunk budget"
+                )
+            chunk_rows = tactics[0]
+        else:
+            chunk_rows = int(tactic)
+        if alpha is None:
+            alpha = _ones(a.device)
+        elif not alpha.is_contiguous():
+            alpha = alpha.contiguous()
+        beta_zero = _zeros(a.device)
+        workspace = inputs[9] if len(inputs) > 9 else None
+        module = _dequant_cublas_module()
+        with torch.cuda.device(a.device):
+            cublas_handle = torch.cuda.current_blas_handle()
+        if module.mm_fp4_dequant_cublas_sm8x(
+            a,
+            b,
+            a_descale,
+            b_descale,
+            alpha,
+            beta_zero,
+            out,
+            cublas_handle,
+            chunk_rows,
+            self.disallow_rpr,
+            workspace,
+        ):
+            return out
+        # Normalize unaligned / non-contiguous layout before launching.
+        a = _bytes(a)
+        if not a.is_contiguous() or a.data_ptr() % 16:
+            a = a.clone(memory_format=torch.contiguous_format)
+        w = _bytes(b).t()
+        if not w.is_contiguous() or w.data_ptr() % 16:
+            w = w.clone(memory_format=torch.contiguous_format)
+        asf = _flat_bytes(a_descale)
+        if asf.data_ptr() % 4:
+            asf = asf.clone()
+        sf = _flat_bytes(b_descale)
+        if sf.data_ptr() % 16:
+            sf = sf.clone()
+        target = _gemm_target(out, m, n)
+        if not module.mm_fp4_dequant_cublas_sm8x(
+            a,
+            w.t(),
+            asf,
+            sf,
+            alpha,
+            beta_zero,
+            target,
+            cublas_handle,
+            chunk_rows,
+            self.disallow_rpr,
+            workspace,
+        ):
+            raise RuntimeError(
+                "mm_fp4_dequant_cublas_sm8x: normalized operands were not taken"
+            )
+        if target is not out:
+            out.copy_(target[:, :n])
+        return out
+
+    __call__ = forward
+
+
+@functools.cache
+def _dequant_cublas_runner(disallow_rpr: bool = True) -> Sm8xMmFp4DequantCublasRunner:
+    return Sm8xMmFp4DequantCublasRunner(disallow_rpr)
+
+
 def sm8x_mm_fp4_runners(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -737,11 +880,14 @@ def sm8x_mm_fp4_runners(
     use_8x4_sf_layout: bool,
     use_shuffled_weight: bool = False,
     use_nvfp4: bool = True,
-) -> List[Sm8xMmFp4Runner]:
+) -> List[TunableRunner]:
     """The ``mm_fp4`` runners of every backend on SM8x (after the backend's requirement
     check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle.
     On SM86 and SM89 an FP16 output of NVFP4 operands with 128x4 scales, unshuffled, has the
-    FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it."""
+    FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it.
+    On SM8x a BF16 output of unshuffled NVFP4 operands with 128x4 scales, scalar alpha, and
+    N % 8 == 0 also offers ``Sm8xMmFp4DequantCublasRunner`` as an autotuner candidate after
+    the default ``Sm8xMmFp4Runner``."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -757,14 +903,41 @@ def sm8x_mm_fp4_runners(
             )
     if alpha is None:
         _ones(device)  # outside a tuner's graph capture
+    cc = get_compute_capability(device)
     if (
         out_dtype == torch.float16
         and use_nvfp4
         and not (use_shuffled_weight or use_8x4_sf_layout)
-        and get_compute_capability(device) in _F16_ACC_CCS
+        and cc in _F16_ACC_CCS
     ):
         return [_runner(False, False, False, True), _runner(False, False, True)]
-    return [_runner(use_shuffled_weight, use_8x4_sf_layout, False)]
+    runners: List[TunableRunner] = [
+        _runner(use_shuffled_weight, use_8x4_sf_layout, False)
+    ]
+    if (
+        out_dtype == torch.bfloat16
+        and use_nvfp4
+        and not (use_shuffled_weight or use_8x4_sf_layout)
+        and (alpha is None or alpha.numel() == 1)
+        and n % 8 == 0
+        and cc[0] == 8
+        and bool(_dequant_chunk_tactics(k, n))
+    ):
+        # Prepare beta=0 eagerly when outside graph capture so the runner list stays
+        # deterministic without failing untuned/cache-miss captures that select
+        # Sm8xMmFp4Runner. If Sm8xMmFp4DequantCublasRunner is actually invoked under
+        # capture before _zeros is prepared, its forward() raises explicitly via _zeros().
+        dev_key = (device.type, device.index)
+        if dev_key not in _zeros_cache:
+            with torch.cuda.device(device):
+                capturing = _is_current_stream_capturing()
+            if not capturing:
+                _zeros(device)
+        return [
+            _runner(False, False, False),
+            _dequant_cublas_runner(True),
+        ]
+    return runners
 
 
 def _row_tuning(*constraints: ConstraintSpec) -> TuningConfig:

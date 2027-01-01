@@ -85,6 +85,20 @@ def gen_mm_bf16_cublaslt_module() -> JitSpec:
     )
 
 
+def gen_mm_fp4_dequant_cublas_sm8x_module() -> JitSpec:
+    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
+        supported_major_versions=[8]
+    )
+    return gen_jit_spec(
+        "mm_fp4_dequant_cublas_sm8x",
+        [
+            jit_env.FLASHINFER_CSRC_DIR / "mm_fp4_dequant_cublas_sm8x.cu",
+        ],
+        extra_cuda_cflags=nvcc_flags,
+        extra_ldflags=["-lcublas"],
+    )
+
+
 def gen_gemm_sm100_module_cutlass_fp4() -> JitSpec:
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / "gen_gemm_sm100_cutlass_fp4"
     os.makedirs(gen_directory, exist_ok=True)
