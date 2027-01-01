@@ -6891,7 +6891,16 @@ def trtllm_fp8_per_channel_scale_routed_moe(
         return result
 
 
-@flashinfer_api(trace=trtllm_fp8_block_scale_moe_trace_dispatch)
+@flashinfer_api(
+    trace=trtllm_fp8_block_scale_moe_trace_dispatch,
+    pdl_static=(
+        "routing_bias",
+        "gemm1_weights",
+        "gemm1_weights_scale",
+        "gemm2_weights",
+        "gemm2_weights_scale",
+    ),
+)
 def trtllm_fp8_block_scale_moe(
     routing_logits: torch.Tensor,
     routing_bias: Optional[torch.Tensor],
@@ -7751,7 +7760,16 @@ def split_fp4_moe_weights_by_locality_domain(
     ]
 
 
-@flashinfer_api(trace=trtllm_fp4_block_scale_moe_trace_dispatch)
+@flashinfer_api(
+    trace=trtllm_fp4_block_scale_moe_trace_dispatch,
+    pdl_static=(
+        "routing_bias",
+        "gemm1_weights",
+        "gemm1_weights_scale",
+        "gemm2_weights",
+        "gemm2_weights_scale",
+    ),
+)
 def trtllm_fp4_block_scale_moe(
     routing_logits: torch.Tensor,
     routing_bias: Optional[torch.Tensor],
