@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "quantization.cuh"
+
 namespace mwg {
 
 __device__ __forceinline__ uint16_t fp8x2(float x0, float x1) {
@@ -120,7 +122,7 @@ __device__ __forceinline__ void quantize_row_warp(uint2 raw, uint8_t* bq, float*
   m = m > o ? m : o;
   m = warp_max_u32(m);
   const float gmax = __uint_as_float(m << 16);
-  const float inv_scale = gmax == 0.0f ? 1.0f : __fdiv_rn(448.0f, gmax);
+  const float inv_scale = flashinfer::fp8bs_decodem::activation_inv_scale(gmax);
   if (lane == 0) ascale[row] = __frcp_rn(inv_scale);
   Bf16Pair p0, p1;
   p0.u32 = w0;
@@ -188,7 +190,7 @@ __device__ __forceinline__ void quantize_row_half(uint4 raw, uint8_t* bq, float*
     }
     gmax = __uint_as_float(m_bits);
   }
-  const float inv_scale = gmax == 0.0f ? 1.0f : __fdiv_rn(448.0f, gmax);
+  const float inv_scale = flashinfer::fp8bs_decodem::activation_inv_scale(gmax);
   if (sublane == 0) ascale[row] = __frcp_rn(inv_scale);
   const uint2 result =
       make_uint2(static_cast<uint32_t>(fp8x2(f[0] * inv_scale, f[1] * inv_scale)) |

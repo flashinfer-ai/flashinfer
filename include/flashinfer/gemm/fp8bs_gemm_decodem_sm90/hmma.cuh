@@ -23,6 +23,8 @@
 
 #include <cstring>
 
+#include "quantization.cuh"
+
 namespace cg = cooperative_groups;
 
 #define BN 128
@@ -183,7 +185,7 @@ __global__ __launch_bounds__(NWARP * 32) void fp8bs_kernel(const __nv_bfloat16* 
           am = o > am ? o : am;
         }
         float amax = __uint_as_float(am << 16);
-        const float inv = amax == 0.0f ? 1.0f : __fdiv_rn(448.0f, amax);
+        const float inv = flashinfer::fp8bs_decodem::activation_inv_scale(amax);
         if (qt == 0) dsc[m] = (m < Mloc) ? __frcp_rn(inv) : 0.0f;
         const int sw = m & 1;
         uint4 s0, s1;

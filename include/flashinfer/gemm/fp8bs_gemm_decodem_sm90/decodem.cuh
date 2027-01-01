@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "quantization.cuh"
+
 __device__ __forceinline__ uint32_t fp8x4(float x0, float x1, float x2, float x3) {
   uint16_t p01, p23;
   asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(p01) : "f"(x0), "f"(x1));
@@ -81,7 +83,7 @@ __global__ __launch_bounds__(64, 2) void fp8_blockscale_kernel(
     }
     local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
     local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 2));
-    const float inv_scale = local_max == 0.0f ? 1.0f : __fdiv_rn(448.0f, local_max);
+    const float inv_scale = flashinfer::fp8bs_decodem::activation_inv_scale(local_max);
     if (lane_in_group == 0) activation_scale[quant_row_local] = __frcp_rn(inv_scale);
 
     uint32_t* aq_dst = reinterpret_cast<uint32_t*>(aq + quant_row_local * 128 + lane_in_group * 32);
@@ -309,7 +311,7 @@ __device__ __forceinline__ void quantize_activation_row_raw(const uint32_t* __re
   float inv_scale = 0.0f;
   if (subgroup_lane == 0) {
     const float local_max = __uint_as_float(local_absmax << 16);
-    inv_scale = local_max == 0.0f ? 1.0f : __fdiv_rn(448.0f, local_max);
+    inv_scale = flashinfer::fp8bs_decodem::activation_inv_scale(local_max);
     activation_scale[row] = __frcp_rn(inv_scale);
   }
   inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0, GROUP);
@@ -417,7 +419,7 @@ __device__ __forceinline__ void quantize_activation_row_contiguous16(
   float inv_scale = 0.0f;
   if (subgroup_lane == 0) {
     const float local_max = __uint_as_float(local_absmax << AMAX_SHIFT);
-    inv_scale = local_max == 0.0f ? 1.0f : __fdiv_rn(448.0f, local_max);
+    inv_scale = flashinfer::fp8bs_decodem::activation_inv_scale(local_max);
     activation_scale[row] = __frcp_rn(inv_scale);
   }
   inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0, 16);
@@ -469,7 +471,7 @@ __device__ __forceinline__ void quantize_activation_row_contiguous8_fast(
   float inv_scale = 0.0f;
   if (subgroup_lane == 0) {
     const float local_max = __uint_as_float(local_absmax);
-    inv_scale = local_max == 0.0f ? 1.0f : __fdiv_rn(448.0f, local_max);
+    inv_scale = flashinfer::fp8bs_decodem::activation_inv_scale(local_max);
     activation_scale[row] = __frcp_rn(inv_scale);
   }
   inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0, 8);

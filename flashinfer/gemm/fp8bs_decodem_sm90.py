@@ -6,9 +6,9 @@ An agent-generated kernel for the decode-M classes of
 :func:`flashinfer.gemm.fp8_blockscale_gemm_sm90` in its BF16-activation /
 FP8-weight / 128x128-block-scale form: the activation 1x128 per-token-group
 quantization happens inside the kernel. It uses the FP32 multiplier
-448/amax without an epsilon floor, or 1 for an all-zero group, and stores
-the reciprocal multiplier for dequantization. Weights and their
-(ceil(N/128), K/128) float32 scale grid are consumed as passed.
+448/amax without an epsilon floor, 1 for an all-zero group, or ``2**120`` if
+the division overflows. The reciprocal is stored for dequantization.
+Weights and the (ceil(N/128), K/128) float32 scale grid are used as passed.
 
 Backend surface (#5667 semantics), driven from
 ``fp8_blockscale_gemm_sm90(..., backend=...)``:

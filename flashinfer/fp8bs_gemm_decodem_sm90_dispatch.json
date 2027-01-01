@@ -4,7 +4,7 @@
   "kill_switch": "FLASHINFER_SPECIALIZED_KERNEL_DISABLE",
   "ops": {
     "fp8_blockscale_gemm_sm90": {
-      "form": "BF16 activations (internal fused 1x128 per-token-group quantization, no epsilon floor; FP32 quantization multiplier 448/amax for nonzero amax, identity for an all-zero group; reciprocal multiplier for dequantization), FP8 e4m3 weights (N, K), float32 128x128 block scale grid (ceil(N/128), K/128), BF16 output",
+      "form": "BF16 activations (internal fused 1x128 per-token-group quantization, no epsilon floor; FP32 quantization multiplier 448/amax for nonzero amax, 2^120 on FP32 overflow, identity for an all-zero group; reciprocal multiplier for dequantization), FP8 e4m3 weights (N, K), float32 128x128 block scale grid (ceil(N/128), K/128), BF16 output",
       "m_band": [1, 24],
       "band_note": "Interpolate M within this inclusive band only for the paired (N,K) classes from the 12 captured H200 measurement rows. Other classes stay on stock under auto.",
       "measured_nk_classes": [
