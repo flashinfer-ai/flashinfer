@@ -4,8 +4,8 @@
 It uses `backend="cutedsl"`, the only supported backend.
 
 Selective prefill accepts
-H4/H32/H64, D128, TopK 512/1024/2048, compression ratio 1, 2 or 4, and FP8,
-MXFP8 or MXFP4 inputs. Full-domain prefill supports packed requests with up to
+H4/H32/H64, D128, TopK 512/1024/2048/4096/8192/16384, compression ratio 1, 2
+or 4, and FP8, MXFP8 or MXFP4 inputs. Full-domain prefill supports packed requests with up to
 1,048,576 keys per request after pooling. Each request may contribute any number
 of Q rows within its capacity, including zero or one. There is no dedicated
 decode backend. Candidate consumption
@@ -23,17 +23,50 @@ the -1 padding. It sorts indices, not scores. Both flags are fixed at
 construction and default to False. Without `deterministic`, `sort` adds a
 final sort launch; with it, selection writes sorted rows directly.
 
-Set `return_topk_scores=True` on the wrapper to get `indices, scores` from
-`run` or `run_scaled`. Both tensors have shape `[Q, top_k]`. Each score is
-the logit for the token at the same position, in the configured `logits_dtype`.
-Padding and NaNs return negative infinity. The wrapper reuses its score
-buffer on the next call. Use `scores.clone()` to keep a layer's result.
-Rows resolved from candidates reuse their stored ranking scores. Some short
-or recovered rows recompute only the selected logits with warp MMA. FP32
-rounding can differ slightly between the two accumulation paths; with
-`acc_dtype=torch.float16`, recomputed rows use FP32 QK accumulation on
-unrescaled Q, so their scores can differ from the FP16 filter's ranking scores
-by more than FP32 rounding.
+Set `return_topk_scores=True` to get `indices, scores` from `run` or
+`run_scaled`. Both tensors have shape `[Q, top_k]`. Each score follows its
+index under sorting and has dtype `logits_dtype`. Padding and NaNs have
+score negative infinity. To also get the count of valid indices in each row,
+use `backend="cutedsl"` with both options enabled:
+
+```python
+import torch
+from flashinfer import FP8MQATopKWrapper
+
+def select(q, weights, k, qs, ks, mask):
+    wrapper = FP8MQATopKWrapper(
+        backend="cutedsl", device="cuda", max_batch_size=1,
+        num_heads=64, head_dim=128, top_k=4096, qkv_dtype="mxfp8",
+        max_context_length=k.shape[0], max_chunk_size=q.shape[0],
+        weights_dtype=torch.bfloat16, logits_dtype=torch.float32,
+        math_mode="relu_strict", paired_head_sum=True, sort=True,
+        return_topk_scores=True, return_valid_lengths=True,
+    )
+    wrapper.plan_mask(mask)
+    wrapper.prepare_pool(k, k_scale=ks)
+    indices, scores, lengths = wrapper.run(q, weights, k, q_scale=qs, k_scale=ks)
+    return indices, scores, lengths
+```
+
+`lengths` is int32 `[Q]`. Keep the returned views for each captured graph
+and read them after replay. The wrapper reuses output storage on subsequent
+calls. Clone outputs that must outlive the next layer.
+
+For H64 MXFP8 without a DS-V4 policy or deterministic selection, the selector
+and recovery kernels can emit the scores with the indices. Short rows with
+at most `top_k` visible keys use recovery to compute those scores. Sorting
+these paired outputs uses a bitmap supporting at most 524,288 stored keys.
+Score output for large K, interval masks or paired reduction requires this
+fused path. Other small-K causal configurations retain the existing score
+path. Rows resolved from candidates reuse stored ranking scores. Some short
+or recovered rows recompute selected logits with warp MMA. FP32 rounding can
+differ slightly between the two paths. With `acc_dtype=torch.float16`, the
+recomputation uses FP32 QK accumulation on unrescaled Q and can differ by
+more than FP32 rounding.
+
+`paired_head_sum=True` (CuTe DSL, H64 MXFP4/MXFP8, `relu_strict`) reduces
+the four FP32 head chains as `(c0+c2)+(c1+c3)`, matching the reduction order
+of cuDNN DSA's dense MXFP8 indexer. Tied scores may select different indices.
 
 FP8 uses E4M3FN Q/K and FP32 per-key scales. MXFP8 uses E4M3FN Q/K and
 UE8M0 scales per 32 elements. MXFP4 packs two values per byte and uses the
@@ -46,6 +79,25 @@ of FP32/FP16/BF16 logits storage. `relu_strict` uses FP32 head accumulation. The
 MXFP4, and `relu_strict` for MXFP8. Candidate publication and consumption
 default to `relu_strict` and reject explicit `relu_fast`. MXFP8 also rejects
 `relu_fast`.
+
+TopK above 2048 has no named model policy. On the single-request H64 FP8
+path it is routed by the physical key count N of the wrapper (`num_keys`):
+
+- N <= 2 TopK + 4096 with FP32 logits and without `deterministic`: the
+  filter stores dense FP32 scores and `top_k_varlen` selects exactly. With
+  TopK a large fraction of the keys a sampled threshold prunes little, so
+  this route skips sampling, candidate records and recovery, and holds one
+  FP32 score per (query row, key) instead of the candidate arena.
+- longer contexts, half-precision logits and packed plans: the sampled chain.
+  Outside the native half-precision math modes, rows barely wider than TopK
+  are selected in place instead of through recovery.
+
+H4/H32 and block-scaled inputs run the generic sampled chain for these TopK
+values. They are exact but not tuned. Measured on B200 with FP8 inputs and
+TopK 8192, relative to `fp8_paged_mqa_logits` followed by `top_k_varlen`:
+H32 is about 0.9x at N = 2 TopK and ahead from about 4 TopK keys; H4 stays
+behind (0.5x at N = 2 TopK, 0.7x at N = 8 TopK), so prefer the full route for
+H4 at these TopK values.
 
 Fast mode requires finite weights, either zero or at least `2**-125` in
 magnitude. MXFP4 scale bytes must be at most 159. The plan checks these
@@ -127,6 +179,31 @@ to skip the two range copies on later steps.
 For candidate consumers, also pass
 `candidate_blocks` to `run_scaled`.
 
+`plan_mask(mask)` plans a single request (`max_batch_size=1`,
+`compression_ratio=1`) from a DiDA interval mask in cuDNN DSA's layout: CUDA
+int32 `[1, F, Q]` with odd `F`, where query `q` sees physical keys
+`[0, e0) U [e1, e2) U ... U [e_{F-2}, e_{F-1})` (key `k` is visible iff an
+even number of endpoints are `<= k`). An eager call reads the mask once for
+its interval structure: intervals empty for every query are dropped and
+intervals whose gap is empty for every query are joined, so the usual
+`(0, start, end, end, end)` encoding of one window costs one band. Each band
+runs a selective engine with per-row bounds. The engines share scratch
+storage and keep separate outputs. Multiple bands merge by score and require
+non-deterministic H64 MXFP8. Endpoints must be nondecreasing per query,
+and each band's end must be nondecreasing over the queries that see it.
+Bands narrower than `top_k` select every key through recovery, which is
+expensive for large K.
+
+Only the last successfully staged interval structure is cached. Capturing
+`plan_mask` with a different endpoint count `F` from the eager plan raises
+`RuntimeError`. During replay, values that violate the captured structure
+or bounds set error bit 8, empty all rows and publish `active_shape=[0, 0]`.
+A valid mask publishes `[Q, 1]`. Capturing a mask plan or its layer pins
+the structure to keep its device pointers valid. To switch structures,
+discard the affected graphs, call `clear_pools()`, then plan the new mask
+and prepare the pools again. Switching to causal `plan` or `plan_ranges`
+does not invalidate captured mask graphs.
+
 ## DS-V4.1 candidate workflow
 
 DS-V4.1 ordinary layers use H32, D128, TopK 512 and compression ratio 2.
@@ -180,7 +257,7 @@ positions in the candidate table.
 Calling `FP8MQATopKWrapper` is explicit opt-in and emits `ExperimentalWarning`.
 It is not chosen by automatic routing; this API accepts `backend="cutedsl"`,
 not `backend="auto"`. It supports packed prefill on SM100/SM103, H4/H32/H64,
-D128, TopK 512/1024/2048, and compression ratios 1, 2 or 4. The full-domain
+D128, TopK 512/1024/2048/4096/8192/16384, and compression ratios 1, 2 or 4. The full-domain
 capacity limit is 1,048,576 keys per request after pooling; candidate consumption allows
 an additional `max_chunk_size` keys in the source pool. A table produced by this
 wrapper is limited to the publisher capacity. A consumer can also use an externally

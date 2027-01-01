@@ -48,8 +48,14 @@ def select(
     threshold_only: cutlass.Constexpr = False,
     cache_size: cutlass.Constexpr = 0,
     threads: cutlass.Constexpr = 256,
+    vals=None,
+    values: cutlass.Constexpr = False,
 ):
-    """Exact four-byte radix threshold and tie-aware unsorted selection, threads threads."""
+    """Exact four-byte radix threshold and tie-aware unsorted selection, threads threads.
+
+    With ``values``, ``vals`` [rows, k] receives the score of every emitted
+    index (dense sources only) and -inf padding.
+    """
     i = cutlass.Int32(0)
     key = cutlass.Uint32(0xFFFFFFFF)
     if cutlass.const_expr(cache_size > 0):
@@ -109,6 +115,8 @@ def select(
     else:
         for i in cutlass.range(tid, k, threads):
             out[row, i] = -1
+            if cutlass.const_expr(values):
+                vals[row, i] = dtype(float("-inf"))
         if tid == 0:
             scalars[0] = 0
         subset_barrier(barrier_id=13, number_of_threads=threads)
@@ -129,6 +137,8 @@ def select(
                         k,
                         scalars,
                         out,
+                        vals,
+                        values,
                     )
             else:
                 for base in cutlass.range(start, end, threads):
@@ -149,6 +159,8 @@ def select(
                         k,
                         scalars,
                         out,
+                        vals,
+                        values,
                     )
             subset_barrier(barrier_id=13, number_of_threads=threads)
 
@@ -646,6 +658,8 @@ def finish_recovery(
     packed: cutlass.Constexpr,
     sample_storage,
     threads: cutlass.Constexpr = 256,
+    vals=None,
+    values: cutlass.Constexpr = False,
 ):
     # Reference recovery_sample16: sample -> compact -> reduced exact selection.
     # Wide global banks replace its bounded shared packed16 array.
@@ -703,7 +717,9 @@ def finish_recovery(
         total += cute.arch.shuffle_sync_bfly(total, 1 << step)
         maximum = max(maximum, cute.arch.shuffle_sync_bfly(maximum, 1 << step))
     if (total >= required) & (maximum <= span):
-        select_stream(row, tid, candidates, total, required, hist, out, k, dtype)
+        select_stream(
+            row, tid, candidates, total, required, hist, out, k, dtype, vals, values
+        )
     else:
         select(
             row,
@@ -721,4 +737,6 @@ def finish_recovery(
             dtype,
             packed,
             threads=threads,
+            vals=vals,
+            values=values,
         )

@@ -135,9 +135,11 @@ class FP4PrefillMQALogitsKernel:
         native_bf16: bool = False,
         native_fp16: bool = False,
         input_dtype=cutlass.Float4E2M1FN,
+        flex_reduction: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.pdl = bool(pdl)
+        self.flex_reduction = bool(flex_reduction)
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -2023,7 +2025,7 @@ class FP4PrefillMQALogitsKernel:
                                 )
                             )
                         else:
-                            score = s_acc[0] + s_acc[1] + s_acc[2] + s_acc[3]
+                            score = head_sum(s_acc, None, self.flex_reduction)
                         if outrow < num_q_tokens:
                             rounded = self.output_dtype(float("-inf"))
                             if (kv_pos >= kv_start) & (kv_pos < kv_end):

@@ -103,6 +103,8 @@ class _CapacitySelectiveTopKPlan:
         deterministic=False,
         sort=False,
         return_topk_scores=False,
+        return_valid_lengths=False,
+        paired_head_sum=False,
     ):
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
@@ -124,8 +126,10 @@ class _CapacitySelectiveTopKPlan:
             )
         if weights_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError("cutedsl weights_dtype must be float32 or bfloat16")
-        if top_k not in (512, 1024, 2048):
-            raise ValueError("backend='cutedsl' supports top_k=512/1024/2048")
+        if top_k not in (512, 1024, 2048, 4096, 8192, 16384):
+            raise ValueError(
+                "backend='cutedsl' supports top_k=512/1024/2048/4096/8192/16384"
+            )
         from .indexer_config import resolve_model_config
 
         model_config = resolve_model_config(
@@ -274,24 +278,66 @@ class _CapacitySelectiveTopKPlan:
         )
         self._state.q_scale = self._q_scale
         self._state.q_scale_input = self._q_scale
-        self._selected = torch.full(
-            (max_chunk_size, top_k), -1, device=device, dtype=torch.int32
+        self._return_valid_lengths = return_valid_lengths
+        self._paired_head_sum = paired_head_sum
+        if self._paired_head_sum and (
+            qkv_dtype not in ("mxfp4", "mxfp8")
+            or self._math_mode != "relu_strict"
+            or num_heads != 64
+        ):
+            raise ValueError(
+                "paired_head_sum requires H64 MXFP4 or MXFP8 inputs with relu_strict"
+            )
+        # K3/K4 can publish aligned scores directly for H64 MXFP8. Keep
+        # the existing candidate/recompute path for the other small-K cases.
+        from .kernels.selective_topk.prefill.order_topk import MAX_KEYS
+
+        self._fused_scores = (
+            return_topk_scores
+            and num_heads == 64
+            and qkv_dtype == "mxfp8"
+            and model_config not in ("DS-V4-Flash", "DS-V4-Pro")
+            and not deterministic
+            and (not sort or num_keys <= MAX_KEYS)
         )
-        self._scores = (
-            torch.empty_like(self._selected, dtype=logits_dtype)
-            if return_topk_scores
-            else None
-        )
-        if return_topk_scores and sort and not deterministic:
-            # Sorting may permute a recovery row before its final scores are filled.
-            self._scores.fill_(-torch.inf)
-        self._score_ready = (
-            torch.zeros(max_chunk_size, dtype=torch.int32, device=device)
-            if return_topk_scores
-            else None
-        )
+        if (
+            return_topk_scores
+            and not self._fused_scores
+            and (top_k > 2048 or paired_head_sum)
+        ):
+            raise ValueError(
+                "large-K or paired score output requires non-deterministic H64 "
+                f"MXFP8 without a DS-V4 policy and at most {MAX_KEYS} keys when sorted"
+            )
+        self._ordered = self._fused_scores and sort
         self._score_bindings = {}
+        self._score_ready = self._scores = self._lengths = None
+        if self._fused_scores:
+            from .masked_prefill import _alloc_score_block
+
+            # The selector and recovery stages address scores and lengths
+            # relative to the index block, so keep the full allocation.
+            self._selected_block, self._selected, self._scores, self._lengths = (
+                _alloc_score_block(max_chunk_size, top_k, logits_dtype, device)
+            )
+        else:
+            self._selected = torch.full(
+                (max_chunk_size, top_k), -1, device=device, dtype=torch.int32
+            )
+            if return_topk_scores:
+                self._scores = torch.empty_like(self._selected, dtype=logits_dtype)
+                if sort and not deterministic:
+                    # Sorting may permute recovery rows before the scores are filled.
+                    self._scores.fill_(-torch.inf)
+                self._score_ready = torch.zeros(
+                    max_chunk_size, dtype=torch.int32, device=device
+                )
         self._repair_error = self._state.repair_error
+        # Keep one accepted mask structure. Graph capture pins its pointers
+        # until the caller discards the graphs and releases the pools.
+        self._masks = {}
+        self._mask = None
+        self._mask_captured = False
         self._starts = torch.zeros(max_chunk_size, device=device, dtype=torch.int32)
         self._ends = torch.zeros_like(self._starts)
         self._score_ends = torch.zeros_like(self._starts)
@@ -339,6 +385,8 @@ class _CapacitySelectiveTopKPlan:
             owners.extend(self._engine.__dict__.values())
         owners.extend(binding[0] for binding in self._pool_bindings.values())
         owners.extend(self._scale_owners.values())
+        for selection in self._masks.values():
+            owners.extend(selection.protected_tensors())
         ranges = sorted(
             _byte_range(t) for t in owners if isinstance(t, torch.Tensor) and t.numel()
         )
@@ -424,6 +472,11 @@ class _CapacitySelectiveTopKPlan:
         with torch.cuda.device(self._state.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("prepare_pool must run outside CUDA graph capture")
+            if self._mask is not None:
+                self._mask.prepare(key, keys, scale)
+                self._k_scale = scale
+                self._cache_protected_ranges()
+                return
             previous_scale = self._k_scale
             # A replay may have published a different step than the last eager plan.
             if not self._state.is_prepared:
@@ -458,7 +511,7 @@ class _CapacitySelectiveTopKPlan:
                         top_k=self.top_k,
                         logits_dtype=self._logits_dtype,
                         deterministic=self._deterministic,
-                        sort=self._sort,
+                        sort=self._sort and not self._ordered,
                         model_config=self._model_config,
                         candidate_k_block_ids=self._candidate_input
                         if self._sparse_candidates
@@ -484,6 +537,16 @@ class _CapacitySelectiveTopKPlan:
                         ),
                         # Validate live rows/scales on replay; capacity padding is inactive.
                         _validate_numerics=False,
+                        # Single-request step metadata publishes start = 0 for live
+                        # rows and start = end for inactive ones; packed plans start
+                        # each row at its request's offset.
+                        _prefix_rows=not (
+                            self._supports_packed or self._candidate_capacity
+                        ),
+                        values=self._fused_scores,
+                        out_values=self._scores if self._fused_scores else None,
+                        out_lengths=self._lengths,
+                        ordered=self._ordered,
                         _kv_base_pointers=self._packed_kv_addresses,
                         _request_kv=self._request_kv,
                         _local_ends=self._state.row_ends
@@ -506,6 +569,7 @@ class _CapacitySelectiveTopKPlan:
                                 packed_windows=self._packed_windows,
                                 window_capacity=self._capacity.max_context_length
                                 // self._capacity.compression_ratio,
+                                flex_reduction=self._paired_head_sum,
                             )
                         ),
                     )
@@ -536,7 +600,7 @@ class _CapacitySelectiveTopKPlan:
                 self._engines[key] = self._engine = engine
                 self._prepare_layer_inputs(keys, warmup=True)
                 self._engine.run()
-                if self._scores is not None and not engine.scores_complete:
+                if self._score_ready is not None and not engine.scores_complete:
                     from .kernels.selective_topk.prefill.selected_scores import (
                         bind_scores,
                     )
@@ -614,9 +678,21 @@ class _CapacitySelectiveTopKPlan:
         engine = copy.copy(self._template_engine)
         engine.output = rebind(engine.output)
         # Rebind from the full-capacity stages even when the template uses fewer rows.
+        order_full = engine.__dict__.pop("_order_full", None)
+        engine.__dict__.pop("_order_rows", None)
         capacity_stages = engine.__dict__.pop("_row_stages", {}).get(
             self._capacity.max_chunk_size, engine.stages
         )
+        if (
+            order_full is not None
+            and capacity_stages
+            and capacity_stages[-1][0] == "K5"
+        ):
+            name, stage = capacity_stages[-1]
+            capacity_stages = [
+                *capacity_stages[:-1],
+                (name, replace(stage, arguments=testing.JitArguments(*order_full))),
+            ]
         engine.__dict__.pop("_bound_rows", None)
         engine.stages = [(name, bind_stage(stage)) for name, stage in capacity_stages]
         if self._sparse_candidates:
@@ -643,6 +719,9 @@ class _CapacitySelectiveTopKPlan:
                 raise RuntimeError("clear_pools must run outside CUDA graph capture")
             torch.cuda.synchronize(self._state.device)
             self._pool_bindings.clear()
+            self._masks.clear()
+            self._mask = None
+            self._mask_captured = False
             self._scale_owners.clear()
             self._k_scale = None
             self._engines.clear()
@@ -664,6 +743,9 @@ class _CapacitySelectiveTopKPlan:
             self._rows_bindable = not (
                 self._candidate_capacity
                 or getattr(engine, "block_scores", None) is not None
+                # Fused score offsets are relative to the full index block.
+                or getattr(engine, "values", False)
+                or getattr(engine, "ordered", False)
                 or [
                     name
                     for name, _ in engine.stages
@@ -850,11 +932,16 @@ class _CapacitySelectiveTopKPlan:
 
             if _overlap(_byte_range(out), _byte_range(k_scale)):
                 raise ValueError("out must not overlap k_scale")
-        if key not in self._engines and torch.cuda.is_current_stream_capturing():
+        masked = self._mask is not None
+        if (
+            not masked
+            and key not in self._engines
+            and torch.cuda.is_current_stream_capturing()
+        ):
             raise RuntimeError("prepare each K/k_scale binding before capture")
         if key in self._engines:
             self._engine = self._engines[key]
-        if not self._step_prepared:
+        if not (masked or self._step_prepared):
             raise RuntimeError("plan must be called before run")
         if q.shape[0] != self._supplied_rows:
             raise ValueError("Q rows must match plan num_query_rows")
@@ -917,6 +1004,8 @@ class _CapacitySelectiveTopKPlan:
                 copies += ((self._candidate_input[: q.shape[0]], candidate_blocks),)
         elif candidate_blocks is not None:
             raise ValueError("candidate_blocks requires candidate_capacity=2048")
+        if masked:
+            return self._run_masked(q, weights, kv_fused, key, copies, k_scale, out)
         return self._run_layer(
             q,
             weights,
@@ -927,6 +1016,151 @@ class _CapacitySelectiveTopKPlan:
             out=out,
             candidate_blocks=direct_candidates,
         )
+
+    def plan_mask(self, mask):
+        """Plan one request whose queries see the intervals of a DiDA mask.
+
+        ``mask`` is CUDA int32 ``[1, F, Q]`` (or ``[F, Q]``) with odd ``F``:
+        query ``q`` sees ``[0, e0) U [e1, e2) U ... U [e_{F-2}, e_{F-1})`` of
+        the physical keys. An eager call reads the mask for its interval
+        structure (see ``masked_prefill``). Capture requires the same F. Invalid
+        device values on replay set error bit 8 and clear the active shape.
+        """
+        if (
+            self._supports_packed
+            or self._candidate_capacity
+            or self._publish_candidate_blocks
+            or self._capacity.compression_ratio != 1
+        ):
+            raise ValueError(
+                "interval masks require a single-request plan with compression_ratio=1 "
+                "and no candidate blocks"
+            )
+        with torch.cuda.device(self._state.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                # A failed eager plan must not leave the previous step active.
+                self._mask, self._step_prepared = None, False
+                self._state.active_shape.zero_()
+                self._state.error.zero_()
+                self._repair_error.zero_()
+        if (
+            not isinstance(mask, torch.Tensor)
+            or mask.dtype != torch.int32
+            or mask.device != self._state.device
+            or not mask.is_contiguous()
+            or mask.ndim not in (2, 3)
+            or (mask.ndim == 3 and mask.shape[0] != 1)
+            or mask.shape[-2] % 2 != 1
+            or not 0 < mask.shape[-1] <= self._capacity.max_chunk_size
+        ):
+            raise ValueError(
+                "mask must be contiguous CUDA int32 [1, F, Q] with odd F and Q within max_chunk_size"
+            )
+        from .masked_prefill import _MaskedSelection, mask_bands
+
+        ends = mask.view(mask.shape[-2:])
+        with torch.cuda.device(self._state.device):
+            if capturing:
+                if self._mask is None or self._mask.endpoints != ends.shape[0]:
+                    raise RuntimeError(
+                        "plan_mask eagerly with the same endpoint count before capture"
+                    )
+                self._mask.stage(ends)
+                self._mask_captured = True
+                self._supplied_rows = ends.shape[1]
+                return
+            if self._scores is not None and not self._fused_scores:
+                raise ValueError(
+                    "plan_mask score output requires non-deterministic H64 MXFP8 "
+                    "with at most 524288 stored keys when sorted"
+                )
+            bands = mask_bands(ends, self._num_keys)
+            if len(bands) > 1 and (
+                self._qkv_dtype != "mxfp8"
+                or self._capacity.num_heads != 64
+                or self._deterministic
+            ):
+                raise ValueError(
+                    "masks with several disjoint intervals per query merge by score "
+                    "and require H64 MXFP8 without deterministic"
+                )
+            structure = (ends.shape[0], bands)
+            selection = self._masks.get(structure)
+            if selection is None:
+                if self._mask_captured:
+                    raise RuntimeError(
+                        "discard captured mask graphs and call clear_pools() "
+                        "before changing the mask structure"
+                    )
+                selection = _MaskedSelection(self, *structure)
+            if bool(selection.stage(ends)):
+                self._state.error.zero_()
+                raise ValueError(
+                    "every band's end must be nondecreasing over the queries that see it"
+                )
+            if structure not in self._masks:
+                self._masks = {structure: selection}
+                self._cache_protected_ranges()
+            self._mask = selection
+            self._supplied_rows = ends.shape[1]
+
+    def _run_masked(self, q, weights, kv_fused, key, copies, k_scale, out):
+        """Score a layer under the interval-mask plan."""
+        self._check_output(q, weights, kv_fused, out)
+        with torch.cuda.device(self._state.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+            prepared = key in self._mask.engines
+            self._mask.prepare(key, kv_fused, k_scale)
+            self._k_scale = k_scale
+            if not prepared:
+                self._cache_protected_ranges()
+            self._state.stage_payload(q, weights, copies)
+            self._check_caller_capture(capturing, "layer payload copies")
+            result = self._mask.run(
+                out,
+                weights=weights,
+                q_scale=self._state.q_scale_input,
+                k_scale=k_scale,
+            )
+            self._check_caller_capture(capturing, "layer execution")
+            if capturing:
+                self._mask_captured = True
+            return self._result(result, self._mask.logits, self._mask.lengths)
+
+    @staticmethod
+    def _limit_order_stage(engine, rows):
+        """Order only the supplied rows; capacity rows beyond them are never read back."""
+        # A zero-row step still needs a launchable grid; row 0 is never read back.
+        rows = max(rows, 1)
+        if getattr(engine, "_order_rows", None) == rows:
+            return
+        from dataclasses import replace
+        from cutlass import testing
+
+        name, stage = engine.stages[-1]
+        if name != "K5":
+            raise RuntimeError("the ordering stage must be the last stage")
+        if getattr(engine, "_order_full", None) is None:
+            engine._order_full = tuple(stage.arguments.args)
+        args = tuple(tensor[:rows] for tensor in engine._order_full)
+        engine.stages[-1] = (
+            name,
+            replace(stage, arguments=testing.JitArguments(*args)),
+        )
+        engine._order_rows = rows
+
+    def _result(self, indices, scores, lengths):
+        # Bind all outputs to this invocation. Replaying a graph does not
+        # restore Python state (the active plan or its host-side row count).
+        if self._scores is None:
+            return indices
+        rows = indices.shape[0]
+        if not self._return_valid_lengths:
+            return indices, scores[:rows]
+        if lengths is None:
+            lengths = (indices >= 0).sum(1, dtype=torch.int32)
+        return indices, scores[:rows], lengths[:rows]
 
     @property
     def top_k(self) -> int:
@@ -1001,6 +1235,11 @@ class _CapacitySelectiveTopKPlan:
         may be shorter than this storage extent.
         """
         _drain_deferred_metadata_modules()
+        if self._mask is not None:
+            # The mask status bit does not carry over to the causal step.
+            with torch.cuda.device(self._state.device):
+                self._state.error.zero_()
+            self._mask = None
         if num_query_rows is None:
             num_query_rows = self._capacity.max_chunk_size
         if _ranges is not None and qo_indptr is None:
@@ -1126,6 +1365,8 @@ class _CapacitySelectiveTopKPlan:
             self._state.stage_payload(q, weights, copies)
             self._check_caller_capture(capturing, "layer payload copies")
             self._prepare_layer_inputs(kv_fused, key)
+            if self._ordered:
+                self._limit_order_stage(self._engine, q.shape[0])
             if candidate_blocks is None:
                 self._engine.run()
             else:
@@ -1141,12 +1382,16 @@ class _CapacitySelectiveTopKPlan:
                 out.copy_(selected)
                 self._check_caller_capture(capturing, "layer output copy")
         indices = selected if out is None else out
-        return indices if self._scores is None else (indices, scores)
+        return self._result(indices, self._scores, self._lengths)
 
     def _check_output(self, q, weights, kv_fused, out):
         from ._topk_runtime import _byte_range, _overlap
 
-        selected = self._selected[: q.shape[0]]
+        selected = (
+            self._mask.ids[: q.shape[0]]
+            if self._mask is not None
+            else self._selected[: q.shape[0]]
+        )
         if out is not None:
             if out.data_ptr() != selected.data_ptr():
                 bounds = _byte_range(out)

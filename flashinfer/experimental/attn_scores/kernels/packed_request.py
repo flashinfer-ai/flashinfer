@@ -81,7 +81,9 @@ class LocalTokenIndices:
 
     @cute.jit
     def __call__(self, indices, starts, ends, stream: cuda.CUstream):
-        lanes = max(32, indices.shape[1] // 32)
+        # A row takes at most the whole 128-thread CTA; wider rows (top_k above
+        # 4096) loop over more four-index groups per lane.
+        lanes = min(128, max(32, indices.shape[1] // 32))
         self.kernel(indices, starts, ends, lanes).launch(
             grid=(cute.ceil_div(indices.shape[0], 128 // lanes), 1, 1),
             block=(128, 1, 1),

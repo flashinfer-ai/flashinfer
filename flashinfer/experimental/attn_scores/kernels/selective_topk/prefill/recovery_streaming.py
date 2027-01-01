@@ -15,7 +15,13 @@ from .small_crossing import refine
 import cutlass
 from .subset_barrier import subset_barrier
 import cutlass.cute as cute
-from .selection import score_key, candidate_score, candidate_index
+from .selection import (
+    score_key,
+    key_score,
+    candidate_score,
+    candidate_logit,
+    candidate_index,
+)
 
 
 @cute.jit
@@ -29,7 +35,11 @@ def select_stream(
     out,
     k: cutlass.Constexpr,
     dtype: cutlass.Constexpr,
+    vals=None,
+    values: cutlass.Constexpr = False,
 ):
+    # With ``values``, ``vals`` [rows, k] in ``dtype`` receives the score of every
+    # emitted index at the same slot, and -inf padding.
     lane = cute.arch.lane_idx()
     warp = tid // 32
     bank = tid // 32
@@ -137,6 +147,8 @@ def select_stream(
         hist[2] = 0
     for i in cutlass.range(required + tid, k, 256):
         out[row, i] = -1
+        if cutlass.const_expr(values):
+            vals[row, i] = dtype(float("-inf"))
     subset_barrier(barrier_id=13, number_of_threads=256)
     ck = cute.make_tensor(
         cute.recast_ptr(hist.iterator + 512, dtype=cutlass.Uint32),
@@ -181,6 +193,8 @@ def select_stream(
         if strict:
             pos = strict_base + cutlass.Int32(cute.arch.popc(ms & lower))
             out[row, pos] = candidate_index(entry, False)
+            if cutlass.const_expr(values):
+                vals[row, pos] = candidate_logit(entry, dtype, False)
         if tie:
             pos = tie_base + cutlass.Int32(cute.arch.popc(mt & lower))
             if small:
@@ -188,14 +202,41 @@ def select_stream(
                 ci[pos - above] = candidate_index(entry, False)
             elif pos < required:
                 out[row, pos] = candidate_index(entry, False)
+                if cutlass.const_expr(values):
+                    vals[row, pos] = candidate_logit(entry, dtype, False)
     subset_barrier(barrier_id=13, number_of_threads=256)
     if small:
         target = cute.make_tensor(
             out.iterator + cutlass.Int64(row) * out.stride[0], cute.make_layout(k)
         )
-        if boundary_count == required - above:
-            if tid < boundary_count:
-                target[above + tid] = ci[tid]
+        if cutlass.const_expr(values):
+            vtarget = cute.make_tensor(
+                vals.iterator + cutlass.Int64(row) * vals.stride[0],
+                cute.make_layout(k),
+            )
+            if boundary_count == required - above:
+                if tid < boundary_count:
+                    target[above + tid] = ci[tid]
+                    vtarget[above + tid] = dtype(key_score(cutlass.Uint32(ck[tid])))
+            else:
+                refine(
+                    ck,
+                    ci,
+                    boundary_count,
+                    required - above,
+                    above,
+                    tid,
+                    target,
+                    256,
+                    vtarget,
+                    dtype,
+                )
         else:
-            refine(ck, ci, boundary_count, required - above, above, tid, target, 256)
+            if boundary_count == required - above:
+                if tid < boundary_count:
+                    target[above + tid] = ci[tid]
+            else:
+                refine(
+                    ck, ci, boundary_count, required - above, above, tid, target, 256
+                )
     subset_barrier(barrier_id=13, number_of_threads=256)

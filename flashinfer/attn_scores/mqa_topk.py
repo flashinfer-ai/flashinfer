@@ -37,6 +37,11 @@ class FP8MQATopKWrapper:
     scales for FP8. Head arithmetic (``math_mode``) and logits precision are
     independent. ``logits_dtype`` defines score ordering, including ties.
 
+    ``top_k`` values above 2048 (4096, 8192 or 16384) have no named model
+    policy. On the single-request H64 FP8 path with FP32 logits and at most
+    ``2 * top_k + 4096`` physical keys they score densely and select with
+    ``top_k_varlen`` instead of sampling a threshold.
+
     ``run`` returns shared int32 token indices local to each request, padded
     with -1. ``deterministic=True`` favors smaller indices at the cutoff.
     NaNs rank with -inf. ``sort=True`` orders the selected indices by token
@@ -64,7 +69,7 @@ class FP8MQATopKWrapper:
     head_dim : int
         Width of each head (128).
     top_k : int
-        Selected token count per row (512, 1024 or 2048).
+        Selected token count per row (512, 1024, 2048, 4096, 8192 or 16384).
     math_mode : str, optional
         Head reduction mode. The default depends on the Q/K encoding.
     acc_dtype : torch.dtype
@@ -92,10 +97,21 @@ class FP8MQATopKWrapper:
     deterministic : bool
         Prefer smaller indices at the cutoff when scores tie.
     sort : bool
-        Return the selected indices in ascending order.
+        Return indices in ascending order with -1 padding last. Scores move
+        with their indices.
     return_topk_scores : bool
-        Return a pair of indices and corresponding logits in ``logits_dtype``.
-        The score buffer is reused on each run. Padding and NaNs have score negative infinity.
+        Return indices and corresponding logits in ``logits_dtype``.
+        Padding and NaNs have score negative infinity. For interval masks or
+        top_k above 2048, scores require H64 MXFP8 without a DS-V4 policy
+        or deterministic selection. With sorting, this fused score path
+        supports at most 524,288 stored keys.
+    return_valid_lengths : bool
+        With ``return_topk_scores=True`` and ``backend="cutedsl"``, append
+        the number of valid indices per query.
+    paired_head_sum : bool
+        Reduce the four FP32 head chains as ``(c0+c2)+(c1+c3)`` (H64
+        MXFP4/MXFP8, ``relu_strict``), the order of cuDNN DSA's dense MXFP8
+        indexer scores.
 
     Notes
     -----
@@ -176,6 +192,8 @@ class FP8MQATopKWrapper:
         sort: bool = False,
         return_topk_scores: bool = False,
         declare_specialized_contract: bool = False,
+        return_valid_lengths: bool = False,
+        paired_head_sum: bool = False,
     ) -> None:
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
@@ -211,6 +229,23 @@ class FP8MQATopKWrapper:
             sort=sort,
             return_topk_scores=return_topk_scores,
         )
+        if type(return_topk_scores) is not bool:
+            raise TypeError("return_topk_scores must be bool")
+        if type(return_valid_lengths) is not bool:
+            raise TypeError("return_valid_lengths must be bool")
+        if type(paired_head_sum) is not bool:
+            raise TypeError("paired_head_sum must be bool")
+        if return_valid_lengths and not return_topk_scores:
+            raise ValueError("return_valid_lengths requires return_topk_scores=True")
+        if return_valid_lengths or paired_head_sum:
+            if backend != "cutedsl":
+                raise ValueError(
+                    "return_valid_lengths and paired_head_sum require backend='cutedsl'"
+                )
+            options.update(
+                return_valid_lengths=return_valid_lengths,
+                paired_head_sum=paired_head_sum,
+            )
         self._capacity_plan: Any
         if backend == "specialized":
             # Agent-generated SM103 kernel for aligned full prefill
@@ -317,6 +352,43 @@ class FP8MQATopKWrapper:
         )
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
+    def plan_mask(self, mask: torch.Tensor) -> None:
+        """Plan one request from a DiDA interval mask (cuDNN DSA layout).
+
+        Parameters
+        ----------
+        mask : torch.Tensor
+            Contiguous CUDA int32 ``[1, F, Q]`` (or ``[F, Q]``), ``F`` odd. Query
+            ``q`` sees physical keys ``[0, e0) U [e1, e2) U ... U
+            [e_{F-2}, e_{F-1})`` with ``e = mask[0, :, q]``: key ``k`` is visible
+            iff an even number of endpoints are ``<= k``. Endpoints lie in
+            ``[0, num_keys]`` and are nondecreasing per query.
+
+        Notes
+        -----
+        Requires ``backend="cutedsl"``, ``max_batch_size=1``,
+        ``compression_ratio=1`` and no candidate blocks. An eager call reads
+        the mask once for its interval structure: intervals empty for every
+        query are dropped, and intervals whose gap is empty for every query
+        are joined. Each remaining band runs its own selective engine over the
+        same Q and shared scratch space. Several bands are merged by score,
+        which requires H64 MXFP8 without ``deterministic``. Every band's end
+        must be nondecreasing over the queries that see it.
+
+        ``run`` returns request-local indices with -1 padding and any requested
+        scores and lengths. Plan eagerly and prepare pools before capture.
+        Capturing a different endpoint count F raises ``RuntimeError``.
+        On replay, invalid values or a different interval structure set
+        error bit 8 and empty every row. The most recent accepted structure
+        is cached. Capture pins its storage until ``clear_pools()``; discard
+        those graphs and clear the pools before changing the structure.
+        ``plan`` or ``plan_ranges`` return the wrapper to causal planning.
+        """
+        if self._backend != "cutedsl":
+            raise ValueError("plan_mask requires backend='cutedsl'")
+        return self._capacity_plan.plan_mask(mask)
+
+    @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def plan_ranges(
         self,
         starts: torch.Tensor,
@@ -366,7 +438,11 @@ class FP8MQATopKWrapper:
         out: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
         """Select token TopK from continuous K storage.
 
         Positional order is ``(q, weights, k)``. For ``(q, kv, weights)``,
@@ -419,7 +495,10 @@ class FP8MQATopKWrapper:
             With ``return_topk_scores=True``, returns ``(indices, scores)`` in
             matching order. Scores have shape ``[Q, top_k]`` and dtype
             ``logits_dtype``. Padding and NaNs have score negative infinity.
-            Clone the scores to retain them across calls.
+            With ``return_valid_lengths=True``, returns ``(indices, scores, lengths)``,
+            where lengths is int32 ``[Q]``. Clone the outputs to retain them
+            across calls. Keep the returned views for each captured graph
+            and read them after replay.
         """
         k, k_scale = self._unpack_kv(k, k_scale)
         return self._capacity_plan.run(
@@ -463,7 +542,11 @@ class FP8MQATopKWrapper:
         *,
         out: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
         """Run in DeepGEMM order ``(q, kv, weights)`` after planning the step.
 
         Parameters
@@ -483,7 +566,8 @@ class FP8MQATopKWrapper:
         Returns
         -------
         torch.Tensor or tuple of torch.Tensor
-            As in ``run``, returns indices or the pair ``(indices, scores)``.
+            As in ``run``, returns indices, optionally followed by scores
+            and valid lengths.
         """
         k, k_scale = self._unpack_kv(kv)
         q_scale = None
@@ -528,7 +612,10 @@ class FP8MQATopKWrapper:
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def clear_pools(self) -> None:
-        """Synchronize and release pool bindings after discarding their graphs."""
+        """Release pool bindings and the mask plan after discarding their graphs.
+
+        Call ``plan_mask`` again before using interval masks.
+        """
         return self._capacity_plan.clear_pools()
 
     def input_buffers(self) -> dict[str, torch.Tensor]:
