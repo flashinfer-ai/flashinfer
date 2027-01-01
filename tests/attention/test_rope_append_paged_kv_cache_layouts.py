@@ -337,6 +337,82 @@ def test_mla_append_rejects_no_rope_dim_not_multiple_of_16():
     _check_gqa_append(64, 64, "NHD")
 
 
+@pytest.mark.parametrize("is_mla", [False, True], ids=["gqa", "mla"])
+@pytest.mark.parametrize("target", ["q_rope_out", "q_nope_out"])
+@pytest.mark.parametrize("mismatch", ["fewer_rows", "fewer_heads", "wrong_dtype"])
+def test_append_rejects_mismatched_q_output(is_mla, target, mismatch):
+    """Caller-supplied q_rope_out / q_nope_out with fewer rows or heads (or
+    mismatched dtype) must raise ValueError on the host before writing past
+    the end of the output buffer."""
+    _skip_unless_fp8()
+    if target == "q_rope_out" and mismatch == "wrong_dtype":
+        pytest.skip("dtype equality check is against q_rope_out")
+    rope_dim, no_rope_dim = 64, 64
+    num_qo_heads, num_kv_heads = 8, 2
+    head_dim = rope_dim + no_rope_dim
+    batch = _append_batch()
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q = _randn(gen, batch.nnz, num_qo_heads, head_dim)
+    rope = _rope(head_dim, rope_dim)
+    if is_mla:
+        k = _randn(gen, batch.nnz, head_dim)
+        v = None
+        c0 = _poisoned(_NUM_PAGES, _PAGE_SIZE, no_rope_dim)
+        c1 = _poisoned(_NUM_PAGES, _PAGE_SIZE, rope_dim)
+    else:
+        k = _randn(gen, batch.nnz, num_kv_heads, head_dim)
+        v = _randn(gen, batch.nnz, num_kv_heads, head_dim)
+        c0 = _poisoned(_NUM_PAGES, _PAGE_SIZE, num_kv_heads, head_dim)
+        c1 = _poisoned(_NUM_PAGES, _PAGE_SIZE, num_kv_heads, head_dim)
+
+    rows = batch.nnz - 4 if mismatch == "fewer_rows" else batch.nnz
+    heads = num_qo_heads - 1 if mismatch == "fewer_heads" else num_qo_heads
+    q_rope_store = _poisoned(
+        rows if target == "q_rope_out" else batch.nnz,
+        heads if target == "q_rope_out" else num_qo_heads,
+        rope_dim,
+    )
+    q_nope_store = _poisoned(
+        rows if target == "q_nope_out" else batch.nnz,
+        heads if target == "q_nope_out" else num_qo_heads,
+        no_rope_dim,
+    )
+    q_nope_dtype = (
+        torch.float8_e5m2
+        if (target == "q_nope_out" and mismatch == "wrong_dtype")
+        else _FP8
+    )
+
+    with pytest.raises(ValueError, match=target):
+        flashinfer.rope.rope_quantize_fp8_append_paged_kv_cache(
+            q[..., :rope_dim],
+            k[..., :rope_dim],
+            q[..., rope_dim:],
+            k[..., rope_dim:],
+            v,
+            rope.cos_sin_cache,
+            batch.positions,
+            (c0.view(_FP8), c1.view(_FP8)),
+            batch.kv_indices,
+            batch.kv_indptr,
+            batch.batch_indices,
+            batch.positions,
+            is_neox=False,
+            quantize_dtype=_FP8,
+            quant_scale_q=_SCALE_Q,
+            quant_scale_kv=_SCALE_KV,
+            page_size=_PAGE_SIZE,
+            kv_layout="NHD",
+            q_rope_out=q_rope_store.view(_FP8),
+            q_nope_out=q_nope_store.view(q_nope_dtype),
+        )
+    assert (q_rope_store == _POISON).all()
+    assert (q_nope_store == _POISON).all()
+    assert (c0 == _POISON).all()
+    assert (c1 == _POISON).all()
+    _check_gqa_append(64, 64, "NHD")
+
+
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])
 def test_gqa_append_rejects_unaligned_v_rows(kv_layout):
     """Padded V rows are fine (see above) only while their strides stay
