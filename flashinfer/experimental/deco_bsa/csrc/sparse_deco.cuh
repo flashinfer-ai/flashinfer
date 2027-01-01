@@ -76,7 +76,7 @@ struct TileRings<false> {
 };
 
 // Only the two-loader SM100 path without approximations uses per-lane
-// notifications. The producer waits for every reader of the TMEM slot.
+// notifications for drained scores. The producer waits for every reader of the TMEM slot.
 template <bool SkipMass, bool SkipMean, bool Paired>
 constexpr bool kPerLane = !kSm103 && !Paired && !SkipMass && !SkipMean;
 
@@ -104,8 +104,8 @@ struct Shared : TileRings<kSm103 || PerLane> {
       ready[kStages], free_slot[kStages];
   unsigned base;
   int idx[kCachedIds];
-  // SM103 and mass voting exchange the row sum or anchor through the
-  // per-warp barrier. SM100's default path carries the step in-band.
+  // Mass voting and some SM103 layouts use per-warp barriers.
+  // The tagged path carries the step in-band with the anchor.
   union {
     float anchor[2][128];
     unsigned long long tagged_anchor[128];
@@ -419,7 +419,7 @@ __device__ inline float exp_scale(float x) {
   return value;
 }
 
-template <bool SkipMass, bool SkipMean, bool PerLane>
+template <bool SkipMass, bool SkipMean, bool Tagged, bool PerLane>
 __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, int wg, int r,
                                         float scale, float& anchor, float& mass, int step,
                                         float scale_sub, unsigned& scores_ready) {
@@ -427,13 +427,27 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
   source += 128 * wg;
   // The previous group can publish its anchor while we load scores.
   unsigned anchor_ready = 0;
-  if constexpr (kSm103 || SkipMass) {
+  if constexpr (!Tagged) {
     if (step > 0)
       anchor_ready = probe_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1);
   }
+  // A producer cannot overwrite a row until the other group
+  // consumes it and publishes the next step. The aligned 64-bit word
+  // contains the step and the unmodified FP32 anchor. Relaxed
+  // accesses suffice because no other payload is published here.
+  auto read_anchor = [&]() {
+    unsigned long long value;
+    asm volatile("ld.relaxed.cta.shared::cta.u64 %0, [%1];"
+                 : "=l"(value)
+                 : "r"(addr(sm.tagged_anchor + r))
+                 : "memory");
+    return value;
+  };
   unsigned scores[4][32];
 #if __CUDA_ARCH__ == 1030
-  // Use one reduction per 32 scores and drain each TMEM tile in four loads.
+  // Probe the preceding anchor while issuing the four fused loads and reductions.
+  unsigned long long tagged = 0;
+  if constexpr (Tagged) tagged = read_anchor();
   float peaks[4];
 #pragma unroll
   for (int block = 0; block < 4; block++) {
@@ -455,7 +469,10 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
   float peak = peaks[0];
 #pragma unroll
   for (int i = 1; i < 4; i++) peak = fmaxf(peak, peaks[i]);
-  if (step > 0) {
+  if constexpr (Tagged) {
+    while (!__all_sync(0xffffffff, (tagged >> 32) == unsigned(step))) tagged = read_anchor();
+    anchor = __uint_as_float(unsigned(tagged));
+  } else if (step > 0) {
     wait_stage(sm.anchor_ready + (1 - wg) * 4 + (r / 32), ((step - 1) >> 1) & 1, anchor_ready);
     anchor = sm.anchor[1 - wg][r];
   }
@@ -463,19 +480,7 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
 #else
 #pragma unroll
   for (int i = 0; i < 4; i++) ptx::tcgen05_ld_32x32b(scores[i], source + i * 32);
-  if constexpr (!kSm103 && !SkipMass) {
-    // A producer cannot overwrite a row until the other group
-    // consumes it and publishes the next step. The aligned 64-bit word
-    // contains the step and the unmodified FP32 anchor. Relaxed
-    // accesses suffice because no other payload is published here.
-    auto read_anchor = [&]() {
-      unsigned long long value;
-      asm volatile("ld.relaxed.cta.shared::cta.u64 %0, [%1];"
-                   : "=l"(value)
-                   : "r"(addr(sm.tagged_anchor + r))
-                   : "memory");
-      return value;
-    };
+  if constexpr (Tagged) {
     unsigned long long tagged = read_anchor();
     if constexpr (PerLane) {
       // Let QK reuse the score slot while we wait for the previous anchor.
@@ -505,15 +510,15 @@ __device__ __forceinline__ void softmax(unsigned source, Shared<PerLane>& sm, in
   for (int i = 1; i < partials; i++) peak = fmaxf(peak, peaks[i]);
 #endif
   float next = peak * scale > anchor + 4.f ? peak * scale : anchor;
-  if constexpr (!kSm103 && !SkipMass) {
-    auto tagged = (static_cast<unsigned long long>(step + 1) << 32) | __float_as_uint(next);
+  if constexpr (Tagged) {
+    auto published = (static_cast<unsigned long long>(step + 1) << 32) | __float_as_uint(next);
     asm volatile("st.relaxed.cta.shared::cta.u64 [%0], %1;"
                  :
-                 : "r"(addr(sm.tagged_anchor + r)), "l"(tagged)
+                 : "r"(addr(sm.tagged_anchor + r)), "l"(published)
                  : "memory");
   } else {
     sm.anchor[wg][r] = next;
-    // Voting also shares a row sum, so it publishes only after the update.
+    // A vote must also publish the updated row sum before signaling.
     if constexpr (!SkipMass) commit_ready(sm.anchor_ready + wg * 4 + (r / 32));
   }
   float weight = 0, old_mass = 0;
@@ -667,12 +672,15 @@ __device__ __forceinline__ void load_tiles(Shared<PerLane>& sm, const Params& p,
   }
 }
 
-template <bool SkipMass, bool SkipMean, bool Paired>
+template <bool SkipMass, bool SkipMean, bool Paired, bool Tagged>
 __global__ __launch_bounds__(kThreads<Paired>,
                              1) void sparse_kernel(const __grid_constant__ Params p) {
   static_assert(!Paired || (!kSm103 && kKeyStages == kStages));
   extern __shared__ __align__(1024) uint8_t storage[];
   constexpr bool direct = kPerLane<SkipMass, SkipMean, Paired>;
+  static_assert(!Tagged || !SkipMass);
+  // Tagged SM103 signals completion of P per lane but releases scores per warp.
+  constexpr bool notify_p = Tagged && !Paired && !SkipMean;
   using Storage = Shared<direct>;
   auto& sm = *reinterpret_cast<Storage*>(storage);
   const int t = threadIdx.x, r = t & 127, wg = __shfl_sync(0xffffffff, t >> 5, 0) >> 2;
@@ -692,10 +700,10 @@ __global__ __launch_bounds__(kThreads<Paired>,
     ptx::mbarrier_init(sm.p_free + t, 1);
     ptx::mbarrier_init(sm.drained + t, direct ? 128 : 4);
     ptx::mbarrier_init(sm.qk_ready + t, 1);
-    ptx::mbarrier_init(sm.p_ready + t, direct ? 128 : 4);
+    ptx::mbarrier_init(sm.p_ready + t, notify_p ? 128 : 4);
     if (!t) ptx::mbarrier_init(sm.pv_ready, 1);
   }
-  if constexpr (kSm103 || SkipMass) {
+  if constexpr (!Tagged) {
     if (t < 8) ptx::mbarrier_init(sm.anchor_ready + t, 1);
   }
   if (!Paired && t < kKeyStages) {
@@ -710,7 +718,7 @@ __global__ __launch_bounds__(kThreads<Paired>,
   if (t < 128) {
     stage_qk(sm.q, p.q + start + qb * stride, p.qs + (tile + qb) * 1536, p.heads);
     sm.mass[r] = 0;
-    if constexpr (!kSm103 && !SkipMass) sm.tagged_anchor[r] = __float_as_uint(-CUDART_INF_F);
+    if constexpr (Tagged) sm.tagged_anchor[r] = __float_as_uint(-CUDART_INF_F);
     if constexpr (SkipMass) {
 #pragma unroll
       for (int j = 0; j < kMeanTiles; j++) sm.weights[j][r] = 0;
@@ -807,7 +815,7 @@ __global__ __launch_bounds__(kThreads<Paired>,
     }
   } else if (warp < 8) {
     float scale = 0.f, scale_sub = 0.f;
-    if constexpr (!kSm103) {
+    if constexpr (!kSm103 || Tagged) {
       scale = __ldg(p.score_scale);
       scale_sub = exp_scale(scale);
     }
@@ -815,18 +823,19 @@ __global__ __launch_bounds__(kThreads<Paired>,
     unsigned scores_ready = 0;
     for (int i = wg; i < p.keep; i += 2) {
       wait_stage(sm.qk_ready + wg, (i >> 1) & 1, scores_ready);
-      if constexpr (kSm103) {
+      if constexpr (kSm103 && !Tagged) {
         scale = *p.score_scale;
         scale_sub = exp_scale(scale);
       }
-      softmax<SkipMass, SkipMean>(row, sm, wg, r, scale, anchor, mass, i, scale_sub, scores_ready);
-      commit_ready<direct>(sm.p_ready + wg);
+      softmax<SkipMass, SkipMean, Tagged>(row, sm, wg, r, scale, anchor, mass, i, scale_sub,
+                                          scores_ready);
+      commit_ready<notify_p>(sm.p_ready + wg);
     }
     if (!wg) {
       unsigned pv = row + kPV;
       int last = p.keep - 1;
       wait_stage(sm.free_slot + last % kStages, (last / kStages) & 1);
-      if constexpr (!kSm103 && !SkipMass) {
+      if constexpr (Tagged) {
         anchor = __uint_as_float(unsigned(sm.tagged_anchor[r]));
       } else {
         anchor = sm.anchor[last & 1][r];
@@ -834,7 +843,7 @@ __global__ __launch_bounds__(kThreads<Paired>,
       mass = sm.mass[r];
       stage_means<SkipMass, SkipMean>(sm, r, pv, ((p.keep - 1) / kMeanTiles) & 1, mass);
       if constexpr (!SkipMean) {
-        commit_ready<direct>(sm.p_ready);
+        commit_ready<notify_p>(sm.p_ready);
         wait_stage(sm.pv_ready, 0);
       }
       bf16* out = p.out + start + qb * stride + size_t(r) * 128 * p.heads;

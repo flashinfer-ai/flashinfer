@@ -24,12 +24,12 @@ void check_cuda(cudaError_t err) {
   TVM_FFI_ICHECK(err == cudaSuccess) << "sparse DeCo: " << cudaGetErrorString(err);
 }
 
-template <bool SkipMass, bool SkipMean, bool Paired = false>
+template <bool SkipMass, bool SkipMean, bool Paired = false, bool Tagged = !kSm103 && !SkipMass>
 void launch(Params p, int bh, cudaStream_t stream) {
   using Storage = Shared<kPerLane<SkipMass, SkipMean, Paired>>;
-  check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean, Paired>,
+  check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean, Paired, Tagged>,
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Storage)));
-  sparse_kernel<SkipMass, SkipMean, Paired>
+  sparse_kernel<SkipMass, SkipMean, Paired, Tagged>
       <<<dim3(p.blocks, bh), kThreads<Paired>, sizeof(Storage), stream>>>(p);
   check_cuda(cudaGetLastError());
 }
@@ -96,6 +96,10 @@ void run(TensorView q, TensorView k, TensorView qs, TensorView ks, TensorView v,
   // approximations and native multi-head layouts on their original paths.
   if constexpr (!kSm103) {
     if (b >= 8 && h == 1 && n >= 3072 && !skip_mass && !skip_mean) fn = launch<false, false, true>;
+  } else if (!skip_mass && !skip_mean && h == 1 && (b == 1 || (b == 8 && n < 2560))) {
+    // On SM103 a tagged row maximum reduces synchronization for one head.
+    // For long batches the original per-warp handoff is faster.
+    fn = launch<false, false, false, true>;
   }
   fn(p, b * h, get_stream(ids.device()));
 }
