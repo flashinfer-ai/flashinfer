@@ -1,0 +1,71 @@
+name: cuDNN Batch-Invariant Attention Runners
+
+# Keep runner job definitions on the allowlisted main ref.
+on:
+  workflow_call:
+    inputs:
+      runner_labels:
+        type: string
+        required: true
+      python:
+        type: string
+        default: python3
+      cudnn_frontend_tag:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-authorize.yml@main
+    with:
+      kind: qualification
+
+  qualification:
+    needs: authorize
+    runs-on: ${{ fromJSON(inputs.runner_labels) }}
+    timeout-minutes: 120
+    env:
+      QUALIFY_PYTHON: ${{ inputs.python }}
+      FE_TAG: ${{ inputs.cudnn_frontend_tag }}
+    steps:
+      - name: Set the output directory
+        run: echo "OUT=$RUNNER_TEMP/cudnn-bi-qualification" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.authorize.outputs.ref }}
+          repository: ${{ needs.authorize.outputs.repository }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Install FlashInfer and the cuDNN-FE preview wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$OUT"
+          "$QUALIFY_PYTHON" -m pip install -q --no-deps --no-build-isolation -e .
+          "$QUALIFY_PYTHON" scripts/infra/install_cudnn_frontend_preview.py \
+            --python "$QUALIFY_PYTHON" ${FE_TAG:+--tag "$FE_TAG"} --record "$OUT/cudnn_frontend.json"
+          "$QUALIFY_PYTHON" -c "import torch; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability())" | tee "$OUT/device.txt"
+      - name: Run the cuDNN batch-invariant attention tests
+        run: >-
+          "$QUALIFY_PYTHON" -m pytest -q -rs
+          tests/attention/test_batch_invariant_attention_cudnn.py
+          --junitxml "$OUT/junit.xml" 2>&1 | tee "$OUT/pytest.log";
+          exit "${PIPESTATUS[0]}"
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo "cuDNN-FE: $(cat "$OUT/cudnn_frontend.json" 2>/dev/null)"
+            echo "GPU: $(cat "$OUT/device.txt" 2>/dev/null)"
+            tail -1 "$OUT/pytest.log" 2>/dev/null
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cudnn-bi-${{ github.run_id }}
+          path: ${{ runner.temp }}/cudnn-bi-qualification
+          if-no-files-found: error
