@@ -81,11 +81,13 @@ class MoERunner(TunableRunner):
         num_fused_shared_experts: int = 0,
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
         localized_sm_count: int = 0,
+        split_gemm1_lora_delta: bool = False,
     ):
         self.moe_op = moe_op
         # SMs per locality domain when the GEMMs run localized (uGPU); 0 otherwise. A
         # localized launch runs each GEMM at half its shape, so it has its own tactics.
         self.localized_sm_count = int(localized_sm_count)
+        self.split_gemm1_lora_delta = split_gemm1_lora_delta
         self.num_local_experts = num_local_experts
         self.top_k = top_k
         self.num_fused_shared_experts = num_fused_shared_experts or 0
@@ -122,7 +124,7 @@ class MoERunner(TunableRunner):
         # entry and clobber / mis-serve each other. Mirrors the CUTLASS
         # MoERunner in get_cutlass_fused_moe_module. Enums -> int keeps the
         # key JSON-round-trippable for the store's in-memory preload.
-        return (
+        extras = (
             type(self.moe_op).__name__,
             int(self.top_k),
             int(self.num_local_experts),
@@ -140,6 +142,12 @@ class MoERunner(TunableRunner):
             bool(self.use_packed_weights),
             bool(self.use_per_token_scaling),
             int(self.localized_sm_count),
+        )
+        # Keep existing keys for the fused path. Split FC1 profiles different kernels.
+        return (
+            extras + ("split_gemm1_lora_delta",)
+            if self.split_gemm1_lora_delta
+            else extras
         )
 
     def _make_tuning_config(
@@ -698,6 +706,7 @@ class MoERunner(TunableRunner):
                 # captures because the public op leaves it out of the kwargs it
                 # passes to the tuner.
                 list(kwargs.get("fc2_input_out") or ()),
+                self.split_gemm1_lora_delta,
             )
             if prepare_da_body or da_routing_metadata:
                 return list(result)

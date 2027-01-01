@@ -14,8 +14,12 @@
  * limitations under the License.
  */
 
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 #include "flashinfer/exception.h"
 #include "flashinfer/trtllm/batched_gemm/KernelRunner.h"
@@ -28,6 +32,7 @@
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/nvfp4Recipe.h"
 #include "tensorrt_llm/kernels/quantization.h"
+#include "tensorrt_llm/kernels/quantization_utils.cuh"
 
 TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
@@ -430,8 +435,196 @@ std::vector<int64_t> Runner::getPassingConfigIndices() const {
 }  // namespace Gemm2
 
 namespace MoE {
-
 namespace {
+
+// The two GEMMs can select different configurations for their respective shapes.
+bool splitUses128Rows(btg::SfLayout layout) {
+  FLASHINFER_CHECK(layout == btg::SfLayout::R8c4 || layout == btg::SfLayout::R128c4,
+                   "Unexpected scale layout for the split FC1 token operand");
+  return layout == btg::SfLayout::R128c4;
+}
+
+__device__ inline int64_t sfOffset(int32_t row, int32_t kVec, int32_t numKVecs, bool r128) {
+  return r128 ? get_sf_out_offset_128x4(row, kVec, numKVecs)
+              : get_sf_out_offset_8x4(row, kVec, numKVecs);
+}
+
+// Both kernels sit between PDL-launched GEMMs: wait for the producer before the first dependent
+// read, and release the consumer once the last store is issued.
+__device__ inline void pdlWait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaGridDependencySynchronize();
+#endif
+}
+
+__device__ inline void pdlLaunchDependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+constexpr int32_t kSplitPermuteVecsPerThread = 2;
+
+// Routing writes the permuted index maps only for real rows: those below their CTA's MN limit.
+// Padding rows keep stale indices, so they are skipped; each GEMM row depends only on its own input
+// row and finalize reads real rows only.
+__device__ inline bool isRealPermutedRow(int32_t row, int32_t const* ctaIdxXyToMnLimit,
+                                         int32_t tileTokensDim) {
+  return row < ctaIdxXyToMnLimit[row / tileTokensDim];
+}
+
+// Persistent CTAs stride over permuted rows: gather each token's MXFP8 row and its linear scale
+// factors into expert order for the non-routed FC1 GEMM.
+__global__ void splitGemm1PermuteKernel(uint8_t const* hidden, uint8_t const* hiddenSf,
+                                        int32_t const* permutedIdxToTokenIdx,
+                                        int32_t const* totalNumPaddedTokens,
+                                        int32_t const* ctaIdxXyToMnLimit, int32_t tileTokensDim,
+                                        int32_t hiddenSize, bool r128, uint8_t* out,
+                                        uint8_t* outSf) {
+  pdlWait();
+  int32_t const numRows = totalNumPaddedTokens[0];
+  for (int32_t row = blockIdx.x; row < numRows; row += gridDim.x) {
+    if (!isRealPermutedRow(row, ctaIdxXyToMnLimit, tileTokensDim)) continue;
+    int32_t const token = permutedIdxToTokenIdx[row];
+    int32_t const numVecs = hiddenSize / 32;
+    auto* dst = reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * hiddenSize);
+    auto const* src =
+        reinterpret_cast<uint4 const*>(hidden + static_cast<int64_t>(token) * hiddenSize);
+    int32_t const numChunks = hiddenSize / 16;
+    for (int32_t i0 = threadIdx.x; i0 < numChunks; i0 += blockDim.x * kSplitPermuteVecsPerThread) {
+      uint4 chunk[kSplitPermuteVecsPerThread];
+#pragma unroll
+      for (int32_t j = 0; j < kSplitPermuteVecsPerThread; ++j) {
+        int32_t const i = i0 + j * blockDim.x;
+        chunk[j] = i < numChunks ? src[i] : make_uint4(0, 0, 0, 0);
+      }
+#pragma unroll
+      for (int32_t j = 0; j < kSplitPermuteVecsPerThread; ++j) {
+        int32_t const i = i0 + j * blockDim.x;
+        if (i < numChunks) dst[i] = chunk[j];
+      }
+    }
+    // Four k-vectors per store: contiguous in the linear source and in either swizzled destination.
+    auto const* srcSf =
+        reinterpret_cast<uint32_t const*>(hiddenSf + static_cast<int64_t>(token) * numVecs);
+    for (int32_t v4 = threadIdx.x; v4 < numVecs / 4; v4 += blockDim.x) {
+      *reinterpret_cast<uint32_t*>(outSf + sfOffset(row, 4 * v4, numVecs, r128)) = srcSf[v4];
+    }
+  }
+  pdlLaunchDependents();
+}
+
+constexpr int32_t kSplitActEltsPerThread = 16;
+
+// Persistent CTAs stride over permuted rows. The plain FC1 output holds (up, gate) pairwise
+// interleaved, which is the gated-activation weight row reorder; add the Mn bias ([up | gate] per
+// expanded row), apply the gated SwiGLU as the fused epilogue does, and write FC2's MXFP8 input
+// with the selected GEMM2 scale layout.
+__global__ void splitGemm1ActivationKernel(__nv_bfloat16 const* preact, __nv_bfloat16 const* bias,
+                                           int32_t const* permutedIdxToBiasRowIdx,
+                                           int32_t const* totalNumPaddedTokens,
+                                           int32_t const* ctaIdxXyToBatchIdx,
+                                           int32_t const* ctaIdxXyToMnLimit, int32_t tileTokensDim,
+                                           float const* alphaPtr, float const* betaPtr,
+                                           float const* clampLimitPtr, int32_t intermediateSize,
+                                           bool r128, uint8_t* out, uint8_t* outSf) {
+  constexpr int32_t kVecs = kSplitActEltsPerThread * 2 / 8;  // uint4 of BF16 per pre-activation
+  constexpr int32_t kLanesPerSf = 32 / kSplitActEltsPerThread;
+  pdlWait();
+  int32_t const numRows = totalNumPaddedTokens[0];
+  for (int32_t row = blockIdx.x; row < numRows; row += gridDim.x) {
+    if (!isRealPermutedRow(row, ctaIdxXyToMnLimit, tileTokensDim)) continue;
+    int32_t const biasRow = permutedIdxToBiasRowIdx[row];
+    int32_t const expert = ctaIdxXyToBatchIdx[row / tileTokensDim];
+    bool const clamp = clampLimitPtr != nullptr;
+    float const limit = clamp ? clampLimitPtr[expert] : 0.0f;
+    float const alpha = alphaPtr != nullptr ? alphaPtr[expert] : 1.0f;
+    float const beta = betaPtr != nullptr ? betaPtr[expert] : 0.0f;
+    int32_t const numVecs = intermediateSize / 32;
+    __nv_bfloat16 const* preactRow = preact + static_cast<int64_t>(row) * 2 * intermediateSize;
+    __nv_bfloat16 const* biasRowPtr = bias + static_cast<int64_t>(biasRow) * 2 * intermediateSize;
+    for (int32_t j0 = threadIdx.x * kSplitActEltsPerThread; j0 < intermediateSize;
+         j0 += blockDim.x * kSplitActEltsPerThread) {
+      alignas(16) __nv_bfloat16 pre[2 * kSplitActEltsPerThread];
+      alignas(16) __nv_bfloat16 upBias[kSplitActEltsPerThread];
+      alignas(16) __nv_bfloat16 gateBias[kSplitActEltsPerThread];
+#pragma unroll
+      for (int32_t v = 0; v < kVecs; ++v) {
+        reinterpret_cast<uint4*>(pre)[v] = reinterpret_cast<uint4 const*>(preactRow + 2 * j0)[v];
+      }
+#pragma unroll
+      for (int32_t v = 0; v < kVecs / 2; ++v) {
+        reinterpret_cast<uint4*>(upBias)[v] = reinterpret_cast<uint4 const*>(biasRowPtr + j0)[v];
+        reinterpret_cast<uint4*>(gateBias)[v] =
+            reinterpret_cast<uint4 const*>(biasRowPtr + intermediateSize + j0)[v];
+      }
+      float y[kSplitActEltsPerThread];
+      float amax = 0.0f;
+#pragma unroll
+      for (int32_t i = 0; i < kSplitActEltsPerThread; ++i) {
+        float up = __bfloat162float(pre[2 * i]) + __bfloat162float(upBias[i]);
+        float gate = __bfloat162float(pre[2 * i + 1]) + __bfloat162float(gateBias[i]);
+        if (clamp) {
+          gate = fminf(gate, limit);
+          up = fmaxf(fminf(up, limit), -limit);
+        }
+        y[i] = gate / (1.0f + expf(-alpha * gate)) * (up + beta);
+        amax = fmaxf(amax, fabsf(y[i]));
+      }
+      // Adjacent lanes own the two halves of one 32-value MX block.
+      static_assert(kLanesPerSf == 2);
+      unsigned const pairMask = 3u << (threadIdx.x & 30);
+      amax = fmaxf(amax, __shfl_xor_sync(pairMask, amax, 1));
+      // Round the block scale up to a power of two to cover the E4M3 range.
+      uint32_t const sfExp = static_cast<uint32_t>(
+          __nv_cvt_float_to_e8m0(amax * (1.0f / 448.0f), __NV_SATFINITE, cudaRoundPosInf));
+      float const invScale = ldexpf(1.0f, 127 - static_cast<int>(sfExp));
+      alignas(16) __nv_fp8x2_storage_t packed[kSplitActEltsPerThread / 2];
+#pragma unroll
+      for (int32_t i = 0; i < kSplitActEltsPerThread / 2; ++i) {
+        packed[i] = __nv_cvt_float2_to_fp8x2(
+            make_float2(y[2 * i] * invScale, y[2 * i + 1] * invScale), __NV_SATFINITE, __NV_E4M3);
+      }
+      *reinterpret_cast<uint4*>(out + static_cast<int64_t>(row) * intermediateSize + j0) =
+          *reinterpret_cast<uint4 const*>(packed);
+      if (threadIdx.x % kLanesPerSf == 0) {
+        outSf[sfOffset(row, j0 / 32, numVecs, r128)] = static_cast<uint8_t>(sfExp);
+      }
+    }
+  }
+  pdlLaunchDependents();
+}
+
+// Launch with programmatic stream serialization when the surrounding GEMMs use PDL.
+template <typename... KernelArgs, typename... Args>
+void launchSplitKernel(void (*kernel)(KernelArgs...), int32_t blocks, int32_t threads,
+                       cudaStream_t stream, bool enablePdl, Args... args) {
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(blocks);
+  config.blockDim = dim3(threads);
+  config.stream = stream;
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = enablePdl;
+  config.attrs = &attribute;
+  config.numAttrs = 1;
+  auto const status = cudaLaunchKernelEx(&config, kernel, static_cast<KernelArgs>(args)...);
+  FLASHINFER_CHECK(status == cudaSuccess,
+                   "Split FC1 kernel launch failed: ", cudaGetErrorString(status));
+}
+
+// The non-routed runner shares Gemm2's operand dtypes; reuse the MoE tactic's FC2 cubin for FC1's
+// shape when it accepts it.
+int32_t splitGemm1ConfigIndex(Gemm2::Runner const& gemm2, int64_t gemm2Config, int32_t topK,
+                              int32_t hiddenSize, int32_t intermediateSize, int32_t numLocalExperts,
+                              int32_t numTokens) {
+  if (gemm2.isValidConfigIndex(static_cast<int32_t>(gemm2Config), topK, 2 * intermediateSize,
+                               hiddenSize, numLocalExperts, numTokens)) {
+    return static_cast<int32_t>(gemm2Config);
+  }
+  return gemm2.getDefaultValidConfigIndex(topK, 2 * intermediateSize, hiddenSize, numLocalExperts,
+                                          numTokens);
+}
 
 // GEMM2's N dimension, i.e. the row width of the gemm2_output workspace.
 //
@@ -625,6 +818,17 @@ std::tuple<int32_t, int32_t> Runner::getWorkspaceSizeInBytes(MoERunnerArgs const
   auto workspace_size_fc2 = static_cast<int32_t>(
       mGemm2.getWorkspaceSizeInBytes(totalExpertsPerToken, gemm2HiddenSize, args.intermediate_size,
                                      totalLocalExperts, args.num_tokens, config.gemm2Config));
+  if (args.split_gemm1_mn_bias) {
+    int32_t const plainConfig =
+        splitGemm1ConfigIndex(mGemm2, config.gemm2Config, totalExpertsPerToken, args.hidden_size,
+                              args.intermediate_size, totalLocalExperts, args.num_tokens);
+    auto const bytes = mGemm2.getWorkspaceSizeInBytes(
+        totalExpertsPerToken, 2 * args.intermediate_size, args.hidden_size, totalLocalExperts,
+        args.num_tokens, plainConfig);
+    FLASHINFER_CHECK(bytes <= std::numeric_limits<int32_t>::max(),
+                     "Split FC1 workspace size exceeds int32");
+    workspace_size_fc1 = static_cast<int32_t>(bytes);
+  }
   return std::make_tuple(workspace_size_fc1, workspace_size_fc2);
 }
 
@@ -723,18 +927,67 @@ void Runner::run(MoERunnerArgs const& args, MoEWorkspace const& workspace, int d
   float* const gemm1Alpha = useUnfusedActivation ? nullptr : args.gemm1_alpha;
   float* const gemm1Beta = useUnfusedActivation ? nullptr : args.gemm1_beta;
   float* const gemm1ClampLimit = useUnfusedActivation ? nullptr : args.gemm1_clamp_limit;
-  mPermuteGemm1.run(
-      args.hidden_states, hidden_states_scale_linear, args.gemm1_weights, args.gemm1_weights_scale,
-      args.gemm1_per_channel_weight_scale == nullptr ? workspace.token_scales
-                                                     : args.hidden_states_scale,
-      args.gemm1_per_channel_weight_scale, args.output1_scales_scalar,
-      args.output1_scales_gate_scalar, args.gemm1_bias, gemm1Alpha, gemm1Beta, gemm1ClampLimit,
-      permutedIdxToBiasRowIdx, workspace.gemm1_output, workspace.gemm1_output_scale,
-      totalExpertsPerToken, args.hidden_size, args.intermediate_size, totalLocalExperts,
-      args.num_tokens, workspace.permuted_idx_to_token_idx, workspace.num_non_exiting_ctas,
-      workspace.total_num_padded_tokens, workspace.cta_idx_xy_to_batch_idx,
-      workspace.cta_idx_xy_to_mn_limit, workspace.bmm1_workspace, args.mUseRoutingScalesOnInput,
-      device, stream, config.gemm1Config, enable_pdl, validHiddenSize, validIntermediateSize);
+  if (args.split_gemm1_mn_bias) {
+    int32_t const plainConfig =
+        splitGemm1ConfigIndex(mGemm2, config.gemm2Config, totalExpertsPerToken, args.hidden_size,
+                              args.intermediate_size, totalLocalExperts, args.num_tokens);
+    bool const input128 = splitUses128Rows(mGemm2.mRunner.getSfLayoutB(plainConfig));
+    bool const output128 = splitUses128Rows(mGemm2.mRunner.getSfLayoutB(config.gemm2Config));
+    int32_t smCount = 0;
+    FLASHINFER_CHECK(
+        cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, device) == cudaSuccess,
+        "cudaDeviceGetAttribute failed");
+    // Use the device's live row count in both kernels, including empty local routes.
+    int32_t const blocks = std::max(1, std::min(workspace.total_max_padded_tokens, 16 * smCount));
+    int32_t const permuteThreads =
+        std::min(1024, std::max(32, args.hidden_size / (16 * kSplitPermuteVecsPerThread)));
+    launchSplitKernel(splitGemm1PermuteKernel, blocks, permuteThreads, stream, enable_pdl,
+                      static_cast<uint8_t const*>(args.hidden_states),
+                      static_cast<uint8_t const*>(args.hidden_states_scale),
+                      static_cast<int32_t const*>(workspace.permuted_idx_to_token_idx),
+                      static_cast<int32_t const*>(workspace.total_num_padded_tokens),
+                      static_cast<int32_t const*>(workspace.cta_idx_xy_to_mn_limit),
+                      mGemm2.mTileTokensDim, args.hidden_size, input128,
+                      static_cast<uint8_t*>(workspace.permuted_hidden_states),
+                      reinterpret_cast<uint8_t*>(workspace.permuted_hidden_states_scale));
+    mGemm2.run(workspace.permuted_hidden_states, workspace.permuted_hidden_states_scale,
+               args.gemm1_weights, args.gemm1_weights_scale, /*perTokenScales*/ nullptr,
+               /*perChannelScales*/ nullptr, /*outputScalesScalar*/ nullptr, /*ptrBias*/ nullptr,
+               workspace.activation_output, /*outputScale*/ nullptr, totalExpertsPerToken,
+               2 * args.intermediate_size, args.hidden_size, totalLocalExperts, args.num_tokens,
+               workspace.num_non_exiting_ctas, workspace.total_num_padded_tokens,
+               workspace.cta_idx_xy_to_batch_idx, workspace.cta_idx_xy_to_mn_limit,
+               workspace.bmm1_workspace, device, stream, plainConfig, enable_pdl,
+               /*validIntermediateSize*/ -1, /*validHiddenSize*/ -1);
+    int32_t const activationThreads =
+        std::min(1024, std::max(32, args.intermediate_size / kSplitActEltsPerThread));
+    launchSplitKernel(splitGemm1ActivationKernel, blocks, activationThreads, stream, enable_pdl,
+                      static_cast<__nv_bfloat16 const*>(workspace.activation_output),
+                      static_cast<__nv_bfloat16 const*>(args.gemm1_bias),
+                      static_cast<int32_t const*>(permutedIdxToBiasRowIdx),
+                      static_cast<int32_t const*>(workspace.total_num_padded_tokens),
+                      static_cast<int32_t const*>(workspace.cta_idx_xy_to_batch_idx),
+                      static_cast<int32_t const*>(workspace.cta_idx_xy_to_mn_limit),
+                      mGemm2.mTileTokensDim, static_cast<float const*>(gemm1Alpha),
+                      static_cast<float const*>(gemm1Beta),
+                      static_cast<float const*>(gemm1ClampLimit), args.intermediate_size, output128,
+                      static_cast<uint8_t*>(workspace.gemm1_output),
+                      reinterpret_cast<uint8_t*>(workspace.gemm1_output_scale));
+  } else {
+    mPermuteGemm1.run(
+        args.hidden_states, hidden_states_scale_linear, args.gemm1_weights,
+        args.gemm1_weights_scale,
+        args.gemm1_per_channel_weight_scale == nullptr ? workspace.token_scales
+                                                       : args.hidden_states_scale,
+        args.gemm1_per_channel_weight_scale, args.output1_scales_scalar,
+        args.output1_scales_gate_scalar, args.gemm1_bias, gemm1Alpha, gemm1Beta, gemm1ClampLimit,
+        permutedIdxToBiasRowIdx, workspace.gemm1_output, workspace.gemm1_output_scale,
+        totalExpertsPerToken, args.hidden_size, args.intermediate_size, totalLocalExperts,
+        args.num_tokens, workspace.permuted_idx_to_token_idx, workspace.num_non_exiting_ctas,
+        workspace.total_num_padded_tokens, workspace.cta_idx_xy_to_batch_idx,
+        workspace.cta_idx_xy_to_mn_limit, workspace.bmm1_workspace, args.mUseRoutingScalesOnInput,
+        device, stream, config.gemm1Config, enable_pdl, validHiddenSize, validIntermediateSize);
+  }
 
   // We do not fuse activation with FC1 for DeepSeek FP8 due to the weights shuffling constraint.
   void* gemm2_input = workspace.gemm1_output;

@@ -3977,6 +3977,7 @@ def _build_trtllm_moe_namespace(module):
         hidden_states_scale_layout: Optional[int],
         nvfp4_4over6_code: int,
         localized_sm_count: int,
+        split_gemm1_lora_delta: bool = False,
     ) -> Tuple["TrtllmMoERunner", TuningConfig]:
         """The FP4 runner and tuning config: with the inputs, they key the call's tactic."""
         hidden_states = moe_inputs.hidden_states
@@ -4014,6 +4015,7 @@ def _build_trtllm_moe_namespace(module):
             num_fused_shared_experts=num_fused_shared_experts,
             nvfp4_4over6_code=nvfp4_4over6_code,
             localized_sm_count=localized_sm_count,
+            split_gemm1_lora_delta=split_gemm1_lora_delta,
         )
         tuning_config = moe_runner._make_tuning_config(
             moe_inputs,
@@ -4200,6 +4202,7 @@ def _build_trtllm_moe_namespace(module):
         localized_streams: Optional[List[int]] = None,
         localized_sm_count: int = 0,
         fc2_input_out: Optional[List[torch.Tensor]] = None,
+        split_gemm1_lora_delta: bool = False,
     ) -> List[torch.Tensor]:
         localized_weights = list(localized_weights or [])
         localized_streams = list(localized_streams or [])
@@ -4316,6 +4319,7 @@ def _build_trtllm_moe_namespace(module):
             hidden_states_scale_layout=hidden_states_scale_layout,
             nvfp4_4over6_code=nvfp4_4over6_code,
             localized_sm_count=localized_sm_count if localized_weights else 0,
+            split_gemm1_lora_delta=split_gemm1_lora_delta,
         )
 
         runner_kwargs = {
@@ -4429,6 +4433,7 @@ def _build_trtllm_moe_namespace(module):
                 localized_streams,
                 localized_sm_count if localized_weights else 0,
                 [] if fc2_input_out is None else list(fc2_input_out),
+                split_gemm1_lora_delta,
             )
             # FP4 always borrows the caller's topk_weights buffer (the launcher has
             # no allocate branch), so it is always the source for expert_weights.
@@ -4550,6 +4555,7 @@ def _build_trtllm_moe_namespace(module):
         localized_streams: Optional[List[int]] = None,
         localized_sm_count: int = 0,
         fc2_input_out: Optional[List[torch.Tensor]] = None,
+        split_gemm1_lora_delta: bool = False,
     ):
         # Acknowledge mutation-only and fallback-only controls without executing the native op.
         _ = routing_replay_out, valid_intermediate_size
@@ -4567,7 +4573,7 @@ def _build_trtllm_moe_namespace(module):
         _check_valid_hidden_size_supports_finalize(
             valid_hidden_size, do_finalize, hidden_size
         )
-        return _fake_trtllm_moe_output(
+        result = _fake_trtllm_moe_output(
             hidden_states,
             hidden_size=_infer_trtllm_moe_output_hidden_size(
                 hidden_size, valid_hidden_size
@@ -4583,6 +4589,10 @@ def _build_trtllm_moe_namespace(module):
             gemm1_lora_delta=gemm1_lora_delta,
             num_fused_shared_experts=num_fused_shared_experts,
         )
+        if split_gemm1_lora_delta:
+            # The LoRA auxiliary output holds the MXFP8 bytes consumed by FC2.
+            result[-1] = torch.empty_like(result[-1], dtype=torch.uint8)
+        return result
 
     @register_custom_op(
         "flashinfer::trtllm_mxint4_block_scale_moe",
@@ -8207,6 +8217,8 @@ def trtllm_fp4_block_scale_routed_moe(
     localized_streams: Optional[List[Any]] = None,
     localized_sm_count: Optional[int] = None,
     fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    *,
+    split_gemm1_lora_delta: bool = False,
 ) -> List[torch.Tensor]:
     """FP4 block scale MoE operation with pre-computed routing.
 
@@ -8350,6 +8362,20 @@ def trtllm_fp4_block_scale_routed_moe(
         ``[num_tokens, top_k, 2 * intermediate_size]``, ``bfloat16``.  When
         set it is added to FC1 before the fused gated activation and the
         post-activation FC1 output is appended to the return list.
+    split_gemm1_lora_delta : bool
+        If true, gather tokens in expert order and compute FC1 into a BF16
+        buffer. A separate kernel adds ``gemm1_lora_delta``, applies SwiGLU
+        and quantizes the result to MXFP8 for FC2. Rounding FC1 to BF16
+        before adding the delta can change the result relative to the fused
+        path. The extra buffers hold a copy of the routed inputs, their
+        block scales and two BF16 values per intermediate column and padded
+        route. The return list is unchanged.
+
+        Requires MXFP8 inputs, MXFP4 weights, a BF16 delta and unpadded
+        hidden and intermediate sizes divisible by 128. The batch must be
+        nonempty, with contiguous inputs, scales and delta. Uses ordinary
+        precomputed routing with per-call workspace and no shared experts.
+        Defaults to ``False`` (fused FC1). Tune the two modes separately.
     hidden_states_scale_layout : Optional[flashinfer.tllm_enums.SfLayout]
         Layout of ``hidden_states_scale``.  See
         :func:`trtllm_fp4_block_scale_moe` — validation only, linear layout
@@ -8469,6 +8495,44 @@ def trtllm_fp4_block_scale_routed_moe(
         Return shape depends on ``do_finalize`` and ``gemm1_lora_delta``;
         see :func:`trtllm_bf16_routed_moe` for the table.
     """
+    if split_gemm1_lora_delta:
+        if hidden_states.shape[0] == 0:
+            raise ValueError("split_gemm1_lora_delta requires a nonempty batch")
+        if gemm1_lora_delta is None or gemm1_bias is not None:
+            raise ValueError(
+                "split_gemm1_lora_delta requires gemm1_lora_delta and no gemm1_bias"
+            )
+        if (
+            hidden_states.dtype != torch.float8_e4m3fn
+            or hidden_states_scale is None
+            or hidden_states_scale.numel() * 32 != hidden_states.numel()
+            or gemm1_weights.dtype != torch.uint8
+            or gemm1_weights_scale.numel() * 16 != gemm1_weights.numel()
+            or gemm2_weights.dtype != torch.uint8
+            or gemm2_weights_scale.numel() * 16 != gemm2_weights.numel()
+            or per_token_scale is not None
+            or activation_type != ActivationType.Swiglu
+        ):
+            raise ValueError("split_gemm1_lora_delta requires MXFP8 x MXFP4 SwiGLU")
+        if (
+            valid_hidden_size is not None
+            or valid_intermediate_size is not None
+            or hidden_states.shape[-1] % 128
+            or intermediate_size % 128
+        ):
+            raise ValueError(
+                "split_gemm1_lora_delta requires unpadded dimensions divisible by 128"
+            )
+        if (
+            routing_metadata is not None
+            or num_fused_shared_experts
+            or localized_weights is not None
+            or workspace_buffer is not None
+            or fc2_input_out is not None
+        ):
+            raise ValueError(
+                "split_gemm1_lora_delta requires ordinary routed MoE with per-call workspace"
+            )
     # Reject an unhonorable pinned recipe before any device work.
     nvfp4_4over6_code_value = _trtllm_fp4_nvfp4_4over6_code(
         nvfp4_4over6, per_token_scale, hidden_states
@@ -8483,6 +8547,8 @@ def trtllm_fp4_block_scale_routed_moe(
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
+        if split_gemm1_lora_delta:
+            raise ValueError("split_gemm1_lora_delta is unavailable on SM8x")
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
         return _trtllm_fp4_block_scale_routed_sm80(locals())
@@ -8566,6 +8632,7 @@ def trtllm_fp4_block_scale_routed_moe(
         localized_streams=localized[1],
         localized_sm_count=localized[2],
         fc2_input_out=fc2_input_out,
+        split_gemm1_lora_delta=split_gemm1_lora_delta,
     )
 
 
@@ -9366,9 +9433,10 @@ def _trtllm_fused_moe_workspace_size_impl(
         )  # fmt: skip
     # Every entry point ends with (workspace_buffer, query_workspace_size); the FP4
     # entry additionally takes the 4over6 recipe code, the (empty) localization
-    # arguments and fc2_input_out, the BF16 and FP8 block-scale entries num_active_tokens.
+    # arguments, fc2_input_out and split_gemm1_lora_delta. The BF16 and FP8
+    # block-scale entries take num_active_tokens.
     tail: Tuple[Any, ...] = (
-        (NVFP4_4OVER6_CODE_FROM_ENV, [], [], 0, [])
+        (NVFP4_4OVER6_CODE_FROM_ENV, [], [], 0, [], False)
         if fn is moe_op.trtllm_fp4_block_scale_moe
         else (None,)
         if fn in (moe_op.trtllm_bf16_moe, moe_op.trtllm_fp8_block_scale_moe)

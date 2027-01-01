@@ -344,6 +344,10 @@ def _make_wrapper(
     def wrapper(*args, **kwargs):
         try:
             namespace = build_namespace(args, kwargs)
+            if namespace.get("split_gemm1_lora_delta"):
+                # The split path rounds FC1 to BF16 before adding the LoRA delta.
+                bump_stat(fi_api, "fallback_split_gemm1_lora_delta")
+                return original(*args, **kwargs)
             if namespace.get("batch_invariant"):
                 # The batch-invariant mode fixes the call's dataflow to its class; a registered solution is another
                 # kernel, so the original call stands.
