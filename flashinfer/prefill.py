@@ -9166,6 +9166,20 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 "before capture, or use backend='auto' or an explicit "
                 "'cudnn'/'fa2' if you need to re-plan"
             )
+        if (
+            self.is_cuda_graph_enabled
+            and self._requested_backend == "cutlass"
+            and any(
+                buf.dtype != torch.int32
+                for buf in (self._qo_indptr_buf, self._kv_indptr_buf)
+            )
+        ):
+            # A captured kernel reads the registered buffers, so a converted copy
+            # would go stale. Reject here as well, before any plan state exists.
+            raise ValueError(
+                "the cutlass backend reads qo_indptr/kv_indptr as int32; "
+                "pass int32 indptr buffers in CUDA-graph mode"
+            )
 
         self._qo_indptr_last = int(qo_indptr_host[-1])
         total_num_rows = self._qo_indptr_last
@@ -9855,6 +9869,14 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._stage_cudnn_one_wave(create=False)
 
         if self._backend == "cutlass":
+            if any(
+                buf.dtype != torch.int32
+                for buf in (self._qo_indptr_buf, self._kv_indptr_buf)
+            ):
+                # The plan and run kernels both read these buffers as int32. Only
+                # eager mode gets here, CUDA-graph mode rejects other dtypes above.
+                self._qo_indptr_buf = self._qo_indptr_buf.to(torch.int32)
+                self._kv_indptr_buf = self._kv_indptr_buf.to(torch.int32)
             # In CUDA-graph mode only the first plan reaches here: a re-plan is
             # refused above, before the indptr copies, because the captured
             # graph would keep the previous work-index buffers and max_qo_len.
@@ -10982,6 +11004,10 @@ def fmha_varlen(
         False,  # use_logits_soft_cap
         q.device,
     )
+
+    # The kernels read the offsets as int32, whatever the dtype of the tensors.
+    qo_segment_offsets = qo_segment_offsets.to(torch.int32)
+    kv_segment_offsets = kv_segment_offsets.to(torch.int32)
 
     nnz_qo, num_qo_heads, head_dim_qk = q.shape
     nnz_kv, num_kv_heads, head_dim_vo = v.shape
