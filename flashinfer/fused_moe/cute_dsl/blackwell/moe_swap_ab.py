@@ -103,6 +103,7 @@ def _run_blockscaled_gemm(
     pdl_signal_at,
     use_dynamic_scheduler,
     sm_count=None,
+    pre_fc2_routing=False,
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
 ):
@@ -228,6 +229,7 @@ def _run_blockscaled_gemm(
         sf_dtype,
         sf_vec_size,
         output_sf_ptr is not None,
+        pre_fc2_routing,
         norm_const_ptr is not None,
         scale_dtype,
         channels,
@@ -340,8 +342,18 @@ def _run_blockscaled_gemm(
                 swiglu_limit=swiglu_limit,
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
-                use_per_token_scale=per_token_scale_ptr is not None,
+                use_per_token_scale=per_token_scale_ptr is not None
+                and not pre_fc2_routing,
+                pre_fc2_routing=pre_fc2_routing,
                 use_fused_finalize=use_fused_finalize,
+                vectorize_finalize=(
+                    use_fused_finalize
+                    and output_dtype is cutlass.BFloat16
+                    and native_mma_k == 64
+                    and sf_vec_size == 16
+                    and route_tile >= 32
+                    and get_compute_capability(activation.device) == (10, 7)
+                ),
                 enable_pdl=enable_pdl,
                 max_active_clusters=max_active_clusters,
             )
@@ -475,8 +487,13 @@ def launch_gather_gemm(
     gated: bool = True,
     k_steps: Optional[int] = None,
     use_dynamic_scheduler: bool = True,
+    routing_weights: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Gather input inside FC1 with the swap-AB weight layout."""
+    """Gather input inside FC1 with the swap-AB weight layout.
+
+    With routing_weights, apply the weight after BF16-rounded ClampedRelu2
+    and before quantization. Pair this with unit_token_scales in FC2.
+    """
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
     if a.dtype == torch.uint8:
         reduction = a.shape[1] * 2
@@ -538,6 +555,40 @@ def launch_gather_gemm(
     validate_cute_dsl_moe_clamped_relu2_config(
         normalized_activation_type, clamped_relu2_limit, a.device
     )
+
+    if routing_weights is not None:
+        if (
+            normalized_activation_type != ActivationType.ClampedRelu2
+            or a_per_token_scale is not None
+            or not quantize_output
+            or a_dtype != "float4_e2m1fn"
+            or b_dtype != a_dtype
+            or c_dtype != a_dtype
+            or sf_dtype != "float8_e4m3fn"
+            or sf_vec_size != 16
+        ):
+            raise ValueError(
+                "Pre-FC2 weighting requires NVFP4 ClampedRelu2 without per-token scales"
+            )
+        if (
+            routing_weights.shape != (a.shape[0], topk)
+            or routing_weights.dtype != torch.float32
+            or routing_weights.device != a.device
+            or not routing_weights.is_contiguous()
+        ):
+            raise ValueError(
+                "routing_weights must contain one contiguous FP32 value per route"
+            )
+        if (
+            global_scale is None
+            or global_scale.dtype != torch.float32
+            or global_scale.device != a.device
+            or global_scale.numel() != b.shape[0]
+            or not global_scale.is_contiguous()
+        ):
+            raise ValueError(
+                "Pre-FC2 weighting requires one contiguous FP32 scale per local expert"
+            )
 
     n = b.shape[1]
     intermediate_size = n // (2 if gated else 1)
@@ -626,7 +677,10 @@ def launch_gather_gemm(
         mn_limit=tile_idx_to_mn_limit,
         num_tiles=num_non_exiting_tiles,
         token_final_scales=None,
-        per_token_scale=a_per_token_scale,
+        per_token_scale=a_per_token_scale
+        if routing_weights is None
+        else routing_weights,
+        pre_fc2_routing=routing_weights is not None,
         num_tokens=a.shape[0],
         top_k=topk,
         mma_tiler_mn=mma_tiler_mn,
@@ -683,11 +737,13 @@ def launch_finalize_gemm(
     use_fused_finalize: bool = True,
     k_steps: Optional[int] = None,
     use_dynamic_scheduler: bool = True,
+    unit_token_scales: bool = False,
 ) -> torch.Tensor:
     """Launch FC2 with padded routed rows or fused atomic finalize.
 
     Unfused output has one row per entry in ``permuted_idx_to_expanded_idx``;
-    fused output has one row per token.
+    fused output has one row per token. With unit_token_scales the routing
+    tensor supplies only the shape because FC1 already applied the weights.
     """
     _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps)
     a_dtype_cutlass = get_cutlass_dtype(a_dtype)
@@ -745,7 +801,7 @@ def launch_finalize_gemm(
         expert_idx=tile_idx_to_expert_idx,
         mn_limit=tile_idx_to_mn_limit,
         num_tiles=num_non_exiting_tiles,
-        token_final_scales=token_final_scales,
+        token_final_scales=None if unit_token_scales else token_final_scales,
         per_token_scale=a_per_token_scale,
         num_tokens=seq_len,
         top_k=topk,

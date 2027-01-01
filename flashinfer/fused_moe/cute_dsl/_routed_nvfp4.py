@@ -47,6 +47,26 @@ _SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 _ZERO_OUTPUT_IN_GEMM1 = True
 
 
+def _pre_fc2_swap_tactic(tokens, experts, top_k, w1):
+    """Select the routing tile, FC1/FC2 channel tiles and scheduler before sorting."""
+    # Only the measured SM107 expert layout. At one token the extra
+    # output clear costs more than we save. In the skewed routing sweep, 192
+    # was the last size tested before Swap-AB regressed at 256 tokens.
+    if (
+        not 2 <= tokens <= 192
+        or experts != 512
+        or top_k != 10
+        or w1.shape != (128, 7168, 768)
+        or get_compute_capability(w1.device) != (10, 7)
+    ):
+        return None
+    if tokens <= 24:
+        return 16, 256, 128, False
+    if tokens <= 96:
+        return 16, 128, 256, True
+    return 32, 128, 256, True
+
+
 def _nvfp4_moe_with_pre_fc2_routing_weights(
     x,
     x_sf,

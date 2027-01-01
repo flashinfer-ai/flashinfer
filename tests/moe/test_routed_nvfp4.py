@@ -1253,3 +1253,71 @@ def test_pre_fc2_output_zeroing_falls_back_to_memset_above_the_size_limit(
     monkeypatch.setattr(fc1, "ZERO_OUTPUT_MAX_BYTES", nbytes - 16)
     with pytest.raises(ValueError, match="zero_output"):
         run()
+
+
+def test_sm107_pre_fc2_swap_ab_replay(gpu, monkeypatch):
+    from flashinfer.fused_moe.cute_dsl import _routed_nvfp4 as routed
+
+    if get_compute_capability(gpu) != (10, 7):
+        pytest.skip("Requires SM107")
+    tokens, hidden, intermediate = 177, 1536, 7168
+    experts, local, k = 512, 128, 10
+    torch.manual_seed(7)
+
+    def byte(*shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, dtype=torch.uint8, device=gpu)
+
+    def weight(m, n):
+        scales = byte(local * m, n // 16, lo=13, hi=24).view(torch.float8_e4m3fn)
+        return byte(local, m, n // 2), convert_sf_to_mma_layout(
+            scales, m, n, num_groups=local
+        )
+
+    w1, s1 = weight(intermediate, hidden)
+    w2, s2 = weight(hidden, intermediate)
+
+    # At most one local route makes the fused reduction deterministic.
+    ids = torch.arange(local, local + k, dtype=torch.int32, device=gpu).repeat(
+        tokens, 1
+    )
+    # Leave token zero remote and rotate the local route through every slot.
+    routes = torch.arange(tokens - 1, device=gpu)
+    ids[routes + 1, routes % k] = (routes % local).int()
+    kwargs = dict(
+        x=byte(tokens, hidden // 2),
+        x_sf=byte(tokens, hidden // 16, lo=18, hi=30).view(torch.float8_e4m3fn),
+        token_selected_experts=ids,
+        token_final_scales=torch.rand(tokens, k, device=gpu),
+        w1_weight=w1,
+        w1_weight_sf=s1,
+        w1_alpha=torch.ones(local, device=gpu),
+        fc2_input_scale=torch.linspace(16.0, 48.0, local, device=gpu),
+        w2_weight=w2,
+        w2_weight_sf=s2,
+        w2_alpha=torch.full((local,), 1 / 32, device=gpu),
+        num_experts=experts,
+        top_k=k,
+        num_local_experts=local,
+        local_expert_offset=0,
+        activation_type=ActivationType.ClampedRelu2.value,
+        clamped_relu2_limit=torch.tensor([16.0], device=gpu),
+        routing_weights_before_fc2=True,
+    )
+    out = torch.empty((tokens, hidden), device=gpu, dtype=torch.bfloat16)
+
+    with monkeypatch.context() as m:
+        m.setattr(routed, "_pre_fc2_swap_tactic", lambda *args: None)
+        ref = cute_dsl_fused_moe(**kwargs).clone()
+
+    def unexpected_gather(*args, **kwargs):
+        pytest.fail("Expected the Swap-AB gather")
+
+    monkeypatch.setattr(routed, "gather_gemm", unexpected_gather)
+    cute_dsl_fused_moe(**kwargs, moe_output=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cute_dsl_fused_moe(**kwargs, moe_output=out)
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.equal(out, ref)
+    assert torch.count_nonzero(out[0]) == 0

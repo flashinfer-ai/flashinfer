@@ -79,6 +79,10 @@ from ..common.kernel_utils import (
     tanh_f32,
     vectorized_atomic_add_fp32x2,
 )
+from .blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
+    _div_full_f32,
+    _pre_fc2_act_into,
+)
 from .custom_pipeline import PipelineUmmaAsync
 from .moe_scheduler import (
     SCHED_BROADCAST_BANK_SIZE,
@@ -563,8 +567,26 @@ def _blockscaled_atomic_add_pair(values, output, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _atomic_add_bf16x8(values, output, loc=None, ip=None):
+    """Reduce four adjacent BF16 pairs with per-element atomicity."""
+    words = cute.recast_tensor(values, cutlass.Int32)
+    llvm.inline_asm(
+        None,
+        [output.iterator.llvm_ptr, *[words[i].ir_value() for i in range(4)]],
+        "red.global.add.noftz.v4.bf16x2 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 class Sm100BlockScaledMoeEpilogue:
     """Process each CTA's 128-channel slice of a one/two-CTA GEMM."""
+
+    # Loaded from the device on the per-launch epilogue copy.
+    clamped_relu2_limit: cutlass.Float32
 
     def __init__(
         self,
@@ -585,6 +607,8 @@ class Sm100BlockScaledMoeEpilogue:
         sf_vec_size,
         sf_dtype,
         generate_sfc,
+        pre_fc2_routing,
+        vectorize_finalize=False,
     ):
         if mma_tiler_mnk[0] != 128:
             raise ValueError(
@@ -648,12 +672,14 @@ class Sm100BlockScaledMoeEpilogue:
         self.situ_linear_beta = situ_linear_beta
         self.use_per_token_scale = use_per_token_scale
         self.use_fused_finalize = use_fused_finalize
+        self.vectorize_finalize = vectorize_finalize
         self.top_k = top_k
         self.output_dtype = output_dtype
         self.final_scale_dtype = final_scale_dtype
         self.sf_vec_size = sf_vec_size
         self.sf_dtype = sf_dtype
         self.generate_sfc = generate_sfc
+        self.pre_fc2_routing = pre_fc2_routing
         self.is_mxfp8_output = (
             generate_sfc
             and output_dtype is cutlass.Float8E4M3FN
@@ -776,7 +802,15 @@ class Sm100BlockScaledMoeEpilogue:
 
     @cute.jit
     def _quantization_params(self, absmax, norm_const):
-        if cutlass.const_expr(self.is_mxfp8_output):
+        if cutlass.const_expr(self.pre_fc2_routing):
+            # Match the 128x128 gather, including the rounded block scale.
+            sf = (absmax * _div_full_f32(norm_const, cutlass.Float32(6.0))).to(
+                self.sf_dtype
+            )
+            scale = cutlass.Float32(0.0)
+            if cutlass.Float32(sf) > cutlass.Float32(0.0):
+                scale = _div_full_f32(norm_const, cutlass.Float32(sf))
+        elif cutlass.const_expr(self.is_mxfp8_output):
             # Match mxfp8_quantize's saturating round-up E8M0 code, including
             # code zero for an all-zero block. Keep raw bytes for its store.
             sf = float_to_ue8m0_fast(absmax * cutlass.Float32(1.0 / 448.0))
@@ -838,12 +872,17 @@ class Sm100BlockScaledMoeEpilogue:
         if cutlass.const_expr(self.use_fused_finalize):
             converted = cute.recast_tensor(converted, self.output_dtype)
             target = cute.recast_tensor(target, self.output_dtype)
-            for i in cutlass.range_constexpr(0, count, 2):
-                pair = cute.make_tensor(converted.iterator + i, cute.make_layout((2,)))
-                target_pair = cute.make_tensor(
-                    target.iterator + i, cute.make_layout((2,))
-                )
-                _blockscaled_atomic_add_pair(pair, target_pair)
+            # The 32-byte aligned output and 128-channel row granularity
+            # keep each eight-channel group aligned to 16 bytes.
+            width = 8 if cutlass.const_expr(self.vectorize_finalize) else 2
+            layout = cute.make_layout((width,))
+            for i in cutlass.range_constexpr(0, count, width):
+                src = cute.make_tensor(converted.iterator + i, layout)
+                dst = cute.make_tensor(target.iterator + i, layout)
+                if cutlass.const_expr(self.vectorize_finalize):
+                    _atomic_add_bf16x8(src, dst)
+                else:
+                    _blockscaled_atomic_add_pair(src, dst)
         else:
             cute.copy(
                 cute.make_copy_atom(
@@ -1024,7 +1063,16 @@ class Sm100BlockScaledMoeEpilogue:
                 if cutlass.const_expr(self.scatter_output):
                     output_row = fc2_output_row
                     scale = fc2_scale
-            if cutlass.const_expr(self.nongated):
+            if cutlass.const_expr(self.pre_fc2_routing):
+                # Weights are in expanded token-major order, before sorting.
+                weight = cutlass.Float32(0.0)
+                if token_start + lane < valid_tokens:
+                    weight = per_token_scale[token_mapping[row]]
+                _pre_fc2_act_into(top, top, alpha, self.clamped_relu2_limit, weight)
+                _pre_fc2_act_into(
+                    bottom, bottom, alpha, self.clamped_relu2_limit, weight
+                )
+            elif cutlass.const_expr(self.nongated):
                 top = self._activate(top, None, scale)
                 bottom = self._activate(bottom, None, scale)
             elif cutlass.const_expr(self.activation_type is None):
@@ -1156,9 +1204,10 @@ class Sm100BlockScaledMoeEpilogue:
                 if cutlass.const_expr(self.use_fused_finalize):
                     expanded = token_mapping[row]
                     output_row = expanded // self.top_k
-                    route_scale = cutlass.Float32(
-                        token_final_scales[output_row, expanded % self.top_k]
-                    )
+                    if cutlass.const_expr(token_final_scales is not None):
+                        route_scale = cutlass.Float32(
+                            token_final_scales[output_row, expanded % self.top_k]
+                        )
                 if cutlass.const_expr(self.use_per_token_scale):
                     route_scale = (
                         route_scale
@@ -1598,6 +1647,8 @@ class Sm100BlockScaledGroupedGemmKernel:
         publish_routing_before_signal=False,
         activation_cache_policy=0,
         enable_iket=False,
+        pre_fc2_routing=False,
+        vectorize_finalize=False,
     ):
         if not self.is_valid_dtypes(
             activation_dtype, weight_dtype, sf_dtype, sf_vec_size
@@ -1798,12 +1849,14 @@ class Sm100BlockScaledGroupedGemmKernel:
             situ_linear_beta=situ_linear_beta,
             use_per_token_scale=use_per_token_scale,
             use_fused_finalize=use_fused_finalize,
+            vectorize_finalize=vectorize_finalize,
             top_k=top_k,
             output_dtype=output_dtype,
             final_scale_dtype=final_scale_dtype,
             sf_vec_size=sf_vec_size,
             sf_dtype=sf_dtype,
             generate_sfc=generate_sfc,
+            pre_fc2_routing=pre_fc2_routing,
         )
 
     @staticmethod
@@ -2287,11 +2340,12 @@ class Sm100BlockScaledGroupedGemmKernel:
             num_channels // (2 if self.epilogue.gated else 1), divby=16
         )
         source_rows = num_tokens if self.gather_input else num_routes
-        # FC1 scales still belong to original tokens; the epilogue indexes them
-        # through the unchanged route mapping. FC2 scales belong to route rows.
+        # FC1 can instead use this pointer for unpadded, per-route weights.
         per_token_scale_rows = (
             num_routes if self.per_token_scale_is_routed else num_tokens
         )
+        if cutlass.const_expr(self.epilogue.pre_fc2_routing):
+            per_token_scale_rows = num_tokens * self.top_k
         output_rows = num_routes
         if cutlass.const_expr(self.use_fused_finalize):
             output_rows = num_tokens
@@ -2350,7 +2404,10 @@ class Sm100BlockScaledGroupedGemmKernel:
         alpha = cute.make_tensor(alpha_ptr, cute.make_layout((num_experts,)))
         norm_const = None
         if cutlass.const_expr(norm_const_ptr is not None):
-            norm_const = cute.make_tensor(norm_const_ptr, cute.make_layout((1,)))
+            count = (
+                num_experts if cutlass.const_expr(self.epilogue.pre_fc2_routing) else 1
+            )
+            norm_const = cute.make_tensor(norm_const_ptr, cute.make_layout((count,)))
         token_mapping = cute.make_tensor(
             token_mapping_ptr, cute.make_layout((num_routes,))
         )
@@ -3644,9 +3701,11 @@ class Sm100BlockScaledGroupedGemmKernel:
         elif warp < 8:
             if cutlass.const_expr(self.gather_input):
                 cute.arch.setmaxregister_increase(248)
-            # Normalization is invariant across experts and scheduled tiles.
+            # Only routed NVFP4 uses a separate normalization per expert.
             norm = cutlass.Float32(1.0)
-            if cutlass.const_expr(norm_const is not None):
+            if cutlass.const_expr(
+                norm_const is not None and not self.epilogue.pre_fc2_routing
+            ):
                 norm = norm_const[0]
             # Keep runtime activation state local to this kernel compilation.
             epilogue = copy(self.epilogue)
@@ -3680,6 +3739,8 @@ class Sm100BlockScaledGroupedGemmKernel:
                     if cutlass.const_expr(self.use_dynamic_scheduler)
                     else expert_idx[route_idx]
                 )
+                if cutlass.const_expr(epilogue.pre_fc2_routing):
+                    norm = norm_const[expert]
                 valid = (
                     scheduled_valid
                     if cutlass.const_expr(self.use_dynamic_scheduler)

@@ -879,6 +879,7 @@ def _moe_core_impl(
             )
         from ._routed_nvfp4 import (
             _nvfp4_moe_with_pre_fc2_routing_weights,
+            _pre_fc2_swap_tactic,
             _validate_pre_fc2_inputs,
             _validate_pre_fc2_output,
         )
@@ -993,6 +994,36 @@ def _moe_core_impl(
     if routing_weights_before_fc2 and num_tokens == 0:
         return moe_output
 
+    if routing_weights_before_fc2 and use_fused_finalize and not moe_sort_buffers:
+        # Sort once with the selected route tile. Caller-provided buffers
+        # are sized for the original 128-row sort and cannot be reused here.
+        selected = _pre_fc2_swap_tactic(num_tokens, num_experts, top_k, w1_weight)
+        if selected is not None and (
+            all(t.data_ptr() % 32 == 0 for t in (x, w1_weight, w2_weight, moe_output))
+            and all(
+                t.data_ptr() % 16 == 0
+                for t in (
+                    w1_weight_sf,
+                    w2_weight_sf,
+                    w1_alpha,
+                    w2_alpha,
+                    fc2_input_scale,
+                    token_final_scales,
+                )
+            )
+            and x_sf.data_ptr() % 4 == 0
+        ):
+            swap_ab = True
+            tile_size, m1, m2, dynamic = selected
+            gemm1_mma_tiler_mn, gemm2_mma_tiler_mn = (m1, tile_size), (m2, tile_size)
+            gemm1_cluster_shape_mn = (1 if m1 == 128 else 2, 1)
+            gemm2_cluster_shape_mn = (1 if m2 == 128 else 2, 1)
+            gemm1_k_steps, gemm2_k_steps = 8, 4
+            gemm1_use_dynamic_scheduler = gemm2_use_dynamic_scheduler = dynamic
+            fc2_input_scale = (
+                fc2_input_scale.reshape(-1).expand(num_local_experts).contiguous()
+            )
+
     # Fused finalize overlaps output zeroing with GEMM1.
     if use_async_memset and use_fused_finalize:
         if aux_stream is None or main_event is None or memset_event is None:
@@ -1029,6 +1060,9 @@ def _moe_core_impl(
             "k_steps": gemm2_k_steps,
             "use_dynamic_scheduler": gemm2_use_dynamic_scheduler,
         }
+        if routing_weights_before_fc2:
+            gemm1_options["routing_weights"] = token_final_scales.float()
+            gemm2_options["unit_token_scales"] = True
     else:
         gather_gemm = blockscaled_contiguous_gather_grouped_gemm_act_fusion
         finalize_gemm = blockscaled_contiguous_grouped_gemm_finalize_fusion
@@ -1118,7 +1152,7 @@ def _moe_core_impl(
         **moe_sort_kwargs,
     )
 
-    if routing_weights_before_fc2:
+    if routing_weights_before_fc2 and not swap_ab:
         return _nvfp4_moe_with_pre_fc2_routing_weights(
             x,
             x_sf,
@@ -1685,6 +1719,7 @@ class CuteDslMoEWrapper:
             preserving BF16 rounding after GEMM1, clamping, squaring and
             weighting. Requires W4A4, ClampedRelu2, BF16 output,
             ``tile_size=128``, ``sf_vec_size=16`` and ``swap_ab=False``.
+            Small SM107 batches may select Swap-AB internally.
             Per-token scales are unsupported. See :func:`cute_dsl_fused_moe`.
         """
         activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
@@ -2575,8 +2610,9 @@ def cute_dsl_fused_moe(
         quantization of the GEMM2 input. Rounds to BF16 after GEMM1,
         soft clamping, squaring, and routing-weight multiplication.
         Requires W4A4, BF16 output and ``swap_ab=False`` on SM100/SM103/SM107.
-        Per-token scales and localized weights are unsupported. This path
-        uses a single-CTA 128x128 tactic on one stream without PDL.
+        Per-token scales and localized weights are unsupported. For small
+        SM107 batches with fused finalize, FlashInfer can select Swap-AB
+        internally before sorting. Other batches use the 128x128 kernel.
 
     Returns
     -------

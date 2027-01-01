@@ -1339,6 +1339,25 @@ class TestKernelInputValidation:
         )
         return gather_kw, fin_kw, fin_map, scales, n, tile_size
 
+    @pytest.mark.skipif(not is_sm107(), reason="requires SM107")
+    def test_swap_ab_bf16_fused_finalize(self):
+        from flashinfer.fused_moe.cute_dsl.blackwell.moe_swap_ab import (
+            launch_finalize_gemm,
+        )
+
+        # Two routes per token and a partial final group of 32 routed rows.
+        tokens = 17
+        _, kwargs, _, _, channels, _ = self._swap_ab_inputs(2 * tokens)
+        kwargs["use_fused_finalize"] = True
+        scales = torch.arange(tokens * 2, device="cuda", dtype=torch.float32)
+        kwargs["token_final_scales"] = scales.view(tokens, 2)
+        # The fixture uses unit inputs. Double alternate channels in packed FP4.
+        kwargs["b"][:, 1::2].fill_(0x44)
+        expected = scales.view(tokens, 2).sum(1, keepdim=True).repeat(1, channels)
+        expected[:, 1::2] *= 2
+        out = launch_finalize_gemm(**kwargs)
+        torch.testing.assert_close(out, expected.bfloat16(), rtol=0, atol=0)
+
     def test_swap_ab_and_finalize_reject_misaligned_and_invalid_routes(self):
         if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
             pytest.skip("Swap-AB requires Blackwell SM100 or SM103")
