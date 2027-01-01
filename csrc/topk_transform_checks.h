@@ -17,6 +17,16 @@
 
 #include "tvm_ffi_utils.h"
 
+// The ragged kernels read one int32 per input row. Keep errors consistent with
+// the Python validation used by the sampled backend.
+inline void CheckRaggedRowArg(const TensorView& input, const TensorView& arg, const char* name) {
+  TVM_FFI_CHECK(arg.ndim() == 1 && arg.size(0) == input.size(0) && arg.dtype() == dl_int32,
+                ValueError)
+      << name << " must be an int32 tensor of shape (" << input.size(0) << ",)";
+  check_contiguous(arg, name);
+  check_same_device(arg, input, name, "input");
+}
+
 // Shared argument validation for the fused top-k + page-table transform launchers
 // (radix_topk_page_table_transform and cub_topk_page_table_transform), so the backends
 // accept and reject inputs identically. This is the union of both launchers' historical
