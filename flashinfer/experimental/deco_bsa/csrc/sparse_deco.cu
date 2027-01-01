@@ -26,10 +26,11 @@ void check_cuda(cudaError_t err) {
 
 template <bool SkipMass, bool SkipMean, bool Paired = false>
 void launch(Params p, int bh, cudaStream_t stream) {
+  using Storage = Shared<kPerLane<SkipMass, SkipMean, Paired>>;
   check_cuda(cudaFuncSetAttribute(sparse_kernel<SkipMass, SkipMean, Paired>,
-                                  cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Shared)));
+                                  cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Storage)));
   sparse_kernel<SkipMass, SkipMean, Paired>
-      <<<dim3(p.blocks, bh), kThreads<Paired>, sizeof(Shared), stream>>>(p);
+      <<<dim3(p.blocks, bh), kThreads<Paired>, sizeof(Storage), stream>>>(p);
   check_cuda(cudaGetLastError());
 }
 
