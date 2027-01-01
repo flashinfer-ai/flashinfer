@@ -300,6 +300,12 @@ __device__ __forceinline__ float GetMaxValue(float* in_data, uint32_t row_idx, u
   return temp_storage.max_val;
 }
 
+// max ignores NaNs. Give them a finite max candidate so a chunk of NaNs and -inf
+// isn't skipped as fully masked. The original logits still feed the denominator.
+__device__ __forceinline__ float SoftmaxMaxCandidate(float logit) {
+  return isnan(logit) ? 0.f : logit;
+}
+
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, typename DType, bool CACHE_INPUT>
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFusedKernel(
     DType* logits, DType* output, DType* temperature_arr, DType temperature_val, uint32_t d) {
@@ -350,7 +356,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      thread_max = max(thread_max, logits_vec[j]);
+      thread_max = max(thread_max, SoftmaxMaxCandidate(logits_vec[j]));
     }
     float block_max = cub::BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce)
                           .Reduce(thread_max, MaxReduceOp{});
@@ -465,7 +471,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
       // __fmul_rn, not *: it must not be contracted into an FMA.
       // *= inv_temp can lead to probabilities exceeding 1 at low temperatures (see PR #5088).
       logits_vec[j] = __fmul_rn(static_cast<float>(logits_vec[j]), inv_temp);
-      thread_max = max(thread_max, logits_vec[j]);
+      thread_max = max(thread_max, SoftmaxMaxCandidate(logits_vec[j]));
     }
 
     float block_max = cub::BlockReduce<float, BLOCK_THREADS>(temp_storage.block_prim.reduce)

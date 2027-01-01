@@ -1555,6 +1555,27 @@ def test_softmax(
     assert torch.allclose(probs, probs_ref, atol=1e-5)
 
 
+@pytest.mark.parametrize("vocab_size", [4095, 8192, 24576, 24577])
+def test_online_softmax_nan_in_masked_chunk(vocab_size):
+    # Cover cached and uncached fused kernels and the split-vocabulary reduction.
+    # The NaN and the finite logit are in different chunks (or slices).
+    logits = torch.full((3, vocab_size), -torch.inf, device="cuda", dtype=torch.float32)
+    logits[0, 0], logits[0, -1] = torch.nan, 0.0
+    logits[1, 0], logits[1, -1] = 0.0, torch.nan
+    logits[2, -1] = -1000.0  # A masked chunk must not raise the max to zero.
+
+    # The public API may dispatch to a different kernel on Blackwell.
+    workspace = torch.empty(1024 * 1024, dtype=torch.uint8, device="cuda")
+    probs = flashinfer.sampling.get_sampling_module().softmax(
+        workspace,
+        logits,
+        maybe_temperature_arr=None,
+        temperature_val=1.0,
+        enable_pdl=False,
+    )
+    torch.testing.assert_close(probs, torch.softmax(logits, dim=-1), equal_nan=True)
+
+
 @pytest.mark.parametrize("api", ["online_softmax", "sampling", "logits_pipe"])
 def test_softmax_concurrent_streams(api):
     torch.manual_seed(42)
