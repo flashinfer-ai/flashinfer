@@ -908,7 +908,7 @@ class CuteDslSm120PcieCeRingBase:
 
     def choose_num_pieces(self, transfer_bytes: int, num_bands: int) -> int:
         min_k = max(1, ceil_div(transfer_bytes, self.slot_bytes))
-        k = max(2, min_k) if num_bands == 1 else min_k
+        k = max(2, min_k) if (num_bands == 1 and self.world == 2) else min_k
         if k > self.max_pieces:
             raise ValueError(
                 f"CE ring piece bytes exceed workspace slot capacity ({transfer_bytes} B)"
