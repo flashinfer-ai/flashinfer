@@ -18,6 +18,7 @@
 
 #include <cutlass/arch/barrier.h>
 
+#include "../../arch/barrier.cuh"
 #include "../../common/lse.cuh"
 #include "../../common/zero_row.cuh"
 #include "../../compute/nvfp4_vt.cuh"
@@ -160,6 +161,7 @@ __global__ void __launch_bounds__(STREAMING_BLOCK_THREADS, 1) sparse_mla_prefill
       Barrier::init(sm.mbar_vt_full(slot), STREAMING_IO_WARPS * 32);
       Barrier::init(sm.mbar_vt_empty(slot), STREAMING_MATH_THREADS);
     }
+    fence_proxy_async_shared_cta();
   }
   __syncthreads();
 
