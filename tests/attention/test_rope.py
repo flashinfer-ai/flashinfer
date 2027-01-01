@@ -2387,6 +2387,145 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU for the kernel")
+@pytest.mark.parametrize("width_factor", [0.5, 2.0])
+def test_rope_quantize_fp8_rejects_mismatched_cos_sin_cache_width(width_factor):
+    device = "cuda"
+    nnz, num_heads, rope_dim, no_rope_dim = 4, 2, 32, 32
+    head_dim = rope_dim + no_rope_dim
+    bad_width = int(rope_dim * width_factor)
+
+    q_rope = torch.ones((nnz, num_heads, rope_dim), dtype=torch.bfloat16, device=device)
+    k_rope = torch.ones((nnz, num_heads, rope_dim), dtype=torch.bfloat16, device=device)
+    q_nope = torch.ones(
+        (nnz, num_heads, no_rope_dim), dtype=torch.bfloat16, device=device
+    )
+    k_nope = torch.ones(
+        (nnz, num_heads, no_rope_dim), dtype=torch.bfloat16, device=device
+    )
+    v = torch.ones((nnz, num_heads, head_dim), dtype=torch.bfloat16, device=device)
+    pos = torch.arange(nnz, dtype=torch.int32, device=device)
+
+    good_cos_sin = torch.cat(
+        [
+            torch.ones((8, rope_dim // 2), dtype=torch.float32, device=device),
+            torch.zeros((8, rope_dim // 2), dtype=torch.float32, device=device),
+        ],
+        dim=-1,
+    )
+    bad_cos_sin = torch.cat(
+        [
+            torch.ones((8, bad_width // 2), dtype=torch.float32, device=device),
+            torch.zeros((8, bad_width // 2), dtype=torch.float32, device=device),
+        ],
+        dim=-1,
+    )
+
+    q_ok, _, _, _ = flashinfer.rope.rope_quantize_fp8(
+        q_rope, k_rope, q_nope, k_nope, good_cos_sin, pos
+    )
+    torch.testing.assert_close(
+        q_ok.float(), torch.ones_like(q_rope, dtype=torch.float32)
+    )
+
+    with pytest.raises(RuntimeError, match=r"cos_sin_cache must have shape"):
+        flashinfer.rope.rope_quantize_fp8(
+            q_rope, k_rope, q_nope, k_nope, bad_cos_sin, pos
+        )
+
+    cache = tuple(
+        torch.zeros(1, nnz, num_heads, head_dim, dtype=torch.uint8, device=device).view(
+            torch.float8_e4m3fn
+        )
+        for _ in range(2)
+    )
+    kv_indices = torch.zeros(1, dtype=torch.int32, device=device)
+    kv_indptr = torch.arange(2, dtype=torch.int32, device=device)
+    batch_indices = torch.zeros(nnz, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match=r"cos_sin_cache must have shape"):
+        flashinfer.rope.rope_quantize_fp8_append_paged_kv_cache(
+            q_rope,
+            k_rope,
+            q_nope,
+            k_nope,
+            v,
+            bad_cos_sin,
+            pos,
+            cache,
+            kv_indices,
+            kv_indptr,
+            batch_indices,
+            pos,
+            page_size=nnz,
+        )
+
+    with pytest.raises(RuntimeError, match=r"cos_sin_cache must be a 2D tensor"):
+        flashinfer.rope.rope_quantize_fp8(
+            q_rope, k_rope, q_nope, k_nope, good_cos_sin.reshape(-1), pos
+        )
+    with pytest.raises(RuntimeError, match=r"cos_sin_cache must be a 2D tensor"):
+        flashinfer.rope.rope_quantize_fp8_append_paged_kv_cache(
+            q_rope,
+            k_rope,
+            q_nope,
+            k_nope,
+            v,
+            good_cos_sin.reshape(-1),
+            pos,
+            cache,
+            kv_indices,
+            kv_indptr,
+            batch_indices,
+            pos,
+            page_size=nnz,
+        )
+
+    k_rope_mla = k_rope[:, 0, :]
+    k_nope_mla = k_nope[:, 0, :]
+    with pytest.raises(ValueError, match=r"cos_sin_cache must have shape"):
+        flashinfer.rope.rope_quantize_fp8(
+            q_rope,
+            k_rope_mla,
+            q_nope,
+            k_nope_mla,
+            bad_cos_sin,
+            pos,
+            is_neox=False,
+            backend="cutile",
+        )
+    with pytest.raises(ValueError, match=r"cos_sin_cache must be a 2D tensor"):
+        flashinfer.rope.rope_quantize_fp8(
+            q_rope,
+            k_rope_mla,
+            q_nope,
+            k_nope_mla,
+            good_cos_sin.reshape(-1),
+            pos,
+            is_neox=False,
+            backend="cutile",
+        )
+
+    from flashinfer.cutile.cutile_common import is_cuda_tile_available
+
+    if is_cuda_tile_available() and get_compute_capability(torch.device(device)) >= (
+        9,
+        0,
+    ):
+        q_cutile_ok, _, _, _ = flashinfer.rope.rope_quantize_fp8(
+            q_rope,
+            k_rope_mla,
+            q_nope,
+            k_nope_mla,
+            good_cos_sin,
+            pos,
+            is_neox=False,
+            backend="cutile",
+        )
+        torch.testing.assert_close(
+            q_cutile_ok.float(), torch.ones_like(q_rope, dtype=torch.float32)
+        )
+
+
 if __name__ == "__main__":
     # test_rope(2, 1, 8, 8, 1, 128, "llama", 1.0, False)
     # test_rope_pos_ids(2, 1, 8, 8, 1, 128, "llama31", 1.0, False)
