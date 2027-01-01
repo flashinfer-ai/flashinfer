@@ -560,12 +560,13 @@ class Sm100W4A16GroupedGemmKernel:
             return 1
         m, k = self.problem_mk
         k_tiles = (k + self.mma_tiler[2] - 1) // self.mma_tiler[2]
+        k_budget_units = (k_tiles * self.mma_tiler[2] + 255) // 256
         cluster_m_tiles = m // (self.cta_tile_shape_mnk[0] * self.cluster_shape_mn[0])
         acc_tmem_cols = self.cta_tile_shape_mnk[1]
         a_tmem_cols = cute.round_up(self.cta_tile_shape_mnk[2] // 2, 4)
         tmem_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
 
-        max_tiles = min(4, 8 // k_tiles)
+        max_tiles = min(4, 8 // k_budget_units)
         m_tiles_per_unit = 1
         for tiles in range(2, max_tiles + 1):
             if (
@@ -1403,7 +1404,7 @@ class Sm100W4A16GroupedGemmKernel:
             not self.fuse_activation
             and not self.use_fused_finalize
             and isinstance(a.shape[1], int)
-            and a.shape[1] <= 2 * self.mma_tiler[2]
+            and a.shape[1] <= 512
         )
         self._setup_attributes()
 
@@ -3460,12 +3461,14 @@ class Sm100W4A16GroupedGemmKernel:
         unit_acc_cols = (
             cute.round_up(self.m_tiles_per_unit * tile_acc_cols, 4)
             if self.m_tiles_per_unit > 1
-            else num_tmem_acc_col_per_stage
+            else cute.round_up(
+                max(tile_acc_cols, cute.arch.get_min_tmem_alloc_cols("sm_100")), 4
+            )
         )
         if transform_a_source == tcgen05.OperandSource.TMEM:
-            if unit_acc_cols < 256:
+            if 2 * unit_acc_cols + 2 * num_tmem_cols_a_per_stage <= sm100_tmem_columns:
                 if self.short_k_acc and unit_acc_cols <= 64:
-                    # Short-K GEMM2 (<=2 K stages) outruns its epilogue on
+                    # Short-K GEMM2 (<=512 K elements) outruns its epilogue on
                     # small decode tiles. Repurpose TMEM columns left unused
                     # after retaining the full decoded-weight ring.
                     base_trans = (
@@ -3485,20 +3488,20 @@ class Sm100W4A16GroupedGemmKernel:
         bytes_per_pipeline_stage = 16
         # Size the tile-info ring from compile-time K-loop depth and tile N:
         # - Long-K FC1 stays at 1 stage to prevent tail hoarding; shorter-K FC1
-        #   (<=8 K tiles) uses 2 stages so TMA prefetch stays ahead of epilogue.
-        # - Short-K FC2 (<=3 K tiles) keeps 3-6 stages (4 on prefill) so weight
-        #   TMA and transform warps stay fed across fast K loops.
+        #   (<=2048 K elements) uses 2 stages so TMA prefetch stays ahead of epilogue.
+        # - Short-K FC2 (<=768 K elements) keeps 3-6 stages (4 on prefill) so
+        #   weight TMA and transform warps stay fed across fast K loops.
         # - Long-K FC2 uses 2 stages on low-latency decode (preventing startup
         #   hoarding while enabling 2-tile PDL prefetch) and 3 stages on prefill.
-        k_tiles = (
-            (self.problem_mk[1] + mma_tiler_mnk[2] - 1) // mma_tiler_mnk[2]
+        k_dim = (
+            self.problem_mk[1]
             if self.problem_mk is not None and isinstance(self.problem_mk[1], int)
             else 0
         )
         if use_dynamic_scheduler:
             if self.fuse_activation:
-                num_tile_info_stage = 2 if 0 < k_tiles <= 8 else 1
-            elif 0 < k_tiles <= 3:
+                num_tile_info_stage = 2 if 0 < k_dim <= 2048 else 1
+            elif 0 < k_dim <= 768:
                 num_tile_info_stage = (
                     max(3, min(accumulator_stage_count, 6))
                     if self.is_low_latency_tile
@@ -3561,9 +3564,7 @@ class Sm100W4A16GroupedGemmKernel:
             + 32,
             smem_buffer_align_bytes,
         )
-        carveout_smem_bytes = (
-            storage_header_bytes + c_bytes + finalize_metadata_bytes
-        )
+        carveout_smem_bytes = storage_header_bytes + c_bytes + finalize_metadata_bytes
 
         # Compute transform stages if A is in TMEM
         num_tmem_acc_cols = cute.round_up(accumulator_stage_count * unit_acc_cols, 4)
