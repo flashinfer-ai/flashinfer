@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Batch-invariant MXFP4 and NVFP4 GEMM: dequantized references, output scaling and row invariance."""
 
+from collections import OrderedDict
 from unittest.mock import patch
 
 import pytest
@@ -317,6 +318,28 @@ def test_unsupported_device_raises_before_any_kernel():
     sf = torch.zeros(1024, dtype=torch.uint8)
     with pytest.raises(bi.BatchInvariantUnsupportedError, match="gemm.fp4"):
         direct(a, w, sf, sf)
+
+
+@both_formats
+def test_rejects_transposed_scale_copies(monkeypatch, nv):
+    from flashinfer.gemm.batch_invariant import api, cudnn_gemm
+
+    monkeypatch.setattr(api, "_VALIDATED_BLOCK_SCALED_LAYOUTS", OrderedDict())
+    monkeypatch.setattr(api, "check_device", lambda *args: None)
+    monkeypatch.setattr(cudnn_gemm, "quantized_gemm", lambda *args, **kw: None)
+    a = torch.zeros(128, 256, dtype=torch.uint8)
+    b = torch.zeros(256, 256, dtype=torch.uint8).T
+    sfa = torch.zeros(128, 512 // block(nv), dtype=torch.uint8)
+    sfb = torch.zeros(256, 512 // block(nv), dtype=torch.uint8)
+
+    # A transpose view preserves byte order. A contiguous copy reorders the
+    # bytes but has the same element count as the cached flat buffer.
+    bi_mm(a, b, sfa, sfb.T, nv=nv)
+    bi_mm(a, b, sfa, sfb.flatten(), nv=nv)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="b_descale"):
+        bi_mm(a, b, sfa, sfb.T.contiguous(), nv=nv)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="a_descale"):
+        direct(a, b, sfa.T.contiguous().T, sfb.T, nv=nv)
 
 
 # ----------------------------------------------------------------------------------------------- on the device
