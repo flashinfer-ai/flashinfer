@@ -102,12 +102,17 @@ python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 573
 python benchmarks/experimental/bench_sparse_deco.py --batch-size 1 --seq-len 40960 --heads 4
 ```
 
-The benchmark reports GPU time from BF16 inputs and separately times attention on prepared
-operands. Install FlashAttention-4 for `--flash`. On SM90 that option runs
-only the separate FA3 and FA4 comparison and requires an FA3-enabled
-`sgl_kernel` installation.
+The benchmark measures eager attention with CUDA events. Dense DeCo and
+the default sparse path consume the same prepared Q, K and V tensors.
+The raw-V option uses a separately prepared V. Quantization, mask selection,
+communication and CUDA graph replay are outside the timing region.
+Run the graph tests separately to check capture and replay.
 
-To check the scaling target, add `--check-linear`. The benchmark compares
-the default full call with dense NVFP4 DeCo on the same device. The target
-is 4× at 75%, 5× at 80%, 20/3× at 85% and 10× at 90%. The 95% measurement
-is reported separately and never contributes to the exit status.
+Install FlashAttention-4 for `--flash`. On SM90 that option runs only the
+separate FA3 and FA4 comparison and requires an FA3-enabled `sgl_kernel`
+installation.
+
+Add `--check-linear` to check the ratio of dense NVFP4 DeCo attention time
+to default sparse attention time on the same device. The target is 4× at
+75%, 5× at 80%, 20/3× at 85% and 10× at 90%. The 95% measurement and
+optional approximations never contribute to the exit status.

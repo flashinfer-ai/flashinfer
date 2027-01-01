@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Time noncausal BF16 attention with and without DeCo preparation."""
+"""Time eager, noncausal attention on prepared operands without CUDA graphs."""
 
 import argparse
 import statistics
@@ -43,8 +43,7 @@ def measure(cases, args):
     )
     start.record()
     while True:
-        for _ in range(args.graph_iters):
-            warmup()
+        warmup()
         end.record()
         end.synchronize()
         if start.elapsed_time(end) >= 1000:
@@ -61,8 +60,7 @@ def measure(cases, args):
                 repeat_iters=args.repeats,
                 cold_l2_cache=False,
                 enable_cupti=False,
-                use_cuda_graph=True,
-                num_iters_within_graph=args.graph_iters,
+                use_cuda_graph=False,
             )
             results[name].append(statistics.median(times))
     return {name: statistics.median(values) for name, values in results.items()}
@@ -99,7 +97,6 @@ def main():
     parser.add_argument("--seq-len", type=int, default=(63 * 45 * 80 // 128) * 128)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--graph-iters", type=int, default=1)
     parser.add_argument("--heads", type=int, default=1)
     parser.add_argument(
         "--flash", action="store_true", help="Include FA4 and, on SM90, FA3"
@@ -110,11 +107,11 @@ def main():
     parser.add_argument(
         "--check-linear",
         action="store_true",
-        help="Fail if the default full call is below ideal speedup at 75–90%%",
+        help="Fail if the default attention core is below ideal speedup at 75–90%%",
     )
     args = parser.parse_args()
     b, s, h = args.batch_size, args.seq_len, args.heads
-    if s % 128 or min(b, s, h, args.warmup, args.repeats, args.graph_iters) <= 0:
+    if s % 128 or min(b, s, h, args.warmup, args.repeats) <= 0:
         parser.error(
             "expected a multiple of 128 tokens and positive dimensions and iteration counts"
         )
@@ -125,6 +122,9 @@ def main():
     torch.manual_seed(42)
     q, k, v = torch.randn(3, b, s, h, 128, device="cuda", dtype=torch.bfloat16)
     print(torch.cuda.get_device_name(), torch.__version__, q.shape)
+    print(
+        "Eager attention only. Preparation, mask selection and graph replay excluded."
+    )
     cases = {}
     if args.flash:
         flash_baselines(q, k, v, cases)
@@ -138,61 +138,48 @@ def main():
         return
 
     from flashinfer.deco import (
-        deco_attention,
         deco_attention_prepare,
         deco_attention_run,
         deco_attention_workspace_size,
     )
     from flashinfer.experimental.deco_bsa import attention, prepare
-    from flashinfer.sparse_deco import sparse_deco_attention
 
     size = deco_attention_workspace_size(b, s, h, q.device, "fp8")
+    # Prepare once. Dense and sparse consume the very same quantized tensors.
+    # The optional raw-V comparison needs its own V representation.
     workspace = torch.empty(size, device=q.device, dtype=torch.uint8)
+    operands = deco_attention_prepare(q, k, v, workspace, "fp8")
+    buffers = operands.operands.buffers
     out = torch.empty_like(q)
-    cases["dense"] = lambda: deco_attention(q, k, v, out, workspace, "fp8")
-    cases["dense prepare"] = lambda: deco_attention_prepare(
-        q, k, v, workspace, "fp8"
-    ).operands.buffers["score_scale"]
-    cases["sparse prepare"] = lambda: prepare(q, k, v, workspace, False)["score_scale"]
-    # Give the prepared operands their own workspace so raw V cannot
-    # overwrite the dense inputs when different variants are interleaved.
-    operands = deco_attention_prepare(q, k, v, torch.empty_like(workspace), "fp8")
-    cases["dense (prepared)"] = lambda: deco_attention_run(operands, out)
+    cases["dense"] = partial(deco_attention_run, operands, out)
+    if args.switches:
+        raw = prepare(q, k, v, torch.empty_like(workspace), True)
     # Nested random masks, sorted into key order. Index construction is untimed.
     priorities = torch.rand(b, h, n, n, device=q.device)
     for pct, keep in keeps.items():
         ids = priorities.topk(keep).indices.sort().values.int()
 
-        sparse = partial(sparse_deco_attention, q, k, v, ids, workspace=workspace)
-        cases[f"sparse {pct}%"] = sparse
-        cases[f"sparse {pct}% (prepared)"] = partial(
-            attention, operands.operands.buffers, ids, False, False
-        )
+        cases[f"sparse {pct}%"] = partial(attention, buffers, ids, False, False)
         if args.switches:
-            cases[f"{pct}% mass skip"] = partial(sparse, pv_mass_skip=True)
-            cases[f"{pct}% raw V"] = partial(sparse, skip_v_mean_compensation=True)
-            cases[f"{pct}% both"] = partial(
-                sparse, pv_mass_skip=True, skip_v_mean_compensation=True
-            )
+            cases[f"{pct}% mass skip"] = partial(attention, buffers, ids, True, False)
+            cases[f"{pct}% raw V"] = partial(attention, raw, ids, False, True)
+            cases[f"{pct}% both"] = partial(attention, raw, ids, True, True)
 
     times = measure(cases, args)
     for name, ms in times.items():
         print(f"{name:28s} {ms:.6f} ms")
     misses = []
     for pct, keep in keeps.items():
-        full = times[f"sparse {pct}%"]
-        packed = times[f"sparse {pct}% (prepared)"]
-        speedup = times["dense"] / full
-        prepared = times["dense (prepared)"] / packed
+        speedup = times["dense"] / times[f"sparse {pct}%"]
         goal = 100 / (100 - pct)
         if pct != 95 and speedup < goal:
             misses.append(f"{pct}%")
         print(
-            f"  {pct}% keep={keep}/{n} (actual {100 * (1 - keep / n):.3f}%), {speedup:.3f}x total, {prepared:.3f}x prepared, "
+            f"  {pct}% keep={keep}/{n} (actual {100 * (1 - keep / n):.3f}%), {speedup:.3f}x attention, "
             + (f"target {goal:.3f}x" if pct != 95 else "diagnostic only")
         )
     if args.check_linear and misses:
-        parser.error("full-call speedup below target at " + ", ".join(misses))
+        parser.error("attention speedup below target at " + ", ".join(misses))
 
 
 if __name__ == "__main__":
