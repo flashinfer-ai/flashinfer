@@ -2027,6 +2027,12 @@ void FusedMoeLauncher::init_common(
   auto bias_type_enum = static_cast<batchedGemm::gemm::BiasType>(gemm1_bias_type);
   args->gemm1_bias_type = bias_type_enum;
 
+  // The routing buffers are sized top_k + num_fused_shared_experts per token, so a negative
+  // count would make the kernels write past them.
+  TVM_FFI_ICHECK_GE(args->num_fused_shared_experts, 0)
+      << "num_fused_shared_experts must be non-negative, got " << args->num_fused_shared_experts
+      << ".";
+
   // Fused shared experts do not yet support expert parallelism (EP).
   //
   // The routing kernel assigns each fused shared expert the global id
