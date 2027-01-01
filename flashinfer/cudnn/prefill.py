@@ -20,7 +20,6 @@ from .utils import (
     cudnn_frontend_frost_runtime_available,
 )
 
-from .aot_bundle import seed_cudnn_frontend_bundles
 
 try:
     import cudnn
@@ -343,18 +342,7 @@ def _get_dummy_scale_tensor(device: torch.device):
     return t
 
 
-def _device_index(stream, device) -> int:
-    if stream is not None:
-        device = stream.device
-    if isinstance(device, torch.device):
-        device = device.index
-    return torch.cuda.current_device() if device is None else int(device)
-
-
 def _create_cudnn_handle(stream=None, *, device=None):
-    # Kernels shipped with a jit-cache provider reach cuDNN-FE's compiled cache before the first build.
-    # Entries are accepted per device architecture, so seeding is per device.
-    seed_cudnn_frontend_bundles(_device_index(stream, device))
     return get_cudnn_attention_handle(cudnn, stream, device=device)
 
 
