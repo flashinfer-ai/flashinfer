@@ -11,6 +11,44 @@ import torch
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 
+qsa_fused_scorer_topk_trace = TraceTemplate(
+    op_type="qsa_fused_scorer_topk",
+    description="FP32 GQA scoring and stable per-query token selection over paged keys.",
+    axes={
+        "num_tokens": Var(),
+        "num_pages": Var(),
+        "num_entries": Var(),
+        "indptr_len": Var(),
+        "num_blocks": Var(),
+        "num_q_heads": Const(abbrev="h"),
+        "num_kv_heads": Const(abbrev="kv"),
+        "head_dim": Const(abbrev="d"),
+        "page_size": Const(abbrev="ps"),
+        "top_k": Const(abbrev="k", extract=lambda kw: kw["top_k"]),
+    },
+    inputs={
+        "q": Tensor(["num_tokens", "num_q_heads", "head_dim"]),
+        "k_cache": Tensor(["num_pages", "page_size", "num_kv_heads", "head_dim"]),
+        "kv_page_indices": Tensor(["num_entries"], dtype="int32"),
+        "kv_indptr": Tensor(["indptr_len"], dtype="int32"),
+        "seq_lens": Tensor(["num_tokens"], dtype="int32"),
+        "top_k": Scalar("int32"),
+        "token_to_req": Tensor(["num_tokens"], dtype="int32", optional=True),
+        "reduction": Scalar("string", optional=True),
+        "return_bitmap": Scalar("bool", optional=True),
+        "blk_base": Tensor(["num_tokens"], dtype="int32", optional=True),
+        "num_blocks": Scalar("int32", optional=True),
+        "validate_metadata": Scalar("bool", optional=True),
+    },
+    outputs={
+        "indices": Tensor(["num_tokens", "top_k"], dtype="int32"),
+        "sel_blocks": Tensor(
+            ["num_tokens", "num_blocks"], dtype="uint8", optional=True
+        ),
+    },
+)
+
+
 class _QSAForwardTraceTemplate(TraceTemplate):
     return_outputs = ("out", "out_fp32", "lse")
 

@@ -402,6 +402,7 @@ from .prefill import (
 from .quantization import packbits as packbits
 from .quantization import segment_packbits as segment_packbits
 from .qsa import qsa_forward as qsa_forward
+from .qsa import qsa_fused_scorer_topk as qsa_fused_scorer_topk
 from .qsa import qsa_indexed_forward as qsa_indexed_forward
 from .qsa import qsa_prefill_topk_indexer as qsa_prefill_topk_indexer
 from .qsa import qsa_topk_indexer as qsa_topk_indexer
