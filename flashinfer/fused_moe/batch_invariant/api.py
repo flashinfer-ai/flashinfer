@@ -207,7 +207,9 @@ def _storages(tensors: Iterable[torch.Tensor]) -> frozenset:
 _PER_LAUNCH: tuple = ("per launch",)
 
 
-def keep_weights(view: Any, ticket: Any, key: Any, w: Any) -> None:
+def keep_weights(
+    view: Any, ticket: Any, key: Any, w: Any, *, cache_operands: bool = True
+) -> None:
     """Keep ``w``, built and checked from ``view`` after ``ticket`` was taken, for the next :func:`kept_weights` under
     ``key``. A view that changed in between has another token and a tensor changed in between another state, so what is
     kept here is never handed out for either. Kept only when every tensor of ``w`` aliases a tensor of the view: a copy
@@ -218,9 +220,10 @@ def keep_weights(view: Any, ticket: Any, key: Any, w: Any) -> None:
         own = _storages(tensors)
         if not _storages(_tensors_in(list(vars(w).values()))) <= own:
             return
-        # the runner's own object, never a caller's: what the launch derives from it may stay with it
-        w.__dict__["_ops"] = {}
-        w.__dict__["_own"] = own
+        # Only FlashInfer's local kernels cache launch operands on the weights object.
+        if cache_operands:
+            w.__dict__["_ops"] = {}
+            w.__dict__["_own"] = own
         view._kept = (token, key, w, tensors, state, checked, mutable)
 
 

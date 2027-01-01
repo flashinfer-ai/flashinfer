@@ -548,19 +548,19 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         for the classes whose bodies read a plan."""
         return False
 
-    def pack_inputs(
+    def _validate_layer_inputs(
         self, act: MoEActivationPack, weights: MoEWeightPack
-    ) -> List[torch.Tensor]:
+    ) -> Tuple[List[torch.Tensor], Any]:
+        """Check the layer contract before either FlashInfer or cuDNN handles routing."""
         self._require_built()
         self._validate_pack_contract(act)
         cfg = self.config
         cls = self.CLASS
-        plan: List[torch.Tensor] = []
         xs, w, pending = self._act_tensors_of(act, weights)
         x = xs[0]
         T = x.shape[0]
         k, E = cfg.routing.top_k, cfg.routing.num_experts
-        e_off, e_local = self._local_experts()
+        _, e_local = self._local_experts()
         if w is None:
             w, pending = self._read_weights(weights.get_view(self.backend_key))
         if (
@@ -603,8 +603,6 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             # a view read at this call: its tensors against the bodies' operand rules, after the typed refusals above
             pending()
         mode = act.routing_input_mode
-        weights_dtype = torch.float32  # the class's weights from logits are fp32
-        w_round = False
         if mode is RoutingInputMode.FromLogits:
             _validate_logits_inputs(act, T, E, type(self).__name__)
             # the group-limited selection is a term of the DeepSeekV3 method; with another method the groups have no
@@ -631,6 +629,32 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                     "a routing bias" if bias is not None else "no routing bias",
                     "a bias exactly for the methods that select on sigmoid(l) + bias",
                 )
+        else:
+            _validate_prerouted_inputs(
+                act,
+                T,
+                k,
+                type(self).__name__,
+                allowed_weights_dtypes=(torch.bfloat16, torch.float32),
+                require_contiguous=True,
+            )
+        return xs, w
+
+    def pack_inputs(
+        self, act: MoEActivationPack, weights: MoEWeightPack
+    ) -> List[torch.Tensor]:
+        xs, w = self._validate_layer_inputs(act, weights)
+        x = xs[0]
+        T = x.shape[0]
+        cfg = self.config
+        k, E = cfg.routing.top_k, cfg.routing.num_experts
+        e_off, e_local = self._local_experts()
+        plan: List[torch.Tensor] = []
+        mode = act.routing_input_mode
+        weights_dtype = torch.float32  # the class's weights from logits are fp32
+        w_round = False
+        if mode is RoutingInputMode.FromLogits:
+            bias = act.routing_bias
             scale = self._scale_tensor() if self._method.scaled else None
             if (
                 0 < T <= _api.ROUTE_PLAN_MAX_TOKENS
@@ -657,14 +681,6 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 if e_off:
                     ids = ids - e_off
         else:
-            _validate_prerouted_inputs(
-                act,
-                T,
-                k,
-                type(self).__name__,
-                allowed_weights_dtypes=(torch.bfloat16, torch.float32),
-                require_contiguous=True,
-            )
             # a shard's local ids: the caller's global ids less the offset (an id outside the local range, like a
             # caller's dropped slot, is a dropped slot of the plan: never host-validated, the term +0 in the fold)
             ids = act.topk_ids.contiguous()
