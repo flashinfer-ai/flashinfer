@@ -15,12 +15,12 @@ from tests.trace.reference_utils import (
         dict(batch_size=2, num_speculative=3, vocab_size=96),
     ],
 )
-def test_chain_speculative_sampling_reference_correctness(shape_kwargs):
+@pytest.mark.parametrize("reject", [False, True])
+def test_chain_speculative_sampling_reference_correctness(shape_kwargs, reject):
     """Chain speculative sampling kernel vs reference.
 
-    Uses one-hot draft+target distributions where target matches draft on
-    all draft positions (→ all draft tokens accepted) and picks a fixed
-    token for the final bonus slot, so kernel and argmax-reference agree.
+    The all-accepted case has a fixed bonus token. The rejection case has
+    a single possible correction, so both paths have deterministic outputs.
     """
     import flashinfer
     from flashinfer.trace.templates.sampling import chain_speculative_sampling_trace
@@ -39,6 +39,16 @@ def test_chain_speculative_sampling_reference_correctness(shape_kwargs):
     target_probs = inputs["target_probs"]
     target_probs.zero_()
     target_probs.scatter_(2, target_ids.unsqueeze(-1), 1.0)
+    if reject:
+        # Force rejection at the second step. Token 1 has the largest
+        # target probability but zero residual, so only token 2 can win.
+        draft_ids[:, 1] = 0
+        draft_probs[:, 1].zero_()
+        draft_probs[:, 1, 0] = 0.25
+        draft_probs[:, 1, 1] = 0.75
+        target_probs[:, 1].zero_()
+        target_probs[:, 1, 1] = 0.75
+        target_probs[:, 1, 2] = 0.25
     accepted_num = torch.zeros(B, dtype=torch.int32, device="cuda")
     emitted_num = torch.zeros(B, dtype=torch.int32, device="cuda")
     api_out, _, _ = flashinfer.chain_speculative_sampling(

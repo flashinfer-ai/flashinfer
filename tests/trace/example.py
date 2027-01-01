@@ -2956,7 +2956,7 @@ def main() -> None:
     with contextlib.suppress(Exception):
         _csd_B, _csd_S, _csd_V = 4, 3, 32000
         _draft_p = torch.softmax(
-            torch.randn(_csd_B, _csd_S + 1, _csd_V, dtype=torch.float32, device=device),
+            torch.randn(_csd_B, _csd_S, _csd_V, dtype=torch.float32, device=device),
             dim=-1,
         )
         _target_p = torch.softmax(
