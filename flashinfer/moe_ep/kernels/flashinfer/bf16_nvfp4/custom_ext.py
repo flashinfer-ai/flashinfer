@@ -331,9 +331,16 @@ class W4A16Fc12SchedExtension(MoESchedExtension):
             real = rewrite_tensor_shape(real, (shape[0], shape[1], c1))  # type: ignore[index]
             return (real, None)
 
-        elif cutlass.const_expr(tensor_name in ("b", "c")):
+        elif cutlass.const_expr(tensor_name == "b"):
             real = cute.domain_offset(
                 (data_token_offset, 0, 0), gmem_tensor_in_moe_view
+            )
+            real = rewrite_tensor_shape(real, (shape[0], shape[1], c1))  # type: ignore[index]
+            return (real, None)
+
+        elif cutlass.const_expr(tensor_name == "c"):
+            real = cute.domain_offset(
+                (cutlass.Int64(data_token_offset), 0, 0), gmem_tensor_in_moe_view
             )
             real = rewrite_tensor_shape(real, (shape[0], shape[1], c1))  # type: ignore[index]
             return (real, None)

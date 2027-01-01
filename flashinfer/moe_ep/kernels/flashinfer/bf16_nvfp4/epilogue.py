@@ -297,7 +297,7 @@ class W4A16Fc2Epilogue(EpilogueContext):
             self.token_comm_args is not None and not self.token_back_by_dispatch
         ):
             metadata_u32 = cute.domain_offset(
-                (task_tile_data_row_start, 0),
+                (Int64(task_tile_data_row_start), 0),
                 cute.recast_tensor(
                     self.token_comm_args.token_src_metadata,
                     cutlass.Uint32,
@@ -759,7 +759,7 @@ class W4A16Fc1Epilogue(EpilogueContext):
                 row = cute.local_tile(
                     real_fc1_output,
                     (1, 16, 1),
-                    (token_row, output_column // 16, 0),
+                    (Int64(token_row), output_column // 16, 0),
                 )
                 aligned = cute.make_ptr(
                     cutlass.BFloat16,

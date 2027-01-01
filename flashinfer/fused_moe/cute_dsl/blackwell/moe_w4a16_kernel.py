@@ -979,7 +979,11 @@ class Sm100W4A16GroupedGemmKernel:
         bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
         tTR_gC = tTR_gC_partitioned[(None, None, None, None, None, mma_tile_m, 0, 0)]
         tTR_gC = cute.make_tensor(
-            tTR_gC.iterator + (work_tile.coord_n * tensor_c.layout.stride[1]),
+            tTR_gC.iterator
+            + (
+                cutlass.Int64(work_tile.coord_n)
+                * cutlass.Int64(tensor_c.layout.stride[1])
+            ),
             tTR_gC.layout,
         )
         tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
@@ -1092,7 +1096,12 @@ class Sm100W4A16GroupedGemmKernel:
                         )
                     if cutlass.const_expr(self.m_cluster_aligned) or valid_elements > 0:
                         scatter_out = cute.domain_offset(
-                            (hidden_base, reduce_token_idx, 0), final_output
+                            (
+                                cutlass.Int64(hidden_base),
+                                cutlass.Int64(reduce_token_idx),
+                                0,
+                            ),
+                            final_output,
                         )
                         copy_elements = cutlass.Int32(self.cta_tile_shape_mnk[0])
                         if cutlass.const_expr(not self.m_cluster_aligned):

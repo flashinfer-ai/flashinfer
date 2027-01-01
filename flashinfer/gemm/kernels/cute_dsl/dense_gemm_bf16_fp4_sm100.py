@@ -1811,7 +1811,11 @@ class Sm100DenseGemmBf16Fp4Kernel:
                     )
                 ]
                 tTR_gC = cute.make_tensor(
-                    tTR_gC.iterator + (work_tile.coord_n * tensor_c.layout.stride[1]),
+                    tTR_gC.iterator
+                    + (
+                        cutlass.Int64(work_tile.coord_n)
+                        * cutlass.Int64(tensor_c.layout.stride[1])
+                    ),
                     tTR_gC.layout,
                 )
 
@@ -2059,7 +2063,12 @@ class Sm100DenseGemmBf16Fp4Kernel:
                                 work_tile.cta_coord_m * self.cta_tile_shape_mnk[0]
                             )
                             scatter_out = cute.domain_offset(
-                                (hidden_base, reduce_token_idx, 0), final_output
+                                (
+                                    cutlass.Int64(hidden_base),
+                                    cutlass.Int64(reduce_token_idx),
+                                    0,
+                                ),
+                                final_output,
                             )
                             copy_elements = cutlass.min(
                                 cutlass.Int32(self.cta_tile_shape_mnk[0]),

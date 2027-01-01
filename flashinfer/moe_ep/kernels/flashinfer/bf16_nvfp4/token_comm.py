@@ -238,7 +238,7 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                 data_src_addr = (
                     inp_tok_local_base
                     + cur_peer_offset
-                    + Int64(src_token * Int32(self.hidden_bytes))
+                    + Int64(src_token) * Int64(self.hidden_bytes)
                 )
 
                 # BF16 transport has no scale factors and combine-weighted mode
@@ -365,8 +365,8 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                     )
                     while chunk < live_chunks_32:
                         values = cute.make_rmem_tensor((16,), cutlass.BFloat16)
-                        cute.copy(atom_32, source_32[None, chunk], values)
-                        cute.copy(atom_32, values, target_32[None, chunk])
+                        cute.copy(atom_32, source_32[None, Int64(chunk)], values)
+                        cute.copy(atom_32, values, target_32[None, Int64(chunk)])
                         chunk += chunk_stride
                     cute.arch.fence_proxy("async.global")
             else:
@@ -390,8 +390,8 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                     )
                     while chunk < live_chunks:
                         values = cute.make_rmem_tensor((8,), cutlass.BFloat16)
-                        cute.copy(atom, source[None, chunk], values)
-                        cute.copy(atom, values, target[None, chunk])
+                        cute.copy(atom, source[None, Int64(chunk)], values)
+                        cute.copy(atom, values, target[None, Int64(chunk)])
                         chunk += chunk_stride
                     cute.arch.fence_proxy("async.global")
         else:
@@ -416,14 +416,16 @@ class W4A16TokenComm(TokenInPullTokenBackPush):
                 while chunk < live_chunks:
                     values = cute.make_rmem_tensor((8,), cutlass.BFloat16)
                     if cutlass.const_expr(vector_source):
-                        cute.copy(atom, source[None, chunk], values)
+                        cute.copy(atom, source[None, Int64(chunk)], values)
                     else:
                         row = chunk // chunks_per_token
-                        source_chunks = cute.zipped_divide(hidden[row, None], (8,))
+                        source_chunks = cute.zipped_divide(
+                            hidden[Int64(row), None], (8,)
+                        )
                         cute.autovec_copy(
                             source_chunks[(None,), (chunk % chunks_per_token,)], values
                         )
-                    cute.copy(atom, values, target[None, chunk])
+                    cute.copy(atom, values, target[None, Int64(chunk)])
                     chunk += chunk_stride
                 # Each writer publishes to the async proxy before the existing
                 # dispatch grid/NVLink publication permits remote TMA pulls.
