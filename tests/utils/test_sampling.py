@@ -4366,6 +4366,66 @@ def test_chain_speculative_sampling_residual_normalizer(vocab_size, deterministi
     assert (drawn.mean() - expected_mean).abs() < 6 * standard_error
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_chain_speculative_sampling_nonpositive_residual(deterministic):
+    # Regression test for #11648:
+    # 1. Identical distributions (q == p > 0) must accept even when curand_uniform
+    #    draws 1.0f (triggered at row 562952 under seed=20).
+    p = torch.tensor([0.5, 0.5, 0.0, 0.0], device="cuda:0")
+    batch_size = 600_000
+    draft_probs = p.view(1, 1, 4).expand(batch_size, 1, 4).contiguous()
+    target_probs = p.view(1, 1, 4).expand(batch_size, 2, 4).contiguous()
+    draft_ids = torch.zeros((batch_size, 1), dtype=torch.int32, device="cuda:0")
+    gen = torch.Generator(device="cuda:0").manual_seed(20)
+    out, acc, emit = flashinfer.sampling.chain_speculative_sampling(
+        draft_probs,
+        draft_ids,
+        target_probs,
+        generator=gen,
+        deterministic=deterministic,
+    )
+    assert torch.all(acc == 1)
+    assert torch.all(emit == 1)
+    assert torch.all(out[:, 0] == 0)
+    assert torch.all((out[:, 1] == 0) | (out[:, 1] == 1))
+
+    # 2. When target_probs <= draft_probs everywhere and draft_id is rejected
+    #    (either q < p on unnormalized/rounded inputs or q == p == 0), pos must
+    #    fall back to target_probs rather than writing -1.
+    small_b = 1024
+    dom_draft = p.view(1, 1, 4).expand(small_b, 1, 4).contiguous()
+    dom_target = (
+        torch.tensor([[0.25, 0.45, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]], device="cuda:0")
+        .unsqueeze(0)
+        .expand(small_b, 2, 4)
+        .contiguous()
+    )
+    out_dom, _, emit_dom = flashinfer.sampling.chain_speculative_sampling(
+        dom_draft,
+        torch.zeros((small_b, 1), dtype=torch.int32, device="cuda:0"),
+        dom_target,
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+    )
+    assert torch.all((out_dom[:, 0] == 0) | (out_dom[:, 0] == 1))
+    assert torch.all(emit_dom + 1 == (out_dom != -1).sum(dim=1))
+
+    zero_draft_ids = torch.full((small_b, 1), 2, dtype=torch.int32, device="cuda:0")
+    out_zero, acc_zero, emit_zero = flashinfer.sampling.chain_speculative_sampling(
+        dom_draft,
+        zero_draft_ids,
+        p.view(1, 1, 4).expand(small_b, 2, 4).contiguous(),
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+    )
+    assert torch.all(acc_zero == 0)
+    assert torch.all(emit_zero == 0)
+    assert torch.all((out_zero[:, 0] == 0) | (out_zero[:, 0] == 1))
+    assert torch.all(out_zero[:, 1] == -1)
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 @pytest.mark.parametrize("p", [0.05, 0.1, 0.2, 0.7, 1])
