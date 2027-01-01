@@ -171,6 +171,57 @@ def test_blackwell_cutlass_fmha(
     torch.testing.assert_close(lse, lse_ref, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("api", ["wrapper", "fmha_varlen"])
+def test_blackwell_cutlass_plan_beyond_default_work_capacity(api):
+    """More planned work items than the planner's default buffer capacity.
+
+    6144 one-token requests with 32 heads give ``plan_kernel`` 196608 work
+    items, one per (qo_tile, head, batch), above the 131072 entries the planner
+    allocates by default. Each query attends to a single key, so the output
+    equals ``v``.
+    """
+    if not is_sm100a_supported(torch.device("cuda")) and not is_sm110a_supported(
+        torch.device("cuda")
+    ):
+        pytest.skip("only SM100A and SM110A are supported on this device")
+    from flashinfer.prefill import _CUTLASS_PLAN_WORK_CAPACITY
+
+    requests, num_heads, head_dim = 6144, 32, 128
+    work_items = requests * num_heads
+    assert work_items > _CUTLASS_PLAN_WORK_CAPACITY
+    torch.manual_seed(42)
+    q = torch.randn(requests, num_heads, head_dim, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    indptr = torch.arange(requests + 1, dtype=torch.int32, device="cuda")
+    if api == "wrapper":
+        wrapper = flashinfer.prefill.BatchPrefillWithRaggedKVCacheWrapper(
+            torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8),
+            kv_layout="NHD",
+            backend="cutlass",
+        )
+        wrapper.plan(
+            indptr,
+            indptr,
+            num_heads,
+            num_heads,
+            head_dim,
+            causal=False,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+        _, qo_tile_indices, head_indices, batch_indices = wrapper._plan_info
+        for buf in (qo_tile_indices, head_indices, batch_indices):
+            assert buf.numel() >= work_items
+        o = wrapper.run(q, k, v)
+    else:
+        o, _ = flashinfer.prefill.fmha_varlen(
+            q, k, v, indptr, indptr, causal=False, return_lse=True
+        )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, v, rtol=1e-2, atol=1e-2)
+
+
 @pytest.mark.parametrize("indptr", VARLEN_INDPTR_PARAMS)
 @pytest.mark.parametrize("num_qo_heads", [32])
 @pytest.mark.parametrize("num_kv_heads", [8, 32])

@@ -4127,12 +4127,12 @@ _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS = frozenset({(512, 512)})
 # until someone does.
 _CUTLASS_RAGGED_AUTO_HEAD_DIMS = frozenset({(128, 128), (192, 128)})
 
-# `fmha_varlen_plan` allocates the CUTLASS work-index buffers at this fixed
-# capacity, and `plan_kernel` writes one entry per (qo_tile, head, batch) work
-# item without a bounds check, so a problem that generates more work items than
-# this overruns them. `auto` therefore treats capacity as an eligibility
-# condition and leaves oversized problems on another backend; an explicit
-# `backend="cutlass"` is unaffected and still hits the underlying limit.
+# `plan_kernel` writes one entry per (qo_tile, head, batch) work item into the
+# CUTLASS work-index buffers without a bounds check. `fmha_varlen_plan` sizes
+# them for `max_work_items` when the caller passes it (the ragged wrapper passes
+# the exact count, `fmha_varlen` an upper bound), and never below this
+# capacity. `auto` still treats this capacity as an eligibility condition and
+# leaves larger problems on another backend.
 _CUTLASS_PLAN_WORK_CAPACITY = 131072
 _CUTLASS_PLAN_QO_TILE_SIZE = 256
 
@@ -9869,6 +9869,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 self._kv_indptr_buf,
                 num_qo_heads,
                 causal,
+                max_work_items=_cutlass_plan_work_items(qo_indptr_host, num_qo_heads),
             )
             self._max_qo_len = max_qo_len
             self._cutlass_graph_planned = True
@@ -10871,21 +10872,32 @@ def fmha_varlen_plan(
     kv_segment_offsets: torch.Tensor,
     num_qo_heads: int,
     causal: bool,
+    max_work_items: Optional[int] = None,
 ):
+    """Plan the CUTLASS varlen kernel: one work item per (qo_tile, head, batch).
+
+    ``plan_kernel`` writes every work item into the three work-index buffers
+    without a bounds check. They hold ``max_work_items`` entries, and at least
+    ``_CUTLASS_PLAN_WORK_CAPACITY``, so a caller that plans more work items than
+    that must pass an upper bound on their number.
+    """
     num_ctas = torch.cuda.get_device_properties(
         qo_segment_offsets.device
     ).multi_processor_count
+    capacity = _CUTLASS_PLAN_WORK_CAPACITY
+    if max_work_items is not None:
+        capacity = max(capacity, int(max_work_items))
     work_indptr = torch.empty(
         num_ctas + 1, device=qo_segment_offsets.device, dtype=torch.int32
     )
     qo_tile_indices = torch.empty(
-        131072, device=qo_segment_offsets.device, dtype=torch.int32
+        capacity, device=qo_segment_offsets.device, dtype=torch.int32
     )
     head_indices = torch.empty(
-        131072, device=qo_segment_offsets.device, dtype=torch.int32
+        capacity, device=qo_segment_offsets.device, dtype=torch.int32
     )
     batch_indices = torch.empty(
-        131072, device=qo_segment_offsets.device, dtype=torch.int32
+        capacity, device=qo_segment_offsets.device, dtype=torch.int32
     )
     module.plan(
         qo_segment_offsets,
@@ -10894,7 +10906,7 @@ def fmha_varlen_plan(
         qo_tile_indices,
         head_indices,
         batch_indices,
-        256,  # qo_tile_size
+        _CUTLASS_PLAN_QO_TILE_SIZE,
         num_qo_heads,
         num_ctas,
         causal,
@@ -11003,8 +11015,19 @@ def fmha_varlen(
         max_qo_len = torch.max(qo_segment_offsets[1:] - qo_segment_offsets[:-1]).item()
 
     if plan_info is None:
+        # A request of length L has ceil(L / tile) query tiles, so the tiles of
+        # all requests number at most (nnz_qo + batch_size * (tile - 1)) // tile.
+        # This bound needs no read of the offsets back to the host.
+        tile = _CUTLASS_PLAN_QO_TILE_SIZE
+        batch_size = qo_segment_offsets.shape[0] - 1
+        max_work_items = (nnz_qo + batch_size * (tile - 1)) // tile * num_qo_heads
         plan_info = fmha_varlen_plan(
-            module, qo_segment_offsets, kv_segment_offsets, num_qo_heads, causal
+            module,
+            qo_segment_offsets,
+            kv_segment_offsets,
+            num_qo_heads,
+            causal,
+            max_work_items=max_work_items,
         )
 
     (
