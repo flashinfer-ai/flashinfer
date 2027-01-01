@@ -19,7 +19,7 @@ import math
 import os
 import warnings
 from types import SimpleNamespace
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union, overload
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union, overload
 
 import torch
 
@@ -93,6 +93,7 @@ from .utils import (
     determine_attention_backend,
     device_support_pdl,
     get_device_sm_count,
+    get_device_name,
     is_float8,
     register_custom_op,
     register_fake_op,
@@ -1454,6 +1455,7 @@ def _cudnn_auto_table_extent(longest: int, page_size: int) -> Tuple[int, int]:
 # Host fields a failing plan may rebind before it raises (eager mode rebinds the
 # page buffers). Graph-mode buffers are written in place, after validation.
 _PLAN_ROUTE_STATE = (
+    "_h200_gqa",
     "_cudnn_auto",
     "_auto_route",
     "_backend",
@@ -1893,6 +1895,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             )
 
         self._xqa_mtp_decode_frozen: Optional[bool] = None
+        self._h200_gqa: Optional[Callable[..., bool]] = None
         self._use_xqa_mtp_decode = False
         self._xqa_mtp_causal_mask: Optional[torch.Tensor] = None
         self._xqa_mtp_block_tables: Optional[torch.Tensor] = None
@@ -2762,6 +2765,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         has_sinks: Optional[bool] = None,
     ) -> None:
         """Shared plan() implementation for the paged-decode wrapper across backends."""
+        self._h200_gqa = None
         if v_sf_swizzled and self._batch_invariant is None:
             raise ValueError(
                 "v_sf_swizzled is an option of batch_invariant=True; the regular backends fix the layout of the NVFP4 V "
@@ -3471,6 +3475,43 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 torch.empty(0, dtype=kv_data_type),
             )
 
+        # Keep the regular FA2 plan available for run-time layout/feature
+        # fallbacks. Restrict the split schedule to measured Hopper batches.
+        if (
+            self._requested_backend == "auto"
+            and self._backend == "fa2"
+            and self.use_tensor_cores
+            and (batch_size, q_len_per_req, page_size) == (64, 1, 1)
+            and (num_qo_heads, num_kv_heads, head_dim) == (32, 8, 128)
+            and q_data_type == kv_data_type == o_data_type == torch.bfloat16
+            and self._kv_layout == "NHD"
+            and indptr.dtype == indices.dtype == torch.int32
+            and self._jit_module is None
+            and not self.is_cuda_graph_enabled
+            and not disable_split_kv
+            and fixed_split_size == -1
+            and pos_encoding_mode == "NONE"
+            and not logits_soft_cap
+            and window_left == -1
+            and not has_sinks
+            and not use_token_head_sf
+            and block_tables is None
+            and seq_lens is None
+            and get_compute_capability(self.device) == (9, 0)
+            and "H200" in get_device_name(self.device)
+            and get_device_sm_count(self.device) == 132
+            and 0 < self._max_kv_len <= 7 * 512
+            and 48 * 1024 <= len(indices) <= 60 * 1024
+            and int(indptr_host[-1]) == len(indices)
+            and int(kv_lens_arr_host.min()) >= 256
+        ):
+            try:
+                from .triton.kernels.paged_gqa_decode import try_paged_gqa_decode
+            except ImportError:
+                pass  # Triton is optional.
+            else:
+                self._h200_gqa = try_paged_gqa_decode
+
         self._pos_encoding_mode = pos_encoding_mode
         self._window_left = window_left
         self._window_right = window_right
@@ -3891,6 +3932,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             * logsumexp of attention scores, shape:
               ``[batch_size * q_len_per_req, num_qo_heads]``.
         """
+        explicit_pdl = enable_pdl is True
         if enable_pdl is None:
             enable_pdl = device_support_pdl(q.device)
         k_cache, v_cache = _unpack_paged_kv_cache(paged_kv_cache, self._kv_layout)
@@ -4169,6 +4211,31 @@ class BatchDecodeWithPagedKVCacheWrapper:
         else:
             out_dtype = getattr(self, "_cached_o_data_type", None) or q.dtype
             check_shape_dtype_device(out, q.shape, out_dtype, q.device, "out")
+        if (
+            self._h200_gqa is not None
+            and return_lse
+            and not explicit_pdl
+            and not args
+            and q_scale is None
+            and k_scale is None
+            and v_scale is None
+            and sinks is None
+            and kv_cache_sf is None
+            and skip_softmax_threshold_scale_factor is None
+            and self._h200_gqa(
+                q,
+                k_cache,
+                v_cache,
+                self._paged_kv_indptr_buf,
+                self._paged_kv_indices_buf,
+                self._float_workspace_buffer,
+                out,
+                lse,
+                sm_scale,
+            )
+        ):
+            return out, lse
+
         if self._backend == "trtllm-gen":
             out, sinks, out_dst = _trtllm_gen_compact_io(out, sinks)
 
@@ -6557,7 +6624,6 @@ def fast_decode_plan(
                     "BatchDecodeWithPagedKVCacheWrapper.plan(wrapper, ...)"
                 )
     is_causal = q_len_per_req > 1
-    self._q_len_per_req = q_len_per_req
     if logits_soft_cap is None:
         logits_soft_cap = 0.0
 
@@ -6595,14 +6661,8 @@ def fast_decode_plan(
             )
         if self.use_tensor_cores and q_len_per_req > 1:
             self._qo_indptr_buf.copy_(qo_indptr_host, non_blocking=non_blocking)
-    else:
-        self._paged_kv_indptr_buf = indptr
-        self._paged_kv_indices_buf = indices
-        self._paged_kv_last_page_len_buf = last_page_len
-        if self.use_tensor_cores:
-            self._qo_indptr_buf = qo_indptr_host.to(
-                self.device, non_blocking=non_blocking
-            )
+    elif self.use_tensor_cores:
+        qo_indptr = qo_indptr_host.to(self.device, non_blocking=non_blocking)
 
     # Create empty tensors for dtype info if needed
     empty_q_data = torch.empty(
@@ -6698,6 +6758,16 @@ def fast_decode_plan(
             except Exception as e:
                 raise RuntimeError(f"Error in standard plan: {e}") from e
 
+    # Publish the new page buffers and retire the previous route together.
+    # A rejected fast replan must leave the H200 route with its original pages.
+    if not self.is_cuda_graph_enabled:
+        self._paged_kv_indptr_buf = indptr
+        self._paged_kv_indices_buf = indices
+        self._paged_kv_last_page_len_buf = last_page_len
+        if self.use_tensor_cores:
+            self._qo_indptr_buf = qo_indptr
+    self._h200_gqa = None
+    self._q_len_per_req = q_len_per_req
     self._pos_encoding_mode = pos_encoding_mode
     self._window_left = window_left
     self._logits_soft_cap = logits_soft_cap
