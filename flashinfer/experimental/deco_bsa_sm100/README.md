@@ -1,0 +1,47 @@
+# Experimental block-sparse DeCo attention
+
+Opt in by calling `flashinfer.sparse_deco.sparse_deco_attention`. This JIT-only
+forward path targets SM100 and SM103. It requires CUDA, the FlashInfer JIT
+toolchain and the CuTe DSL dependencies of [dense DeCo](../../cute_dsl/attention/deco_attention/README.md).
+It does not change dense attention or automatic backend selection.
+
+```python
+import torch
+from flashinfer.sparse_deco import sparse_deco_attention
+
+q, k, v = torch.randn(3, 1, 512, 2, 128, device="cuda", dtype=torch.bfloat16)
+# Four query blocks per head. Each attends to two complete KV blocks.
+ids = torch.tensor([[0, 1], [1, 2], [0, 2], [1, 3]], device="cuda", dtype=torch.int32)
+ids = ids.expand(1, 2, 4, 2).contiguous()
+out, lse = sparse_deco_attention(q, k, v, ids)
+assert out.shape == q.shape and lse.shape == (1, 2, 512)
+```
+
+Use contiguous, 256-byte aligned BF16 inputs of equal shape [B, S, H, 128].
+Only noncausal MHA and complete 128-token blocks are supported. Either block
+size set to 64 raises `ValueError`. The caller supplies contiguous int32
+indices [B, H, S/128, keep] on the same device. Each row must contain between
+one and S/128 distinct, increasing block IDs in [0, S/128). Invalid IDs,
+duplicates and out-of-order entries produce NaN only in the affected rows.
+
+The kernel reuses rank-32 DeCo preparation. NVFP4 QK includes 64 compensation
+channels. Online softmax packs probabilities into E4M3 for FP8 PV. The FP32
+normalizer, natural-log LSE and V mean correction use the rounded probabilities.
+The output is BF16. Warm up each shape and option combination before graph capture.
+
+Both switches default to false and can be combined.
+
+* `pv_mass_skip` skips a 32-key PV product if all 128 query rows assign that
+  fragment at most 0.0008 times their prior accumulated mass after rescaling.
+  The first tile establishes the normalizer. All probabilities still contribute
+  to the denominator and any mean correction. Savings depend on the input.
+* `skip_v_mean_compensation` directly encodes uncentered V into FP8 with one
+  power-of-two scale. It omits both the per-block mean calculation and the
+  correction. This can reduce accuracy on channels with a large offset.
+
+Run `python benchmarks/experimental/bench_sparse_deco.py --flash --switches`
+for five exact sparsities. The benchmark uses precomputed nested random masks.
+It reports GPU time from BF16 inputs and separately times attention on prepared
+operands. Install FlashAttention-4 for `--flash`. On SM90 that option runs
+only the separate FA3 and FA4 comparison and requires an FA3-enabled
+`sgl_kernel` installation.
