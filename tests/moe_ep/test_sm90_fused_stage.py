@@ -32,7 +32,9 @@ class _Stager:
 
         monkeypatch.setattr(fused_stage, "fused_stage", counting)
 
-    def __call__(self, inputs, workspace, kperm=0, fused=True) -> int:
+    def __call__(
+        self, inputs, workspace, kperm=0, fused=True, expert_range=None
+    ) -> int:
         if fused:  # the default: the variable is unset
             self.monkeypatch.delenv("FLASHINFER_MEGA_FUSED_STAGE", raising=False)
         else:
@@ -44,6 +46,7 @@ class _Stager:
             quantize_input=True,
             safe_quantization=True,
             payload_kperm=kperm,
+            expert_range=expert_range,
         )
         return self.launched
 
@@ -132,6 +135,31 @@ def test_fused_stage_matches_torch_bytes(stage, hidden, top_k, kperm, rows):
             workspace[0][:rows].view(torch.uint8),
             nvfp4_kperm(natural[0][:rows].view(torch.uint8), 1, kperm),
         )
+
+
+@pytest.mark.parametrize("expert_range", [(0, 16), (16, 32), (48, 64), (60, 61)])
+@pytest.mark.parametrize("rows", [0, 1, 48, 300])
+def test_fused_stage_expert_range(stage, expert_range, rows):
+    """Rank-local staging: ids inside the range become local, the rest -1;
+    the payload and scale bytes are those of global staging."""
+    hidden, top_k, capacity = 1024, 8, 301
+    inputs = _inputs(rows, hidden, top_k)
+    reference = _poisoned_planes(capacity, hidden, top_k)
+    assert stage(inputs, reference, fused=False, expert_range=expert_range) == 0
+    workspace = _poisoned_planes(capacity, hidden, top_k)
+    assert stage(inputs, workspace, expert_range=expert_range) == (rows > 0)
+    _assert_same_bytes(workspace, reference)
+    begin, end = expert_range
+    ids = inputs[2]
+    local = (ids >= begin) & (ids < end)
+    expected = torch.where(local, ids - begin, torch.full_like(ids, -1))
+    assert torch.equal(workspace[2][:rows], expected)
+    assert bool((workspace[2][rows:] == -1).all())
+    plain = _poisoned_planes(capacity, hidden, top_k)
+    assert stage(inputs, plain) == (rows > 0)
+    for got, want in zip(workspace[:2], plain[:2], strict=True):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+    assert torch.equal(workspace[3], plain[3])
 
 
 @pytest.mark.parametrize("scale", [1e-35, 1e35])

@@ -164,6 +164,7 @@ def stage_mega_moe_inputs(
     scales: torch.Tensor | None = None,
     safe_quantization: bool = False,
     payload_kperm: int = 0,
+    expert_range: tuple[int, int] | None = None,
 ) -> None:
     """Stage E4M3 tokens and one-per-token scales into symmetric buffers.
 
@@ -176,6 +177,10 @@ def stage_mega_moe_inputs(
     The default retains the legacy quantization arithmetic and input contract.
     ``payload_kperm`` (32 or 64) stores the payload in the NVFP4 K order of
     that chunk width; 0 keeps the natural order.
+
+    ``expert_range=(begin, end)`` stages the routing for a rank-local session
+    that holds experts ``begin..end-1`` of the layer: ids in the range become
+    ``id - begin`` and every other route is masked (``-1``).
 
     Safe quantization of CUDA input runs as one fused kernel when the layout
     is eligible (``fused_stage.py``); every other call, and
@@ -199,6 +204,7 @@ def stage_mega_moe_inputs(
             topk_idx_out,
             topk_weights_out,
             payload_kperm=payload_kperm,
+            expert_range=expert_range,
         ):
             _note_staged_tokens(topk_idx_out, hidden_states.shape[0])
             return
@@ -254,7 +260,14 @@ def stage_mega_moe_inputs(
     else:
         x_fp8[:num_tokens].view(torch.uint8).copy_(payload)
     x_sf[:num_tokens].copy_(_pack_per_token_scale_for_dispatch(logical_scale))
-    topk_idx_out[:num_tokens].copy_(topk_ids)
+    if expert_range is None:
+        topk_idx_out[:num_tokens].copy_(topk_ids)
+    else:
+        begin, end = expert_range
+        local = (topk_ids >= begin) & (topk_ids < end)
+        topk_idx_out[:num_tokens].copy_(
+            torch.where(local, topk_ids - begin, torch.full_like(topk_ids, -1))
+        )
     topk_weights_out[:num_tokens].copy_(topk_weights)
     if num_tokens < capacity:
         topk_idx_out[num_tokens:capacity].fill_(-1)

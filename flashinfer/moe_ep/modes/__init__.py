@@ -13,6 +13,7 @@ from ..backends.split.kernel.identity import IdentityConfig
 from ..core.kernel import SplitKernelContext, kernel_requires_weights, run_split_kernel
 from .config import AutoConfig, MegaConfig, SplitConfig
 from .auto_layer import MoEEpAutoLayer, MoEEpAutoWorkspace
+from .local_experts import MoEEpLocalExperts, MoEEpLocalWorkspace
 from .mega_layer import MoEEpMegaLayer, MoEEpMegaWorkspace
 from .split_layer import MoEEpSplitGraphState, MoEEpSplitLayer
 
@@ -24,6 +25,8 @@ __all__ = [
     "FusedMoeKernelConfig",
     "IdentityConfig",
     "MegaConfig",
+    "MoEEpLocalExperts",
+    "MoEEpLocalWorkspace",
     "MoEEpMegaLayer",
     "MoEEpMegaWorkspace",
     "MoEEpSplitGraphState",
