@@ -1926,3 +1926,22 @@ def _compile_block_selector(dtype, columns, deterministic):
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
+
+
+def candidate_records_per_row(padded_keys, heads, top_k, budget, max_factor=None):
+    """Candidate records each query row may publish for selection.
+
+    At least ``top_k`` and about ``budget`` records, never more than the
+    row's 256-aligned keys, and capped at a multiple of ``top_k`` (18x at 4 or
+    32 heads, 16x otherwise, unless ``max_factor`` is given).
+    """
+    wide = heads in (4, 32)
+    return min(
+        padded_keys,
+        (max_factor if max_factor is not None else 18 if wide else 16) * top_k,
+        max(
+            top_k,
+            min((8 if wide else 4) * top_k, ((padded_keys // 2 + 255) // 256) * 256),
+            ((budget + 255) // 256) * 256,
+        ),
+    )

@@ -14,6 +14,7 @@
 """Shared capture, validation and compilation boundaries for MQA TopK."""
 
 from __future__ import annotations
+from bisect import bisect_left
 import importlib.util
 from typing import Any, Tuple
 import torch
@@ -29,10 +30,16 @@ _CUTE_DSL_AVAILABLE = (
 )
 
 
-def _validate_topk_device(device: torch.device) -> None:
-    """Reject devices outside the supported architectures."""
-    if get_compute_capability(device) not in ((10, 0), (10, 3)):
+def _validate_topk_device(
+    device: torch.device, *, allow_sm107: bool = False
+) -> tuple[int, int]:
+    """Reject devices outside the selected backend's supported architectures."""
+    capability = get_compute_capability(device)
+    if capability not in ((10, 0), (10, 3)) and not (
+        allow_sm107 and capability == (10, 7)
+    ):
         raise ValueError("TopK requires SM100 or SM103")
+    return capability
 
 
 if _CUTE_DSL_AVAILABLE:
@@ -47,6 +54,9 @@ _STREAM_CACHE: dict[Tuple[int, int], Any] = {}
 
 def _byte_range(tensor: torch.Tensor) -> Tuple[int, int]:
     """Return the occupied positive-stride byte interval for alias checks."""
+    begin = tensor.data_ptr()
+    if tensor.is_contiguous():
+        return (begin, begin + max(1, tensor.numel()) * tensor.element_size())
     elements = 1
     if tensor.numel() != 0:
         elements += sum(
@@ -55,12 +65,32 @@ def _byte_range(tensor: torch.Tensor) -> Tuple[int, int]:
                 for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
             )
         )
-    begin = tensor.data_ptr()
     return (begin, begin + elements * tensor.element_size())
 
 
 def _overlap(left: Tuple[int, int], right: Tuple[int, int]) -> bool:
     return left[0] < right[1] and right[0] < left[1]
+
+
+def _merge_byte_ranges(tensors: Any) -> Tuple[Tuple[int, int], ...]:
+    """Return sorted, merged byte intervals for all non-empty tensors."""
+    ranges = sorted(
+        _byte_range(t) for t in tensors if isinstance(t, torch.Tensor) and t.numel()
+    )
+    merged: list[Tuple[int, int]] = []
+    for begin, end in ranges:
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((begin, end))
+    return tuple(merged)
+
+
+def _overlaps_ranges(
+    bounds: Tuple[int, int], ranges: Tuple[Tuple[int, int], ...]
+) -> bool:
+    index = bisect_left(ranges, (bounds[1],))
+    return index > 0 and _overlap(bounds, ranges[index - 1])
 
 
 def _device_ordinal(device: torch.device) -> int:
