@@ -81,6 +81,108 @@ def unit_test(rank: int, world_size: int, init_method: str, dtype: torch.dtype):
     dist.destroy_process_group()
 
 
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 1,
+    reason="Tests require at least 1 CUDA device",
+)
+@pytest.mark.skipif(
+    get_compute_capability(torch.device("cuda:0"))[0] < 9,
+    reason="Tests runs only on SM90+ devices",
+)
+@pytest.mark.parametrize("signal_dtype", [torch.uint32, torch.uint64])
+def test_triton_all_gather_matmul_sys_scope_ptx(signal_dtype: torch.dtype):
+    """Cross-GPU barrier and signal polling must emit system-scope PTX instructions."""
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    from flashinfer.comm.all_gather_matmul.all_gather_matmul_triton import (
+        barrier_triton_kernel,
+        wait_signal_matmul_triton_kernel,
+    )
+
+    device = torch.device("cuda:0")
+    pads = tuple(torch.zeros(2, dtype=signal_dtype, device=device) for _ in range(2))
+    barrier_compiled = barrier_triton_kernel.warmup(
+        pads, rank=0, world_size=2, grid=(1,)
+    )
+    barrier_ptx = barrier_compiled.asm["ptx"]
+    assert "atom.global.acq_rel.sys.cas" in barrier_ptx
+    assert ".gpu.cas" not in barrier_ptx
+
+    inp = torch.empty((128, 128), dtype=torch.bfloat16, device=device)
+    scratch = torch.empty((256, 128), dtype=torch.bfloat16, device=device)
+    w = torch.empty((128, 128), dtype=torch.bfloat16, device=device)
+    out = torch.empty((256, 128), dtype=torch.bfloat16, device=device)
+    sig = torch.zeros((2, 1), dtype=signal_dtype, device=device)
+    wait_compiled = wait_signal_matmul_triton_kernel.warmup(
+        inp_desc=TensorDescriptor.from_tensor(inp, (128, 128)),
+        inp_scratch_desc=TensorDescriptor.from_tensor(scratch, (128, 128)),
+        w_desc=TensorDescriptor.from_tensor(w, (128, 128)),
+        out_desc=TensorDescriptor.from_tensor(out, (128, 128)),
+        signal_ptr=sig,
+        M=128,
+        N=128,
+        K=128,
+        BLOCK_SIZE_M=128,
+        BLOCK_SIZE_N=128,
+        BLOCK_SIZE_K=128,
+        CHUNK_SIZE_M=128,
+        GROUP_SIZE_M=8,
+        RANK=0,
+        WORLD_SIZE=2,
+        grid=(1,),
+    )
+    wait_ptx = wait_compiled.asm["ptx"]
+    expected_ld = (
+        "ld.acquire.sys.global.u64"
+        if signal_dtype == torch.uint64
+        else "ld.acquire.sys.global.u32"
+    )
+    assert expected_ld in wait_ptx
+    assert "ld.volatile.global" not in wait_ptx
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 1,
+    reason="Tests require at least 1 CUDA device",
+)
+def test_triton_all_gather_matmul_input_validation():
+    """Invalid shapes, dtypes, devices, and contiguity raise ValueError cleanly."""
+    from flashinfer.comm.all_gather_matmul.all_gather_matmul_triton import (
+        all_gather_matmul_triton,
+    )
+
+    device = torch.device("cuda:0")
+    inp = torch.empty((128, 128), dtype=torch.bfloat16, device=device)
+    w = torch.empty((128, 128), dtype=torch.bfloat16, device=device)
+
+    with pytest.raises(ValueError, match="2-D tensors"):
+        all_gather_matmul_triton(inp.unsqueeze(0), w, None)
+
+    with pytest.raises(ValueError, match="CUDA tensors"):
+        all_gather_matmul_triton(inp.cpu(), w.cpu(), None)
+
+    with pytest.raises(ValueError, match="same dtype"):
+        all_gather_matmul_triton(inp, w.to(torch.float16), None)
+
+    with pytest.raises(ValueError, match="contiguous"):
+        all_gather_matmul_triton(inp.t(), w, None)
+
+    with pytest.raises(ValueError, match="reduction dimension mismatch"):
+        all_gather_matmul_triton(
+            inp, torch.empty((256, 128), dtype=torch.bfloat16, device=device), None
+        )
+
+    with pytest.raises(ValueError, match="positive"):
+        all_gather_matmul_triton(
+            torch.empty((0, 128), dtype=torch.bfloat16, device=device), w, None
+        )
+
+    with pytest.raises(ValueError, match="divisible"):
+        all_gather_matmul_triton(
+            torch.empty((100, 128), dtype=torch.bfloat16, device=device), w, None
+        )
+
+
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.skipif(
     torch.cuda.device_count() < 2,

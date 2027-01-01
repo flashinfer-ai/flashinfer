@@ -200,7 +200,7 @@ def all_gather_matmul_cutile(
     num_tiles_m = ct.cdiv(chunk_size_m, tile_m)
     num_tiles_n = ct.cdiv(N, tile_n)
     grid_size = num_tiles_m * num_tiles_n
-    NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
+    NUM_SMS = torch.cuda.get_device_properties(device).multi_processor_count
     # grid_size = min(NUM_SMS, grid_size)
     grid = (grid_size,)
     if verbose and rank == 0:
@@ -212,7 +212,7 @@ def all_gather_matmul_cutile(
         )
 
     # Barrier to ensure all ranks have initialized their inputs, cleared signal pads, etc.
-    main_stream = torch.cuda.current_stream()
+    main_stream = torch.cuda.current_stream(device)
     barrier_grid = (world_size,)
     barrier_sigpads = [
         handle.get_signal_pad(r, (world_size,), Configs.SIGNAL_DTYPE, 0)
@@ -225,8 +225,10 @@ def all_gather_matmul_cutile(
         (barrier_sigpads, rank),
     )
 
-    comm_stream = torch.cuda.Stream()
+    comm_stream = torch.cuda.Stream(device=device)
     comm_stream.wait_stream(main_stream)
+    inp.record_stream(comm_stream)
+    inp_scratch.record_stream(comm_stream)
 
     # Broadcast input to peers
     with torch.cuda.stream(comm_stream):
