@@ -65,6 +65,16 @@ class TemperatureOp(ParameterizedOp):
 
         if maybe_temperature_arr is not None:
             temperature = maybe_temperature_arr
+            rows = tensor.data.shape[:-1]
+            # One value per row: divide rows, not vocab columns.
+            if temperature.shape == rows:
+                temperature = temperature.unsqueeze(-1)
+            elif temperature.shape not in ((), (1,), (*rows, 1)):
+                raise ValueError(
+                    "temperature tensor must be 0-d, shape (1,), logits.shape[:-1] or "
+                    f"logits.shape[:-1] + (1,); got {tuple(temperature.shape)} for "
+                    f"logits of shape {tuple(tensor.data.shape)}"
+                )
         else:
             temperature = temperature_val
 
