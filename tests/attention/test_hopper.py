@@ -323,6 +323,7 @@ def test_batch_paged_prefill(
     [
         (54, 37, 17, list(range(17)) + list(range(19)) + [0], 100, [18]),
         (97, 81, 16, list(range(80)) + [0], 97, [79]),
+        (200, 64, 0, [(i % 64) + 1 for i in range(200)], 200, [64]),
     ],
 )
 @pytest.mark.parametrize("page_size", [1, 5, 16])

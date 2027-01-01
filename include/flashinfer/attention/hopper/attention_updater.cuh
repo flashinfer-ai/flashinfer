@@ -249,6 +249,14 @@ struct OnlineSoftmax {
     static_assert(decltype(size<0>(acc_o_rowcol))::value == NUM_ROWS_PER_THREAD);
 #pragma unroll
     for (int mi = 0; mi < size(row_max); ++mi) {
+      // Skip the warp-uniform O-accumulator FMUL sweep for HEAD_DIM_VO >= 128
+      // (size<1>(acc_o_rowcol) == HEAD_DIM_VO / 4 >= 32) when every row in this
+      // warp's row-slice kept its running max (exp2f(0.0f) == 1.0f).
+      if constexpr (decltype(size<1>(acc_o_rowcol))::value >= 32) {
+        if (__all_sync(0xffffffff, scores_scale(mi) == 1.0f)) {
+          continue;
+        }
+      }
 #pragma unroll
       for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) {
         acc_o_rowcol(mi, ni) *= scores_scale(mi);

@@ -69,19 +69,18 @@ struct WarpScheduler {
   }
 
   static CUTLASS_DEVICE void barrier_arrive() {
-    if constexpr (!UseSchedulerBarrier) {
-      return;
-    }
-    static_assert(NUM_MMA_THREADS == 2 * cutlass::NumThreadsPerWarpGroup ||
-                  NUM_MMA_THREADS == 3 * cutlass::NumThreadsPerWarpGroup);
-    if constexpr (NUM_MMA_THREADS == 2 * cutlass::NumThreadsPerWarpGroup) {
-      cutlass::arch::NamedBarrier::arrive(
-          NUM_MMA_THREADS, get_warp_group_barrier_idx(get_next_consumer_warp_group_idx<2>()));
-    } else {
-      cutlass::arch::NamedBarrier::arrive(
-          NUM_MMA_THREADS, get_warp_group_barrier_idx(get_next_consumer_warp_group_idx<3>()));
-      cutlass::arch::NamedBarrier::arrive(
-          NUM_MMA_THREADS, get_warp_group_barrier_idx(get_prev_consumer_warp_group_idx<3>()));
+    if constexpr (UseSchedulerBarrier) {
+      static_assert(NUM_MMA_THREADS == 2 * cutlass::NumThreadsPerWarpGroup ||
+                    NUM_MMA_THREADS == 3 * cutlass::NumThreadsPerWarpGroup);
+      if constexpr (NUM_MMA_THREADS == 2 * cutlass::NumThreadsPerWarpGroup) {
+        cutlass::arch::NamedBarrier::arrive(
+            NUM_MMA_THREADS, get_warp_group_barrier_idx(get_next_consumer_warp_group_idx<2>()));
+      } else {
+        cutlass::arch::NamedBarrier::arrive(
+            NUM_MMA_THREADS, get_warp_group_barrier_idx(get_next_consumer_warp_group_idx<3>()));
+        cutlass::arch::NamedBarrier::arrive(
+            NUM_MMA_THREADS, get_warp_group_barrier_idx(get_prev_consumer_warp_group_idx<3>()));
+      }
     }
   }
 
@@ -89,19 +88,18 @@ struct WarpScheduler {
     // Tell producer (warp 0) that smem_q is ready
     cutlass::arch::NamedBarrier::arrive(NUM_MMA_THREADS + Ktraits::NUM_PRODUCER_THREADS,
                                         /*id=*/static_cast<int>(NamedBarriers::kQueryEmpty));
-    if constexpr (!UseSchedulerBarrier) {
-      return;
-    }
-    static_assert(NUM_MMA_THREADS == 2 * cutlass::NumThreadsPerWarpGroup ||
-                  NUM_MMA_THREADS == 3 * cutlass::NumThreadsPerWarpGroup);
-    if (cutlass::canonical_warp_group_idx() > 1) {
-      cutlass::arch::NamedBarrier::arrive(
-          NUM_MMA_THREADS, /*id=*/static_cast<int>(NamedBarriers::kWarpSchedulerWG1));
-    }
-    if constexpr (NUM_MMA_THREADS == 3 * cutlass::NumThreadsPerWarpGroup) {
-      if (cutlass::canonical_warp_group_idx() > 2) {
+    if constexpr (UseSchedulerBarrier) {
+      static_assert(NUM_MMA_THREADS == 2 * cutlass::NumThreadsPerWarpGroup ||
+                    NUM_MMA_THREADS == 3 * cutlass::NumThreadsPerWarpGroup);
+      if (cutlass::canonical_warp_group_idx() > 1) {
         cutlass::arch::NamedBarrier::arrive(
-            NUM_MMA_THREADS, /*id=*/static_cast<int>(NamedBarriers::kWarpSchedulerWG2));
+            NUM_MMA_THREADS, /*id=*/static_cast<int>(NamedBarriers::kWarpSchedulerWG1));
+      }
+      if constexpr (NUM_MMA_THREADS == 3 * cutlass::NumThreadsPerWarpGroup) {
+        if (cutlass::canonical_warp_group_idx() > 2) {
+          cutlass::arch::NamedBarrier::arrive(
+              NUM_MMA_THREADS, /*id=*/static_cast<int>(NamedBarriers::kWarpSchedulerWG2));
+        }
       }
     }
   }

@@ -1012,6 +1012,16 @@ inline int packed_causal_kv_end(int qo_len, int kv_len, int qo_tile_idx, int clu
              0);
 }
 
+template <typename IdType>
+struct SplitMergeDesc {
+  IdType slot_base;
+  IdType qo_indptr;
+  IdType q_tile_start;
+  IdType head_idx;
+  int32_t valid_rows;
+  int32_t num_splits;
+};
+
 struct PrefillPlanSM90Info {
   int64_t qo_tile_indices_offset;
   int64_t qo_indptr_offset;
@@ -1022,6 +1032,18 @@ struct PrefillPlanSM90Info {
   int64_t work_indptr_offset;
   int64_t batch_indices_offset;
   bool same_schedule_for_all_heads;
+  int64_t cta_tile_q;
+  bool pack_gqa;
+  int64_t split_idx_offset;
+  int64_t num_splits_offset;
+  int64_t partial_slot_base_offset;
+  int64_t merge_desc_offset;
+  int64_t merge_row_indptr_offset;
+  int64_t num_merge_tiles_offset;
+  int64_t v_offset;
+  int64_t s_offset;
+  int64_t combine_eager_rows;
+  bool split_kv;
 
   PrefillPlanSM90Info()
       : qo_tile_indices_offset(0),
@@ -1032,20 +1054,53 @@ struct PrefillPlanSM90Info {
         head_indices_offset(0),
         work_indptr_offset(0),
         batch_indices_offset(0),
-        same_schedule_for_all_heads(false) {}
+        same_schedule_for_all_heads(false),
+        cta_tile_q(0),
+        pack_gqa(false),
+        split_idx_offset(0),
+        num_splits_offset(0),
+        partial_slot_base_offset(0),
+        merge_desc_offset(0),
+        merge_row_indptr_offset(0),
+        num_merge_tiles_offset(0),
+        v_offset(0),
+        s_offset(0),
+        combine_eager_rows(0),
+        split_kv(false) {}
 
   // convert PrefillPlanSM90Info to std::vector<int64_t>
   std::vector<int64_t> ToVector() const {
-    return {qo_tile_indices_offset, qo_indptr_offset,     kv_indptr_offset,
-            qo_len_offset,          kv_len_offset,        head_indices_offset,
-            work_indptr_offset,     batch_indices_offset, same_schedule_for_all_heads};
+    return {qo_tile_indices_offset,
+            qo_indptr_offset,
+            kv_indptr_offset,
+            qo_len_offset,
+            kv_len_offset,
+            head_indices_offset,
+            work_indptr_offset,
+            batch_indices_offset,
+            same_schedule_for_all_heads,
+            cta_tile_q,
+            pack_gqa,
+            split_idx_offset,
+            num_splits_offset,
+            partial_slot_base_offset,
+            merge_desc_offset,
+            merge_row_indptr_offset,
+            num_merge_tiles_offset,
+            v_offset,
+            s_offset,
+            combine_eager_rows,
+            split_kv};
   }
 
   // From std::vector<int64_t> to PrefillPlanSM90Info
   void FromVector(const std::vector<int64_t>& vec) {
-    if (vec.size() != 9) {
+    // Legacy plans (9 entries) used unpacked tiles; 11-entry plans added PACK_GQA;
+    // 21-entry plans add split-KV metadata and partial workspace offsets.
+    if (vec.size() != 21 && vec.size() != 11 && vec.size() != 9) {
       std::ostringstream err_msg;
-      err_msg << "PrefillPlanSM90Info::FromVector: vec.size() should be 9, but got " << vec.size();
+      err_msg << "PrefillPlanSM90Info::FromVector: expected 21, 11, or 9 entries, got "
+              << vec.size();
       FLASHINFER_ERROR(err_msg.str());
     }
     qo_tile_indices_offset = vec[0];
@@ -1057,18 +1112,47 @@ struct PrefillPlanSM90Info {
     work_indptr_offset = vec[6];
     batch_indices_offset = vec[7];
     same_schedule_for_all_heads = vec[8];
+    cta_tile_q = vec.size() >= 11 ? vec[9] : 0;
+    pack_gqa = vec.size() >= 11 && vec[10];
+    if (vec.size() == 21) {
+      split_idx_offset = vec[11];
+      num_splits_offset = vec[12];
+      partial_slot_base_offset = vec[13];
+      merge_desc_offset = vec[14];
+      merge_row_indptr_offset = vec[15];
+      num_merge_tiles_offset = vec[16];
+      v_offset = vec[17];
+      s_offset = vec[18];
+      combine_eager_rows = vec[19];
+      split_kv = vec[20] != 0;
+    } else {
+      split_idx_offset = 0;
+      num_splits_offset = 0;
+      partial_slot_base_offset = 0;
+      merge_desc_offset = 0;
+      merge_row_indptr_offset = 0;
+      num_merge_tiles_offset = 0;
+      v_offset = 0;
+      s_offset = 0;
+      combine_eager_rows = 0;
+      split_kv = false;
+    }
   }
 };
 
-template <typename IdType>
-inline cudaError_t PrefillSM90Plan(
-    void* float_buffer, size_t float_workspace_size_in_bytes, void* int_buffer,
-    void* page_locked_int_buffer, size_t int_workspace_size_in_bytes,
-    PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h, IdType* kv_indptr_h, IdType* kv_len_arr_h,
-    uint32_t total_num_rows, uint32_t batch_size, uint32_t num_qo_heads, uint32_t num_kv_heads,
-    uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size, bool causal,
-    bool enable_cuda_graph, uint32_t sizeof_dtype_o, cudaStream_t stream) {
-  if (num_qo_heads % num_kv_heads != 0) {
+template <bool MATERIALIZE, typename IdType>
+inline cudaError_t PrefillSM90PlanImpl(
+    size_t& float_workspace_size_out, size_t& int_workspace_size_out, void* float_buffer,
+    size_t float_workspace_size_in_bytes, void* int_buffer, void* page_locked_int_buffer,
+    size_t int_workspace_size_in_bytes, PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h,
+    IdType* kv_indptr_h, IdType* kv_len_arr_h, uint32_t total_num_rows, uint32_t batch_size,
+    uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t head_dim_qk, uint32_t head_dim_vo,
+    uint32_t page_size, bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
+    cudaStream_t stream, bool allow_pack_gqa = false, int32_t window_left = -1,
+    bool allow_split_kv = false) {
+  (void)page_size;
+  (void)sizeof_dtype_o;
+  if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads " << num_qo_heads << " should be divisible by num_kv_heads "
             << num_kv_heads;
@@ -1076,6 +1160,9 @@ inline cudaError_t PrefillSM90Plan(
   }
 
   std::vector<std::tuple<int, int, int>> idx_qo_kv_len_vec;
+  idx_qo_kv_len_vec.reserve(batch_size);
+  int max_q_len = 0;
+  int max_kv_len = 0;
   for (uint32_t i = 0; i < batch_size; ++i) {
     int qo_len = qo_indptr_h[i + 1] - qo_indptr_h[i];
     int kv_len = kv_len_arr_h[i];
@@ -1090,14 +1177,9 @@ inline cudaError_t PrefillSM90Plan(
               << qo_indptr_h[i] << " should be non-negative";
       FLASHINFER_ERROR(err_msg.str());
     }
+    max_q_len = std::max(max_q_len, qo_len);
+    max_kv_len = std::max(max_kv_len, kv_len);
     idx_qo_kv_len_vec.push_back({i, qo_len, kv_len});
-  }
-
-  std::sort(idx_qo_kv_len_vec.begin(), idx_qo_kv_len_vec.end(),
-            [](const auto& a, const auto& b) { return std::get<2>(a) > std::get<2>(b); });
-  int cta_tile_q = 128;
-  if (head_dim_vo == 64) {
-    cta_tile_q = 192;
   }
 
   int device = 0;
@@ -1106,6 +1188,457 @@ inline cudaError_t PrefillSM90Plan(
   FLASHINFER_CUDA_CALL(
       cudaDeviceGetAttribute(&num_sm90_ctas, cudaDevAttrMultiProcessorCount, device));
 
+  const int64_t group_size = num_qo_heads / num_kv_heads;
+  const int default_tile_q = head_dim_vo == 64 ? 192 : 128;
+  constexpr int kMinKvChunkTokens = 512;
+  constexpr int kMaxSplitsPerTile = 128;
+
+  const bool split_kv_eligible = allow_split_kv && window_left < 0 && batch_size > 0 &&
+                                 num_sm90_ctas > 0 && head_dim_qk == head_dim_vo &&
+                                 (head_dim_vo == 64 || head_dim_vo == 128 || head_dim_vo == 256);
+
+  // A capture retains both the kernel specialization and schedule offsets.
+  // Use the fixed row budget for graph decisions, even if this partition is much smaller.
+  auto tiles_per_head = [&](int64_t group, int tile_q) -> int64_t {
+    if (enable_cuda_graph) {
+      // Rounding each request independently can add at most batch_size - 1 tiles.
+      return batch_size ? ceil_div(total_num_rows * group, tile_q) + batch_size - 1 : 0;
+    }
+    int64_t tiles = 0;
+    for (const auto& request : idx_qo_kv_len_vec) {
+      tiles += ceil_div(std::get<1>(request) * group, tile_q);
+    }
+    return tiles;
+  };
+
+  constexpr int max_persistent_works_per_head = 4096;
+  auto fits_persistent_schedule = [&](int64_t tiles, uint32_t heads) {
+    if (tiles > max_persistent_works_per_head) return false;
+    if constexpr (!MATERIALIZE) {
+      return true;
+    } else {
+      // Six aligned work arrays, the SM prefix array, then the final batch-index array.
+      const size_t bytes = sizeof(IdType) * tiles * heads;
+      const size_t prefix = sizeof(IdType) * (num_sm90_ctas + 1);
+      return 6 * round_up(bytes, 16) + round_up(prefix, 16) + bytes <= int_workspace_size_in_bytes;
+    }
+  };
+
+  auto split_int_bytes = [&](int64_t works, int64_t merge_tiles) -> size_t {
+    const size_t work_arr = round_up(sizeof(IdType) * static_cast<size_t>(works), 16);
+    const size_t prefix = round_up(sizeof(IdType) * static_cast<size_t>(num_sm90_ctas + 1), 16);
+    const size_t descs =
+        round_up(sizeof(SplitMergeDesc<IdType>) * static_cast<size_t>(merge_tiles), 16);
+    const size_t merge_indptr = round_up(sizeof(IdType) * static_cast<size_t>(merge_tiles + 1), 16);
+    // 10 per-work arrays (7 base + 3 split) + work_indptr + merge descs + indptr + scalar count.
+    // Match AlignedAllocator::num_allocated_bytes() exactly (trailing scalar is not padded).
+    return 10 * work_arr + prefix + descs + merge_indptr + sizeof(uint32_t);
+  };
+  auto split_float_bytes = [&](int64_t partial_slots) -> size_t {
+    if (partial_slots <= 0) return 0;
+    const size_t v_bytes =
+        round_up(sizeof(float) * static_cast<size_t>(partial_slots) * head_dim_vo, 16);
+    const size_t s_bytes = sizeof(float) * static_cast<size_t>(partial_slots);
+    return v_bytes + s_bytes;
+  };
+
+  int64_t max_num_works_per_head = tiles_per_head(1, default_tile_q);
+  plan_info.pack_gqa = false;
+  plan_info.cta_tile_q = default_tile_q;
+  if (allow_pack_gqa && group_size > 1 && batch_size > 0 && head_dim_qk == head_dim_vo &&
+      (head_dim_vo == 64 || head_dim_vo == 128 || head_dim_vo == 256)) {
+    const int64_t q_len =
+        enable_cuda_graph ? ceil_div(int64_t(total_num_rows), batch_size) : max_q_len;
+    const int base_tile_q = q_len * group_size <= 64 ? 64 : 128;
+    const int64_t base_works = tiles_per_head(group_size, base_tile_q);
+    // Graph capacity includes padding, so estimate savings on a uniform partition.
+    const bool fewer_tiles = enable_cuda_graph ? ceil_div(q_len * group_size, base_tile_q) <
+                                                     ceil_div(q_len, default_tile_q) * group_size
+                                               : base_works < max_num_works_per_head * group_size;
+    if (fewer_tiles && fits_persistent_schedule(base_works, num_kv_heads)) {
+      int packed_tile_q = base_tile_q;
+      int64_t packed_works = base_works;
+      if (base_tile_q == 128 && num_sm90_ctas > 0) {
+        auto est_total_tiles = [&](int tile_q) -> int64_t {
+          const int64_t per_head = enable_cuda_graph
+                                       ? int64_t(batch_size) * ceil_div(q_len * group_size, tile_q)
+                                       : tiles_per_head(group_size, tile_q);
+          return per_head * num_kv_heads;
+        };
+        const int64_t est_tiles_128 = est_total_tiles(128);
+        const int64_t est_tiles_64 = est_total_tiles(64);
+        const int64_t works_64 = tiles_per_head(group_size, 64);
+        // When KV is long enough to split across SMs, keep CTA_Q=128 (1x KV reads) rather than
+        // halving to CTA_Q=64 (2x KV reads). In graph mode, only skip CTA_Q=64 if split-KV's
+        // reserved float workspace fits.
+        bool prefer_split_over_q64 = false;
+        if (split_kv_eligible && est_tiles_128 > 0 && est_tiles_128 < num_sm90_ctas) {
+          if (enable_cuda_graph) {
+            const int64_t g_base = base_works * num_kv_heads;
+            const int64_t g_works =
+                std::min<int64_t>(2 * num_sm90_ctas, g_base * kMaxSplitsPerTile);
+            const bool fits_ws =
+                !MATERIALIZE ||
+                (split_float_bytes(g_works * 128) <= float_workspace_size_in_bytes &&
+                 split_int_bytes(g_works, g_base) <= int_workspace_size_in_bytes);
+            prefer_split_over_q64 = g_base < num_sm90_ctas && fits_ws;
+          } else if (max_kv_len >= 2 * kMinKvChunkTokens) {
+            int64_t min_split_rows = 0;
+            int64_t min_split_tiles = 0;
+            for (const auto& req : idx_qo_kv_len_vec) {
+              const int qo_len = std::get<1>(req);
+              const int kv_len = std::get<2>(req);
+              if (qo_len > 0 && kv_len == max_kv_len) {
+                const int64_t packed_rows = int64_t(qo_len) * group_size;
+                if (causal) {
+                  min_split_rows += ((packed_rows - 1) % 128) + 1;
+                  min_split_tiles += 1;
+                } else {
+                  min_split_rows += packed_rows;
+                  min_split_tiles += ceil_div(packed_rows, int64_t(128));
+                }
+              }
+            }
+            const int64_t min_split_slots = 2 * min_split_rows * int64_t(num_kv_heads);
+            const int64_t min_split_works = est_tiles_128 + min_split_tiles * int64_t(num_kv_heads);
+            const int64_t min_merge_tiles = min_split_tiles * int64_t(num_kv_heads);
+            const bool fits_ws =
+                !MATERIALIZE ||
+                (split_float_bytes(min_split_slots) <= float_workspace_size_in_bytes &&
+                 split_int_bytes(min_split_works, min_merge_tiles) <= int_workspace_size_in_bytes);
+            prefer_split_over_q64 = min_split_tiles > 0 && fits_ws;
+          }
+        }
+        // Split 128-row tiles to 64 rows only when the split tiles fit in the same SM waves.
+        if (!prefer_split_over_q64 && est_tiles_64 > 0 &&
+            ceil_div(est_tiles_64, int64_t(num_sm90_ctas)) <=
+                ceil_div(est_tiles_128, int64_t(num_sm90_ctas)) &&
+            fits_persistent_schedule(works_64, num_kv_heads)) {
+          packed_tile_q = 64;
+          packed_works = works_64;
+        }
+      }
+      plan_info.pack_gqa = true;
+      plan_info.cta_tile_q = packed_tile_q;
+      max_num_works_per_head = packed_works;
+    }
+  }
+  const int cta_tile_q = plan_info.cta_tile_q;
+  const int rows_per_token = plan_info.pack_gqa ? group_size : 1;
+  const uint32_t schedule_heads = plan_info.pack_gqa ? num_kv_heads : num_qo_heads;
+  plan_info.same_schedule_for_all_heads =
+      !fits_persistent_schedule(max_num_works_per_head, schedule_heads);
+  const uint32_t num_heads = plan_info.same_schedule_for_all_heads ? 1 : schedule_heads;
+  const int64_t max_total_num_works = max_num_works_per_head * num_heads;
+
+  struct TileWork {
+    int effective_kv_len;
+    IdType req_idx;
+    int qo_len;
+    int kv_len;
+    int qo_tile_idx;
+    int valid_rows;
+  };
+  std::vector<TileWork> tile_works;
+  if (MATERIALIZE ||
+      (split_kv_eligible && !plan_info.same_schedule_for_all_heads && !enable_cuda_graph)) {
+    tile_works.reserve(static_cast<size_t>(max_num_works_per_head));
+    for (auto& [i, qo_len, kv_len] : idx_qo_kv_len_vec) {
+      const int total_packed_rows = qo_len * rows_per_token;
+      int num_qo_tiles = ceil_div(int64_t(total_packed_rows), cta_tile_q);
+      for (int qo_tile_idx = num_qo_tiles - 1; qo_tile_idx >= 0; --qo_tile_idx) {
+        int effective_kv_len = causal
+                                   ? packed_causal_kv_end(qo_len, kv_len, qo_tile_idx, cta_tile_q,
+                                                          num_qo_tiles, rows_per_token)
+                                   : kv_len;
+        int valid_rows = std::min(cta_tile_q, total_packed_rows - qo_tile_idx * cta_tile_q);
+        tile_works.push_back(
+            {effective_kv_len, static_cast<IdType>(i), qo_len, kv_len, qo_tile_idx, valid_rows});
+      }
+    }
+    std::stable_sort(tile_works.begin(), tile_works.end(),
+                     [](const TileWork& a, const TileWork& b) {
+                       return a.effective_kv_len > b.effective_kv_len;
+                     });
+  }
+
+  struct SplitChoice {
+    std::vector<int> per_tile_splits;
+    int64_t total_works = 0;
+    int64_t num_merge_tiles = 0;
+    int64_t total_partial_slots = 0;
+    int64_t total_merge_rows = 0;
+    bool any_split = false;
+  };
+
+  auto choose_splits = [&](int64_t work_cap, int64_t merge_tile_cap,
+                           int64_t slot_cap) -> SplitChoice {
+    SplitChoice best;
+    best.per_tile_splits.assign(tile_works.size(), 1);
+    best.total_works = static_cast<int64_t>(tile_works.size()) * num_heads;
+    if (tile_works.empty() || num_sm90_ctas <= 0 || merge_tile_cap <= 0 || slot_cap <= 0) {
+      return best;
+    }
+    const int max_eff_kv = tile_works.front().effective_kv_len;
+    if (max_eff_kv < 2 * kMinKvChunkTokens) {
+      return best;
+    }
+
+    auto eval_makespan = [&](const std::vector<int>& splits) -> float {
+      struct SplitItem {
+        float cost;
+        int count;
+      };
+      std::vector<SplitItem> items;
+      items.reserve(tile_works.size());
+      for (size_t i = 0; i < tile_works.size(); ++i) {
+        const int s = splits[i];
+        const int chunk_kv = ceil_div(std::max(tile_works[i].effective_kv_len, 1), s);
+        items.push_back({static_cast<float>(chunk_kv), s * static_cast<int>(num_heads)});
+      }
+      std::sort(items.begin(), items.end(),
+                [](const SplitItem& a, const SplitItem& b) { return a.cost > b.cost; });
+      MinHeap heap(num_sm90_ctas);
+      float max_load = 0.0f;
+      for (const auto& item : items) {
+        for (int k = 0; k < item.count; ++k) {
+          auto [cta_idx, load] = heap.pop();
+          const float next = load + item.cost;
+          max_load = std::max(max_load, next);
+          heap.insert({cta_idx, next});
+        }
+      }
+      return max_load;
+    };
+
+    const float unsplit_makespan = best.total_works <= num_sm90_ctas
+                                       ? static_cast<float>(max_eff_kv)
+                                       : eval_makespan(best.per_tile_splits);
+    int64_t total_kv_work = 0;
+    for (const auto& w : tile_works) {
+      total_kv_work += int64_t(std::max(w.effective_kv_len, 0)) * num_heads;
+    }
+    const float ideal_avg_kv = static_cast<float>(total_kv_work) / float(num_sm90_ctas);
+    // Skip splitting when the batch already fills SMs with low load imbalance.
+    if (best.total_works >= num_sm90_ctas && unsplit_makespan <= 1.25f * ideal_avg_kv) {
+      return best;
+    }
+
+    auto splits_for = [&](int eff_kv, int64_t target) -> int {
+      if (eff_kv < 2 * kMinKvChunkTokens || eff_kv <= target) return 1;
+      return std::min<int>(kMaxSplitsPerTile, std::max<int>(1, ceil_div(int64_t(eff_kv), target)));
+    };
+
+    auto build_for_target = [&](int64_t target, SplitChoice& out) -> bool {
+      target = std::max<int64_t>(kMinKvChunkTokens, target);
+      out.per_tile_splits.resize(tile_works.size());
+      out.total_works = 0;
+      out.num_merge_tiles = 0;
+      out.total_partial_slots = 0;
+      out.total_merge_rows = 0;
+      out.any_split = false;
+      for (size_t i = 0; i < tile_works.size(); ++i) {
+        const int s = splits_for(tile_works[i].effective_kv_len, target);
+        out.per_tile_splits[i] = s;
+        out.total_works += int64_t(s) * num_heads;
+        if (s > 1) {
+          out.any_split = true;
+          out.num_merge_tiles += num_heads;
+          out.total_merge_rows += int64_t(tile_works[i].valid_rows) * num_heads;
+          out.total_partial_slots += int64_t(tile_works[i].valid_rows) * s * num_heads;
+        }
+      }
+      if (out.total_works > work_cap || out.num_merge_tiles > merge_tile_cap ||
+          out.total_partial_slots > slot_cap) {
+        return false;
+      }
+      if constexpr (MATERIALIZE) {
+        if (out.any_split && !enable_cuda_graph) {
+          if (split_float_bytes(out.total_partial_slots) > float_workspace_size_in_bytes ||
+              split_int_bytes(out.total_works, out.num_merge_tiles) > int_workspace_size_in_bytes) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    // Binary search smallest target_kv whose split count stays within one SM wave and workspace
+    // cap.
+    const int64_t wave_limit = std::min<int64_t>(work_cap, num_sm90_ctas);
+    int64_t lo = kMinKvChunkTokens;
+    int64_t hi = max_eff_kv;
+    int64_t target_fit = max_eff_kv;
+    SplitChoice probe;
+    while (lo <= hi) {
+      const int64_t mid = lo + (hi - lo) / 2;
+      if (build_for_target(mid, probe) && probe.total_works <= wave_limit) {
+        target_fit = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+
+    // Collect candidate targets: 1-wave fit, average SM load (helps heterogeneous mixed batches
+    // like 32x64k + 7x2k where 32*4+7=135 beats 32*3+7=103), and nearby exact divisors.
+    std::vector<int64_t> candidates;
+    auto push_cand = [&](int64_t t) {
+      t = std::clamp<int64_t>(t, kMinKvChunkTokens, max_eff_kv);
+      if (std::find(candidates.begin(), candidates.end(), t) == candidates.end()) {
+        candidates.push_back(t);
+      }
+    };
+    push_cand(target_fit);
+    const int64_t avg_kv_target =
+        std::max<int64_t>(kMinKvChunkTokens, ceil_div(total_kv_work, int64_t(num_sm90_ctas)));
+    push_cand(avg_kv_target);
+    const int s_fit = splits_for(max_eff_kv, target_fit);
+    for (int ds = -1; ds <= 2; ++ds) {
+      const int s_try = s_fit + ds;
+      if (s_try >= 2 && s_try <= kMaxSplitsPerTile) {
+        push_cand(ceil_div(int64_t(max_eff_kv), int64_t(s_try)));
+      }
+    }
+    const int s_avg = splits_for(max_eff_kv, avg_kv_target);
+    if (s_avg >= 2 && s_avg <= kMaxSplitsPerTile) {
+      push_cand(ceil_div(int64_t(max_eff_kv), int64_t(s_avg)));
+    }
+
+    const int64_t max_search_works = std::min<int64_t>(
+        work_cap, std::max<int64_t>(2 * num_sm90_ctas, best.total_works + num_sm90_ctas));
+    // Require at least a 5% makespan win after accounting for partial write + combine BW.
+    float best_score = unsplit_makespan * 0.95f;
+    for (int64_t cand_target : candidates) {
+      SplitChoice cand;
+      if (!build_for_target(cand_target, cand) || !cand.any_split ||
+          cand.total_works > max_search_works) {
+        continue;
+      }
+      const float makespan = eval_makespan(cand.per_tile_splits);
+      const float combine_kv_equiv =
+          128.0f + 1.5f * static_cast<float>(cand.total_partial_slots) / float(num_sm90_ctas);
+      const float score = makespan + combine_kv_equiv;
+      if (score < best_score) {
+        best_score = score;
+        best = std::move(cand);
+      }
+    }
+    return best;
+  };
+
+  const bool can_split = split_kv_eligible && !plan_info.same_schedule_for_all_heads;
+  SplitChoice split_choice;
+  int64_t cap_works = max_total_num_works;
+  int64_t cap_merge_tiles = 0;
+  int64_t cap_partial_slots = 0;
+  plan_info.split_kv = false;
+  plan_info.combine_eager_rows = 0;
+
+  if (can_split) {
+    if (enable_cuda_graph) {
+      // Reserve fixed capture-time capacities so plan_info.ToVector() is invariant across replays.
+      if (max_total_num_works > 0 && max_total_num_works < num_sm90_ctas) {
+        const int64_t g_works =
+            std::min<int64_t>(2 * num_sm90_ctas, max_total_num_works * kMaxSplitsPerTile);
+        const int64_t g_merge_tiles = max_total_num_works;
+        const int64_t g_partial_slots = g_works * cta_tile_q;
+        const bool fits_ws =
+            !MATERIALIZE ||
+            (split_float_bytes(g_partial_slots) <= float_workspace_size_in_bytes &&
+             split_int_bytes(g_works, g_merge_tiles) <= int_workspace_size_in_bytes);
+        if (fits_ws) {
+          plan_info.split_kv = true;
+          plan_info.combine_eager_rows = -1;
+          cap_works = g_works;
+          cap_merge_tiles = g_merge_tiles;
+          cap_partial_slots = g_partial_slots;
+          if constexpr (MATERIALIZE) {
+            split_choice = choose_splits(cap_works, cap_merge_tiles, cap_partial_slots);
+          }
+        }
+      }
+    } else {
+      split_choice = choose_splits(std::numeric_limits<int64_t>::max(),
+                                   std::max<int64_t>(max_total_num_works, 1),
+                                   std::numeric_limits<int64_t>::max());
+      if (split_choice.any_split) {
+        const bool fits_ws =
+            !MATERIALIZE ||
+            (split_float_bytes(split_choice.total_partial_slots) <= float_workspace_size_in_bytes &&
+             split_int_bytes(split_choice.total_works, split_choice.num_merge_tiles) <=
+                 int_workspace_size_in_bytes);
+        if (fits_ws) {
+          plan_info.split_kv = true;
+          plan_info.combine_eager_rows = split_choice.total_merge_rows;
+          cap_works = split_choice.total_works;
+          cap_merge_tiles = split_choice.num_merge_tiles;
+          cap_partial_slots = split_choice.total_partial_slots;
+        }
+      }
+    }
+  }
+
+  AlignedAllocator int_allocator =
+      MATERIALIZE ? AlignedAllocator(int_buffer, int_workspace_size_in_bytes) : AlignedAllocator();
+  AlignedAllocator float_allocator =
+      MATERIALIZE ? AlignedAllocator(float_buffer, float_workspace_size_in_bytes)
+                  : AlignedAllocator();
+
+  plan_info.qo_tile_indices_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * cap_works, 16, "batch_prefill_sm90_qo_tile_indices");
+  plan_info.qo_indptr_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * cap_works, 16,
+                                                                  "batch_prefill_sm90_qo_offset");
+  plan_info.kv_indptr_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * cap_works, 16,
+                                                                  "batch_prefill_sm90_kv_offset");
+  plan_info.qo_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * cap_works, 16,
+                                                               "batch_prefill_sm90_qo_len");
+  plan_info.kv_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * cap_works, 16,
+                                                               "batch_prefill_sm90_kv_len");
+  plan_info.head_indices_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * cap_works, 16, "batch_prefill_sm90_head_indices");
+  plan_info.work_indptr_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * (num_sm90_ctas + 1), 16, "batch_prefill_sm90_work_indptr");
+  plan_info.batch_indices_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * cap_works, 16, "batch_prefill_sm90_batch_indices");
+
+  if (plan_info.split_kv) {
+    plan_info.split_idx_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * cap_works, 16,
+                                                                    "batch_prefill_sm90_split_idx");
+    plan_info.num_splits_offset = int_allocator.aligned_alloc_offset(
+        sizeof(IdType) * cap_works, 16, "batch_prefill_sm90_num_splits");
+    plan_info.partial_slot_base_offset = int_allocator.aligned_alloc_offset(
+        sizeof(IdType) * cap_works, 16, "batch_prefill_sm90_partial_slot_base");
+    plan_info.merge_desc_offset = int_allocator.aligned_alloc_offset(
+        sizeof(SplitMergeDesc<IdType>) * cap_merge_tiles, 16, "batch_prefill_sm90_merge_desc");
+    plan_info.merge_row_indptr_offset = int_allocator.aligned_alloc_offset(
+        sizeof(IdType) * (cap_merge_tiles + 1), 16, "batch_prefill_sm90_merge_row_indptr");
+    plan_info.num_merge_tiles_offset = int_allocator.aligned_alloc_offset(
+        sizeof(uint32_t), 16, "batch_prefill_sm90_num_merge_tiles");
+    plan_info.v_offset = float_allocator.aligned_alloc_offset(
+        sizeof(float) * static_cast<size_t>(cap_partial_slots) * head_dim_vo, 16,
+        "batch_prefill_sm90_o_accum");
+    plan_info.s_offset = float_allocator.aligned_alloc_offset(
+        sizeof(float) * static_cast<size_t>(cap_partial_slots), 16, "batch_prefill_sm90_lse_accum");
+  } else {
+    plan_info.split_idx_offset = 0;
+    plan_info.num_splits_offset = 0;
+    plan_info.partial_slot_base_offset = 0;
+    plan_info.merge_desc_offset = 0;
+    plan_info.merge_row_indptr_offset = 0;
+    plan_info.num_merge_tiles_offset = 0;
+    plan_info.v_offset = 0;
+    plan_info.s_offset = 0;
+  }
+
+  float_workspace_size_out = float_allocator.num_allocated_bytes();
+  int_workspace_size_out = int_allocator.num_allocated_bytes();
+  if constexpr (!MATERIALIZE) {
+    (void)stream;
+    (void)causal;
+    return cudaSuccess;
+  }
+
   MinHeap cta_cost_heap(num_sm90_ctas);
   std::vector<std::vector<IdType>> cta_qo_tile_indices(num_sm90_ctas, std::vector<IdType>()),
       cta_qo_indptr(num_sm90_ctas, std::vector<IdType>()),
@@ -1113,32 +1646,141 @@ inline cudaError_t PrefillSM90Plan(
       cta_qo_len(num_sm90_ctas, std::vector<IdType>()),
       cta_kv_len(num_sm90_ctas, std::vector<IdType>()),
       cta_head_indices(num_sm90_ctas, std::vector<IdType>()),
-      cta_batch_indices(num_sm90_ctas, std::vector<IdType>());
+      cta_batch_indices(num_sm90_ctas, std::vector<IdType>()),
+      cta_split_idx(plan_info.split_kv ? num_sm90_ctas : 0, std::vector<IdType>()),
+      cta_num_splits(plan_info.split_kv ? num_sm90_ctas : 0, std::vector<IdType>()),
+      cta_partial_slot_base(plan_info.split_kv ? num_sm90_ctas : 0, std::vector<IdType>());
 
-  int max_num_works_per_head = ceil_div(total_num_rows, cta_tile_q) + batch_size - 1;
-  plan_info.same_schedule_for_all_heads = max_num_works_per_head > 4096;
+  // Group consecutive Q-tiles of the same request that share the same split count and have
+  // comparable per-split KV work (within 12.5%) so they are scheduled together in the same wave
+  // for L2 KV reuse while preserving global LPT makespan ordering across groups.
+  constexpr int kMaxL2GroupTiles = 16;
+  const int max_l2_group_tiles = std::min(kMaxL2GroupTiles, std::max(num_sm90_ctas, 1));
+  const bool use_splits = plan_info.split_kv && split_choice.any_split &&
+                          split_choice.per_tile_splits.size() == tile_works.size();
 
-  for (int qo_head_idx = 0;
-       qo_head_idx < (plan_info.same_schedule_for_all_heads ? 1 : num_qo_heads); ++qo_head_idx) {
-    for (auto& [i, qo_len, kv_len] : idx_qo_kv_len_vec) {
-      int num_qo_tiles = ceil_div(qo_len, cta_tile_q);
-      for (int qo_tile_idx = num_qo_tiles - 1; qo_tile_idx >= 0; --qo_tile_idx) {
-        auto [cta_idx, accum_cost] = cta_cost_heap.pop();
-        // NOTE(Zihao): our current FA3 implementation do not fuse query and group heads
-        // so the group_size in cost_function is always 1
-        int effective_kv_len =
-            causal ? packed_causal_kv_end(qo_len, kv_len, qo_tile_idx, cta_tile_q, num_qo_tiles, 1)
-                   : kv_len;
-        cta_cost_heap.insert({cta_idx, accum_cost + cost_function(cta_tile_q, effective_kv_len)});
-        cta_qo_tile_indices[cta_idx].push_back(qo_tile_idx);
-        cta_qo_indptr[cta_idx].push_back(qo_indptr_h[i]);
-        cta_qo_len[cta_idx].push_back(qo_len);
-        cta_kv_indptr[cta_idx].push_back(kv_indptr_h[i]);
-        cta_kv_len[cta_idx].push_back(kv_len);
-        cta_head_indices[cta_idx].push_back(qo_head_idx);
-        cta_batch_indices[cta_idx].push_back(i);
+  std::vector<int> req_tile_offsets(batch_size + 1, 0);
+  for (const auto& w : tile_works) {
+    ++req_tile_offsets[static_cast<size_t>(w.req_idx) + 1];
+  }
+  for (uint32_t r = 0; r < batch_size; ++r) {
+    req_tile_offsets[r + 1] += req_tile_offsets[r];
+  }
+  std::vector<int> req_tile_indices(tile_works.size());
+  std::vector<int> req_tile_cursor(req_tile_offsets.begin(), req_tile_offsets.begin() + batch_size);
+  for (size_t wi = 0; wi < tile_works.size(); ++wi) {
+    const size_t r = static_cast<size_t>(tile_works[wi].req_idx);
+    req_tile_indices[req_tile_cursor[r]++] = static_cast<int>(wi);
+  }
+
+  struct TileGroup {
+    int max_chunk_kv;
+    int num_splits;
+    int begin;
+    int end;
+  };
+  std::vector<TileGroup> tile_groups;
+  tile_groups.reserve(tile_works.size());
+
+  auto tile_num_splits = [&](int wi) -> int {
+    return use_splits ? split_choice.per_tile_splits[wi] : 1;
+  };
+  auto tile_chunk_kv = [&](int wi, int num_splits_w) -> int {
+    const int eff_kv = tile_works[wi].effective_kv_len;
+    return num_splits_w > 1 ? ceil_div(std::max(eff_kv, 1), num_splits_w) : eff_kv;
+  };
+
+  for (uint32_t r = 0; r < batch_size; ++r) {
+    int pos = req_tile_offsets[r];
+    const int req_end = req_tile_offsets[r + 1];
+    while (pos < req_end) {
+      const int begin = pos;
+      const int first_wi = req_tile_indices[pos];
+      const int group_splits = tile_num_splits(first_wi);
+      const int group_max_kv = tile_chunk_kv(first_wi, group_splits);
+      ++pos;
+      while (pos < req_end && pos - begin < max_l2_group_tiles) {
+        const int next_wi = req_tile_indices[pos];
+        const int next_splits = tile_num_splits(next_wi);
+        if (next_splits != group_splits) break;
+        const int next_kv = tile_chunk_kv(next_wi, next_splits);
+        if (int64_t(next_kv) * 8 < int64_t(group_max_kv) * 7) break;
+        ++pos;
+      }
+      tile_groups.push_back({group_max_kv, group_splits, begin, pos});
+    }
+  }
+  std::stable_sort(
+      tile_groups.begin(), tile_groups.end(),
+      [](const TileGroup& a, const TileGroup& b) { return a.max_chunk_kv > b.max_chunk_kv; });
+
+  auto assign_work = [&](const TileWork& w, uint32_t head_idx, float work_cost, int split_idx,
+                         int num_splits_w, IdType partial_slot_base) {
+    auto [cta_idx, accum_cost] = cta_cost_heap.pop();
+    cta_cost_heap.insert({cta_idx, accum_cost + work_cost});
+    cta_qo_tile_indices[cta_idx].push_back(w.qo_tile_idx);
+    cta_qo_indptr[cta_idx].push_back(qo_indptr_h[w.req_idx]);
+    cta_qo_len[cta_idx].push_back(w.qo_len);
+    cta_kv_indptr[cta_idx].push_back(kv_indptr_h[w.req_idx]);
+    cta_kv_len[cta_idx].push_back(w.kv_len);
+    cta_head_indices[cta_idx].push_back(head_idx);
+    cta_batch_indices[cta_idx].push_back(w.req_idx);
+    if (plan_info.split_kv) {
+      cta_split_idx[cta_idx].push_back(split_idx);
+      cta_num_splits[cta_idx].push_back(num_splits_w);
+      cta_partial_slot_base[cta_idx].push_back(partial_slot_base);
+    }
+  };
+
+  std::vector<SplitMergeDesc<IdType>> merge_descs;
+  std::vector<IdType> merge_row_indptr;
+  int64_t next_partial_slot = 0;
+  if (plan_info.split_kv) {
+    merge_descs.reserve(static_cast<size_t>(cap_merge_tiles));
+    merge_row_indptr.reserve(static_cast<size_t>(cap_merge_tiles + 1));
+    merge_row_indptr.push_back(0);
+  }
+
+  IdType group_slot_bases[kMaxL2GroupTiles];
+  for (const auto& g : tile_groups) {
+    const int group_len = g.end - g.begin;
+    for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
+      if (g.num_splits == 1) {
+        for (int k = 0; k < group_len; ++k) {
+          const auto& w = tile_works[req_tile_indices[g.begin + k]];
+          const float tile_cost = cost_function(cta_tile_q, w.effective_kv_len);
+          assign_work(w, head_idx, tile_cost, 0, 1, 0);
+        }
+      } else {
+        const IdType base_qo_head =
+            static_cast<IdType>(plan_info.pack_gqa ? head_idx * group_size : head_idx);
+        for (int k = 0; k < group_len; ++k) {
+          const auto& w = tile_works[req_tile_indices[g.begin + k]];
+          const IdType slot_base = static_cast<IdType>(next_partial_slot);
+          group_slot_bases[k] = slot_base;
+          next_partial_slot += int64_t(w.valid_rows) * g.num_splits;
+          merge_descs.push_back({slot_base, qo_indptr_h[w.req_idx],
+                                 static_cast<IdType>(w.qo_tile_idx * cta_tile_q), base_qo_head,
+                                 w.valid_rows, g.num_splits});
+          merge_row_indptr.push_back(merge_row_indptr.back() + w.valid_rows);
+        }
+        for (int s = 0; s < g.num_splits; ++s) {
+          for (int k = 0; k < group_len; ++k) {
+            const int wi = req_tile_indices[g.begin + k];
+            const auto& w = tile_works[wi];
+            const int chunk_kv = tile_chunk_kv(wi, g.num_splits);
+            const float split_cost = cost_function(cta_tile_q, chunk_kv);
+            assign_work(w, head_idx, split_cost, s, g.num_splits, group_slot_bases[k]);
+          }
+        }
       }
     }
+  }
+  if (plan_info.split_kv) {
+    FLASHINFER_CHECK(next_partial_slot <= cap_partial_slots,
+                     "SM90 split-KV partial slots exceed planned capacity");
+    FLASHINFER_CHECK(static_cast<int64_t>(merge_descs.size()) <= cap_merge_tiles,
+                     "SM90 split-KV merge tiles exceed planned capacity");
   }
 
   std::vector<IdType> work_indptr_vec(num_sm90_ctas + 1, 0);
@@ -1146,6 +1788,8 @@ inline cudaError_t PrefillSM90Plan(
     work_indptr_vec[i + 1] = work_indptr_vec[i] + cta_qo_tile_indices[i].size();
   }
   int total_num_works = work_indptr_vec.back();
+  FLASHINFER_CHECK(total_num_works <= cap_works,
+                   "SM90 prefill work exceeds the planned row capacity");
   auto qo_tile_indices_vec = flatten(cta_qo_tile_indices, total_num_works);
   auto qo_indptr_vec = flatten(cta_qo_indptr, total_num_works);
   auto kv_indptr_vec = flatten(cta_kv_indptr, total_num_works);
@@ -1153,34 +1797,6 @@ inline cudaError_t PrefillSM90Plan(
   auto kv_len_vec = flatten(cta_kv_len, total_num_works);
   auto head_indices_vec = flatten(cta_head_indices, total_num_works);
   auto batch_indices_vec = flatten(cta_batch_indices, total_num_works);
-
-  AlignedAllocator int_allocator(int_buffer, int_workspace_size_in_bytes);
-  int max_total_num_works;
-
-  if (enable_cuda_graph) {
-    max_total_num_works = plan_info.same_schedule_for_all_heads
-                              ? max_num_works_per_head
-                              : max_num_works_per_head * num_qo_heads;
-  } else {
-    max_total_num_works = total_num_works;
-  }
-
-  plan_info.qo_tile_indices_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_tile_indices");
-  plan_info.qo_indptr_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_offset");
-  plan_info.kv_indptr_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_kv_offset");
-  plan_info.qo_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * max_total_num_works,
-                                                               16, "batch_prefill_sm90_qo_len");
-  plan_info.kv_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * max_total_num_works,
-                                                               16, "batch_prefill_sm90_kv_len");
-  plan_info.head_indices_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_head_indices");
-  plan_info.work_indptr_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * (num_sm90_ctas + 1), 16, "batch_prefill_sm90_work_indptr");
-  plan_info.batch_indices_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_batch_indices");
 
   IdType* qo_tile_indices_h =
       GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.qo_tile_indices_offset);
@@ -1206,10 +1822,73 @@ inline cudaError_t PrefillSM90Plan(
   std::copy(work_indptr_vec.begin(), work_indptr_vec.end(), work_indptr_h);
   std::copy(batch_indices_vec.begin(), batch_indices_vec.end(), batch_indices_h);
 
-  size_t num_bytes_to_copy = int_allocator.num_allocated_bytes();
-  FLASHINFER_CUDA_CALL(cudaMemcpyAsync(int_buffer, page_locked_int_buffer, num_bytes_to_copy,
+  if (plan_info.split_kv) {
+    auto split_idx_vec = flatten(cta_split_idx, total_num_works);
+    auto num_splits_vec = flatten(cta_num_splits, total_num_works);
+    auto partial_slot_base_vec = flatten(cta_partial_slot_base, total_num_works);
+    IdType* split_idx_h =
+        GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.split_idx_offset);
+    IdType* num_splits_h =
+        GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.num_splits_offset);
+    IdType* partial_slot_base_h =
+        GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.partial_slot_base_offset);
+    auto* merge_desc_h = GetPtrFromBaseOffset<SplitMergeDesc<IdType>>(page_locked_int_buffer,
+                                                                      plan_info.merge_desc_offset);
+    IdType* merge_row_indptr_h =
+        GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.merge_row_indptr_offset);
+    uint32_t* num_merge_tiles_h =
+        GetPtrFromBaseOffset<uint32_t>(page_locked_int_buffer, plan_info.num_merge_tiles_offset);
+
+    std::copy(split_idx_vec.begin(), split_idx_vec.end(), split_idx_h);
+    std::copy(num_splits_vec.begin(), num_splits_vec.end(), num_splits_h);
+    std::copy(partial_slot_base_vec.begin(), partial_slot_base_vec.end(), partial_slot_base_h);
+    std::copy(merge_descs.begin(), merge_descs.end(), merge_desc_h);
+    std::copy(merge_row_indptr.begin(), merge_row_indptr.end(), merge_row_indptr_h);
+    *num_merge_tiles_h = static_cast<uint32_t>(merge_descs.size());
+  }
+
+  FLASHINFER_CUDA_CALL(cudaMemcpyAsync(int_buffer, page_locked_int_buffer, int_workspace_size_out,
                                        cudaMemcpyHostToDevice, stream));
   return cudaSuccess;
+}
+
+template <typename IdType>
+inline cudaError_t PrefillSM90Plan(
+    void* float_buffer, size_t float_workspace_size_in_bytes, void* int_buffer,
+    void* page_locked_int_buffer, size_t int_workspace_size_in_bytes,
+    PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h, IdType* kv_indptr_h, IdType* kv_len_arr_h,
+    uint32_t total_num_rows, uint32_t batch_size, uint32_t num_qo_heads, uint32_t num_kv_heads,
+    uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size, bool causal,
+    bool enable_cuda_graph, uint32_t sizeof_dtype_o, cudaStream_t stream,
+    bool allow_pack_gqa = false, int32_t window_left = -1, bool allow_split_kv = false) {
+  size_t used_float_workspace_size = 0;
+  size_t used_int_workspace_size = 0;
+  return PrefillSM90PlanImpl<true>(used_float_workspace_size, used_int_workspace_size, float_buffer,
+                                   float_workspace_size_in_bytes, int_buffer,
+                                   page_locked_int_buffer, int_workspace_size_in_bytes, plan_info,
+                                   qo_indptr_h, kv_indptr_h, kv_len_arr_h, total_num_rows,
+                                   batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo,
+                                   page_size, causal, enable_cuda_graph, sizeof_dtype_o, stream,
+                                   allow_pack_gqa, window_left, allow_split_kv);
+}
+
+template <typename IdType>
+inline cudaError_t PrefillSM90PlanWorkspaceSize(
+    size_t& float_workspace_size_in_bytes, size_t& int_workspace_size_in_bytes, IdType* qo_indptr_h,
+    IdType* kv_indptr_h, IdType* kv_len_arr_h, uint32_t total_num_rows, uint32_t batch_size,
+    uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t head_dim_qk, uint32_t head_dim_vo,
+    uint32_t page_size, bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
+    cudaStream_t stream, bool allow_pack_gqa = false, int32_t window_left = -1,
+    bool allow_split_kv = false) {
+  PrefillPlanSM90Info plan_info;
+  return PrefillSM90PlanImpl<false>(float_workspace_size_in_bytes, int_workspace_size_in_bytes,
+                                    /*float_buffer=*/nullptr, /*float_workspace_size_in_bytes=*/0,
+                                    /*int_buffer=*/nullptr, /*page_locked_int_buffer=*/nullptr,
+                                    /*int_workspace_size_in_bytes=*/0, plan_info, qo_indptr_h,
+                                    kv_indptr_h, kv_len_arr_h, total_num_rows, batch_size,
+                                    num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
+                                    causal, enable_cuda_graph, sizeof_dtype_o, stream,
+                                    allow_pack_gqa, window_left, allow_split_kv);
 }
 
 template <uint32_t NUM_TASKS>

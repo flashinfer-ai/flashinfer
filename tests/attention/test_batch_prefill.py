@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from flashinfer import BatchPrefillWithPagedKVCacheWrapper
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, get_device_sm_count
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -121,18 +121,27 @@ def test_kv_scale_forwarding_math_property(dtype: torch.dtype):
     torch.testing.assert_close(out3, out3_ref * v_scale, rtol=1e-2, atol=1e-3)
 
 
-def _small_plan_inputs(q_lens, metadata_device="cuda", sm=(9, 0)):
-    """Two disjoint 256-token KV sequences for backend regressions."""
+def _small_plan_inputs(
+    q_lens, metadata_device="cuda", sm=(9, 0), num_qo_heads=32, num_kv_heads=8
+):
+    """Disjoint 256-token KV sequences (one per q_len) for backend regressions."""
     if get_compute_capability(torch.device("cuda")) != sm:
         pytest.skip(f"Backend regression requires SM{sm[0]}{sm[1]}")
+    if sm == (9, 0) and get_device_sm_count(torch.device("cuda")) < 34:
+        pytest.skip("SM90 occupancy regression requires at least 34 SMs")
     metadata = dict(dtype=torch.int32, device=metadata_device)
+    batch_size = len(q_lens)
+    qo_indptr = [0]
+    for q_len in q_lens:
+        qo_indptr.append(qo_indptr[-1] + q_len)
+    total_pages = batch_size * 16
     return dict(
-        qo_indptr=torch.tensor([0, q_lens[0], sum(q_lens)], **metadata),
-        paged_kv_indptr=torch.tensor([0, 16, 32], **metadata),
-        paged_kv_indices=torch.arange(32, **metadata),
-        paged_kv_last_page_len=torch.tensor([16, 16], **metadata),
-        num_qo_heads=32,
-        num_kv_heads=8,
+        qo_indptr=torch.tensor(qo_indptr, **metadata),
+        paged_kv_indptr=torch.arange(0, total_pages + 1, 16, **metadata),
+        paged_kv_indices=torch.arange(total_pages, **metadata),
+        paged_kv_last_page_len=torch.full((batch_size,), 16, **metadata),
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
         head_dim_qk=128,
         page_size=16,
         causal=True,
@@ -156,10 +165,12 @@ def _small_wrapper(plan_inputs, backend="auto", use_cuda_graph=False):
     )
 
 
-def _small_data(q_lens):
+def _small_data(q_lens, num_qo_heads=32, num_kv_heads=8):
     torch.manual_seed(42)
-    q = torch.randn(sum(q_lens), 32, 128, dtype=torch.float16, device="cuda")
-    kv = torch.randn((32, 2, 16, 8, 128), dtype=torch.float16, device="cuda")
+    q = torch.randn(sum(q_lens), num_qo_heads, 128, dtype=torch.float16, device="cuda")
+    kv = torch.randn(
+        (len(q_lens) * 16, 2, 16, num_kv_heads, 128), dtype=torch.float16, device="cuda"
+    )
     return q, kv
 
 
@@ -174,15 +185,18 @@ def _explicit_output(plan_inputs, q, kv):
 )
 def test_short_query_auto_backend_reselection(dtype):
     wrapper = _small_wrapper(_small_plan_inputs((2, 2)))
-    # Include the threshold, unequal request lengths, and a return to short queries.
-    for q_lens, expected in [
-        ((2, 2), "fa2"),
-        ((64, 64), "fa2"),
-        ((65, 63), "fa3"),
-        ((256, 256), "fa3"),
-        ((2, 2), "fa2"),
+    for q_lens, num_qo_heads, num_kv_heads, expected in [
+        ((2, 2), 32, 8, "fa2"),
+        ((16, 16), 32, 8, "fa2"),
+        ((64, 64), 8, 4, "fa2"),
+        ((64, 64, 64, 64), 32, 8, "fa3"),
+        ((65, 63), 32, 8, "fa3"),
+        ((256, 256), 32, 8, "fa3"),
+        ((2, 2), 32, 8, "fa2"),
     ]:
-        plan_inputs = _small_plan_inputs(q_lens)
+        plan_inputs = _small_plan_inputs(
+            q_lens, num_qo_heads=num_qo_heads, num_kv_heads=num_kv_heads
+        )
         plan_inputs.update(
             q_data_type=dtype, kv_data_type=dtype, o_data_type=torch.float16
         )
@@ -194,12 +208,13 @@ def test_short_query_auto_backend_reselection(dtype):
 def test_cuda_graph_replan_preserves_backend_and_replay(initial_q_lens):
     """Cross the threshold without changing total rows or batch size."""
     other_q_lens = (65, 63) if initial_q_lens == (64, 64) else (64, 64)
-    plan_inputs = _small_plan_inputs(initial_q_lens)
+    # 8 Q / 4 KV heads keeps (64, 64) below the FA3 tile threshold on all Hopper SM counts.
+    plan_inputs = _small_plan_inputs(initial_q_lens, num_qo_heads=8, num_kv_heads=4)
     wrapper = _small_wrapper(plan_inputs, use_cuda_graph=True)
     wrapper.plan(**plan_inputs)
     expected_backend = "fa2" if max(initial_q_lens) <= 64 else "fa3"
     assert wrapper._backend == expected_backend
-    q, kv = _small_data(initial_q_lens)
+    q, kv = _small_data(initial_q_lens, num_qo_heads=8, num_kv_heads=4)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -210,14 +225,15 @@ def test_cuda_graph_replan_preserves_backend_and_replay(initial_q_lens):
     with torch.cuda.graph(graph):
         captured_output = wrapper.run(q, kv)
     for q_lens in (initial_q_lens, other_q_lens, initial_q_lens):
-        plan_inputs = _small_plan_inputs(q_lens)
+        plan_inputs = _small_plan_inputs(q_lens, num_qo_heads=8, num_kv_heads=4)
         # Changed page IDs also expose stale captured metadata.
         plan_inputs["paged_kv_indices"] = plan_inputs["paged_kv_indices"].roll(1)
-        if expected_backend == "fa2":
-            reference = _small_wrapper(plan_inputs, backend="fa2", use_cuda_graph=True)
-            assert wrapper.workspace_size(**plan_inputs) == reference.workspace_size(
-                **plan_inputs
-            )
+        reference = _small_wrapper(
+            plan_inputs, backend=expected_backend, use_cuda_graph=True
+        )
+        assert wrapper.workspace_size(**plan_inputs) == reference.workspace_size(
+            **plan_inputs
+        )
         wrapper.plan(**plan_inputs)
         # Fail before replaying an incompatible scheduler layout on an unfixed build.
         assert wrapper._backend == expected_backend
@@ -260,11 +276,11 @@ def test_cuda_graph_rejects_incompatible_backend_replan(
     initial_backend, incompatible_feature
 ):
     q_lens = (64, 64) if initial_backend == "fa2" else (65, 63)
-    plan_inputs = _small_plan_inputs(q_lens)
+    plan_inputs = _small_plan_inputs(q_lens, num_qo_heads=8, num_kv_heads=4)
     wrapper = _small_wrapper(plan_inputs, use_cuda_graph=True)
     wrapper.plan(**plan_inputs)
     assert wrapper._backend == initial_backend
-    q, kv = _small_data(q_lens)
+    q, kv = _small_data(q_lens, num_qo_heads=8, num_kv_heads=4)
     baseline = wrapper.run(q, kv)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -274,7 +290,7 @@ def test_cuda_graph_rejects_incompatible_backend_replan(
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured_output = wrapper.run(q, kv)
-    plan_inputs = _small_plan_inputs((2, 2))
+    plan_inputs = _small_plan_inputs((2, 2), num_qo_heads=8, num_kv_heads=4)
     plan_inputs.update(head_dim_qk=64, head_dim_vo=64)
     if incompatible_feature == "fp8_query":
         # FP8 queries require FA3, which cannot replace a captured FA2 plan.
@@ -353,12 +369,12 @@ def test_sm120_fp8_cuda_graph_replan_and_replay():
 
 
 def test_sizing_and_failed_plan_do_not_pin_cuda_graph_backend():
-    plan_inputs = _small_plan_inputs((64, 64))
+    plan_inputs = _small_plan_inputs((64, 64), num_qo_heads=8, num_kv_heads=4)
     wrapper = _small_wrapper(plan_inputs, use_cuda_graph=True)
     wrapper.workspace_size(**plan_inputs)
     # A failed FA2 plan must not prevent the first successful plan choosing FA3.
     plan_inputs["paged_kv_indices"] = plan_inputs["paged_kv_indices"].repeat(2)
     with pytest.raises(ValueError, match="paged_kv_indices exceeds"):
         wrapper.plan(**plan_inputs)
-    wrapper.plan(**_small_plan_inputs((65, 63)))
+    wrapper.plan(**_small_plan_inputs((65, 63), num_qo_heads=8, num_kv_heads=4))
     assert wrapper._backend == "fa3"

@@ -125,6 +125,12 @@ struct LogitsSoftCap {
                             { return math::tanh(logits * pre_tanh_scale); })
 };
 
+template <>
+struct SupportsPackGQA<StandardAttention> : std::true_type {};
+
+template <>
+struct SupportsPackGQA<LogitsSoftCap> : std::true_type {};
+
 struct StandardFP8Attention {
   float p_scale, scale_pv, sm_scale_with_qk_log2;
 
