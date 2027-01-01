@@ -11628,8 +11628,11 @@ def _cudnn_gemm_fp4_requirement(
     """
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
-    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM, not cuDNN
-        return True
+    if get_compute_capability(a.device)[0] == 8:
+        # SM8x runs its dense GEMM, not cuDNN, and reads the same scale bytes
+        return _cudnn_gemm_fp4_scale_requirement(
+            a, b, a_descale, b_descale, out, block_size, backend, use_nvfp4
+        )
 
     if a.stride(-1) != 1 or b.stride(-2) != 1:
         if backend == "cudnn":
@@ -11661,6 +11664,22 @@ def _cudnn_gemm_fp4_requirement(
             raise
         return False
 
+    return _cudnn_gemm_fp4_scale_requirement(
+        a, b, a_descale, b_descale, out, block_size, backend, use_nvfp4
+    )
+
+
+def _cudnn_gemm_fp4_scale_requirement(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    out: Optional[torch.Tensor],
+    block_size: int,
+    backend: str,
+    use_nvfp4: bool,
+) -> bool:
+    """The block-scale checks of ``_cudnn_gemm_fp4_requirement``, which SM8x shares."""
     # cuDNN builds a batched descriptor with _expand_block_scale_tensor_shape.
     if a_descale.ndim not in (2, 3) or b_descale.ndim not in (2, 3):
         raise ValueError("cuDNN mm_fp4 requires 2D or 3D block scales.")
