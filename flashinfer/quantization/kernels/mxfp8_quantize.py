@@ -340,10 +340,7 @@ class MXFP8QuantizeLinearKernel:
                         float_max_abs_8(v8, v9, v10, v11, v12, v13, v14, v15),
                     )
                 else:
-                    input_ptr_lo = get_ptr_as_int64(row_input, elem_idx)
-                    input_ptr_hi = get_ptr_as_int64(row_input, elem_idx + Int32(8))
-                    v0, v1, v2, v3 = ld_global_v4_u32(input_ptr_lo)
-                    v4, v5, v6, v7 = ld_global_v4_u32(input_ptr_hi)
+                    v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(get_ptr_as_int64(row_input, elem_idx))
 
                     if cutlass.const_expr(self.is_bfloat16):
                         max_all = bfloat2_max_abs_8(v0, v1, v2, v3, v4, v5, v6, v7)
@@ -668,12 +665,7 @@ class MXFP8QuantizeSwizzledKernel:
                                     ),
                                 )
                             else:
-                                input_ptr_lo = get_ptr_as_int64(row_input, elem_idx)
-                                input_ptr_hi = get_ptr_as_int64(
-                                    row_input, elem_idx + Int32(8)
-                                )
-                                v0, v1, v2, v3 = ld_global_v4_u32(input_ptr_lo)
-                                v4, v5, v6, v7 = ld_global_v4_u32(input_ptr_hi)
+                                v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(get_ptr_as_int64(row_input, elem_idx))
                                 if cutlass.const_expr(self.is_bfloat16):
                                     local_max = bfloat2_hmax_reduce_to_f32(
                                         bfloat2_max_abs_8(
@@ -854,12 +846,7 @@ class MXFP8QuantizeSwizzledKernel:
                                         ),
                                     )
                                 else:
-                                    input_ptr_lo = get_ptr_as_int64(row_input, elem_idx)
-                                    input_ptr_hi = get_ptr_as_int64(
-                                        row_input, elem_idx + Int32(8)
-                                    )
-                                    v0, v1, v2, v3 = ld_global_v4_u32(input_ptr_lo)
-                                    v4, v5, v6, v7 = ld_global_v4_u32(input_ptr_hi)
+                                    v0, v1, v2, v3, v4, v5, v6, v7 = ld_global_v8_u32(get_ptr_as_int64(row_input, elem_idx))
                                     if cutlass.const_expr(self.is_bfloat16):
                                         local_max = bfloat2_hmax_reduce_to_f32(
                                             bfloat2_max_abs_8(
@@ -1489,12 +1476,19 @@ def mxfp8_quantize_cute_dsl(
     else:
         input_padded = input.contiguous()
 
-    # The kernels use vectorized global loads: 128-bit (16B) for fp16/bf16 and
-    # 256-bit (32B) for fp32. `.contiguous()` preserves contiguous *views* with
+    # The kernels use vectorized global loads: 256-bit (32B) for fp32 and the
+    # 2T/SF fp16/bf16 path, and 128-bit (16B) for the 4T/SF fp16/bf16 path. `.contiguous()` preserves contiguous *views* with
     # a storage offset (e.g. `pool[4:4 + m * k].view(m, k)`), whose data_ptr can
     # be under-aligned and would fault the vector load. Materialize an aligned
     # copy in that rare case (fresh torch allocations are 256B-aligned).
-    required_align = 32 if input.dtype == torch.float32 else 16
+    required_align = (
+        32
+        if (
+            input.dtype == torch.float32
+            or m * (padded_k // SF_VEC_SIZE) >= MXFP8_2T_SF_THRESHOLD
+        )
+        else 16
+    )
     if input_padded.data_ptr() % required_align != 0:
         input_padded = input_padded.clone(memory_format=torch.contiguous_format)
 
