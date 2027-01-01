@@ -10,8 +10,9 @@ quantization. Two forms:
 * ``qwen_3_5_gdn_block_decode``: one token per request;
 * ``qwen_3_5_gdn_block_verify``: an MTP verify step, T tokens per request (the per-token state layout).
 
-Backends are pluggable (``flashinfer.experimental.qwen_3_5_gdn_block.api.register_backend``); the default, ``"frost"``,
-is CuTe DSL for SM100 (cc 10.0). Every entry point is experimental (API and backend): calling one is the opt-in. Nothing
+Backends are pluggable (``flashinfer.experimental.qwen_3_5_gdn_block.api.register_backend``); ``"cutedsl"`` and
+``"frost"`` are built in, both CuTe DSL for SM100 (cc 10.0), and ``backend=None`` takes the first of them that serves the
+step. Every entry point is experimental (API and backend): calling one is the opt-in. Nothing
 here imports the kernels or the DSL at import time; ``flashinfer/experimental/qwen_3_5_gdn_block/README.md`` is the
 feature page.
 """
@@ -75,7 +76,7 @@ def qwen_3_5_gdn_block_support(
     device,
     geometry: "Qwen35GdnGeometry",
     form: str,
-    backend: str = "frost",
+    backend: Optional[str] = "frost",
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
@@ -92,8 +93,9 @@ def qwen_3_5_gdn_block_support(
         The sub-layer's shape at this tensor-parallel rank.
     form : str
         ``"decode"`` or ``"verify"``.
-    backend : str
-        A registered backend name (``"frost"`` is built in).
+    backend : Optional[str]
+        A registered backend name (``"frost"`` is built in), or ``None`` for the backend a call or plan with
+        ``backend=None`` picks for this step (returned as ``backend``); a call's tensors can still move it elsewhere.
     requests, tokens_per_request : Optional[int]
         The step shape, when the caller wants it judged too (``tokens_per_request`` is 1 for decode).
     ba_input : bool
@@ -127,7 +129,7 @@ def prepare_qwen_3_5_gdn_block(
     device,
     requests: int,
     tokens_per_request: int = 1,
-    backend: str = "frost",
+    backend: Optional[str] = None,
     param_dtypes=(torch.float32, torch.bfloat16, torch.bfloat16),
     ba_input: bool = False,
 ) -> "Qwen35GdnPlan":
@@ -144,8 +146,8 @@ def prepare_qwen_3_5_gdn_block(
         Requests per step (decode: token rows).
     tokens_per_request : int
         1 for decode; ``T = 1 + drafts`` for verify.
-    backend : str
-        A registered backend name.
+    backend : Optional[str]
+        A registered backend name; ``None``: the first of ``("cutedsl", "frost")`` that serves the step.
     param_dtypes : tuple of torch.dtype
         The dtypes of ``(A_log, dt_bias, norm_weight)`` the steps will pass, each ``torch.float32`` or
         ``torch.bfloat16``.
@@ -229,22 +231,21 @@ def qwen_3_5_gdn_block_decode(
         ``[C, K]`` bf16 contiguous (tap ``K - 1`` multiplies the newest input).
     geometry : Qwen35GdnGeometry
     backend : Optional[str]
-        ``None``: the plan's backend, else ``"frost"``.
+        ``None``: the plan's backend, else the first of ``("cutedsl", "frost")`` that serves the step.
     out : Optional[torch.Tensor]
         ``[rows, Hv, Dv]`` contiguous, the one output: bfloat16 receives the normed value, float8_e4m3fn its static
         quantization; default: the plan's FP8 buffer (overwritten by its next run).
     out_bf16 : Optional[torch.Tensor]
         Deprecated, prefer a BF16 ``out``. ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value next
-        to an FP8 ``out``. ``"frost"`` writes both in one launch; ``"cutedsl"`` writes one output and raises
-        ``NotImplementedError``.
+        to an FP8 ``out``. ``"frost"`` writes both in one launch, and ``backend=None`` without ``plan`` then picks
+        it; ``"cutedsl"`` writes one output and raises ``NotImplementedError`` (also for a cutedsl ``plan``).
     plan : Optional[Qwen35GdnPlan]
         A prepared plan; default: the cached plan of this shape.
     ba : Optional[torch.Tensor]
         ``[rows, 2 * Hv]`` bf16, ``b`` and ``a`` precomputed (columns ``[0, Hv)`` give ``b``, ``[Hv, 2 Hv)`` give
         ``a``; columns contiguous, any 16-byte-multiple row stride), in place of ``hidden`` and ``ba_weight`` (pass
-        those as ``None``). Selects a plan built with ``ba_input=True``. It does not select the backend: pass
-        ``backend="cutedsl"`` (or a ``plan=`` prepared with ``ba_input=True``), since the default, ``"frost"``,
-        declines ``ba``.
+        those as ``None``). Selects a plan built with ``ba_input=True``; ``backend=None`` then picks ``"cutedsl"``
+        (``"frost"`` declines ``ba``).
 
     Returns
     -------

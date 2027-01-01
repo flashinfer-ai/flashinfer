@@ -9,7 +9,9 @@ re-checks them against the kernel module at plan time.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Mapping, Optional
+
+import torch
 
 from ...support import Qwen35GdnDecline, Qwen35GdnGeometry, device_cc
 
@@ -27,6 +29,8 @@ NUM_V_HEADS = (32, 48)
 D_MODEL_MULTIPLE = 256
 #: tokens the load warp's slot table holds (gdn.MAX_TOKENS)
 DECODE_MAX_BATCH_SIZE = 128
+#: conv pool columns (gdn.CONV_STATE_LEN)
+CONV_STATE_LEN = FIXED_GEOMETRY["conv_kernel"] - 1
 
 
 def support(
@@ -77,5 +81,38 @@ def support(
         return Qwen35GdnDecline(
             "shape",
             f"cutedsl's slot table holds a batch size of at most {DECODE_MAX_BATCH_SIZE}; got requests={requests}",
+        )
+    return None
+
+
+def _conv_layout_ok(conv_state: torch.Tensor) -> bool:
+    """gdn.conv_layout_of is not None: dim-first or channel-last, 16-byte aligned for the bulk copies."""
+    slot_stride, channel_stride, tap_stride = conv_state.stride()
+    if conv_state.data_ptr() % 16 or slot_stride % 8:
+        return False
+    return (channel_stride == CONV_STATE_LEN and tap_stride == 1) or (
+        channel_stride == 1 and tap_stride % 8 == 0
+    )
+
+
+def binding(tensors: Mapping[str, Any]) -> Optional[Qwen35GdnDecline]:
+    """The registry's ``binding_fn``: a decline for call tensors the runner refuses (``out_bf16``, a zero row
+    stride) or the kernel cannot read (a conv pool in neither layout), so ``backend=None`` passes over cutedsl."""
+    if tensors.get("out_bf16") is not None:
+        return Qwen35GdnDecline(
+            "argument",
+            "cutedsl writes one output; out_bf16 needs a backend that writes both",
+        )
+    for name in ("qkv", "z", "ba"):
+        t = tensors.get(name)
+        if isinstance(t, torch.Tensor) and t.dim() >= 1 and t.stride(0) == 0:
+            return Qwen35GdnDecline(
+                "argument", f"cutedsl: {name} needs a nonzero row stride"
+            )
+    conv = tensors.get("conv_state")
+    if isinstance(conv, torch.Tensor) and conv.dim() == 3 and not _conv_layout_ok(conv):
+        return Qwen35GdnDecline(
+            "argument",
+            f"cutedsl reads a conv pool dim-first or channel-last, 16-byte aligned; got strides {list(conv.stride())}",
         )
     return None
