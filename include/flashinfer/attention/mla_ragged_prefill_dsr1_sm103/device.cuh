@@ -39,10 +39,10 @@ constexpr int VHALF = 64 * 128;
 constexpr int VHSTAGES = 3;
 constexpr int VSZ = VHSTAGES * VHALF;
 constexpr int VSZ1 = BN * 128;
-constexpr int PSZ = BM * BN;
+constexpr int PSMEM_BYTES = BM * BN;
 constexpr int KSZ = KNSZ + KRSZ;
-constexpr int SMEM_BYTES = QSZ + STAGES * KSZ + VSZ + PSZ + 128;
-constexpr int SMEM_BYTES_V1 = QSZ + STAGES * KSZ + VSZ1 + PSZ + 128;
+constexpr int SMEM_BYTES = QSZ + STAGES * KSZ + VSZ + PSMEM_BYTES + 128;
+constexpr int SMEM_BYTES_V1 = QSZ + STAGES * KSZ + VSZ1 + PSMEM_BYTES + 128;
 static_assert(SMEM_BYTES == 114816, "unexpected K2/V3 shared-memory size");
 static_assert(SMEM_BYTES_V1 == 106624, "unexpected K2/V1 shared-memory size");
 
@@ -59,11 +59,11 @@ constexpr int VSTAGES2 = 2;
 // issue.
 constexpr int SMEM2_BASE = QSZ + KSTAGES2 * (PKN2SZ + PKR2SZ) + 3 * PV2SZ + 192;
 constexpr int SMEM2_CBASE = QSZ + KSTAGES2 * (PKN2SZ + PKR2SZ) + VSTAGES2 * PV2SZ + 192;
-constexpr int SMEM2_NC = SMEM2_BASE + PSZ;
-constexpr int SMEM2_C = SMEM2_CBASE + 2 * PSZ;
-constexpr int SMEM2_NC_K4 = SMEM2_CBASE + PSZ + PKN2SZ + PKR2SZ;
-constexpr int SMEM2_K4_P2_V1 = QSZ + 4 * (PKN2SZ + PKR2SZ) + PV2SZ + 2 * PSZ + 192;
-constexpr int SMEM2_NC_K2V3 = QSZ + 2 * (PKN2SZ + PKR2SZ) + 3 * PV2SZ + PSZ + 192;
+constexpr int SMEM2_NC = SMEM2_BASE + PSMEM_BYTES;
+constexpr int SMEM2_C = SMEM2_CBASE + 2 * PSMEM_BYTES;
+constexpr int SMEM2_NC_K4 = SMEM2_CBASE + PSMEM_BYTES + PKN2SZ + PKR2SZ;
+constexpr int SMEM2_K4_P2_V1 = QSZ + 4 * (PKN2SZ + PKR2SZ) + PV2SZ + 2 * PSMEM_BYTES + 192;
+constexpr int SMEM2_NC_K2V3 = QSZ + 2 * (PKN2SZ + PKR2SZ) + 3 * PV2SZ + PSMEM_BYTES + 192;
 static_assert(SMEM2_NC == 102592, "unexpected 2-CTA shared-memory size");
 static_assert(SMEM2_C == 110784, "unexpected 2-CTA two-P-buffer shared-memory size");
 static_assert(SMEM2_NC_K4 == 106688, "unexpected four-stage shared-memory size");
@@ -639,7 +639,7 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
   uint8_t* sV = sKr + STAGES * KRSZ;
   uint8_t* sP = sV + (V3 ? VSZ : VSZ1);
   // K is double-buffered; V and P are singletons recycled under PV completion.
-  uint64_t* bar = (uint64_t*)(sP + PSZ);
+  uint64_t* bar = (uint64_t*)(sP + PSMEM_BYTES);
   uint64_t* b_qk = bar;         // 2
   uint64_t* b_pv = bar + 2;     // 2
   uint64_t* b_drain = bar + 4;  // score tile released by all 4 warps
@@ -910,7 +910,7 @@ __global__ __launch_bounds__(NTHREADS, 2) void mla_kernel(
         }
       }
     }
-    float mn = fmaxf(mv, __builtin_ceilf(rmax * QSCALE * 0.25f) * 4.0f);
+    float mn = fmaxf(mv, ceilf(rmax * QSCALE * 0.25f) * 4.0f);
     float alpha = ex2(mv - mn);
     mv = mn;
     float bshift = PSHIFT - mn;
@@ -1221,7 +1221,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
     __nv_bfloat16* __restrict__ Out, float* __restrict__ Lse, uint16_t* __restrict__ partial,
     float2* __restrict__ stats, int QT, int PT, int NSPLIT, int TQ, int TKV) {
   constexpr int PSTAGES2 = P2 ? 2 : 1;
-  constexpr int PBYTES2 = PSZ;
+  constexpr int PBYTES2 = PSMEM_BYTES;
   constexpr int KS = K4 ? 4 : (K2 ? 2 : KSTAGES2);
   constexpr int VS = V4 ? 4 : (V1 ? 1 : ((V3 || !K4) ? 3 : VSTAGES2));
   extern __shared__ __align__(1024) char smem[];
@@ -1602,7 +1602,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(NTHREADS2, 2) void mla_ke
             }
           }
         }
-        float mn = fmaxf(mv, __builtin_ceilf(rmax * QSCALE * 0.25f) * 4.0f);
+        float mn = fmaxf(mv, ceilf(rmax * QSCALE * 0.25f) * 4.0f);
         float alpha = ex2(mv - mn);
         mv = mn;
         // Use one FP32 scale and center for the maximum and every probability.
