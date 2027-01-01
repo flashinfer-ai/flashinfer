@@ -564,6 +564,7 @@ class CuteDslFusedMoERunner(TunableRunner):
         swap_ab: bool = False,
         routing_weights_before_fc2: bool = False,
         localized_options: Optional[dict] = None,
+        tune_expert_routes: Optional[torch.Tensor] = None,
     ):
         activation_type, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit)
@@ -628,13 +629,14 @@ class CuteDslFusedMoERunner(TunableRunner):
                 "per shard, and localized_sm_count"
             )
 
-        # Helper that builds a deterministic balanced approx-max-load
-        # assignment for token_selected_experts during autotune profiling.
-        # See _inputs_helper.py for rationale -- the random tensor_initializer
-        # for input #2 produces non-deterministic and unrealistic per-expert
-        # load distributions, biasing autotune picks at marginal cells.
+        # Route samples affect profiling only. Keep them out of the runner
+        # hash and cache key so ordinary calls reuse the selected tactic.
         self._inputs_helper = CuteDslMoEInputsHelper(
-            num_experts, top_k, num_local_experts, local_expert_offset
+            num_experts,
+            top_k,
+            num_local_experts,
+            local_expert_offset,
+            routes=tune_expert_routes,
         )
 
         # Instance-level so dummy expert IDs span all local experts
