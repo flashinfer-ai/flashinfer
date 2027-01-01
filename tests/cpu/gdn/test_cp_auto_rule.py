@@ -17,7 +17,7 @@
 ratio.
 
 No CI lane runs SM80 or SM110, so this pins their thresholds without hardware,
-and pins the SM100/SM107/SM120 thresholds of ``should_use_cp_host``.
+and pins the SM100/SM107/SM120/SM121 thresholds of ``should_use_cp_host``.
 """
 
 import pytest
@@ -40,6 +40,8 @@ from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
         ("NVIDIA R200", (10, 7), 212, 53, False),
         ("NVIDIA GeForce RTX 5090", (12, 0), 170, 56, True),
         ("NVIDIA GeForce RTX 5090", (12, 0), 170, 57, False),
+        ("NVIDIA GB10", (12, 1), 48, 15, True),
+        ("NVIDIA GB10", (12, 1), 48, 16, False),
     ],
 )
 def test_should_use_cp_host(device_name, cc, num_sms, work, expected) -> None:
