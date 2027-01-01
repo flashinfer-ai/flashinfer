@@ -192,3 +192,44 @@ def test_paged_mqa_logits_json_init_and_reference_standalone(json_path, prefix):
     # artifact's output schema advertises.
     assert str(out.dtype).rsplit(".", 1)[-1] == doc["outputs"]["logits"]["dtype"]
     assert torch.isfinite(out.float()[out.float() > float("-inf")]).all()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("per_row", [False, True])
+def test_top_k_sampling_references_standalone(per_row):
+    """The rendered top-k sampling references must run without flashinfer.
+
+    ``_top_k_renorm_probs_reference`` and ``_top_k_mask_logits_reference`` call
+    the module-level ``_top_k_keep_mask`` helper, and
+    ``_top_k_top_p_sampling_from_logits_reference`` calls those two references
+    plus ``_top_p_renorm_probs_reference``. Each must list what it calls in
+    ``_trace_reference_dependencies`` or the rendered source raises NameError
+    when a consumer exec()s it on its own.
+    """
+    from flashinfer.trace.template import _render_reference_source
+    from flashinfer.trace.templates import sampling
+
+    batch_size, vocab_size = 3, 32
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn(batch_size, vocab_size, generator=gen)
+    probs = torch.softmax(logits, dim=-1)
+    top_k = torch.tensor([2, 5, 9], dtype=torch.int32) if per_row else 5
+
+    cases = [
+        (sampling._top_k_renorm_probs_reference, (probs, top_k)),
+        (sampling._top_k_mask_logits_reference, (logits, top_k)),
+    ]
+    for order in ("top_k_first", "joint"):
+        cases.append(
+            (
+                sampling._top_k_top_p_sampling_from_logits_reference,
+                (logits, top_k, 0.9),
+                {"filter_apply_order": order},
+            )
+        )
+    for case in cases:
+        fn, args = case[0], case[1]
+        kwargs = case[2] if len(case) > 2 else {}
+        ns = _exec_in_fresh_namespace(_render_reference_source(fn))
+        out = ns[fn.__name__](*args, **kwargs)
+        torch.testing.assert_close(out, fn(*args, **kwargs))

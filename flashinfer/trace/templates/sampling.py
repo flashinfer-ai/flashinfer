@@ -797,19 +797,37 @@ top_p_renorm_probs_trace = TraceTemplate(
 )
 
 
+def _top_k_keep_mask(x, top_k):
+    """Boolean mask of the ``top_k`` largest entries of each row of ``x``.
+
+    ``top_k`` is a scalar or a per-row tensor of shape ``(batch_size,)``; each
+    row keeps its own number of entries. A ``k`` of at least the vocabulary size
+    keeps the whole row. A negative ``k`` is out of contract: this reference keeps
+    nothing for it, while the kernel keeps the whole row.
+    """
+    vocab_size = x.shape[-1]
+    if isinstance(top_k, torch.Tensor):
+        k = top_k.to(device=x.device, dtype=torch.long).reshape(-1, 1)
+    else:
+        k = torch.full((1, 1), int(top_k), dtype=torch.long, device=x.device)
+    k = k.clamp(min=0, max=vocab_size)
+    order = torch.argsort(x, dim=-1, descending=True, stable=True)
+    ranks = torch.arange(vocab_size, device=x.device).expand_as(order)
+    rank_of = torch.empty_like(order).scatter_(-1, order, ranks)
+    return rank_of < k
+
+
 @torch.no_grad()
 def _top_k_renorm_probs_reference(probs, top_k, **_unused):
     """Renormalise probs by top-k thresholding."""
     p = probs.to(torch.float32)
-    if isinstance(top_k, torch.Tensor):
-        k = int(top_k.max().item())
-    else:
-        k = int(top_k)
-    _, topk_idx = torch.topk(p, k=k, dim=-1)
-    mask = torch.zeros_like(p, dtype=torch.bool)
-    mask.scatter_(-1, topk_idx, True)
+    mask = _top_k_keep_mask(p, top_k)
     p_masked = torch.where(mask, p, torch.zeros_like(p))
     return (p_masked / (p_masked.sum(dim=-1, keepdim=True) + 1e-20)).to(probs.dtype)
+
+
+# Inlined into the dumped JSON so the rendered reference is runnable standalone.
+_top_k_renorm_probs_reference._trace_reference_dependencies = (_top_k_keep_mask,)
 
 
 def _top_k_renorm_probs_init(
@@ -849,14 +867,12 @@ top_k_renorm_probs_trace = TraceTemplate(
 def _top_k_mask_logits_reference(logits, top_k, **_unused):
     """Mask logits outside the top-k to -inf."""
     x = logits.to(torch.float32)
-    if isinstance(top_k, torch.Tensor):
-        k = int(top_k.max().item())
-    else:
-        k = int(top_k)
-    _, topk_idx = torch.topk(x, k=k, dim=-1)
-    mask = torch.full_like(x, float("-inf"))
-    mask.scatter_(-1, topk_idx, 0.0)
-    return (x + mask).to(logits.dtype)
+    mask = _top_k_keep_mask(x, top_k)
+    return torch.where(mask, x, torch.full_like(x, float("-inf"))).to(logits.dtype)
+
+
+# Inlined into the dumped JSON so the rendered reference is runnable standalone.
+_top_k_mask_logits_reference._trace_reference_dependencies = (_top_k_keep_mask,)
 
 
 def _top_k_mask_logits_init(
@@ -909,6 +925,15 @@ def _top_k_top_p_sampling_from_logits_reference(
     if indices is not None:
         probs = probs[indices.to(torch.long)]
     return probs.argmax(dim=-1).to(torch.int32)
+
+
+# Inlined into the dumped JSON so the rendered reference is runnable standalone.
+_top_k_top_p_sampling_from_logits_reference._trace_reference_dependencies = (
+    _top_k_keep_mask,
+    _top_k_mask_logits_reference,
+    _top_k_renorm_probs_reference,
+    _top_p_renorm_probs_reference,
+)
 
 
 def _top_k_top_p_sampling_from_logits_init(
