@@ -846,8 +846,9 @@ class PcieIpcAllReduceWorkspace:
         used inside a capture fails to capture.
 
         This moves that work to a point the caller chooses. Nothing else
-        changes -- the same lookup, the same agreement, the same number of
-        collectives -- and afterwards every listed shape is served from the
+        changes in the configuration lookup. Probe allocation failures are
+        agreed before resolution, so peers do not enter it alone. Afterwards
+        every listed shape is served from the
         in-process cache, so a capture of it touches no collective at all.
 
         Call it **after** :meth:`tune`, which clears that cache, and list every
@@ -881,7 +882,16 @@ class PcieIpcAllReduceWorkspace:
         )
         resolved: Dict[Tuple[int, int], Optional[IpcLaunchConfig]] = {}
         for batch, hidden in shapes:
-            probe = torch.empty((batch, hidden), dtype=dtype, device=self.device)
+            probe, error = None, None
+            try:
+                probe = torch.empty((batch, hidden), dtype=dtype, device=self.device)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            self._joint_check(
+                {"error": error, "shape": (batch, hidden)},
+                "allocating a preparation probe",
+            )
+            assert probe is not None
             resolved[(batch, hidden)] = self.tuned_launch_config(probe)
         return resolved
 
@@ -1160,7 +1170,7 @@ class PcieIpcAllReduceWorkspace:
         """Release the handle and the shared slab.
 
         Collective: every rank must call this, and the peer unmapping is
-        separated from the free by a barrier inside ``free_shared_buffer``.
+        separated from the free by agreement inside ``free_shared_buffer``.
         """
         release_workspace(
             self,

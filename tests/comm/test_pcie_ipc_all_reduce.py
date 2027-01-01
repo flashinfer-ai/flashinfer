@@ -1411,3 +1411,269 @@ def test_pcie_ipc_prepare_makes_a_shape_capturable(world_size: int) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
     multi_process_parallel(world_size, _graph_capture_worker, timeout_s=300)
+
+
+def _helper_failure_worker(
+    world_size: int, rank: int, init_method: str, scenario: str, cache: str
+) -> None:
+    import importlib
+
+    ipc = importlib.import_module("flashinfer.comm.cuda_ipc")
+    ar = importlib.import_module("flashinfer.comm.pcie_ipc_ar")
+    _init_process_group(world_size, rank, init_method)
+    workspace, graph = None, None
+    try:
+        device = torch.device(f"cuda:{rank}")
+        if scenario.startswith("create_"):
+            allocated, freed, opened, closed, failures = [], [], [], [], []
+            original_malloc = ipc.cudart.cudaMalloc
+            original_export = ipc.cudart.cudaIpcGetMemHandle
+            original_open = ipc.cudart.cudaIpcOpenMemHandle
+            original_close = ipc.cudart.cudaIpcCloseMemHandle
+            original_free = ipc.cudart.cudaFree
+
+            def inject(phase):
+                if rank == 0 and scenario == "create_" + phase and not failures:
+                    failures.append(phase)
+                    raise RuntimeError("injected " + scenario)
+
+            def malloc(*args):
+                inject("malloc")
+                pointer = original_malloc(*args)
+                allocated.append(pointer.value)
+                return pointer
+
+            def export(pointer):
+                inject("export")
+                return original_export(pointer)
+
+            def open_peer(handle):
+                if len(opened) == 1:
+                    inject("open")
+                pointer = original_open(handle)
+                opened.append(pointer.value)
+                return pointer
+
+            def close_peer(pointer):
+                assert pointer.value not in closed
+                original_close(pointer)
+                closed.append(pointer.value)
+
+            def free_local(pointer):
+                assert pointer.value not in freed
+                original_free(pointer)
+                freed.append(pointer.value)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(ipc.cudart, "cudaMalloc", malloc)
+                patch.setattr(ipc.cudart, "cudaIpcGetMemHandle", export)
+                patch.setattr(ipc.cudart, "cudaIpcOpenMemHandle", open_peer)
+                patch.setattr(ipc.cudart, "cudaIpcCloseMemHandle", close_peer)
+                patch.setattr(ipc.cudart, "cudaFree", free_local)
+                with pytest.raises(ValueError, match="injected " + scenario):
+                    comm.PcieIpcAllReduceWorkspace(
+                        dist.group.WORLD, 8 * 2048, max_blocks=1, tune_cache=cache
+                    )
+            assert failures == ([scenario.removeprefix("create_")] if rank == 0 else [])
+            assert allocated == freed and set(opened) == set(closed)
+            if scenario == "create_open":
+                assert len(opened) == (1 if rank == 0 else world_size - 1)
+        family = "ar"
+        if scenario.startswith(("rs_", "ag_")):
+            family, scenario = scenario.split("_", 1)
+        constructors = {
+            "rs": comm.PcieIpcReduceScatterWorkspace,
+            "ag": comm.PcieIpcAllGatherWorkspace,
+        }
+        workspace = constructors.get(family, comm.PcieIpcAllReduceWorkspace)(
+            group=dist.group.WORLD,
+            max_numel=8 * 2048,
+            max_blocks=1,
+            tune_cache=cache,
+        )
+        inp = torch.full((8, 2048), rank + 1, device=device, dtype=torch.bfloat16)
+        out = torch.empty_like(inp)
+        config = IpcLaunchConfig(1, 128, IpcVariant.UNSTAGED)
+        if family == "rs":
+            out = workspace.reduce_scatter(inp)
+            expected = torch.full_like(out, world_size * (world_size + 1) // 2)
+        elif family == "ag":
+            out = workspace.all_gather(inp)
+            expected = torch.cat(
+                [torch.full_like(inp, peer + 1) for peer in range(world_size)]
+            )
+        else:
+            workspace.all_reduce(inp, out=out, config=config)
+            expected = torch.full_like(out, world_size * (world_size + 1) // 2)
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        if scenario.startswith("create_"):
+            workspace.destroy()
+            workspace = None
+            dist.barrier()
+            return
+        if scenario == "prepare":
+            original_empty = torch.empty
+            failures = 0
+
+            def allocate(*args, **kwargs):
+                nonlocal failures
+                if rank == 0 and failures == 0 and args == ((8, 2048),):
+                    failures += 1
+                    raise torch.OutOfMemoryError("injected preparation allocation")
+                return original_empty(*args, **kwargs)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(torch, "empty", allocate)
+                with pytest.raises(ValueError, match="injected preparation allocation"):
+                    workspace.prepare([(4, 2048), (8, 2048)])
+            assert failures == int(rank == 0)
+            assert (4 * 2048, 2048, inp.dtype) in workspace._tuned
+            assert (8 * 2048, 2048, inp.dtype) not in workspace._tuned
+            small_inp, small_out = inp[:4], out[:4]
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                workspace.all_reduce(small_inp, out=small_out)
+            small_inp.fill_(rank + 2)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(
+                small_out,
+                torch.full_like(small_out, world_size * (world_size + 3) // 2),
+                rtol=0,
+                atol=0,
+            )
+            graph = None
+            workspace.prepare([(8, 2048)])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                workspace.all_reduce(inp, out=out)
+            inp.fill_(rank + 2)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(
+                out,
+                torch.full_like(out, world_size * (world_size + 3) // 2),
+                rtol=0,
+                atol=0,
+            )
+            graph = None
+        else:
+            closed, freed, disposed = [], [], []
+            failures = []
+            original_close = ipc.cudart.cudaIpcCloseMemHandle
+            original_free = ipc.cudart.cudaFree
+            module = None if family in ("rs", "ag") else ar.get_pcie_ipc_comm_module()
+            original_dispose = workspace._dispose if module is None else module.dispose
+            original_sync = torch.cuda.synchronize
+            pointers = workspace._ipc_ptrs
+            local_pointer, handle = pointers[rank], workspace._handle
+            peer_pointers = {ptr for peer, ptr in enumerate(pointers) if peer != rank}
+
+            def fail(phase):
+                selected = (
+                    ("close", "free") if scenario == "close_then_free" else (scenario,)
+                )
+                if phase in selected and rank == 0 and phase not in failures:
+                    failures.append(phase)
+                    raise RuntimeError(f"injected {phase} failure")
+
+            def close(pointer):
+                # Rank zero has already closed one real mapping when it fails.
+                if len(closed) == 1:
+                    fail("close")
+                assert pointer.value not in closed
+                original_close(pointer)
+                closed.append(pointer.value)
+
+            def free(pointer):
+                fail("free")
+                assert pointer.value not in freed
+                original_free(pointer)
+                freed.append(pointer.value)
+
+            def dispose(value):
+                fail("dispose")
+                assert value not in disposed
+                original_dispose(value)
+                disposed.append(value)
+
+            def synchronize(*args, **kwargs):
+                fail("drain")
+                return original_sync(*args, **kwargs)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(ipc.cudart, "cudaIpcCloseMemHandle", close)
+                patch.setattr(ipc.cudart, "cudaFree", free)
+                if family in ("rs", "ag"):
+                    patch.setattr(workspace, "_dispose", dispose)
+                else:
+                    patch.setattr(module, "dispose", dispose)
+                patch.setattr(torch.cuda, "synchronize", synchronize)
+                first_failure = "close" if scenario == "close_then_free" else scenario
+                with pytest.raises(
+                    ValueError, match=f"injected {first_failure} failure"
+                ):
+                    workspace.destroy()
+                assert failures == ([first_failure] if rank == 0 else [])
+                assert workspace._ipc_ptrs is pointers
+                if first_failure == "close":
+                    assert len(closed) == (1 if rank == 0 else world_size - 1)
+                    assert not freed
+                    assert pointers[rank] == local_pointer
+                elif scenario == "free":
+                    assert len(closed) == world_size - 1
+                    assert len(freed) == int(rank != 0)
+                    assert (pointers[rank] == 0) == (rank != 0)
+                else:
+                    assert not closed and not freed
+                    assert (workspace._handle is None) == (rank != 0)
+                if scenario == "close_then_free":
+                    with pytest.raises(ValueError, match="injected free failure"):
+                        workspace.destroy()
+                    assert failures == (["close", "free"] if rank == 0 else [])
+                    assert (pointers[rank] == 0) == (rank != 0)
+                    assert workspace._ipc_ptrs is pointers
+                workspace.destroy()
+                assert pointers == [0] * world_size
+                assert set(closed) == peer_pointers
+                assert workspace._handle is None and workspace._ipc_ptrs is None
+                assert len(closed) == world_size - 1
+                assert freed == [local_pointer] and disposed == [handle]
+                counts = (len(closed), len(freed), len(disposed))
+                workspace.destroy()
+                assert counts == (len(closed), len(freed), len(disposed))
+        dist.barrier()
+    finally:
+        graph = None
+        if workspace is not None:
+            workspace.destroy()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "create_malloc",
+        "create_export",
+        "create_open",
+        "prepare",
+        "close",
+        "free",
+        "dispose",
+        "drain",
+        "close_then_free",
+        "rs_close",
+        "ag_close",
+    ],
+)
+def test_pcie_ipc_helper_failure_is_retryable(scenario: str, tmp_path) -> None:
+    world_size = 2 if scenario == "prepare" else 4
+    if world_size > torch.cuda.device_count():
+        pytest.skip("not enough GPUs")
+    multi_process_parallel(
+        world_size,
+        _helper_failure_worker,
+        args=(scenario, str(tmp_path / "no-tune-cache.json")),
+        timeout_s=300,
+    )

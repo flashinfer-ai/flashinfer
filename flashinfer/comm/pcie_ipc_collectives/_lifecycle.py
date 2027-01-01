@@ -20,39 +20,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
-
-def joint_check(
-    group: ProcessGroup,
-    world_size: int,
-    local: dict,
-    what: str,
-    *,
-    collective_name: str,
-    require_identical: bool = True,
-) -> List[dict]:
-    """Exchange outcomes before any rank takes a collective-dependent branch."""
-    gathered: List[Optional[dict]] = [None] * world_size
-    dist.all_gather_object(gathered, local, group=group)
-    entries = [entry for entry in gathered if entry is not None]
-    failed = {
-        rank: entry["error"] for rank, entry in enumerate(entries) if entry.get("error")
-    }
-    if failed:
-        raise ValueError(f"{collective_name} failed while {what}: {failed}")
-
-    mismatched = {
-        key: [entry[key] for entry in entries]
-        for key in local
-        if require_identical
-        and key != "error"
-        and len({repr(entry[key]) for entry in entries}) > 1
-    }
-    if mismatched:
-        raise ValueError(
-            "every rank must use identical collective arguments, "
-            f"but these differ: {mismatched}"
-        )
-    return entries
+from ..cuda_ipc import joint_check
 
 
 def bind_stream(
@@ -95,17 +63,28 @@ def release_workspace(
 
     Clear each owner field only after its release succeeds. In particular, a
     failed peer unmap must not cause a disposed protocol handle to be retried.
-    The IPC helper owns cross-rank barriers and any recovery from partial
-    unmapping; retaining the pointer list does not make such recovery safe.
+    The IPC helper coordinates partial unmapping and updates the pointer list
+    in place. Retain it on every rank until the collective free succeeds.
     """
     if workspace._handle is None and workspace._ipc_ptrs is None:
         return
-    torch.cuda.synchronize(workspace.device)
-    if workspace._handle is not None:
-        if dispose is None:
-            raise RuntimeError("workspace has no dispose operation")
-        dispose(workspace._handle)
-        workspace._handle = None
+    error = None
+    try:
+        torch.cuda.synchronize(workspace.device)
+        if workspace._handle is not None:
+            if dispose is None:
+                raise RuntimeError("workspace has no dispose operation")
+            dispose(workspace._handle)
+            workspace._handle = None
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    joint_check(
+        workspace.group,
+        dist.get_world_size(group=workspace.group),
+        {"error": error},
+        "draining users and disposing the handle",
+        collective_name="PCIe IPC workspace release",
+    )
     if workspace._ipc_ptrs is not None:
         free(workspace._ipc_ptrs, group=workspace.group)
         workspace._ipc_ptrs = None
