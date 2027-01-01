@@ -117,3 +117,114 @@ def test_tf32_splitk_replays_are_bitwise_stable(split_k, m):
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.parametrize(
+    "tactic_changes,problem_shape,message",
+    [
+        pytest.param(
+            {"mma_m": 32}, (1, 64, 256), "unsupported mma_m=32",
+            id="unsupported-mma-m",
+        ),
+        pytest.param(
+            {"mma_n": 4}, (1, 64, 256), "unsupported mma_n=4",
+            id="unsupported-mma-n",
+        ),
+        pytest.param(
+            {"mma_m": 128, "mma_n": 8}, (1, 64, 256),
+            "mma_m=128 needs mma_n % 16 == 0, got 8",
+            id="incompatible-supported-tiles",
+        ),
+        pytest.param(
+            {"cta_k": 16}, (1, 64, 256), "unsupported cta_k=16",
+            id="unsupported-cta-k",
+        ),
+        pytest.param(
+            {"ab_stages": 1}, (1, 64, 256),
+            r"ab_stages must be in \[2, 24\], got 1$",
+            id="below-minimum-stages",
+        ),
+        pytest.param(
+            {"ab_stages": 25}, (1, 64, 256),
+            r"ab_stages must be in \[2, 24\], got 25$",
+            id="above-maximum-stages",
+        ),
+        pytest.param(
+            {}, (0, 64, 256), "M must be positive, got 0",
+            id="zero-m",
+        ),
+        pytest.param(
+            {}, (1, 64, 0),
+            r"K=0 must be a positive multiple of split_k \* cta_k = 4 \* 64",
+            id="zero-k",
+        ),
+        pytest.param(
+            {}, (1, 64, 160),
+            r"K=160 must be a positive multiple of split_k \* cta_k = 4 \* 64",
+            id="incomplete-k-tile",
+        ),
+        pytest.param(
+            {}, (1, 64, 128),
+            r"K=128 must be a positive multiple of split_k \* cta_k = 4 \* 64",
+            id="k-tiles-not-divisible-by-split",
+        ),
+    ],
+)
+def test_tf32_splitk_explicit_tactic_validation_guards(
+    tactic_changes, problem_shape, message
+):
+    """Requires SM100/SM103/SM107 and CUTLASS DSL; launches no kernels."""
+    _require_splitk()
+    from dataclasses import replace
+
+    from flashinfer.gemm.kernels.dense_tf32_gemm_sm100_splitk import (
+        Tf32SplitKTactic,
+        validate_tactic,
+    )
+
+    baseline = Tf32SplitKTactic(64, 16, 4, 2, 64)
+    capacity = 1 << 20
+    assert validate_tactic(baseline, 1, 64, 256, smem_capacity=capacity) is None
+
+    invalid = replace(baseline, **tactic_changes)
+    with pytest.raises(ValueError, match=message):
+        validate_tactic(invalid, *problem_shape, smem_capacity=capacity)
+
+
+@pytest.mark.parametrize("mma_n", [8, 16], ids=["staged-exchange", "direct-exchange"])
+def test_tf32_splitk_minimum_shared_memory_boundary(mma_n):
+    """Requires SM100/SM103/SM107 and CUTLASS DSL; launches no kernels."""
+    _require_splitk()
+    from flashinfer.gemm.kernels.dense_tf32_gemm_sm100_splitk import (
+        Tf32SplitKTactic,
+        _smem_bytes,
+        default_tactic,
+        validate_tactic,
+    )
+
+    tactic = Tf32SplitKTactic(64, mma_n, 2, 2, 64)
+    required_bytes = _smem_bytes(tactic, tactic.ab_stages)
+    assert required_bytes > 0
+    assert (
+        validate_tactic(tactic, 1, 64, 256, smem_capacity=required_bytes) is None
+    )
+    with pytest.raises(
+        ValueError,
+        match=rf"needs {required_bytes} B of shared memory but only {required_bytes - 1} B are available",
+    ):
+        validate_tactic(tactic, 1, 64, 256, smem_capacity=required_bytes - 1)
+
+    overrides = dict(
+        mma_m=tactic.mma_m,
+        mma_n=tactic.mma_n,
+        split_k=tactic.split_k,
+        cta_k=tactic.cta_k,
+        ab_stages=tactic.ab_stages,
+    )
+    assert (
+        default_tactic(1, 64, 256, smem_capacity=required_bytes, **overrides)
+        == tactic
+    )
+    with pytest.raises(ValueError, match="no tactic serves M=1, N=64"):
+        default_tactic(1, 64, 256, smem_capacity=required_bytes - 1, **overrides)
+
