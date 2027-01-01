@@ -42,6 +42,22 @@ from .utils import (
 _ROW_STATES_NBYTES = 1024 * 1024
 
 
+def _get_row_states_buffer_impl(
+    name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
+) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+    return _get_stream_cache_buf(name, num_bytes, device, zero_init=True)
+
+
+def __getattr__(name: str):
+    if name == "_get_row_states_buffer_disabled":
+        return globals().setdefault(
+            name, torch.compiler.disable(_get_row_states_buffer_impl)
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _get_row_states_buffer(
     name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
 ) -> torch.Tensor:
@@ -62,10 +78,18 @@ def _get_row_states_buffer(
     Under capture the replay stream is unknown and two graphs may replay
     concurrently, so each captured call gets its own allocation from the graph's
     private pool, whose captured memset re-zeroes it on every replay.
+
+    The first compiled call lazily binds the disabled wrapper through module
+    ``__getattr__`` (PEP 562), keeping ``torch._dynamo`` out of import and eager
+    paths. Reusing that module attribute prevents recompilation during CUDA
+    graph capture due to closure deallocation or guard invalidation from
+    mutating a cache after warmup.
     """
-    if torch.cuda.is_current_stream_capturing():
-        return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
-    return _get_stream_cache_buf(name, num_bytes, device, zero_init=True)
+    if torch.compiler.is_compiling():
+        from .topk import _get_row_states_buffer_disabled
+
+        return _get_row_states_buffer_disabled(name, device, num_bytes)
+    return _get_row_states_buffer_impl(name, device, num_bytes)
 
 
 class TopKTieBreak(IntEnum):
